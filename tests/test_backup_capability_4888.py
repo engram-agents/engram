@@ -225,7 +225,9 @@ class NoIter(host.Connection):
         if name == "iterdump": raise AttributeError(name)
         return super().__getattribute__(name)
 alias = types.ModuleType("sqlite3")
-for name in dir(host): setattr(alias, name, getattr(host, name))
+for name in dir(host):
+    if name not in {"__path__", "__spec__", "__file__"}:
+        setattr(alias, name, getattr(host, name))
 def connect(*args, **kwargs):
     kwargs.setdefault("factory", NoIter)
     return host.connect(*args, **kwargs)
@@ -273,15 +275,21 @@ def test_capability_probe_is_real_and_reports_this_interpreter(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("claim", "user_version"),
-    [("wrong value", 4888), ("SQL backup capability probe", 0)],
+    ("claim", "user_version", "embedding"),
+    [
+        ("wrong value", 4888, "NULL"),
+        ("SQL backup capability probe", 0, "NULL"),
+        ("SQL backup capability probe", 4888, "X'01'"),
+    ],
 )
-def test_capability_probe_rejects_restorable_value_or_version_mismatch(monkeypatch, claim, user_version):
+def test_capability_probe_rejects_restorable_value_version_or_embedding_mismatch(
+    monkeypatch, claim, user_version, embedding,
+):
     def mismatched_dump(src, out):
         Path(out).write_text(
             "BEGIN TRANSACTION;\n"
             "CREATE TABLE nodes(id TEXT PRIMARY KEY, claim TEXT, embedding BLOB);\n"
-            "INSERT INTO nodes VALUES ('ob_backup_probe', %r, NULL);\n" % claim +
+            "INSERT INTO nodes VALUES ('ob_backup_probe', %r, %s);\n" % (claim, embedding) +
             "COMMIT;\nPRAGMA user_version = %s;\n" % user_version,
             encoding="utf-8",
         )
