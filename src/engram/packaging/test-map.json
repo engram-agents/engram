@@ -1016,9 +1016,10 @@
         "tests/test_boot_charge_template_glob.py",
         "tests/test_pgrep_liveness_reap_patterns.py",
         "tests/test_tool_policy_sync.py",
-        "tests/test_loop_rearm_3005.py"
+        "tests/test_loop_rearm_3005.py",
+        "tests/test_autostart_catchup_4954.py"
       ],
-      "note": "Autostart charge composition is selected at runtime after platform detection; these subprocess and source-template tests pin its harness separation and Claude monitor safety text. engram-alpha#3005 round 3 adds test_loop_rearm_3005.py: it widened its arm-instruction sweep to walk deploy/autostart/ (the boot charges name a cadence and arm the heartbeat at session start), so a boot-charge edit must select it."
+      "note": "Autostart charge composition is selected at runtime after platform detection; these subprocess and source-template tests pin its harness separation and Claude monitor safety text. engram-alpha#3005 round 3 adds test_loop_rearm_3005.py: it widened its arm-instruction sweep to walk deploy/autostart/ (the boot charges name a cadence and arm the heartbeat at session start), so a boot-charge edit must select it. engram-alpha#4954 adds test_autostart_catchup_4954.py: it runs the boot-time catch-up script against stub systemctl/sleep and pins the unit and timer text, so an edit to those files must select it."
     },
     {
       "path_prefix_or_glob": "skills/claude/engram-loop/SKILL.md",

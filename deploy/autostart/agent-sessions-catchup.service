@@ -1,0 +1,36 @@
+# agent-sessions-catchup.service — boot-time catch-up for a missed
+# agent-sessions.timer moment (engram issue #4954).
+#
+# agent-sessions.timer fires daily at 08:15 America/New_York with
+# Persistent=false. If the boot is slow enough that timers.target is reached
+# AFTER 08:15, the timer never fires and the day's sessions silently never
+# start. This oneshot runs once per boot, decides explicitly, and — only when
+# the moment was missed and it is still inside the bounded window (default
+# 08:15 to 20:00 New York) — starts the same agent-sessions.target, so the
+# per-instance stagger drop-ins apply exactly as they do for the timer.
+#
+# Disabling agent-sessions.timer is the operator's off switch: a timer that is
+# not active means no catch-up, at any hour (input errors come first: a bad
+# setting or a time zone that does not resolve is an error even then).
+#
+# Runs as root (no User=) because it starts a system unit. Tunables (moment,
+# cutoff, settle delay) come from the optional root-owned
+# /etc/default/agent-sessions-catchup. Read the outcome with:
+#   journalctl -b -u agent-sessions-catchup.service
+# See deploy/autostart/README.md "Missed moment: the boot-time catch-up".
+
+[Unit]
+Description=Boot-time catch-up for a missed agent-sessions.timer moment
+After=timers.target umwelt-world.service
+
+[Service]
+Type=oneshot
+# The script sleeps by design (the settle delay), so the oneshot must never be killed by a
+# start timeout. This is already the default for a oneshot; it is written here so the
+# intent is stated, not inherited.
+TimeoutStartSec=infinity
+EnvironmentFile=-/etc/default/agent-sessions-catchup
+ExecStart=/usr/local/lib/agentctl/autostart/agent-sessions-catchup.sh
+
+[Install]
+WantedBy=multi-user.target
