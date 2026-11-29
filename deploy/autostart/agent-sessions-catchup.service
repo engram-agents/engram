@@ -20,11 +20,14 @@
 
 [Unit]
 Description=Boot-time catch-up for a missed agent-sessions.timer moment
-After=timers.target network-online.target umwelt-world.service
-Wants=network-online.target
+After=timers.target umwelt-world.service
 
 [Service]
 Type=oneshot
+# The script sleeps by design (the settle delay), so the oneshot must never be killed by a
+# start timeout. This is already the default for a oneshot; it is written here so the
+# intent is stated, not inherited.
+TimeoutStartSec=infinity
 EnvironmentFile=-/etc/default/agent-sessions-catchup
 ExecStart=/usr/local/lib/agentctl/autostart/agent-sessions-catchup.sh
 

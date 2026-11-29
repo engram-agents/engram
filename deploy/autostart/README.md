@@ -219,8 +219,8 @@ human-facing thread.
 The timer has `Persistent=false`, so a boot that reaches `timers.target` after
 08:15 (one early boot step once took almost half an hour) used to lose the
 day's sessions with no sign. `agent-sessions-catchup.service` closes that gap
-(#4954). It runs once per boot, as root, and prints exactly one outcome line.
-Only the last row starts anything.
+(#4954). It runs once per boot, as root, and prints exactly one outcome line,
+after its final decision. Only the last row starts anything.
 
 | Outcome | Meaning | Starts sessions? |
 |---------|---------|------------------|
@@ -229,12 +229,28 @@ Only the last row starts anything.
 | `timer-fired` | the timer already fired this boot | no |
 | `already-active` | `agent-sessions.target` is already active or starting | no |
 | `too-late` | past the cutoff (default 20:00); the line shows the manual command, `systemctl start agent-sessions.target` | no |
-| `catch-up` | 08:15 or later, before the cutoff, timer on and not yet fired | yes: waits the settle delay, then one `systemctl start --no-block agent-sessions.target` |
+| `catch-up` | 08:15 or later, before the cutoff, timer on and not yet fired | yes: waits the settle delay, checks again (below), then one `systemctl start --no-block agent-sessions.target` |
 
-Any unreadable state (a bad setting, `systemctl show` failing, no `LoadState`,
-an empty or missing last-trigger value) is an error on stderr with a non-zero
-exit, and nothing is started. The per-instance stagger drop-ins apply to a
-catch-up start exactly as to the timer's.
+**Recheck after the settle delay.** The timer may still fire during the wait
+(systemd lets a timer run up to a minute late), and a start on a target that
+is already running would retry instances that failed meanwhile. So after the
+wait the script reads the timer and the target again and applies the same
+rows. If one of `timer-off`, `timer-fired` or `already-active` now applies,
+that is the one outcome line, its detail says it was found after the settle
+delay, and nothing is started. Unreadable state at that point is an error like
+any other. The clock is not read again: the cutoff bounds the decision, not
+the start itself.
+
+Any unreadable or malformed input is an error on stderr with a non-zero exit,
+and nothing is started: a bad setting (`DELAY` and `NOW` are digits only, at
+most 12; leading zeros count as decimal, never octal), a `date` that fails or
+returns nothing, a New York time zone that does not resolve (a host with no
+time-zone data), `systemctl show` failing, no `LoadState`, an
+`agent-sessions.target` that is not loaded, or an empty or missing
+last-trigger value. The start is reachable only through exact positive
+conditions, so an error inside a comparison can never fall through to it. The
+per-instance stagger drop-ins apply to a catch-up start exactly as to the
+timer's.
 
 Settings, all optional (environment variables, defaults shown):
 
@@ -251,6 +267,11 @@ may be absent. The script reads nothing under any home directory.
 Read the outcome of the last boot with
 `journalctl -b -u agent-sessions-catchup.service`. Disabling
 `agent-sessions.timer` also disables the catch-up (`timer-off`).
+
+The unit sets `TimeoutStartSec=infinity` on purpose: the script sleeps by
+design, so a start timeout must never cut it short. It orders itself after
+`timers.target` and `umwelt-world.service` only; it does not pull in
+`network-online.target`, which the script does not need.
 
 The settle delay is a margin, not a readiness probe: it does not check that
 the world, forum or gateway servers are up (#1866 stays open).
