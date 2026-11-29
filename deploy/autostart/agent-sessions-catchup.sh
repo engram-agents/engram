@@ -20,8 +20,10 @@
 #   agent-sessions-catchup: <outcome>: <plain-words detail>
 # Errors go to stderr with the same prefix, exit non-zero, and never start
 # anything (fail closed). That covers every malformed or unreadable input:
-# bad settings, a failed or empty `date`, a time zone that does not resolve,
-# `systemctl show` failing or incomplete, a target that is not loaded.
+# bad settings (a delay above 3600 s included), a failed or empty `date`, a time
+# zone that does not resolve, `systemctl show` failing or incomplete, a target
+# that is not loaded, a target ActiveState that is empty or not one of the named
+# states below.
 #
 # FAIL-CLOSED STRUCTURE: the start sits behind positive conditions only. A
 # command that fails inside an `if`/`[[ ]]`/`(( ))` condition reads as "false"
@@ -29,7 +31,9 @@
 # would start on any error inside X, Y or Z. Here every number is validated and
 # normalised first, every comparison is computed outside a condition into an
 # explicit 0/1 value that is itself checked, and the start is reached only when
-# those values are exactly the ones that mean "inside the window".
+# those values are exactly the ones that mean "inside the window". The same goes
+# for the target's ActiveState: it is matched against an allow-list of the states
+# that permit a start, never by exclusion.
 #
 # Settings (environment; defaults in parentheses):
 #   AGENT_SESSIONS_CATCHUP_MOMENT  HH:MM, America/New_York (08:15) — must equal
@@ -38,15 +42,24 @@
 #   AGENT_SESSIONS_CATCHUP_DELAY   whole seconds to wait before a catch-up start (120)
 #   AGENT_SESSIONS_CATCHUP_NOW     epoch seconds; TEST SEAM, production never sets it
 # DELAY and NOW are digits only, at most 12 of them; leading zeros are read as
-# decimal (08 is eight), never as octal.
+# decimal (08 is eight), never as octal. DELAY is also capped at 3600 seconds:
+# above that it is an error (the clock is not re-read after the delay).
 #
-# Decision order (first match wins):
+# Decision order (first match wins; input errors come before all of it, so a bad
+# setting or a time zone that does not resolve is an error even when the timer is off):
 #   timer-off       timer not loaded+active: the operator's off switch, any hour
 #   early           now < today's moment: the timer will fire
 #   timer-fired     timer already fired this boot (LastTriggerUSecMonotonic != 0)
-#   already-active  agent-sessions.target is active or activating
+#   already-active  agent-sessions.target ActiveState is active, activating,
+#                   reloading or refreshing
 #   too-late        now >= cutoff: start by hand if wanted
-#   catch-up        otherwise: sleep DELAY, RECHECK, then start the target once
+#   catch-up        target ActiveState is inactive (not started), failed (a previous
+#                   start failed) or deactivating (being stopped): sleep DELAY,
+#                   RECHECK, then start the target once. Any other target state
+#                   (empty, maintenance, an unknown word) is an error.
+# Timing: the start can land up to DELAY (at most 3600 s, default 120 s) after the
+# moment the decision was first taken, so a decision just before the cutoff can
+# start just after it.
 #
 # RECHECK: the timer has systemd's default 1-minute accuracy window, so it can
 # fire during the settle delay, and a start on an already-active target would
@@ -73,6 +86,7 @@ NOW="${AGENT_SESSIONS_CATCHUP_NOW-$(date +%s)}"
 
 HHMM_RE='^([01][0-9]|2[0-3]):[0-5][0-9]$'
 NUM_RE='^[0-9]{1,12}$'
+MAX_DELAY=3600
 [[ "$MOMENT" =~ $HHMM_RE ]] || die "AGENT_SESSIONS_CATCHUP_MOMENT must be HH:MM (00:00-23:59), got '$MOMENT'"
 [[ "$UNTIL" =~ $HHMM_RE ]] || die "AGENT_SESSIONS_CATCHUP_UNTIL must be HH:MM (00:00-23:59), got '$UNTIL'"
 [[ "$DELAY" =~ $NUM_RE ]] || die "AGENT_SESSIONS_CATCHUP_DELAY must be a whole number of seconds, 1 to 12 digits, got '$DELAY'"
@@ -83,6 +97,9 @@ NUM_RE='^[0-9]{1,12}$'
 # reading them as base 10 (without this, bash arithmetic reads 08 as a bad octal).
 NOW="$((10#$NOW))"
 DELAY="$((10#$DELAY))"
+# The clock is not re-read after the delay, so the delay bounds how long after the
+# cutoff a start can land. Cap it.
+(( DELAY <= MAX_DELAY )) || die "AGENT_SESSIONS_CATCHUP_DELAY must be at most $MAX_DELAY seconds, got '$DELAY'"
 
 # ---- time: all computed once, validated, in New York time -----------------------------
 # If the zone database is missing or broken, GNU date silently treats the zone name
@@ -163,11 +180,21 @@ decide() {
     [[ "$target_load" == "loaded" ]] || die "agent-sessions.target is not loaded (load=$target_load); not starting anything"
     target_active="$(prop ActiveState "$target_show")" \
         || die "no ActiveState in 'systemctl show agent-sessions.target'; not starting anything"
-    if [[ "$target_active" == "active" || "$target_active" == "activating" ]]; then
-        OUTCOME=already-active
-        DETAIL="agent-sessions.target is already $target_active; nothing to do"
-        return 0
-    fi
+    # The target's state is matched against NAMED states, never by exclusion (an
+    # exclusion would start on an empty or unknown value):
+    #   active activating reloading refreshing  -> already running or starting: no start
+    #   inactive failed deactivating            -> a start is allowed: not started yet; a
+    #                                              previous start failed; being stopped
+    #   anything else (empty, maintenance, a word nobody thought about) -> error
+    case "$target_active" in
+        active | activating | reloading | refreshing)
+            OUTCOME=already-active
+            DETAIL="agent-sessions.target is already running or starting (state $target_active); nothing to do"
+            return 0
+            ;;
+        inactive | failed | deactivating) ;;
+        *) die "agent-sessions.target has an unexpected ActiveState '$target_active'; not starting anything" ;;
+    esac
 
     if [[ "$is_at_or_past_cutoff" == 1 ]]; then
         OUTCOME=too-late
@@ -180,7 +207,8 @@ decide() {
     if [[ "$timer_load" == "loaded" && "$timer_active" == "active" \
         && "$is_before_moment" == 0 && "$is_at_or_past_cutoff" == 0 \
         && "$trig" == "0" && "$target_load" == "loaded" \
-        && "$target_active" != "active" && "$target_active" != "activating" ]]; then
+        && ( "$target_active" == "inactive" || "$target_active" == "failed" \
+            || "$target_active" == "deactivating" ) ]]; then
         OUTCOME=catch-up
         DETAIL="the $MOMENT moment was missed this boot; starting agent-sessions.target after a ${DELAY}s settle delay and a recheck"
         return 0

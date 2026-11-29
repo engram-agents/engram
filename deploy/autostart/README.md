@@ -224,12 +224,12 @@ after its final decision. Only the last row starts anything.
 
 | Outcome | Meaning | Starts sessions? |
 |---------|---------|------------------|
-| `timer-off` | `agent-sessions.timer` is not loaded and active. This is the off switch: at any hour, no timer means no catch-up | no |
+| `timer-off` | `agent-sessions.timer` is not loaded and active. This is the off switch: at any hour, no timer means no catch-up (input errors come first: a bad setting or a time zone that does not resolve is an error even when the timer is off) | no |
 | `early` | it is before 08:15 New York time; the timer will fire | no |
 | `timer-fired` | the timer already fired this boot | no |
-| `already-active` | `agent-sessions.target` is already active or starting | no |
+| `already-active` | `agent-sessions.target` is already active, activating, reloading or refreshing; the line names the state it saw | no |
 | `too-late` | past the cutoff (default 20:00); the line shows the manual command, `systemctl start agent-sessions.target` | no |
-| `catch-up` | 08:15 or later, before the cutoff, timer on and not yet fired | yes: waits the settle delay, checks again (below), then one `systemctl start --no-block agent-sessions.target` |
+| `catch-up` | 08:15 or later, before the cutoff, timer on and not yet fired, target `inactive` (not started), `failed` (a previous start failed) or `deactivating` (being stopped) | yes: waits the settle delay, checks again (below), then one `systemctl start --no-block agent-sessions.target` |
 
 **Recheck after the settle delay.** The timer may still fire during the wait
 (systemd lets a timer run up to a minute late), and a start on a target that
@@ -241,14 +241,26 @@ delay, and nothing is started. Unreadable state at that point is an error like
 any other. The clock is not read again: the cutoff bounds the decision, not
 the start itself.
 
+**Two timing bounds.** (a) The start can land up to the settle delay (at most
+3600 s, 120 s by default) after the moment the decision was first taken, so a
+decision just before the cutoff can start just after it. (b) On a boot where a
+catch-up happens, `multi-user.target` is reached only after the settle delay,
+because a target waits for the oneshot units it wants. Nothing in the session
+launch chain (`agent-sessions.target`, `agent-session@.service`, the launch
+scripts) is ordered after `multi-user.target`, so the sessions themselves are
+not delayed further by it.
+
 Any unreadable or malformed input is an error on stderr with a non-zero exit,
 and nothing is started: a bad setting (`DELAY` and `NOW` are digits only, at
-most 12; leading zeros count as decimal, never octal), a `date` that fails or
+most 12; leading zeros count as decimal, never octal; `DELAY` is at most
+3600), a `date` that fails or
 returns nothing, a New York time zone that does not resolve (a host with no
 time-zone data), `systemctl show` failing, no `LoadState`, an
-`agent-sessions.target` that is not loaded, or an empty or missing
-last-trigger value. The start is reachable only through exact positive
-conditions, so an error inside a comparison can never fall through to it. The
+`agent-sessions.target` that is not loaded, a target state that is empty or
+not one of the named ones above, or an empty or missing last-trigger value. The
+start is reachable only through exact positive conditions (the target's state
+is matched against the allowed names, never by exclusion), so an error inside
+a comparison can never fall through to it. The
 per-instance stagger drop-ins apply to a catch-up start exactly as to the
 timer's.
 
@@ -258,7 +270,7 @@ Settings, all optional (environment variables, defaults shown):
 |----------|---------|---------|
 | `AGENT_SESSIONS_CATCHUP_MOMENT` | `08:15` | the daily moment, `HH:MM` New York time; keep it equal to the timer's `OnCalendar` time (a test checks this) |
 | `AGENT_SESSIONS_CATCHUP_UNTIL` | `20:00` | the cutoff, `HH:MM`, same zone and day; must be after the moment |
-| `AGENT_SESSIONS_CATCHUP_DELAY` | `120` | seconds to wait before a catch-up start; `0` is allowed |
+| `AGENT_SESSIONS_CATCHUP_DELAY` | `120` | seconds to wait before a catch-up start; `0` is allowed, above `3600` is an error |
 
 To change them, create `/etc/default/agent-sessions-catchup` (root-owned,
 plain `VAR=value` lines). The unit reads it with `EnvironmentFile=-`, so it

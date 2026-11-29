@@ -8,15 +8,17 @@ per boot. Contract (checks evaluated in this order, first match decides):
   E  error (stderr, non-zero, never starts): bad moment/cutoff/delay/NOW (non-digits,
      more than 12 digits), cutoff not after moment, `date` failing, empty or not
      resolving America/New_York (zone must read EST/EDT), `systemctl show` failing or
-     lacking LoadState=, a target that is not loaded, or an unreadable
+     lacking LoadState=, a target that is not loaded, a target ActiveState that is
+     empty/missing or not a known word, a delay above 3600 s, or an unreadable
      LastTriggerUSecMonotonic (empty or missing) once the decision reaches it.
      Leading zeros in NOW/DELAY are normalised (10#), never read as octal.
   1  timer-off      timer LoadState != loaded or ActiveState != active (any hour)
   2  early          now < today's moment
   3  timer-fired    LastTriggerUSecMonotonic is anything but exactly 0
-  4  already-active target ActiveState active/activating
+  4  already-active target ActiveState active/activating/reloading/refreshing
   5  too-late       now >= cutoff; line carries the manual start command
-  6  catch-up       else: sleep DELAY, RE-READ both units and re-apply rows 1, 3, 4 (a
+  6  catch-up       target ActiveState inactive/failed/deactivating (an allow-list), else
+                    E; then: sleep DELAY, RE-READ both units and re-apply rows 1, 3, 4 (a
                     stand-down then is the outcome of that row, its detail saying it was
                     found after the settle delay; unreadable -> E), then ONE
                     `start --no-block agent-sessions.target`
@@ -235,11 +237,53 @@ def test_row4_already_active_beats_too_late(run):
     assert outcome(p) == "already-active"
 
 
-def test_row4_other_target_states_do_not_block(run):
-    for st in ("inactive", "failed", "deactivating"):
-        p = run(ny("2026-01-15 09:00:00"), target=target_out(active=st))
-        assert outcome(p) == "catch-up", st
-        assert len(p.starts) == 1
+@pytest.mark.parametrize("st", ["inactive", "failed", "deactivating"])
+def test_row4_allowed_target_states_start_once(run, st):
+    # Allow-list (not exclusion): not started / a previous start failed / being stopped.
+    p = run(ny("2026-01-15 09:00:00"), target=target_out(active=st))
+    assert p.returncode == 0, p.stderr
+    assert outcome(p) == "catch-up", st
+    assert len(p.starts) == 1
+
+
+@pytest.mark.parametrize("st", ["reloading", "refreshing"])
+def test_row4_reloading_and_refreshing_are_already_active(run, st):
+    p = run(ny("2026-01-15 09:00:00"), target=target_out(active=st))
+    assert p.returncode == 0 and outcome(p) == "already-active"
+    assert st in p.stdout  # the detail names the state it saw
+    assert_no_start(p)
+
+
+@pytest.mark.parametrize("st", ["", "???", "maintenance"])
+def test_error_target_state_not_on_allow_list(run, st):
+    p = run(ny("2026-01-15 09:00:00"), target=target_out(active=st))
+    assert_error(p)
+    assert p.stdout == ""
+    assert f"'{st}'" in p.stderr  # stderr names the value
+
+
+@pytest.mark.parametrize("st", ["", "???", "maintenance"])
+def test_recheck_target_state_not_on_allow_list_is_error(run, st):
+    # Fine at the first decision, odd only after the settle delay.
+    p = run(ny(LATE), target2=target_out(active=st))
+    assert_error(p)
+    assert p.stdout == ""
+    assert p.sleeps == ["sleep 0"]
+
+
+@pytest.mark.parametrize("st", ["reloading", "refreshing"])
+def test_recheck_reloading_and_refreshing_are_already_active(run, st):
+    p = run(ny(LATE), target2=target_out(active=st))
+    assert p.returncode == 0 and outcome(p) == "already-active"
+    assert "settle delay" in p.stdout
+    assert_no_start(p)
+
+
+# NOTE (equivalent mutant, by design): the target-LOAD check appears twice, once as its own
+# explicit `die` and once in the final guard (defence in depth). Removing only the explicit
+# check leaves every cell green because the guard repeats it; the cells go red only when
+# BOTH are removed. Do not "fix" that by deleting one of the two. The same holds for the
+# target-state allow-list (explicit `case` plus the final guard).
 
 
 def test_row5_too_late_names_manual_command(run):
@@ -468,6 +512,22 @@ def test_leading_zero_delay_is_decimal(run, delay, expect):
 @pytest.mark.parametrize("delay", ["1" * 13, "9" * 30])
 def test_error_oversized_delay(run, delay):
     assert_error(run(ny("2026-01-15 09:00:00"), delay=delay))
+
+
+def test_delay_at_cap_3600_accepted(run):
+    p = run(ny("2026-01-15 09:00:00"), delay="3600")
+    assert p.returncode == 0, p.stderr
+    assert outcome(p) == "catch-up"
+    assert p.sleeps == ["sleep 3600"]
+    assert len(p.starts) == 1
+
+
+@pytest.mark.parametrize("delay", ["3601", "99999999999", "0003601"])
+def test_error_delay_above_cap(run, delay):
+    p = run(ny("2026-01-15 09:00:00"), delay=delay)
+    assert_error(p)
+    assert "3600" in p.stderr  # names the limit
+    assert p.sleeps == []
 
 
 def test_failed_date_is_error_row(run, tmp_path):

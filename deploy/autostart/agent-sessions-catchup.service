@@ -10,7 +10,8 @@
 # per-instance stagger drop-ins apply exactly as they do for the timer.
 #
 # Disabling agent-sessions.timer is the operator's off switch: a timer that is
-# not active means no catch-up, at any hour.
+# not active means no catch-up, at any hour (input errors come first: a bad
+# setting or a time zone that does not resolve is an error even then).
 #
 # Runs as root (no User=) because it starts a system unit. Tunables (moment,
 # cutoff, settle delay) come from the optional root-owned
