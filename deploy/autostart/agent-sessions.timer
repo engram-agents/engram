@@ -9,10 +9,11 @@
 #
 # 08:15, not 08:00 sharp (Lei's 2026-08-02 NYC-timezone request was "around
 # 8"): the host's own auto-boot is AT 8:00, and with Persistent=false a
-# wall-clock moment that passes while the host is still booting is simply
-# missed — no sessions all day. The 15-minute margin guarantees the timer
-# unit is active well before its moment fires, and the world/forum/gateway
-# servers are up before any agent session tries to log in.
+# wall-clock moment that passes while the host is still booting is missed by
+# THIS timer (agent-sessions-catchup.service handles that case at boot, see
+# below). The 15-minute margin keeps the timer unit active well before its
+# moment fires, and the world/forum/gateway servers are up before any agent
+# session tries to log in.
 
 [Unit]
 Description=Daily 08:15 America/New_York trigger for boot-time agent sessions
@@ -23,17 +24,18 @@ Description=Daily 08:15 America/New_York trigger for boot-time agent sessions
 Unit=agent-sessions.target
 OnCalendar=*-*-* 08:15:00 America/New_York
 
-# Persistent=false — DELIBERATE, not the safer-looking default. A
-# Persistent=true timer fires IMMEDIATELY on the next boot/timer-activation
-# if the previous scheduled run was missed (e.g. the host was down at
-# 08:15). That is exactly wrong here: if the host boots late — say 13:00 —
-# a Persistent=true timer would surprise-start every agent session hours
-# into the day, with no operator awareness that it's about to happen and no
-# relation to the 08:15 morning-start intent. Missing a day's auto-start
-# entirely is the SAFE failure mode (the operator starts sessions manually
-# via `agentctl session <agent>` whenever they notice); a silent, hours-late
-# catch-up firing is not safe — it's a stagger-less mass-start at an
-# unexpected time.
+# Persistent=false — DELIBERATE, not the safer-looking default. systemd's own
+# catch-up (Persistent=true) has no upper bound: it fires IMMEDIATELY on the
+# next boot/timer-activation whenever the previous run was missed, so a 23:00
+# reboot would start every agent session at night, with no operator awareness
+# and no relation to the morning-start intent.
+#
+# A missed moment is handled by a separate, bounded decision instead:
+# agent-sessions-catchup.service runs once per boot and, only when the moment
+# was missed and it is still inside its window (default 08:15 to 20:00 New
+# York), starts this same agent-sessions.target (#4954). The per-instance
+# stagger drop-ins apply to that start exactly as to the timer's. If this
+# timer is disabled, the catch-up stands down too: the timer is the off switch.
 Persistent=false
 
 [Install]

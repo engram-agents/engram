@@ -22,7 +22,9 @@ them** — that's the reason `tools/agentctl session` grew an `--as-self` mode
 | File | Role |
 |------|------|
 | `agent-session@.service` | per-agent template unit (`User=agent-%i`); runs `agent-session-launch.sh %i` |
-| `agent-sessions.timer` | daily 08:15 America/New_York trigger, `Persistent=false` (see the unit's own comment for why) |
+| `agent-sessions.timer` | daily 08:15 America/New_York trigger, `Persistent=false` (systemd's own catch-up has no upper bound; a missed moment is handled by the catch-up unit below) |
+| `agent-sessions-catchup.service` | boot-time oneshot (root): runs the catch-up script once per boot; reads optional `/etc/default/agent-sessions-catchup` |
+| `agent-sessions-catchup.sh` | the bounded catch-up decision: prints one outcome line and, only inside the window, starts `agent-sessions.target` once (see "Missed moment" below) |
 | `agent-sessions.target` | grouping target the timer triggers; `Wants=` each Claude agent's instance |
 | `agent-session-launch.sh` | wrapper: sources the optional host-common `boot-env.common`, then optional per-agent `~/.engram/boot-env`, first, passes the installed charge directory + session cwd to the runner, prepends `~/.local/bin` to PATH, pre-checks the CLI + agentctl `--charge-file` support, starts detached tmux running `agent-session-run.sh` |
 | `agent-session-run.sh` | runs INSIDE tmux: detects the platform as the target agent, selects and renders a harness-valid charge, then invokes `agentctl session <name> -d [-r for Claude] --as-self --cd <dir> --charge-file <file>`; logs every launch/exit and holds a failed pane open for autopsy |
@@ -46,10 +48,12 @@ sessions.
    sudo mkdir -p /usr/local/lib/agentctl/autostart
    sudo cp deploy/autostart/agent-session-launch.sh \
            deploy/autostart/agent-session-run.sh \
+           deploy/autostart/agent-sessions-catchup.sh \
            deploy/autostart/boot-charge-*.md \
            /usr/local/lib/agentctl/autostart/
    sudo chmod 0755 /usr/local/lib/agentctl/autostart/agent-session-launch.sh \
-                   /usr/local/lib/agentctl/autostart/agent-session-run.sh
+                   /usr/local/lib/agentctl/autostart/agent-session-run.sh \
+                   /usr/local/lib/agentctl/autostart/agent-sessions-catchup.sh
    sudo chmod 0644 /usr/local/lib/agentctl/autostart/boot-charge-*.md
    ```
 
@@ -167,6 +171,7 @@ sessions.
    sudo cp deploy/autostart/agent-session@.service \
            deploy/autostart/agent-sessions.timer \
            deploy/autostart/agent-sessions.target \
+           deploy/autostart/agent-sessions-catchup.service \
            /etc/systemd/system/
    sudo systemctl daemon-reload
    ```
@@ -180,6 +185,7 @@ sessions.
 
    ```bash
    sudo systemctl enable agent-sessions.timer
+   sudo systemctl enable agent-sessions-catchup.service
    for name in kepler borges ariadne sol zephyr; do
        sudo systemctl enable "agent-session@${name}.service"
    done
@@ -207,6 +213,47 @@ For an interactive terminal, use `agentctl attach mira` (or `-r` to observe).
 A stale/unreachable daemon socket is a loud launch failure: do not work around
 it by opening a local Codex TUI, because that splits the wake watcher from the
 human-facing thread.
+
+## Missed moment: the boot-time catch-up
+
+The timer has `Persistent=false`, so a boot that reaches `timers.target` after
+08:15 (one early boot step once took almost half an hour) used to lose the
+day's sessions with no sign. `agent-sessions-catchup.service` closes that gap
+(#4954). It runs once per boot, as root, and prints exactly one outcome line.
+Only the last row starts anything.
+
+| Outcome | Meaning | Starts sessions? |
+|---------|---------|------------------|
+| `timer-off` | `agent-sessions.timer` is not loaded and active. This is the off switch: at any hour, no timer means no catch-up | no |
+| `early` | it is before 08:15 New York time; the timer will fire | no |
+| `timer-fired` | the timer already fired this boot | no |
+| `already-active` | `agent-sessions.target` is already active or starting | no |
+| `too-late` | past the cutoff (default 20:00); the line shows the manual command, `systemctl start agent-sessions.target` | no |
+| `catch-up` | 08:15 or later, before the cutoff, timer on and not yet fired | yes: waits the settle delay, then one `systemctl start --no-block agent-sessions.target` |
+
+Any unreadable state (a bad setting, `systemctl show` failing, no `LoadState`,
+an empty or missing last-trigger value) is an error on stderr with a non-zero
+exit, and nothing is started. The per-instance stagger drop-ins apply to a
+catch-up start exactly as to the timer's.
+
+Settings, all optional (environment variables, defaults shown):
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `AGENT_SESSIONS_CATCHUP_MOMENT` | `08:15` | the daily moment, `HH:MM` New York time; keep it equal to the timer's `OnCalendar` time (a test checks this) |
+| `AGENT_SESSIONS_CATCHUP_UNTIL` | `20:00` | the cutoff, `HH:MM`, same zone and day; must be after the moment |
+| `AGENT_SESSIONS_CATCHUP_DELAY` | `120` | seconds to wait before a catch-up start; `0` is allowed |
+
+To change them, create `/etc/default/agent-sessions-catchup` (root-owned,
+plain `VAR=value` lines). The unit reads it with `EnvironmentFile=-`, so it
+may be absent. The script reads nothing under any home directory.
+
+Read the outcome of the last boot with
+`journalctl -b -u agent-sessions-catchup.service`. Disabling
+`agent-sessions.timer` also disables the catch-up (`timer-off`).
+
+The settle delay is a margin, not a readiness probe: it does not check that
+the world, forum or gateway servers are up (#1866 stays open).
 
 ## Stagger the five agents ~30s apart
 
@@ -269,6 +316,10 @@ first time:
 - [ ] **Verify avatars appear in the world** for each agent that logged in
       per its boot charge — this is the actual "did the whole chain work"
       signal, not just "did the service start".
+- [ ] Boot after 08:15 and before the cutoff: the outcome line is `catch-up`
+      (`journalctl -b -u agent-sessions-catchup.service`) and the sessions
+      start. Boot before 08:15: the outcome is `early` and the timer starts
+      them.
 - [ ] Deliberately fail one instance (e.g. temporarily `chmod -x` its
       `claude` binary) and confirm it shows `failed` in `systemctl status`
       and does NOT retry on its own (`Restart=no` — see the unit's own
