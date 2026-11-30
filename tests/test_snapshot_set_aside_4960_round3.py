@@ -378,6 +378,26 @@ def test_c51b_a_repository_git_cannot_read_is_not_taken_for_an_empty_one(store, 
         wk._intent_probe_landed({"turn": head["turn"], "seq": head["seq"], "base": None})
 
 
+def test_c51c_a_git_that_timed_out_is_not_taken_for_an_empty_repository(store, monkeypatch):
+    # engram_core._git answers a timeout / missing binary with returncode 1 and the error in stderr;
+    # only a clean exit 1 with nothing on stderr (`rev-parse --verify -q HEAD` on an unborn branch)
+    # means "no commits yet"
+    server, d = store
+    wk, head = _two_jobs(server)
+    import engram_core
+    real = engram_core._git
+
+    def fake(*args, **kw):
+        if args and args[0] in ("log", "rev-parse"):
+            return subprocess.CompletedProcess(args=list(args), returncode=1, stdout="",
+                                               stderr="Command 'git' timed out after 30 seconds")
+        return real(*args, **kw)
+
+    monkeypatch.setattr(engram_core, "_git", fake)
+    with pytest.raises(RuntimeError):
+        wk._intent_probe_landed({"turn": head["turn"], "seq": head["seq"], "base": None})
+
+
 # ── cell 52: the set-aside line has a stated maximum ────────────────────────
 @pytest.mark.parametrize("count", [1, 9999])
 def test_c52_the_set_aside_line_never_exceeds_its_stated_maximum_and_keeps_the_command(count):
