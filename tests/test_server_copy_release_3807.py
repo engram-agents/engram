@@ -8,10 +8,11 @@ Contract (written before the helper):
      module-level `*_cache` objects only in `uncalled_for` modules (a plain dict, or an
      instance of an `uncalled_for` class: its dict and weak-dict attributes); never imports;
      never raises; returns the count.
-  C2r retention, the contract for the REAL library: after release, nothing a swept cache holds
-     stays alive. It is probed through set and get only, so no layout is asserted: from 0.6.3
-     uncalled_for keeps a plain function's value on the function itself, which the helper does
-     not empty and does not need to (#4959). That the probe can fail is pinned with
+  C2r retention, the contract for the REAL library: after release, a probe entry whose value
+     leads back to its own fresh key leaves neither the value nor the key alive. It is probed
+     through set and get only, so no layout is asserted. Values stored on keys that outlive the
+     release may remain: from 0.6.3 uncalled_for keeps a plain function's value on the function
+     itself, and the helper does not release it (#4959). That the probe can fail is pinned with
      stand-ins, independent of the installed version.
   C3 `release_if_server_changed` sweeps only when the `server` module object changed
      (identity by weak reference: a freed predecessor never makes it skip; it never pins).
@@ -174,6 +175,11 @@ def test_c2_missing_dict_names_do_not_raise(monkeypatch):
 
 
 # ---- C2r (#4959): the retention probe, through set and get only ----------------------------
+# Each entry is a fresh key with a value that leads back to it; after release neither may be
+# alive. This says nothing about values stored on keys that outlive the release. On 0.6.3 the
+# value entries for a plain function and a bound method die even with no release (the library
+# keeps them on the function), so there only the partial and slotted-callable entries depend on
+# the helper.
 
 _KEY_KINDS = ("function", "bound_method", "partial", "slotted_callable")
 
@@ -198,7 +204,7 @@ def _fresh_key(kind):
             pass
 
     class Slotted:
-        __slots__ = ()  # not weakly referenceable
+        __slots__ = ("tag",)  # not weakly referenceable; the slot is for the key's marker
 
         def __call__(self):
             pass
@@ -211,33 +217,64 @@ def _fresh_key(kind):
     }[kind]
 
 
+def _key_parts(kind, key):
+    """`(report name, object)` for what must die with the key. A cache may key a bound method on
+    its instance or on its function, so both are followed."""
+    if kind == "bound_method":
+        return [(f"{kind} (key.__self__)", key.__self__), (f"{kind} (key.__func__)", key.__func__)]
+    return [(f"{kind} (key)", key)]
+
+
 def _plant(label, kind, cache, planted) -> bool:
     """Store `cache[key] = [key, marker]` (the value leads back to its key) and say whether the
-    store took. A frame of its own: once it returns, its locals hold none of the three."""
+    store took. `marker` is held only by the value. Each key marker is held only by a part of the
+    key (its `tag`), never by the value directly, so it outlives a value that is dropped while
+    the key is kept. A frame of its own: once it returns, its locals hold none of these."""
     key, marker = _fresh_key(kind), _Marker()
     value = [key, marker]
     planted.append((label, kind, cache, weakref.ref(marker)))  # first, so cleanup sees it
+    for name, part in _key_parts(kind, key):
+        part.tag = key_marker = _Marker()
+        planted.append((label, name, cache, weakref.ref(key_marker)))
     cache[key] = value
     return cache.get(key) is value
 
 
 def _evict(cache, ref) -> None:
-    """Cleanup for an entry that outlived the release: break the value's links, then drop the
-    entry where the cache has `pop`. The probe kept no key, so it is found through the marker."""
+    """Cleanup for what outlived the release. The probe kept no key, so it is found through the
+    surviving marker. A surviving value has its links broken, then its entry is popped. A
+    surviving key (the value already gone) is popped through whatever carries the marker.
+
+    What this cannot clean: anything the cache's `pop` does not remove, which includes every
+    leftover in a cache without `pop` (its key stays; a surviving value is left empty), and an
+    entry stored under anything other than the key itself or, for a bound method, its instance
+    or its function."""
     marker = ref()
     if marker is None:
         return
-    for value in gc.get_referrers(marker):
+    referrers = gc.get_referrers(marker)
+    for value in referrers:
         if type(value) is list and len(value) == 2 and value[1] is marker:
             key = value[0]
             value.clear()
             with contextlib.suppress(Exception):
                 cache.pop(key, None)
+    # the carrier of a key marker is the referrer itself, or the owner of a referring `__dict__`
+    for referrer in referrers:
+        for part in [referrer, *(gc.get_referrers(referrer) if type(referrer) is dict else [])]:
+            if getattr(part, "tag", None) is not marker:
+                continue
+            bound = getattr(part, "method", None)  # `part` is a bound method's instance
+            for key in (part, bound):
+                if key is not None:
+                    with contextlib.suppress(Exception):
+                        cache.pop(key, None)
 
 
 def _retained_after_release(caches):
     """Plant one entry per key kind in every `(label, cache)`, release, collect, and return the
-    `(label, kind)` pairs whose marker is still alive."""
+    `(label, name)` pairs whose marker is still alive: `kind` for a value, `kind (key...)` for
+    a key."""
     planted = []
     try:
         for label, cache in caches:
@@ -268,7 +305,7 @@ def _real_uncalled_for_caches():
 
 
 # Name kept for the test-id set (test-id-set-check); it asserts that both introspection caches
-# exist and retain nothing after a release, whatever their type is.
+# exist and that, whatever their type, no probe entry's value or key is alive after a release.
 def test_c2_real_introspection_dicts_exist():
     caches = dict(_real_uncalled_for_caches())
     missing = [name for name in _INTROSPECTION_CACHES if name not in caches]
@@ -346,8 +383,9 @@ def test_r6_never_raises_on_hostile_modules(monkeypatch):
     assert good._z_cache == {}  # a hostile neighbour does not stop the sweep
 
 
-# Name kept for the test-id set (test-id-set-check); it asserts that no real `uncalled_for`
-# `*_cache` retains an entry of any key kind after a release (not that any store is empty).
+# Name kept for the test-id set (test-id-set-check); it asserts that in every real `uncalled_for`
+# `*_cache`, no probe entry's value or key, of any kind, is alive after a release (not that any
+# store is empty).
 def test_r7_every_real_uncalled_for_cache_dict_is_cleared():
     caches = _real_uncalled_for_caches()
     names = {name for name, _cache in caches}
@@ -373,20 +411,64 @@ def _pair_list_cache_class():
     return PairListCache
 
 
+def _key_keeping_cache_class():
+    """A layout that drops values and keeps keys: the helper empties the dict of values, but not
+    the list that also holds each key. Its `pop` lets the probe's cleanup be checked."""
+
+    class KeyKeepingCache:
+        def __init__(self):
+            self._values = {}
+            self._keys = []
+
+        def __setitem__(self, k, v):
+            self._keys.append(k)
+            self._values[k] = v
+
+        def get(self, k):
+            return self._values.get(k)
+
+        def pop(self, k, default=None):
+            self._keys[:] = [key for key in self._keys if key != k]
+            return self._values.pop(k, default)
+
+    KeyKeepingCache.__module__ = "uncalled_for.caching"
+    return KeyKeepingCache
+
+
 # Name kept for the test-id set (test-id-set-check); it asserts that the retention probe can fail:
-# it reports a cache the helper cannot empty, and reports nothing for two caches the helper can.
+# it reports values and keys for a cache the helper cannot empty, only keys for a cache that keeps
+# keys after its values are emptied, and nothing for two caches the helper can empty.
 def test_r7b_the_shape_canary_fires_on_a_third_shape(monkeypatch):
     third = _pair_list_cache_class()()
+    keeper = _key_keeping_cache_class()()
     layout = _function_cache_class()()
     plain = {}
-    _fake(monkeypatch, "uncalled_for._r7b_3807", _third_cache=third, _layout_cache=layout,
-          _plain_cache=plain)
+    _fake(monkeypatch, "uncalled_for._r7b_3807", _third_cache=third, _keeper_cache=keeper,
+          _layout_cache=layout, _plain_cache=plain)
     retained = _retained_after_release(
-        [("third", third), ("layout_062", layout), ("plain_dict", plain)]
+        [("third", third), ("key_keeper", keeper), ("layout_062", layout), ("plain_dict", plain)]
     )
-    assert retained == [("third", kind) for kind in _KEY_KINDS]
-    # the probe's cleanup emptied each surviving value (this stand-in has no `pop`)
+    # written out, not derived from the probe's own tables, so a probe that stops following
+    # something cannot shrink the expectation with it
+    everything = [
+        "function", "function (key)",
+        "bound_method", "bound_method (key.__self__)", "bound_method (key.__func__)",
+        "partial", "partial (key)",
+        "slotted_callable", "slotted_callable (key)",
+    ]
+    keys_only = [
+        "function (key)",
+        "bound_method (key.__self__)", "bound_method (key.__func__)",
+        "partial (key)",
+        "slotted_callable (key)",
+    ]
+    assert retained == (
+        [("third", name) for name in everything] + [("key_keeper", name) for name in keys_only]
+    )
+    # cleanup: surviving values are emptied (`third` has no `pop`, so its keys stay), and
+    # key-only leftovers are popped where the cache can pop them
     assert [value for _key, value in third._pairs] == [[]] * len(_KEY_KINDS)
+    assert keeper._keys == []
 
 
 # ---- C2c (#4909): the cache object shape `uncalled_for` 0.6.2 introduced ----------------------
@@ -531,8 +613,9 @@ def test_r10b_object_holding_nothing_clearable_is_not_counted(monkeypatch):
     del keep
 
 
-# Name kept for the test-id set (test-id-set-check); it asserts that a fresh real `FunctionCache`
-# held by a swept module retains nothing after a release (not that its length is zero).
+# Name kept for the test-id set (test-id-set-check); it asserts that for a fresh real
+# `FunctionCache` held by a swept module, no probe entry's value or key is alive after a release
+# (not that its length is zero).
 def test_r12_real_function_cache_class_is_emptied(monkeypatch):
     caching = pytest.importorskip("uncalled_for.caching", reason="uncalled_for < 0.6: no FunctionCache")
     fc = caching.FunctionCache()
