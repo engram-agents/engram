@@ -85,6 +85,9 @@ def test_c21_a2_alternating_reasons_set_nothing_aside_and_never_spin(rig, backin
         floor = 30.0
     flip = itertools.cycle([FAIL_OTHER, FAIL_LOCK])
     rig.behaviour[1] = lambda: next(flip)
+    # a job that WOULD commit follows the head: were the alternating failures counted as identical,
+    # K of them would try it as the probe and set the head aside
+    rig.add_job(2, 1, "next")
     mark = len(rig.times)
     for _ in range(3 * K):
         rig.drain()
