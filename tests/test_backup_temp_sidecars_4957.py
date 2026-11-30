@@ -410,6 +410,72 @@ def test_c9_an_unlink_error_is_counted_never_raised(tmp_path, monkeypatch):
     assert any("denied" in m for m in rep["error_messages"])
 
 
+def _appear_after_count_pass(monkeypatch, d, name, age_s=3 * DAY):
+    """A matching, already-old file appears in ``d`` right after the count pass (the first scandir)."""
+    real = os.scandir
+    state = {"n": 0}
+
+    def f(p, *a, **k):
+        state["n"] += 1
+        if state["n"] == 2:  # the first delete pass opens the directory a second time
+            _mk(d, name, age_s=age_s)
+        return real(p, *a, **k)
+
+    monkeypatch.setattr(engram_backup.os, "scandir", f)
+
+
+def test_c8_a_file_that_appears_after_the_count_pass_is_not_deleted(tmp_path, monkeypatch):
+    a = _mk(tmp_path, ".engram-bk-aaa.snap.db-wal", age_s=3 * DAY)
+    b = _mk(tmp_path, ".engram-bk-bbb.snap.db-wal", age_s=3 * DAY)
+    _appear_after_count_pass(monkeypatch, tmp_path, ".engram-bk-new1.snap.db-wal")
+    rep = _reclaim(tmp_path, apply=True)
+    assert rep["candidates"] == 2 and rep["deleted"] == 2
+    assert not os.path.exists(a) and not os.path.exists(b)
+    assert os.path.exists(tmp_path / ".engram-bk-new1.snap.db-wal")
+    assert rep["skipped_new"] == 1 and rep["deleted"] <= rep["candidates"]
+
+
+def test_c8_over_the_cap_with_allow_the_total_never_exceeds_the_count(tmp_path, monkeypatch):
+    for i in range(4):
+        _mk(tmp_path, f".engram-bk-a{i}.snap.db-wal", age_s=3 * DAY)
+    _appear_after_count_pass(monkeypatch, tmp_path, ".engram-bk-new1.snap.db-wal")
+    rep = _reclaim(tmp_path, apply=True, cap=2, allow_over_cap=True)
+    assert rep["candidates"] == 4 and rep["deleted"] <= rep["candidates"]
+    assert len([n for n in os.listdir(tmp_path) if n.startswith(".engram-bk-")]) == 1  # 5 existed, 4 deleted
+
+
+def test_c8_a_vanished_candidate_does_not_let_a_new_file_take_its_slot(tmp_path, monkeypatch):
+    """Counted names are remembered (candidates <= cap), so a counted file removed by someone else between the
+    passes is skipped quietly and a file that appeared in the gap is never deleted in its place."""
+    a = _mk(tmp_path, ".engram-bk-aaa.snap.db-wal", age_s=3 * DAY)
+    b = _mk(tmp_path, ".engram-bk-bbb.snap.db-wal", age_s=3 * DAY)
+    planted = tmp_path / ".engram-bk-new1.snap.db-wal"
+    real = os.scandir
+    state = {"n": 0}
+
+    def f(p, *x, **k):
+        state["n"] += 1
+        if state["n"] == 2:
+            os.unlink(a)  # counted, then removed by someone else
+            _mk(tmp_path, planted.name, age_s=3 * DAY)
+        return real(p, *x, **k)
+
+    monkeypatch.setattr(engram_backup.os, "scandir", f)
+    rep = _reclaim(tmp_path, apply=True)
+    assert rep["candidates"] == 2 and rep["deleted"] == 1 and rep["errors"] == 0
+    assert not os.path.exists(b) and os.path.exists(planted)
+    assert rep["skipped_new"] == 1
+
+
+def test_c8_over_cap_with_allow_deletes_every_current_candidate(tmp_path):
+    """The explicit over-cap mode's own contract: every candidate that still classifies at sweep time goes."""
+    paths = [_mk(tmp_path, f".engram-bk-a{i}.snap.db-wal", age_s=3 * DAY) for i in range(5)]
+    keep = _mk(tmp_path, "queue.jsonl")
+    rep = _reclaim(tmp_path, apply=True, cap=2, allow_over_cap=True)
+    assert rep["candidates"] == 5 and rep["deleted"] == 5 and rep["skipped_reason"] is None
+    assert not any(os.path.exists(p) for p in paths) and os.path.exists(keep)
+
+
 def test_c10_healthy_install_has_no_candidates(tmp_path):
     names = [
         "queue.jsonl",
@@ -542,3 +608,25 @@ def test_cli_a_missing_pending_directory_is_skipped_not_refused(tmp_path, monkey
     h.mkdir()
     monkeypatch.setenv("ENGRAM_HOME", str(h))
     assert engram_backup._main(["reclaim-temps"]) == 0
+
+
+def test_cli_apply_exits_1_when_a_candidate_could_not_be_removed(home, monkeypatch, capsys):
+    a = _mk(home, ".engram-bk-aaa.snap.db-wal", age_s=3 * DAY)
+    real = os.unlink
+
+    def deny(p, *x, **k):
+        if os.path.basename(str(p)) == ".engram-bk-aaa.snap.db-wal":
+            raise PermissionError(13, "Permission denied", str(p))
+        return real(p, *x, **k)
+
+    monkeypatch.setattr(engram_backup.os, "unlink", deny)
+    rc = engram_backup._main(["reclaim-temps", "--apply"])
+    out = capsys.readouterr().out
+    assert rc == 1 and "error:" in out and "Permission denied" in out
+    assert os.path.exists(a)
+
+
+def test_cli_dry_run_and_clean_apply_still_exit_zero(home):
+    _mk(home, ".engram-bk-aaa.snap.db-wal", age_s=3 * DAY)
+    assert engram_backup._main(["reclaim-temps"]) == 0
+    assert engram_backup._main(["reclaim-temps", "--apply"]) == 0

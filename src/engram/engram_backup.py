@@ -1065,7 +1065,13 @@ def reclaim_orphan_backup_temps(
 
     More than ``cap`` candidates and not ``allow_over_cap``: nothing is deleted and ``skipped_reason`` says so.
     An unlink error is counted, never raised, never retried. Streams with ``os.scandir`` (never a list of every
-    entry; the leaked directory in the report held 1.27 million files). Returns counts and bytes, plus a
+    entry; the leaked directory in the report held 1.27 million files). ``scanned`` counts the entries the
+    count pass saw. The delete passes never go past that count: successful deletions stop at ``candidates``,
+    and while at most ``cap`` names were counted only those names are deleted; a matching file that appeared
+    between the passes is left alone and counted in ``skipped_new``. The explicit over-cap mode
+    (``allow_over_cap=True`` with more than ``cap`` candidates, the user's own choice) keeps no name set, because
+    that set could be millions of names: its contract is "delete every candidate that still classifies at sweep
+    time", still never more than the counted number of deletions. Returns counts and bytes, plus a
     ``sample`` of at most 20 candidate names and up to 5 ``error_messages``.
 
     Raises ``ValueError`` (deleting nothing) when ``directory`` is missing, not a directory, or a symlink.
@@ -1118,7 +1124,11 @@ def reclaim_orphan_backup_temps(
         "errors": 0,
         "error_messages": [],
         "sample": [],
+        "skipped_new": 0,
     }
+    # Names seen by the count pass, remembered only while they number at most ``cap`` (so the memory is
+    # bounded by the cap); None once there are more, and then the delete passes are bounded by the count.
+    counted = set()
     # Pass 1: count. Nothing is deleted before the cap is known.
     with os.scandir(directory) as it:
         for entry in it:
@@ -1128,6 +1138,10 @@ def reclaim_orphan_backup_temps(
                 continue
             report["candidates"] += 1
             report["candidate_bytes"] += c[1]
+            if counted is not None:
+                counted.add(entry.name)
+                if len(counted) > cap:
+                    counted = None
             if len(report["sample"]) < _ORPHAN_SAMPLE_MAX:
                 report["sample"].append(entry.name)
     if not apply or report["candidates"] == 0:
@@ -1141,14 +1155,26 @@ def reclaim_orphan_backup_temps(
     def sweep(kind):
         with os.scandir(directory) as it:
             for entry in it:
+                # Never go past what the count pass counted: a hard counter of successful DELETIONS stops at
+                # ``candidates`` (a candidate that vanished between the passes frees no slot for a new
+                # file, because only a deletion spends one), and while the counted names are remembered a
+                # name the count pass did not see is left alone (it appeared between the passes) and
+                # reported in ``skipped_new``.
+                if report["deleted"] >= report["candidates"]:
+                    return
                 c = classify(entry)
                 if c is None or c[0] != kind:
+                    continue
+                if counted is not None and entry.name not in counted:
+                    report["skipped_new"] += 1
                     continue
                 path = os.path.join(directory, entry.name)
                 try:
                     if os.path.dirname(os.path.realpath(path)) != real_dir:
                         raise OSError(f"{entry.name} does not resolve inside {real_dir}")
                     os.unlink(path)
+                except FileNotFoundError:
+                    continue  # someone else removed it first: nothing to do, not an error
                 except OSError as exc:
                     report["errors"] += 1
                     if len(report["error_messages"]) < _ORPHAN_ERROR_MESSAGES_MAX:
@@ -1205,6 +1231,7 @@ def _reclaim_cli(args) -> int:
             print(f"reclaim-temps: {d} is not a directory", file=sys.stderr)
             return 2
     print("mode: " + ("APPLY" if args.apply else "dry run (nothing is deleted; add --apply)"))
+    had_errors = False
     for d in dirs:
         rep = reclaim_orphan_backup_temps(
             d,
@@ -1220,12 +1247,17 @@ def _reclaim_cli(args) -> int:
         )
         if rep["skipped_reason"]:
             print(f"  skipped: {rep['skipped_reason']}")
+        if rep["skipped_new"]:
+            print(f"  left alone: {rep['skipped_new']} matching file(s) that appeared after the count")
+        if rep["errors"]:
+            had_errors = True
         for m in rep["error_messages"]:
             print(f"  error: {m}")
         if not args.apply:
             for name in rep["sample"]:
                 print(f"  would delete: {name}")
-    return 0
+    # Exit 1 only when --apply could not remove some candidate; a dry run, a clean run and a cap skip are 0.
+    return 1 if (args.apply and had_errors) else 0
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -1245,7 +1277,7 @@ def _main(argv: list[str] | None = None) -> int:
         help="Sweep orphan .engram-bk-*.snap.db temp copies (#4957). Dry run unless --apply.",
     )
     rt.add_argument("--apply", action="store_true", help="Delete the candidates (default: dry run).")
-    rt.add_argument("--allow-over-cap", action="store_true", help="Delete even when candidates exceed --cap.")
+    rt.add_argument("--allow-over-cap", action="store_true", help="Delete even when candidates exceed --cap. In this mode no list of counted names is kept: every candidate that still matches at sweep time is deleted (never more than the counted number).")
     rt.add_argument("--no-mains", action="store_true", help="Leave old main .snap.db files alone; sweep only orphan sidecars.")
     rt.add_argument("--cap", type=int, default=100_000, help="Most candidates deleted without --allow-over-cap (default 100000).")
     rt.add_argument(
