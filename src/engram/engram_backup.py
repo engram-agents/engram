@@ -37,6 +37,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
 # First line of every dump: a SQL comment (every reader that runs the dump skips it) that says WHEN the dump was
@@ -236,6 +237,12 @@ def dump_stripped(src_db_path: str, out_sql_path: str, dumped_at: "str | None" =
     worker) passes ``dumped_at`` (``format_dump_time`` format) with the capture time; anything else raises
     ``ValueError`` before anything is written.
 
+    The temp copy (``.engram-bk-*.snap.db``) holds the whole graph, so it stays beside its source: the data
+    directory is its private place, never the shared system temp dir (#4957). Nothing of it survives any exit
+    path: the copy is switched out of WAL right after the backup (``journal_mode=DELETE``, checked, and a
+    different answer raises), its connection is closed, and then the main file and any ``-wal`` / ``-shm`` /
+    ``-journal`` sidecar are unlinked, on success and on every failure.
+
     Returns a stats dict: ``{statements, bytes, fts_excluded, vec_excluded,
     verified_nodes, dumped_at}``.
     Raises on failure — callers MUST surface errors, never ``except: pass`` them
@@ -253,12 +260,23 @@ def dump_stripped(src_db_path: str, out_sql_path: str, dumped_at: "str | None" =
         suffix=".snap.db", dir=os.path.dirname(os.path.abspath(src_db_path)), prefix=".engram-bk-"
     )
     os.close(fd)  # nothing between mkstemp and here can raise; the fd never leaks
+    bk = None
     try:
         bk = sqlite3.connect(snap)
         try:
             src.backup(bk)  # consistent hot backup, pure-Python, no CLI
         finally:
             src.close()
+
+        # The backup copies the source's header, so a WAL source makes the copy WAL too, and a WAL copy
+        # leaves -wal/-shm sidecars that unlinking the main file does not remove (#4957). Switch it out
+        # of WAL now, and refuse to go on if SQLite says otherwise.
+        mode_row = bk.execute("PRAGMA journal_mode=DELETE").fetchone()
+        if not mode_row or str(mode_row[0]).lower() != "delete":
+            raise RuntimeError(
+                f"backup copy journal_mode is {mode_row[0] if mode_row else None!r} after PRAGMA "
+                "journal_mode=DELETE, expected 'delete'; refusing to leave WAL sidecars behind"
+            )
 
         triggers, vocab, base = _derived_drop_plan(bk)
         fts_excluded = any(t == "nodes_fts" for t in base) or bool(vocab)
@@ -359,10 +377,22 @@ def dump_stripped(src_db_path: str, out_sql_path: str, dumped_at: "str | None" =
             raise
         bk.close()
     finally:
-        try:
-            os.unlink(snap)
-        except OSError:
-            pass
+        # Close first, THEN unlink: the connection's own sidecars go with it, and a leftover one is
+        # removed below. "Already gone" is silent; any other failure is reported on stderr and NEVER
+        # raised: cleanup must not turn a finished dump into an error, nor replace the original
+        # exception of a failed one (#4957).
+        if bk is not None:
+            try:
+                bk.close()
+            except sqlite3.Error as exc:
+                print(f"[engram backup] could not close the temp copy {snap}: {exc}", file=sys.stderr)
+        for sfx in ("", "-wal", "-shm", "-journal"):
+            try:
+                os.unlink(snap + sfx)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                print(f"[engram backup] could not remove temp file {snap + sfx}: {exc}", file=sys.stderr)
 
     return {
         "statements": statements,
@@ -1003,6 +1033,234 @@ def verify_roundtrip(src_db_path: str) -> dict:
                 pass
 
 
+# `\Z`, not `$`: `$` also matches just before a trailing newline, and a name ending in one is not ours.
+_ORPHAN_NAME_RE = re.compile(r"^\.engram-bk-[A-Za-z0-9_]+\.snap\.db(-wal|-shm|-journal)?\Z")
+_ORPHAN_SAMPLE_MAX = 20
+_ORPHAN_ERROR_MESSAGES_MAX = 5
+
+
+def reclaim_orphan_backup_temps(
+    directory,
+    *,
+    sidecar_min_age_s: float = 86400,
+    main_min_age_s: float = 7 * 86400,
+    include_mains: bool = True,
+    apply: bool = False,
+    cap: int = 100_000,
+    allow_over_cap: bool = False,
+) -> dict:
+    """Repair for installs that already leaked ``.engram-bk-*.snap.db`` temp copies (#4957).
+
+    The leak is fixed in ``dump_stripped``; this removes what older versions left behind. It is NEVER run
+    automatically: only the ``reclaim-temps`` CLI subcommand calls it, and it is a dry run unless ``apply``.
+
+    Looks at the entries of ``directory`` only (not recursive), regular files only (a symlink is never
+    followed or removed), and only names that FULLY match
+    ``.engram-bk-<[A-Za-z0-9_]+>.snap.db`` plus an optional ``-wal`` / ``-shm`` / ``-journal``.
+
+    A candidate is:
+      * a sidecar whose main ``.snap.db`` does not exist beside it and whose own mtime is older than
+        ``sidecar_min_age_s``; or
+      * (``include_mains``) a main older than ``main_min_age_s``, and its own sidecars whatever their age
+        (a dump killed mid-run leaves a main plus a ``-journal``, which the first rule never catches).
+
+    More than ``cap`` candidates and not ``allow_over_cap``: nothing is deleted and ``skipped_reason`` says so.
+    An unlink error is counted, never raised, never retried. Streams with ``os.scandir`` (never a list of every
+    entry; the leaked directory in the report held 1.27 million files). ``scanned`` counts the entries the
+    count pass saw. The delete passes never go past that count: successful deletions stop at ``candidates``,
+    and while at most ``cap`` names were counted only those names are deleted; a matching file that appeared
+    between the passes is left alone and counted in ``skipped_new``. The explicit over-cap mode
+    (``allow_over_cap=True`` with more than ``cap`` candidates, the user's own choice) keeps no name set, because
+    that set could be millions of names: its contract is "delete every candidate that still classifies at sweep
+    time", still never more than the counted number of deletions. Returns counts and bytes, plus a
+    ``sample`` of at most 20 candidate names and up to 5 ``error_messages``.
+
+    Raises ``ValueError`` (deleting nothing) when ``directory`` is missing, not a directory, or a symlink.
+    """
+    directory = os.fspath(directory)
+    if os.path.islink(directory):
+        raise ValueError(f"{directory} is a symlink; refusing to sweep it")
+    if not os.path.exists(directory):
+        raise ValueError(f"{directory} does not exist")
+    if not os.path.isdir(directory):
+        raise ValueError(f"{directory} is not a directory")
+    real_dir = os.path.realpath(directory)
+    now = time.time()
+
+    def classify(entry):
+        """Return (kind, size) for a candidate entry (kind 'sidecar' or 'main'), else None."""
+        m = _ORPHAN_NAME_RE.match(entry.name)
+        if not m:
+            return None
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                return None
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            return None
+        age = now - st.st_mtime
+        if m.group(1) is None:  # a main
+            if include_mains and age > main_min_age_s:
+                return "main", st.st_size
+            return None
+        main_name = entry.name[: -len(m.group(1))]
+        main_path = os.path.join(directory, main_name)
+        if os.path.lexists(main_path):
+            # Its main is here: a candidate only when that main is itself an old, regular main we sweep.
+            if include_mains and _is_old_regular(main_path, now, main_min_age_s):
+                return "sidecar", st.st_size
+            return None
+        if age > sidecar_min_age_s:
+            return "sidecar", st.st_size
+        return None
+
+    report = {
+        "directory": directory,
+        "scanned": 0,
+        "candidates": 0,
+        "candidate_bytes": 0,
+        "deleted": 0,
+        "deleted_bytes": 0,
+        "skipped_reason": None,
+        "errors": 0,
+        "error_messages": [],
+        "sample": [],
+        "skipped_new": 0,
+    }
+    # Names seen by the count pass, remembered only while they number at most ``cap`` (so the memory is
+    # bounded by the cap); None once there are more, and then the delete passes are bounded by the count.
+    counted = set()
+    # Pass 1: count. Nothing is deleted before the cap is known.
+    with os.scandir(directory) as it:
+        for entry in it:
+            report["scanned"] += 1
+            c = classify(entry)
+            if c is None:
+                continue
+            report["candidates"] += 1
+            report["candidate_bytes"] += c[1]
+            if counted is not None:
+                counted.add(entry.name)
+                if len(counted) > cap:
+                    counted = None
+            if len(report["sample"]) < _ORPHAN_SAMPLE_MAX:
+                report["sample"].append(entry.name)
+    if not apply or report["candidates"] == 0:
+        return report
+    if report["candidates"] > cap and not allow_over_cap:
+        report["skipped_reason"] = (
+            f"{report['candidates']} candidates > cap {cap}; rerun with --allow-over-cap"
+        )
+        return report
+
+    def sweep(kind):
+        with os.scandir(directory) as it:
+            for entry in it:
+                # Never go past what the count pass counted: a hard counter of successful DELETIONS stops at
+                # ``candidates`` (a candidate that vanished between the passes frees no slot for a new
+                # file, because only a deletion spends one), and while the counted names are remembered a
+                # name the count pass did not see is left alone (it appeared between the passes) and
+                # reported in ``skipped_new``.
+                if report["deleted"] >= report["candidates"]:
+                    return
+                c = classify(entry)
+                if c is None or c[0] != kind:
+                    continue
+                if counted is not None and entry.name not in counted:
+                    report["skipped_new"] += 1
+                    continue
+                path = os.path.join(directory, entry.name)
+                try:
+                    if os.path.dirname(os.path.realpath(path)) != real_dir:
+                        raise OSError(f"{entry.name} does not resolve inside {real_dir}")
+                    os.unlink(path)
+                except FileNotFoundError:
+                    continue  # someone else removed it first: nothing to do, not an error
+                except OSError as exc:
+                    report["errors"] += 1
+                    if len(report["error_messages"]) < _ORPHAN_ERROR_MESSAGES_MAX:
+                        report["error_messages"].append(f"{entry.name}: {exc}")
+                else:
+                    report["deleted"] += 1
+                    report["deleted_bytes"] += c[1]
+
+    # Sidecars first, then mains: a sidecar judged by its old main must go before that main does.
+    sweep("sidecar")
+    sweep("main")
+    return report
+
+
+def _is_old_regular(path: str, now: float, min_age_s: float) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and (now - st.st_mtime) > min_age_s
+
+
+def _reclaim_cli(args) -> int:
+    import engram_home_resolver
+
+    dirs = list(args.dir or [])
+    if not dirs:
+        try:
+            home = os.fspath(engram_home_resolver.engram_home())
+        except ValueError as exc:
+            print(f"reclaim-temps: {exc}", file=sys.stderr)
+            return 2
+        if os.path.islink(home):
+            print(f"reclaim-temps: data directory {home} is a symlink; refusing", file=sys.stderr)
+            return 2
+        if not os.path.isdir(home):
+            print(f"reclaim-temps: data directory {home} does not exist", file=sys.stderr)
+            return 2
+        dirs = [home]
+        pending = os.path.join(home, "db-backup", ".pending")
+        if os.path.lexists(pending):
+            dirs.append(pending)
+        else:
+            print(f"{pending}: absent, skipped")
+    # Validate every target before touching any.
+    for d in dirs:
+        if os.path.islink(d):
+            print(f"reclaim-temps: {d} is a symlink; refusing", file=sys.stderr)
+            return 2
+        if not os.path.exists(d):
+            print(f"reclaim-temps: {d} does not exist", file=sys.stderr)
+            return 2
+        if not os.path.isdir(d):
+            print(f"reclaim-temps: {d} is not a directory", file=sys.stderr)
+            return 2
+    print("mode: " + ("APPLY" if args.apply else "dry run (nothing is deleted; add --apply)"))
+    had_errors = False
+    for d in dirs:
+        rep = reclaim_orphan_backup_temps(
+            d,
+            include_mains=not args.no_mains,
+            apply=args.apply,
+            cap=args.cap,
+            allow_over_cap=args.allow_over_cap,
+        )
+        print(
+            f"{rep['directory']}: scanned={rep['scanned']} candidates={rep['candidates']} "
+            f"bytes={rep['candidate_bytes']} deleted={rep['deleted']} deleted_bytes={rep['deleted_bytes']} "
+            f"errors={rep['errors']}"
+        )
+        if rep["skipped_reason"]:
+            print(f"  skipped: {rep['skipped_reason']}")
+        if rep["skipped_new"]:
+            print(f"  left alone: {rep['skipped_new']} matching file(s) that appeared after the count")
+        if rep["errors"]:
+            had_errors = True
+        for m in rep["error_messages"]:
+            print(f"  error: {m}")
+        if not args.apply:
+            for name in rep["sample"]:
+                print(f"  would delete: {name}")
+    # Exit 1 only when --apply could not remove some candidate; a dry run, a clean run and a cap skip are 0.
+    return 1 if (args.apply and had_errors) else 0
+
+
 def _main(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -1015,8 +1273,22 @@ def _main(argv: list[str] | None = None) -> int:
     r.add_argument("db")
     v = sub.add_parser("verify", help="Self-check the dump→restore→FTS-rebuild round-trip.")
     v.add_argument("src_db")
+    rt = sub.add_parser(
+        "reclaim-temps",
+        help="Sweep orphan .engram-bk-*.snap.db temp copies (#4957). Dry run unless --apply.",
+    )
+    rt.add_argument("--apply", action="store_true", help="Delete the candidates (default: dry run).")
+    rt.add_argument("--allow-over-cap", action="store_true", help="Delete even when candidates exceed --cap. In this mode no list of counted names is kept: every candidate that still matches at sweep time is deleted (never more than the counted number).")
+    rt.add_argument("--no-mains", action="store_true", help="Leave old main .snap.db files alone; sweep only orphan sidecars.")
+    rt.add_argument("--cap", type=int, default=100_000, help="Most candidates deleted without --allow-over-cap (default 100000).")
+    rt.add_argument(
+        "--dir", action="append", metavar="PATH",
+        help="Directory to sweep (repeatable). Default: the data directory and <data dir>/db-backup/.pending.",
+    )
     args = p.parse_args(argv)
 
+    if args.cmd == "reclaim-temps":
+        return _reclaim_cli(args)
     if args.cmd == "dump":
         stats = dump_stripped(args.src_db, args.out_sql)
         print(f"dump: {stats['statements']} stmts, {stats['bytes']/1024/1024:.2f} MB "
