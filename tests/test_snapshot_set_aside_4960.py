@@ -369,6 +369,7 @@ def test_c12_a_job_enqueued_during_backoff_wakes_the_worker_and_is_tried_once(ri
     rig.t[0] = next_try - backoff / 2  # in the middle of the backoff window
     assert w._wait_timeout() == pytest.approx(backoff / 2)
     before = rig.count_attempts(1)
+    rig.behaviour[2] = FAIL_LOCK  # the fault is still in the environment: the new job fails too
     rig.add_job(2, 1, "newer")  # a checkpoint
     assert w._work_event.is_set(), "enqueue wakes the worker"
     stop = threading.Event()
