@@ -600,12 +600,12 @@ def test_c09b_backlog_and_hole_together(tmp_path):
 def test_c09c_backoff_is_stated_and_a_bad_state_file_never_hides_the_line(tmp_path):
     bl = _bl()
     d = _write_home_queue(tmp_path, [_job(9, 1, ts=T0)])
-    nt = 1_700_003_661.0  # 2023-11-14 22:14:21 UTC
+    nt = 1_700_003_661.0  # 2023-11-14 23:14:21 UTC
     (d / "worker-state.json").write_text(json.dumps(
         {"backoff_secs": 120.0, "next_try_at": nt, "head": {"turn": 9, "seq": 1, "reason": "x", "failures": 11}}))
     r = bl.read_backlog(str(tmp_path), now=T0 + 2000)
     assert r["status"] == "backlog"
-    assert r["line"].endswith("; worker backing off, next try 22:14:21 UTC"), r["line"]
+    assert r["line"].endswith("; worker backing off, next try 23:14:21 UTC"), r["line"]
     for junk in ("not json", "[]", '{"next_try_at": "soon"}', "\x00\x01"):
         (d / "worker-state.json").write_text(junk)
         r = bl.read_backlog(str(tmp_path), now=T0 + 2000)
