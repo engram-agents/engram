@@ -430,8 +430,26 @@ def test_c17_seq_is_seeded_above_a_set_aside_job(rig):
 
 
 # ── store rig: a real store and a real git history ─────────────────────────
+def _stop_leftover_workers():
+    """Stop every snapshot worker thread an earlier test left running. The worker reads engram_core
+    lazily through sys.modules, so a leftover thread would see THIS test's data directory and drain
+    its queue alongside the test (a CI flake on PR #4963: an earlier test file leaves two running).
+    Each thread is stopped by its own token and its own module's wake event (#4833's per-worker stop)."""
+    for t in threading.enumerate():
+        if t.name != "engram-snapshot-worker" or not t.is_alive():
+            continue
+        target, args = getattr(t, "_target", None), getattr(t, "_args", ())
+        if target is not None and args:
+            args[0].set()
+            target.__globals__["_work_event"].set()
+        t.join(timeout=10.0)
+    left = [t for t in threading.enumerate() if t.name == "engram-snapshot-worker" and t.is_alive()]
+    assert not left, f"{len(left)} snapshot worker thread(s) from an earlier test still running"
+
+
 @pytest.fixture
 def store(monkeypatch):
+    _stop_leftover_workers()
     monkeypatch.setenv("ENGRAM_NO_EMBEDDINGS", "1")
     env_before = dict(os.environ)
     path_before = list(sys.path)
