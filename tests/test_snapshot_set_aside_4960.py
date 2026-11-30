@@ -37,6 +37,7 @@ Cells:
 import contextlib
 import importlib
 import io
+import itertools
 import json
 import os
 import re
@@ -102,6 +103,7 @@ class _Rig:
         self.tmp = tmp_path
         self.behaviour = {}   # turn -> commit result dict (default OK)
         self.calls = []       # (turn, extra_lines) per commit attempt
+        self.times = []       # (turn, clock) per commit attempt
         self.cur = None
         self.t = [1_000_000.0]
         self.log = io.StringIO()
@@ -114,7 +116,9 @@ class _Rig:
 
     def _commit(self, mode, msg, extra_lines=None):
         self.calls.append((self.cur, extra_lines))
-        return self.behaviour.get(self.cur, OK)
+        self.times.append((self.cur, self.t[0]))
+        b = self.behaviour.get(self.cur, OK)
+        return b() if callable(b) else b
 
     @property
     def pending(self):
@@ -202,7 +206,8 @@ def test_c02_head_alone_never_set_aside_backoff_reaches_cap(rig):
     assert rig.of_type("set_aside") == []
     assert (rig.pending / "snapshot-1-1.db").exists()
     assert waits[: K - 1] == [30.0] * (K - 1), "no backoff before K failures"
-    assert waits[K - 1:] == [60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 3600.0, 3600.0, 3600.0]
+    # the first backoff wait is the base 30 s (#4960 round 2), then it doubles to the cap
+    assert waits[K - 1:] == [30.0, 60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 3600.0, 3600.0]
     st = rig.state()
     assert st is not None, "worker-state.json is written while backing off"
     assert st["backoff_secs"] == 3600.0
