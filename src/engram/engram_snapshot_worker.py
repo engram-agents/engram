@@ -248,13 +248,15 @@ def _open_intents(entries: Optional[list[dict]] = None) -> list[dict]:
     the key), and it is dropped once a set_aside or set_aside_cleared for the key follows it."""
     if entries is None:
         entries = _read_queue_lines()
-    at = {id(e): i for i, e in enumerate(entries)}
-    pending_at = {(j.get("turn"), j.get("seq")): at[id(j)] for j in _pending_jobs(entries)}
+    pending = {(j.get("turn"), j.get("seq")) for j in _pending_jobs(entries)}
+    pending_at: dict[tuple, int] = {}  # key -> the position of its latest job line
     closed_at: dict[tuple, int] = {}
     latest: dict[tuple, tuple[int, dict]] = {}
     for i, e in enumerate(entries):
         key = (e.get("turn"), e.get("seq"))
-        if e.get("type") in ("set_aside", "set_aside_cleared"):
+        if e.get("type") == "job" and key in pending:
+            pending_at[key] = i
+        elif e.get("type") in ("set_aside", "set_aside_cleared"):
             closed_at[key] = i
         elif e.get("type") == "set_aside_intent":
             latest[key] = (i, e)
