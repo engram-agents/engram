@@ -167,6 +167,40 @@ def test_a_a_sidecar_the_connection_did_not_remove_is_unlinked_too(sfx, dump_env
     assert _leftovers(work) == []
 
 
+def _deny_unlink_of(monkeypatch, suffix):
+    """Make os.unlink raise PermissionError for names ending in ``suffix`` on .engram-bk-* files only."""
+    real = os.unlink
+
+    def f(p, *x, **k):
+        base = os.path.basename(str(p))
+        if base.startswith(".engram-bk-") and base.endswith(suffix):
+            raise PermissionError(13, "Permission denied", str(p))
+        return real(p, *x, **k)
+
+    monkeypatch.setattr(engram_backup.os, "unlink", f)
+
+
+@pytest.mark.parametrize("suffix", ["-journal", ".snap.db"])
+def test_a_cleanup_failure_after_a_successful_dump_is_a_warning_not_an_error(suffix, dump_env, monkeypatch, capsys):
+    src, work, out = dump_env
+    _deny_unlink_of(monkeypatch, suffix)
+    stats = engram_backup.dump_stripped(src, out)  # must not raise
+    assert stats["verified_nodes"] == 50 and os.path.getsize(out) > 0
+    err = capsys.readouterr().err
+    assert "[engram backup]" in err and suffix in err and "Permission denied" in err
+
+
+def test_a_cleanup_failure_never_replaces_the_original_exception(dump_env, monkeypatch, capsys):
+    src, work, out = dump_env
+    _install_shim(monkeypatch, "iterdump", src, ValueError("boom"))
+    _deny_unlink_of(monkeypatch, "-journal")
+    with pytest.raises(ValueError, match="^boom$") as ei:
+        engram_backup.dump_stripped(src, out)
+    assert type(ei.value) is ValueError
+    err = capsys.readouterr().err
+    assert "[engram backup]" in err and "-journal" in err
+
+
 def test_a_no_temp_survives_a_normal_return(dump_env):
     src, work, out = dump_env
     stats = engram_backup.dump_stripped(src, out)

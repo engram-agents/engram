@@ -378,17 +378,21 @@ def dump_stripped(src_db_path: str, out_sql_path: str, dumped_at: "str | None" =
         bk.close()
     finally:
         # Close first, THEN unlink: the connection's own sidecars go with it, and a leftover one is
-        # removed below. Only "already gone" is ignored (#4957).
+        # removed below. "Already gone" is silent; any other failure is reported on stderr and NEVER
+        # raised: cleanup must not turn a finished dump into an error, nor replace the original
+        # exception of a failed one (#4957).
         if bk is not None:
             try:
                 bk.close()
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as exc:
+                print(f"[engram backup] could not close the temp copy {snap}: {exc}", file=sys.stderr)
         for sfx in ("", "-wal", "-shm", "-journal"):
             try:
                 os.unlink(snap + sfx)
             except FileNotFoundError:
                 pass
+            except OSError as exc:
+                print(f"[engram backup] could not remove temp file {snap + sfx}: {exc}", file=sys.stderr)
 
     return {
         "statements": statements,

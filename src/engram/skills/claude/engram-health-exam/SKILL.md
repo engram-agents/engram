@@ -320,7 +320,7 @@ directly. A `du -sh` over the data directory's `*` glob skips dot-directories, s
 
 ```bash
 # The dry run: deletes nothing. Prints, per directory, scanned / candidates / bytes / deleted.
-python3 "${ENGRAM_HOME:-$HOME/.engram}"/marketplace/plugins/engram/engram_backup.py reclaim-temps
+python3 "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/engram_backup.py" reclaim-temps
 
 # Size, measured directly (NOT via a glob):
 du -sh "${ENGRAM_HOME:-$HOME/.engram}/db-backup" "${ENGRAM_HOME:-$HOME/.engram}/db-backup/.pending" 2>/dev/null
