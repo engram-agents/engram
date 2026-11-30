@@ -373,6 +373,9 @@ def test_c51b_a_repository_git_cannot_read_is_not_taken_for_an_empty_one(store, 
     server, d = store
     wk, head = _two_jobs(server)
     (d / ".git" / "HEAD").write_text("garbage\n")
+    # with .git/HEAD unreadable git walks up to a parent repository when TMPDIR lies inside a work
+    # tree, and that one answers; a ceiling at the parent of the store keeps the garbage the only answer
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(d.parent))
     _localised_log_errors(monkeypatch)
     with pytest.raises(RuntimeError):
         wk._intent_probe_landed({"turn": head["turn"], "seq": head["seq"], "base": None})

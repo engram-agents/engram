@@ -42,3 +42,27 @@ def test_discard_before_the_rename_finishes_removes_an_old_named_sidecar_too(rig
     rig.drain()
     assert not (rig.pending / "snapshot-1-1.db-wal").exists()
     assert not (rig.pending / "snapshot-1-1.db-shm").exists()
+
+
+def test_the_probe_runs_at_every_scheduled_retry_once_the_count_is_k_or_more(rig):
+    # reading confirmed on #4960: "tried once" means once per attempt, not once per head
+    rig.add_job(1, 1, "head")
+    rig.add_job(2, 1, "next")
+    rig.behaviour[1] = FAIL_LOCK
+    rig.behaviour[2] = FAIL_LOCK  # the same fault on the next job: an environment fault
+    for _ in range(K):
+        rig.drain()
+    assert rig.of_type("set_aside") == [], "at K the probe failed the same way: nothing set aside"
+    assert w._next_try_at is not None, "backing off"
+    assert rig.count_attempts(2) == 1
+    # later, still in backoff: the head fails the same way, but the next job now commits
+    rig.behaviour[2] = OK
+    rig.advance_to_next_try()
+    rig.drain()
+    sa = rig.of_type("set_aside")
+    assert len(sa) == 1 and (sa[0]["turn"], sa[0]["seq"]) == (1, 1), rig.log.getvalue()
+    assert sa[0]["failures"] == K + 1
+    assert (rig.pending / "set-aside-1-1.db").exists()
+    assert not (rig.pending / "snapshot-1-1.db").exists()
+    assert [j["turn"] for j in w._pending_jobs()] == []
+    assert rig.count_attempts(2) == 2
