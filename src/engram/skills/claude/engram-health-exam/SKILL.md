@@ -312,6 +312,32 @@ on a graph at least as large as the ones above.
 
 ---
 
+## Step 5.7 — Backup temp copies and backup-directory size (#4957)
+
+Older versions leaked `.engram-bk-*.snap.db` temp copies (and their `-wal` / `-shm` sidecars) beside the
+database; each one holds the whole graph. This step looks for them and measures the backup directories
+directly. A `du -sh` over the data directory's `*` glob skips dot-directories, so it never shows `db-backup/.pending`: measure each path by name.
+
+```bash
+# The dry run: deletes nothing. Prints, per directory, scanned / candidates / bytes / deleted.
+python3 "${ENGRAM_HOME:-$HOME/.engram}"/marketplace/plugins/engram/engram_backup.py reclaim-temps
+
+# Size, measured directly (NOT via a glob):
+du -sh "${ENGRAM_HOME:-$HOME/.engram}/db-backup" "${ENGRAM_HOME:-$HOME/.engram}/db-backup/.pending" 2>/dev/null
+find "${ENGRAM_HOME:-$HOME/.engram}/db-backup/.pending" -maxdepth 1 -type f 2>/dev/null | wc -l
+```
+
+**PASS:** the dry run reports `candidates=0` for every directory, `db-backup/.pending` is under 1 GB and under
+10,000 files.
+
+**WARN:** any candidates, or `.pending` over 1 GB or over 10,000 files (a stuck snapshot job or a leak).
+
+Remediation: show the dry-run output to your user. Run `... reclaim-temps --apply` **only with the user's yes**
+(`--no-mains` leaves old main copies alone; a count over the cap is skipped unless `--allow-over-cap` is added).
+Never run `--apply` on your own, and never from a hook, loop or the snapshot worker.
+
+---
+
 ## Step 6 — Viz server health (if configured)
 
 Skip this step if you do not use the viz dashboard (T2 feature, may not be installed).
