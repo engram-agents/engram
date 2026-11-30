@@ -1147,6 +1147,12 @@ def _drain_pending(stop: Optional[threading.Event] = None) -> int:
     else:
         for k in [k for k in _logged_holds if k[0] == "hold"]:
             _logged_holds.discard(k)  # cleared: a later recurrence is logged again
+        if _head_failure is None:
+            # A hold is the only place the schedule is set while no head failure is tracked
+            # (_hold_drain); with the hold cleared that schedule belongs to nothing, so a head
+            # that fails next starts on the normal wake (#4960 round 4). With a head failure
+            # tracked, the schedule is the head's and stays.
+            _reset_failure_state()
     finally:
         _finish_set_aside_renames()
     jobs = _pending_jobs()
