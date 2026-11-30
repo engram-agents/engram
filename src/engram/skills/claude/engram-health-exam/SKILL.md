@@ -312,6 +312,41 @@ on a graph at least as large as the ones above.
 
 ---
 
+## Step 5.6 — Snapshot commits: backlog and set-aside jobs
+
+The snapshot worker commits each checkpoint to git. A job that cannot commit stays pending
+(backlog); a job that fails on its own while a newer job commits fine is set aside, and the git
+history has a gap at that checkpoint. Run the reader (stdlib only):
+
+```bash
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/engram_snapshot_backlog.py"; echo "exit $?"
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/snapshot_set_aside.py" list
+```
+
+**PASS:** exit 0 and `no set-aside snapshot jobs`.
+
+**Backlog (exit 1, a `job(s) pending` line):** git history is not advancing. If the line ends with
+`worker backing off`, the worker has found an environment fault (the next job fails too) and retries
+less often, up to once an hour. The reason is in the server log (`[engram snapshot-worker]` lines).
+
+**Set aside:** `list` prints each set-aside job with its turn, the date of its checkpoint, the
+reason it kept failing, and the snapshot file (`db-backup/.pending/set-aside-<turn>-<seq>.db`).
+Read each reason. A job is never set aside by the failure alone: the next job had to commit first,
+so the fault is in that one snapshot. The hole stays on every session start and nap record until you
+decide. To discard one, after reading its reason and with the user's yes:
+
+```bash
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/snapshot_set_aside.py" discard <turn> <seq> --yes
+```
+
+This writes a request file; the running worker deletes the kept snapshot and clears the entry at its
+next wake. The gap itself stays named in git history by the `Skips-set-aside:` line of the commit
+that landed next. There is no retry: committing the older snapshot on top of newer commits would
+rewind `knowledge.sql` to an older graph. A set-aside job is not a failed backup (`backup_ok`
+does not change).
+
+---
+
 ## Step 6 — Viz server health (if configured)
 
 Skip this step if you do not use the viz dashboard (T2 feature, may not be installed).

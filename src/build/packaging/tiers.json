@@ -518,6 +518,10 @@
       "tier": "essential"
     },
     {
+      "path": "tools/snapshot_set_aside.py",
+      "tier": "essential"
+    },
+    {
       "path": "tools/recall_summary_validator.py",
       "tier": "essential"
     },

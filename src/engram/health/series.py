@@ -1156,6 +1156,15 @@ def _first_knowledge_commit_after(
 # ---------------------------------------------------------------------------
 
 
+_SKIPS_SET_ASIDE_RE = re.compile(r"^Skips-set-aside:", re.MULTILINE)
+
+
+def _is_set_aside_landing(repo_dir: str | Path, commit_sha: str) -> bool:
+    """True when ``commit_sha``'s message carries a ``Skips-set-aside:`` line (#4960): the commit
+    the snapshot worker landed in place of a set-aside checkpoint."""
+    return _SKIPS_SET_ASIDE_RE.search(_commit_message(repo_dir, commit_sha)) is not None
+
+
 def resolve_anchor(
     repo_dir: str | Path,
     anchor: str | None,
@@ -1170,7 +1179,12 @@ def resolve_anchor(
     ``unresolved``. On ``ambiguous``/``unresolved``, ``commit_sha`` and
     ``commit_time`` are ``None`` and ``reason`` names why (one of
     ``shared_anchor`` / ``anchor_not_in_repo`` / ``no_child_commit`` /
-    ``by_time_out_of_bound``).
+    ``by_time_out_of_bound`` / ``set_aside_gap``).
+
+    ``set_aside_gap`` (#4960): the commit chosen carries a ``Skips-set-aside:`` line, so it
+    landed in place of a checkpoint whose job the snapshot worker set aside, and a stored
+    snapshot pairing with it may belong to the skipped checkpoint, whose graph state this commit
+    does not hold. Conservative: it may drop a true pair; it never makes a false one.
 
     ``anchor_claims`` is ``{anchor: count of snapshot files carrying it}``
     over the WHOLE snapshots directory, computed once per ingest run by the
@@ -1187,6 +1201,8 @@ def resolve_anchor(
         if child is None:
             return ("unresolved", None, None, "no_child_commit")
         sha, committer_iso = child
+        if _is_set_aside_landing(repo_dir, sha):
+            return ("unresolved", None, None, "set_aside_gap")
         return ("child_of_anchor", sha, committer_iso, None)
 
     # anchor is None -> by_time: first knowledge.sql commit with committer
@@ -1194,6 +1210,8 @@ def resolve_anchor(
     for sha, committer_iso in knowledge_commits(repo_dir):
         commit_time = datetime.fromisoformat(committer_iso)
         if commit_time >= snapshot_ts and (commit_time - snapshot_ts) <= lag:
+            if _is_set_aside_landing(repo_dir, sha):
+                return ("unresolved", None, None, "set_aside_gap")
             return ("by_time", sha, committer_iso, None)
     return ("unresolved", None, None, "by_time_out_of_bound")
 
