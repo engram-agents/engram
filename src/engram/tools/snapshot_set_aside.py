@@ -92,10 +92,9 @@ def cmd_discard(args) -> int:
         return 2
     req = pending / f"discard-{args.turn}-{args.seq}.request"
     tmp = pending / (req.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(json.dumps({"turn": args.turn, "seq": args.seq, "requested_at": time.time()}))
-        f.flush()
-        os.fsync(f.fileno())
+    import engram_regular_io  # noqa: E402 - stdlib-only strict write (#4380): never truncates through a link
+    engram_regular_io.write_regular_bytes_synced(
+        str(tmp), json.dumps({"turn": args.turn, "seq": args.seq, "requested_at": time.time()}).encode("utf-8"))
     os.replace(str(tmp), str(req))
     print(f"discard requested ({req.name}); the snapshot worker acts on it at its next wake")
     return 0

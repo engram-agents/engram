@@ -803,10 +803,8 @@ def _write_worker_state() -> None:
             head = {k: _head_failure[k] for k in ("turn", "seq", "reason", "failures")}
         state = {"backoff_secs": _backoff_secs, "next_try_at": _next_try_at, "head": head}
         tmp = path.with_suffix(".json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(json.dumps(state))
-            f.flush()
-            os.fsync(f.fileno())
+        import engram_regular_io  # lazy; the strict write that never truncates through a link (#4380)
+        engram_regular_io.write_regular_bytes_synced(str(tmp), json.dumps(state).encode("utf-8"))
         os.replace(str(tmp), str(path))
         _fsync_dir(path.parent)
     except Exception as e:  # noqa: BLE001 - advisory file; its failure must not touch a job
