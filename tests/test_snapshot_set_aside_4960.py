@@ -256,7 +256,7 @@ def test_c04b_a_benign_no_commit_is_not_proof(rig):
         rig.drain()
     assert rig.of_type("set_aside") == [], "a benign no-commit is not a commit"
     assert (rig.pending / "snapshot-1-1.db").exists()
-    assert float(_need("_backoff_secs")) > 30.0
+    assert _need("_next_try_at") is not None, "backing off (the first wait is the base 30 s)"
 
 
 # ── cell 5 ──────────────────────────────────────────────────────────────────

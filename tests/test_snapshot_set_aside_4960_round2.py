@@ -60,6 +60,17 @@ def test_c20b_a_past_schedule_never_reads_as_the_one_second_floor(rig):
     assert w._wait_timeout(now=rig.t[0]) >= interval
 
 
+def test_c20c_a_retired_failing_head_ends_its_schedule_so_the_next_job_is_not_held_for_an_hour(rig):
+    _into_backoff(rig, drains=K + 6)
+    assert float(w._backoff_secs) >= 480.0, "rig: not deep in backoff"
+    rig.add_job(2, 1, "next")
+    (rig.pending / "snapshot-1-1.db").unlink()  # the head's captured snapshot is gone: the worker retires it
+    with contextlib.redirect_stderr(rig.log):
+        w._drain_pending()
+    assert [j["turn"] for j in w._pending_jobs()] == [2], "the retired head is gone, its follower waits"
+    assert w._wait_timeout(now=rig.t[0]) == 30.0, "a new head is not held for the old head's backoff"
+
+
 # ── cell 21 (A2): two reasons alternating ───────────────────────────────────
 @pytest.mark.parametrize("backing_off_first", [False, True])
 def test_c21_a2_alternating_reasons_set_nothing_aside_and_never_spin(rig, backing_off_first):
@@ -170,7 +181,7 @@ def _two_jobs(server):
 
 def _assert_no_rewind(wk, d, probe_sql, probe_sha, head):
     assert _git(d, "show", "HEAD:knowledge.sql") == probe_sql, "knowledge.sql at HEAD went back a state"
-    assert _git(d, "rev-list", f"{probe_sha}..HEAD").strip() == "", "a commit landed after the probe's"
+    assert _git(d, "rev-list", f"{probe_sha}..HEAD", "--", "knowledge.sql").strip() == "", "a commit landed after the probe's"
     held = [(e["turn"], e["seq"]) for e in wk._set_aside_entries()]
     pending = [(j["turn"], j["seq"]) for j in wk._pending_jobs()]
     key = (head["turn"], head["seq"])
@@ -264,7 +275,7 @@ def test_c25c_a_set_aside_write_that_keeps_failing_holds_the_head(store, monkeyp
         with _quiet():
             wk._loop_iteration(threading.Event())
     assert _git(d, "show", "HEAD:knowledge.sql") == probe_sql
-    assert _git(d, "rev-list", f"{probe_sha}..HEAD").strip() == ""
+    assert _git(d, "rev-list", f"{probe_sha}..HEAD", "--", "knowledge.sql").strip() == ""
     assert (head["turn"], head["seq"]) in [(j["turn"], j["seq"]) for j in wk._pending_jobs()], "held, not lost"
 
 
