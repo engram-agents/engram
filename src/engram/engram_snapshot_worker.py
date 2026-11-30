@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -48,8 +49,14 @@ from typing import Optional
 # ── Durable queue layout ───────────────────────────────────────────────────
 # Everything lives under DATA_DIR/db-backup/.pending/ (db-backup is gitignored,
 # so captured snapshots + the queue are never committed).
-#   queue.jsonl            — append-only durable log: {"type":"job"|"done", turn, seq, ...}
+#   queue.jsonl            — append-only durable log: {"type":"job"|"done"|"set_aside"|
+#                            "set_aside_intent"|"set_aside_cleared", turn, seq, ...}; an intent is
+#                            written before the discriminator's probe runs (#4960 round 2)
 #   snapshot-<turn>-<seq>.db — immutable captured binary, unlinked once committed
+#   set-aside-<turn>-<seq>.db — the same file, renamed when the job is set aside (#4960); kept
+#                            until a person discards it (an older build then finds no snapshot)
+#   worker-state.json      — advisory backoff / head-failure state for the readers (#4960)
+#   discard-<turn>-<seq>.request — a by-hand discard request, acted on by the worker only
 _PENDING_SUBPATH = ("db-backup", ".pending")
 
 # Explicit commit set (never `git add .`). knowledge.db (binary) is gitignored;
@@ -73,6 +80,21 @@ _LAG_WARN_TURNS = 2
 # Age (seconds) past which a .git/index.lock whose owner is gone is deemed stale.
 _INDEX_LOCK_STALE_SECS = 120
 
+# ── Set-aside and backoff (#4960) ──────────────────────────────────────────
+# The worker's base wake interval: how long it waits between tries of a pending job.
+WAKE_INTERVAL_SECS = 30.0
+# K = 10 makes the discriminator run exactly when the backlog line appears
+# (BACKLOG_THRESHOLD_SECS = 300 = ten wakes). That transients clear or change reason within
+# ten wakes is an expectation, not a measurement. tests/test_snapshot_set_aside_4960.py cell 11
+# fails when K * WAKE_INTERVAL_SECS and engram_snapshot_backlog.BACKLOG_THRESHOLD_SECS drift apart.
+SET_ASIDE_AFTER = 10
+# An environment fault (the next job fails too, or fails differently, or there is no next job)
+# doubles the wait from WAKE_INTERVAL_SECS up to this cap; any successful job resets it.
+BACKOFF_CAP_SECS = 3600.0
+# The wait never drops below this, so a wake that finds its scheduled time already past
+# cannot spin.
+_MIN_WAIT_SECS = 1.0
+
 
 # ── Module state (per process; the worker is a singleton) ──────────────────
 _lock = threading.Lock()          # serializes ALL queue-file writes + seq handout
@@ -91,6 +113,27 @@ _started = False
 # stays pending is retried every wake (<= 30 s); logging each retry would flood the server
 # log, so a given reason is logged once per job per process, and a new reason logs again.
 _logged_failures: set = set()
+
+# Held-drain and unfinished-rename errors already logged (#4960 round 3): a condition that lasts is
+# logged once per distinct error, then again only after it has cleared and come back. Keys are
+# ("hold", text) and ("rename", turn, seq, text).
+_logged_holds: set = set()
+
+# Failure tracking for the head pending job (#4960). In memory: a restart restarts the count,
+# which only delays a set-aside by up to K wakes and never sets one aside wrongly.
+#   _head_failure = {"turn", "seq", "reason" (first line), "failures", "first_failed_at", "last_failed_at"}
+_head_failure: Optional[dict] = None
+_backoff_secs: float = WAKE_INTERVAL_SECS
+_next_try_at: Optional[float] = None      # epoch seconds; None unless backing off
+
+# What the last _process_job call saw, for _drain_pending's discriminator: {"reason": first line
+# or None, "committed": bool, "retired": bool}. Thread-local so a concurrent caller (a test, an
+# orphaned worker) never reads another call's outcome.
+_outcome = threading.local()
+
+
+def _now() -> float:
+    return time.time()
 
 
 def _log(msg: str) -> None:
@@ -159,18 +202,66 @@ def _read_queue_lines() -> list[dict]:
 
 
 def _pending_jobs(entries: Optional[list[dict]] = None) -> list[dict]:
-    """Return job entries with no matching done marker, in FIFO (append) order."""
+    """Return job entries with no matching done marker and no set_aside entry (#4960), in FIFO
+    (append) order. A set-aside job is not drained; it stays in the queue as the record of a hole.
+
+    A set_aside entry covers only the job lines BEFORE it, so a new job that later reuses a cleared
+    (turn, seq) is pending, not shadowed by the old, cleared entry (#4960 round 2)."""
     if entries is None:
         entries = _read_queue_lines()
     done: set[tuple] = set()
-    jobs: list[dict] = []
-    for e in entries:
+    last_aside: dict[tuple, int] = {}
+    jobs: list[tuple[int, dict]] = []
+    for i, e in enumerate(entries):
         key = (e.get("turn"), e.get("seq"))
         if e.get("type") == "done":
             done.add(key)
+        elif e.get("type") == "set_aside":
+            last_aside[key] = i
         elif e.get("type") == "job":
-            jobs.append(e)
-    return [j for j in jobs if (j.get("turn"), j.get("seq")) not in done]
+            jobs.append((i, e))
+    return [j for i, j in jobs
+            if (j.get("turn"), j.get("seq")) not in done
+            and last_aside.get((j.get("turn"), j.get("seq")), -1) < i]
+
+
+def _set_aside_entries(entries: Optional[list[dict]] = None) -> list[dict]:
+    """The set_aside records that have no later set_aside_cleared entry, in append order (#4960)."""
+    if entries is None:
+        entries = _read_queue_lines()
+    last_cleared: dict[tuple, int] = {}
+    for i, e in enumerate(entries):
+        if e.get("type") == "set_aside_cleared":
+            last_cleared[(e.get("turn"), e.get("seq"))] = i
+    return [e for i, e in enumerate(entries)
+            if e.get("type") == "set_aside" and last_cleared.get((e.get("turn"), e.get("seq")), -1) < i]
+
+
+def _open_intents(entries: Optional[list[dict]] = None) -> list[dict]:
+    """The latest set_aside_intent entry of each head job that is still pending (#4960 round 2).
+    An intent is written BEFORE the discriminator's probe runs. It stays open until its head job
+    is set aside (a set_aside entry) or done; _recover_set_aside_intents completes or ignores it
+    according to what git holds.
+
+    Positional, like the set_aside rule in _pending_jobs (#4960 round 3): an intent counts only if
+    it FOLLOWS the pending job line of its key (an earlier one belongs to an older incarnation of
+    the key), and it is dropped once a set_aside or set_aside_cleared for the key follows it."""
+    if entries is None:
+        entries = _read_queue_lines()
+    pending = {(j.get("turn"), j.get("seq")) for j in _pending_jobs(entries)}
+    pending_at: dict[tuple, int] = {}  # key -> the position of its latest job line
+    closed_at: dict[tuple, int] = {}
+    latest: dict[tuple, tuple[int, dict]] = {}
+    for i, e in enumerate(entries):
+        key = (e.get("turn"), e.get("seq"))
+        if e.get("type") == "job" and key in pending:
+            pending_at[key] = i
+        elif e.get("type") in ("set_aside", "set_aside_cleared"):
+            closed_at[key] = i
+        elif e.get("type") == "set_aside_intent":
+            latest[key] = (i, e)
+    return [e for k, (i, e) in latest.items()
+            if k in pending_at and i > pending_at[k] and closed_at.get(k, -1) < i]
 
 
 def _append_entry(entry: dict) -> None:
@@ -185,22 +276,34 @@ def _append_entry(entry: dict) -> None:
 
 
 def _compact_queue_locked() -> None:
-    """Rewrite queue.jsonl keeping only still-pending jobs (drop job+done pairs).
+    """Rewrite queue.jsonl keeping only still-pending jobs (drop job+done pairs) and, for every
+    set-aside job that is not yet cleared, its job line and its set_aside entry (#4960: without
+    them compaction would delete the only record of the hole), and the open set_aside_intent of
+    every pending head job (#4960 round 2: it is what lets a restart finish a set-aside whose
+    probe already committed).
     Atomic: write tmp, fsync, rename, fsync dir. Caller must hold _lock."""
     qp = _queue_path()
     entries = _read_queue_lines()
-    pending = _pending_jobs(entries)
-    if len(entries) <= len(pending):
+    keep_ids = {id(j) for j in _pending_jobs(entries)} | {id(e) for e in _open_intents(entries)}
+    aside = _set_aside_entries(entries)
+    keep_ids |= {id(e) for e in aside}
+    # a job line is kept while an uncleared set_aside entry for its key FOLLOWS it
+    pos = {id(e): i for i, e in enumerate(entries)}
+    aside_at = {(e.get("turn"), e.get("seq")): pos[id(e)] for e in aside}
+    kept = [e for i, e in enumerate(entries)
+            if id(e) in keep_ids
+            or (e.get("type") == "job" and aside_at.get((e.get("turn"), e.get("seq")), -1) > i)]
+    if len(entries) <= len(kept):
         return  # nothing to reclaim
     tmp = qp.with_suffix(".jsonl.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
-        for j in pending:
-            f.write(json.dumps(j, ensure_ascii=False) + "\n")
+        for e in kept:
+            f.write(json.dumps(e, ensure_ascii=False) + "\n")
         f.flush()
         os.fsync(f.fileno())
     os.replace(str(tmp), str(qp))
     _fsync_dir(qp.parent)
-    _log(f"compacted queue: {len(entries)} → {len(pending)} lines")
+    _log(f"compacted queue: {len(entries)} → {len(kept)} lines")
 
 
 # ── Sync-side helpers (called from _commit_snapshot under the read-mark) ────
@@ -331,12 +434,16 @@ def compute_snapshot_lag() -> dict:
 
 
 # ── Git commit of one snapshot's derived files (moved async from _commit_snapshot) ──
-def _commit_snapshot_files(mode: str, message: str) -> dict:
+def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] = None) -> dict:
     """Stage the explicit file set, commit, and push (best-effort). Mirrors the
     steps previously inline in engram_core._commit_snapshot; reuses engram_core._git.
 
     knowledge.sql + graph_snapshot.md are regenerated from the captured snapshot by
-    the caller before this runs."""
+    the caller before this runs.
+
+    ``extra_lines`` (#4960) are appended to the commit message after a blank line, after the
+    500-character clip, so a trailer is never cut off. The commit either lands with them or
+    does not land."""
     import engram_core  # lazy
     git = engram_core._git
     data_dir = engram_core.DATA_DIR
@@ -375,6 +482,8 @@ def _commit_snapshot_files(mode: str, message: str) -> dict:
     commit_msg = f"[{mode}] {message}".strip()
     if len(commit_msg) > 500:
         commit_msg = commit_msg[:497] + "..."
+    if extra_lines:
+        commit_msg += "\n\n" + "\n".join(extra_lines)
     commit = git("commit", "-m", commit_msg)
     if commit.returncode != 0:
         return {"git_committed": False, "reason": f"git commit failed: {commit.stderr.strip()}"}
@@ -481,12 +590,18 @@ def _is_benign_no_commit(reason: str) -> bool:
     return False
 
 
-def _process_job(job: dict) -> bool:
+def _process_job(job: dict, extra_lines: Optional[list] = None) -> bool:
     """Process one pending job: regenerate derived files from its captured snapshot,
     commit, mark done, unlink the snapshot. Returns True on success (job done),
-    False on failure (job left pending for replay). Never raises."""
+    False on failure (job left pending for replay). Never raises.
+
+    ``extra_lines`` (#4960, the discriminator's probe only) go into the landing commit's
+    message. What happened is left in ``_outcome.value`` for _drain_pending: ``reason`` (first
+    line, None when the job was retired), ``committed`` (git_committed True; a benign no-commit
+    is not a commit) and ``retired``."""
     turn, seq = job.get("turn"), job.get("seq")
     snap = _pending_dir() / job.get("snapshot", _snapshot_name(turn, seq))
+    _outcome.value = {"reason": None, "committed": False, "retired": False}
     try:
         if not snap.exists():
             # The captured binary is gone but the job wasn't marked done. This is a
@@ -494,9 +609,13 @@ def _process_job(job: dict) -> bool:
             # so the lane isn't wedged forever; the graph is unharmed (live DB intact).
             _log(f"CRITICAL: snapshot missing for job turn={turn},seq={seq} ({snap.name}); retiring job")
             _mark_done(turn, seq)
+            _outcome.value["retired"] = True
             return False
         _regenerate_derived_files(snap, captured_at=job.get("captured_at"))
-        commit = _commit_snapshot_files(job.get("mode", "nap"), job.get("message", ""))
+        if extra_lines:
+            commit = _commit_snapshot_files(job.get("mode", "nap"), job.get("message", ""), extra_lines=extra_lines)
+        else:
+            commit = _commit_snapshot_files(job.get("mode", "nap"), job.get("message", ""))
         if not commit.get("git_committed") and not _is_benign_no_commit(commit.get("reason", "")):
             # Allow-list (#4843): ONLY the reasons in _is_benign_no_commit retire a job
             # that did not commit. Everything else (index.lock held, timeout, any other
@@ -504,7 +623,9 @@ def _process_job(job: dict) -> bool:
             # snapshot kept, so the commit is retried; the backlog reader makes a stuck
             # job visible once it is older than its threshold.
             reason = commit.get("reason", "")
-            key = (turn, seq, reason.split("\n", 1)[0])
+            first = reason.split("\n", 1)[0]
+            _outcome.value["reason"] = first
+            key = (turn, seq, first)
             if key not in _logged_failures:
                 _logged_failures.add(key)
                 _log(f"commit FAILED for turn={turn},seq={seq}: {reason} — leaving job pending")
@@ -512,6 +633,7 @@ def _process_job(job: dict) -> bool:
         # git_committed True, or a benign no-op: the snapshot has been processed as far as
         # it can be — mark done + reclaim.
         _mark_done(turn, seq)
+        _outcome.value["committed"] = bool(commit.get("git_committed"))
         for k in [k for k in _logged_failures if k[:2] == (turn, seq)]:
             _logged_failures.discard(k)
         # Reclaim the snapshot AND any -wal/-shm sidecars (dump_stripped opens its own
@@ -526,6 +648,7 @@ def _process_job(job: dict) -> bool:
         # Same log-once-per-(job, reason) rule as the commit-failure path (#4843).
         first = (str(e).split("\n", 1) or [""])[0]
         reason = f"raised: {type(e).__name__}: {first}"
+        _outcome.value["reason"] = reason
         key = (turn, seq, reason)
         if key not in _logged_failures:
             _logged_failures.add(key)
@@ -593,6 +716,9 @@ def _reclaim_orphan_snapshots() -> int:
     """
     pending = _pending_dir()
     keep = {(j.get("turn"), j.get("seq")) for j in _pending_jobs()}
+    # A set-aside job's snapshot is renamed to set-aside-*.db, which the glob below never
+    # matches; keeping its key too covers a rename that failed and left the old name behind.
+    keep |= {(e.get("turn"), e.get("seq")) for e in _set_aside_entries()}
     try:
         snaps = list(pending.glob("snapshot-*.db"))
     except OSError:
@@ -621,35 +747,482 @@ def _seed_seq_counter() -> None:
     leftover snapshot files, so a restart can't reuse a filename still on disk."""
     global _seq_counter
     max_seq = 0
-    for j in _pending_jobs():
+    # A set-aside job keeps its (turn, seq) key in the queue until a person clears it (#4960),
+    # so a new job must never reuse it: the pending rule would read the new job as set aside.
+    for j in [*_pending_jobs(), *_set_aside_entries()]:
         if isinstance(j.get("seq"), int):
             max_seq = max(max_seq, j["seq"])
     try:
-        for p in _pending_dir().glob("snapshot-*-*.db"):
-            parts = p.stem.split("-")  # snapshot-<turn>-<seq>
-            if len(parts) == 3 and parts[2].isdigit():
-                max_seq = max(max_seq, int(parts[2]))
+        for pattern in ("snapshot-*-*.db", "set-aside-*-*.db"):
+            for p in _pending_dir().glob(pattern):
+                m = re.fullmatch(r"(?:snapshot|set-aside)-(\d+)-(\d+)\.db", p.name)
+                if m:
+                    max_seq = max(max_seq, int(m.group(2)))
     except OSError:
         pass
     _seq_counter = max_seq
+
+
+# ── Failure tracking, backoff, and worker state (#4960) ────────────────────
+def _next_backoff_secs(current: float) -> float:
+    """The next wait: double the current one, capped. Never below the base wake interval."""
+    return min(max(current, WAKE_INTERVAL_SECS) * 2.0, BACKOFF_CAP_SECS)
+
+
+def _wait_timeout(now: Optional[float] = None) -> float:
+    """How long the worker loop waits for its next wake: the base interval, or, while backing
+    off, the time left until the scheduled try. A newly enqueued job sets the work event and
+    wakes the loop early either way (one try per checkpoint, bounded by the checkpoints).
+
+    A schedule already in the past is never read as "due now": every drain that fails the head
+    moves the schedule forward, so a past one means nothing did (a drain that raised or did not
+    run), and the worker then waits one full backoff interval, never the floor (#4960 round 2)."""
+    if _next_try_at is None:
+        return WAKE_INTERVAL_SECS
+    if now is None:
+        now = _now()
+    remaining = _next_try_at - now
+    if remaining <= 0:
+        return max(_MIN_WAIT_SECS, _backoff_secs)
+    return max(_MIN_WAIT_SECS, remaining)
+
+
+def _write_worker_state() -> None:
+    """Persist the backoff / head-failure state for the stdlib readers, atomically (tmp + fsync +
+    replace + dir fsync); remove the file when there is nothing to report. Advisory only: it is
+    never read back by the worker and never decides what drains. Never raises."""
+    try:
+        path = _pending_dir() / "worker-state.json"
+        if _head_failure is None and _next_try_at is None:
+            if path.exists():
+                path.unlink(missing_ok=True)
+                _fsync_dir(path.parent)
+            return
+        head = None
+        if _head_failure is not None:
+            head = {k: _head_failure[k] for k in ("turn", "seq", "reason", "failures")}
+        state = {"backoff_secs": _backoff_secs, "next_try_at": _next_try_at, "head": head}
+        tmp = path.with_suffix(".json.tmp")
+        import engram_regular_io  # lazy; the strict write that never truncates through a link (#4380)
+        engram_regular_io.write_regular_bytes_synced(str(tmp), json.dumps(state).encode("utf-8"))
+        os.replace(str(tmp), str(path))
+        _fsync_dir(path.parent)
+    except Exception as e:  # noqa: BLE001 - advisory file; its failure must not touch a job
+        _log(f"could not write worker-state.json: {e}")
+
+
+def _reset_failure_state() -> None:
+    """Forget the head failure and end any backoff (a job succeeded, or the head is gone)."""
+    global _head_failure, _backoff_secs, _next_try_at
+    changed = _head_failure is not None or _next_try_at is not None or _backoff_secs != WAKE_INTERVAL_SECS
+    _head_failure = None
+    _backoff_secs = WAKE_INTERVAL_SECS
+    _next_try_at = None
+    if changed:
+        _write_worker_state()
+
+
+def _note_head_failure(job: dict, reason: str) -> int:
+    """Count one more failure of the head job and return the consecutive count. Identical means
+    the same (turn, seq, first line of reason), the key _process_job logs once; a different
+    reason (or job) restarts the count at 1."""
+    global _head_failure
+    turn, seq = job.get("turn"), job.get("seq")
+    now = _now()
+    hf = _head_failure
+    if hf is not None and (hf["turn"], hf["seq"], hf["reason"]) == (turn, seq, reason):
+        hf["failures"] += 1
+        hf["last_failed_at"] = now
+    else:
+        _head_failure = {"turn": turn, "seq": seq, "reason": reason, "failures": 1,
+                         "first_failed_at": now, "last_failed_at": now}
+    _write_worker_state()
+    return _head_failure["failures"]
+
+
+def _enter_backoff(why: str = "the next job gave no proof that this job alone is at fault") -> None:
+    """An environment fault (the discriminator found no proof the head job alone is at fault):
+    set nothing aside. The first wait is the base interval; every later one doubles, up to the cap.
+    Also called for a failure of the head while already backing off, whatever its reason (a reason
+    change restarts the failure COUNT, never the schedule). A try that a newly enqueued job woke
+    before its scheduled time keeps the schedule instead of escalating it, so checkpoints
+    cannot ratchet the wait up faster than time does."""
+    global _backoff_secs, _next_try_at
+    now = _now()
+    if _next_try_at is None:
+        _backoff_secs = WAKE_INTERVAL_SECS
+        due = True
+    else:
+        due = now >= _next_try_at
+        if due:
+            _backoff_secs = _next_backoff_secs(_backoff_secs)
+    if due:
+        _next_try_at = now + _backoff_secs
+        if _head_failure is None:
+            _log(f"snapshot drain held: {why}; backing off, next try in {int(_backoff_secs)}s")
+        else:
+            hf = _head_failure
+            _log(f"snapshot commits are failing for turn={hf.get('turn')},seq={hf.get('seq')} "
+                 f"({hf.get('failures')} identical failures) and {why}; "
+                 f"backing off, next try in {int(_backoff_secs)}s")
+    _write_worker_state()
+
+
+def _attempt(job: dict, extra_lines: Optional[list] = None) -> tuple[bool, dict]:
+    """Run _process_job and return (ok, what it saw). Calls it with ONE argument unless there
+    are extra lines, so a replacement taking only the job still works."""
+    _outcome.value = {}
+    ok = _process_job(job, extra_lines=extra_lines) if extra_lines else _process_job(job)
+    return ok, dict(getattr(_outcome, "value", None) or {})
+
+
+def _set_aside_lines(head: dict) -> list:
+    """The commit-message lines for the job that lands in place of ``head``: a ``turn N->M`` line
+    when the head job's message states one (so the series engine still finds that turn label),
+    and the Skips-set-aside trailer naming the hole."""
+    lines: list = []
+    m = re.search(r"turn (\d+)->(\d+)", head.get("message") or "")
+    if m:
+        lines += [f"Carries turn {m.group(1)}->{m.group(2)} from the set-aside job", ""]
+    captured = head.get("captured_at") or head.get("ts")
+    lines.append(f"Skips-set-aside: turn={head.get('turn')} seq={head.get('seq')} captured_at={captured}")
+    return lines
+
+
+def _git_head_sha() -> Optional[str]:
+    """The data repository's HEAD sha, or None when there is no commit (or no answer)."""
+    import engram_core  # lazy
+    try:
+        r = engram_core._git("rev-parse", "HEAD")
+    except Exception:  # noqa: BLE001 - no git, no repository: the intent then searches the whole log
+        return None
+    return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+
+
+def _write_set_aside_intent(job: dict, failure: dict, probe: dict) -> None:
+    """Record, durably, that the probe is about to run for ``job`` (#4960 round 2). Written BEFORE the
+    probe, so there is no crash point between the probe's commit and the head's set-aside at which a
+    restarted worker would commit the head's older snapshot over the probe's newer one: recovery
+    (_recover_set_aside_intents) finds this entry, finds the probe's trailer in git, and sets the head
+    aside first. ``base`` is the repository HEAD before the probe, so the trailer is searched for only
+    in commits made since."""
+    entry = {
+        "type": "set_aside_intent", "turn": job.get("turn"), "seq": job.get("seq"),
+        "probe": [probe.get("turn"), probe.get("seq")], "base": _git_head_sha(),
+        "reason": failure["reason"], "failures": failure["failures"],
+        "first_failed_at": failure["first_failed_at"], "last_failed_at": failure["last_failed_at"],
+        "intent_at": _now(),
+    }
+    with _lock:
+        _append_entry(entry)
+
+
+def _intent_probe_landed(intent: dict) -> bool:
+    """True iff git holds the probe's commit for this intent: a commit since ``base`` whose message
+    carries ``Skips-set-aside: turn=T seq=S``. Raises when git cannot answer, so the caller holds
+    the head back instead of guessing."""
+    import engram_core  # lazy
+    if not os.path.lexists(engram_core.DATA_DIR / ".git"):
+        return False  # no repository (the same condition _is_benign_no_commit reads): no probe commit exists
+    marker = f"Skips-set-aside: turn={intent.get('turn')} seq={intent.get('seq')} "
+    base = intent.get("base")
+    err = ""
+    for rng in ([f"{base}..HEAD"] if base else []) + ["HEAD"]:  # a base git no longer knows falls back to the whole log
+        r = engram_core._git("log", "--fixed-strings", f"--grep={marker}", "--format=%H", rng)
+        if r.returncode == 0:
+            return bool(r.stdout.strip())
+        err = (r.stderr or "").strip()
+    # The log failed. Ask the repository whether HEAD resolves, by exit code and not by its words (they
+    # are translated): `rev-parse --verify -q HEAD` exits 1 with nothing on stderr when the branch has no
+    # commit yet, and 128 for a repository it cannot read. engram_core._git reports a timeout or a missing
+    # binary as exit 1 WITH the error on stderr, so a clean empty stderr is part of the test (#4960 round 3).
+    head = engram_core._git("rev-parse", "--verify", "-q", "HEAD")
+    if head.returncode == 1 and not (head.stderr or "").strip():
+        return False  # an empty repository holds no probe commit
+    raise RuntimeError(f"git log could not answer for the set-aside intent: {err[:200]}")
+
+
+def _recover_set_aside_intents() -> int:
+    """Finish a set-aside whose probe committed but whose set_aside entry was never written (a crash,
+    or a failed write, between the two): for each open intent whose probe commit is in git, set the
+    head job aside, loudly, BEFORE any job is tried. An intent whose probe never committed is left
+    alone (the head is retried normally). If the set_aside write fails, this raises and the drain
+    holds every job back, so the older head can never commit after the probe's newer commit."""
+    recovered = 0
+    jobs = {(j.get("turn"), j.get("seq")): j for j in _pending_jobs()}
+    for intent in _open_intents():
+        head = jobs.get((intent.get("turn"), intent.get("seq")))
+        if head is None or not _intent_probe_landed(intent):
+            continue
+        probe = intent.get("probe") or [None, None]
+        _set_aside_job(head, intent, {"turn": probe[0], "seq": probe[1]}, recovered=True)
+        recovered += 1
+    return recovered
+
+
+def _rename_set_aside_snapshot(turn, seq, old_name: str, new_name: str) -> bool:
+    """Rename a set-aside job's kept snapshot (and its sidecars) from ``old_name`` to ``new_name``.
+    True when nothing is left under the old name. A failure is loud (once per distinct error, see
+    _logged_holds) and returns False; _finish_set_aside_renames retries it at the start of every drain."""
+    pending = _pending_dir()
+    old = pending / old_name
+    try:
+        for suffix in ("", "-wal", "-shm"):
+            src = old.with_name(old.name + suffix)
+            if src.exists():
+                os.replace(str(src), str(pending / (new_name + suffix)))
+        _fsync_dir(pending)
+    except OSError as e:
+        key = ("rename", turn, seq, str(e))
+        if key not in _logged_holds:
+            _logged_holds.add(key)
+            _log(f"CRITICAL: set-aside of turn={turn},seq={seq} is recorded but its snapshot could not be "
+                 f"renamed from {old_name} to {new_name}: {e}; retried on every wake (until it is renamed an "
+                 f"older build would commit it)")
+        return False
+    for k in [k for k in _logged_holds if k[:3] == ("rename", turn, seq)]:
+        _logged_holds.discard(k)
+    return True
+
+
+def _finish_set_aside_renames() -> int:
+    """Rename, loudly, every kept snapshot whose key has an uncleared set_aside entry but still
+    carries its snapshot-<turn>-<seq>.db name: a crash or an OSError between the entry's append and
+    the rename leaves exactly that, and a downgraded build would commit the file (#4960 round 3).
+    Run at the start of every drain, after the intent recovery (whose set-asides it also covers).
+    A job line of the same key that FOLLOWS the entry owns the old name, and is left alone.
+    Never raises. Returns the number renamed."""
+    renamed = 0
+    try:
+        entries = _read_queue_lines()
+        at = {id(e): i for i, e in enumerate(entries)}
+        job_at: dict[tuple, int] = {}
+        for i, e in enumerate(entries):
+            if e.get("type") == "job":
+                job_at[(e.get("turn"), e.get("seq"))] = i
+        for e in _set_aside_entries(entries):
+            turn, seq = e.get("turn"), e.get("seq")
+            if job_at.get((turn, seq), -1) > at[id(e)]:
+                continue
+            job = next((x for x in reversed(entries[:at[id(e)]])
+                        if x.get("type") == "job" and (x.get("turn"), x.get("seq")) == (turn, seq)), {})
+            old_name = job.get("snapshot") or _snapshot_name(turn, seq)
+            pending = _pending_dir()
+            if not any((pending / (old_name + sfx)).exists() for sfx in ("", "-wal", "-shm")):
+                continue
+            new_name = e.get("snapshot") or f"set-aside-{turn}-{seq}.db"
+            if _rename_set_aside_snapshot(turn, seq, old_name, new_name):
+                renamed += 1
+                _log(f"finished an interrupted set-aside: renamed {old_name} to {new_name} "
+                     f"(turn={turn},seq={seq})")
+    except Exception as ex:  # noqa: BLE001 - housekeeping; it must never stop a drain
+        _log(f"could not finish set-aside renames: {ex}")
+    return renamed
+
+
+def _hold_drain(e: Exception) -> None:
+    """The set-aside recovery could not finish (git cannot answer, or a set_aside write failed): no job
+    is tried this wake. Retries follow the backoff schedule, and each distinct error is logged once, so a
+    lasting fault is not a line every wake (#4960 round 3)."""
+    text = f"{type(e).__name__}: {e}"
+    key = ("hold", text)
+    if key not in _logged_holds:
+        _logged_holds.add(key)
+        _log(f"CRITICAL: the snapshot drain is held, no job is tried until this clears (an older job must "
+             f"never commit after a newer one): {text}")
+    _enter_backoff(why="the set-aside recovery could not finish")
+
+
+def _set_aside_job(job: dict, failure: dict, landed_by: dict, recovered: bool = False) -> None:
+    """Set ``job`` aside: durable record first, then rename of the kept snapshot (and its
+    sidecars) to set-aside-<turn>-<seq>.db so an older build, which looks for the old name,
+    finds nothing and retires the job without committing it. Loud. ``recovered`` marks a set-aside
+    finished after an interruption (see _recover_set_aside_intents)."""
+    turn, seq = job.get("turn"), job.get("seq")
+    pending = _pending_dir()
+    new_name = f"set-aside-{turn}-{seq}.db"
+    entry = {
+        "type": "set_aside", "turn": turn, "seq": seq,
+        "reason": failure["reason"], "failures": failure["failures"],
+        "first_failed_at": failure["first_failed_at"], "last_failed_at": failure["last_failed_at"],
+        "set_aside_at": _now(), "snapshot": new_name,
+        "landed_by": [landed_by.get("turn"), landed_by.get("seq")],
+    }
+    if recovered:
+        entry["recovered"] = True
+    with _lock:
+        _append_entry(entry)
+    _rename_set_aside_snapshot(turn, seq, job.get("snapshot", _snapshot_name(turn, seq)), new_name)
+    _log(f"SET ASIDE job turn={turn},seq={seq} after {failure['failures']} identical failures "
+         f"({failure['reason']}); the next job (turn={landed_by.get('turn')},seq={landed_by.get('seq')}) "
+         f"committed, so this job alone is at fault. History has a gap at this checkpoint; "
+         f"snapshot kept as {new_name}")
+
+
+def _process_discard_requests() -> int:
+    """Act on by-hand discard requests (.pending/discard-<turn>-<seq>.request), under _lock, and
+    only here: the by-hand tool writes a request file and nothing else. A request for a job with
+    an uncleared set_aside entry appends set_aside_cleared, removes the kept snapshot files and the
+    request. A request for anything else is logged and removed. Returns the number discarded."""
+    pending = _pending_dir()
+    try:
+        requests = sorted(pending.glob("discard-*.request"))
+    except OSError:
+        return 0
+    discarded = 0
+    for req in requests:
+        with _lock:
+            m = re.fullmatch(r"discard-(\d+)-(\d+)\.request", req.name)
+            known = None
+            if m:
+                key = (int(m.group(1)), int(m.group(2)))
+                known = next((e for e in _set_aside_entries()
+                              if (e.get("turn"), e.get("seq")) == key), None)
+            if known is None:
+                _log(f"discard request {req.name} names no set-aside job; removing the request")
+            else:
+                turn, seq = key
+                # Files first, then the cleared entry (#4960 round 2): a crash in between leaves the
+                # hole recorded, loud and still discardable (the request file is kept until the end),
+                # never a kept snapshot file with no entry that names it. A missing file is a normal
+                # case for an uncleared entry.
+                # The OLD name goes too (#4960 round 5): with the rename not yet done the kept snapshot
+                # still carries it, and once the entry is cleared nothing renames it any more; an older
+                # build would read it as a pending job. Safe to remove: the key has an uncleared entry,
+                # and no new job is recorded under it until it is cleared.
+                base = pending / f"set-aside-{turn}-{seq}.db"
+                old = pending / _snapshot_name(turn, seq)
+                stuck = False
+                for p in (base, base.with_name(base.name + "-wal"), base.with_name(base.name + "-shm"),
+                          old, old.with_name(old.name + "-wal"), old.with_name(old.name + "-shm")):
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError as e:
+                        _log(f"could not unlink {p.name}: {e}; the discard request stays for the next wake")
+                        stuck = True
+                if stuck:
+                    continue
+                _append_entry({"type": "set_aside_cleared", "turn": turn, "seq": seq,
+                               "action": "discard", "cleared_at": _now()})
+                _log(f"DISCARDED set-aside job turn={turn},seq={seq} by request "
+                     f"(reason was: {known.get('reason')}); the hole stays named by the "
+                     f"Skips-set-aside trailer in git history")
+                discarded += 1
+            try:
+                req.unlink(missing_ok=True)
+            except OSError as e:
+                _log(f"could not remove {req.name}: {e}")
+    return discarded
 
 
 def _drain_pending(stop: Optional[threading.Event] = None) -> int:
     """Process all currently-pending jobs FIFO. Returns count successfully done.
     Stops early on a job that stays pending (failure) to avoid a tight retry loop.
     ``stop`` is the calling worker's own token, checked before each job; the default
-    is the current module token (#4833)."""
+    is the current module token (#4833).
+
+    #4960: when the HEAD job has failed ``SET_ASIDE_AFTER`` identical times in a row, the next
+    pending job is tried ONCE, with extra commit-message lines naming the head job. If that job
+    COMMITS (a benign no-commit is no proof), the fault is in the head job alone: it is set aside
+    and the drain continues. Any other outcome (the next job fails the same way or differently,
+    is a benign no-op, or there is none) is read as an environment fault: nothing is set aside
+    and the worker backs off.
+
+    Backoff is one schedule (#4960 round 2): once entered, EVERY failure of the head while it is
+    still in force moves the schedule forward (a reason change restarts the failure count, never
+    the schedule), so no retry of a still-failing head comes sooner than the current interval.
+
+    No crash point lets an older job commit after a newer one (#4960 round 2): an intent naming head
+    and probe is written BEFORE the probe runs, and any intent whose probe commit is in git is
+    finished (the head set aside) before a single job is tried. If that cannot be done, the drain
+    holds every job back (it returns without trying one), backs off on the same schedule as a failing
+    head, and logs each distinct error once (#4960 round 3).
+
+    At the start of every drain, a kept snapshot whose set_aside entry is uncleared but which still
+    has its old name is renamed (see _finish_set_aside_renames)."""
     if stop is None:
         stop = _stop
     done = 0
-    for job in _pending_jobs():
+    try:
+        _recover_set_aside_intents()
+    except Exception as e:  # noqa: BLE001 - git cannot answer, or a set_aside write failed: hold every job
+        _hold_drain(e)
+        return done
+    else:
+        for k in [k for k in _logged_holds if k[0] == "hold"]:
+            _logged_holds.discard(k)  # cleared: a later recurrence is logged again
+        if _head_failure is None:
+            # A hold is the only place the schedule is set while no head failure is tracked
+            # (_hold_drain); with the hold cleared that schedule belongs to nothing, so a head
+            # that fails next starts on the normal wake (#4960 round 4). With a head failure
+            # tracked, the schedule is the head's and stays.
+            _reset_failure_state()
+    finally:
+        _finish_set_aside_renames()
+    jobs = _pending_jobs()
+    keys = {(j.get("turn"), j.get("seq")) for j in jobs}
+    if _head_failure is not None and (_head_failure["turn"], _head_failure["seq"]) not in keys:
+        _reset_failure_state()  # the failing head is gone (retired); its backoff goes with it
+    elif not jobs and _next_try_at is not None:
+        _reset_failure_state()
+    idx = 0
+    while idx < len(jobs):
         if stop.is_set():
             break
-        if _process_job(job):
+        job = jobs[idx]
+        ok, out = _attempt(job)
+        if ok:
             done += 1
-        else:
+            idx += 1
+            _reset_failure_state()
+            continue
+        reason = out.get("reason")
+        if out.get("retired") or reason is None:
+            # retired (snapshot missing) or unexplained: leave the rest for the next wake. A retired
+            # failing head is gone, so its schedule goes with it (the next job is a new head).
+            if out.get("retired") and _head_failure is not None \
+                    and (_head_failure["turn"], _head_failure["seq"]) == (job.get("turn"), job.get("seq")):
+                _reset_failure_state()
+            break
+        count = _note_head_failure(job, reason)
+        if count < SET_ASIDE_AFTER:
+            if _next_try_at is not None:
+                # still backing off: this failure (a new reason, say) moves the schedule forward
+                _enter_backoff(why="the head job failed again while backing off")
             break  # leave the rest for the next wake / restart; don't hot-loop
+        if idx + 1 < len(jobs) and not stop.is_set():
+            probe = jobs[idx + 1]
+            try:
+                _write_set_aside_intent(job, dict(_head_failure), probe)
+            except Exception as e:  # noqa: BLE001 - no intent, no probe: an intent is what makes the probe safe
+                _log(f"CRITICAL: could not record the set-aside intent for turn={job.get('turn')},"
+                     f"seq={job.get('seq')}: {e}; the probe is not run")
+                _enter_backoff(why="the set-aside intent could not be recorded")
+                break
+            ok2, out2 = _attempt(probe, extra_lines=_set_aside_lines(job))
+            if ok2 and out2.get("committed"):
+                _set_aside_job(job, dict(_head_failure), probe)
+                done += 1
+                idx += 2
+                _reset_failure_state()
+                continue
+            if ok2:
+                done += 1  # a benign no-op retired it: processed, but no proof of anything
+        _enter_backoff()
+        break
     return done
+
+
+def _loop_iteration(stop: threading.Event) -> None:
+    """One wake of the worker: by-hand discard requests, then the drain, then queue hygiene."""
+    try:
+        _process_discard_requests()
+        _drain_pending(stop)
+        with _lock:
+            if len(_read_queue_lines()) > _QUEUE_COMPACT_THRESHOLD:
+                _compact_queue_locked()
+    except Exception as e:  # a loop that dies silently is the failure we guard against
+        _log(f"worker loop iteration error: {e}")
 
 
 def _worker_loop(stop: threading.Event) -> None:
@@ -657,17 +1230,11 @@ def _worker_loop(stop: threading.Event) -> None:
     token is checked, and nobody ever clears it, so the thread exits after at most the
     job it is in once the token is set."""
     while not stop.is_set():
-        _work_event.wait(timeout=30.0)
+        _work_event.wait(timeout=_wait_timeout())
         _work_event.clear()
         if stop.is_set():
             break
-        try:
-            _drain_pending(stop)
-            with _lock:
-                if len(_read_queue_lines()) > _QUEUE_COMPACT_THRESHOLD:
-                    _compact_queue_locked()
-        except Exception as e:  # a loop that dies silently is the failure we guard against
-            _log(f"worker loop iteration error: {e}")
+        _loop_iteration(stop)
 
 
 def start_worker() -> None:
@@ -685,9 +1252,16 @@ def start_worker() -> None:
     _clear_stale_index_lock()
     _seed_seq_counter()
     _reclaim_orphan_snapshots()  # drop snapshots from a crash between capture and enqueue
+    # A previous process's worker-state.json describes a backoff that no longer exists (#4960 round 2):
+    # rewrite it from this process's state, which removes it when there is nothing to report.
+    _write_worker_state()
     with _lock:
         _compact_queue_locked()
-    replayed = _drain_pending(token)
+    try:
+        replayed = _drain_pending(token)
+    except Exception as e:  # noqa: BLE001 - a recovery that cannot finish holds the jobs; it must not stop the worker starting
+        replayed = 0
+        _log(f"CRITICAL: startup replay stopped: {e}; the worker retries on every wake")
     if replayed:
         _log(f"replayed {replayed} pending snapshot job(s) on startup")
     _worker_thread = threading.Thread(
