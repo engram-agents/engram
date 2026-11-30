@@ -44,8 +44,13 @@ BACKLOG_THRESHOLD_SECS = 300
 
 _MAX_LINE = 300
 _UNREADABLE_PREFIX = "Snapshot commits: queue could not be read ("
-# The reason is clipped on its own so the by-hand command at the end of the set-aside line
-# survives the overall clip.
+# The set-aside line is NOT clipped as a whole: only its reason is, so the by-hand command at the end
+# survives. The reason is clipped to what is left of _MAX_LINE, but never below _MIN_REASON, and the
+# command and the rest of the line are fixed text, so the line can pass _MAX_LINE. 300 is not
+# reachable (the fixed text alone is about 270 characters). _MAX_SET_ASIDE_LINE is the stated maximum
+# instead: measured 313 characters with a five-digit turn and seq, 316 with 9999 set-aside jobs, at
+# the maximum reason; tests/test_snapshot_set_aside_4960_round3.py pins it.
+_MAX_SET_ASIDE_LINE = 320
 _MAX_REASON = 100
 _MIN_REASON = 30  # the reason is clipped to what is left of the line, but never below this
 # The by-hand command named on the set-aside line (a discard request; the worker acts on it).
