@@ -1033,7 +1033,8 @@ def verify_roundtrip(src_db_path: str) -> dict:
                 pass
 
 
-_ORPHAN_NAME_RE = re.compile(r"^\.engram-bk-[A-Za-z0-9_]+\.snap\.db(-wal|-shm|-journal)?$")
+# `\Z`, not `$`: `$` also matches just before a trailing newline, and a name ending in one is not ours.
+_ORPHAN_NAME_RE = re.compile(r"^\.engram-bk-[A-Za-z0-9_]+\.snap\.db(-wal|-shm|-journal)?\Z")
 _ORPHAN_SAMPLE_MAX = 20
 _ORPHAN_ERROR_MESSAGES_MAX = 5
 

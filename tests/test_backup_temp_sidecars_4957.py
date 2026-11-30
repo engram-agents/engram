@@ -260,6 +260,11 @@ NEAR_MISSES = [
     "knowledge.db-wal",
     ".engram-bk-x.snap.db-wal.old",
     ".engram-bk-.snap.db-wal",
+    # `$` would match before a trailing newline; a name ending in one is not a backup temp (round 3).
+    ".engram-bk-x.snap.db\n",
+    ".engram-bk-x.snap.db-wal\n",
+    ".engram-bk-x.snap.db-shm\n",
+    ".engram-bk-x.snap.db-journal\n",
 ]
 
 
@@ -474,6 +479,25 @@ def test_c8_over_cap_with_allow_deletes_every_current_candidate(tmp_path):
     rep = _reclaim(tmp_path, apply=True, cap=2, allow_over_cap=True)
     assert rep["candidates"] == 5 and rep["deleted"] == 5 and rep["skipped_reason"] is None
     assert not any(os.path.exists(p) for p in paths) and os.path.exists(keep)
+
+
+def test_c4_a_newline_suffixed_sidecar_beside_a_live_main_is_never_touched(tmp_path):
+    main = _mk(tmp_path, ".engram-bk-live1.snap.db", age_s=60)
+    nl = [_mk(tmp_path, f".engram-bk-live1.snap.db{sfx}\n", age_s=60 * DAY) for sfx in ("-wal", "-shm", "-journal")]
+    rep = _reclaim(tmp_path, apply=True)
+    assert rep["candidates"] == 0 and rep["deleted"] == 0
+    assert os.path.exists(main) and all(os.path.exists(p) for p in nl)
+
+
+@pytest.mark.parametrize("extra,skipped", [(0, False), (1, True)])
+def test_c8_exactly_at_the_cap_deletes_and_one_over_skips(tmp_path, extra, skipped):
+    paths = [_mk(tmp_path, f".engram-bk-a{i}.snap.db-wal", age_s=3 * DAY) for i in range(3 + extra)]
+    rep = _reclaim(tmp_path, apply=True, cap=3)
+    assert rep["candidates"] == 3 + extra
+    if skipped:
+        assert rep["deleted"] == 0 and rep["skipped_reason"] and all(os.path.exists(p) for p in paths)
+    else:
+        assert rep["deleted"] == 3 and rep["skipped_reason"] is None and not any(os.path.exists(p) for p in paths)
 
 
 def test_c10_healthy_install_has_no_candidates(tmp_path):
