@@ -1086,9 +1086,15 @@ def _process_discard_requests() -> int:
                 # hole recorded, loud and still discardable (the request file is kept until the end),
                 # never a kept snapshot file with no entry that names it. A missing file is a normal
                 # case for an uncleared entry.
+                # The OLD name goes too (#4960 round 5): with the rename not yet done the kept snapshot
+                # still carries it, and once the entry is cleared nothing renames it any more; an older
+                # build would read it as a pending job. Safe to remove: the key has an uncleared entry,
+                # and no new job is recorded under it until it is cleared.
                 base = pending / f"set-aside-{turn}-{seq}.db"
+                old = pending / _snapshot_name(turn, seq)
                 stuck = False
-                for p in (base, base.with_name(base.name + "-wal"), base.with_name(base.name + "-shm")):
+                for p in (base, base.with_name(base.name + "-wal"), base.with_name(base.name + "-shm"),
+                          old, old.with_name(old.name + "-wal"), old.with_name(old.name + "-shm")):
                     try:
                         p.unlink(missing_ok=True)
                     except OSError as e:
