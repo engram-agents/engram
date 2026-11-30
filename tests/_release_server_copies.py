@@ -12,6 +12,14 @@ list: releases of uncalled_for add such caches): a plain `dict` (`type(x) is dic
 of a class defined in `uncalled_for` (0.6.2 made them `uncalled_for.caching.FunctionCache`, which
 has no `.clear()`, #4909), emptied by clearing each plain dict or weak-keyed/weak-valued dict it
 holds as an attribute. Never imports anything, never raises.
+
+The contract for the real library: after release, a probe entry whose value leads back to its own
+fresh key leaves neither the value nor the key alive. It is not that any store is left empty or
+has a given layout. Values stored on keys that outlive the release may remain: from 0.6.3
+uncalled_for keeps a plain function's value (and a bound method's, under its underlying function)
+on the function itself, and the helper does not release those. The evidence that the helper still
+serves its purpose there is bounded: with it, repeated fresh server imports leave one server copy
+alive (measured import-only, with no tool calls) (#4959).
 """
 
 from __future__ import annotations
