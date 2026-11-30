@@ -114,6 +114,11 @@ _started = False
 # log, so a given reason is logged once per job per process, and a new reason logs again.
 _logged_failures: set = set()
 
+# Held-drain and unfinished-rename errors already logged (#4960 round 3): a condition that lasts is
+# logged once per distinct error, then again only after it has cleared and come back. Keys are
+# ("hold", text) and ("rename", turn, seq, text).
+_logged_holds: set = set()
+
 # Failure tracking for the head pending job (#4960). In memory: a restart restarts the count,
 # which only delays a set-aside by up to K wakes and never sets one aside wrongly.
 #   _head_failure = {"turn", "seq", "reason" (first line), "failures", "first_failed_at", "last_failed_at"}
@@ -236,15 +241,25 @@ def _open_intents(entries: Optional[list[dict]] = None) -> list[dict]:
     """The latest set_aside_intent entry of each head job that is still pending (#4960 round 2).
     An intent is written BEFORE the discriminator's probe runs. It stays open until its head job
     is set aside (a set_aside entry) or done; _recover_set_aside_intents completes or ignores it
-    according to what git holds."""
+    according to what git holds.
+
+    Positional, like the set_aside rule in _pending_jobs (#4960 round 3): an intent counts only if
+    it FOLLOWS the pending job line of its key (an earlier one belongs to an older incarnation of
+    the key), and it is dropped once a set_aside or set_aside_cleared for the key follows it."""
     if entries is None:
         entries = _read_queue_lines()
-    pending = {(j.get("turn"), j.get("seq")) for j in _pending_jobs(entries)}
-    latest: dict[tuple, dict] = {}
-    for e in entries:
-        if e.get("type") == "set_aside_intent":
-            latest[(e.get("turn"), e.get("seq"))] = e
-    return [e for k, e in latest.items() if k in pending]
+    at = {id(e): i for i, e in enumerate(entries)}
+    pending_at = {(j.get("turn"), j.get("seq")): at[id(j)] for j in _pending_jobs(entries)}
+    closed_at: dict[tuple, int] = {}
+    latest: dict[tuple, tuple[int, dict]] = {}
+    for i, e in enumerate(entries):
+        key = (e.get("turn"), e.get("seq"))
+        if e.get("type") in ("set_aside", "set_aside_cleared"):
+            closed_at[key] = i
+        elif e.get("type") == "set_aside_intent":
+            latest[key] = (i, e)
+    return [e for k, (i, e) in latest.items()
+            if k in pending_at and i > pending_at[k] and closed_at.get(k, -1) < i]
 
 
 def _append_entry(entry: dict) -> None:
@@ -843,10 +858,13 @@ def _enter_backoff(why: str = "the next job gave no proof that this job alone is
             _backoff_secs = _next_backoff_secs(_backoff_secs)
     if due:
         _next_try_at = now + _backoff_secs
-        hf = _head_failure or {}
-        _log(f"snapshot commits are failing for turn={hf.get('turn')},seq={hf.get('seq')} "
-             f"({hf.get('failures')} identical failures) and {why}; "
-             f"backing off, next try in {int(_backoff_secs)}s")
+        if _head_failure is None:
+            _log(f"snapshot drain held: {why}; backing off, next try in {int(_backoff_secs)}s")
+        else:
+            hf = _head_failure
+            _log(f"snapshot commits are failing for turn={hf.get('turn')},seq={hf.get('seq')} "
+                 f"({hf.get('failures')} identical failures) and {why}; "
+                 f"backing off, next try in {int(_backoff_secs)}s")
     _write_worker_state()
 
 
@@ -914,7 +932,12 @@ def _intent_probe_landed(intent: dict) -> bool:
         if r.returncode == 0:
             return bool(r.stdout.strip())
         err = (r.stderr or "").strip()
-    if "does not have any commits" in err:
+    # The log failed. Ask the repository whether HEAD resolves, by exit code and not by its words (they
+    # are translated): `rev-parse --verify -q HEAD` exits 1 with nothing on stderr when the branch has no
+    # commit yet, and 128 for a repository it cannot read. engram_core._git reports a timeout or a missing
+    # binary as exit 1 WITH the error on stderr, so a clean empty stderr is part of the test (#4960 round 3).
+    head = engram_core._git("rev-parse", "--verify", "-q", "HEAD")
+    if head.returncode == 1 and not (head.stderr or "").strip():
         return False  # an empty repository holds no probe commit
     raise RuntimeError(f"git log could not answer for the set-aside intent: {err[:200]}")
 
@@ -937,6 +960,79 @@ def _recover_set_aside_intents() -> int:
     return recovered
 
 
+def _rename_set_aside_snapshot(turn, seq, old_name: str, new_name: str) -> bool:
+    """Rename a set-aside job's kept snapshot (and its sidecars) from ``old_name`` to ``new_name``.
+    True when nothing is left under the old name. A failure is loud (once per distinct error, see
+    _logged_holds) and returns False; _finish_set_aside_renames retries it at the start of every drain."""
+    pending = _pending_dir()
+    old = pending / old_name
+    try:
+        for suffix in ("", "-wal", "-shm"):
+            src = old.with_name(old.name + suffix)
+            if src.exists():
+                os.replace(str(src), str(pending / (new_name + suffix)))
+        _fsync_dir(pending)
+    except OSError as e:
+        key = ("rename", turn, seq, str(e))
+        if key not in _logged_holds:
+            _logged_holds.add(key)
+            _log(f"CRITICAL: set-aside of turn={turn},seq={seq} is recorded but its snapshot could not be "
+                 f"renamed from {old_name} to {new_name}: {e}; retried on every wake (until it is renamed an "
+                 f"older build would commit it)")
+        return False
+    for k in [k for k in _logged_holds if k[:3] == ("rename", turn, seq)]:
+        _logged_holds.discard(k)
+    return True
+
+
+def _finish_set_aside_renames() -> int:
+    """Rename, loudly, every kept snapshot whose key has an uncleared set_aside entry but still
+    carries its snapshot-<turn>-<seq>.db name: a crash or an OSError between the entry's append and
+    the rename leaves exactly that, and a downgraded build would commit the file (#4960 round 3).
+    Run at the start of every drain, after the intent recovery (whose set-asides it also covers).
+    A job line of the same key that FOLLOWS the entry owns the old name, and is left alone.
+    Never raises. Returns the number renamed."""
+    renamed = 0
+    try:
+        entries = _read_queue_lines()
+        at = {id(e): i for i, e in enumerate(entries)}
+        job_at: dict[tuple, int] = {}
+        for i, e in enumerate(entries):
+            if e.get("type") == "job":
+                job_at[(e.get("turn"), e.get("seq"))] = i
+        for e in _set_aside_entries(entries):
+            turn, seq = e.get("turn"), e.get("seq")
+            if job_at.get((turn, seq), -1) > at[id(e)]:
+                continue
+            job = next((x for x in reversed(entries[:at[id(e)]])
+                        if x.get("type") == "job" and (x.get("turn"), x.get("seq")) == (turn, seq)), {})
+            old_name = job.get("snapshot") or _snapshot_name(turn, seq)
+            pending = _pending_dir()
+            if not any((pending / (old_name + sfx)).exists() for sfx in ("", "-wal", "-shm")):
+                continue
+            new_name = e.get("snapshot") or f"set-aside-{turn}-{seq}.db"
+            if _rename_set_aside_snapshot(turn, seq, old_name, new_name):
+                renamed += 1
+                _log(f"finished an interrupted set-aside: renamed {old_name} to {new_name} "
+                     f"(turn={turn},seq={seq})")
+    except Exception as ex:  # noqa: BLE001 - housekeeping; it must never stop a drain
+        _log(f"could not finish set-aside renames: {ex}")
+    return renamed
+
+
+def _hold_drain(e: Exception) -> None:
+    """The set-aside recovery could not finish (git cannot answer, or a set_aside write failed): no job
+    is tried this wake. Retries follow the backoff schedule, and each distinct error is logged once, so a
+    lasting fault is not a line every wake (#4960 round 3)."""
+    text = f"{type(e).__name__}: {e}"
+    key = ("hold", text)
+    if key not in _logged_holds:
+        _logged_holds.add(key)
+        _log(f"CRITICAL: the snapshot drain is held, no job is tried until this clears (an older job must "
+             f"never commit after a newer one): {text}")
+    _enter_backoff(why="the set-aside recovery could not finish")
+
+
 def _set_aside_job(job: dict, failure: dict, landed_by: dict, recovered: bool = False) -> None:
     """Set ``job`` aside: durable record first, then rename of the kept snapshot (and its
     sidecars) to set-aside-<turn>-<seq>.db so an older build, which looks for the old name,
@@ -956,16 +1052,7 @@ def _set_aside_job(job: dict, failure: dict, landed_by: dict, recovered: bool = 
         entry["recovered"] = True
     with _lock:
         _append_entry(entry)
-    old = pending / job.get("snapshot", _snapshot_name(turn, seq))
-    try:
-        for suffix in ("", "-wal", "-shm"):
-            src = old.with_name(old.name + suffix)
-            if src.exists():
-                os.replace(str(src), str(pending / (new_name + suffix)))
-        _fsync_dir(pending)
-    except OSError as e:
-        _log(f"CRITICAL: set-aside of turn={turn},seq={seq} is recorded but its snapshot could not be "
-             f"renamed to {new_name}: {e}")
+    _rename_set_aside_snapshot(turn, seq, job.get("snapshot", _snapshot_name(turn, seq)), new_name)
     _log(f"SET ASIDE job turn={turn},seq={seq} after {failure['failures']} identical failures "
          f"({failure['reason']}); the next job (turn={landed_by.get('turn')},seq={landed_by.get('seq')}) "
          f"committed, so this job alone is at fault. History has a gap at this checkpoint; "
@@ -1042,11 +1129,24 @@ def _drain_pending(stop: Optional[threading.Event] = None) -> int:
     No crash point lets an older job commit after a newer one (#4960 round 2): an intent naming head
     and probe is written BEFORE the probe runs, and any intent whose probe commit is in git is
     finished (the head set aside) before a single job is tried. If that cannot be done, the drain
-    raises and holds every job back."""
+    holds every job back (it returns without trying one), backs off on the same schedule as a failing
+    head, and logs each distinct error once (#4960 round 3).
+
+    At the start of every drain, a kept snapshot whose set_aside entry is uncleared but which still
+    has its old name is renamed (see _finish_set_aside_renames)."""
     if stop is None:
         stop = _stop
     done = 0
-    _recover_set_aside_intents()
+    try:
+        _recover_set_aside_intents()
+    except Exception as e:  # noqa: BLE001 - git cannot answer, or a set_aside write failed: hold every job
+        _hold_drain(e)
+        return done
+    else:
+        for k in [k for k in _logged_holds if k[0] == "hold"]:
+            _logged_holds.discard(k)  # cleared: a later recurrence is logged again
+    finally:
+        _finish_set_aside_renames()
     jobs = _pending_jobs()
     keys = {(j.get("turn"), j.get("seq")) for j in jobs}
     if _head_failure is not None and (_head_failure["turn"], _head_failure["seq"]) not in keys:
