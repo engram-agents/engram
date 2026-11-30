@@ -12,6 +12,11 @@ list: releases of uncalled_for add such caches): a plain `dict` (`type(x) is dic
 of a class defined in `uncalled_for` (0.6.2 made them `uncalled_for.caching.FunctionCache`, which
 has no `.clear()`, #4909), emptied by clearing each plain dict or weak-keyed/weak-valued dict it
 holds as an attribute. Never imports anything, never raises.
+
+The contract is that after release nothing a swept cache holds stays alive; it is not that any
+store is left empty or has a given layout. From 0.6.3 uncalled_for keeps a plain function's value
+(and a bound method's, under its underlying function) on the function itself, so the value is
+collected with the function. The helper does not empty that and does not need to (#4959).
 """
 
 from __future__ import annotations
