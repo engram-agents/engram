@@ -1159,10 +1159,21 @@ def _first_knowledge_commit_after(
 _SKIPS_SET_ASIDE_RE = re.compile(r"^Skips-set-aside:", re.MULTILINE)
 
 
-def _is_set_aside_landing(repo_dir: str | Path, commit_sha: str) -> bool:
+def _is_set_aside_landing(
+    repo_dir: str | Path, commit_sha: str, message_cache: "dict[str, bool] | None" = None
+) -> bool:
     """True when ``commit_sha``'s message carries a ``Skips-set-aside:`` line (#4960): the commit
-    the snapshot worker landed in place of a set-aside checkpoint."""
-    return _SKIPS_SET_ASIDE_RE.search(_commit_message(repo_dir, commit_sha)) is not None
+    the snapshot worker landed in place of a set-aside checkpoint.
+
+    ``message_cache`` (one dict per ingest run, #4960 round 2) holds the answer per sha, so the
+    commit message is read once per commit per run, not once per snapshot file. A commit's message
+    never changes, so a cached answer cannot go stale within the run."""
+    if message_cache is not None and commit_sha in message_cache:
+        return message_cache[commit_sha]
+    landed = _SKIPS_SET_ASIDE_RE.search(_commit_message(repo_dir, commit_sha)) is not None
+    if message_cache is not None:
+        message_cache[commit_sha] = landed
+    return landed
 
 
 def resolve_anchor(
@@ -1171,6 +1182,7 @@ def resolve_anchor(
     snapshot_ts: datetime,
     anchor_claims: dict[str, int],
     lag: timedelta = timedelta(minutes=10),
+    message_cache: "dict[str, bool] | None" = None,
 ) -> tuple[str, str | None, str | None, str | None]:
     """Resolve a snapshot's true ``knowledge.sql`` commit, per D1.
 
@@ -1191,6 +1203,9 @@ def resolve_anchor(
     caller (D1: two or more snapshot files sharing one ``anchor`` means the
     async worker lagged past two checkpoints -- none of them can be safely
     keyed, since a guessed key would be a false row).
+
+    ``message_cache`` is an optional per-run dict the caller owns (#4960 round 2): the
+    ``set_aside_gap`` check then reads each commit message once per run.
     """
     if anchor is not None:
         if anchor_claims.get(anchor, 0) >= 2:
@@ -1201,7 +1216,7 @@ def resolve_anchor(
         if child is None:
             return ("unresolved", None, None, "no_child_commit")
         sha, committer_iso = child
-        if _is_set_aside_landing(repo_dir, sha):
+        if _is_set_aside_landing(repo_dir, sha, message_cache):
             return ("unresolved", None, None, "set_aside_gap")
         return ("child_of_anchor", sha, committer_iso, None)
 
@@ -1210,7 +1225,7 @@ def resolve_anchor(
     for sha, committer_iso in knowledge_commits(repo_dir):
         commit_time = datetime.fromisoformat(committer_iso)
         if commit_time >= snapshot_ts and (commit_time - snapshot_ts) <= lag:
-            if _is_set_aside_landing(repo_dir, sha):
+            if _is_set_aside_landing(repo_dir, sha, message_cache):
                 return ("unresolved", None, None, "set_aside_gap")
             return ("by_time", sha, committer_iso, None)
     return ("unresolved", None, None, "by_time_out_of_bound")
@@ -1311,6 +1326,7 @@ def ingest(
         # refused before it ever reaches anchor resolution, so it must not
         # pollute this count either.
         anchor_claims: dict[str, int] = {}
+        landing_cache: dict[str, bool] = {}  # per run: sha -> carries a Skips-set-aside line (#4960)
         parsed_snapshots: list[tuple[Path, dict]] = []
         for f in files:
             try:
@@ -1482,7 +1498,7 @@ def ingest(
             _, mode, ts = parse_snapshot_name(f.name)
             anchor = snapshot.get("anchor")
             anchor_status, commit_sha, commit_time, reason = resolve_anchor(
-                repo_dir, anchor, ts, anchor_claims
+                repo_dir, anchor, ts, anchor_claims, message_cache=landing_cache
             )
 
             if anchor_status in ("ambiguous", "unresolved"):
