@@ -255,13 +255,44 @@ WRITERS = {
 }
 WRITER_IDS = sorted(WRITERS)
 
+# `WRITERS` exercises the public MCP routes, keyed by the live insertion
+# function.  The scanner below keeps the filename too: an identically named
+# helper in another module cannot inherit a route's classification.
+LIVE_CLAIM_WRITER_SITES = frozenset({
+    ("engram_core.py", "_create_derivation"),
+    ("engram_cornerstone.py", "_add_cornerstone_impl"),
+    ("engram_cornerstone.py", "_outgrow_cornerstone_impl"),
+    ("engram_derive.py", "_ask_impl"),
+    ("engram_derive.py", "_contradict_impl"),
+    ("engram_epistemic.py", "_add_axiom_impl"),
+    ("engram_epistemic.py", "_add_conjecture_impl"),
+    ("engram_epistemic.py", "_add_definition_impl"),
+    ("engram_epistemic.py", "_add_lesson_impl"),
+    ("engram_epistemic.py", "_goal_tension_impl"),
+    ("engram_observation.py", "_add_observation_impl"),
+    ("engram_tasks.py", "_add_goal_impl"),
+    ("engram_tasks.py", "_add_task_impl"),
+    ("engram_tasks.py", "_report_feeling_impl"),
+    ("engram_trust.py", "_add_person_impl"),
+    ("engram_trust.py", "_add_trust_signal_impl"),
+})
+# The capability probe inserts only a fixed row into its own TemporaryDirectory
+# database. It is not an MCP/live-store claim writer and therefore has no NUL
+# tool cell; retaining the exact site makes the source scan comprehensive.
+SCRATCH_CLAIM_INSERT_SITES = frozenset({
+    ("engram_backup.py", "probe_sql_backup_capability"),
+})
+
 
 # ----------------------------------------------------------------- 1e
 
 
 def _claim_writer_functions():
-    """Re-enumerate from the source: every function holding a string constant
-    `INSERT INTO nodes (... claim ...)`. Innermost function only."""
+    """Re-enumerate source claim INSERTs as (filename, innermost function).
+
+    The filename is part of the identity: an exemption for a scratch helper in
+    one module must not exempt an identically named live writer elsewhere.
+    """
     found = set()
     for path in sorted(SRC_DIR.glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -276,14 +307,16 @@ def _claim_writer_functions():
                 continue
             enclosing = [f for f in funcs if f.lineno <= node.lineno <= f.end_lineno]
             if enclosing:
-                found.add(min(enclosing, key=lambda f: f.end_lineno - f.lineno).name)
+                found.add((path.name, min(enclosing, key=lambda f: f.end_lineno - f.lineno).name))
     return found
 
 
 def test_cell1e_writer_table_covers_every_claim_inserting_function():
-    """A new INSERT INTO nodes (... claim ...) site anywhere in src/engram fails
-    here until it gets a row in WRITERS (and so cells 1 and 2)."""
-    assert _claim_writer_functions() == set(WRITERS)
+    """Every source claim INSERT is either an exercised live writer or one exact
+    scratch-only site. Set equality makes both a stale exemption and a same-named
+    function in another file fail loudly."""
+    assert {function for _filename, function in LIVE_CLAIM_WRITER_SITES} == set(WRITERS)
+    assert _claim_writer_functions() == LIVE_CLAIM_WRITER_SITES | SCRATCH_CLAIM_INSERT_SITES
 
 
 # ----------------------------------------------------------------- 1 / 2

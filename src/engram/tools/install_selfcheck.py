@@ -228,6 +228,76 @@ def check_venv_imports(ctx):
     return PASS, ""
 
 
+_SQL_BACKUP_SNIPPET = """
+import importlib.util
+import json
+import os
+import sys
+
+plugin_root = os.path.realpath(sys.argv[1])
+expected = os.path.realpath(os.path.join(plugin_root, "engram_backup.py"))
+sys.path.insert(0, plugin_root)
+spec = importlib.util.find_spec("engram_backup")
+origin = getattr(spec, "origin", None) if spec is not None else None
+actual = os.path.realpath(origin) if origin else "<none>"
+if actual != expected:
+    report = {
+        "available": False,
+        "error": "installed engram_backup origin mismatch: expected %s, actual %s" % (expected, actual),
+        "module_path": actual,
+    }
+else:
+    import engram_backup
+    imported_file = getattr(engram_backup, "__file__", None)
+    imported = os.path.realpath(imported_file) if imported_file else "<none>"
+    if imported != expected:
+        report = {
+            "available": False,
+            "error": "installed engram_backup origin mismatch: expected %s, actual %s" % (expected, imported),
+            "module_path": imported or "<none>",
+        }
+    else:
+        report = engram_backup.probe_sql_backup_capability()
+        if isinstance(report, dict):
+            report = dict(report)
+            report["module_path"] = imported
+print(json.dumps(report))
+"""
+
+
+def check_sql_backup(ctx):
+    """Run the installed runtime's real SQL-backup round-trip in its venv."""
+    problem = _venv_problem(ctx)
+    if problem:
+        return problem
+    try:
+        proc = _run_venv(ctx, _SQL_BACKUP_SNIPPET, str(ctx.plugin_dir), timeout=180)
+    except subprocess.TimeoutExpired:
+        return _fail("SQL backup capability probe timed out in the venv", "re-run tools/install-local-marketplace.sh and check the venv")
+    if proc.returncode != 0:
+        return _fail("SQL backup capability probe exited rc=%s: %s" % (proc.returncode, _tail(proc.stderr) or _tail(proc.stdout)),
+                     "re-run tools/install-local-marketplace.sh; the installed backup runtime is missing or broken")
+    try:
+        report = json.loads(proc.stdout)
+    except ValueError as exc:
+        return _fail("SQL backup capability probe printed non-JSON (%s): %s" % (exc, _tail(proc.stdout)),
+                     "re-run tools/install-local-marketplace.sh; the installed backup runtime is broken")
+    if not isinstance(report, dict):
+        return _fail("SQL backup capability probe returned JSON that is not an object",
+                     "re-run tools/install-local-marketplace.sh; the installed backup runtime is broken")
+    module_path = report.get("module_path")
+    module_detail = "module_path=%s" % module_path if module_path else ""
+    if report.get("available") is not True:
+        detail = "; %s" % module_detail if module_detail else ""
+        return _fail("SQL backup unavailable here: %s%s" % (
+                         report.get("error") or "probe did not report a cause", detail),
+                     "use an interpreter/backend with a working SQL dump capability, then re-run tools/install-local-marketplace.sh")
+    detail = "; ".join(str(v) for v in (
+        report.get("python_version"), report.get("backend_sqlite_version"), report.get("iterator_kind"), module_detail
+    ) if v)
+    return PASS, detail
+
+
 _MODEL_SNIPPET = """
 import os
 import sys
@@ -821,6 +891,7 @@ def check_claude_md_present(ctx):
 COMMON_CHECKS = [
     ("python", check_python),
     ("venv-imports", check_venv_imports),
+    ("sql-backup", check_sql_backup),
     ("model-cached", check_model_cached),
     ("plugin-tree", check_plugin_tree),
     ("deployed-version", check_deployed_version),
