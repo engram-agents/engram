@@ -285,7 +285,6 @@ import sys, os, json
 # No ENGRAM_HOME / env setup needed: the AST parse below never imports
 # server.py, so nothing touches a data dir (review catch — the tmpdir
 # setup was vestigial from a pre-AST design of this gate).
-sys.path.insert(0, os.getcwd())
 try:
     import ast, pathlib
     src = pathlib.Path('src', 'engram', 'server.py').read_text()
@@ -306,9 +305,14 @@ except Exception as e:
     print(json.dumps({'error': str(e)}), file=sys.stderr)
     sys.exit(1)
 """
+    # The gated tree (cwd) is a PR author's contents and is read as DATA only:
+    # the script never imports from it. -I (isolated mode) keeps cwd off
+    # sys.path so a json.py/ast.py/pathlib.py planted at the tree root cannot
+    # replace the stdlib the count uses. -I also drops the user site and
+    # PYTHON* env vars, which this snippet does not use.
     try:
         proc = subprocess.run(
-            [python, "-c", count_script],
+            [python, "-I", "-c", count_script],
             cwd=repo_root,
             capture_output=True,
             text=True,

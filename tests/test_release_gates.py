@@ -68,6 +68,7 @@ from tools.release_gates import (
     make_result,
     run_G1,
     run_G3a,
+    run_G3b,
     run_G4b,
     run_G5,
     run_G6,
@@ -1137,3 +1138,75 @@ class TestG5CoverageIncomplete:
         assert result["status"] == STATUS_DEGRADED, result
         assert result["metric"] == "did not run", result
         assert result["metric"] != "0 hit(s)", result
+
+
+# ---------------------------------------------------------------------------
+# G3bIsolation: the gated tree is read as DATA, never imported from (#4980)
+# ---------------------------------------------------------------------------
+
+_G3B_SERVER = """\
+import other
+
+@mcp.tool()
+def a(): pass
+
+@mcp.tool()
+def b(): pass
+
+@mcp.tool(name="c")
+def c(): pass
+
+def plain(): pass
+
+@other.decorator
+def d(): pass
+"""
+
+
+class TestG3bIsolation(unittest.TestCase):
+    """G3b counts @mcp.tool decorators in the gated tree's server.py. The tree
+    is a PR author's contents: a module planted at its root must not replace
+    the stdlib the count runs on."""
+
+    def _tree(self, tmp, with_server=True):
+        root = Path(tmp)
+        if with_server:
+            (root / "src" / "engram").mkdir(parents=True)
+            (root / "src" / "engram" / "server.py").write_text(_G3B_SERVER)
+        return root
+
+    def test_C1_clean_tree_counts_three_and_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            r = run_G3b(str(root), sys.executable, 3)
+        assert r["status"] == STATUS_PASS, r
+        assert r["metric"] == "tool_count=3", r
+
+    def test_C2_planted_json_does_not_forge_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            (root / "json.py").write_text(
+                "import sys\nsys.stdout.write('{\"tool_count\": 999}')\n"
+                "sys.exit(0)\n"
+            )
+            r = run_G3b(str(root), sys.executable, 3)
+        assert r["status"] == STATUS_PASS, r
+        assert r["metric"] == "tool_count=3", r
+
+    def test_C3_planted_ast_does_not_forge_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp)
+            (root / "ast.py").write_text(
+                "import sys\nprint('{\"tool_count\": 999}')\nsys.exit(0)\n"
+            )
+            # A forged ast.py would print 999 and exit 0; the real count is 3.
+            r = run_G3b(str(root), sys.executable, 3)
+        assert r["status"] == STATUS_PASS, r
+        assert r["metric"] == "tool_count=3", r
+
+    def test_C4_missing_server_does_not_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp, with_server=False)
+            r = run_G3b(str(root), sys.executable, 3)
+        assert r["status"] == STATUS_FAIL, r
+        assert r["metric"] == "error", r
