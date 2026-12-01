@@ -391,8 +391,13 @@ def iso(dt):
 def silence_snapshot_worker(monkeypatch):
     """A checkpoint enqueues a real async snapshot job; its worker would write its own
     push status (`no-remote`) into TEST_DIR and race the file state a cell set up.
-    No-op the commit so the cell's file is the only writer."""
+    No-op the commit so the cell's file is the only writer.
+
+    Also keep the worker from starting (#4964): the cells read the checkpoint result and the
+    file, never the worker, and a real thread would outlive the test and drain a later
+    test's queue in the same process. Same shape as `_real_jobs` in test_snapshot_set_aside_4960."""
     import engram_snapshot_worker as w
+    monkeypatch.setattr(w, "start_worker", lambda: None)
     monkeypatch.setattr(w, "_commit_snapshot_files",
                         lambda *a, **k: {"git_committed": False, "reason": "test: worker silenced"})
 
@@ -412,6 +417,20 @@ def test_checkpoint_backup_push_null_when_file_absent(monkeypatch):
     silence_snapshot_worker(monkeypatch)
     r =json.loads(server.engram_checkpoint(payload_json=json.dumps({"message": "c4205b"})))
     assert "backup_push" in r and r["backup_push"] is None
+
+
+def _live_snapshot_workers():
+    import threading
+    return {t for t in threading.enumerate() if t.name.startswith("engram-snapshot-worker") and t.is_alive()}
+
+
+def test_checkpoint_cells_leave_no_snapshot_worker_4964(monkeypatch):
+    """#4964: the two checkpoint cells must not leave a live snapshot-worker thread behind."""
+    before = _live_snapshot_workers()
+    test_checkpoint_carries_backup_push_equal_to_file(monkeypatch)
+    test_checkpoint_backup_push_null_when_file_absent(monkeypatch)
+    leaked = _live_snapshot_workers() - before
+    assert not leaked, f"checkpoint cells left live worker threads: {sorted(t.name for t in leaked)}"
 
 
 def diagnose_with(**over):
