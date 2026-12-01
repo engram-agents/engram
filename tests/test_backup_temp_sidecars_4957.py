@@ -440,6 +440,53 @@ def test_c8_a_file_that_appears_after_the_count_pass_is_not_deleted(tmp_path, mo
     assert rep["skipped_new"] == 1 and rep["deleted"] <= rep["candidates"]
 
 
+class _Ordered:
+    """Context-managed iterator over a directory listing in a fixed order (the platform's own order varies)."""
+
+    def __init__(self, real_it, key):
+        self._real_it = real_it
+        self._key = key
+
+    def __enter__(self):
+        self._entries = sorted(self._real_it.__enter__(), key=self._key)
+        return iter(self._entries)
+
+    def __exit__(self, *exc):
+        return self._real_it.__exit__(*exc)
+
+
+def _appear_with_fixed_order(monkeypatch, d, name, new_last):
+    """Like ``_appear_after_count_pass``, but the delete passes list ``name`` last (or first) on every platform."""
+    real = os.scandir
+    state = {"n": 0}
+
+    def key(entry):
+        is_new = entry.name == name
+        return (is_new if new_last else not is_new, entry.name)
+
+    def f(p, *a, **k):
+        state["n"] += 1
+        if state["n"] == 1:
+            return real(p, *a, **k)
+        if state["n"] == 2:  # the first delete pass opens the directory a second time
+            _mk(d, name, age_s=3 * DAY)
+        return _Ordered(real(p, *a, **k), key)
+
+    monkeypatch.setattr(engram_backup.os, "scandir", f)
+
+
+@pytest.mark.parametrize("new_last", [True, False])
+def test_c8_a_new_file_is_counted_in_skipped_new_whatever_the_listing_order(tmp_path, monkeypatch, new_last):
+    a = _mk(tmp_path, ".engram-bk-aaa.snap.db-wal", age_s=3 * DAY)
+    b = _mk(tmp_path, ".engram-bk-bbb.snap.db-wal", age_s=3 * DAY)
+    _appear_with_fixed_order(monkeypatch, tmp_path, ".engram-bk-new1.snap.db-wal", new_last)
+    rep = _reclaim(tmp_path, apply=True)
+    assert rep["candidates"] == 2 and rep["deleted"] == 2
+    assert not os.path.exists(a) and not os.path.exists(b)
+    assert os.path.exists(tmp_path / ".engram-bk-new1.snap.db-wal")
+    assert rep["skipped_new"] == 1
+
+
 def test_c8_over_the_cap_with_allow_the_total_never_exceeds_the_count(tmp_path, monkeypatch):
     for i in range(4):
         _mk(tmp_path, f".engram-bk-a{i}.snap.db-wal", age_s=3 * DAY)

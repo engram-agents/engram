@@ -1156,18 +1156,20 @@ def reclaim_orphan_backup_temps(
     def sweep(kind):
         with os.scandir(directory) as it:
             for entry in it:
-                # Never go past what the count pass counted: a hard counter of successful DELETIONS stops at
-                # ``candidates`` (a candidate that vanished between the passes frees no slot for a new
-                # file, because only a deletion spends one), and while the counted names are remembered a
-                # name the count pass did not see is left alone (it appeared between the passes) and
-                # reported in ``skipped_new``.
-                if report["deleted"] >= report["candidates"]:
-                    return
+                # Never go past what the count pass counted. While the counted names are remembered, a
+                # matching name the count pass did not see (it appeared between the passes) is left alone and
+                # reported in ``skipped_new``, wherever it falls in the directory order, so this check comes
+                # BEFORE the bound below. The bound is a hard counter of successful DELETIONS that stops at
+                # ``candidates`` (a candidate that vanished between the passes frees no slot for a new file,
+                # because only a deletion spends one). Once it is reached the scan continues without deleting,
+                # so a new name listed after the last deletion is still reported.
                 c = classify(entry)
                 if c is None or c[0] != kind:
                     continue
                 if counted is not None and entry.name not in counted:
                     report["skipped_new"] += 1
+                    continue
+                if report["deleted"] >= report["candidates"]:
                     continue
                 path = os.path.join(directory, entry.name)
                 try:
