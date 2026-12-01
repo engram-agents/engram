@@ -17,6 +17,7 @@ Checkpoint/backup layers (both written in _commit_snapshot on every nap):
   large, not line-diff friendly).
 """
 
+import contextlib
 import errno
 import functools
 import hashlib
@@ -12300,6 +12301,99 @@ def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
             "reason": None}
 
 
+# Upper bound (seconds) on waiting for the incident-index lock. Lesson
+# creation must never block indefinitely behind another process.
+_INCIDENT_LOCK_TIMEOUT_S = 2.0
+# The lock is a 0700 lock DIRECTORY next to the cache (what the shared primitive requires).
+_INCIDENT_LOCK_SUFFIX = ".lockdir"
+
+
+class IncidentIndexLockError(RuntimeError):
+    """Base for the incident-index lock failures (#4380, on the shared primitive of #3882)."""
+
+
+class IncidentIndexLockTimeout(IncidentIndexLockError):
+    """Another process held the incident-index lock past the wait budget."""
+
+
+class IncidentIndexLockUnusable(IncidentIndexLockError):
+    """The incident-index lock directory could not be opened, validated or flocked."""
+
+
+def _incident_lock_unusable(lock_path: str, exc: BaseException, stage: str) -> "IncidentIndexLockUnusable":
+    verb = "flock" if stage == "flock" else "use"
+    return IncidentIndexLockUnusable(
+        f"cannot {verb} incident-index lock directory {lock_path}: {type(exc).__name__}: {exc}"
+    )
+
+
+def _incident_lock_expired(lock_path: str, holder) -> "IncidentIndexLockTimeout":
+    return IncidentIndexLockTimeout(
+        f"incident-index lock {lock_path} held for more than {_INCIDENT_LOCK_TIMEOUT_S}s"
+    )
+
+
+@contextlib.contextmanager
+def _incident_index_lock(path: str):
+    """Hold an exclusive cross-process lock on the directory `<path>.lockdir`,
+    waiting at most _INCIDENT_LOCK_TIMEOUT_S (#4380).
+
+    A policy on the shared directory-flock primitive `_acquire_lock_dir`
+    (#3882): the 0700 lock directory, the symlink / non-directory refusal and
+    the bounded wait all live there. On timeout IncidentIndexLockTimeout is
+    raised and nothing is held; an unusable lock directory raises
+    IncidentIndexLockUnusable (never degrades to running unlocked).
+
+    Serialises the read-modify-write of the incidents cache
+    (engram_epistemic._update_incident_index) against the full rewrite in
+    _rebuild_incidents_cache, so neither loses the other's entries. Where
+    fcntl is unavailable (non-POSIX) the body runs unlocked, as
+    _with_state_lock does. The kernel drops the flock when the holder dies,
+    so a killed holder never wedges later writers."""
+    try:
+        import fcntl  # noqa: F401
+    except ImportError:
+        yield
+        return
+    fd = _acquire_lock_dir(f"{path}{_INCIDENT_LOCK_SUFFIX}", _LockPolicy(
+        wait_s=_INCIDENT_LOCK_TIMEOUT_S,
+        error_base=IncidentIndexLockError,
+        unusable=_incident_lock_unusable,
+        read_holder=lambda fd: None,
+        expired=_incident_lock_expired,
+        log_wait=None,
+        holder_payload=f"{os.getpid()} incident-index\n".encode("ascii"),
+    ))
+    try:
+        yield
+    finally:
+        _release_db_setup_lock(fd)
+
+
+def _write_json_cache_atomic(path: str, index: dict) -> None:
+    """Write `index` to `path` as JSON (indent=2) by atomic replace (#4380).
+
+    A reader (the lesson-tripwire hook) may open the cache while a rebuild is
+    running; a truncating write would let it see an empty or half-written file.
+    Serialise first, write a per-process temp file in the SAME directory with
+    the strict family (refuses symlinks and hard links, fsyncs), then
+    os.replace onto `path`: a reader sees the whole old file or the whole new
+    one. On any failure the temp file is removed, the old cache is left as it
+    was, and the exception propagates. A symlink at `path` is replaced, never
+    written through."""
+    data = json.dumps(index, indent=2).encode("utf-8")
+    tmp = f"{path}.{os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp"
+    try:
+        _regular_io.write_regular_bytes_synced(tmp, data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _rebuild_incidents_cache() -> dict:
     """Rebuild the error_incidents.json cache from the graph.
 
@@ -12310,7 +12404,10 @@ def _rebuild_incidents_cache() -> dict:
     an incremental append, and available for manual recovery if the cache
     drifts (e.g. after a backfill migration, or if the JSON was deleted).
 
-    Returns a summary dict with counts — never raises.
+    Returns a summary dict with counts. The write takes `_incident_index_lock`
+    (a policy on the shared lock-dir primitive, #3882): a lock held past its
+    budget raises IncidentIndexLockTimeout, an unusable lock directory raises
+    IncidentIndexLockUnusable, as the cache's other write errors do.
     """
     conn = _get_db()
     try:
@@ -12335,8 +12432,8 @@ def _rebuild_incidents_cache() -> dict:
             lesson_count.add(r["lesson_id"])
 
         os.makedirs(os.path.dirname(ERROR_INCIDENTS_PATH), exist_ok=True)
-        with open(ERROR_INCIDENTS_PATH, "w") as f:
-            json.dump(index, f, indent=2)
+        with _incident_index_lock(ERROR_INCIDENTS_PATH):
+            _write_json_cache_atomic(ERROR_INCIDENTS_PATH, index)
 
         return {
             "status": "rebuilt",
@@ -12390,8 +12487,7 @@ def _rebuild_cornerstone_anchors_cache() -> dict:
             cornerstone_count.add(r["cornerstone_id"])
 
         os.makedirs(os.path.dirname(CORNERSTONE_ANCHORS_PATH), exist_ok=True)
-        with open(CORNERSTONE_ANCHORS_PATH, "w") as f:
-            json.dump(index, f, indent=2)
+        _write_json_cache_atomic(CORNERSTONE_ANCHORS_PATH, index)
 
         return {
             "status": "rebuilt",
@@ -12442,9 +12538,11 @@ def _rebuild_principle_triggers() -> dict:
     DIFFERENT triggers matched in the same prompt.
 
     Migration shim: this is ADDITIVE — the legacy caches
-    (error_incidents.json, cornerstone_anchors.json) keep being written by
-    their own rebuilds and remain what the hooks read until the unified
-    check lands (design doc §2, implementation PR 2 of 3).
+    (error_incidents.json, cornerstone_anchors.json) are still written by
+    their own rebuilds, but no hook reads them on this tree: the prompt-time
+    principle check reads principle_triggers.json (this file). It is written
+    by atomic replace (_write_json_cache_atomic), so a concurrent reader sees
+    the whole old registry or the whole new one.
 
     Idempotent full rewrite; returns a summary dict; never raises past the
     connection (callers wrap best-effort).
@@ -12510,11 +12608,12 @@ def _rebuild_principle_triggers() -> dict:
                 by_kind[k] = by_kind.get(k, 0) + 1
 
         os.makedirs(os.path.dirname(PRINCIPLE_TRIGGERS_PATH), exist_ok=True)
-        # Non-blocking, regular-file-only write (#3628): reached from
-        # server._ensure_schema_bootstrap, so a FIFO here must raise OSError
-        # (callers catch Exception), never hang startup.
-        with _regular_io.open_regular_text_write(PRINCIPLE_TRIGGERS_PATH) as f:
-            json.dump(index, f, indent=2)
+        # Atomic replace (#4380). Reached from server._ensure_schema_bootstrap
+        # (#3628: startup must never hang): the temp file is a fresh regular
+        # file opened through the strict family, and the cache path itself is
+        # never opened, only replaced, so a FIFO or symlink planted there is
+        # swapped out rather than written through or blocked on.
+        _write_json_cache_atomic(PRINCIPLE_TRIGGERS_PATH, index)
 
         return {
             "status": "rebuilt",

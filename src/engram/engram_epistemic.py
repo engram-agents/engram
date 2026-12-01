@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import sys
 
 import engram_core as core
 
@@ -180,27 +181,40 @@ def _update_incident_index(lesson_id: str, lesson_claim: str,
 
     The hook reads this index during engram_surface to check if any matched
     node is an error incident, and if so, surfaces the lesson's nudge.
+
+    Takes core._incident_index_lock (a policy on the shared lock-dir
+    primitive, #3882). Never raises: IncidentIndexLockTimeout / Unusable and
+    every other error become one stderr line naming the lesson id.
     """
     import os
     try:
+        path = core.ERROR_INCIDENTS_PATH
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # Read-modify-write under the cross-process lock shared with the
+        # rebuild, then an atomic replace (#4380): no lost update, no partial
+        # file for the surface-hook reader.
+        with core._incident_index_lock(path):
+            try:
+                with open(path, "r") as f:
+                    index = json.load(f)
+            except (FileNotFoundError, json.JSONDecodeError):
+                index = {}
+
+            for iid in incident_ids:
+                index[iid] = {
+                    "lesson_id": lesson_id,
+                    "lesson_claim": lesson_claim,
+                    "scaffolding_nudge": scaffolding_nudge,
+                }
+
+            core._write_json_cache_atomic(path, index)
+    except Exception as e:
+        # Best-effort; never block lesson creation, but not silent either.
         try:
-            with open(core.ERROR_INCIDENTS_PATH, "r") as f:
-                index = json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            index = {}
-
-        for iid in incident_ids:
-            index[iid] = {
-                "lesson_id": lesson_id,
-                "lesson_claim": lesson_claim,
-                "scaffolding_nudge": scaffolding_nudge,
-            }
-
-        os.makedirs(os.path.dirname(core.ERROR_INCIDENTS_PATH), exist_ok=True)
-        with open(core.ERROR_INCIDENTS_PATH, "w") as f:
-            json.dump(index, f, indent=2)
-    except Exception:
-        pass  # Best-effort; never block lesson creation
+            print(f"[engram] incident-index update skipped for {lesson_id}: "
+                  f"{type(e).__name__}: {e}", file=sys.stderr)
+        except Exception:
+            pass
     try:
         core._rebuild_principle_triggers()  # unified registry (#1698 slice 1)
     except Exception:
