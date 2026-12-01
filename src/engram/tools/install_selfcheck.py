@@ -236,8 +236,7 @@ import sys
 
 plugin_root = os.path.realpath(sys.argv[1])
 expected = os.path.realpath(os.path.join(plugin_root, "engram_backup.py"))
-if plugin_root not in sys.path:
-    sys.path.insert(0, plugin_root)
+sys.path.insert(0, plugin_root)
 spec = importlib.util.find_spec("engram_backup")
 origin = getattr(spec, "origin", None) if spec is not None else None
 actual = os.path.realpath(origin) if origin else "<none>"
@@ -249,7 +248,8 @@ if actual != expected:
     }
 else:
     import engram_backup
-    imported = os.path.realpath(getattr(engram_backup, "__file__", ""))
+    imported_file = getattr(engram_backup, "__file__", None)
+    imported = os.path.realpath(imported_file) if imported_file else "<none>"
     if imported != expected:
         report = {
             "available": False,
@@ -257,8 +257,10 @@ else:
             "module_path": imported or "<none>",
         }
     else:
-        report = dict(engram_backup.probe_sql_backup_capability())
-        report["module_path"] = imported
+        report = engram_backup.probe_sql_backup_capability()
+        if isinstance(report, dict):
+            report = dict(report)
+            report["module_path"] = imported
 print(json.dumps(report))
 """
 

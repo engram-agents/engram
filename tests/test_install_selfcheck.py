@@ -194,19 +194,21 @@ class Seat:
         self.set_claude(marketplaces=[{"name": "engram-local", "source": "directory"}],
                         plugins=[{"id": "engram@engram-local", "enabled": True}])
 
-    def install_venv_python(self, *, stubs, include_cwd=False):
+    def install_venv_python(self, *, stubs, include_cwd=False, pre_paths=()):
         """The fake venv can model a caller-CWD import surface when a cell needs it."""
         shim = self.tmp / "venv-shim.py"
         shim.write_text(
             "import sys\n"
             f"MODS = {str(self.fakemods) if stubs else ''!r}\n"
             f"INCLUDE_CWD = {include_cwd!r}\n"
+            f"PRE_PATHS = {tuple(map(str, pre_paths))!r}\n"
             "args = sys.argv[1:]\n"
             "assert args and args[0] == '-c', args\n"
             "if MODS:\n"
             "    sys.path.insert(0, MODS)\n"
             "if INCLUDE_CWD:\n"
             "    import os; sys.path.insert(0, os.getcwd())\n"
+            "sys.path.extend(PRE_PATHS)\n"
             "sys.argv = ['-c'] + args[2:]\n"
             "exec(compile(args[1], '<string>', 'exec'), {'__name__': '__main__'})\n")
         _exe(self.venv_py, f'#!/usr/bin/env bash\nexec "{sys.executable}" -I -S "{shim}" "$@"\n')
@@ -394,6 +396,18 @@ def test_sql_backup_uses_installed_runtime_not_caller_cwd_available_decoy(seat):
     assert "module_path=" + str(seat.plugin / "engram_backup.py") in line
 
 
+def test_sql_backup_installed_root_already_later_still_precedes_caller_cwd(seat):
+    """A pre-existing later plugin path must still be moved ahead of the caller."""
+    caller = seat.tmp / "caller"
+    caller.mkdir()
+    seat.install_venv_python(stubs=True, include_cwd=True, pre_paths=(seat.plugin,))
+    (caller / "engram_backup.py").write_text(_backup_module(True))
+    (seat.plugin / "engram_backup.py").write_text(_backup_module(False))
+    line = _line_for(seat.run(_cwd=caller), "sql-backup")
+    assert line.startswith("FAIL sql-backup:") and "installed unavailable" in line
+    assert "module_path=" + str(seat.plugin / "engram_backup.py") in line
+
+
 def test_sql_backup_uses_installed_runtime_not_caller_cwd_unavailable_decoy(seat):
     """An unavailable caller-CWD decoy must not override the installed runtime."""
     caller = seat.tmp / "caller"
@@ -432,6 +446,15 @@ def test_sql_backup_fails_when_the_installed_backup_runtime_is_missing(seat):
     (seat.plugin / "engram_backup.py").unlink()
     line = _line_for(seat.run(), "sql-backup")
     assert line.startswith("FAIL sql-backup:") and "origin mismatch" in line
+
+
+def test_sql_backup_rejects_non_object_probe_result_without_coercion(seat):
+    (seat.plugin / "engram_backup.py").write_text(
+        "def probe_sql_backup_capability():\n"
+        "    return [('available', True)]\n"
+    )
+    line = _line_for(seat.run(), "sql-backup")
+    assert line.startswith("FAIL sql-backup:") and "returned JSON that is not an object" in line
 
 
 def test_sql_backup_fails_when_the_probe_prints_non_json(seat):
