@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -109,8 +110,16 @@ def env(tmp_path):
     return Env(tmp_path)
 
 
+def armed(env, tid="tu1", task="tk1", cmd=SUP_CMD):
+    """Append an arm and run the ARMING turn's Stop, which must not run the check (round 3)."""
+    before = len(env.runs())
+    env.append(_arm(tid, task, cmd))
+    cp = env.stop()
+    assert cp.stdout.strip() == "" and len(env.runs()) == before
+
+
 def test_a_armed_check_passes_no_block(env):
-    env.append(_arm("tu1", "tk1"))
+    armed(env)
     env.out, env.exit = "CHECK PASS 0/4 failed\n", 0
     cp = env.stop()
     assert env.blocked(cp) is None and cp.stdout.strip() == ""
@@ -118,7 +127,7 @@ def test_a_armed_check_passes_no_block(env):
 
 
 def test_b_armed_check_fails_blocks_with_line_and_rearm_step(env):
-    env.append(_arm("tu1", "tk1"))
+    armed(env)
     env.out, env.exit = FAIL_OUT, 1
     reason = env.blocked(env.stop())
     assert reason is not None
@@ -130,7 +139,7 @@ def test_b_armed_check_fails_blocks_with_line_and_rearm_step(env):
 
 
 def test_b2_quoted_lines_are_bounded(env):
-    env.append(_arm("tu1", "tk1"))
+    armed(env)
     env.out, env.exit = ("x FAIL " + "y" * 5000 + "\n") * 10, 1
     reason = env.blocked(env.stop())
     assert reason is not None and len(reason) < 3000
@@ -145,7 +154,7 @@ def test_c_taskstop_of_the_arm_means_no_check(env):
 
 
 def test_c2_taskstop_in_a_later_delta_is_remembered(env):
-    env.append(_arm("tu1", "tk1"))
+    armed(env)
     env.out, env.exit = "CHECK PASS\n", 0
     env.stop()
     assert env.runs() == ["--check"]
@@ -162,16 +171,116 @@ def test_d_no_arm_no_check(env):
     assert env.runs() == []
 
 
-def test_e_block_once_per_arm_then_new_arm_blocks_again(env):
-    env.append(_arm("tu1", "tk1"))
+def test_e_repeated_fails_stay_silent_then_new_arm_blocks_again(env):
+    armed(env)
     env.out, env.exit = FAIL_OUT, 1
     assert env.blocked(env.stop()) is not None
+    assert env.blocked(env.stop()) is None  # FAIL after FAIL: silent (checks still run)
     assert env.blocked(env.stop()) is None
-    assert env.blocked(env.stop()) is None
-    assert len(env.runs()) == 1  # quiet turns do not even run the check
-    env.append(_arm("tu9", "tk9"))
+    assert len(env.runs()) == 3
+    armed(env, "tu9", "tk9")  # a new arm resets last_check; its arming turn does not check
     assert env.blocked(env.stop()) is not None
-    assert len(env.runs()) == 2
+    assert len(env.runs()) == 4
+
+
+def test_s_fail_fail_pass_fail_blocks_on_each_transition(env):
+    armed(env)
+    env.out, env.exit = FAIL_OUT, 1
+    assert env.blocked(env.stop()) is not None   # first failure
+    assert env.blocked(env.stop()) is None       # FAIL after FAIL
+    env.out, env.exit = "CHECK PASS\n", 0
+    assert env.blocked(env.stop()) is None       # PASS clears
+    env.out, env.exit = FAIL_OUT, 1
+    assert env.blocked(env.stop()) is not None   # pass -> fail blocks again
+    assert env.blocked(env.stop()) is None
+
+
+def test_s2_unverified_counts_as_a_failure_for_the_rule(env):
+    armed(env)
+    env.stub.unlink()
+    assert env.blocked(env.stop()) is not None   # unverified: block
+    assert env.blocked(env.stop()) is None       # unverified again: silent
+    env.stub.write_text(STUB)
+    env.out, env.exit = FAIL_OUT, 1
+    assert env.blocked(env.stop()) is None       # unverified -> fail: still no PASS between
+
+
+def test_t_arm_in_this_delta_is_not_checked_until_the_next_run(env):
+    env.append(_arm("tu1", "tk1"))
+    env.out, env.exit = FAIL_OUT, 1
+    cp = env.stop()
+    assert cp.stdout.strip() == "" and env.runs() == []
+    assert env.blocked(env.stop()) is not None
+    assert env.runs() == ["--check"]
+
+
+def test_u_the_check_gets_the_armed_pidfile_and_status_file(env):
+    cmd = 'UMWELT_BELL_QUIET_ARM=1 python3 "/x/tools/monitor-supervisor.py" --pidfile /x/p --status-file=/x/s'
+    armed(env, cmd=cmd)
+    env.stop()
+    assert env.runs() == ["--check --pidfile /x/p --status-file /x/s"]
+
+
+def test_u2_equals_form_pidfile_and_quoted_path(env):
+    cmd = "python3 /x/tools/monitor-supervisor.py --pidfile='/x/with space/p'"
+    armed(env, cmd=cmd)
+    env.stop()
+    assert env.runs() == ["--check --pidfile /x/with space/p"]
+
+
+def test_u3_default_arm_passes_no_extra_flags(env):
+    armed(env)
+    env.stop()
+    assert env.runs() == ["--check"]
+
+
+def test_v_a_session_with_no_arm_writes_no_state_file(env):
+    env.append([_use("tu1", "Bash", {"command": "ls"}), _res("tu1", "ok")])
+    env.stop()
+    env.stop()
+    assert list(env.home.glob(".supervisor-liveness-*")) == []
+    armed(env)
+    assert (env.home / ".supervisor-liveness-sess-1.json").is_file()
+
+
+def test_w_old_state_files_are_pruned_on_a_writing_run(env):
+    old = env.home / ".supervisor-liveness-old.json"
+    recent = env.home / ".supervisor-liveness-recent.json"
+    other = env.home / "unrelated.json"
+    for f in (old, recent, other):
+        f.write_text("{}")
+    now = time.time()
+    os.utime(old, (now - 8 * 86400, now - 8 * 86400))
+    os.utime(other, (now - 8 * 86400, now - 8 * 86400))
+    os.utime(recent, (now - 86400, now - 86400))
+    # A non-writing run (no arm) prunes nothing.
+    env.append([_use("tu0", "Bash", {"command": "ls"})])
+    env.stop()
+    assert old.exists()
+    armed(env)
+    assert not old.exists()
+    assert recent.exists() and other.exists()
+    assert (env.home / ".supervisor-liveness-sess-1.json").exists()
+
+
+def test_w2_the_current_sessions_old_state_is_never_pruned(env):
+    armed(env)
+    cur = env.home / ".supervisor-liveness-sess-1.json"
+    os.utime(cur, (time.time() - 30 * 86400,) * 2)
+    env.append([_use("tu5", "Bash", {"command": "ls"})])
+    env.stop()
+    assert cur.exists()
+
+
+def test_x_the_state_file_name_is_in_the_canonical_ignore_list():
+    import fnmatch
+    sys.path.insert(0, str(REPO / "src" / "engram"))
+    try:
+        import engram_core
+    finally:
+        sys.path.remove(str(REPO / "src" / "engram"))
+    name = ".supervisor-liveness-sess-1.json"
+    assert any(fnmatch.fnmatch(name, p) for p in engram_core.ENGRAM_GITIGNORE_PATTERNS)
 
 
 def test_f_check_invocations_are_not_arms(env):
@@ -182,12 +291,13 @@ def test_f_check_invocations_are_not_arms(env):
     ])
     env.exit = 1
     assert env.stop().stdout.strip() == ""
+    assert env.stop().stdout.strip() == ""
     assert env.runs() == []
 
 
 @pytest.mark.parametrize("mode", ["timeout", "missing"])
 def test_g_check_cannot_run_blocks_could_not_verify(env, mode):
-    env.append(_arm("tu1", "tk1"))
+    armed(env)
     if mode == "timeout":
         env.sleep = "30"
     else:
@@ -198,9 +308,7 @@ def test_g_check_cannot_run_blocks_could_not_verify(env, mode):
 
 
 def test_h_second_stop_reads_only_new_bytes(env):
-    env.append(_arm("tu1", "tk1"))
-    env.out, env.exit = "CHECK PASS\n", 0
-    env.stop()
+    armed(env)
     size = env.transcript.stat().st_size
     # Destroy the already-scanned region (same length). A re-scan would find no arm.
     env.transcript.write_bytes(b"#" * size)
@@ -208,7 +316,7 @@ def test_h_second_stop_reads_only_new_bytes(env):
     env.exit, env.out = 1, FAIL_OUT
     reason = env.blocked(env.stop())
     assert reason is not None  # the arm was remembered from state
-    assert len(env.runs()) == 2
+    assert len(env.runs()) == 1
 
 
 def test_i_stop_hook_active_is_silent(env):
@@ -220,6 +328,7 @@ def test_i_stop_hook_active_is_silent(env):
 
 def test_j_taskstop_of_a_different_task_does_not_stop_the_arm(env):
     env.append(_arm("tu1", "tk1") + _stop("tu2", "other"))
+    env.stop()  # arming turn
     env.out, env.exit = FAIL_OUT, 1
     assert env.blocked(env.stop()) is not None
     assert len(env.runs()) == 1
@@ -228,12 +337,11 @@ def test_j_taskstop_of_a_different_task_does_not_stop_the_arm(env):
 def test_k_result_in_a_later_delta_still_gets_its_task_id(env):
     """The tool_use can land in one delta and its result in the next."""
     env.append(_arm("tu1", "tk1")[:1])
-    env.out, env.exit = "CHECK PASS\n", 0
-    env.stop()
+    env.out, env.exit = FAIL_OUT, 1
+    env.stop()  # arming turn: no check
     env.append(_arm("tu1", "tk1")[1:] + _stop("tu2", "tk1"))
-    env.exit = 1
     assert env.stop().stdout.strip() == ""
-    assert len(env.runs()) == 1  # only the first (arm seen, task id unknown) turn checked
+    assert env.runs() == []  # the task id arrived late, so the TaskStop still matched
 
 
 def test_l_bad_payload_never_blocks(env):
@@ -306,7 +414,7 @@ def test_k_first_run_on_big_transcript_is_bounded_and_finds_a_late_arm(tmp_path,
     assert os.path.getsize(sc.path) > 3 * sc.limit
     sc.run()
     assert sc.requested and max(sc.requested) <= sc.limit
-    assert sc.state["arm"] == {"tool_use_id": "tuA", "task_id": "tkA"}
+    assert sc.state["arm"] == {"tool_use_id": "tuA", "task_id": "tkA", "args": []}
     assert sc.state["byte_offset"] == os.path.getsize(sc.path)
 
 
@@ -318,7 +426,7 @@ def test_l_arm_before_the_tail_is_not_seen_but_a_later_arm_is(tmp_path, monkeypa
     assert sc.state["arm"] is None  # documented trade: no check until the next arm
     _write(sc.path, _arm("tuNew", "tkNew"))
     sc.run()
-    assert sc.state["arm"] == {"tool_use_id": "tuNew", "task_id": "tkNew"}
+    assert sc.state["arm"] == {"tool_use_id": "tuNew", "task_id": "tkNew", "args": []}
 
 
 def test_m_partial_record_at_the_scan_start_is_skipped(tmp_path, monkeypatch):
@@ -350,5 +458,5 @@ def test_n_oversized_later_delta_is_bounded_and_keeps_the_held_arm(tmp_path, mon
     _write(sc.path, _filler(100))  # delta far above the limit
     sc.run()
     assert sc.requested and max(sc.requested) <= sc.limit
-    assert sc.state["arm"] == {"tool_use_id": "tuA", "task_id": "tkA"}
+    assert sc.state["arm"] == {"tool_use_id": "tuA", "task_id": "tkA", "args": []}
     assert sc.state["byte_offset"] == os.path.getsize(sc.path)

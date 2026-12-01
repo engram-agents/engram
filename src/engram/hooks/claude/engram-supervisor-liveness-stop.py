@@ -18,18 +18,34 @@ What it does:
      names the task. A `TaskStop` whose `input.task_id` equals the current
      arm's task id is a DELIBERATE stop (e.g. sleep's teardown). A `--check`
      run, in Bash or in a Monitor, is never an arm.
-  3. Gate: run the check only when there is a current arm, it is not stopped,
-     and this arm has not already been blocked on. Seats that never arm the
-     supervisor are untouched (exit 0, silent).
-  4. Check: `monitor-supervisor.py --check` with the seat's defaults, as a
-     subprocess with a 3 s timeout (the hook's own budget is 5 s). Exit 0 is
-     PASS: silent.
-  5. On FAIL (nonzero exit, timeout, script not found, OSError): emit
-     `{"decision": "block", "reason": ...}` -- the shape engram-loop-arm-stop-
-     hook.py uses -- and record blocked_for_arm so the same arm never blocks
-     twice. A check that could not run says "could not verify": never silent.
-     A NEW arm (re-arm) replaces the current one and clears `stopped` and
-     `blocked_for_arm`.
+  3. Gate: run the check only when there is a current arm and it is not stopped.
+     An arm whose tool_use appeared in THIS run's delta is recorded but NOT
+     checked this Stop: the Monitor was only just started and its children may
+     not be up yet, so the next Stop does the first check. Seats that never arm
+     the supervisor are untouched: with no arm held and none in the delta the
+     hook exits without writing any file (the next run rescans the bounded
+     tail, which is cheap).
+  4. Check: `monitor-supervisor.py --check` as a subprocess with a 3 s timeout
+     (the hook's own budget is 5 s). It checks WHAT WAS ARMED: a `--pidfile P`
+     or `--status-file S` on the arm command (`--x v` or `--x=v`, parsed with
+     shlex, env-var prefixes tolerated) is passed to `--check` too and kept in
+     the arm state; otherwise the supervisor's defaults apply. Exit 0 is PASS.
+  5. Block on TRANSITIONS: each check's result is recorded as `last_check`
+     ("pass" / "fail" / "unverified"). A FAIL (nonzero exit, timeout, script
+     not found, OSError) blocks only when the previous recorded result for this
+     arm was not a failure, i.e. a first failure or a failure after a PASS;
+     "unverified" counts as a failure for this rule. Repeated failures with no
+     PASS between stay silent, and a PASS clears the state so a later real
+     death blocks again. Output is `{"decision": "block", "reason": ...}` (the
+     shape engram-loop-arm-stop-hook.py uses); a check that could not run says
+     "could not verify": never silent. A NEW arm (re-arm) replaces the current
+     one and resets `stopped` and `last_check`.
+  6. State files `.supervisor-liveness-<session>.json` are listed in
+     engram_core.ENGRAM_GITIGNORE_PATTERNS (never committed by the data-dir
+     auto-commit). A run that writes state also deletes such files in the same
+     directory older than STATE_MAX_AGE_SECONDS (7 days), never the current
+     session's, regular files only (os.unlink, no symlink follow), errors
+     ignored.
 
 Bounded scans: the hook's harness timeout is 5 s, and a first scan from byte 0
 of a long transcript (hundreds of MB) overruns it, is killed before it saves its
@@ -52,11 +68,15 @@ means no block rather than a block repeated every turn. A hook crash must never
 block a turn.
 """
 
+import fnmatch
 import json
 import os
 import re
+import shlex
+import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 _this_dir = str(Path(__file__).resolve().parent)
@@ -76,6 +96,9 @@ except Exception as _exc:  # noqa: BLE001 -- a hook that cannot import its libs 
     sys.exit(0)
 
 CHECK_TIMEOUT_SECONDS = 3.0
+STATE_MAX_AGE_SECONDS = 7 * 24 * 3600  # per-session state files older than this are pruned
+_STATE_GLOB = ".supervisor-liveness-*.json"
+_ARM_PATH_FLAGS = ("--pidfile", "--status-file")
 FIRST_SCAN_BYTES = 16 * 1024 * 1024  # upper bound on the transcript bytes read in one run
 _MAX_QUOTED_LINES = 3
 _MAX_LINE_CHARS = 200
@@ -113,9 +136,9 @@ def _fresh_state() -> dict:
     return {
         "transcript_path": None,
         "byte_offset": 0,
-        "arm": None,  # {"tool_use_id": str, "task_id": str | None}
+        "arm": None,  # {"tool_use_id": str, "task_id": str | None, "args": [str, ...]}
         "stopped": False,
-        "blocked_for_arm": None,
+        "last_check": None,  # "pass" | "fail" | "unverified" | None (no check yet for this arm)
     }
 
 
@@ -144,15 +167,45 @@ def _load_state(path: str) -> dict:
     arm = raw.get("arm")
     if isinstance(arm, dict) and isinstance(arm.get("tool_use_id"), str):
         tid = arm.get("task_id")
-        state["arm"] = {"tool_use_id": arm["tool_use_id"], "task_id": tid if isinstance(tid, str) else None}
+        args = arm.get("args")
+        args = [a for a in args if isinstance(a, str)] if isinstance(args, list) else []
+        state["arm"] = {
+            "tool_use_id": arm["tool_use_id"],
+            "task_id": tid if isinstance(tid, str) else None,
+            "args": args,
+        }
     state["stopped"] = raw.get("stopped") is True
-    bl = raw.get("blocked_for_arm")
-    state["blocked_for_arm"] = bl if isinstance(bl, str) else None
+    lc = raw.get("last_check")
+    state["last_check"] = lc if lc in ("pass", "fail", "unverified") else None
     return state
 
 
 def _is_arm_command(command) -> bool:
     return isinstance(command, str) and _SUPERVISOR_NAME in command and "--check" not in command
+
+
+def _armed_path_args(command) -> list[str]:
+    """`--pidfile`/`--status-file` flags of an arm command, normalised to
+    ["--flag", value, ...] in the order found. shlex handles quoting and leaves
+    env-var prefixes as plain tokens; unparseable input yields []."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return []
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        for flag in _ARM_PATH_FLAGS:
+            if tok == flag and i + 1 < len(tokens):
+                out += [flag, tokens[i + 1]]
+                i += 1
+                break
+            if tok.startswith(flag + "=") and len(tok) > len(flag) + 1:
+                out += [flag, tok[len(flag) + 1:]]
+                break
+        i += 1
+    return out
 
 
 def _tool_result_text(block: dict) -> str:
@@ -163,8 +216,10 @@ def _tool_result_text(block: dict) -> str:
     return "\n".join(parts)
 
 
-def _apply_records(state: dict, records: list[dict]) -> None:
-    """Fold transcript records, in order, into `state` (arm / stopped / blocked)."""
+def _apply_records(state: dict, records: list[dict]) -> bool:
+    """Fold transcript records, in order, into `state` (arm / stopped / last_check).
+    Returns True when a NEW arm appeared in these records."""
+    new_arm = False
     for rec in records:
         msg = rec.get("message")
         if not isinstance(msg, dict):
@@ -179,9 +234,14 @@ def _apply_records(state: dict, records: list[dict]) -> None:
                 if name == "Monitor" and _is_arm_command(inp.get("command")) and isinstance(tid, str):
                     arm = state["arm"]
                     if arm is None or arm["tool_use_id"] != tid:
-                        state["arm"] = {"tool_use_id": tid, "task_id": None}
+                        state["arm"] = {
+                            "tool_use_id": tid,
+                            "task_id": None,
+                            "args": _armed_path_args(inp.get("command")),
+                        }
                         state["stopped"] = False
-                        state["blocked_for_arm"] = None
+                        state["last_check"] = None
+                        new_arm = True
                 elif name == "TaskStop":
                     arm = state["arm"]
                     task = inp.get("task_id")
@@ -193,6 +253,7 @@ def _apply_records(state: dict, records: list[dict]) -> None:
                     m = _ARM_TASK_ID_RE.search(_tool_result_text(block))
                     if m:
                         arm["task_id"] = m.group(1)
+    return new_arm
 
 
 def _read_new_records(state: dict, transcript_path: str) -> list[dict]:
@@ -234,7 +295,7 @@ def _read_new_records(state: dict, transcript_path: str) -> list[dict]:
     return records
 
 
-def _run_check() -> tuple[bool, str, str]:
+def _run_check(extra_args: list[str]) -> tuple[bool, str, str]:
     """(passed, kind, detail). kind is "fail" (the check ran and failed) or
     "unverified" (it could not run); detail is the quoted failing line(s)."""
     script = _supervisor_script()
@@ -242,7 +303,7 @@ def _run_check() -> tuple[bool, str, str]:
         return False, "unverified", "monitor-supervisor.py was not found next to this hook"
     try:
         cp = subprocess.run(
-            [sys.executable, script, "--check"],
+            [sys.executable, script, "--check", *extra_args],
             capture_output=True,
             text=True,
             timeout=CHECK_TIMEOUT_SECONDS,
@@ -267,7 +328,7 @@ def _run_check() -> tuple[bool, str, str]:
 _REARM_STEP = (
     "Re-arm the same Monitor command now (prefix UMWELT_BELL_QUIET_ARM=1 on an expiry re-arm), "
     "then run `monitor-supervisor.py --check` and see CHECK PASS. If you chose not to re-arm, "
-    "say so and carry on; this hook will not block again for this arm."
+    "say so and carry on; this hook stays quiet until the check passes once and then fails again."
 )
 
 
@@ -281,6 +342,25 @@ def _reason(kind: str, detail: str) -> str:
         "The monitor-supervisor this session armed is not running (its `--check` failed):\n%s\n%s"
         % (detail, _REARM_STEP)
     )
+
+
+def _prune_old_state(home: Path, current: str) -> None:
+    """Delete other sessions' state files older than STATE_MAX_AGE_SECONDS.
+    Regular files only (lstat, so a symlink is never followed or removed);
+    every failure is ignored."""
+    try:
+        cutoff = time.time() - STATE_MAX_AGE_SECONDS
+        for entry in os.scandir(str(home)):
+            try:
+                if entry.path == current or not fnmatch.fnmatchcase(entry.name, _STATE_GLOB):
+                    continue
+                st = os.lstat(entry.path)
+                if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                    os.unlink(entry.path)
+            except OSError:
+                continue
+    except OSError:
+        return
 
 
 def main() -> None:
@@ -298,19 +378,22 @@ def main() -> None:
         home = engram_home_or_exit()
         state_file = _state_path(home, session_id)
         state = _load_state(state_file)
-        _apply_records(state, _read_new_records(state, transcript))
+        new_arm = _apply_records(state, _read_new_records(state, transcript))
 
         arm = state["arm"]
-        run = arm is not None and not state["stopped"] and state["blocked_for_arm"] != arm["tool_use_id"]
+        if arm is None:
+            return  # an unarmed seat: write nothing
         message = None
-        if run:
-            passed, kind, detail = _run_check()
-            if not passed:
-                state["blocked_for_arm"] = arm["tool_use_id"]
+        if not state["stopped"] and not new_arm:
+            passed, kind, detail = _run_check(arm["args"])
+            prev = state["last_check"]
+            state["last_check"] = "pass" if passed else kind
+            if not passed and prev not in ("fail", "unverified"):
                 message = _reason(kind, detail)
         # Save BEFORE emitting: if this write fails the exception below means no block,
         # never a block repeated every turn.
         atomic_write_json(state_file, state, encoding="utf-8")
+        _prune_old_state(home, state_file)
         if message is not None:
             print(json.dumps({"decision": "block", "reason": message}))
     except Exception as exc:  # noqa: BLE001 -- a hook crash must never block a turn
