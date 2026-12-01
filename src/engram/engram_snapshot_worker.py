@@ -430,10 +430,11 @@ def next_seq() -> int:
     ``_seq_counter`` is only a cache of the answer.
 
     Raises if the lock file cannot be opened (engram_regular_io.NotRegularFile for a symlink or
-    FIFO, or an OSError) or last-seq cannot be written. There is no fallback here: the caller,
-    ``_commit_snapshot_async``, does not catch it (its try/finally only releases the read-mark), so
-    the exception propagates out of the checkpoint tool and the nap fails loudly. No backup is
-    taken and no job is enqueued."""
+    FIFO, or an OSError) or last-seq cannot be written. There is no fallback here: the exception
+    propagates to the caller. ``_commit_snapshot_async`` catches it (and only it), logs one CRITICAL
+    line to stderr, releases the read-mark and returns None, so ``_commit_snapshot`` takes the
+    synchronous commit instead and the checkpoint still succeeds. No async snapshot is taken and no
+    job is enqueued."""
     global _seq_counter
     import engram_regular_io  # lazy
     with _queue_locked():

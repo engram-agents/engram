@@ -204,8 +204,9 @@ def test_5b_rollback_failure_text_is_appended_and_never_raises(env, case, fn):
 
 
 def test_6_async_capture_raises_still_releases_read_mark(env):
-    """An exception from next_seq()/write_durable_snapshot() must not strand the
-    read transaction, and must still propagate (release is added, nothing else)."""
+    """An exception from write_durable_snapshot() must not strand the read
+    transaction, and must still propagate (release is added, nothing else). A
+    next_seq() failure is different: see test_7 (#4970)."""
     server, conn, tmp = env
     core = server.core
     import engram_snapshot_worker as sw
@@ -213,15 +214,41 @@ def test_6_async_capture_raises_still_releases_read_mark(env):
     with mock.patch.object(sw, "_data_dir", lambda: tmp), \
          mock.patch.object(sw, "start_worker"), \
          mock.patch.object(sw, "enqueue_job"), \
-         mock.patch.object(sw, "next_seq",
-                           side_effect=RuntimeError("synthetic next_seq failure")), \
+         mock.patch.object(sw, "write_durable_snapshot",
+                           side_effect=RuntimeError("synthetic capture failure")), \
          mock.patch.object(core, "_maybe_run_daily_git_gc",
                            return_value={"skipped": True}):
-        with pytest.raises(RuntimeError, match="synthetic next_seq failure"):
+        with pytest.raises(RuntimeError, match="synthetic capture failure"):
             core._commit_snapshot_async(w, "t", "test", True)
     assert "BEGIN DEFERRED" in w.executed
     assert "COMMIT" in w.executed, "release COMMIT must be issued when the capture raises"
     assert not w.in_transaction
+
+
+def test_7_next_seq_failure_falls_back_to_sync_and_logs_critical(env, capsys):
+    """#4970: next_seq() can now raise (lock file refused, last-seq unwritable). That must
+    not fail the checkpoint: _commit_snapshot logs one CRITICAL stderr line, releases the
+    read-mark and takes the sync commit, as for any other async-path failure."""
+    server, conn, tmp = env
+    core = server.core
+    import engram_snapshot_worker as sw
+    w = RecordingConn(conn)
+    sync_result = {"git_committed": True, "sentinel": "sync"}
+    with mock.patch.object(sw, "_data_dir", lambda: tmp), \
+         mock.patch.object(sw, "start_worker"), \
+         mock.patch.object(sw, "enqueue_job") as enq, \
+         mock.patch.object(sw, "next_seq",
+                           side_effect=OSError("synthetic lock refused")), \
+         mock.patch.object(core, "_commit_snapshot_sync",
+                           return_value=sync_result) as sync:
+        result = core._commit_snapshot(w, "t", "test", skip_checkpoint=True)
+    assert result["sentinel"] == "sync"
+    sync.assert_called_once()
+    enq.assert_not_called()
+    err = capsys.readouterr().err
+    crit = [ln for ln in err.splitlines() if "CRITICAL" in ln]
+    assert len(crit) == 1 and "synthetic lock refused" in crit[0], err
+    assert "COMMIT" in w.executed and not w.in_transaction
 
 
 def _git_variant(**overrides):

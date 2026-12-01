@@ -10775,15 +10775,32 @@ def _commit_snapshot_async(
     # 2. Per-turn durable binary snapshot (R1/R2) under the read-mark.
     #    3a. Release the read-mark before the RESTART checkpoint (RESTART needs all
     #    WAL readers gone). try/finally so an exception from next_seq() /
-    #    write_durable_snapshot() cannot strand the read transaction; it still
-    #    propagates unchanged.
+    #    write_durable_snapshot() cannot strand the read transaction; an exception
+    #    from write_durable_snapshot() still propagates unchanged.
+    #    #4970: next_seq() can raise (queue lock file refused, last-seq unwritable).
+    #    That alone must not fail the checkpoint: log it and return None so the caller
+    #    takes the sync commit (which never touches the queue or the seq handout).
+    seq = None
+    capture = None
     try:
-        seq = _sw.next_seq()
-        capture = _sw.write_durable_snapshot(conn, turn, seq)
+        try:
+            seq = _sw.next_seq()
+        except Exception as e:
+            print(
+                f"[engram snapshot] CRITICAL: next_seq failed ({type(e).__name__}: {e})"
+                " \u2014 async snapshot skipped, using sync commit",
+                file=sys.stderr,
+            )
+        if seq is not None:
+            capture = _sw.write_durable_snapshot(conn, turn, seq)
     finally:
         _read_mark_release_error = _release_read_mark(
             conn, _held_read_txn, "_commit_snapshot_async"
         )
+
+    # next_seq() failed (logged above): fall back to sync, durability preserved.
+    if seq is None:
+        return None
 
     # If the sync capture failed, we have NOT secured this turn — fall back to sync
     # so durability is not silently dropped.
