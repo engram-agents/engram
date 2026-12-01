@@ -12364,7 +12364,10 @@ def _rebuild_incidents_cache() -> dict:
     an incremental append, and available for manual recovery if the cache
     drifts (e.g. after a backfill migration, or if the JSON was deleted).
 
-    Returns a summary dict with counts — never raises.
+    Returns a summary dict with counts. The write takes `_incident_index_lock`
+    (a policy on the shared lock-dir primitive, #3882): a lock held past its
+    budget raises IncidentIndexLockTimeout, an unusable lock directory raises
+    IncidentIndexLockUnusable, as the cache's other write errors do.
     """
     conn = _get_db()
     try:

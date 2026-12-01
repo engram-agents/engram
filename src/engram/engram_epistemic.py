@@ -181,6 +181,10 @@ def _update_incident_index(lesson_id: str, lesson_claim: str,
 
     The hook reads this index during engram_surface to check if any matched
     node is an error incident, and if so, surfaces the lesson's nudge.
+
+    Takes core._incident_index_lock (a policy on the shared lock-dir
+    primitive, #3882). Never raises: IncidentIndexLockTimeout / Unusable and
+    every other error become one stderr line naming the lesson id.
     """
     import os
     try:
