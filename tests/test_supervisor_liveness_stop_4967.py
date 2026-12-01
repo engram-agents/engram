@@ -107,6 +107,13 @@ class Env:
         return d["reason"]
 
 
+@pytest.fixture(autouse=True)
+def _restore_process_state(isolate_hook_loads):
+    """#2565 / #4029: cells that load the hook or engram_core in process must leave
+    `sys.path` and `sys.modules` as they found them (the repo's hook-load window)."""
+    yield
+
+
 @pytest.fixture
 def env(tmp_path):
     return Env(tmp_path)
@@ -506,3 +513,19 @@ def test_n_oversized_later_delta_is_bounded_and_keeps_the_held_arm(tmp_path, mon
     assert sc.requested and max(sc.requested) <= sc.limit
     assert sc.state["arm"] == {"tool_use_id": "tuA", "task_id": "tkA", "args": []}
     assert sc.state["byte_offset"] == os.path.getsize(sc.path)
+
+
+# --- sentinel: must stay LAST in the file; runs after every cell above ---------------------------
+
+
+def test_zz_sentinel_no_cell_left_src_engram_ahead_of_the_repo_root():
+    """Mirrors the #2565 guard: after the other cells ran in this process, `import tools`
+    must still resolve to the repo-root package (conftest keeps src/engram on sys.path,
+    behind the repo root, by design; it is the ORDER that must hold)."""
+    import importlib.util
+    mod = sys.modules.get("tools")
+    if mod is not None and getattr(mod, "__file__", None):
+        actual = os.path.dirname(os.path.abspath(mod.__file__))
+    else:
+        actual = os.path.dirname(os.path.abspath(importlib.util.find_spec("tools").origin))
+    assert actual == str(REPO / "tools")
