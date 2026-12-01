@@ -71,6 +71,7 @@ class Env:
         self.out = ""
         self.exit = 0
         self.sleep = "0"
+        self.extra_env = {}
 
     def append(self, records):
         with self.transcript.open("a") as f:
@@ -92,6 +93,7 @@ class Env:
             "STUB_EXIT": str(self.exit),
             "STUB_SLEEP": self.sleep,
         })
+        env.update(self.extra_env)
         cp = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload),
                             capture_output=True, text=True, env=env, timeout=30)
         assert cp.returncode == 0, cp.stderr
@@ -202,7 +204,51 @@ def test_s2_unverified_counts_as_a_failure_for_the_rule(env):
     assert env.blocked(env.stop()) is None       # unverified again: silent
     env.stub.write_text(STUB)
     env.out, env.exit = FAIL_OUT, 1
-    assert env.blocked(env.stop()) is None       # unverified -> fail: still no PASS between
+    assert env.blocked(env.stop()) is not None   # unverified -> fail: a different kind, blocks (round 4)
+
+
+def test_y_unverified_then_fail_blocks_fail_then_unverified_blocks(env):
+    armed(env)
+    env.stub.unlink()
+    assert env.blocked(env.stop()) is not None   # unverified
+    env.stub.write_text(STUB)
+    env.out, env.exit = FAIL_OUT, 1
+    reason = env.blocked(env.stop())
+    assert reason is not None and "not running" in reason   # unverified -> fail
+    assert env.blocked(env.stop()) is None       # fail -> fail
+    env.stub.unlink()
+    reason = env.blocked(env.stop())
+    assert reason is not None and "could not verify" in reason   # fail -> unverified
+    assert env.blocked(env.stop()) is None       # unverified -> unverified
+
+
+def test_z_armed_paths_are_expanded(env, tmp_path):
+    home = tmp_path / "fakehome"
+    home.mkdir()
+    env.extra_env = {"HOME": str(home)}
+    cmd = 'python3 /x/tools/monitor-supervisor.py --pidfile $HOME/x.pid --status-file ~/y.json'
+    armed(env, cmd=cmd)
+    env.stop()
+    assert env.runs() == ["--check --pidfile %s/x.pid --status-file %s/y.json" % (home, home)]
+
+
+def test_z2_a_stopped_arm_stops_writing_but_a_rearm_is_found(env):
+    armed(env)
+    env.append(_stop("tu2", "tk1"))
+    env.stop()  # records the stop (a write)
+    state = env.home / ".supervisor-liveness-sess-1.json"
+    before = (state.read_bytes(), state.stat().st_mtime_ns)
+    for i in range(2):
+        time.sleep(0.01)
+        env.append([_use("tb%d" % i, "Bash", {"command": "ls"}), _res("tb%d" % i, "ok")])
+        env.stop()
+        assert (state.read_bytes(), state.stat().st_mtime_ns) == before
+    assert env.runs() == []
+    env.append(_arm("tu9", "tk9"))
+    assert env.stop().stdout.strip() == "" and env.runs() == []   # re-arm seen, not checked yet
+    env.out, env.exit = FAIL_OUT, 1
+    assert env.blocked(env.stop()) is not None
+    assert env.runs() == ["--check"]
 
 
 def test_t_arm_in_this_delta_is_not_checked_until_the_next_run(env):

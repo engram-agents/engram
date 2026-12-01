@@ -31,15 +31,18 @@ What it does:
      shlex, env-var prefixes tolerated) is passed to `--check` too and kept in
      the arm state; otherwise the supervisor's defaults apply. Exit 0 is PASS.
   5. Block on TRANSITIONS: each check's result is recorded as `last_check`
-     ("pass" / "fail" / "unverified"). A FAIL (nonzero exit, timeout, script
-     not found, OSError) blocks only when the previous recorded result for this
-     arm was not a failure, i.e. a first failure or a failure after a PASS;
-     "unverified" counts as a failure for this rule. Repeated failures with no
-     PASS between stay silent, and a PASS clears the state so a later real
+     ("pass" / "fail" / "unverified"; unverified = timeout, script not found,
+     OSError). A FAIL or UNVERIFIED blocks unless the previous recorded result
+     for this arm is the SAME kind: first result, after a PASS, or a change of
+     kind (unverified -> fail, fail -> unverified) blocks; fail -> fail and
+     unverified -> unverified stay silent; a PASS clears the state so a later
      death blocks again. Output is `{"decision": "block", "reason": ...}` (the
      shape engram-loop-arm-stop-hook.py uses); a check that could not run says
      "could not verify": never silent. A NEW arm (re-arm) replaces the current
-     one and resets `stopped` and `last_check`.
+     one and resets `stopped` and `last_check`. Once the current arm is stopped
+     and no new arm appears in the delta, the hook exits without writing state
+     or pruning (like an unarmed session); a later re-arm is still found, since
+     the offset stays put and the bounded tail rescan reads it.
   6. State files `.supervisor-liveness-<session>.json` are listed in
      engram_core.ENGRAM_GITIGNORE_PATTERNS (never committed by the data-dir
      auto-commit). A run that writes state also deletes such files in the same
@@ -184,10 +187,16 @@ def _is_arm_command(command) -> bool:
     return isinstance(command, str) and _SUPERVISOR_NAME in command and "--check" not in command
 
 
+def _expand(value: str) -> str:
+    """The arm ran in a shell that expanded `$HOME` / `~`; the check runs without one."""
+    return os.path.expanduser(os.path.expandvars(value))
+
+
 def _armed_path_args(command) -> list[str]:
     """`--pidfile`/`--status-file` flags of an arm command, normalised to
     ["--flag", value, ...] in the order found. shlex handles quoting and leaves
-    env-var prefixes as plain tokens; unparseable input yields []."""
+    env-var prefixes as plain tokens; values get expanduser(expandvars()); unparseable
+    input yields []."""
     try:
         tokens = shlex.split(command)
     except ValueError:
@@ -198,11 +207,11 @@ def _armed_path_args(command) -> list[str]:
         tok = tokens[i]
         for flag in _ARM_PATH_FLAGS:
             if tok == flag and i + 1 < len(tokens):
-                out += [flag, tokens[i + 1]]
+                out += [flag, _expand(tokens[i + 1])]
                 i += 1
                 break
             if tok.startswith(flag + "=") and len(tok) > len(flag) + 1:
-                out += [flag, tok[len(flag) + 1:]]
+                out += [flag, _expand(tok[len(flag) + 1:])]
                 break
         i += 1
     return out
@@ -328,7 +337,7 @@ def _run_check(extra_args: list[str]) -> tuple[bool, str, str]:
 _REARM_STEP = (
     "Re-arm the same Monitor command now (prefix UMWELT_BELL_QUIET_ARM=1 on an expiry re-arm), "
     "then run `monitor-supervisor.py --check` and see CHECK PASS. If you chose not to re-arm, "
-    "say so and carry on; this hook stays quiet until the check passes once and then fails again."
+    "say so and carry on; this hook stays quiet while the same result repeats, and speaks again when it changes."
 )
 
 
@@ -378,17 +387,20 @@ def main() -> None:
         home = engram_home_or_exit()
         state_file = _state_path(home, session_id)
         state = _load_state(state_file)
+        stopped_before = state["stopped"]
         new_arm = _apply_records(state, _read_new_records(state, transcript))
 
         arm = state["arm"]
         if arm is None:
             return  # an unarmed seat: write nothing
+        if stopped_before and not new_arm:
+            return  # a deliberately stopped arm: write nothing (a later re-arm is still found)
         message = None
         if not state["stopped"] and not new_arm:
             passed, kind, detail = _run_check(arm["args"])
             prev = state["last_check"]
             state["last_check"] = "pass" if passed else kind
-            if not passed and prev not in ("fail", "unverified"):
+            if not passed and prev != kind:
                 message = _reason(kind, detail)
         # Save BEFORE emitting: if this write fails the exception below means no block,
         # never a block repeated every turn.
