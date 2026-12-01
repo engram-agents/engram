@@ -12264,47 +12264,70 @@ def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
 # Upper bound (seconds) on waiting for the incident-index lock. Lesson
 # creation must never block indefinitely behind another process.
 _INCIDENT_LOCK_TIMEOUT_S = 2.0
-_INCIDENT_LOCK_POLL_S = 0.02
+# The lock is a 0700 lock DIRECTORY next to the cache (what the shared primitive requires).
+_INCIDENT_LOCK_SUFFIX = ".lockdir"
+
+
+class IncidentIndexLockError(RuntimeError):
+    """Base for the incident-index lock failures (#4380, on the shared primitive of #3882)."""
+
+
+class IncidentIndexLockTimeout(IncidentIndexLockError):
+    """Another process held the incident-index lock past the wait budget."""
+
+
+class IncidentIndexLockUnusable(IncidentIndexLockError):
+    """The incident-index lock directory could not be opened, validated or flocked."""
+
+
+def _incident_lock_unusable(lock_path: str, exc: BaseException, stage: str) -> "IncidentIndexLockUnusable":
+    verb = "flock" if stage == "flock" else "use"
+    return IncidentIndexLockUnusable(
+        f"cannot {verb} incident-index lock directory {lock_path}: {type(exc).__name__}: {exc}"
+    )
+
+
+def _incident_lock_expired(lock_path: str, holder) -> "IncidentIndexLockTimeout":
+    return IncidentIndexLockTimeout(
+        f"incident-index lock {lock_path} held for more than {_INCIDENT_LOCK_TIMEOUT_S}s"
+    )
 
 
 @contextlib.contextmanager
 def _incident_index_lock(path: str):
-    """Hold an exclusive cross-process flock on `<path>.lock`, waiting at
-    most _INCIDENT_LOCK_TIMEOUT_S (#4380).
+    """Hold an exclusive cross-process lock on the directory `<path>.lockdir`,
+    waiting at most _INCIDENT_LOCK_TIMEOUT_S (#4380).
 
-    Acquisition is a bounded poll (LOCK_EX|LOCK_NB retried with a short
-    sleep); on timeout TimeoutError is raised and nothing is held.
+    A policy on the shared directory-flock primitive `_acquire_lock_dir`
+    (#3882): the 0700 lock directory, the symlink / non-directory refusal and
+    the bounded wait all live there. On timeout IncidentIndexLockTimeout is
+    raised and nothing is held; an unusable lock directory raises
+    IncidentIndexLockUnusable (never degrades to running unlocked).
 
     Serialises the read-modify-write of the incidents cache
     (engram_epistemic._update_incident_index) against the full rewrite in
-    _rebuild_incidents_cache, so neither loses the other's entries. The lock
-    file is opened with the strict family (a symlink or other non-regular file
-    is REFUSED: NotRegularFile propagates, nothing is written). Where fcntl is
-    unavailable (non-POSIX) the body runs unlocked, as _with_state_lock does.
-    The kernel drops the flock when the holder dies, so a killed holder never
-    wedges later writers."""
+    _rebuild_incidents_cache, so neither loses the other's entries. Where
+    fcntl is unavailable (non-POSIX) the body runs unlocked, as
+    _with_state_lock does. The kernel drops the flock when the holder dies,
+    so a killed holder never wedges later writers."""
     try:
-        import fcntl
+        import fcntl  # noqa: F401
     except ImportError:
         yield
         return
-    fd = _regular_io._open_single_regular(
-        f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fd = _acquire_lock_dir(f"{path}{_INCIDENT_LOCK_SUFFIX}", _LockPolicy(
+        wait_s=_INCIDENT_LOCK_TIMEOUT_S,
+        error_base=IncidentIndexLockError,
+        unusable=_incident_lock_unusable,
+        read_holder=lambda fd: None,
+        expired=_incident_lock_expired,
+        log_wait=None,
+        holder_payload=f"{os.getpid()} incident-index\n".encode("ascii"),
+    ))
     try:
-        deadline = time.monotonic() + _INCIDENT_LOCK_TIMEOUT_S
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except (BlockingIOError, InterruptedError):
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        f"incident-index lock {path}.lock held for more than "
-                        f"{_INCIDENT_LOCK_TIMEOUT_S}s")
-                time.sleep(_INCIDENT_LOCK_POLL_S)
         yield
     finally:
-        os.close(fd)  # closing the fd releases the flock
+        _release_db_setup_lock(fd)
 
 
 def _write_json_cache_atomic(path: str, index: dict) -> None:

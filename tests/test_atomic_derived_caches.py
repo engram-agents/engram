@@ -90,9 +90,9 @@ def _spec(core, which):
 def _leftovers(path):
     d = os.path.dirname(path)
     base = os.path.basename(path)
-    # The sibling .lock file is permanent by design; only temp files leftover.
+    # The sibling .lockdir directory is permanent by design; only temp files leftover.
     return [n for n in os.listdir(d)
-            if n != base and base in n and not n.endswith(".lock")]
+            if n != base and base in n and not n.endswith(".lockdir")]
 
 
 @pytest.mark.parametrize("which", CACHES)
@@ -369,9 +369,10 @@ def test_bounded_lock_raises_timeout_for_rebuild_path(tmp_path, monkeypatch, loc
     try:
         assert holder.stdout.readline().strip() == "held"
         monkeypatch.setattr(core, "_INCIDENT_LOCK_TIMEOUT_S", 0.3)
-        with pytest.raises(TimeoutError):
+        with pytest.raises(core.IncidentIndexLockTimeout) as ei:
             with core._incident_index_lock(path):
                 pass
+        assert not isinstance(ei.value, TimeoutError)
     finally:
         holder.kill()
         holder.wait()
@@ -429,17 +430,74 @@ def test_update_after_killed_holder_completes_within_bound(tmp_path, lock_watchd
     assert "after_kill" in json.load(open(path))
 
 
-def test_lock_file_symlink_is_refused(idx, tmp_path):
+def test_lock_dir_symlink_is_refused(idx, tmp_path):
     core, ep, path = idx
     victim = tmp_path / "victim"
-    victim.write_text("PRECIOUS")
-    os.symlink(str(victim), path + ".lock")
+    victim.mkdir()
+    (victim / "keep").write_text("PRECIOUS")
+    os.symlink(str(victim), path + ".lockdir")
     ep._update_incident_index("ls_1", "c", "n", ["ob_1"])  # best-effort: swallowed
-    assert victim.read_text() == "PRECIOUS"
+    assert sorted(os.listdir(victim)) == ["keep"]
+    assert (victim / "keep").read_text() == "PRECIOUS"
     assert not os.path.exists(path)
-    with pytest.raises(core._regular_io.NotRegularFile):
+    with pytest.raises(core.IncidentIndexLockUnusable):
         with core._incident_index_lock(path):
             pass
+    assert sorted(os.listdir(victim)) == ["keep"]
+
+
+def test_lock_dir_regular_file_squatter_is_refused(idx):
+    core, ep, path = idx
+    with open(path + ".lockdir", "w") as f:
+        f.write("squatter")
+    ep._update_incident_index("ls_1", "c", "n", ["ob_1"])  # best-effort: swallowed
+    assert not os.path.exists(path)
+    with pytest.raises(core.IncidentIndexLockUnusable):
+        with core._incident_index_lock(path):
+            pass
+    assert open(path + ".lockdir").read() == "squatter"
+
+
+def test_lock_dir_is_0700_after_first_use(idx):
+    core, ep, path = idx
+    ep._update_incident_index("ls_1", "c", "n", ["ob_1"])
+    import stat
+    st = os.stat(path + ".lockdir")
+    assert stat.S_ISDIR(st.st_mode)
+    assert stat.S_IMODE(st.st_mode) == 0o700
+
+
+def test_holder_releasing_inside_budget_lets_waiter_write(tmp_path, lock_watchdog):
+    path = str(tmp_path / "error_incidents.json")
+    holder = _py(_HOLDER, path, stdout=subprocess.PIPE, text=True)
+    upd = None
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        upd = _py(_ONE_UPDATE, path)
+        time.sleep(0.3)
+        assert upd.poll() is None
+        holder.kill()  # releases well inside the 2s budget
+        holder.wait(timeout=10)
+        assert upd.wait(timeout=30) == 0
+        assert "after_kill" in json.load(open(path))
+    finally:
+        if upd is not None and upd.poll() is None:
+            upd.kill()
+            upd.wait()
+        holder.kill()
+        holder.wait()
+
+
+def test_incident_lock_is_a_policy_on_the_shared_primitive_not_a_second_lock_nb_loop():
+    # C-a (the repo-wide count is pinned by test_store_maint_lock_3882 C7; not duplicated here).
+    import inspect
+    for key in list(sys.modules):
+        if key == "server" or key.startswith("engram_"):
+            del sys.modules[key]
+    import engram_core as core
+    src = inspect.getsource(core._incident_index_lock)
+    assert "LOCK_NB" not in src
+    assert "_acquire_lock_dir(" in src
 
 
 # ---------------------------------------------------------------------------
