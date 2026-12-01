@@ -254,8 +254,10 @@ def _malformed(request_id: str, what: str, *, version_skew: bool = False) -> Own
             f"the engramd owner answered the {OP} write malformed ({what}); the outcome is INDETERMINATE "
             f"(request_id {request_id}). This may be version skew: the running owner predates field OR replayed cached "
             "result predates field; those old shapes are indistinguishable. Do not fall back to direct publishing or "
-            "fabricate progress. Hold this unresolved request ID; upgrade or restart the owner as needed, then retry the "
-            "SAME batch with the SAME request_id so the owner replays it.")
+            "fabricate progress. Hold and report this unresolved request ID; do not assume it did not commit. Do not "
+            "automatically replay after an owner restart or cache eviction: retry only if the same owner cache generation "
+            "can be established and still holds this request ID, and an old-shaped replay remains unresolved. Upgrade or "
+            "restart may be needed for later fresh runs, but cannot recover this receipt.")
     else:
         message = (
             f"the engramd owner answered the {OP} write malformed ({what}); the owner may have committed, so the outcome is "
@@ -281,7 +283,7 @@ def _results_from_answer(pub, answer: dict, items: list, request_id: str) -> lis
             raise _malformed(request_id, "an item entry is not an object")
         missing = [k for k in ("node_id", "status", "reason", "vector_changed", "mirror_changed", "debt_cleared") if k not in entry]
         if missing:
-            raise _malformed(request_id, f"an item entry lacks {missing}", version_skew="mirror_changed" in missing)
+            raise _malformed(request_id, f"an item entry lacks {missing}", version_skew=missing == ["mirror_changed"])
         node_id, status, reason = entry["node_id"], entry["status"], entry["reason"]
         if node_id != sent_id:
             raise _malformed(request_id, f"the items are not the ones sent, in the order sent (got {node_id!r} for {sent_id!r})")

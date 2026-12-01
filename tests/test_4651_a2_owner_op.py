@@ -1208,7 +1208,7 @@ def _normalise(snap: dict) -> dict:
 
 @requires_linux_owner
 def test_p1_identical_verification_in_process_and_through_the_owner(twins, serialize_fails_for):
-    """Same inputs through the in-process primitive and the real owner op: per-item status, reason, vector_changed,
+    """Same inputs through the in-process primitive and the real owner op: per-item status, reason, both changed bits,
     debt_cleared and the final embedding, vec bytes and metadata are IDENTICAL. Mutant: a divergence in the owner path
     only (for example the owner recomputes the text hash instead of comparing the caller's)."""
     home_a, home_b = twins
@@ -1238,8 +1238,9 @@ def test_p1_identical_verification_in_process_and_through_the_owner(twins, seria
             got = ok(call(o, params))["items"]
             assert len(got) == len(expected), name
             for g, e in zip(got, expected):
-                assert (g["node_id"], g["status"], g["reason"], g["vector_changed"], g["debt_cleared"]) == (
-                    e.node_id, e.status, e.reason, e.vector_changed, e.debt_cleared), (name, g, e)
+                assert (g["node_id"], g["status"], g["reason"], g["vector_changed"], g["mirror_changed"],
+                        g["debt_cleared"]) == (
+                    e.node_id, e.status, e.reason, e.vector_changed, e.mirror_changed, e.debt_cleared), (name, g, e)
                 compared += 1
         assert compared >= 8
         assert _normalise(all_state(home_a, all_ids)) == _normalise(all_state(home_b, all_ids))
@@ -1247,6 +1248,33 @@ def test_p1_identical_verification_in_process_and_through_the_owner(twins, seria
         assert any(MARKER in (m or "") for _e, m, _v in final.values())  # the mirror-failure rows carry their markers
     finally:
         o.stop()
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("before_column,before_mirror,expected_column,expected_mirror", [
+    (1.0, 1.0, False, False),
+    (1.0, 7.0, False, True),
+    (7.0, 1.0, True, False),
+    (7.0, 7.0, True, True),
+])
+def test_p2_owner_wire_reports_independent_column_and_mirror_changes(
+        owner, home, before_column, before_mirror, expected_column, expected_mirror):
+    """The real owner wire carries each physical-store change independently, rather than copying one bool into both."""
+    conn = sqlite3.connect(str(home / "knowledge.db"))
+    try:
+        _load_vec(conn)
+        conn.execute("UPDATE nodes SET embedding = ? WHERE id = 'p0'", (json.dumps(vec(before_column)),))
+        conn.execute("DELETE FROM vec_nodes WHERE node_id = 'p0'")
+        conn.execute("INSERT INTO vec_nodes(node_id, embedding) VALUES ('p0', ?)", (fvec(vec(before_mirror)),))
+        conn.commit()
+    finally:
+        conn.close()
+    result = ok(call(owner, make_params(home, ["p0"], {"p0": vec(1.0)})))
+    item = result["items"][0]
+    assert (item["status"], item["vector_changed"], item["mirror_changed"]) == (
+        "refreshed", expected_column, expected_mirror)
+    embedding, _metadata, mirror = state(home, "p0")
+    assert embedding == json.dumps(vec(1.0)) and mirror == fvec(vec(1.0))
 
 
 # =====================================================================================================  N

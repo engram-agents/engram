@@ -108,9 +108,12 @@ Module `tools/_embedding_repair_route.py` (Essential tier, beside `_owner_read.p
 - Old-version reply limitation: an otherwise valid owner reply which lacks `mirror_changed` is malformed and
   indeterminate, with the request ID retained for retry. It can mean either a running owner predating this field or a
   replayed cached result predating it; their shapes are identical, so the client does not claim to distinguish them,
-  silently substitute false/null, fall back to direct publishing, or mint a new request ID. Hold the unresolved ID;
-  upgrade or restart the owner as needed, then retry the same batch with that ID. No replay-cache migration is part of
-  this interface change.
+  silently substitute false/null, fall back to direct publishing, or mint a new request ID. Hold and report the
+  unresolved ID; do not assume it did not commit or automatically replay after an owner restart or cache eviction.
+  Retry only if the same owner cache generation can be established and still holds the ID; an old-shaped replay remains
+  unresolved. Upgrade or restart may be needed for later fresh runs, but cannot recover this receipt. This version-skew
+  diagnosis applies only when `mirror_changed` is the sole missing key; broader malformed shapes remain generic. No
+  replay-cache migration is part of this interface change.
 
 Part B never reads the flag itself, never opens the store to publish, never reimplements validation or the debt-clearer.
 

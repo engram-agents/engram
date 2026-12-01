@@ -597,8 +597,30 @@ def test_c4_missing_mirror_changed_is_indeterminate_version_skew_no_fallback(rt,
     assert (e.value.reason, e.value.commit, e.value.request_id, e.value.results) == (
         "malformed", "indeterminate", "old-result-rid", [])
     assert "running owner predates field OR replayed cached result predates field" in str(e.value)
-    assert "Hold this unresolved request ID" in str(e.value)
+    assert "Hold and report this unresolved request ID" in str(e.value)
+    assert "Do not automatically replay after an owner restart or cache eviction" in str(e.value)
+    assert "same owner cache generation" in str(e.value)
     assert f"set engramd.{rt.FLAG_KEY} to false" not in str(e.value)
+    assert spy.connects == []
+
+
+def test_c4_multiple_missing_keys_remain_generic_malformed(rt, h, spy, pubm):
+    """Only the sole missing new key identifies old-version skew; a broader damaged reply gets the generic handling."""
+    route = rt.open_route(h)
+
+    def broken_shape(method, params, rid):
+        answer = spy.ok_batch(params)
+        answer["items"][0].pop("mirror_changed")
+        answer["items"][0].pop("debt_cleared")
+        return ec.Ok(result=answer, request_id=rid)
+
+    spy.write_answer = broken_shape
+    with pytest.raises(rt.OwnerUnavailable) as e:
+        rt.publish_batch(route, items_for(pubm, ["a"]), request_id="multiple-missing-rid")
+    assert (e.value.reason, e.value.commit, e.value.request_id) == (
+        "malformed", "indeterminate", "multiple-missing-rid")
+    assert "version skew" not in str(e.value)
+    assert "owner may have committed" in str(e.value)
     assert spy.connects == []
 
 
