@@ -1,0 +1,252 @@
+"""#4967 seat-side half: the Stop hook that blocks a turn when the
+monitor-supervisor this session armed is down.
+
+Every cell runs the real hook as a subprocess against a transcript fixture and
+a STUBBED `monitor-supervisor.py` (pointed at through an env var). The real
+supervisor is never run. The stub logs each invocation, so "the check did not
+run" is asserted from the log, not inferred from silence.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+HOOK = REPO / "src" / "engram" / "hooks" / "claude" / "engram-supervisor-liveness-stop.py"
+
+SUP_CMD = 'UMWELT_BELL_QUIET_ARM=1 python3 "/x/tools/monitor-supervisor.py" --purpose collab-loop'
+SUP_CHECK_CMD = 'python3 "/x/tools/monitor-supervisor.py" --check'
+
+STUB = """\
+import os, sys, time
+with open(os.environ["STUB_LOG"], "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\\n")
+time.sleep(float(os.environ.get("STUB_SLEEP", "0")))
+sys.stdout.write(os.environ.get("STUB_OUT", ""))
+sys.exit(int(os.environ.get("STUB_EXIT", "0")))
+"""
+
+FAIL_OUT = (
+    "supervisor: FAIL pid=? pidfile missing\n"
+    "updates:    FAIL pid=? status stale\n"
+    "mention:    FAIL pid=? status stale\n"
+    "bell:       FAIL pid=? status stale\n"
+    "CHECK FAIL 4/4 failed\n"
+)
+
+
+def _use(tid, name, inp):
+    return {"type": "assistant", "message": {"role": "assistant", "content": [
+        {"type": "tool_use", "id": tid, "name": name, "input": inp}]}}
+
+
+def _res(tid, text):
+    return {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": tid, "content": text}]}}
+
+
+def _arm(tid, task, cmd=SUP_CMD):
+    return [_use(tid, "Monitor", {"command": cmd, "description": "sup", "timeout_ms": 1800000}),
+            _res(tid, f"Monitor started (task {task}, expires in 30m unless the source ends first).")]
+
+
+def _stop(tid, task):
+    return [_use(tid, "TaskStop", {"task_id": task}), _res(tid, "stopped")]
+
+
+class Env:
+    def __init__(self, tmp_path):
+        self.home = tmp_path / "home"
+        self.home.mkdir()
+        self.stub = tmp_path / "stub-supervisor.py"
+        self.stub.write_text(STUB)
+        self.log = tmp_path / "stub.log"
+        self.transcript = tmp_path / "t.jsonl"
+        self.transcript.write_text("")
+        self.out = ""
+        self.exit = 0
+        self.sleep = "0"
+
+    def append(self, records):
+        with self.transcript.open("a") as f:
+            for r in records:
+                f.write(json.dumps(r) + "\n")
+
+    def runs(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def stop(self, **payload_extra):
+        payload = {"session_id": "sess-1", "transcript_path": str(self.transcript)}
+        payload.update(payload_extra)
+        env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_PLUGIN_ROOT",)}
+        env.update({
+            "ENGRAM_HOME": str(self.home),
+            "ENGRAM_MONITOR_SUPERVISOR_SCRIPT": str(self.stub),
+            "STUB_LOG": str(self.log),
+            "STUB_OUT": self.out,
+            "STUB_EXIT": str(self.exit),
+            "STUB_SLEEP": self.sleep,
+        })
+        cp = subprocess.run([sys.executable, str(HOOK)], input=json.dumps(payload),
+                            capture_output=True, text=True, env=env, timeout=30)
+        assert cp.returncode == 0, cp.stderr
+        return cp
+
+    def blocked(self, cp):
+        if not cp.stdout.strip():
+            return None
+        d = json.loads(cp.stdout)
+        assert d["decision"] == "block"
+        return d["reason"]
+
+
+@pytest.fixture
+def env(tmp_path):
+    return Env(tmp_path)
+
+
+def test_a_armed_check_passes_no_block(env):
+    env.append(_arm("tu1", "tk1"))
+    env.out, env.exit = "CHECK PASS 0/4 failed\n", 0
+    cp = env.stop()
+    assert env.blocked(cp) is None and cp.stdout.strip() == ""
+    assert env.runs() == ["--check"]
+
+
+def test_b_armed_check_fails_blocks_with_line_and_rearm_step(env):
+    env.append(_arm("tu1", "tk1"))
+    env.out, env.exit = FAIL_OUT, 1
+    reason = env.blocked(env.stop())
+    assert reason is not None
+    assert "not running" in reason
+    assert "CHECK FAIL 4/4 failed" in reason
+    assert "UMWELT_BELL_QUIET_ARM=1" in reason
+    assert "--check" in reason and "CHECK PASS" in reason
+    assert "could not verify" not in reason
+
+
+def test_b2_quoted_lines_are_bounded(env):
+    env.append(_arm("tu1", "tk1"))
+    env.out, env.exit = ("x FAIL " + "y" * 5000 + "\n") * 10, 1
+    reason = env.blocked(env.stop())
+    assert reason is not None and len(reason) < 3000
+
+
+def test_c_taskstop_of_the_arm_means_no_check(env):
+    env.append(_arm("tu1", "tk1") + _stop("tu2", "tk1"))
+    env.out, env.exit = FAIL_OUT, 1
+    cp = env.stop()
+    assert cp.stdout.strip() == ""
+    assert env.runs() == []
+
+
+def test_c2_taskstop_in_a_later_delta_is_remembered(env):
+    env.append(_arm("tu1", "tk1"))
+    env.out, env.exit = "CHECK PASS\n", 0
+    env.stop()
+    assert env.runs() == ["--check"]
+    env.append(_stop("tu2", "tk1"))
+    env.exit = 1
+    assert env.stop().stdout.strip() == ""
+    assert env.runs() == ["--check"]  # unchanged: no second check
+
+
+def test_d_no_arm_no_check(env):
+    env.append([_use("tu1", "Bash", {"command": "ls"}), _res("tu1", "ok")])
+    env.exit = 1
+    assert env.stop().stdout.strip() == ""
+    assert env.runs() == []
+
+
+def test_e_block_once_per_arm_then_new_arm_blocks_again(env):
+    env.append(_arm("tu1", "tk1"))
+    env.out, env.exit = FAIL_OUT, 1
+    assert env.blocked(env.stop()) is not None
+    assert env.blocked(env.stop()) is None
+    assert env.blocked(env.stop()) is None
+    assert len(env.runs()) == 1  # quiet turns do not even run the check
+    env.append(_arm("tu9", "tk9"))
+    assert env.blocked(env.stop()) is not None
+    assert len(env.runs()) == 2
+
+
+def test_f_check_invocations_are_not_arms(env):
+    env.append([
+        _use("tu1", "Monitor", {"command": SUP_CHECK_CMD}), _res("tu1", "Monitor started (task tkc, expires)"),
+        _use("tu2", "Bash", {"command": SUP_CHECK_CMD}), _res("tu2", "CHECK FAIL"),
+        _use("tu3", "Bash", {"command": SUP_CMD}), _res("tu3", "Monitor started (task tkb, expires)"),
+    ])
+    env.exit = 1
+    assert env.stop().stdout.strip() == ""
+    assert env.runs() == []
+
+
+@pytest.mark.parametrize("mode", ["timeout", "missing"])
+def test_g_check_cannot_run_blocks_could_not_verify(env, mode):
+    env.append(_arm("tu1", "tk1"))
+    if mode == "timeout":
+        env.sleep = "30"
+    else:
+        env.stub.unlink()
+    reason = env.blocked(env.stop())
+    assert reason is not None and "could not verify" in reason
+    assert "UMWELT_BELL_QUIET_ARM=1" in reason
+
+
+def test_h_second_stop_reads_only_new_bytes(env):
+    env.append(_arm("tu1", "tk1"))
+    env.out, env.exit = "CHECK PASS\n", 0
+    env.stop()
+    size = env.transcript.stat().st_size
+    # Destroy the already-scanned region (same length). A re-scan would find no arm.
+    env.transcript.write_bytes(b"#" * size)
+    env.append([_use("tu2", "Bash", {"command": "ls"}), _res("tu2", "ok")])
+    env.exit, env.out = 1, FAIL_OUT
+    reason = env.blocked(env.stop())
+    assert reason is not None  # the arm was remembered from state
+    assert len(env.runs()) == 2
+
+
+def test_i_stop_hook_active_is_silent(env):
+    env.append(_arm("tu1", "tk1"))
+    env.exit = 1
+    assert env.stop(stop_hook_active=True).stdout.strip() == ""
+    assert env.runs() == []
+
+
+def test_j_taskstop_of_a_different_task_does_not_stop_the_arm(env):
+    env.append(_arm("tu1", "tk1") + _stop("tu2", "other"))
+    env.out, env.exit = FAIL_OUT, 1
+    assert env.blocked(env.stop()) is not None
+    assert len(env.runs()) == 1
+
+
+def test_k_result_in_a_later_delta_still_gets_its_task_id(env):
+    """The tool_use can land in one delta and its result in the next."""
+    env.append(_arm("tu1", "tk1")[:1])
+    env.out, env.exit = "CHECK PASS\n", 0
+    env.stop()
+    env.append(_arm("tu1", "tk1")[1:] + _stop("tu2", "tk1"))
+    env.exit = 1
+    assert env.stop().stdout.strip() == ""
+    assert len(env.runs()) == 1  # only the first (arm seen, task id unknown) turn checked
+
+
+def test_l_bad_payload_never_blocks(env):
+    env.append(_arm("tu1", "tk1"))
+    cp = subprocess.run([sys.executable, str(HOOK)], input="{not json", capture_output=True, text=True,
+                        env={**os.environ, "ENGRAM_HOME": str(env.home)}, timeout=30)
+    assert cp.returncode == 0 and cp.stdout.strip() == ""
+
+
+def test_m_unexpected_exception_is_fail_safe(env):
+    env.append(_arm("tu1", "tk1"))
+    # A state path that is a directory makes the state read/write fail; the hook must not crash.
+    (env.home / ".supervisor-liveness-sess-1.json").mkdir()
+    env.exit = 1
+    cp = env.stop()
+    assert cp.returncode == 0 and cp.stdout.strip() == ""

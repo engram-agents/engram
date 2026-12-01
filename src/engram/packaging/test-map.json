@@ -332,6 +332,13 @@
       "note": "#4012 nap-compaction backstop Stop hook: run as a subprocess against a temp ENGRAM_HOME (source and flattened deployed layouts), so the layer-1 AST import graph cannot trace it to a test."
     },
     {
+      "path_prefix_or_glob": "hooks/claude/engram-supervisor-liveness-stop.py",
+      "test_globs": [
+        "tests/test_supervisor_liveness_stop_4967.py"
+      ],
+      "note": "#4967 supervisor-liveness Stop hook: run as a subprocess against a stubbed monitor-supervisor.py and a temp ENGRAM_HOME, so the layer-1 AST import graph cannot trace it to a test."
+    },
+    {
       "path_prefix_or_glob": "hooks/claude/engram-loop-arm-stop-hook.py",
       "test_globs": [
         "tests/test_loop_arm_stop_hook.py",
