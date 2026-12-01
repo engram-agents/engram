@@ -379,6 +379,36 @@ def test_i_stop_hook_active_is_silent(env):
     assert env.runs() == []
 
 
+def test_i2_stop_hook_active_runs_no_check_even_for_a_held_failing_arm(env):
+    """Cell i passes even without the early return (its arm is new in the delta, so no check runs anyway).
+    Here the arm is already held in state and the check would FAIL: only stop_hook_active keeps it quiet."""
+    armed(env)
+    env.out, env.exit = FAIL_OUT, 1
+    assert env.stop(stop_hook_active=True).stdout.strip() == ""
+    assert env.runs() == []
+    assert env.blocked(env.stop()) is not None  # control: the same state does block without the flag
+    assert len(env.runs()) == 1
+
+
+@pytest.mark.skipif(os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                    reason="needs POSIX permissions and a non-root user")
+def test_i3_a_failed_state_save_means_no_block(env):
+    """The docstring's promise: state is saved BEFORE the block is printed, so a failed save is no block
+    (not a block repeated every turn). The home directory is made read-only after arming, so the state
+    loads but the save (a temp file in that directory) fails."""
+    armed(env)
+    env.out, env.exit = FAIL_OUT, 1
+    env.home.chmod(0o500)
+    try:
+        cp = env.stop()
+        assert cp.stdout.strip() == "", cp.stdout
+        assert len(env.runs()) == 1  # the check did run and fail: only the save stopped the block
+        assert "not blocking" in cp.stderr
+    finally:
+        env.home.chmod(0o700)
+    assert env.blocked(env.stop()) is not None  # control: with a writable home the same state blocks
+
+
 def test_j_taskstop_of_a_different_task_does_not_stop_the_arm(env):
     env.append(_arm("tu1", "tk1") + _stop("tu2", "other"))
     env.stop()  # arming turn
