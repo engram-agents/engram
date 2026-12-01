@@ -1651,6 +1651,17 @@ def connect_regular_ro(db_path, uri_params="mode=ro", **connect_kwargs):
     #3577). This helper narrows the window to stat-then-connect; it does not
     close it."""
     import sqlite3
+    # #3861: this helper is the read-only seam, so it refuses anything but exactly one `mode=ro`
+    # token, BEFORE stat or connect. A predicate, not a deny-list: split the query on '&', split
+    # each part once on '=', count the parts whose key is exactly `mode`, require exactly one and
+    # require its value to be exactly `ro`. Everything else (None, "", "mode=memory", "mode=rwc",
+    # "vfs=mode=ro", two `mode` keys, a bare "mode") raises. Other tokens (immutable=1) are free.
+    if not isinstance(uri_params, str):
+        raise ValueError(f"connect_regular_ro: uri_params must be a str holding exactly one mode=ro, got {uri_params!r}")
+    mode_values = [part.partition("=")[2] if "=" in part else None
+                   for part in uri_params.split("&") if part.partition("=")[0] == "mode"]
+    if mode_values != ["ro"]:
+        raise ValueError(f"connect_regular_ro: uri_params must carry exactly one mode=ro token, got {uri_params!r}")
     try:
         st = os.stat(db_path)
     except OSError:

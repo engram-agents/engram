@@ -1,4 +1,22 @@
 {
+ "write_holders": [
+  "engram_moment_cursor.py:advance_moment_cursor"
+ ],
+ "expected_write_sites": [
+  "engram_restamp.py:bump_utility",
+  "hooks/claude/engram-surface-hook.py:_advance_person_moment_cursor",
+  "hooks/claude/engram-utility-credit-mention-stop.py:bump_utility"
+ ],
+ "ro_connect_openers": [
+  {
+   "site": "hooks/claude/_hooklib.py:connect_regular_ro",
+   "reason": "its body refuses any uri_params that is not exactly one mode=ro token (#3861), so its connect cannot open read-write"
+  },
+  {
+   "site": "tools/cites_step3.py:Run.open",
+   "reason": "its non-apply path connects to _ro_uri(...), which unconditionally returns a file: URI ending ?mode=ro; the apply path goes through core._get_db(), not this connect"
+  }
+ ],
  "roots": [
   "hooks/claude/_harness.py:get_harness_budgets",
   "hooks/claude/_harness.py:detect_harness",

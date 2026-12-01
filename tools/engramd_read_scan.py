@@ -57,7 +57,42 @@ CLI
 config: {"roots": ["<file>:<function>" | "<file>:<line>", ...],
          "exclusions": [{"site": "<file>:<function-qualname>", "sites": N >= 1,
                          "reason": "..."} |
-                        {"site": "<file>:<line>", "reason": "..."}]}
+                        {"site": "<file>:<line>", "reason": "..."}],
+         "write_holders": ["<file>:<function>", ...],        # optional, default []
+         "expected_write_sites": ["<file>:<function-qualname>", ...],  # REQUIRED by the CLI
+         "ro_connect_openers": [{"site": "<file>:<function-qualname>",
+                                 "reason": "..."}, ...]}      # optional, default []
+
+Write holders and the expected set (#3861)
+==========================================
+``write_sites`` is the machine inventory of functions that write the store
+DIRECTLY, on a connection they opened themselves. Finding write SQL textually
+per reached function misses a write whose SQL moved behind an import, so:
+
+* ``write_holders``: functions that execute a write on a connection their CALLER
+  passes in (initially ``engram_moment_cursor.py:advance_moment_cursor``). A
+  reached function that CALLS a registered holder is a write site, counted once,
+  wherever the SQL text lives. The call is resolved through the AST, so
+  ``from M import f as g`` then ``g(...)``, ``import M [as N]`` then ``N.f(...)``
+  and ``from P import M`` then ``M.f(...)`` all count; the module is matched by
+  its file stem. Holders say nothing about reads (those still need literal SQL)
+  and the holder's own composed SQL is not parsed. A holder naming no function
+  in the package is a config error (exit 2).
+* ``expected_write_sites``: a hand-maintained, EXACT set (nothing in the repo
+  writes the config). The scan fails when the fresh ``write_sites`` differs, with
+  kind ``write_site_missing`` (a site left the scan) or ``write_site_extra`` (a
+  new direct write site), each carrying a ``message``. The CLI REQUIRES the key
+  (exit 2 if absent: a missing key must not turn the check off); the Python
+  ``scan()`` parameter may be None for unit-level calls (no comparison).
+* an unclassified read-write connect: a reached function that opens a WRITABLE
+  ``sqlite3.connect`` (no ``mode=ro`` in its arguments) and has no execute site of
+  any kind, no holder call and no exclusion fails as kind ``unclassified``. A
+  plain read of a non-``mode=ro`` connect that HAS a registered template is fine.
+  ``ro_connect_openers`` lists functions whose every connect is read-only because
+  the URI is built read-only elsewhere (``{"site", "reason"}``); an entry naming no
+  function, or one with no ``sqlite3.connect``, is a config error (exit 2).
+  Limit: a read-write connection opened inside a helper and returned to the
+  function is not seen.
 
 Site identity in the committed file (#3342)
 ===========================================
@@ -244,6 +279,113 @@ def _execute_sites(
     return sites
 
 
+_MISSING_MSG = ("a direct write site left the scan. If it was retired to the owner, delete it from "
+                "expected_write_sites in this PR. If its SQL moved, register the holder.")
+_EXTRA_MSG = "a new direct write site. Add it to expected_write_sites and the ledger."
+
+
+@dataclasses.dataclass
+class _FuncFacts:
+    key: str  # ``<file>:<qualname>``, the same identity a ReadSite carries
+    calls: Set[Tuple[str, str]]  # resolved (module-file-stem, function-name) pairs
+    rw_connect_lines: List[int]  # lines of writable ``sqlite3.connect`` calls
+    connect_count: int = 0  # every ``sqlite3.connect`` call, read-only or not
+
+
+def _file_imports(tree: ast.Module):
+    """File-wide import maps (over-inclusive: every import statement anywhere in the file).
+    -> (from_names, mod_names, sqlite_mods, connect_names):
+      from_names: local -> (module's last dotted part or None, imported name)
+      mod_names:  local -> module stem (``import a.b as N`` -> b; ``import M`` -> M)
+      sqlite_mods: local names bound to the sqlite3 module
+      connect_names: local names bound to ``sqlite3.connect``"""
+    from_names: Dict[str, Tuple[Optional[str], str]] = {}
+    mod_names: Dict[str, str] = {}
+    sqlite_mods: Set[str] = set()
+    connect_names: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == "sqlite3":
+                    sqlite_mods.add(a.asname or "sqlite3")
+                if a.asname:
+                    mod_names[a.asname] = a.name.rpartition(".")[2]
+                elif "." not in a.name:
+                    mod_names[a.name] = a.name
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module.rpartition(".")[2] if node.module else None
+            for a in node.names:
+                local = a.asname or a.name
+                from_names[local] = (mod, a.name)
+                if node.module == "sqlite3" and a.name == "connect":
+                    connect_names.add(local)
+    return from_names, mod_names, sqlite_mods, connect_names
+
+
+def _is_read_only_arg(call: ast.Call) -> bool:
+    """True when any string constant in the connect's arguments carries ``mode=ro``."""
+    parts = [*call.args, *(k.value for k in call.keywords)]
+    return any(isinstance(n, ast.Constant) and isinstance(n.value, str) and "mode=ro" in n.value
+               for a in parts for n in ast.walk(a))
+
+
+def _scan_function_facts(package_dir: Path, u2) -> Dict[tuple, _FuncFacts]:
+    """Per function (U2's FuncKey): the calls it makes, resolved through the file's imports,
+    and its writable ``sqlite3.connect`` lines. Nested defs are their own entries."""
+    facts: Dict[tuple, _FuncFacts] = {}
+    for path in sorted(package_dir.rglob("*.py")):
+        relfile = u2._relpath(path, package_dir)
+        tree = ast.parse(path.read_text(), filename=relfile)
+        from_names, mod_names, sqlite_mods, connect_names = _file_imports(tree)
+        own_stem = Path(relfile).stem
+        parent = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+        for node in ast.walk(tree):
+            if not isinstance(node, u2._STOP_TYPES):
+                continue
+            calls: Set[Tuple[str, str]] = set()
+            rw: List[int] = []
+            n_connect = 0
+            for child in u2._direct_body_nodes(node):
+                if not isinstance(child, ast.Call):
+                    continue
+                fn = child.func
+                if isinstance(fn, ast.Name):
+                    if fn.id in connect_names:
+                        n_connect += 1
+                        if not _is_read_only_arg(child):
+                            rw.append(child.lineno)
+                    if fn.id in from_names and from_names[fn.id][0] is not None:
+                        mod, orig = from_names[fn.id]
+                        calls.add((mod, orig))
+                    else:
+                        calls.add((own_stem, fn.id))
+                elif isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+                    base = fn.value.id
+                    if fn.attr == "connect" and base in sqlite_mods:
+                        n_connect += 1
+                        if not _is_read_only_arg(child):
+                            rw.append(child.lineno)
+                    if base in mod_names:
+                        calls.add((mod_names[base], fn.attr))
+                    if base in from_names:  # ``from P import M`` then ``M.f(...)``
+                        calls.add((from_names[base][1], fn.attr))
+            facts[(relfile, node.name, node.lineno)] = _FuncFacts(
+                f"{relfile}:{_qualname(node, parent)}", calls, rw, n_connect)
+    return facts
+
+
+def _reach_funcs(start: Set[tuple], edges: Dict[tuple, Set[tuple]]) -> Set[tuple]:
+    seen: Set[tuple] = set()
+    todo = list(start)
+    while todo:
+        f = todo.pop()
+        if f in seen:
+            continue
+        seen.add(f)
+        todo.extend(n for n in edges.get(f, ()) if n not in seen)
+    return seen
+
+
 def _qualname(node: ast.AST, parent: Dict[ast.AST, ast.AST]) -> str:
     """Dotted names of the enclosing def/class chain, outermost first
     (``Class.method``, ``outer.inner``): a position-free identity that keeps
@@ -352,18 +494,40 @@ def _is_line_form(site_id: str) -> bool:
     return site_id.rpartition(":")[2].isdigit()
 
 
-def scan(package_dir: Path, roots: List[str], exclusions: List[dict]) -> dict:
+def scan(package_dir: Path, roots: List[str], exclusions: List[dict],
+         write_holders=(), expected_write_sites=None, ro_connect_openers=()) -> dict:
     """See the module docstring. Raises ``write_op_census.CensusInputError``
-    for a root that resolves to nothing."""
+    for a root that resolves to nothing or a holder that names no function."""
     u2 = _load_u2()
     package_dir = Path(package_dir)
     base = u2._scan_package(package_dir, set())  # U2's call graph, unchanged
     sites_by_func, site_by_loc = _scan_read_sites(package_dir, base, u2)
     view = dataclasses.replace(base, sites_by_func=sites_by_func, site_by_loc=site_by_loc)
 
+    holders: Set[Tuple[str, str]] = set()  # (module-file-stem, function-name)
+    for h in write_holders:
+        hfile, _, hfunc = h.rpartition(":")
+        if not hfile or not hfunc or not any(k[0] == hfile and k[1] == hfunc for k in view.functions):
+            raise u2.CensusInputError(f"write holder {h!r} does not name a function in the package")
+        holders.add((Path(hfile).stem, hfunc))
+    facts = _scan_function_facts(package_dir, u2)
+    # A function listed in ``ro_connect_openers`` is declared read-only for every connect in it
+    # (its URI is built read-only elsewhere). Stale entries are a config error, like exclusions.
+    ro_openers: Set[str] = set()
+    for entry in ro_connect_openers:
+        site = entry.get("site") if isinstance(entry, dict) else None
+        if (not isinstance(site, str) or not isinstance(entry.get("reason"), str)
+                or not any(ff.key == site and ff.connect_count > 0 for ff in facts.values())):
+            raise u2.CensusInputError(
+                f"ro_connect_openers entry {entry!r} needs a string site and reason and must name "
+                "a function that contains a sqlite3.connect")
+        ro_openers.add(site)
+    reached_funcs: Set[tuple] = set()
+
     reached: Dict[tuple, ReadSite] = {}
     for root_decl in roots:
         start_funcs, extra_sites = u2._resolve_root(root_decl, view)
+        reached_funcs |= _reach_funcs(start_funcs, view.edges)
         for site in u2._bfs_reach(start_funcs, view.edges, view.sites_by_func):
             reached[(site.file, site.line, site.col_offset)] = site
         for site in extra_sites:
@@ -410,6 +574,29 @@ def scan(package_dir: Path, roots: List[str], exclusions: List[dict]) -> dict:
                 failures.append({"site": site.id, "kind": verdict})
         else:
             failures.append({"site": site.id, "kind": site.kind})
+
+    # Holder calls: a reached function that calls a registered holder writes on the connection
+    # it passes in, wherever the SQL text lives. Counted once per function.
+    site_keys = {s.key for s in reached.values()}
+    for fkey in sorted(reached_funcs):
+        ff = facts.get(fkey)
+        if ff is None:
+            continue
+        if ff.calls & holders:
+            if ff.key not in writes:
+                writes.append(ff.key)
+        elif ff.rw_connect_lines and ff.key not in site_keys and ff.key not in ro_openers:
+            # A writable connect with no execute site (so no template, write SQL, governed
+            # PRAGMA or exclusion) and no holder call: nothing classifies it.
+            for line in ff.rw_connect_lines:
+                failures.append({"site": f"{fkey[0]}:{line}", "kind": "unclassified"})
+
+    if expected_write_sites is not None:
+        fresh, expected = set(writes), set(expected_write_sites)
+        for name in sorted(expected - fresh):
+            failures.append({"site": name, "kind": "write_site_missing", "message": f"{name}: {_MISSING_MSG}"})
+        for name in sorted(fresh - expected):
+            failures.append({"site": name, "kind": "write_site_extra", "message": f"{name}: {_EXTRA_MSG}"})
 
     for site_id, entry in excluded.items():
         if site_id not in reached_names:
@@ -482,9 +669,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("engramd_read_scan: error -- config needs 'roots' (list) and 'exclusions' "
               "(list of {site, reason[, sites]})", file=sys.stderr)
         return 2
+    holders = config.get("write_holders", [])
+    expected = config.get("expected_write_sites")
+    openers = config.get("ro_connect_openers", [])
+    if expected is None:
+        # Mandatory for the CLI: a missing key must not silently switch the check off (#3861).
+        print("engramd_read_scan: error -- config needs 'expected_write_sites' (the hand-maintained "
+              "exact list of direct write sites)", file=sys.stderr)
+        return 2
+    if not isinstance(holders, list) or not all(isinstance(h, str) for h in holders) or not (
+        isinstance(expected, list) and all(isinstance(e, str) for e in expected)
+    ) or not isinstance(openers, list):
+        print("engramd_read_scan: error -- 'write_holders' and 'expected_write_sites' must be "
+              "lists of strings and 'ro_connect_openers' a list", file=sys.stderr)
+        return 2
 
     try:
-        result = scan(package_dir, roots, exclusions)
+        result = scan(package_dir, roots, exclusions, write_holders=holders,
+                      expected_write_sites=expected, ro_connect_openers=openers)
     except u2.CensusInputError as exc:
         print(f"engramd_read_scan: error -- {exc}", file=sys.stderr)
         return 2
@@ -493,6 +695,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         for f in result["failures"]:
             detail = f"  expected={f['expected']} actual={f['actual']}" if "expected" in f else ""
             print(f"engramd_read_scan: FAILURE {f['site']}  kind={f['kind']}{detail}", file=sys.stderr)
+            if "message" in f:
+                print(f"engramd_read_scan:   {f['message']}", file=sys.stderr)
         print(f"engramd_read_scan: {len(result['failures'])} failure(s); nothing written", file=sys.stderr)
         return 1
 

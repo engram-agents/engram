@@ -343,3 +343,93 @@ class TestAtomicWriteJson:
     # Cross-filesystem behavior (os.replace() requires same filesystem as
     # the destination) is not testable here -- see the docstring's "Same
     # directory matters" note. No test for that case per this issue's spec.
+
+
+# === #3861: connect_regular_ro accepts ONLY exactly one `mode=ro` token ===============
+# The rule is a predicate (split on '&', split each part once on '=', exactly one key
+# `mode`, value exactly `ro`), not a deny-list; the spellings below are examples.
+
+def _static_constant_uri_params():
+    """Every constant-valued `uri_params=` spelling in the #4107 static scan's _ESCAPES /
+    _PASSES dicts, so the runtime check is held to the population the static one proves.
+    That test file is only loaded to READ the dicts, never modified."""
+    import ast as _ast
+    path = Path(__file__).parent / "test_no_db_creation_before_bootstrap_4107.py"
+    spec = importlib.util.spec_from_file_location("_t4107_population", path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    out = {}
+    for group, table in (("escape", m._ESCAPES), ("pass", m._PASSES)):
+        for name, src in table.items():
+            for node in _ast.walk(_ast.parse(src)):
+                if isinstance(node, _ast.Call) and getattr(node.func, "id", "") == "connect_regular_ro":
+                    for kw in node.keywords:
+                        if kw.arg == "uri_params" and isinstance(kw.value, _ast.Constant):
+                            out[name] = (group, kw.value.value)
+    return out
+
+
+_REFUSED_URI_PARAMS = ["mode=rw", "mode=rwc", "", None, "mode=memory", "immutable=1", "vfs=mode=ro",
+                       "mode=rw&cache=ro", "mode=ro&mode=rw", "mode=ro&mode=ro", "mode", "MODE=ro",
+                       "mode=RO", "mode=ro#x", "mode =ro", "xmode=ro", "cache=shared"]
+
+
+@pytest.mark.parametrize("how", ["keyword", "positional"])
+@pytest.mark.parametrize("params", _REFUSED_URI_PARAMS)
+def test_3861_c8_connect_regular_ro_refuses_a_non_read_only_uri_params_before_opening(
+        tmp_path, monkeypatch, params, how):
+    """Mutation: drop the refusal, or test `"mode=ro" in uri_params` -> red."""
+    import sqlite3
+    mod = _load_module()
+    opened = []
+
+    def _boom(*a, **k):
+        opened.append(a)
+        raise AssertionError("sqlite3.connect was reached")
+
+    monkeypatch.setattr(sqlite3, "connect", _boom)
+    db = tmp_path / "never.db"
+    with pytest.raises(ValueError):
+        if how == "keyword":
+            mod.connect_regular_ro(db, uri_params=params)
+        else:
+            mod.connect_regular_ro(db, params)
+    assert opened == [] and not db.exists()
+
+
+@pytest.mark.parametrize("how", ["keyword", "positional"])
+@pytest.mark.parametrize("params", ["mode=ro", "mode=ro&immutable=1", "immutable=1&mode=ro"])
+def test_3861_c8_connect_regular_ro_accepts_exactly_one_mode_ro(tmp_path, params, how):
+    """Mutation: refuse everything but the default -> red."""
+    import sqlite3
+    db = tmp_path / "k.db"
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE t (x)")
+    c.commit()
+    c.close()
+    mod = _load_module()
+    ro = mod.connect_regular_ro(db, uri_params=params) if how == "keyword" else mod.connect_regular_ro(db, params)
+    try:
+        assert ro.execute("SELECT count(*) FROM t").fetchone() == (0,)
+        with pytest.raises(sqlite3.OperationalError):
+            ro.execute("INSERT INTO t VALUES (1)")
+    finally:
+        ro.close()
+    mod.connect_regular_ro(db).close()  # the default
+
+
+def test_3861_c8_runtime_agrees_with_the_static_scan_population(tmp_path):
+    """Every constant `uri_params` the static scan escapes is refused at runtime and every
+    constant one it passes is accepted. Mutation: drop the refusal -> the escapes go red."""
+    import sqlite3
+    pop = _static_constant_uri_params()
+    assert {"ro_helper_wrong_param", "ro_helper_rwc", "ro_helper_immutable"} <= set(pop)
+    db = tmp_path / "k.db"
+    sqlite3.connect(db).close()
+    mod = _load_module()
+    for name, (group, params) in pop.items():
+        if group == "escape":
+            with pytest.raises(ValueError):
+                mod.connect_regular_ro(db, uri_params=params)
+        else:
+            mod.connect_regular_ro(db, uri_params=params).close()
