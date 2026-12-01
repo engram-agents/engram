@@ -822,8 +822,12 @@ def _backfill_special_moment_about_edges(conn: sqlite3.Connection) -> int:
 # assistant ids ``deepseek-flash`` and ``deepseek-v4.1-flash``; the ``[1m]``
 # suffix is stripped before lookup).  ``deepseek-flash`` carries no version
 # component, so its version is "" -- never a guessed value.
+# ``gpt-6.2-sol`` (#4968) is the one id that seat's transcript carries (measured
+# 2026-12-01 in ``turn_context.payload.model``, unsuffixed); other variants are
+# added only once measured.
 _NON_CLAUDE_MODEL_TABLE: dict[str, tuple[str, str, str]] = {
     "gpt-6.1-sol": ("openai", "gpt", "6.1"),
+    "gpt-6.2-sol": ("openai", "gpt", "6.2"),
     "deepseek-flash": ("deepseek", "flash", ""),
     "deepseek-v4.1-flash": ("deepseek", "flash", "4.1"),
     "deepseek-v4.1-flash:cloud": ("deepseek", "flash", "4.1"),
