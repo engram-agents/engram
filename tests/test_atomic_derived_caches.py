@@ -578,3 +578,50 @@ def test_principle_triggers_reader_never_sees_empty_or_partial(env, monkeypatch)
         stop.set()
         t.join()
     assert bad == [], f"{len(bad)} bad reads, first: {bad[:3]}"
+
+
+def test_same_process_writes_use_distinct_temp_paths(tmp_path, monkeypatch):
+    # Two writes in ONE process (same pid) to the same target must not share a
+    # temp path: the pid alone is not a unique suffix.
+    for key in list(sys.modules):
+        if key == "server" or key.startswith("engram_"):
+            del sys.modules[key]
+    import engram_core as core
+    target = str(tmp_path / "cache.json")
+    seen = []
+    real = core._regular_io.write_regular_bytes_synced
+
+    def record(tmp, data, *a, **k):
+        seen.append(tmp)
+        return real(tmp, data, *a, **k)
+
+    monkeypatch.setattr(core._regular_io, "write_regular_bytes_synced", record)
+    core._write_json_cache_atomic(target, {"a": 1})
+    core._write_json_cache_atomic(target, {"a": 2})
+    assert len(seen) == 2
+    assert seen[0] != seen[1], seen
+    assert json.load(open(target)) == {"a": 2}
+
+
+def test_rebuild_lock_timeout_leaves_cache_byte_identical(env, monkeypatch, lock_watchdog):
+    # The rebuild's write is inside the lock: while another process holds the
+    # lock past the budget, the rebuild raises and writes nothing.
+    core = env
+    path = core.ERROR_INCIDENTS_PATH
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # A sentinel that differs from anything the rebuild would produce, so a
+    # write outside the lock would change the bytes.
+    sentinel = b'{"sentinel": "must-survive"}'
+    with open(path, "wb") as f:
+        f.write(sentinel)
+    holder = _py(_HOLDER, path, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        monkeypatch.setattr(core, "_INCIDENT_LOCK_TIMEOUT_S", 0.3)
+        with pytest.raises(core.IncidentIndexLockTimeout):
+            core._rebuild_incidents_cache()
+        assert open(path, "rb").read() == sentinel
+        assert _leftovers(path) == []
+    finally:
+        holder.kill()
+        holder.wait()
