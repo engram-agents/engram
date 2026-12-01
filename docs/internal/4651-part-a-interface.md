@@ -64,7 +64,10 @@ with a reason (`mirror`, `canonical`, `store`, `embedding`) and sets the debt ma
 debt-clearer: the existing one. A no-marker success performs no metadata UPDATE.
 
 `PublishResult`: `node_id`, `status` (`refreshed` | `pending` | `deferred`), `reason` (or None), `vector_changed`
-(bytes before and after, only when `refreshed`), `debt_cleared` (a marker existed and this call removed it), `warning`.
+(the canonical JSON-column value before and after, only when `refreshed`), `mirror_changed` (the vec mirror's presence
+and bytes before and after, only when `refreshed`; false when this context has no mirror store), `debt_cleared` (a marker
+existed and this call removed it), `warning`. Both changed fields are null for `pending` and `deferred`. The two changed
+fields are independent: a verified refresh can change only the canonical column, only the mirror, both, or neither.
 Part B's receipts map one to one: attempted, verified-refreshed, byte-changed (`vector_changed`), unchanged-but-verified,
 deferred (with its cause), pending, and indeterminate (no result at all, never guessed).
 
@@ -96,11 +99,18 @@ Module `tools/_embedding_repair_route.py` (Essential tier, beside `_owner_read.p
   `check_failed`; the repair tool must treat an all-pending or all-deferred batch as a STOP signal (the store is
   unwritten or only marked, and every later batch would do the same), never as progress.
 - Route "owner": sends the owner op below through `_owner_read.write`. The answer is checked strictly (one entry per
-  item sent, in order, valid fields, `counts` equal to the tally); a malformed answer is INDETERMINATE, because the owner
+  item sent, in order, valid fields including strict booleans for both changed fields on `refreshed` and null for both
+  on `pending`/`deferred`, `counts` equal to the tally); a malformed answer is INDETERMINATE, because the owner
   may have committed. Owner down, refusing, malformed or indeterminate raises `OwnerUnavailable` (with `.reason`,
   `.commit` and `.request_id`) and never touches the store directly. `PublishResult.warning` is None on this route.
   `flag_off` is told apart from the other refusals by the `owner_reason` attribute `_owner_read.write` sets on what it
   raises, never by message text.
+- Old-version reply limitation: an otherwise valid owner reply which lacks `mirror_changed` is malformed and
+  indeterminate, with the request ID retained for retry. It can mean either a running owner predating this field or a
+  replayed cached result predating it; their shapes are identical, so the client does not claim to distinguish them,
+  silently substitute false/null, fall back to direct publishing, or mint a new request ID. Hold the unresolved ID;
+  upgrade or restart the owner as needed, then retry the same batch with that ID. No replay-cache migration is part of
+  this interface change.
 
 Part B never reads the flag itself, never opens the store to publish, never reimplements validation or the debt-clearer.
 
@@ -145,8 +155,8 @@ add protection there, and this note does not claim it does.
   gate it has a vec gate (a store with a `vec_nodes` table whose vec0 this connection cannot load is refused whole as
   `vec_unavailable`, nothing written) and a read-back after COMMIT of every `refreshed` item's embedding text and vec
   bytes (a difference answers `readback_mismatch`, `commit: committed_unverified`, recorded so a same-id retry replays
-  it). Per-item outcomes come back as `{node_id, status, reason, vector_changed, debt_cleared}` plus `counts`; `warning`
-  is not carried, and `vector_changed` is null unless the item is `refreshed`.
+  it). Per-item outcomes come back as `{node_id, status, reason, vector_changed, mirror_changed, debt_cleared}` plus
+  `counts`; `warning` is not carried, and both changed fields are null unless the item is `refreshed`.
 
 ## 5. Not decided here
 

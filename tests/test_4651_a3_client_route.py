@@ -79,7 +79,8 @@ class Spy:
         for k, it in enumerate(params["items"]):
             status = (statuses or {}).get(it["node_id"], "refreshed")
             items.append({"node_id": it["node_id"], "status": status, "reason": None if status == "refreshed" else "x",
-                          "vector_changed": True if status == "refreshed" else None, "debt_cleared": False})
+                          "vector_changed": True if status == "refreshed" else None,
+                          "mirror_changed": True if status == "refreshed" else None, "debt_cleared": False})
         counts = {"refreshed": 0, "pending": 0, "deferred": 0}
         for i in items:
             counts[i["status"]] += 1
@@ -518,10 +519,10 @@ def test_c4_the_answer_becomes_publish_results_in_order_with_no_warning(rt, h, s
     spy.write_answer = lambda method, params, rid: ec.Ok(result=spy.ok_batch(params, answer_statuses), request_id=rid)
     out = rt.publish_batch(route, items_for(pubm, ["a", "b", "c"]))
     assert all(isinstance(r, pubm.PublishResult) for r in out)
-    assert [(r.node_id, r.status, r.reason, r.vector_changed, r.debt_cleared, r.warning) for r in out] == [
-        ("a", "refreshed", None, True, False, None),
-        ("b", "pending", "x", None, False, None),
-        ("c", "deferred", "x", None, False, None)]
+    assert [(r.node_id, r.status, r.reason, r.vector_changed, r.mirror_changed, r.debt_cleared, r.warning) for r in out] == [
+        ("a", "refreshed", None, True, True, False, None),
+        ("b", "pending", "x", None, None, False, None),
+        ("c", "deferred", "x", None, None, False, None)]
 
 
 def test_c4_the_owner_route_never_opens_the_store(rt, h, spy, pubm):
@@ -547,6 +548,8 @@ def _malformed(name, params):
         "bad_status": mk(items=sh(0, status="ok")),
         "reason_not_str": mk(items=sh(0, reason=5)),
         "vector_changed_not_bool": mk(items=sh(0, vector_changed="yes")),
+        "mirror_changed_not_bool": mk(items=sh(0, mirror_changed="yes")),
+        "mirror_changed_on_pending": mk(items=sh(0, status="pending", reason="x", vector_changed=None, mirror_changed=True)),
         "debt_cleared_not_bool": mk(items=sh(0, debt_cleared=1)),
         "entry_not_a_dict": mk(items=["x"] + items[1:]),
         "missing_key": mk(items=[{k: v for k, v in items[0].items() if k != "debt_cleared"}] + items[1:]),
@@ -558,7 +561,8 @@ def _malformed(name, params):
 
 
 _MALFORMED = ["items_not_a_list", "items_missing", "one_short", "one_extra", "reordered", "wrong_node_id", "bad_status",
-              "reason_not_str", "vector_changed_not_bool", "debt_cleared_not_bool", "entry_not_a_dict", "missing_key",
+              "reason_not_str", "vector_changed_not_bool", "mirror_changed_not_bool", "mirror_changed_on_pending",
+              "debt_cleared_not_bool", "entry_not_a_dict", "missing_key",
               "counts_wrong", "counts_missing", "counts_not_a_dict"]
 
 
@@ -573,6 +577,28 @@ def test_c4_a_malformed_answer_is_indeterminate_never_believed(rt, h, spy, pubm,
         rt.publish_batch(route, items_for(pubm, ["a", "b"]), request_id="rid-1")
     assert e.value.commit == "indeterminate" and e.value.reason == "malformed" and e.value.request_id == "rid-1"
     assert FLAG in str(e.value)
+    assert spy.connects == []
+
+
+@pytest.mark.parametrize("source", ["old_running_owner", "pre_field_cached_replay"])
+def test_c4_missing_mirror_changed_is_indeterminate_version_skew_no_fallback(rt, h, spy, pubm, source):
+    """The old-owner and pre-field-cache shapes are identical: neither is silently accepted as false or null."""
+    route = rt.open_route(h)
+
+    def old_shape(method, params, rid):
+        answer = spy.ok_batch(params)
+        for item in answer["items"]:
+            item.pop("mirror_changed")
+        return ec.Ok(result=answer, request_id=rid)
+
+    spy.write_answer = old_shape
+    with pytest.raises(rt.OwnerUnavailable) as e:
+        rt.publish_batch(route, items_for(pubm, ["a"]), request_id="old-result-rid")
+    assert (e.value.reason, e.value.commit, e.value.request_id, e.value.results) == (
+        "malformed", "indeterminate", "old-result-rid", [])
+    assert "running owner predates field OR replayed cached result predates field" in str(e.value)
+    assert "Hold this unresolved request ID" in str(e.value)
+    assert f"set engramd.{rt.FLAG_KEY} to false" not in str(e.value)
     assert spy.connects == []
 
 

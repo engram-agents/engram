@@ -596,8 +596,8 @@ def test_s1_a_valid_batch_refreshes_both_stores_and_reports_counts(owner, home):
     assert result["counts"] == {"refreshed": 3, "pending": 0, "deferred": 0}
     assert set(result) == {"items", "counts"}
     for item in result["items"]:
-        assert set(item) == {"node_id", "status", "reason", "vector_changed", "debt_cleared"}
-        assert item["vector_changed"] is True and item["debt_cleared"] is False
+        assert set(item) == {"node_id", "status", "reason", "vector_changed", "mirror_changed", "debt_cleared"}
+        assert item["vector_changed"] is True and item["mirror_changed"] is True and item["debt_cleared"] is False
     for nid in ids:
         emb, meta, vbytes = state(home, nid)
         assert emb == json.dumps(vectors[nid])
@@ -614,6 +614,7 @@ def test_s2_one_mirror_failure_is_pending_with_old_stores_intact_and_the_others_
     result = ok(call(owner, make_params(home, ids, vectors)))
     assert statuses(result) == [("p0", "refreshed", None), ("p1", "pending", "mirror"), ("p2", "refreshed", None)]
     assert result["counts"] == {"refreshed": 2, "pending": 1, "deferred": 0}
+    assert result["items"][1]["vector_changed"] is None and result["items"][1]["mirror_changed"] is None
     assert "vec_mirrored" not in json.dumps(result)
     for nid in ("p0", "p2"):
         emb, _meta, vbytes = state(home, nid)
@@ -649,7 +650,8 @@ def test_s3_every_deferral_reason_through_the_owner_writes_nothing(owner, home, 
     result = ok(call(owner, params))
     assert statuses(result) == [("p0", "deferred", reason)]
     assert result["counts"] == {"refreshed": 0, "pending": 0, "deferred": 1}
-    assert result["items"][0]["vector_changed"] is None and result["items"][0]["debt_cleared"] is False
+    assert result["items"][0]["vector_changed"] is None and result["items"][0]["mirror_changed"] is None \
+        and result["items"][0]["debt_cleared"] is False
     assert state(home, "p0") == before  # old vectors AND the marker, byte for byte
 
 

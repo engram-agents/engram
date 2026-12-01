@@ -5841,7 +5841,7 @@ class EngramdOwner:
         cannot be read, every item is `deferred / check_failed` (the call is still `ok`, nothing written), and an
         exception inside any other prepared check defers that one item the same way. A vector must be finite, within
         the float32 range and of a non-zero norm that does not overflow float32 arithmetic, else that item defers
-        (`deferred / invalid_vector`; the call is still `ok`, the other items refresh); an int vector is stored as sent. Outcomes: `ok` {items: [{node_id, status, reason, vector_changed, debt_cleared}],
+        (`deferred / invalid_vector`; the call is still `ok`, the other items refresh); an int vector is stored as sent. Outcomes: `ok` {items: [{node_id, status, reason, vector_changed, mirror_changed, debt_cleared}],
         counts: {refreshed, pending, deferred}}; `flag_off`; `invalid_params`; `vec_unavailable`; `write_denied` (the
         whole op rolled back); `busy` (nothing committed); `publish_write_failed` (rolled back, a failed COMMIT included;
         retry with the SAME request_id); `readback_mismatch` (COMMITTED but unverified, recorded so a replay re-reports
@@ -5932,7 +5932,7 @@ class EngramdOwner:
             for nid, vector, sha in items:
                 if epoch_now is None:
                     results.append(pub.PublishResult(node_id=nid, status="deferred", reason="check_failed",
-                                                     vector_changed=None, debt_cleared=False, warning=None))
+                                                     vector_changed=None, mirror_changed=None, debt_cleared=False, warning=None))
                     continue
                 results.append(pub.publish_embedding(
                     conn, nid, prepared=pub.PreparedVector(vector=vector, text_sha256=sha, epoch=epoch), epoch=epoch_now))
@@ -5979,7 +5979,8 @@ class EngramdOwner:
                 "result": {
                     "items": [
                         {"node_id": r.node_id, "status": r.status, "reason": r.reason,
-                         "vector_changed": r.vector_changed, "debt_cleared": r.debt_cleared}
+                         "vector_changed": r.vector_changed, "mirror_changed": r.mirror_changed,
+                         "debt_cleared": r.debt_cleared}
                         for r in results
                     ],
                     "counts": counts,
