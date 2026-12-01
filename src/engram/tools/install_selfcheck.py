@@ -229,11 +229,37 @@ def check_venv_imports(ctx):
 
 
 _SQL_BACKUP_SNIPPET = """
+import importlib.util
 import json
+import os
 import sys
-sys.path.append(sys.argv[1])
-import engram_backup
-print(json.dumps(engram_backup.probe_sql_backup_capability()))
+
+plugin_root = os.path.realpath(sys.argv[1])
+expected = os.path.realpath(os.path.join(plugin_root, "engram_backup.py"))
+if plugin_root not in sys.path:
+    sys.path.insert(0, plugin_root)
+spec = importlib.util.find_spec("engram_backup")
+origin = getattr(spec, "origin", None) if spec is not None else None
+actual = os.path.realpath(origin) if origin else "<none>"
+if actual != expected:
+    report = {
+        "available": False,
+        "error": "installed engram_backup origin mismatch: expected %s, actual %s" % (expected, actual),
+        "module_path": actual,
+    }
+else:
+    import engram_backup
+    imported = os.path.realpath(getattr(engram_backup, "__file__", ""))
+    if imported != expected:
+        report = {
+            "available": False,
+            "error": "installed engram_backup origin mismatch: expected %s, actual %s" % (expected, imported),
+            "module_path": imported or "<none>",
+        }
+    else:
+        report = dict(engram_backup.probe_sql_backup_capability())
+        report["module_path"] = imported
+print(json.dumps(report))
 """
 
 
@@ -257,11 +283,15 @@ def check_sql_backup(ctx):
     if not isinstance(report, dict):
         return _fail("SQL backup capability probe returned JSON that is not an object",
                      "re-run tools/install-local-marketplace.sh; the installed backup runtime is broken")
+    module_path = report.get("module_path")
+    module_detail = "module_path=%s" % module_path if module_path else ""
     if report.get("available") is not True:
-        return _fail("SQL backup unavailable here: %s" % (report.get("error") or "probe did not report a cause"),
+        detail = "; %s" % module_detail if module_detail else ""
+        return _fail("SQL backup unavailable here: %s%s" % (
+                         report.get("error") or "probe did not report a cause", detail),
                      "use an interpreter/backend with a working SQL dump capability, then re-run tools/install-local-marketplace.sh")
     detail = "; ".join(str(v) for v in (
-        report.get("python_version"), report.get("backend_sqlite_version"), report.get("iterator_kind")
+        report.get("python_version"), report.get("backend_sqlite_version"), report.get("iterator_kind"), module_detail
     ) if v)
     return PASS, detail
 

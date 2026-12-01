@@ -194,19 +194,19 @@ class Seat:
         self.set_claude(marketplaces=[{"name": "engram-local", "source": "directory"}],
                         plugins=[{"id": "engram@engram-local", "enabled": True}])
 
-    def install_venv_python(self, *, stubs):
-        """The seat's fake venv python, hermetic: the real interpreter run with -I -S
-        (isolated, no site, PYTHONPATH ignored), so it never sees the test interpreter's
-        site-packages. The only place fastmcp / sentence_transformers can come from is the
-        fixture's fakemods directory (stubs=True), whichever interpreter runs pytest."""
+    def install_venv_python(self, *, stubs, include_cwd=False):
+        """The fake venv can model a caller-CWD import surface when a cell needs it."""
         shim = self.tmp / "venv-shim.py"
         shim.write_text(
             "import sys\n"
             f"MODS = {str(self.fakemods) if stubs else ''!r}\n"
+            f"INCLUDE_CWD = {include_cwd!r}\n"
             "args = sys.argv[1:]\n"
             "assert args and args[0] == '-c', args\n"
             "if MODS:\n"
             "    sys.path.insert(0, MODS)\n"
+            "if INCLUDE_CWD:\n"
+            "    import os; sys.path.insert(0, os.getcwd())\n"
             "sys.argv = ['-c'] + args[2:]\n"
             "exec(compile(args[1], '<string>', 'exec'), {'__name__': '__main__'})\n")
         _exe(self.venv_py, f'#!/usr/bin/env bash\nexec "{sys.executable}" -I -S "{shim}" "$@"\n')
@@ -261,9 +261,9 @@ class Seat:
         env.update({k: str(v) for k, v in extra.items()})
         return env
 
-    def run(self, *args, _timeout=120, **env_extra):
+    def run(self, *args, _timeout=120, _cwd=None, **env_extra):
         return subprocess.run(
-            [sys.executable, str(TOOL), *args], env=self.env(**env_extra),
+            [sys.executable, str(TOOL), *args], env=self.env(**env_extra), cwd=_cwd,
             text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=_timeout, check=False,
         )
 
@@ -374,11 +374,49 @@ def test_venv_imports_runs_in_the_venv_not_the_callers_python(seat):
 
 # ── 3 sql-backup ─────────────────────────────────────────────────────────────
 
-def test_sql_backup_snippet_appends_the_plugin_path():
-    """The installed plugin is added without taking precedence over the venv."""
-    mod = _load_tool("install_selfcheck_sql_backup_snippet")
-    assert "sys.path.append(sys.argv[1])" in mod._SQL_BACKUP_SNIPPET
-    assert "sys.path.insert(0, sys.argv[1])" not in mod._SQL_BACKUP_SNIPPET
+def _backup_module(available, *, marker=None):
+    marker_line = "" if marker is None else "Path(%r).write_text('called')\n" % str(marker)
+    return ("from pathlib import Path\n" + marker_line +
+            "def probe_sql_backup_capability():\n"
+            "    return {'available': %r, 'error': %r, 'iterator_kind': 'native'}\n" %
+            (available, None if available else "installed unavailable"))
+
+
+def test_sql_backup_uses_installed_runtime_not_caller_cwd_available_decoy(seat):
+    """A good caller-CWD decoy must not override an unavailable installed runtime."""
+    caller = seat.tmp / "caller"
+    caller.mkdir()
+    seat.install_venv_python(stubs=True, include_cwd=True)
+    (caller / "engram_backup.py").write_text(_backup_module(True))
+    (seat.plugin / "engram_backup.py").write_text(_backup_module(False))
+    line = _line_for(seat.run(_cwd=caller), "sql-backup")
+    assert line.startswith("FAIL sql-backup:") and "installed unavailable" in line
+    assert "module_path=" + str(seat.plugin / "engram_backup.py") in line
+
+
+def test_sql_backup_uses_installed_runtime_not_caller_cwd_unavailable_decoy(seat):
+    """An unavailable caller-CWD decoy must not override the installed runtime."""
+    caller = seat.tmp / "caller"
+    caller.mkdir()
+    seat.install_venv_python(stubs=True, include_cwd=True)
+    (caller / "engram_backup.py").write_text(_backup_module(False))
+    line = _line_for(seat.run(_cwd=caller), "sql-backup")
+    assert line.startswith("PASS sql-backup:")
+    assert "module_path=" + str(seat.plugin / "engram_backup.py") in line
+
+
+def test_sql_backup_refuses_wrong_origin_before_a_caller_decoy_can_run(seat):
+    """A missing installed module must name the fallback origin and not execute it."""
+    caller = seat.tmp / "caller"
+    caller.mkdir()
+    seat.install_venv_python(stubs=True, include_cwd=True)
+    marker = caller / "decoy-called"
+    (caller / "engram_backup.py").write_text(_backup_module(True, marker=marker))
+    (seat.plugin / "engram_backup.py").unlink()
+    line = _line_for(seat.run(_cwd=caller), "sql-backup")
+    assert line.startswith("FAIL sql-backup:") and "expected " in line and "actual " in line
+    assert str(caller / "engram_backup.py") in line
+    assert not marker.exists()
 
 
 def test_sql_backup_fails_when_the_installed_runtime_reports_no_real_capability(seat):
@@ -393,7 +431,7 @@ def test_sql_backup_fails_when_the_installed_runtime_reports_no_real_capability(
 def test_sql_backup_fails_when_the_installed_backup_runtime_is_missing(seat):
     (seat.plugin / "engram_backup.py").unlink()
     line = _line_for(seat.run(), "sql-backup")
-    assert line.startswith("FAIL sql-backup:") and "exited rc=" in line
+    assert line.startswith("FAIL sql-backup:") and "origin mismatch" in line
 
 
 def test_sql_backup_fails_when_the_probe_prints_non_json(seat):
