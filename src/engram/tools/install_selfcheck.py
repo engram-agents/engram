@@ -177,8 +177,12 @@ def _tail(text, n=3, width=300):
 
 
 def _run_venv(ctx, code, *args, timeout=180):
+    # -I (isolated): the child gets no implicit working-directory entry on sys.path, so a json.py (or any
+    # stdlib-shadowing module) in the directory the operator ran this from cannot be imported ahead of the
+    # real one and forge the verdict printed here. -I also drops PYTHON* env vars and the user site; no
+    # snippet relies on them (the model snippet inserts its own plugin root from argv). -I, not -P: -P is 3.11+.
     return subprocess.run(
-        [str(ctx.venv_py), "-c", code, *args],
+        [str(ctx.venv_py), "-I", "-c", code, *args],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout, check=False,
     )
 
