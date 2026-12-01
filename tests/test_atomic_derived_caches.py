@@ -304,13 +304,71 @@ def test_two_processes_updating_lose_no_entries(tmp_path):
     assert all(f"pre_{i}" in got for i in range(4000))
 
 
-def test_held_lock_blocks_update_and_kill_releases_it(tmp_path):
+def test_lock_held_past_bound_update_skips_with_stderr_line(tmp_path):
+    # (q) Held by a live process longer than the bound: the update returns
+    # within bound + margin, writes nothing, and says so on stderr.
+    path = str(tmp_path / "error_incidents.json")
+    holder = _py(_HOLDER, path, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        t0 = time.time()
+        upd = _py(_ONE_UPDATE, path, stderr=subprocess.PIPE, text=True)
+        _, err = upd.communicate(timeout=30)
+        elapsed = time.time() - t0
+        assert upd.returncode == 0
+        assert elapsed < 2.0 + 8.0, f"update blocked {elapsed:.1f}s"
+        assert not os.path.exists(path)
+        lines = [l for l in err.splitlines() if "ls_x" in l]
+        assert len(lines) == 1, err
+        assert "Timeout" in lines[0]
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_bounded_lock_raises_timeout_for_rebuild_path(tmp_path, monkeypatch):
+    for key in list(sys.modules):
+        if key == "server" or key.startswith("engram_"):
+            del sys.modules[key]
+    import engram_core as core
+    path = str(tmp_path / "error_incidents.json")
+    holder = _py(_HOLDER, path, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        monkeypatch.setattr(core, "_INCIDENT_LOCK_TIMEOUT_S", 0.3)
+        with pytest.raises(TimeoutError):
+            with core._incident_index_lock(path):
+                pass
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_swallowed_update_error_prints_one_stderr_line(idx, monkeypatch, capsys):
+    # (r) A write error is swallowed (never raises) but is no longer silent.
+    core, ep, path = idx
+
+    def boom(*a, **k):
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(core, "_write_json_cache_atomic", boom)
+    ep._update_incident_index("ls_77", "claim", "nudge", ["ob_1"])
+    err = capsys.readouterr().err
+    lines = [l for l in err.splitlines() if "ls_77" in l]
+    assert len(lines) == 1, err
+    assert "RuntimeError" in lines[0]
+
+
+def test_held_lock_makes_update_wait_then_kill_releases_it(tmp_path):
+    # Round 3: the update WAITS (bounded poll) while a live process holds the
+    # lock, and proceeds once a killed holder's flock is dropped, if that
+    # happens inside the bound.
     path = str(tmp_path / "error_incidents.json")
     holder = _py(_HOLDER, path, stdout=subprocess.PIPE, text=True)
     try:
         assert holder.stdout.readline().strip() == "held"
         upd = _py(_ONE_UPDATE, path)
-        time.sleep(1.5)
+        time.sleep(0.5)
         assert upd.poll() is None, "update ran while another process held the lock"
         assert not os.path.exists(path)
         holder.kill()  # SIGKILL: no cleanup runs in the holder
@@ -345,3 +403,83 @@ def test_lock_file_symlink_is_refused(idx, tmp_path):
     with pytest.raises(core._regular_io.NotRegularFile):
         with core._incident_index_lock(path):
             pass
+
+
+# ---------------------------------------------------------------------------
+# principle_triggers.json: atomic replace (round 3)
+# ---------------------------------------------------------------------------
+
+def test_principle_triggers_failure_mid_dump_keeps_old_file(env, monkeypatch):
+    path = env.PRINCIPLE_TRIGGERS_PATH
+    env._rebuild_principle_triggers()
+    before = open(path, "rb").read()
+    assert before
+
+    def boom(*a, **k):
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(env.json, "dump", boom)
+    monkeypatch.setattr(env.json, "dumps", boom)
+    with pytest.raises(Exception):
+        env._rebuild_principle_triggers()
+    assert open(path, "rb").read() == before
+    assert _leftovers(path) == []
+
+
+def test_principle_triggers_failure_at_replace_keeps_old_file(env, monkeypatch):
+    path = env.PRINCIPLE_TRIGGERS_PATH
+    env._rebuild_principle_triggers()
+    before = open(path, "rb").read()
+
+    def no_replace(*a, **k):
+        raise OSError("injected replace failure")
+
+    monkeypatch.setattr(env.os, "replace", no_replace)
+    with pytest.raises(OSError):
+        env._rebuild_principle_triggers()
+    assert open(path, "rb").read() == before
+    assert _leftovers(path) == []
+
+
+def test_principle_triggers_output_bytes_indent2(env):
+    env._rebuild_principle_triggers()
+    text = open(env.PRINCIPLE_TRIGGERS_PATH).read()
+    assert text == json.dumps(json.loads(text), indent=2)
+
+
+def test_principle_triggers_reader_never_sees_empty_or_partial(env, monkeypatch):
+    path = env.PRINCIPLE_TRIGGERS_PATH
+    big = "x" * 1_500_000
+    monkeypatch.setattr(
+        env, "_metadata_dict",
+        lambda blob: {"scaffolding_nudge": big, "anchor_line": big},
+    )
+    env._rebuild_principle_triggers()
+    stop = threading.Event()
+    bad = []
+
+    def reader():
+        while not stop.is_set():
+            try:
+                with open(path) as f:
+                    text = f.read()
+            except FileNotFoundError:
+                bad.append("missing")
+                continue
+            if not text:
+                bad.append("empty")
+                continue
+            try:
+                json.loads(text)
+            except ValueError:
+                bad.append("unparseable")
+
+    t = threading.Thread(target=reader)
+    t.start()
+    try:
+        for _ in range(200):
+            env._rebuild_principle_triggers()
+    finally:
+        stop.set()
+        t.join()
+    assert bad == [], f"{len(bad)} bad reads, first: {bad[:3]}"

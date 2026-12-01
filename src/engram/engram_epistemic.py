@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import sys
 
 import engram_core as core
 
@@ -203,8 +204,13 @@ def _update_incident_index(lesson_id: str, lesson_claim: str,
                 }
 
             core._write_json_cache_atomic(path, index)
-    except Exception:
-        pass  # Best-effort; never block lesson creation
+    except Exception as e:
+        # Best-effort; never block lesson creation, but not silent either.
+        try:
+            print(f"[engram] incident-index update skipped for {lesson_id}: "
+                  f"{type(e).__name__}: {e}", file=sys.stderr)
+        except Exception:
+            pass
     try:
         core._rebuild_principle_triggers()  # unified registry (#1698 slice 1)
     except Exception:

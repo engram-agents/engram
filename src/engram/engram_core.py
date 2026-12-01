@@ -12261,9 +12261,19 @@ def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
             "reason": None}
 
 
+# Upper bound (seconds) on waiting for the incident-index lock. Lesson
+# creation must never block indefinitely behind another process.
+_INCIDENT_LOCK_TIMEOUT_S = 2.0
+_INCIDENT_LOCK_POLL_S = 0.02
+
+
 @contextlib.contextmanager
 def _incident_index_lock(path: str):
-    """Hold an exclusive, blocking cross-process flock on `<path>.lock` (#4380).
+    """Hold an exclusive cross-process flock on `<path>.lock`, waiting at
+    most _INCIDENT_LOCK_TIMEOUT_S (#4380).
+
+    Acquisition is a bounded poll (LOCK_EX|LOCK_NB retried with a short
+    sleep); on timeout TimeoutError is raised and nothing is held.
 
     Serialises the read-modify-write of the incidents cache
     (engram_epistemic._update_incident_index) against the full rewrite in
@@ -12281,7 +12291,17 @@ def _incident_index_lock(path: str):
     fd = _regular_io._open_single_regular(
         f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + _INCIDENT_LOCK_TIMEOUT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, InterruptedError):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"incident-index lock {path}.lock held for more than "
+                        f"{_INCIDENT_LOCK_TIMEOUT_S}s")
+                time.sleep(_INCIDENT_LOCK_POLL_S)
         yield
     finally:
         os.close(fd)  # closing the fd releases the flock
@@ -12452,9 +12472,11 @@ def _rebuild_principle_triggers() -> dict:
     DIFFERENT triggers matched in the same prompt.
 
     Migration shim: this is ADDITIVE — the legacy caches
-    (error_incidents.json, cornerstone_anchors.json) keep being written by
-    their own rebuilds and remain what the hooks read until the unified
-    check lands (design doc §2, implementation PR 2 of 3).
+    (error_incidents.json, cornerstone_anchors.json) are still written by
+    their own rebuilds, but no hook reads them on this tree: the prompt-time
+    principle check reads principle_triggers.json (this file). It is written
+    by atomic replace (_write_json_cache_atomic), so a concurrent reader sees
+    the whole old registry or the whole new one.
 
     Idempotent full rewrite; returns a summary dict; never raises past the
     connection (callers wrap best-effort).
@@ -12520,11 +12542,10 @@ def _rebuild_principle_triggers() -> dict:
                 by_kind[k] = by_kind.get(k, 0) + 1
 
         os.makedirs(os.path.dirname(PRINCIPLE_TRIGGERS_PATH), exist_ok=True)
-        # Non-blocking, regular-file-only write (#3628): reached from
-        # server._ensure_schema_bootstrap, so a FIFO here must raise OSError
-        # (callers catch Exception), never hang startup.
-        with _regular_io.open_regular_text_write(PRINCIPLE_TRIGGERS_PATH) as f:
-            json.dump(index, f, indent=2)
+        # Atomic replace (#4380). The temp file uses the strict regular-file
+        # family (#3628: reached from server._ensure_schema_bootstrap, so a
+        # FIFO/symlink must raise OSError, never hang startup).
+        _write_json_cache_atomic(PRINCIPLE_TRIGGERS_PATH, index)
 
         return {
             "status": "rebuilt",
