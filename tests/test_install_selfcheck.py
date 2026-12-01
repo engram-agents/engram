@@ -203,7 +203,14 @@ class Seat:
             f"INCLUDE_CWD = {include_cwd!r}\n"
             f"PRE_PATHS = {tuple(map(str, pre_paths))!r}\n"
             "args = sys.argv[1:]\n"
+            "isolated = False\n"
+            "while args and args[0] == '-I':\n"  # the shim IS the interpreter: it accepts the runner's flag (#4978)
+            "    isolated = True\n"
+            "    args = args[1:]\n"
             "assert args and args[0] == '-c', args\n"
+            "if not isolated:\n"  # `python -c` puts the working directory first; `-I` does not (honest model)
+            "    import os\n"
+            "    sys.path.insert(0, os.getcwd())\n"
             "if MODS:\n"
             "    sys.path.insert(0, MODS)\n"
             "if INCLUDE_CWD:\n"
@@ -212,6 +219,13 @@ class Seat:
             "sys.argv = ['-c'] + args[2:]\n"
             "exec(compile(args[1], '<string>', 'exec'), {'__name__': '__main__'})\n")
         _exe(self.venv_py, f'#!/usr/bin/env bash\nexec "{sys.executable}" -I -S "{shim}" "$@"\n')
+
+    def install_faithful_venv_python(self):
+        """A venv python that is the REAL interpreter with the caller's flags passed straight through
+        (-S only, so the test interpreter's site-packages stay out). It keeps `python -c` semantics:
+        without -I the working directory is sys.path[0], ahead of the stdlib. The decoy cells (#4978) use it
+        so the cell's red/green comes from the real interpreter, not from a model of it."""
+        _exe(self.venv_py, f'#!/usr/bin/env bash\nexec "{sys.executable}" -S "$@"\n')
 
     def set_server_mode(self, mode):
         (self.engram / "fake-server-mode").write_text(mode)
@@ -1018,3 +1032,119 @@ def test_unknown_phase_is_rejected(seat):
     r = seat.run("--phase", "bogus")
     assert r.returncode == 2
     assert "invalid choice" in r.stderr
+
+
+# ── #4978: probe snippets run isolated, so a working-directory module cannot forge a verdict ──────────────
+# The decoys sit in the directory the operator ran the self-check from (the _cwd the runner is given). Each
+# writes a marker file if it is ever executed and forges a passing verdict. On an unfixed runner
+# (`python -c` puts the working directory ahead of the stdlib) the marker appears and the forgery is accepted.
+
+def _decoy_dir(seat):
+    d = seat.tmp / "operator-cwd"
+    d.mkdir()
+    return d
+
+
+def _marker(d):
+    return d / "DECOY-EXECUTED"
+
+
+def _plant(d, name, body=""):
+    (d / (name + ".py")).write_text(
+        "import os as _os\n"
+        "open(%r, 'w').write('executed')\n%s" % (str(_marker(d)), body))
+
+
+def test_decoy_venv_imports_snippet_cannot_be_forged_by_a_working_directory_module(seat):
+    """`import fastmcp, sentence_transformers`: the venv has neither; the working directory has both."""
+    seat.install_faithful_venv_python()
+    d = _decoy_dir(seat)
+    _plant(d, "fastmcp")
+    _plant(d, "sentence_transformers")
+    r = seat.run(_cwd=d)
+    assert not _marker(d).exists(), "the decoy ran inside the probe"
+    assert _line_for(r, "venv-imports").startswith("FAIL venv-imports:"), r.stdout
+
+
+def test_decoy_model_snippet_cannot_be_forged_by_a_working_directory_module(seat):
+    """_MODEL_SNIPPET: the model is NOT cached; a working-directory shlex.py prints a CACHED verdict."""
+    seat.install_faithful_venv_python()
+    (seat.hf / "cached-fake-model").unlink()
+    d = _decoy_dir(seat)
+    _plant(d, "shlex", body=(
+        "import sys as _sys\n"
+        "print('forged-remedy'); print('fake-model'); print('/forged'); print('CACHED')\n"
+        "_sys.stdout.flush(); _os._exit(0)\n"))
+    r = seat.run(_cwd=d)
+    assert not _marker(d).exists(), "the decoy ran inside the probe"
+    assert _line_for(r, "model-cached").startswith("FAIL model-cached:"), r.stdout
+
+
+def test_python_version_snippet_reports_the_truth_under_a_working_directory_json_decoy(seat):
+    """`import sys; print(version)` imports nothing a directory can shadow (sys is built in), so this
+    snippet has no forgeable import: the cell pins the true verdict under a decoy json.py (green before and
+    after the fix, by construction); the argv cell below is what pins -I for this snippet."""
+    seat.install_faithful_venv_python()
+    d = _decoy_dir(seat)
+    _plant(d, "json")
+    r = seat.run(_cwd=d)
+    assert _line_for(r, "python").startswith("PASS python")
+
+
+def test_the_fixture_shim_models_the_working_directory_entry_only_when_not_isolated(seat, tmp_path):
+    """The fake venv python must not re-insert the working directory under -I (that would keep the decoy red
+    after the fix); without -I it must (that is what `python -c` does)."""
+    d = _decoy_dir(seat)
+    (d / "fastmcp.py").write_text("")
+    probe = "import sys; print(any(p == %r for p in sys.path))" % str(d)
+    out = {}
+    for flags in ([], ["-I"]):
+        r = subprocess.run([str(seat.venv_py), *flags, "-c", probe], cwd=d, text=True,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+        out[tuple(flags)] = r.stdout.strip()
+    assert out == {(): "True", ("-I",): "False"}, out
+
+
+def test_every_runner_child_is_started_isolated_and_every_snippet_goes_through_the_runner(seat, monkeypatch):
+    """The three snippet callers, driven with subprocess.run recorded: each argv is [venv_py, -I, -c, ...]."""
+    mod = _load_tool("install_selfcheck_mod_argv")
+    ctx = mod.Ctx("installed", seat.home, seat.engram, seat.claude_home, 3)
+    seen = []
+    real_run = subprocess.run
+
+    def recording_run(argv, *a, **kw):
+        seen.append(list(argv))
+        return real_run(argv, *a, **kw)
+
+    monkeypatch.setattr(mod.subprocess, "run", recording_run)
+    monkeypatch.delenv("ENGRAM_NO_EMBEDDINGS", raising=False)
+    monkeypatch.setenv("HOME", str(seat.home))
+    monkeypatch.setenv("HF_HOME", str(seat.hf))
+    for check in (mod.check_python, mod.check_venv_imports, mod.check_model_cached):
+        before = len(seen)
+        check(ctx)
+        children = seen[before:]
+        assert len(children) == 1, (check.__name__, children)
+        argv = children[0]
+        assert argv[0] == str(ctx.venv_py) and argv[1:3] == ["-I", "-c"], (check.__name__, argv)
+
+
+def test_no_call_path_bypasses_the_runner_to_start_a_python_dash_c():
+    """Static: the only subprocess callers are the runner (venv python), _claude_json (the claude CLI),
+    _handshake (the server command from .mcp.json) and _kill_group; the literal "-c" argv element exists
+    only in the runner, and the runner names "-I"."""
+    import ast
+    tree = ast.parse(TOOL.read_text())
+    funcs = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    callers, dash_c = set(), set()
+    for fn in funcs:
+        for node in ast.walk(fn):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess"):
+                callers.add(fn.name)
+            if isinstance(node, ast.Constant) and node.value == "-c":
+                dash_c.add(fn.name)
+    assert callers <= {"_run_venv", "_claude_json", "_handshake", "_kill_group"}, callers
+    assert dash_c == {"_run_venv"}, dash_c
+    runner = next(fn for fn in funcs if fn.name == "_run_venv")
+    assert any(isinstance(n, ast.Constant) and n.value == "-I" for n in ast.walk(runner))
