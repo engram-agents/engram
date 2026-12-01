@@ -523,6 +523,14 @@ def test_c13_failure_never_clears_an_existing_marker(ctx):
 
 
 # -------------------------------------------------------------------- C14
+def test_c14_vector_changed_reports_byte_change(ctx):
+    nid = ctx.node("c14 claim", seed=GOOD)
+    same = ctx.publish(nid, ctx.prep(nid, vector=GOOD))
+    assert same.status == "refreshed" and same.vector_changed is False, same
+    differ = ctx.publish(nid, ctx.prep(nid, vector=OTHER))
+    assert differ.status == "refreshed" and differ.vector_changed is True, differ
+
+
 @pytest.mark.parametrize("before_column,before_mirror,vector_changed,mirror_changed", [
     (GOOD, GOOD, False, False),
     (GOOD, OLD, False, True),
@@ -553,6 +561,30 @@ def test_c14_missing_mirror_becoming_present_is_mirror_change(ctx):
     assert (result.vector_changed, result.mirror_changed) == (False, True), result
     assert ctx.snap(nid)[0][0] == json.dumps(GOOD)
     assert ctx.snap(nid)[1] == ctx.fvec(GOOD)
+
+
+def test_c14_no_vec_store_reports_no_mirror_change_and_creates_no_mirror(ctx):
+    """A legitimate no-vec-store context still refreshes the canonical column without inventing a mirror."""
+    nid = ctx.node("c14 no vec", seed=OLD)
+    prepared = ctx.prep(nid, vector=GOOD)
+    conn = ctx.db()
+    try:
+        conn.execute("DROP TABLE vec_nodes")
+        ctx.mp.setattr(ctx.core, "_VEC_BACKEND_AVAILABLE", False)
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_nodes'"
+        ).fetchone() is None
+        result = ctx.pub.publish_embedding(conn, nid, prepared=prepared)
+        conn.commit()
+        stored = conn.execute("SELECT embedding FROM nodes WHERE id = ?", (nid,)).fetchone()[0]
+        assert result.status == "refreshed", result
+        assert (result.vector_changed, result.mirror_changed) == (True, False), result
+        assert stored == json.dumps(GOOD)
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_nodes'"
+        ).fetchone() is None
+    finally:
+        conn.close()
 
 
 def test_c14_vector_changed_none_for_deferred_and_pending(ctx):
