@@ -129,3 +129,63 @@ def test_d_helper_precedence_and_blank_rule(monkeypatch):
     assert f() == "anth"
     monkeypatch.setenv("ANTHROPIC_SESSION_ID", "\t")
     assert f() is None
+
+
+def test_e_helper_env_names_match_engram_signature():
+    fresh_server()
+    import engram_core
+    import engram_signature
+    assert tuple(engram_core._HARNESS_SESSION_ENV) == tuple(engram_signature._SESSION_ENV)
+
+
+def _stored_log_session_ids(server):
+    import sqlite3
+    conn = sqlite3.connect(str(server.core.DATA_DIR / "logs" / "index.db"))
+    try:
+        return [r[0] for r in conn.execute(
+            "SELECT sessionId FROM events WHERE event_type = 'engram.tool.engram_call'")]
+    finally:
+        conn.close()
+
+
+def test_f_log_event_source_key_stays_server_py(monkeypatch):
+    """The log event's sessionId is the indexer's source key, never the real id."""
+    server = fresh_server()
+    only_harness_id(monkeypatch)
+    from engram_log_indexer import Indexer
+    logs_dir = server.core.DATA_DIR / "logs"
+    Indexer.run_once(logs_dir=logs_dir)  # creates index.db
+    server._log_engram_tool_event("engram_query", 5, "ok", {})
+    assert _stored_log_session_ids(server) == ["server.py"]
+
+
+def test_g_server_event_does_not_mask_later_hook_lines(monkeypatch):
+    """Reviewer's case (#3818 round 1): a server log row with a later ts must
+    not push the (session, level) high-water mark past a hook line indexed later."""
+    server = fresh_server()
+    only_harness_id(monkeypatch)
+    from engram_log_indexer import Indexer
+    logs_dir = server.core.DATA_DIR / "logs"
+    sessions = logs_dir / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+
+    def line(uuid, ts):
+        return json.dumps({"ts": ts, "sessionId": SID, "turn": 1, "uuid": uuid,
+                           "parentUuid": None, "event_type": "engram.x.y",
+                           "tool_use_id": None, "level": 1, "data": {}}) + "\n"
+
+    hook_file = sessions / f"{SID}.l1.jsonl"
+    hook_file.write_text(line("u-first", "2026-01-01T00:00:00.000Z"))
+    Indexer.run_once(logs_dir=logs_dir)
+    server._log_engram_tool_event("engram_query", 5, "ok", {})  # ts = now, later
+    with open(hook_file, "a") as f:
+        f.write(line("u-second", "2026-01-02T00:00:00.000Z"))
+    Indexer.run_once(logs_dir=logs_dir)
+
+    import sqlite3
+    conn = sqlite3.connect(str(logs_dir / "index.db"))
+    try:
+        got = {r[0] for r in conn.execute("SELECT uuid FROM events WHERE sessionId = ?", (SID,))}
+    finally:
+        conn.close()
+    assert got == {"u-first", "u-second"}

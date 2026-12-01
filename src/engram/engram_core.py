@@ -757,7 +757,10 @@ _HARNESS_SESSION_ENV = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
 def harness_session_id() -> Optional[str]:
     """The session id the harness put in this process's environment: the first
     non-blank of CLAUDE_CODE_SESSION_ID, CLAUDE_SESSION_ID, ANTHROPIC_SESSION_ID
-    (stripped), else None. Empty / whitespace-only values count as unset."""
+    (stripped), else None. Empty / whitespace-only values count as unset.
+
+    A sub-agent's MCP calls go through the parent's server process, so they
+    carry the parent's session id, not the sub-agent's."""
     for name in _HARNESS_SESSION_ENV:
         v = os.environ.get(name)
         if isinstance(v, str) and v.strip():

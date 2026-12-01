@@ -1405,7 +1405,10 @@ def _log_engram_tool_event(
             return
 
         turn = _get_current_turn()
-        session_id = core.harness_session_id() or "server.py"
+        # NOT a session id: this is the log source key the indexer buckets by.
+        # A real session id here would share the hook JSONL files' (sessionId,
+        # level) high-water mark and make the indexer skip hook lines (#3818 r1).
+        session_id = "server.py"
         _now = datetime.now(timezone.utc)
         ts = _now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{_now.microsecond // 1000:03d}Z"
         event_uuid = _uuid.uuid4().hex
