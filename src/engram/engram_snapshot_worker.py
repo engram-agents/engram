@@ -36,6 +36,8 @@ captured file.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
 import re
@@ -45,6 +47,11 @@ import threading
 import time
 from pathlib import Path
 from typing import Optional
+
+try:  # POSIX advisory file locks; absent on Windows (not a supported platform for the worker)
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 # ── Durable queue layout ───────────────────────────────────────────────────
 # Everything lives under DATA_DIR/db-backup/.pending/ (db-backup is gitignored,
@@ -57,6 +64,9 @@ from typing import Optional
 #                            until a person discards it (an older build then finds no snapshot)
 #   worker-state.json      — advisory backoff / head-failure state for the readers (#4960)
 #   discard-<turn>-<seq>.request — a by-hand discard request, acted on by the worker only
+#   queue.lock             — flock(LOCK_EX) held for every queue append, compaction and seq handout (#4970)
+#   drainer.lock           — non-blocking flock held while a process drains / reclaims (#4970)
+#   last-seq               — the highest seq ever handed out, a small text int (#4970)
 _PENDING_SUBPATH = ("db-backup", ".pending")
 
 # Explicit commit set (never `git add .`). knowledge.db (binary) is gitignored;
@@ -95,9 +105,23 @@ BACKOFF_CAP_SECS = 3600.0
 # cannot spin.
 _MIN_WAIT_SECS = 1.0
 
+# ── Cross-process guards (#4970) ───────────────────────────────────────────
+# Two server processes can share one data dir. Every in-process guard below (_lock, the seq
+# counter) is per process, so the queue, the seq handout, the drain and the startup reclaim are
+# also guarded by flock(2) on files in .pending/. flock is released by the kernel when its
+# holder exits, however it exits, so a killed process never blocks the next one.
+_QUEUE_LOCK_NAME = "queue.lock"
+_DRAINER_LOCK_NAME = "drainer.lock"
+_LAST_SEQ_NAME = "last-seq"
+# Startup reclaim skips a snapshot file younger than this: another process may have captured it
+# and not yet enqueued it (capture to enqueue takes seconds; the daily git gc between them can
+# take longer). A real orphan is deleted by a later start.
+_ORPHAN_GRACE_SECS = 600.0
+
 
 # ── Module state (per process; the worker is a singleton) ──────────────────
-_lock = threading.Lock()          # serializes ALL queue-file writes + seq handout
+_lock = threading.Lock()          # serializes this process's queue-file writes + seq handout; taken
+                                  # BEFORE the queue file lock (_queue_locked), never the reverse
 _work_event = threading.Event()   # set when a new job is enqueued
 _worker_thread: Optional[threading.Thread] = None
 # The CURRENT worker's stop token (#4833). Each worker thread owns its own token: it is
@@ -105,7 +129,7 @@ _worker_thread: Optional[threading.Thread] = None
 # instead of clearing the old one, so a stop given to a worker is never undone (an
 # orphan still in a job exits after it, whatever starts later).
 _stop = threading.Event()
-_seq_counter = 0                  # monotonic per-process; seeded from disk on start
+_seq_counter = 0                  # a cache of the last seq this process handed out; never the source (#4970)
 _started = False
 
 
@@ -118,6 +142,10 @@ _logged_failures: set = set()
 # logged once per distinct error, then again only after it has cleared and come back. Keys are
 # ("hold", text) and ("rename", turn, seq, text).
 _logged_holds: set = set()
+
+# True once this process's worker has logged that another process holds the drainer lock, so a
+# lasting hold is one line, not one per wake.
+_drainer_skip_logged = False
 
 # Failure tracking for the head pending job (#4960). In memory: a restart restarts the count,
 # which only delays a set-aside by up to K wakes and never sets one aside wrongly.
@@ -182,6 +210,55 @@ def _fsync_dir(path: Path) -> None:
 
 def _snapshot_name(turn: int, seq: int) -> str:
     return f"snapshot-{turn}-{seq}.db"
+
+
+# ── Cross-process locks (#4970) ────────────────────────────────────────────
+def _open_lock_fd(name: str) -> int:
+    """Open .pending/<name> as ONE regular file, created 0o600; a symlink, FIFO or hard-linked
+    file is refused with engram_regular_io.NotRegularFile (the strict open of #3773)."""
+    import engram_regular_io  # lazy, like the other worker imports
+    return engram_regular_io._open_single_regular(
+        str(_pending_dir() / name), os.O_RDWR | os.O_CREAT, 0o600)
+
+
+@contextlib.contextmanager
+def _queue_locked():
+    """Hold the in-process ``_lock`` AND an exclusive flock on .pending/queue.lock. Everything that
+    appends to, rewrites or reads-to-decide on the queue, and the seq handout, runs inside it, so
+    another server process on the same data dir can neither interleave an append with a compaction
+    nor be handed the same seq. Order is ``_lock`` then the file lock, everywhere. Not reentrant
+    (like ``_lock``)."""
+    with _lock:
+        fd = _open_lock_fd(_QUEUE_LOCK_NAME)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)  # closing the descriptor releases the flock
+
+
+@contextlib.contextmanager
+def _drainer_lock():
+    """Try, without blocking, for the exclusive flock on .pending/drainer.lock; yield True when held
+    and False when another process holds it. Acquired per drain attempt rather than held for the
+    worker's life: a process that stalls never keeps the jobs from the others for longer than the
+    attempt it is in, and nothing has to release the lock on a clean shutdown."""
+    fd = _open_lock_fd(_DRAINER_LOCK_NAME)
+    held = False
+    try:
+        if fcntl is None:
+            held = True
+        else:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
+            except OSError as e:
+                if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+                    raise
+        yield held
+    finally:
+        os.close(fd)
 
 
 # ── Durable queue read/append/compact ──────────────────────────────────────
@@ -281,7 +358,7 @@ def _compact_queue_locked() -> None:
     them compaction would delete the only record of the hole), and the open set_aside_intent of
     every pending head job (#4960 round 2: it is what lets a restart finish a set-aside whose
     probe already committed).
-    Atomic: write tmp, fsync, rename, fsync dir. Caller must hold _lock."""
+    Atomic: write tmp, fsync, rename, fsync dir. Caller must hold _queue_locked()."""
     qp = _queue_path()
     entries = _read_queue_lines()
     keep_ids = {id(j) for j in _pending_jobs(entries)} | {id(e) for e in _open_intents(entries)}
@@ -307,13 +384,55 @@ def _compact_queue_locked() -> None:
 
 
 # ── Sync-side helpers (called from _commit_snapshot under the read-mark) ────
+def _read_last_seq() -> int:
+    """The highest seq ever handed out, from .pending/last-seq; absent or unreadable reads as 0
+    (the other sources in _max_seq_on_disk still apply)."""
+    try:
+        import engram_regular_io  # lazy
+        text = engram_regular_io.read_regular_text_strict(str(_pending_dir() / _LAST_SEQ_NAME))
+        return max(0, int(text.strip()))
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as e:
+        _log(f"could not read {_LAST_SEQ_NAME} ({e}); seq falls back to the queue and snapshot files")
+        return 0
+
+
+def _max_seq_on_disk() -> int:
+    """The highest seq named by any queue line (whatever its type) or any snapshot-/set-aside- file."""
+    top = 0
+    for e in _read_queue_lines():
+        if isinstance(e.get("seq"), int) and not isinstance(e.get("seq"), bool):
+            top = max(top, e["seq"])
+    try:
+        for pattern in ("snapshot-*-*.db", "set-aside-*-*.db"):
+            for p in _pending_dir().glob(pattern):
+                m = re.fullmatch(r"(?:snapshot|set-aside)-(\d+)-(\d+)\.db", p.name)
+                if m:
+                    top = max(top, int(m.group(2)))
+    except OSError:
+        pass
+    return top
+
+
 def next_seq() -> int:
-    """Hand out a monotonic per-process sequence number (guards nap-within-turn
-    collisions on the snapshot filename)."""
+    """Hand out a sequence number no process will ever hand out again (guards nap-within-turn
+    collisions on the snapshot filename and, since #4970, collisions between server processes
+    sharing a data dir). Under the queue lock: one more than the highest of .pending/last-seq, the
+    queue lines and the snapshot / set-aside files, written back to last-seq (synced, replaced
+    atomically) before it is returned, so a seq whose capture then fails is still never reused.
+    ``_seq_counter`` is only a cache of the answer."""
     global _seq_counter
-    with _lock:
-        _seq_counter += 1
-        return _seq_counter
+    import engram_regular_io  # lazy
+    with _queue_locked():
+        seq = max(_read_last_seq(), _max_seq_on_disk()) + 1
+        path = _pending_dir() / _LAST_SEQ_NAME
+        tmp = path.with_suffix(".tmp")
+        engram_regular_io.write_regular_bytes_synced(str(tmp), f"{seq}\n".encode("ascii"))
+        os.replace(str(tmp), str(path))
+        _fsync_dir(path.parent)
+        _seq_counter = seq
+        return seq
 
 
 def write_durable_snapshot(conn: sqlite3.Connection, turn: int, seq: int) -> dict:
@@ -404,7 +523,7 @@ def enqueue_job(turn: int, seq: int, message: str, mode: str, captured_at: Optio
     }
     if captured_at:
         entry["captured_at"] = captured_at
-    with _lock:
+    with _queue_locked():
         _append_entry(entry)
     _work_event.set()
     return {"enqueued": [turn, seq]}
@@ -657,7 +776,7 @@ def _process_job(job: dict, extra_lines: Optional[list] = None) -> bool:
 
 
 def _mark_done(turn: int, seq: int) -> None:
-    with _lock:
+    with _queue_locked():
         _append_entry({"type": "done", "turn": turn, "seq": seq, "ts": time.time()})
 
 
@@ -702,7 +821,7 @@ def _clear_stale_index_lock() -> None:
 
 
 # ── Worker thread + lifecycle ──────────────────────────────────────────────
-def _reclaim_orphan_snapshots() -> int:
+def _reclaim_orphan_snapshots(grace_secs: float = 0.0) -> int:
     """Delete .pending/snapshot-*.db (+ sidecars) with NO pending job entry.
 
     Such a file is an orphan from a crash in the narrow window between
@@ -713,6 +832,11 @@ def _reclaim_orphan_snapshots() -> int:
     still in the live DB (and the git history simply skips that un-enqueued snapshot),
     so discarding the orphan is safe. Called once at startup, after the seq counter is
     seeded from these files. Returns the count reclaimed. (Colleague-review catch.)
+
+    ``grace_secs`` (#4970): a file modified less than this long ago is skipped, loudly. With two
+    server processes on one data dir, the other may have captured a snapshot and not yet enqueued
+    it; deleting it would leave a job for a missing file. start_worker passes _ORPHAN_GRACE_SECS
+    and calls this under the drainer lock; a bare call (grace 0) deletes every orphan.
     """
     pending = _pending_dir()
     keep = {(j.get("turn"), j.get("seq")) for j in _pending_jobs()}
@@ -724,18 +848,30 @@ def _reclaim_orphan_snapshots() -> int:
     except OSError:
         return 0
     reclaimed = 0
+    skipped = []
     for snap in snaps:
         parts = snap.stem.split("-")  # snapshot-<turn>-<seq>
         if len(parts) != 3 or not (parts[1].isdigit() and parts[2].isdigit()):
             continue
         if (int(parts[1]), int(parts[2])) in keep:
             continue  # referenced by a pending job → replay will consume it
+        if grace_secs > 0:
+            try:
+                age = time.time() - snap.stat().st_mtime
+            except OSError:
+                continue  # already gone (enqueued and consumed, or reclaimed by someone else)
+            if age < grace_secs:
+                skipped.append(f"{snap.name} ({age:.0f}s old)")
+                continue
         for p in (snap, snap.with_name(snap.name + "-wal"), snap.with_name(snap.name + "-shm")):
             try:
                 p.unlink(missing_ok=True)
             except OSError:
                 pass
         reclaimed += 1
+    if skipped:
+        _log(f"left {len(skipped)} young snapshot file(s) with no job entry alone "
+             f"(< {grace_secs:.0f}s old; another process may be about to enqueue them): {', '.join(skipped)}")
     if reclaimed:
         _log(f"reclaimed {reclaimed} orphaned snapshot file(s) with no job entry "
              f"(crash between capture and enqueue)")
@@ -913,7 +1049,7 @@ def _write_set_aside_intent(job: dict, failure: dict, probe: dict) -> None:
         "first_failed_at": failure["first_failed_at"], "last_failed_at": failure["last_failed_at"],
         "intent_at": _now(),
     }
-    with _lock:
+    with _queue_locked():
         _append_entry(entry)
 
 
@@ -1050,7 +1186,7 @@ def _set_aside_job(job: dict, failure: dict, landed_by: dict, recovered: bool = 
     }
     if recovered:
         entry["recovered"] = True
-    with _lock:
+    with _queue_locked():
         _append_entry(entry)
     _rename_set_aside_snapshot(turn, seq, job.get("snapshot", _snapshot_name(turn, seq)), new_name)
     _log(f"SET ASIDE job turn={turn},seq={seq} after {failure['failures']} identical failures "
@@ -1060,7 +1196,7 @@ def _set_aside_job(job: dict, failure: dict, landed_by: dict, recovered: bool = 
 
 
 def _process_discard_requests() -> int:
-    """Act on by-hand discard requests (.pending/discard-<turn>-<seq>.request), under _lock, and
+    """Act on by-hand discard requests (.pending/discard-<turn>-<seq>.request), under the queue lock, and
     only here: the by-hand tool writes a request file and nothing else. A request for a job with
     an uncleared set_aside entry appends set_aside_cleared, removes the kept snapshot files and the
     request. A request for anything else is logged and removed. Returns the number discarded."""
@@ -1071,7 +1207,7 @@ def _process_discard_requests() -> int:
         return 0
     discarded = 0
     for req in requests:
-        with _lock:
+        with _queue_locked():
             m = re.fullmatch(r"discard-(\d+)-(\d+)\.request", req.name)
             known = None
             if m:
@@ -1215,12 +1351,23 @@ def _drain_pending(stop: Optional[threading.Event] = None) -> int:
 
 def _loop_iteration(stop: threading.Event) -> None:
     """One wake of the worker: by-hand discard requests, then the drain, then queue hygiene."""
+    global _drainer_skip_logged
     try:
-        _process_discard_requests()
-        _drain_pending(stop)
-        with _lock:
-            if len(_read_queue_lines()) > _QUEUE_COMPACT_THRESHOLD:
-                _compact_queue_locked()
+        # Drain only while holding the drainer lock (#4970). A process that cannot get it leaves the
+        # jobs to the holder and tries again at its next wake (the loop wakes every
+        # WAKE_INTERVAL_SECS with or without a local enqueue).
+        with _drainer_lock() as held:
+            if not held:
+                if not _drainer_skip_logged:
+                    _drainer_skip_logged = True
+                    _log("another process holds the snapshot drainer lock; leaving the queue to it")
+                return
+            _drainer_skip_logged = False
+            _process_discard_requests()
+            _drain_pending(stop)
+            with _queue_locked():
+                if len(_read_queue_lines()) > _QUEUE_COMPACT_THRESHOLD:
+                    _compact_queue_locked()
     except Exception as e:  # a loop that dies silently is the failure we guard against
         _log(f"worker loop iteration error: {e}")
 
@@ -1251,17 +1398,29 @@ def start_worker() -> None:
     _stop = token
     _clear_stale_index_lock()
     _seed_seq_counter()
-    _reclaim_orphan_snapshots()  # drop snapshots from a crash between capture and enqueue
-    # A previous process's worker-state.json describes a backoff that no longer exists (#4960 round 2):
-    # rewrite it from this process's state, which removes it when there is nothing to report.
-    _write_worker_state()
-    with _lock:
-        _compact_queue_locked()
-    try:
-        replayed = _drain_pending(token)
-    except Exception as e:  # noqa: BLE001 - a recovery that cannot finish holds the jobs; it must not stop the worker starting
-        replayed = 0
-        _log(f"CRITICAL: startup replay stopped: {e}; the worker retries on every wake")
+    replayed = 0
+    # Reclaim, the worker-state rewrite and the replay are the drainer's work (#4970): they run only
+    # while holding the drainer lock. Without it another process is draining; compaction is safe
+    # either way (queue lock), and this process's loop tries again at every wake.
+    with _drainer_lock() as held:
+        if held:
+            # drop snapshots from a crash between capture and enqueue, but not a young one another
+            # process may be about to enqueue
+            _reclaim_orphan_snapshots(grace_secs=_ORPHAN_GRACE_SECS)
+            # A previous process's worker-state.json describes a backoff that no longer exists (#4960
+            # round 2): rewrite it from this process's state, which removes it when there is nothing
+            # to report.
+            _write_worker_state()
+        else:
+            _log("another process holds the snapshot drainer lock; startup reclaim and replay are left to it")
+        with _queue_locked():
+            _compact_queue_locked()
+        if held:
+            try:
+                replayed = _drain_pending(token)
+            except Exception as e:  # noqa: BLE001 - a recovery that cannot finish holds the jobs; it must not stop the worker starting
+                replayed = 0
+                _log(f"CRITICAL: startup replay stopped: {e}; the worker retries on every wake")
     if replayed:
         _log(f"replayed {replayed} pending snapshot job(s) on startup")
     _worker_thread = threading.Thread(
