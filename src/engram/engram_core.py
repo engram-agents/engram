@@ -12260,6 +12260,30 @@ def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
             "reason": None}
 
 
+def _write_json_cache_atomic(path: str, index: dict) -> None:
+    """Write `index` to `path` as JSON (indent=2) by atomic replace (#4380).
+
+    A reader (the lesson-tripwire hook) may open the cache while a rebuild is
+    running; a truncating write would let it see an empty or half-written file.
+    Serialise first, write a per-process temp file in the SAME directory with
+    the strict family (refuses symlinks and hard links, fsyncs), then
+    os.replace onto `path`: a reader sees the whole old file or the whole new
+    one. On any failure the temp file is removed, the old cache is left as it
+    was, and the exception propagates. A symlink at `path` is replaced, never
+    written through."""
+    data = json.dumps(index, indent=2).encode("utf-8")
+    tmp = f"{path}.{os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp"
+    try:
+        _regular_io.write_regular_bytes_synced(tmp, data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _rebuild_incidents_cache() -> dict:
     """Rebuild the error_incidents.json cache from the graph.
 
@@ -12295,8 +12319,7 @@ def _rebuild_incidents_cache() -> dict:
             lesson_count.add(r["lesson_id"])
 
         os.makedirs(os.path.dirname(ERROR_INCIDENTS_PATH), exist_ok=True)
-        with open(ERROR_INCIDENTS_PATH, "w") as f:
-            json.dump(index, f, indent=2)
+        _write_json_cache_atomic(ERROR_INCIDENTS_PATH, index)
 
         return {
             "status": "rebuilt",
@@ -12350,8 +12373,7 @@ def _rebuild_cornerstone_anchors_cache() -> dict:
             cornerstone_count.add(r["cornerstone_id"])
 
         os.makedirs(os.path.dirname(CORNERSTONE_ANCHORS_PATH), exist_ok=True)
-        with open(CORNERSTONE_ANCHORS_PATH, "w") as f:
-            json.dump(index, f, indent=2)
+        _write_json_cache_atomic(CORNERSTONE_ANCHORS_PATH, index)
 
         return {
             "status": "rebuilt",
