@@ -29,6 +29,16 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_harness_session_id(monkeypatch):
+    # #3818: the harness's CLAUDE_CODE_SESSION_ID now outranks the old names
+    # these tests set; keep the ambient one out so they stay deterministic.
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+
+
 TEST_DIR = tempfile.mkdtemp(prefix="engram_test_payload_retract_")
 atexit.register(lambda: shutil.rmtree(TEST_DIR, ignore_errors=True))
 

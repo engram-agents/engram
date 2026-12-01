@@ -747,6 +747,27 @@ DATA_DIR = _home_resolver.engram_home()
 DB_PATH = DATA_DIR / "knowledge.db"
 
 
+# #3818: the harness sets CLAUDE_CODE_SESSION_ID in the MCP server's environment;
+# the other two names are older/alternate spellings. Same order as
+# engram_signature._SESSION_ENV.
+_HARNESS_SESSION_ENV = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID",
+                        "ANTHROPIC_SESSION_ID")
+
+
+def harness_session_id() -> Optional[str]:
+    """The session id the harness put in this process's environment: the first
+    non-blank of CLAUDE_CODE_SESSION_ID, CLAUDE_SESSION_ID, ANTHROPIC_SESSION_ID
+    (stripped), else None. Empty / whitespace-only values count as unset.
+
+    A sub-agent's MCP calls go through the parent's server process, so they
+    carry the parent's session id, not the sub-agent's."""
+    for name in _HARNESS_SESSION_ENV:
+        v = os.environ.get(name)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return None
+
+
 SNAPSHOT_PATH = DATA_DIR / "graph_snapshot.md"
 
 

@@ -54,11 +54,7 @@ def _capture_feeling_context() -> dict:
     claude_md = project_dir / "CLAUDE.md"
     skill_md = project_dir / "SKILL.md"
 
-    session_id = (
-        os.environ.get("CLAUDE_SESSION_ID")
-        or os.environ.get("ANTHROPIC_SESSION_ID")
-        or None
-    )
+    session_id = core.harness_session_id()
 
     # had_prior_summary: best-effort signal that a /compact summary preceded
     # this conversation. The recall hook resets prompts_since_compaction to
