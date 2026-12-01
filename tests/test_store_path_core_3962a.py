@@ -193,7 +193,20 @@ except sqlite3.OperationalError as e:
 
 def test_viz_health_missing_behaves_as_before(plant):
     p = plant("enoent")
-    assert _child(_HEALTH, p) == {"error": f"Database not found: {p}"}
+    result = _child(_HEALTH, p)
+    # The absent-graph response remains byte-for-byte the legacy error, while
+    # the additive diagnostic reports the dashboard interpreter's own backup
+    # capability even when no graph could be opened.
+    assert result["error"] == f"Database not found: {p}"
+    assert set(result) == {"error", "backup_capability"}
+    capability = result["backup_capability"]
+    assert isinstance(capability, dict)
+    assert isinstance(capability.get("available"), bool)
+    if capability["available"]:
+        assert capability.get("error") is None
+    else:
+        assert isinstance(capability.get("error"), str) and capability["error"]
+    assert not Path(p).exists(), "health diagnostics must not create an absent graph"
 
 
 def test_viz_moments_missing_behaves_as_before(plant):
