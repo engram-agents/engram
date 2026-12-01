@@ -1686,6 +1686,49 @@ def test_k5d_an_existing_row_that_adds_an_extra_test_still_fails_equality():
     assert _k5_row_problem(exact, ({"tests/a.py"}, False), BOUNDS_K5, set(), False, REPO) is None
 
 
+def _k5_rows_problems(rtt, tmap, dev, census, bounds, repo):
+    """The k5 caller: for every specific `hooks/claude/<file>` row of tmap, decide is_new_row (the row's
+    pattern is absent from dev's map) and collect `_k5_row_problem` results. Returns (rows_checked, problems)."""
+    pats = [r.get("path_prefix_or_glob", "") for r in tmap["mappings"]]
+    dev_pats = {r.get("path_prefix_or_glob", "") for r in dev["mappings"]}
+    checked = 0
+    problems = []
+    for p in pats:
+        if not p.startswith("hooks/claude/") or p == "hooks/claude/":
+            continue
+        path = "src/engram/" + p
+        got = rtt._resolve_convention_map(path, tmap, repo)
+        was = rtt._resolve_convention_map(path, dev, repo)
+        by_directory = {t for t, info in census.items() if any(path.startswith(d + "/") for d in info["dirs"])}
+        # A full-suite request carries no selection; everything else gains the bounds test and the directory tests.
+        # A row dev's map lacks (a new hook with its own test) may select a superset; see _k5_row_problem.
+        problem = _k5_row_problem(got, was, bounds, by_directory, p not in dev_pats, repo)
+        if problem is not None:
+            problems.append((p, problem, sorted(got[0])))
+        checked += 1
+    return checked, problems
+
+
+def test_k5e_the_caller_decides_new_row_by_the_pattern_missing_from_dev(tmp_path):
+    """Pins the caller's `p not in dev_pats`, which k5a-d (they pass is_new_row by hand) leave open.
+    Smallest construction: two hook rows that both select dev's selection plus an extra test. `old.py` is in
+    dev's map, so its extra test must be flagged (a mutant treating every row as new passes it); `new.py` is
+    absent from dev's map, so its extra test must pass (a mutant treating no row as new flags it)."""
+    spec = importlib.util.spec_from_file_location("rtt_for_gate_test_k5e", str(REPO / "src/engram/tools/run_touched_tests.py"))
+    rtt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rtt)
+    (tmp_path / "tests").mkdir()
+    for name in ("a.py", "extra.py", "test_hook_injection_bounds.py"):
+        (tmp_path / "tests" / name).write_text("")
+    superset = ["tests/a.py", BOUNDS_K5, "tests/extra.py"]
+    dev = {"mappings": [{"path_prefix_or_glob": "hooks/claude/old.py", "test_globs": ["tests/a.py"]}]}
+    tmap = {"mappings": [{"path_prefix_or_glob": "hooks/claude/old.py", "test_globs": superset},
+                         {"path_prefix_or_glob": "hooks/claude/new.py", "test_globs": superset}]}
+    checked, problems = _k5_rows_problems(rtt, tmap, dev, {}, BOUNDS_K5, str(tmp_path))
+    assert checked == 2
+    assert [p for p, _, _ in problems] == ["hooks/claude/old.py"], problems
+
+
 def test_k5_the_catch_all_row_exists_and_every_specific_hook_row_selects_dev_plus_the_bounds_test():
     """The runner takes the UNION of every matching row, so the catch-all's position no longer matters and a
     specific `hooks/claude/` row also selects the catch-all's test. Every specific row must therefore select
@@ -1705,20 +1748,8 @@ def test_k5_the_catch_all_row_exists_and_every_specific_hook_row_selects_dev_plu
     if done.returncode != 0:
         pytest.skip("origin/dev is not available in this checkout")
     dev = json.loads(done.stdout)
-    dev_pats = {r.get("path_prefix_or_glob", "") for r in dev["mappings"]}
     census = json.loads((REPO / "tests" / "fixtures" / "narrow_enumerators_census_2026-11-18.json")
                         .read_text(encoding="utf-8"))["tests"]
-    checked = 0
-    for p in pats:
-        if not p.startswith("hooks/claude/") or p == "hooks/claude/":
-            continue
-        path = "src/engram/" + p
-        got = rtt._resolve_convention_map(path, tmap, str(REPO))
-        was = rtt._resolve_convention_map(path, dev, str(REPO))
-        by_directory = {t for t, info in census.items() if any(path.startswith(d + "/") for d in info["dirs"])}
-        # A full-suite request carries no selection; everything else gains the bounds test and the directory tests.
-        # A row dev's map lacks (a new hook with its own test) may select a superset; see _k5_row_problem.
-        problem = _k5_row_problem(got, was, bounds, by_directory, p not in dev_pats, str(REPO))
-        assert problem is None, (p, problem, sorted(got[0]))
-        checked += 1
+    checked, problems = _k5_rows_problems(rtt, tmap, dev, census, bounds, str(REPO))
+    assert not problems, problems
     assert checked >= 30, checked
