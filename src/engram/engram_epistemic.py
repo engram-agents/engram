@@ -183,22 +183,26 @@ def _update_incident_index(lesson_id: str, lesson_claim: str,
     """
     import os
     try:
-        try:
-            with open(core.ERROR_INCIDENTS_PATH, "r") as f:
-                index = json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            index = {}
+        path = core.ERROR_INCIDENTS_PATH
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # Read-modify-write under the cross-process lock shared with the
+        # rebuild, then an atomic replace (#4380): no lost update, no partial
+        # file for the surface-hook reader.
+        with core._incident_index_lock(path):
+            try:
+                with open(path, "r") as f:
+                    index = json.load(f)
+            except (FileNotFoundError, json.JSONDecodeError):
+                index = {}
 
-        for iid in incident_ids:
-            index[iid] = {
-                "lesson_id": lesson_id,
-                "lesson_claim": lesson_claim,
-                "scaffolding_nudge": scaffolding_nudge,
-            }
+            for iid in incident_ids:
+                index[iid] = {
+                    "lesson_id": lesson_id,
+                    "lesson_claim": lesson_claim,
+                    "scaffolding_nudge": scaffolding_nudge,
+                }
 
-        os.makedirs(os.path.dirname(core.ERROR_INCIDENTS_PATH), exist_ok=True)
-        with open(core.ERROR_INCIDENTS_PATH, "w") as f:
-            json.dump(index, f, indent=2)
+            core._write_json_cache_atomic(path, index)
     except Exception:
         pass  # Best-effort; never block lesson creation
     try:

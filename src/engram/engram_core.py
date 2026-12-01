@@ -17,6 +17,7 @@ Checkpoint/backup layers (both written in _commit_snapshot on every nap):
   large, not line-diff friendly).
 """
 
+import contextlib
 import errno
 import functools
 import hashlib
@@ -12260,6 +12261,32 @@ def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
             "reason": None}
 
 
+@contextlib.contextmanager
+def _incident_index_lock(path: str):
+    """Hold an exclusive, blocking cross-process flock on `<path>.lock` (#4380).
+
+    Serialises the read-modify-write of the incidents cache
+    (engram_epistemic._update_incident_index) against the full rewrite in
+    _rebuild_incidents_cache, so neither loses the other's entries. The lock
+    file is opened with the strict family (a symlink or other non-regular file
+    is REFUSED: NotRegularFile propagates, nothing is written). Where fcntl is
+    unavailable (non-POSIX) the body runs unlocked, as _with_state_lock does.
+    The kernel drops the flock when the holder dies, so a killed holder never
+    wedges later writers."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    fd = _regular_io._open_single_regular(
+        f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # closing the fd releases the flock
+
+
 def _write_json_cache_atomic(path: str, index: dict) -> None:
     """Write `index` to `path` as JSON (indent=2) by atomic replace (#4380).
 
@@ -12319,7 +12346,8 @@ def _rebuild_incidents_cache() -> dict:
             lesson_count.add(r["lesson_id"])
 
         os.makedirs(os.path.dirname(ERROR_INCIDENTS_PATH), exist_ok=True)
-        _write_json_cache_atomic(ERROR_INCIDENTS_PATH, index)
+        with _incident_index_lock(ERROR_INCIDENTS_PATH):
+            _write_json_cache_atomic(ERROR_INCIDENTS_PATH, index)
 
         return {
             "status": "rebuilt",

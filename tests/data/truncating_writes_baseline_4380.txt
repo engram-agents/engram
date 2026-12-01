@@ -13,7 +13,6 @@ src/engram/engram_core.py::_install_rewrite_guard::write_bytes
 src/engram/engram_core.py::_maybe_run_daily_git_gc::write_text
 src/engram/engram_core.py::_reset_principle_enactments._do_reset::open:w
 src/engram/engram_core.py::_write_feeling_nudge::write_text
-src/engram/engram_epistemic.py::_update_incident_index::open:w
 src/engram/engram_home_registry.py::read_entry::os.open:nonconst-flags
 src/engram/engram_lifecycle.py::_append_nap_to_history._do_append::open:w
 src/engram/engram_lifecycle.py::_checkpoint_internal::open:a

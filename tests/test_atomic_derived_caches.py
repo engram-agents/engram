@@ -90,7 +90,9 @@ def _spec(core, which):
 def _leftovers(path):
     d = os.path.dirname(path)
     base = os.path.basename(path)
-    return [n for n in os.listdir(d) if n != base and base in n]
+    # The sibling .lock file is permanent by design; only temp files leftover.
+    return [n for n in os.listdir(d)
+            if n != base and base in n and not n.endswith(".lock")]
 
 
 @pytest.mark.parametrize("which", CACHES)
@@ -207,3 +209,139 @@ def test_symlink_at_cache_path_is_replaced_not_written_through(env, which, tmp_p
     assert not os.path.islink(path)
     assert json.loads(open(path).read())
     assert _leftovers(path) == []
+
+
+# ---------------------------------------------------------------------------
+# _update_incident_index: atomic write + cross-process lock (#4380 burn-down)
+# ---------------------------------------------------------------------------
+
+import subprocess
+import time
+
+_SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+_PRELUDE = (
+    "import sys, os, json, time\n"
+    f"sys.path[:0] = [{_SRC!r}, {os.path.join(_SRC, 'engram')!r}]\n"
+    "os.environ['ENGRAM_NO_EMBEDDINGS'] = '1'\n"
+    "import engram_core as core\n"
+    "import engram_epistemic as ep\n"
+    "core.ERROR_INCIDENTS_PATH = sys.argv[1]\n"
+)
+_WORKER = _PRELUDE + (
+    "tag, n = sys.argv[2], int(sys.argv[3])\n"
+    "while not os.path.exists(sys.argv[4]):\n"
+    "    time.sleep(0.001)\n"
+    "for i in range(n):\n"
+    "    ep._update_incident_index('ls_' + tag, 'claim', 'nudge', [f'{tag}_{i}'])\n"
+)
+_HOLDER = _PRELUDE + (
+    "with core._incident_index_lock(sys.argv[1]):\n"
+    "    print('held', flush=True)\n"
+    "    time.sleep(120)\n"
+)
+_ONE_UPDATE = _PRELUDE + (
+    "ep._update_incident_index('ls_x', 'c', 'n', ['after_kill'])\n"
+)
+
+
+def _py(code, *args, **kw):
+    return subprocess.Popen([sys.executable, "-c", code, *args], **kw)
+
+
+@pytest.fixture
+def idx(tmp_path):
+    for key in list(sys.modules):
+        if key == "server" or key.startswith("engram_"):
+            del sys.modules[key]
+    import engram_core
+    import engram_epistemic
+    path = str(tmp_path / "error_incidents.json")
+    old = engram_core.ERROR_INCIDENTS_PATH
+    engram_core.ERROR_INCIDENTS_PATH = path
+    yield engram_core, engram_epistemic, path
+    engram_core.ERROR_INCIDENTS_PATH = old
+
+
+def test_update_incident_index_failure_keeps_old_file_and_no_temp(idx, monkeypatch):
+    core, ep, path = idx
+    ep._update_incident_index("ls_1", "claim", "nudge", ["ob_1"])
+    before = open(path, "rb").read()
+    assert before
+
+    def boom(*a, **k):
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(core.json, "dump", boom)
+    monkeypatch.setattr(core.json, "dumps", boom)
+    ep._update_incident_index("ls_2", "claim", "nudge", ["ob_2"])  # swallows
+    assert open(path, "rb").read() == before
+    assert _leftovers(path) == []
+
+
+def test_update_incident_index_output_bytes_indent2(idx):
+    core, ep, path = idx
+    ep._update_incident_index("ls_1", "claim", "nudge", ["ob_1"])
+    text = open(path).read()
+    assert text == json.dumps(json.loads(text), indent=2)
+    assert json.loads(text)["ob_1"]["lesson_id"] == "ls_1"
+
+
+def test_two_processes_updating_lose_no_entries(tmp_path):
+    path = str(tmp_path / "error_incidents.json")
+    # A big pre-existing index makes each read-modify-write slow enough to overlap.
+    with open(path, "w") as f:
+        json.dump({f"pre_{i}": {"lesson_id": "l", "lesson_claim": "c" * 50,
+                                "scaffolding_nudge": "n"} for i in range(4000)}, f)
+    go = str(tmp_path / "go")
+    n = 25
+    procs = [_py(_WORKER, path, tag, str(n), go) for tag in ("A", "B")]
+    open(go, "w").close()
+    for p in procs:
+        assert p.wait(timeout=180) == 0
+    got = json.load(open(path))
+    missing = [f"{t}_{i}" for t in "AB" for i in range(n) if f"{t}_{i}" not in got]
+    assert missing == []
+    assert all(f"pre_{i}" in got for i in range(4000))
+
+
+def test_held_lock_blocks_update_and_kill_releases_it(tmp_path):
+    path = str(tmp_path / "error_incidents.json")
+    holder = _py(_HOLDER, path, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        upd = _py(_ONE_UPDATE, path)
+        time.sleep(1.5)
+        assert upd.poll() is None, "update ran while another process held the lock"
+        assert not os.path.exists(path)
+        holder.kill()  # SIGKILL: no cleanup runs in the holder
+        holder.wait(timeout=10)
+        assert upd.wait(timeout=30) == 0
+        assert "after_kill" in json.load(open(path))
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_update_after_killed_holder_completes_within_bound(tmp_path):
+    path = str(tmp_path / "error_incidents.json")
+    holder = _py(_HOLDER, path, stdout=subprocess.PIPE, text=True)
+    assert holder.stdout.readline().strip() == "held"
+    holder.kill()
+    holder.wait(timeout=10)
+    t0 = time.time()
+    assert _py(_ONE_UPDATE, path).wait(timeout=30) == 0
+    assert time.time() - t0 < 30
+    assert "after_kill" in json.load(open(path))
+
+
+def test_lock_file_symlink_is_refused(idx, tmp_path):
+    core, ep, path = idx
+    victim = tmp_path / "victim"
+    victim.write_text("PRECIOUS")
+    os.symlink(str(victim), path + ".lock")
+    ep._update_incident_index("ls_1", "c", "n", ["ob_1"])  # best-effort: swallowed
+    assert victim.read_text() == "PRECIOUS"
+    assert not os.path.exists(path)
+    with pytest.raises(core._regular_io.NotRegularFile):
+        with core._incident_index_lock(path):
+            pass
