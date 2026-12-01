@@ -1639,6 +1639,53 @@ def test_k4_the_test_map_selects_the_bounds_test_for_the_model_gate_hook_and_for
         assert "tests/test_hook_injection_bounds.py" in selected, (changed, sorted(selected))
 
 
+BOUNDS_K5 = "tests/test_hook_injection_bounds.py"
+
+
+def _k5_row_problem(got, was, bounds, by_directory, is_new_row, repo):
+    """Return None when a hook row's selection is acceptable, else a reason string.
+
+    A row origin/dev's map already has keeps EXACT equality with dev's selection + bounds + directory tests.
+    A row dev lacks (a new hook, selecting its own test) may select a SUPERSET of that, but every extra test
+    must exist in the repo. A full-suite request keeps its current rule (equality) either way."""
+    want = (set(), True) if was[1] else (was[0] | {bounds} | by_directory, False)
+    if not is_new_row or was[1]:
+        return None if got == want else "existing row differs from dev + bounds + directories"
+    if got[1]:
+        return "new row requested a full-suite run"
+    if not want[0] <= got[0]:
+        return "new row dropped: " + ", ".join(sorted(want[0] - got[0]))
+    missing = sorted(t for t in got[0] - want[0] if not (Path(repo) / t).is_file())
+    if missing:
+        return "new row names a test file that does not exist: " + ", ".join(missing)
+    return None
+
+
+def test_k5a_a_new_row_selecting_dev_plus_its_own_existing_test_passes():
+    want = {"tests/a.py", BOUNDS_K5, "tests/dir.py"}
+    got = (want | {"tests/test_model_gate_4596.py"}, False)
+    assert _k5_row_problem(got, ({"tests/a.py"}, False), BOUNDS_K5, {"tests/dir.py"}, True, REPO) is None
+
+
+def test_k5b_a_new_row_that_drops_the_bounds_test_fails():
+    got = ({"tests/a.py", "tests/dir.py", "tests/test_model_gate_4596.py"}, False)
+    why = _k5_row_problem(got, ({"tests/a.py"}, False), BOUNDS_K5, {"tests/dir.py"}, True, REPO)
+    assert why and BOUNDS_K5 in why
+
+
+def test_k5c_a_new_row_naming_a_nonexistent_test_file_fails():
+    got = ({"tests/a.py", BOUNDS_K5, "tests/typo_nope_4967.py"}, False)
+    why = _k5_row_problem(got, ({"tests/a.py"}, False), BOUNDS_K5, set(), True, REPO)
+    assert why and "typo_nope_4967" in why
+
+
+def test_k5d_an_existing_row_that_adds_an_extra_test_still_fails_equality():
+    got = ({"tests/a.py", BOUNDS_K5, "tests/test_model_gate_4596.py"}, False)
+    assert _k5_row_problem(got, ({"tests/a.py"}, False), BOUNDS_K5, set(), False, REPO)
+    exact = ({"tests/a.py", BOUNDS_K5}, False)
+    assert _k5_row_problem(exact, ({"tests/a.py"}, False), BOUNDS_K5, set(), False, REPO) is None
+
+
 def test_k5_the_catch_all_row_exists_and_every_specific_hook_row_selects_dev_plus_the_bounds_test():
     """The runner takes the UNION of every matching row, so the catch-all's position no longer matters and a
     specific `hooks/claude/` row also selects the catch-all's test. Every specific row must therefore select
@@ -1658,6 +1705,7 @@ def test_k5_the_catch_all_row_exists_and_every_specific_hook_row_selects_dev_plu
     if done.returncode != 0:
         pytest.skip("origin/dev is not available in this checkout")
     dev = json.loads(done.stdout)
+    dev_pats = {r.get("path_prefix_or_glob", "") for r in dev["mappings"]}
     census = json.loads((REPO / "tests" / "fixtures" / "narrow_enumerators_census_2026-11-18.json")
                         .read_text(encoding="utf-8"))["tests"]
     checked = 0
@@ -1669,7 +1717,8 @@ def test_k5_the_catch_all_row_exists_and_every_specific_hook_row_selects_dev_plu
         was = rtt._resolve_convention_map(path, dev, str(REPO))
         by_directory = {t for t, info in census.items() if any(path.startswith(d + "/") for d in info["dirs"])}
         # A full-suite request carries no selection; everything else gains the bounds test and the directory tests.
-        want = (set(), True) if was[1] else (was[0] | {bounds} | by_directory, False)
-        assert got == want, (p, sorted(got[0]), sorted(want[0]))
+        # A row dev's map lacks (a new hook with its own test) may select a superset; see _k5_row_problem.
+        problem = _k5_row_problem(got, was, bounds, by_directory, p not in dev_pats, str(REPO))
+        assert problem is None, (p, problem, sorted(got[0]))
         checked += 1
     assert checked >= 30, checked

@@ -1266,6 +1266,11 @@
       "dest": "hooks/engram-nap-compact-backstop-stop.py"
     },
     {
+      "path": "hooks/claude/engram-supervisor-liveness-stop.py",
+      "tier": "convenience",
+      "dest": "hooks/engram-supervisor-liveness-stop.py"
+    },
+    {
       "path": "hooks/claude/engram-model-gate-pretool.py",
       "tier": "essential",
       "dest": "hooks/engram-model-gate-pretool.py",

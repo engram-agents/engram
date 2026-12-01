@@ -191,6 +191,12 @@
           },
           {
             "type": "command",
+            "command": "{{PYTHON}} \"${CLAUDE_PLUGIN_ROOT}/hooks/engram-supervisor-liveness-stop.py\"",
+            "timeout": 5,
+            "statusMessage": "Checking monitor-supervisor liveness..."
+          },
+          {
+            "type": "command",
             "command": "{{PYTHON}} \"${CLAUDE_PLUGIN_ROOT}/hooks/engram-nap-compact-backstop-stop.py\"",
             "timeout": 30,
             "statusMessage": "Checking nap compaction backstop..."

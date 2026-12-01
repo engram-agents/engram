@@ -3455,6 +3455,8 @@ ENGRAM_GITIGNORE_PATTERNS = [
     "backups/",
     "*.db.*",
     "db-backup/binary/",
+    # #4967: the supervisor-liveness Stop hook keeps one small per-session state file here.
+    ".supervisor-liveness-*.json",
 ]
 
 
