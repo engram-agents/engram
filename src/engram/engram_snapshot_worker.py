@@ -227,7 +227,13 @@ def _queue_locked():
     appends to, rewrites or reads-to-decide on the queue, and the seq handout, runs inside it, so
     another server process on the same data dir can neither interleave an append with a compaction
     nor be handed the same seq. Order is ``_lock`` then the file lock, everywhere. Not reentrant
-    (like ``_lock``)."""
+    (like ``_lock``).
+
+    The flock wait is UNBOUNDED: a holder that is stopped (SIGSTOP, a debugger) rather than killed
+    keeps the lock and blocks every other caller, naps included, until it resumes or dies. Normal
+    holds are milliseconds (file reads and small writes; no version-control or subprocess call runs
+    under it), so the wait is not expected to be noticed. A killed holder is harmless: the kernel
+    drops its flock."""
     with _lock:
         fd = _open_lock_fd(_QUEUE_LOCK_NAME)
         try:
@@ -421,7 +427,13 @@ def next_seq() -> int:
     sharing a data dir). Under the queue lock: one more than the highest of .pending/last-seq, the
     queue lines and the snapshot / set-aside files, written back to last-seq (synced, replaced
     atomically) before it is returned, so a seq whose capture then fails is still never reused.
-    ``_seq_counter`` is only a cache of the answer."""
+    ``_seq_counter`` is only a cache of the answer.
+
+    Raises if the lock file cannot be opened (engram_regular_io.NotRegularFile for a symlink or
+    FIFO, or an OSError) or last-seq cannot be written. There is no fallback here: the caller,
+    ``_commit_snapshot_async``, does not catch it (its try/finally only releases the read-mark), so
+    the exception propagates out of the checkpoint tool and the nap fails loudly. No backup is
+    taken and no job is enqueued."""
     global _seq_counter
     import engram_regular_io  # lazy
     with _queue_locked():

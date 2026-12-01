@@ -219,6 +219,36 @@ def test_a2_a_handed_out_seq_is_never_reused_even_if_its_capture_failed(tmp_path
     assert last == str(second)
 
 
+# ── cell a3: upgrade path (data dir laid out before last-seq existed) ──────
+def _lay_out_pre_4970(n=9):
+    pend = w._pending_dir()
+    pend.mkdir(parents=True, exist_ok=True)
+    (pend / "queue.jsonl").write_text(
+        "".join(json.dumps({"type": "job", "turn": 3, "seq": s}) + "\n" for s in (n - 4, n - 1)))
+    (pend / ("snapshot-3-%d.db" % n)).write_bytes(b"x")
+    (pend / ("set-aside-3-%d.db" % (n - 2))).write_bytes(b"x")
+    assert not (pend / "last-seq").exists()
+
+
+def test_a3_upgrade_path_first_seq_is_max_plus_one_then_persists(tmp_path, monkeypatch):
+    monkeypatch.setattr(w, "_data_dir", lambda: tmp_path)
+    w._seq_counter = 0
+    _lay_out_pre_4970(n=9)
+    assert w.next_seq() == 10
+    assert (w._pending_dir() / "last-seq").read_text().strip() == "10"
+    w._seq_counter = 0   # a second process starting after
+    assert w.next_seq() == 11
+
+
+def test_a3_last_seq_lower_than_disk_max_still_yields_max_plus_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(w, "_data_dir", lambda: tmp_path)
+    w._seq_counter = 0
+    _lay_out_pre_4970(n=9)
+    (w._pending_dir() / "last-seq").write_text("3\n")   # e.g. a restored backup
+    assert w.next_seq() == 10
+    assert (w._pending_dir() / "last-seq").read_text().strip() == "10"
+
+
 # ── cell b ─────────────────────────────────────────────────────────────────
 def test_b_append_during_compaction_survives(rig):
     lines = []
