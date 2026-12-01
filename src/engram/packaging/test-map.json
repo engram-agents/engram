@@ -392,7 +392,7 @@
     },
     {
       "path_prefix_or_glob": "tools/check-claude-md-drift.py",
-      "test_globs": ["tests/test_check_claude_md_drift.py"],
+      "test_globs": ["tests/test_check_claude_md_drift.py", "tests/test_check_claude_md_drift_profile.py"],
       "note": "standalone subprocess CLI (not import-reachable); dedicated CLI test covers arg handling + exit codes 0/1/2 + drift-diff output"
     },
     {
@@ -1016,9 +1016,10 @@
         "tests/test_boot_charge_template_glob.py",
         "tests/test_pgrep_liveness_reap_patterns.py",
         "tests/test_tool_policy_sync.py",
-        "tests/test_loop_rearm_3005.py"
+        "tests/test_loop_rearm_3005.py",
+        "tests/test_autostart_catchup_4954.py"
       ],
-      "note": "Autostart charge composition is selected at runtime after platform detection; these subprocess and source-template tests pin its harness separation and Claude monitor safety text. engram-alpha#3005 round 3 adds test_loop_rearm_3005.py: it widened its arm-instruction sweep to walk deploy/autostart/ (the boot charges name a cadence and arm the heartbeat at session start), so a boot-charge edit must select it."
+      "note": "Autostart charge composition is selected at runtime after platform detection; these subprocess and source-template tests pin its harness separation and Claude monitor safety text. engram-alpha#3005 round 3 adds test_loop_rearm_3005.py: it widened its arm-instruction sweep to walk deploy/autostart/ (the boot charges name a cadence and arm the heartbeat at session start), so a boot-charge edit must select it. engram-alpha#4954 adds test_autostart_catchup_4954.py: it runs the boot-time catch-up script against stub systemctl/sleep and pins the unit and timer text, so an edit to those files must select it."
     },
     {
       "path_prefix_or_glob": "skills/claude/engram-loop/SKILL.md",
@@ -1049,9 +1050,11 @@
       "test_globs": [
         "tests/test_tiers_manifest.py",
         "tests/test_bootstrap_codex.py",
-        "tests/test_3898_embedding_device.py"
+        "tests/test_3898_embedding_device.py",
+        "tests/test_template_components.py",
+        "tests/test_local_claude_md_profile.py"
       ],
-      "note": "Template changes trigger manifest gate and bootstrap codex tests; test_3898_embedding_device.py reads config.json.example for the embedding.device / cpu_threads keys"
+      "note": "Template changes trigger manifest gate and bootstrap codex tests; test_3898_embedding_device.py reads config.json.example for the embedding.device / cpu_threads keys. test_template_components.py pins the full render to template.CLAUDE.md, and test_local_claude_md_profile.py pins the local render to template.CLAUDE.local.md and runs bootstrap and the upgrade template-gate for the local profile (both read components/ and manifests/ as well)."
     },
     {
       "path_prefix_or_glob": "packaging/tiers.json",
@@ -1139,6 +1142,13 @@
         "tests/test_archive_transcripts_4647.py"
       ],
       "note": "engram-alpha#4647 part 2: tests/test_archive_transcripts_4647.py loads the tool by path (spec_from_file_location), so the import graph cannot see it; the same file also pins the sleep skill's Step 4.8 text."
+    },
+    {
+      "path_prefix_or_glob": "tools/restore_drill.py",
+      "test_globs": [
+        "tests/test_restore_drill_4647.py"
+      ],
+      "note": "engram-alpha#4647 part 1: tests/test_restore_drill_4647.py loads the tool by path (spec_from_file_location), so the import graph cannot see it."
     },
     {
       "path_prefix_or_glob": "tools/backup_claude_projects.py",

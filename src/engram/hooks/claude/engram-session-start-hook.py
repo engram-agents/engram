@@ -854,7 +854,9 @@ def _config_missing_health_line(engram_home: str):
 def _check_snapshot_backlog(engram_home: str) -> tuple[str, str | None]:
     """#4843: (status, line) for the snapshot worker's pending queue.
 
-    status is "ok" | "backlog" | "unreadable". An unavailable reader or any exception
+    status is "ok" | "backlog" | "set_aside" | "unreadable" (#4960 added set_aside). The returned
+    text is every line the reader gives, newline-joined (a backlog line and a set-aside line can
+    both be present); the caller indents each. An unavailable reader or any exception
     is "unreadable" with its class named: a failed read is never reported as healthy.
     """
     if _read_snapshot_backlog is None:
@@ -864,7 +866,8 @@ def _check_snapshot_backlog(engram_home: str) -> tuple[str, str | None]:
             f"(reader unavailable: {_cls})")
     try:
         _r = _read_snapshot_backlog(engram_home)
-        return _r["status"], _r["line"]
+        _lines = _r.get("lines") or ([_r["line"]] if _r.get("line") else [])
+        return _r["status"], ("\n".join(_lines) if _lines else None)
     except Exception as _exc:  # noqa: BLE001
         return "unreadable", (
             "Snapshot commits: queue could not be read "
@@ -3854,13 +3857,17 @@ def _apply_pending_viz_acl(engram_home: str) -> None:
             if _r2.returncode != 0:
                 return  # leave marker
 
-            # config.json rw (viz config-edit tab). Best-effort: its return code
-            # is intentionally not checked — marker removal is tied to the rX
-            # grant above (the load-bearing read access), not the rw upgrade.
+            # config.json read-only (#341: the operator never gets write). Explicit
+            # even though the recursive rX above covers it. This narrows an
+            # rw entry only when this code is reached; the idempotency check
+            # above returns early (and removes the marker) when getfacl shows
+            # `user:<op>:` anywhere, including `default:user:<op>:rw-`, so a
+            # seat that already carries an operator entry is NOT narrowed here.
+            # Best-effort: return code not checked.
             _config_json = os.path.join(engram_home, "config.json")
             if os.path.isfile(_config_json):
                 subprocess.run(
-                    ["setfacl", "-m", f"u:{viz_operator}:rw", _config_json],
+                    ["setfacl", "-m", f"u:{viz_operator}:rX", _config_json],
                     capture_output=True,
                     timeout=10,
                 )
@@ -4172,11 +4179,16 @@ def _main_impl() -> None:
             _health_lines.append(f"  Git backup: {stale_reason}")
             _health_lines.append("  → Run engram-nap or engram-sleep to update the git backup.")
         if backlog_status != "ok":
-            _health_lines.append(f"  {backlog_line}")
+            for _bl_one in (backlog_line or "").split("\n"):
+                _health_lines.append(f"  {_bl_one}")
             if backlog_status == "unreadable":
                 _health_lines.append(
                     "  → The pending-commit queue could not be checked; whether commits "
                     "are landing is unknown.")
+            elif backlog_status == "set_aside":
+                _health_lines.append(
+                    "  → A snapshot job was set aside; the git history has a gap. It stays listed "
+                    "until someone discards it by hand (the command is on the line above).")
             else:
                 _health_lines.append(
                     "  → The snapshot worker cannot commit; its reason is in the server log "

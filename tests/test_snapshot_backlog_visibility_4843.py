@@ -86,7 +86,9 @@ def _done(turn, seq, ts):
 def test_v1_no_queue_is_ok_and_creates_nothing(tmp_path):
     bl = _bl()
     r = bl.read_backlog(str(tmp_path))
-    assert set(r) == {"status", "pending", "oldest_age_secs", "bytes", "line"}
+    # #4960 adds set_aside and lines; every key that existed before is still there.
+    assert set(r) == {"status", "pending", "oldest_age_secs", "bytes", "line", "set_aside", "lines"}
+    assert r["set_aside"] == [] and r["lines"] == []
     assert r["status"] == "ok" and r["pending"] == 0 and r["line"] is None
     assert r["oldest_age_secs"] is None and r["bytes"] == 0
     assert not (tmp_path / "db-backup").exists(), "the reader must never create directories"
@@ -376,7 +378,7 @@ def test_v9b_nap_record_without_backlog_has_no_line(monkeypatch):
                                          {"db_backup": {"path": "x"}, "binary_backup": {"path": "y"}})
         rec = _record(d)
         assert rec["backup_ok"] is True
-        assert rec["snapshot_backlog"] == {"status": "ok", "line": None}
+        assert rec["snapshot_backlog"] == {"status": "ok", "line": None, "lines": [], "set_aside": []}  # #4960
 
 
 def test_v9c_failed_backup_still_fails_with_or_without_backlog(monkeypatch):
@@ -475,7 +477,7 @@ def test_v9d_nap_record_both_sides_of_the_threshold(monkeypatch):
         vc = {"db_backup": {"path": "x"}, "binary_backup": {"path": "y"}}
         _write_queue(Path(d), [_job(0, 97, time.time() - (bl.BACKLOG_THRESHOLD_SECS - 60))])
         lc._write_last_checkpoint_record("2026-11-17T00:00:01", None, vc)
-        assert _record(d)["snapshot_backlog"] == {"status": "ok", "line": None}
+        assert _record(d)["snapshot_backlog"] == {"status": "ok", "line": None, "lines": [], "set_aside": []}  # #4960
         _write_queue(Path(d), [_job(0, 97, time.time() - (bl.BACKLOG_THRESHOLD_SECS + 60))])
         lc._write_last_checkpoint_record("2026-11-17T00:00:02", None, vc)
         rec = _record(d)

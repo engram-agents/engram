@@ -285,6 +285,11 @@
       "note": "The one place that decides, backs up and writes a protected file during setup (plan / refusal / apply; stamped backup, exclusive copy, atomic write). Stdlib-only. Essential because bootstrap.py imports it at module level (a hard dependency): without it setup cannot run, and a copy that silently went missing must not fall back to writing without the guard."
     },
     {
+      "path": "engram_claude_block.py",
+      "tier": "essential",
+      "note": "engram-alpha#4444: the ENGRAM block in CLAUDE.md (marker constants, wrap, merge, unwrap, plan_removal). Pure and stdlib-only. Essential because bootstrap.py imports it at module level (a hard dependency, like the file guard), engram_file_guard.py imports it lazily (inside _refusal_types) to recognise its MergeRefused, and the uninstaller removes the block through it."
+    },
+    {
       "path": "engram_home_registry.py",
       "tier": "convenience",
       "note": "Per-seat ENGRAM home registry (#3863 PR 5, ruling R3): the SessionStart hook records a non-default home, viz discovery and the viz-operator ACL tool read it before their glob. Stdlib-only. Every importer is fail-soft (hook swallows, viz and the ACL tool fall back to the glob), so a missing copy degrades to today's behaviour."
@@ -513,6 +518,10 @@
       "tier": "essential"
     },
     {
+      "path": "tools/snapshot_set_aside.py",
+      "tier": "essential"
+    },
+    {
       "path": "tools/recall_summary_validator.py",
       "tier": "essential"
     },
@@ -543,6 +552,10 @@
     {
       "path": "tools/archive_transcripts.py",
       "tier": "essential"
+    },
+    {
+      "path": "tools/restore_drill.py",
+      "tier": "convenience"
     },
     {
       "path": "tools/install_selfcheck.py",
@@ -1494,6 +1507,10 @@
       "tier": "essential"
     },
     {
+      "path": "templates/template.CLAUDE.local.md",
+      "tier": "essential"
+    },
+    {
       "path": "templates/compact-instructions.md",
       "tier": "essential"
     },
@@ -1618,6 +1635,10 @@
     {
       "path": "tools/test_forum_cli.py",
       "reason": "test file for tools/forum.py — CI tooling only, never ships"
+    },
+    {
+      "path": "tools/test_live_forum_guard.py",
+      "reason": "test file for the #4475 live-forum connect guard in the repo-root conftest.py — CI tooling only, never ships"
     },
     {
       "path": "tools/test_tripwire.py",
@@ -1867,7 +1888,7 @@
     },
     {
       "path": "conftest.py",
-      "reason": "repo-root pytest conftest holding the one definition of the #3519 launchctl/systemctl guard shims, loaded for all three test roots (tests/, src/forum/tests/, tools/test_*.py) — dev test config, never shipped"
+      "reason": "repo-root pytest conftest holding the one definition of the #3519 launchctl/systemctl guard shims and of the #4475 live-forum connect guard, loaded for all three test roots (tests/, src/forum/tests/, tools/test_*.py) — dev test config, never shipped"
     },
     {
       "path": ".coveragerc",

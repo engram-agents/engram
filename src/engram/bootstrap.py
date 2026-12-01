@@ -81,6 +81,8 @@ CODEX_HOME = Path(os.environ["CODEX_HOME"]) if TARGET == "codex" else None
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import server  # noqa: E402
 import engram_file_guard as fg  # noqa: E402
+import engram_claude_block as blk  # noqa: E402
+import engram_config_io  # noqa: E402
 
 
 def _add(fn, **kwargs) -> str:
@@ -609,17 +611,92 @@ def _seed_ids_on_empty_graph() -> dict[str, str]:
 _FIXED_SEED_IDS = _seed_ids_on_empty_graph()
 
 
-def _predicted_claude_render() -> str | None:
-    """What this run would write to CLAUDE.md, for the check-only pass.
+# The CLAUDE.md profiles bootstrap can render. `full` is the default and is never recorded;
+# `local` is the same identity template with fewer components, for one agent working with one user
+# on one machine (the purpose and limits text: LOCAL_PROFILE_NOTICE below).
+CLAUDE_MD_PROFILES = ("full", "local")
+CLAUDE_MD_PROFILE_CONFIG_KEY = "claude_md_profile"
+_CLAUDE_MD_TEMPLATE_NAMES = {"full": "template.CLAUDE.md", "local": "template.CLAUDE.local.md"}
+
+# What bootstrap prints when that profile is chosen: the facts the README, the installer's
+# --help and the changelog state too, in at most six lines.
+LOCAL_PROFILE_NOTICE = (
+    "  CLAUDE.md profile: local. A shorter CLAUDE.md designed for one agent working with one user on one machine,",
+    "  with no agent team and no long-running autonomous loop. It keeps the authority table, the trust-tier pointer and the",
+    "  signature rule for outward messages. It does not carry agent coordination, the loop-mode policy, the fairy and delegation",
+    "  sections (the ban on the native deep-research and Workflow tools stays), \"Who I Am\", \"My Collaborator\" or the infrastructure",
+    "  locations. NOT fully tested: not measured with a real bootstrap on a fresh home, a real upgrade, or the whole test suite.",
+    "  Made for the team's local benchmark work: https://github.com/engram-agents/engram-benchmarks. The full profile stays the default.",
+)
+
+
+def _claude_template_path(profile: "str | None") -> Path:
+    """The template file for a profile (None = the default, full)."""
+    return TEMPLATES_DIR / _CLAUDE_MD_TEMPLATE_NAMES[profile or "full"]
+
+
+def _record_claude_md_profile(profile: "str | None") -> None:
+    """Keep config.json's CLAUDE.md profile record in step with the template about to be written,
+    so a later upgrade compares the user's file against the template the file was rendered from.
+
+    A `local` run records `local`. A default or explicit `full` run records nothing new, but a
+    STALE `claude_md_profile` key already in config.json (an aborted local run re-run with the
+    default profile) is overwritten with `full`, never left saying local over a full file. The
+    key is overwritten rather than removed because the config writer refuses to shrink the file.
+    Both go through the config writer (temp file and rename, with a backup of a changed file).
+    This runs after the seed graph exists and never creates config.json from empty.
+    """
+    config_path = ENGRAM_HOME / "config.json"
+    if profile in (None, "full"):
+        if not config_path.is_file():
+            return
+        try:
+            config = engram_config_io.read_config_json(config_path)
+            if CLAUDE_MD_PROFILE_CONFIG_KEY in config and config[CLAUDE_MD_PROFILE_CONFIG_KEY] != "full":
+                config[CLAUDE_MD_PROFILE_CONFIG_KEY] = "full"
+                engram_config_io.write_engram_config(config_path, config)
+        except (OSError, ValueError, TypeError) as e:
+            raise SystemExit(
+                f"[bootstrap] REFUSED: could not clear a stale CLAUDE.md profile record in "
+                f"{config_path} ({e}). The graph was already seeded; CLAUDE.md was not written."
+            )
+        return
+    if not config_path.is_file():
+        raise SystemExit(
+            f"[bootstrap] REFUSED: {config_path} is missing, so the {profile!r} CLAUDE.md profile "
+            f"cannot be recorded there. The graph was already seeded; CLAUDE.md was not written."
+        )
+    try:
+        config = engram_config_io.read_config_json(config_path)
+        config[CLAUDE_MD_PROFILE_CONFIG_KEY] = profile
+        engram_config_io.write_engram_config(config_path, config)
+    except (OSError, ValueError, TypeError) as e:
+        raise SystemExit(
+            f"[bootstrap] REFUSED: could not record the {profile!r} CLAUDE.md profile in "
+            f"{config_path} ({e}). The graph was already seeded; CLAUDE.md was not written."
+        )
+
+
+def _wrap_claude_render(render: str) -> str:
+    """The text bootstrap writes to CLAUDE.md for a rendered template: the render inside ENGRAM's block. A
+    template that holds the marker text fails here, before anything is written (A3)."""
+    try:
+        return blk.wrap(render)
+    except ValueError as e:
+        raise SystemExit(f"[bootstrap] REFUSED: {e}. Nothing was written.")
+
+
+def _predicted_claude_render(profile: "str | None" = None) -> str | None:
+    """What this run would write to CLAUDE.md (the render inside the block), for the check-only pass.
 
     The seed IDs are fixed (`_FIXED_SEED_IDS`), so no seed manifest is read. An unreadable
     template -> None.
     """
     try:
-        return _render_template_text(
-            TEMPLATES_DIR / "template.CLAUDE.md",
+        return _wrap_claude_render(_render_template_text(
+            _claude_template_path(profile),
             _build_substitutions(dict(_FIXED_SEED_IDS), quiet=True),
-        )
+        ))
     except OSError:
         return None
 
@@ -653,6 +730,50 @@ def _read_existing_text(path: Path) -> str:
         )
 
 
+# #4444: what this run does with CLAUDE.md, set once by main() from the command line. `outcome` is the last
+# merge result (the guard calls the merge function again at write time; the last call is the one that wrote).
+_CLAUDE_MODE = {"merge": False, "overwrite": False, "outcome": None}
+CLAUDE_MD_RECORD_NAME = "claude-md-block.json"  # B12: this home's record of the block it wrote (also in fg.ENGRAM_OWNED_NAMES)
+
+
+def _claude_item(path: Path, wrapped: "str | None") -> "fg.Item":
+    """The CLAUDE.md item. `wrapped` is the predicted (or real) render already wrapped in the block (one
+    function, `blk.wrap`, makes it: E4). Without --merge the whole file is that text (today's behaviour). With
+    --merge the text is a function of the bytes the guard reads at write time (B8): `blk.merge` on them."""
+    if wrapped is None or not _CLAUDE_MODE["merge"]:
+        return fg.Item(path, wrapped, first_identity=True)
+    render = blk.unwrap(wrapped)
+
+    def merged(current: str) -> str:
+        out = blk.merge(current if current != "" else None, render, overwrite_edited_block=_CLAUDE_MODE["overwrite"])
+        _CLAUDE_MODE["outcome"] = out
+        return out.text
+    return fg.Item(path, wrapped, first_identity=True, new_text_fn=merged)
+
+
+def _write_claude_record(claude_md: Path) -> "str | None":
+    """B12: after CLAUDE.md was written, record which file and which block hash this home wrote (the
+    uninstaller acts on a block only when this record matches, D6). Two keys, ENGRAM's own bookkeeping."""
+    try:
+        text = claude_md.read_bytes().decode("utf-8")
+        digest = blk.block_hash(text)
+    except (OSError, UnicodeDecodeError, blk.MergeRefused):
+        digest = None
+    if digest is None:
+        return None  # not a block ENGRAM can vouch for: no record rather than a wrong one
+    record = json.dumps({"path": os.path.realpath(claude_md), "sha256": digest}, indent=2) + "\n"
+    try:
+        fg.apply(fg.plan([fg.Item(ENGRAM_HOME / CLAUDE_MD_RECORD_NAME, record, owned=True)], home=ENGRAM_HOME))
+    except fg.Refused:
+        where = ENGRAM_HOME / CLAUDE_MD_RECORD_NAME
+        return (
+            f"[bootstrap] REFUSED: CLAUDE.md was written, but its record {where} was not (something that is not a "
+            f"regular file is in the way). Move {where} aside; until the record exists, uninstall leaves the "
+            f"block in {claude_md} in place."
+        )
+    return None
+
+
 def _write_items(
     ids: dict[str, str], substitutions: dict[str, str], marker_payload: str,
     claude_md_text: "str | None", agents_md_text: "str | None",
@@ -672,19 +793,27 @@ def _write_items(
     ]
     if TARGET == "claude":
         assert CLAUDE_HOME is not None
-        items.append(fg.Item(CLAUDE_HOME / "CLAUDE.md", claude_md_text, first_identity=True))
+        items.append(_claude_item(CLAUDE_HOME / "CLAUDE.md", claude_md_text))
     else:
         assert CODEX_HOME is not None
         compact_text, instructions_body = _codex_texts(substitutions)
         compact_path = ENGRAM_HOME / "codex-compact-prompt.md"
         config_path = CODEX_HOME / "config.toml"
         items.append(fg.Item(compact_path, compact_text))
+        # #4939: the merged text is a function of the bytes the guard reads at write time (new_text_fn), so an
+        # edit made after the check-only pass is merged, not overwritten. The first positional text stays the
+        # PREDICTED text, computed here from what is on disk now (it also keeps the "not UTF-8 text" refusal).
         items.append(fg.Item(
             config_path,
             merged_codex_config_text(
                 _read_existing_text(config_path), instructions_body, str(compact_path)
             ),
             first_identity=True,
+            # CRLF and a lone CR read as LF, as the old universal-newline read did, so a config an editor
+            # converted to CRLF comes out as the same clean render (merged_codex_config_text is line-based).
+            new_text_fn=lambda current: merged_codex_config_text(
+                current.replace("\r\n", "\n").replace("\r", "\n"), instructions_body, str(compact_path)
+            ),
         ))
         items.append(fg.Item(CODEX_HOME / "AGENTS.md", agents_md_text, first_identity=True))
     return items
@@ -765,6 +894,31 @@ def _refuse_existing_memory(found: "list[str]", db_state: str) -> None:
 class _Args(NamedTuple):
     consent: "fg.Consent"
     retention_days: "int | None"
+    claude_md_profile: "str | None" = None
+    merge: bool = False
+    overwrite: bool = False
+
+
+HELP_TEXT = """usage: bootstrap.py [--force] [--replace PATH] [--merge] [--overwrite-edited-block]
+                    [--retention-days N] [--claude-md-profile NAME]
+
+  --force                   yes to replacing every existing file the refusal lists (after backups)
+  --replace PATH            yes to replacing that one file (repeatable)
+  --merge                   keep your own text in CLAUDE.md: ENGRAM's text goes between two markers and only that
+                            block is rewritten. Text you add belongs outside the markers; anything inside them is
+                            rewritten by the next merge. CLAUDE.md only.
+                            With --force, --merge writes the merge text: a force never discards text outside the
+                            block when --merge is given.
+  --overwrite-edited-block  valid only with --merge. If you edited inside the block, --merge refuses and prints lines of
+                            your own file (a count and the first 40 lines of a diff) to the console, so keep that
+                            output out of shared logs. This flag overwrites the edited block after both backups
+                            are taken.
+  --retention-days N        days Claude Code keeps chat transcripts (1 to 36500)
+  --claude-md-profile NAME  full (default) or local
+
+Known limit: a CLAUDE.md that already holds an OLDER, unwrapped ENGRAM text gets the new block appended by --merge,
+so the ENGRAM text then appears twice; remove the older copy by hand. Only the exact current text is detected.
+"""
 
 
 def _parse_args(argv: list[str]) -> _Args:
@@ -773,15 +927,26 @@ def _parse_args(argv: list[str]) -> _Args:
     `--force` is consent to replace every differing file the refusal lists; `--replace PATH`
     (repeatable) is consent for that path only. Either one is for use only after the user has
     seen the list and said yes. `--retention-days N` is the only way bootstrap touches
-    ~/.claude/settings.json; N must be an integer 1..36500.
+    ~/.claude/settings.json; N must be an integer 1..36500. `--claude-md-profile NAME`
+    (full or local) picks which CLAUDE.md template is rendered; local is for one agent working with one user.
     """
     force = False
+    merge = False
+    overwrite = False
     replace: list[str] = []
     retention_days = None
+    claude_md_profile = None
     i = 0
     while i < len(argv):
         arg = argv[i]
-        if arg == "--force":
+        if arg in ("--help", "-h"):
+            print(HELP_TEXT)
+            raise SystemExit(0)
+        elif arg == "--merge":
+            merge = True
+        elif arg == "--overwrite-edited-block":
+            overwrite = True
+        elif arg == "--force":
             force = True
         elif arg == "--replace":
             if i + 1 >= len(argv):
@@ -803,13 +968,24 @@ def _parse_args(argv: list[str]) -> _Args:
                 )
             retention_days = n
             i += 1
+        elif arg == "--claude-md-profile":
+            value = argv[i + 1] if i + 1 < len(argv) else None
+            if value not in CLAUDE_MD_PROFILES:
+                raise SystemExit(
+                    f"[bootstrap] --claude-md-profile needs one of {', '.join(CLAUDE_MD_PROFILES)} "
+                    f"(local is for one agent working with one user; full is the default), got "
+                    f"{value if value is not None else 'nothing'!r}"
+                )
+            claude_md_profile = value
+            i += 1
         else:
             raise SystemExit(
                 f"[bootstrap] unknown argument {arg!r}; the options are --force, "
-                f"--replace PATH and --retention-days N"
+                f"--replace PATH, --merge, --overwrite-edited-block, --retention-days N "
+                f"and --claude-md-profile NAME"
             )
         i += 1
-    return _Args(fg.consent_for(force, replace), retention_days)
+    return _Args(fg.consent_for(force, replace), retention_days, claude_md_profile, merge, overwrite)
 
 
 def _tighten_home_step() -> None:
@@ -897,6 +1073,27 @@ def main() -> None:
     # flags, distinct from the FORCE env var below, which is about an empty knowledge.db.
     _args = _parse_args(sys.argv[1:])
     consent = _args.consent
+    if _args.overwrite and not _args.merge:
+        raise SystemExit(
+            "[bootstrap] REFUSED: --overwrite-edited-block is valid only together with --merge. Nothing was changed."
+        )
+    if _args.merge:
+        # --merge is consent for the CLAUDE.md path only (the same shape as --replace for that one file).
+        if TARGET != "claude":
+            raise SystemExit(
+                "[bootstrap] REFUSED: --merge is for the Claude target only: the Codex config.toml already merges, "
+                "and AGENTS.md is #4452. Nothing was changed."
+            )
+        claude_md_key = fg._key(CLAUDE_HOME / "CLAUDE.md")
+        others = sorted(p for p in consent.paths if p != claude_md_key)
+        if others:
+            raise SystemExit(
+                f"[bootstrap] REFUSED: --merge works for the CLAUDE.md path only, but --replace names {others[0]}. "
+                f"Nothing was changed."
+            )
+        consent = fg.consent_for(consent.all_paths, [*consent.paths, claude_md_key])
+        _CLAUDE_MODE["merge"] = True
+        _CLAUDE_MODE["overwrite"] = _args.overwrite
 
     # #4445: a bad settings.json is refused before ANYTHING is created (no ENGRAM_HOME, no
     # knowledge.db), so repair + plain re-run works. Read-only apart from the backup copy.
@@ -916,7 +1113,8 @@ def main() -> None:
         "created": _now_iso(),
         "install_path": str(ALPHA_DIR),
     }, indent=2)
-    predicted_claude = _predicted_claude_render()
+    profile = _args.claude_md_profile if TARGET == "claude" else None
+    predicted_claude = _predicted_claude_render(profile)
     predicted_agents = _predicted_agents_render()
     if (TARGET == "claude" and predicted_claude is None) or (TARGET == "codex" and predicted_agents is None):
         raise SystemExit(
@@ -932,6 +1130,11 @@ def main() -> None:
     # Back up every consented, differing file NOW: a backup that cannot be written refuses
     # the run while nothing else has changed (no graph seeded, no file replaced).
     backups = fg.save_backups(pre_plan, consent)
+    for original, saved_to in backups.items():
+        print(f"  saved {original} to {saved_to}", flush=True)
+        first = Path(original).parent / (Path(original).name + fg.FIRST_BACKUP_SUFFIX)
+        if fg.target_present(first):
+            print(f"  first-ever copy of {original}: {first}", flush=True)
 
     # In plugin mode, symlink ~/.engram/tools ($ENGRAM_HOME/tools) -> <plugin-root>/tools so that
     # existing skill/agent references to ~/.engram/tools/<file> ($ENGRAM_HOME) (which were
@@ -1104,12 +1307,16 @@ def main() -> None:
 
     substitutions = _build_substitutions(ids)
 
+    # The profile is recorded BEFORE CLAUDE.md is written: a file rendered from a non-default
+    # template must never exist without the record that tells an upgrade which template it follows.
+    _record_claude_md_profile(profile)
+
     # Every protected write goes through the guard: absent -> written; identical -> left
     # alone; differs and consented -> backed up first. The guard judges the REAL renders here
     # (the check-only pass judged predicted ones), so a path that changed meanwhile is refused.
     final_items = _write_items(
         ids, substitutions, marker_payload,
-        _render_template_text(TEMPLATES_DIR / "template.CLAUDE.md", substitutions) if TARGET == "claude" else None,
+        _wrap_claude_render(_render_template_text(_claude_template_path(profile), substitutions)) if TARGET == "claude" else None,
         _render_template_text(TEMPLATES_DIR / "template.AGENTS.md", substitutions) if TARGET == "codex" else None,
     )
     try:
@@ -1124,11 +1331,30 @@ def main() -> None:
         )
     except fg.Refused as e:
         raise SystemExit(str(e))
+    outcome = _CLAUDE_MODE["outcome"]
+    if _CLAUDE_MODE["merge"] and outcome is not None:
+        saved_copy = backups.get(fg._key(CLAUDE_HOME / "CLAUDE.md"))
+        if outcome.kind == "appended":
+            print("  " + outcome.line, flush=True)
+        elif outcome.kind == "updated" and saved_copy is not None:
+            print(f"  {outcome.line}; the previous file is in {saved_copy}", flush=True)
+    record_problem = None
+    if TARGET == "claude" and CLAUDE_HOME / "CLAUDE.md" in written:
+        record_problem = _write_claude_record(CLAUDE_HOME / "CLAUDE.md")
+        if record_problem is not None:
+            # Said now, not at the end: the settings step below can exit with its own message, and this line
+            # (uninstall will leave the block in place) must not be lost behind it.
+            print(record_problem, file=sys.stderr, flush=True)
     for item in final_items:
         if item.path in written:
             print(f"  {item.path.name} → {item.path}", flush=True)
         else:
             print(f"  {item.path.name} unchanged (already holds what ENGRAM would write)", flush=True)
+    if TARGET == "claude" and profile == "local":
+        print("", flush=True)
+        for line in LOCAL_PROFILE_NOTICE:
+            print(line, flush=True)
+        print("", flush=True)
 
     # Owner-only data home (#4445), both targets. Runs BEFORE the settings step below so a
     # refusal there never skips it.
@@ -1141,12 +1367,21 @@ def main() -> None:
             _set_cleanup_period_days(CLAUDE_HOME, _args.retention_days)
 
     elif TARGET == "codex":
+        if _args.claude_md_profile is not None:
+            print(
+                "  --claude-md-profile applies to the Claude target only and was ignored "
+                "(nothing was recorded in config.json)",
+                flush=True,
+            )
         if _args.retention_days is not None:
             print(
                 "  --retention-days applies to the Claude target only and was ignored "
                 "(settings.json was not touched)",
                 flush=True,
             )
+    # Everything else is done; the record line was already printed, so only the non-zero exit is left.
+    if record_problem is not None:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

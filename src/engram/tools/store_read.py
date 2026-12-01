@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Two typed reads of the live store, for the agent documents that used to open knowledge.db themselves
-(#2652 unit 02: ledger rows 1 and 42).
+"""Three typed reads of the live store, for the agent documents that used to open knowledge.db themselves
+(#2652 unit 02: ledger rows 1 and 42) and for the scripted installer's step-6 node count (#2652 unit 04: row 81).
 
     store_read.py ids --since <iso|""> [--db PATH]    the ids of the current, non-retracted observations
                                                       (observation_factual, observation_predictive) created at
                                                       or after --since, one per line, sorted ascending;
                                                       --since "" means the whole graph
     store_read.py axiom-count [--db PATH]             the number of axiom nodes (0 = an empty seed)
+    store_read.py node-count [--db PATH]              the number of rows in `nodes` (0 = an empty store, which the
+                                                      installer re-seeds); NOT axiom-count, which reads 0 for a
+                                                      store that has nodes but no axioms
 
-There is no free SQL subcommand: exactly these two reads, each a literal statement registered as a read template
+There is no free SQL subcommand: exactly these three reads, each a literal statement registered as a read template
 (tools/engramd_read_scan.config.json roots them), so the engramd owner admits them byte for byte.
 
 Which path a run takes (the install self-check's ruled shape, #4118), decided once and named on ONE stderr line:
@@ -30,12 +33,17 @@ The tool never writes: every direct open is `mode=ro`.
 
 Exit codes: 0 ok; 1 the store path is not a usable store (missing, uncheckable, not a regular file, or a file
 sqlite cannot read as a store; the class is named on stderr); 2 usage (argparse) or a RELATIVE ENGRAM_HOME;
-3 the owner refused or its answer could not be used.
+3 the owner refused or its answer could not be used; 4 the store looks healthy but a read-only open cannot read it
+(a WAL store whose folder the reader cannot write, or, on a build that raises CANTOPEN, a WAL store with no -shm
+beside it: the cause is named on stderr; fix the folder or read through the owner first, and restore only if the
+read still fails after that).
 
-Stdlib only; Python 3.9+.
+Stdlib only. Python 3.10+: the flag-ON path imports the runtime client, which needs 3.10 (the scripted
+installer already refuses a python3 older than 3.10.7 before its step 6 calls node-count).
 """
 
 import argparse
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -52,6 +60,7 @@ FLAG_KEY = "store_read_reads_via_owner"
 STORE_UNUSABLE_EXIT = 1
 BAD_HOME_EXIT = 2
 REFUSED_EXIT = 3
+HEALTHY_UNREADABLE_EXIT = 4
 
 
 class StoreReadOwnerError(Exception):
@@ -70,13 +79,54 @@ def _say(message: str) -> None:
 def _spec(home: Path):
     return owner_read.OwnerReadSpec(
         flag_key=FLAG_KEY, error_cls=StoreReadOwnerError, home=home,
-        never_empty="An unreadable store is a refusal here, never an empty id list or a zero axiom count.")
+        never_empty="An unreadable store is a refusal here, never an empty id list or a zero count.")
 
 
 def _open_ro(db_path):
     """The one direct open: read-only, the path percent-encoded so a `?` or `#` cannot read as a uri parameter."""
     uri = Path(db_path).resolve().as_uri() + "?mode=ro"
     return sqlite3.connect(uri, uri=True, timeout=5)
+
+
+def _is_wal_store(db_path) -> bool:
+    """True when the file's header says WAL (bytes 18 and 19 are both 2)."""
+    try:
+        with open(db_path, "rb") as fh:
+            head = fh.read(20)
+    except OSError:
+        return False
+    return len(head) == 20 and head[18:20] == b"\x02\x02"
+
+
+def unreadable_but_healthy(exc, db_path):
+    """The one stderr line for a store that is probably healthy but a `mode=ro` open cannot read, else None.
+
+    A WAL store needs its -wal/-shm beside it; a read-only open that cannot create them fails. Two shapes (measured):
+    SQLITE_READONLY (base code 8, 1544 SQLITE_READONLY_DIRECTORY here) in a folder the reader cannot write, and
+    SQLITE_CANTOPEN (14) where the build cannot create the -shm. 14 is NOT a permissions signal by itself (one build
+    raises it in a writable folder too), so it counts only for a WAL header with no -shm beside the store.
+    That -shm test does not apply to the READONLY shape: its evidence is the folder itself (os.access), so a stray
+    -shm beside the store does not hide it.
+    `sqlite_errorcode` exists only on Python 3.11+, so it is read with getattr and the message is the fallback."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    message = str(exc)
+    readonly = (code & 0xFF) == 8 if code is not None else message == "attempt to write a readonly database"
+    cantopen = code == 14 if code is not None else message == "unable to open database file"
+    if not (readonly or cantopen):
+        return None
+    store = Path(db_path)
+    if not _is_wal_store(store):
+        return None
+    folder = store.resolve().parent
+    if readonly:
+        if os.access(folder, os.W_OK | os.X_OK):
+            return None
+        return ("%s: the folder %s cannot be written, and a WAL store needs its -wal/-shm beside it to be read; "
+                "the store itself is not shown to be damaged" % (store, folder))
+    if Path(str(store) + "-shm").exists():
+        return None
+    return ("%s: a read-only open could not create the -shm a WAL store needs beside it; "
+            "the store itself is not shown to be damaged" % store)
 
 
 def _decide(spec, db_path):
@@ -95,8 +145,8 @@ def _decide(spec, db_path):
     return "refused", None, str(owner_read.failure(spec, client, result))
 
 
-# The two statements. Each is a literal at its execute call so the read-template scanner registers it
-# (tools/engramd_read_scan.config.json roots these two functions).
+# The three statements. Each is a literal at its execute call so the read-template scanner registers it
+# (tools/engramd_read_scan.config.json roots these three functions).
 def read_ids(con, since):
     """The row-1 population: ids sorted ascending in Python. Both paths run the same statement."""
     rows = con.execute(
@@ -112,23 +162,45 @@ def read_ids(con, since):
     return sorted(ids)
 
 
-def read_axiom_count(con):
-    """The row-42 count of axiom nodes."""
-    rows = con.execute("SELECT COUNT(*) FROM nodes WHERE type='axiom'").fetchall()
+def _one_integer(rows):
     if (not isinstance(rows, (list, tuple)) or len(rows) != 1 or not isinstance(rows[0], (list, tuple))
             or len(rows[0]) != 1 or isinstance(rows[0][0], bool) or not isinstance(rows[0][0], int)):
         raise ValueError("the answer is not one integer")
     return rows[0][0]
 
 
+def read_axiom_count(con):
+    """The row-42 count of axiom nodes."""
+    return _one_integer(con.execute("SELECT COUNT(*) FROM nodes WHERE type='axiom'").fetchall())
+
+
+def read_node_count(con):
+    """The installer's row-81 count of all rows in `nodes`.
+
+    On the direct path, a store with no `nodes` table (a zero-byte file, an aborted seed) counts 0: such a file is an
+    empty store, and re-seeding it is what the installer has always done. That is the ONE read problem that yields 0.
+    Every other failure raises, because 0 means re-seed, and a store we could not read must never be re-seeded over.
+    Through the owner the same missing table is the owner's error, so it is a refusal (exit 3), never 0: the safe
+    side."""
+    try:
+        rows = con.execute("SELECT COUNT(*) FROM nodes").fetchall()
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such table: nodes":
+            raise
+        return 0
+    return _one_integer(rows)
+
+
 def _parser():
-    p = argparse.ArgumentParser(prog="store_read.py", description="Two typed read-only reads of the ENGRAM store.")
+    p = argparse.ArgumentParser(prog="store_read.py", description="Three typed read-only reads of the ENGRAM store.")
     sub = p.add_subparsers(dest="cmd", required=True)
     ids = sub.add_parser("ids", help="ids of current non-retracted observations created at or after --since")
     ids.add_argument("--since", required=True, help='ISO timestamp; "" means the whole graph')
     ids.add_argument("--db", default=None, help="store path (default: $ENGRAM_HOME/knowledge.db)")
     cnt = sub.add_parser("axiom-count", help="the number of axiom nodes")
     cnt.add_argument("--db", default=None, help="store path (default: $ENGRAM_HOME/knowledge.db)")
+    nodes = sub.add_parser("node-count", help="the number of rows in nodes (the installer's empty-store check)")
+    nodes.add_argument("--db", default=None, help="store path (default: $ENGRAM_HOME/knowledge.db)")
     return p
 
 
@@ -156,8 +228,10 @@ def main(argv=None) -> int:
         if args.cmd == "ids":
             for one in read_ids(con, args.since):
                 print(one)
-        else:
+        elif args.cmd == "axiom-count":
             print(read_axiom_count(con))
+        else:
+            print(read_node_count(con))
     except StoreReadOwnerError as exc:
         _say("refused (%s)" % _one_line(exc))
         return REFUSED_EXIT
@@ -168,6 +242,10 @@ def main(argv=None) -> int:
         _say("%s: %s" % (type(exc).__name__, _one_line(exc)))
         return STORE_UNUSABLE_EXIT
     except sqlite3.Error as exc:
+        healthy = unreadable_but_healthy(exc, db_path) if mode == "direct" else None
+        if healthy is not None:
+            _say(healthy)
+            return HEALTHY_UNREADABLE_EXIT
         _say("%s: %s does not read as a store (%s)" % (type(exc).__name__, db_path, _one_line(exc)))
         return STORE_UNUSABLE_EXIT
     finally:

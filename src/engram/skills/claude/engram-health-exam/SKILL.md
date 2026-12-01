@@ -312,6 +312,67 @@ on a graph at least as large as the ones above.
 
 ---
 
+## Step 5.6 — Snapshot commits: backlog and set-aside jobs
+
+The snapshot worker commits each checkpoint to git. A job that cannot commit stays pending
+(backlog); a job that fails on its own while a newer job commits fine is set aside, and the git
+history has a gap at that checkpoint. Run the reader (stdlib only):
+
+```bash
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/engram_snapshot_backlog.py"; echo "exit $?"
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/snapshot_set_aside.py" list
+```
+
+**PASS:** exit 0 and `no set-aside snapshot jobs`.
+
+**Backlog (exit 1, a `job(s) pending` line):** git history is not advancing. If the line ends with
+`worker backing off`, the worker has found an environment fault (the next job fails too) and retries
+less often, up to once an hour. The reason is in the server log (`[engram snapshot-worker]` lines).
+
+**Set aside:** `list` prints each set-aside job with its turn, the date of its checkpoint, the
+reason it kept failing, and the snapshot file (`db-backup/.pending/set-aside-<turn>-<seq>.db`).
+Read each reason. A job is never set aside by the failure alone: the next job had to commit first,
+so the fault is in that one snapshot. The hole stays on every session start and nap record until you
+decide. To discard one, after reading its reason and with the user's yes:
+
+```bash
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/snapshot_set_aside.py" discard <turn> <seq> --yes
+```
+
+This writes a request file; the running worker deletes the kept snapshot and clears the entry at its
+next wake. The gap itself stays named in git history by the `Skips-set-aside:` line of the commit
+that landed next. There is no retry: committing the older snapshot on top of newer commits would
+rewind `knowledge.sql` to an older graph. A set-aside job is not a failed backup (`backup_ok`
+does not change).
+
+---
+
+## Step 5.7 — Backup temp copies and backup-directory size (#4957)
+
+Older versions leaked `.engram-bk-*.snap.db` temp copies (and their `-wal` / `-shm` sidecars) beside the
+database; each one holds the whole graph. This step looks for them and measures the backup directories
+directly. A `du -sh` over the data directory's `*` glob skips dot-directories, so it never shows `db-backup/.pending`: measure each path by name.
+
+```bash
+# The dry run: deletes nothing. Prints, per directory, scanned / candidates / bytes / deleted.
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/engram_backup.py" reclaim-temps
+
+# Size, measured directly (NOT via a glob):
+du -sh "${ENGRAM_HOME:-$HOME/.engram}/db-backup" "${ENGRAM_HOME:-$HOME/.engram}/db-backup/.pending" 2>/dev/null
+find "${ENGRAM_HOME:-$HOME/.engram}/db-backup/.pending" -maxdepth 1 -type f 2>/dev/null | wc -l
+```
+
+**PASS:** the dry run reports `candidates=0` for every directory, `db-backup/.pending` is under 1 GB and under
+10,000 files.
+
+**WARN:** any candidates, or `.pending` over 1 GB or over 10,000 files (a stuck snapshot job or a leak).
+
+Remediation: show the dry-run output to your user. Run `... reclaim-temps --apply` **only with the user's yes**
+(`--no-mains` leaves old main copies alone; a count over the cap is skipped unless `--allow-over-cap` is added).
+Never run `--apply` on your own, and never from a hook, loop or the snapshot worker.
+
+---
+
 ## Step 6 — Viz server health (if configured)
 
 Skip this step if you do not use the viz dashboard (T2 feature, may not be installed).

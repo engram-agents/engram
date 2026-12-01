@@ -4,8 +4,16 @@ Contract (written before the helper):
   C1 after tests each purge + fresh-import `server`, the FIRST copy's `engram_core` is
      collectable in a LATER test (autouse wiring), and a direct release between two fresh
      imports kills the first copy.
-  C2 the sweep clears lru_cache wrappers only in `fastmcp` / `uncalled_for` modules and the two
-     named dicts in `uncalled_for.introspection`; never imports; never raises; returns the count.
+  C2 the sweep clears lru_cache wrappers only in `fastmcp` / `uncalled_for` modules, and
+     module-level `*_cache` objects only in `uncalled_for` modules (a plain dict, or an
+     instance of an `uncalled_for` class: its dict and weak-dict attributes); never imports;
+     never raises; returns the count.
+  C2r retention, the contract for the REAL library: after release, a probe entry whose value
+     leads back to its own fresh key leaves neither the value nor the key alive. It is probed
+     through set and get only, so no layout is asserted. Values stored on keys that outlive the
+     release may remain: from 0.6.3 uncalled_for keeps a plain function's value on the function
+     itself, and the helper does not release it (#4959). That the probe can fail is pinned with
+     stand-ins, independent of the installed version.
   C3 `release_if_server_changed` sweeps only when the `server` module object changed
      (identity by weak reference: a freed predecessor never makes it skip; it never pins).
   C5 the autouse fixture works in a NESTED pytest session (no `tests/` on sys.path): the
@@ -16,9 +24,13 @@ Contract (written before the helper):
   C4 outcome-neutral (checked by running the suite files with and without the fixture).
 """
 
+import contextlib
 import functools
 import gc
+import importlib
+import inspect
 import os
+import pkgutil
 import sys
 import types
 import weakref
@@ -162,10 +174,144 @@ def test_c2_missing_dict_names_do_not_raise(monkeypatch):
     assert isinstance(rsc.release_retained_server_copies(), int)  # must not raise
 
 
-def test_c2_real_introspection_dicts_exist():
-    import uncalled_for.introspection as i
+# ---- C2r (#4959): the retention probe, through set and get only ----------------------------
+# Each entry is a fresh key with a value that leads back to it; after release neither may be
+# alive. This says nothing about values stored on keys that outlive the release. On 0.6.3 the
+# value entries for a plain function and a bound method die even with no release (the library
+# keeps them on the function), so there only the partial and slotted-callable entries depend on
+# the helper.
 
-    assert isinstance(i._signature_cache, dict) and isinstance(i._parameter_cache, dict)
+_KEY_KINDS = ("function", "bound_method", "partial", "slotted_callable")
+
+_INTROSPECTION_CACHES = (
+    "uncalled_for.introspection._signature_cache",
+    "uncalled_for.introspection._parameter_cache",
+)
+
+
+class _Marker:
+    __slots__ = ("__weakref__",)
+
+
+def _fresh_key(kind):
+    """A callable created for this one probe, so nothing but the probe and the cache can hold it."""
+
+    def function():
+        pass
+
+    class Owner:
+        def method(self):
+            pass
+
+    class Slotted:
+        __slots__ = ("tag",)  # not weakly referenceable; the slot is for the key's marker
+
+        def __call__(self):
+            pass
+
+    return {
+        "function": function,
+        "bound_method": Owner().method,
+        "partial": functools.partial(function),
+        "slotted_callable": Slotted(),
+    }[kind]
+
+
+def _key_parts(kind, key):
+    """`(report name, object)` for what must die with the key. A cache may key a bound method on
+    its instance or on its function, so both are followed."""
+    if kind == "bound_method":
+        return [(f"{kind} (key.__self__)", key.__self__), (f"{kind} (key.__func__)", key.__func__)]
+    return [(f"{kind} (key)", key)]
+
+
+def _plant(label, kind, cache, planted) -> bool:
+    """Store `cache[key] = [key, marker]` (the value leads back to its key) and say whether the
+    store took. `marker` is held only by the value. Each key marker is held only by a part of the
+    key (its `tag`), never by the value directly, so it outlives a value that is dropped while
+    the key is kept. A frame of its own: once it returns, its locals hold none of these."""
+    key, marker = _fresh_key(kind), _Marker()
+    value = [key, marker]
+    planted.append((label, kind, cache, weakref.ref(marker)))  # first, so cleanup sees it
+    for name, part in _key_parts(kind, key):
+        part.tag = key_marker = _Marker()
+        planted.append((label, name, cache, weakref.ref(key_marker)))
+    cache[key] = value
+    return cache.get(key) is value
+
+
+def _evict(cache, ref) -> None:
+    """Cleanup for what outlived the release. The probe kept no key, so it is found through the
+    surviving marker. A surviving value has its links broken, then its entry is popped. A
+    surviving key (the value already gone) is popped through whatever carries the marker.
+
+    What this cannot clean: anything the cache's `pop` does not remove, which includes every
+    leftover in a cache without `pop` (its key stays; a surviving value is left empty), and an
+    entry stored under anything other than the key itself or, for a bound method, its instance
+    or its function."""
+    marker = ref()
+    if marker is None:
+        return
+    referrers = gc.get_referrers(marker)
+    for value in referrers:
+        if type(value) is list and len(value) == 2 and value[1] is marker:
+            key = value[0]
+            value.clear()
+            with contextlib.suppress(Exception):
+                cache.pop(key, None)
+    # the carrier of a key marker is the referrer itself, or the owner of a referring `__dict__`
+    for referrer in referrers:
+        for part in [referrer, *(gc.get_referrers(referrer) if type(referrer) is dict else [])]:
+            if getattr(part, "tag", None) is not marker:
+                continue
+            bound = getattr(part, "method", None)  # `part` is a bound method's instance
+            for key in (part, bound):
+                if key is not None:
+                    with contextlib.suppress(Exception):
+                        cache.pop(key, None)
+
+
+def _retained_after_release(caches):
+    """Plant one entry per key kind in every `(label, cache)`, release, collect, and return the
+    `(label, name)` pairs whose marker is still alive: `kind` for a value, `kind (key...)` for
+    a key."""
+    planted = []
+    try:
+        for label, cache in caches:
+            for kind in _KEY_KINDS:
+                assert _plant(label, kind, cache, planted), f"the store did not take: {label}, {kind}"
+        rsc.release_retained_server_copies()
+        gc.collect()
+        return [(label, kind) for label, kind, _cache, ref in planted if ref() is not None]
+    finally:
+        for _label, _kind, cache, ref in planted:
+            _evict(cache, ref)
+
+
+def _real_uncalled_for_caches():
+    """`(module.attr, object)` for every module-level `*_cache` object in the installed library.
+    Functions are left out (the imported `lru_cache` name); any other `*_cache` is probed, so one
+    without set and get fails the probe instead of being skipped."""
+    uf = importlib.import_module("uncalled_for")
+    mods = [uf]
+    for info in pkgutil.walk_packages(uf.__path__, "uncalled_for."):
+        mods.append(importlib.import_module(info.name))
+    return [
+        (f"{m.__name__}.{n}", o)
+        for m in mods
+        for n, o in list(vars(m).items())
+        if n.endswith("_cache") and not inspect.isroutine(o)
+    ]
+
+
+# Name kept for the test-id set (test-id-set-check); it asserts that both introspection caches
+# exist and that, whatever their type, no probe entry's value or key is alive after a release.
+def test_c2_real_introspection_dicts_exist():
+    caches = dict(_real_uncalled_for_caches())
+    missing = [name for name in _INTROSPECTION_CACHES if name not in caches]
+    assert not missing, f"introspection caches not found: {missing}"
+    retained = _retained_after_release([(name, caches[name]) for name in _INTROSPECTION_CACHES])
+    assert not retained, f"still retained after release: {retained}"
 
 
 # ---- C2b (#4541): uncalled_for `*_cache` plain dicts, by rule ----------------------------
@@ -237,25 +383,245 @@ def test_r6_never_raises_on_hostile_modules(monkeypatch):
     assert good._z_cache == {}  # a hostile neighbour does not stop the sweep
 
 
+# Name kept for the test-id set (test-id-set-check); it asserts that in every real `uncalled_for`
+# `*_cache`, no probe entry's value or key, of any kind, is alive after a release (not that any
+# store is empty).
 def test_r7_every_real_uncalled_for_cache_dict_is_cleared():
-    import importlib
-    import pkgutil
+    caches = _real_uncalled_for_caches()
+    names = {name for name, _cache in caches}
+    assert names.issuperset(_INTROSPECTION_CACHES), f"the guard would pass vacuously: {names}"
+    retained = _retained_after_release(caches)
+    assert not retained, f"still retained after release: {retained}"
 
-    uf = importlib.import_module("uncalled_for")
-    mods = [uf]
-    for info in pkgutil.walk_packages(uf.__path__, "uncalled_for."):
-        mods.append(importlib.import_module(info.name))
-    filled = []
-    for mod in mods:
-        for name, obj in list(vars(mod).items()):
-            if name.endswith("_cache") and type(obj) is dict:
-                obj[("sentinel3807", name)] = 1
-                filled.append((mod.__name__, name))
-    assert filled, "found no uncalled_for *_cache dicts at all: the guard would pass vacuously"
+
+def _pair_list_cache_class():
+    """A layout the helper cannot empty: an `uncalled_for` class holding its entries in a list."""
+
+    class PairListCache:
+        def __init__(self):
+            self._pairs = []
+
+        def __setitem__(self, k, v):
+            self._pairs.append((k, v))
+
+        def get(self, k):
+            return next((v for key, v in self._pairs if key is k), None)
+
+    PairListCache.__module__ = "uncalled_for.caching"
+    return PairListCache
+
+
+def _key_keeping_cache_class():
+    """A layout that drops values and keeps keys: the helper empties the dict of values, but not
+    the list that also holds each key. Its `pop` lets the probe's cleanup be checked."""
+
+    class KeyKeepingCache:
+        def __init__(self):
+            self._values = {}
+            self._keys = []
+
+        def __setitem__(self, k, v):
+            self._keys.append(k)
+            self._values[k] = v
+
+        def get(self, k):
+            return self._values.get(k)
+
+        def pop(self, k, default=None):
+            self._keys[:] = [key for key in self._keys if key != k]
+            return self._values.pop(k, default)
+
+    KeyKeepingCache.__module__ = "uncalled_for.caching"
+    return KeyKeepingCache
+
+
+# Name kept for the test-id set (test-id-set-check); it asserts that the retention probe can fail:
+# it reports values and keys for a cache the helper cannot empty, only keys for a cache that keeps
+# keys after its values are emptied, and nothing for two caches the helper can empty.
+def test_r7b_the_shape_canary_fires_on_a_third_shape(monkeypatch):
+    third = _pair_list_cache_class()()
+    keeper = _key_keeping_cache_class()()
+    layout = _function_cache_class()()
+    plain = {}
+    _fake(monkeypatch, "uncalled_for._r7b_3807", _third_cache=third, _keeper_cache=keeper,
+          _layout_cache=layout, _plain_cache=plain)
+    retained = _retained_after_release(
+        [("third", third), ("key_keeper", keeper), ("layout_062", layout), ("plain_dict", plain)]
+    )
+    # written out, not derived from the probe's own tables, so a probe that stops following
+    # something cannot shrink the expectation with it
+    everything = [
+        "function", "function (key)",
+        "bound_method", "bound_method (key.__self__)", "bound_method (key.__func__)",
+        "partial", "partial (key)",
+        "slotted_callable", "slotted_callable (key)",
+    ]
+    keys_only = [
+        "function (key)",
+        "bound_method (key.__self__)", "bound_method (key.__func__)",
+        "partial (key)",
+        "slotted_callable (key)",
+    ]
+    assert retained == (
+        [("third", name) for name in everything] + [("key_keeper", name) for name in keys_only]
+    )
+    # cleanup: surviving values are emptied (`third` has no `pop`, so its keys stay), and
+    # key-only leftovers are popped where the cache can pop them
+    assert [value for _key, value in third._pairs] == [[]] * len(_KEY_KINDS)
+    assert keeper._keys == []
+
+
+# ---- C2c (#4909): the cache object shape `uncalled_for` 0.6.2 introduced ----------------------
+
+def _function_cache_class(module="uncalled_for.caching"):
+    """A stand-in with `FunctionCache`'s layout (three internal maps, no `.clear()`), version-free."""
+    class FunctionCache:
+        def __init__(self):
+            self._functions = weakref.WeakKeyDictionary()
+            self._methods = weakref.WeakKeyDictionary()
+            self._unreferenceable = {}
+
+        def _store(self, k):
+            if isinstance(k, types.MethodType):
+                return self._methods, k.__func__
+            return self._functions, k
+
+        def __setitem__(self, k, v):
+            store, key = self._store(k)
+            try:
+                store[key] = v
+            except TypeError:
+                self._unreferenceable[k] = v
+
+        def get(self, k):
+            store, key = self._store(k)
+            try:
+                return store.get(key)
+            except TypeError:
+                return self._unreferenceable.get(k)
+
+        def __len__(self):
+            return len(self._functions) + len(self._methods) + len(self._unreferenceable)
+
+    FunctionCache.__module__ = module
+    return FunctionCache
+
+
+def _loaded(cache):
+    def f():
+        pass
+
+    cache._functions[f] = 1
+    cache._methods[f] = 2
+    cache._unreferenceable["k"] = 3
+    return f  # the caller keeps the weak key alive
+
+
+def test_r8_function_cache_shape_is_emptied_in_every_container(monkeypatch):
+    c = _function_cache_class()()
+    keep = _loaded(c)
+    m = _fake(monkeypatch, "uncalled_for._r8_3807", _sig_cache=c)
+    assert len(c) == 3
     rsc.release_retained_server_copies()
-    left = [(m.__name__, n) for m in mods for n, o in vars(m).items()
-            if n.endswith("_cache") and type(o) is dict and o]
-    assert not left, f"uncalled_for cache dicts survived the release: {left}"
+    assert len(c) == 0 and not c._functions and not c._methods and not c._unreferenceable
+    assert m._sig_cache is c  # emptied in place, never replaced
+    del keep
+
+
+def test_r9_same_shape_from_another_package_is_untouched(monkeypatch):
+    c = _function_cache_class("otherpkg3807.caching")()
+    keep = _loaded(c)
+    _fake(monkeypatch, "uncalled_for._r9_3807", _x_cache=c)
+    _fake(monkeypatch, "fastmcp._r9_3807", _y_cache=c)
+    rsc.release_retained_server_copies()
+    assert len(c) == 3
+    del keep
+
+
+def test_r9b_non_cache_name_holding_the_shape_is_untouched(monkeypatch):
+    c = _function_cache_class()()
+    keep = _loaded(c)
+    _fake(monkeypatch, "uncalled_for._r9b_3807", _registry=c)
+    rsc.release_retained_server_copies()
+    assert len(c) == 3
+    del keep
+
+
+def test_r10_exact_count_with_both_shapes(monkeypatch):
+    _drop_fastmcp_modules(monkeypatch)
+    c = _function_cache_class()()
+    keep = _loaded(c)
+    _fake(monkeypatch, "uncalled_for._r10_3807", _a_cache=c, _b_cache={1: 1}, _registry={2: 2},
+          _n_cache=None)
+    assert rsc.release_retained_server_copies() == 2
+    del keep
+
+
+def test_r11_hostile_cache_object_does_not_stop_the_sweep(monkeypatch):
+    class Boom:
+        @property
+        def __dict__(self):
+            raise RuntimeError("no vars")
+
+    Boom.__module__ = "uncalled_for.caching"
+
+    class Slots:
+        __slots__ = ()
+
+    Slots.__module__ = "uncalled_for.caching"
+
+    class BadMap(weakref.WeakKeyDictionary):
+        def clear(self):
+            raise RuntimeError("no clear")
+
+    holder = _function_cache_class()()
+    holder._functions = BadMap()  # a container-shaped attribute whose clear() raises
+    good = _function_cache_class()()
+    keep = _loaded(good)
+    # one module, hostile caches first: the module-level guard cannot be what saves `_z_cache`
+    _fake(monkeypatch, "uncalled_for._r11_3807", _a_cache=Boom(), _b_cache=Slots(), _c_cache=holder,
+          _z_cache=good)
+    assert isinstance(rsc.release_retained_server_copies(), int)
+    assert len(good) == 0  # the neighbours after the hostile ones were still swept
+    del keep
+
+
+def test_r11b_unreadable_module_attribute_does_not_stop_the_sweep(monkeypatch):
+    class NoModule:
+        pass
+
+    NoModule.__module__ = None  # `type(obj).__module__.partition` would raise on this
+    good = _function_cache_class()()
+    keep = _loaded(good)
+    _fake(monkeypatch, "uncalled_for._r11b_3807", _a_cache=NoModule(), _z_cache=good)
+    assert isinstance(rsc.release_retained_server_copies(), int)
+    assert len(good) == 0
+    del keep
+
+
+def test_r10b_object_holding_nothing_clearable_is_not_counted(monkeypatch):
+    _drop_fastmcp_modules(monkeypatch)
+
+    class Empty:
+        pass
+
+    Empty.__module__ = "uncalled_for.caching"
+    only = _function_cache_class()()
+    keep = _loaded(only)
+    _fake(monkeypatch, "uncalled_for._r10b_3807", _a_cache=Empty(), _b_cache=only)
+    assert rsc.release_retained_server_copies() == 1  # the stand-in with no stores is not a cleared cache
+    del keep
+
+
+# Name kept for the test-id set (test-id-set-check); it asserts that for a fresh real
+# `FunctionCache` held by a swept module, no probe entry's value or key is alive after a release
+# (not that its length is zero).
+def test_r12_real_function_cache_class_is_emptied(monkeypatch):
+    caching = pytest.importorskip("uncalled_for.caching", reason="uncalled_for < 0.6: no FunctionCache")
+    fc = caching.FunctionCache()
+    _fake(monkeypatch, "uncalled_for._r12_3807", _real_cache=fc)
+    retained = _retained_after_release([("FunctionCache()", fc)])
+    assert not retained, f"still retained after release: {retained}"
 
 
 # ---- C3: trigger ---------------------------------------------------------------------------

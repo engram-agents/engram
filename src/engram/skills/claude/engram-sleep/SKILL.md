@@ -524,7 +524,7 @@ esac
 - snapshot commits: ${snap_status}
 ```
 
-Exit 0 means none pending; exit 1 or 2 means the printed line is the warning. An empty line with a non-zero exit, or any other exit code, is a crashed reader and reads as `unknown`, never as none pending. Non-blocking, like the backup.
+Exit 0 means none pending; exit 1 or 2 means the printed lines are the warning (a backlog line, a set-aside line (#4960), or both; print every line). An empty line with a non-zero exit, or any other exit code, is a crashed reader and reads as `unknown`, never as none pending. Non-blocking, like the backup.
 
 ### Step 4.6 — Back up main session logs (skip subagents/)
 

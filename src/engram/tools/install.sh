@@ -80,6 +80,11 @@ Options:
   --no-recall-service   do not install it
   --viz-service         install the viz dashboard service (Linux only; a no-op line on macOS)
   --forum-url URL       write forum.url into config.json
+  --claude-md-profile NAME
+                        pass NAME to bootstrap.py, which checks it (a fresh seed only). local is a
+                        shorter CLAUDE.md for one agent working with one user on one machine, with no agent
+                        team and no long-running loop; it is NOT fully tested. Made for the team's local
+                        benchmark work: https://github.com/engram-agents/engram-benchmarks
   --install-claude-code run Claude Code's native installer if `claude` is missing
                         (off by default; --yes never implies it)
   --yes                 non-interactive: answer yes to the CLAUDE.md question (replace it; it is
@@ -101,6 +106,9 @@ TIER="$DEFAULT_TIER"
 RECALL_SERVICE="$DEFAULT_RECALL_SERVICE"
 VIZ_SERVICE=0
 FORUM_URL=""
+# Passed straight to bootstrap.py, which checks the value; the installer keeps no list of its own.
+CLAUDE_MD_PROFILE_SET=0
+CLAUDE_MD_PROFILE=""
 INSTALL_CLAUDE_CODE="$DEFAULT_INSTALL_CLAUDE_CODE"
 ASSUME_YES=0
 SANDBOX_UNTAGGED=0
@@ -131,6 +139,10 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || _arg_error "--forum-url requires a URL"
       FORUM_URL="$2"; shift 2 ;;
     --forum-url=*) FORUM_URL="${1#--forum-url=}"; shift ;;
+    --claude-md-profile)
+      [ $# -ge 2 ] || _arg_error "--claude-md-profile requires a value (bootstrap.py checks it)"
+      CLAUDE_MD_PROFILE_SET=1; CLAUDE_MD_PROFILE="$2"; shift 2 ;;
+    --claude-md-profile=*) CLAUDE_MD_PROFILE_SET=1; CLAUDE_MD_PROFILE="${1#--claude-md-profile=}"; shift ;;
     --install-claude-code) INSTALL_CLAUDE_CODE=1; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
     --sandbox-untagged) SANDBOX_UNTAGGED=1; shift ;;
@@ -324,27 +336,6 @@ except (OSError, SystemExit) as exc:
     sys.exit(1)
 notes.extend(l.strip() for l in buf.getvalue().splitlines() if l.strip())
 out({"created": "created", "merged": "updated", "unchanged": "unchanged"}[result])
-PY
-
-read -r -d '' PY_NODE_COUNT <<'PY' || true
-import sqlite3, sys
-from pathlib import Path
-db = sys.argv[1]
-try:
-    con = sqlite3.connect(Path(db).absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
-    try:
-        try:
-            n = con.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
-        except sqlite3.OperationalError as exc:
-            if "no such table" not in str(exc).lower():
-                raise
-            n = 0
-    finally:
-        con.close()
-except Exception as exc:
-    print("ERR %s: %s" % (db, exc))
-    sys.exit(1)
-print(n)
 PY
 
 # Reads `claude plugin list --json` from a file; exit 0 only if engram@engram-local is listed
@@ -567,6 +558,13 @@ step_ok
 #   present, 0 nodes        -> run it with FORCE_RESEED_EMPTY=1 (an aborted run, or the empty
 #                              file a daemon created) and say so
 #   present, non-empty      -> skip it and print the node count (the upgrade case)
+# The count is tools/store_read.py node-count (#2652 unit 04): through the engramd owner when its flag is ON and
+# an owner answers, else a mode=ro open; it names the path it took on one stderr line. Exit 3 is an owner
+# refusal and stops here: a refused count is never read as 0, because 0 means re-seed.
+# With the owner flag ON, an owner can serve a zero-byte store (its start() creates the file and builds no schema), so
+# that case stops at the owner refusal (exit 3) first; the remedy's flag-false re-run then re-seeds as before.
+# Exit 4 is a store the reader cannot open because a WAL store's folder cannot be written: fix that first; restore
+# only if the read still fails after that (the open fails before any page is read, so damage is not ruled out).
 begin_step 6 "bootstrap"
 BOOTSTRAP_RAN=0
 _run_bootstrap=0
@@ -576,9 +574,22 @@ if [ ! -e "$DB_PATH" ]; then
   _run_bootstrap=1
   _state_note="knowledge.db absent: seeding"
 else
-  if ! _nodes="$(python3 -c "$PY_NODE_COUNT" "$DB_PATH")"; then
-    fail "${_nodes#ERR }" "release any lock on the database, or restore it from backup, and re-run"
+  _count_rc=0
+  _nodes="$(python3 "$TOOLS_DIR/store_read.py" node-count --db "$DB_PATH")" || _count_rc=$?
+  if [ "$_count_rc" -eq 3 ]; then
+    fail "the engramd owner refused the node count of $DB_PATH (the store_read line above names why); nothing was re-seeded" \
+      "start or restart the owner, or set engramd.store_read_reads_via_owner to false in $ENGRAM_HOME/config.json, and re-run"
+  elif [ "$_count_rc" -eq 4 ]; then
+    fail "the store at $DB_PATH looks healthy but could not be read here (store_read exit 4; the line above names why); it is not shown to be damaged, nothing was re-seeded" \
+      "do NOT restore it from backup yet: fix the permissions of $ENGRAM_HOME so this user can write the folder, or start the engramd owner so the read goes through it, and re-run; if the read still fails, the line it prints then names the damage"
+  elif [ "$_count_rc" -ne 0 ]; then
+    fail "could not count the nodes in $DB_PATH (store_read exit $_count_rc; the line above names why)" \
+      "release any lock on the database, or restore it from backup, and re-run"
   fi
+  case "$_nodes" in
+    ''|*[!0-9]*) fail "store_read printed no node count for $DB_PATH (got '$_nodes')" \
+      "release any lock on the database, or restore it from backup, and re-run" ;;
+  esac
   if [ "$_nodes" = "0" ]; then
     _run_bootstrap=1
     _force_empty=1
@@ -623,6 +634,10 @@ if [ "$_run_bootstrap" -eq 1 ]; then
     printf '[step 6] CLAUDE.md: %s will be replaced after bootstrap saves the current file to %s (once) and to a time-stamped %s.engram-backup.<UTC> copy\n' "$CLAUDE_MD" "$CLAUDE_MD_BACKUP" "$CLAUDE_MD"
   fi
 
+  if [ "$CLAUDE_MD_PROFILE_SET" -eq 1 ]; then
+    _bootstrap_flags+=(--claude-md-profile "$CLAUDE_MD_PROFILE")
+  fi
+
   printf '[step 6] %s\n' "$_state_note"
   if [ "$_force_empty" -eq 1 ]; then
     env -u FORCE FORCE_RESEED_EMPTY=1 \
@@ -642,6 +657,9 @@ if [ "$_run_bootstrap" -eq 1 ]; then
   BOOTSTRAP_RAN=1
   step_ok "$_state_note"
 else
+  if [ "$CLAUDE_MD_PROFILE_SET" -eq 1 ]; then
+    printf '[step 6] --claude-md-profile %s ignored: bootstrap was skipped, so CLAUDE.md is not re-rendered\n' "$CLAUDE_MD_PROFILE"
+  fi
   step_ok "$_state_note"
 fi
 

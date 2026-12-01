@@ -301,12 +301,13 @@ def _write_last_checkpoint_record(checkpoint_at: str, session_id, version_contro
         try:
             import engram_snapshot_backlog
             _bl = engram_snapshot_backlog.read_backlog(core.DATA_DIR)
-            snapshot_backlog = {"status": _bl["status"], "line": _bl["line"]}
+            # #4960: ``lines`` is everything to print (a backlog line, a set-aside line, or both);
+            # ``line`` stays its first entry; ``set_aside`` lists the jobs set aside.
+            snapshot_backlog = {"status": _bl["status"], "line": _bl["line"],
+                                "lines": _bl.get("lines", []), "set_aside": _bl.get("set_aside", [])}
         except Exception as bl_exc:  # noqa: BLE001
-            snapshot_backlog = {
-                "status": "unreadable",
-                "line": f"Snapshot commits: queue could not be read ({type(bl_exc).__name__}: {bl_exc})"[:300],
-            }
+            _bl_line = f"Snapshot commits: queue could not be read ({type(bl_exc).__name__}: {bl_exc})"[:300]
+            snapshot_backlog = {"status": "unreadable", "line": _bl_line, "lines": [_bl_line], "set_aside": []}
         directory = core.DATA_DIR / "compact"
         directory.mkdir(parents=True, exist_ok=True)
         engram_config_io.write_config_json(
