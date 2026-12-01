@@ -12542,9 +12542,11 @@ def _rebuild_principle_triggers() -> dict:
                 by_kind[k] = by_kind.get(k, 0) + 1
 
         os.makedirs(os.path.dirname(PRINCIPLE_TRIGGERS_PATH), exist_ok=True)
-        # Atomic replace (#4380). The temp file uses the strict regular-file
-        # family (#3628: reached from server._ensure_schema_bootstrap, so a
-        # FIFO/symlink must raise OSError, never hang startup).
+        # Atomic replace (#4380). Reached from server._ensure_schema_bootstrap
+        # (#3628: startup must never hang): the temp file is a fresh regular
+        # file opened through the strict family, and the cache path itself is
+        # never opened, only replaced, so a FIFO or symlink planted there is
+        # swapped out rather than written through or blocked on.
         _write_json_cache_atomic(PRINCIPLE_TRIGGERS_PATH, index)
 
         return {
