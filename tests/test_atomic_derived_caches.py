@@ -248,6 +248,35 @@ def _py(code, *args, **kw):
     return subprocess.Popen([sys.executable, "-c", code, *args], **kw)
 
 
+_LOCK_CELL_BOUND_S = 15
+
+
+@pytest.fixture
+def lock_watchdog():
+    """Fail (not hang) a cell that waits on a lock held by another process.
+
+    A regression to a plain blocking flock would otherwise block these cells
+    forever. SIGALRM interrupts the blocked syscall; the handler raises, so the
+    cell's own finally blocks still kill the holder/child processes.
+    """
+    import signal
+
+    def _expired(signum, frame):
+        pytest.fail(
+            f"lock-waiting cell exceeded {_LOCK_CELL_BOUND_S}s: the lock wait is "
+            "unbounded (blocking flock without a deadline?)",
+            pytrace=False,
+        )
+
+    old = signal.signal(signal.SIGALRM, _expired)
+    signal.setitimer(signal.ITIMER_REAL, _LOCK_CELL_BOUND_S)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
 @pytest.fixture
 def idx(tmp_path):
     for key in list(sys.modules):
@@ -304,11 +333,12 @@ def test_two_processes_updating_lose_no_entries(tmp_path):
     assert all(f"pre_{i}" in got for i in range(4000))
 
 
-def test_lock_held_past_bound_update_skips_with_stderr_line(tmp_path):
+def test_lock_held_past_bound_update_skips_with_stderr_line(tmp_path, lock_watchdog):
     # (q) Held by a live process longer than the bound: the update returns
     # within bound + margin, writes nothing, and says so on stderr.
     path = str(tmp_path / "error_incidents.json")
     holder = _py(_HOLDER, path, stdout=subprocess.PIPE, text=True)
+    upd = None
     try:
         assert holder.stdout.readline().strip() == "held"
         t0 = time.time()
@@ -322,11 +352,14 @@ def test_lock_held_past_bound_update_skips_with_stderr_line(tmp_path):
         assert len(lines) == 1, err
         assert "Timeout" in lines[0]
     finally:
+        if upd is not None and upd.poll() is None:
+            upd.kill()
+            upd.wait()
         holder.kill()
         holder.wait()
 
 
-def test_bounded_lock_raises_timeout_for_rebuild_path(tmp_path, monkeypatch):
+def test_bounded_lock_raises_timeout_for_rebuild_path(tmp_path, monkeypatch, lock_watchdog):
     for key in list(sys.modules):
         if key == "server" or key.startswith("engram_"):
             del sys.modules[key]
@@ -359,12 +392,13 @@ def test_swallowed_update_error_prints_one_stderr_line(idx, monkeypatch, capsys)
     assert "RuntimeError" in lines[0]
 
 
-def test_held_lock_makes_update_wait_then_kill_releases_it(tmp_path):
+def test_held_lock_makes_update_wait_then_kill_releases_it(tmp_path, lock_watchdog):
     # Round 3: the update WAITS (bounded poll) while a live process holds the
     # lock, and proceeds once a killed holder's flock is dropped, if that
     # happens inside the bound.
     path = str(tmp_path / "error_incidents.json")
     holder = _py(_HOLDER, path, stdout=subprocess.PIPE, text=True)
+    upd = None
     try:
         assert holder.stdout.readline().strip() == "held"
         upd = _py(_ONE_UPDATE, path)
@@ -376,11 +410,14 @@ def test_held_lock_makes_update_wait_then_kill_releases_it(tmp_path):
         assert upd.wait(timeout=30) == 0
         assert "after_kill" in json.load(open(path))
     finally:
+        if upd is not None and upd.poll() is None:
+            upd.kill()
+            upd.wait()
         holder.kill()
         holder.wait()
 
 
-def test_update_after_killed_holder_completes_within_bound(tmp_path):
+def test_update_after_killed_holder_completes_within_bound(tmp_path, lock_watchdog):
     path = str(tmp_path / "error_incidents.json")
     holder = _py(_HOLDER, path, stdout=subprocess.PIPE, text=True)
     assert holder.stdout.readline().strip() == "held"
