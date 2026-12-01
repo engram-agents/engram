@@ -13,7 +13,10 @@ Cells:
   a  two processes nap once each: two distinct keys, two snapshot files, two job lines
   a2 (in process) a seq whose capture failed is never handed out again; last-seq is written
   b  a compaction racing an append from another process loses nothing
+  b2 the same race with a done / set_aside line as the appended entry, and with the compaction
+     coming from the worker loop and from start_worker (with and without the drainer lock)
   c  two processes with workers on a queue of N jobs: each job committed exactly once
+  c2 the same for two workers already running (steady-state loop, not startup replay)
   d  a process SIGKILLed while holding the queue lock (and one holding the drainer lock) does
      not block the next one; a held queue lock does block a live peer
   e  a young snapshot with no job survives another process's startup reclaim; an old one is
@@ -96,6 +99,36 @@ DRIVER = textwrap.dedent('''
         with queue_locked():
             w._compact_queue_locked()
         touch("compacted")
+    elif scenario in ("compact_loop", "compact_start"):
+        real = os.replace
+        def hook(src, dst, *a, **k):
+            if str(dst).endswith("queue.jsonl"):
+                touch("at_replace")
+                wait_for("go")
+            return real(src, dst, *a, **k)
+        os.replace = hook
+        if scenario == "compact_loop":
+            w._QUEUE_COMPACT_THRESHOLD = 0
+            w._loop_iteration(threading.Event())
+        else:
+            w._regenerate_derived_files = lambda p, **kw: None
+            w._commit_snapshot_files = lambda mode, msg, extra_lines=None: {"git_committed": True}
+            w.start_worker()
+            w.stop_worker(timeout=5)
+        touch("compacted")
+    elif scenario == "append_kind":
+        wait_for("at_replace")
+        threading.Timer(1.5, lambda: touch("go")).start()
+        kind = extra[0]
+        if kind == "job":
+            w.enqueue_job(99, 99, "late", "nap")
+        elif kind == "done":
+            w._mark_done(99, 99)
+        else:
+            w._set_aside_job({"turn": 99, "seq": 99},
+                             {"reason": "r", "failures": 3, "first_failed_at": 1, "last_failed_at": 2},
+                             {"turn": 100, "seq": 100})
+        touch("appended")
     elif scenario == "append":
         wait_for("at_replace")
         threading.Timer(1.5, lambda: touch("go")).start()
@@ -119,6 +152,33 @@ DRIVER = textwrap.dedent('''
         for other in extra[1:]:
             wait_for("ready-" + other)
         w.start_worker()
+        end = time.time() + 40
+        while w._pending_jobs() and time.time() < end:
+            time.sleep(0.05)
+        time.sleep(1.0)
+        w.stop_worker(timeout=5)
+        print(json.dumps({"pending": len(w._pending_jobs())}))
+    elif scenario == "drain_loop":
+        # steady state: the worker is already running on an empty queue when the jobs arrive
+        name = extra[0]
+        commits = Path(sync, "commits.log")
+        cur = {}
+        def regen(p, **kw):
+            cur["key"] = Path(p).stem
+        def commit(mode, msg, extra_lines=None):
+            time.sleep(0.05)
+            fd = os.open(str(commits), os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+            os.write(fd, (cur["key"] + "\\n").encode())
+            os.close(fd)
+            return {"git_committed": True, "commit_sha": "x"}
+        w._regenerate_derived_files = regen
+        w._commit_snapshot_files = commit
+        w.start_worker()
+        touch("started-" + name)
+        for other in extra[1:]:
+            wait_for("started-" + other)
+        wait_for("jobs")
+        w._work_event.set()                   # wake this worker's loop now
         end = time.time() + 40
         while w._pending_jobs() and time.time() < end:
             time.sleep(0.05)
@@ -266,6 +326,34 @@ def test_b_append_during_compaction_survives(rig):
         "the appended job line was lost to the compaction's replace"
 
 
+# ── cell b2 ────────────────────────────────────────────────────────────────
+def _seed_done_pairs(rig):
+    lines = []
+    for i in range(1, 6):
+        lines.append({"type": "job", "turn": 1, "seq": i, "snapshot": f"snapshot-1-{i}.db"})
+        lines.append({"type": "done", "turn": 1, "seq": i})
+    (rig.pending / "queue.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+
+
+@pytest.mark.parametrize("compactor", ["compact_loop", "compact_start", "compact_start_no_drainer"])
+@pytest.mark.parametrize("kind", ["job", "done", "set_aside"])
+def test_b2_append_of_any_kind_during_loop_or_startup_compaction_survives(rig, compactor, kind):
+    _seed_done_pairs(rig)
+    holder = None
+    if compactor == "compact_start_no_drainer":
+        holder = rig.spawn("hold_drainer", "x")
+        rig.wait_file("holding-True")
+        compactor = "compact_start"
+    p1 = rig.spawn(compactor, "x")
+    rig.wait_file("at_replace")          # P1 has read the queue and is about to replace it
+    p2 = rig.spawn("append_kind", kind)  # P2 appends now; "go" comes 1.5 s later
+    for p in (p1, p2):
+        rc, o, e = rig.finish(p)
+        assert rc == 0, e
+    assert any(e.get("type") == kind and e.get("seq") == 99 for e in rig.entries()), \
+        f"the appended {kind} line was lost to the compaction's replace"
+
+
 # ── cell c ─────────────────────────────────────────────────────────────────
 def test_c_two_workers_commit_each_job_exactly_once(rig):
     n = 12
@@ -284,6 +372,29 @@ def test_c_two_workers_commit_each_job_exactly_once(rig):
     assert len(commits) == n and len(set(commits)) == n, f"commits: {sorted(commits)}"
     done = [(e["turn"], e["seq"]) for e in rig.entries() if e.get("type") == "done"]
     assert len(done) == len(set(done)), "a job was marked done twice"
+
+
+def test_c2_two_running_workers_commit_each_job_exactly_once(rig):
+    """The steady-state loop (not startup replay) takes the drainer lock too."""
+    n = 12
+    p1 = rig.spawn("drain_loop", "a", "b")
+    p2 = rig.spawn("drain_loop", "b", "a")
+    rig.wait_file("started-a")
+    rig.wait_file("started-b")
+    tmp = rig.pending / "queue.jsonl.new"
+    with open(tmp, "w") as f:
+        for i in range(1, n + 1):
+            (rig.pending / f"snapshot-{i}-{i}.db").write_bytes(b"x")
+            f.write(json.dumps({"type": "job", "turn": i, "seq": i, "snapshot": f"snapshot-{i}-{i}.db",
+                                "ts": 1, "message": "m", "mode": "nap"}) + "\n")
+    os.replace(tmp, rig.pending / "queue.jsonl")
+    (rig.sync / "jobs").write_text("1")
+    for p in (p1, p2):
+        rc, o, e = rig.finish(p)
+        assert rc == 0, e
+        assert json.loads(o.strip().splitlines()[-1])["pending"] == 0, "a job was lost"
+    commits = (rig.sync / "commits.log").read_text().split()
+    assert len(commits) == n and len(set(commits)) == n, f"commits: {sorted(commits)}"
 
 
 # ── cell d ─────────────────────────────────────────────────────────────────
