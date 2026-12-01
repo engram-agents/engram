@@ -703,7 +703,21 @@
   "hooks/claude/_same_batch_shadow.py:evaluate",
   "hooks/claude/_same_batch_shadow.py:isfx",
   "hooks/claude/_same_batch_shadow.py:report_text",
-  "hooks/claude/_same_batch_shadow.py:short"
+  "hooks/claude/_same_batch_shadow.py:short",
+  "hooks/claude/engram-supervisor-liveness-stop.py:_supervisor_script",
+  "hooks/claude/engram-supervisor-liveness-stop.py:_fresh_state",
+  "hooks/claude/engram-supervisor-liveness-stop.py:_state_path",
+  "hooks/claude/engram-supervisor-liveness-stop.py:_load_state",
+  "hooks/claude/engram-supervisor-liveness-stop.py:_is_arm_command",
+  "hooks/claude/engram-supervisor-liveness-stop.py:_expand",
+  "hooks/claude/engram-supervisor-liveness-stop.py:_armed_path_args",
+  "hooks/claude/engram-supervisor-liveness-stop.py:_tool_result_text",
+  "hooks/claude/engram-supervisor-liveness-stop.py:_apply_records",
+  "hooks/claude/engram-supervisor-liveness-stop.py:_read_new_records",
+  "hooks/claude/engram-supervisor-liveness-stop.py:_run_check",
+  "hooks/claude/engram-supervisor-liveness-stop.py:_reason",
+  "hooks/claude/engram-supervisor-liveness-stop.py:_prune_old_state",
+  "hooks/claude/engram-supervisor-liveness-stop.py:main"
  ],
  "exclusions": [
   {
