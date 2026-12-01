@@ -189,3 +189,28 @@ def test_g_server_event_does_not_mask_later_hook_lines(monkeypatch):
     finally:
         conn.close()
     assert got == {"u-first", "u-second"}
+
+
+def test_harness_session_id_strips_whitespace_and_skips_blank(monkeypatch):
+    """Whitespace around a value is stripped; a whitespace-only value counts as
+    unset (falls through to the next name); all unset -> None."""
+    fresh_server()
+    import engram_core
+    names = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "ANTHROPIC_SESSION_ID")
+    for n in names:
+        monkeypatch.delenv(n, raising=False)
+    assert engram_core.harness_session_id() is None
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", " abc ")
+    assert engram_core.harness_session_id() == "abc"
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "  \t ")
+    monkeypatch.setenv("CLAUDE_SESSION_ID", " next ")
+    assert engram_core.harness_session_id() == "next"
+
+    monkeypatch.setenv("CLAUDE_SESSION_ID", "   ")
+    monkeypatch.setenv("ANTHROPIC_SESSION_ID", "last")
+    assert engram_core.harness_session_id() == "last"
+
+    monkeypatch.setenv("ANTHROPIC_SESSION_ID", "  ")
+    assert engram_core.harness_session_id() is None
