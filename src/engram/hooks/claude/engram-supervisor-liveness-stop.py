@@ -31,6 +31,17 @@ What it does:
      A NEW arm (re-arm) replaces the current one and clears `stopped` and
      `blocked_for_arm`.
 
+Bounded scans: the hook's harness timeout is 5 s, and a first scan from byte 0
+of a long transcript (hundreds of MB) overruns it, is killed before it saves its
+offset, and so repeats forever. So a scan that would start at 0 (no state, a
+changed path, or a shrunk file) starts at the last FIRST_SCAN_BYTES (16 MiB)
+instead, skipping to the first newline. The trade: an arm older than the last
+16 MiB of transcript at the hook's first run in a session is not seen, so that
+session gets no check until its next arm (the same as no hook); any arm since
+then is seen. A later delta larger than FIRST_SCAN_BYTES (the hook did not run
+for a long time) gets the same bound: only its last FIRST_SCAN_BYTES are read,
+and the arm state already held is kept.
+
 Not covered: a seat that receives no turn at all after the supervisor dies (a
 Stop hook needs a turn to run). An expiry notice is itself a turn, so this
 matters only for a death that is not an expiry.
@@ -65,6 +76,7 @@ except Exception as _exc:  # noqa: BLE001 -- a hook that cannot import its libs 
     sys.exit(0)
 
 CHECK_TIMEOUT_SECONDS = 3.0
+FIRST_SCAN_BYTES = 16 * 1024 * 1024  # upper bound on the transcript bytes read in one run
 _MAX_QUOTED_LINES = 3
 _MAX_LINE_CHARS = 200
 _ARM_TASK_ID_RE = re.compile(r"Monitor started \(task (\S+?)[,)]")
@@ -186,7 +198,8 @@ def _apply_records(state: dict, records: list[dict]) -> None:
 def _read_new_records(state: dict, transcript_path: str) -> list[dict]:
     """The records written since state's offset. Advances state's offset to the
     end of the last COMPLETE line scanned (a half-flushed final line is left for
-    the next run). A different transcript, or one that shrank, restarts at 0."""
+    the next run). A different transcript, or one that shrank, restarts at 0.
+    Any scan longer than FIRST_SCAN_BYTES is cut to the last FIRST_SCAN_BYTES."""
     size = os.path.getsize(transcript_path)
     offset = state["byte_offset"]
     if state["transcript_path"] != transcript_path or offset > size:
@@ -195,7 +208,20 @@ def _read_new_records(state: dict, transcript_path: str) -> list[dict]:
     if size == offset:
         state["byte_offset"] = offset
         return []
+    skip_partial = False
+    if size - offset > FIRST_SCAN_BYTES:
+        offset = size - FIRST_SCAN_BYTES  # > 0, since size - offset > FIRST_SCAN_BYTES
+        skip_partial = True
     data = read_delta(transcript_path, offset, size)
+    if skip_partial:
+        # The bytes before the first newline may be the tail of a record we did not read.
+        nl = data.find(b"\n")
+        cut = len(data) if nl < 0 else nl + 1
+        offset += cut
+        data = data[cut:]
+        if not data:
+            state["byte_offset"] = offset
+            return []
     if not data.endswith(b"\n"):
         cut = data.rfind(b"\n") + 1
         tail = data[cut:]

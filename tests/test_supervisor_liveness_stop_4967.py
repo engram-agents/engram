@@ -250,3 +250,105 @@ def test_m_unexpected_exception_is_fail_safe(env):
     env.exit = 1
     cp = env.stop()
     assert cp.returncode == 0 and cp.stdout.strip() == ""
+
+
+# --- bounded scans (first run / oversized delta) -----------------------------------------------
+# In-process: the module constant and read_delta are patched, so these load the hook as a module.
+
+import importlib.util  # noqa: E402
+
+
+def _load_hook():
+    spec = importlib.util.spec_from_file_location("sup_liveness_hook_4967", HOOK)
+    mod = importlib.util.module_from_spec(spec)
+    saved = list(sys.path)  # the hook inserts its own dir into sys.path; do not leak it
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path[:] = saved
+    return mod
+
+
+def _filler(n, pad=200):
+    return [_use("f%d" % i, "Bash", {"command": "echo " + "x" * pad}) for i in range(n)]
+
+
+def _write(path, records):
+    with open(path, "ab") as f:
+        for r in records:
+            f.write((json.dumps(r) + "\n").encode())
+
+
+class Scan:
+    def __init__(self, tmp_path, monkeypatch, name="big.jsonl", limit=4096):
+        self.mod = _load_hook()
+        monkeypatch.setattr(self.mod, "FIRST_SCAN_BYTES", limit, raising=False)
+        self.limit = limit
+        self.path = str(tmp_path / name)
+        open(self.path, "wb").close()
+        self.state = self.mod._fresh_state()
+        self.requested = []
+        real = self.mod.read_delta
+
+        def spy(p, start, end):
+            self.requested.append(end - start)
+            return real(p, start, end)
+
+        monkeypatch.setattr(self.mod, "read_delta", spy)
+
+    def run(self):
+        self.mod._apply_records(self.state, self.mod._read_new_records(self.state, self.path))
+
+
+def test_k_first_run_on_big_transcript_is_bounded_and_finds_a_late_arm(tmp_path, monkeypatch):
+    sc = Scan(tmp_path, monkeypatch)
+    _write(sc.path, _filler(100) + _arm("tuA", "tkA"))
+    assert os.path.getsize(sc.path) > 3 * sc.limit
+    sc.run()
+    assert sc.requested and max(sc.requested) <= sc.limit
+    assert sc.state["arm"] == {"tool_use_id": "tuA", "task_id": "tkA"}
+    assert sc.state["byte_offset"] == os.path.getsize(sc.path)
+
+
+def test_l_arm_before_the_tail_is_not_seen_but_a_later_arm_is(tmp_path, monkeypatch):
+    sc = Scan(tmp_path, monkeypatch)
+    _write(sc.path, _arm("tuOld", "tkOld") + _filler(100))
+    sc.run()
+    assert sc.requested and max(sc.requested) <= sc.limit
+    assert sc.state["arm"] is None  # documented trade: no check until the next arm
+    _write(sc.path, _arm("tuNew", "tkNew"))
+    sc.run()
+    assert sc.state["arm"] == {"tool_use_id": "tuNew", "task_id": "tkNew"}
+
+
+def test_m_partial_record_at_the_scan_start_is_skipped(tmp_path, monkeypatch):
+    sc = Scan(tmp_path, monkeypatch)
+    # A long line whose tail is itself valid JSON text (an embedded arm). The cut lands inside
+    # it, and the partial must be skipped, not parsed into a false arm.
+    fake_arm = json.dumps(_arm("tuFake", "tkFake")[0])
+    long_line = json.dumps({"type": "assistant", "pad": "y" * 3000, "x": fake_arm})
+    _write(sc.path, _filler(30))
+    with open(sc.path, "ab") as f:
+        f.write((long_line + "\n").encode())
+    sc.run()  # must not raise
+    assert sc.state["arm"] is None
+    # No newline anywhere in the tail (one giant record): skipped, not mis-parsed.
+    sc2 = Scan(tmp_path, monkeypatch, name="one-line.jsonl")
+    with open(sc2.path, "wb") as f:
+        f.write(json.dumps({"pad": "z" * (3 * sc2.limit)}).encode() + b"\n")
+    sc2.run()
+    assert sc2.state["arm"] is None
+    assert sc2.state["byte_offset"] == os.path.getsize(sc2.path)
+
+
+def test_n_oversized_later_delta_is_bounded_and_keeps_the_held_arm(tmp_path, monkeypatch):
+    sc = Scan(tmp_path, monkeypatch)
+    _write(sc.path, _arm("tuA", "tkA"))
+    sc.run()
+    assert sc.state["arm"]["task_id"] == "tkA"
+    sc.requested.clear()
+    _write(sc.path, _filler(100))  # delta far above the limit
+    sc.run()
+    assert sc.requested and max(sc.requested) <= sc.limit
+    assert sc.state["arm"] == {"tool_use_id": "tuA", "task_id": "tkA"}
+    assert sc.state["byte_offset"] == os.path.getsize(sc.path)
