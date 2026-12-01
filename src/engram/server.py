@@ -1405,11 +1405,7 @@ def _log_engram_tool_event(
             return
 
         turn = _get_current_turn()
-        session_id = (
-            os.environ.get("CLAUDE_SESSION_ID")
-            or os.environ.get("ANTHROPIC_SESSION_ID")
-            or "server.py"
-        )
+        session_id = core.harness_session_id() or "server.py"
         _now = datetime.now(timezone.utc)
         ts = _now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{_now.microsecond // 1000:03d}Z"
         event_uuid = _uuid.uuid4().hex
@@ -1968,11 +1964,7 @@ def engram_requote(payload_json: str) -> str:
         })
 
     # Same session-id source engram_retract stamps; None when the server has none.
-    by_session = (
-        os.environ.get("CLAUDE_SESSION_ID")
-        or os.environ.get("ANTHROPIC_SESSION_ID")
-        or None
-    )
+    by_session = core.harness_session_id()
     return _attach_walguard_banner(
         _observation_mod._requote_impl(**params, by_session=by_session))
 
@@ -7602,11 +7594,7 @@ def engram_retract(payload_json: str) -> str:
                      f"Allowed: {sorted(_RETRACT_FIELDS)}"
         })
 
-    _initiation_ref = (
-        os.environ.get("CLAUDE_SESSION_ID")
-        or os.environ.get("ANTHROPIC_SESSION_ID")
-        or ""
-    )
+    _initiation_ref = core.harness_session_id() or ""
     return _attach_walguard_banner(_retract_impl(**params, initiation_ref=_initiation_ref))
 
 

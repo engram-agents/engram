@@ -35,6 +35,14 @@ NON_OBJECT_BLOBS = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_harness_session_id(monkeypatch):
+    # #3818: engram_retract stamps initiation_ref from the harness session id;
+    # keep an ambient one out so the blob-unchanged comparisons stay exact.
+    for n in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "ANTHROPIC_SESSION_ID"):
+        monkeypatch.delenv(n, raising=False)
+
+
 @pytest.fixture
 def env():
     d = tempfile.mkdtemp(prefix="engram_test_nonobj_write_")
