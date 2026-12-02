@@ -193,6 +193,7 @@ def assert_deferred(result, nid, reason):
     assert result.status == "deferred", result
     assert result.reason == reason, result
     assert result.vector_changed is None
+    assert result.mirror_changed is None
     assert result.debt_cleared is False
 
 
@@ -530,14 +531,70 @@ def test_c14_vector_changed_reports_byte_change(ctx):
     assert differ.status == "refreshed" and differ.vector_changed is True, differ
 
 
+@pytest.mark.parametrize("before_column,before_mirror,vector_changed,mirror_changed", [
+    (GOOD, GOOD, False, False),
+    (GOOD, OLD, False, True),
+    (OLD, GOOD, True, False),
+    (OLD, OLD, True, True),
+])
+def test_c14_vector_and_mirror_changed_are_independent_real_store_bytes(
+        ctx, before_column, before_mirror, vector_changed, mirror_changed):
+    """Each result compares the actual canonical column and vec mirror bytes independently, not one collective flag."""
+    nid = ctx.node("c14 claim")
+    ctx.sql("UPDATE nodes SET embedding = ? WHERE id = ?", (json.dumps(before_column), nid))
+    ctx.sql("DELETE FROM vec_nodes WHERE node_id = ?", (nid,))
+    ctx.sql("INSERT INTO vec_nodes VALUES (?, ?)", (nid, ctx.fvec(before_mirror)))
+    result = ctx.publish(nid, ctx.prep(nid, vector=GOOD))
+    assert result.status == "refreshed", result
+    assert (result.vector_changed, result.mirror_changed) == (vector_changed, mirror_changed), result
+    embedding, _metadata, _summary, _current = ctx.snap(nid)[0]
+    assert embedding == json.dumps(GOOD)
+    assert ctx.snap(nid)[1] == ctx.fvec(GOOD)
+
+
+def test_c14_missing_mirror_becoming_present_is_mirror_change(ctx):
+    nid = ctx.node("c14 mirror presence")
+    ctx.sql("UPDATE nodes SET embedding = ? WHERE id = ?", (json.dumps(GOOD), nid))
+    ctx.sql("DELETE FROM vec_nodes WHERE node_id = ?", (nid,))
+    result = ctx.publish(nid, ctx.prep(nid, vector=GOOD))
+    assert result.status == "refreshed", result
+    assert (result.vector_changed, result.mirror_changed) == (False, True), result
+    assert ctx.snap(nid)[0][0] == json.dumps(GOOD)
+    assert ctx.snap(nid)[1] == ctx.fvec(GOOD)
+
+
+def test_c14_no_vec_store_reports_no_mirror_change_and_creates_no_mirror(ctx):
+    """A legitimate no-vec-store context still refreshes the canonical column without inventing a mirror."""
+    nid = ctx.node("c14 no vec", seed=OLD)
+    prepared = ctx.prep(nid, vector=GOOD)
+    conn = ctx.db()
+    try:
+        conn.execute("DROP TABLE vec_nodes")
+        ctx.mp.setattr(ctx.core, "_VEC_BACKEND_AVAILABLE", False)
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_nodes'"
+        ).fetchone() is None
+        result = ctx.pub.publish_embedding(conn, nid, prepared=prepared)
+        conn.commit()
+        stored = conn.execute("SELECT embedding FROM nodes WHERE id = ?", (nid,)).fetchone()[0]
+        assert result.status == "refreshed", result
+        assert (result.vector_changed, result.mirror_changed) == (True, False), result
+        assert stored == json.dumps(GOOD)
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_nodes'"
+        ).fetchone() is None
+    finally:
+        conn.close()
+
+
 def test_c14_vector_changed_none_for_deferred_and_pending(ctx):
     nid = ctx.node("c14 other", seed=OLD)
     deferred = ctx.publish(nid, ctx.prep(nid, vector=[1.0]))
-    assert deferred.status == "deferred" and deferred.vector_changed is None
+    assert deferred.status == "deferred" and deferred.vector_changed is None and deferred.mirror_changed is None
     prepared = ctx.prep(nid)
     _fake_store(ctx, "mirror_absent")
     pending = ctx.publish(nid, prepared)
-    assert pending.status == "pending" and pending.vector_changed is None
+    assert pending.status == "pending" and pending.vector_changed is None and pending.mirror_changed is None
 
 
 # -------------------------------------------------------------------- C15
@@ -703,7 +760,7 @@ def test_d2_vec_backend_flag_off_with_a_real_vec_table_is_pending_mirror(ctx):
     # connection opened with the flag off cannot load the vec0 module.
     ctx.mp.setattr(ctx.core, "_VEC_BACKEND_AVAILABLE", True)
     assert result.status == "pending" and result.reason == "mirror", result
-    assert result.vector_changed is None
+    assert result.vector_changed is None and result.mirror_changed is None
     after = ctx.snap(nid)
     assert after[0][0] == before[0][0] and after[1] == before[1]
     meta = ctx.marker(nid)

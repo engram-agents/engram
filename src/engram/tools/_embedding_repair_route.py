@@ -248,11 +248,23 @@ def _owner_params(epoch, items: list) -> dict:
     }
 
 
-def _malformed(request_id: str, what: str) -> OwnerUnavailable:
+def _malformed(request_id: str, what: str, *, version_skew: bool = False) -> OwnerUnavailable:
+    if version_skew:
+        message = (
+            f"the engramd owner answered the {OP} write malformed ({what}); the outcome is INDETERMINATE "
+            f"(request_id {request_id}). This may be version skew: the running owner predates field OR replayed cached "
+            "result predates field; those old shapes are indistinguishable. Do not fall back to direct publishing or "
+            "fabricate progress. Hold and report this unresolved request ID; do not assume it did not commit. Do not "
+            "automatically replay after an owner restart or cache eviction: retry only if the same owner cache generation "
+            "can be established and still holds this request ID, and an old-shaped replay remains unresolved. Upgrade or "
+            "restart may be needed for later fresh runs, but cannot recover this receipt.")
+    else:
+        message = (
+            f"the engramd owner answered the {OP} write malformed ({what}); the owner may have committed, so the outcome is "
+            f"INDETERMINATE (request_id {request_id}). Not writing the store directly. Retry the SAME batch with the SAME "
+            f"request_id so the owner replays it, or set engramd.{FLAG_KEY} to false and start the repair again.")
     return OwnerUnavailable(
-        f"the engramd owner answered the {OP} write malformed ({what}); the owner may have committed, so the outcome is "
-        f"INDETERMINATE (request_id {request_id}). Not writing the store directly. Retry the SAME batch with the SAME "
-        f"request_id so the owner replays it, or set engramd.{FLAG_KEY} to false and start the repair again.",
+        message,
         reason="malformed", commit="indeterminate", request_id=request_id,
     )
 
@@ -269,9 +281,9 @@ def _results_from_answer(pub, answer: dict, items: list, request_id: str) -> lis
     for (sent_id, _prepared), entry in zip(items, entries):
         if not isinstance(entry, dict):
             raise _malformed(request_id, "an item entry is not an object")
-        missing = [k for k in ("node_id", "status", "reason", "vector_changed", "debt_cleared") if k not in entry]
+        missing = [k for k in ("node_id", "status", "reason", "vector_changed", "mirror_changed", "debt_cleared") if k not in entry]
         if missing:
-            raise _malformed(request_id, f"an item entry lacks {missing}")
+            raise _malformed(request_id, f"an item entry lacks {missing}", version_skew=missing == ["mirror_changed"])
         node_id, status, reason = entry["node_id"], entry["status"], entry["reason"]
         if node_id != sent_id:
             raise _malformed(request_id, f"the items are not the ones sent, in the order sent (got {node_id!r} for {sent_id!r})")
@@ -280,16 +292,22 @@ def _results_from_answer(pub, answer: dict, items: list, request_id: str) -> lis
         if reason is not None and not isinstance(reason, str):
             raise _malformed(request_id, "an item reason is not a string or null")
         changed = entry["vector_changed"]
+        mirror_changed = entry["mirror_changed"]
         if status == "refreshed":
             if not isinstance(changed, bool):
                 raise _malformed(request_id, "a refreshed item's vector_changed is not a bool")
+            if not isinstance(mirror_changed, bool):
+                raise _malformed(request_id, "a refreshed item's mirror_changed is not a bool")
         elif changed is not None:
             raise _malformed(request_id, "a pending or deferred item's vector_changed is not null")
+        elif mirror_changed is not None:
+            raise _malformed(request_id, "a pending or deferred item's mirror_changed is not null")
         if not isinstance(entry["debt_cleared"], bool):
             raise _malformed(request_id, "an item's debt_cleared is not a bool")
         tally[status] += 1
         results.append(pub.PublishResult(
             node_id=node_id, status=status, reason=reason, vector_changed=changed,
+            mirror_changed=mirror_changed,
             debt_cleared=entry["debt_cleared"], warning=None))
     counts = answer.get("counts")
     if not isinstance(counts, dict) or set(counts) != set(_STATUSES) or any(type(v) is not int for v in counts.values()) \

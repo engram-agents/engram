@@ -69,6 +69,7 @@ class PublishResult:
     status: str  # "refreshed" | "pending" | "deferred"
     reason: Optional[str]
     vector_changed: Optional[bool]
+    mirror_changed: Optional[bool]
     debt_cleared: bool
     warning: Optional[str]
 
@@ -139,7 +140,7 @@ def _pending_reason(outcome) -> str:
 
 def _deferred(node_id: str, reason: str) -> PublishResult:
     return PublishResult(node_id=node_id, status="deferred", reason=reason,
-                         vector_changed=None, debt_cleared=False, warning=None)
+                         vector_changed=None, mirror_changed=None, debt_cleared=False, warning=None)
 
 
 def _valid_vector(vector) -> bool:
@@ -215,34 +216,38 @@ def _prepared_deferral(conn, node_id: str, prepared: PreparedVector,
     return None
 
 
-def _failure_reason(conn, node_id: str, outcome, expected_vector) -> Optional[str]:
-    """Verify a store/compute outcome; None means both vector stores are good."""
+def _failure_reason(conn, node_id: str, outcome, expected_vector) -> tuple[Optional[str], Optional[bytes]]:
+    """Verify a store/compute outcome; returns (reason, verified mirror bytes)."""
     if outcome.status != "embedded":
-        return _pending_reason(outcome)
+        return _pending_reason(outcome), None
     if not outcome.vec_mirror_ok:
-        return "mirror"
+        return "mirror", None
     row = conn.execute("SELECT embedding FROM nodes WHERE id = ?", (node_id,)).fetchone()
     stored = row[0] if row else None
     if expected_vector is not None and stored != json.dumps(expected_vector):
-        return "canonical"
+        return "canonical", None
     try:
         vector = json.loads(stored) if row else None
     except (TypeError, json.JSONDecodeError):
         vector = None
     if not isinstance(vector, list) or not vector:
-        return "canonical"
+        return "canonical", None
     if _vec_store_exists(conn):
         # Do not accept the core helper's normal-write tolerance or its
         # wrong-dimension mirror bypass in this strict path.
         if (not core._VEC_BACKEND_AVAILABLE or core._sqlite_vec is None
                 or len(vector) != EMBED_DIMENSION):
-            return "mirror"
-        mirror = conn.execute(
-            "SELECT embedding FROM vec_nodes WHERE node_id = ?", (node_id,)
-        ).fetchone()
+            return "mirror", None
+        try:
+            mirror = conn.execute(
+                "SELECT embedding FROM vec_nodes WHERE node_id = ?", (node_id,)
+            ).fetchone()
+        except Exception:
+            return "mirror", None
         if mirror is None or mirror[0] != core._sqlite_vec.serialize_float32(vector):
-            return "mirror"
-    return None
+            return "mirror", None
+        return None, bytes(mirror[0])
+    return None, None
 
 
 def _row_metadata(conn, node_id: str):
@@ -284,19 +289,36 @@ def publish_embedding(conn, node_id: str, *,
             return _deferred(node_id, reason)
         expected_vector = prepared.vector
 
-    before = conn.execute("SELECT embedding FROM nodes WHERE id = ?", (node_id,)).fetchone()
-    before_embedding = before[0] if before else None
-
     conn.execute(f"SAVEPOINT {_SAVEPOINT}")
     reason = None
+    before_embedding = None
+    before_mirror = None
+    after_embedding = None
+    after_mirror = None
+    has_mirror_store = False
     try:
-        if prepared is None:
-            outcome = core._compute_and_store_embedding(conn, node_id)
-        else:
-            outcome = core._store_embedding_vector(conn, node_id, expected_vector)
-        reason = _failure_reason(conn, node_id, outcome, expected_vector)
+        before = conn.execute("SELECT embedding FROM nodes WHERE id = ?", (node_id,)).fetchone()
+        before_embedding = before[0] if before else None
+        has_mirror_store = _vec_store_exists(conn)
+        if has_mirror_store:
+            try:
+                mirror = conn.execute(
+                    "SELECT embedding FROM vec_nodes WHERE node_id = ?", (node_id,)
+                ).fetchone()
+                before_mirror = None if mirror is None else bytes(mirror[0])
+            except Exception:
+                reason = "mirror"
+        if reason is None:
+            if prepared is None:
+                outcome = core._compute_and_store_embedding(conn, node_id)
+            else:
+                outcome = core._store_embedding_vector(conn, node_id, expected_vector)
+            reason, after_mirror = _failure_reason(conn, node_id, outcome, expected_vector)
+            after = conn.execute("SELECT embedding FROM nodes WHERE id = ?", (node_id,)).fetchone()
+            after_embedding = after[0] if after else None
     except Exception:  # savepoint makes unexpected compute/verify failure non-destructive
-        reason = "embedding"
+        if reason is None:
+            reason = "embedding"
 
     if reason is not None:
         conn.execute(f"ROLLBACK TO {_SAVEPOINT}")
@@ -304,14 +326,13 @@ def publish_embedding(conn, node_id: str, *,
         warning = _set_embedding_refresh_marker(
             conn, node_id, _row_metadata(conn, node_id), reason=reason)
         return PublishResult(node_id=node_id, status="pending", reason=reason,
-                             vector_changed=None, debt_cleared=False, warning=warning)
+                             vector_changed=None, mirror_changed=None, debt_cleared=False, warning=warning)
 
     conn.execute(f"RELEASE {_SAVEPOINT}")
     metadata_raw = _row_metadata(conn, node_id)
     had_marker = _EMBEDDING_REFRESH_PENDING in core._metadata_dict(metadata_raw)
     warning = _clear_embedding_refresh_marker(conn, node_id, metadata_raw)
-    after = conn.execute("SELECT embedding FROM nodes WHERE id = ?", (node_id,)).fetchone()
-    after_embedding = after[0] if after else None
     return PublishResult(node_id=node_id, status="refreshed", reason=None,
                          vector_changed=after_embedding != before_embedding,
+                         mirror_changed=after_mirror != before_mirror if has_mirror_store else False,
                          debt_cleared=had_marker, warning=warning)
