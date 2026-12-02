@@ -79,27 +79,33 @@ SQUASH = re.compile(r"\(#(\d+)\)\s*$")
 
 
 def cut_fences(text):
-    """text with fenced blocks cut out, in linear time. A fence opens on a line that starts with 3 or more backticks (or tildes) and closes on a
-    later line that is exactly the same marker (spaces after it allowed); with no closer it is not a fence. Closers are indexed by marker, so
-    no input makes it scan again."""
-    import bisect
+    """text with fenced blocks cut out, in linear time. A fence opens on a line that starts (after 0-3 spaces) with 3 or more backticks or tildes
+    and closes on a later line of the SAME character that is at least as long and has nothing after it but spaces (CommonMark); an opener with no
+    closer after it is not a fence (the keyword stays visible: the safe side). A suffix maximum of the closers' lengths says in O(1) whether a
+    closer exists, and the lines inside a fence are skipped once, so no input is scanned twice."""
     lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    closers = {}
+    closer = [None] * len(lines)
     for n, l in enumerate(lines):
         m = re.fullmatch(r" {0,3}(`{3,}|~{3,})[ \t]*", l)
         if m:
-            closers.setdefault(m.group(1), []).append(n)
+            closer[n] = (m.group(1)[0], len(m.group(1)))
+    best = {"`": [0] * (len(lines) + 1), "~": [0] * (len(lines) + 1)}      # best[c][n]: the longest closer of character c on a line >= n
+    for n in range(len(lines) - 1, -1, -1):
+        for c in "`~":
+            best[c][n] = max(best[c][n + 1], closer[n][1] if closer[n] and closer[n][0] == c else 0)
     out, n = [], 0
     while n < len(lines):
         m = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", lines[n])
         if m and m.group(1)[0] == "`" and "`" in m.group(2):
             m = None                               # a backtick fence's info string holds no backtick: this line is a code span, not an opener
-        if m and m.group(1) in closers:
-            at = bisect.bisect_right(closers[m.group(1)], n)
-            if at < len(closers[m.group(1)]):
-                out.append(" ")
-                n = closers[m.group(1)][at] + 1
-                continue
+        if m and best[m.group(1)[0]][n + 1] >= len(m.group(1)):
+            c, ln = m.group(1)[0], len(m.group(1))
+            k = n + 1
+            while not (closer[k] and closer[k][0] == c and closer[k][1] >= ln):
+                k += 1
+            out.append(" ")
+            n = k + 1
+            continue
         out.append(lines[n])
         n += 1
     return "\n".join(out)
@@ -529,6 +535,10 @@ def selftest():
     case("RI-TRAILER a CRLF fence and an indented fence (0-3 spaces) are examples; the real trailer after them is read", trailer_issues("```\r\nAddresses at release: #99\r\n```\r\nAddresses at release: #5") == ["#5"] and trailer_issues("  ```\n  Addresses at release: #99\n  ```\nAddresses at release: #5") == ["#5"],
          (trailer_issues("```\r\nAddresses at release: #99\r\n```\r\nAddresses at release: #5"), trailer_issues("  ```\n  Addresses at release: #99\n  ```\nAddresses at release: #5")))
     case("RI-CODE a backtick line whose info string holds a backtick is not a fence opener: a keyword after it is not hidden", len(check("", "```a`b\n\nfixes #1\n\n```", [])) == 1, check("", "```a`b\n\nfixes #1\n\n```", []))
+    case("RI-CODE a fence closed by a LONGER run (CommonMark) is closed there: a keyword after it is not hidden; the content inside still is", [w for w in without_code("```\ncode Fixes #1\n````\nfixes #2\n").split()] == ["fixes", "#2"], without_code("```\ncode Fixes #1\n````\nfixes #2\n"))
+    case("RI-CODE a tilde line does not close a backtick fence, nor the other way round", without_code("```\nFixes #1\n~~~\nFixes #2\n```\nfixes #3\n").split() == ["fixes", "#3"] and without_code("~~~\nFixes #1\n```\nFixes #2\n~~~\nfixes #3\n").split() == ["fixes", "#3"], without_code("```\nFixes #1\n~~~\nFixes #2\n```\nfixes #3\n"))
+    case("RI-CODE a SHORTER run does not close a fence (the opener stays open to the next closer that is long enough)", without_code("````\nFixes #1\n```\nFixes #2\n````\nfixes #3\n").split() == ["fixes", "#3"], without_code("````\nFixes #1\n```\nFixes #2\n````\nfixes #3\n"))
+    case("RI-CODE fence stripping stays linear with long openers and short closers: 8,000 openers of 20 backticks and 8,000 closers of 3, under a second", (lambda t0: (without_code(("`" * 20 + "\n```\n") * 8000), __import__("time").time() - t0)[1] < 1.0)(__import__("time").time()))
     case("RI-CODE a fence closed by an indented closer: a keyword after it, before a later fence, is not hidden", len(check("", "```\ncode\n   ```\nfixes #1\n\n```\nsecond\n```", [])) == 1, check("", "```\ncode\n   ```\nfixes #1\n\n```\nsecond\n```", []))
     case("RI-CODE a stray backtick cannot hide a keyword in a LATER paragraph (a span never crosses a blank line)", len(check("", "the ` char is odd\n\nFixes #4\n\nrun `make` now", [])) == 1, check("", "the ` char is odd\n\nFixes #4\n\nrun `make` now", []))
     case("RI-CODE a span is replaced by a space, so the words around it stay apart", without_code("x`y`z").split() == ["x", "z"], without_code("x`y`z"))
