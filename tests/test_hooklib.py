@@ -371,7 +371,11 @@ def _static_constant_uri_params():
 
 _REFUSED_URI_PARAMS = ["mode=rw", "mode=rwc", "", None, "mode=memory", "immutable=1", "vfs=mode=ro",
                        "mode=rw&cache=ro", "mode=ro&mode=rw", "mode=ro&mode=ro", "mode", "MODE=ro",
-                       "mode=RO", "mode=ro#x", "mode =ro", "xmode=ro", "cache=shared"]
+                       "mode=RO", "mode=ro#x", "mode =ro", "xmode=ro", "cache=shared",
+                       # SQLite decodes %HH in query keys and values (measured on 3.49.1: "mod%65=rw" is
+                       # read as a second `mode` key), so a percent escape would make this predicate and
+                       # SQLite count different `mode` keys. Any '%' is refused.
+                       "mode=ro&mod%65=rw", "mod%65=rw&mode=ro", "mode=r%6F", "mode=ro&immutable=%31"]
 
 
 @pytest.mark.parametrize("how", ["keyword", "positional"])

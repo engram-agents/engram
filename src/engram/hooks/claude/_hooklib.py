@@ -1658,6 +1658,10 @@ def connect_regular_ro(db_path, uri_params="mode=ro", **connect_kwargs):
     # "vfs=mode=ro", two `mode` keys, a bare "mode") raises. Other tokens (immutable=1) are free.
     if not isinstance(uri_params, str):
         raise ValueError(f"connect_regular_ro: uri_params must be a str holding exactly one mode=ro, got {uri_params!r}")
+    # SQLite decodes %HH escapes in query keys and values ("mod%65=rw" is a second `mode` key to it),
+    # so any '%' would let this parse and SQLite's disagree. No caller needs one: refuse it.
+    if "%" in uri_params:
+        raise ValueError(f"connect_regular_ro: uri_params must not hold a percent escape, got {uri_params!r}")
     mode_values = [part.partition("=")[2] if "=" in part else None
                    for part in uri_params.split("&") if part.partition("=")[0] == "mode"]
     if mode_values != ["ro"]:
