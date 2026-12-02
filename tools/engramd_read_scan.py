@@ -345,13 +345,34 @@ def _query_is_read_only(text: str) -> bool:
     return modes == ["ro"]
 
 
+def _literal_tail(node: Optional[ast.AST]) -> Optional[str]:
+    """The literal text that ENDS the connect's database expression, or None when anything
+    computed comes last. A whole string constant; the last piece of an f-string; the right
+    operand of a ``+``. A ternary, a call or a name is None: nothing about it is provable."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr) and node.values and isinstance(node.values[-1], ast.Constant):
+        return node.values[-1].value
+    if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)
+            and isinstance(node.right, ast.Constant) and isinstance(node.right.value, str)):
+        return node.right.value
+    return None
+
+
 def _is_read_only_arg(call: ast.Call) -> bool:
-    """True when a string constant in the connect's arguments is a URI query that is read-only by
-    ``_query_is_read_only``. Limit: in an f-string only the literal pieces are read, so a
-    formatted value after ``?mode=ro`` is not seen."""
-    parts = [*call.args, *(k.value for k in call.keywords)]
-    return any(isinstance(n, ast.Constant) and isinstance(n.value, str) and _query_is_read_only(n.value)
-               for a in parts for n in ast.walk(a))
+    """True only when this connect is PROVABLY read-only: ``uri=True`` is passed as a literal
+    (without it SQLite treats the whole string as a file name and ignores the query), and the
+    database argument ends in literal text whose query passes ``_query_is_read_only``. Universal,
+    not existential: a ``mode=ro`` anywhere else in the arguments proves nothing (a ternary, an
+    f-string or a ``+`` with a computed tail can be read-write). Limit: a computed value BEFORE the
+    literal query (the path in ``f"file:{p}?mode=ro"``) is assumed not to hold its own '?' or
+    '#'; that is the path-quoting rule (#4171), not checkable here."""
+    db = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "database"), None)
+    uri_flag = next((k.value for k in call.keywords if k.arg == "uri"), None)
+    if not (isinstance(uri_flag, ast.Constant) and uri_flag.value is True):
+        return False
+    tail = _literal_tail(db)
+    return tail is not None and _query_is_read_only(tail)
 
 
 def _scan_function_facts(package_dir: Path, u2) -> Dict[tuple, _FuncFacts]:

@@ -1147,10 +1147,32 @@ def test_3861_openers_a_connect_added_to_a_listed_function_is_not_waived(tool, t
 def test_3861_c6e_a_connect_is_read_only_only_by_the_runtime_rule(tool, tmp_path, uri, ro):
     """The scanner's read-only test is connect_regular_ro's rule, not a substring. Mutation:
     go back to `"mode=ro" in literal` -> the vfs=, '#' and two-mode rows red."""
+    _assert_c6(tool, tmp_path, f"sqlite3.connect({uri!r}, uri=True)", ro)
+
+
+def _assert_c6(tool, tmp_path, call, ro):
+    """One root `run` whose only line returns `call`: no template, no SQL, no holder."""
     pkg = _pkg(tmp_path, {"hook.py":
-        f"import sqlite3\ndef run():\n    return sqlite3.connect({uri!r}, uri=True)\n"})
+        f"import sqlite3\ndef run(p, c, e):\n    return {call}\n"})
     kinds = [f["kind"] for f in tool.scan(pkg, ["hook.py:run"], [])["failures"]]
-    assert kinds == ([] if ro else ["unclassified"])
+    assert kinds == ([] if ro else ["unclassified"]), (call, kinds)
+
+
+@pytest.mark.parametrize("call,ro", [
+    # Universal, not existential: a mode=ro somewhere in the arguments proves nothing.
+    ("sqlite3.connect('file:x?mode=ro' if c else 'file:x?mode=rw', uri=True)", False),  # ternary
+    ("sqlite3.connect(f'file:x?mode=ro&{e}', uri=True)", False),        # computed tail in an f-string
+    ("sqlite3.connect('file:x?mode=ro&' + e, uri=True)", False),        # computed tail in a concat
+    ("sqlite3.connect('file:x?mode=ro')", False),                       # no uri=True: a file NAME
+    ("sqlite3.connect('file:x?mode=ro', uri=c)", False),                # uri not a literal True
+    ("sqlite3.connect(f'file:{p}?mode=ro', uri=True)", True),           # literal query at the end
+    ("sqlite3.connect('file:' + p + '?mode=ro', uri=True)", True),      # literal query at the end
+    ("sqlite3.connect(database='file:x?mode=ro&immutable=1', uri=True)", True),
+])
+def test_3861_c6f_only_a_provably_read_only_connect_is_read_only(tool, tmp_path, call, ro):
+    """Zephyr's finding on 3851ab0a. Mutations: go back to ast.walk over every constant -> the
+    ternary, f-string and concat rows red; drop the uri=True requirement -> the two uri rows red."""
+    _assert_c6(tool, tmp_path, call, ro)
 
 
 @pytest.mark.parametrize("drop", [0, 1])
