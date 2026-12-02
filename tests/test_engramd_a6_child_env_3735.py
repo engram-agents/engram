@@ -17,6 +17,9 @@ The contract:
   C4  the same for Python versions.
   C5  with --emit-runs, a wrong-build run appends ONE attempts-ledger line: emitted false, reason
       `wrong_build: <the three versions>`.
+  C6  every spawn site starts its child with the environment the check probed: the hook sites (the fire,
+      run_driver, the cold row's hook) with `rig.env`, the owner sites (launch_owner, the cold row's owner) with
+      `owner_env(home)`.
 
 Every test docstring names the mutation it must turn red under.
 """
@@ -259,3 +262,73 @@ def test_without_emit_runs_nothing_is_written(tool, monkeypatch, tmp_path, capsy
 def test_exit_code_6_is_in_the_docstring(tool):
     """C3. Mutation: leave the exit-code paragraph at 0-5."""
     assert "6 a wrong build" in tool.__doc__ and "EXIT_WRONG_BUILD" in tool.__doc__
+
+
+# -- C6 -------------------------------------------------------------------------------------------------
+
+class _ExitedProc:
+    """A Popen stand-in that has already exited: launch_owner stops at once, the cold row's hook returns no output."""
+    returncode = 1
+
+    def poll(self):
+        return 1
+
+    def communicate(self, *a, **kw):
+        return "", ""
+
+
+def _spy_spawns(tool, monkeypatch):
+    """Record the env of every subprocess.run / Popen the tool makes; start nothing."""
+    seen = []
+
+    def fake_run(argv, *a, env=None, **kw):
+        seen.append(env)
+        if len(argv) == 3 and str(argv[1]).endswith("ss_driver.py"):
+            Path(json.loads(argv[2])["out"]).write_text("{}")   # run_driver reads its out file back
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def fake_popen(argv, *a, env=None, **kw):
+        seen.append(env)
+        return _ExitedProc()
+
+    monkeypatch.setattr(tool.subprocess, "run", fake_run)
+    monkeypatch.setattr(tool.subprocess, "Popen", fake_popen)
+    return seen
+
+
+def _spawn_fire(tool, rig, home):
+    rig.fire("sid-c6")
+    return ["hook"]
+
+
+def _spawn_run_driver(tool, rig, home):
+    rig.run_driver("sid-c6")
+    return ["hook"]
+
+
+def _spawn_launch_owner(tool, rig, home):
+    with pytest.raises(RuntimeError, match="owner exited early"):
+        tool.launch_owner(home)
+    return ["owner"]
+
+
+def _spawn_cold_row(tool, rig, home):
+    tool._cold_row(rig, home, 1, {})
+    return ["owner", "hook"]   # the cold row starts the owner, then the hook, in the same instant
+
+
+@pytest.mark.parametrize("spawn", [_spawn_fire, _spawn_run_driver, _spawn_launch_owner, _spawn_cold_row],
+                         ids=["fire", "run_driver", "launch_owner", "cold_row"])
+def test_every_spawn_site_starts_its_child_with_the_environment_the_check_probed(tool, tmp_path, monkeypatch, spawn):
+    """C6. The build check probes `rig.env` and `owner_env(home)`; a site that builds its own env would start a child
+    the check never saw (the LD_LIBRARY_PATH bug again, one site at a time). Mutation, per site: `env=dict(os.environ)`
+    at the fire, run_driver, the cold row's hook, launch_owner or the cold row's owner -> that site's cell red."""
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/opt/sqlite-new/lib")
+    rig = _rig(tool, tmp_path)
+    home = rig.home
+    seen = _spy_spawns(tool, monkeypatch)
+    kinds = spawn(tool, rig, home)
+    expected = {"hook": rig.env, "owner": tool.owner_env(home)}
+    assert len(seen) == len(kinds), seen
+    for kind, env in zip(kinds, seen):
+        assert env == expected[kind], (kind, env)
