@@ -83,15 +83,17 @@ def cut_fences(text):
     later line that is exactly the same marker (spaces after it allowed); with no closer it is not a fence. Closers are indexed by marker, so
     no input makes it scan again."""
     import bisect
-    lines = (text or "").split("\n")
+    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     closers = {}
     for n, l in enumerate(lines):
-        m = re.fullmatch(r"(`{3,}|~{3,})[ \t]*", l)
+        m = re.fullmatch(r" {0,3}(`{3,}|~{3,})[ \t]*", l)
         if m:
             closers.setdefault(m.group(1), []).append(n)
     out, n = [], 0
     while n < len(lines):
-        m = re.match(r"(`{3,}|~{3,})", lines[n])
+        m = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", lines[n])
+        if m and m.group(1)[0] == "`" and "`" in m.group(2):
+            m = None                               # a backtick fence's info string holds no backtick: this line is a code span, not an opener
         if m and m.group(1) in closers:
             at = bisect.bisect_right(closers[m.group(1)], n)
             if at < len(closers[m.group(1)]):
@@ -288,14 +290,20 @@ def run(a, ap):
 
 # ---------------------------------------------------------------------------------------------------------------- self-test
 
+def _uncommented(text):
+    return "\n".join(re.sub(r"\s+#.*$", "", l) for l in (text or "").replace("\r\n", "\n").split("\n"))
+
+
 def pr_branches(t):
-    """What a workflow's pull_request trigger says about branches: None when it has no pull_request trigger, "" when it has no filter at all,
-    otherwise the filter's text (a `branches:` line with its list items, or `branches-ignore` / `paths` marked as such)."""
+    """What a workflow's pull_request trigger says about branches: None when it has no pull_request trigger; "" when it has one with no filter;
+    the filter's text (a `branches:` line with its list items); or "!filter..." / "!unreadable..." when it is filtered another way or written in a
+    form this reader does not understand (a flow mapping): never read as covering dev."""
+    t = _uncommented(t)
     ls = t.split("\n")
-    if re.search(r"^on\s*:.*\bpull_request\b(?!_)", t, re.MULTILINE) and not any(re.match(r"\s*pull_request:\s*$", l) for l in ls):
-        return ""                                  # `on: pull_request` or `on: [pull_request, ...]`: no filter is possible there
     for n, l in enumerate(ls):
-        m = re.match(r"(\s*)pull_request:\s*$", l)
+        m = re.match(r"(\s*)['\"]?pull_request['\"]?:\s*(.*)$", l)
+        if m and m.group(2).strip():
+            return "!unreadable: " + l.strip() if m.group(2).strip()[0] in "{[" else ""
         if m:
             found = []
             for x in ls[n + 1:]:
@@ -316,6 +324,10 @@ def pr_branches(t):
                 if x.strip():
                     tail.append(x)
             return "\n".join([found[at]] + tail)
+    if re.search(r"^\s*['\"]?on['\"]?\s*:\s*\{", t, re.MULTILINE) and re.search(r"\bpull_request\b(?!_)", t):
+        return "!unreadable: flow mapping under on:"
+    if re.search(r"^\s*['\"]?on['\"]?\s*:.*['\"]?\bpull_request\b(?!_)", t, re.MULTILINE) or re.search(r"^\s*-\s*['\"]?pull_request['\"]?\s*$", t, re.MULTILINE):
+        return ""
     return None
 
 
@@ -345,13 +357,18 @@ def shell_bad_lines(text, needle):
 
 
 def has_trigger(text, name):
-    """Whether a workflow triggers on `name`, in any of the YAML spellings: a key, a list item, or an inline `on:` value."""
-    return re.search(r"^\s*%s\s*:|^\s*-\s*%s\s*$|^on\s*:.*\b%s\b" % ((re.escape(name),) * 3), text, re.MULTILINE) is not None
+    """Whether a workflow triggers on `name`, in any of the YAML spellings: a key (quoted or not), a list item, or an inline `on:` value."""
+    q = r"['\"]?"
+    t = _uncommented(text)
+    return re.search(r"^\s*%s%s%s\s*:|^\s*-\s*%s%s%s\s*$|^\s*%son%s\s*:.*\b%s\b" % (q, re.escape(name), q, q, re.escape(name), q, q, q, re.escape(name)), t, re.MULTILINE) is not None
 
 
 def branches_ok(filt):
-    """A pull_request trigger covers dev when it has no filter, or a `branches:` filter that names dev as a whole word."""
-    return filt is not None and (filt == "" or (not filt.startswith("!filter") and re.search(r"(?<![\w!-])dev(?![\w-])", filt) is not None))
+    """A pull_request trigger covers dev when it has no filter, or a `branches:` filter that names dev as a whole item or word (not `dev/**`, not
+    `dev-x`, not `!dev`, not in a comment)."""
+    if filt is None or filt.startswith("!"):
+        return False
+    return filt == "" or re.search(r"(?<![\w!/.-])dev(?![\w/.-])", _uncommented(filt)) is not None
 
 
 def selftest():
@@ -502,6 +519,17 @@ def selftest():
         case("RI-WORKFLOWS branches_ok(pr_branches(%r)) is %s" % (text, ok), branches_ok(pr_branches(text)) is ok, pr_branches(text))
     for text, want in [("on: [pull_request_target]\n", True), ("on: pull_request_target\n", True), ("on:\n  - pull_request_target\n", True), ("on:\n  pull_request_target:\n", True), ("on:\n  pull_request:\n", False)]:
         case("RI-WORKFLOWS has_trigger(%r, pull_request_target) is %s" % (text, want), has_trigger(text, "pull_request_target") is want)
+    for text, ok in [("on:\n  pull_request:\n    branches: [main] # not dev\n", False), ("on:\n  pull_request:\n    branches:\n      - main\n      # - dev\n", False), ("on:\n  pull_request:\n    branches: ['dev/**']\n", False),
+                     ("on:\n  pull_request: {branches: [dev]}\n", False), ("on: {pull_request: {branches: [main]}}\n", False), ("on: push # pull_request\n", False),
+                     ("on:\n  - pull_request\n", True), ("on:\n  'pull_request':\n    types: [opened]\n", True), ("on:\n  pull_request:\n    branches: [dev] # the line\n", True)]:
+        case("RI-WORKFLOWS (round 2) branches_ok(pr_branches(%r)) is %s" % (text, ok), branches_ok(pr_branches(text)) is ok, pr_branches(text))
+    for text, want in [("on:\n  'pull_request_target':\n", True), ('on:\n  "pull_request_target":\n', True), ("on:\n  - 'pull_request_target'\n", True), ("on:\n  - pull_request_target # c\n", True), ("'on': pull_request_target\n", True), ("on: push # pull_request_target\n", False)]:
+        case("RI-WORKFLOWS (round 2) has_trigger(%r, pull_request_target) is %s" % (text, want), has_trigger(text, "pull_request_target") is want)
+    case("RI-CODE a CRLF body: a stray backtick still cannot hide a keyword in a later paragraph", len(check("", "a ` b\r\n\r\nfixes #1\r\n\r\nc ` d", [])) == 1)
+    case("RI-TRAILER a CRLF fence and an indented fence (0-3 spaces) are examples; the real trailer after them is read", trailer_issues("```\r\nAddresses at release: #99\r\n```\r\nAddresses at release: #5") == ["#5"] and trailer_issues("  ```\n  Addresses at release: #99\n  ```\nAddresses at release: #5") == ["#5"],
+         (trailer_issues("```\r\nAddresses at release: #99\r\n```\r\nAddresses at release: #5"), trailer_issues("  ```\n  Addresses at release: #99\n  ```\nAddresses at release: #5")))
+    case("RI-CODE a backtick line whose info string holds a backtick is not a fence opener: a keyword after it is not hidden", len(check("", "```a`b\n\nfixes #1\n\n```", [])) == 1, check("", "```a`b\n\nfixes #1\n\n```", []))
+    case("RI-CODE a fence closed by an indented closer: a keyword after it, before a later fence, is not hidden", len(check("", "```\ncode\n   ```\nfixes #1\n\n```\nsecond\n```", [])) == 1, check("", "```\ncode\n   ```\nfixes #1\n\n```\nsecond\n```", []))
     case("RI-CODE a stray backtick cannot hide a keyword in a LATER paragraph (a span never crosses a blank line)", len(check("", "the ` char is odd\n\nFixes #4\n\nrun `make` now", [])) == 1, check("", "the ` char is odd\n\nFixes #4\n\nrun `make` now", []))
     case("RI-CODE a span is replaced by a space, so the words around it stay apart", without_code("x`y`z").split() == ["x", "z"], without_code("x`y`z"))
     t0 = __import__("time").time(); without_code("```x\n" * 13000); without_code("~~~ w\n" * 13000); slow = __import__("time").time() - t0

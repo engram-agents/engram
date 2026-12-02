@@ -56,6 +56,19 @@ def test_the_closing_keyword_step_is_wired_as_documented():
     assert "tools/release_issues.py check" in s["run"]
 
 
+def test_python_3_12_is_set_up_before_the_closing_keyword_step():
+    """C2b. release_issues.py refuses anything older than 3.12 (exit 2, fatal in both modes), and the runner image's python3 is not pinned.
+    Mutation: set the step's python-version below 3.12, or remove the step, or move it after the closing-keyword step -> red."""
+    wf = yaml.safe_load(WORKFLOW.read_text())
+    steps = wf["jobs"]["pr-checks"]["steps"]
+    names = [str(s.get("name", "")) for s in steps]
+    at = next(i for i, n in enumerate(names) if n.startswith("closing-keyword"))
+    prior = steps[at - 1]
+    assert str(prior.get("uses", "")).startswith("actions/setup-python@"), prior
+    major, minor = (int(x) for x in str(prior["with"]["python-version"]).split(".")[:2])
+    assert (major, minor) >= (3, 12), prior["with"]
+
+
 def _run_block(tmp_path, *, mode, body="", title="A title", commits="a message", api_fails=False, bad_bytes=False):
     s = _step()
     (tmp_path / "bin").mkdir(exist_ok=True)
