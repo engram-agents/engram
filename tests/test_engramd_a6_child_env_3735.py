@@ -107,10 +107,14 @@ def test_a_real_probe_returns_this_interpreters_python_and_sqlite(tool):
 @pytest.mark.parametrize("plant,why", [
     ("sqlite3.py", "raise ImportError('planted: no sqlite3 here')\n"),   # the probe child exits non-zero
     ("sitecustomize.py", "print('extra')\n"),                            # the probe child prints three words
+    # #4994: the two right words, then exit 3. The cases above also fail the word count, so only this one
+    # shows the returncode half working on its own.
+    ("sitecustomize.py", "import atexit, os, sys\natexit.register(lambda: (sys.stdout.flush(), os._exit(3)))\n"),
 ])
 def test_a_probe_child_that_fails_or_prints_garbage_refuses(tool, tmp_path, plant, why):
     """A probe that cannot report is not a matching build. Mutation: drop the `returncode != 0 or len(parts) != 2`
-    check (the bad output is parsed, or an IndexError escapes instead of WrongBuild) -> red."""
+    check (the bad output is parsed, or an IndexError escapes instead of WrongBuild) -> red. Drop only the
+    `returncode != 0` half -> the third case red; drop only the `len(parts) != 2` half -> the second case red."""
     d = tmp_path / "plant"
     d.mkdir()
     (d / plant).write_text(why)
