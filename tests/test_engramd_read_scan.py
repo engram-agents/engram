@@ -947,7 +947,7 @@ def test_3861_c2_sql_moved_into_a_registered_holder_keeps_the_site(tool, tmp_pat
     """Mutation: ignore write_holders -> hook.py:run leaves write_sites -> red."""
     pkg = _pkg(tmp_path, {
         "cur.py": _HOLDER_MOD,
-        "hook.py": "from cur import adv as _adv\ndef run(conn, pid):\n    return _adv(conn, pid)\n"})
+        "hook.py": "import cur\ndef run(conn, pid):\n    return cur.adv(conn, pid)\n"})
     r = tool.scan(pkg, ["hook.py:run"], [], write_holders=["cur.py:adv"],
                   expected_write_sites=["hook.py:run"])
     assert r["failures"] == []
@@ -1043,8 +1043,8 @@ def test_3861_c6d_a_classified_function_is_not_also_unclassified(tool, tmp_path)
     """A writable connect in a function that calls a registered holder, or is a declared
     exclusion, is already classified. Mutation: ignore holders/exclusions in the
     unclassified rule -> red."""
-    src = ("import sqlite3\nfrom cur import adv as _adv\n"
-           "def run(p):\n    c = sqlite3.connect(p)\n    _adv(c, 'p1')\n")
+    src = ("import sqlite3\nimport cur\n"
+           "def run(p):\n    c = sqlite3.connect(p)\n    cur.adv(c, 'p1')\n")
     pkg = _pkg(tmp_path, {"cur.py": _HOLDER_MOD, "hook.py": src})
     assert tool.scan(pkg, ["hook.py:run"], [], write_holders=["cur.py:adv"])["failures"] == []
     src2 = "import sqlite3\ndef run(p):\n    c = sqlite3.connect(p)\n    return c.execute('SELECT 1')\n"
