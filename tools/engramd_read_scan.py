@@ -61,7 +61,7 @@ config: {"roots": ["<file>:<function>" | "<file>:<line>", ...],
          "write_holders": ["<file>:<function>", ...],        # optional, default []
          "expected_write_sites": ["<file>:<function-qualname>", ...],  # REQUIRED by the CLI
          "ro_connect_openers": [{"site": "<file>:<function-qualname>",
-                                 "reason": "..."}, ...]}      # optional, default []
+                                 "reason": "...", "connects": N}, ...]}  # optional, default []
 
 Write holders and the expected set (#3861)
 ==========================================
@@ -89,10 +89,16 @@ per reached function misses a write whose SQL moved behind an import, so:
   any kind, no holder call and no exclusion fails as kind ``unclassified``. A
   plain read of a non-``mode=ro`` connect that HAS a registered template is fine.
   ``ro_connect_openers`` lists functions whose every connect is read-only because
-  the URI is built read-only elsewhere (``{"site", "reason"}``); an entry naming no
-  function, or one with no ``sqlite3.connect``, is a config error (exit 2).
-  Limit: a read-write connection opened inside a helper and returned to the
-  function is not seen.
+  the URI is built read-only elsewhere (``{"site", "reason", "connects"}``); an entry
+  whose ``connects`` differs from the function's ``sqlite3.connect`` count (so also one
+  naming no function, or a function with none) is a config error (exit 2).
+  A connect counts as read-only only when a URI literal in its arguments passes the
+  same rule ``_hooklib.connect_regular_ro`` enforces (``_query_is_read_only``).
+  Limits: a read-write connection opened inside a helper and returned to the
+  function is not seen; holder calls are resolved for ``from m import f [as g]``,
+  ``import m [as n]; n.f()`` and ``from p import m; m.f()``, not for a dotted
+  ``import a.b; a.b.f()`` chain; and only functions reachable from the roots are
+  scanned.
 
 Site identity in the committed file (#3342)
 ===========================================
@@ -322,10 +328,29 @@ def _file_imports(tree: ast.Module):
     return from_names, mod_names, sqlite_mods, connect_names
 
 
+_RO_QUERY_CHARS = re.compile(r"[A-Za-z0-9_=&]*")
+
+
+def _query_is_read_only(text: str) -> bool:
+    """The rule ``_hooklib.connect_regular_ro`` enforces at run time, applied to a URI literal:
+    the text after the first '?' holds only characters SQLite gives no meaning (no '%', '#',
+    '?') and exactly one ``mode`` key whose value is exactly ``ro``."""
+    if "?" not in text:
+        return False
+    query = text.split("?", 1)[1]
+    if not _RO_QUERY_CHARS.fullmatch(query):
+        return False
+    modes = [p.partition("=")[2] if "=" in p else None
+             for p in query.split("&") if p.partition("=")[0] == "mode"]
+    return modes == ["ro"]
+
+
 def _is_read_only_arg(call: ast.Call) -> bool:
-    """True when any string constant in the connect's arguments carries ``mode=ro``."""
+    """True when a string constant in the connect's arguments is a URI query that is read-only by
+    ``_query_is_read_only``. Limit: in an f-string only the literal pieces are read, so a
+    formatted value after ``?mode=ro`` is not seen."""
     parts = [*call.args, *(k.value for k in call.keywords)]
-    return any(isinstance(n, ast.Constant) and isinstance(n.value, str) and "mode=ro" in n.value
+    return any(isinstance(n, ast.Constant) and isinstance(n.value, str) and _query_is_read_only(n.value)
                for a in parts for n in ast.walk(a))
 
 
@@ -516,11 +541,16 @@ def scan(package_dir: Path, roots: List[str], exclusions: List[dict],
     ro_openers: Set[str] = set()
     for entry in ro_connect_openers:
         site = entry.get("site") if isinstance(entry, dict) else None
+        want = entry.get("connects") if isinstance(entry, dict) else None
+        counts = [ff.connect_count for ff in facts.values() if ff.key == site]
+        # `connects` pins how many connects the entry vouches for, so a writable connect added
+        # to a listed function later changes the count and fails loud instead of being waived.
         if (not isinstance(site, str) or not isinstance(entry.get("reason"), str)
-                or not any(ff.key == site and ff.connect_count > 0 for ff in facts.values())):
+                or not isinstance(want, int) or isinstance(want, bool) or want < 1
+                or counts != [want]):
             raise u2.CensusInputError(
-                f"ro_connect_openers entry {entry!r} needs a string site and reason and must name "
-                "a function that contains a sqlite3.connect")
+                f"ro_connect_openers entry {entry!r} needs a string site and reason and an int "
+                f"connects >= 1 equal to the function's sqlite3.connect count (found {counts})")
         ro_openers.add(site)
     reached_funcs: Set[tuple] = set()
 

@@ -1099,7 +1099,7 @@ def test_3861_cli_fails_on_a_missing_site_in_both_modes_and_writes_nothing(tool,
 _OPENER_SRC = ("import sqlite3\n"
                "def _ro_uri(p):\n    return 'file:' + p + '?mode=ro'\n"
                "def opener(p):\n    return sqlite3.connect(_ro_uri(p), uri=True)\n")
-_OPENER = {"site": "hook.py:opener", "reason": "its URI is read-only by construction"}
+_OPENER = {"site": "hook.py:opener", "reason": "its URI is read-only by construction", "connects": 1}
 
 
 def test_3861_openers_a_listed_function_is_read_only_and_an_unlisted_one_is_unclassified(tool, tmp_path):
@@ -1111,16 +1111,46 @@ def test_3861_openers_a_listed_function_is_read_only_and_an_unlisted_one_is_uncl
 
 
 @pytest.mark.parametrize("entry", [
-    {"site": "hook.py:gone", "reason": "r"},                  # names no function
-    {"site": "hook.py:_ro_uri", "reason": "r"},               # a function with no sqlite3.connect
-    {"site": "hook.py:opener"},                               # no reason
+    {"site": "hook.py:gone", "reason": "r", "connects": 1},   # names no function
+    {"site": "hook.py:_ro_uri", "reason": "r", "connects": 1},  # a function with no sqlite3.connect
+    {"site": "hook.py:opener", "connects": 1},                # no reason
     "hook.py:opener",                                         # not an object
+    {"site": "hook.py:opener", "reason": "r"},                # no connects
+    {"site": "hook.py:opener", "reason": "r", "connects": 2},  # vouches for more connects than exist
+    {"site": "hook.py:opener", "reason": "r", "connects": True},  # a bool is not a count
 ])
 def test_3861_openers_a_stale_or_malformed_entry_is_a_config_error(tool, tmp_path, entry):
     """Mutation: skip the stale check -> red."""
     pkg = _pkg(tmp_path, {"hook.py": _OPENER_SRC})
     with pytest.raises(tool._load_u2().CensusInputError):
         tool.scan(pkg, ["hook.py:opener"], [], ro_connect_openers=[entry])
+
+
+def test_3861_openers_a_connect_added_to_a_listed_function_is_not_waived(tool, tmp_path):
+    """A listed opener vouches for a COUNT of connects: a writable connect added to it later
+    changes the count and fails loud. Mutation: drop the count comparison -> red."""
+    src = _OPENER_SRC + "    sqlite3.connect(p)\n"
+    pkg = _pkg(tmp_path, {"hook.py": src})
+    with pytest.raises(tool._load_u2().CensusInputError):
+        tool.scan(pkg, ["hook.py:opener"], [], ro_connect_openers=[_OPENER])
+
+
+@pytest.mark.parametrize("uri,ro", [
+    ("file:x.db?mode=ro", True),
+    ("file:x.db?mode=ro&immutable=1", True),
+    ("file:x.db?vfs=mode=ro", False),        # a value containing mode=ro
+    ("file:x.db?x#&mode=ro", False),         # SQLite ends the query at '#': no mode, read-write
+    ("file:x.db?mode=r%6F", False),          # a percent escape
+    ("file:x.db?mode=ro&mode=rw", False),    # two mode keys
+    ("file:x.db", False),                    # no query at all
+])
+def test_3861_c6e_a_connect_is_read_only_only_by_the_runtime_rule(tool, tmp_path, uri, ro):
+    """The scanner's read-only test is connect_regular_ro's rule, not a substring. Mutation:
+    go back to `"mode=ro" in literal` -> the vfs=, '#' and two-mode rows red."""
+    pkg = _pkg(tmp_path, {"hook.py":
+        f"import sqlite3\ndef run():\n    return sqlite3.connect({uri!r}, uri=True)\n"})
+    kinds = [f["kind"] for f in tool.scan(pkg, ["hook.py:run"], [])["failures"]]
+    assert kinds == ([] if ro else ["unclassified"])
 
 
 @pytest.mark.parametrize("drop", [0, 1])
