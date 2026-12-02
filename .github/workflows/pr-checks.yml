@@ -232,7 +232,8 @@ jobs:
 
             # ── Check 1: is the target issue already CLOSED, or already fixed on dev? ──
             # One call: "<STATE> fixed" when the label fixed-in-dev is on it, "<STATE> plain" when not.
-            # An API error (or an issue that does not exist) reads as "unknown", never as a finding.
+            # An API error (or an issue that does not exist) reads as "unknown", never as a finding. A number that names a pull request
+            # reads as open (an issue view returns it), so it is not flagged.
             OUT=$(gh issue view "$N" --repo "$REPO" --json state,labels \
               --jq '.state + " " + (if any(.labels[]; .name == "fixed-in-dev") then "fixed" else "plain" end)' 2>/dev/null || echo "unknown")
             STATE="${OUT%% *}"
@@ -251,10 +252,11 @@ jobs:
             # List open PRs, exclude this PR, read each body line by line for an
             # `Addresses at release:` line that carries #N (not preceded by a name
             # character, so `other/repo#N` and a longer number do not match).
+            # The search reads at most the 200 newest open PRs (gh's default is 30).
             # Only syntax both jq and gh's gojq accept. Both $PR_NUMBER and $N are
             # digit-only ($N comes from the tool's `#<digits>`), so direct
             # interpolation into the jq filter is safe (no injection risk).
-            COMPETING=$(gh pr list --repo "$REPO" --state open \
+            COMPETING=$(gh pr list --repo "$REPO" --state open --limit 200 \
               --json number,body \
               --jq '.[] | select(.number != '"$PR_NUMBER"') | select(.body != null) |
                select(.body | split("\n") | any(.[]; test("^[ \t]*Addresses at release:.*[^A-Za-z0-9_./-]#'"$N"'\\b"; "i"))) |
@@ -408,9 +410,11 @@ jobs:
       # MODE: fail  — a finding fails the step. (A copy of this step in another repository may set MODE: warn to start as an advisory: a ::warning::
       # and exit 0.) An unreadable input (a file, a PR, the API) is exit 2 and fails in both modes: it is a broken check, not a finding.
       # Python 3.12 is set up once, by the step before anti-dup (the first user of release_issues.py).
+      # The release PR (release/X.Y.Z into the default branch) is exempt: its body carries the `Closes #N.` lines that `release_issues.py collect`
+      # writes, which this check would refuse. The workflow has no base filter, so the `if:` skips the step when the base is the default branch.
       # skipped on merge_group: reads the PR payload, which the queue ref does not carry; the gate already ran on the PR's own head
       - name: closing-keyword — a PR into dev names its issue with "Addresses at release", not a closing word
-        if: github.event_name == 'pull_request' && (success() || failure())
+        if: github.event_name == 'pull_request' && (github.event.pull_request.base.ref != github.event.repository.default_branch && (success() || failure()))
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_TITLE: ${{ github.event.pull_request.title }}

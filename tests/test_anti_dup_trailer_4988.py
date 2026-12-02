@@ -46,9 +46,9 @@ if [ "$1" = "issue" ] && [ "$2" = "view" ] && [ "$4" = "--repo" ] && [ "$5" = "o
   item=$(jq -c --arg n "$3" '.[$n] // "missing"' <<<"$STUB_ISSUES")
   if [ "$item" = '"fail"' ] || [ "$item" = '"missing"' ]; then echo "stub: api down" >&2; exit 1; fi
   jq -r "$9" <<<"$item"
-elif [ "$1" = "pr" ] && [ "$2" = "list" ] && [ "$3" = "--repo" ] && [ "$4" = "o/r" ] && [ "$5" = "--state" ] && [ "$6" = "open" ] && [ "$7" = "--json" ] && [ "$8" = "number,body" ] && [ "$9" = "--jq" ] && [ $# -eq 10 ]; then
+elif [ "$1" = "pr" ] && [ "$2" = "list" ] && [ "$3" = "--repo" ] && [ "$4" = "o/r" ] && [ "$5" = "--state" ] && [ "$6" = "open" ] && [ "$7" = "--limit" ] && [ "$8" = "200" ] && [ "$9" = "--json" ] && [ "${10}" = "number,body" ] && [ "${11}" = "--jq" ] && [ $# -eq 12 ]; then
   [ -n "$STUB_PRS_FAIL" ] && { echo "stub: api down" >&2; exit 1; }
-  jq -r "${10}" <<<"$STUB_PRS"
+  jq -r "${12}" <<<"$STUB_PRS"
 else
   echo "stub: unexpected gh call: $*" >&2; exit 1
 fi
@@ -170,6 +170,16 @@ def test_another_open_pr_with_the_same_trailer_warns_and_passes(tmp_path):
 
 
 @needs_env
+def test_the_open_pr_search_asks_for_200_not_the_default_30(tmp_path):
+    """T5c. `gh pr list` returns 30 by default, so the search would miss a competitor past the 30th. Mutation: drop `--limit 200` (the stub refuses
+    the call, the search finds nothing) -> red."""
+    prs = [{"number": 2, "body": "Addresses at release: #7"}]
+    p, calls = _run(tmp_path, body="Addresses at release: #7", issues={"7": _issue("OPEN")}, prs=prs)
+    assert [c for c in calls if c.startswith("pr list ") and "--limit 200" in c], calls
+    assert "::warning::" in p.stdout and "#2" in p.stdout
+    assert "200 newest" in _step()["run"], "the comment must say the search reads at most the 200 newest open PRs"
+
+
 def test_a_failing_open_pr_listing_does_not_fail_the_step(tmp_path):
     """T5b. The competing-PR search has always been best effort. Mutation: let its failure end the step -> red."""
     p, _ = _run(tmp_path, body="Addresses at release: #7", issues={"7": _issue("OPEN")}, prs_fail=True)

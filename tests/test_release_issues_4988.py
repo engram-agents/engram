@@ -14,6 +14,7 @@ Each cell's docstring names the mutation it must turn red under.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -48,12 +49,44 @@ def test_the_closing_keyword_step_is_wired_as_documented():
     """C2. Mutation: drop the pull_request guard (the merge queue has no PR payload), put the title or body into the run block, or set MODE to
     anything but `fail` (back to `warn`, say) -> red."""
     s = _step()
-    assert s["if"] == GUARD
+    assert s["if"].startswith("github.event_name == 'pull_request' && (") and "(success() || failure())" in s["if"], s["if"]
     assert s["env"]["MODE"] == "fail"
     for key in ("PR_TITLE", "PR_BODY", "PR_NUMBER", "REPO", "GH_TOKEN"):
         assert key in s["env"], key
     assert "${{" not in s["run"], "the PR's text may reach the script only through env: entries and files"
     assert "tools/release_issues.py check" in s["run"]
+
+
+def test_the_step_skips_a_pull_request_whose_base_is_the_default_branch():
+    """C4. The release PR (release/X.Y.Z -> the default branch) carries `Closes #N.` lines on purpose, so the blocking step must not run on it. The
+    workflow has no base filter, so the step's own `if:` holds the test: base.ref != the repository's default branch, never a branch name.
+    Mutation: delete the term -> red; write 'main' (or any branch name) instead of default_branch -> red; turn `!=` into `==` -> red."""
+    cond = _step()["if"]
+    assert re.search(r"github\.event\.pull_request\.base\.ref\s*!=\s*github\.event\.repository\.default_branch\b", cond), cond
+    assert not re.search(r"""['"](main|master|dev)['"]""", cond), cond
+    assert "(success() || failure())" in cond and "github.event_name == 'pull_request'" in cond
+
+
+def test_a_release_shaped_body_is_what_check_refuses_so_the_exemption_has_a_reason(tmp_path):
+    """C5. The body `release_issues.py collect` writes for the release PR holds closing lines, and `check` exits 1 on it. If this ever passes, the
+    exemption in C4 is no longer needed. Mutation: none in the workflow; this pins the reason."""
+    body = tmp_path / "body.txt"
+    body.write_text("## Issues closed by this release\n\nCloses #12. (fixed by #34)\n")
+    commits = tmp_path / "commits.txt"
+    commits.write_text("a message\n----\n")
+    p = subprocess.run([sys.executable, "-I", str(TOOL), "check", "--title=release 1.2.3", "--body-file", str(body), "--commits-file", str(commits)],
+                       capture_output=True, text=True, cwd=ROOT)
+    assert p.returncode == 1, (p.returncode, p.stdout, p.stderr)
+
+
+def test_the_reviewer_agent_states_the_trailer_rule_not_the_old_pairing():
+    """C6. engram-pr-reviewer.md tells the reviewer the new rule: the trailer, no closing keyword, the release PR exempt. Mutation: restore the
+    `[closes #N]` title pairing or the closingIssuesReferences query -> red."""
+    text = (ROOT / "src" / "engram" / "agents" / "claude" / "engram-pr-reviewer.md").read_text()
+    a = text.index("GitHub PR-closure rule")
+    block = text[a:text.index("\n- **", a + 10) if "\n- **" in text[a + 10:] else len(text)]
+    assert "Addresses at release" in block and "default branch" in block
+    assert "closingIssuesReferences" not in block and "Title missing" not in block and "[closes #N]" not in block
 
 
 def test_python_3_12_is_set_up_before_the_closing_keyword_step():
