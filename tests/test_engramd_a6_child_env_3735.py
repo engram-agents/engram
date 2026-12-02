@@ -177,6 +177,18 @@ def test_an_owner_child_with_another_sqlite_refuses(tool, tmp_path, monkeypatch)
     assert "owner child 0.0.1" in str(exc.value)
 
 
+def test_both_children_agreeing_with_each_other_but_not_the_driver_refuses(tool, tmp_path, monkeypatch):
+    """C3. The driver's version is the one the run records, so it is the reference: children that agree only with
+    each other (say, a wrapper dropped the library path for both) are still a wrong build. Mutation: compare the
+    two children with each other but not with the driver (the run proceeds, no WrongBuild)."""
+    def probe(env):
+        return {"python": sys.version.split()[0], "sqlite": "0.0.1"}
+    with pytest.raises(tool.WrongBuild) as exc:
+        _run_measure_session_start(tool, tmp_path, monkeypatch, probe)
+    real = tool.sqlite3.sqlite_version
+    assert str(exc.value) == f"wrong build -- driver sqlite {real}, hook child 0.0.1, owner child 0.0.1"
+
+
 def test_a_matching_host_is_not_refused_before_the_first_fire(tool, tmp_path, monkeypatch):
     """C3 inverse. Mutation: refuse unconditionally (this cell red). The first fire attempt is reached."""
     with pytest.raises(AssertionError, match="a hook fire happened"):
