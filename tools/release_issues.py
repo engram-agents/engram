@@ -42,7 +42,7 @@ CONTRACT (cases, prefix RI-; --selftest plants a small git repository with two t
  RI-KEYWORD   (The measured forms above are cells too: the ones that closed are found, the ones that did not are not.)
  RI-KEYWORD   Each of close, closes, closed, fix, fixes, fixed, resolve, resolves, resolved, in any letter case, with an optional colon, followed by
               `#N`, `OWNER/REPO#N` or an issue URL, is found; `disclose #5`, `closes the loop`, `Addresses at release: #5` are not.
- RI-CODE      A keyword inside an inline code span or a fenced block of a body is not read; in a title or a commit message it is, backticks or not. Stripping is linear (a 65,000-character run of backticks takes no time).
+ RI-CODE      A keyword inside an inline code span or a fenced block of a body is not read; in a title or a commit message it is, backticks or not. Stripping is linear, fences and spans (65,000 characters of backticks, or of fence-opener lines, take no time); a span never crosses a blank line.
  RI-MISSING   A PR number absent from --bodies is an error (exit 2) that names it.
  RI-CHECK     `check` exits 0 on a clean PR and 1, naming where (title, body, commit N), on a dirty one.
  RI-LABEL     The label step of fixed-in-dev.yml, run with a stub `gh`: labels the named issues of this repository (any letter case of the repository), notices another repository's,
@@ -50,7 +50,8 @@ CONTRACT (cases, prefix RI-; --selftest plants a small git repository with two t
  RI-EMPTY     A range with no commit is an error (exit 2), not an empty list; a commit with no `(#N)` is counted and named; a PR number two commits carry is listed once.
  RI-WORKFLOWS fixed-in-dev.yml (copied unchanged by every repository) exists, runs only for merged pull requests into dev, checks out base.ref, names this script, and
               puts a `${{ }}` expression only as the whole value of a YAML key. Whatever workflow runs `release_issues.py check` (each repository writes its own)
-              runs for pull requests into dev and holds no `${{ }}` expression in the shell lines of its run block, up to the call.
+              runs for pull requests (no filter, or a `branches:` filter that names dev; not `branches-ignore` or `paths`), holds no `${{ }}` expression anywhere in the run: value that
+              holds the call (a block scalar or an inline value; the call must sit in such a value), and has no pull_request_target trigger in any spelling.
 """
 
 import sys
@@ -75,14 +76,37 @@ class Unreadable(Exception):
 
 ISSUE = re.compile(r"(?<![\w./-])(?:[\w.-]+/[\w.-]+)?#\d+")
 SQUASH = re.compile(r"\(#(\d+)\)\s*$")
-FENCE = re.compile(r"^(`{3,}+|~{3,}+).*?^\1[ \t]*$", re.MULTILINE | re.DOTALL)
 
 
-def without_code(text):
-    """text with fenced blocks and inline code spans cut out. Linear: a backtick run is closed by the next run of the same length (CommonMark),
-    found through a table built from the right, so no input makes it backtrack."""
-    text = FENCE.sub(" ", text or "")
-    runs = [(m.start(), m.end()) for m in re.finditer(r"`+", text)]
+def cut_fences(text):
+    """text with fenced blocks cut out, in linear time. A fence opens on a line that starts with 3 or more backticks (or tildes) and closes on a
+    later line that is exactly the same marker (spaces after it allowed); with no closer it is not a fence. Closers are indexed by marker, so
+    no input makes it scan again."""
+    import bisect
+    lines = (text or "").split("\n")
+    closers = {}
+    for n, l in enumerate(lines):
+        m = re.fullmatch(r"(`{3,}|~{3,})[ \t]*", l)
+        if m:
+            closers.setdefault(m.group(1), []).append(n)
+    out, n = [], 0
+    while n < len(lines):
+        m = re.match(r"(`{3,}|~{3,})", lines[n])
+        if m and m.group(1) in closers:
+            at = bisect.bisect_right(closers[m.group(1)], n)
+            if at < len(closers[m.group(1)]):
+                out.append(" ")
+                n = closers[m.group(1)][at] + 1
+                continue
+        out.append(lines[n])
+        n += 1
+    return "\n".join(out)
+
+
+def cut_spans(paragraph):
+    """paragraph with inline code spans cut out: a backtick run is closed by the next run of the same length (CommonMark); a table built from the
+    right finds it, so no input makes it backtrack."""
+    runs = [(m.start(), m.end()) for m in re.finditer(r"`+", paragraph)]
     nxt, seen = [None] * len(runs), {}
     for i in range(len(runs) - 1, -1, -1):
         nxt[i] = seen.get(runs[i][1] - runs[i][0])
@@ -93,13 +117,19 @@ def without_code(text):
         if j is None:
             i += 1
         else:
-            out.append(text[pos:runs[i][0]]); out.append(" "); pos = runs[j][1]; i = j + 1
-    return "".join(out) + text[pos:]
+            out.append(paragraph[pos:runs[i][0]]); out.append(" "); pos = runs[j][1]; i = j + 1
+    return "".join(out) + paragraph[pos:]
+
+
+def without_code(text):
+    """text with fenced blocks and inline code spans cut out. Linear throughout. A span never crosses a blank line (CommonMark: it lives inside
+    one paragraph), so a stray backtick cannot hide a keyword in a later paragraph."""
+    return "\n\n".join(cut_spans(par) for par in re.split(r"\n[ \t]*\n", cut_fences(text)))
 
 
 def without_fences(text):
-    """A fenced block is an example, not a trailer. (Only the trailer reads this; `check` reads text as written: GitHub is not known to skip code.)"""
-    return FENCE.sub(" ", text or "")
+    """A fenced block is an example, not a trailer, so the trailer is looked for outside fences."""
+    return cut_fences(text)
 
 
 def keywords(text):
@@ -259,49 +289,69 @@ def run(a, ap):
 # ---------------------------------------------------------------------------------------------------------------- self-test
 
 def pr_branches(t):
-    """The `branches:` line of a workflow's pull_request trigger: None when the trigger is absent, "" when it has no branches filter."""
+    """What a workflow's pull_request trigger says about branches: None when it has no pull_request trigger, "" when it has no filter at all,
+    otherwise the filter's text (a `branches:` line with its list items, or `branches-ignore` / `paths` marked as such)."""
     ls = t.split("\n")
+    if re.search(r"^on\s*:.*\bpull_request\b(?!_)", t, re.MULTILINE) and not any(re.match(r"\s*pull_request:\s*$", l) for l in ls):
+        return ""                                  # `on: pull_request` or `on: [pull_request, ...]`: no filter is possible there
     for n, l in enumerate(ls):
         m = re.match(r"(\s*)pull_request:\s*$", l)
         if m:
+            found = []
             for x in ls[n + 1:]:
                 if x.strip() and len(x) - len(x.lstrip()) <= len(m.group(1)):
                     break
-                if re.match(r"\s+branches:", x):
-                    return x
-            return ""
+                found.append(x)
+            body = "\n".join(found)
+            if re.search(r"^\s+(branches-ignore|paths|paths-ignore):", body, re.MULTILINE):
+                return "!filter: " + body.strip()
+            at = next((k for k, x in enumerate(found) if re.match(r"\s+branches:", x)), None)
+            if at is None:
+                return ""
+            ind = len(found[at]) - len(found[at].lstrip())
+            tail = []
+            for x in found[at + 1:]:
+                if x.strip() and len(x) - len(x.lstrip()) <= ind:
+                    break
+                if x.strip():
+                    tail.append(x)
+            return "\n".join([found[at]] + tail)
     return None
 
 
 def run_blocks_with(text, needle):
-    """The lines of every `run:` block (a `run: |` or `run: >` literal) that contains needle."""
+    """The lines of every `run:` value that contains needle: a block scalar (`|`, `>`, with a chomping or indent mark or a comment after it),
+    or an inline value with its continuation lines. A block ends at the first line indented no deeper than the `run` key."""
     ls, out = text.split("\n"), []
     for n, l in enumerate(ls):
-        m = re.match(r"(\s*)(?:-\s+)?run:\s*[|>][-+]?\s*$", l)
-        if m:
-            base = len(l) - len(l.lstrip()) if not l.lstrip().startswith("- ") else len(l) - len(l.lstrip()) + 2
-            blk = []
-            for x in ls[n + 1:]:
-                if x.strip() and len(x) - len(x.lstrip()) <= base:
-                    break
-                blk.append(x)
-            if any(needle in x for x in blk):
-                out.append(blk)
+        m = re.match(r"(\s*(?:-\s+)?)run:(.*)$", l)
+        if not m:
+            continue
+        key_col = len(m.group(1))
+        rest = m.group(2)
+        blk = [] if re.match(r"\s*[|>][-+0-9]*\s*(#.*)?$", rest) else [rest]
+        for x in ls[n + 1:]:
+            if x.strip() and len(x) - len(x.lstrip()) <= key_col:
+                break
+            blk.append(x)
+        if any(needle in x for x in blk):
+            out.append(blk)
     return out
 
 
 def shell_bad_lines(text, needle):
-    """Lines holding a ${{ }} expression in any run: block that holds needle (the whole block, before and after the call)."""
+    """Lines holding a ${{ }} expression in any run: value that holds needle (the whole value, before and after the call)."""
     return [x for blk in run_blocks_with(text, needle) for x in blk if "${{" in x]
 
 
 def has_trigger(text, name):
-    return re.search(r"^\s*%s:" % re.escape(name), text, re.MULTILINE) is not None
+    """Whether a workflow triggers on `name`, in any of the YAML spellings: a key, a list item, or an inline `on:` value."""
+    return re.search(r"^\s*%s\s*:|^\s*-\s*%s\s*$|^on\s*:.*\b%s\b" % ((re.escape(name),) * 3), text, re.MULTILINE) is not None
 
 
-def branches_ok(line):
-    """A pull_request trigger covers dev when it has no branches filter, or one that names dev."""
-    return line is not None and (line == "" or re.search(r"\bdev\b", line) is not None)
+def branches_ok(filt):
+    """A pull_request trigger covers dev when it has no filter, or a `branches:` filter that names dev as a whole word."""
+    return filt is not None and (filt == "" or (not filt.startswith("!filter") and re.search(r"(?<![\w!-])dev(?![\w-])", filt) is not None))
 
 
 def selftest():
@@ -418,7 +468,7 @@ def selftest():
     here = Path(__file__).resolve().parent.parent / ".github" / "workflows"
     # The cells below name only what every repository that copies this file has: fixed-in-dev.yml (itself copied unchanged), and whichever
     # workflow runs `release_issues.py check` (each repository writes its own; here pr-checks.yml, in engram a step of its own pr-checks.yml).
-    allwf = sorted(here.glob("*.yml")) if here.is_dir() else []
+    allwf = sorted(list(here.glob("*.yml")) + list(here.glob("*.yaml"))) if here.is_dir() else []
     checkers = [(w, t) for w in allwf for t in [w.read_text(encoding="utf-8")] if "release_issues.py check" in t]
     for text, want in [("on:\n  pull_request:\n    types: [opened]\n  merge_group:\n", ""), ("on:\n  pull_request:\n    branches: [dev]\n", "    branches: [dev]"), ("on:\n  push:\n", None),
                        ("on:\n  pull_request:\n    types: [opened]\n    branches: [main]\njobs:\n", "    branches: [main]"), ("on:\n  merge_group:\n  pull_request:\n    branches: [dev, main]\n", "    branches: [dev, main]")]:
@@ -428,6 +478,8 @@ def selftest():
     case("RI-WORKFLOWS some workflow runs `release_issues.py check` for pull requests, with no branches filter or one that holds dev, and names this script",
          bool(checkers) and all(branches_ok(pr_branches(t)) and "tools/release_issues.py" in t and (here.parent.parent / "tools" / "release_issues.py").is_file()
                                 for w, t in checkers), [(w.name, pr_branches(t)) for w, t in checkers])
+    unseen = [w.name for w, t in checkers if not run_blocks_with(t, "release_issues.py check")]
+    case("RI-WORKFLOWS the call `release_issues.py check` sits inside a run: value the scan can read (else the cell below would pass without looking)", bool(checkers) and not unseen, unseen)
     shell_bad = [x for w, t in checkers for x in shell_bad_lines(t, "release_issues.py check")]
     case("RI-WORKFLOWS the whole run: block that runs `release_issues.py check` holds no ${{ }} expression (before or after the call)", bool(checkers) and not shell_bad, shell_bad)
     case("RI-WORKFLOWS the workflow that runs `release_issues.py check` has no pull_request_target trigger (it would run with the base's secrets on a fork's text)", bool(checkers) and all(not has_trigger(t, "pull_request_target") for w, t in checkers), [w.name for w, t in checkers])
@@ -435,6 +487,26 @@ def selftest():
     sample = "jobs:\n  j:\n    steps:\n      - run: |\n          a ${{ x }}\n          python3 tools/release_issues.py check\n          b ${{ y }}\n      - run: |\n          c ${{ z }}\n"
     case("RI-WORKFLOWS shell_bad_lines reports a ${{ }} before AND after the call, and none from another block", [x.strip() for x in shell_bad_lines(sample, "release_issues.py check")] == ["a ${{ x }}", "b ${{ y }}"], shell_bad_lines(sample, "release_issues.py check"))
     case("RI-WORKFLOWS has_trigger sees pull_request_target and not a word that merely contains it", has_trigger("on:\n  pull_request_target:\n", "pull_request_target") and not has_trigger("on:\n  pull_request:\n", "pull_request_target") and not has_trigger("x: pull_request_target:", "pull_request_target"))
+    for name, wf in [("a single-line run:", "steps:\n  - run: python3 tools/release_issues.py check --title \"${{ github.event.pull_request.title }}\"\n"),
+                     ("a double-quoted run:", "steps:\n  - run: \"python3 tools/release_issues.py check ${{ x }}\"\n"),
+                     ("a run: | with a comment after the bar", "steps:\n  - run: | # go\n      python3 tools/release_issues.py check ${{ x }}\n"),
+                     ("a run: |2 block", "steps:\n  - run: |2\n      python3 tools/release_issues.py check ${{ x }}\n"),
+                     ("a plain multi-line run:", "steps:\n  - run: python3 tools/release_issues.py check\n      ${{ x }}\n")]:
+        case("RI-WORKFLOWS shell_bad_lines sees a ${{ }} in %s" % name, len(shell_bad_lines(wf, "release_issues.py check")) == 1, shell_bad_lines(wf, "release_issues.py check"))
+    case("RI-WORKFLOWS a call in a comment or a name, not in a run: value, is found in no block (the real-file cell refuses that)", run_blocks_with("steps:\n  # python3 tools/release_issues.py check\n  - name: release_issues.py check\n    run: echo hi\n", "release_issues.py check") == [])
+    case("RI-WORKFLOWS a run: block ends at its sibling key, wide dash or narrow: an env: expression after it is not a shell line",
+         shell_bad_lines("steps:\n  - run: |\n      python3 tools/release_issues.py check\n    env:\n      A: ${{ y }}\n", "release_issues.py check") == [] and shell_bad_lines("steps:\n  -   run: |\n        python3 tools/release_issues.py check\n      env:\n        A: ${{ y }}\n", "release_issues.py check") == [])
+    for text, ok in [("on:\n  pull_request:\n    branches-ignore: [dev]\n", False), ("on:\n  pull_request:\n    branches:\n      - dev\n      - main\n", True), ("on:\n  pull_request:\n    branches: [dev-x]\n", False),
+                     ("on:\n  pull_request:\n    branches: ['!dev']\n", False), ("on:\n  pull_request:\n    paths: ['src/**']\n", False), ("on: pull_request\n", True), ("on: [push]\n", False),
+                     ("on:\n  pull_request:\n    types: [opened]\n", True), ("on:\n  pull_request:\n    branches: [main]\n", False)]:
+        case("RI-WORKFLOWS branches_ok(pr_branches(%r)) is %s" % (text, ok), branches_ok(pr_branches(text)) is ok, pr_branches(text))
+    for text, want in [("on: [pull_request_target]\n", True), ("on: pull_request_target\n", True), ("on:\n  - pull_request_target\n", True), ("on:\n  pull_request_target:\n", True), ("on:\n  pull_request:\n", False)]:
+        case("RI-WORKFLOWS has_trigger(%r, pull_request_target) is %s" % (text, want), has_trigger(text, "pull_request_target") is want)
+    case("RI-CODE a stray backtick cannot hide a keyword in a LATER paragraph (a span never crosses a blank line)", len(check("", "the ` char is odd\n\nFixes #4\n\nrun `make` now", [])) == 1, check("", "the ` char is odd\n\nFixes #4\n\nrun `make` now", []))
+    case("RI-CODE a span is replaced by a space, so the words around it stay apart", without_code("x`y`z").split() == ["x", "z"], without_code("x`y`z"))
+    t0 = __import__("time").time(); without_code("```x\n" * 13000); without_code("~~~ w\n" * 13000); slow = __import__("time").time() - t0
+    case("RI-CODE fence stripping is linear too: 13,000 fence-opener lines with no closer take under a second", slow < 1.0, slow)
+    case("RI-CODE fences: a closed fence is cut with its content; an unclosed opener is not a fence", without_code("a\n```\nFixes #1\n```\nb\n~~~\nFixes #2\n").split() == ["a", "b", "~~~", "Fixes", "#2"], without_code("a\n```\nFixes #1\n```\nb\n~~~\nFixes #2\n"))
     case("RI-WORKFLOWS run_blocks_with returns the whole block that holds the call and no other", len(blocks) == 1 and [x.strip() for x in blocks[0]] == ["a ${{ x }}", "python3 tools/release_issues.py check", "b ${{ y }}"], blocks)
     wf1 = here / "fixed-in-dev.yml"
     text = wf1.read_text(encoding="utf-8") if wf1.is_file() else ""
