@@ -101,6 +101,21 @@ def test_a_real_probe_returns_this_interpreters_python_and_sqlite(tool):
     assert got == {"python": sys.version.split()[0], "sqlite": tool.sqlite3.sqlite_version}
 
 
+@pytest.mark.parametrize("plant,why", [
+    ("sqlite3.py", "raise ImportError('planted: no sqlite3 here')\n"),   # the probe child exits non-zero
+    ("sitecustomize.py", "print('extra')\n"),                            # the probe child prints three words
+])
+def test_a_probe_child_that_fails_or_prints_garbage_refuses(tool, tmp_path, plant, why):
+    """A probe that cannot report is not a matching build. Mutation: drop the `returncode != 0 or len(parts) != 2`
+    check (the bad output is parsed, or an IndexError escapes instead of WrongBuild) -> red."""
+    d = tmp_path / "plant"
+    d.mkdir()
+    (d / plant).write_text(why)
+    env = dict(os.environ, PYTHONPATH=str(d))
+    with pytest.raises(tool.WrongBuild, match="probe child failed"):
+        tool.probe_child_build(env)
+
+
 def test_the_build_check_reports_hook_child_and_owner_child_on_a_matching_host(tool, tmp_path):
     """C2. Mutation: leave `hook_child` or `owner_child` out of the block it returns."""
     rig = _rig(tool, tmp_path)
