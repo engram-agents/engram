@@ -1,0 +1,50 @@
+name: fixed-in-dev
+
+# When a PR merges into dev, each issue it names with `Addresses at release: #N` gets the label `fixed-in-dev`, so an open issue does
+# not read as unworked until the release PR closes it (amendment A3, section 1). Nobody has to remember. The PR body reaches the
+# script through an env: entry and a file, never through the shell line.
+# Same-repository branches only: a pull request from a fork gets a read-only token whatever `permissions:` says, so it would not label
+# (the step then fails loudly; label by hand). It checks out the tip of dev, where the script is, and runs no code from the pull request.
+
+on:
+  pull_request:
+    branches: [dev]
+    types: [closed]
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  label:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          check-latest: true
+      - name: label the named issues
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -o pipefail
+          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/body.txt"
+          gh label create fixed-in-dev --repo "$REPO" --description "fixed on dev, closes at the release" --color 0E8A16 --force
+          python3 tools/release_issues.py trailer --body-file "$RUNNER_TEMP/body.txt" > "$RUNNER_TEMP/issues.txt"
+          failed=0
+          while read -r ref; do
+            case "$ref" in
+              */*#*) repo="${ref%%#*}"; num="${ref##*#}" ;;
+              *) repo="$REPO"; num="${ref#\#}" ;;
+            esac
+            if [ "$(printf %s "$repo" | tr A-Z a-z)" != "$(printf %s "$REPO" | tr A-Z a-z)" ]; then echo "::notice::$ref is in another repository; not labelled here"; continue; fi
+            gh issue edit "$num" --repo "$repo" --add-label fixed-in-dev < /dev/null || { echo "::error::could not label $ref"; failed=1; }
+          done < "$RUNNER_TEMP/issues.txt"
+          exit "$failed"
