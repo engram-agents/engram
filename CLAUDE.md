@@ -1038,7 +1038,8 @@ PR named. Discipline, not a mechanical gate.
 **Why no keyword may reach `dev` at all.** `main` moves by fast-forward, so every
 commit message on `dev` arrives on the default branch at the release, and GitHub
 fires on a closing keyword in a commit message there, outside the release PR's
-list (measured 2026-12-02 on a throwaway repository; `docs/internal/PR-ISSUE-CLOSURE.md`).
+list (measured 2026-12-02 on a throwaway repository without this repository's
+branch rules, not yet on a real release; `docs/internal/PR-ISSUE-CLOSURE.md`).
 
 **Where GitHub fires and where it does not** (measured; same document):
 
@@ -1056,8 +1057,9 @@ Negation and brackets are invisible to the parser: "does NOT close #M" and
 **The check.** `pr-checks` step `closing-keyword` fails a PR into `dev` whose
 body (code spans and fences removed), title or commit messages (both as written)
 hold a closing keyword followed by an issue number. A commit message that trips
-it is reworded by a rebase before the PR is reviewed. Run it locally before
-pushing:
+it is reworded by a rebase before the PR is reviewed. The step does not run on a
+PR whose base is the default branch: that is the release PR, whose body must
+carry the closing lines. Run it locally before pushing:
 
 ```
 python3 tools/release_issues.py check --title="<title>" --body-file <body.txt> --commits-file <commits.txt>

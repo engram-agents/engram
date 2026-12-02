@@ -579,8 +579,10 @@ seat can run it and any other seat can check that it ran.
     used and that it still held at the press** (items 4 and 8), **which suite ran and
     on which platform** (Aleph), the counts read from the saved output, the mutation and its
     red set, any fairy-cap note, any load flake that rule 4 of *Merge-seat test rules*
-    cleared (its issue and controls), and the read-back of every closed issue (the
-    post-merge completeness read of CLAUDE.md § PR — issue closure). The commander
+    cleared (its issue and controls), and the read-back of the `fixed-in-dev` label
+    on each issue the PR names with `Addresses at release:` (a press into `dev`
+    closes nothing since 2026-12-01; the completeness read of closed issues is the
+    release seat's, after the release: CLAUDE.md § PR — issue closure). The commander
     samples merge records at day-end; a record missing an item is the finding,
     whatever the merge's outcome.
 

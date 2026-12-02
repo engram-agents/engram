@@ -53,6 +53,9 @@ A release has three parts, in this order:
   merge. The release pull request's body carries
   `## Issues closed by this release`, written by
   `python3 tools/release_issues.py collect <previous release tag> <candidate commit> --repo <owner>/<repo>`.
+  The `closing-keyword` step of `pr-checks` does not run on a pull request into
+  the default branch, so these closing lines do not fail the release pull
+  request's check.
   The script prints a second list, the closing keywords found in commit
   messages of the range; the release seat reconciles it before step 7 (each
   entry is in the first list, or its issue is named in the release record as
