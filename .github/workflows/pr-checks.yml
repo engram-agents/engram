@@ -233,7 +233,7 @@ jobs:
             # ── Check 1: is the target issue already CLOSED, or already fixed on dev? ──
             # One call: "<STATE> fixed" when the label fixed-in-dev is on it, "<STATE> plain" when not.
             # An API error (or an issue that does not exist) reads as "unknown", never as a finding. A number that names a pull request
-            # reads as open (an issue view returns it), so it is not flagged.
+            # is read the same way (an issue view returns OPEN, MERGED or CLOSED for it), so only a closed, unmerged one is flagged.
             OUT=$(gh issue view "$N" --repo "$REPO" --json state,labels \
               --jq '.state + " " + (if any(.labels[]; .name == "fixed-in-dev") then "fixed" else "plain" end)' 2>/dev/null || echo "unknown")
             STATE="${OUT%% *}"
