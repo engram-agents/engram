@@ -32,5 +32,8 @@ Thank you for helping. This page is short on purpose.
 
 - A pull request needs one approval and a passing `pr-checks`.
 - A maintainer merges it. Squash merges use the pull request title.
-- If your pull request closes an issue and the issue stays open after the
-  merge, the maintainer closes it by hand.
+- Issues close when the fix is released. If your pull request finishes an
+  issue, put the line `Addresses at release: #N` in its description and use no
+  closing word (`closes`, `fixes`, `resolves`) before an issue number, in the
+  description, the title or a commit message. The issue is labelled
+  `fixed-in-dev` at the merge and closed by the next release.

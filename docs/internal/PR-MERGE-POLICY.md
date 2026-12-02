@@ -145,6 +145,16 @@ it changes who merges an item on that list once Lei has read its design.
 
 ### Closing issues (same ruling)
 
+**Since 2026-12-01 an issue closes at the release, not at the merge into `dev`**
+(project owner's decision, #4988; `CLAUDE.md` § "PR — issue closure"). After a
+press into `dev` the merge seat does **not** close the issue: the
+`fixed-in-dev` workflow labels each issue the PR names with
+`Addresses at release: #N`, and the release closes it. The merge seat reads
+back that the label landed, and adds it by hand with a comment naming the PR if
+the workflow did not. The paragraphs below still govern every close that no
+release performs: an issue whose ask was met earlier, a duplicate, a self-filed
+issue, a question.
+
 **An issue may be closed when code evidence is attached.** The closing comment
 names the evidence: the merged PR or commit SHA, and the code or test that
 shows the issue's problem is gone. "I believe this is fixed" is not evidence.
@@ -561,7 +571,7 @@ seat can run it and any other seat can check that it ran.
    and merge-commit rules above are engram's rules for releases; they
    do not apply there. Both of those repos set `squash_merge_commit_message` to
    `COMMIT_MESSAGES`, so the branch's commit messages ride into the squash and the
-   close-keyword read covers them (CLAUDE.md § PR — issue closure, check 3).
+   closing-keyword check reads them (CLAUDE.md § PR — issue closure).
 9. **On umwelt, merge does not promote** (Ariadne): prod promotion stays a separate,
    tested-first step by the deploy seat.
 10. **The merge record, posted on the PR as the merge comment, names:** the merge

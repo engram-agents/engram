@@ -47,9 +47,16 @@ A release has three parts, in this order:
 - Since v0.5.7 there is no freeze of `dev` (maintainer's ruling, 2026-11-13).
   The candidate lives on its own branch `release/X.Y.Z`, so `dev` keeps taking
   pull requests while the candidate is gated and soaked.
-- Because `main` is the default branch, a pull request into `dev` does not
-  close its issue by itself. Whoever merges closes the issue by hand, naming the
-  pull request and the merge commit.
+- Issues close at the release (project owner's decision, 2026-12-01). A pull
+  request into `dev` carries no closing keyword; it names its issue with
+  `Addresses at release: #N`, and the issue is labelled `fixed-in-dev` at the
+  merge. The release pull request's body carries
+  `## Issues closed by this release`, written by
+  `python3 tools/release_issues.py collect <previous release tag> <candidate commit> --repo <owner>/<repo>`.
+  The script prints a second list, the closing keywords found in commit
+  messages of the range; the release seat reconciles it before step 7 (each
+  entry is in the first list, or its issue is named in the release record as
+  closing outside the list).
 
 ## Part 1: the candidate
 
@@ -620,6 +627,14 @@ or recalled.
 
 ## After the release
 
+- List the issues that closed when `main` moved and read each one: is its ask
+  fully met by what shipped? Reopen any that is not, naming the missing part.
+  List the issues still open with the label `fixed-in-dev`: each one is either
+  fixed after the candidate was cut (it waits for the next release) or was
+  missed by the list (close it by hand, naming the release and the pull
+  request). Write both lists into the release record. Until one real release
+  has been read this way, also record the result in
+  `docs/internal/PR-ISSUE-CLOSURE.md`.
 - Record the release in your own memory with the tag object, the release
   commit and the time `main` moved as evidence.
 - `main` sits at the release tag until the next release. Development continues
