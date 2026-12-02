@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""Issues close at the release, not at the merge into dev (amendment A3, section 1). One file; each repository copies it unchanged.
+
+A PR into `dev` carries no GitHub closing keyword (close/fix/resolve and their forms, followed by an issue number) in its body, its title or
+any of its commit messages. It names what it fixes with a trailer line that holds no closing word: `Addresses at release: #N` (several
+numbers, or `OWNER/REPO#N`, may follow on the same line). The release PR then carries the closing lines, which this script collects.
+
+    release_issues.py collect PREV_TAG DEV_COMMIT [--repo OWNER/REPO] [--bodies FILE.json]
+    release_issues.py check [--title TEXT] [--body-file F] [--commits-file F]
+    release_issues.py trailer --body-file F
+    release_issues.py --selftest
+
+collect   Lists the PRs merged into dev between the two (read from the `(#N)` suffix of each squash commit's first line in
+          PREV_TAG..DEV_COMMIT), reads each PR's body for its `Addresses at release:` lines, and prints two sections:
+          `## Issues closed by this release` (one `Closes #N.` line per issue, with the PRs that fixed it) and, beneath it,
+          `## Closing keywords in commit messages (reconcile before merging)`: every closing keyword with an issue number found in a
+          commit message of the range, each marked as in the first list or NOT in it. The release seat reconciles that second list before
+          the release PR merges: each entry is either in the first list or removed. PR bodies come from `gh api` (needs --repo and a
+          signed-in gh) or, with --bodies, from a JSON file {"<number>": {"title": "...", "body": "..."}}; a PR number missing from that
+          file is an error, never skipped.
+check     Exit 1, one line per finding, when the title, the body or a commit message carries a closing keyword followed by an issue number.
+          The body is read without its code spans and fenced blocks: GitHub fires nothing there. The title and every commit message are read
+          as written: they become commit messages (a squash takes the title; a merge commit carries it), and GitHub fires on a keyword
+          inside backticks in a commit message. (Measured 2026-12-02 on a private throwaway repository, one merge commit: a body span and a
+          body fence did not close their issue; a commit message span and a title span, through the merge commit's message, did.) Commit messages come
+          one per record, records separated by a line of `----`.
+trailer   Prints the issue numbers a PR body names with `Addresses at release:`, one per line, in order, each once.
+
+Exit status: 0 ok; 1 `check` found a closing keyword; 2 usage error or something could not be read; 4 --selftest failed.
+
+CONTRACT (cases, prefix RI-; --selftest plants a small git repository with two tags and runs them)
+ RI-COLLECT   Three PRs between the tags, one naming two issues, one naming none, one repeating an issue another names: each issue is printed
+              once as `Closes #N. (fixed by #A, #B)`, PRs in the order merged.
+ RI-BEFORE    A PR merged before the previous tag is not listed.
+ RI-SECOND    A commit message in the range with a closing keyword and a number is in the second list, marked `in the list above` or `NOT in the list above`.
+ RI-TRAILER   The trailer is read case-insensitively, on any line, several numbers and `OWNER/REPO#N` allowed; `Addresses #5`, `Fixes #5`
+              and `Addresses at release: none` name nothing.
+ RI-KEYWORD   Each of close, closes, closed, fix, fixes, fixed, resolve, resolves, resolved, in any letter case, with an optional colon, followed by
+              `#N`, `OWNER/REPO#N` or an issue URL, is found; `disclose #5`, `closes the loop`, `Addresses at release: #5` are not.
+ RI-CODE      A keyword inside an inline code span or a fenced block of a body is not read; in a title or a commit message it is, backticks or not. Stripping is linear (a 65,000-character run of backticks takes no time).
+ RI-MISSING   A PR number absent from --bodies is an error (exit 2) that names it.
+ RI-CHECK     `check` exits 0 on a clean PR and 1, naming where (title, body, commit N), on a dirty one.
+ RI-LABEL     The label step of fixed-in-dev.yml, run with a stub `gh`: labels the named issues of this repository (any letter case of the repository), notices another repository's,
+              goes red when one issue cannot be labelled while the others are still tried, passes on no trailer or a fenced example.
+ RI-EMPTY     A range with no commit is an error (exit 2), not an empty list; a commit with no `(#N)` is counted and named; a PR number two commits carry is listed once.
+ RI-WORKFLOWS fixed-in-dev.yml (copied unchanged by every repository) exists, runs only for merged pull requests into dev, checks out base.ref, names this script, and
+              puts a `${{ }}` expression only as the whole value of a YAML key. Whatever workflow runs `release_issues.py check` (each repository writes its own)
+              runs for pull requests into dev and holds no `${{ }}` expression in the shell lines of its run block, up to the call.
+"""
+
+import sys
+if sys.version_info[:2] < (3, 12):
+    raise SystemExit("release_issues.py: needs Python 3.12 or newer (tested with 3.12); this is %d.%d.%d at %s" % (sys.version_info[0], sys.version_info[1], sys.version_info[2], sys.executable))
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+REF = r"(?:https://github\.com/[\w.-]+/[\w.-]+/issues/\d+|(?:[\w.-]+/[\w.-]+)?#\d+)"
+KEYWORD = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b(?::[ \t]*|[ \t]+)(" + REF + ")", re.IGNORECASE)
+TRAILER = re.compile(r"^[ \t]*Addresses at release:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
+class Unreadable(Exception):
+    """Something could not be read or run: one line on stderr and exit status 2, never a pass and never a finding."""
+
+
+ISSUE = re.compile(r"(?<![\w./-])(?:[\w.-]+/[\w.-]+)?#\d+")
+SQUASH = re.compile(r"\(#(\d+)\)\s*$")
+FENCE = re.compile(r"^(`{3,}+|~{3,}+).*?^\1[ \t]*$", re.MULTILINE | re.DOTALL)
+
+
+def without_code(text):
+    """text with fenced blocks and inline code spans cut out. Linear: a backtick run is closed by the next run of the same length (CommonMark),
+    found through a table built from the right, so no input makes it backtrack."""
+    text = FENCE.sub(" ", text or "")
+    runs = [(m.start(), m.end()) for m in re.finditer(r"`+", text)]
+    nxt, seen = [None] * len(runs), {}
+    for i in range(len(runs) - 1, -1, -1):
+        nxt[i] = seen.get(runs[i][1] - runs[i][0])
+        seen[runs[i][1] - runs[i][0]] = i
+    out, pos, i = [], 0, 0
+    while i < len(runs):
+        j = nxt[i]
+        if j is None:
+            i += 1
+        else:
+            out.append(text[pos:runs[i][0]]); out.append(" "); pos = runs[j][1]; i = j + 1
+    return "".join(out) + text[pos:]
+
+
+def without_fences(text):
+    """A fenced block is an example, not a trailer. (Only the trailer reads this; `check` reads text as written: GitHub is not known to skip code.)"""
+    return FENCE.sub(" ", text or "")
+
+
+def keywords(text):
+    """The closing references in text, as written, in order."""
+    return [m.group(0).strip() for m in KEYWORD.finditer(text or "")]
+
+
+def trailer_issues(body):
+    seen = []
+    for m in TRAILER.finditer(without_fences(body)):
+        for ref in ISSUE.findall(m.group(1)):
+            if ref not in seen:
+                seen.append(ref)
+    return seen
+
+
+def norm(ref, repo=None):
+    """A reference as `owner/repo#N`, or `#N` when it names --repo (letter case ignored); a bare `#N` stays `#N`."""
+    u = re.search(r"github\.com/([\w.-]+/[\w.-]+)/issues/(\d+)", ref)
+    if u:
+        ref = "%s#%s" % (u.group(1), u.group(2))
+    if repo and ref.lower().startswith(repo.lower() + "#"):
+        ref = ref[len(repo):]
+    return ref
+
+
+def git(*args, cwd=None):
+    try:
+        p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    except OSError as e:
+        raise Unreadable("release_issues.py: cannot run git: %s" % e)
+    if p.returncode:
+        raise Unreadable("release_issues.py: git %s failed: %s" % (" ".join(args), p.stderr.strip()))
+    return p.stdout
+
+
+def commits_between(prev, dev, cwd=None):
+    """(sha, first line, whole message) of each commit of prev..dev, oldest first; one git call per commit, so no message can break the parsing."""
+    shas = git("rev-list", "--reverse", "%s..%s" % (prev, dev), cwd=cwd).split()
+    if not shas:
+        raise Unreadable("release_issues.py: %s..%s holds no commit (PREV must be an ancestor of DEV, in that order)" % (prev, dev))
+    return [(sha, git("log", "-1", "--format=%s", sha, cwd=cwd).rstrip("\n"), git("log", "-1", "--format=%B", sha, cwd=cwd)) for sha in shas]
+
+
+def fetch_pr(number, repo, bodies):
+    if bodies is not None:
+        if str(number) not in bodies:
+            raise Unreadable("release_issues.py: PR #%s is not in the --bodies file" % number)
+        pr = bodies[str(number)]
+        if not isinstance(pr, dict) or not isinstance(pr.get("body") or "", str):
+            raise Unreadable("release_issues.py: PR #%s in the --bodies file is not {\"body\": text}" % number)
+        return pr
+    if not repo:
+        raise Unreadable("release_issues.py: collecting needs --repo OWNER/REPO (or --bodies FILE)")
+    try:
+        p = subprocess.run(["gh", "api", "repos/%s/pulls/%s" % (repo, number)], capture_output=True, text=True)
+    except OSError as e:
+        raise Unreadable("release_issues.py: cannot run gh: %s" % e)
+    if p.returncode:
+        raise Unreadable("release_issues.py: could not read PR #%s of %s: %s" % (number, repo, p.stderr.strip()))
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        raise Unreadable("release_issues.py: the reply for PR #%s of %s is not JSON" % (number, repo))
+
+
+def collect(prev, dev, repo=None, bodies=None, cwd=None):
+    commits = commits_between(prev, dev, cwd)
+    fixed = {}          # issue -> [PR numbers]
+    prs, bare = [], []
+    for sha, subject, message in commits:
+        m = SQUASH.search(subject)
+        if not m:
+            bare.append(sha[:8])
+        elif int(m.group(1)) not in prs:
+            prs.append(int(m.group(1)))
+    for n in prs:
+        for ref in (norm(r, repo) for r in trailer_issues(fetch_pr(n, repo, bodies).get("body") or "")):
+            fixed.setdefault(ref, []).append(n)      # trailer_issues names each issue once per body, so a PR is listed once per issue
+    lines = ["## Issues closed by this release", ""]
+    for ref, by in fixed.items():
+        lines.append("Closes %s. (fixed by %s)" % (ref, ", ".join("#%d" % n for n in by)))
+    if not fixed:
+        lines.append("(none: no PR in this range names an issue with `Addresses at release:`)")
+    lines += ["", "%d PRs in %s..%s, %d name at least one issue." % (len(prs), prev, dev, len({n for by in fixed.values() for n in by}))]
+    if bare:
+        lines.append("%d commits in the range carry no `(#N)` and were not read for a PR: %s." % (len(bare), " ".join(bare)))
+    lines += ["", "## Closing keywords in commit messages (reconcile before merging)", "",
+              "(Do not paste this list into the release PR's body: it holds closing keywords. Reconcile it, then put what is left in a comment.)", ""]
+    found = False
+    for sha, subject, message in commits:
+        for kw in keywords(message):
+            found = True
+            u = re.search(r"https://github\.com/\S+/issues/\d+", kw)
+            ref = norm(u.group(0) if u else (ISSUE.search(kw).group(0) if ISSUE.search(kw) else kw), repo)
+            lines.append("- %s \"%s\": `%s` (%s)" % (sha[:8], subject, kw, "in the list above" if ref in fixed else "NOT in the list above"))
+    if not found:
+        lines.append("(none)")
+    return "\n".join(lines) + "\n"
+
+
+def check(title, body, commits):
+    findings = []
+    for where, text, code_ok in [("title", title, False), ("body", body, True)] + [("commit %d" % (i + 1), c, False) for i, c in enumerate(commits)]:
+        for kw in keywords(without_code(text) if code_ok else text):
+            findings.append("%s: closing keyword `%s`: a PR into dev names its issue with `Addresses at release: #N`" % (where, kw))
+    return findings
+
+
+def read(path):
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except (OSError, ValueError) as e:
+        raise Unreadable("release_issues.py: cannot read %s: %s" % (path, e))
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="release_issues.py", description=__doc__.split("\n")[0])
+    ap.add_argument("--selftest", action="store_true")
+    sub = ap.add_subparsers(dest="cmd")
+    c = sub.add_parser("collect"); c.add_argument("prev"); c.add_argument("dev"); c.add_argument("--repo"); c.add_argument("--bodies")
+    k = sub.add_parser("check"); k.add_argument("--title", default=""); k.add_argument("--body-file"); k.add_argument("--commits-file")
+    t = sub.add_parser("trailer"); t.add_argument("--body-file", required=True)
+    a = ap.parse_args(argv)
+    if a.selftest:
+        return selftest()
+    try:
+        return run(a, ap)
+    except Unreadable as e:
+        print(e, file=sys.stderr)
+        return 2
+
+
+def run(a, ap):
+    if a.cmd == "collect":
+        try:
+            bodies = json.loads(read(a.bodies)) if a.bodies else None
+        except ValueError as e:
+            raise Unreadable("release_issues.py: %s is not JSON: %s" % (a.bodies, e))
+        sys.stdout.write(collect(a.prev, a.dev, a.repo, bodies))
+        return 0
+    if a.cmd == "check":
+        body = read(a.body_file) if a.body_file else ""
+        commits = [x.strip("\n") for x in re.split(r"^----$", read(a.commits_file), flags=re.MULTILINE)] if a.commits_file else []
+        found = check(a.title, body, commits)
+        for f in found:
+            print(f)
+        return 1 if found else 0
+    if a.cmd == "trailer":
+        for ref in trailer_issues(read(a.body_file)):
+            print(ref)
+        return 0
+    ap.print_usage(sys.stderr)
+    return 2
+
+
+# ---------------------------------------------------------------------------------------------------------------- self-test
+
+def pr_branches(t):
+    """The `branches:` line of a workflow's pull_request trigger: None when the trigger is absent, "" when it has no branches filter."""
+    ls = t.split("\n")
+    for n, l in enumerate(ls):
+        m = re.match(r"(\s*)pull_request:\s*$", l)
+        if m:
+            for x in ls[n + 1:]:
+                if x.strip() and len(x) - len(x.lstrip()) <= len(m.group(1)):
+                    break
+                if re.match(r"\s+branches:", x):
+                    return x
+            return ""
+    return None
+
+
+def branches_ok(line):
+    """A pull_request trigger covers dev when it has no branches filter, or one that names dev."""
+    return line is not None and (line == "" or re.search(r"\bdev\b", line) is not None)
+
+
+def selftest():
+    failed = []
+
+    def case(name, ok, detail=""):
+        print(("PASS " if ok else "FAIL ") + name + ("" if ok else "  " + str(detail)[:300]))
+        if not ok:
+            failed.append(name)
+
+    with tempfile.TemporaryDirectory(prefix="release-issues-") as d:
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.org", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.org"}
+
+        def run(*args):
+            subprocess.run(["git", *args], cwd=d, env=env, check=True, capture_output=True)
+
+        def commit(subject, body=""):
+            Path(d, "f.txt").write_text(subject + str(os.urandom(4)))
+            run("add", "f.txt")
+            run("commit", "-m", subject + ("\n\n" + body if body else ""))
+
+        run("init", "-q", "-b", "dev")
+        commit("old change (#9)")                       # before the previous tag
+        run("tag", "v0.1.0")
+        commit("first (#11)")
+        commit("second (#12)", "closes #7")             # a keyword in a commit message that no trailer lists
+        commit("third (#13)", "Fixes #5")               # a keyword for an issue the trailer lists
+        commit("unnumbered direct commit")
+        run("tag", "v0.2.0")
+        bodies = {"9": {"title": "old", "body": "Addresses at release: #1"},
+                  "11": {"title": "first", "body": "What.\n\nAddresses at release: #5, #6\n"},
+                  "12": {"title": "second", "body": "No issue here."},
+                  "13": {"title": "third", "body": "addresses at release: #5 and org/repo#8"}}
+        out = collect("v0.1.0", "v0.2.0", bodies=bodies, cwd=d)
+        lines = out.splitlines()
+        case("RI-COLLECT three PRs, one naming two issues, one none, one repeating #5: each issue once, PRs in merge order",
+             lines[:6] == ["## Issues closed by this release", "", "Closes #5. (fixed by #11, #13)", "Closes #6. (fixed by #11)", "Closes org/repo#8. (fixed by #13)", ""], lines[:6])
+        case("RI-COLLECT the count line says 3 PRs and 2 that name an issue", "3 PRs in v0.1.0..v0.2.0, 2 name at least one issue." in out, out)
+        case("RI-BEFORE a PR merged before the previous tag (#9, naming #1) is not listed", "#1." not in out and "#9" not in out.split("## Closing")[0], out)
+        sec = out.split("## Closing keywords in commit messages (reconcile before merging)")[1]
+        case("RI-SECOND `closes #7` is in the second list and NOT in the list above; `Fixes #5` is in the list above",
+             re.search(r"second \(#12\)\": `closes #7` \(NOT in the list above\)", sec) is not None and re.search(r"third \(#13\)\": `Fixes #5` \(in the list above\)", sec) is not None, sec)
+        try:
+            collect("v0.1.0", "v0.2.0", bodies={"11": bodies["11"], "12": bodies["12"]}, cwd=d); gone = None
+        except Unreadable as e:
+            gone = str(e)
+        case("RI-MISSING a PR number absent from the bodies file is an error that names it", gone is not None and "#13" in gone, gone)
+    for body, want in [("Addresses at release: #5, #6", ["#5", "#6"]), ("x\nADDRESSES AT RELEASE: #5\ny\naddresses at release: #5 #7", ["#5", "#7"]),
+                       ("Addresses at release: org/repo#5", ["org/repo#5"]), ("Addresses #5", []), ("Fixes #5", []), ("Addresses at release: none", []),
+                       ("`Addresses at release: #5`", []), ("", []), ("an example:\n```\nAddresses at release: #5\n```\n", [])]:
+        case("RI-TRAILER %r names %s" % (body, want), trailer_issues(body) == want, trailer_issues(body))
+    for text in ["close #1", "Closes #1", "CLOSED #1", "fix #1", "Fixes: #1", "fixed #1", "resolve #1", "Resolves #1", "resolved  #1", "Closes org/repo#12", "fixes https://github.com/o/r/issues/3", "see below. Fixes #4"]:
+        case("RI-KEYWORD %r is a closing keyword" % text, len(keywords(text)) == 1, keywords(text))
+    for text in ["disclose #5", "closes the loop", "Addresses at release: #5", "closed", "fixes", "prefix #5", "resolves it, #5"]:
+        case("RI-KEYWORD %r is not" % text, keywords(text) == [], keywords(text))
+    case("RI-CODE a keyword in an inline code span or a fenced block of a BODY is not read (GitHub fires nothing there)", check("", "write `closes #7` like this\n```\nFixes #8\n```\nand ``a ` Closes #9`` too\n", []) == [], check("", "write `closes #7` like this\n```\nFixes #8\n```\nand ``a ` Closes #9`` too\n", []))
+    case("RI-CODE a keyword inside a tilde-fenced block of a body is not read", check("", "~~~\nFixes #8\n~~~\n", []) == [])
+    case("RI-CODE ... but one outside the code is: a body with a span and a plain keyword has exactly one finding", len(check("", "`closes #7` and also Fixes #8", [])) == 1)
+    case("RI-CODE a keyword in a code span of a TITLE or of a COMMIT MESSAGE is read (they become commit messages; GitHub fires on backticks there)", len(check("the `Fixes #3` form", "", ["a\n\n`closes #7`"])) == 2)
+    t0 = __import__("time").time(); without_code("`" * 65000 + "\n" + "``a ` " * 9000); fast = __import__("time").time() - t0
+    case("RI-CODE stripping code spans is linear: 65,000 backticks and 9,000 unmatched runs take under a second", fast < 1.0, fast)
+    case("RI-CODE span stripping follows CommonMark runs: a run closes only on a run of the same length", without_code("a `b` c ``d ` e`` f `g").split() == ["a", "c", "f", "`g"], without_code("a `b` c ``d ` e`` f `g"))
+    for text in ["Closes\t#1", "Fixes:#1", "closes  #1"]:
+        case("RI-KEYWORD %r is a closing keyword (tab, no space after the colon, two spaces)" % text, len(keywords(text)) == 1, keywords(text))
+    case("RI-TRAILER a trailer inside a tilde fence, or after a fence with a lone backtick in it, is an example and names nothing / the real one after it is read",
+         trailer_issues("~~~\nAddresses at release: #5\n~~~\n") == [] and trailer_issues("```\na ` b\nAddresses at release: #5\n```\nAddresses at release: #6\n") == ["#6"], trailer_issues("```\na ` b\nAddresses at release: #5\n```\nAddresses at release: #6\n"))
+    with tempfile.TemporaryDirectory(prefix="release-issues-e-") as d:
+        env2 = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.org", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.org"}
+        def run2(*args):
+            subprocess.run(["git", *args], cwd=d, env=env2, check=True, capture_output=True)
+        def commit2(subject):
+            Path(d, "f.txt").write_text(subject + str(os.urandom(4))); run2("add", "f.txt"); run2("commit", "-m", subject)
+        run2("init", "-q", "-b", "dev"); commit2("base"); run2("tag", "a"); commit2("one (#21)"); commit2("again (#21)"); commit2("direct to dev"); commit2("urlform (#22)\n\nresolves https://github.com/o/r/issues/3"); run2("tag", "b")
+        out2 = collect("a", "b", bodies={"21": {"title": "t", "body": "Addresses at release: #3"}, "22": {"title": "u", "body": "none"}}, cwd=d)
+        case("RI-EMPTY a PR number two commits carry is listed once, and a commit with no (#N) is counted and named", "Closes #3. (fixed by #21)\n" in out2 and "2 PRs in a..b" in out2 and "1 commits in the range carry no `(#N)`" in out2, out2)
+        try:
+            collect("b", "a", bodies={}, cwd=d); empty = None
+        except Unreadable as e:
+            empty = str(e)
+        case("RI-SECOND a keyword written as an issue URL of ANOTHER repository is not matched to a bare #3: NOT in the list above", "`resolves https://github.com/o/r/issues/3` (NOT in the list above)" in out2, out2)
+        out3 = collect("a", "b", repo="O/R", bodies={"21": {"title": "t", "body": "Addresses at release: #3"}, "22": {"title": "u", "body": "none"}}, cwd=d)
+        case("RI-SECOND with --repo naming that repository (any letter case) the URL form is the same issue: in the list above", "`resolves https://github.com/o/r/issues/3` (in the list above)" in out3 and "Closes #3. (fixed by #21)" in out3, out3)
+        Path(d, "bad.json").write_text("{not json")
+        bj = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), "collect", "a", "b", "--bodies", str(Path(d, "bad.json"))], cwd=d, capture_output=True, text=True)
+        Path(d, "shape.json").write_text('{"21": "text", "22": {"body": 5}}')
+        sh = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), "collect", "a", "b", "--bodies", str(Path(d, "shape.json"))], cwd=d, capture_output=True, text=True)
+        Path(d, "latin.txt").write_bytes(b"caf\xe9 \xff")
+        nu = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), "check", "--body-file", str(Path(d, "latin.txt"))], capture_output=True, text=True)
+        case("RI-MISSING a --bodies entry of the wrong shape, and a body file that is not UTF-8, are exit 2 with one line, not a traceback", sh.returncode == 2 and nu.returncode == 2 and "Traceback" not in sh.stderr + nu.stderr, (sh.returncode, sh.stderr, nu.returncode, nu.stderr))
+        case("RI-MISSING a --bodies file that is not JSON is exit 2 with one line, not a traceback", bj.returncode == 2 and "is not JSON" in bj.stderr and "Traceback" not in bj.stderr, (bj.returncode, bj.stderr))
+        case("RI-EMPTY a range with no commit (PREV and DEV swapped) is an error, not an empty list", empty is not None and "holds no commit" in empty, empty)
+    found = check("Fix #1", "Closes #2", ["fine", "Resolves #3"])
+    case("RI-CHECK a dirty PR is named by where: title, body, commit 2", [f.split(":")[0] for f in found] == ["title", "body", "commit 2"], found)
+    case("RI-CHECK a clean PR finds nothing", check("A title", "Addresses at release: #4", ["a message"]) == [])
+    with tempfile.TemporaryDirectory(prefix="release-issues-cli-") as d:
+        me = [sys.executable, "-I", str(Path(__file__).resolve())]
+        Path(d, "clean.txt").write_text("Addresses at release: #4\n"); Path(d, "dirty.txt").write_text("It closes #4.\n"); Path(d, "c.txt").write_text("fine\n----\nResolves #3\n")
+        ok = subprocess.run([*me, "check", "--title", "T", "--body-file", str(Path(d, "clean.txt"))], capture_output=True, text=True)
+        bad = subprocess.run([*me, "check", "--title", "T", "--body-file", str(Path(d, "dirty.txt")), "--commits-file", str(Path(d, "c.txt"))], capture_output=True, text=True)
+        tr = subprocess.run([*me, "trailer", "--body-file", str(Path(d, "clean.txt"))], capture_output=True, text=True)
+        none = subprocess.run([*me, "check", "--body-file", str(Path(d, "no-such-file.txt"))], capture_output=True, text=True)
+        case("RI-CHECK from the command line: exit 0 and no output for a clean PR", ok.returncode == 0 and ok.stdout == "", (ok.returncode, ok.stdout))
+        case("RI-CHECK from the command line: exit 1 and one line each for the body and commit 2 of a dirty PR", bad.returncode == 1 and [l.split(":")[0] for l in bad.stdout.splitlines()] == ["body", "commit 2"], (bad.returncode, bad.stdout))
+        case("RI-TRAILER from the command line: the issue, one per line", tr.returncode == 0 and tr.stdout == "#4\n", (tr.returncode, tr.stdout))
+        case("RI-CHECK a file that cannot be read is exit 2 with one line, not a pass", none.returncode == 2 and none.stdout == "" and "cannot read" in none.stderr, (none.returncode, none.stderr))
+    here = Path(__file__).resolve().parent.parent / ".github" / "workflows"
+    # The cells below name only what every repository that copies this file has: fixed-in-dev.yml (itself copied unchanged), and whichever
+    # workflow runs `release_issues.py check` (each repository writes its own; here pr-checks.yml, in engram a step of its own pr-checks.yml).
+    allwf = sorted(here.glob("*.yml")) if here.is_dir() else []
+    checkers = [(w, t) for w in allwf for t in [w.read_text(encoding="utf-8")] if "release_issues.py check" in t]
+    for text, want in [("on:\n  pull_request:\n    types: [opened]\n  merge_group:\n", ""), ("on:\n  pull_request:\n    branches: [dev]\n", "    branches: [dev]"), ("on:\n  push:\n", None),
+                       ("on:\n  pull_request:\n    types: [opened]\n    branches: [main]\njobs:\n", "    branches: [main]"), ("on:\n  merge_group:\n  pull_request:\n    branches: [dev, main]\n", "    branches: [dev, main]")]:
+        case("RI-WORKFLOWS the pull_request trigger's branches filter is read as %r from %r" % (want, text[:40]), pr_branches(text) == want, pr_branches(text))
+    case("RI-WORKFLOWS a branches filter on ANOTHER trigger after pull_request is not read as pull_request's", pr_branches("on:\n  pull_request:\n    types: [x]\n  push:\n    branches: [dev]\n") == "")
+    case("RI-WORKFLOWS no pull_request trigger, or a filter without dev, does not cover dev; no filter, or one with dev, does", [branches_ok(x) for x in (None, "    branches: [main]", "", "    branches: [dev]", "    branches: [dev, main]")] == [False, False, True, True, True])
+    case("RI-WORKFLOWS some workflow runs `release_issues.py check` for pull requests, with no branches filter or one that holds dev, and names this script",
+         bool(checkers) and all(branches_ok(pr_branches(t)) and "tools/release_issues.py" in t and (here.parent.parent / "tools" / "release_issues.py").is_file()
+                                for w, t in checkers), [(w.name, pr_branches(t)) for w, t in checkers])
+    shell_bad = []
+    for w, t in checkers:
+        ls = t.split("\n")
+        for n, l in enumerate(ls):
+            if "release_issues.py check" in l:
+                a = n
+                while a > 0 and not re.match(r"\s+run:", ls[a]):
+                    a -= 1
+                shell_bad += [x for x in ls[a:n + 1] if "${{" in x]      # the run: block holding the call, up to the call
+    case("RI-WORKFLOWS the shell lines that run `release_issues.py check` hold no ${{ }} expression", bool(checkers) and not shell_bad, shell_bad)
+    wf1 = here / "fixed-in-dev.yml"
+    text = wf1.read_text(encoding="utf-8") if wf1.is_file() else ""
+    case("RI-WORKFLOWS fixed-in-dev.yml exists, runs for pull requests into dev only, and names an existing script",
+         bool(text) and re.search(r"pull_request:\s*\n(?:.*\n)*?\s+branches:\s*\[dev\]", text) is not None and "tools/release_issues.py" in text and (here.parent.parent / "tools" / "release_issues.py").is_file(), "fixed-in-dev.yml")
+    bad = [l for l in text.splitlines() if "${{" in l and not re.match(r"\s+[A-Za-z_-]+:\s*\"?[\w-]*\$\{\{[^}]*\}\}\"?\s*$", l)]
+    case("RI-WORKFLOWS fixed-in-dev.yml puts a ${{ }} expression only as the whole value of a YAML key, never into a shell line", bool(text) and not bad, bad)
+    case("RI-WORKFLOWS fixed-in-dev.yml checks out the tip of dev (base.ref), never the pull request's own commit, so it runs none of its code", re.search(r"^\s+ref:\s*\$\{\{\s*github\.event\.pull_request\.base\.ref\s*\}\}\s*$", text, re.MULTILINE) is not None, "fixed-in-dev.yml")
+    case("RI-WORKFLOWS fixed-in-dev.yml acts only on a merged pull request, not on one closed without merging", "github.event.pull_request.merged == true" in text, "fixed-in-dev.yml")
+    case("RI-WORKFLOWS fixed-in-dev.yml has no trigger but pull_request", bool(text) and re.search(r"^\s*(push|pull_request_target|workflow_dispatch|schedule|issue_comment):", text, re.MULTILINE) is None, "fixed-in-dev.yml")
+    # RI-LABEL: the label step of fixed-in-dev.yml, its `run:` block executed with a stub `gh` that only records its calls
+    wf = here / "fixed-in-dev.yml"
+    block = ""
+    if wf.is_file():
+        lines = wf.read_text(encoding="utf-8").split("\n")
+        i = next((n for n, l in enumerate(lines) if l.strip() == "run: |"), None)
+        if i is not None:
+            ind = len(lines[i + 1]) - len(lines[i + 1].lstrip())
+            block = "\n".join(l[ind:] for l in lines[i + 1:] if l.startswith(" " * ind) or not l.strip()) + "\n"
+    root = Path(__file__).resolve().parent.parent
+    with tempfile.TemporaryDirectory(prefix="release-issues-label-") as d:
+        Path(d, "bin").mkdir(); Path(d, "tmp").mkdir()
+        Path(d, "bin", "gh").write_text('#!/bin/bash\necho "$*" >> "$GH_LOG"\n[ "$1 $2 $3" = "issue edit ${FAIL_ON:-none}" ] && exit 1\nexit 0\n'); os.chmod(Path(d, "bin", "gh"), 0o755)
+        Path(d, "block.sh").write_text(block)
+
+        def label(body, fail_on="", repo="org/repo"):
+            log = Path(d, "log"); log.write_text("")
+            p = subprocess.run(["bash", "-e", str(Path(d, "block.sh"))], cwd=root, capture_output=True, text=True,
+                               env={**os.environ, "PATH": str(Path(d, "bin")) + os.pathsep + os.environ["PATH"], "GH_LOG": str(log), "RUNNER_TEMP": str(Path(d, "tmp")), "REPO": repo, "PR_BODY": body, "FAIL_ON": fail_on})
+            edits = [l.split()[2] for l in log.read_text().splitlines() if l.startswith("issue edit")]
+            label.log = log.read_text()
+            return p.returncode, edits, p.stdout
+        rc, edits, out = label("x\nAddresses at release: #5, other/x#6, Org/Repo#7\n")
+        case("RI-LABEL the label step labels #5 and Org/Repo#7 (any letter case of the repository) and leaves another repository's issue, with a notice", bool(block) and rc == 0 and edits == ["5", "7"] and "other/x#6" in out, (rc, edits, out))
+        case("RI-LABEL the label is created with --force (else every merge after the first stops at `label create`)", re.search(r"^label create fixed-in-dev .*--force", label.log, re.MULTILINE) is not None, label.log)
+        rc, edits, out = label("Addresses at release: #5\n", repo="Org/Repo")
+        case("RI-LABEL a repository written with capitals on the runner still matches a trailer in lower case", rc == 0 and edits == ["5"], (rc, edits, out))
+        rc, edits, out = label("Addresses at release: #5 #8\n", "5")
+        case("RI-LABEL one issue that cannot be labelled turns the step red and the others are still tried", rc == 1 and edits == ["5", "8"], (rc, edits))
+        rc, edits, out = label("")
+        case("RI-LABEL a body with no trailer labels nothing and passes", rc == 0 and edits == [], (rc, edits))
+        rc, edits, out = label("```\nAddresses at release: #5\n```\n")
+        case("RI-LABEL a trailer inside a fenced example labels nothing", rc == 0 and edits == [], (rc, edits))
+    print("release_issues.py: %d failed" % len(failed) if failed else "release_issues.py: all cases passed")
+    return 4 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

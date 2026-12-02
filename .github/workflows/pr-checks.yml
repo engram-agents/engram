@@ -9,6 +9,7 @@ name: pr-checks
 #   1. anti-dup              (was anti-dup-check.yml)
 #   2. no-new-shipped-node-ids   (was check-no-new-shipped-node-ids.yml)
 #   3. pr-body-close-keyword     (was check-pr-body-close-keyword.yml)
+#   3b. closing-keyword          (#4988 — advisory until the rule text changes; tools/release_issues.py check)
 #   4. name-leak-warn            (was name-leak-warn.yml — advisory, never blocks job)
 #   5. stray-master-ref-check    (#1884 — advisory, never blocks job)
 #   5b. stray-baton-path-check  (#2316 — advisory, never blocks job)
@@ -535,6 +536,40 @@ jobs:
           fi
 
           echo "Body close-keyword(s) all match the title's close target #$(echo $TITLE_NS | tr '\n' ' '). Legitimate. ✓"
+
+      # ── 3b. closing-keyword (#4988) ─────────────────────────────────────
+      # Lei's rule of 2026-12-01: an issue closes when its fix is RELEASED, not at the merge into dev. A PR into dev therefore carries NO closing
+      # keyword (close/fix/resolve and their forms, then an issue number) in its body, its title or any commit message, and names its issue with a
+      # trailer line `Addresses at release: #N` (tools/release_issues.py; the same file the other repositories copy; fixed-in-dev.yml labels the
+      # issue at the merge, the release PR closes it). The body is read without its code spans and fenced blocks (GitHub fires nothing there);
+      # the title and the commit messages are read as written (GitHub fires on a keyword inside backticks in a commit message).
+      #
+      # MODE: warn  — ships as an advisory (a ::warning:: and exit 0) because step 3 above and anti-dup still enforce the OLD convention
+      # (`[closes #N]` title + `Closes #N.` body), which this check forbids. The PR that changes the rule text (CLAUDE.md, the internal docs)
+      # flips MODE to `fail` and retires step 3 and anti-dup in the same change. Until then a PR that follows the old convention warns here.
+      # An unreadable input (a file, a PR, the API) is exit 2 and fails in both modes: it is a broken check, not a finding.
+      # skipped on merge_group: reads the PR payload, which the queue ref does not carry; the gate already ran on the PR's own head
+      - name: closing-keyword — a PR into dev names its issue with "Addresses at release", not a closing word
+        if: github.event_name == 'pull_request' && (success() || failure())
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          MODE: warn
+        run: |
+          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/body.txt"
+          gh api "repos/$REPO/pulls/$PR_NUMBER/commits" --paginate --jq '.[].commit.message + "\n----"' > "$RUNNER_TEMP/commits.txt" || { echo "::error::could not read the commits of PR $PR_NUMBER"; exit 2; }
+          rc=0
+          python3 tools/release_issues.py check --title="$PR_TITLE" --body-file "$RUNNER_TEMP/body.txt" --commits-file "$RUNNER_TEMP/commits.txt" > "$RUNNER_TEMP/findings.txt" || rc=$?
+          cat "$RUNNER_TEMP/findings.txt"
+          if [ "$rc" -eq 1 ]; then
+            if [ "$MODE" = "fail" ]; then echo "::error::closing keyword in a PR into dev: name the issue with 'Addresses at release: #N'"; exit 1; fi
+            echo "::warning::closing keyword in a PR into dev (advisory until the rule text changes): name the issue with 'Addresses at release: #N'"
+          elif [ "$rc" -ne 0 ]; then
+            echo "::error::release_issues.py check could not run (exit $rc)"; exit "$rc"
+          fi
 
       # ── 4. name-leak-warn ──────────────────────────────────────────────
       # (from name-leak-warn.yml)
