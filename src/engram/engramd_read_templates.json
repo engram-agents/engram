@@ -432,6 +432,7 @@
   ],
   "write_sites": [
     "engram_restamp.py:bump_utility",
+    "hooks/claude/engram-surface-hook.py:_advance_person_moment_cursor",
     "hooks/claude/engram-utility-credit-mention-stop.py:bump_utility"
   ],
   "declared_out_of_scope": [

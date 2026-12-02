@@ -54,6 +54,7 @@ import functools
 import json
 import math
 import os
+import re
 import secrets
 import stat
 import sys
@@ -1617,6 +1618,11 @@ def _not_regular_db_error_cls():
     return _NOT_REGULAR_DB_ERROR_CLS
 
 
+# The only characters connect_regular_ro accepts in uri_params (#3861): none of them has a
+# meaning in SQLite's URI query syntax.
+_URI_PARAMS_CHARS = re.compile(r"[A-Za-z0-9_=&]*")
+
+
 def connect_regular_ro(db_path, uri_params="mode=ro", **connect_kwargs):
     """`sqlite3.connect(<file: URI of db_path>?{uri_params}, uri=True, **kwargs)`
     that refuses a non-regular file instead of blocking on it (#3628).
@@ -1651,6 +1657,24 @@ def connect_regular_ro(db_path, uri_params="mode=ro", **connect_kwargs):
     #3577). This helper narrows the window to stat-then-connect; it does not
     close it."""
     import sqlite3
+    # #3861: this helper is the read-only seam, so it refuses anything but exactly one `mode=ro`
+    # token, BEFORE stat or connect. A predicate, not a deny-list: split the query on '&', split
+    # each part once on '=', count the parts whose key is exactly `mode`, require exactly one and
+    # require its value to be exactly `ro`. Everything else (None, "", "mode=memory", "mode=rwc",
+    # "vfs=mode=ro", two `mode` keys, a bare "mode") raises. Other tokens (immutable=1) are free.
+    if not isinstance(uri_params, str):
+        raise ValueError(f"connect_regular_ro: uri_params must be a str holding exactly one mode=ro, got {uri_params!r}")
+    # The parse below must count what SQLite counts, so uri_params may hold only characters SQLite
+    # gives no meaning: an allow-list, not a list of bad ones. Measured: SQLite decodes %HH in keys
+    # ("mod%65=rw" is a `mode` key to it; 3.45.1 and 3.49.1) and ends the query at '#'
+    # ("x#&mode=ro" carries no mode and opens read-write; 3.49.1). ValueError means a bad CALLER argument;
+    # NotRegularDatabaseError means the path is not a regular file.
+    if not _URI_PARAMS_CHARS.fullmatch(uri_params):
+        raise ValueError(f"connect_regular_ro: uri_params may hold only letters, digits, '_', '=' and '&', got {uri_params!r}")
+    mode_values = [part.partition("=")[2] if "=" in part else None
+                   for part in uri_params.split("&") if part.partition("=")[0] == "mode"]
+    if mode_values != ["ro"]:
+        raise ValueError(f"connect_regular_ro: uri_params must carry exactly one mode=ro token, got {uri_params!r}")
     try:
         st = os.stat(db_path)
     except OSError:

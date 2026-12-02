@@ -217,7 +217,8 @@ def test_r10_scan_output_is_deterministic(tool, tmp_path):
 
 def _cfg(tmp_path, roots, exclusions=()):
     p = tmp_path / "cfg.json"
-    p.write_text(json.dumps({"roots": roots, "exclusions": list(exclusions)}))
+    # #3861: the CLI requires expected_write_sites; these synthetic packages hold no direct writer.
+    p.write_text(json.dumps({"roots": roots, "exclusions": list(exclusions), "expected_write_sites": []}))
     return p
 
 
@@ -572,7 +573,9 @@ _FROZEN_TEMPLATE_KEYS = frozenset({
 
 def _real_scan(tool, package: Path) -> dict:
     cfg = json.loads(_REAL_CFG.read_text())
-    r = tool.scan(package, cfg["roots"], cfg["exclusions"])
+    r = tool.scan(package, cfg["roots"], cfg["exclusions"], write_holders=cfg["write_holders"],
+                  expected_write_sites=cfg["expected_write_sites"],
+                  ro_connect_openers=cfg["ro_connect_openers"])
     assert r["failures"] == [], r["failures"]
     return {k: v for k, v in r.items() if k != "failures"}
 
@@ -841,7 +844,8 @@ def test_3345_cli_exits_nonzero_on_count_mismatch_in_both_modes(tool, tmp_path, 
     if cmd_mode == "--check":
         # a committed file that equals the scan output, so only the count pin can fail it
         good = tmp_path / "good.json"
-        good.write_text(json.dumps({"roots": ["hook.py:run"], "exclusions": _fx(2)}))
+        good.write_text(json.dumps({"roots": ["hook.py:run"], "exclusions": _fx(2),
+                                    "expected_write_sites": []}))
         assert tool.main(["--package", str(pkg), "--config", str(good), "--out", str(out)]) == 0
     rc = tool.main(["--package", str(pkg), "--config", str(cfg), cmd_mode, str(out)])
     assert rc == 1
@@ -892,3 +896,317 @@ def test_3345_same_qualname_defs_share_a_key_so_moving_a_read_between_them_is_in
     rb = tool.scan(b, ["hook.py:run"], [])
     assert ra["templates"] and ra["templates"][0]["sites"] == ["hook.py:run"]
     assert ra == rb
+
+
+# === #3861: write holders, the independent expected_write_sites set, and the
+# unclassified read-write connect ==============================================
+#
+# Written BEFORE the implementation. The API these cells pin:
+#   scan(package_dir, roots, exclusions, write_holders=(), expected_write_sites=None)
+#     * a reached function that calls a registered holder ("<file>:<function>"; the
+#       holder executes a write on a connection its CALLER passes in) is a write site;
+#       `from M import f as g` / `import M as N; N.f(...)` aliases are resolved by AST.
+#     * expected_write_sites (hand-maintained exact set; None = no comparison) vs the
+#       fresh write_sites: a failure of kind "write_site_missing" / "write_site_extra",
+#       each carrying "message" (the two verbatim texts below, naming the site).
+#     * a reached function that opens a WRITABLE sqlite3.connect and has no execute
+#       site, holder call or exclusion: failure kind "unclassified".
+# Every cell docstring names its mutation.
+
+_MISSING_MSG = ("a direct write site left the scan. If it was retired to the owner, delete it from "
+                "expected_write_sites in this PR. If its SQL moved, register the holder.")
+_EXTRA_MSG = "a new direct write site. Add it to expected_write_sites and the ledger."
+
+_HOLDER_MOD = ("def adv(conn, pid):\n"
+               "    conn.execute('UPDATE nodes SET metadata = ? WHERE id = ?', ('{}', pid))\n")
+
+
+def _fail_kinds(r):
+    return sorted((f["kind"], f["site"]) for f in r["failures"])
+
+
+def _real_cfg():
+    return json.loads(_REAL_CFG.read_text())
+
+
+def test_3861_c1_real_tree_write_sites_equal_the_expected_set_of_three(tool):
+    """Mutation: drop holder resolution (or the holder in config) -> the surface hook's
+    _advance_person_moment_cursor leaves write_sites -> red."""
+    cfg = _real_cfg()
+    r = tool.scan(REPO_ROOT / "src" / "engram", cfg["roots"], cfg["exclusions"],
+                  write_holders=cfg["write_holders"], expected_write_sites=cfg["expected_write_sites"],
+                  ro_connect_openers=cfg["ro_connect_openers"])
+    assert r["failures"] == []
+    assert len(cfg["expected_write_sites"]) == 3
+    assert set(r["write_sites"]) == set(cfg["expected_write_sites"])
+    assert "hooks/claude/engram-surface-hook.py:_advance_person_moment_cursor" in r["write_sites"]
+    assert cfg["write_holders"] == ["engram_moment_cursor.py:advance_moment_cursor"]
+
+
+def test_3861_c2_sql_moved_into_a_registered_holder_keeps_the_site(tool, tmp_path):
+    """Mutation: ignore write_holders -> hook.py:run leaves write_sites -> red."""
+    pkg = _pkg(tmp_path, {
+        "cur.py": _HOLDER_MOD,
+        "hook.py": "import cur\ndef run(conn, pid):\n    return cur.adv(conn, pid)\n"})
+    r = tool.scan(pkg, ["hook.py:run"], [], write_holders=["cur.py:adv"],
+                  expected_write_sites=["hook.py:run"])
+    assert r["failures"] == []
+    assert r["write_sites"] == ["hook.py:run"]
+
+
+def test_3861_c3_sql_moved_into_an_unregistered_module_fails_with_the_missing_message(tool, tmp_path):
+    """The issue's original event. Mutation: drop the expected_write_sites comparison -> red."""
+    pkg = _pkg(tmp_path, {
+        "cur.py": _HOLDER_MOD,
+        "hook.py": "from cur import adv as _adv\ndef run(conn, pid):\n    return _adv(conn, pid)\n"})
+    r = tool.scan(pkg, ["hook.py:run"], [], write_holders=[], expected_write_sites=["hook.py:run"])
+    assert r["write_sites"] == []
+    miss = [f for f in r["failures"] if f["kind"] == "write_site_missing"]
+    assert len(miss) == 1 and miss[0]["site"] == "hook.py:run"
+    assert _MISSING_MSG in miss[0]["message"] and "hook.py:run" in miss[0]["message"]
+
+
+def test_3861_c4_an_aliased_import_of_a_registered_holder_is_resolved(tool, tmp_path):
+    """Mutation: drop alias resolution (match the local name only) -> red."""
+    pkg = _pkg(tmp_path, {
+        "cur.py": _HOLDER_MOD,
+        "hook.py": "from cur import adv as _x\ndef run(conn):\n    _x(conn, 'p1')\n"})
+    r = tool.scan(pkg, ["hook.py:run"], [], write_holders=["cur.py:adv"])
+    assert r["write_sites"] == ["hook.py:run"]
+
+
+def test_3861_c4b_module_attribute_call_of_a_registered_holder_is_resolved(tool, tmp_path):
+    """`import M as N` then `N.f(...)`. Mutation: ignore attribute calls -> red."""
+    pkg = _pkg(tmp_path, {
+        "cur.py": _HOLDER_MOD,
+        "a.py": "import cur as c\ndef run(conn):\n    c.adv(conn, 'p1')\n",
+        "b.py": "import cur\ndef run(conn):\n    cur.adv(conn, 'p1')\n"})
+    r = tool.scan(pkg, ["a.py:run", "b.py:run"], [], write_holders=["cur.py:adv"])
+    assert r["write_sites"] == ["a.py:run", "b.py:run"]
+
+
+def test_3861_c4c_a_same_named_function_from_another_module_is_not_the_holder(tool, tmp_path):
+    """Mutation: match the function name only, ignoring which module it came from -> red."""
+    pkg = _pkg(tmp_path, {
+        "cur.py": _HOLDER_MOD,
+        "other.py": "def adv(conn, pid):\n    return None\n",
+        "hook.py": "from other import adv as _adv\ndef run(conn):\n    _adv(conn, 'p1')\n"})
+    r = tool.scan(pkg, ["hook.py:run"], [], write_holders=["cur.py:adv"])
+    assert r["write_sites"] == [] and r["failures"] == []
+
+
+def test_3861_c5_a_root_that_only_routes_to_the_owner_is_not_a_site(tool, tmp_path):
+    """Mutation: count any call whose name looks like a write -> red."""
+    pkg = _pkg(tmp_path, {
+        "cur.py": _HOLDER_MOD,
+        "hook.py": "def run(ec, pid):\n    return ec.write('advance_moment_cursor', {'person_id': pid})\n"})
+    r = tool.scan(pkg, ["hook.py:run"], [], write_holders=["cur.py:adv"], expected_write_sites=[])
+    assert r["write_sites"] == [] and r["failures"] == []
+
+
+def test_3861_c6_a_bare_read_write_connect_with_nothing_else_is_unclassified(tool, tmp_path):
+    """Mutation: drop the read-write-connect classification -> red."""
+    body = ("import sqlite3\n"
+            "def run(p):\n"
+            "    return sqlite3.connect({arg})\n")
+    rw = _pkg(tmp_path / "rw", {"hook.py": body.format(arg="p")})
+    r = tool.scan(rw, ["hook.py:run"], [])
+    assert _fail_kinds(r) == [("unclassified", "hook.py:3")]
+    ro = _pkg(tmp_path / "ro", {"hook.py": body.format(arg="'file:x.db?mode=ro', uri=True")})
+    assert tool.scan(ro, ["hook.py:run"], [])["failures"] == []
+
+
+@pytest.mark.parametrize("src", [
+    "import sqlite3 as sq\ndef run(p):\n    return sq.connect(p)\n",
+    "from sqlite3 import connect\ndef run(p):\n    return connect(p)\n",
+    "from sqlite3 import connect as cx\ndef run(p):\n    return cx(p)\n",
+])
+def test_3861_c6b_the_connect_spellings_are_all_seen(tool, tmp_path, src):
+    """Mutation: recognise only the literal `sqlite3.connect` spelling -> red."""
+    r = tool.scan(_pkg(tmp_path, {"hook.py": src}), ["hook.py:run"], [])
+    assert [f["kind"] for f in r["failures"]] == ["unclassified"]
+
+
+def test_3861_c6c_a_plain_read_only_use_of_a_non_ro_connect_with_a_template_stays_green(tool, tmp_path):
+    """The get_person_nodes shape. Mutation: fail every writable connect regardless of
+    a registered read template -> red."""
+    pkg = _pkg(tmp_path, {"hook.py":
+        "import sqlite3\n"
+        "def run(p):\n"
+        "    conn = sqlite3.connect(p)\n"
+        "    return conn.execute('SELECT id FROM nodes').fetchall()\n"})
+    r = tool.scan(pkg, ["hook.py:run"], [])
+    assert r["failures"] == [] and len(r["templates"]) == 1
+
+
+def test_3861_c6d_a_classified_function_is_not_also_unclassified(tool, tmp_path):
+    """A writable connect in a function that calls a registered holder, or is a declared
+    exclusion, is already classified. Mutation: ignore holders/exclusions in the
+    unclassified rule -> red."""
+    src = ("import sqlite3\nimport cur\n"
+           "def run(p):\n    c = sqlite3.connect(p)\n    cur.adv(c, 'p1')\n")
+    pkg = _pkg(tmp_path, {"cur.py": _HOLDER_MOD, "hook.py": src})
+    assert tool.scan(pkg, ["hook.py:run"], [], write_holders=["cur.py:adv"])["failures"] == []
+    src2 = "import sqlite3\ndef run(p):\n    c = sqlite3.connect(p)\n    return c.execute('SELECT 1')\n"
+    excl = [{"site": "hook.py:run", "sites": 1, "reason": "r"}]
+    pkg2 = _pkg(tmp_path / "e", {"hook.py": src2})
+    assert tool.scan(pkg2, ["hook.py:run"], excl)["failures"] == []
+
+
+def test_3861_extra_a_new_direct_writer_not_in_the_expected_set_fails_with_the_extra_message(tool, tmp_path):
+    """Mutation: drop the expected_write_sites comparison -> red."""
+    pkg = _pkg(tmp_path, {"hook.py":
+        "def run(conn):\n    conn.execute('INSERT INTO t VALUES (1)')\n"})
+    r = tool.scan(pkg, ["hook.py:run"], [], expected_write_sites=[])
+    extra = [f for f in r["failures"] if f["kind"] == "write_site_extra"]
+    assert len(extra) == 1 and extra[0]["site"] == "hook.py:run"
+    assert _EXTRA_MSG in extra[0]["message"] and "hook.py:run" in extra[0]["message"]
+    assert not [f for f in r["failures"] if f["kind"] == "write_site_missing"]
+
+
+def test_3861_exact_set_matching_expected_is_clean_and_none_means_no_comparison(tool, tmp_path):
+    """Mutation: treat None (key absent) as the empty set -> red."""
+    pkg = _pkg(tmp_path, {"hook.py":
+        "def run(conn):\n    conn.execute('INSERT INTO t VALUES (1)')\n"})
+    assert tool.scan(pkg, ["hook.py:run"], [], expected_write_sites=["hook.py:run"])["failures"] == []
+    assert tool.scan(pkg, ["hook.py:run"], [])["failures"] == []
+
+
+def test_3861_a_holder_that_names_no_function_is_a_config_error(tool, tmp_path):
+    """A stale holder must not pass silently. Mutation: skip the existence check -> red."""
+    pkg = _pkg(tmp_path, {"cur.py": _HOLDER_MOD, "hook.py": "def run(conn):\n    return 1\n"})
+    with pytest.raises(tool._load_u2().CensusInputError):
+        tool.scan(pkg, ["hook.py:run"], [], write_holders=["cur.py:gone"])
+
+
+@pytest.mark.parametrize("mode", ["--out", "--check"])
+def test_3861_cli_fails_on_a_missing_site_in_both_modes_and_writes_nothing(tool, tmp_path, capsys, mode):
+    """Mutation: main() does not pass the config keys to scan() -> red."""
+    pkg = _pkg(tmp_path, {
+        "cur.py": _HOLDER_MOD,
+        "hook.py": "from cur import adv as _adv\ndef run(conn):\n    return _adv(conn, 'p')\n"})
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({"roots": ["hook.py:run"], "exclusions": [], "write_holders": [],
+                               "expected_write_sites": ["hook.py:run"]}))
+    out = tmp_path / "t.json"
+    out.write_text("{}")
+    before = out.read_text()
+    assert tool.main(["--package", str(pkg), "--config", str(cfg), mode, str(out)]) == 1
+    assert _MISSING_MSG in capsys.readouterr().err
+    assert out.read_text() == before
+
+
+_OPENER_SRC = ("import sqlite3\n"
+               "def _ro_uri(p):\n    return 'file:' + p + '?mode=ro'\n"
+               "def opener(p):\n    return sqlite3.connect(_ro_uri(p), uri=True)\n")
+_OPENER = {"site": "hook.py:opener", "reason": "its URI is read-only by construction", "connects": 1}
+
+
+def test_3861_openers_a_listed_function_is_read_only_and_an_unlisted_one_is_unclassified(tool, tmp_path):
+    """Mutation: drop the ro_connect_openers lookup -> the listed case goes red."""
+    pkg = _pkg(tmp_path, {"hook.py": _OPENER_SRC})
+    assert tool.scan(pkg, ["hook.py:opener"], [], ro_connect_openers=[_OPENER])["failures"] == []
+    r = tool.scan(pkg, ["hook.py:opener"], [])
+    assert [(f["kind"], f["site"]) for f in r["failures"]] == [("unclassified", "hook.py:5")]
+
+
+@pytest.mark.parametrize("entry", [
+    {"site": "hook.py:gone", "reason": "r", "connects": 1},   # names no function
+    {"site": "hook.py:_ro_uri", "reason": "r", "connects": 1},  # a function with no sqlite3.connect
+    {"site": "hook.py:opener", "connects": 1},                # no reason
+    "hook.py:opener",                                         # not an object
+    {"site": "hook.py:opener", "reason": "r"},                # no connects
+    {"site": "hook.py:opener", "reason": "r", "connects": 2},  # vouches for more connects than exist
+    {"site": "hook.py:opener", "reason": "r", "connects": True},  # a bool is not a count
+])
+def test_3861_openers_a_stale_or_malformed_entry_is_a_config_error(tool, tmp_path, entry):
+    """Mutation: skip the stale check -> red."""
+    pkg = _pkg(tmp_path, {"hook.py": _OPENER_SRC})
+    with pytest.raises(tool._load_u2().CensusInputError):
+        tool.scan(pkg, ["hook.py:opener"], [], ro_connect_openers=[entry])
+
+
+def test_3861_openers_a_connect_added_to_a_listed_function_is_not_waived(tool, tmp_path):
+    """A listed opener vouches for a COUNT of connects: a writable connect added to it later
+    changes the count and fails loud. Mutation: drop the count comparison -> red."""
+    src = _OPENER_SRC + "    sqlite3.connect(p)\n"
+    pkg = _pkg(tmp_path, {"hook.py": src})
+    with pytest.raises(tool._load_u2().CensusInputError):
+        tool.scan(pkg, ["hook.py:opener"], [], ro_connect_openers=[_OPENER])
+
+
+@pytest.mark.parametrize("uri,ro", [
+    ("file:x.db?mode=ro", True),
+    ("file:x.db?mode=ro&immutable=1", True),
+    ("file:x.db?vfs=mode=ro", False),        # a value containing mode=ro
+    ("file:x.db?x#&mode=ro", False),         # SQLite ends the query at '#': no mode, read-write
+    ("file:x.db?mode=r%6F", False),          # a percent escape
+    ("file:x.db?mode=ro&mode=rw", False),    # two mode keys
+    ("file:x.db", False),                    # no query at all
+    ("file:q#frag?mode=ro", False),          # '#' BEFORE the '?' ends the URI: the query is dropped
+    ("file:q%23frag?mode=ro", True),         # an escaped '#' in the path is just a path character
+])
+def test_3861_c6e_a_connect_is_read_only_only_by_the_runtime_rule(tool, tmp_path, uri, ro):
+    """The scanner's read-only test is connect_regular_ro's rule, not a substring. Mutation:
+    go back to `"mode=ro" in literal` -> the vfs=, '#' and two-mode rows red."""
+    _assert_c6(tool, tmp_path, f"sqlite3.connect({uri!r}, uri=True)", ro)
+
+
+def _assert_c6(tool, tmp_path, call, ro):
+    """One root `run` whose only line returns `call`: no template, no SQL, no holder."""
+    pkg = _pkg(tmp_path, {"hook.py":
+        f"import sqlite3\ndef run(p, c, e):\n    return {call}\n"})
+    kinds = [f["kind"] for f in tool.scan(pkg, ["hook.py:run"], [])["failures"]]
+    assert kinds == ([] if ro else ["unclassified"]), (call, kinds)
+
+
+@pytest.mark.parametrize("call,ro", [
+    # Universal, not existential: a mode=ro somewhere in the arguments proves nothing.
+    ("sqlite3.connect('file:x?mode=ro' if c else 'file:x?mode=rw', uri=True)", False),  # ternary
+    ("sqlite3.connect(f'file:x?mode=ro&{e}', uri=True)", False),        # computed tail in an f-string
+    ("sqlite3.connect('file:x?mode=ro&' + e, uri=True)", False),        # computed tail in a concat
+    ("sqlite3.connect('file:x?mode=ro')", False),                       # no uri=True: a file NAME
+    ("sqlite3.connect('file:x?mode=ro', uri=c)", False),                # uri not a literal True
+    ("sqlite3.connect(f'file:{p}?mode=ro', uri=True)", True),           # literal query at the end
+    ("sqlite3.connect('file:' + p + '?mode=ro', uri=True)", True),      # literal query at the end
+    ("sqlite3.connect(database='file:x?mode=ro&immutable=1', uri=True)", True),
+])
+def test_3861_c6f_only_a_provably_read_only_connect_is_read_only(tool, tmp_path, call, ro):
+    """Zephyr's finding on 3851ab0a. Mutations: go back to ast.walk over every constant -> the
+    ternary, f-string and concat rows red; drop the uri=True requirement -> the two uri rows red."""
+    _assert_c6(tool, tmp_path, call, ro)
+
+
+@pytest.mark.parametrize("drop", [0, 1])
+def test_3861_openers_removing_a_real_entry_fails_the_real_tree_naming_that_site(tool, drop):
+    """The positive control for the unclassified rule on the real tree. Mutation: drop the
+    ro_connect_openers lookup -> the real-tree cells red."""
+    cfg = _real_cfg()
+    gone = cfg["ro_connect_openers"][drop]["site"]
+    rest = [e for i, e in enumerate(cfg["ro_connect_openers"]) if i != drop]
+    r = tool.scan(REPO_ROOT / "src" / "engram", cfg["roots"], cfg["exclusions"],
+                  write_holders=cfg["write_holders"], expected_write_sites=cfg["expected_write_sites"],
+                  ro_connect_openers=rest)
+    assert [f["kind"] for f in r["failures"]] == ["unclassified"]
+    assert r["failures"][0]["site"].split(":")[0] == gone.split(":")[0]
+
+
+def test_3861_cli_requires_expected_write_sites(tool, tmp_path, capsys):
+    """A missing key must not turn the check off. Mutation: default the key to None in main -> red."""
+    pkg = _pkg(tmp_path, {"hook.py": "def run(conn):\n    return 1\n"})
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({"roots": ["hook.py:run"], "exclusions": []}))
+    out = tmp_path / "t.json"
+    assert tool.main(["--package", str(pkg), "--config", str(cfg), "--out", str(out)]) == 2
+    assert "expected_write_sites" in capsys.readouterr().err and not out.exists()
+
+
+def test_3861_c7_the_ledger_points_at_the_config_key_and_restates_no_list():
+    """Mutation: restore the list on the ledger line -> red."""
+    lines = (REPO_ROOT / "docs" / "internal" / "2652-migration-ledger.md").read_text().splitlines()
+    hits = [ln for ln in lines if "expected_write_sites" in ln]
+    assert len(hits) == 1
+    assert "tools/engramd_read_scan.config.json" in hits[0]
+    assert "Registered write sites (" not in "\n".join(lines)
+    for site in _real_cfg()["expected_write_sites"]:
+        assert site not in hits[0]
