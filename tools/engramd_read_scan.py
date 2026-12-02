@@ -335,7 +335,10 @@ def _query_is_read_only(text: str) -> bool:
     """The rule ``_hooklib.connect_regular_ro`` enforces at run time, applied to a URI literal:
     the text after the first '?' holds only characters SQLite gives no meaning (no '%', '#',
     '?') and exactly one ``mode`` key whose value is exactly ``ro``."""
-    if "?" not in text:
+    # SQLite ends the URI at '#': a '#' before the '?' drops the whole query (and with it mode=ro),
+    # one after it is refused by the character rule below anyway. Measured: 'file:q#frag?mode=ro'
+    # opens q read-write.
+    if "?" not in text or "#" in text:
         return False
     query = text.split("?", 1)[1]
     if not _RO_QUERY_CHARS.fullmatch(query):
@@ -360,13 +363,16 @@ def _literal_tail(node: Optional[ast.AST]) -> Optional[str]:
 
 
 def _is_read_only_arg(call: ast.Call) -> bool:
-    """True only when this connect is PROVABLY read-only: ``uri=True`` is passed as a literal
-    (without it SQLite treats the whole string as a file name and ignores the query), and the
-    database argument ends in literal text whose query passes ``_query_is_read_only``. Universal,
-    not existential: a ``mode=ro`` anywhere else in the arguments proves nothing (a ternary, an
-    f-string or a ``+`` with a computed tail can be read-write). Limit: a computed value BEFORE the
-    literal query (the path in ``f"file:{p}?mode=ro"``) is assumed not to hold its own '?' or
-    '#'; that is the path-quoting rule (#4171), not checkable here."""
+    """True only when this connect is PROVABLY read-only: ``uri=True`` is passed as a literal, and
+    the database argument ends in literal text whose query passes ``_query_is_read_only``.
+    ``uri=True`` is required because without it the reading is build-dependent: whether SQLite
+    takes a ``file:`` string as a URI depends on how it was compiled (measured: python.org 3.12
+    with SQLite 3.49.1 treats it as a file NAME and creates a new writable file; Apple's 3.51.0
+    build and a 3.45.1 build apply the query). Universal, not existential: a ``mode=ro`` anywhere
+    else in the arguments proves nothing (a ternary, an f-string or a ``+`` with a computed tail
+    can be read-write). Limit: a computed value BEFORE the literal query (a path formatted into an
+    f-string ahead of a literal ``?mode=ro``) is assumed not to hold its own '?' or '#'; that is
+    the path-quoting rule (#4171), not checkable here."""
     db = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "database"), None)
     uri_flag = next((k.value for k in call.keywords if k.arg == "uri"), None)
     if not (isinstance(uri_flag, ast.Constant) and uri_flag.value is True):

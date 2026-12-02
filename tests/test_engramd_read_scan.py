@@ -1143,6 +1143,8 @@ def test_3861_openers_a_connect_added_to_a_listed_function_is_not_waived(tool, t
     ("file:x.db?mode=r%6F", False),          # a percent escape
     ("file:x.db?mode=ro&mode=rw", False),    # two mode keys
     ("file:x.db", False),                    # no query at all
+    ("file:q#frag?mode=ro", False),          # '#' BEFORE the '?' ends the URI: the query is dropped
+    ("file:q%23frag?mode=ro", True),         # an escaped '#' in the path is just a path character
 ])
 def test_3861_c6e_a_connect_is_read_only_only_by_the_runtime_rule(tool, tmp_path, uri, ro):
     """The scanner's read-only test is connect_regular_ro's rule, not a substring. Mutation:
