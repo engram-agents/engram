@@ -22,7 +22,11 @@ check     Exit 1, one line per finding, when the title, the body or a commit mes
           The body is read without its code spans and fenced blocks: GitHub fires nothing there. The title and every commit message are read
           as written: they become commit messages (a squash takes the title; a merge commit carries it), and GitHub fires on a keyword
           inside backticks in a commit message. (Measured 2026-12-02 on a private throwaway repository, one merge commit: a body span and a
-          body fence did not close their issue; a commit message span and a title span, through the merge commit's message, did.) Commit messages come
+          body fence did not close their issue; a commit message span and a title span, through the merge commit's message, did.)
+          The forms, measured the same way (PR body, one merge commit, a private throwaway repository): a space before the colon (`Fixes : #12`)
+          and a comma list (`closes #15, #20`, both close) DO close, so both are flagged; bold (`**Closes** #9`), italic, `Closes [#11](url)`, a
+          no-break space, a line break before the number, `GH-17` and `fixes#18` did NOT close, so they are not flagged. Commit-message forms
+          other than plain and code spans were not measured. Commit messages come
           one per record, records separated by a line of `----`.
 trailer   Prints the issue numbers a PR body names with `Addresses at release:`, one per line, in order, each once.
 
@@ -35,6 +39,7 @@ CONTRACT (cases, prefix RI-; --selftest plants a small git repository with two t
  RI-SECOND    A commit message in the range with a closing keyword and a number is in the second list, marked `in the list above` or `NOT in the list above`.
  RI-TRAILER   The trailer is read case-insensitively, on any line, several numbers and `OWNER/REPO#N` allowed; `Addresses #5`, `Fixes #5`
               and `Addresses at release: none` name nothing.
+ RI-KEYWORD   (The measured forms above are cells too: the ones that closed are found, the ones that did not are not.)
  RI-KEYWORD   Each of close, closes, closed, fix, fixes, fixed, resolve, resolves, resolved, in any letter case, with an optional colon, followed by
               `#N`, `OWNER/REPO#N` or an issue URL, is found; `disclose #5`, `closes the loop`, `Addresses at release: #5` are not.
  RI-CODE      A keyword inside an inline code span or a fenced block of a body is not read; in a title or a commit message it is, backticks or not. Stripping is linear (a 65,000-character run of backticks takes no time).
@@ -61,7 +66,8 @@ import tempfile
 from pathlib import Path
 
 REF = r"(?:https://github\.com/[\w.-]+/[\w.-]+/issues/\d+|(?:[\w.-]+/[\w.-]+)?#\d+)"
-KEYWORD = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b(?::[ \t]*|[ \t]+)(" + REF + ")", re.IGNORECASE)
+# A keyword, an optional colon (a space before it is allowed: measured), then one reference or a comma list of them (GitHub closes every one: measured).
+KEYWORD = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b(?:[ \t]*:[ \t]*|[ \t]+)(" + REF + r"(?:[ \t]*,[ \t]*" + REF + ")*)", re.IGNORECASE)
 TRAILER = re.compile(r"^[ \t]*Addresses at release:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
 class Unreadable(Exception):
     """Something could not be read or run: one line on stderr and exit status 2, never a pass and never a finding."""
@@ -187,9 +193,9 @@ def collect(prev, dev, repo=None, bodies=None, cwd=None):
     for sha, subject, message in commits:
         for kw in keywords(message):
             found = True
-            u = re.search(r"https://github\.com/\S+/issues/\d+", kw)
-            ref = norm(u.group(0) if u else (ISSUE.search(kw).group(0) if ISSUE.search(kw) else kw), repo)
-            lines.append("- %s \"%s\": `%s` (%s)" % (sha[:8], subject, kw, "in the list above" if ref in fixed else "NOT in the list above"))
+            for r in re.findall(r"https://github\.com/\S+?/issues/\d+|" + ISSUE.pattern, kw):
+                ref = norm(r, repo)
+                lines.append("- %s \"%s\": `%s` -> %s (%s)" % (sha[:8], subject, kw, ref, "in the list above" if ref in fixed else "NOT in the list above"))
     if not found:
         lines.append("(none)")
     return "\n".join(lines) + "\n"
@@ -267,6 +273,32 @@ def pr_branches(t):
     return None
 
 
+def run_blocks_with(text, needle):
+    """The lines of every `run:` block (a `run: |` or `run: >` literal) that contains needle."""
+    ls, out = text.split("\n"), []
+    for n, l in enumerate(ls):
+        m = re.match(r"(\s*)(?:-\s+)?run:\s*[|>][-+]?\s*$", l)
+        if m:
+            base = len(l) - len(l.lstrip()) if not l.lstrip().startswith("- ") else len(l) - len(l.lstrip()) + 2
+            blk = []
+            for x in ls[n + 1:]:
+                if x.strip() and len(x) - len(x.lstrip()) <= base:
+                    break
+                blk.append(x)
+            if any(needle in x for x in blk):
+                out.append(blk)
+    return out
+
+
+def shell_bad_lines(text, needle):
+    """Lines holding a ${{ }} expression in any run: block that holds needle (the whole block, before and after the call)."""
+    return [x for blk in run_blocks_with(text, needle) for x in blk if "${{" in x]
+
+
+def has_trigger(text, name):
+    return re.search(r"^\s*%s:" % re.escape(name), text, re.MULTILINE) is not None
+
+
 def branches_ok(line):
     """A pull_request trigger covers dev when it has no branches filter, or one that names dev."""
     return line is not None and (line == "" or re.search(r"\bdev\b", line) is not None)
@@ -311,7 +343,7 @@ def selftest():
         case("RI-BEFORE a PR merged before the previous tag (#9, naming #1) is not listed", "#1." not in out and "#9" not in out.split("## Closing")[0], out)
         sec = out.split("## Closing keywords in commit messages (reconcile before merging)")[1]
         case("RI-SECOND `closes #7` is in the second list and NOT in the list above; `Fixes #5` is in the list above",
-             re.search(r"second \(#12\)\": `closes #7` \(NOT in the list above\)", sec) is not None and re.search(r"third \(#13\)\": `Fixes #5` \(in the list above\)", sec) is not None, sec)
+             re.search(r"second \(#12\)\": `closes #7` -> #7 \(NOT in the list above\)", sec) is not None and re.search(r"third \(#13\)\": `Fixes #5` -> #5 \(in the list above\)", sec) is not None, sec)
         try:
             collect("v0.1.0", "v0.2.0", bodies={"11": bodies["11"], "12": bodies["12"]}, cwd=d); gone = None
         except Unreadable as e:
@@ -332,6 +364,13 @@ def selftest():
     t0 = __import__("time").time(); without_code("`" * 65000 + "\n" + "``a ` " * 9000); fast = __import__("time").time() - t0
     case("RI-CODE stripping code spans is linear: 65,000 backticks and 9,000 unmatched runs take under a second", fast < 1.0, fast)
     case("RI-CODE span stripping follows CommonMark runs: a run closes only on a run of the same length", without_code("a `b` c ``d ` e`` f `g").split() == ["a", "c", "f", "`g"], without_code("a `b` c ``d ` e`` f `g"))
+    # MEASURED 2026-12-02 (PR body, private throwaway repository, one merge commit): these closed their issues ...
+    for text in ["Fixes : #12", "Closes : #1", "closes #15, #20", "Closes: #16"]:
+        case("RI-KEYWORD %r closes on GitHub (measured), so it is a closing keyword" % text, len(keywords(text)) == 1, keywords(text))
+    case("RI-KEYWORD a comma list names every issue: `closes #15, #20` gives both in the second list", [r for r in re.findall(ISSUE.pattern, keywords("closes #15, #20")[0])] == ["#15", "#20"], keywords("closes #15, #20"))
+    # ... and these did NOT close (bold, italic, a link, a no-break space, a line break, GH-n, no space before the number): not keywords
+    for text in ["**Closes** #9", "_Fixes_ #10", "Closes [#11](https://github.com/o/r/issues/11)", "Closes\u00a0#13", "Resolves\n#14", "Closes GH-17", "fixes#18"]:
+        case("RI-KEYWORD %r did not close on GitHub (measured), so it is not flagged" % text, keywords(text) == [], keywords(text))
     for text in ["Closes\t#1", "Fixes:#1", "closes  #1"]:
         case("RI-KEYWORD %r is a closing keyword (tab, no space after the colon, two spaces)" % text, len(keywords(text)) == 1, keywords(text))
     case("RI-TRAILER a trailer inside a tilde fence, or after a fence with a lone backtick in it, is an example and names nothing / the real one after it is read",
@@ -342,16 +381,17 @@ def selftest():
             subprocess.run(["git", *args], cwd=d, env=env2, check=True, capture_output=True)
         def commit2(subject):
             Path(d, "f.txt").write_text(subject + str(os.urandom(4))); run2("add", "f.txt"); run2("commit", "-m", subject)
-        run2("init", "-q", "-b", "dev"); commit2("base"); run2("tag", "a"); commit2("one (#21)"); commit2("again (#21)"); commit2("direct to dev"); commit2("urlform (#22)\n\nresolves https://github.com/o/r/issues/3"); run2("tag", "b")
-        out2 = collect("a", "b", bodies={"21": {"title": "t", "body": "Addresses at release: #3"}, "22": {"title": "u", "body": "none"}}, cwd=d)
-        case("RI-EMPTY a PR number two commits carry is listed once, and a commit with no (#N) is counted and named", "Closes #3. (fixed by #21)\n" in out2 and "2 PRs in a..b" in out2 and "1 commits in the range carry no `(#N)`" in out2, out2)
+        run2("init", "-q", "-b", "dev"); commit2("base"); run2("tag", "a"); commit2("one (#21)"); commit2("again (#21)"); commit2("direct to dev"); commit2("urlform (#22)\n\nresolves https://github.com/o/r/issues/3"); commit2("lists (#23)\n\ncloses #15, #20"); run2("tag", "b")
+        out2 = collect("a", "b", bodies={"21": {"title": "t", "body": "Addresses at release: #3"}, "22": {"title": "u", "body": "none"}, "23": {"title": "v", "body": "none"}}, cwd=d)
+        case("RI-EMPTY a PR number two commits carry is listed once, and a commit with no (#N) is counted and named", "Closes #3. (fixed by #21)\n" in out2 and "3 PRs in a..b" in out2 and "1 commits in the range carry no `(#N)`" in out2, out2)
         try:
             collect("b", "a", bodies={}, cwd=d); empty = None
         except Unreadable as e:
             empty = str(e)
-        case("RI-SECOND a keyword written as an issue URL of ANOTHER repository is not matched to a bare #3: NOT in the list above", "`resolves https://github.com/o/r/issues/3` (NOT in the list above)" in out2, out2)
-        out3 = collect("a", "b", repo="O/R", bodies={"21": {"title": "t", "body": "Addresses at release: #3"}, "22": {"title": "u", "body": "none"}}, cwd=d)
-        case("RI-SECOND with --repo naming that repository (any letter case) the URL form is the same issue: in the list above", "`resolves https://github.com/o/r/issues/3` (in the list above)" in out3 and "Closes #3. (fixed by #21)" in out3, out3)
+        case("RI-SECOND a comma list in a commit message gives one line per issue (`closes #15, #20` -> #15 and #20), each NOT in the list above", "`closes #15, #20` -> #15 (NOT in the list above)" in out2 and "`closes #15, #20` -> #20 (NOT in the list above)" in out2, out2)
+        case("RI-SECOND a keyword written as an issue URL of ANOTHER repository is not matched to a bare #3: NOT in the list above", "`resolves https://github.com/o/r/issues/3` -> o/r#3 (NOT in the list above)" in out2, out2)
+        out3 = collect("a", "b", repo="O/R", bodies={"21": {"title": "t", "body": "Addresses at release: #3"}, "22": {"title": "u", "body": "none"}, "23": {"title": "v", "body": "none"}}, cwd=d)
+        case("RI-SECOND with --repo naming that repository (any letter case) the URL form is the same issue: in the list above", "`resolves https://github.com/o/r/issues/3` -> #3 (in the list above)" in out3 and "Closes #3. (fixed by #21)" in out3, out3)
         Path(d, "bad.json").write_text("{not json")
         bj = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), "collect", "a", "b", "--bodies", str(Path(d, "bad.json"))], cwd=d, capture_output=True, text=True)
         Path(d, "shape.json").write_text('{"21": "text", "22": {"body": 5}}')
@@ -388,16 +428,14 @@ def selftest():
     case("RI-WORKFLOWS some workflow runs `release_issues.py check` for pull requests, with no branches filter or one that holds dev, and names this script",
          bool(checkers) and all(branches_ok(pr_branches(t)) and "tools/release_issues.py" in t and (here.parent.parent / "tools" / "release_issues.py").is_file()
                                 for w, t in checkers), [(w.name, pr_branches(t)) for w, t in checkers])
-    shell_bad = []
-    for w, t in checkers:
-        ls = t.split("\n")
-        for n, l in enumerate(ls):
-            if "release_issues.py check" in l:
-                a = n
-                while a > 0 and not re.match(r"\s+run:", ls[a]):
-                    a -= 1
-                shell_bad += [x for x in ls[a:n + 1] if "${{" in x]      # the run: block holding the call, up to the call
-    case("RI-WORKFLOWS the shell lines that run `release_issues.py check` hold no ${{ }} expression", bool(checkers) and not shell_bad, shell_bad)
+    shell_bad = [x for w, t in checkers for x in shell_bad_lines(t, "release_issues.py check")]
+    case("RI-WORKFLOWS the whole run: block that runs `release_issues.py check` holds no ${{ }} expression (before or after the call)", bool(checkers) and not shell_bad, shell_bad)
+    case("RI-WORKFLOWS the workflow that runs `release_issues.py check` has no pull_request_target trigger (it would run with the base's secrets on a fork's text)", bool(checkers) and all(not has_trigger(t, "pull_request_target") for w, t in checkers), [w.name for w, t in checkers])
+    blocks = run_blocks_with("jobs:\n  j:\n    steps:\n      - run: |\n          a ${{ x }}\n          python3 tools/release_issues.py check\n          b ${{ y }}\n      - run: |\n          c\n", "release_issues.py check")
+    sample = "jobs:\n  j:\n    steps:\n      - run: |\n          a ${{ x }}\n          python3 tools/release_issues.py check\n          b ${{ y }}\n      - run: |\n          c ${{ z }}\n"
+    case("RI-WORKFLOWS shell_bad_lines reports a ${{ }} before AND after the call, and none from another block", [x.strip() for x in shell_bad_lines(sample, "release_issues.py check")] == ["a ${{ x }}", "b ${{ y }}"], shell_bad_lines(sample, "release_issues.py check"))
+    case("RI-WORKFLOWS has_trigger sees pull_request_target and not a word that merely contains it", has_trigger("on:\n  pull_request_target:\n", "pull_request_target") and not has_trigger("on:\n  pull_request:\n", "pull_request_target") and not has_trigger("x: pull_request_target:", "pull_request_target"))
+    case("RI-WORKFLOWS run_blocks_with returns the whole block that holds the call and no other", len(blocks) == 1 and [x.strip() for x in blocks[0]] == ["a ${{ x }}", "python3 tools/release_issues.py check", "b ${{ y }}"], blocks)
     wf1 = here / "fixed-in-dev.yml"
     text = wf1.read_text(encoding="utf-8") if wf1.is_file() else ""
     case("RI-WORKFLOWS fixed-in-dev.yml exists, runs for pull requests into dev only, and names an existing script",

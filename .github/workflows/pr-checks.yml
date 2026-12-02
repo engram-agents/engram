@@ -95,8 +95,8 @@ on:
   # The dev merge queue builds a temporary `merge_group` ref from the queued
   # PRs and waits for the required check (`pr-checks`) to report on it; a
   # workflow without this trigger never reports there and the queue waits
-  # forever. Five PR-payload-only steps skip on this event (anti-dup,
-  # pr-body-close-keyword, the three name-leak-warn steps: they read the PR
+  # forever. Six PR-payload-only steps skip on this event (anti-dup,
+  # pr-body-close-keyword, closing-keyword, the three name-leak-warn steps: they read the PR
   # payload, which a queue ref does not carry); every tree-level gate runs on
   # both. test-id-set-check runs on both too: on the queue it aggregates the
   # Removed-test markers from the queued PRs' bodies via --gh-repo, and fails
@@ -549,6 +549,11 @@ jobs:
       # flips MODE to `fail` and retires step 3 and anti-dup in the same change. Until then a PR that follows the old convention warns here.
       # An unreadable input (a file, a PR, the API) is exit 2 and fails in both modes: it is a broken check, not a finding.
       # skipped on merge_group: reads the PR payload, which the queue ref does not carry; the gate already ran on the PR's own head
+      - name: python for closing-keyword
+        if: github.event_name == 'pull_request' && (success() || failure())
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"      # release_issues.py refuses anything older (exit 2, fatal in both modes); the runner image's python3 is not pinned
       - name: closing-keyword — a PR into dev names its issue with "Addresses at release", not a closing word
         if: github.event_name == 'pull_request' && (success() || failure())
         env:

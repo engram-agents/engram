@@ -60,7 +60,8 @@ def _run_block(tmp_path, *, mode, body="", title="A title", commits="a message",
     s = _step()
     (tmp_path / "bin").mkdir(exist_ok=True)
     stub = tmp_path / "bin" / "gh"
-    stub.write_text('#!/bin/bash\n[ -n "$STUB_FAIL" ] && { echo "stub: api down" >&2; exit 1; }\n[ -n "$STUB_BYTES" ] && printf "\\xff\\xfe\\n----\\n" || printf "%s\\n----\\n" "$STUB_COMMITS"\n')
+    # the stub REFUSES a call that is not the one the step must make: the commits of THIS pull request, every page, one message per record with a ---- line after it
+    stub.write_text('#!/bin/bash\n[ "$1" = "api" ] && [ "$2" = "repos/o/r/pulls/1/commits" ] && [ "$3" = "--paginate" ] && [ "$4" = "--jq" ] && [ "$5" = \'.[].commit.message + "\\n----"\' ] || { echo "stub: unexpected gh call: $*" >&2; exit 1; }\n[ -n "$STUB_FAIL" ] && { echo "stub: api down" >&2; exit 1; }\n[ -n "$STUB_BYTES" ] && printf "\\xff\\xfe\\n----\\n" || printf "%s\\n----\\n" "$STUB_COMMITS"\n')
     stub.chmod(0o755)
     script = tmp_path / "block.sh"
     script.write_text(s["run"])
@@ -75,6 +76,8 @@ def _run_block(tmp_path, *, mode, body="", title="A title", commits="a message",
     ("fail", "Addresses at release: #5", "T", "msg", False, False, 0, ""),                                   # clean passes in fail mode too
     ("warn", "Closes #5", "T", "msg", False, False, 0, "::warning::"),                                       # a keyword warns, passes
     ("fail", "Closes #5", "T", "msg", False, False, 1, "::error::closing keyword"),                          # a keyword fails in fail mode
+    ("fail", "x", "-x", "msg", False, False, 0, ""),                                                  # a dash-leading one-word title is a value, not an option (the --title= form)
+    ("fail", "x", "-fixes #3", "msg", False, False, 1, "title"),                                      # a title that starts with a dash is read, not taken for an option
     ("fail", "x", "T", "fix: it\n\nFixes #7", False, False, 1, "commit 1"),                                  # a commit message is read
     ("fail", "an example `Closes #5`", "T", "msg", False, False, 0, ""),                                    # a body example in backticks is legal
     ("warn", "x", "T", "msg", True, False, 2, "could not read the commits"),                                 # a broken input fails in warn mode too
