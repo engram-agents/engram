@@ -1108,7 +1108,12 @@ def test_the_fixture_shim_models_the_working_directory_entry_only_when_not_isola
 def test_every_runner_child_is_started_isolated_and_every_snippet_goes_through_the_runner(seat, monkeypatch):
     """The three snippet callers, driven with subprocess.run recorded: each argv is [venv_py, -I, -c, ...]."""
     mod = _load_tool("install_selfcheck_mod_argv")
+    # #4991: Ctx resolves venv_py from Path.home() when it is built, so HOME is set first. Built before,
+    # it named the machine's own venv: a seat with one ran that python, and a runner without one returned
+    # the missing-venv FAIL before any child (the red nightly).
+    monkeypatch.setenv("HOME", str(seat.home))
     ctx = mod.Ctx("installed", seat.home, seat.engram, seat.claude_home, 3)
+    assert ctx.venv_py == seat.venv_py, ctx.venv_py
     seen = []
     real_run = subprocess.run
 
@@ -1118,12 +1123,12 @@ def test_every_runner_child_is_started_isolated_and_every_snippet_goes_through_t
 
     monkeypatch.setattr(mod.subprocess, "run", recording_run)
     monkeypatch.delenv("ENGRAM_NO_EMBEDDINGS", raising=False)
-    monkeypatch.setenv("HOME", str(seat.home))
     monkeypatch.setenv("HF_HOME", str(seat.hf))
     for check in (mod.check_python, mod.check_venv_imports, mod.check_model_cached):
         before = len(seen)
-        check(ctx)
+        verdict = check(ctx)
         children = seen[before:]
+        assert verdict[0] == mod.PASS, (check.__name__, verdict)  # an early FAIL starts no child at all
         assert len(children) == 1, (check.__name__, children)
         argv = children[0]
         assert argv[0] == str(ctx.venv_py) and argv[1:3] == ["-I", "-c"], (check.__name__, argv)
