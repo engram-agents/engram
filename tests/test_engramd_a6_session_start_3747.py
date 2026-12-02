@@ -635,6 +635,10 @@ def test_the_arm_on_the_real_session_start_hook_passes_the_gate_on_the_installed
         # positive control: the counter is not blind in this layout (the six readers open the store on flag OFF)
         assert r["opens_flag_off"] >= 1
         assert sorted(r["readers_reached_on"]) == sorted(READERS)
+        # #3735: the run records what the measured hook child and the owner child loaded, beside the driver
+        # (the record the build check protects). Mutation: drop hook_child/owner_child from the env block -> red.
+        driver = {"python": r["env"]["python"], "sqlite": r["env"]["sqlite"]}
+        assert r["env"]["hook_child"] == driver and r["env"]["owner_child"] == driver
 
 
 @requires_linux_owner

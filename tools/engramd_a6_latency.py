@@ -39,7 +39,12 @@ hook, or no real-store source for --hook surface); 3 (--hook tripwire, session-s
 4 (any --hook) a BLIND ARM: the run raised ArmBlind or LayoutViolation, or the plugin build step
 exceeded its fixed 600 s limit, so no number was produced (one stderr line names the cause); 5 a layout child outran --layout-timeout
 (#3755; EXIT_LAYOUT_TIMEOUT; one stderr line names the layout, the limit and the flag; the child runs in
-its own process group and the whole group is killed, so no engramd owner is left behind).
+its own process group and the whole group is killed, so no engramd owner is left behind); 6 a wrong build
+(#3735; EXIT_WRONG_BUILD; `--hook session-start` only: the driver, the hook child and the owner child do not all
+report the same SQLite and Python, so the recorded build would be false for the code measured; the check runs
+BEFORE any fire, so no number is produced; one stderr line names the three versions, and under --emit-runs the
+attempts ledger gets a `wrong_build: ...` line). The other hooks measure in-process in the driver, so the driver's
+own build IS the measured build and the check does not apply to them.
 `--layout-timeout SECONDS` (int > 0, default 1800) is the per-layout child limit; the session-start arm
 on a real-size store can need more (each fire is a fresh process), so raise it there.
 Exit 1 does NOT occur for tripwire or session-start: the two paths answering differently is a
@@ -152,6 +157,7 @@ def owner_argv() -> List[str]:
 BUILD_SCRIPT = REPO_ROOT / "tools" / "build-plugin.sh"
 LAYOUTS = ("source", "installed")
 EXIT_LAYOUT_TIMEOUT = 5          # a layout child outran --layout-timeout (#3755); 0-4 are taken (see the docstring)
+EXIT_WRONG_BUILD = 6             # session-start: driver / hook child / owner child disagree on build (#3735)
 DEFAULT_LAYOUT_TIMEOUT = 1800    # seconds; the per-layout child limit when --layout-timeout is not given
 # build-relative path -> source-relative path: the runtime files a measurement
 # loads. Byte-identical between the build and the tree is what makes the
@@ -484,8 +490,10 @@ def measure_in_layout(layout: Layout, layout_timeout: int = DEFAULT_LAYOUT_TIMEO
         # The child's last traceback line is `<ExcName>: <text>`; a blind arm / layout violation comes back
         # TYPED (both are RuntimeErrors, so existing handlers still match) so main() can give it exit 4.
         last = next((ln for ln in reversed(proc.stderr.strip().splitlines()) if ln.strip()), "")
-        m = re.match(r"(?:[\w.]+\.)?(ArmBlind|LayoutViolation)\b:?\s*(.*)", last)
+        m = re.match(r"(?:[\w.]+\.)?(ArmBlind|LayoutViolation|WrongBuild)\b:?\s*(.*)", last)
         if m:
+            if m.group(1) == "WrongBuild":   # its message IS the stderr line and the ledger reason (#3735)
+                raise WrongBuild(m.group(2))
             raise (ArmBlind if m.group(1) == "ArmBlind" else LayoutViolation)(
                 f"{layout.name}-layout run failed (rc {proc.returncode}): {m.group(2)}")
         raise RuntimeError(msg)
@@ -620,14 +628,20 @@ class OwnerHandle:
                 self.proc.wait(timeout=5)
 
 
+def owner_env(home: Path) -> Dict[str, str]:
+    """The environment the owner is started with (launch_owner and the session-start cold row): the driver's own,
+    ENGRAM_HOME pointed at `home`. The session-start build probe (#3735) runs a child with this same dict."""
+    env = dict(os.environ, ENGRAM_HOME=str(home))
+    env.pop("ENGRAM_OWNER_ALLOW_DYNAMIC_TEMPLATES", None)
+    return env
+
+
 def launch_owner(home: Path) -> OwnerHandle:
     """Start a REAL owner process on `home` and wait until it answers `ping`."""
     _ensure_src_importable()
     import engramd_client as ec
 
-    env = dict(os.environ, ENGRAM_HOME=str(home))
-    env.pop("ENGRAM_OWNER_ALLOW_DYNAMIC_TEMPLATES", None)
-    proc = subprocess.Popen(owner_argv(), env=env, stdout=subprocess.DEVNULL,
+    proc = subprocess.Popen(owner_argv(), env=owner_env(home), stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, cwd=str(home))
     handle = OwnerHandle(proc, home)
     deadline = time.monotonic() + 15
@@ -1161,6 +1175,38 @@ class ArmBlind(RuntimeError):
     a warm fire that waited): a loud error, never a pass and never a violation-list entry."""
 
 
+class WrongBuild(RuntimeError):
+    """The driver, the hook child and the owner child do not all load the same Python and SQLite (#3735): the
+    recorded build would be false for the code measured. Raised BEFORE any fire; main() exits EXIT_WRONG_BUILD."""
+
+
+_PROBE_SRC = "import sqlite3, sys; print(sys.version.split()[0], sqlite3.sqlite_version)"
+
+
+def probe_child_build(env: Dict[str, str]) -> Dict[str, str]:
+    """Run one child with `sys.executable` (the interpreter the hook fires use) under `env`; -> its python and sqlite
+    versions."""
+    p = subprocess.run([sys.executable, "-c", _PROBE_SRC], env=env, capture_output=True, text=True, timeout=60)
+    parts = p.stdout.split()
+    if p.returncode != 0 or len(parts) != 2:
+        raise WrongBuild(f"wrong build -- the build probe child failed (rc {p.returncode}): "
+                         f"{' '.join(p.stderr.split())[-300:]}")
+    return {"python": parts[0], "sqlite": parts[1]}
+
+
+def check_session_start_builds(rig: "SessionStartRig", owner_environment: Dict[str, str]) -> Dict[str, Dict[str, str]]:
+    """Probe a hook-env child and an owner-env child and compare both to the driver (#3735). -> the `env`-block
+    entries `hook_child` and `owner_child`; raises WrongBuild (one line naming the three versions) on any
+    disagreement in SQLite or in Python."""
+    driver = {"python": sys.version.split()[0], "sqlite": sqlite3.sqlite_version}
+    hook_child, owner_child = probe_child_build(rig.env), probe_child_build(owner_environment)
+    problems = [f"driver {key} {driver[key]}, hook child {hook_child[key]}, owner child {owner_child[key]}"
+                for key in ("sqlite", "python") if len({driver[key], hook_child[key], owner_child[key]}) != 1]
+    if problems:
+        raise WrongBuild("wrong build -- " + "; ".join(problems))
+    return {"hook_child": hook_child, "owner_child": owner_child}
+
+
 def exclusion_must_engage() -> bool:
     """True while the calibration path still opens the store (the must-engage raise is on)."""
     return bool(CALIBRATION_STILL_OPENS)
@@ -1402,6 +1448,10 @@ class SessionStartRig:
         hf = os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface")
         if os.path.isdir(hf):
             self.env["HF_HOME"] = hf   # the embedder's cache, read-only (HF_HUB_OFFLINE): no download, no write
+        if "LD_LIBRARY_PATH" in os.environ:
+            # #3735: the owner inherits the driver's environment, so the hook child must load the same libraries
+            # (a newer SQLite the driver was pointed at); present only when the driver has it, never empty.
+            self.env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
         if installed:
             self.env["CLAUDE_PLUGIN_ROOT"] = str(self.layout_root)
 
@@ -1601,8 +1651,7 @@ def _cold_row(rig: SessionStartRig, home: Path, n_cold: int, state: Dict) -> Dic
     launcher and the flag-ON hook are started in the same instant (two Popens, no sleep between) and the hook's
     wall time and its own `waited N ms, then served` notice are recorded (None = the owner won the race)."""
     rows: List[Dict] = []
-    env = dict(os.environ, ENGRAM_HOME=str(home))
-    env.pop("ENGRAM_OWNER_ALLOW_DYNAMIC_TEMPLATES", None)
+    env = owner_env(home)
     for _ in range(n_cold):
         if state.get("handle") is not None:
             state["handle"].stop()
@@ -2313,6 +2362,7 @@ def measure(n: int = N_FLOOR, nodes: int = 5000, people: int = 5, warmup: int = 
         raise ValueError(f"unknown hook {hook!r}; one of {HOOKS}")
     home = make_test_store(nodes=nodes, people=people, source=store)
     handle = None
+    child_builds: Dict[str, Dict[str, str]] = {}
     cleanups: List[Callable[[], None]] = []
     saved_env = {k: os.environ.get(k) for k in ("ENGRAM_HOME", "ENGRAM_RUNTIME_DIR")}
     try:
@@ -2341,6 +2391,7 @@ def measure(n: int = N_FLOOR, nodes: int = 5000, people: int = 5, warmup: int = 
             fire_scratch = Path(tempfile.mkdtemp(prefix="a6-ssfire-"))
             cleanups.append(lambda: shutil.rmtree(fire_scratch, ignore_errors=True))
             rig = SessionStartRig(hook_file, home, fire_scratch, SRC_ENGRAM, installed=LAYOUT_NAME == "installed")
+            child_builds = check_session_start_builds(rig, owner_env(home))  # BEFORE any fire (#3735): WrongBuild
             sanity = session_start_sanity(rig)  # raises ArmBlind: a blind arm is an error, never a pass
             baseline, owner = rig.make_paths()
             answers_match, answer_size = sanity["stdout_match"], sanity["stdout_bytes"]
@@ -2453,7 +2504,8 @@ def measure(n: int = N_FLOOR, nodes: int = 5000, people: int = 5, warmup: int = 
             "owner_argv": owner_argv, "journal_mode": journal_mode,
             "db_bytes": db.stat().st_size,
             "env": {"platform": platform.platform(), "cpus": os.cpu_count(),
-                    "python": sys.version.split()[0], "sqlite": sqlite3.sqlite_version},
+                    "python": sys.version.split()[0], "sqlite": sqlite3.sqlite_version,
+                    **(child_builds if hook == "session-start" else {})},
         }
     finally:
         if handle is not None:
@@ -2942,6 +2994,31 @@ def record_layout_timeout(emit_dir: Path, *, hook: str, exclusion: bool,
     return True
 
 
+def record_wrong_build(emit_dir: Path, *, hook: str, exclusion: bool, detail: str,
+                       end: Optional["datetime.datetime"] = None, context: Optional[tuple] = None) -> bool:
+    """The ledger line of a run the build check refused (#3735): it never reaches the epilogue, so main()'s
+    WrongBuild handler calls this (`reason: wrong_build: <the three versions>`; `detail` is the WrongBuild message).
+    The cell's SQLite version is the driver's, as in record_layout_timeout. -> True when written, else one stderr
+    line and False (the exit code is unchanged)."""
+    adapter = _load_adapter()
+    when = end if end is not None else datetime.datetime.now(datetime.timezone.utc)
+    try:
+        host, build, _load = context if context is not None else _run_context()
+    except RuntimeError:
+        host, build, _load = _fallback_context()
+    sqlite_v = sqlite3.sqlite_version
+    ledger = attempts_ledger_path(emit_dir, hook, sqlite_v, exclusion)
+    run_id = _gate_run_id(when, build, hook, sqlite_v, "on" if exclusion else "off")
+    reason = "wrong_build: " + detail.removeprefix("wrong build -- ")
+    failure = _append_attempt(adapter, ledger, run_id=run_id, end=when, emitted=False, reason=reason,
+                              host=host, build=build)
+    if failure is not None:
+        print(f"engramd_a6_latency: --emit-runs: the wrong build could not be recorded, the attempts ledger "
+              f"{ledger} cannot be written ({failure})", file=sys.stderr)
+        return False
+    return True
+
+
 def _check_store_arg(path: Path) -> Optional[str]:
     """The `--store` precheck (#3962): None for a usable store, else the classifier's one-line message.  It runs
     BEFORE `_is_live_store` (whose `Path.resolve()` raises on a symlink loop) and before any build, layout child or
@@ -3148,6 +3225,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                     if args.emit_runs is not None:   # the killed run never reaches the epilogue: record it here
                         record_layout_timeout(args.emit_runs, hook=args.hook, exclusion=(args.exclusion == "on"))
                     return EXIT_LAYOUT_TIMEOUT
+                except WrongBuild as exc:
+                    print(f"engramd_a6_latency: error -- {exc} (no number produced)", file=sys.stderr)
+                    if args.emit_runs is not None:   # refused before any fire: it never reaches the epilogue
+                        record_wrong_build(args.emit_runs, hook=args.hook, exclusion=(args.exclusion == "on"),
+                                           detail=str(exc))
+                    return EXIT_WRONG_BUILD
                 except (ArmBlind, LayoutViolation) as exc:
                     print(f"engramd_a6_latency: BLIND ARM ({type(exc).__name__}) -- no number produced: "
                           f"{' '.join(str(exc).split())[:600]}", file=sys.stderr)
