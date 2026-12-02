@@ -46,10 +46,10 @@ def test_the_tools_own_self_test_passes_in_this_tree():
 
 def test_the_closing_keyword_step_is_wired_as_documented():
     """C2. Mutation: drop the pull_request guard (the merge queue has no PR payload), put the title or body into the run block, or set MODE to
-    anything but warn/fail -> red."""
+    anything but `fail` (back to `warn`, say) -> red."""
     s = _step()
     assert s["if"] == GUARD
-    assert s["env"]["MODE"] in ("warn", "fail")
+    assert s["env"]["MODE"] == "fail"
     for key in ("PR_TITLE", "PR_BODY", "PR_NUMBER", "REPO", "GH_TOKEN"):
         assert key in s["env"], key
     assert "${{" not in s["run"], "the PR's text may reach the script only through env: entries and files"
@@ -57,16 +57,17 @@ def test_the_closing_keyword_step_is_wired_as_documented():
 
 
 def test_python_3_12_is_set_up_before_the_closing_keyword_step():
-    """C2b. release_issues.py refuses anything older than 3.12 (exit 2, fatal in both modes), and the runner image's python3 is not pinned.
+    """C2b. release_issues.py refuses anything older than 3.12 (exit 2, fatal in both modes), and the runner image's python3 is not pinned. The one
+    setup step sits before the anti-dup step, which is the first to call the tool (tests/test_anti_dup_trailer_4988.py pins that side).
     Mutation: set the step's python-version below 3.12, or remove the step, or move it after the closing-keyword step -> red."""
     wf = yaml.safe_load(WORKFLOW.read_text())
     steps = wf["jobs"]["pr-checks"]["steps"]
     names = [str(s.get("name", "")) for s in steps]
     at = next(i for i, n in enumerate(names) if n.startswith("closing-keyword"))
-    prior = steps[at - 1]
-    assert str(prior.get("uses", "")).startswith("actions/setup-python@"), prior
-    major, minor = (int(x) for x in str(prior["with"]["python-version"]).split(".")[:2])
-    assert (major, minor) >= (3, 12), prior["with"]
+    setups = [s for s in steps[:at] if str(s.get("uses", "")).startswith("actions/setup-python@") and str(s.get("with", {}).get("python-version", "")).startswith("3.1")]
+    assert setups, "no setup-python 3.1x step before the closing-keyword step"
+    major, minor = (int(x) for x in str(setups[0]["with"]["python-version"]).split(".")[:2])
+    assert (major, minor) >= (3, 12), setups[0]["with"]
 
 
 def _run_block(tmp_path, *, mode, body="", title="A title", commits="a message", api_fails=False, bad_bytes=False):
