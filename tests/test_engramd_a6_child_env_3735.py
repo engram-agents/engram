@@ -385,6 +385,23 @@ def test_c8_session_start_table_says_not_recorded_when_a_child_is_missing(tool):
         assert lines[1] == "Build children: not recorded"
 
 
+def test_c8_session_start_table_marks_a_missing_child_field_and_a_non_dict_child(tool):
+    """C8 (continued). A child present but missing a field prints `?` for that field only, and a child that is
+    not a dict counts as not recorded; neither raises. Mutations: index a field directly (KeyError); test the
+    children for None instead of dict (AttributeError on a str child) -> red."""
+    cases = [({"sqlite": "3.53.0"}, {"sqlite": "3.45.1"},
+              "Build children: hook child Python ? | SQLite 3.53.0; owner child Python ? | SQLite 3.45.1"),
+             ({"python": "3.13.2"}, {"python": "3.12.7"},
+              "Build children: hook child Python 3.13.2 | SQLite ?; owner child Python 3.12.7 | SQLite ?")]
+    for hook_child, owner_child, expected in cases:
+        lines = tool.format_table(_table_result(
+            "session-start", hook_child=hook_child, owner_child=owner_child)).splitlines()
+        assert lines[1] == expected
+    lines = tool.format_table(_table_result(
+        "session-start", hook_child="3.13.2", owner_child={"python": "3.12.7", "sqlite": "3.45.1"})).splitlines()
+    assert lines[1] == "Build children: not recorded"
+
+
 @pytest.mark.parametrize("hook", ["tripwire", "stop", "surface", "user-identity"])
 def test_c9_other_hooks_print_no_build_children_line(tool, hook):
     """C9. Only session-start gets the line, even when the children are in `env`; the host line stays first.
