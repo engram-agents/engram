@@ -18,7 +18,7 @@ Pattern semantics (the subset the cells test; NOT full CODEOWNERS fidelity):
   * `*` matches within one path segment, `**` matches across segments;
   * the LAST matching line wins (GitHub's rule), and a matching line with NO owners leaves the path unowned: it shadows an earlier match.
 
-Exit codes of main(): 0 every referenced path is covered and no exclusion is stale; 1 any uncovered path or stale exclusion (each is printed
+Exit codes of main(): 0 every referenced path is covered, no exclusion is stale, and the directory invocations equal DIRECTORY_INVOCATIONS; 1 any uncovered path, stale exclusion, unlisted or stale directory invocation (each is printed
 with `<workflow>:<line>` and the CODEOWNERS line to add); 2 unreadable input or an empty extraction (the message names the file).
 """
 
@@ -29,6 +29,11 @@ from dataclasses import dataclass, field
 # path -> one-line reason. Starts EMPTY: an entry is a deliberate, reasoned exception to default-deny. An entry that no workflow references
 # any more is STALE and is reported (exit 1), so the list cannot rot.
 EXCLUSIONS: dict[str, str] = {}
+
+# directory -> one-line reason. Starts EMPTY, like EXCLUSIONS. The directory invocations that exist today (e.g. `pytest tests/ src/forum/tests/`)
+# are not in the coverage domain (the design owner's ruling) but are default-deny as a category: a directory invocation not listed here is
+# reported (exit 1), and a listed directory no workflow invokes any more is STALE and is reported (exit 1). Phase 2 fills in today's set.
+DIRECTORY_INVOCATIONS: dict[str, str] = {}
 
 
 class WorkflowParseError(Exception):

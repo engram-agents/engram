@@ -17,6 +17,10 @@ C6  Unreadable input: an unparseable workflow raises WorkflowParseError naming t
 C7  A stale exclusion (an EXCLUSIONS entry no workflow references) is reported and main exits 1.
 C8  Invocation forms, one cell each: `python3 tools/a.py`, `"$VENV/bin/python3" tools/b.py`, `bash`, `sh`, `./tools/e.sh`, `tools/f.sh` run
     directly, `pytest tests/test_g.py`, `python3 -m pytest tests/test_h.py`, a later line of a multi-line `run: |`, a path after `&&`.
+C9  (design owner's directory ruling) A directory invocation is reported apart (workflow and line) and is absent from the coverage domain.
+C10 A planted `run: pytest newdir/` in a copy of the real workflows turns the check red on that directory only; the real directory
+    invocations, declared in DIRECTORY_INVOCATIONS, stay green. C10b: a declared directory no workflow invokes any more is stale (exit 1).
+C11 A file invoked by name under an invoked directory stays in the coverage domain.
 S1  (supplementary) A directory invocation is reported by extract_directory_invocations and is not a file reference.
 
 C2-C8 and S1/S2 use synthetic directories under tmp_path. C1 and C4 read the real `.github/workflows/`. The command-line shape (`--repo-root`) and
@@ -415,3 +419,100 @@ def test_s1_a_directory_invocation_is_reported_and_is_not_a_file_reference(tmp_p
     assert set(cc.extract_references(wf)) == {"tools/a.py"}
     reported = {d.rstrip("/") for d in cc.extract_directory_invocations(wf)}
     assert reported == {"tests", "src/forum/tests"}, reported
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# C9-C11 (design owner's directory ruling): the coverage domain is NAMED FILES. A directory invocation is its own category: extracted,
+# printed with workflow and line, not in the domain, and default-deny through the declared DIRECTORY_INVOCATIONS list (unlisted -> fail,
+# listed but unused -> stale -> fail).
+# ---------------------------------------------------------------------------------------------------------------------------------------
+def _norm(keys):
+    """Directory keys without a trailing slash: the ruling does not say whether a key keeps the `/` (listed in the handoff as open)."""
+    return {k.rstrip("/") for k in keys}
+
+
+# Today's real directory invocations, read from the `run:` blocks of the eight workflows at abf13ea7 (directory -> [(workflow, line)]).
+#   tests.yml:71       run: pytest tests/ src/forum/tests/ --collect-only ...                        (the reference-collect step)
+#   nightly.yml:319    pytest tests/ src/forum/tests/ -v --tb=short -rs ... -m timing               (inside the timing step's `run: |`)
+#   pr-checks.yml:1074 python3 -m pytest \ tests/cascade_scenarios \ tests/test_cascade_playbox.py   (the directory is on the line after `pytest \`)
+# The other `pytest` lines in these workflows name files (or a `$(cat ...)` list) and are not directory invocations. The suite step of
+# tests.yml and nightly.yml reaches pytest through .github/ci/nightly_run_shards.sh, a script, not a directory argument in a workflow.
+REAL_DIRECTORY_INVOCATIONS: dict[str, list[tuple[str, int]]] = {
+    "tests": [("tests.yml", 71), ("nightly.yml", 319)],
+    "src/forum/tests": [("tests.yml", 71), ("nightly.yml", 319)],
+    "tests/cascade_scenarios": [("pr-checks.yml", 1074)],
+}
+REAL_DIRECTORY_REASONS = {d: f"stand-in reason for {d}" for d in REAL_DIRECTORY_INVOCATIONS}
+
+
+def _own_everything_codeowners() -> str:
+    """CODEOWNERS for the C10 copies: every top-level directory the real workflows reference is owned, so a file finding cannot mask the
+    directory finding under test."""
+    return "".join(f"/{d}/ {OWNERS}\n" for d in (".github", "tools", "tests", "src"))
+
+
+def test_c9_a_directory_invocation_is_reported_apart_and_is_not_in_the_coverage_domain(tmp_path):
+    """C9. Mutation: put `tests/` into extract_references or into the uncovered list (the over-reading the ruling rejects), or drop the workflow
+    and line from the directory report, or lose a directory from it -> red."""
+    text = _workflow("python3 tools/a.py", "pytest tests/ src/forum/tests/ -q")
+    repo = _repo(tmp_path, {"w.yml": text})  # CODEOWNERS owns only /.github/, so every file in the domain is uncovered
+    wf = repo / ".github" / "workflows"
+    line = _line_of(text, "pytest tests/")
+    dirs = cc.extract_directory_invocations(wf)
+    assert _norm(dirs) == {"tests", "src/forum/tests"}, dirs
+    for places in dirs.values():
+        assert places == [("w.yml", line)], dirs
+    assert set(cc.extract_references(wf)) == {"tools/a.py"}
+    report = cc.check(repo)
+    assert [u[0] for u in report.uncovered] == ["tools/a.py"], report.uncovered  # the file is in the domain; the directories are not
+    assert _norm(report.directories) == {"tests", "src/forum/tests"}, report.directories
+
+
+def test_c10_a_planted_directory_invocation_is_the_only_red(tmp_path, monkeypatch, capsys):
+    """C10. Mutation: ignore the declared list (so `newdir` passes), treat every directory as unlisted (so the real ones turn red), report
+    the wrong workflow or line, or fail without naming the directory -> red."""
+    for d, places in REAL_DIRECTORY_INVOCATIONS.items():  # the literal itself must match the real workflows
+        for wf_name, line in places:
+            assert d in (REAL_WORKFLOWS / wf_name).read_text().splitlines()[line - 1], (d, wf_name, line)
+    monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", dict(REAL_DIRECTORY_REASONS))
+    plain = _copy_real(tmp_path, "plain")
+    planted = _copy_real(tmp_path, "planted")
+    for repo in (plain, planted):
+        (repo / ".github" / "CODEOWNERS").write_text(_own_everything_codeowners())
+    wf = planted / ".github" / "workflows" / "tests.yml"
+    wf.write_text(wf.read_text().rstrip("\n") + "\n\n      - name: planted directory\n        run: pytest newdir/\n")
+    planted_line = _line_of(wf.read_text(), "run: pytest newdir/")
+    yaml.safe_load(wf.read_text())  # the planted copy is still a valid workflow
+
+    assert _run_main(["--repo-root", str(plain)]) == 0, "the real directory invocations, declared, must stay green"
+    capsys.readouterr()
+    assert _run_main(["--repo-root", str(planted)]) == 1
+    out = capsys.readouterr()
+    shown = out.out + out.err
+    assert "newdir" in shown and f"tests.yml:{planted_line}" in shown, shown
+
+
+def test_c10b_a_declared_directory_nothing_invokes_is_stale(tmp_path, monkeypatch, capsys):
+    """C10b. Mutation: never report a stale directory entry, or report it but exit 0 -> red. The control half: a declared directory that IS
+    invoked exits 0, so the red below is about the stale entry and not about directories in general."""
+    repo = _repo(tmp_path, {"w.yml": _workflow("python3 tools/real.py", "pytest tests/ -q")}, codeowners=f"/.github/ {OWNERS}\n/tools/ {OWNERS}\n")
+    monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", {"tests": "the suite root"})
+    assert _run_main(["--repo-root", str(repo)]) == 0
+    capsys.readouterr()
+    monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", {"tests": "the suite root", "ghostdir": "no workflow runs this any more"})
+    assert _run_main(["--repo-root", str(repo)]) == 1
+    out = capsys.readouterr()
+    assert "ghostdir" in out.out + out.err
+
+
+def test_c11_a_file_invoked_by_name_under_an_invoked_directory_stays_in_the_domain(tmp_path):
+    """C11. Mutation: drop a file because its directory is also invoked (the whole-directory over-reading), or take the directory as a
+    file -> red."""
+    text = _workflow("pytest tests/ && python3 tests/helper_x.py")
+    repo = _repo(tmp_path, {"w.yml": text})
+    (repo / "tests").mkdir()
+    (repo / "tests" / "helper_x.py").write_text("")
+    wf = repo / ".github" / "workflows"
+    line = _line_of(text, "helper_x.py")
+    assert cc.extract_references(wf) == {"tests/helper_x.py": [("w.yml", line)]}
+    assert _norm(cc.extract_directory_invocations(wf)) == {"tests"}
