@@ -11,9 +11,12 @@ Contract (pinned by tests/test_metricgate_adapter.py):
 
   * have_metricgate() -> bool                 the import succeeds (checked at call time, never cached)
   * require_metricgate() -> module            or raises MetricgateMissing(RuntimeError)
-  * append_run_record(path, *, run_id, ts, stat, host, build, load)
+  * append_run_record(path, *, run_id, ts, stat, host, build, load, children=None)
                                               one JSON object per line in metricgate's run-record shape;
-                                              pure file I/O, no metricgate import; refuses a non-finite stat
+                                              pure file I/O, no metricgate import; refuses a non-finite stat;
+                                              optional `children` ({hook_child, owner_child}, each {python,
+                                              sqlite} non-empty strings) is written as the last key, a
+                                              malformed one is a ValueError before the file is touched
   * append_attempt(path, *, run_id, ts, emitted, reason, host, build)
                                               one line of the cell's attempts ledger (pure file I/O)
   * read_attempts(path) -> list[dict]         the ledger; a malformed line is a ValueError naming the line
@@ -61,16 +64,47 @@ def require_metricgate():
     return metricgate
 
 
+CHILD_NAMES = ("hook_child", "owner_child")
+CHILD_FIELDS = ("python", "sqlite")
+
+
+def _check_children(children) -> None:
+    """ValueError naming what is wrong unless `children` is a dict with exactly the keys `hook_child` and
+    `owner_child`, each a dict with exactly the keys `python` and `sqlite` holding non-empty strings."""
+    if not isinstance(children, dict):
+        raise ValueError(f"children must be a dict, got {type(children).__name__}")
+    if set(children) != set(CHILD_NAMES):
+        raise ValueError(f"children must have exactly the keys {list(CHILD_NAMES)}, got {sorted(map(str, children))}")
+    for name in CHILD_NAMES:
+        child = children[name]
+        if not isinstance(child, dict):
+            raise ValueError(f"children[{name!r}] must be a dict, got {type(child).__name__}")
+        if set(child) != set(CHILD_FIELDS):
+            raise ValueError(f"children[{name!r}] must have exactly the keys {list(CHILD_FIELDS)}, "
+                             f"got {sorted(map(str, child))}")
+        for field in CHILD_FIELDS:
+            value = child[field]
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"children[{name!r}][{field!r}] must be a non-empty string, got {value!r}")
+
+
 def append_run_record(path: Path, *, run_id: str, ts: str, stat: float, host: str, build: str,
-                      load: str) -> None:
+                      load: str, children: Optional[dict] = None) -> None:
     """Append one run record (one JSON object on one line) to `path`, creating the file.
 
     `ts` is an ISO-8601 UTC string; `stat` is the run's statistic (here a sequential p50 in ms) and must be
     a finite real number: a NaN or an infinity is refused (ValueError) before the file is touched, because
-    json would write it as a token no reader accepts. Pure file I/O; this does not import metricgate."""
+    json would write it as a token no reader accepts. `children` (default None: the key is absent) is the
+    build of the two measured child processes, `{"hook_child": {"python", "sqlite"}, "owner_child": {...}}`,
+    written as the LAST key; any other shape is a ValueError before the file is touched. Pure file I/O; this
+    does not import metricgate."""
     if isinstance(stat, bool) or not isinstance(stat, (int, float)) or not math.isfinite(stat):
         raise ValueError(f"stat must be a finite number, got {stat!r}")
+    if children is not None:
+        _check_children(children)
     record = {"run_id": run_id, "ts": ts, "stat": stat, "host": host, "build": build, "load": load}
+    if children is not None:
+        record["children"] = {n: {f: children[n][f] for f in CHILD_FIELDS} for n in CHILD_NAMES}
     line = json.dumps(record, ensure_ascii=True, allow_nan=False)
     with open(Path(path), "a", encoding="utf-8") as fh:
         fh.write(line + "\n")

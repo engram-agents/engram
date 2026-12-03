@@ -2813,6 +2813,20 @@ def emit_gate_runs(results: List[Dict], *, hook: str, exclusion: bool, store_is_
     sqlite_v = (gate.get("env") or {}).get("sqlite")
     if not sqlite_v:
         return [], "the gate cell's env block carries no sqlite version"
+    children = None
+    if hook == "session-start":
+        # Since #4990 a session-start run refuses unless both children were probed, so a result without them
+        # is a broken contract: refuse here rather than emit a record that silently omits them (#4997).
+        env = gate.get("env") or {}
+        children = {}
+        for name in ("hook_child", "owner_child"):
+            child = env.get(name)
+            if not isinstance(child, dict):
+                return [], f"the gate cell's env block carries no {name} build"
+            for field in ("python", "sqlite"):
+                if not isinstance(child.get(field), str) or not child[field]:
+                    return [], f"the gate cell's env block {name} carries no {field} version"
+            children[name] = {"python": child["python"], "sqlite": child["sqlite"]}
     adapter = _load_adapter()
     end = end.astimezone(datetime.timezone.utc)
     ts = end.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -2823,7 +2837,9 @@ def emit_gate_runs(results: List[Dict], *, hook: str, exclusion: bool, store_is_
     paths = []
     for path_name, stat_ms in zip(("baseline", "owner"), p50s):
         f = out_dir / f"a6-{hook}-{sqlite_v}-excl{excl}-{path_name}.jsonl"
-        adapter.append_run_record(f, run_id=run_id, ts=ts, stat=stat_ms, host=host, build=build, load=load)
+        extra = {} if children is None else {"children": children}
+        adapter.append_run_record(f, run_id=run_id, ts=ts, stat=stat_ms, host=host, build=build, load=load,
+                                  **extra)
         paths.append(f)
     return paths, None
 
