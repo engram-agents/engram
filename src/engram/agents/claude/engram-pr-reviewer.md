@@ -446,4 +446,4 @@ APPROVE — ...
     - A closing keyword followed by an issue number in the body (outside code spans and fences), in the title, or in a commit message.
     - A PR that finishes an issue but has no `Addresses at release: #N` line in its body.
     - An `Addresses at release:` trailer on a PR that only contributes to the issue.
-  - **Verify:** `python3 tools/release_issues.py check --title=... --body-file ... --commits-file ...` exits 0, and `python3 tools/release_issues.py trailer --body-file ...` prints the intended issue(s).
+  - **Verify:** `"$HOME/.engram/venv/bin/python3" tools/release_issues.py check --title=... --body-file ... --commits-file ...` exits 0, and `"$HOME/.engram/venv/bin/python3" tools/release_issues.py trailer --body-file ...` prints the intended issue(s).
