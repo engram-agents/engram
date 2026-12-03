@@ -1048,7 +1048,7 @@ branch rules, not yet on a real release; `docs/internal/PR-ISSUE-CLOSURE.md`).
 | PR body | no | yes |
 | PR body | yes | no |
 | Commit message | either | yes |
-| PR title | either | yes: it becomes the squash commit's subject |
+| PR title | either | yes: it becomes the squash commit's subject (measured for a squash merge and for a merge commit) |
 
 Negation and brackets are invisible to the parser: "does NOT close #M" and
 "[closes #M]" both name #M. Safe ways to mention an issue: `#M`, `issue #M`,
@@ -1084,7 +1084,9 @@ you are in: where commit messages are kept, every commit of the branch is read
 at the release.
 
 **Transition.** Issues closed at a `dev` merge before this rule landed stay
-closed. The rule starts with the first PR merged after it.
+closed. The rule starts with the first PR merged after it. A PR that was already
+open with a `[closes #N]` title tag or a closing line in its body goes red at its
+next push: retitle it, and name each issue it finishes in a trailer line.
 
 **Not yet confirmed on a real release:** that engram's `release/X.Y.Z` → `main`
 fast-forward closes exactly the listed issues. The release seat lists the open

@@ -229,6 +229,16 @@ keyword fires:
 - in a commit message, inside a code span: closed;
 - in a PR title, inside a code span, through the merge commit's message: closed.
 
+Probe 2 measured the title through a **merge** commit's message, not through a
+squash merge. Probe 4 below measures the squash merge.
+
+The body result (a code span or a fence does not close) keeps a PR body safe
+only while this repository's squash message is `BLANK`. The `closing-keyword`
+step reads the pull request, not the repository setting. If the setting were
+changed to carry the PR body or the branch's commit messages into the squash
+commit, a keyword inside a body code span would reach `main` in a commit
+message, where a code span does close, and the step would not see it.
+
 Forms in a PR body: a space before the colon and a comma list of numbers closed;
 bold or italic keywords, a linked number, a no-break space, a line break before
 the number, `GH-N` and a keyword with no space before `#` did not. Commit-message
@@ -248,6 +258,21 @@ into each branch:
 
 So the release PR is exempt and every other base is checked, on GitHub's own
 evaluator and not only by the test that pins the expression's text.
+
+**Probe 4 (2026-12-03, a new private throwaway repository, default branch
+`main`, squash settings as here: title `PR_TITLE`, message `BLANK`).** Two pull
+requests into `dev`, each with a closing keyword only in its title, one inside a
+code span and one in plain text, both squash-merged. The prediction was written
+down before the run.
+
+| Moment | Issue named in a code span | Issue named in plain text | Control, named nowhere |
+|---|---|---|---|
+| after both squash merges into `dev` | open | open | open |
+| after `main` was fast-forwarded to `dev` | closed | closed | open |
+
+Each squash commit's subject was the pull request's title followed by its
+number. So a closing keyword in a title reaches `main` as a commit subject and
+fires there, code span or not. That is why the step reads the title as written.
 
 **Not measured yet.** That engram's own release (`release/X.Y.Z` → `main`,
 `main` moved by fast-forward, under this repository's branch rules) closes
