@@ -236,6 +236,19 @@ forms other than plain text and code spans were not measured. The header of
 `tools/release_issues.py` carries the same list, and its self-test has a cell
 for each form.
 
+**Probe 3 (2026-12-02, the same throwaway repository, default branch `main`
+and a second branch `dev`).** The `if:` on the `closing-keyword` step, copied
+character for character onto a step of a probe workflow, with one pull request
+into each branch:
+
+| Pull request | Unguarded step | Guarded step |
+|---|---|---|
+| into `main` (the default branch) | success | skipped |
+| into `dev` | success | success (ran) |
+
+So the release PR is exempt and every other base is checked, on GitHub's own
+evaluator and not only by the test that pins the expression's text.
+
 **Not measured yet.** That engram's own release (`release/X.Y.Z` → `main`,
 `main` moved by fast-forward, under this repository's branch rules) closes
 exactly the listed issues. The release seat records the result here after the

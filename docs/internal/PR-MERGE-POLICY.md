@@ -570,8 +570,11 @@ seat can run it and any other seat can check that it ran.
    2026-11-03), every PR targets `main` and merges as a **squash**. The fast-forward
    and merge-commit rules above are engram's rules for releases; they
    do not apply there. Both of those repos set `squash_merge_commit_message` to
-   `COMMIT_MESSAGES`, so the branch's commit messages ride into the squash and the
-   closing-keyword check reads them (CLAUDE.md § PR — issue closure).
+   `COMMIT_MESSAGES`, so the branch's commit messages ride into the squash, and a
+   closing keyword in any of them fires at that merge. No check reads them there:
+   neither repo carries a copy of the closing-keyword check (read 2026-12-02), and
+   the check skips a PR into the default branch in any case. Read the branch's
+   commit messages by hand before the press (CLAUDE.md § PR — issue closure).
 9. **On umwelt, merge does not promote** (Ariadne): prod promotion stays a separate,
    tested-first step by the deploy seat.
 10. **The merge record, posted on the PR as the merge comment, names:** the merge
