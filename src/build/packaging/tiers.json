@@ -871,6 +871,10 @@
       "tier": "convenience"
     },
     {
+      "path": "tools/enumerate_session_crons.py",
+      "tier": "convenience"
+    },
+    {
       "path": "tools/away_night_wake.py",
       "tier": "convenience"
     },

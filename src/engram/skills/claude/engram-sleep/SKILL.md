@@ -257,19 +257,31 @@ Useful if a Monitor's teardown is ever in doubt, not a step to run every cycle.
 
 **Why this belongs in Phase A:** by this point the loop's durable substance is already in the graph — the day's nodes were filed as the loop ran, and Steps 1–2 just caught any missed ones. The loop marker is the same class of per-session scratch as the warm-briefing session block erased in Step 3, so it belongs in the same clean-slate sweep; the history reconcile follows immediately in Step 4. Nothing is lost: the ENGRAM graph (and the history file Step 4 writes) is the durable truth — the marker was only scratch.
 
-**Action** (skip entirely if no `${ENGRAM_HOME:-$HOME/.engram}/loop-mode.json` exists — this conditional now governs ONLY the marker removal, never the Monitor teardown above):
+**Action** (skip entirely if no `${ENGRAM_HOME:-$HOME/.engram}/loop-mode.json` exists — this conditional governs ONLY the pacer cancel and the marker removal, never the Monitor teardown above):
 
-```bash
-# 1. Cancel the loop's pacer so no stray wake fires post-sleep:
-#    - CronCreate-driven loop  → CronDelete the loop's cron job.
-#    - ScheduleWakeup-driven loop → a pending wake cannot always be cancelled,
-#      but removing the marker (step 2) neuters it: the continuation reads an
-#      absent marker and self-terminates via engram-loop Step 0 (misfire → stop).
-#    (Monitors are already stopped by (a) above, unconditionally — nothing
-#    further to do for them here.)
-# 2. Remove the marker (the load-bearing action):
-rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json
-```
+1. **Stop a `ScheduleWakeup` pacer explicitly:** call `ScheduleWakeup` with `stop: true`. Removing the marker alone neuters a stale wake's effect but not its arrival (it still costs a turn), and `CronList` is not a complete view of pending loop wakes, so make the call every time, even when `CronList` shows none.
+2. **Cancel ONLY the loop's own cron pacer, never every cron.** List this session's crons with their kind:
+
+   ```bash
+   # Substitute the transcript_path value SessionStart injected and the
+   # marker's "kind" value; neither is a literal shell variable.
+   "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/enumerate_session_crons.py" "$TRANSCRIPT_PATH" --loop-kind "<the marker's kind>"
+   ```
+
+   `CronDelete` exactly the jobs whose `action` is `cancel`, and only those that `CronList` still shows. Every other job stays, whatever it looks like. The tool decides by the `kind` field of the prompt's `<loop-meta {...}>` line, which `CronList` cannot show (it truncates each prompt right after `<loop-wake>`):
+
+   | the job's loop-meta `kind` | action | why |
+   |---|---|---|
+   | `morning-wake` | **keep** | the seat's in-session morning wake must survive sleep; deleting it leaves the seat dark next morning (engram#4992) |
+   | equal to the marker's `kind` | cancel | this loop's own pacer |
+   | anything else, or no loop-meta line at all | **keep**, and name it on the sleep's final line (Step 9.75) | not identified as this loop's pacer. Deleting an unidentified cron is the failure this table exists to prevent; keeping one costs at most one stray wake, which reaches a session with no marker and is read as a misfire |
+
+   Never decide from the rest of the prompt's text, and never from "it is the only cron". If the tool is missing or fails (a tier-filtered build, an unreadable transcript), do NOT fall back to judging the truncated `CronList` lines: delete no cron here, and say on the sleep's final line that the loop's cron pacer, if it had one, was left armed. (Monitors are already stopped by (a) above, unconditionally.)
+3. **Remove the marker** (the load-bearing action):
+
+   ```bash
+   rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json
+   ```
 
 **Result:** the next session starts with no marker and no Monitors armed by this session → the loop entry-guard correctly reads "loop ended," and a fresh loop is armed (by the user or the session-start auto-arm) with state derived from the now-consolidated graph + history — never from a stale pre-sleep snapshot, and never inheriting Monitors nobody remembers arming. This is the primary, structural fix; `engram-loop`'s Step 1.5 cross-boundary staleness guard is the belt-and-suspenders backstop for a missed or crashed sleep-stop. (This step's own visibility is scoped to what the transcript can see — see `enumerate_armed_monitors.py`'s docstring for what that excludes, e.g. an orphaned process from a different session or a pruned worktree.)
 
@@ -1239,6 +1251,14 @@ The tool prints exactly one JSON object (`status`, `cron`, `prompt`, `fire_at`, 
 - **`arm`**: call `CronCreate` with `cron` from the JSON, `prompt` from the JSON, and `recurring: false`; then call `CronList` and look for the job in its result; if the job is absent, that is also `AWAY-NIGHT WAKE NOT ARMED: job missing after CronCreate`. The final line of the sleep names the job id CronCreate reported and the run time the tool reported (`final_line`). Do NOT also arm a ScheduleWakeup or write a loop marker; sleep ended the loop.
 - **The command itself failing** (missing venv python, missing `away_night_wake.py` such as in a tier-filtered build, or stdout that is not one parseable JSON object): `AWAY-NIGHT WAKE NOT ARMED: tool did not run`. Note that `status` `error` exits 2 with the JSON on stdout; that is the normal `error` path, not a crash, so read the JSON and do not retry.
 - **`error`**, or `CronCreate` unavailable in this session, or `CronCreate` refusing: say so loudly on the final line, `AWAY-NIGHT WAKE NOT ARMED: <reason>` (for `error`, use the JSON's `final_line`). Never fail silent; a missed wake leaves the seat dark all day.
+
+**Then, whatever the status, check the in-session morning wake (engram#4992).** A seat whose session stays open overnight wakes by an in-session recurring cron of kind `morning-wake`, and its out-of-session launcher skips while a session is live, so that cron is its only wake. Run the same `enumerate_session_crons.py` command as Step 3.5(b) (without `--loop-kind`) and count only its RECURRING jobs of kind `morning-wake`: a one-shot that already fired still reads as live, because a transcript cannot show that a one-shot fired. Read them together with `CronList`:
+
+- a live recurring morning-wake job that `CronList` also shows: nothing to say;
+- no live recurring one, but a recurring one was deleted or has expired, or the live one is missing from `CronList`: print `MORNING WAKE NOT ARMED: <id> <deleted | expired after 7 days | not in CronList>` as the sleep's final line, so the user sees it before morning. Re-arm it only with its exact prompt as the transcript holds it (the CronCreate input of that id), never with a prompt written from memory;
+- no recurring morning-wake job ever created in this session: this seat does not wake by an in-session cron (its launcher starts a new session); nothing to check.
+
+Also name on the final line any job Step 3.5(b) kept because it was unidentified (`kept unidentified cron <id>`), so a stray wake tomorrow is expected rather than mysterious. If the tool did not run, say `MORNING WAKE UNCHECKED: tool did not run`.
 
 **Why the prompt is the boot charge and not a loop-wake:** after sleep the loop marker is gone, so a markerless `<loop-wake>` would be read as a stale misfire, whereas the boot charge re-enters the loop and re-arms everything.
 
