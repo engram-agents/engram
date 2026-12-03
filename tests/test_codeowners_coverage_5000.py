@@ -465,16 +465,18 @@ def _norm(keys):
     return {k.rstrip("/") for k in keys}
 
 
-# Today's real directory invocations, read from the `run:` blocks of the eight workflows at abf13ea7 (directory -> [(workflow, line)]).
+# Today's real directory invocations, read from the `run:` blocks of the eight workflows (directory -> the workflows that invoke it). The
+# line numbers below are where they sat when this was written; the literal holds workflow names only, so an unrelated workflow edit
+# that shifts lines does not turn this file red (C1 checks its lines by content for the same reason).
 #   tests.yml:71       run: pytest tests/ src/forum/tests/ --collect-only ...                        (the reference-collect step)
 #   nightly.yml:319    pytest tests/ src/forum/tests/ -v --tb=short -rs ... -m timing               (inside the timing step's `run: |`)
 #   pr-checks.yml:1080 python3 -m pytest \ tests/cascade_scenarios \ tests/test_cascade_playbox.py   (the directory is on the line after `pytest \`)
 # The other `pytest` lines in these workflows name files (or a `$(cat ...)` list) and are not directory invocations. The suite step of
 # tests.yml and nightly.yml reaches pytest through .github/ci/nightly_run_shards.sh, a script, not a directory argument in a workflow.
-REAL_DIRECTORY_INVOCATIONS: dict[str, list[tuple[str, int]]] = {
-    "tests": [("tests.yml", 71), ("nightly.yml", 319)],
-    "src/forum/tests": [("tests.yml", 71), ("nightly.yml", 319)],
-    "tests/cascade_scenarios": [("pr-checks.yml", 1080)],
+REAL_DIRECTORY_INVOCATIONS: dict[str, set[str]] = {
+    "tests": {"tests.yml", "nightly.yml"},
+    "src/forum/tests": {"tests.yml", "nightly.yml"},
+    "tests/cascade_scenarios": {"pr-checks.yml"},
 }
 REAL_DIRECTORY_REASONS = {d: f"stand-in reason for {d}" for d in REAL_DIRECTORY_INVOCATIONS}
 
@@ -505,9 +507,12 @@ def test_c9_a_directory_invocation_is_reported_apart_and_is_not_in_the_coverage_
 def test_c10_a_planted_directory_invocation_is_the_only_red(tmp_path, monkeypatch, capsys):
     """C10. Mutation: ignore the declared list (so `newdir` passes), treat every directory as unlisted (so the real ones turn red), report
     the wrong workflow or line, or fail without naming the directory -> red."""
-    for d, places in REAL_DIRECTORY_INVOCATIONS.items():  # the literal itself must match the real workflows
-        for wf_name, line in places:
-            assert d in (REAL_WORKFLOWS / wf_name).read_text().splitlines()[line - 1], (d, wf_name, line)
+    real_dirs = cc.extract_directory_invocations(REAL_WORKFLOWS)  # the literal itself must match the real workflows
+    assert _norm(real_dirs) == set(REAL_DIRECTORY_INVOCATIONS), real_dirs
+    for d, places in real_dirs.items():
+        assert {wf for wf, _ in places} == REAL_DIRECTORY_INVOCATIONS[d.rstrip("/")], (d, places)
+        for wf_name, line in places:  # each reported line really holds the directory
+            assert d.rstrip("/") in (REAL_WORKFLOWS / wf_name).read_text().splitlines()[line - 1], (d, wf_name, line)
     monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", dict(REAL_DIRECTORY_REASONS))
     plain = _copy_real(tmp_path, "plain")
     planted = _copy_real(tmp_path, "planted")
