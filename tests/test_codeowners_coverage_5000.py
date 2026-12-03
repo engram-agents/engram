@@ -217,21 +217,76 @@ REFERENCES: dict[str, set[str]] = {
 }
 
 
+_C1_FIX = (
+    "Edit REFERENCES in tests/test_codeowners_coverage_5000.py (path -> the workflows that run it), and add the CODEOWNERS line "
+    "`python3 tools/codeowners_coverage.py --repo-root .` prints for any file nobody owns yet."
+)
+
+
+def _check_c1(refs, references, workflows_dir):
+    """The C1 assertions, over `refs` (the extraction) and `references` (the hand literal). Factored out so a cell can drive the failure
+    messages (C1m) without editing the real workflows. Every assertion an ordinary workflow edit can trip says what to do."""
+    for path in references:  # the literal itself: repo-relative FILE paths that exist in this tree, so it cannot drift into naming something absent
+        assert not path.startswith(("/", "./")) and not path.endswith("/"), (
+            f"REFERENCES entry {path!r} must be a repo-relative file path (no leading `/` or `./`, no trailing `/`)"
+        )
+        assert (ROOT / path).exists(), (
+            f"REFERENCES names {path!r}, which is not in this tree: the file was moved or deleted. Update that REFERENCES entry (and its CODEOWNERS line)."
+        )
+    extra = sorted(set(refs) - set(references))
+    missing = sorted(set(references) - set(refs))
+    assert not extra, f"a workflow now runs a file not in REFERENCES: {extra}. {_C1_FIX}"
+    assert not missing, (
+        f"REFERENCES names a file no workflow runs any more (or the extractor stopped seeing it): {missing}. If the workflow edit was deliberate, "
+        "remove the entry from REFERENCES in tests/test_codeowners_coverage_5000.py and drop its CODEOWNERS line if nothing else needs it."
+    )
+    for path, expected_workflows in references.items():
+        places = refs[path]
+        actual = {wf for wf, _ in places}
+        assert actual == expected_workflows, (
+            f"{path} is run by {sorted(actual)} but REFERENCES says {sorted(expected_workflows)} (places: {places}). {_C1_FIX}"
+        )
+        for wf, line in places:
+            assert isinstance(line, int) and line >= 1, (
+                f"{path} in {wf}: the reported line {line!r} is not a 1-based line number (an extractor bug, not a REFERENCES edit)"
+            )
+            text = (workflows_dir / wf).read_text().splitlines()
+            assert line <= len(text) and path in text[line - 1], (
+                f"{path} is reported at {wf}:{line}, but that line does not hold it (an extractor line-number bug, not a REFERENCES edit)"
+            )
+
+
 def test_c1_real_workflows_yield_exactly_the_hand_listed_paths():
     """C1. Mutation: an extractor that drops one invocation form (the heredoc string, the `git show` source, the python -c argument list, a
     `::node` suffix), or that also takes comment / `paths:` / env / echo mentions, turns this red."""
-    for path in REFERENCES:  # the literal itself: repo-relative FILE paths that exist in this tree, so it cannot drift into naming something absent
-        assert not path.startswith(("/", "./")) and not path.endswith("/"), path
-        assert (ROOT / path).exists(), path
-    refs = cc.extract_references(REAL_WORKFLOWS)
-    assert set(refs) == set(REFERENCES), {"missing": sorted(set(REFERENCES) - set(refs)), "extra": sorted(set(refs) - set(REFERENCES))}
-    for path, expected_workflows in REFERENCES.items():
-        places = refs[path]
-        assert {wf for wf, _ in places} == expected_workflows, (path, places)
-        for wf, line in places:
-            assert isinstance(line, int) and line >= 1, (path, wf, line)
-            text = (REAL_WORKFLOWS / wf).read_text().splitlines()
-            assert line <= len(text) and path in text[line - 1], (path, wf, line)
+    _check_c1(cc.extract_references(REAL_WORKFLOWS), REFERENCES, REAL_WORKFLOWS)
+
+
+def test_c1m_a_failing_c1_tells_the_author_what_to_do():
+    """C1m (round 2, review item 5). Each way an ordinary workflow edit turns C1 red must say what to do: edit REFERENCES in this file, and
+    add the CODEOWNERS line the tool prints. Mutation: a bare assertion (no message, or only the data) turns this red."""
+    real = cc.extract_references(REAL_WORKFLOWS)
+
+    def failure(refs):
+        with pytest.raises(AssertionError) as exc:
+            _check_c1(refs, REFERENCES, REAL_WORKFLOWS)
+        return str(exc.value)
+
+    extra = dict(real)
+    extra["tools/not_in_references.py"] = [("pr-checks.yml", 1)]
+    msg = failure(extra)
+    assert "tools/not_in_references.py" in msg and "REFERENCES" in msg and "tests/test_codeowners_coverage_5000.py" in msg, msg
+    assert "CODEOWNERS" in msg and "tools/codeowners_coverage.py --repo-root ." in msg, msg
+
+    missing = {p: v for p, v in real.items() if p != "tools/home_path_gate.py"}
+    msg = failure(missing)
+    assert "tools/home_path_gate.py" in msg and "REFERENCES" in msg and "tests/test_codeowners_coverage_5000.py" in msg, msg
+
+    moved = dict(real)
+    moved["tools/home_path_gate.py"] = real["tools/home_path_gate.py"] + [("tests.yml", 1)]
+    msg = failure(moved)
+    assert "tools/home_path_gate.py" in msg and "REFERENCES" in msg and "tests/test_codeowners_coverage_5000.py" in msg, msg
+    assert "tests.yml" in msg, msg
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
@@ -261,6 +316,19 @@ def test_c2_the_last_matching_rule_wins_and_an_ownerless_match_unowns():
         ("/tools/*.py", "tools/a.py", True),  # * stays inside one segment
         ("/tools/*.py", "tools/sub/a.py", False),
         ("/src/**/x.py", "src/a/b/x.py", True),  # ** crosses segments
+        # round 2, review item 1: GitHub's documented `docs/*` owns docs/x.md and NOT docs/build-app/x.md; the "and below" suffix belongs to a
+        # trailing `/` and to a last segment with no wildcard (which may name a directory)
+        ("/tools/*", "tools/a.py", True),
+        ("/tools/*", "tools/sub/a.py", False),
+        ("docs/*", "docs/getting-started.md", True),
+        ("docs/*", "docs/build-app/troubleshooting.md", False),
+        ("/tools/", "tools/sub/a.py", True),
+        ("/tools", "tools/sub/a.py", True),  # no slash, no wildcard: may name a directory
+        ("/tools", "tools/a.py", True),
+        ("/tools/a?.py", "tools/ab.py", True),  # ? is exactly one non-/ character
+        ("/tools/a?.py", "tools/abc.py", False),
+        ("/tools/a?.py", "tools/a/b.py", False),
+        ("/tools/a?.py", "tools/a.py", False),
     ],
 )
 def test_s2_pattern_forms(pattern, path, matches):
@@ -627,6 +695,72 @@ def test_c12_paths_out_of_the_domain_by_ruling_are_not_unresolved(tmp_path):
     repo = _repo(tmp_path, {"w.yml": text}, codeowners=_OWN_TOOLS)
     (repo / "tools" / "ghost.py").unlink()
     assert set(cc.check(repo).unresolved) == {"tools/ghost.py"}
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# Round 2 (review of the first round): forms the extractor must follow or must report, never drop.
+# ---------------------------------------------------------------------------------------------------------------------------------------
+def test_r2_python_dash_m_a_module_under_a_watched_root_is_a_file_reference(tmp_path):
+    """R2-2. `python3 -m tools.np_a` runs tools/np_a.py. Mutation: ignore every `-m` but pytest's -> red."""
+    text = _workflow("python3 -m tools.np_a")
+    repo = _repo(tmp_path, {"w.yml": text})
+    (repo / "tools").mkdir()
+    (repo / "tools" / "np_a.py").touch()
+    wf = repo / ".github" / "workflows"
+    assert cc.extract_references(wf) == {"tools/np_a.py": [("w.yml", _line_of(text, "np_a"))]}
+    assert [u[0] for u in cc.check(repo).uncovered] == ["tools/np_a.py"]  # in the domain: it needs an owner
+
+
+def test_r2_python_dash_m_a_package_runs_its_dunder_main(tmp_path):
+    """R2-2. `python3 -m tools.np_pkg` runs tools/np_pkg/__main__.py (not __init__.py). Mutation: look for the module file only -> red."""
+    text = _workflow("python3 -m tools.np_pkg")
+    repo = _repo(tmp_path, {"w.yml": text})
+    (repo / "tools" / "np_pkg").mkdir(parents=True)
+    (repo / "tools" / "np_pkg" / "__main__.py").touch()
+    assert set(cc.extract_references(repo / ".github" / "workflows")) == {"tools/np_pkg/__main__.py"}
+
+
+def test_r2_python_dash_m_a_module_that_resolves_to_nothing_is_unresolved(tmp_path):
+    """R2-2. A watched-root module with no candidate file is UNRESOLVED (fails), never dropped. Control: the file present is not."""
+    text = _workflow("python3 -m tools.np_a", "python3 tools/real.py")
+    repo = _repo(tmp_path, {"w.yml": text}, codeowners=_OWN_TOOLS)
+    assert cc.check(repo).unresolved == {"tools/np_a.py": [("w.yml", _line_of(text, "np_a"))]}
+    assert _run_main(["--repo-root", str(repo)]) == 1
+    (repo / "tools" / "np_a.py").touch()
+    assert cc.check(repo).unresolved == {}
+    assert _run_main(["--repo-root", str(repo)]) == 0
+
+
+def test_r2_python_dash_m_a_module_outside_the_watched_roots_is_ignored_and_pytest_args_still_read(tmp_path):
+    """R2-2. `-m coverage`, `-m pip` name no repo file; `-m pytest <path>` still reads its arguments. Mutation: treat every module as a repo
+    module (so `pytest` or `coverage` is unresolved) -> red."""
+    text = _workflow("python3 -m pip install -q x", "python3 -m coverage report", "python3 -m pytest tests/test_x.py")
+    repo = _repo(tmp_path, {"w.yml": text})
+    assert set(cc.extract_references(repo / ".github" / "workflows")) == {"tests/test_x.py"}
+    assert cc.check(repo).unresolved == {}
+
+
+def test_r2_a_variable_interpreter_followed_by_a_watched_path_is_a_file_reference(tmp_path):
+    """R2-3. `$PYTHON tools/np_i.py`, `${PY} ...` and `"$PY" ...` run the file. Mutation: skip a command whose first word is a variable -> red.
+    Control: a variable command followed by something that is not a watched-root path names nothing."""
+    text = _workflow("$PYTHON tools/np_i.py", "${PY} -u tools/np_k.py", '"$PY" tools/np_l.py', "$TOOL --version", "$RUNNER foo.py")
+    repo = _repo(tmp_path, {"w.yml": text})
+    (repo / "foo.py").touch()
+    refs = cc.extract_references(repo / ".github" / "workflows")
+    assert set(refs) == {"tools/np_i.py", "tools/np_k.py", "tools/np_l.py"}, refs
+    assert refs["tools/np_i.py"] == [("w.yml", _line_of(text, "np_i"))]
+
+
+def test_r2_a_quoted_run_key_is_a_run_block(tmp_path):
+    """R2-6. `"run": |` and `'run': cmd` are run blocks, as `run:` is. Mutation: compare the raw key token -> red."""
+    text = (
+        "name: w\non: pull_request\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+        '      - name: a\n        "run": |\n          python3 tools/q_a.py\n'
+        "      - name: b\n        'run': python3 tools/q_b.py\n"
+    )
+    repo = _repo(tmp_path, {"w.yml": text})
+    refs = cc.extract_references(repo / ".github" / "workflows")
+    assert refs == {"tools/q_a.py": [("w.yml", _line_of(text, "q_a"))], "tools/q_b.py": [("w.yml", _line_of(text, "q_b"))]}, refs
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------

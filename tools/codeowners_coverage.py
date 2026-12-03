@@ -21,15 +21,33 @@ What is in the domain, and what is not (the design owner's rulings on #5000).
     script runs or imports (the check reads workflows only), paths in a second repo's checkout (`team-practice/...`), and scratch paths
     (`$RUNNER_TEMP/...`, `/tmp/...`, `${RUN_DIR}/...`: anything with a `$` or a leading `/`).
 
-Known limits of the extractor (it reads shell text, it does not run it): a path built from a variable; `bash -c "..."` strings; a wrapper
-command other than the few it skips (`env`, `time`, `timeout N`, `sudo`, `exec`, `nohup`); a pytest flag whose value is an existing file or
-directory is read as a pytest argument.
+Known limits of the extractor (it reads shell text, it does not run it). The list below is what a planted control found NOT followed; a form
+not on it is not thereby followed, and a file reached only through one of these is a silent miss (no finding, exit 0). It does not widen
+extraction to "any path-shaped token on a run line": that would pull in echo strings and data greps, which the design owner's domain excludes.
+
+  * a path built from a variable, or a command run in a directory set earlier (`cd tools && python3 x.py` reads `x.py` against the repo root);
+  * `bash -c "..."` and `sh -c "..."` strings (the quoted command is not re-read);
+  * `source X` and `. X`;
+  * a `for f in a b; do python3 $f; done` loop (the path is in the list, the command uses the variable), and `xargs python3 X`;
+  * `python3 -m coverage run X` (and any other `-m <tool> <path>` other than `pytest`): the path after a non-pytest module is not read;
+  * a wrapper other than the few it skips (`env`, `time`, `sudo`, `exec`, `nohup`, `timeout N`): `timeout -k N S python3 X` and `uv run X` are
+    not seen through;
+  * an option whose value is a separate word and swallows the path (`bash -o pipefail X`: `pipefail` is read as the script);
+  * a command wrapped in backticks;
+  * a pytest flag whose value is an existing file or directory is read as a pytest argument (a false positive, not a miss).
+
+Followed since round 2: `python -m a.b` when `a` is a watched root (`a/b.py`, else `a/b/__main__.py`; neither exists -> UNRESOLVED), and a
+`$VAR` / `${VAR}` / `"$VAR"` first word followed by a path under a watched root.
 
 Pattern semantics (the subset the cells test; NOT full CODEOWNERS fidelity):
 
   * a leading `/` anchors the pattern at the repository root; with no leading `/` it matches at any depth;
   * a trailing `/` matches the directory and everything under it;
-  * `*` matches within one path segment, `**` as a whole segment matches across segments;
+  * `*` matches within one path segment and never crosses `/`; `?` matches exactly one character other than `/`; `**` as a whole segment
+    matches across segments. GitHub's own example: `docs/*` owns `docs/getting-started.md` and NOT `docs/build-app/troubleshooting.md`;
+  * "and everything below" applies to a trailing `/` and to a last segment with no wildcard (`/tools` may name a directory); a last segment with
+    `*` or `?` (`/tools/*`) owns one level only;
+  * not supported, as on GitHub: backslash escapes, `!` negation, `[ ]` ranges;
   * the LAST matching line wins (GitHub's rule), and a matching line with NO owners leaves the path unowned: it shadows an earlier match.
 
 Exit codes of main(): 0 every referenced file is covered, no exclusion is stale, the directory invocations equal DIRECTORY_INVOCATIONS and
@@ -168,7 +186,7 @@ def _read_workflow(path: Path) -> tuple[list[_Block], list[tuple[int, str]]]:
             continue
         key_col = len(m["indent"]) + (len(m["dash"]) if m["dash"] else 0)
         val = (m["val"] or "").strip()
-        is_run = m["key"] == "run"
+        is_run = _unquote_scalar(m["key"]) == "run"
         if val and _BLOCK_HEADER_RE.match(val):
             end = _scalar_body(lines, i + 1, key_col)
             if is_run:
@@ -221,6 +239,8 @@ _HEREDOC_RE = re.compile(r"<<(?!<)-?[ ]*(?:'([A-Za-z_]\w*)'|\"([A-Za-z_]\w*)\"|(
 _LITERAL_PATH_RE = re.compile(r"([\"'])(?P<p>[\w.][\w./-]*)\1")
 _SKIP_WORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "time", "exec", "sudo", "env", "nohup", "command", "{", "}"}
 _PYTHON_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_MODULE_RE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
+_VAR_WORD_RE = re.compile(r"^\$(?:\w+|\{\w+\})$")
 
 
 def _split_heredocs(block: _Block) -> tuple[str, list[tuple[int, str]]]:
@@ -411,6 +431,8 @@ class _Collector:
             self._pytest_args(rest)
         elif base == "git":
             self._git(rest)
+        elif _VAR_WORD_RE.match(cmd):  # `$PYTHON tools/x.py`, `${PY} ...`, `"$PY" ...`: an interpreter the shell fills in
+            self._variable_interpreter(rest)
         elif "/" in cmd or cmd.startswith("."):
             self.candidate(cmd, cmd_line)
 
@@ -428,6 +450,8 @@ class _Collector:
                 mod = rest[i + 1][0] if i + 1 < len(rest) else ""
                 if mod in ("pytest", "py.test"):
                     self._pytest_args(rest[i + 2 :])
+                else:
+                    self._module(mod, rest[i + 1][1] if i + 1 < len(rest) else ln)
                 return
             if w == "-c":
                 if is_python and i + 1 < len(rest):
@@ -446,6 +470,28 @@ class _Collector:
                 continue
             self.candidate(w, ln)
             return
+
+    def _variable_interpreter(self, rest: list[tuple[str, int, bool]]) -> None:
+        """The first non-flag argument, when it is a path under a watched root, is run by the variable's interpreter: a file reference."""
+        for w, ln, _ in rest:
+            if w.startswith("-"):
+                continue
+            if w.removeprefix("./").split("/", 1)[0] in WATCHED_ROOTS and "/" in w:
+                self.candidate(w, ln)
+            return
+
+    def _module(self, mod: str, line: int) -> None:
+        """`python -m a.b`: when `a` is a watched root, the module is a repo file (`a/b.py`, else the package's `a/b/__main__.py`, which is what
+        `python -m` runs for a package). A watched-root module that exists as neither is UNRESOLVED, never dropped. Any other module (`pytest`
+        is handled by the caller; `coverage`, `pip`) is not a repo file."""
+        if not _MODULE_RE.match(mod) or mod.split(".", 1)[0] not in WATCHED_ROOTS:
+            return
+        rel = mod.replace(".", "/")
+        for cand in (rel + ".py", rel + "/__main__.py"):
+            if (self.root / cand).is_file():
+                self._add(self.files, cand, (self.wf, line))
+                return
+        self._add(self.unresolved, rel + ".py", (self.wf, line))
 
     def _git(self, rest: list[tuple[str, int, bool]]) -> None:
         sub = next((j for j, (w, _, _) in enumerate(rest) if not w.startswith("-")), None)
@@ -572,10 +618,17 @@ def _pattern_regex(pattern: str) -> re.Pattern:
         if seg == "**":
             out.append(".*" if last else "(?:.*/)?")
             continue
-        out.append("".join("[^/]*" if ch == "*" else re.escape(ch) for ch in re.sub(r"\*+", "*", seg)) + ("" if last else "/"))
+        out.append("".join("[^/]*" if ch == "*" else "[^/]" if ch == "?" else re.escape(ch) for ch in re.sub(r"\*+", "*", seg)) + ("" if last else "/"))
     body = "".join(out)
     prefix = "^" if anchored else "^(?:.*/)?"
-    suffix = "/.*$" if dir_only else "(?:/.*)?$"
+    # "and everything below" applies to a trailing `/` and to a last segment with no wildcard (it may name a directory). A wildcard last segment
+    # (`/tools/*`) matches one path segment only: GitHub's `docs/*` owns docs/x.md and not docs/sub/x.md.
+    if dir_only:
+        suffix = "/.*$"
+    elif any(ch in parts[-1] for ch in "*?"):
+        suffix = "$"
+    else:
+        suffix = "(?:/.*)?$"
     return re.compile(prefix + body + suffix)
 
 
