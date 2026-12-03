@@ -180,6 +180,8 @@ MISSING = {
     "neither": {},
     "child-lacks-sqlite": {"hook_child": {"python": "3.12.4"}, "owner_child": CHILDREN["owner_child"]},
     "child-lacks-python": {"hook_child": CHILDREN["hook_child"], "owner_child": {"sqlite": "3.45.2"}},
+    # #5004: a field that is present but empty, not missing (the tool-side non-empty branch).
+    "child-empty-sqlite": {"hook_child": {"python": "3.12.4", "sqlite": ""}, "owner_child": CHILDREN["owner_child"]},
 }
 
 
@@ -238,7 +240,7 @@ def _attempts(tool, out_dir):
     return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
 
 
-@pytest.mark.parametrize("miss", ["no-hook-child", "child-lacks-sqlite"])
+@pytest.mark.parametrize("miss", ["no-hook-child", "child-lacks-sqlite", "child-empty-sqlite"])
 def test_r7_a_session_start_run_without_children_is_a_refused_attempt(tool, adapter, tmp_path, monkeypatch, miss):
     """The epilogue writes the ledger line BEFORE the records, so the children refusal has to be known there too:
     the line says not emitted, reason `no_build_children`, and no record file exists. The per-hook contract
