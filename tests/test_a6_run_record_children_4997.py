@@ -223,3 +223,43 @@ def test_r6_records_with_children_pass_read_runs_jsonl_and_judge_cell(adapter, t
         print("read_runs_jsonl element type:", type(runs[0]).__name__, runs[0])
     verdict, md = adapter.judge_cell(gate, a, b)
     assert isinstance(verdict, str) and verdict and isinstance(md, str)
+
+
+# --- R7: the refusal reaches the attempts ledger, not only emit_gate_runs --------------------------------------
+
+def _epilogue(tool, results, out_dir):
+    return tool.metricgate_epilogue(results, hook="session-start", exclusion=False, store_is_copy=True,
+                                    emit_dir=out_dir, gate_path=None, end=END,
+                                    context=(CTX["host"], CTX["build"], CTX["load"]))
+
+
+def _attempts(tool, out_dir):
+    path = tool.attempts_ledger_path(out_dir, "session-start", SQLITE, False)
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.mark.parametrize("miss", ["no-hook-child", "child-lacks-sqlite"])
+def test_r7_a_session_start_run_without_children_is_a_refused_attempt(tool, adapter, tmp_path, monkeypatch, miss):
+    """The epilogue writes the ledger line BEFORE the records, so the children refusal has to be known there too:
+    the line says not emitted, reason `no_build_children`, and no record file exists. The per-hook contract
+    checks are stubbed so this cell isolates the emission refusal. Mutation: drop the children check from
+    `_emission_refusal` -> the ledger says emitted with no records behind it -> red."""
+    monkeypatch.setattr(tool, "hook_contract_violations", lambda hook, results: [])
+    out = tmp_path / "runs"
+    _epilogue(tool, [_cell(env_extra=MISSING[miss])], out)
+    (line,) = _attempts(tool, out)
+    assert line["emitted"] is False
+    assert line["reason"] == "no_build_children"
+    assert not list(out.glob("*-baseline.jsonl")) and not list(out.glob("*-owner.jsonl"))
+
+
+def test_r7_control_with_children_the_attempt_is_emitted_and_records_exist(tool, adapter, tmp_path, monkeypatch):
+    """Positive control for R7: the same epilogue with both children emits, so R7's red cannot come from the
+    stub or the fixture."""
+    monkeypatch.setattr(tool, "hook_contract_violations", lambda hook, results: [])
+    out = tmp_path / "runs"
+    _epilogue(tool, [_cell()], out)
+    (line,) = _attempts(tool, out)
+    assert line["emitted"] is True and line["reason"] is None
+    (rec,) = _lines(next(out.glob("*-baseline.jsonl")))
+    assert rec["children"] == CHILDREN

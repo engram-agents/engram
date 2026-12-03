@@ -2797,6 +2797,24 @@ def _gate_run_id(end: "datetime.datetime", build: str, hook: str, sqlite_v: str,
     return f"{end.astimezone(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{digest}"
 
 
+def _gate_children(gate: Dict) -> tuple:
+    """-> (the run record's `children` object, None), or (None, one-line why) when the gate cell's env block lacks
+    a child or a child's python / sqlite version. Since #4990 a session-start run refuses unless both children
+    were probed, so a result without them is a broken contract: the record is refused rather than written
+    without them (#4997). Used by `emit_gate_runs` and mirrored in `_emission_refusal`."""
+    env = gate.get("env") or {}
+    children = {}
+    for name in ("hook_child", "owner_child"):
+        child = env.get(name)
+        if not isinstance(child, dict):
+            return None, f"the gate cell's env block carries no {name} build"
+        for field in ("python", "sqlite"):
+            if not isinstance(child.get(field), str) or not child[field]:
+                return None, f"the gate cell's env block {name} carries no {field} version"
+        children[name] = {"python": child["python"], "sqlite": child["sqlite"]}
+    return children, None
+
+
 def emit_gate_runs(results: List[Dict], *, hook: str, exclusion: bool, store_is_copy: bool, out_dir: Path,
                    end: "datetime.datetime", host: str, build: str, load: str) -> tuple:
     """Append the run records of the GATE cell's SEQUENTIAL arm: two records with ONE run_id, one per path, to
@@ -2815,18 +2833,9 @@ def emit_gate_runs(results: List[Dict], *, hook: str, exclusion: bool, store_is_
         return [], "the gate cell's env block carries no sqlite version"
     children = None
     if hook == "session-start":
-        # Since #4990 a session-start run refuses unless both children were probed, so a result without them
-        # is a broken contract: refuse here rather than emit a record that silently omits them (#4997).
-        env = gate.get("env") or {}
-        children = {}
-        for name in ("hook_child", "owner_child"):
-            child = env.get(name)
-            if not isinstance(child, dict):
-                return [], f"the gate cell's env block carries no {name} build"
-            for field in ("python", "sqlite"):
-                if not isinstance(child.get(field), str) or not child[field]:
-                    return [], f"the gate cell's env block {name} carries no {field} version"
-            children[name] = {"python": child["python"], "sqlite": child["sqlite"]}
+        children, why = _gate_children(gate)
+        if children is None:
+            return [], why
     adapter = _load_adapter()
     end = end.astimezone(datetime.timezone.utc)
     ts = end.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -2968,8 +2977,9 @@ def _cell_sqlite(results: List[Dict], hook: str, store_is_copy: bool) -> str:
 def _emission_refusal(results: List[Dict], hook: str, store_is_copy: bool) -> tuple:
     """-> (None, None) when the gate cell can be emitted, else (ledger reason code, one-line why): `source_layout`
     (no installed result), `no_real_store_cell` (--hook surface without the real-store cell), `synthetic_store`
-    (another hook measured on a synthetic store), else `no_sequential_p50` / `no_sqlite_version` (the cell's rows
-    or env block lack what the record needs). Mirrors `_gate_result` and `emit_gate_runs`' own refusals."""
+    (another hook measured on a synthetic store), else `no_sequential_p50` / `no_sqlite_version` /
+    `no_build_children` (the cell's rows or env block lack what the record needs; the last for session-start
+    only). Mirrors `_gate_result` and `emit_gate_runs`' own refusals."""
     gate, why = _gate_result(results, hook, store_is_copy)
     if gate is None:
         if not any(r.get("layout") == GATE_LAYOUT for r in results):
@@ -2980,6 +2990,10 @@ def _emission_refusal(results: List[Dict], hook: str, store_is_copy: bool) -> tu
         return "no_sequential_p50", why
     if not (gate.get("env") or {}).get("sqlite"):
         return "no_sqlite_version", "the gate cell's env block carries no sqlite version"
+    if hook == "session-start":
+        children, why = _gate_children(gate)
+        if children is None:
+            return "no_build_children", why
     return None, None
 
 
