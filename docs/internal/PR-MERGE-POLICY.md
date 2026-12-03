@@ -145,6 +145,16 @@ it changes who merges an item on that list once Lei has read its design.
 
 ### Closing issues (same ruling)
 
+**Since 2026-12-01 an issue closes at the release, not at the merge into `dev`**
+(project owner's decision, #4988; `CLAUDE.md` § "PR — issue closure"). After a
+press into `dev` the merge seat does **not** close the issue: the
+`fixed-in-dev` workflow labels each issue the PR names with
+`Addresses at release: #N`, and the release closes it. The merge seat reads
+back that the label landed, and adds it by hand with a comment naming the PR if
+the workflow did not. The paragraphs below still govern every close that no
+release performs: an issue whose ask was met earlier, a duplicate, a self-filed
+issue, a question.
+
 **An issue may be closed when code evidence is attached.** The closing comment
 names the evidence: the merged PR or commit SHA, and the code or test that
 shows the issue's problem is gone. "I believe this is fixed" is not evidence.
@@ -560,8 +570,18 @@ seat can run it and any other seat can check that it ran.
    2026-11-03), every PR targets `main` and merges as a **squash**. The fast-forward
    and merge-commit rules above are engram's rules for releases; they
    do not apply there. Both of those repos set `squash_merge_commit_message` to
-   `COMMIT_MESSAGES`, so the branch's commit messages ride into the squash and the
-   close-keyword read covers them (CLAUDE.md § PR — issue closure, check 3).
+   `COMMIT_MESSAGES`, so the branch's commit messages ride into the squash, and a
+   closing keyword in any of them fires at that merge. No check reads them there:
+   neither local-model-lab nor gpu-broker carries any workflow (read 2026-12-03),
+   and engram's check skips a PR into the default branch in any case. umwelt and
+   soma are in the same position (no `dev` branch, `COMMIT_MESSAGES`; read
+   2026-12-03) with one difference: umwelt carries its own check,
+   `pr-close-keyword.yml`, which reads the PR body and the branch's commit
+   messages but fails only a keyword naming an issue other than the title's
+   target, so an on-target keyword in a commit message still fires at the squash
+   and nothing catches it. soma carries no workflow. In all four, read the
+   branch's commit messages by hand before the press (CLAUDE.md § PR — issue
+   closure).
 9. **On umwelt, merge does not promote** (Ariadne): prod promotion stays a separate,
    tested-first step by the deploy seat.
 10. **The merge record, posted on the PR as the merge comment, names:** the merge
@@ -569,8 +589,10 @@ seat can run it and any other seat can check that it ran.
     used and that it still held at the press** (items 4 and 8), **which suite ran and
     on which platform** (Aleph), the counts read from the saved output, the mutation and its
     red set, any fairy-cap note, any load flake that rule 4 of *Merge-seat test rules*
-    cleared (its issue and controls), and the read-back of every closed issue (the
-    post-merge completeness read of CLAUDE.md § PR — issue closure). The commander
+    cleared (its issue and controls), and the read-back of the `fixed-in-dev` label
+    on each issue the PR names with `Addresses at release:` (a press into `dev`
+    closes nothing since 2026-12-01; the completeness read of closed issues is the
+    release seat's, after the release: CLAUDE.md § PR — issue closure). The commander
     samples merge records at day-end; a record missing an item is the finding,
     whatever the merge's outcome.
 

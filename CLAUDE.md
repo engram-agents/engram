@@ -1000,151 +1000,102 @@ convention above, agent coordination tooling is project-specific.
 
 ## PR — issue closure
 
-When a PR fully closes an issue, **both surfaces are required**:
+**An issue closes when its fix is released, not when the fix merges into `dev`**
+(Lei, 2026-12-01, #4988: until a change reaches `main` it is not solved for users).
+This replaces the close-by-hand rule of 2026-11-11.
 
-1. **PR title** ends with `[closes #N]` — the human-scan canonical surface.
-   Scannable in `gh pr list`; reviewer can confirm closing intent without
-   opening the PR. Title is editable post-filing via
-   `gh pr edit <PR> --title "..."` if you forgot the tag at open-time.
-2. **PR body** contains the close-keyword form `Closes #N.` (case-insensitive).
-   **This is what fires GitHub's auto-close parser on merge** — empirically
-   verified via the `closingIssuesReferences` GraphQL field. Without it, the
-   issue does NOT auto-close on merge regardless of title content. (The
-   bracket form in the title is human-scan cosmetic; the parser ignores it.)
-   **Standing rule (2026-11-11):** a closing keyword does NOT close an issue on a
-   merge into `dev` (measured twice: `docs/internal/PR-ISSUE-CLOSURE.md`). The merge
-   seat closes it by hand right after the press, naming the PR and merge commit;
-   title and body keep `[closes #N]` / `Closes #N.` as intent. If `dev` becomes the
-   default branch, this lapses.
+**What a PR into `dev` carries**
 
+1. **No closing keyword, anywhere**: not in the body, not in the title, not in a
+   commit message. The keywords are `close`, `closes`, `closed`, `fix`, `fixes`,
+   `fixed`, `resolve`, `resolves`, `resolved`, followed by an issue number. The old
+   `[closes #N]` title tag is retired.
+2. **A trailer line in the body for each issue the PR finishes:**
+   `Addresses at release: #N`. Plain text on its own line, outside any code span
+   or fence. A PR that only contributes to an issue writes `part of #N` and no
+   trailer.
+3. **The title may end with `[part of #N]` or `[addresses #N]`** for the list read.
+   Neither is a closing form.
 
-**For multi-PR / EPIC ships:** earlier PRs may reference the issue number but
-**do not** use a closing keyword in either surface. Only the LAST PR in the
-series uses BOTH `[closes #N]` in title AND `Closes #N.` in body. Don't rely on a
-"wrap-up PR I'll file later" — it rarely materializes.
+**What happens then**
 
-**A `[part of #N]` PR never auto-closes #N, so the epic body is the one artifact
-nothing points at** (#2617, 2026-09-06). The convention: a `[part of #N]` PR
-ticks its own workstream line in the epic body (checkbox, or a `— landed as #M
-(sha)` suffix) as part of merging. The author names that line in the PR's own
-body (e.g. "ticks #N's `WS3` line"); the merge seat ticks the line the PR named,
-not one it reverse-engineers. Discipline, not a mechanical gate.
+- At the merge into `dev`, `fixed-in-dev.yml` labels each trailer issue
+  `fixed-in-dev`. The issue stays open. The merge seat does not close it.
+- The release PR's body has a section `## Issues closed by this release`, one
+  closing line per issue, collected by `tools/release_issues.py collect` from the
+  PRs merged since the previous release. The same script prints, as a second
+  list to reconcile, every closing keyword it finds in commit messages in that
+  range.
+- **THE GATE, at the release seat, after the release:** list which issues
+  actually closed and read each one to confirm it is fully done. A closed issue
+  whose ask is not met is reopened with the missing part named.
 
-**For partial work that addresses but doesn't fully close:** omit the closing
-tag from both title AND body. Comment on the issue describing what landed and
-what remains, so the scope is durable.
+**A `[part of #N]` PR ticks its own workstream line in the epic body** (#2617,
+2026-09-06): a checkbox, or a `— landed as #M (sha)` suffix, as part of merging.
+The author names that line in the PR's body; the merge seat ticks the line the
+PR named. Discipline, not a mechanical gate.
 
-### Body-text trap discipline (referencing the wrong number)
+**Why no keyword may reach `dev` at all.** `main` moves by fast-forward, so every
+commit message on `dev` arrives on the default branch at the release, and GitHub
+fires on a closing keyword in a commit message there, outside the release PR's
+list (measured 2026-12-02 on a throwaway repository without this repository's
+branch rules, not yet on a real release; `docs/internal/PR-ISSUE-CLOSURE.md`).
 
-The auto-close parser sees `(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)\s+#?\d+`
-in the body **regardless of negation or brackets** (the `NOT` and the `[ ]` are
-invisible to it). This is the mechanism that fires intentional auto-close — and the
-same mechanism that fires *accidental* auto-close when the body references a
-NON-target issue.
+**Where GitHub fires and where it does not** (measured; same document):
 
+| Where the keyword sits | In a code span or a fenced block | Fires |
+|---|---|---|
+| PR body | no | yes |
+| PR body | yes | no |
+| Commit message | either | yes |
+| PR title | either | yes: it becomes the squash commit's subject (measured for a squash merge and for a merge commit) |
 
-**Inline-code spans and fenced code blocks (triple-backtick or tilde fences) are the one exception:** the
-parser ignores close keywords inside them (measured #1191, #2630). Two
-consequences: an *intentional* `Closes #N` must be **plain text** — a backticked
-or fenced one silently fails to auto-close; and the verification grep below is a
-plain regex, so it over-flags backticked refs (safe from the real parser —
-confirm, don't treat as a risk).
+On this repository "fires" means at the fast-forward of `main`, not at the merge
+into `dev`.
 
-**Trap shapes (DO NOT write any of these in the body):**
+Negation and brackets are invisible to the parser: "does NOT close #M" and
+"[closes #M]" both name #M. Safe ways to mention an issue: `#M`, `issue #M`,
+`part of #M`, `addresses #M`, `relates to #M`.
 
-| Trap shape | Problem | Safe paraphrase |
-|------------|---------|-----------------|
-| "this PR does NOT close #M" | parser closes #M (negation invisible) | "first slice of #M's EPIC — umbrella stays open" |
-| the final scrub PR uses closes #M (example aside, **unbackticked**) | parser closes #M (plain-text keyword fires, even in an aside) | "the final scrub PR carries the closing tag in its title" — or backtick the example (`` `closes #M` ``), which the parser ignores |
-| "fixes #M partially" | parser closes #M | "addresses one slice of #M; remainder tracked in next PR" |
+**The check.** `pr-checks` step `closing-keyword` fails a PR into `dev` (or into
+any other branch that is not the default branch: a soak-fix copy into a release
+branch, a stacked PR) whose
+body (code spans and fences removed), title or commit messages (both as written)
+hold a closing keyword followed by an issue number. A commit message that trips
+it is reworded by a rebase before the PR is reviewed. The step does not run on a
+PR whose base is the default branch: that is the release PR, whose body must
+carry the closing lines. Run it locally before pushing:
 
-**Safe forms for referencing without closing**: `#M`, `issue #M`, `umbrella #M`,
-`part of #M`, `addresses #M`, `relates to #M`. None of these trip the parser.
+```
+python3 tools/release_issues.py check --title="<title>" --body-file <body.txt> --commits-file <commits.txt>
+```
 
-### Verification before pushing the PR
+The `anti-dup` step reads the trailer: it fails when a trailer issue is already
+closed, and warns when the issue already carries `fixed-in-dev` or another open
+PR names it with the same trailer.
 
-Three checks, run in order — and know their standing: checks 1–3 are text
-checks over enumerated close forms, i.e. **conveniences**; the **gate** is the
-post-merge completeness read at the end of this section, which is downstream
-of GitHub's parser and cannot be blindsided by a form nobody enumerated
-(Borges's framing, 2026-08-22, adopted as the rule after the umwelt#674/#632
-incident below).
+**When reviewing a PR** (reviewer-fairy or colleague): a closing keyword in any
+of the three surfaces is a blocker; a PR that finishes an issue without the
+trailer is a blocker (the issue would never be labelled or collected); a trailer
+on a PR that only contributes is a blocker (the release would close an unfinished
+issue).
 
-1. **Auto-close intent fires** (when the PR DOES close an issue): the body
-   must contain a close-keyword referencing the target.
-   ```
-   gh api graphql -f query='{repository(owner:"engram-agents",name:"engram"){pullRequest(number:<PR>){closingIssuesReferences(first:5){nodes{number}}}}}'
-   ```
-   The full API envelope is `{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[...]}}}}}` —
-   look for `nodes: [{number: <N>}]` where N matches the title's `[closes #N]`.
-   `"nodes":[]` (empty) means the body is missing the keyword form and the PR
-   will NOT auto-close **via the body** on merge; rewrite via
-   `gh pr edit <PR> --body "..."`. **An empty array says NOTHING about commit
-   messages — see check 3, which covers the path this query cannot see.** Intent only: a merge to `dev` closes nothing (standing rule, item 2).
+**Squash settings matter.** This repository's squash message is blank with the
+PR title as subject; umwelt and soma have used commit messages. Check
+`gh api repos/<owner>/<repo> --jq .squash_merge_commit_message` in the repository
+you are in: where commit messages are kept, every commit of the branch is read
+at the release.
 
-   **This query lags a `gh pr edit --body`/push, in EITHER direction** (a fixed body
-   can still read non-empty; a bad one can read empty). Query, wait at least 5
-   seconds (longer if anything else is happening), query again, and trust only
-   the settled answer.
+**Transition.** Issues closed at a `dev` merge before this rule landed stay
+closed. The rule starts with the first PR merged after it. A PR that was already
+open with a `[closes #N]` title tag or a closing line in its body goes red at its
+next push: retitle it, and name each issue it finishes in a trailer line.
 
-2. **No trap-shape auto-close** (always): every body match must reference the
-   SAME `#N` the title carries.
-   ```
-   gh pr view <PR> --json body -q .body | grep -iE '\b(close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)\s+#?[0-9]+'
-   ```
-   Inspect every match. Any reference to a different issue number is a trap
-   — rewrite via `gh pr edit <PR> --body "..."` with the trap shape removed
-   (use the safe-paraphrase table above).
+**Not yet confirmed on a real release:** that engram's `release/X.Y.Z` → `main`
+fast-forward closes exactly the listed issues. The release seat lists the open
+`fixed-in-dev` issues before and after the next release and records the result
+in `docs/internal/PR-ISSUE-CLOSURE.md`.
 
-3. **No commit-message auto-close** (always): `closingIssuesReferences` reads
-   the PR BODY only — a merge commit's own message is a THIRD close surface
-   GitHub's parser reads independently, invisible to checks 1 and 2.
-   This repo's `squash_merge_commit_message` is `BLANK` (title `PR_TITLE`; reset
-   after the 2026-11 rebuild), but **umwelt and soma
-   read `COMMIT_MESSAGES`** — check `gh api repos/engram-agents/<repo> --jq
-   .squash_merge_commit_message` for the repo you are in. Run the grep anyway; a
-   settings flip is silent, and so are a hand-edited squash message and
-   copy-pasted commit text:
-   ```
-   git log origin/dev..HEAD --format='%B' | grep -inE '\b(close[sd]?|fix(e[sd])?|resolve[sd]?) +([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)?#[0-9]+'
-   ```
-   Every match must reference the SAME `#N` the PR intends to close — anything
-   else gets the commit reworded (rebase) or accepted deliberately, never
-   discovered post-merge. The pattern covers the `owner/repo#N` cross-repo close
-   form; bare `reponame#N` never closes anything. Deliberately unasserted:
-   `Closes: #N` with a colon, and whether a close keyword in the squash-commit
-   SUBJECT fires the parser (`squash_merge_commit_title: PR_TITLE` puts the PR
-   title there) — measure on the next real `[closes #N]` merge before claiming
-   either way.
-
-**When reviewing a PR** (reviewer-fairy or counterpart colleague):
-- Title missing `[closes #N]` on a PR that addresses an issue → blocker.
-- Title `[closes #N]` present but body missing the matching close-keyword →
-  blocker (PR will not auto-close on merge despite the title intent). Author
-  edits body via `gh pr edit <PR> --body "..."` before merge.
-- Body contains close-keyword referencing an issue OTHER than the title's `#N`
-  → blocker (trap). Author rewrites the trap-shape via safe-paraphrase table.
-- A branch commit message carries a close-keyword referencing any issue other
-  than the PR's intended `#N` (check 3's grep) → flag it: reworded via rebase,
-  or accepted deliberately with the exposure noted — never left undiscussed.
-
-This triple check is mechanical; checking is cheap; the cost of missing it is
-either a stale-issue backlog (missed auto-close) or a silently-closed-wrong-issue
-(trap firing).
-
-**THE GATE, at the merge seat, after merging: list which issues actually
-closed and confirm each one is FULLY done.** A close link's existence is not
-the issue's completion, and this step is mechanism-independent — it catches
-body links, commit links, and whatever close path ships next. A regex miss
-before merge is silent and permanent; a completeness-read catch after merge
-is loud and recoverable (umwelt#675 is the live proof).
-
-**GitHub recognized closing keywords (case-insensitive):** `close`, `closes`,
-`closed`, `fix`, `fixes`, `fixed`, `resolve`, `resolves`, `resolved`. This repo
-uses `closes` only — both `[closes #N]` in title and `Closes #N.` in body.
-Other keywords technically work but fragment the convention; if a reviewer
-sees a non-`closes` form, flag as a blocker and ask the author to rewrite.
-
-*Measurements and incidents behind these checks (the 2026-05-31 anchor, the
-backtick and fence tests, the query-lag timings, the commit-message exposure,
-umwelt#674/#632): `docs/internal/PR-ISSUE-CLOSURE.md`.*
+*Measurements and incidents behind this section (the 2026-12-02 probes, the
+2026-11-11 dev-merge measurements, the backtick and fence tests, umwelt#674/#632):
+`docs/internal/PR-ISSUE-CLOSURE.md`.*

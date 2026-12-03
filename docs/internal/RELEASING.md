@@ -47,9 +47,19 @@ A release has three parts, in this order:
 - Since v0.5.7 there is no freeze of `dev` (maintainer's ruling, 2026-11-13).
   The candidate lives on its own branch `release/X.Y.Z`, so `dev` keeps taking
   pull requests while the candidate is gated and soaked.
-- Because `main` is the default branch, a pull request into `dev` does not
-  close its issue by itself. Whoever merges closes the issue by hand, naming the
-  pull request and the merge commit.
+- Issues close at the release (project owner's decision, 2026-12-01). A pull
+  request into `dev` carries no closing keyword; it names its issue with
+  `Addresses at release: #N`, and the issue is labelled `fixed-in-dev` at the
+  merge. The release pull request's body carries
+  `## Issues closed by this release`, written by
+  `python3 tools/release_issues.py collect <previous release tag> <candidate commit> --repo <owner>/<repo>`.
+  The `closing-keyword` step of `pr-checks` does not run on a pull request into
+  the default branch, so these closing lines do not fail the release pull
+  request's check.
+  The script prints a second list, the closing keywords found in commit
+  messages of the range; the release seat reconciles it before step 7 (each
+  entry is in the first list, or its issue is named in the release record as
+  closing outside the list).
 
 ## Part 1: the candidate
 
@@ -200,7 +210,15 @@ copy for the candidate then **arrives as a pull request into
 `vX.Y.Z` section, not under `[Unreleased]` (expect to place that line by hand;
 the two branches differ exactly there). A hand-pushed
 cherry-pick is refused by rule: the release branch requires the `pr-checks`
-check and a directly pushed commit has no such run. The release seat merges
+check and a directly pushed commit has no such run. The `closing-keyword`
+step runs on this copy (its base is not the default branch), and it reads
+commit messages as written: a cherry-picked commit whose message holds a
+closing keyword, as every fix merged before 2026-12-02 does in its `[closes #N]`
+subject, fails it until the message is reworded, so reword the message and the
+title when making the copy. The copy carries the same
+`Addresses at release: #N` line as the fix it copies: it is the pull request
+inside the release's range, so it is the one `release_issues.py collect` reads.
+The release seat merges
 that pull request, tags the next candidate on the new tip of the release
 branch, and the gates of step 4 run again on it. There is no fix on `main`
 and no fix on a tag.
@@ -620,6 +638,14 @@ or recalled.
 
 ## After the release
 
+- List the issues that closed when `main` moved and read each one: is its ask
+  fully met by what shipped? Reopen any that is not, naming the missing part.
+  List the issues still open with the label `fixed-in-dev`: each one is either
+  fixed after the candidate was cut (it waits for the next release) or was
+  missed by the list (close it by hand, naming the release and the pull
+  request). Write both lists into the release record. Until one real release
+  has been read this way, also record the result in
+  `docs/internal/PR-ISSUE-CLOSURE.md`.
 - Record the release in your own memory with the tag object, the release
   commit and the time `main` moved as evidence.
 - `main` sits at the release tag until the next release. Development continues

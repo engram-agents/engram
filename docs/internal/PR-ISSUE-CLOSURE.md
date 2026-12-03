@@ -174,7 +174,7 @@ form that fires the parser.
    true, and nobody has separated them. Measure on the next real
    `[closes #N]` merge before claiming either way.
 
-## Closing keywords do not close issues on a merge into `dev` (2026-11-11)
+## Closing keywords do not close issues on a merge into `dev` (2026-11-11; the close-by-hand rule below was replaced on 2026-12-01, see the last section)
 
 On this repository the default branch is `main` and PRs merge into `dev`. Measured
 twice on 2026-11-11: a PR with the title `[closes #N]` and the body `Closes #N.`
@@ -199,3 +199,87 @@ rather than interim: the merge seat closes the issue by hand right after the
 press, naming the PR and the merge commit. Titles keep `[closes #N]` and bodies
 keep `Closes #N.` as readable intent. No closing workflow is built for now. If
 `dev` becomes the default branch, the keywords work again and the rule lapses.
+
+## Issues close at the release (2026-12-01, #4988)
+
+The project owner's decision of 2026-12-01, for every repository of the
+organisation: an issue is closed when its fix is released, not when the fix
+merges into `dev`. His reason: until a change reaches `main` it is not solved
+for users. This replaces the close-by-hand rule of 2026-11-11 above. The rule
+itself is in `CLAUDE.md` § "PR — issue closure"; this section holds what was
+measured.
+
+**Probe 1 (2026-12-02, a private throwaway repository, default branch `main`,
+no branch rules).** A plain fast-forward push of `dev` onto `main`:
+
+- marked the open `dev` → `main` pull request as merged (merge commit = its head);
+- closed the issue named by a closing keyword in that pull request's body;
+- also closed an issue named by a closing keyword only in a pushed commit's message;
+- left a control issue, named nowhere, open.
+
+So a closing keyword in any commit message that reaches `dev` fires at the
+release, outside the release PR's list. That is why a PR into `dev` may carry
+none, and why `release_issues.py collect` prints a second list of the closing
+keywords it finds in commit messages.
+
+**Probe 2 (2026-12-02, same kind of repository, one merge commit).** Where a
+keyword fires:
+
+- in a PR body, inside a code span or a fenced block: did not close;
+- in a commit message, inside a code span: closed;
+- in a PR title, inside a code span, through the merge commit's message: closed.
+
+Probe 2 measured the title through a **merge** commit's message, not through a
+squash merge. Probe 4 below measures the squash merge.
+
+The body result (a code span or a fence does not close) keeps a PR body safe
+only while this repository's squash message is `BLANK`. The `closing-keyword`
+step reads the pull request, not the repository setting. If the setting were
+changed to carry the PR body or the branch's commit messages into the squash
+commit, a keyword inside a body code span would reach `main` in a commit
+message, where a code span does close, and the step would not see it.
+
+Forms in a PR body: a space before the colon and a comma list of numbers closed;
+bold or italic keywords, a linked number, a no-break space, a line break before
+the number, `GH-N` and a keyword with no space before `#` did not. Commit-message
+forms other than plain text and code spans were not measured. The header of
+`tools/release_issues.py` carries the same list, and its self-test has a cell
+for each form.
+
+**Probe 3 (2026-12-02, the same throwaway repository, default branch `main`
+and a second branch `dev`).** The `if:` on the `closing-keyword` step, copied
+character for character onto a step of a probe workflow, with one pull request
+into each branch:
+
+| Pull request | Unguarded step | Guarded step |
+|---|---|---|
+| into `main` (the default branch) | success | skipped |
+| into `dev` | success | success (ran) |
+
+So the release PR is exempt and every other base is checked, on GitHub's own
+evaluator and not only by the test that pins the expression's text.
+
+**Probe 4 (2026-12-03, a new private throwaway repository, default branch
+`main`, squash settings as here: title `PR_TITLE`, message `BLANK`).** Two pull
+requests into `dev`, each with a closing keyword only in its title, one inside a
+code span and one in plain text, both squash-merged. The prediction was written
+down before the run.
+
+| Moment | Issue named in a code span | Issue named in plain text | Control, named nowhere |
+|---|---|---|---|
+| after both squash merges into `dev` | open | open | open |
+| after `main` was fast-forwarded to `dev` | closed | closed | open |
+
+Each squash commit's subject was the pull request's title followed by its
+number. So a closing keyword in a title reaches `main` as a commit subject and
+fires there, code span or not. That is why the step reads the title as written.
+
+**Not measured yet.** That engram's own release (`release/X.Y.Z` → `main`,
+`main` moved by fast-forward, under this repository's branch rules) closes
+exactly the listed issues. The release seat records the result here after the
+next release: the open `fixed-in-dev` issues before, and their state after.
+
+**What the old sections above still give.** The trap shapes (negation and
+brackets are invisible to the parser), the query-lag timings and the
+umwelt#674/#632 incident stay true. Their instructions to write `[closes #N]`
+in a title and a closing line in a body no longer apply to a PR into `dev`.

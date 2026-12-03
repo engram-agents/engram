@@ -132,7 +132,6 @@ def _test_id_step(wf):
 def test_pr_metadata_steps_skip_on_merge_group(wf):
     prefixes = (
         "anti-dup",
-        "pr-body-close-keyword",
         "closing-keyword",
         "name-leak-warn",
     )
@@ -142,7 +141,7 @@ def test_pr_metadata_steps_skip_on_merge_group(wf):
         if name.startswith(prefixes):
             seen += 1
             assert _is_guarded(step), (name, step.get("if"))
-    assert seen == 6  # anti-dup, close-keyword, closing-keyword (#4988), 3x name-leak
+    assert seen == 5  # anti-dup, closing-keyword (#4988), 3x name-leak
     tid = _test_id_step(wf)
     assert not _is_guarded(tid) and GUARD not in str(tid.get("if", "")), tid.get("if")
     assert str(tid.get("if", "")).strip() == "success() || failure()"

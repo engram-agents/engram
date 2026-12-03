@@ -149,13 +149,13 @@ registered/available when you run, STOP and report (backend contract gap).
   (or `-v2` on collision). Base = the backend's branch so the template renders
   against landed backend code; GitHub auto-retargets to `dev` when the backend
   merges.
-- Title: `feat(forum): frontend port — forum.html → Jinja template [closes #<frontend-sub-issue or part of #607>]`
-  (the parent will confirm the closing reference; if unsure, use `part of #607`
-  in the title and NO close-keyword — ask the parent).
-- **Body MUST carry `Closes #N.` ONLY if this PR fully closes a sub-issue** (per
-  the repo's both-surfaces rule: title `[closes #N]` AND body `Closes #N.`). If it
-  only partially addresses #607, NO close-keyword anywhere; reference as
-  `part of #607`. When unsure, omit close-keywords and report — the parent decides.
+- Title: `feat(forum): frontend port — forum.html → Jinja template [part of #607]`
+  (no closing keyword in the title, the body or a commit message: an issue
+  closes at the release, see the repository's `CLAUDE.md` § "PR — issue closure").
+- **Body carries `Addresses at release: #N` ONLY if this PR finishes a
+  sub-issue.** If it only partially addresses #607, reference it as
+  `part of #607` and write no trailer. When unsure, write no trailer and
+  report — the parent decides.
 
 ## Output contract
 
