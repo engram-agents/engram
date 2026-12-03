@@ -336,3 +336,61 @@ def test_every_spawn_site_starts_its_child_with_the_environment_the_check_probed
     assert len(seen) == len(kinds), seen
     for kind, env in zip(kinds, seen):
         assert env == expected[kind], (kind, env)
+
+
+# ---- #4997: the session-start table names both build children --------------------------------------------
+
+def _table_result(hook, **env_extra):
+    rows = [{"arm": a, "path": p, "n": 20, "p50_ms": 1.0 if p == "baseline" else 0.9, "p99_ms": 2.0,
+             "mean_ms": 1.0, "min_ms": 0.5}
+            for a in ("sequential", "contended", "cold-cache") for p in ("baseline", "owner")]
+    return {"rows": rows, "n": 20, "warmup": 5, "hook": hook, "answers_match": True, "answer_size": 10,
+            "answer_count": 3, "people_count": 3, "node_count": 300, "db_bytes": 1000, "owner_pid": 1,
+            "owner_cmdline": "engramd_owner", "journal_mode": "wal", "cold_cache_evicts": True,
+            "env": {"platform": "p", "cpus": 2, "python": "3.12.1", "sqlite": "3.40.0", **env_extra},
+            "exclusion": False, "probe_dir_live": True, "recall_reached": True, "stdout_match": True,
+            "opens_flag_on": 0, "opens_flag_off": 5, "open_violations": [], "remainder_opens_flag_on": 0,
+            "layout": "installed", "layout_root": "/r", "parent_walk_calls": 0,
+            "calibration_opens_on": 0, "calibration_opens_off": 1,
+            "readers_reached_off": [], "readers_reached_on": []}
+
+
+_HOST_PREFIX = "Host: p (2 CPUs) | Python 3.12.1 | SQLite 3.40.0"
+_CHILDREN_LINE = ("Build children: hook child Python 3.13.2 | SQLite 3.53.0; "
+                  "owner child Python 3.12.7 | SQLite 3.45.1")
+
+
+def test_c7_session_start_table_names_each_child_with_its_own_build(tool):
+    """C7. The session-start table carries one `Build children` line right after the host line, each child's own
+    values. Mutations: drop the hook-child part; drop the owner-child part; print the driver's values instead of
+    the children's; swap hook and owner -> red."""
+    table = tool.format_table(_table_result(
+        "session-start",
+        hook_child={"python": "3.13.2", "sqlite": "3.53.0"},
+        owner_child={"python": "3.12.7", "sqlite": "3.45.1"}))
+    lines = table.splitlines()
+    assert lines[0].startswith(_HOST_PREFIX)
+    assert lines[1] == _CHILDREN_LINE
+    assert table.count("Build children") == 1
+
+
+def test_c8_session_start_table_says_not_recorded_when_a_child_is_missing(tool):
+    """C8. A session-start result without `hook_child` (or without `owner_child`) prints `Build children: not
+    recorded` and does not raise. Mutations: index the key directly (KeyError); print a half line -> red."""
+    for env in ({"owner_child": {"python": "3.12.7", "sqlite": "3.45.1"}},
+                {"hook_child": {"python": "3.13.2", "sqlite": "3.53.0"}},
+                {}):
+        lines = tool.format_table(_table_result("session-start", **env)).splitlines()
+        assert lines[0].startswith(_HOST_PREFIX)
+        assert lines[1] == "Build children: not recorded"
+
+
+@pytest.mark.parametrize("hook", ["tripwire", "stop", "surface", "user-identity"])
+def test_c9_other_hooks_print_no_build_children_line(tool, hook):
+    """C9. Only session-start gets the line, even when the children are in `env`; the host line stays first.
+    Mutation: print the line for every hook -> red."""
+    table = tool.format_table(_table_result(
+        hook, hook_child={"python": "3.13.2", "sqlite": "3.53.0"},
+        owner_child={"python": "3.12.7", "sqlite": "3.45.1"}))
+    assert "Build children" not in table
+    assert table.splitlines()[0].startswith(_HOST_PREFIX)
