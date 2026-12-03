@@ -17,6 +17,12 @@ What is in the domain, and what is not (the design owner's rulings on #5000).
     its workflow and line, not in the coverage domain, default-deny through DIRECTORY_INVOCATIONS (unlisted -> fail, listed but unused -> fail).
   * UNRESOLVED: a path-shaped argument under a watched root (WATCHED_ROOTS) that is neither an existing file nor a directory argument. It has
     its own heading and FAILS the check, so nothing the extractor could not classify is dropped silently.
+  * SYMLINKS (round 4): CODEOWNERS matches the path that changes in a diff, and an edit to a symlink's real target does not touch the link's
+    path (`tools/` holds symlinks into `src/engram/tools/`). So every file reference is resolved against the repo root, following a symlink
+    anywhere in the path (a linked file or a linked parent directory). When the real file's path differs from the referenced one, BOTH are in
+    the domain with the same workflow and line: the link (retargeting it changes what runs) and the real target. An uncovered target is
+    printed `<target> (via <link>)` with its own suggested line; Report.symlinks maps link -> target. A link that leaves the repository root,
+    points at nothing or loops is UNRESOLVED. One method does this (`_Collector._add_file`), so every invocation form goes through it.
   * OUT, by ruling (tracked in follow-up #5007): files a gate reads but does not run (config, baselines, requirement lists), files a listed
     script runs or imports (the check reads workflows only), paths in a second repo's checkout (`team-practice/...`), and scratch paths
     (`$RUNNER_TEMP/...`, `/tmp/...`, `${RUN_DIR}/...`: anything with a `$` or a leading `/`).
@@ -43,9 +49,10 @@ python reads them: `-m a.b` as above, `-W` / `-X` with their value, other flags 
 Pattern semantics (the subset the cells test; NOT full CODEOWNERS fidelity):
 
   * a leading `/` anchors the pattern at the repository root; with no leading `/` it matches at any depth;
-  * a trailing `/` matches the directory and everything under it;
+  * a trailing `/` matches a DIRECTORY and everything under it, never a file of that name (gitignore: "If there is a separator at the end of
+    the pattern then the pattern will only match directories"): `/tools/x/` owns `tools/x/a.py` and not a file `tools/x`;
   * `*` matches within one path segment and never crosses `/`; `?` matches exactly one character other than `/`; `**` as a whole segment
-    matches across segments. GitHub's own example: `docs/*` owns `docs/getting-started.md` and NOT `docs/build-app/troubleshooting.md`;
+    matches across segments, as the last segment too (`/docs/**` owns `docs/a/b/c.md`). GitHub's own example: `docs/*` owns `docs/getting-started.md` and NOT `docs/build-app/troubleshooting.md`;
   * "and everything below" applies to a trailing `/` and to a last segment with no wildcard (`/tools` may name a directory); a last segment with
     `*` or `?` (`/tools/*`) owns one level only;
   * not supported, as on GitHub: backslash escapes, `!` negation, `[ ]` ranges;
@@ -112,7 +119,10 @@ class Report:
     unlisted_directories  directories (same shape) that are invoked but are not keys of DIRECTORY_INVOCATIONS.
     stale_directories     DIRECTORY_INVOCATIONS keys that no workflow invokes.
     unresolved            path-shaped arguments under WATCHED_ROOTS that are neither an existing file nor a directory argument:
-                          path -> [(workflow, line)].
+                          path -> [(workflow, line)]. A reference whose link leaves the repository, points at nothing or loops is here.
+    symlinks              referenced path that reaches its real file through a symlink -> the real file's repo-relative path. Both are
+                          in the coverage domain (an edit to the target does not touch the link's path); an uncovered target is printed
+                          "(via <link>)".
     """
 
     uncovered: list[tuple[str, str, int, str]] = field(default_factory=list)
@@ -121,6 +131,7 @@ class Report:
     unlisted_directories: dict[str, list[tuple[str, int]]] = field(default_factory=dict)
     stale_directories: list[str] = field(default_factory=list)
     unresolved: dict[str, list[tuple[str, int]]] = field(default_factory=dict)
+    symlinks: dict[str, str] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------------------------------------------------------------------
@@ -373,6 +384,27 @@ class _Collector:
         self.files: dict[str, list[tuple[str, int]]] = {}
         self.dirs: dict[str, list[tuple[str, int]]] = {}
         self.unresolved: dict[str, list[tuple[str, int]]] = {}
+        self.symlinks: dict[str, str] = {}
+
+    def _add_file(self, rel: str, place: tuple[str, int]) -> None:
+        """The one place a FILE reference is recorded, whatever form named it. CODEOWNERS matches the path that changes in a diff, and an edit to
+        a symlink's real target does not touch the link's path. So when `rel` reaches its real file through a symlink (the file itself, or any
+        parent directory), BOTH are recorded: the link path (retargeting it changes what runs) and the real target, with the same place.
+        A link that leaves the repository, points at nothing, or loops is UNRESOLVED, never dropped."""
+        try:
+            real = (self.root / rel).resolve()
+            real_rel = real.relative_to(self.root.resolve()).as_posix()
+            is_file = real.is_file()
+        except (OSError, RuntimeError, ValueError):  # ValueError: outside the repository root
+            self._add(self.unresolved, rel, place)
+            return
+        if not is_file:
+            self._add(self.unresolved, rel, place)
+            return
+        self._add(self.files, rel, place)
+        if real_rel != rel:
+            self._add(self.files, real_rel, place)
+            self.symlinks[rel] = real_rel
 
     @staticmethod
     def _add(bucket: dict, key: str, place: tuple[str, int]) -> None:
@@ -397,7 +429,7 @@ class _Collector:
                 self._add(self.dirs, norm, place)
             return
         if target.is_file():
-            self._add(self.files, norm, place)
+            self._add_file(norm, place)
             return
         if "/" in norm and norm.split("/", 1)[0] in WATCHED_ROOTS:
             self._add(self.unresolved, norm, place)
@@ -501,7 +533,7 @@ class _Collector:
         rel = mod.replace(".", "/")
         for cand in (rel + ".py", rel + "/__main__.py"):
             if (self.root / cand).is_file():
-                self._add(self.files, cand, (self.wf, line))
+                self._add_file(cand, (self.wf, line))
                 return
         self._add(self.unresolved, rel + ".py", (self.wf, line))
 
@@ -539,12 +571,13 @@ def _scan_workflow(path: Path, root: Path) -> _Collector:
     return col
 
 
-def _scan_all(workflows_dir) -> tuple[dict, dict, dict]:
+def _scan_all(workflows_dir) -> tuple[dict, dict, dict, dict]:
     wf_dir = Path(workflows_dir)
     root = wf_dir.resolve().parent.parent
     files: dict[str, list[tuple[str, int]]] = {}
     dirs: dict[str, list[tuple[str, int]]] = {}
     unresolved: dict[str, list[tuple[str, int]]] = {}
+    symlinks: dict[str, str] = {}
     paths = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))) if wf_dir.is_dir() else []
     if not paths:
         raise EmptyExtractionError(f"{wf_dir}: no workflow files found")
@@ -554,9 +587,10 @@ def _scan_all(workflows_dir) -> tuple[dict, dict, dict]:
             for key, places in src.items():
                 for place in places:
                     _Collector._add(dest, key, place)
+        symlinks.update(col.symlinks)
     if not (files or dirs or unresolved):
         raise EmptyExtractionError(f"{wf_dir}: the workflows' run blocks name no repo path; refusing to report all-covered")
-    return files, dirs, unresolved
+    return files, dirs, unresolved, symlinks
 
 
 def extract_references(workflows_dir) -> dict[str, list[tuple[str, int]]]:
@@ -670,9 +704,9 @@ def check(repo_root) -> Report:
     """Run the whole check on the repository at `repo_root` (its `.github/workflows/` and `.github/CODEOWNERS`) and return a Report."""
     root = Path(repo_root)
     rules = parse_codeowners(root / ".github" / "CODEOWNERS")
-    files, dirs, unresolved = _scan_all(root / ".github" / "workflows")
+    files, dirs, unresolved, symlinks = _scan_all(root / ".github" / "workflows")
     owners = _suggested_owners(rules)
-    report = Report(directories=dirs, unresolved=unresolved)
+    report = Report(directories=dirs, unresolved=unresolved, symlinks=symlinks)
     for path in sorted(files):
         if path in EXCLUSIONS:
             continue
@@ -698,7 +732,9 @@ def _print_report(report: Report) -> None:
     if report.uncovered:
         print(f"\nUNCOVERED: {len(report.uncovered)} reference(s) to a file no CODEOWNERS rule owns. Add the line to .github/CODEOWNERS:")
         for path, wf, line, suggestion in report.uncovered:
-            print(f"  {wf}:{line}  {path}\n      {suggestion}")
+            links = sorted(link for link, target in report.symlinks.items() if target == path)
+            via = f" (via {', '.join(links)})" if links else ""
+            print(f"  {wf}:{line}  {path}{via}\n      {suggestion}")
     if report.stale_exclusions:
         print("\nSTALE EXCLUSIONS: no workflow references these any more; remove them from EXCLUSIONS:")
         for p in report.stale_exclusions:
@@ -712,7 +748,7 @@ def _print_report(report: Report) -> None:
         for d in report.stale_directories:
             print(f"  {d}")
     if report.unresolved:
-        print("\nUNRESOLVED PATHS: path-shaped, under a watched root, but neither an existing file nor a directory argument:")
+        print("\nUNRESOLVED PATHS: path-shaped, under a watched root, but neither an existing file nor a directory argument, or a symlink to nowhere or out of the repo:")
         for p, places in sorted(report.unresolved.items()):
             print(f"  {p}  ({_places(places)})")
 

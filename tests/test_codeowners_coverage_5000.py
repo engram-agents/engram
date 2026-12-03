@@ -329,10 +329,19 @@ def test_c2_the_last_matching_rule_wins_and_an_ownerless_match_unowns():
         ("/tools/a?.py", "tools/abc.py", False),
         ("/tools/a?.py", "tools/a/b.py", False),
         ("/tools/a?.py", "tools/a.py", False),
+        # round 4 pins (they survived a mutant of the pattern compiler): a trailing `/` matches a DIRECTORY only (CODEOWNERS follows gitignore:
+        # "If there is a separator at the end of the pattern then the pattern will only match directories"), and `**` as the last segment
+        # crosses `/`
+        ("/tools/x/", "tools/x", False),
+        ("/tools/x/", "tools/x/a.py", True),
+        ("/docs/**", "docs/a/b/c.md", True),
+        ("/docs/**", "docs/a.md", True),
+        ("/docs/**", "other/docs/a.md", False),
     ],
 )
 def test_s2_pattern_forms(pattern, path, matches):
-    """S2. Mutation: an unanchored `/tools/`, a `*` that crosses `/`, or a `**` that does not, turns the matching row red."""
+    """S2. Mutation: an unanchored `/tools/`, a `*` that crosses `/`, a `**` that does not (in the middle or as the last segment), or a
+    trailing-`/` rule that also matches a FILE of that name, turns the matching row red."""
     got = cc.owning_rule(path, [(pattern, ["@a"])])
     assert (got is not None and got[1] == ["@a"]) is matches, (pattern, path, got)
 
@@ -776,6 +785,117 @@ def test_r2_a_quoted_run_key_is_a_run_block(tmp_path):
     repo = _repo(tmp_path, {"w.yml": text})
     refs = cc.extract_references(repo / ".github" / "workflows")
     assert refs == {"tools/q_a.py": [("w.yml", _line_of(text, "q_a"))], "tools/q_b.py": [("w.yml", _line_of(text, "q_b"))]}, refs
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# R4 (colleague review of round 3): a referenced file reached through a symlink. CODEOWNERS matches the path that changes in a diff; an edit to
+# a link's real target does not touch the link's path. So the link AND the real target are both in the domain; a link that leaves the repo or
+# points at nothing is UNRESOLVED.
+# ---------------------------------------------------------------------------------------------------------------------------------------
+_LINK_TARGET = "src/engram/tools/real.py"
+
+
+def _link_repo(tmp_path, run_lines, codeowners):
+    """A synthetic repository with a real file at src/engram/tools/real.py and a symlink tools/link.py -> ../src/engram/tools/real.py."""
+    repo = _repo(tmp_path / "repo", {"w.yml": _workflow(*run_lines)}, codeowners=codeowners, create_files=False)
+    (repo / "src" / "engram" / "tools").mkdir(parents=True)
+    (repo / "src" / "engram" / "tools" / "real.py").touch()
+    (repo / "tools").mkdir()
+    (repo / "tools" / "link.py").symlink_to("../src/engram/tools/real.py")
+    return repo
+
+
+def test_r4a_a_step_running_a_symlink_needs_the_real_target_owned_too(tmp_path, capsys):
+    """R4(a). Mutation: do not resolve the link, or resolve it and then report only the link, so owning the link alone goes green -> red."""
+    text = _workflow("python3 tools/link.py")
+    only_link = f"/.github/ {OWNERS}\n/tools/link.py {OWNERS}\n"
+    repo = _link_repo(tmp_path, ["python3 tools/link.py"], only_link)
+    line = _line_of(text, "tools/link.py")
+    report = cc.check(repo)
+    assert report.uncovered == [(_LINK_TARGET, "w.yml", line, f"/{_LINK_TARGET} {OWNERS}")], report.uncovered
+    assert report.symlinks == {"tools/link.py": _LINK_TARGET}, report.symlinks
+    assert _run_main(["--repo-root", str(repo)]) == 1
+    out = capsys.readouterr()
+    shown = out.out + out.err
+    assert f"{_LINK_TARGET} (via tools/link.py)" in shown and f"/{_LINK_TARGET} {OWNERS}" in shown, shown
+    # owning the target as well turns it green
+    (repo / ".github" / "CODEOWNERS").write_text(only_link + f"/{_LINK_TARGET} {OWNERS}\n")
+    assert cc.check(repo).uncovered == []
+    assert _run_main(["--repo-root", str(repo)]) == 0
+
+
+def test_r4b_owning_only_the_target_leaves_the_link_path_uncovered(tmp_path):
+    """R4(b). Retargeting the link changes what runs, so the link path must be owned too. Mutation: add the target and drop the link -> red."""
+    text = _workflow("python3 tools/link.py")
+    repo = _link_repo(tmp_path, ["python3 tools/link.py"], f"/.github/ {OWNERS}\n/{_LINK_TARGET} {OWNERS}\n")
+    report = cc.check(repo)
+    assert report.uncovered == [("tools/link.py", "w.yml", _line_of(text, "tools/link.py"), f"/tools/link.py {OWNERS}")], report.uncovered
+    assert _run_main(["--repo-root", str(repo)]) == 1
+
+
+@pytest.mark.parametrize(
+    "run_line",
+    [
+        pytest.param("python3 tools/link.py", id="python"),
+        pytest.param("pytest tools/link.py -q", id="pytest-arg"),
+        pytest.param("python3 -m tools.link", id="dash-m-module"),
+    ],
+)
+def test_r4_every_extraction_form_goes_through_the_one_resolver(tmp_path, run_line):
+    """R4. The resolution is in one place, not per invocation form. Mutation: resolve in one form only -> the others go red."""
+    repo = _link_repo(tmp_path, [run_line], f"/.github/ {OWNERS}\n/tools/link.py {OWNERS}\n")
+    refs = cc.extract_references(repo / ".github" / "workflows")
+    assert set(refs) == {"tools/link.py", _LINK_TARGET}, refs
+    assert [u[0] for u in cc.check(repo).uncovered] == [_LINK_TARGET]
+
+
+def test_r4c_a_link_leaving_the_repo_is_unresolved(tmp_path, capsys):
+    """R4(c). Mutation: treat an out-of-repo target as an ordinary owned file, or drop it -> red."""
+    text = _workflow("python3 tools/link.py")
+    repo = _repo(tmp_path / "repo", {"w.yml": text}, codeowners=_OWN_TOOLS, create_files=False)
+    (tmp_path / "outside.py").touch()
+    (repo / "tools").mkdir()
+    (repo / "tools" / "link.py").symlink_to("../../outside.py")
+    report = cc.check(repo)
+    assert report.unresolved == {"tools/link.py": [("w.yml", _line_of(text, "tools/link.py"))]}, report.unresolved
+    assert report.uncovered == []
+    assert _run_main(["--repo-root", str(repo)]) == 1
+    assert "UNRESOLVED" in capsys.readouterr().out
+
+
+def test_r4c_a_dangling_link_is_unresolved(tmp_path):
+    """R4(c). Mutation: drop a link whose target does not exist -> red."""
+    text = _workflow("python3 tools/link.py")
+    repo = _repo(tmp_path / "repo", {"w.yml": text}, codeowners=_OWN_TOOLS, create_files=False)
+    (repo / "tools").mkdir()
+    (repo / "tools" / "link.py").symlink_to("../src/nowhere.py")
+    report = cc.check(repo)
+    assert report.unresolved == {"tools/link.py": [("w.yml", _line_of(text, "tools/link.py"))]}, report.unresolved
+    assert _run_main(["--repo-root", str(repo)]) == 1
+
+
+def test_r4d_a_symlinked_parent_directory_requires_the_real_file_owned(tmp_path):
+    """R4(d). Mutation: resolve only the last path component -> red."""
+    text = _workflow("python3 tools/sub/x.py")
+    repo = _repo(tmp_path / "repo", {"w.yml": text}, codeowners=f"/.github/ {OWNERS}\n/tools/ {OWNERS}\n", create_files=False)
+    (repo / "src" / "sub").mkdir(parents=True)
+    (repo / "src" / "sub" / "x.py").touch()
+    (repo / "tools").mkdir()
+    (repo / "tools" / "sub").symlink_to("../src/sub", target_is_directory=True)
+    report = cc.check(repo)
+    assert [u[0] for u in report.uncovered] == ["src/sub/x.py"], report.uncovered
+    assert report.symlinks == {"tools/sub/x.py": "src/sub/x.py"}, report.symlinks
+    (repo / ".github" / "CODEOWNERS").write_text(f"/.github/ {OWNERS}\n/tools/ {OWNERS}\n/src/sub/ {OWNERS}\n")
+    assert _run_main(["--repo-root", str(repo)]) == 0
+
+
+def test_r4e_control_a_regular_file_is_unaffected_and_symlinks_is_empty(tmp_path):
+    """R4(e) control: no link anywhere, so nothing changes. Mutation: put every file in `symlinks`, or add a phantom target -> red."""
+    repo = _repo(tmp_path / "repo", {"w.yml": _workflow("python3 tools/plain.py")}, codeowners=_OWN_TOOLS)
+    assert set(cc.extract_references(repo / ".github" / "workflows")) == {"tools/plain.py"}
+    report = cc.check(repo)
+    assert report.symlinks == {} and report.uncovered == [] and report.unresolved == {}
+    assert _run_main(["--repo-root", str(repo)]) == 0
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
