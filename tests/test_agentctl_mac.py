@@ -239,6 +239,35 @@ def test_attach_dead_screen_session_ignored_and_falls_through(tmp_path):
     rc, out, err = _run_attach(env, "luria", "--dry-run")
     assert rc == 0
     assert out == "claude attach bg12345"
+    # Never silent: the skipped exact-name row is named before falling through.
+    assert "4242.luria-autoboot" in err
+    assert "Dead ???" in err
+    assert "skipped" in err
+
+
+def test_attach_dead_plus_detached_attaches_detached_without_skip_line(tmp_path):
+    env = _attach_env(
+        tmp_path,
+        screen_rows=["4242.luria-autoboot\t(Dead ???)", "100.luria-autoboot\t(Detached)"],
+        claude_json=_BG_JSON,
+    )
+    rc, out, err = _run_attach(env, "luria", "--dry-run")
+    assert rc == 0
+    assert out == "screen -r 100.luria-autoboot"
+    assert "skipped" not in err
+
+
+def test_attach_fall_through_with_no_exact_name_row_is_silent_on_stderr(tmp_path):
+    env = _attach_env(
+        tmp_path,
+        screen_rows=["4242.luria2-autoboot\t(Dead ???)", "7.other\t(Detached)"],
+        claude_json=_BG_JSON,
+    )
+    rc, out, err = _run_attach(env, "luria", "--dry-run")
+    assert rc == 0
+    assert out == "claude attach bg12345"
+    assert "skipped" not in err
+    assert err == ""
 
 
 def test_attach_multi_screen_row_is_ignored_and_falls_through(tmp_path):
@@ -247,6 +276,9 @@ def test_attach_multi_screen_row_is_ignored_and_falls_through(tmp_path):
     rc, out, err = _run_attach(env, "luria", "--dry-run")
     assert rc == 0
     assert out == "claude attach bg12345"
+    assert "12.luria-autoboot" in err
+    assert "Multi, detached" in err
+    assert "skipped" in err
 
 
 def _bin_bash_is_3x() -> bool:

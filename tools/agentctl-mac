@@ -190,6 +190,8 @@ if [[ "$SUBCMD" == "attach" ]]; then
     SCREEN_PIDS=()
     SCREEN_NAMES=()
     SCREEN_STATES=()
+    SKIPPED_ROWS=()
+    SKIPPED_STATES=()
     SCREEN_CHECKED=0
     if [[ $ATTACH_BG_ONLY -eq 0 ]] && command -v screen >/dev/null 2>&1; then
         SCREEN_CHECKED=1
@@ -214,7 +216,16 @@ if [[ "$SUBCMD" == "attach" ]]; then
                 # `(Multi, detached)` / `(Multi, attached)` land here too:
                 # Multi is deliberately NOT handled (out of scope), so those
                 # sessions are ignored and the lookup falls through.
-                *) continue ;;
+                *)
+                    # Remember the skipped exact-name row so a fall-through
+                    # can name it on stderr (never silently go back to an
+                    # old background session).
+                    s_state_txt="${s_rest#"${s_rest%%[![:space:]]*}"}"
+                    s_state_txt="${s_state_txt#(}"
+                    s_state_txt="${s_state_txt%)}"
+                    SKIPPED_ROWS+=("$s_pid.$s_name")
+                    SKIPPED_STATES+=("$s_state_txt")
+                    continue ;;
             esac
             SCREEN_PIDS+=("$s_pid")
             SCREEN_NAMES+=("$s_name")
@@ -260,6 +271,14 @@ if [[ "$SUBCMD" == "attach" ]]; then
 
         exec screen "$SCREEN_VERB" "$CHOSEN_TARGET"
     fi
+
+    # No valid screen match: if exact-name rows were skipped (Dead, Multi...),
+    # say so before falling through to the background path.
+    i=0
+    while [[ $i -lt ${#SKIPPED_ROWS[@]} ]]; do
+        echo "(screen session ${SKIPPED_ROWS[$i]} is skipped: state '${SKIPPED_STATES[$i]}'; falling through to background sessions)" >&2
+        i=$((i + 1))
+    done
 
     if ! command -v claude >/dev/null 2>&1; then
         echo "ERROR: claude not found on PATH -- agentctl-mac attach requires the claude CLI to list/attach background sessions." >&2
