@@ -37,6 +37,7 @@ import importlib.util
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -903,15 +904,283 @@ def test_s6_a_symlinked_directory_is_followed_once_and_a_loop_ends(tmp_path):
     assertion red; no guard hangs the loop case; entering outside directories turns the last red."""
     root = _repo(tmp_path, {"vendored/conftest.py": ""})
     _link(root, "tests/linked", "../vendored")
-    assert sorted(_undeclared(cc.check(root), "D1")) == ["tests/linked/conftest.py", "vendored/conftest.py"]
+    assert sorted(_undeclared(cc.check(root), "D1")) == ["tests/linked", "tests/linked/conftest.py", "vendored/conftest.py"]  # round 3: the link itself too
     loop = _repo(tmp_path / "loop", {"a/conftest.py": "", "b/x.txt": ""})
     _link(loop, "a/loop", "..")
     _link(loop, "a/to_b", "../b")
     _link(loop, "b/to_a", "../a")
-    assert sorted(_undeclared(cc.check(loop), "D1")) == ["a/conftest.py", "b/to_a/conftest.py"]
+    assert sorted(_undeclared(cc.check(loop), "D1")) == ["a/conftest.py", "b/to_a", "b/to_a/conftest.py"]
     out = _repo(tmp_path / "out" / "repo", {"sub/conftest.py": ""})
     (tmp_path / "out" / "elsewhere").mkdir()
     (tmp_path / "out" / "elsewhere" / "conftest.py").write_text("")
     _link(out, "ext", "../elsewhere")
     report = cc.check(out)
     assert list(_undeclared(report, "D1")) == ["sub/conftest.py"] and not report.unresolved, (report.undeclared_inputs, report.unresolved)
+
+
+# =======================================================================================================================================
+# Round 3 (review of the second round): the symlink class, closed. Every link on the way to a gate input is an input that must be owned, and the
+# D1 walk is bounded.
+# =======================================================================================================================================
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# 1. Link chains: a -> b -> c.
+# ---------------------------------------------------------------------------------------------------------------------------------------
+_CHAIN = ("tests/_a.py", "src/_b.py", "vendor/_c.py")  # a (owned by /tests/) -> b (src/ is NOT owned) -> c (owned by /vendor/)
+
+
+def _chain_repo(tmp_path: Path, rules=("/tools/", "/tests/", "/vendor/")) -> Path:
+    """tests/_a.py -> ../src/_b.py -> ../vendor/_c.py, imported by a domain test. Each hop is resolved relative to its own link's directory."""
+    root = _repo(tmp_path, {"tests/test_dom.py": "import _a\n", "vendor/_c.py": "V = 1\n"}, run_lines=_D4_RUN, codeowners_rules=rules)
+    _link(root, "src/_b.py", "../vendor/_c.py")
+    _link(root, "tests/_a.py", "../src/_b.py")
+    return root
+
+
+def test_c1_a_chain_reports_every_link_and_an_unowned_middle_link_is_red(tmp_path, monkeypatch, capsys):
+    """Chains: with `a` and `c` declared and owned, `b` (the middle link) is still found and still undeclared, and the report names it. Retargeting
+    `b` changes what runs and touches neither `a` nor `c`. Mutation: recording only the first link and the final target turns this red."""
+    root = _chain_repo(tmp_path)
+    a, b, c = _CHAIN
+    assert sorted(_undeclared(cc.check(root), "D4")) == sorted(_CHAIN)
+    _declare(monkeypatch, a, c)
+    assert list(cc.check(root).undeclared_inputs) == [b], cc.check(root).undeclared_inputs
+    assert _exit(root) == 1
+    out = capsys.readouterr().out
+    assert b in out and f"/{b} {OWNERS}" in out, out
+
+
+def test_c1_every_intermediate_is_printed_with_the_route_that_reaches_it(tmp_path, capsys):
+    """Chains: the intermediate is printed `(via a)` and the final target `(via ...)` with both links before it. Mutation: the route not
+    recorded, or an intermediate printed without it, turns this red."""
+    root = _chain_repo(tmp_path)
+    a, b, c = _CHAIN
+    assert _exit(root) == 1
+    out = capsys.readouterr().out
+    assert re.search(rf"^  {re.escape(b)} \(via {re.escape(a)}\)$", out, re.M), out
+    via_c = re.search(rf"^  {re.escape(c)} \(via ([^)]*)\)$", out, re.M)
+    assert via_c and a in via_c.group(1) and b in via_c.group(1), out
+
+
+def test_c1_a_chain_is_green_once_all_three_are_owned_and_red_when_the_middle_is_not(tmp_path, monkeypatch):
+    """Chains, the owned side: all three declared and owned is green; the middle one declared but unowned is red (uncovered). The DECLARED side
+    too: only `a` declared, its middle link unowned, is red and the uncovered path is the middle link."""
+    _declare(monkeypatch, *_CHAIN)
+    assert _exit(_chain_repo(tmp_path / "owned", ("/tools/", "/tests/", "/vendor/", "/src/"))) == 0
+    unowned_middle = _chain_repo(tmp_path / "unowned")
+    assert [u[0] for u in cc.check(unowned_middle).uncovered] == ["src/_b.py"]
+    assert _exit(unowned_middle) == 1
+    only_a = _chain_repo(tmp_path / "only_a")
+    monkeypatch.setattr(cc, "GATE_INPUTS", {"tests/_a.py": ("test-helper", "r")})
+    assert [u[0] for u in cc.check(only_a).uncovered] == ["src/_b.py"], cc.check(only_a).uncovered  # a DECLARED link: each intermediate must be owned
+    assert _exit(only_a) == 1
+
+
+@pytest.mark.parametrize("form", ["loop", "second_hop_leaves_the_repo", "second_hop_dangles"])
+def test_c1_a_chain_that_loops_leaves_the_repo_or_dangles_is_unresolved(tmp_path, form, capsys):
+    """Chains: a loop `a -> b -> a`, a chain whose second hop leaves the repo, and one whose second hop dangles are UNRESOLVED (exit 1), as a
+    single bad link is. Mutation: a walk with no hop limit hangs the loop; a hop that is not checked turns the others red."""
+    root = _repo(tmp_path / "repo", {"tests/test_dom.py": "import _a\n"}, run_lines=_D4_RUN)
+    outside = tmp_path / "outside.py"
+    outside.write_text("")
+    if form == "loop":
+        _link(root, "tests/_a.py", "_b.py")
+        _link(root, "tests/_b.py", "_a.py")
+    else:
+        _link(root, "tests/_a.py", "_b.py")
+        _link(root, "tests/_b.py", str(outside) if form == "second_hop_leaves_the_repo" else "nowhere_at_all.py")
+    report = cc.check(root)
+    assert "tests/_a.py" in report.unresolved and not report.undeclared_inputs, (report.unresolved, report.undeclared_inputs)
+    assert _exit(root) == 1
+    assert "UNRESOLVED" in capsys.readouterr().out
+
+
+def test_c1_control_a_single_link_is_unchanged(tmp_path):
+    """Chains, control: one link is the link and its target, nothing else (the S1 shape)."""
+    root = _s1(tmp_path)
+    report = cc.check(root)
+    assert sorted(report.undeclared_inputs) == ["src/engram/_real_helper.py", "tests/_link_helper.py"]
+    assert report.symlinks == {"tests/_link_helper.py": "src/engram/_real_helper.py"}
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# 2. Directory links on the path.
+# ---------------------------------------------------------------------------------------------------------------------------------------
+def _dirlink_repo(tmp_path: Path, files: dict[str, str], rules=("/tools/", "/tests/", "/vendored/")) -> Path:
+    """`tests/linked` is a symlink to the directory `vendored/`, which holds `files` (paths relative to the repo root)."""
+    root = _repo(tmp_path, files, codeowners_rules=rules)
+    _link(root, "tests/linked", "../vendored")
+    return root
+
+
+def test_c2_a_conftest_under_a_directory_link_needs_the_link_declared_and_owned(tmp_path, monkeypatch, capsys):
+    """Directory links: `tests/linked/conftest.py` is reached through the directory link `tests/linked`. Declaring the conftest's link path and its
+    real file used to be enough; retargeting the directory link changes every file under it, so the link path itself is an input. Red until it
+    is declared, green once declared and owned. Mutation: a route that records only file links turns the first assertion red."""
+    root = _dirlink_repo(tmp_path, {"vendored/conftest.py": ""})
+    _declare(monkeypatch, "tests/linked/conftest.py", "vendored/conftest.py", cls="test-run-config")
+    assert list(cc.check(root).undeclared_inputs) == ["tests/linked"], cc.check(root).undeclared_inputs
+    assert _exit(root) == 1
+    out = capsys.readouterr().out
+    assert "tests/linked" in out and f"/tests/linked {OWNERS}" in out, out
+    _declare(monkeypatch, "tests/linked", "tests/linked/conftest.py", "vendored/conftest.py", cls="test-run-config")
+    report = cc.check(root)
+    assert not report.undeclared_inputs and not report.uncovered and not report.unresolved, (report.undeclared_inputs, report.uncovered, report.unresolved)
+    assert _exit(root) == 0
+
+
+def test_c2_a_declared_directory_link_is_valid_and_must_be_owned(tmp_path, monkeypatch):
+    """Directory links, declared side: a declared directory link is a valid declaration (not stale, not unresolved) and is checked for an owner;
+    a declared FILE reached through a directory link needs the link owned too. Mutation: a declared directory link reported unresolved turns the
+    first assertion red; the link on a declared file's path not checked turns the second red."""
+    unowned = _dirlink_repo(tmp_path / "unowned", {"vendored/conftest.py": ""}, rules=("/tools/", "/vendored/"))
+    _declare(monkeypatch, "tests/linked")
+    report = cc.check(unowned)
+    assert not report.stale_inputs and not report.unresolved, (report.stale_inputs, report.unresolved)
+    assert [u[0] for u in report.uncovered] == ["tests/linked"], report.uncovered
+    assert _exit(unowned) == 1
+    _declare(monkeypatch, "tests/linked/conftest.py", "vendored/conftest.py")
+    assert "tests/linked" in [u[0] for u in cc.check(unowned).uncovered]
+    owned = _dirlink_repo(tmp_path / "owned", {"vendored/conftest.py": ""})
+    _declare(monkeypatch, "tests/linked", "tests/linked/conftest.py")
+    report = cc.check(owned)
+    assert not report.uncovered and not report.unresolved, (report.uncovered, report.unresolved)
+    assert _exit(owned) == 0
+
+
+def test_c2_the_pattern_that_owns_a_directory_link_is_the_one_without_a_trailing_slash(tmp_path, monkeypatch, capsys):
+    """Directory links, the CODEOWNERS form. The changed path in a diff for a retargeted directory link is the link entry `lnk` itself, with no
+    trailing slash. The resolver matches a trailing-slash pattern to directories only, so `/lnk/` owns `lnk/conftest.py` and NOT `lnk`; `/lnk`
+    owns both. So the line the report suggests, `/lnk <owners>`, is the one that works. Mutation: a suggested line with a trailing slash stays
+    red after it is added."""
+    assert cc.owning_rule("lnk", [("/lnk/", ["@o"])]) is None
+    assert cc.owning_rule("lnk/conftest.py", [("/lnk/", ["@o"])]) is not None
+    assert cc.owning_rule("lnk", [("/lnk", ["@o"])]) is not None
+    root = _repo(tmp_path, {"real/conftest.py": ""}, codeowners_rules=("/tools/", "/real/", "/lnk/"))
+    _link(root, "lnk", "real")
+    _declare(monkeypatch, "lnk/conftest.py", "real/conftest.py", "lnk", cls="test-run-config")
+    assert [u[0] for u in cc.check(root).uncovered] == ["lnk"]  # `/lnk/` does not own the link entry
+    assert _exit(root) == 1
+    suggestion = cc.check(root).uncovered[0][3]
+    assert suggestion == f"/lnk {OWNERS}", suggestion
+    with open(root / ".github" / "CODEOWNERS", "a") as fh:
+        fh.write(suggestion + "\n")
+    assert _exit(root) == 0, capsys.readouterr().out
+
+
+def test_c2_a_helper_reached_through_a_directory_link_needs_the_link_too(tmp_path, monkeypatch, capsys):
+    """Directory links, D4: a domain test imports `lk.helper`, which is `tests/lk/helper.py` where `tests/lk` links to `vendored/`. The helper's
+    link path, its real file and the directory link are all undeclared; declaring all but the directory link stays red. Mutation: a route that
+    records only file links turns the second assertion red."""
+    root = _repo(
+        tmp_path,
+        {"tests/test_dom.py": "from lk import helper\n", "vendored/helper.py": "V = 1\n"},
+        run_lines=_D4_RUN,
+        codeowners_rules=("/tools/", "/tests/", "/vendored/"),
+    )
+    _link(root, "tests/lk", "../vendored")
+    assert sorted(_undeclared(cc.check(root), "D4")) == ["tests/lk", "tests/lk/helper.py", "vendored/helper.py"], cc.check(root).undeclared_inputs
+    _declare(monkeypatch, "tests/lk/helper.py", "vendored/helper.py")
+    assert list(cc.check(root).undeclared_inputs) == ["tests/lk"]
+    assert _exit(root) == 1
+    assert "(via tests/lk)" in capsys.readouterr().out
+    _declare(monkeypatch, "tests/lk", "tests/lk/helper.py", "vendored/helper.py")
+    assert _exit(root) == 0
+
+
+def test_c2_control_a_conftest_under_a_real_directory_is_unchanged(tmp_path, monkeypatch):
+    """Directory links, control: the same conftest in a real directory needs no extra declaration."""
+    root = _repo(tmp_path, {"vendored/conftest.py": ""}, codeowners_rules=("/tools/", "/vendored/"))
+    assert list(cc.check(root).undeclared_inputs) == ["vendored/conftest.py"]
+    _declare(monkeypatch, "vendored/conftest.py", cls="test-run-config")
+    assert _exit(root) == 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# 3. A bounded walk.
+# ---------------------------------------------------------------------------------------------------------------------------------------
+def _count_scandir(monkeypatch) -> list[str]:
+    calls: list[str] = []
+    real = os.scandir
+
+    def counting(path="."):
+        calls.append(str(path))
+        return real(path)
+
+    monkeypatch.setattr(cc.os, "scandir", counting)
+    return calls
+
+
+def _fanout_repo(tmp_path: Path, n: int) -> Path:
+    """The reviewer's plant: n directories, each holding a conftest.py and a link to every other one."""
+    root = _repo(tmp_path, {f"d{i}/conftest.py": "" for i in range(n)}, codeowners_rules=("/tools/",))
+    for i in range(n):
+        for j in range(n):
+            if i != j:
+                _link(root, f"d{i}/to_d{j}", f"../d{j}")
+    return root
+
+
+def test_c3_a_fan_out_of_links_is_walked_in_bounded_time_and_the_cap_is_reported(tmp_path, monkeypatch, capsys):
+    """Bounded walk: 7 directories that each link to all the others took 5.1 s (factorial). Each REAL directory is scanned once, and the aliases of
+    a real directory are capped, so the work is bounded. Asserted two ways: the number of directory scans (robust) and the time (generous
+    slack). Past the cap the directory is reported UNRESOLVED with its reason, never dropped. Mutation: a walk per link path turns the scan count
+    red; a dropped cap report turns the last two red."""
+    root = _fanout_repo(tmp_path, 7)
+    calls = _count_scandir(monkeypatch)
+    t0 = time.monotonic()
+    report = cc.check(root)
+    elapsed = time.monotonic() - t0
+    scans_of_the_tree = [c for c in calls if str(root) in c]
+    assert len(scans_of_the_tree) <= 10, len(scans_of_the_tree)  # the root, 7 directories and the .github directories, each once
+    assert elapsed < 1.0, elapsed
+    assert any(places == [("too many link aliases", 0)] for places in report.unresolved.values()), report.unresolved
+    assert _exit(root) == 1
+    assert "too many link aliases" in capsys.readouterr().out
+
+
+def test_c3_a_conftest_under_a_link_alias_of_an_already_walked_directory_is_found_under_its_link_path(tmp_path):
+    """Bounded walk: a real directory linked from two places is found under every path (the real one and each link path), with the link paths
+    reported. Mutation: an alias skipped because its target was already walked turns this red."""
+    root = _repo(tmp_path, {"vendored/conftest.py": "", "vendored/deep/conftest.py": ""}, codeowners_rules=("/tools/",))
+    _link(root, "tests/l1", "../vendored")
+    _link(root, "docs/l2", "../vendored")
+    found = sorted(_undeclared(cc.check(root), "D1"))
+    assert found == sorted(
+        [
+            "vendored/conftest.py",
+            "vendored/deep/conftest.py",
+            "tests/l1",
+            "tests/l1/conftest.py",
+            "tests/l1/deep/conftest.py",
+            "docs/l2",
+            "docs/l2/conftest.py",
+            "docs/l2/deep/conftest.py",
+        ]
+    ), found
+
+
+def test_c3_each_real_directory_is_scanned_once_whatever_links_reach_it(tmp_path, monkeypatch):
+    """Bounded walk, the scan count with a small plant: `vendored` is reached through three links and scanned once. Mutation: a scan per link
+    path turns this red."""
+    root = _repo(tmp_path, {"vendored/conftest.py": ""}, codeowners_rules=("/tools/",))
+    for i in range(3):
+        _link(root, f"l{i}", "vendored")
+    calls = _count_scandir(monkeypatch)
+    cc.check(root)
+    assert sum(1 for c in calls if os.path.realpath(c) == os.path.realpath(root / "vendored")) == 1, calls  # a scan through a link path counts
+
+
+def test_c3_exceeding_the_alias_cap_is_reported_not_dropped_and_staying_at_it_is_not(tmp_path, monkeypatch, capsys):
+    """Bounded walk: the cap on paths that reach one real directory. One over the cap reports the directory UNRESOLVED with the reason (exit 1);
+    at the cap nothing is reported (control). Mutation: the over-cap paths silently dropped turns the first assertion red; a cap that counts one
+    too few turns the control red."""
+    root = _repo(tmp_path, {"vendored/conftest.py": ""}, codeowners_rules=("/tools/",))
+    for i in range(3):
+        _link(root, f"l{i}", "vendored")
+    monkeypatch.setattr(cc, "_MAX_LINK_ALIASES", 3, raising=False)  # the real path plus 3 links = 4 paths reach vendored: one over
+    report = cc.check(root)
+    assert report.unresolved.get("vendored") == [("too many link aliases", 0)], report.unresolved
+    assert _exit(root) == 1
+    assert "too many link aliases" in capsys.readouterr().out
+    monkeypatch.setattr(cc, "_MAX_LINK_ALIASES", 4, raising=False)
+    assert not cc.check(root).unresolved
