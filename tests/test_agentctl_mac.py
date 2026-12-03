@@ -124,6 +124,201 @@ def test_attach_claude_not_on_path_errors():
 
 
 # ---------------------------------------------------------------------------
+# attach: the live GNU-screen session `<agent>-autoboot` comes FIRST
+#
+# The morning boot runs the agent as an INTERACTIVE claude inside a detached
+# screen session; interactive entries in `claude agents --json` carry no `id`,
+# so `claude attach` cannot reach them -- only `screen -r/-x` can. These tests
+# fake `screen` and `claude` as tiny executables in a tmp bin dir.
+# ---------------------------------------------------------------------------
+
+_BG_JSON = (
+    '[{"kind":"background","id":"bg12345","name":"luria-autoboot-20261126",'
+    '"state":"done","startedAt":1}]'
+)
+
+
+def _screen_ls_text(*rows: str) -> str:
+    if not rows:
+        return "No Sockets found in /var/folders/fake.\n"
+    body = "".join(f"\t{r}\n" for r in rows)
+    return f"There are screens on:\n{body}{len(rows)} Sockets in /var/folders/fake.\n"
+
+
+def _attach_env(
+    tmp_path: Path,
+    *,
+    screen_rows: list[str] | None = None,  # None => no screen on PATH
+    screen_rc: int = 0,
+    claude_json: str | None = None,  # None => no claude on PATH
+) -> dict[str, str]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "calls.log"
+    log.touch()
+    # Minimal PATH: only the tools the script needs, so "screen/claude absent"
+    # is real even though the host has them.
+    for tool in ("bash", "python3", "sed", "dirname", "readlink", "cat", "env", "uname", "sort", "tr", "grep", "awk"):
+        found = shutil.which(tool)
+        if found:
+            (bin_dir / tool).symlink_to(found)
+    if screen_rows is not None:
+        (tmp_path / "screen_ls.txt").write_text(_screen_ls_text(*screen_rows), encoding="utf-8")
+        screen = bin_dir / "screen"
+        screen.write_text(
+            "#!/bin/bash\n"
+            'if [ "$1" = "-ls" ]; then cat "$FAKE_SCREEN_LS"; exit "$FAKE_SCREEN_RC"; fi\n'
+            'echo "screen $*" >> "$FAKE_LOG"\n'
+            "exit 0\n"
+        )
+        screen.chmod(0o755)
+    if claude_json is not None:
+        (tmp_path / "agents.json").write_text(claude_json, encoding="utf-8")
+        claude = bin_dir / "claude"
+        claude.write_text(
+            "#!/bin/bash\n"
+            'if [ "$1" = "agents" ]; then cat "$FAKE_AGENTS_JSON"; exit 0; fi\n'
+            'echo "claude $*" >> "$FAKE_LOG"\n'
+            "exit 0\n"
+        )
+        claude.chmod(0o755)
+    return {
+        "PATH": str(bin_dir),
+        "HOME": str(tmp_path),
+        "FAKE_LOG": str(log),
+        "FAKE_SCREEN_LS": str(tmp_path / "screen_ls.txt"),
+        "FAKE_SCREEN_RC": str(screen_rc),
+        "FAKE_AGENTS_JSON": str(tmp_path / "agents.json"),
+    }
+
+
+def _run_attach(env: dict[str, str], *args: str) -> tuple[int, str, str]:
+    proc = subprocess.run(
+        ["bash", str(AGENTCTL_MAC), "attach", *args],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    return proc.returncode, proc.stdout.strip(), proc.stderr
+
+
+def test_attach_detached_screen_session_uses_screen_r(tmp_path):
+    env = _attach_env(tmp_path, screen_rows=["81653.luria-autoboot\t(Detached)"], claude_json=_BG_JSON)
+    rc, out, err = _run_attach(env, "luria", "--dry-run")
+    assert rc == 0
+    assert out == "screen -r 81653.luria-autoboot"
+
+
+def test_attach_attached_screen_session_uses_screen_x(tmp_path):
+    env = _attach_env(tmp_path, screen_rows=["81653.luria-autoboot\t(Attached)"], claude_json=_BG_JSON)
+    rc, out, err = _run_attach(env, "luria", "--dry-run")
+    assert rc == 0
+    assert out == "screen -x 81653.luria-autoboot"
+
+
+def test_attach_screen_exec_without_dry_run_runs_screen(tmp_path):
+    env = _attach_env(tmp_path, screen_rows=["81653.luria-autoboot\t(Detached)"])
+    rc, out, err = _run_attach(env, "luria")
+    assert rc == 0
+    assert (tmp_path / "calls.log").read_text().strip() == "screen -r 81653.luria-autoboot"
+
+
+@pytest.mark.parametrize(
+    "name", ["luria2-autoboot", "xluria-autoboot", "luria-autoboot-old", "luria"]
+)
+def test_attach_screen_name_match_is_strict(tmp_path, name):
+    env = _attach_env(tmp_path, screen_rows=[f"4242.{name}\t(Detached)"], claude_json=_BG_JSON)
+    rc, out, err = _run_attach(env, "luria", "--dry-run")
+    assert rc == 0
+    # Fell through to the background path, never to the lookalike screen.
+    assert out == "claude attach bg12345"
+
+
+def test_attach_dead_screen_session_ignored_and_falls_through(tmp_path):
+    env = _attach_env(tmp_path, screen_rows=["4242.luria-autoboot\t(Dead ???)"], claude_json=_BG_JSON)
+    rc, out, err = _run_attach(env, "luria", "--dry-run")
+    assert rc == 0
+    assert out == "claude attach bg12345"
+
+
+def test_attach_screen_ls_nonzero_falls_through(tmp_path):
+    env = _attach_env(tmp_path, screen_rows=[], screen_rc=1, claude_json=_BG_JSON)
+    rc, out, err = _run_attach(env, "luria", "--dry-run")
+    assert rc == 0
+    assert out == "claude attach bg12345"
+
+
+def test_attach_screen_ls_exit_1_with_live_session_still_attaches(tmp_path):
+    # macOS screen 4.00.03 exits 1 from `screen -ls` even when sessions exist
+    # (measured), so a non-zero rc must NOT by itself mean "no session".
+    env = _attach_env(
+        tmp_path, screen_rows=["81653.luria-autoboot\t(Detached)"], screen_rc=1, claude_json=_BG_JSON
+    )
+    rc, out, err = _run_attach(env, "luria", "--dry-run")
+    assert rc == 0
+    assert out == "screen -r 81653.luria-autoboot"
+
+
+def test_attach_screen_not_on_path_falls_through(tmp_path):
+    env = _attach_env(tmp_path, screen_rows=None, claude_json=_BG_JSON)
+    assert not (tmp_path / "bin" / "screen").exists()
+    rc, out, err = _run_attach(env, "luria", "--dry-run")
+    assert rc == 0
+    assert out == "claude attach bg12345"
+
+
+def test_attach_multiple_screen_matches_pick_highest_pid_and_name_the_rest(tmp_path):
+    env = _attach_env(
+        tmp_path,
+        screen_rows=[
+            "900.luria-autoboot\t(Detached)",
+            "81653.luria-autoboot\t(Detached)",
+            "1200.luria-autoboot\t(Attached)",
+        ],
+        claude_json=_BG_JSON,
+    )
+    rc, out, err = _run_attach(env, "luria", "--dry-run")
+    assert rc == 0
+    assert out == "screen -r 81653.luria-autoboot"
+    assert "900.luria-autoboot" in err
+    assert "1200.luria-autoboot" in err
+    assert "Attached" in err
+
+
+def test_attach_bg_flag_skips_screen_lookup(tmp_path):
+    env = _attach_env(tmp_path, screen_rows=["81653.luria-autoboot\t(Detached)"], claude_json=_BG_JSON)
+    rc, out, err = _run_attach(env, "luria", "--bg", "--dry-run")
+    assert rc == 0
+    assert out == "claude attach bg12345"
+
+
+def test_attach_screen_path_works_without_claude_on_path(tmp_path):
+    env = _attach_env(tmp_path, screen_rows=["81653.luria-autoboot\t(Detached)"], claude_json=None)
+    assert not (tmp_path / "bin" / "claude").exists()
+    rc, out, err = _run_attach(env, "luria", "--dry-run")
+    assert rc == 0
+    assert out == "screen -r 81653.luria-autoboot"
+
+
+def test_attach_zero_match_anywhere_names_the_screen_check(tmp_path):
+    env = _attach_env(tmp_path, screen_rows=["4242.other-autoboot\t(Detached)"], claude_json="[]")
+    rc, out, err = _run_attach(env, "luria", "--dry-run")
+    assert rc == 1
+    assert not out
+    assert "no background claude session" in err.lower()
+    assert "active sessions" in err.lower()
+    assert "luria-autoboot" in err
+    assert "screen" in err.lower()
+
+
+def test_attach_unknown_arg_still_exits_2_with_screen_present(tmp_path):
+    env = _attach_env(tmp_path, screen_rows=["81653.luria-autoboot\t(Detached)"], claude_json=_BG_JSON)
+    rc, out, err = _run_attach(env, "luria", "--bogus-flag")
+    assert rc == 2
+    assert "unknown extra args" in err.lower()
+
+
+# ---------------------------------------------------------------------------
 # Dry-run: base command + platform default
 # ---------------------------------------------------------------------------
 

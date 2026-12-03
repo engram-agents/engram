@@ -72,18 +72,30 @@
 #   --             everything after this passes through to the platform
 #                  binary verbatim
 #
-#   agentctl-mac attach <agent> [--dry-run]
+#   agentctl-mac attach <agent> [--dry-run] [--bg]
 #
-#   <agent>        friendly name to match against active `claude
+#   Order: (1) the live GNU screen session named exactly `<agent>-autoboot`
+#   (how the morning boot runs the agent: an interactive claude in a detached
+#   screen) -- `screen -r <pid>.<name>` if Detached, `screen -x` if already
+#   Attached; Dead sessions are ignored; several matches attach to the highest
+#   pid (only a proxy for recency), naming the others on stderr. (2) If no
+#   screen session matches (or screen is absent), the background-session
+#   lookup below.
+#
+#   <agent>        friendly name. For the screen step: exact `<agent>-autoboot`
+#                  only (`luria` never matches `luria2-autoboot`). For the
+#                  background step: matched against active `claude
 #                  --background` session names -- exact match, or an
 #                  `<agent>-` prefix match (covers `<agent>-autoboot-*` and
 #                  similar per-agent naming). Reattaches without needing the
 #                  opaque 8-char id `claude agents` prints.
-#   --dry-run      print `claude attach <id>` (shell-quoted) instead of
-#                  executing it.
+#   --dry-run      print the attach command (`screen -r|-x <pid>.<name>` or
+#                  `claude attach <id>`, shell-quoted) instead of executing it.
+#   --bg           skip the screen lookup; go straight to background sessions.
 #
-#   Requires `claude` on PATH. Zero matches is a loud error listing active
-#   sessions. Multiple matches attach to the most-recently-started one,
+#   The screen path needs only `screen`; the background path requires `claude`
+#   on PATH. Zero matches anywhere is a loud error listing active sessions.
+#   Multiple background matches attach to the most-recently-started one,
 #   printing the others (never silently discarded) to stderr first.
 #
 # NOT supported here (all concepts of a Linux host shared by several agents, with no Mac
@@ -148,16 +160,102 @@ if [[ "$SUBCMD" == "attach" ]]; then
     # Anything else errors loudly rather than silently forwarding or
     # swallowing, same tone as tools/agentctl's own cmd_attach.
     ATTACH_DRY_RUN=0
+    ATTACH_BG_ONLY=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --dry-run)
                 ATTACH_DRY_RUN=1
+                shift ;;
+            --bg)
+                ATTACH_BG_ONLY=1
                 shift ;;
             *)
                 echo "ERROR: unknown extra args: $*" >&2
                 exit 2 ;;
         esac
     done
+
+    # SCREEN FIRST. The boot runs the agent as an INTERACTIVE claude inside a
+    # detached GNU screen session named `<agent>-autoboot`; interactive
+    # entries in `claude agents --json` carry no `id`, so `claude attach`
+    # cannot reach them -- only `screen -r/-x` can. Look for the live session
+    # before falling back to background sessions. Every failure here falls
+    # through to the background path below (never fatal): screen missing, no
+    # matching session, unparseable output.
+    #
+    # The exit status of `screen -ls` is deliberately IGNORED: macOS's
+    # screen 4.00.03 exits 1 BOTH for "No Sockets found" AND when sessions
+    # exist (measured 2026-12-02), so rc cannot distinguish them. The parse
+    # below finds a match or it does not.
+    SCREEN_PIDS=()
+    SCREEN_NAMES=()
+    SCREEN_STATES=()
+    SCREEN_CHECKED=0
+    if [[ $ATTACH_BG_ONLY -eq 0 ]] && command -v screen >/dev/null 2>&1; then
+        SCREEN_CHECKED=1
+        SCREEN_LS="$(screen -ls 2>/dev/null || true)"
+        while IFS= read -r s_line; do
+            # Rows look like: <TAB>81653.luria-autoboot<TAB>(Detached)
+            # Take the first whitespace-delimited token as pid.name, then
+            # require the name part to EQUAL "<agent>-autoboot" (string
+            # compare, not a prefix/regex match).
+            s_line="${s_line#"${s_line%%[![:space:]]*}"}"
+            s_tok="${s_line%%[[:space:]]*}"
+            s_rest="${s_line#"$s_tok"}"
+            s_pid="${s_tok%%.*}"
+            s_name="${s_tok#*.}"
+            [[ "$s_tok" == *.* ]] || continue
+            [[ "$s_pid" =~ ^[0-9]+$ ]] || continue
+            [[ "$s_name" == "$AGENT-autoboot" ]] || continue
+            case "$s_rest" in
+                *"(Detached)"*) s_state="Detached" ;;
+                *"(Attached)"*) s_state="Attached" ;;
+                *) continue ;;   # Dead / anything else: never attach
+            esac
+            SCREEN_PIDS+=("$s_pid")
+            SCREEN_NAMES+=("$s_name")
+            SCREEN_STATES+=("$s_state")
+        done <<< "$SCREEN_LS"
+    fi
+
+    if [[ ${#SCREEN_PIDS[@]} -gt 0 ]]; then
+        # Highest pid wins. NOTE: pid order is only a PROXY for recency (pids
+        # wrap and are reused), but screen -ls carries no start time.
+        best=0
+        i=1
+        while [[ $i -lt ${#SCREEN_PIDS[@]} ]]; do
+            if [[ ${SCREEN_PIDS[$i]} -gt ${SCREEN_PIDS[$best]} ]]; then
+                best=$i
+            fi
+            i=$((i + 1))
+        done
+        CHOSEN_TARGET="${SCREEN_PIDS[$best]}.${SCREEN_NAMES[$best]}"
+        if [[ "${SCREEN_STATES[$best]}" == "Attached" ]]; then
+            SCREEN_VERB="-x"   # already attached elsewhere: share it
+        else
+            SCREEN_VERB="-r"
+        fi
+
+        if [[ ${#SCREEN_PIDS[@]} -gt 1 ]]; then
+            echo "(multiple screen sessions match '$AGENT-autoboot' — attaching to the highest pid ($CHOSEN_TARGET); others:" >&2
+            i=0
+            while [[ $i -lt ${#SCREEN_PIDS[@]} ]]; do
+                if [[ $i -ne $best ]]; then
+                    echo "  ${SCREEN_PIDS[$i]}.${SCREEN_NAMES[$i]}  state=${SCREEN_STATES[$i]}" >&2
+                fi
+                i=$((i + 1))
+            done
+            echo ")" >&2
+        fi
+
+        if [[ $ATTACH_DRY_RUN -eq 1 ]]; then
+            printf '%q ' "screen" "$SCREEN_VERB" "$CHOSEN_TARGET"
+            printf '\n'
+            exit 0
+        fi
+
+        exec screen "$SCREEN_VERB" "$CHOSEN_TARGET"
+    fi
 
     if ! command -v claude >/dev/null 2>&1; then
         echo "ERROR: claude not found on PATH -- agentctl-mac attach requires the claude CLI to list/attach background sessions." >&2
@@ -215,6 +313,9 @@ for e in matches:
 
     if [[ ${#ATTACH_IDS[@]} -eq 0 ]]; then
         echo "ERROR: no background claude session found for '$AGENT'." >&2
+        if [[ $SCREEN_CHECKED -eq 1 ]]; then
+            echo "Screen sessions were checked; none matched '$AGENT-autoboot'." >&2
+        fi
         echo "Active sessions:" >&2
         printf '%s' "$AGENTS_JSON" | python3 -c '
 import json, sys
