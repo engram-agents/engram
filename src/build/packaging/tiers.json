@@ -1710,6 +1710,10 @@
       "reason": "repo-CI infrastructure consumed by .github/workflows/pr-checks.yml's closing-keyword step and .github/workflows/fixed-in-dev.yml (#4988, issues close at the release; one file copied unchanged into every repository of the organisation); runs in GitHub Actions, not shipped in any install tier"
     },
     {
+      "path": "tools/codeowners_coverage.py",
+      "reason": "repo-CI infrastructure consumed only by .github/workflows/pr-checks.yml's codeowners-gate step (#5000, blocking check that every repo file a workflow runs is owned in .github/CODEOWNERS); runs in GitHub Actions, not shipped in any install tier"
+    },
+    {
       "path": "tools/stray_baton_path_check.py",
       "reason": "repo-CI infrastructure consumed only by .github/workflows/pr-checks.yml's stray-baton-path-check step (#2316, warn-only whole-tree scan); runs in GitHub Actions, not shipped in any install tier"
     },
