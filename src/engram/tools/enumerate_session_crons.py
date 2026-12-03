@@ -25,6 +25,10 @@ Prints ONE JSON object::
      "morning_wake": {"live": [ids], "deleted": [ids], "expired": [ids]},
      "schedule_wakeup_used": bool}
 
+``morning_wake`` counts RECURRING morning-wake jobs only (a fired one-shot
+still reads as live in a transcript). An empty ``--loop-kind`` is the same as
+none: no job is cancelled by row 2.
+
 **Decision table -- the ONLY source of each job's ``action``** (the ``reason``
 string says which row fired):
 
@@ -264,9 +268,12 @@ def enumerate_session_crons(
             "reason": reason,
         }
 
+    # RECURRING jobs only: a one-shot that already fired still reads as live,
+    # because a transcript cannot show that a one-shot fired. One-shots keep
+    # their rows in `jobs`; they never stand in for the seat's daily wake.
     morning: dict[str, list[str]] = {"live": [], "deleted": [], "expired": []}
     for j in jobs.values():
-        if j["kind"] != "morning-wake":
+        if j["kind"] != "morning-wake" or j["recurring"] is not True:
             continue
         if j["deleted"]:
             morning["deleted"].append(j["id"])
@@ -297,7 +304,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         report = enumerate_session_crons(
-            args.transcript_path, loop_kind=args.loop_kind, now=args.now
+            args.transcript_path, loop_kind=args.loop_kind or None, now=args.now
         )
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         print(

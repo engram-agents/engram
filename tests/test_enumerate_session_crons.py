@@ -186,6 +186,32 @@ def test_c6_expiry(tmp_path):
     assert out["morning_wake"]["expired"] == []
 
 
+def test_c6c_morning_wake_summary_counts_recurring_jobs_only(tmp_path):
+    """A one-shot morning wake that already fired still reads as live, so it must not stand in for a deleted
+    daily wake. Mutation: count one-shots in `morning_wake` -> red."""
+    recs = (
+        _create("r", "aaaaaaa1", ts="2026-12-08T10:00:00Z")
+        + _delete("d", "aaaaaaa1")
+        + _create("o", "bbbbbbb2", ts="2026-12-01T10:00:00Z", recurring=False,
+                  result="Scheduled one-shot task bbbbbbb2 (15 8 7 11 *). Next run: Nov 7 8:15am.")
+    )
+    out = _run(tmp_path, recs)
+    assert out["morning_wake"] == {"live": [], "deleted": ["aaaaaaa1"], "expired": []}
+    assert _job(out, "bbbbbbb2")["kind"] == "morning-wake"  # the one-shot keeps its row
+
+
+def test_c2b_empty_loop_kind_cancels_nothing(tmp_path):
+    """A marker with no kind gives `--loop-kind ""`: that must not match anything. Mutation: pass the empty
+    string through as a kind -> the kind-less "" cron below is cancelled -> red."""
+    recs = _create("e", "aaaaaaa1", prompt='<loop-wake>\n<loop-meta {"kind":""}>\nx')
+    p = tmp_path / "t.jsonl"
+    p.write_text("".join(json.dumps(r) + "\n" for r in recs))
+    r = subprocess.run([sys.executable, "-B", TOOL, str(p), "--loop-kind", "", "--now", NOW],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert [j["action"] for j in json.loads(r.stdout)["jobs"]] == ["keep"]
+
+
 def test_c6b_oneshot_never_expires(tmp_path):
     recs = _create(
         "a", "aaaaaaa1", ts="2026-01-01T00:00:00Z", recurring=False,
