@@ -72,6 +72,12 @@ name: pr-checks
 #      the full suite ran on the release PR. tools/check_stubbed_signatures.py
 #      is additive, not a replacement for run_touched_tests.py — see that
 #      tool's own module docstring.)
+#   12. codeowners-gate           (#5000 — BLOCKING; every repo file a workflow
+#      `run:` block names must be owned in .github/CODEOWNERS, because an
+#      unowned tool or test a gate runs can be weakened with no owner review.
+#      tools/codeowners_coverage.py reads the workflows and prints the
+#      CODEOWNERS line to add; its own tests and the CODEOWNERS scope guard
+#      run beside it.)
 
 on:
   pull_request:
@@ -1436,12 +1442,29 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: codeowners-gate — install pytest
+      # pyyaml: the #5000 test file validates its planted workflow copies with
+      # yaml.safe_load. The #5000 tool itself is stdlib-only and does not need it.
+      - name: codeowners-gate — install pytest + pyyaml
         id: install-pytest-codeowners
         if: success() || failure()
-        run: pip install pytest
+        run: pip install pytest pyyaml
 
       - name: codeowners-gate — run CODEOWNERS coverage guard
         if: (success() || failure()) && steps.setup-python-codeowners.outcome == 'success' && steps.install-pytest-codeowners.outcome == 'success'
         run: python3 -m pytest tests/test_codeowners_gate_scope.py -q
+
+      # #5000 — BLOCKING. The guard above checks that the workflows and
+      # CODEOWNERS itself are owned; this step checks the files the workflows
+      # RUN. Every repo file a `run:` block names must be owned in
+      # .github/CODEOWNERS (one line per file, no broad rule), or an unowned
+      # tool or test a gate runs can be weakened with no owner review. A file it
+      # cannot place, an unlisted directory run, or an empty extraction fails
+      # loudly; on a miss it prints the exact CODEOWNERS line to add. Stdlib only.
+      - name: codeowners-gate — every repo file the workflows run is owned (#5000)
+        if: (success() || failure()) && steps.setup-python-codeowners.outcome == 'success'
+        run: python3 tools/codeowners_coverage.py --repo-root .
+
+      - name: codeowners-gate — run the coverage check's own tests (#5000)
+        if: (success() || failure()) && steps.setup-python-codeowners.outcome == 'success' && steps.install-pytest-codeowners.outcome == 'success'
+        run: python3 -m pytest tests/test_codeowners_coverage_5000.py -q
 

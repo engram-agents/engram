@@ -6,3 +6,65 @@
 
 /.github/                           @kepler-somnium @borges-funes
 /docs/internal/PR-MERGE-POLICY.md   @kepler-somnium @borges-funes
+
+# Repo files the workflows run (#5000). tools/codeowners_coverage.py, run by pr-checks,
+# fails when a file a workflow `run:` block names is not owned here; one line per
+# file, no broad rule, so an ordinary tool fix elsewhere does not wait for an owner.
+# Paths under /.github/ are already owned by the first rule.
+/src/engram/tools/run_touched_tests.py @kepler-somnium @borges-funes
+/src/engram/tools/scan-leaks.py @kepler-somnium @borges-funes
+/src/engram/tools/test_tripwire.py @kepler-somnium @borges-funes
+/tests/test_build_plugin_hooks_consistency.py @kepler-somnium @borges-funes
+/tests/test_cascade_playbox.py @kepler-somnium @borges-funes
+/tests/test_check_claude_md_drift.py @kepler-somnium @borges-funes
+/tests/test_ci_wiring_guard.py @kepler-somnium @borges-funes
+/tests/test_claude_md_moves.py @kepler-somnium @borges-funes
+/tests/test_codeowners_coverage_5000.py @kepler-somnium @borges-funes
+/tests/test_codeowners_gate_scope.py @kepler-somnium @borges-funes
+/tests/test_docs_layout_guard.py @kepler-somnium @borges-funes
+/tests/test_edge_liveness_ssot_3542.py @kepler-somnium @borges-funes
+/tests/test_engramd_read_scan.py @kepler-somnium @borges-funes
+/tests/test_forum_process_spawn_ratchet_3518.py @kepler-somnium @borges-funes
+/tests/test_health_measurements.py @kepler-somnium @borges-funes
+/tests/test_health_version_gate.py @kepler-somnium @borges-funes
+/tests/test_home_path_gate.py @kepler-somnium @borges-funes
+/tests/test_hooks_json_stdout_audit.py @kepler-somnium @borges-funes
+/tests/test_instruction_manifestation_pilots.py @kepler-somnium @borges-funes
+/tests/test_name_leak_warn.py @kepler-somnium @borges-funes
+/tests/test_plugin_manifest_import_sync.py @kepler-somnium @borges-funes
+/tests/test_prev_release_hooks_gate.py @kepler-somnium @borges-funes
+/tests/test_run_touched_tests.py @kepler-somnium @borges-funes
+/tests/test_scan_leaks.py @kepler-somnium @borges-funes
+/tests/test_shell_engram_home_3863.py @kepler-somnium @borges-funes
+/tests/test_skill_frontmatter_lint.py @kepler-somnium @borges-funes
+/tests/test_skill_home_paths_3863.py @kepler-somnium @borges-funes
+/tests/test_supersede_resolution_recompute_3586.py @kepler-somnium @borges-funes
+/tests/test_test_id_set_check.py @kepler-somnium @borges-funes
+/tests/test_tiers_manifest.py @kepler-somnium @borges-funes
+/tests/test_tool_capability_index.py @kepler-somnium @borges-funes
+/tests/test_tool_policy_sync.py @kepler-somnium @borges-funes
+/tests/test_tools_engram_home_3863.py @kepler-somnium @borges-funes
+/tests/test_truncating_writes_ratchet_4380.py @kepler-somnium @borges-funes
+/tests/test_upgrade_drift_sources.py @kepler-somnium @borges-funes
+/tests/test_walguard_home_path_3863.py @kepler-somnium @borges-funes
+/tools/check_2652_ledger.py @kepler-somnium @borges-funes
+/tools/check_no_cuda_wheels.py @kepler-somnium @borges-funes
+/tools/check_stubbed_signatures.py @kepler-somnium @borges-funes
+/tools/codeowners_coverage.py @kepler-somnium @borges-funes
+/tools/home_path_gate.py @kepler-somnium @borges-funes
+/tools/name_leak_gate.py @kepler-somnium @borges-funes
+/tools/name_leak_warn.py @kepler-somnium @borges-funes
+/tools/raw_home_read_gate.py @kepler-somnium @borges-funes
+/tools/release_issues.py @kepler-somnium @borges-funes
+/tools/stray_baton_path_check.py @kepler-somnium @borges-funes
+/tools/stray_master_ref_check.py @kepler-somnium @borges-funes
+/tools/test_backup_claude_projects.py @kepler-somnium @borges-funes
+/tools/test_backup_session_logs.py @kepler-somnium @borges-funes
+/tools/test_forum_backup.py @kepler-somnium @borges-funes
+/tools/test_forum_backup_alarm.py @kepler-somnium @borges-funes
+/tools/test_forum_backup_stamp.py @kepler-somnium @borges-funes
+/tools/test_forum_cli.py @kepler-somnium @borges-funes
+/tools/test_forum_status_backup.py @kepler-somnium @borges-funes
+/tools/test_id_set_check.py @kepler-somnium @borges-funes
+/tools/test_live_forum_guard.py @kepler-somnium @borges-funes
+/tools/test_pre_dispatch_check.py @kepler-somnium @borges-funes

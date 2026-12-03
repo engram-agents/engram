@@ -21,15 +21,21 @@ C9  (design owner's directory ruling) A directory invocation is reported apart (
 C10 A planted `run: pytest newdir/` in a copy of the real workflows turns the check red on that directory only; the real directory
     invocations, declared in DIRECTORY_INVOCATIONS, stay green. C10b: a declared directory no workflow invokes any more is stale (exit 1).
 C11 A file invoked by name under an invoked directory stays in the coverage domain.
+C12 (design owner's final ruling) A path-shaped argument under a watched root that is neither an existing file nor a directory argument is
+    reported under its own heading (Report.unresolved), with workflow and line, and fails the check (exit 1). Controls: the same workflow
+    with the file present is not unresolved; a trailing-slash directory that does not exist is a directory argument; paths out of the domain by
+    ruling (a second repo's checkout, scratch paths) are not unresolved.
 S1  (supplementary) A directory invocation is reported by extract_directory_invocations and is not a file reference.
 
-C2-C8 and S1/S2 use synthetic directories under tmp_path. C1 and C4 read the real `.github/workflows/`. The command-line shape (`--repo-root`) and
+C2-C8 and S1/S2 use synthetic directories under tmp_path, in which every path a workflow names exists as an empty file (the tool classifies a
+path by looking at the tree: a named file that does not exist is unresolved, C12). C1 and C4 read the real `.github/workflows/`. The command-line shape (`--repo-root`) and
 the line number meaning (the line of the workflow file on which the path appears) are this file's reading of the contract; the handoff lists them.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -55,12 +61,21 @@ def _load():
 cc = _load()
 
 
-def _repo(tmp_path, workflows: dict[str, str], codeowners: str | None = f"/.github/ {OWNERS}\n") -> Path:
-    """A synthetic repository: .github/workflows/<name> per entry, .github/CODEOWNERS when given, and every path the workflows name as an empty file."""
+_NAMED_PATH = re.compile(r"(?<![\w./$-])((?:tools|src|tests|deploy|\.github)/[\w./-]*\w)(?![\w/])")
+
+
+def _repo(tmp_path, workflows: dict[str, str], codeowners: str | None = f"/.github/ {OWNERS}\n", create_files: bool = True) -> Path:
+    """A synthetic repository: .github/workflows/<name> per entry, .github/CODEOWNERS when given, and (create_files) every file path the
+    workflows name as an empty file. A path written with a trailing slash is a directory argument and is not created."""
     wf = tmp_path / ".github" / "workflows"
     wf.mkdir(parents=True)
     for name, text in workflows.items():
         (wf / name).write_text(text)
+        if create_files:
+            for m in _NAMED_PATH.finditer(text):
+                f = tmp_path / m.group(1)
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.touch()
     if codeowners is not None:
         (tmp_path / ".github" / "CODEOWNERS").write_text(codeowners)
     return tmp_path
@@ -175,6 +190,8 @@ REFERENCES: dict[str, set[str]] = {
     "tests/test_test_id_set_check.py": _PRC,
     "tests/test_hooks_json_stdout_audit.py": _PRC,
     "tests/test_codeowners_gate_scope.py": _PRC,
+    "tools/codeowners_coverage.py": _PRC,
+    "tests/test_codeowners_coverage_5000.py": _PRC,
     # --- test files under tools/ and src/engram/tools/
     "tools/test_backup_claude_projects.py": _TESTS_PRC,
     "tools/test_backup_session_logs.py": _TESTS_PRC,
@@ -257,13 +274,15 @@ def test_c3_an_excluded_path_is_not_reported_and_is_not_stale_while_referenced(t
     """C3. Mutation: ignore EXCLUSIONS, or call a referenced exclusion stale -> red."""
     repo = _repo(tmp_path, {"w.yml": _workflow("python3 tools/new_thing.py")})
     monkeypatch.setattr(cc, "EXCLUSIONS", {"tools/new_thing.py": "a stand-in reason"})
+    monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", {})  # the synthetic workflow invokes no directory; the real declarations would read as stale
     report = cc.check(repo)
     assert report.uncovered == [] and report.stale_exclusions == []
     assert _run_main(["--repo-root", str(repo)]) == 0
 
 
-def test_c3_a_covered_path_alone_exits_zero(tmp_path):
+def test_c3_a_covered_path_alone_exits_zero(tmp_path, monkeypatch):
     """C3 control, the 'all covered' answer must be reachable: a referenced path under an owning rule reports nothing and exits 0."""
+    monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", {})  # the synthetic workflow invokes no directory; the real declarations would read as stale
     repo = _repo(tmp_path, {"w.yml": _workflow("python3 tools/new_thing.py")}, codeowners=f"/.github/ {OWNERS}\n/tools/ {OWNERS}\n")
     assert cc.check(repo).uncovered == []
     assert _run_main(["--repo-root", str(repo)]) == 0
@@ -288,6 +307,11 @@ def _copy_real(tmp_path, name):
     (dest / ".github").mkdir(parents=True)
     shutil.copytree(REAL_WORKFLOWS, dest / ".github" / "workflows")
     shutil.copy(REAL_CODEOWNERS, dest / ".github" / "CODEOWNERS")
+    for path in REFERENCES:  # the tool looks at the tree: every file the real workflows name, and every directory they invoke, must exist
+        (dest / path).parent.mkdir(parents=True, exist_ok=True)
+        (dest / path).touch()
+    for d in REAL_DIRECTORY_INVOCATIONS:
+        (dest / d).mkdir(parents=True, exist_ok=True)
     return dest
 
 
@@ -296,6 +320,7 @@ def test_c4_a_planted_step_is_the_only_new_finding(tmp_path):
     shifts for other paths when a step is added, turns this red."""
     plain = _copy_real(tmp_path, "plain")
     planted = _copy_real(tmp_path, "planted")
+    (planted / "tools" / "new_gate.py").touch()
     wf = planted / ".github" / "workflows" / "tests.yml"
     wf.write_text(wf.read_text().rstrip("\n") + "\n\n      - name: planted gate\n        run: python3 tools/new_gate.py\n")
     yaml.safe_load(wf.read_text())  # the planted copy is still a valid workflow
@@ -434,13 +459,13 @@ def _norm(keys):
 # Today's real directory invocations, read from the `run:` blocks of the eight workflows at abf13ea7 (directory -> [(workflow, line)]).
 #   tests.yml:71       run: pytest tests/ src/forum/tests/ --collect-only ...                        (the reference-collect step)
 #   nightly.yml:319    pytest tests/ src/forum/tests/ -v --tb=short -rs ... -m timing               (inside the timing step's `run: |`)
-#   pr-checks.yml:1074 python3 -m pytest \ tests/cascade_scenarios \ tests/test_cascade_playbox.py   (the directory is on the line after `pytest \`)
+#   pr-checks.yml:1080 python3 -m pytest \ tests/cascade_scenarios \ tests/test_cascade_playbox.py   (the directory is on the line after `pytest \`)
 # The other `pytest` lines in these workflows name files (or a `$(cat ...)` list) and are not directory invocations. The suite step of
 # tests.yml and nightly.yml reaches pytest through .github/ci/nightly_run_shards.sh, a script, not a directory argument in a workflow.
 REAL_DIRECTORY_INVOCATIONS: dict[str, list[tuple[str, int]]] = {
     "tests": [("tests.yml", 71), ("nightly.yml", 319)],
     "src/forum/tests": [("tests.yml", 71), ("nightly.yml", 319)],
-    "tests/cascade_scenarios": [("pr-checks.yml", 1074)],
+    "tests/cascade_scenarios": [("pr-checks.yml", 1080)],
 }
 REAL_DIRECTORY_REASONS = {d: f"stand-in reason for {d}" for d in REAL_DIRECTORY_INVOCATIONS}
 
@@ -486,10 +511,16 @@ def test_c10_a_planted_directory_invocation_is_the_only_red(tmp_path, monkeypatc
 
     assert _run_main(["--repo-root", str(plain)]) == 0, "the real directory invocations, declared, must stay green"
     capsys.readouterr()
+    green = cc.check(plain)
+    assert _norm(green.directories) == set(REAL_DIRECTORY_INVOCATIONS)
+    assert green.unlisted_directories == {} and green.stale_directories == [] and green.unresolved == {} and green.uncovered == []
     assert _run_main(["--repo-root", str(planted)]) == 1
     out = capsys.readouterr()
     shown = out.out + out.err
     assert "newdir" in shown and f"tests.yml:{planted_line}" in shown, shown
+    red = cc.check(planted)
+    assert red.unlisted_directories == {"newdir": [("tests.yml", planted_line)]}, red.unlisted_directories
+    assert red.stale_directories == [] and red.unresolved == {} and red.uncovered == []  # the directory is the only red
 
 
 def test_c10b_a_declared_directory_nothing_invokes_is_stale(tmp_path, monkeypatch, capsys):
@@ -499,10 +530,14 @@ def test_c10b_a_declared_directory_nothing_invokes_is_stale(tmp_path, monkeypatc
     monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", {"tests": "the suite root"})
     assert _run_main(["--repo-root", str(repo)]) == 0
     capsys.readouterr()
+    clean = cc.check(repo)
+    assert clean.stale_directories == [] and clean.unlisted_directories == {} and clean.unresolved == {}
     monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", {"tests": "the suite root", "ghostdir": "no workflow runs this any more"})
     assert _run_main(["--repo-root", str(repo)]) == 1
     out = capsys.readouterr()
     assert "ghostdir" in out.out + out.err
+    stale = cc.check(repo)
+    assert stale.stale_directories == ["ghostdir"] and stale.unlisted_directories == {} and stale.unresolved == {} and stale.uncovered == []
 
 
 def test_c11_a_file_invoked_by_name_under_an_invoked_directory_stays_in_the_domain(tmp_path):
@@ -510,9 +545,73 @@ def test_c11_a_file_invoked_by_name_under_an_invoked_directory_stays_in_the_doma
     file -> red."""
     text = _workflow("pytest tests/ && python3 tests/helper_x.py")
     repo = _repo(tmp_path, {"w.yml": text})
-    (repo / "tests").mkdir()
+    (repo / "tests").mkdir(exist_ok=True)  # _repo already created tests/helper_x.py, which names the directory
     (repo / "tests" / "helper_x.py").write_text("")
     wf = repo / ".github" / "workflows"
     line = _line_of(text, "helper_x.py")
     assert cc.extract_references(wf) == {"tests/helper_x.py": [("w.yml", line)]}
     assert _norm(cc.extract_directory_invocations(wf)) == {"tests"}
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# C12 (design owner's final ruling): a path-shaped argument under a watched root that is neither an existing file nor a directory argument is
+# reported under its own heading and fails the check. The check never drops a path it could not classify.
+# ---------------------------------------------------------------------------------------------------------------------------------------
+_OWN_TOOLS = f"/.github/ {OWNERS}\n/tools/ {OWNERS}\n"
+
+
+def test_c12_a_named_path_that_exists_nowhere_is_unresolved_and_fails_under_its_own_heading(tmp_path, capsys):
+    """C12. Mutation: drop a nonexistent path silently, report it as an ordinary uncovered file, fold it into the directory report, or exit 0
+    on it -> red."""
+    text = _workflow("python3 tools/real.py", "python3 tools/missing_tool.py")
+    repo = _repo(tmp_path, {"w.yml": text}, codeowners=_OWN_TOOLS, create_files=False)
+    (repo / "tools").mkdir()
+    (repo / "tools" / "real.py").touch()
+    line = _line_of(text, "tools/missing_tool.py")
+    report = cc.check(repo)
+    assert report.unresolved == {"tools/missing_tool.py": [("w.yml", line)]}, report.unresolved
+    assert report.uncovered == [] and report.unlisted_directories == {} and "tools/missing_tool.py" not in report.directories
+    assert set(cc.extract_references(repo / ".github" / "workflows")) == {"tools/real.py"}
+    assert _run_main(["--repo-root", str(repo)]) == 1
+    out = capsys.readouterr()
+    shown = out.out + out.err
+    heading = next((ln for ln in shown.splitlines() if "UNRESOLVED" in ln), None)
+    assert heading is not None, shown
+    after = shown[shown.index(heading) :]
+    assert "tools/missing_tool.py" in after and f"w.yml:{line}" in after, shown  # under the heading, with workflow and line
+
+
+def test_c12_control_the_same_workflow_with_the_file_present_is_not_unresolved(tmp_path, monkeypatch):
+    """C12 control: the red above is about the missing file, not about the workflow shape. Present -> not unresolved, and the run is green."""
+    monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", {})  # the synthetic workflow invokes no directory
+    repo = _repo(tmp_path, {"w.yml": _workflow("python3 tools/missing_tool.py")}, codeowners=_OWN_TOOLS)  # create_files: the file exists
+    assert (repo / "tools" / "missing_tool.py").is_file()
+    assert cc.check(repo).unresolved == {}
+    assert _run_main(["--repo-root", str(repo)]) == 0
+
+
+def test_c12_a_trailing_slash_directory_that_does_not_exist_is_a_directory_argument_not_unresolved(tmp_path, monkeypatch):
+    """C12. Mutation: demand that a trailing-slash argument exist (so `newdir/` is unresolved), or treat it as a file -> red."""
+    repo = _repo(tmp_path, {"w.yml": _workflow("python3 tools/real.py", "pytest newdir/ -q")}, codeowners=_OWN_TOOLS)
+    assert not (repo / "newdir").exists()
+    monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", {"newdir": "a stand-in reason"})
+    report = cc.check(repo)
+    assert report.unresolved == {} and _norm(report.directories) == {"newdir"}
+    assert _run_main(["--repo-root", str(repo)]) == 0
+
+
+def test_c12_paths_out_of_the_domain_by_ruling_are_not_unresolved(tmp_path):
+    """C12 control (the rule must not widen): a second repo's checkout, a scratch path and a variable path are out of the domain by ruling and
+    must not land in `unresolved`; a path under a watched root that does not exist still does."""
+    text = _workflow(
+        "python3 tools/real.py",
+        "python3 team-practice/tools/sync_team_practice.py --check CLAUDE.md",
+        'python3 "$RUNNER_TEMP/copy_of_tool.py"',
+        "python3 /tmp/scratch.py",
+        'python3 "${RUN_DIR}/name_leak_warn_base.py"',
+        'git show "${BASE_SHA}:tools/real.py" > "${RUN_DIR}/real_base.py"',
+        "python3 tools/ghost.py",
+    )
+    repo = _repo(tmp_path, {"w.yml": text}, codeowners=_OWN_TOOLS)
+    (repo / "tools" / "ghost.py").unlink()
+    assert set(cc.check(repo).unresolved) == {"tools/ghost.py"}
