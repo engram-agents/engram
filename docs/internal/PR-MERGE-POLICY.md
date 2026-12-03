@@ -572,9 +572,16 @@ seat can run it and any other seat can check that it ran.
    do not apply there. Both of those repos set `squash_merge_commit_message` to
    `COMMIT_MESSAGES`, so the branch's commit messages ride into the squash, and a
    closing keyword in any of them fires at that merge. No check reads them there:
-   neither repo carries a copy of the closing-keyword check (read 2026-12-02), and
-   the check skips a PR into the default branch in any case. Read the branch's
-   commit messages by hand before the press (CLAUDE.md § PR — issue closure).
+   neither local-model-lab nor gpu-broker carries any workflow (read 2026-12-03),
+   and engram's check skips a PR into the default branch in any case. umwelt and
+   soma are in the same position (no `dev` branch, `COMMIT_MESSAGES`; read
+   2026-12-03) with one difference: umwelt carries its own check,
+   `pr-close-keyword.yml`, which reads the PR body and the branch's commit
+   messages but fails only a keyword naming an issue other than the title's
+   target, so an on-target keyword in a commit message still fires at the squash
+   and nothing catches it. soma carries no workflow. In all four, read the
+   branch's commit messages by hand before the press (CLAUDE.md § PR — issue
+   closure).
 9. **On umwelt, merge does not promote** (Ariadne): prod promotion stays a separate,
    tested-first step by the deploy seat.
 10. **The merge record, posted on the PR as the merge comment, names:** the merge

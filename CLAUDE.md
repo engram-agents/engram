@@ -1050,6 +1050,9 @@ branch rules, not yet on a real release; `docs/internal/PR-ISSUE-CLOSURE.md`).
 | Commit message | either | yes |
 | PR title | either | yes: it becomes the squash commit's subject (measured for a squash merge and for a merge commit) |
 
+On this repository "fires" means at the fast-forward of `main`, not at the merge
+into `dev`.
+
 Negation and brackets are invisible to the parser: "does NOT close #M" and
 "[closes #M]" both name #M. Safe ways to mention an issue: `#M`, `issue #M`,
 `part of #M`, `addresses #M`, `relates to #M`.
