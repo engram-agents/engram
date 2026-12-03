@@ -75,10 +75,20 @@ approval, and that a contributor who thinks the cost is wrong for a file can arg
     for a D4 helper, a D1 conftest, a D2 `-r` file and a D3 literal, which resolves through a link by its exact path, relative to the script, or
     by suffix (a link and the real file it points at are ONE suffix match, not two). A link's own path is a gate input even when its target is
     already in the #5000 domain: retargeting the link changes what is loaded (`tools/scan-leaks.py` is declared for this reason).
+  * EVERY link on the way to an input is an input (round 3). A route is followed one component and one `os.readlink` hop at a time, each hop
+    resolved against the real directory its link sits in. For a chain `a -> b -> c`, `a`, `b` and `c` are all inputs; for a file under a symlinked
+    DIRECTORY (`link/conftest.py` where `link -> real/`), the directory link `link` is an input too, because retargeting it changes every file
+    under it and touches neither `link/conftest.py` nor the real file. A FOUND input must have each such link declared; a DECLARED input must
+    have each owned (a declared directory link is itself a valid declaration; the real directory it points at is not required to be owned). A
+    route that leaves the repo, dangles or loops (more than 40 hops) is UNRESOLVED. The report prints every intermediate with the links before it
+    (`b (via a)`, `c (via a, b)`). The CODEOWNERS line for a directory link has NO trailing slash: the changed path in a diff is the link entry
+    `link`, and a trailing-slash pattern matches directories only (`/link/` owns `link/x.py`, not `link`), so the suggested line is `/link <owners>`.
   * D1's walk FOLLOWS a symlinked directory (the choice; it is not a Known limit), under its link path, because pytest collects through it: a
-    conftest.py reached through the link is found as the link path plus its real target. The cycle guard is the set of real directories on the
-    walk path above the current one (an ancestor loop ends; a directory reached through two different links is walked once per link path, which
-    is what the link-path conftest needs), and a link is entered only when its real directory is inside the repo.
+    conftest.py reached through the link is found as the link path plus its real target (and the link, above). Each REAL directory is scanned
+    once; a link to it lists its files under the link path by prefix, so the work is linear in the number of (real file, alias) pairs. A link is
+    entered only when its real directory is inside the repo and not one of the real directories above it (a loop). At most 64 paths (the real one
+    counts) may reach one real directory: past that the directory is reported UNRESOLVED ("too many link aliases") and the paths past the cap
+    are not listed. It is never dropped silently.
 
 Known limits of the gate-input rules (a form not on this list is not thereby followed; a miss is silent, exit 0):
 
@@ -97,7 +107,11 @@ Known limits of the gate-input rules (a form not on this list is not thereby fol
   * a test file that loads a helper by path is not covered by D3 (D3 skips test files; D4 sees imports only);
   * helpers imported only by non-domain tests are out of scope by design (a conftest.py no workflow names IS a D4 seed);
   * test files reached only through a directory invocation (`pytest tests/`) are not domain test files, so their helpers are not followed;
-  * a symlinked directory whose real path is outside the repo is not entered by D1's walk, and a file inside it is not found.
+  * a symlinked directory whose real path is outside the repo is not entered by D1's walk, and a file inside it is not found;
+  * the links on a #5000 reference's route (a workflow-named file reached through a chain or a directory link) are not required to be owned;
+    only a gate input's route is (D1 to D4, and a declared path);
+  * past the alias cap, the paths beyond it are not listed (the directory is reported UNRESOLVED instead), so a conftest.py only under one of
+    them is not found until the links are cut back.
 
 Pattern semantics (the subset the cells test; NOT full CODEOWNERS fidelity):
 
@@ -265,6 +279,9 @@ class Report:
     symlinks              referenced path that reaches its real file through a symlink -> the real file's repo-relative path. Both are
                           in the coverage domain (an edit to the target does not touch the link's path); an uncovered target is printed
                           "(via <link>)". Gate inputs (#5007) add their links the same way: a declared or found input that is a link.
+    routes                a gate input that reaches its real file through a link -> every link on the route, then the real file, in the order
+                          met (a chain a -> b -> c, a symlinked directory on the path). Each is an input that must be owned; each is
+                          printed "(via <the links before it>)".
     undeclared_inputs     path -> [(rule, where)]: a file D1 to D4 found that GATE_INPUTS does not declare. A found link and its real target are
                           both here (the target with the link's rule and place).
     stale_d1_exemptions   GATE_INPUT_D1_EXEMPTIONS keys that name no conftest.py in the tree.
@@ -277,6 +294,7 @@ class Report:
     stale_directories: list[str] = field(default_factory=list)
     unresolved: dict[str, list[tuple[str, int]]] = field(default_factory=dict)
     symlinks: dict[str, str] = field(default_factory=dict)
+    routes: dict[str, list[str]] = field(default_factory=dict)
     undeclared_inputs: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     stale_inputs: list[str] = field(default_factory=list)
     stale_input_exemptions: list[tuple[str, str]] = field(default_factory=list)
@@ -577,7 +595,7 @@ class _Collector:
             tok = val.removeprefix("./")
             if not tok or "$" in tok or tok.startswith(("/", "~", "-")):
                 continue
-            if (self.root / tok).is_file() or (self.root / tok).is_symlink():
+            if os.path.islink(self.root / tok) or os.path.isfile(self.root / tok):
                 self._add(self.requirements, os.path.normpath(tok).replace(os.sep, "/"), (self.wf, vln))
 
     def _add_file(self, rel: str, place: tuple[str, int]) -> None:
@@ -913,37 +931,137 @@ _WHY = {
 }
 
 
-def _walk_repo(root: Path) -> list[str]:
-    """Repo-relative paths (posix) of every file under `root` (a symlink to a file, dangling or not, is listed as a file), dot-directories skipped.
-    A symlinked directory IS entered, under its link path (pytest collects through it), with two guards: it is entered only when its real path is
-    inside the repo, and not when that real path is one of the directories being walked above it (a loop). So a directory reached through two
-    different links is walked twice, once per link path, and a link that points outside the repo is not entered. The tree is walked, not read
-    from git: a synthetic test repo has no git."""
-    out: list[str] = []
+_MAX_LINK_ALIASES = 64  # at most this many paths (the real one counts as one) may reach one real directory; past it the directory is UNRESOLVED
+_MAX_LINK_HOPS = 40  # symlinks followed on one route before it counts as a loop (the kernel's own bound)
+_ALIAS_CAP_REASON = "too many link aliases"
+
+
+def _walk_repo(root: Path) -> tuple[list[str], list[str]]:
+    """(repo-relative paths (posix) of every file under `root`, real directories that hit the alias cap). A symlink to a file, dangling or not, is
+    listed as a file; dot-directories are skipped. A symlinked directory IS entered, under its link path (pytest collects through it), when its real
+    path is inside the repo and is not one of the real directories above it on the path (a loop). The tree is walked, not read from git: a
+    synthetic test repo has no git.
+
+    Each REAL directory is scanned once. A link to a real directory is then an alias by prefix: the directory's files are listed under the link path
+    without scanning it again, so the work is linear in the number of (real file, alias) pairs. At most `_MAX_LINK_ALIASES` paths reach one real
+    directory (its real path counts as one); the paths past it are not listed, and the directory is returned in the second list for the caller to
+    report as UNRESOLVED. Nothing is dropped silently."""
     root_real = root.resolve()
-
-    def visit(abs_dir: Path, rel_dir: str, chain: frozenset) -> None:
+    entries: dict[str, list[tuple[str, str, str]]] = {}  # real dir -> [(name, "file" | "dir" | "link", real child dir)] in name order
+    todo = [""]
+    while todo:
+        d = todo.pop()
+        if d in entries:
+            continue
         try:
-            entries = sorted(os.scandir(abs_dir), key=lambda e: e.name)
+            scanned = sorted(os.scandir(root_real / d if d else root_real), key=lambda e: e.name)
         except OSError:
-            return
-        for e in entries:
-            rel = f"{rel_dir}/{e.name}" if rel_dir else e.name
-            if e.is_dir():  # follows a symlink: a link to a directory is a directory here
-                if e.name.startswith("."):
-                    continue
-                if e.is_symlink():
+            entries[d] = []
+            continue
+        ents: list[tuple[str, str, str]] = []
+        for e in scanned:
+            try:
+                is_dir = e.is_dir()  # follows a symlink: a link to a directory is a directory here
+            except OSError:  # a link loop: listed as a file, so D1 to D4 can report it
+                is_dir = False
+            if not is_dir:
+                ents.append((e.name, "file", ""))
+            elif e.name.startswith("."):
+                continue
+            elif e.is_symlink():
+                try:
                     real = Path(e.path).resolve()
-                    if real in chain or not (real == root_real or root_real in real.parents):
-                        continue
-                    visit(Path(e.path), rel, chain | {real})
-                else:
-                    visit(Path(e.path), rel, chain | {Path(e.path).resolve()})
+                    inside = real == root_real or root_real in real.parents
+                    rel = real.relative_to(root_real).as_posix() if inside else ""
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                if not inside:
+                    continue
+                rel = "" if rel == "." else rel
+                ents.append((e.name, "link", rel))
+                todo.append(rel)
             else:
-                out.append(rel)
+                sub = f"{d}/{e.name}" if d else e.name
+                ents.append((e.name, "dir", sub))
+                todo.append(sub)
+        entries[d] = ents
 
-    visit(root, "", frozenset({root_real}))
-    return out
+    out: list[str] = []
+    seen: dict[str, int] = {}
+    capped: list[str] = []
+
+    def visit(d: str, prefix: str, chain: frozenset) -> None:
+        seen[d] = seen.get(d, 0) + 1
+        if seen[d] > _MAX_LINK_ALIASES:
+            if d not in capped:
+                capped.append(d)
+            return
+        for name, kind, child in entries[d]:
+            rel = f"{prefix}/{name}" if prefix else name
+            if kind == "file":
+                out.append(rel)
+            elif kind == "dir":
+                visit(child, rel, chain | {child})
+            elif child not in chain:  # a link to a directory above it is a loop
+                visit(child, rel, chain | {child})
+
+    visit("", "", frozenset({""}))
+    return out, capped
+
+
+def _route(root: Path, rel: str, kinds: tuple[str, ...] = ("file",)) -> tuple[list[str], str, str] | None:
+    """(the symlinks on the way from `rel` to what it really is, that thing's repo-relative path, "file" or "dir"), or None when the route leaves the
+    repo, dangles, loops, or ends in something not in `kinds`. Followed one component and one `os.readlink` hop at a time: a link's text is
+    resolved against the real directory the link sits in (a `..` after a link goes up from the link's target, as the kernel does). Every link met
+    is returned, in the order met, by its own repo-relative path: a directory link anywhere on the path, every link of a chain `a -> b -> c`, and a
+    final link. Each is a path a retarget diff touches, so each is a gate input that must be owned. An ordinary file is ([], rel, "file")."""
+    bases = [root.resolve(), Path(os.path.abspath(root))]
+    cur: list[str] = []
+    links: list[str] = []
+    pending = [p for p in rel.split("/") if p][::-1]
+    hops = 0
+    while pending:
+        part = pending.pop()
+        if part == ".":
+            continue
+        if part == "..":
+            if not cur:
+                return None
+            cur.pop()
+            continue
+        cur.append(part)
+        at = bases[0].joinpath(*cur)
+        if not os.path.lexists(at):
+            return None
+        if not os.path.islink(at):
+            continue
+        hops += 1
+        if hops > _MAX_LINK_HOPS:
+            return None
+        entry = "/".join(cur)
+        if entry not in links:
+            links.append(entry)
+        try:
+            text = os.readlink(at)
+        except OSError:
+            return None
+        cur.pop()
+        if text.startswith("/"):
+            parts = Path(text).parts
+            for base in bases:
+                if parts[: len(base.parts)] == base.parts:
+                    cur = []
+                    pending.extend(reversed([p for p in parts[len(base.parts):]]))
+                    break
+            else:
+                return None
+        else:
+            pending.extend(reversed([p for p in text.split("/") if p]))
+    end = bases[0].joinpath(*cur) if cur else bases[0]
+    kind = "file" if end.is_file() else "dir" if end.is_dir() else ""
+    if kind not in kinds:
+        return None
+    return links, "/".join(cur), kind
 
 
 def _real_rel(root: Path, rel: str) -> str | None:
@@ -1035,7 +1153,7 @@ def _resolve_literal(root: Path, script: str, literal: str, code_files: list[str
     script_dir = script.rsplit("/", 1)[0] if "/" in script else ""
     for cand in (lit, f"{script_dir}/{lit}" if script_dir else lit):
         norm = os.path.normpath(cand).replace(os.sep, "/")
-        if not norm.startswith("..") and ((root / norm).is_file() or (root / norm).is_symlink()):
+        if not norm.startswith("..") and (os.path.islink(root / norm) or os.path.isfile(root / norm)):
             return norm
     groups: dict[str, list[str]] = {}
     for f in code_files:
@@ -1076,7 +1194,7 @@ def _resolve_module(root: Path, importer: str, level: int, dotted: str) -> str |
     for r in roots:
         stem = "/".join(([r] if r else []) + parts)
         for cand in (stem + ".py", stem + "/__init__.py"):
-            if (root / cand).is_file() or (root / cand).is_symlink():
+            if os.path.islink(root / cand) or os.path.isfile(root / cand):
                 return cand
     return None
 
@@ -1090,6 +1208,7 @@ class _Drift:
     found: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     matched: set[tuple[str, str]] = field(default_factory=set)
     links: dict[str, str] = field(default_factory=dict)
+    routes: dict[str, list[str]] = field(default_factory=dict)
     unresolved: dict[str, list[tuple[str, int]]] = field(default_factory=dict)
     stale_d1: list[str] = field(default_factory=list)
 
@@ -1107,17 +1226,22 @@ def _drift(root: Path, files: dict, symlinks: dict, requirements: dict) -> _Drif
             places.append((rule, where))
 
     def note_path(path: str, rule: str, where: str, place: tuple[str, int], skip_domain: bool = False) -> None:
-        real = _real_rel(root, path)
-        if real is None:
+        route = _route(root, path)
+        if route is None:
             _Collector._add(out.unresolved, path, place)
             return
-        for p in (path,) if real == path else (path, real):
+        links, real, _kind = route
+        for p in dict.fromkeys([path, *links, real]):  # the path as named, every link on the way to the real file, and the real file
             if not (skip_domain and p in files):
                 note(p, rule, where)
         if real != path:
             out.links[path] = real
+        if links:
+            out.routes[path] = list(dict.fromkeys([*links, real]))
 
-    all_files = _walk_repo(root)
+    all_files, capped = _walk_repo(root)
+    for d in capped:  # past the alias cap: reported, never dropped
+        _Collector._add(out.unresolved, d or ".", (_ALIAS_CAP_REASON, 0))
     conftests: list[str] = []
     live_conftests = {f for f in all_files if f.rsplit("/", 1)[-1] == _CONFTEST}
     out.stale_d1 = sorted(k for k in GATE_INPUT_D1_EXEMPTIONS if k not in live_conftests)
@@ -1219,18 +1343,26 @@ def check(repo_root) -> Report:
         if not lp.is_symlink() and not lp.is_file():
             report.stale_inputs.append(path)
             continue
-        real = _real_rel(root, path)
-        if real is None:
+        route = _route(root, path, ("file", "dir"))  # a declared directory link is a valid declaration
+        if route is None:
             _Collector._add(report.unresolved, path, ("GATE_INPUTS", 0))
             continue
+        links, real, kind = route
         if unowned(path) and path not in already:
             report.uncovered.append((path, DECLARED_PLACE, 0, f"/{path} {owners}"))
         if real != path:
             report.symlinks[path] = real
-            if unowned(real) and not any(u[0] == real for u in report.uncovered):
-                report.uncovered.append((real, DECLARED_PLACE, 0, f"/{real} {owners}"))
+        # Every link on the route is owned too (a directory link, each hop of a chain), and the real file; a real DIRECTORY at the end of a declared
+        # directory link is not (its files are what the owners of the tree own).
+        for p in dict.fromkeys([*links, *([real] if kind == "file" else [])]):
+            if p != path and unowned(p) and not any(u[0] == p for u in report.uncovered):
+                report.uncovered.append((p, DECLARED_PLACE, 0, f"/{p} {owners}"))
+        if links:
+            report.routes[path] = list(dict.fromkeys([*links, real]))
     drift = _drift(root, files, symlinks, requirements)
     report.symlinks.update(drift.links)
+    for key, chain in drift.routes.items():
+        report.routes.setdefault(key, chain)
     for path, places in drift.unresolved.items():
         for place in places:
             _Collector._add(report.unresolved, path, place)
@@ -1246,7 +1378,11 @@ def _places(places: list[tuple[str, int]]) -> str:
 
 def _via(report: Report, path: str) -> str:
     """` (via <link>, ...)` when `path` is the real target of a symlink the check followed, else the empty string."""
-    links = sorted(link for link, target in report.symlinks.items() if target == path)
+    links = {link for link, target in report.symlinks.items() if target == path}
+    for key, chain in report.routes.items():  # every link before `path` on a route that reaches it: a chain a -> b -> c shows b via a, c via a, b
+        if path in chain and key != path:
+            links.update(chain[: chain.index(path)])
+    links = sorted(links - {path})
     return f" (via {', '.join(links)})" if links else ""
 
 
@@ -1302,7 +1438,7 @@ def _print_report(report: Report) -> None:
         for d in report.stale_directories:
             print(f"  {d}")
     if report.unresolved:
-        print("\nUNRESOLVED PATHS: path-shaped, under a watched root, but neither an existing file nor a directory argument, or a symlink to nowhere or out of the repo:")
+        print("\nUNRESOLVED PATHS: path-shaped, under a watched root, but neither an existing file nor a directory argument, or a symlink to nowhere, out of the repo or in a loop, or a directory reached by too many link aliases:")
         for p, places in sorted(report.unresolved.items()):
             print(f"  {p}  ({_places(places)})")
 

@@ -1041,7 +1041,7 @@ def test_c2_a_declared_directory_link_is_valid_and_must_be_owned(tmp_path, monke
     _declare(monkeypatch, "tests/linked/conftest.py", "vendored/conftest.py")
     assert "tests/linked" in [u[0] for u in cc.check(unowned).uncovered]
     owned = _dirlink_repo(tmp_path / "owned", {"vendored/conftest.py": ""})
-    _declare(monkeypatch, "tests/linked", "tests/linked/conftest.py")
+    _declare(monkeypatch, "tests/linked", "tests/linked/conftest.py", "vendored/conftest.py")
     report = cc.check(owned)
     assert not report.uncovered and not report.unresolved, (report.uncovered, report.unresolved)
     assert _exit(owned) == 0
@@ -1082,7 +1082,7 @@ def test_c2_a_helper_reached_through_a_directory_link_needs_the_link_too(tmp_pat
     _declare(monkeypatch, "tests/lk/helper.py", "vendored/helper.py")
     assert list(cc.check(root).undeclared_inputs) == ["tests/lk"]
     assert _exit(root) == 1
-    assert "(via tests/lk)" in capsys.readouterr().out
+    assert f"/tests/lk {OWNERS}" in capsys.readouterr().out
     _declare(monkeypatch, "tests/lk", "tests/lk/helper.py", "vendored/helper.py")
     assert _exit(root) == 0
 
@@ -1130,8 +1130,8 @@ def test_c3_a_fan_out_of_links_is_walked_in_bounded_time_and_the_cap_is_reported
     t0 = time.monotonic()
     report = cc.check(root)
     elapsed = time.monotonic() - t0
-    scans_of_the_tree = [c for c in calls if str(root) in c]
-    assert len(scans_of_the_tree) <= 10, len(scans_of_the_tree)  # the root, 7 directories and the .github directories, each once
+    scans_of_the_tree = [c for c in calls if str(root) in c and ".github" not in c]
+    assert len(scans_of_the_tree) <= 9, len(scans_of_the_tree)  # the root, tools/ and the 7 directories, each once
     assert elapsed < 1.0, elapsed
     assert any(places == [("too many link aliases", 0)] for places in report.unresolved.values()), report.unresolved
     assert _exit(root) == 1
