@@ -210,7 +210,15 @@ copy for the candidate then **arrives as a pull request into
 `vX.Y.Z` section, not under `[Unreleased]` (expect to place that line by hand;
 the two branches differ exactly there). A hand-pushed
 cherry-pick is refused by rule: the release branch requires the `pr-checks`
-check and a directly pushed commit has no such run. The release seat merges
+check and a directly pushed commit has no such run. The `closing-keyword`
+step runs on this copy (its base is not the default branch), and it reads
+commit messages as written: a cherry-picked commit whose message holds a
+closing keyword, as every fix merged before 2026-12-02 does in its `[closes #N]`
+subject, fails it until the message is reworded, so reword the message and the
+title when making the copy. The copy carries the same
+`Addresses at release: #N` line as the fix it copies: it is the pull request
+inside the release's range, so it is the one `release_issues.py collect` reads.
+The release seat merges
 that pull request, tags the next candidate on the new tip of the release
 branch, and the gates of step 4 run again on it. There is no fix on `main`
 and no fix on a tag.

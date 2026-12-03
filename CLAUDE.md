@@ -1054,7 +1054,9 @@ Negation and brackets are invisible to the parser: "does NOT close #M" and
 "[closes #M]" both name #M. Safe ways to mention an issue: `#M`, `issue #M`,
 `part of #M`, `addresses #M`, `relates to #M`.
 
-**The check.** `pr-checks` step `closing-keyword` fails a PR into `dev` whose
+**The check.** `pr-checks` step `closing-keyword` fails a PR into `dev` (or into
+any other branch that is not the default branch: a soak-fix copy into a release
+branch, a stacked PR) whose
 body (code spans and fences removed), title or commit messages (both as written)
 hold a closing keyword followed by an issue number. A commit message that trips
 it is reworded by a rebase before the PR is reviewed. The step does not run on a
