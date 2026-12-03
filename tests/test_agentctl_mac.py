@@ -241,6 +241,35 @@ def test_attach_dead_screen_session_ignored_and_falls_through(tmp_path):
     assert out == "claude attach bg12345"
 
 
+def test_attach_multi_screen_row_is_ignored_and_falls_through(tmp_path):
+    # Multiuser rows are deliberately not handled: pin that they are ignored.
+    env = _attach_env(tmp_path, screen_rows=["12.luria-autoboot\t(Multi, detached)"], claude_json=_BG_JSON)
+    rc, out, err = _run_attach(env, "luria", "--dry-run")
+    assert rc == 0
+    assert out == "claude attach bg12345"
+
+
+def _bin_bash_is_3x() -> bool:
+    try:
+        proc = subprocess.run(["/bin/bash", "--version"], capture_output=True, text=True)
+    except OSError:
+        return False
+    return "version 3." in proc.stdout
+
+
+@pytest.mark.skipif(not _bin_bash_is_3x(), reason="/bin/bash missing or not bash 3.x")
+def test_attach_detached_screen_session_under_bin_bash_3x(tmp_path):
+    env = _attach_env(tmp_path, screen_rows=["81653.luria-autoboot\t(Detached)"], claude_json=_BG_JSON)
+    proc = subprocess.run(
+        ["/bin/bash", str(AGENTCTL_MAC), "attach", "luria", "--dry-run"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert proc.returncode == 0
+    assert proc.stdout.strip() == "screen -r 81653.luria-autoboot"
+
+
 def test_attach_screen_ls_nonzero_falls_through(tmp_path):
     env = _attach_env(tmp_path, screen_rows=[], screen_rc=1, claude_json=_BG_JSON)
     rc, out, err = _run_attach(env, "luria", "--dry-run")

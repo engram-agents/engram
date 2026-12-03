@@ -210,7 +210,11 @@ if [[ "$SUBCMD" == "attach" ]]; then
             case "$s_rest" in
                 *"(Detached)"*) s_state="Detached" ;;
                 *"(Attached)"*) s_state="Attached" ;;
-                *) continue ;;   # Dead / anything else: never attach
+                # Dead / anything else: never attach. screen's multiuser rows
+                # `(Multi, detached)` / `(Multi, attached)` land here too:
+                # Multi is deliberately NOT handled (out of scope), so those
+                # sessions are ignored and the lookup falls through.
+                *) continue ;;
             esac
             SCREEN_PIDS+=("$s_pid")
             SCREEN_NAMES+=("$s_name")
