@@ -62,6 +62,8 @@ def _load():
 
 cc = _load()
 _REAL_DECLARED_DIRECTORIES = dict(cc.DIRECTORY_INVOCATIONS)
+_REAL_GATE_INPUTS = dict(cc.GATE_INPUTS)
+_REAL_GATE_INPUT_EXEMPTIONS = dict(cc.GATE_INPUT_EXEMPTIONS)
 
 
 @pytest.fixture(autouse=True)
@@ -70,6 +72,10 @@ def _no_declared_directories(monkeypatch):
     cell red for that reason alone, masking the reason the cell is about. Blank the list; the cells that are about it set their own, and S3
     puts the real one back."""
     monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", {})
+    # #5007: the same for the declared gate inputs, which the synthetic repositories do not contain (they would read as stale). The real-tree
+    # cell (S3) puts the real ones back; tests/test_codeowners_gate_inputs_5007.py pins the real values (G1, G1b).
+    monkeypatch.setattr(cc, "GATE_INPUTS", {})
+    monkeypatch.setattr(cc, "GATE_INPUT_EXEMPTIONS", {})
 
 
 _NAMED_PATH = re.compile(r"(?<![\w./$-])((?:tools|src|tests|deploy|\.github)/[\w./-]*\w)(?![\w/])")
@@ -203,6 +209,7 @@ REFERENCES: dict[str, set[str]] = {
     "tests/test_codeowners_gate_scope.py": _PRC,
     "tools/codeowners_coverage.py": _PRC,
     "tests/test_codeowners_coverage_5000.py": _PRC,
+    "tests/test_codeowners_gate_inputs_5007.py": _PRC,
     # --- test files under tools/ and src/engram/tools/
     "tools/test_backup_claude_projects.py": _TESTS_PRC,
     "tools/test_backup_session_logs.py": _TESTS_PRC,
@@ -905,6 +912,8 @@ def test_s3_the_real_repository_passes_its_own_check(monkeypatch, capsys):
     """S3. The check run on this repository, with the real EXCLUSIONS and DIRECTORY_INVOCATIONS, exits 0: every file the workflows run is
     owned, the directory invocations equal the declared list and nothing is unresolved. Mutation: any of those findings turns this red."""
     monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", _REAL_DECLARED_DIRECTORIES)
+    monkeypatch.setattr(cc, "GATE_INPUTS", _REAL_GATE_INPUTS)
+    monkeypatch.setattr(cc, "GATE_INPUT_EXEMPTIONS", _REAL_GATE_INPUT_EXEMPTIONS)
     assert set(_REAL_DECLARED_DIRECTORIES) == set(REAL_DIRECTORY_INVOCATIONS)
     report = cc.check(ROOT)
     assert report.uncovered == [] and report.stale_exclusions == [] and report.unlisted_directories == {}, report

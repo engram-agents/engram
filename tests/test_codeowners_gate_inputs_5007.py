@@ -6,7 +6,9 @@ phase adds a declared map (GATE_INPUTS: path -> (class, reason)) and four drift 
 
 D1  test-run config: any conftest.py, pytest.ini, setup.cfg, tox.ini or pyproject.toml in the repo tree.
 D2  dependency specs: a file named after `-r`, `--requirement` or `--requirement=` in a workflow `run:` block.
-D3  code loaded by path: a `.py` literal in a domain script that makes a load-by-path call (spec_from_file_location, run_path, SourceFileLoader).
+D3  code loaded by path: a `.py` literal in a NON-TEST domain script that makes a load-by-path call (spec_from_file_location, run_path,
+    SourceFileLoader), unless the literal resolves to a file already in the #5000 domain. A test file that loads a helper by path is out of
+    scope (D4 sees imports only; a Known limit).
 D4  test helpers: a non-test module under tests/ or src/forum/tests/ that a DOMAIN test file imports, followed through helper imports.
 
 These are the contract cells, written before the implementation (commit 1: the tool carries the empty constants and the empty report fields,
@@ -18,8 +20,9 @@ G2  A declared path that does not exist is reported stale and the check exits 1.
 G3  A declared path no CODEOWNERS rule owns is reported with its suggested line and the check exits 1; owning it makes it green.
 D1  A planted `sub/conftest.py` (and the four other names) is undeclared and red; declaring and owning it is green; a dot-directory is skipped.
 D2  A planted `pip install -r requirements/new.txt` is undeclared and red, in the three spellings; declared is green.
-D3  A planted domain script that loads a sibling by path is red; an exemption makes it green; a stale exemption is red; the same literal in a
-    script with no load call is green.
+D3  A planted non-test domain script that loads a sibling by path is red; an exemption makes it green; a stale exemption is red; the same
+    literal in a script with no load call is green; the same load in a domain TEST file is green (pins the scope); a literal that resolves to a
+    file already in the #5000 domain is green.
 D4  Two-sided (the design owner asked for exactly this): a helper imported by a domain test file is red, a helper imported only by a test file
     no workflow runs stays green, and a helper imported by a helper is red too.
 T1  The failure text says a declaration means every later change needs a code-owner approval, and points at issue #5007 for an exemption.
@@ -98,7 +101,7 @@ def _repo(
     tmp_path: Path,
     files: dict[str, str] | None = None,
     run_lines: tuple[str, ...] = ("python3 tools/gate.py",),
-    codeowners_rules: tuple[str, ...] = ("/tools/", "/tests/", "/sub/", "/src/"),
+    codeowners_rules: tuple[str, ...] = ("/tools/", "/tests/", "/sub/", "/src/", "/requirements/"),
 ) -> Path:
     """A synthetic repository: one workflow with `run_lines`, CODEOWNERS owning `/.github/` and `codeowners_rules`, `files` written, and every
     .py the run lines name present (empty when `files` does not give it). The default has a trivial tools/gate.py, so no rule has a finding."""
@@ -158,8 +161,42 @@ def test_g1_real_tree_declares_the_14_files_and_every_rule_is_quiet(monkeypatch,
         assert not _undeclared(report, rule), f"{rule} found undeclared files on the real tree: {_undeclared(report, rule)}"
     assert not report.stale_inputs, report.stale_inputs
     assert not report.stale_input_exemptions, report.stale_input_exemptions
+    assert set(cc.GATE_INPUT_EXEMPTIONS) == {
+        ("src/engram/tools/scan-leaks.py", "test_release_cutover.py"),
+        ("src/engram/tools/run_touched_tests.py", "__init__.py"),
+    }
     assert not report.uncovered, report.uncovered
     assert _exit(ROOT) == 0, capsys.readouterr().out
+
+
+def _real_constants(monkeypatch, exemptions=None):
+    monkeypatch.setattr(cc, "GATE_INPUTS", dict(_REAL["GATE_INPUTS"]))
+    monkeypatch.setattr(cc, "GATE_INPUT_EXEMPTIONS", dict(_REAL["GATE_INPUT_EXEMPTIONS"] if exemptions is None else exemptions))
+    monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", dict(_REAL["DIRECTORY_INVOCATIONS"]))
+
+
+_REAL_EXEMPTIONS = {
+    ("src/engram/tools/scan-leaks.py", "test_release_cutover.py"): "tests/test_release_cutover.py",
+    ("src/engram/tools/run_touched_tests.py", "__init__.py"): "src/engram/tools/__init__.py",
+}
+
+
+def test_g1b_the_real_exemptions_are_exactly_these_and_each_one_is_live(monkeypatch):
+    """G1b (the real-tree exemption pin; it keeps the #5000 file's blanking fixture from hiding a real-tree drift). The real
+    GATE_INPUT_EXEMPTIONS equal exactly the expected entries, and each is live: removing one makes the real-tree check red with that entry's
+    literal undeclared; an extra entry no script names is stale and red. Mutation: an exemption ignored, or a stale one not reported, turns
+    this red."""
+    _real_constants(monkeypatch)
+    assert set(cc.GATE_INPUT_EXEMPTIONS) == set(_REAL_EXEMPTIONS), sorted(cc.GATE_INPUT_EXEMPTIONS)
+    assert not cc.check(ROOT).undeclared_inputs
+    for key, target in _REAL_EXEMPTIONS.items():
+        _real_constants(monkeypatch, {k: v for k, v in _REAL["GATE_INPUT_EXEMPTIONS"].items() if k != key})
+        found = cc.check(ROOT).undeclared_inputs
+        assert list(found) == [target], f"removing {key} should leave only {target} undeclared, got {sorted(found)}"
+        assert _exit(ROOT) == 1
+    _real_constants(monkeypatch, {**_REAL["GATE_INPUT_EXEMPTIONS"], ("src/engram/tools/scan-leaks.py", "nope.py"): "extra"})
+    assert cc.check(ROOT).stale_input_exemptions == [("src/engram/tools/scan-leaks.py", "nope.py")]
+    assert _exit(ROOT) == 1
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
@@ -295,6 +332,33 @@ def test_d3_a_stale_exemption_is_reported_and_exits_1(tmp_path, monkeypatch):
     report = cc.check(root)
     assert report.stale_input_exemptions == [("tools/gate.py", "nope.py")], report.stale_input_exemptions
     assert _exit(root) == 1
+
+
+def test_d3_a_load_in_a_domain_test_file_is_out_of_scope_and_one_in_a_non_test_script_is_not(tmp_path):
+    """D3 scope, two-sided (ruling: a test file that loads a helper by path is a Known limit). Mutation: D3 applied to test files turns the first
+    assertion red; D3 off turns the second red."""
+    loader = 'import runpy\nrunpy.run_path("tools/loaded_x.py")\n'
+    root = _repo(
+        tmp_path,
+        {"tests/test_dom.py": loader, "tools/loaded_x.py": ""},
+        run_lines=("python3 tools/gate.py", "python3 -m pytest tests/test_dom.py"),
+    )
+    assert not cc.check(root).undeclared_inputs  # the test file's load is not scanned
+    root2 = _repo(
+        tmp_path / "nontest",
+        {"tests/test_dom.py": loader, "tools/gate.py": loader, "tools/loaded_x.py": ""},
+        run_lines=("python3 tools/gate.py", "python3 -m pytest tests/test_dom.py"),
+    )
+    found = _undeclared(cc.check(root2), "D3")
+    assert list(found) == ["tools/loaded_x.py"] and [w.split(":")[0] for _r, w in found["tools/loaded_x.py"]] == ["tools/gate.py"], found
+
+
+def test_d3_a_literal_resolving_to_a_file_already_in_the_5000_domain_is_green(tmp_path):
+    """D3. A file a workflow already runs is already required to be owned, so naming it is not a new input; one the workflows do not run is.
+    Mutation: reporting domain files too turns the first assertion red; dropping the rule turns the second red."""
+    loader = 'import runpy\nrunpy.run_path("other.py")\nrunpy.run_path("loaded_x.py")\n'
+    root = _repo(tmp_path, {"tools/gate.py": loader, "tools/other.py": "", "tools/loaded_x.py": ""}, run_lines=("python3 tools/gate.py", "python3 tools/other.py"))
+    assert list(_undeclared(cc.check(root), "D3")) == ["tools/loaded_x.py"]  # other.py (run by a workflow) passes; loaded_x.py does not
 
 
 def test_d3_the_same_literal_in_a_script_with_no_load_call_is_green(tmp_path):

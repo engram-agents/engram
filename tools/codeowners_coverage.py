@@ -23,8 +23,8 @@ What is in the domain, and what is not (the design owner's rulings on #5000).
     the domain with the same workflow and line: the link (retargeting it changes what runs) and the real target. An uncovered target is
     printed `<target> (via <link>)` with its own suggested line; Report.symlinks maps link -> target. A link that leaves the repository root,
     points at nothing or loops is UNRESOLVED. One method does this (`_Collector._add_file`), so every invocation form goes through it.
-  * OUT, by ruling (tracked in follow-up #5007): files a gate reads but does not run (config, baselines, requirement lists), files a listed
-    script runs or imports (the check reads workflows only), paths in a second repo's checkout (`team-practice/...`), and scratch paths
+  * OUT of the extraction, by ruling: files a gate reads but does not run, and files a listed script runs or imports (these are the gate
+    inputs of #5007, handled apart; see below), paths in a second repo's checkout (`team-practice/...`), and scratch paths
     (`$RUNNER_TEMP/...`, `/tmp/...`, `${RUN_DIR}/...`: anything with a `$` or a leading `/`).
 
 Known limits of the extractor (it reads shell text, it does not run it). The list below is what a planted control found NOT followed; a form
@@ -45,6 +45,35 @@ extraction to "any path-shaped token on a run line": that would pull in echo str
 Followed since round 2: `python -m a.b` when `a` is a watched root (`a/b.py`, else `a/b/__main__.py`; neither exists -> UNRESOLVED), and a
 `$VAR` / `${VAR}` / `"$VAR"` first word followed by a path under a watched root. Since round 3 a `$VAR` interpreter's arguments are read as
 python reads them: `-m a.b` as above, `-W` / `-X` with their value, other flags skipped.
+
+Gate inputs (#5007, phase 2). A gate also depends on files it does not run: GATE_INPUTS declares them (path -> class, reason) and each must
+exist (else STALE, exit 1) and be owned (else reported with the line to add, exit 1). Four drift rules find an UNDECLARED one, default-deny
+(Report.undeclared_inputs: path -> [(rule, where)], exit 1); the failure text says a declaration means every later change needs a code-owner
+approval, and that a contributor who thinks the cost is wrong for a file can argue for an exemption on issue #5007.
+
+  * D1 test-run config: every conftest.py, pytest.ini, setup.cfg, tox.ini, pyproject.toml found by walking the repo tree (dot-directories
+    skipped; the walk, not git, so a synthetic repo works).
+  * D2 dependency specs: every existing file named after `-r`, `--requirement` or `--requirement=` in a workflow `run:` block.
+  * D3 code loaded by path: a NON-TEST file the extraction references (not test_*.py, not conftest.py, not under tests/ or src/forum/tests/)
+    that makes an AST call to spec_from_file_location, run_path or SourceFileLoader. Every `.py` string literal in it that resolves to a repo
+    file (exactly, relative to the script's directory, or by a unique suffix among repo .py files; symlinks resolved) must be declared,
+    exempted (GATE_INPUT_EXEMPTIONS: (script, literal) -> reason; a stale one exits 1), or already in the #5000 domain.
+  * D4 test helpers: a non-test module under tests/ or src/forum/tests/ that a domain test file (an extracted test_*.py or conftest.py there)
+    imports, followed through helper imports within those two directories. Product code outside them is out of scope by the ruling.
+
+Known limits of the gate-input rules (a form not on this list is not thereby followed; a miss is silent, exit 0):
+
+  * paths built at run time (a join, an f-string, an environment variable);
+  * a `sys.path` root set at run time: D4 resolves imports against fixed roots only;
+  * a computed `__import__` or `exec`, and importlib calls with a computed name;
+  * pytest plugins loaded by entry point, and `-p` plugin names;
+  * `.coveragerc` is declared, but no drift rule finds a NEW coverage config;
+  * a `-c constraints` file (only `-r` is read), and a requirements file's own `-r` includes;
+  * a load whose literal sits in a different file from the load call (the call in one module, the file name in another);
+  * a literal that suffix-matches more than one repo file is not resolved, so not reported;
+  * a test file that loads a helper by path is not covered by D3 (D3 skips test files; D4 sees imports only);
+  * helpers imported only by non-domain tests are out of scope by design, and so are helpers imported only by a conftest.py no workflow names;
+  * test files reached only through a directory invocation (`pytest tests/`) are not domain test files, so their helpers are not followed.
 
 Pattern semantics (the subset the cells test; NOT full CODEOWNERS fidelity):
 
@@ -69,6 +98,8 @@ stdlib only: it runs in CI on python 3.12 without PyYAML, so the workflow text i
 from __future__ import annotations
 
 import argparse
+import ast
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -87,11 +118,79 @@ DIRECTORY_INVOCATIONS: dict[str, str] = {
     "tests/cascade_scenarios": "pr-checks.yml's cascade behaviour acceptance step runs every scenario module in this directory, so a new scenario is picked up without a workflow edit",
 }
 
-# Declared gate inputs (#5007): repo path -> (class, one-line reason). Stub for the red commit: the real map comes with the implementation.
-GATE_INPUTS: dict[str, tuple[str, str]] = {}
+# Declared gate inputs (#5007): repo path -> (class, one-line reason). A gate input is a file a gate READS or LOADS but the workflows do not
+# run, so the #5000 extraction cannot see it. Declaring one makes it owned (every later change needs a code-owner approval); the file must
+# exist (else STALE, exit 1) and must be owned in CODEOWNERS (else reported with the line to add, exit 1). The drift rules D1 to D4 below find
+# an undeclared one. Classes: loaded-by-path, test-run-config, dependency-spec, test-helper, baseline.
+GATE_INPUTS: dict[str, tuple[str, str]] = {
+    "src/build/engine/home_path_class.py": (
+        "loaded-by-path",
+        "scan-leaks.py loads it by file path for the home-path leak class, so an edit changes what the leak scan flags and no import search sees it",
+    ),
+    "src/engram/tools/policy_guard_list.py": (
+        "loaded-by-path",
+        "run_touched_tests.py loads it by file path to parse the merge policy's guard list, so an edit changes which guard tests are always selected",
+    ),
+    "pytest.ini": (
+        "test-run-config",
+        "pytest's own settings (markers, tmp-path retention, norecursedirs) apply to every gate that runs through pytest",
+    ),
+    "conftest.py": (
+        "test-run-config",
+        "the repo-root conftest: pytest loads it for every test root, and it puts the service-manager guard shims first on PATH",
+    ),
+    "tests/conftest.py": (
+        "test-run-config",
+        "shared fixtures and autouse guards for every test under tests/, including the module-isolation and sys.path checks",
+    ),
+    "src/forum/tests/conftest.py": (
+        "test-run-config",
+        "defaults for the forum suite, such as the stubbed GitHub baton lookup, applied to every forum test",
+    ),
+    ".coveragerc": (
+        "test-run-config",
+        "the coverage settings the nightly's test run measures with; its combine step reads this file to build the config it reports from",
+    ),
+    "requirements/requirements-dev.txt": (
+        "dependency-spec",
+        "the CI test jobs `pip install -r` it, so an edit changes the packages every gate's tests run against",
+    ),
+    "src/forum/requirements.txt": (
+        "dependency-spec",
+        "the CI test jobs `pip install -r` it for the forum suite, so an edit changes the packages those tests run against",
+    ),
+    "src/forum/tests/auth_plumbing.py": (
+        "test-helper",
+        "test-only plumbing the forum suite imports to attach auth tokens to its client, so an edit changes what those tests exercise",
+    ),
+    "tests/_hook_load_window.py": (
+        "test-helper",
+        "the window that restores sys.path and sys.modules around in-process hook loads, so an edit changes how the tests that import it isolate",
+    ),
+    "tests/_owner_store.py": (
+        "test-helper",
+        "stamps the schema version a hand-built store needs to pass the owner's start gate, so an edit changes what the owner tests accept",
+    ),
+    "tests/cascade_playbox.py": (
+        "test-helper",
+        "the cascade playbox harness: the cascade tests and acceptance scenarios build their state through it",
+    ),
+    "tests/data/truncating_writes_baseline_4380.txt": (
+        "baseline",
+        "the ratchet baseline the truncating-writes test reads as its allowed list, so an edit changes what that test accepts",
+    ),
+}
 
-# (script path, literal) -> one-line reason: a `.py` literal a load-calling domain script names but never loads (#5007, rule D3).
-GATE_INPUT_EXEMPTIONS: dict[tuple[str, str], str] = {}
+# (script path, literal) -> one-line reason: a `.py` literal a domain script that makes a load-by-path call names but never loads (#5007, D3).
+# An entry that no longer matches any (script, literal) is STALE and is reported (exit 1).
+GATE_INPUT_EXEMPTIONS: dict[tuple[str, str], str] = {
+    ("src/engram/tools/scan-leaks.py", "test_release_cutover.py"): (
+        "an entry of the scanner's SKIP_FILES set: a file name it skips while scanning, never loaded or run"
+    ),
+    ("src/engram/tools/run_touched_tests.py", "__init__.py"): (
+        "an existence check of a package marker (`(Path(d) / \"__init__.py\").exists()`) in its module-name collection, never loaded"
+    ),
+}
 
 # The top-level directories the coverage domain draws from today. A path-shaped argument under one of these that is neither an existing file
 # nor a directory argument is UNRESOLVED (reported, exit 1). A path under any other root is outside the domain and is not reported.
@@ -99,6 +198,9 @@ WATCHED_ROOTS: tuple[str, ...] = ("tools", "src", "tests", "deploy", ".github")
 
 # Used only to word the suggested CODEOWNERS line when the `/.github/` rule cannot be read for its owners.
 FALLBACK_OWNERS: tuple[str, ...] = ("@kepler-somnium", "@borges-funes")
+
+# The place string of an unowned DECLARED gate input in Report.uncovered (it is not a workflow reference).
+DECLARED_PLACE = "declared gate input"
 
 
 class WorkflowParseError(Exception):
@@ -141,6 +243,7 @@ class Report:
     undeclared_inputs: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     stale_inputs: list[str] = field(default_factory=list)
     stale_input_exemptions: list[tuple[str, str]] = field(default_factory=list)
+    suggested_owners: str = ""
 
 
 # --------------------------------------------------------------------------------------------------------------------------------------
@@ -394,6 +497,23 @@ class _Collector:
         self.dirs: dict[str, list[tuple[str, int]]] = {}
         self.unresolved: dict[str, list[tuple[str, int]]] = {}
         self.symlinks: dict[str, str] = {}
+        self.requirements: dict[str, list[tuple[str, int]]] = {}
+
+    def _requirements(self, words: list[tuple[str, int, bool]]) -> None:
+        """D2: a file named after `-r`, `--requirement` or `--requirement=` anywhere in a command. Only an existing file counts: `jq -r .state` and
+        `read -r line` carry the flag with no file."""
+        for i, (w, ln, _) in enumerate(words):
+            if w in ("-r", "--requirement") and i + 1 < len(words):
+                val, vln = words[i + 1][0], words[i + 1][1]
+            elif w.startswith("--requirement="):
+                val, vln = w.split("=", 1)[1], ln
+            else:
+                continue
+            tok = val.removeprefix("./")
+            if not tok or "$" in tok or tok.startswith(("/", "~", "-")):
+                continue
+            if (self.root / tok).is_file():
+                self._add(self.requirements, os.path.normpath(tok).replace(os.sep, "/"), (self.wf, vln))
 
     def _add_file(self, rel: str, place: tuple[str, int]) -> None:
         """The one place a FILE reference is recorded, whatever form named it. CODEOWNERS matches the path that changes in a diff, and an edit to
@@ -452,6 +572,7 @@ class _Collector:
             self.candidate(p, first_line + text.count("\n", 0, m.start()), literal=True)
 
     def command(self, words: list[tuple[str, int, bool]]) -> None:
+        self._requirements(words)
         k = 0
         while k < len(words):
             w = words[k][0]
@@ -580,26 +701,27 @@ def _scan_workflow(path: Path, root: Path) -> _Collector:
     return col
 
 
-def _scan_all(workflows_dir) -> tuple[dict, dict, dict, dict]:
+def _scan_all(workflows_dir) -> tuple[dict, dict, dict, dict, dict]:
     wf_dir = Path(workflows_dir)
     root = wf_dir.resolve().parent.parent
     files: dict[str, list[tuple[str, int]]] = {}
     dirs: dict[str, list[tuple[str, int]]] = {}
     unresolved: dict[str, list[tuple[str, int]]] = {}
     symlinks: dict[str, str] = {}
+    requirements: dict[str, list[tuple[str, int]]] = {}
     paths = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))) if wf_dir.is_dir() else []
     if not paths:
         raise EmptyExtractionError(f"{wf_dir}: no workflow files found")
     for p in paths:
         col = _scan_workflow(p, root)
-        for dest, src in ((files, col.files), (dirs, col.dirs), (unresolved, col.unresolved)):
+        for dest, src in ((files, col.files), (dirs, col.dirs), (unresolved, col.unresolved), (requirements, col.requirements)):
             for key, places in src.items():
                 for place in places:
                     _Collector._add(dest, key, place)
         symlinks.update(col.symlinks)
     if not (files or dirs or unresolved):
         raise EmptyExtractionError(f"{wf_dir}: the workflows' run blocks name no repo path; refusing to report all-covered")
-    return files, dirs, unresolved, symlinks
+    return files, dirs, unresolved, symlinks, requirements
 
 
 def extract_references(workflows_dir) -> dict[str, list[tuple[str, int]]]:
@@ -700,6 +822,179 @@ def owning_rule(path: str, rules: list[tuple[str, list[str]]]) -> tuple[str, lis
 
 
 # --------------------------------------------------------------------------------------------------------------------------------------
+# Gate inputs (#5007): the declared map and the drift rules D1 to D4.
+# --------------------------------------------------------------------------------------------------------------------------------------
+_TEST_CONFIG_NAMES = ("conftest.py", "pytest.ini", "setup.cfg", "tox.ini", "pyproject.toml")
+_LOAD_CALLS = ("spec_from_file_location", "run_path", "SourceFileLoader")
+_PY_LITERAL_RE = re.compile(r"^[\w./-]+\.py$")
+_TEST_DIRS = ("tests/", "src/forum/tests/")
+_FORUM_TESTS = "src/forum/tests"
+
+_COST = "Declaring it means every later change to it needs a code-owner approval; if that cost is wrong for this file, say so on issue #5007 instead."
+_FOUND = {
+    "D1": "a test-run config file, found walking the {where}",
+    "D2": "named after -r in the workflow at {where}",
+    "D3": "a script that loads by path names it, at {where}",
+    "D4": "imported by {where}",
+}
+_WHY = {
+    "D1": "It configures how a gate's tests run, so an edit to it can change that gate's result.",
+    "D2": "A gate installs from it, so an edit to it can change what that gate runs against.",
+    "D3": "A script a gate runs loads it by file path, so an edit to it changes what that script executes.",
+    "D4": "A gate's test imports it, so an edit to it can change that gate's result.",
+}
+
+
+def _walk_repo(root: Path) -> list[str]:
+    """Repo-relative paths (posix) of every file under `root`, dot-directories skipped, symlinked directories not entered. The tree is walked, not
+    read from git: a synthetic test repo has no git."""
+    out: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        rel_dir = os.path.relpath(dirpath, root)
+        for name in sorted(filenames):
+            out.append(name if rel_dir == "." else f"{rel_dir}/{name}".replace(os.sep, "/"))
+    return out
+
+
+def _is_test_module(rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    return name == "conftest.py" or (name.startswith("test_") and name.endswith(".py"))
+
+
+def _is_test_helper_path(rel: str) -> bool:
+    return rel.startswith(_TEST_DIRS) and rel.endswith(".py") and not _is_test_module(rel)
+
+
+def _parse(path: Path) -> ast.AST | None:
+    try:
+        return ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+        return None
+
+
+def _call_name(node: ast.Call) -> str:
+    f = node.func
+    return f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else ""
+
+
+def _path_literals(tree: ast.AST) -> list[tuple[str, int]]:
+    """Every string literal that is the whole of a `.py` file name or path, with its first line."""
+    seen: dict[str, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and _PY_LITERAL_RE.match(node.value):
+            seen.setdefault(node.value, node.lineno)
+    return sorted(seen.items(), key=lambda kv: kv[1])
+
+
+def _resolve_literal(root: Path, script: str, literal: str, py_files: list[str]) -> str | None:
+    """The existing repo file a `.py` literal names: exactly as a repo path, relative to the script's directory, or by a UNIQUE suffix match
+    among the repo's .py files. A symlink resolves to its real file, whose path is the one that changes in a diff. None when it names no file."""
+    lit = literal.removeprefix("./")
+    script_dir = script.rsplit("/", 1)[0] if "/" in script else ""
+    for cand in (lit, f"{script_dir}/{lit}" if script_dir else lit):
+        norm = os.path.normpath(cand).replace(os.sep, "/")
+        if norm.startswith("..") or not (root / norm).is_file():
+            continue
+        try:
+            return (root / norm).resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            continue
+    matches = [f for f in py_files if f == lit or f.endswith("/" + lit.lstrip("/"))]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _imported_modules(tree: ast.AST) -> list[tuple[int, str, int]]:
+    """(relative level, dotted name, line) for every import in the tree. `from a import b` yields both `a` and `a.b`, since `b` may be a module."""
+    out: list[tuple[int, str, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            out += [(0, a.name, node.lineno) for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if base:
+                out.append((node.level, base, node.lineno))
+            out += [(node.level, f"{base}.{a.name}" if base else a.name, node.lineno) for a in node.names if a.name != "*"]
+    return out
+
+
+def _resolve_module(root: Path, importer: str, level: int, dotted: str) -> str | None:
+    """The repo file a module name reaches from `importer`: the importer's directory, tests/, src/forum/tests/, then the repo root (a relative
+    import uses only the importer's directory, `level - 1` up). `a/b.py`, else `a/b/__init__.py`."""
+    parts = dotted.split(".")
+    importer_dir = importer.rsplit("/", 1)[0] if "/" in importer else ""
+    if level:
+        base = importer_dir
+        for _ in range(level - 1):
+            base = base.rsplit("/", 1)[0] if "/" in base else ""
+        roots = [base]
+    else:
+        roots = [importer_dir, "tests", _FORUM_TESTS, ""]
+    for r in roots:
+        stem = "/".join(([r] if r else []) + parts)
+        for cand in (stem + ".py", stem + "/__init__.py"):
+            if (root / cand).is_file() and not (root / cand).is_symlink():
+                return cand
+    return None
+
+
+def _drift(root: Path, files: dict, symlinks: dict, requirements: dict) -> tuple[dict, set]:
+    """Run D1 to D4. Returns (path -> [(rule, where)] for every file a rule found, the set of (script, literal) pairs D3 matched). D3 leaves out
+    what GATE_INPUTS declares and GATE_INPUT_EXEMPTIONS exempts; the caller filters the rest against GATE_INPUTS."""
+    found: dict[str, list[tuple[str, str]]] = {}
+
+    def note(path: str, rule: str, where: str) -> None:
+        places = found.setdefault(path, [])
+        if (rule, where) not in places:
+            places.append((rule, where))
+
+    all_files = _walk_repo(root)
+    for rel in all_files:  # D1
+        if rel.rsplit("/", 1)[-1] in _TEST_CONFIG_NAMES:
+            note(rel, "D1", "repo tree")
+    for rel, places in requirements.items():  # D2
+        for wf, line in places:
+            note(rel, "D2", f"{wf}:{line}")
+    py_files = [f for f in all_files if f.endswith(".py") and not (root / f).is_symlink()]
+    matched: set[tuple[str, str]] = set()
+    # D3: a load-by-path domain script is a NON-TEST file the workflows' extraction references. A symlink's real file is scanned, so a script is
+    # not read twice. A literal that resolves to a file already in the #5000 domain (an extracted reference, so already required to be owned)
+    # passes: it is not a new input.
+    for script in sorted(files):
+        if not script.endswith(".py") or script in symlinks or _is_test_module(script) or script.startswith(_TEST_DIRS):
+            continue
+        tree = _parse(root / script)
+        if tree is None or not any(isinstance(n, ast.Call) and _call_name(n) in _LOAD_CALLS for n in ast.walk(tree)):
+            continue
+        for literal, line in _path_literals(tree):
+            target = _resolve_literal(root, script, literal, py_files)
+            if target is None:
+                continue
+            matched.add((script, literal))
+            if target in files:
+                continue
+            if target not in GATE_INPUTS and (script, literal) not in GATE_INPUT_EXEMPTIONS:
+                note(target, "D3", f"{script}:{line}")
+    domain_tests = sorted(f for f in files if f.startswith(_TEST_DIRS) and _is_test_module(f) and f not in symlinks)  # D4
+    helpers: set[str] = set()
+    queue: list[str] = list(domain_tests)
+    while queue:
+        importer = queue.pop(0)
+        tree = _parse(root / importer)
+        if tree is None:
+            continue
+        for level, dotted, line in _imported_modules(tree):
+            target = _resolve_module(root, importer, level, dotted)
+            if target is None or not _is_test_helper_path(target):
+                continue
+            note(target, "D4", f"{importer}:{line}")
+            if target not in helpers:
+                helpers.add(target)
+                queue.append(target)
+    return found, matched
+
+
+# --------------------------------------------------------------------------------------------------------------------------------------
 # The check.
 # --------------------------------------------------------------------------------------------------------------------------------------
 def _suggested_owners(rules: list[tuple[str, list[str]]]) -> str:
@@ -713,9 +1008,9 @@ def check(repo_root) -> Report:
     """Run the whole check on the repository at `repo_root` (its `.github/workflows/` and `.github/CODEOWNERS`) and return a Report."""
     root = Path(repo_root)
     rules = parse_codeowners(root / ".github" / "CODEOWNERS")
-    files, dirs, unresolved, symlinks = _scan_all(root / ".github" / "workflows")
+    files, dirs, unresolved, symlinks, requirements = _scan_all(root / ".github" / "workflows")
     owners = _suggested_owners(rules)
-    report = Report(directories=dirs, unresolved=unresolved, symlinks=symlinks)
+    report = Report(directories=dirs, unresolved=unresolved, symlinks=symlinks, suggested_owners=owners)
     for path in sorted(files):
         if path in EXCLUSIONS:
             continue
@@ -727,6 +1022,19 @@ def check(repo_root) -> Report:
     report.stale_exclusions = sorted(p for p in EXCLUSIONS if p not in files)
     report.unlisted_directories = {d: places for d, places in sorted(dirs.items()) if d not in DIRECTORY_INVOCATIONS}
     report.stale_directories = sorted(d for d in DIRECTORY_INVOCATIONS if d not in dirs)
+    # Gate inputs (#5007). A declared path must exist, and must be owned: an unowned one is reported in `uncovered` with the place
+    # (DECLARED_PLACE, 0), unless a workflow already references it and it was reported above.
+    already = {u[0] for u in report.uncovered}
+    for path in sorted(GATE_INPUTS):
+        if not (root / path).is_file():
+            report.stale_inputs.append(path)
+            continue
+        rule = owning_rule(path, rules)
+        if (rule is None or not rule[1]) and path not in already:
+            report.uncovered.append((path, DECLARED_PLACE, 0, f"/{path} {owners}"))
+    found, matched = _drift(root, files, symlinks, requirements)
+    report.undeclared_inputs = {p: places for p, places in sorted(found.items()) if p not in GATE_INPUTS}
+    report.stale_input_exemptions = sorted(k for k in GATE_INPUT_EXEMPTIONS if k not in matched)
     return report
 
 
@@ -738,12 +1046,39 @@ def _print_report(report: Report) -> None:
     print(f"CODEOWNERS coverage (#5000): {len(report.directories)} directory invocation(s) reported apart, not in the coverage domain")
     for d, places in sorted(report.directories.items()):
         print(f"  directory {d}  ({_places(places)})")
-    if report.uncovered:
-        print(f"\nUNCOVERED: {len(report.uncovered)} reference(s) to a file no CODEOWNERS rule owns. Add the line to .github/CODEOWNERS:")
+    workflow_uncovered = [u for u in report.uncovered if u[1] != DECLARED_PLACE]
+    if workflow_uncovered:
+        print(f"\nUNCOVERED: {len(workflow_uncovered)} reference(s) to a file no CODEOWNERS rule owns. Add the line to .github/CODEOWNERS:")
         for path, wf, line, suggestion in report.uncovered:
+            if wf == DECLARED_PLACE:
+                continue
             links = sorted(link for link, target in report.symlinks.items() if target == path)
             via = f" (via {', '.join(links)})" if links else ""
             print(f"  {wf}:{line}  {path}{via}\n      {suggestion}")
+    declared_unowned = [u for u in report.uncovered if u[1] == DECLARED_PLACE]
+    if declared_unowned:
+        print(f"\nDECLARED GATE INPUTS NO CODEOWNERS RULE OWNS: {len(declared_unowned)} (#5007). Add the line to .github/CODEOWNERS. {_COST}")
+        for path, _wf, _line, suggestion in declared_unowned:
+            print(f"  {path}\n      {suggestion}")
+    if report.undeclared_inputs:
+        print(
+            f"\nUNDECLARED GATE INPUTS (#5007): {len(report.undeclared_inputs)} file(s) a gate depends on that GATE_INPUTS does not declare. To declare "
+            "one, add it to GATE_INPUTS in tools/codeowners_coverage.py and add the line below it to .github/CODEOWNERS."
+        )
+        for path, places in report.undeclared_inputs.items():
+            print(f"  {path}")
+            for rule, where in places:
+                print(f"      found by {rule}: {_FOUND[rule].format(where=where)}")
+            print(f"      {' '.join(_WHY[r] for r in sorted({r for r, _ in places}))} {_COST}")
+            print(f"      /{path} {report.suggested_owners}")
+    if report.stale_inputs:
+        print("\nSTALE GATE INPUTS: declared in GATE_INPUTS but not in the tree; remove them from GATE_INPUTS (and drop their CODEOWNERS line):")
+        for p in report.stale_inputs:
+            print(f"  {p}")
+    if report.stale_input_exemptions:
+        print("\nSTALE GATE INPUT EXEMPTIONS: no domain script that loads by path names these any more; remove them from GATE_INPUT_EXEMPTIONS:")
+        for script, literal in report.stale_input_exemptions:
+            print(f"  {script}  {literal}")
     if report.stale_exclusions:
         print("\nSTALE EXCLUSIONS: no workflow references these any more; remove them from EXCLUSIONS:")
         for p in report.stale_exclusions:
@@ -774,7 +1109,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     _print_report(report)
     failed = bool(
-        report.uncovered or report.stale_exclusions or report.unlisted_directories or report.stale_directories or report.unresolved
+        report.uncovered
+        or report.stale_exclusions
+        or report.unlisted_directories
+        or report.stale_directories
+        or report.unresolved
+        or report.undeclared_inputs
+        or report.stale_inputs
+        or report.stale_input_exemptions
     )
     if failed:
         print("\ncodeowners_coverage: FAIL", file=sys.stderr)
