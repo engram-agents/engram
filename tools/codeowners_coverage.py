@@ -51,15 +51,34 @@ exist (else STALE, exit 1) and be owned (else reported with the line to add, exi
 (Report.undeclared_inputs: path -> [(rule, where)], exit 1); the failure text says a declaration means every later change needs a code-owner
 approval, and that a contributor who thinks the cost is wrong for a file can argue for an exemption on issue #5007.
 
-  * D1 test-run config: every conftest.py, pytest.ini, setup.cfg, tox.ini, pyproject.toml found by walking the repo tree (dot-directories
-    skipped; the walk, not git, so a synthetic repo works).
-  * D2 dependency specs: every existing file named after `-r`, `--requirement` or `--requirement=` in a workflow `run:` block.
-  * D3 code loaded by path: a NON-TEST file the extraction references (not test_*.py, not conftest.py, not under tests/ or src/forum/tests/)
-    that makes an AST call to spec_from_file_location, run_path or SourceFileLoader. Every `.py` string literal in it that resolves to a repo
-    file (exactly, relative to the script's directory, or by a unique suffix among repo .py files; symlinks resolved) must be declared,
-    exempted (GATE_INPUT_EXEMPTIONS: (script, literal) -> reason; a stale one exits 1), or already in the #5000 domain.
-  * D4 test helpers: a non-test module under tests/ or src/forum/tests/ that a domain test file (an extracted test_*.py or conftest.py there)
-    imports, followed through helper imports within those two directories. Product code outside them is out of scope by the ruling.
+  * D1 test-run config: `pytest.ini`, `setup.cfg`, `tox.ini` and `pyproject.toml` at the REPO ROOT only (pytest reads them from its rootdir; a
+    nested one is test data), and every `conftest.py` at any depth (pytest reads one from every collected directory), found by walking the repo
+    tree (dot-directories skipped; the walk, not git, so a synthetic repo works). A `conftest.py` that is test data (a fixture a test reads) is
+    listed in GATE_INPUT_D1_EXEMPTIONS (path -> reason); an entry naming no conftest.py in the tree is STALE (exit 1), and an exempted one does
+    not seed D4.
+  * D2 dependency specs: every existing file named after `-r`, `--requirement` or `--requirement=` in a PIP INSTALL in a workflow `run:` block:
+    `pip install`, `pip3 install`, `python -m pip install`, `python3 -m pip install`, `uv pip install`, with an env-var or `sudo` wrapper
+    skipped. `-r` of any other command (`cp -r`, `sort -r`, `[ -r F ]`, `jq -r`) is not a requirements file.
+  * D3 code loaded or run by path: a NON-TEST file the extraction references (not test_*.py, not conftest.py, not under tests/ or
+    src/forum/tests/). If it makes an AST call to spec_from_file_location, run_path or SourceFileLoader, every `.py` string literal in the file
+    is read. If it makes a RUN call (subprocess.run/call/check_call/check_output/Popen, os.system, os.exec*), only the `.py` / `.sh` literals
+    inside that call's own arguments are read (a script that runs git also holds lists of file names that are not runs). Call names are
+    resolved through the file's own imports, so `from importlib.util import spec_from_file_location as sfl` and `import subprocess as sp` are
+    seen. A literal that resolves to a repo file (exactly, relative to the script's directory, or by a unique suffix among repo .py / .sh files)
+    must be declared, exempted (GATE_INPUT_EXEMPTIONS: (script, literal) -> reason; a stale one exits 1), or already in the #5000 domain.
+  * D4 test helpers: a non-test module under tests/ or src/forum/tests/ that a domain test file (an extracted test_*.py) or any conftest.py D1
+    found (a conftest loads for every test under it) imports, followed through helper imports within those two directories. Product code
+    outside them is out of scope by the ruling.
+  * SYMLINKS, as a class (round 2). Every file a rule finds, and every declared input, is the link path PLUS its real target, as #5000 does for
+    references (Report.symlinks). A found link: both are found, so both must be declared and owned; the target is printed `(via <link>)`. A
+    declared link: its target must be owned too. A link that leaves the repo, points at nothing or loops is UNRESOLVED (exit 1). This holds
+    for a D4 helper, a D1 conftest, a D2 `-r` file and a D3 literal, which resolves through a link by its exact path, relative to the script, or
+    by suffix (a link and the real file it points at are ONE suffix match, not two). A link's own path is a gate input even when its target is
+    already in the #5000 domain: retargeting the link changes what is loaded (`tools/scan-leaks.py` is declared for this reason).
+  * D1's walk FOLLOWS a symlinked directory (the choice; it is not a Known limit), under its link path, because pytest collects through it: a
+    conftest.py reached through the link is found as the link path plus its real target. The cycle guard is the set of real directories on the
+    walk path above the current one (an ancestor loop ends; a directory reached through two different links is walked once per link path, which
+    is what the link-path conftest needs), and a link is entered only when its real directory is inside the repo.
 
 Known limits of the gate-input rules (a form not on this list is not thereby followed; a miss is silent, exit 0):
 
@@ -69,11 +88,16 @@ Known limits of the gate-input rules (a form not on this list is not thereby fol
   * pytest plugins loaded by entry point, and `-p` plugin names;
   * `.coveragerc` is declared, but no drift rule finds a NEW coverage config;
   * a `-c constraints` file (only `-r` is read), and a requirements file's own `-r` includes;
-  * a load whose literal sits in a different file from the load call (the call in one module, the file name in another);
-  * a literal that suffix-matches more than one repo file is not resolved, so not reported;
+  * D2 reads pip installs only: `pip download -r`, `python3 -m pip` through a `$VAR` interpreter, `pip --index-url X install`'s option values
+    (any word `install` after `pip` counts), and `sudo -E` style wrapper options (only a bare `sudo`, `env` and `VAR=` words are skipped);
+  * a load whose literal sits in a different file from the load call (the call in one module, the file name in another); a run call
+    whose command is built in a variable first (`cmd = [...]; subprocess.run(cmd)`: only literals inside the call's own arguments count);
+    `os.spawn*`, `asyncio.create_subprocess_exec` and `shutil`-style helpers are not run calls;
+  * a literal that suffix-matches more than one distinct repo file is not resolved, so not reported;
   * a test file that loads a helper by path is not covered by D3 (D3 skips test files; D4 sees imports only);
-  * helpers imported only by non-domain tests are out of scope by design, and so are helpers imported only by a conftest.py no workflow names;
-  * test files reached only through a directory invocation (`pytest tests/`) are not domain test files, so their helpers are not followed.
+  * helpers imported only by non-domain tests are out of scope by design (a conftest.py no workflow names IS a D4 seed);
+  * test files reached only through a directory invocation (`pytest tests/`) are not domain test files, so their helpers are not followed;
+  * a symlinked directory whose real path is outside the repo is not entered by D1's walk, and a file inside it is not found.
 
 Pattern semantics (the subset the cells test; NOT full CODEOWNERS fidelity):
 
@@ -179,6 +203,11 @@ GATE_INPUTS: dict[str, tuple[str, str]] = {
         "baseline",
         "the ratchet baseline the truncating-writes test reads as its allowed list, so an edit changes what that test accepts",
     ),
+    # The 15th: it came from the round-2 symlink class fix. A link a domain script loads by path is an input as well as its target.
+    "tools/scan-leaks.py": (
+        "loaded-by-path",
+        "name_leak_warn.py loads it first by path (`Path(__file__).with_name`); it is a link to src/engram/tools/scan-leaks.py, and retargeting the link changes which scanner is loaded",
+    ),
 }
 
 # (script path, literal) -> one-line reason: a `.py` literal a domain script that makes a load-by-path call names but never loads (#5007, D3).
@@ -191,6 +220,10 @@ GATE_INPUT_EXEMPTIONS: dict[tuple[str, str], str] = {
         "an existence check of a package marker (`(Path(d) / \"__init__.py\").exists()`) in its module-name collection, never loaded"
     ),
 }
+
+# path -> one-line reason: a `conftest.py` that is test DATA (a fixture a test reads or copies), not a conftest pytest loads for a gate (#5007, D1).
+# An entry that names no conftest.py in the tree is STALE and is reported (exit 1). Empty today: every conftest.py in the tree is a real one.
+GATE_INPUT_D1_EXEMPTIONS: dict[str, str] = {}
 
 # The top-level directories the coverage domain draws from today. A path-shaped argument under one of these that is neither an existing file
 # nor a directory argument is UNRESOLVED (reported, exit 1). A path under any other root is outside the domain and is not reported.
@@ -227,10 +260,14 @@ class Report:
     unlisted_directories  directories (same shape) that are invoked but are not keys of DIRECTORY_INVOCATIONS.
     stale_directories     DIRECTORY_INVOCATIONS keys that no workflow invokes.
     unresolved            path-shaped arguments under WATCHED_ROOTS that are neither an existing file nor a directory argument:
-                          path -> [(workflow, line)]. A reference whose link leaves the repository, points at nothing or loops is here.
+                          path -> [(workflow, line)]. A reference whose link leaves the repository, points at nothing or loops is here;
+                          so is a gate input (declared, or found by D1 to D4) that is such a link (its place has line 0 when no line applies).
     symlinks              referenced path that reaches its real file through a symlink -> the real file's repo-relative path. Both are
                           in the coverage domain (an edit to the target does not touch the link's path); an uncovered target is printed
-                          "(via <link>)".
+                          "(via <link>)". Gate inputs (#5007) add their links the same way: a declared or found input that is a link.
+    undeclared_inputs     path -> [(rule, where)]: a file D1 to D4 found that GATE_INPUTS does not declare. A found link and its real target are
+                          both here (the target with the link's rule and place).
+    stale_d1_exemptions   GATE_INPUT_D1_EXEMPTIONS keys that name no conftest.py in the tree.
     """
 
     uncovered: list[tuple[str, str, int, str]] = field(default_factory=list)
@@ -243,6 +280,7 @@ class Report:
     undeclared_inputs: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     stale_inputs: list[str] = field(default_factory=list)
     stale_input_exemptions: list[tuple[str, str]] = field(default_factory=list)
+    stale_d1_exemptions: list[str] = field(default_factory=list)
     suggested_owners: str = ""
 
 
@@ -499,12 +537,39 @@ class _Collector:
         self.symlinks: dict[str, str] = {}
         self.requirements: dict[str, list[tuple[str, int]]] = {}
 
+    @staticmethod
+    def _pip_install_args(words: list[tuple[str, int, bool]]) -> list[tuple[str, int, bool]] | None:
+        """The words after `install` when the command (wrappers already skipped) is a pip install: `pip install`, `pip3 install`,
+        `python -m pip install`, `python3 -m pip install`, `uv pip install`. None for any other command: `cp -r`, `sort -r`, `[ -r F ]`, `pip download`."""
+        if not words:
+            return None
+        base = words[0][0].rsplit("/", 1)[-1]
+        rest = words[1:]
+        if base in ("pip", "pip3"):
+            pass
+        elif _PYTHON_RE.match(base):
+            at = next((j for j, (w, _, _) in enumerate(rest) if w == "-m" and j + 1 < len(rest) and rest[j + 1][0] == "pip"), None)
+            if at is None:
+                return None
+            rest = rest[at + 2 :]
+        elif base == "uv":
+            if not rest or rest[0][0] != "pip":
+                return None
+            rest = rest[1:]
+        else:
+            return None
+        at = next((j for j, (w, _, _) in enumerate(rest) if w == "install"), None)
+        return None if at is None else rest[at + 1 :]
+
     def _requirements(self, words: list[tuple[str, int, bool]]) -> None:
-        """D2: a file named after `-r`, `--requirement` or `--requirement=` anywhere in a command. Only an existing file counts: `jq -r .state` and
-        `read -r line` carry the flag with no file."""
-        for i, (w, ln, _) in enumerate(words):
-            if w in ("-r", "--requirement") and i + 1 < len(words):
-                val, vln = words[i + 1][0], words[i + 1][1]
+        """D2: a file named after `-r`, `--requirement` or `--requirement=` in a pip install. Only an existing file counts (a symlink counts, so
+        its target can be followed): `-r` of any other command (`cp -r`, `sort -r`, `[ -r F ]`, `jq -r`) carries no requirements file."""
+        args = self._pip_install_args(words)
+        if args is None:
+            return
+        for i, (w, ln, _) in enumerate(args):
+            if w in ("-r", "--requirement") and i + 1 < len(args):
+                val, vln = args[i + 1][0], args[i + 1][1]
             elif w.startswith("--requirement="):
                 val, vln = w.split("=", 1)[1], ln
             else:
@@ -512,7 +577,7 @@ class _Collector:
             tok = val.removeprefix("./")
             if not tok or "$" in tok or tok.startswith(("/", "~", "-")):
                 continue
-            if (self.root / tok).is_file():
+            if (self.root / tok).is_file() or (self.root / tok).is_symlink():
                 self._add(self.requirements, os.path.normpath(tok).replace(os.sep, "/"), (self.wf, vln))
 
     def _add_file(self, rel: str, place: tuple[str, int]) -> None:
@@ -572,7 +637,6 @@ class _Collector:
             self.candidate(p, first_line + text.count("\n", 0, m.start()), literal=True)
 
     def command(self, words: list[tuple[str, int, bool]]) -> None:
-        self._requirements(words)
         k = 0
         while k < len(words):
             w = words[k][0]
@@ -585,6 +649,7 @@ class _Collector:
         words = words[k:]
         if not words:
             return
+        self._requirements(words)
         cmd, cmd_line, _ = words[0]
         base = cmd.rsplit("/", 1)[-1]
         rest = words[1:]
@@ -824,9 +889,12 @@ def owning_rule(path: str, rules: list[tuple[str, list[str]]]) -> tuple[str, lis
 # --------------------------------------------------------------------------------------------------------------------------------------
 # Gate inputs (#5007): the declared map and the drift rules D1 to D4.
 # --------------------------------------------------------------------------------------------------------------------------------------
-_TEST_CONFIG_NAMES = ("conftest.py", "pytest.ini", "setup.cfg", "tox.ini", "pyproject.toml")
+_ROOT_CONFIG_NAMES = ("pytest.ini", "setup.cfg", "tox.ini", "pyproject.toml")  # pytest reads these from its rootdir (the repo root) only
+_CONFTEST = "conftest.py"  # pytest reads one from every collected directory, at any depth
 _LOAD_CALLS = ("spec_from_file_location", "run_path", "SourceFileLoader")
+_SUBPROCESS_RUN_CALLS = ("run", "call", "check_call", "check_output", "Popen")
 _PY_LITERAL_RE = re.compile(r"^[\w./-]+\.py$")
+_CODE_LITERAL_RE = re.compile(r"^[\w./-]+\.(?:py|sh)$")
 _TEST_DIRS = ("tests/", "src/forum/tests/")
 _FORUM_TESTS = "src/forum/tests"
 
@@ -846,15 +914,47 @@ _WHY = {
 
 
 def _walk_repo(root: Path) -> list[str]:
-    """Repo-relative paths (posix) of every file under `root`, dot-directories skipped, symlinked directories not entered. The tree is walked, not
-    read from git: a synthetic test repo has no git."""
+    """Repo-relative paths (posix) of every file under `root` (a symlink to a file, dangling or not, is listed as a file), dot-directories skipped.
+    A symlinked directory IS entered, under its link path (pytest collects through it), with two guards: it is entered only when its real path is
+    inside the repo, and not when that real path is one of the directories being walked above it (a loop). So a directory reached through two
+    different links is walked twice, once per link path, and a link that points outside the repo is not entered. The tree is walked, not read
+    from git: a synthetic test repo has no git."""
     out: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
-        rel_dir = os.path.relpath(dirpath, root)
-        for name in sorted(filenames):
-            out.append(name if rel_dir == "." else f"{rel_dir}/{name}".replace(os.sep, "/"))
+    root_real = root.resolve()
+
+    def visit(abs_dir: Path, rel_dir: str, chain: frozenset) -> None:
+        try:
+            entries = sorted(os.scandir(abs_dir), key=lambda e: e.name)
+        except OSError:
+            return
+        for e in entries:
+            rel = f"{rel_dir}/{e.name}" if rel_dir else e.name
+            if e.is_dir():  # follows a symlink: a link to a directory is a directory here
+                if e.name.startswith("."):
+                    continue
+                if e.is_symlink():
+                    real = Path(e.path).resolve()
+                    if real in chain or not (real == root_real or root_real in real.parents):
+                        continue
+                    visit(Path(e.path), rel, chain | {real})
+                else:
+                    visit(Path(e.path), rel, chain | {Path(e.path).resolve()})
+            else:
+                out.append(rel)
+
+    visit(root, "", frozenset({root_real}))
     return out
+
+
+def _real_rel(root: Path, rel: str) -> str | None:
+    """The repo-relative path of the regular file `rel` really is, following a symlink anywhere in the path; None when it leaves the repo, points
+    at nothing, loops, or is not a file. Equal to `rel` for an ordinary file."""
+    try:
+        real = (root / rel).resolve(strict=True)
+        rr = real.relative_to(root.resolve()).as_posix()
+        return rr if real.is_file() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def _is_test_module(rel: str) -> bool:
@@ -873,35 +973,78 @@ def _parse(path: Path) -> ast.AST | None:
         return None
 
 
-def _call_name(node: ast.Call) -> str:
-    f = node.func
-    return f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else ""
-
-
-def _path_literals(tree: ast.AST) -> list[tuple[str, int]]:
-    """Every string literal that is the whole of a `.py` file name or path, with its first line."""
-    seen: dict[str, int] = {}
+def _import_aliases(tree: ast.AST) -> tuple[dict[str, str], dict[str, tuple[str, str]]]:
+    """(module alias -> module, name alias -> (module, name)) from the file's own imports. `import subprocess as sp` gives sp -> subprocess;
+    `from importlib.util import spec_from_file_location as sfl` gives sfl -> (importlib.util, spec_from_file_location). A name imported without
+    `as` is in the second map under its own name."""
+    modules: dict[str, str] = {}
+    names: dict[str, tuple[str, str]] = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and _PY_LITERAL_RE.match(node.value):
-            seen.setdefault(node.value, node.lineno)
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                modules[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for a in node.names:
+                names[a.asname or a.name] = (node.module, a.name)
+    return modules, names
+
+
+def _is_run_call(module: str, name: str) -> bool:
+    return (module == "subprocess" and name in _SUBPROCESS_RUN_CALLS) or (module == "os" and (name == "system" or name.startswith("exec")))
+
+
+def _classify_calls(tree: ast.AST) -> tuple[bool, list[ast.Call]]:
+    """(whether the tree makes a load-by-path call, every run call). A call's name is resolved through the file's own imports, so an alias
+    (`import importlib.util as iu`, `from runpy import run_path as rp`, `import subprocess as sp`) is seen. A load call is spec_from_file_location,
+    run_path or SourceFileLoader, however reached. A run call is subprocess.run/call/check_call/check_output/Popen, os.system or os.exec*."""
+    modules, names = _import_aliases(tree)
+    loads = False
+    runs: list[ast.Call] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        if isinstance(f, ast.Name):
+            module, name = names.get(f.id, ("", f.id))  # an imported name resolves to its real (module, name)
+        elif isinstance(f, ast.Attribute):
+            module, name = (modules.get(f.value.id, f.value.id) if isinstance(f.value, ast.Name) else ""), f.attr
+        else:
+            continue
+        if name in _LOAD_CALLS:
+            loads = True
+        if _is_run_call(module, name):
+            runs.append(node)
+    return loads, runs
+
+
+def _path_literals(node: ast.AST, pattern: re.Pattern = _PY_LITERAL_RE) -> list[tuple[str, int]]:
+    """Every string literal under `node` that is the whole of a file name or path matching `pattern`, with its first line."""
+    seen: dict[str, int] = {}
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and pattern.match(sub.value):
+            seen.setdefault(sub.value, sub.lineno)
     return sorted(seen.items(), key=lambda kv: kv[1])
 
 
-def _resolve_literal(root: Path, script: str, literal: str, py_files: list[str]) -> str | None:
-    """The existing repo file a `.py` literal names: exactly as a repo path, relative to the script's directory, or by a UNIQUE suffix match
-    among the repo's .py files. A symlink resolves to its real file, whose path is the one that changes in a diff. None when it names no file."""
+def _resolve_literal(root: Path, script: str, literal: str, code_files: list[str]) -> str | None:
+    """The existing repo path a file-name literal names: exactly as a repo path, relative to the script's directory, or by a UNIQUE suffix match
+    among the repo's files in `code_files`. A symlink is returned as the link path (the caller adds its real target); a link and the real file
+    it points at count as ONE suffix match (the real file is returned), so a `tools/` link beside its target is not ambiguous. A link that leaves
+    the repo or points at nothing is returned too, for the caller to report. None when it names no file."""
     lit = literal.removeprefix("./")
     script_dir = script.rsplit("/", 1)[0] if "/" in script else ""
     for cand in (lit, f"{script_dir}/{lit}" if script_dir else lit):
         norm = os.path.normpath(cand).replace(os.sep, "/")
-        if norm.startswith("..") or not (root / norm).is_file():
-            continue
-        try:
-            return (root / norm).resolve().relative_to(root.resolve()).as_posix()
-        except ValueError:
-            continue
-    matches = [f for f in py_files if f == lit or f.endswith("/" + lit.lstrip("/"))]
-    return matches[0] if len(matches) == 1 else None
+        if not norm.startswith("..") and ((root / norm).is_file() or (root / norm).is_symlink()):
+            return norm
+    groups: dict[str, list[str]] = {}
+    for f in code_files:
+        if f == lit or f.endswith("/" + lit.lstrip("/")):
+            groups.setdefault(_real_rel(root, f) or f, []).append(f)
+    if len(groups) != 1:
+        return None
+    ((real, members),) = groups.items()
+    return real if real in members else members[0]
 
 
 def _imported_modules(tree: ast.AST) -> list[tuple[int, str, int]]:
@@ -933,51 +1076,90 @@ def _resolve_module(root: Path, importer: str, level: int, dotted: str) -> str |
     for r in roots:
         stem = "/".join(([r] if r else []) + parts)
         for cand in (stem + ".py", stem + "/__init__.py"):
-            if (root / cand).is_file() and not (root / cand).is_symlink():
+            if (root / cand).is_file() or (root / cand).is_symlink():
                 return cand
     return None
 
 
-def _drift(root: Path, files: dict, symlinks: dict, requirements: dict) -> tuple[dict, set]:
-    """Run D1 to D4. Returns (path -> [(rule, where)] for every file a rule found, the set of (script, literal) pairs D3 matched). D3 leaves out
-    what GATE_INPUTS declares and GATE_INPUT_EXEMPTIONS exempts; the caller filters the rest against GATE_INPUTS."""
-    found: dict[str, list[tuple[str, str]]] = {}
+@dataclass
+class _Drift:
+    """What _drift found. `found`: path -> [(rule, where)] for every file a rule found (a link and its real target are both here). `matched`:
+    the (script, literal) pairs D3 matched. `links`: link path -> real target for every found link. `unresolved`: path -> [(file, line)] for a
+    found input that is a link out of the repo, to nothing, or in a loop. `stale_d1`: GATE_INPUT_D1_EXEMPTIONS keys naming no conftest.py."""
+
+    found: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    matched: set[tuple[str, str]] = field(default_factory=set)
+    links: dict[str, str] = field(default_factory=dict)
+    unresolved: dict[str, list[tuple[str, int]]] = field(default_factory=dict)
+    stale_d1: list[str] = field(default_factory=list)
+
+
+def _drift(root: Path, files: dict, symlinks: dict, requirements: dict) -> _Drift:
+    """Run D1 to D4. Every file a rule finds goes through one place (`note_path`), as every #5000 reference goes through `_add_file`: a symlink is
+    the link path plus its real target (an edit to the target does not touch the link's path), and a link that leaves the repo, points at nothing
+    or loops is unresolved. D3 leaves out what GATE_INPUT_EXEMPTIONS exempts and what the #5000 domain already holds; the caller filters the rest
+    against GATE_INPUTS."""
+    out = _Drift()
 
     def note(path: str, rule: str, where: str) -> None:
-        places = found.setdefault(path, [])
+        places = out.found.setdefault(path, [])
         if (rule, where) not in places:
             places.append((rule, where))
 
+    def note_path(path: str, rule: str, where: str, place: tuple[str, int], skip_domain: bool = False) -> None:
+        real = _real_rel(root, path)
+        if real is None:
+            _Collector._add(out.unresolved, path, place)
+            return
+        for p in (path,) if real == path else (path, real):
+            if not (skip_domain and p in files):
+                note(p, rule, where)
+        if real != path:
+            out.links[path] = real
+
     all_files = _walk_repo(root)
-    for rel in all_files:  # D1
-        if rel.rsplit("/", 1)[-1] in _TEST_CONFIG_NAMES:
-            note(rel, "D1", "repo tree")
+    conftests: list[str] = []
+    live_conftests = {f for f in all_files if f.rsplit("/", 1)[-1] == _CONFTEST}
+    out.stale_d1 = sorted(k for k in GATE_INPUT_D1_EXEMPTIONS if k not in live_conftests)
+    for rel in all_files:  # D1: the four config names at the repo root only, a conftest.py at any depth unless it is exempted test data
+        name = rel.rsplit("/", 1)[-1]
+        if (name in _ROOT_CONFIG_NAMES and "/" not in rel) or (name == _CONFTEST and rel not in GATE_INPUT_D1_EXEMPTIONS):
+            note_path(rel, "D1", "repo tree", ("repo tree", 0))
+            if name == _CONFTEST:
+                conftests.append(rel)
     for rel, places in requirements.items():  # D2
         for wf, line in places:
-            note(rel, "D2", f"{wf}:{line}")
-    py_files = [f for f in all_files if f.endswith(".py") and not (root / f).is_symlink()]
-    matched: set[tuple[str, str]] = set()
-    # D3: a load-by-path domain script is a NON-TEST file the workflows' extraction references. A symlink's real file is scanned, so a script is
-    # not read twice. A literal that resolves to a file already in the #5000 domain (an extracted reference, so already required to be owned)
-    # passes: it is not a new input.
+            note_path(rel, "D2", f"{wf}:{line}", (wf, line))
+    code_files = [f for f in all_files if f.endswith((".py", ".sh"))]
+    # D3: a domain script is a NON-TEST file the workflows' extraction references. A symlink's real file is scanned, so a script is not read twice.
+    # A script that makes a load-by-path call has every `.py` literal in the file read. A script that makes a run call (subprocess, os.system,
+    # os.exec*) has only the `.py` / `.sh` literals inside that call's own arguments read: such a script also holds file-name lists that are
+    # not runs. A literal that resolves to a file already in the #5000 domain (an extracted reference, so already required to be owned) passes.
     for script in sorted(files):
         if not script.endswith(".py") or script in symlinks or _is_test_module(script) or script.startswith(_TEST_DIRS):
             continue
         tree = _parse(root / script)
-        if tree is None or not any(isinstance(n, ast.Call) and _call_name(n) in _LOAD_CALLS for n in ast.walk(tree)):
+        if tree is None:
             continue
-        for literal, line in _path_literals(tree):
-            target = _resolve_literal(root, script, literal, py_files)
+        loads, runs = _classify_calls(tree)
+        literals: dict[str, int] = {}
+        if loads:
+            literals.update(_path_literals(tree))
+        for call in runs:
+            for literal, line in _path_literals(call, _CODE_LITERAL_RE):
+                literals.setdefault(literal, line)
+        for literal, line in sorted(literals.items(), key=lambda kv: kv[1]):
+            target = _resolve_literal(root, script, literal, code_files)
             if target is None:
                 continue
-            matched.add((script, literal))
-            if target in files:
-                continue
-            if target not in GATE_INPUTS and (script, literal) not in GATE_INPUT_EXEMPTIONS:
-                note(target, "D3", f"{script}:{line}")
-    domain_tests = sorted(f for f in files if f.startswith(_TEST_DIRS) and _is_test_module(f) and f not in symlinks)  # D4
+            out.matched.add((script, literal))
+            if (script, literal) not in GATE_INPUT_EXEMPTIONS:
+                note_path(target, "D3", f"{script}:{line}", (script, line), skip_domain=True)
+    # D4: seeded with the domain test files and every conftest.py D1 found (a conftest loads for every test under it), then followed through
+    # helper imports inside the two test directories. A helper that is a link is the link path plus its real target.
+    domain_tests = sorted(f for f in files if f.startswith(_TEST_DIRS) and _is_test_module(f) and f not in symlinks)
     helpers: set[str] = set()
-    queue: list[str] = list(domain_tests)
+    queue: list[str] = list(dict.fromkeys(domain_tests + sorted(conftests)))
     while queue:
         importer = queue.pop(0)
         tree = _parse(root / importer)
@@ -987,11 +1169,11 @@ def _drift(root: Path, files: dict, symlinks: dict, requirements: dict) -> tuple
             target = _resolve_module(root, importer, level, dotted)
             if target is None or not _is_test_helper_path(target):
                 continue
-            note(target, "D4", f"{importer}:{line}")
+            note_path(target, "D4", f"{importer}:{line}", (importer, line))
             if target not in helpers:
                 helpers.add(target)
                 queue.append(target)
-    return found, matched
+    return out
 
 
 # --------------------------------------------------------------------------------------------------------------------------------------
@@ -1023,23 +1205,49 @@ def check(repo_root) -> Report:
     report.unlisted_directories = {d: places for d, places in sorted(dirs.items()) if d not in DIRECTORY_INVOCATIONS}
     report.stale_directories = sorted(d for d in DIRECTORY_INVOCATIONS if d not in dirs)
     # Gate inputs (#5007). A declared path must exist, and must be owned: an unowned one is reported in `uncovered` with the place
-    # (DECLARED_PLACE, 0), unless a workflow already references it and it was reported above.
+    # (DECLARED_PLACE, 0), unless a workflow already references it and it was reported above. A declared path that is a symlink is the link plus
+    # its real target: the target must be owned too (reported `(via <link>)`), and a link that leaves the repo, points at nothing or loops is
+    # unresolved.
     already = {u[0] for u in report.uncovered}
+
+    def unowned(path: str) -> bool:
+        rule = owning_rule(path, rules)
+        return rule is None or not rule[1]
+
     for path in sorted(GATE_INPUTS):
-        if not (root / path).is_file():
+        lp = root / path
+        if not lp.is_symlink() and not lp.is_file():
             report.stale_inputs.append(path)
             continue
-        rule = owning_rule(path, rules)
-        if (rule is None or not rule[1]) and path not in already:
+        real = _real_rel(root, path)
+        if real is None:
+            _Collector._add(report.unresolved, path, ("GATE_INPUTS", 0))
+            continue
+        if unowned(path) and path not in already:
             report.uncovered.append((path, DECLARED_PLACE, 0, f"/{path} {owners}"))
-    found, matched = _drift(root, files, symlinks, requirements)
-    report.undeclared_inputs = {p: places for p, places in sorted(found.items()) if p not in GATE_INPUTS}
-    report.stale_input_exemptions = sorted(k for k in GATE_INPUT_EXEMPTIONS if k not in matched)
+        if real != path:
+            report.symlinks[path] = real
+            if unowned(real) and not any(u[0] == real for u in report.uncovered):
+                report.uncovered.append((real, DECLARED_PLACE, 0, f"/{real} {owners}"))
+    drift = _drift(root, files, symlinks, requirements)
+    report.symlinks.update(drift.links)
+    for path, places in drift.unresolved.items():
+        for place in places:
+            _Collector._add(report.unresolved, path, place)
+    report.undeclared_inputs = {p: places for p, places in sorted(drift.found.items()) if p not in GATE_INPUTS}
+    report.stale_input_exemptions = sorted(k for k in GATE_INPUT_EXEMPTIONS if k not in drift.matched)
+    report.stale_d1_exemptions = drift.stale_d1
     return report
 
 
 def _places(places: list[tuple[str, int]]) -> str:
-    return ", ".join(f"{wf}:{line}" for wf, line in places)
+    return ", ".join(f"{wf}:{line}" if line else wf for wf, line in places)
+
+
+def _via(report: Report, path: str) -> str:
+    """` (via <link>, ...)` when `path` is the real target of a symlink the check followed, else the empty string."""
+    links = sorted(link for link, target in report.symlinks.items() if target == path)
+    return f" (via {', '.join(links)})" if links else ""
 
 
 def _print_report(report: Report) -> None:
@@ -1052,21 +1260,19 @@ def _print_report(report: Report) -> None:
         for path, wf, line, suggestion in report.uncovered:
             if wf == DECLARED_PLACE:
                 continue
-            links = sorted(link for link, target in report.symlinks.items() if target == path)
-            via = f" (via {', '.join(links)})" if links else ""
-            print(f"  {wf}:{line}  {path}{via}\n      {suggestion}")
+            print(f"  {wf}:{line}  {path}{_via(report, path)}\n      {suggestion}")
     declared_unowned = [u for u in report.uncovered if u[1] == DECLARED_PLACE]
     if declared_unowned:
         print(f"\nDECLARED GATE INPUTS NO CODEOWNERS RULE OWNS: {len(declared_unowned)} (#5007). Add the line to .github/CODEOWNERS. {_COST}")
         for path, _wf, _line, suggestion in declared_unowned:
-            print(f"  {path}\n      {suggestion}")
+            print(f"  {path}{_via(report, path)}\n      {suggestion}")
     if report.undeclared_inputs:
         print(
             f"\nUNDECLARED GATE INPUTS (#5007): {len(report.undeclared_inputs)} file(s) a gate depends on that GATE_INPUTS does not declare. To declare "
             "one, add it to GATE_INPUTS in tools/codeowners_coverage.py and add the line below it to .github/CODEOWNERS."
         )
         for path, places in report.undeclared_inputs.items():
-            print(f"  {path}")
+            print(f"  {path}{_via(report, path)}")
             for rule, where in places:
                 print(f"      found by {rule}: {_FOUND[rule].format(where=where)}")
             print(f"      {' '.join(_WHY[r] for r in sorted({r for r, _ in places}))} {_COST}")
@@ -1079,6 +1285,10 @@ def _print_report(report: Report) -> None:
         print("\nSTALE GATE INPUT EXEMPTIONS: no domain script that loads by path names these any more; remove them from GATE_INPUT_EXEMPTIONS:")
         for script, literal in report.stale_input_exemptions:
             print(f"  {script}  {literal}")
+    if report.stale_d1_exemptions:
+        print("\nSTALE D1 EXEMPTIONS: no conftest.py in the tree has these paths any more; remove them from GATE_INPUT_D1_EXEMPTIONS:")
+        for p in report.stale_d1_exemptions:
+            print(f"  {p}")
     if report.stale_exclusions:
         print("\nSTALE EXCLUSIONS: no workflow references these any more; remove them from EXCLUSIONS:")
         for p in report.stale_exclusions:
@@ -1117,6 +1327,7 @@ def main(argv: list[str] | None = None) -> int:
         or report.undeclared_inputs
         or report.stale_inputs
         or report.stale_input_exemptions
+        or report.stale_d1_exemptions
     )
     if failed:
         print("\ncodeowners_coverage: FAIL", file=sys.stderr)

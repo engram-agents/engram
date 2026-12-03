@@ -14,7 +14,7 @@ D4  test helpers: a non-test module under tests/ or src/forum/tests/ that a DOMA
 These are the contract cells, written before the implementation (commit 1: the tool carries the empty constants and the empty report fields,
 so every cell is red by assertion, never by ImportError).
 
-G1  The real tree, with the real constants: the check exits 0, GATE_INPUTS is exactly the 14 paths listed below, each exists, D1 to D4 find
+G1  The real tree, with the real constants: the check exits 0, GATE_INPUTS is exactly the 15 paths listed below, each exists, D1 to D4 find
     nothing undeclared.
 G2  A declared path that does not exist is reported stale and the check exits 1.
 G3  A declared path no CODEOWNERS rule owns is reported with its suggested line and the check exits 1; owning it makes it green.
@@ -62,7 +62,8 @@ _REAL = {
     "GATE_INPUT_D1_EXEMPTIONS": dict(getattr(cc, "GATE_INPUT_D1_EXEMPTIONS", {})),
 }
 
-# The 14 files, as a literal: the design owner's list. Adding a 15th is a decision, so it is a test edit.
+# The 15 files, as a literal: the design owner's 14, plus `tools/scan-leaks.py`, the 15th, which came from the round-2 symlink class fix (a link a domain
+# script loads by path is a gate input as well as its target). Adding another is a decision, so it is a test edit.
 EXPECTED_GATE_INPUTS = {
     "src/build/engine/home_path_class.py": "loaded-by-path",
     "src/engram/tools/policy_guard_list.py": "loaded-by-path",
@@ -78,6 +79,7 @@ EXPECTED_GATE_INPUTS = {
     "tests/_owner_store.py": "test-helper",
     "tests/cascade_playbox.py": "test-helper",
     "tests/data/truncating_writes_baseline_4380.txt": "baseline",
+    "tools/scan-leaks.py": "loaded-by-path",
 }
 
 
@@ -145,14 +147,14 @@ def _undeclared(report, rule: str | None = None) -> dict[str, list[tuple[str, st
 # ---------------------------------------------------------------------------------------------------------------------------------------
 # G1: the real tree.
 # ---------------------------------------------------------------------------------------------------------------------------------------
-def test_g1_real_tree_declares_the_14_files_and_every_rule_is_quiet(monkeypatch, capsys):
+def test_g1_real_tree_declares_the_15_files_and_every_rule_is_quiet(monkeypatch, capsys):
     """G1. Mutation: a rule that over-reports on the real tree, a 15th declared path, a missing one, or a wrong class turns this red."""
     monkeypatch.setattr(cc, "GATE_INPUTS", dict(_REAL["GATE_INPUTS"]))
     monkeypatch.setattr(cc, "GATE_INPUT_EXEMPTIONS", dict(_REAL["GATE_INPUT_EXEMPTIONS"]))
     monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", dict(_REAL["DIRECTORY_INVOCATIONS"]))
     monkeypatch.setattr(cc, "GATE_INPUT_D1_EXEMPTIONS", dict(_REAL["GATE_INPUT_D1_EXEMPTIONS"]), raising=False)
     assert set(cc.GATE_INPUTS) == set(EXPECTED_GATE_INPUTS), (
-        f"GATE_INPUTS differs from the 14 declared files: extra {sorted(set(cc.GATE_INPUTS) - set(EXPECTED_GATE_INPUTS))}, "
+        f"GATE_INPUTS differs from the 15 declared files: extra {sorted(set(cc.GATE_INPUTS) - set(EXPECTED_GATE_INPUTS))}, "
         f"missing {sorted(set(EXPECTED_GATE_INPUTS) - set(cc.GATE_INPUTS))}"
     )
     for path, (cls, reason) in cc.GATE_INPUTS.items():
@@ -201,6 +203,21 @@ def test_g1b_the_real_exemptions_are_exactly_these_and_each_one_is_live(monkeypa
         assert _exit(ROOT) == 1
     _real_constants(monkeypatch, {**_REAL["GATE_INPUT_EXEMPTIONS"], ("src/engram/tools/scan-leaks.py", "nope.py"): "extra"})
     assert cc.check(ROOT).stale_input_exemptions == [("src/engram/tools/scan-leaks.py", "nope.py")]
+    assert _exit(ROOT) == 1
+
+
+def test_g1c_the_real_scan_leaks_link_declaration_is_live(monkeypatch):
+    """G1c (round 2, the 15th declared input). `tools/scan-leaks.py` is a link to src/engram/tools/scan-leaks.py that name_leak_warn.py loads by
+    path; the target is already in the #5000 domain, the link path is not. Removing the declaration makes the real-tree check red with exactly
+    that link path undeclared, found by D3 through name_leak_warn.py, and the target recorded as its real file. Mutation: a rule that drops the
+    link path of a found link (target only) turns this red, as does D3 skipping a link whose target is in the domain."""
+    link, target = "tools/scan-leaks.py", "src/engram/tools/scan-leaks.py"
+    _real_constants(monkeypatch)
+    assert cc.check(ROOT).symlinks.get(link) == target
+    monkeypatch.setattr(cc, "GATE_INPUTS", {k: v for k, v in _REAL["GATE_INPUTS"].items() if k != link})
+    report = cc.check(ROOT)
+    assert list(report.undeclared_inputs) == [link], report.undeclared_inputs
+    assert report.undeclared_inputs[link][0][0] == "D3" and report.undeclared_inputs[link][0][1].startswith("tools/name_leak_warn.py:")
     assert _exit(ROOT) == 1
 
 
@@ -756,6 +773,7 @@ def test_s1_a_symlinked_test_helper_is_red_and_the_printed_remedy_for_the_link_a
     owned = _s1(tmp_path / "owned", rules=("/tools/", "/tests/", "/src/"))
     assert not cc.check(owned).uncovered and not cc.check(owned).undeclared_inputs
     assert _exit(owned) == 0
+    monkeypatch.setattr(cc, "GATE_INPUTS", {})
     regular = _repo(tmp_path / "regular", {"tests/test_dom.py": "import _link_helper\n", "tests/_link_helper.py": ""}, run_lines=_D4_RUN)
     assert list(cc.check(regular).undeclared_inputs) == ["tests/_link_helper.py"] and not cc.check(regular).symlinks
 
@@ -784,7 +802,12 @@ def test_s2_a_symlinked_conftest_is_found_with_its_target_and_a_declared_link_ne
 def test_s3_a_symlinked_requirements_file_is_found_with_its_target(tmp_path, monkeypatch):
     """Symlinks, D2: a `-r` file that is a link. Both are undeclared; declaring both is green. Control: a regular `-r` file is found alone.
     Mutation: the link followed to nothing, or the target not added, turns the first assertion red."""
-    root = _repo(tmp_path, {"vendor/real.txt": "flask\n"}, run_lines=("python3 tools/gate.py", "pip install -r requirements/link.txt"))
+    root = _repo(
+        tmp_path,
+        {"vendor/real.txt": "flask\n"},
+        run_lines=("python3 tools/gate.py", "pip install -r requirements/link.txt"),
+        codeowners_rules=("/tools/", "/requirements/", "/vendor/"),
+    )
     _link(root, "requirements/link.txt", "../vendor/real.txt")
     report = cc.check(root)
     assert sorted(_undeclared(report, "D2")) == ["requirements/link.txt", "vendor/real.txt"], report.undeclared_inputs
@@ -846,6 +869,23 @@ def test_s5_a_link_out_of_the_repo_or_to_nothing_is_unresolved(tmp_path, form, k
     assert "UNRESOLVED" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("kind", ["outside", "dangling"])
+def test_s5_a_declared_link_out_of_the_repo_or_to_nothing_is_unresolved(tmp_path, monkeypatch, kind, capsys):
+    """Symlinks, declared inputs: a DECLARED path that is a link out of the repo or to nothing is UNRESOLVED (not stale, not silently fine), exit
+    1. Mutation: the declared-path resolution skipped turns the dangling case red."""
+    root = tmp_path / "repo"
+    outside = tmp_path / "outside" / "real.txt"
+    outside.parent.mkdir(parents=True)
+    outside.write_text("")
+    _repo(root)
+    rel = "data/baseline.txt"  # a name no drift rule looks at, so only the declaration can report it
+    _link(root, rel, str(outside) if kind == "outside" else "nowhere_at_all.txt")
+    _declare(monkeypatch, rel, cls="baseline")
+    report = cc.check(root)
+    assert rel in report.unresolved and rel not in report.stale_inputs, (report.unresolved, report.stale_inputs)
+    assert _exit(root) == 1
+
+
 @pytest.mark.parametrize("form", ["D1", "D2", "D3", "D4"])
 def test_s5_control_a_regular_file_in_the_same_place_is_found_not_unresolved(tmp_path, form):
     """Symlinks, control for the S5 forms: the same input as a regular file is an undeclared input and nothing is unresolved."""
@@ -873,4 +913,5 @@ def test_s6_a_symlinked_directory_is_followed_once_and_a_loop_ends(tmp_path):
     (tmp_path / "out" / "elsewhere").mkdir()
     (tmp_path / "out" / "elsewhere" / "conftest.py").write_text("")
     _link(out, "ext", "../elsewhere")
-    assert list(_undeclared(cc.check(out), "D1")) == ["sub/conftest.py"]
+    report = cc.check(out)
+    assert list(_undeclared(report, "D1")) == ["sub/conftest.py"] and not report.unresolved, (report.undeclared_inputs, report.unresolved)
