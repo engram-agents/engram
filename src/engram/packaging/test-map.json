@@ -798,6 +798,14 @@
       "note": "engram-alpha#3049/#3050. test_enumerate_armed_monitors.py DOES statically import via `from tools.enumerate_armed_monitors import find_armed_monitor_task_ids`, but this was invisible to the layer-1 AST import graph scan (test_all_shipped_tools_are_covered failed on this path) -- root cause of the miss not fully diagnosed at write time; this layer-2 mapping unblocks CI honestly rather than papering over an unexplained gap."
     },
     {
+      "path_prefix_or_glob": "tools/enumerate_session_crons.py",
+      "test_globs": [
+        "tests/test_enumerate_session_crons.py",
+        "tests/test_sleep_keeps_morning_wake_4992.py"
+      ],
+      "note": "#4992. Same shape as enumerate_armed_monitors.py above: the test imports `tools.enumerate_session_crons` (a symlink into src/engram/tools/), which the layer-1 import graph does not reach, so test_all_shipped_tools_are_covered needs this layer-2 mapping. The sleep-skill test pins the Step 3.5/9.75 text that calls the tool."
+    },
+    {
       "path_prefix_or_glob": "tools/away_night_wake.py",
       "test_globs": [
         "tests/test_away_night_wake.py"
