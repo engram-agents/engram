@@ -37,7 +37,8 @@ extraction to "any path-shaped token on a run line": that would pull in echo str
   * a pytest flag whose value is an existing file or directory is read as a pytest argument (a false positive, not a miss).
 
 Followed since round 2: `python -m a.b` when `a` is a watched root (`a/b.py`, else `a/b/__main__.py`; neither exists -> UNRESOLVED), and a
-`$VAR` / `${VAR}` / `"$VAR"` first word followed by a path under a watched root.
+`$VAR` / `${VAR}` / `"$VAR"` first word followed by a path under a watched root. Since round 3 a `$VAR` interpreter's arguments are read as
+python reads them: `-m a.b` as above, `-W` / `-X` with their value, other flags skipped.
 
 Pattern semantics (the subset the cells test; NOT full CODEOWNERS fidelity):
 
@@ -472,9 +473,20 @@ class _Collector:
             return
 
     def _variable_interpreter(self, rest: list[tuple[str, int, bool]]) -> None:
-        """The first non-flag argument, when it is a path under a watched root, is run by the variable's interpreter: a file reference."""
-        for w, ln, _ in rest:
+        """Read as python reads its arguments: `-m a.b` is a module (see `_module`), `-W`/`-X` take a value, other flags are skipped. The first
+        remaining argument, when it is a path under a watched root, is run by the variable's interpreter: a file reference."""
+        i = 0
+        while i < len(rest):
+            w, ln, _ = rest[i]
+            if w == "-m":
+                if i + 1 < len(rest):
+                    self._module(rest[i + 1][0], rest[i + 1][1])
+                return
+            if w in ("-W", "-X"):
+                i += 2
+                continue
             if w.startswith("-"):
+                i += 1
                 continue
             if w.removeprefix("./").split("/", 1)[0] in WATCHED_ROOTS and "/" in w:
                 self.candidate(w, ln)

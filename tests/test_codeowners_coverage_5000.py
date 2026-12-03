@@ -751,6 +751,21 @@ def test_r2_a_variable_interpreter_followed_by_a_watched_path_is_a_file_referenc
     assert refs["tools/np_i.py"] == [("w.yml", _line_of(text, "np_i"))]
 
 
+def test_r3_a_variable_interpreter_reads_dash_m_and_flag_values_as_python_does(tmp_path):
+    """R3. A `$VAR` interpreter gets the python argument walk: `$PY -m tools.np_m` names `tools/np_m.py` (UNRESOLVED when absent), and
+    `$PY -W ignore tools/np_w.py` skips the flag's value to reach the path. Mutation: keep the round-2 first-non-flag-word rule -> red
+    (`-m` yields nothing, and `ignore` is taken as the path)."""
+    text = _workflow("$PY -m tools.np_m", "${PY} -W ignore tools/np_w.py", '"$PY" -X dev tools/np_x.py', "$PY -m tools.np_gone")
+    repo = _repo(tmp_path, {"w.yml": text})
+    for name in ("np_m", "np_w", "np_x"):
+        (repo / "tools" / f"{name}.py").touch()
+    report = cc.check(repo)
+    refs = cc.extract_references(repo / ".github" / "workflows")
+    assert set(refs) == {"tools/np_m.py", "tools/np_w.py", "tools/np_x.py"}, refs
+    assert refs["tools/np_m.py"] == [("w.yml", _line_of(text, "np_m"))]
+    assert set(report.unresolved) == {"tools/np_gone.py"}, report.unresolved
+
+
 def test_r2_a_quoted_run_key_is_a_run_block(tmp_path):
     """R2-6. `"run": |` and `'run': cmd` are run blocks, as `run:` is. Mutation: compare the raw key token -> red."""
     text = (
