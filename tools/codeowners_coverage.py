@@ -87,6 +87,12 @@ DIRECTORY_INVOCATIONS: dict[str, str] = {
     "tests/cascade_scenarios": "pr-checks.yml's cascade behaviour acceptance step runs every scenario module in this directory, so a new scenario is picked up without a workflow edit",
 }
 
+# Declared gate inputs (#5007): repo path -> (class, one-line reason). Stub for the red commit: the real map comes with the implementation.
+GATE_INPUTS: dict[str, tuple[str, str]] = {}
+
+# (script path, literal) -> one-line reason: a `.py` literal a load-calling domain script names but never loads (#5007, rule D3).
+GATE_INPUT_EXEMPTIONS: dict[tuple[str, str], str] = {}
+
 # The top-level directories the coverage domain draws from today. A path-shaped argument under one of these that is neither an existing file
 # nor a directory argument is UNRESOLVED (reported, exit 1). A path under any other root is outside the domain and is not reported.
 WATCHED_ROOTS: tuple[str, ...] = ("tools", "src", "tests", "deploy", ".github")
@@ -132,6 +138,9 @@ class Report:
     stale_directories: list[str] = field(default_factory=list)
     unresolved: dict[str, list[tuple[str, int]]] = field(default_factory=dict)
     symlinks: dict[str, str] = field(default_factory=dict)
+    undeclared_inputs: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    stale_inputs: list[str] = field(default_factory=list)
+    stale_input_exemptions: list[tuple[str, str]] = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------------------------------------------------------------------
