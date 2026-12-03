@@ -34,6 +34,7 @@ every cell, so a synthetic repo is not red because the REAL declarations read as
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import sys
 from pathlib import Path
@@ -58,6 +59,7 @@ _REAL = {
     "GATE_INPUTS": dict(cc.GATE_INPUTS),
     "GATE_INPUT_EXEMPTIONS": dict(cc.GATE_INPUT_EXEMPTIONS),
     "DIRECTORY_INVOCATIONS": dict(cc.DIRECTORY_INVOCATIONS),
+    "GATE_INPUT_D1_EXEMPTIONS": dict(getattr(cc, "GATE_INPUT_D1_EXEMPTIONS", {})),
 }
 
 # The 14 files, as a literal: the design owner's list. Adding a 15th is a decision, so it is a test edit.
@@ -84,6 +86,7 @@ def _blank_declarations(monkeypatch):
     monkeypatch.setattr(cc, "GATE_INPUTS", {})
     monkeypatch.setattr(cc, "GATE_INPUT_EXEMPTIONS", {})
     monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", {})
+    monkeypatch.setattr(cc, "GATE_INPUT_D1_EXEMPTIONS", {}, raising=False)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
@@ -147,6 +150,7 @@ def test_g1_real_tree_declares_the_14_files_and_every_rule_is_quiet(monkeypatch,
     monkeypatch.setattr(cc, "GATE_INPUTS", dict(_REAL["GATE_INPUTS"]))
     monkeypatch.setattr(cc, "GATE_INPUT_EXEMPTIONS", dict(_REAL["GATE_INPUT_EXEMPTIONS"]))
     monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", dict(_REAL["DIRECTORY_INVOCATIONS"]))
+    monkeypatch.setattr(cc, "GATE_INPUT_D1_EXEMPTIONS", dict(_REAL["GATE_INPUT_D1_EXEMPTIONS"]), raising=False)
     assert set(cc.GATE_INPUTS) == set(EXPECTED_GATE_INPUTS), (
         f"GATE_INPUTS differs from the 14 declared files: extra {sorted(set(cc.GATE_INPUTS) - set(EXPECTED_GATE_INPUTS))}, "
         f"missing {sorted(set(EXPECTED_GATE_INPUTS) - set(cc.GATE_INPUTS))}"
@@ -173,6 +177,7 @@ def _real_constants(monkeypatch, exemptions=None):
     monkeypatch.setattr(cc, "GATE_INPUTS", dict(_REAL["GATE_INPUTS"]))
     monkeypatch.setattr(cc, "GATE_INPUT_EXEMPTIONS", dict(_REAL["GATE_INPUT_EXEMPTIONS"] if exemptions is None else exemptions))
     monkeypatch.setattr(cc, "DIRECTORY_INVOCATIONS", dict(_REAL["DIRECTORY_INVOCATIONS"]))
+    monkeypatch.setattr(cc, "GATE_INPUT_D1_EXEMPTIONS", dict(_REAL["GATE_INPUT_D1_EXEMPTIONS"]), raising=False)
 
 
 _REAL_EXEMPTIONS = {
@@ -243,11 +248,41 @@ def test_d1_a_planted_conftest_is_undeclared_and_declaring_and_owning_it_is_gree
     assert cc.check(unowned).uncovered and _exit(unowned) == 1
 
 
-@pytest.mark.parametrize("name", ["conftest.py", "pytest.ini", "setup.cfg", "tox.ini", "pyproject.toml"])
-def test_d1_every_test_run_config_name_is_found_at_any_depth(tmp_path, name):
-    """D1. Mutation: a name dropped from the rule's list turns that case red."""
-    root = _repo(tmp_path, {f"a/b/{name}": "", f"{name}": ""})
-    assert sorted(_undeclared(cc.check(root), "D1")) == sorted([name, f"a/b/{name}"])
+@pytest.mark.parametrize("name", ["pytest.ini", "setup.cfg", "tox.ini", "pyproject.toml"])
+def test_d1_the_four_config_names_count_only_at_the_repo_root(tmp_path, name):
+    """D1 (round 2). pytest reads these four from its rootdir, the repo root; a nested one is test data, not configuration. Paired: the same
+    name at the root is red, and a nested conftest.py beside it is red. Mutation: the four names found at any depth turns the nested
+    assertion red; the root dropped from the rule turns the root assertion red."""
+    root = _repo(tmp_path, {f"tests/data/{name}": "", f"{name}": "", "tests/data/sample/conftest.py": ""})
+    assert sorted(_undeclared(cc.check(root), "D1")) == sorted([name, "tests/data/sample/conftest.py"])
+
+
+def test_d1_a_conftest_counts_at_any_depth(tmp_path):
+    """D1. pytest reads a conftest.py from every collected directory. Mutation: conftest.py limited to the root turns this red."""
+    root = _repo(tmp_path, {"conftest.py": "", "a/b/conftest.py": ""})
+    assert sorted(_undeclared(cc.check(root), "D1")) == ["a/b/conftest.py", "conftest.py"]
+
+
+def test_d1_an_exempted_fixture_conftest_is_green_and_an_unexempted_one_is_red(tmp_path, monkeypatch):
+    """D1 exemptions (round 2): GATE_INPUT_D1_EXEMPTIONS maps a path to a reason, for a conftest.py that is test data. Mutation: the dict ignored
+    turns the green side red; every conftest exempted turns the red side green."""
+    root = _repo(tmp_path, {"tests/data/fx/conftest.py": "", "sub/conftest.py": ""})
+    monkeypatch.setattr(cc, "GATE_INPUT_D1_EXEMPTIONS", {"tests/data/fx/conftest.py": "a fixture the conftest tests read"}, raising=False)
+    report = cc.check(root)
+    assert list(_undeclared(report, "D1")) == ["sub/conftest.py"], report.undeclared_inputs  # the exempted one is not found, the other is
+    monkeypatch.setattr(cc, "GATE_INPUT_D1_EXEMPTIONS", {}, raising=False)
+    assert sorted(_undeclared(cc.check(root), "D1")) == ["sub/conftest.py", "tests/data/fx/conftest.py"]
+
+
+def test_d1_a_stale_exemption_is_red(tmp_path, monkeypatch):
+    """D1 exemptions. An entry naming no conftest.py in the tree is stale and the check exits 1. Mutation: stale entries not reported turns this red."""
+    root = _repo(tmp_path, {"tests/data/fx/conftest.py": ""})
+    monkeypatch.setattr(cc, "GATE_INPUT_D1_EXEMPTIONS", {"tests/data/fx/conftest.py": "live"}, raising=False)
+    assert _exit(root) == 0  # control: the live entry is green
+    monkeypatch.setattr(cc, "GATE_INPUT_D1_EXEMPTIONS", {"tests/data/fx/conftest.py": "live", "tests/data/gone/conftest.py": "stale"}, raising=False)
+    report = cc.check(root)
+    assert getattr(report, "stale_d1_exemptions", None) == ["tests/data/gone/conftest.py"], getattr(report, "stale_d1_exemptions", None)
+    assert _exit(root) == 1
 
 
 def test_d1_skips_dot_directories(tmp_path):
@@ -517,3 +552,325 @@ def test_t1_the_failure_text_names_the_cost_and_the_way_to_argue_it(tmp_path, mo
     out2 = capsys.readouterr().out
     assert "lonely/data.txt" in out2 and "code-owner approval" in out2 and "#5007" in out2, out2
     assert f"/lonely/data.txt {OWNERS}" in out2, out2
+
+
+# =======================================================================================================================================
+# Round 2 (review of the first round on this PR).
+# =======================================================================================================================================
+def _link(root: Path, rel: str, target: str) -> None:
+    """A symlink at `rel` whose text is `target` (relative to the link's directory, or absolute)."""
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(target, root / rel)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# D2 restricted to pip installs.
+# ---------------------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("false_red", ["cp -r README.md /tmp/out", "[ -r CLAUDE.md ]", "sort -r LICENSE"])
+def test_d2_a_dash_r_of_a_non_pip_command_is_not_a_requirement(tmp_path, false_red):
+    """D2 (round 2), the false reds: `-r` of cp, test and sort names an existing repo file and must not turn the gate red. Paired with a real
+    pip line so the cell is not green by finding nothing. Mutation: -r read in every command turns this red."""
+    root = _repo(
+        tmp_path,
+        {"requirements/new.txt": "", "README.md": "", "CLAUDE.md": "", "LICENSE": ""},
+        run_lines=("python3 tools/gate.py", false_red, "pip install -r requirements/new.txt"),
+    )
+    assert list(cc.check(root).undeclared_inputs) == ["requirements/new.txt"]
+
+
+_PIP_COMMANDS = [
+    "pip install",
+    "pip3 install",
+    "python -m pip install",
+    "python3 -m pip install",
+    "uv pip install",
+    "sudo pip install",
+    "FOO=1 pip3 install",
+    "sudo env X=1 python3 -m pip install --quiet",
+    '"$VENV/bin/pip" install',
+]
+_REQ_FLAGS = ["-r {f}", "--requirement {f}", "--requirement={f}", "--no-cache-dir -r {f}"]
+
+
+@pytest.mark.parametrize("flag", _REQ_FLAGS)
+@pytest.mark.parametrize("pip", _PIP_COMMANDS)
+def test_d2_every_pip_install_form_with_every_flag_form_is_red_when_undeclared(tmp_path, pip, flag):
+    """D2 (round 2). Each pip install spelling, with each requirement flag spelling, finds an undeclared file. Mutation: a spelling dropped from the
+    pip detector turns that case red."""
+    root = _repo(tmp_path, {"requirements/new.txt": ""}, run_lines=("python3 tools/gate.py", f"{pip} {flag.format(f='requirements/new.txt')}"))
+    assert list(_undeclared(cc.check(root), "D2")) == ["requirements/new.txt"]
+
+
+def test_d2_a_pip_command_that_is_not_an_install_reads_no_requirement(tmp_path):
+    """D2 control. `pip download -r` is not an install. Mutation: any pip command read as an install turns this red."""
+    root = _repo(tmp_path, {"requirements/new.txt": ""}, run_lines=("python3 tools/gate.py", "pip download -r requirements/new.txt"))
+    assert not cc.check(root).undeclared_inputs
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# D4 seeded with conftest files.
+# ---------------------------------------------------------------------------------------------------------------------------------------
+def test_d4_a_helper_imported_only_by_a_conftest_is_red(tmp_path):
+    """D4 (round 2): a conftest loads for every test under it, so what it imports is a gate input. The helper is reached from `tests/conftest.py`
+    alone (no test file imports it). Paired with a helper only a non-domain test imports, which stays green. Mutation: D4 seeded with test files
+    alone turns the first assertion red."""
+    root = _repo(
+        tmp_path,
+        {
+            "tests/conftest.py": "import _cf_helper\n",
+            "tests/_cf_helper.py": "V = 1\n",
+            "tests/test_other.py": "import _only_other\n",
+            "tests/_only_other.py": "",
+        },
+    )
+    found = _undeclared(cc.check(root), "D4")
+    assert list(found) == ["tests/_cf_helper.py"], found
+    assert found["tests/_cf_helper.py"] == [("D4", "tests/conftest.py:1")]
+
+
+def test_d4_an_exempted_fixture_conftest_does_not_seed_the_walk(tmp_path, monkeypatch):
+    """D4. A conftest.py exempted from D1 as test data is not loaded as configuration, so its imports are not followed. Paired with a live
+    conftest, so the cell is not green by finding nothing. Mutation: exempted conftests seeding D4 turns this red."""
+    root = _repo(
+        tmp_path,
+        {"tests/data/fx/conftest.py": "import _fx_helper\n", "tests/_fx_helper.py": "", "tests/conftest.py": "import _live\n", "tests/_live.py": ""},
+    )
+    monkeypatch.setattr(cc, "GATE_INPUT_D1_EXEMPTIONS", {"tests/data/fx/conftest.py": "test data"}, raising=False)
+    assert list(_undeclared(cc.check(root), "D4")) == ["tests/_live.py"]
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# D3: aliased load calls, and sibling scripts run by subprocess.
+# ---------------------------------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "load",
+    [
+        'from importlib.util import spec_from_file_location as sfl\nsfl("m", "loaded_x.py")\n',
+        'import importlib.util as iu\niu.spec_from_file_location("m", "loaded_x.py")\n',
+        'from runpy import run_path as rp\nrp("loaded_x.py")\n',
+        'import runpy as r\nr.run_path("loaded_x.py")\n',
+        'from importlib.machinery import SourceFileLoader as L\nL("m", "loaded_x.py")\n',
+    ],
+)
+def test_d3_an_aliased_load_call_is_detected(tmp_path, load):
+    """D3 (round 2), aliases resolved from the file's own imports. Mutation: aliases not resolved turns the `as` cases red."""
+    root = _repo(tmp_path, {"tools/gate.py": load, "tools/loaded_x.py": ""})
+    assert list(_undeclared(cc.check(root), "D3")) == ["tools/loaded_x.py"]
+
+
+def test_d3_an_alias_of_something_that_is_not_a_load_call_is_green(tmp_path):
+    """D3 control: the alias resolves to its real name, so `join as sfl` is not a load call. Mutation: alias names matched by spelling alone turns
+    this red."""
+    root = _repo(
+        tmp_path,
+        {"tools/gate.py": 'from os.path import join as sfl\nsfl("a", "loaded_x.py")\n', "tools/loaded_x.py": ""},
+    )
+    assert not cc.check(root).undeclared_inputs
+
+
+_RUN_FORMS = [
+    'import subprocess, sys\nsubprocess.run([sys.executable, "loaded_x.py"])\n',
+    'import subprocess, sys\nfrom pathlib import Path\nhere = Path(__file__).parent\nsubprocess.run([sys.executable, str(here / "loaded_x.py")])\n',
+    'import subprocess\nsubprocess.call(["python3", "loaded_x.py"])\n',
+    'import subprocess\nsubprocess.check_call(["python3", "loaded_x.py"])\n',
+    'import subprocess\nsubprocess.check_output(["python3", "loaded_x.py"])\n',
+    'import subprocess\nsubprocess.Popen(["python3", "loaded_x.py"])\n',
+    'import subprocess as sp\nsp.run(["python3", "loaded_x.py"])\n',
+    'from subprocess import run\nrun(["python3", "loaded_x.py"])\n',
+    'from subprocess import check_output as co\nco(["python3", "loaded_x.py"])\n',
+    'import os\nos.system("loaded_x.py")\n',
+    'import os\nos.execv("/usr/bin/python3", ["python3", "loaded_x.py"])\n',
+    'import os\nos.execvp("python3", ["python3", "loaded_x.py"])\n',
+    'import subprocess\nsubprocess.run(["bash", "loaded_x.sh"])\n',
+]
+
+
+@pytest.mark.parametrize("run", _RUN_FORMS)
+def test_d3_a_sibling_script_run_by_subprocess_is_red(tmp_path, run):
+    """D3 (round 2): a domain script that RUNS another repo script is as dependent on it as one that loads it. Mutation: a run form left out of the
+    detector turns that case red."""
+    target = "tools/loaded_x.sh" if ".sh" in run else "tools/loaded_x.py"
+    root = _repo(tmp_path, {"tools/gate.py": run, target: ""})
+    found = _undeclared(cc.check(root), "D3")
+    assert list(found) == [target], found
+    assert found[target][0][1].startswith("tools/gate.py:")
+
+
+def test_d3_only_the_literals_inside_a_run_call_count(tmp_path):
+    """D3, two-sided. A script that runs git and holds a list of file names elsewhere is green: only a run call's own arguments are read (a load
+    call reads the whole file, a run call does not). The same literal moved into the call's arguments is red. Mutation: every literal of a file with
+    a run call read turns the first assertion red; run calls not read turns the second red."""
+    quiet = 'import subprocess\nSKIP = ("loaded_x.py",)\nsubprocess.run(["git", "status"])\nprint("loaded_x.py")\n'
+    root = _repo(tmp_path, {"tools/gate.py": quiet, "tools/loaded_x.py": ""})
+    assert not cc.check(root).undeclared_inputs
+    loud = 'import subprocess\nSKIP = ("other.py",)\nsubprocess.run(["python3", "loaded_x.py"])\n'
+    root2 = _repo(tmp_path / "loud", {"tools/gate.py": loud, "tools/loaded_x.py": ""})
+    assert list(_undeclared(cc.check(root2), "D3")) == ["tools/loaded_x.py"]
+
+
+def test_d3_a_run_literal_in_the_5000_domain_declared_or_exempted_is_green(tmp_path, monkeypatch):
+    """D3 run calls take the same three ways out as load calls: already in the #5000 domain, declared, or exempted. Mutation: any one way not
+    honoured for run calls turns that step red."""
+    run = 'import subprocess\nsubprocess.run(["python3", "loaded_x.py"])\n'
+    files = {"tools/gate.py": run, "tools/loaded_x.py": ""}
+    root = _repo(tmp_path, files)
+    assert _exit(root) == 1  # control
+    domain = _repo(tmp_path / "domain", files, run_lines=("python3 tools/gate.py", "python3 tools/loaded_x.py"))
+    assert not cc.check(domain).undeclared_inputs
+    monkeypatch.setattr(cc, "GATE_INPUT_EXEMPTIONS", {("tools/gate.py", "loaded_x.py"): "run only to print its help"})
+    assert _exit(root) == 0
+    monkeypatch.setattr(cc, "GATE_INPUT_EXEMPTIONS", {})
+    _declare(monkeypatch, "tools/loaded_x.py", cls="loaded-by-path")
+    assert _exit(root) == 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# Symlinks, as a class: the link path plus its real target.
+# ---------------------------------------------------------------------------------------------------------------------------------------
+def _s1(tmp_path: Path, rules=("/tools/", "/tests/")) -> Path:
+    """The parent's case: tests/_link_helper.py is a symlink to src/engram/_real_helper.py, and a domain test imports it. src/ is not owned."""
+    root = _repo(tmp_path, {"tests/test_dom.py": "import _link_helper\n", "src/engram/_real_helper.py": "V = 1\n"}, run_lines=_D4_RUN, codeowners_rules=rules)
+    _link(root, "tests/_link_helper.py", "../src/engram/_real_helper.py")
+    return root
+
+
+def test_s1_a_symlinked_test_helper_is_red_and_the_printed_remedy_for_the_link_alone_stays_red(tmp_path, monkeypatch, capsys):
+    """Symlinks, D4: the parent's exact case. The link path is a found helper and so is its real target, printed `(via <link>)`. Declaring the
+    link alone stays red, a declared target no rule owns stays red, and owning it is green. Control: a regular helper in the same place is red
+    for itself only. Mutation: a resolver that skips symlinked candidates turns the first assertion red (exit 0); the target not added turns the
+    second red; the target ownership not checked turns the fourth red."""
+    root = _s1(tmp_path)
+    report = cc.check(root)
+    assert sorted(_undeclared(report, "D4")) == ["src/engram/_real_helper.py", "tests/_link_helper.py"], report.undeclared_inputs
+    assert report.symlinks.get("tests/_link_helper.py") == "src/engram/_real_helper.py"
+    assert _exit(root) == 1
+    out = capsys.readouterr().out
+    assert "src/engram/_real_helper.py" in out and "(via tests/_link_helper.py)" in out, out
+    _declare(monkeypatch, "tests/_link_helper.py")  # the remedy for the link alone: declared, and /tests/ owns it
+    assert list(cc.check(root).undeclared_inputs) == ["src/engram/_real_helper.py"]
+    assert _exit(root) == 1
+    _declare(monkeypatch, "tests/_link_helper.py", "src/engram/_real_helper.py")  # declared, but no rule owns src/
+    report = cc.check(root)
+    assert not report.undeclared_inputs and [u[0] for u in report.uncovered] == ["src/engram/_real_helper.py"], report.uncovered
+    assert _exit(root) == 1
+    owned = _s1(tmp_path / "owned", rules=("/tools/", "/tests/", "/src/"))
+    assert not cc.check(owned).uncovered and not cc.check(owned).undeclared_inputs
+    assert _exit(owned) == 0
+    regular = _repo(tmp_path / "regular", {"tests/test_dom.py": "import _link_helper\n", "tests/_link_helper.py": ""}, run_lines=_D4_RUN)
+    assert list(cc.check(regular).undeclared_inputs) == ["tests/_link_helper.py"] and not cc.check(regular).symlinks
+
+
+def test_s2_a_symlinked_conftest_is_found_with_its_target_and_a_declared_link_needs_its_target_owned(tmp_path, monkeypatch, capsys):
+    """Symlinks, D1 and declared inputs. A conftest.py that is a link: the link and its target are both undeclared. A DECLARED link (a baseline
+    here, which no drift rule finds) whose target no rule owns is reported with the line to add, `(via <link>)`; owning the target is green.
+    Mutation: D1 not following the link turns the first assertion red; a declared link's target not checked turns the second red."""
+    root = _repo(tmp_path, {"vendor/real_conftest.py": ""})
+    _link(root, "sub/conftest.py", "../vendor/real_conftest.py")
+    assert sorted(_undeclared(cc.check(root), "D1")) == ["sub/conftest.py", "vendor/real_conftest.py"]
+    base = _repo(tmp_path / "base", {"vendor/real.txt": "x\n"}, codeowners_rules=("/tools/", "/data/"))
+    _link(base, "data/baseline.txt", "../vendor/real.txt")
+    _declare(monkeypatch, "data/baseline.txt", cls="baseline")
+    report = cc.check(base)
+    assert [u[0] for u in report.uncovered] == ["vendor/real.txt"], report.uncovered
+    assert _exit(base) == 1
+    assert "vendor/real.txt" in capsys.readouterr().out
+    owned = _repo(tmp_path / "owned", {"vendor/real.txt": "x\n"}, codeowners_rules=("/tools/", "/data/", "/vendor/"))
+    _link(owned, "data/baseline.txt", "../vendor/real.txt")
+    assert _exit(owned) == 0
+    plain = _repo(tmp_path / "plain", {"data/baseline.txt": "x\n"}, codeowners_rules=("/tools/", "/data/"))
+    assert _exit(plain) == 0  # control: a regular declared file, unchanged
+
+
+def test_s3_a_symlinked_requirements_file_is_found_with_its_target(tmp_path, monkeypatch):
+    """Symlinks, D2: a `-r` file that is a link. Both are undeclared; declaring both is green. Control: a regular `-r` file is found alone.
+    Mutation: the link followed to nothing, or the target not added, turns the first assertion red."""
+    root = _repo(tmp_path, {"vendor/real.txt": "flask\n"}, run_lines=("python3 tools/gate.py", "pip install -r requirements/link.txt"))
+    _link(root, "requirements/link.txt", "../vendor/real.txt")
+    report = cc.check(root)
+    assert sorted(_undeclared(report, "D2")) == ["requirements/link.txt", "vendor/real.txt"], report.undeclared_inputs
+    _declare(monkeypatch, "requirements/link.txt", "vendor/real.txt", cls="dependency-spec")
+    assert _exit(root) == 0
+    regular = _repo(tmp_path / "regular", {"requirements/link.txt": ""}, run_lines=("python3 tools/gate.py", "pip install -r requirements/link.txt"))
+    monkeypatch.setattr(cc, "GATE_INPUTS", {})
+    assert list(_undeclared(cc.check(regular), "D2")) == ["requirements/link.txt"] and not cc.check(regular).symlinks
+
+
+def test_s4_a_d3_literal_matching_only_a_link_name_resolves_through_the_link(tmp_path):
+    """Symlinks, D3: the suffix-match list holds links. `pkg/linked_x.py` matches the link `src/pkg/linked_x.py` alone (its target has another
+    name), so the link and its target are both found. Control: the same literal against a regular file finds that file alone. A link and its real
+    target that share a basename are one match, not two. Mutation: links left out of the suffix list turns the first assertion red; counting a
+    link and its target as two matches turns the third red."""
+    gate = 'import runpy\nrunpy.run_path("pkg/linked_x.py")\n'
+    root = _repo(tmp_path, {"tools/gate.py": gate, "real/target_y.py": ""})
+    _link(root, "src/pkg/linked_x.py", "../../real/target_y.py")
+    assert sorted(_undeclared(cc.check(root), "D3")) == ["real/target_y.py", "src/pkg/linked_x.py"]
+    regular = _repo(tmp_path / "regular", {"tools/gate.py": gate, "src/pkg/linked_x.py": ""})
+    assert list(_undeclared(cc.check(regular), "D3")) == ["src/pkg/linked_x.py"]
+    pair = _repo(tmp_path / "pair", {"tools/gate.py": gate, "other/pkg/linked_x.py": ""})
+    _link(pair, "src/pkg/linked_x.py", "../../other/pkg/linked_x.py")
+    assert sorted(_undeclared(cc.check(pair), "D3")) == ["other/pkg/linked_x.py"]  # the real file is the one match; no ambiguity
+
+
+def _unresolved_repo(tmp_path: Path, form: str, kind: str) -> tuple[Path, str]:
+    """A repo whose `form` input is a symlink that leaves the repo ('outside') or points at nothing ('dangling'). Returns (root, the link path)."""
+    root = tmp_path / "repo"
+    outside = tmp_path / "outside" / "real.py"
+    outside.parent.mkdir(parents=True)
+    outside.write_text("")
+    target = str(outside) if kind == "outside" else "nowhere_at_all.py"
+    if form == "D1":
+        _repo(root)
+        rel = "sub/conftest.py"
+    elif form == "D2":
+        _repo(root, run_lines=("python3 tools/gate.py", "pip install -r requirements/link.txt"))
+        rel = "requirements/link.txt"
+    elif form == "D3":
+        _repo(root, {"tools/gate.py": 'import runpy\nrunpy.run_path("tools/lk.py")\n'})
+        rel = "tools/lk.py"
+    else:
+        _repo(root, {"tests/test_dom.py": "import _lk\n"}, run_lines=_D4_RUN)
+        rel = "tests/_lk.py"
+    _link(root, rel, target)
+    return root, rel
+
+
+@pytest.mark.parametrize("kind", ["outside", "dangling"])
+@pytest.mark.parametrize("form", ["D1", "D2", "D3", "D4"])
+def test_s5_a_link_out_of_the_repo_or_to_nothing_is_unresolved(tmp_path, form, kind, capsys):
+    """Symlinks: out-of-repo and dangling links are UNRESOLVED, as #5000 does for references: reported, exit 1, never dropped. Mutation: such a
+    link skipped or accepted turns that case red."""
+    root, rel = _unresolved_repo(tmp_path, form, kind)
+    report = cc.check(root)
+    assert rel in report.unresolved, (report.unresolved, report.undeclared_inputs)
+    assert _exit(root) == 1
+    assert "UNRESOLVED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("form", ["D1", "D2", "D3", "D4"])
+def test_s5_control_a_regular_file_in_the_same_place_is_found_not_unresolved(tmp_path, form):
+    """Symlinks, control for the S5 forms: the same input as a regular file is an undeclared input and nothing is unresolved."""
+    root, rel = _unresolved_repo(tmp_path, form, "dangling")
+    (root / rel).unlink()
+    (root / rel).write_text("")
+    report = cc.check(root)
+    assert not report.unresolved and rel in report.undeclared_inputs, (report.unresolved, report.undeclared_inputs)
+
+
+def test_s6_a_symlinked_directory_is_followed_once_and_a_loop_ends(tmp_path):
+    """Symlinks, D1's walk follows a symlinked directory (the choice), with a guard against a loop and no entry into a directory outside the
+    repo. `tests/linked -> ../vendored` holds a conftest.py: the path through the link and the real one are both found. `a/loop -> ..` and a pair
+    that point at each other end. A link to a directory outside the repo is not entered. Mutation: the walk not following links turns the first
+    assertion red; no guard hangs the loop case; entering outside directories turns the last red."""
+    root = _repo(tmp_path, {"vendored/conftest.py": ""})
+    _link(root, "tests/linked", "../vendored")
+    assert sorted(_undeclared(cc.check(root), "D1")) == ["tests/linked/conftest.py", "vendored/conftest.py"]
+    loop = _repo(tmp_path / "loop", {"a/conftest.py": "", "b/x.txt": ""})
+    _link(loop, "a/loop", "..")
+    _link(loop, "a/to_b", "../b")
+    _link(loop, "b/to_a", "../a")
+    assert sorted(_undeclared(cc.check(loop), "D1")) == ["a/conftest.py", "b/to_a/conftest.py"]
+    out = _repo(tmp_path / "out" / "repo", {"sub/conftest.py": ""})
+    (tmp_path / "out" / "elsewhere").mkdir()
+    (tmp_path / "out" / "elsewhere" / "conftest.py").write_text("")
+    _link(out, "ext", "../elsewhere")
+    assert list(_undeclared(cc.check(out), "D1")) == ["sub/conftest.py"]
