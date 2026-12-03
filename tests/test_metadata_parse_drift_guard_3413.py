@@ -112,6 +112,9 @@ ALLOW_LIST = {
         (1, "RAW", "`parsed_metadata` is stored raw, never dict-accessed, and stripped from the output"),
     ("viz/data/graph.py", "_index_node"):
         (1, "S", "guarded: `isinstance(meta_obj, dict)` check right after the parse"),
+    ("tools/enumerate_session_crons.py", "_parse_kind"):
+        (1, "S", "not node metadata: the JSON of a cron prompt's `<loop-meta {...}>` line (#4992); "
+                 "guarded: ValueError catch and `isinstance(meta, dict)` check right after the parse"),
 }
 
 # The ratchet. Count of SITES carrying the "#3425" tag. LOWER this number
