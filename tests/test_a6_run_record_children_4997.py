@@ -30,7 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOL_PATH = REPO_ROOT / "tools" / "engramd_a6_latency.py"
 ADAPTER_PATH = REPO_ROOT / "src" / "engram" / "tools" / "metricgate_adapter.py"
 END = datetime.datetime(2026, 10, 31, 15, 30, 45, tzinfo=datetime.timezone.utc)
-CTX = dict(host="seat-a", build="0123456789abcdef0123456789abcdef01234567", load="0.31")
+CTX = dict(host="seat-a", build="build-under-test", load="0.31")
 SQLITE = "3.45.1"
 KW = dict(run_id="r1", ts="2026-10-31T15:00:00Z", stat=10.0, host="h", build="b", load="0.1")
 CHILDREN = {"hook_child": {"python": "3.12.4", "sqlite": "3.45.1"},
