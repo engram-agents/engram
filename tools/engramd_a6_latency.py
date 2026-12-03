@@ -2582,6 +2582,16 @@ def _session_start_header_lines(result: Dict) -> List[str]:
     return lines
 
 
+def _build_children_line(env: Dict) -> str:
+    """The session-start table's line naming the builds the two measured children ran on (the driver's own are on
+    the host line). `not recorded` when either child is absent from `env`; never raises."""
+    hc, oc = env.get("hook_child"), env.get("owner_child")
+    if not (isinstance(hc, dict) and isinstance(oc, dict)):
+        return "Build children: not recorded"
+    return (f"Build children: hook child Python {hc.get('python', '?')} | SQLite {hc.get('sqlite', '?')}; "
+            f"owner child Python {oc.get('python', '?')} | SQLite {oc.get('sqlite', '?')}")
+
+
 def format_table(result: Dict) -> str:
     env = result["env"]
     stop = result.get("hook") == "stop"
@@ -2590,6 +2600,7 @@ def format_table(result: Dict) -> str:
     surface = result.get("hook") == "surface"
     lines = [
         f"Host: {env['platform']} ({env['cpus']} CPUs) | Python {env['python']} | SQLite {env['sqlite']}",
+        *([_build_children_line(env)] if session_start else []),
         f"Store copy: {result['node_count']} nodes, {result['db_bytes']} bytes, "
         f"journal_mode={result.get('journal_mode', '?')}, "
         + (f"{result['answer_count']} current nodes" if stop
