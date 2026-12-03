@@ -212,6 +212,26 @@ def test_c2b_empty_loop_kind_cancels_nothing(tmp_path):
     assert [j["action"] for j in json.loads(r.stdout)["jobs"]] == ["keep"]
 
 
+def test_c2c_no_loop_kind_cancels_nothing_even_for_kindless_crons(tmp_path):
+    """The skill's path when the marker has no kind: `--loop-kind` is left out, and every unidentified cron
+    must stay, which is the failure #4992 records. One cron has no loop-meta line; the other carries the
+    loop-meta text only inside prose. Mutation (peer read on #5005): drop the `loop_kind is not None` guard ->
+    None == None -> both cancelled -> red."""
+    recs = (_create("a", "aaaaaaa1", prompt="<loop-wake>\nheartbeat, no meta line")
+            + _create("b", "bbbbbbb2", prompt='<loop-wake>\nsee <loop-meta {"kind":"heartbeat"}> in prose'))
+    out = _run(tmp_path, recs)
+    assert [(j["id"], j["kind"], j["action"]) for j in out["jobs"]] == [
+        ("aaaaaaa1", None, "keep"), ("bbbbbbb2", None, "keep")]
+
+
+def test_c2d_blank_loop_kind_through_the_function_cancels_nothing(tmp_path):
+    """The empty-kind guard holds for a direct call too, not only at the CLI (round-2 review note).
+    Mutation: drop the function-level normalisation -> the blank-kind cron is cancelled -> red."""
+    recs = _create("e", "aaaaaaa1", prompt='<loop-wake>\n<loop-meta {"kind":" "}>\nx')
+    out = _run(tmp_path, recs, loop_kind=" ")
+    assert [j["action"] for j in out["jobs"]] == ["keep"]
+
+
 def test_c6b_oneshot_never_expires(tmp_path):
     recs = _create(
         "a", "aaaaaaa1", ts="2026-01-01T00:00:00Z", recurring=False,

@@ -163,6 +163,10 @@ def enumerate_session_crons(
 
     Raises OSError / UnicodeDecodeError if the transcript cannot be read.
     """
+    # An empty or blank loop kind means none, here as at the CLI: it must not
+    # match a cron whose loop-meta kind is also blank.
+    if loop_kind is not None and not loop_kind.strip():
+        loop_kind = None
     if now is None:
         now_dt = datetime.now(timezone.utc)
     elif isinstance(now, datetime):
