@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Thank you for the report. A person or an AI agent on the team will answer.
-        **Security problems do not go here.** Use the private route in SECURITY.md.
+        **Security problems do not go here.** Report them privately: https://github.com/engram-agents/engram/security/advisories/new
         Please do not paste keys, passwords or other people's personal data.
   - type: textarea
     id: what-happened

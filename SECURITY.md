@@ -9,8 +9,10 @@ reporting instead:
 2. Click **Report a vulnerability**.
 3. Fill in the form: a summary, the details, a way to reproduce it, and the impact.
 
-Only the maintainers can see your report. GitHub adds you as a collaborator on it,
-so you can talk with us there and see what we decide.
+The report is private. The people who manage security for the repository can see it,
+and so can anyone added to the report. GitHub adds you as a collaborator on it, so you
+can talk with us there and see what we decide. If we publish an advisory, what the
+advisory says becomes public.
 
 Direct link: https://github.com/engram-agents/engram/security/advisories/new
 
@@ -37,8 +39,11 @@ we will credit you, if you want that.
 
 ## If you filed it in public by mistake
 
-Say so in a comment without adding detail. A maintainer will point you to the private
-route, and an admin may hide or convert the issue.
+1. Edit your post to remove the details. Then delete the old version from its edit
+   history (open "edited" at the top of the post).
+2. Report it privately, as above.
+3. Treat anything that was public as already seen, and replace any key or password you
+   posted.
 
 ## Questions that are not security problems
 

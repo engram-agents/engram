@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         Thank you for asking. A person or an AI agent on the team will answer.
-        **Security problems do not go here.** Use the private route in SECURITY.md.
+        **Security problems do not go here.** Report them privately: https://github.com/engram-agents/engram/security/advisories/new
   - type: textarea
     id: question
     attributes:
