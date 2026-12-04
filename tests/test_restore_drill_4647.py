@@ -1275,9 +1275,12 @@ def test_d14_a_sqlite_error_on_the_live_side_is_exit_2_without_a_traceback(home,
     # contain the word "scratch" (#5019). Both sides are resolved (macOS /var vs /private/var).
     scratch_dir = (tmp_path / "scratch").resolve()
 
+    seen = []
+
     def flaky(conn, table):
         files = [r[2] for r in conn.execute("PRAGMA database_list").fetchall() if r[2]]
         on_scratch = any(Path(f).resolve() == scratch_dir or scratch_dir in Path(f).resolve().parents for f in files)
+        seen.append((table == "edges", on_scratch))
         if table == "edges" and not on_scratch:
             raise sqlite3.DatabaseError("database disk image is malformed")
         return real(conn, table)
@@ -1286,6 +1289,8 @@ def test_d14_a_sqlite_error_on_the_live_side_is_exit_2_without_a_traceback(home,
     err = capsys.readouterr().err
     assert rc == 2
     assert "Traceback" not in err and "edges" in err and "malformed" in err
+    # The fake must tell the two sides apart, or it raises everywhere and proves nothing (#5019).
+    assert (True, True) in seen and (True, False) in seen
 
 
 # ---------------------------------------------------------------- D15 the child environment (R4)
