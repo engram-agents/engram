@@ -608,6 +608,19 @@ def test_display_key_broken_refuses_without_fallback(env, val):
     assert r.line is None
 
 
+@pytest.mark.parametrize("val", ["   ", None])
+def test_cli_refuses_broken_display_key_before_session(env, val):
+    # No session id is given (sid=None, none in the env), so a read that got as
+    # far as the session marker would refuse [session_marker] instead.
+    _set_config(env, primary_user="aperson", primary_user_display=val)
+    p = _cli(env, sid=None)
+    assert p.returncode == 2, (p.returncode, p.stdout, p.stderr)
+    assert p.stdout == ""
+    assert p.stderr.startswith("engram-sign refused [primary_user_display]: ")
+    assert str(env.data / "config.json") in p.stderr
+    assert "session_marker" not in p.stderr
+
+
 def test_display_key_valid_but_primary_user_missing_refuses(env):
     _set_config(env, primary_user=_DEL, primary_user_display="A. Person")
     r = _build(env)
