@@ -439,3 +439,88 @@ def test_o7_the_pragma_runs_with_the_request_deadline_armed_and_aborts_at_it(own
     assert result.reason == "deadline_exceeded", result
     monkeypatch.setattr(eo, "_arm_read_deadline", real)
     assert isinstance(_uv(owner), ec.Ok), "the expired handler must not outlive its request"
+
+
+# ------------------------------------------------------------------------------------------ P1, P2 (the typed call's own failures)
+
+@pytest.mark.parametrize("reason", ["down", "timeout", "busy", "path_too_long"])
+def test_p1_a_good_ping_then_an_unavailable_user_version_call_is_refused_never_printed(home, capsys, monkeypatch, reason):
+    _store_with_version(home)
+    set_flag(home)
+    OwnerScript(monkeypatch, {"ping": _ping_ok(), "user_version": _unavailable(reason)})
+    rc, out, err, opens = run(home, ["user-version"], capsys)
+    assert rc == 3 and out == "", (rc, out)
+    assert stderr_lines(err)[-1].startswith("store_read: refused (") and reason in err, err
+    assert opens == [], "never a direct open beside an owner that answered the ping"
+
+
+@pytest.mark.parametrize("reason", ["owner_stopping", "invalid_params", "substrate_displaced"])
+def test_p2_another_rejection_is_not_read_as_an_owner_that_predates_the_method(home, capsys, monkeypatch, reason):
+    _store_with_version(home)
+    set_flag(home)
+    OwnerScript(monkeypatch, {"ping": _ping_ok(),
+                              "user_version": lambda c: c.Rejected(reason=reason, detail="d", remedy="r")})
+    rc, out, err, opens = run(home, ["user-version"], capsys)
+    assert rc == 3 and out == "", (rc, out)
+    assert "predates" not in err and reason in err, err
+    assert opens == []
+
+
+# ------------------------------------------------------------------------------------------ R2 (progress handler reset)
+
+class _HandlerRecordingConnection:
+    """A proxy over a real sqlite3.Connection that records every `set_progress_handler` call (the C type's methods
+    cannot be monkeypatched) and delegates everything else. `raise_on_execute` makes `execute` fail."""
+
+    def __init__(self, conn, raise_on_execute=None):
+        self._real = conn
+        self._raise = raise_on_execute
+        self.handler_calls = []
+
+    def set_progress_handler(self, handler, n):
+        self.handler_calls.append((handler, n))
+        return self._real.set_progress_handler(handler, n)
+
+    def execute(self, *a, **kw):
+        if self._raise is not None:
+            raise self._raise
+        return self._real.execute(*a, **kw)
+
+    @property
+    def armed(self):
+        return self.handler_calls[-1][0] if self.handler_calls else None
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _proxy_gate(home, raise_on_execute=None):
+    db = _store(home)
+    conn = sqlite3.connect(str(db), check_same_thread=False)
+    proxy = _HandlerRecordingConnection(conn, raise_on_execute)
+    return conn, proxy, eo._ClientReadGate(proxy, home=home)
+
+
+def test_r2_run_user_version_leaves_no_progress_handler_armed_after_it_returns(home):
+    """`run_user_version` arms the request deadline and MUST clear it, or the next call inherits a deadline that
+    has already passed. After a normal return the last `set_progress_handler` call installed no handler."""
+    conn, proxy, gate = _proxy_gate(home)
+    try:
+        value = gate.run_user_version(deadline=time.monotonic() + 30.0)
+        assert type(value) is int and value != 0
+        assert proxy.handler_calls and proxy.handler_calls[0][0] is not None, "the read was never armed"
+        assert proxy.armed is None, "a progress handler is still armed after run_user_version returned"
+    finally:
+        conn.close()
+
+
+def test_r2_run_user_version_leaves_no_progress_handler_armed_after_it_raises(home):
+    """The raising path: the read fails (a SQLite error) and the handler is still cleared by the `finally`."""
+    conn, proxy, gate = _proxy_gate(home, raise_on_execute=sqlite3.OperationalError("database is locked"))
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            gate.run_user_version(deadline=time.monotonic() + 30.0)
+        assert proxy.handler_calls and proxy.handler_calls[0][0] is not None, "the read was never armed"
+        assert proxy.armed is None, "a progress handler is still armed after run_user_version raised"
+    finally:
+        conn.close()
