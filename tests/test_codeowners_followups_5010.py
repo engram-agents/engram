@@ -331,3 +331,95 @@ def test_r4_every_unknown_spelling_is_reported(tmp_path, monkeypatch, bad, capsy
     monkeypatch.setattr(cc, "GATE_INPUTS", {"tools/gate.py": (bad, "a reason")})
     assert _exit(root) == 1, repr(bad)
     assert "tools/gate.py" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------
+# Round 2 of the review of the route rule (R1): behaviours of the route-link loop no cell pinned.
+# ---------------------------------------------------------------------------------------------------------------------------------------
+def _append_rules(root: Path, *lines: str) -> None:
+    with open(root / ".github" / "CODEOWNERS", "a") as fh:
+        fh.write("".join(f"{ln}\n" for ln in lines))
+
+
+def test_r1_an_ownerless_codeowners_line_does_not_own_the_middle_link_of_a_chain(tmp_path, capsys):
+    """PIN (green before, green after). A CODEOWNERS line with no owners never owns a route link, exactly as for a referenced file. The middle link
+    is matched by a line that names no owner: it is UNCOVERED, not owned. Mutation: `if rule is None` in the route-link loop (the owner check
+    dropped) turns this red."""
+    root = _chain_ref_repo(tmp_path, (f"/{_A}", f"/{_C}"))
+    _append_rules(root, f"/{_B}")
+    report = cc.check(root)
+    assert _uncovered_paths(report) == [_B], report.uncovered
+    assert _exit(root) == 1
+    assert re.search(rf"^  w\.yml:9  {re.escape(_B)} \(via {re.escape(_A)}\)$", capsys.readouterr().out, re.M)
+
+
+def test_r1_an_ownerless_codeowners_line_does_not_own_a_directory_link_on_a_route(tmp_path, capsys):
+    """PIN. The same for a directory link: `/lnk` with no owners matches the link entry `lnk`, and a later `/lnk/ <owners>` owns only what is under
+    it (`lnk/x.py`), so the link is UNCOVERED. Mutation: `if rule is None` in the route-link loop turns this red."""
+    root = _dirlink_ref_repo(tmp_path, ("/src/",))
+    _append_rules(root, "/lnk", f"/lnk/ {OWNERS}")
+    report = cc.check(root)
+    assert _uncovered_paths(report) == ["lnk"], report.uncovered
+    assert _exit(root) == 1
+    assert re.search(r"^  w\.yml:9  lnk \(via lnk/x\.py\)$", capsys.readouterr().out, re.M)
+
+
+def test_r1_a_route_that_goes_out_of_the_repo_and_back_in_is_unresolved_never_clean(tmp_path, capsys):
+    """PIN (green before, green after). `_route` cannot return None for a path in `files` on most inputs: `_Collector._add_file` has already put
+    loops, dangling links and links that end outside the repo in UNRESOLVED. It CAN for one input: a link whose text goes up past the repo root
+    and comes back (`../../repo/tools/zz_real.py`). `_add_file` resolves it to a file inside the repo and accepts it; `_route` follows `..` one
+    component at a time and gives up at the root. The reference must then be UNRESOLVED (exit 1), never silently clean. Mutation: the two lines
+    that add the reference's places to `report.unresolved` in the `route is None` branch removed turns this red."""
+    root = _repo(tmp_path / "repo", {"tools/zz_real.py": "X = 1\n"}, run_lines=_REF_RUN, codeowners_rules=("/tools/",))
+    (root / _A).unlink()
+    _link(root, _A, "../../repo/tools/zz_real.py")
+    assert cc._route(root, _A) is None  # the precondition: _route gives up on this route
+    assert (root / _A).is_file()  # and the kernel follows it
+    report = cc.check(root)
+    assert _A in report.unresolved, (report.unresolved, report.uncovered)
+    assert _exit(root) == 1
+    out = capsys.readouterr().out
+    assert "UNRESOLVED" in out and _A in out.split("UNRESOLVED", 1)[1], out
+
+
+def _shared_link_repo(tmp_path: Path, run_lines: tuple[str, ...]) -> Path:
+    """Two references, `tools/zz_a.py` and `tools/zz_d.py`, each a link to the one middle link `tools/zz_m.py`, a link to the real file
+    `src/engram/tools/zz_c.py`. The references and the real file are owned; the shared middle link is not."""
+    root = _repo(tmp_path, {_C: "C = 1\n"}, run_lines=run_lines, codeowners_rules=(f"/{_A}", "/tools/zz_d.py", f"/{_C}"))
+    for ref in (_A, "tools/zz_d.py"):
+        (root / ref).unlink()
+    _link(root, "tools/zz_m.py", "../src/engram/tools/zz_c.py")
+    _link(root, _A, "zz_m.py")
+    _link(root, "tools/zz_d.py", "zz_m.py")
+    return root
+
+
+def test_r1_one_unowned_link_shared_by_two_references_is_listed_for_every_place(tmp_path, capsys):
+    """NEW. The #5000 rule for an unowned referenced file lists one row per place it is named. The same holds for a route link: two workflow
+    steps (lines 9 and 10) run two files whose routes share the unowned `tools/zz_m.py`, so the link has one row for each place, once each.
+    The printer writes the suggested line under every row (as it does for a referenced file named twice), so the line appears twice.
+    Mutation: the old skip (`any(u[0] == link for u in report.uncovered)`) lists the link for the first reference's place only."""
+    root = _shared_link_repo(tmp_path, ("python3 tools/zz_a.py", "python3 tools/zz_d.py"))
+    report = cc.check(root)
+    rows = [(u[0], u[1], u[2]) for u in report.uncovered]
+    assert sorted(rows) == [("tools/zz_m.py", "w.yml", 9), ("tools/zz_m.py", "w.yml", 10)], report.uncovered
+    assert _exit(root) == 1
+    out = capsys.readouterr().out
+    assert len(re.findall(r"^  w\.yml:(?:9|10)  tools/zz_m\.py \(via ", out, re.M)) == 2, out
+    assert out.count(f"/tools/zz_m.py {OWNERS}") == 2, out
+
+
+def test_r1_a_shared_link_reached_from_one_place_twice_is_listed_once(tmp_path):
+    """PIN (no-duplicate rows; green before, green after). One workflow line runs both references, so the shared link is reached twice from the same place (w.yml:9). It is
+    one row, not two. Mutation: the dedupe on (link, workflow, line) dropped turns this red."""
+    root = _shared_link_repo(tmp_path, ("python3 tools/zz_a.py && python3 tools/zz_d.py",))
+    rows = [(u[0], u[1], u[2]) for u in cc.check(root).uncovered]
+    assert rows == [("tools/zz_m.py", "w.yml", 9)], rows
+
+
+def test_r1_a_link_that_is_itself_a_reference_is_not_listed_twice(tmp_path):
+    """PIN. A link that is itself a reference is checked by the first loop and skipped by the route-link loop: a chain whose first link is a
+    reference and unowned appears once for that place. Mutation: the `link in files` skip dropped turns this red."""
+    root = _chain_ref_repo(tmp_path, (f"/{_B}", f"/{_C}"))  # the first link `tools/zz_a.py` is the reference, and unowned
+    rows = [(u[0], u[1], u[2]) for u in cc.check(root).uncovered]
+    assert rows == [(_A, "w.yml", 9)], rows
