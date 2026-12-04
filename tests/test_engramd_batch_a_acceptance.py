@@ -605,6 +605,12 @@ NOT_BATCHED_FLAGS = {
         "install-time diagnostic, not on any hook path; its ON output differs from OFF by design (it names "
         "the path taken and FAILs on an unhealthy owner); flips as its own one-flag step after #4118 lands"
     ),
+    "fts_integrity_reads_via_owner": (
+        "the health exam's FTS ranking-path check (#2652 row 44), default OFF; its ON route checks an owner "
+        "snapshot and prints a SKIP (not a result) when the owner is down or unclear, so ON and OFF output is not "
+        "equal by construction; its cells are tests/test_fts_integrity_tool_2652_row44.py; no table row until a "
+        "real-owner ON/OFF run exists for it"
+    ),
     "repair_embeddings_via_owner": (
         "a ROUTING flag for the embedding repair's publish write through the owner op publish_prepared_embeddings "
         "(default OFF); no tool row until part B ships the repair tool (#4651); the module "

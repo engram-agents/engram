@@ -555,7 +555,8 @@ def _existing_fts_columns(conn: sqlite3.Connection) -> list | None:
     return [row[1] for row in conn.execute("PRAGMA table_info(nodes_fts)").fetchall()]
 
 
-def check_fts_integrity(conn: sqlite3.Connection, probe_k: int | None = None) -> dict:
+def check_fts_integrity(conn: sqlite3.Connection, probe_k: int | None = None,
+                        time_limit_s: float | None = None) -> dict:
     """Probe ``nodes_fts`` for ranking-path corruption and report a distinct,
     structured result -- never a silent pass (engram-alpha#2678, forum #398).
 
@@ -684,6 +685,16 @@ def check_fts_integrity(conn: sqlite3.Connection, probe_k: int | None = None) ->
           back fully clean, since none were skipped (full sweep by default
           -- see ``probe_k`` above for when this is instead a sample).
 
+    ``time_limit_s`` (optional, default None = no limit, exactly the behaviour above): a wall-clock bound in
+    seconds on the sweep, for a caller that must not run unbounded against a large vocabulary (#2652 row 44).
+    It is checked before each term; once reached the sweep stops and the answer is
+      {"status": "partial", "reason": "time limit", "probed_terms": N, "total_terms": M}
+    with N < M terms examined, plus ``unprobed`` when a plain-match failure was already recorded. It is an
+    UNKNOWN, never "ok": the terms not reached were not checked. Confirmed damage found before the limit is
+    still reported as "mismatch" (the limit never downgrades a finding); that answer then also carries
+    ``reason`` / ``probed_terms`` / ``total_terms`` so the caller can see the sweep was cut short. A sweep that
+    finishes every term is "ok" or the existing statuses, whether or not a limit was given.
+
     Never raises: every SQL call is guarded, and unlike the special-command
     designs this replaced, none of these are write-shaped -- no implicit
     transaction is opened, so there is nothing to roll back and no reason
@@ -714,7 +725,12 @@ def check_fts_integrity(conn: sqlite3.Connection, probe_k: int | None = None) ->
 
         problems = []
         unprobed = []
+        deadline = None if time_limit_s is None else time.monotonic() + time_limit_s
+        examined = 0
         for term in terms:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            examined += 1
             # Double-quoted so FTS5 treats the term as a literal phrase, not
             # query syntax -- a vocab term could itself collide with an FTS5
             # operator (e.g. "or", "not") if passed unquoted.
@@ -770,18 +786,24 @@ def check_fts_integrity(conn: sqlite3.Connection, probe_k: int | None = None) ->
         # from "I could not look", and only a distinct status value keeps
         # that true even for a caller who checks status alone rather than
         # reading the whole dict.
+        cut_short = examined < len(terms)
         if problems:
             status = "mismatch"
-        elif unprobed:
+        elif unprobed or cut_short:
             status = "partial"
         else:
             status = "ok"
         result = {"status": status}
+        if cut_short:
+            result["reason"] = "time limit"
         if problems:
             result["problems"] = problems
         if unprobed:
             result["unprobed"] = unprobed
-        if status in ("ok", "partial"):
+        if cut_short:
+            result["probed_terms"] = examined
+            result["total_terms"] = len(terms)
+        elif status in ("ok", "partial"):
             result["probed_terms"] = len(terms)
         return result
     except sqlite3.Error as e:

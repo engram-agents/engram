@@ -248,17 +248,18 @@ says "ok", plain `MATCH` (no ranking) still works, and every other term ranks fi
 to every check this exam already runs, and stays silent until a real query happens to rank the one bad
 term (engram-alpha#2678, forum #398).
 
+Run the plugin's tool (stdlib only; it never writes the store, and runs the full-vocabulary sweep with a 30 s
+limit). It prints one route line on stderr and the answer dict on stdout:
+
 ```bash
-python3 -c "
-import sys, sqlite3, os
-from pathlib import Path
-sys.path.insert(0, sys.argv[1] + '/marketplace/plugins/engram')
-import engram_backup
-p = sys.argv[1] + '/knowledge.db'
-conn = sqlite3.connect(Path(p).absolute().as_uri() + '?mode=ro', uri=True)  # read-only -- this step reads a possibly-corrupt graph
-print(engram_backup.check_fts_integrity(conn))
-" "${ENGRAM_HOME:-$HOME/.engram}"
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/fts_integrity_check.py"; echo "exit $?"
 ```
+
+Which route it takes depends on the flag `engramd.fts_integrity_reads_via_owner` (default OFF). Flag OFF: one
+read-only (`mode=ro`) open of the store, as this step always did; it prints one note line, because that open
+can leave an empty `-wal` and a 32 KiB `-shm` beside a closed WAL store (measured on SQLite 3.49.1; "may", not
+"will"). They carry no data and need no cleanup. Flag ON: the engramd owner makes a snapshot into a private
+temp directory and the check runs on that, so the live store is not opened.
 
 **PASS:** `{'status': 'ok', 'probed_terms': N}` — every vocabulary term both plain-matched and ranked
 clean, with nothing left unclassified.
@@ -283,10 +284,20 @@ design hasn't been tested against. Kept distinct from FAIL deliberately: reporti
 damage would risk a false alarm on an untested tokenizer, the exact failure shape an earlier version of
 this design was rejected for.
 
+**PARTIAL (time limit):** `{'status': 'partial', 'reason': 'time limit', 'probed_terms': N, 'total_terms': M}`
+(exit 3) — the 30 s limit was reached. N of M terms were probed before the limit and none of them showed
+damage; the answer may also list `unprobed` terms that could not be probed, and the other M minus N were not
+checked. It is an unknown, not a pass: re-run when the seat is idle. (If damage was already found before the
+limit, the answer is `mismatch`, not this.)
+
+**SKIP:** a line `SKIP fts-integrity: ...` (exit 5) — the owner state was inconclusive, or the owner is down
+with the flag ON, so the store was not read. It is not a pass. Report it, with the reason the tool printed.
+
 **ADVISORY (not a FAIL on a real install):** `{'status': 'unavailable', 'reason': '...'}` — the probe
 itself couldn't run AT ALL (no `nodes_fts` or `nodes_fts_vocab` table, e.g. a fresh/minimal DB) — distinct
 from PARTIAL, where the probe ran and most terms were checked. Shouldn't happen against a normal live
-`knowledge.db`; if it does, note the reason and move on rather than treating it as a schema failure.
+`knowledge.db`; if it does, note the reason and move on rather than treating it as a schema failure. Exit 4 also covers an unexpected tool error (one
+`fts_integrity_check: <Class>: <message>` line on stderr): not confirmed damage, which is only exit 1.
 
 **Design note, so a future edit doesn't quietly reintroduce noise or blindness:** three designs were
 tried, in order, each falsified by the next real measurement against the one graph in the fleet that
