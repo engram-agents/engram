@@ -210,6 +210,7 @@ REFERENCES: dict[str, set[str]] = {
     "tools/codeowners_coverage.py": _PRC,
     "tests/test_codeowners_coverage_5000.py": _PRC,
     "tests/test_codeowners_gate_inputs_5007.py": _PRC,
+    "tests/test_codeowners_followups_5010.py": _PRC,
     # --- test files under tools/ and src/engram/tools/
     "tools/test_backup_claude_projects.py": _TESTS_PRC,
     "tools/test_backup_session_logs.py": _TESTS_PRC,

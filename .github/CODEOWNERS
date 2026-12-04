@@ -86,4 +86,5 @@
 /tests/conftest.py @kepler-somnium @borges-funes
 /tests/data/truncating_writes_baseline_4380.txt @kepler-somnium @borges-funes
 /tests/test_codeowners_gate_inputs_5007.py @kepler-somnium @borges-funes
+/tests/test_codeowners_followups_5010.py @kepler-somnium @borges-funes
 /tools/scan-leaks.py @kepler-somnium @borges-funes

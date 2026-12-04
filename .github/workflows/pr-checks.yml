@@ -1466,6 +1466,6 @@ jobs:
 
       - name: codeowners-gate — run the coverage check's own tests (#5000)
         if: (success() || failure()) && steps.setup-python-codeowners.outcome == 'success' && steps.install-pytest-codeowners.outcome == 'success'
-        # #5007: the declared gate-input cells run in the same step.
-        run: python3 -m pytest tests/test_codeowners_coverage_5000.py tests/test_codeowners_gate_inputs_5007.py -q
+        # #5007: the declared gate-input cells run in the same step; #5010: so do the follow-up cells.
+        run: python3 -m pytest tests/test_codeowners_coverage_5000.py tests/test_codeowners_gate_inputs_5007.py tests/test_codeowners_followups_5010.py -q
 
