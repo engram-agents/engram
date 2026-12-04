@@ -235,7 +235,8 @@ live owner it asks the owner for the same number through the typed `user_version
 
 **`exit 3` is not a pass; report it.** It means the owner refused, or its answer could not be used, and the owner's
 answer is printed on stderr (an owner that predates the method says to restart the owner). The tool never falls back
-to opening the store beside a live owner, so a refused read is a finding about the owner, not a version number. Exit 1
+to opening the store beside a live owner, so a refused read is a finding about the owner, not a version number. Exit 2
+(a usage error, or an ENGRAM home given as a relative path), exit 1
 (the store is not a usable store) and exit 4 (a healthy store a read-only open cannot read) are findings too; the
 cause is named on stderr.
 

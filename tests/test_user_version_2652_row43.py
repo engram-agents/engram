@@ -408,3 +408,34 @@ def test_d2_row_43_leaves_the_direct_count_the_ceiling_is_12_and_the_checker_pas
     assert "- **state:** owner 3 · direct 12 ·" in text
     done = subprocess.run([sys.executable, str(CHECKER)], capture_output=True, text=True, cwd=str(REPO), timeout=120)
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+# ------------------------------------------------------------------------------------------ O7 (deadline arming)
+
+@requires_linux_owner
+def test_o7_the_pragma_runs_with_the_request_deadline_armed_and_aborts_at_it(owner, monkeypatch):
+    """As chain's cell: the read arms the progress handler on the CLIENT-READ connection against the execution
+    deadline (request deadline minus the delivery reserve), and an already-expired deadline ends the read as the
+    shared tail maps it (deadline_exceeded). The handler must not outlive its request."""
+    armed = []
+    real = eo._arm_read_deadline
+
+    def spy(conn, deadline, *, n=eo.PROGRESS_HANDLER_INSTRUCTION_COUNT):
+        armed.append((conn is owner._client_read_conn, deadline))
+        return real(conn, deadline, n=n)
+
+    monkeypatch.setattr(eo, "_arm_read_deadline", spy)
+    before = time.monotonic()
+    assert isinstance(_uv(owner), ec.Ok)
+    assert armed and all(is_client for is_client, _ in armed), armed
+    assert before < armed[0][1] <= before + owner.request_deadline, (before, armed)
+
+    def expired(conn, deadline, *, n=eo.PROGRESS_HANDLER_INSTRUCTION_COUNT):
+        return real(conn, time.monotonic() - 1.0, n=1)
+
+    monkeypatch.setattr(eo, "_arm_read_deadline", expired)
+    result = _uv(owner)
+    assert isinstance(result, ec.Rejected), result
+    assert result.reason == "deadline_exceeded", result
+    monkeypatch.setattr(eo, "_arm_read_deadline", real)
+    assert isinstance(_uv(owner), ec.Ok), "the expired handler must not outlive its request"
