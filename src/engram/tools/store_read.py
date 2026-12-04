@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Three typed reads of the live store, for the agent documents that used to open knowledge.db themselves
-(#2652 unit 02: ledger rows 1 and 42) and for the scripted installer's step-6 node count (#2652 unit 04: row 81).
+"""Four typed reads of the live store, for the agent documents that used to open knowledge.db themselves
+(#2652 unit 02: ledger rows 1 and 42), for the scripted installer's step-6 node count (#2652 unit 04: row 81) and
+for the health exam's schema-version check (#2652 row 43).
 
     store_read.py ids --since <iso|""> [--db PATH]    the ids of the current, non-retracted observations
                                                       (observation_factual, observation_predictive) created at
@@ -10,9 +11,15 @@
     store_read.py node-count [--db PATH]              the number of rows in `nodes` (0 = an empty store, which the
                                                       installer re-seeds); NOT axiom-count, which reads 0 for a
                                                       store that has nodes but no axioms
+    store_read.py user-version [--db PATH]            the store's `PRAGMA user_version` (its schema version), one
+                                                      integer; the health exam's schema check
 
-There is no free SQL subcommand: exactly these three reads, each a literal statement registered as a read template
-(tools/engramd_read_scan.config.json roots them), so the engramd owner admits them byte for byte.
+There is no free SQL subcommand: exactly these four reads. The first three are each a literal statement registered
+as a read template (tools/engramd_read_scan.config.json roots them), so the engramd owner admits them byte for byte.
+user-version is the one read that goes through a typed owner method, `user_version`, and not a registered template
+(`PRAGMA user_version` is not a SELECT): flag ON and a live owner, it is ONE `user_version` call, never the `read`
+method. An owner that predates that method answers `unknown_operation`; that is refused (exit 3, "the owner predates
+user_version; restart the owner") and never falls back to a direct open beside a live owner.
 
 Which path a run takes (the install self-check's ruled shape, #4118), decided once and named on ONE stderr line:
 
@@ -145,8 +152,8 @@ def _decide(spec, db_path):
     return "refused", None, str(owner_read.failure(spec, client, result))
 
 
-# The three statements. Each is a literal at its execute call so the read-template scanner registers it
-# (tools/engramd_read_scan.config.json roots these three functions).
+# The three template statements. Each is a literal at its execute call so the read-template scanner registers it
+# (tools/engramd_read_scan.config.json roots these three functions). `read_user_version` below is NOT one of them.
 def read_ids(con, since):
     """The row-1 population: ids sorted ascending in Python. Both paths run the same statement."""
     rows = con.execute(
@@ -191,8 +198,34 @@ def read_node_count(con):
     return _one_integer(rows)
 
 
+def read_user_version(con):
+    """The row-43 schema version: one literal PRAGMA on the `mode=ro` open (the direct path only). Through the owner
+    this read is the typed `user_version` method (`_owner_user_version`), not a template, so this function is
+    deliberately not rooted in tools/engramd_read_scan.config.json."""
+    return _one_integer(con.execute("PRAGMA user_version").fetchall())
+
+
+def _owner_user_version(spec):
+    """ONE typed `user_version` owner call (flag ON, the ping answered). Returns the int; every other answer is a
+    StoreReadOwnerError (exit 3) and the store is never opened."""
+    try:
+        client = owner_read.import_runtime("engramd_client")
+        result = client.read("user_version", {}, timeout=spec.per_call, socket_path=client.socket_path_for_home(spec.home))
+    except (Exception, SystemExit) as exc:  # client.read does not raise by contract; belt
+        raise StoreReadOwnerError("the owner could not be asked for user_version (%s: %s)" % (type(exc).__name__, exc))
+    if isinstance(result, client.Ok):
+        answer = result.result
+        if (isinstance(answer, dict) and list(answer) == ["user_version"]
+                and isinstance(answer["user_version"], int) and not isinstance(answer["user_version"], bool)):
+            return answer["user_version"]
+        raise StoreReadOwnerError("the owner's user_version answer is malformed: %r" % (answer,))
+    if isinstance(result, client.Rejected) and result.reason == "unknown_operation":
+        raise StoreReadOwnerError("the owner predates user_version; restart the owner")
+    raise owner_read.failure(spec, client, result)
+
+
 def _parser():
-    p = argparse.ArgumentParser(prog="store_read.py", description="Three typed read-only reads of the ENGRAM store.")
+    p = argparse.ArgumentParser(prog="store_read.py", description="Four typed read-only reads of the ENGRAM store.")
     sub = p.add_subparsers(dest="cmd", required=True)
     ids = sub.add_parser("ids", help="ids of current non-retracted observations created at or after --since")
     ids.add_argument("--since", required=True, help='ISO timestamp; "" means the whole graph')
@@ -201,6 +234,9 @@ def _parser():
     cnt.add_argument("--db", default=None, help="store path (default: $ENGRAM_HOME/knowledge.db)")
     nodes = sub.add_parser("node-count", help="the number of rows in nodes (the installer's empty-store check)")
     nodes.add_argument("--db", default=None, help="store path (default: $ENGRAM_HOME/knowledge.db)")
+    uv = sub.add_parser("user-version", help="the store's schema version (PRAGMA user_version); the one read that "
+                                             "goes through a typed owner method, not a registered template")
+    uv.add_argument("--db", default=None, help="store path (default: $ENGRAM_HOME/knowledge.db)")
     return p
 
 
@@ -219,6 +255,11 @@ def main(argv=None) -> int:
         return REFUSED_EXIT
     con = None
     try:
+        if mode == "owner" and args.cmd == "user-version":
+            value = _owner_user_version(spec)  # the typed method: no reader, no template, no store open
+            _say("path=%s" % label)
+            print(value)
+            return 0
         if mode == "owner":
             con = owner_read.open_reader(spec, db_path, use_owner=True)
         else:
@@ -230,6 +271,8 @@ def main(argv=None) -> int:
                 print(one)
         elif args.cmd == "axiom-count":
             print(read_axiom_count(con))
+        elif args.cmd == "user-version":
+            print(read_user_version(con))
         else:
             print(read_node_count(con))
     except StoreReadOwnerError as exc:

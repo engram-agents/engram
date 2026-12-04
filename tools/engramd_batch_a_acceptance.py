@@ -221,6 +221,10 @@ TOOLS: List[Dict[str, Any]] = [
      "tool": ["tools/store_read.py"], "argv": ["axiom-count"]},
     {"flag": "store_read_reads_via_owner", "label": "store_read_reads_via_owner:node-count",
      "tool": ["tools/store_read.py"], "argv": ["node-count"]},
+    # user-version (#2652 row 43) is the fourth subcommand: flag ON it is one typed `user_version` owner call, not
+    # a registered template, and OFF it is a literal PRAGMA on the mode=ro open; the printed integer is compared.
+    {"flag": "store_read_reads_via_owner", "label": "store_read_reads_via_owner:user-version",
+     "tool": ["tools/store_read.py"], "argv": ["user-version"]},
 ]
 
 # Named normalisations. Each is named per tool in the table AND in the report, with why.

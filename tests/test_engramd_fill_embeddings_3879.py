@@ -341,7 +341,7 @@ def test_both_new_ops_are_in_the_table_classified_write_and_the_read_set_is_unch
     assert owner._method_kinds["finish_embedding_regen"] == "write"
     assert {m for m, k in owner._method_kinds.items() if k == "write"} == set(eo.WRITE_METHODS)
     assert {m for m, k in owner._method_kinds.items() if k == "read"} == {
-        "ping", "snapshot", "read", "df", "chain", "confidence_by_type", "cascade_unblock_get"}  # cascade_unblock_get: #4421
+        "ping", "snapshot", "read", "df", "chain", "confidence_by_type", "cascade_unblock_get", "user_version"}  # cascade_unblock_get: #4421; user_version: #2652 row 43
 
 
 @requires_linux_owner
