@@ -15,7 +15,9 @@ Which route a run takes (decided once, named on ONE stderr line `fts_integrity_c
   flag ON and the owner answers a ping
         -> path=owner-snapshot: the owner writes one quiesced snapshot into a fresh private (0700) temp
            directory made here, the check runs on that snapshot opened `mode=ro`, and the directory is removed
-           on EVERY exit. The live store is never opened on this route.
+           on every Python-level exit (a return or an exception). A signal that ends the process without
+           unwinding (SIGKILL, or SIGTERM with its default disposition) can leave that private directory and
+           its snapshot behind. The live store is never opened on this route.
   flag ON and the ping is Unavailable with reason `down`
         -> `SKIP fts-integrity: owner down; a direct read waits on the maintainer's owner-down slot`.
            (The design is a direct `mode=ro` read when the owner is down, but the slot is the maintainer's call;
