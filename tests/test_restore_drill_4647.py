@@ -1271,10 +1271,14 @@ def test_d14_shm_without_wal_is_refused_and_nothing_is_created(home, tmp_path):
 
 def test_d14_a_sqlite_error_on_the_live_side_is_exit_2_without_a_traceback(home, tmp_path, monkeypatch, capsys):
     real = rd._columns
+    # The scratch side is told by the resolved directory, never by a path substring: tmp_path itself may
+    # contain the word "scratch" (#5019). Both sides are resolved (macOS /var vs /private/var).
+    scratch_dir = (tmp_path / "scratch").resolve()
 
     def flaky(conn, table):
-        files = [r[2] for r in conn.execute("PRAGMA database_list").fetchall()]
-        if table == "edges" and not any("scratch" in f for f in files):
+        files = [r[2] for r in conn.execute("PRAGMA database_list").fetchall() if r[2]]
+        on_scratch = any(Path(f).resolve() == scratch_dir or scratch_dir in Path(f).resolve().parents for f in files)
+        if table == "edges" and not on_scratch:
             raise sqlite3.DatabaseError("database disk image is malformed")
         return real(conn, table)
     monkeypatch.setattr(rd, "_columns", flaky)
