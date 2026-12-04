@@ -246,6 +246,19 @@ def test_l1_a_reached_limit_is_partial_time_limit_never_ok(tmp_path, monkeypatch
     assert result["status"] != "ok"
 
 
+def test_l4_a_limit_reached_with_exactly_one_term_left_is_still_partial(tmp_path, monkeypatch):
+    """The last term: tick 0 sets the deadline, tick k is the check before term k, so a limit of total - 0.5
+    stops before the final term. One term never probed must not read as ok."""
+    _has_limit_param()
+    db = build_fts_store(tmp_path / "s.db")
+    con = sqlite3.connect(str(db))
+    total = con.execute("SELECT count(*) FROM nodes_fts_vocab").fetchone()[0]
+    _fake_clock(monkeypatch)
+    result = engram_backup.check_fts_integrity(con, time_limit_s=total - 0.5)
+    assert result["status"] == "partial" and result["reason"] == "time limit", result
+    assert result["probed_terms"] == total - 1 and result["total_terms"] == total, result
+
+
 def test_l2_unchanged_shapes_without_a_limit_and_with_a_limit_not_reached(tmp_path):
     _has_limit_param()
     db = build_fts_store(tmp_path / "s.db")
