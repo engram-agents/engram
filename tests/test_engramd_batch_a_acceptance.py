@@ -568,15 +568,15 @@ def test_cell16_the_only_flag_limits_the_run(script, tmp_path, live, tree, capsy
 # --- the shipped table -------------------------------------------------------------------------
 
 def test_cell17_the_shipped_table_names_the_batch_a_flags_and_each_resolves_in_the_dev_tree(script):
-    """The shipped table lists the fourteen Batch A flags in eighteen rows (anchoring_report and
-    quote_quality_survey share one flag, and store_read has four rows on one, so those are rows told apart by label), and every row resolves to
+    """The shipped table lists the fourteen Batch A flags in nineteen rows (anchoring_report and
+    quote_quality_survey share one flag, and store_read has five rows on one, so those are rows told apart by label), and every row resolves to
     a tool file in this checkout that carries its flag key, with every named normalisation defined. A table
     that drifted from the tree would SKIP silently (a SKIPPED is not a failure), so this is where drift turns
     red. cell17b is the reverse direction."""
     tree = REPO_ROOT / "src" / "engram"
     flags = [e["flag"] for e in script.TOOLS]
     labels = [script._label(e) for e in script.TOOLS]
-    assert len(flags) == 18 and len(set(flags)) == 14 and len(set(labels)) == 18
+    assert len(flags) == 19 and len(set(flags)) == 14 and len(set(labels)) == 19
     for e in script.TOOLS:
         path = script._resolve_tool(tree, e)
         assert path is not None, e["flag"]
@@ -721,7 +721,8 @@ def test_cell33_the_shipped_table_carries_four_store_read_rows_with_distinct_lab
     running a different subcommand, or rows collapsed into one."""
     rows = {script._label(e): e for e in _store_read_rows(script)}
     assert sorted(rows) == [f"{_STORE_READ_FLAG}:axiom-count", f"{_STORE_READ_FLAG}:ids",
-                            f"{_STORE_READ_FLAG}:ids-recent", f"{_STORE_READ_FLAG}:node-count"]
+                            f"{_STORE_READ_FLAG}:ids-recent", f"{_STORE_READ_FLAG}:node-count",
+                            f"{_STORE_READ_FLAG}:user-version"]
     for e in rows.values():
         assert e["tool"] == ["tools/store_read.py"]
     for label in ("ids", "ids-recent"):
@@ -729,6 +730,7 @@ def test_cell33_the_shipped_table_carries_four_store_read_rows_with_distinct_lab
         assert ids[0] == "ids" and ids[1] == "--since" and len(ids) == 3
     assert rows[f"{_STORE_READ_FLAG}:axiom-count"]["argv"] == ["axiom-count"]
     assert rows[f"{_STORE_READ_FLAG}:node-count"]["argv"] == ["node-count"]
+    assert rows[f"{_STORE_READ_FLAG}:user-version"]["argv"] == ["user-version"]
 
 
 def test_cell33b_every_store_read_subcommand_has_its_rows(script):
