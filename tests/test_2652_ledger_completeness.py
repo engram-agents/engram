@@ -1244,7 +1244,9 @@ def _real_checker():
 def test_i8_real_ledger_direct_count_is_13_and_equals_the_ceiling():
     # The decision on #4799 was ROUTE 1: the ceiling stayed 15. #2652 unit 04 then removed row 81 (the
     # installer's own count, now tools/store_read.py node-count), so direct and the ceiling are 14. Row 44 (the health
-    # exam's FTS check, now tools/fts_integrity_check.py behind a flag) then moved out of `direct`: 13.
+    # exam's FTS check, now tools/fts_integrity_check.py behind a flag) then moved out of `direct`: 13. Row 43 (the
+    # health exam's schema-version snippet, now `tools/store_read.py user-version`) then left the ledger with its
+    # connect line: 12. (The name keeps its stable test id.)
     # Population: the Section-2 rows whose state cell is exactly plain `direct`.
     mod = _real_checker()
     text = _real_ledger_text()
@@ -1253,8 +1255,8 @@ def test_i8_real_ledger_direct_count_is_13_and_equals_the_ceiling():
     plain_direct = [n for n, v in states if v == "direct"]
     ceiling, problem = mod.section1_ceiling(text)
     assert problem is None, problem
-    assert len(plain_direct) == 13, plain_direct
-    assert ceiling == 13
+    assert len(plain_direct) == 12, plain_direct
+    assert ceiling == 12
 
 
 def test_i9_real_row_87_is_direct_by_design_under_independent_check_and_ro():

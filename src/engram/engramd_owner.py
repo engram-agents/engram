@@ -1690,6 +1690,24 @@ class _ClientReadGate:
         finally:
             self._conn.set_progress_handler(None, 0)
 
+    def run_user_version(self, *, deadline: float) -> object:
+        """Entry point for the typed `user_version` method (#2652 row 43): ONE `PRAGMA user_version` on THIS
+        client-read connection with the request deadline armed. Returns the one cell of the one row, unchecked
+        (the caller refuses anything that is not an int).
+
+        Like `run_chain` it is NOT `execute_typed` and `_TYPED_STATEMENTS` is not widened: the statement is a
+        fixed literal here, the client sends no parameter, and the authorizer floor on this connection (the
+        read form of `PRAGMA user_version` is on `CLIENT_READ_PRAGMA_ALLOWLIST`; the write form stays denied)
+        still applies to what is prepared. SQLite errors propagate to the caller's mapping."""
+        _arm_read_deadline(self._conn, deadline)
+        try:
+            rows = self._conn.execute("PRAGMA user_version").fetchall()
+        finally:
+            self._conn.set_progress_handler(None, 0)
+        if len(rows) != 1 or len(rows[0]) != 1:
+            raise sqlite3.DataError("PRAGMA user_version did not answer one single-column row")
+        return rows[0][0]
+
     def _execute_admitted(self, sql: str, params: tuple, *, deadline: float) -> list:
         """The deadline-armed execute path, reached only for a statement the
         registry admitted. Reached from `EngramdOwner._handle_read()` (the
@@ -3491,6 +3509,8 @@ class EngramdOwner:
             "df": lambda params, deadline: self._handle_df(params, deadline),
             "chain": lambda params, deadline: self._handle_chain(params, deadline),
             "confidence_by_type": lambda params, deadline: self._handle_confidence_by_type(params, deadline),
+            # #2652 row 43: the health exam's schema-version check. Guarded like every method not in NO_STORE_METHODS.
+            "user_version": lambda params, deadline: self._handle_user_version(params, deadline),
             "use_reward": lambda params, deadline: self._handle_use_reward(params, deadline),
             "advance_moment_cursor": lambda params, deadline: self._handle_advance_moment_cursor(params, deadline),
             # #3879. `fill_embeddings` is in WIRE_REQUEST_ID_METHODS: `_dispatch` passes it the envelope's request_id.
@@ -3508,7 +3528,7 @@ class EngramdOwner:
         # `snapshot` is `read`: it copies the store out and never writes into it.
         self._method_kinds = {
             "ping": "read", "snapshot": "read", "read": "read", "df": "read", "chain": "read",
-            "confidence_by_type": "read", "use_reward": "write", "advance_moment_cursor": "write",
+            "confidence_by_type": "read", "user_version": "read", "use_reward": "write", "advance_moment_cursor": "write",
             "fill_embeddings": "write", "finish_embedding_regen": "write", PUBLISH_PREPARED_EMBEDDINGS: "write",
             "cascade_unblock_start": "write", "cascade_unblock_end": "write", "cascade_unblock_get": "read",
         }
@@ -6196,8 +6216,8 @@ class EngramdOwner:
                     "lockwait counter failed (%s: %s); reads are unaffected", type(exc).__name__, exc)
 
     def _run_client_read(self, deadline: float, run, family=LOCKWAIT_OTHER_FAMILY) -> "tuple[dict | None, object]":
-        """The lock / deadline / error tail shared by four methods:
-        `read`, `df`, `chain` and `confidence_by_type`.
+        """The lock / deadline / error tail shared by five methods:
+        `read`, `df`, `chain`, `confidence_by_type` and `user_version`.
         -> (failure_reply, outcome): `failure_reply` is a rejection dict (no time
         left, deadline abort, or a SQLite error) and `outcome` is then None;
         otherwise `failure_reply` is None and `outcome` is whatever
@@ -6410,6 +6430,51 @@ class EngramdOwner:
         if failure is not None:
             return failure
         return {"status": "ok", "result": outcome}
+
+    def _handle_user_version(self, params: dict, deadline: float) -> dict:
+        """The typed `user_version` method (#2652 row 43): the store's `PRAGMA user_version`, for the
+        health exam's schema-version check. Wire: params = {} (no key at all: any key is refused by name,
+        `invalid_params`); reply `ok` carries `result` = {"user_version": <int>}, exactly that one key.
+
+        Not a `ping` field (`ping` is the one NO_STORE_METHODS member, exempt from the displacement
+        self-check) and not a read template (`PRAGMA user_version` is not a SELECT): this method is
+        guarded by the displacement self-check in `_dispatch` like every method outside NO_STORE_METHODS.
+
+        Order (as `confidence_by_type`): (1) validate -- nothing is read for a refused request; (2) the
+        client-read gate must exist (`owner_stopping`); (3) the shared lock / deadline / error tail,
+        running ONE PRAGMA on the client-read connection (`_ClientReadGate.run_user_version`). A result
+        that is not an int (a bool is not an int here) is an error answer, never coerced."""
+        if not isinstance(params, dict) or params:
+            keys = sorted(map(str, params)) if isinstance(params, dict) else ["<params>"]
+            return _df_rejection(
+                "invalid_params",
+                "user_version takes no parameters; got: " + ", ".join(keys),
+                "send an empty params object",
+            )
+        gate = self._client_read_gate
+        if gate is None:
+            return {
+                "status": "rejected",
+                "reason": "owner_stopping",
+                "detail": "the owner is shutting down; its read path is closed",
+                "remedy": "retry once the owner has restarted",
+            }
+
+        def run(execution_deadline: float):
+            return gate.run_user_version(deadline=execution_deadline)
+
+        failure, outcome = self._run_client_read(deadline, run, family="user_version")
+        if failure is not None:
+            return failure
+        if isinstance(outcome, bool) or not isinstance(outcome, int):
+            logging.getLogger("engramd_owner").warning(
+                "user_version: the store answered a non-integer (%s); refusing, not coercing", type(outcome).__name__)
+            return _df_rejection(
+                "user_version_not_int",
+                f"PRAGMA user_version answered a {type(outcome).__name__}, not an integer",
+                "the store is damaged or the owner is defective; see the owner log",
+            )
+        return {"status": "ok", "result": {"user_version": outcome}}
 
     @staticmethod
     def _cbt_runtime_unavailable(exc: Exception) -> dict:

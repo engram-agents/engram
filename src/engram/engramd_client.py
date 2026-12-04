@@ -86,7 +86,8 @@ import engram_pidfile
 # "1.3" (U13, #3856): the owner gained its second WRITE, the typed `advance_moment_cursor` method -- again an
 # added method, so MINOR (an older owner answers it with Rejected(unknown_operation), which the caller must treat
 # as loud). It takes no request_id: the compare-and-set makes a replay harmless.
-CONTRACT_VERSION = "1.3"
+# "1.4" (#2652 row 43): the typed `user_version` read; the typed reads `df`, `chain` and `confidence_by_type` landed within 1.3 without a bump (drift, not a second rule).
+CONTRACT_VERSION = "1.4"
 # The `use_reward` write (#3822): the timeout a caller passes, and the slice of it reserved for the reply to
 # travel. The owner's total waiting budget (engramd_owner.OWNER_WRITE_LOCK_WAIT, 1.0 s) must stay strictly below
 # OWNER_WRITE_CLIENT_TIMEOUT - OWNER_WRITE_REPLY_RESERVE (1.5 s), so a `busy` refusal ARRIVES before the client

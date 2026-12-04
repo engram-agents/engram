@@ -222,16 +222,22 @@ currently different live formula surfaces.
 sections. Proceed to the manual schema check.
 
 ```bash
-# Check what schema version the DB is at (stored in the SQLite user_version pragma):
-python3 -c "
-import sqlite3, os, sys
-conn = sqlite3.connect(sys.argv[1] + '/knowledge.db')
-print('DB user_version (schema version):', conn.execute('PRAGMA user_version').fetchone()[0])
-" "${ENGRAM_HOME:-$HOME/.engram}"
+# Check what schema version the DB is at (stored in the SQLite user_version pragma), through the plugin's typed read.
+# It prints one integer on stdout and one `store_read: path=...` line on stderr:
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/store_read.py" user-version; echo "exit $?"
 # Check what version the installed code expects (look for the migration sentinel):
 grep -n "user_version <\|PRAGMA user_version =" \
     "${ENGRAM_HOME:-$HOME/.engram}"/marketplace/plugins/engram/engram_core.py | head -5
 ```
+
+With `engramd.store_read_reads_via_owner` OFF (the default) the tool opens the store read-only; with it ON and a
+live owner it asks the owner for the same number through the typed `user_version` method.
+
+**`exit 3` is not a pass; report it.** It means the owner refused, or its answer could not be used, and the owner's
+answer is printed on stderr (an owner that predates the method says to restart the owner). The tool never falls back
+to opening the store beside a live owner, so a refused read is a finding about the owner, not a version number. Exit 1
+(the store is not a usable store) and exit 4 (a healthy store a read-only open cannot read) are findings too; the
+cause is named on stderr.
 
 If the DB user_version doesn't match the code's constant, a migration is needed — contact Lei. Schema
 migrations touch the graph and require deliberate action.

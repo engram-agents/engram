@@ -596,19 +596,17 @@ def _ledger_row(n):
 
 
 def test_d2_ledger_row_44_is_behind_flag_row_43_stays_direct_and_the_ceiling_is_13():
+    # The name is kept for a stable test id. Row 43 (the schema-version snippet) left the ledger with its connect
+    # line in #2652 row 43's PR, which also took the direct ceiling from 13 to 12; row 44's own cells are unchanged.
     r44 = _ledger_row(44)
     cells = [c.strip() for c in r44.strip().strip("|").split("|")]
     assert "behind-flag" in cells and "direct" not in cells, cells
     assert FLAG_KEY in r44 and "fts_integrity_check.py" in r44
     assert "may" in r44 and "-wal" in r44 and "-shm" in r44 and "0-byte" in r44
     assert "`selftest --smoke` runs the pytest suite on fixtures; not audited for live-store opens by this unit" in r44
-    r43 = _ledger_row(43)
-    cells43 = [c.strip() for c in r43.strip().strip("|").split("|")]
-    assert "direct" in cells43, cells43
-    assert ("the owner route waits on a design ruling: the allowlisted PRAGMA is not a registered template"
-            in r43)
     text = LEDGER.read_text()
-    assert re.search(r"^- \*\*direct ceiling:\*\* 13\b", text, re.M), "direct ceiling must read 13"
+    assert not re.search(r"^\| 43 \|", text, re.M), "row 43 has no connect line left"
+    assert re.search(r"^- \*\*direct ceiling:\*\* 12\b", text, re.M), "direct ceiling must read 12"
 
 
 def test_d2_the_ledger_checker_passes():
