@@ -467,8 +467,6 @@ def test_f5_no_route_copies_the_store_file_or_opens_it_as_a_file(home, capsys, m
         "the tool never calls shutil copy*"
 
 
-# ----------------------------------------------------------------------------------------------- D1, D2
-
 # ----------------------------------------------------------------------------------------------- X: exit codes
 
 def _direct_conn(factory_args):
@@ -563,6 +561,17 @@ def test_x4_an_import_error_in_the_check_on_the_direct_route_exits_4(home, capsy
     rc, out, err = run(home, [], capsys, patch=lambda mod: setattr(mod, "_check", _raise(ImportError("no module"))))
     assert rc == 4 and "fts_integrity_check: ImportError: no module" in err, (rc, err)
 
+
+@pytest.mark.parametrize("answer", [{"status": "weird"}, None, "ok", {"no_status": 1}])
+def test_x5_an_unknown_status_or_a_non_dict_answer_exits_4_never_1(home, capsys, monkeypatch, answer):
+    build_fts_store(home / "knowledge.db")
+    patch = lambda mod: monkeypatch.setattr(engram_backup, "check_fts_integrity", lambda *a, **k: answer)  # noqa: E731
+    rc, out, err = run(home, [], capsys, patch=patch)
+    assert rc == 4, (answer, rc, out, err)
+    assert rc != 1
+
+
+# ----------------------------------------------------------------------------------------------- D1, D2
 
 def test_d1_skill_step_55_runs_the_tool_and_names_the_two_new_verdicts():
     text = SKILL.read_text()
