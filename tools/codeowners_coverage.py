@@ -23,6 +23,11 @@ What is in the domain, and what is not (the design owner's rulings on #5000).
     the domain with the same workflow and line: the link (retargeting it changes what runs) and the real target. An uncovered target is
     printed `<target> (via <link>)` with its own suggested line; Report.symlinks maps link -> target. A link that leaves the repository root,
     points at nothing or loops is UNRESOLVED. One method does this (`_Collector._add_file`), so every invocation form goes through it.
+  * THE ROUTE RULE (#5010): every link on the way to a referenced file is owned too, as it is for a gate input: each intermediate of a chain
+    `a -> b -> c` and each symlinked directory component, not only the first link and the final target. The route is followed by `_route`, the
+    same machinery D1 to D4 use. A reference's route links are OWNED, not declared (a reference is owned, as before). An unowned link is
+    reported under UNCOVERED with the reference's workflow and line, `(via ...)` and its suggested line; for a directory link the line is
+    `/link` with no trailing slash (see the symlink notes under the gate-input rules).
   * OUT of the extraction, by ruling: files a gate reads but does not run, and files a listed script runs or imports (these are the gate
     inputs of #5007, handled apart; see below), paths in a second repo's checkout (`team-practice/...`), and scratch paths
     (`$RUNNER_TEMP/...`, `/tmp/...`, `${RUN_DIR}/...`: anything with a `$` or a leading `/`).
@@ -108,8 +113,6 @@ Known limits of the gate-input rules (a form not on this list is not thereby fol
   * helpers imported only by non-domain tests are out of scope by design (a conftest.py no workflow names IS a D4 seed);
   * test files reached only through a directory invocation (`pytest tests/`) are not domain test files, so their helpers are not followed;
   * a symlinked directory whose real path is outside the repo is not entered by D1's walk, and a file inside it is not found;
-  * the links on a #5000 reference's route (a workflow-named file reached through a chain or a directory link) are not required to be owned;
-    only a gate input's route is (D1 to D4, and a declared path);
   * past the alias cap, the paths beyond it are not listed (the directory is reported UNRESOLVED instead), so a conftest.py only under one of
     them is not found until the links are cut back.
 
@@ -156,10 +159,14 @@ DIRECTORY_INVOCATIONS: dict[str, str] = {
     "tests/cascade_scenarios": "pr-checks.yml's cascade behaviour acceptance step runs every scenario module in this directory, so a new scenario is picked up without a workflow edit",
 }
 
+# The known GATE_INPUTS classes (#5010). A class outside this set is a typo or an undecided one; the check reports it and fails.
+GATE_INPUT_CLASSES: tuple[str, ...] = ("loaded-by-path", "test-run-config", "dependency-spec", "test-helper", "baseline")
+
 # Declared gate inputs (#5007): repo path -> (class, one-line reason). A gate input is a file a gate READS or LOADS but the workflows do not
 # run, so the #5000 extraction cannot see it. Declaring one makes it owned (every later change needs a code-owner approval); the file must
 # exist (else STALE, exit 1) and must be owned in CODEOWNERS (else reported with the line to add, exit 1). The drift rules D1 to D4 below find
-# an undeclared one. Classes: loaded-by-path, test-run-config, dependency-spec, test-helper, baseline.
+# an undeclared one. Classes: loaded-by-path, test-run-config, dependency-spec, test-helper, baseline (GATE_INPUT_CLASSES; any other string is
+# reported and fails the check, #5010).
 GATE_INPUTS: dict[str, tuple[str, str]] = {
     "src/build/engine/home_path_class.py": (
         "loaded-by-path",
@@ -285,6 +292,7 @@ class Report:
     undeclared_inputs     path -> [(rule, where)]: a file D1 to D4 found that GATE_INPUTS does not declare. A found link and its real target are
                           both here (the target with the link's rule and place).
     stale_d1_exemptions   GATE_INPUT_D1_EXEMPTIONS keys that name no conftest.py in the tree.
+    bad_input_classes     (path, class) for every GATE_INPUTS entry whose class is not in GATE_INPUT_CLASSES (#5010).
     """
 
     uncovered: list[tuple[str, str, int, str]] = field(default_factory=list)
@@ -299,6 +307,7 @@ class Report:
     stale_inputs: list[str] = field(default_factory=list)
     stale_input_exemptions: list[tuple[str, str]] = field(default_factory=list)
     stale_d1_exemptions: list[str] = field(default_factory=list)
+    bad_input_classes: list[tuple[str, str]] = field(default_factory=list)
     suggested_owners: str = ""
 
 
@@ -1325,6 +1334,33 @@ def check(repo_root) -> Report:
             continue
         for wf, line in files[path]:
             report.uncovered.append((path, wf, line, f"/{path} {owners}"))
+    # The route rule (#5010): every link on the way to a referenced file is owned too, as it is for a gate input. A reference's route links are
+    # owned, not declared. The route machinery is `_route`, the same one D1 to D4 and the declared inputs use; the links are reported with the
+    # reference's own places, and `report.routes` carries them so the report prints `(via ...)`. A link shared by several references is listed
+    # for the places of every one of them, like an unowned referenced file named in several places: one row per (link, workflow, line), once.
+    listed = {(u[0], u[1], u[2]) for u in report.uncovered}
+    for path in sorted(files):
+        route = _route(root, path)
+        if route is None:
+            # `_route` and `_Collector._add_file` follow a link differently, so a reference `_add_file` accepted can still have no route. The
+            # known input: a link whose text goes up past the repo root and comes back in (`../../<repo>/x.py`); `_add_file` resolves it to a
+            # file inside the repo, `_route` gives up at the root. Loops, dangling links and links ending outside the repo are caught earlier,
+            # in `_add_file`. The reference is UNRESOLVED, never silently clean.
+            for place in files[path]:
+                _Collector._add(report.unresolved, path, place)
+            continue
+        links, real, _kind = route
+        if links:
+            report.routes[path] = list(dict.fromkeys([*links, real]))
+        for link in links:
+            if link in files:
+                continue  # already a reference: the first loop checked it
+            rule = owning_rule(link, rules)
+            if rule is None or not rule[1]:
+                for wf, line in files[path]:
+                    if (link, wf, line) not in listed:
+                        listed.add((link, wf, line))
+                        report.uncovered.append((link, wf, line, f"/{link} {owners}"))
     report.stale_exclusions = sorted(p for p in EXCLUSIONS if p not in files)
     report.unlisted_directories = {d: places for d, places in sorted(dirs.items()) if d not in DIRECTORY_INVOCATIONS}
     report.stale_directories = sorted(d for d in DIRECTORY_INVOCATIONS if d not in dirs)
@@ -1338,6 +1374,9 @@ def check(repo_root) -> Report:
         rule = owning_rule(path, rules)
         return rule is None or not rule[1]
 
+    for path, (cls, _reason) in sorted(GATE_INPUTS.items()):
+        if cls not in GATE_INPUT_CLASSES:
+            report.bad_input_classes.append((path, cls))
     for path in sorted(GATE_INPUTS):
         lp = root / path
         if not lp.is_symlink() and not lp.is_file():
@@ -1396,7 +1435,11 @@ def _print_report(report: Report) -> None:
         for path, wf, line, suggestion in report.uncovered:
             if wf == DECLARED_PLACE:
                 continue
-            print(f"  {wf}:{line}  {path}{_via(report, path)}\n      {suggestion}")
+            via = _via(report, path)
+            if not via:  # a directory link is the first link on its route: name the reference it is reached through
+                reached = sorted(key for key, chain in report.routes.items() if chain and chain[0] == path and key != path)
+                via = f" (via {', '.join(reached)})" if reached else ""
+            print(f"  {wf}:{line}  {path}{via}\n      {suggestion}")
     declared_unowned = [u for u in report.uncovered if u[1] == DECLARED_PLACE]
     if declared_unowned:
         print(f"\nDECLARED GATE INPUTS NO CODEOWNERS RULE OWNS: {len(declared_unowned)} (#5007). Add the line to .github/CODEOWNERS. {_COST}")
@@ -1413,6 +1456,10 @@ def _print_report(report: Report) -> None:
                 print(f"      found by {rule}: {_FOUND[rule].format(where=where)}")
             print(f"      {' '.join(_WHY[r] for r in sorted({r for r, _ in places}))} {_COST}")
             print(f"      /{path} {report.suggested_owners}")
+    if report.bad_input_classes:
+        print(f"\nUNKNOWN GATE INPUT CLASSES: {len(report.bad_input_classes)} entry(ies) in GATE_INPUTS with a class that is not known. Use one of: {', '.join(GATE_INPUT_CLASSES)}.")
+        for path, cls in report.bad_input_classes:
+            print(f"  {path} has the class {cls!r}, which is not one of the known classes")
     if report.stale_inputs:
         print("\nSTALE GATE INPUTS: declared in GATE_INPUTS but not in the tree; remove them from GATE_INPUTS (and drop their CODEOWNERS line):")
         for p in report.stale_inputs:
@@ -1464,6 +1511,7 @@ def main(argv: list[str] | None = None) -> int:
         or report.stale_inputs
         or report.stale_input_exemptions
         or report.stale_d1_exemptions
+        or report.bad_input_classes
     )
     if failed:
         print("\ncodeowners_coverage: FAIL", file=sys.stderr)
