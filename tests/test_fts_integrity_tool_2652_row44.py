@@ -262,6 +262,22 @@ def test_l4_a_limit_reached_with_exactly_one_term_left_is_still_partial(tmp_path
     assert result["probed_terms"] == total - 1 and result["total_terms"] == total, result
 
 
+def test_l5_a_clock_exactly_at_the_deadline_stops_the_sweep_before_that_term(tmp_path, monkeypatch):
+    """The boundary of the deadline test (`>=`, not `>`). Tick 0 sets the deadline at k; the check before term j
+    sees tick j, so term k sees tick k == deadline exactly. At the boundary the sweep must stop: k - 1 terms
+    probed. A `>` test would probe term k too (probed_terms == k)."""
+    _has_limit_param()
+    db = build_fts_store(tmp_path / "s.db")
+    con = sqlite3.connect(str(db))
+    total = con.execute("SELECT count(*) FROM nodes_fts_vocab").fetchone()[0]
+    k = total // 2
+    assert 1 < k < total, total
+    _fake_clock(monkeypatch)
+    result = engram_backup.check_fts_integrity(con, time_limit_s=k)
+    assert result["status"] == "partial" and result["reason"] == "time limit", result
+    assert result["probed_terms"] == k - 1 and result["total_terms"] == total, result
+
+
 def test_l2_unchanged_shapes_without_a_limit_and_with_a_limit_not_reached(tmp_path):
     _has_limit_param()
     db = build_fts_store(tmp_path / "s.db")
