@@ -141,9 +141,12 @@ def load_tool():
     return mod
 
 
-def run(home, argv, capsys):
-    """(exit code, stdout, stderr) of one in-process tool run; opens are left in _CONNECTS / _FILE_OPENS."""
+def run(home, argv, capsys, patch=None):
+    """(exit code, stdout, stderr) of one in-process tool run; opens are left in _CONNECTS / _FILE_OPENS.
+    `patch(mod)` may replace names on the freshly loaded tool module before it runs."""
     mod = load_tool()
+    if patch is not None:
+        patch(mod)
     del _CONNECTS[:]
     del _FILE_OPENS[:]
     _WATCH["thread"] = threading.get_ident()
@@ -372,8 +375,8 @@ def test_f2_the_private_dir_is_removed_when_the_check_fails_midway(home, capsys,
         assert seen["dir"].exists()
         raise RuntimeError("planted failure mid-check")
     monkeypatch.setattr(engram_backup, "check_fts_integrity", boom)
-    with pytest.raises(RuntimeError, match="planted failure"):
-        run(home, [], capsys)
+    rc, out, err = run(home, [], capsys)
+    assert rc == load_tool().UNAVAILABLE_EXIT and "fts_integrity_check: RuntimeError: planted failure" in err, (rc, err)
     assert not seen["dir"].exists(), "removed on EVERY exit, a failing one included"
 
 
@@ -466,6 +469,101 @@ def test_f5_no_route_copies_the_store_file_or_opens_it_as_a_file(home, capsys, m
 
 # ----------------------------------------------------------------------------------------------- D1, D2
 
+# ----------------------------------------------------------------------------------------------- X: exit codes
+
+def _direct_conn(factory_args):
+    return lambda mod: setattr(mod, "_open_direct", lambda p: _poisoning_factory(p, *factory_args))
+
+
+ALL_TERMS = {'"claim"', '"apple"', '"banana"', '"cherry"', '"damson"', '"elder"', '"fig"', '"grape"', '"hazel"',
+             '"iris"', '"juniper"'}
+
+
+@pytest.mark.parametrize("status,expected_rc,how", [
+    ("ok", 0, None),
+    ("mismatch", 1, (ALL_TERMS, "ranked")),
+    ("partial", 3, ({'"apple"'}, "plain")),
+])
+def test_x1_each_answer_status_maps_to_its_exit_code_through_main(home, capsys, status, expected_rc, how):
+    db = build_fts_store(home / "knowledge.db")
+    patch = None if how is None else (lambda mod: setattr(mod, "_open_direct",
+                                                          lambda p: _poisoning_factory(db, *how)))
+    rc, out, err = run(home, [], capsys, patch=patch)
+    assert ("'status': '%s'" % status) in out, out
+    assert rc == expected_rc, (status, rc, out)
+
+
+def test_x1_status_unavailable_is_exit_4_through_main(home, capsys):
+    con = sqlite3.connect(str(home / "knowledge.db"))
+    con.execute("CREATE TABLE nodes (id TEXT)")  # a store with no nodes_fts: the probe cannot run
+    con.commit()
+    con.close()
+    rc, out, err = run(home, [], capsys)
+    assert "'status': 'unavailable'" in out and rc == 4, (rc, out)
+
+
+def test_x1_the_time_limit_partial_is_exit_3_through_main(home, capsys, monkeypatch):
+    build_fts_store(home / "knowledge.db")
+    _fake_clock(monkeypatch)
+    rc, out, err = run(home, [], capsys, patch=lambda mod: setattr(mod, "TIME_LIMIT_S", 3.5))
+    assert "'reason': 'time limit'" in out and rc == 3, (rc, out)
+
+
+def test_x2_a_file_that_is_not_a_database_is_exit_4(home, capsys):
+    bad = home / "garbage.db"
+    bad.write_bytes(b"this is not a sqlite database" * 50)
+    rc, out, err = run(home, ["--db", str(bad)], capsys)
+    assert "'status': 'unavailable'" in out and rc == 4, (rc, out, err)
+
+
+def test_x2_a_home_with_no_store_is_exit_6(home, capsys):
+    rc, out, err = run(home, [], capsys)
+    assert rc == 6 and "FileNotFoundError" in err and out == "", (rc, out, err)
+
+
+def test_x2_a_relative_engram_home_is_exit_2(home, capsys, monkeypatch):
+    monkeypatch.setenv("ENGRAM_HOME", "relative/home")
+    rc, out, err = run(home, [], capsys)
+    assert rc == 2 and "ENGRAM_HOME must be an absolute path" in err and out == "", (rc, out, err)
+
+
+def test_x3_argparse_usage_error_still_exits_2_unchanged(home, capsys):
+    rc, out, err = run(home, ["--no-such-flag"], capsys)
+    assert rc == 2 and "usage:" in err, (rc, err)
+
+
+def _raise(exc):
+    def _f(*a, **k):
+        raise exc
+    return _f
+
+
+def test_x4_an_unexpected_error_on_the_snapshot_route_exits_4_and_removes_the_dir(home, capsys, monkeypatch):
+    build_fts_store(home / "knowledge.db")
+    set_flag(home)
+    owner = Owner(monkeypatch, home)
+    rc, out, err = run(home, [], capsys, patch=lambda mod: setattr(
+        mod, "_open_snapshot", _raise(sqlite3.OperationalError("planted open failure"))))
+    assert rc == 4 and "fts_integrity_check: OperationalError: planted open failure" in err, (rc, err)
+    assert owner.snapshot_dests and not Path(owner.snapshot_dests[0]).parent.exists()
+    assert len([ln for ln in err.splitlines() if "OperationalError" in ln]) == 1
+
+
+def test_x4_an_import_error_in_the_check_on_the_snapshot_route_exits_4_and_removes_the_dir(home, capsys, monkeypatch):
+    build_fts_store(home / "knowledge.db")
+    set_flag(home)
+    owner = Owner(monkeypatch, home)
+    rc, out, err = run(home, [], capsys, patch=lambda mod: setattr(mod, "_check", _raise(ImportError("no module"))))
+    assert rc == 4 and "fts_integrity_check: ImportError: no module" in err, (rc, err)
+    assert owner.snapshot_dests and not Path(owner.snapshot_dests[0]).parent.exists()
+
+
+def test_x4_an_import_error_in_the_check_on_the_direct_route_exits_4(home, capsys):
+    build_fts_store(home / "knowledge.db")
+    rc, out, err = run(home, [], capsys, patch=lambda mod: setattr(mod, "_check", _raise(ImportError("no module"))))
+    assert rc == 4 and "fts_integrity_check: ImportError: no module" in err, (rc, err)
+
+
 def test_d1_skill_step_55_runs_the_tool_and_names_the_two_new_verdicts():
     text = SKILL.read_text()
     start = text.index("## Step 5.5")
@@ -474,6 +572,10 @@ def test_d1_skill_step_55_runs_the_tool_and_names_the_two_new_verdicts():
     assert "fts_integrity_check.py" in step
     assert re.search(r"\*\*SKIP[^*]*\*\*", step) and "not a pass" in step
     assert "PARTIAL (time limit)" in step and "N of M" in step
+    flat = " ".join(step.split())  # the prose is hard-wrapped
+    assert "none of them showed damage" in flat and "`unprobed` terms that could not be probed" in flat
+    assert "all came back clean" not in flat
+    assert "Exit 4 also covers an unexpected tool error" in flat
     assert "30 s" in step
 
 

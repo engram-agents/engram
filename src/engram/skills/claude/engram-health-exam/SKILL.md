@@ -285,9 +285,10 @@ damage would risk a false alarm on an untested tokenizer, the exact failure shap
 this design was rejected for.
 
 **PARTIAL (time limit):** `{'status': 'partial', 'reason': 'time limit', 'probed_terms': N, 'total_terms': M}`
-(exit 3) — the 30 s limit was reached. N of M terms were probed and all came back clean; the other M minus N
-were not checked. It is an unknown, not a pass: re-run when the seat is idle. (If damage was already found
-before the limit, the answer is `mismatch`, not this.)
+(exit 3) — the 30 s limit was reached. N of M terms were probed before the limit and none of them showed
+damage; the answer may also list `unprobed` terms that could not be probed, and the other M minus N were not
+checked. It is an unknown, not a pass: re-run when the seat is idle. (If damage was already found before the
+limit, the answer is `mismatch`, not this.)
 
 **SKIP:** a line `SKIP fts-integrity: ...` (exit 5) — the owner state was inconclusive, or the owner is down
 with the flag ON, so the store was not read. It is not a pass. Report it, with the reason the tool printed.
@@ -295,7 +296,8 @@ with the flag ON, so the store was not read. It is not a pass. Report it, with t
 **ADVISORY (not a FAIL on a real install):** `{'status': 'unavailable', 'reason': '...'}` — the probe
 itself couldn't run AT ALL (no `nodes_fts` or `nodes_fts_vocab` table, e.g. a fresh/minimal DB) — distinct
 from PARTIAL, where the probe ran and most terms were checked. Shouldn't happen against a normal live
-`knowledge.db`; if it does, note the reason and move on rather than treating it as a schema failure.
+`knowledge.db`; if it does, note the reason and move on rather than treating it as a schema failure. Exit 4 also covers an unexpected tool error (one `fts_integrity_check: <Class>: <message>` line on
+stderr): not confirmed damage, which is only exit 1.
 
 **Design note, so a future edit doesn't quietly reintroduce noise or blindness:** three designs were
 tried, in order, each falsified by the next real measurement against the one graph in the fleet that

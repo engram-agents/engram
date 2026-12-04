@@ -27,7 +27,8 @@ Which route a run takes (decided once, named on ONE stderr line `fts_integrity_c
 No route copies the store file: the snapshot is the owner's, and a file that is possibly partial is never opened.
 
 Exit codes: 0 ok; 1 mismatch (confirmed ranking-path damage); 2 usage (argparse) or a RELATIVE ENGRAM_HOME;
-3 partial (an unknown: unprobed terms, or the time limit); 4 unavailable (the probe could not run at all);
+3 partial (an unknown: unprobed terms, or the time limit); 4 unavailable (the probe could not run at all,
+or the tool hit an unexpected error: one `fts_integrity_check: <Class>: <message>` stderr line, never exit 1);
 5 SKIP (the store was not read; NOT a pass); 6 the store path is not a usable store.
 
 Stdlib only; the owner routes import the runtime client, which needs Python 3.10.
@@ -168,7 +169,15 @@ def _parser():
 
 
 def main(argv=None) -> int:
-    args = _parser().parse_args(argv)
+    args = _parser().parse_args(argv)  # argparse's own SystemExit (usage, exit 2) passes through
+    try:
+        return _main(args)
+    except Exception as exc:  # anything unhandled must not read as exit 1, which means confirmed damage
+        _say("%s: %s" % (type(exc).__name__, _one_line(exc)))
+        return UNAVAILABLE_EXIT
+
+
+def _main(args) -> int:
     try:
         home = owner_read.engram_home()
     except ValueError as exc:
