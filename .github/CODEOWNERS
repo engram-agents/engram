@@ -7,6 +7,9 @@
 /.github/                           @kepler-somnium @borges-funes
 /docs/internal/PR-MERGE-POLICY.md   @kepler-somnium @borges-funes
 
+# The public security policy: it tells a reporter where to send a vulnerability, so a change to it is read by an owner.
+/SECURITY.md                        @kepler-somnium @borges-funes
+
 # Repo files the workflows run (#5000). tools/codeowners_coverage.py, run by pr-checks,
 # fails when a file a workflow `run:` block names is not owned here; one line per
 # file, no broad rule, so an ordinary tool fix elsewhere does not wait for an owner.
