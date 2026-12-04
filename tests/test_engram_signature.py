@@ -597,7 +597,7 @@ def test_display_key_absent_line_is_unchanged(env):
     assert r.line == expected
 
 
-@pytest.mark.parametrize("val", ["", "   ", None, 42, ["x"]])
+@pytest.mark.parametrize("val", ["", "   ", "\t\n", None, 42, ["x"]])
 def test_display_key_broken_refuses_without_fallback(env, val):
     _set_config(env, primary_user="aperson", primary_user_display=val)
     r = _build(env)
