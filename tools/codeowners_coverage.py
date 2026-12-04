@@ -1336,10 +1336,16 @@ def check(repo_root) -> Report:
             report.uncovered.append((path, wf, line, f"/{path} {owners}"))
     # The route rule (#5010): every link on the way to a referenced file is owned too, as it is for a gate input. A reference's route links are
     # owned, not declared. The route machinery is `_route`, the same one D1 to D4 and the declared inputs use; the links are reported with the
-    # reference's own places, and `report.routes` carries them so the report prints `(via ...)`.
+    # reference's own places, and `report.routes` carries them so the report prints `(via ...)`. A link shared by several references is listed
+    # for the places of every one of them, like an unowned referenced file named in several places: one row per (link, workflow, line), once.
+    listed = {(u[0], u[1], u[2]) for u in report.uncovered}
     for path in sorted(files):
         route = _route(root, path)
         if route is None:
+            # `_route` and `_Collector._add_file` follow a link differently, so a reference `_add_file` accepted can still have no route. The
+            # known input: a link whose text goes up past the repo root and comes back in (`../../<repo>/x.py`); `_add_file` resolves it to a
+            # file inside the repo, `_route` gives up at the root. Loops, dangling links and links ending outside the repo are caught earlier,
+            # in `_add_file`. The reference is UNRESOLVED, never silently clean.
             for place in files[path]:
                 _Collector._add(report.unresolved, path, place)
             continue
@@ -1347,12 +1353,14 @@ def check(repo_root) -> Report:
         if links:
             report.routes[path] = list(dict.fromkeys([*links, real]))
         for link in links:
-            if link in files or any(u[0] == link for u in report.uncovered):
-                continue  # already a reference (checked above), or already reported
+            if link in files:
+                continue  # already a reference: the first loop checked it
             rule = owning_rule(link, rules)
             if rule is None or not rule[1]:
                 for wf, line in files[path]:
-                    report.uncovered.append((link, wf, line, f"/{link} {owners}"))
+                    if (link, wf, line) not in listed:
+                        listed.add((link, wf, line))
+                        report.uncovered.append((link, wf, line, f"/{link} {owners}"))
     report.stale_exclusions = sorted(p for p in EXCLUSIONS if p not in files)
     report.unlisted_directories = {d: places for d, places in sorted(dirs.items()) if d not in DIRECTORY_INVOCATIONS}
     report.stale_directories = sorted(d for d in DIRECTORY_INVOCATIONS if d not in dirs)

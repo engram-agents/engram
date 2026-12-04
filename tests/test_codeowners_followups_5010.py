@@ -419,7 +419,8 @@ def test_r1_a_shared_link_reached_from_one_place_twice_is_listed_once(tmp_path):
 
 def test_r1_a_link_that_is_itself_a_reference_is_not_listed_twice(tmp_path):
     """PIN. A link that is itself a reference is checked by the first loop and skipped by the route-link loop: a chain whose first link is a
-    reference and unowned appears once for that place. Mutation: the `link in files` skip dropped turns this red."""
+    reference and unowned appears once for that place. Two guards hold this (the `link in files` skip and the (link, workflow, line) dedupe), so
+    dropping one alone stays green; dropping both turns this red."""
     root = _chain_ref_repo(tmp_path, (f"/{_B}", f"/{_C}"))  # the first link `tools/zz_a.py` is the reference, and unowned
     rows = [(u[0], u[1], u[2]) for u in cc.check(root).uncovered]
     assert rows == [(_A, "w.yml", 9)], rows
