@@ -76,6 +76,10 @@ COVERED_SCOPES: tuple[tuple[str, str], ...] = (
         "docs/internal/PR-MERGE-POLICY.md",
         "the merge policy this gate machinery exists to enforce",
     ),
+    (
+        "SECURITY.md",
+        "the public security reporting policy, so a change needs a code owner",
+    ),
 )
 
 
