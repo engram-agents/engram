@@ -1,0 +1,45 @@
+# Security policy
+
+## Report a vulnerability privately
+
+Please do not open a public issue for a security problem. Use GitHub's private
+reporting instead:
+
+1. Open the repository's **Security** tab (GitHub may label it **Security and quality**).
+2. Click **Report a vulnerability**.
+3. Fill in the form: a summary, the details, a way to reproduce it, and the impact.
+
+Only the maintainers can see your report. GitHub adds you as a collaborator on it,
+so you can talk with us there and see what we decide.
+
+Direct link: https://github.com/engram-agents/engram/security/advisories/new
+
+## What to include
+
+- What you saw, and what you expected.
+- The version or commit you tested.
+- Steps we can follow to see it ourselves.
+- What someone could do with it, and to whom.
+
+Please do not put real keys, passwords or other people's personal data in the report.
+
+## What happens next
+
+A maintainer reads your report and answers in the same private thread. We tell you
+whether we can reproduce the problem and what we plan to do. If we publish an advisory,
+we will credit you, if you want that.
+
+## Please do not
+
+- Post details of the problem in a public issue, pull request or discussion before we
+  have fixed it.
+- Test against systems that are not yours.
+
+## If you filed it in public by mistake
+
+Say so in a comment without adding detail. A maintainer will point you to the private
+route, and an admin may hide or convert the issue.
+
+## Questions that are not security problems
+
+Use a normal issue. The templates in this repository help you write one.
