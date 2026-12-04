@@ -39,11 +39,12 @@ we will credit you, if you want that.
 
 ## If you filed it in public by mistake
 
-1. Edit your post to remove the details. Then delete the old version from its edit
-   history (open "edited" at the top of the post).
+1. Keep a copy for yourself, then edit your post to remove the details. Delete every old
+   version that shows them from its edit history (open "edited" at the top of the post).
 2. Report it privately, as above.
 3. Treat anything that was public as already seen, and replace any key or password you
-   posted.
+   posted. If the details were in a title, the old title stays visible in the timeline
+   after you change it.
 
 ## Questions that are not security problems
 
