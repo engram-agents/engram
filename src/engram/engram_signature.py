@@ -27,7 +27,7 @@ Field sources:
                                   self_lineage; the human segment is
                                   primary_user_display when present, else
                                   primary_user
-  site                           config.json signature_site, else PROJECT_SITE
+  site                            config.json signature_site, else PROJECT_SITE
   model                           the session transcript: newest JSONL row with
                                   attachment.type == "model"
                                   (attachment.identity.modelId + marketingName);

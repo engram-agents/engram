@@ -634,6 +634,44 @@ def test_baton_pool_sentinel_ignores_display_key(tmp_path):
         baton_gate._POOL_SENTINEL_CACHE.extend(saved)
 
 
+def test_baton_py_pool_sentinel_ignores_display_key(
+        tmp_path, monkeypatch, isolate_hook_loads):
+    # tools/baton.py has its OWN _pool_sentinel(), separate from baton_gate's.
+    tools_dir = str(REPO_ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.append(tools_dir)
+    import baton as _baton
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.json").write_text(json.dumps(
+        {"primary_user": "aperson", "primary_user_display": "A. Person"}))
+    monkeypatch.setenv("ENGRAM_HOME", str(home))
+    monkeypatch.delenv("BATON_POOL_SENTINEL", raising=False)
+    saved = list(_baton._POOL_SENTINEL_CACHE)
+    _baton._POOL_SENTINEL_CACHE.clear()
+    try:
+        # A SystemExit (EXIT_VALIDATION when unresolved) propagates and fails the cell.
+        assert _baton._pool_sentinel() == "aperson"
+    finally:
+        _baton._POOL_SENTINEL_CACHE.clear()
+        _baton._POOL_SENTINEL_CACHE.extend(saved)
+
+
+@pytest.mark.parametrize("pu", ["", "   ", _DEL])
+def test_read_order_primary_user_before_display(env, pu):
+    _set_config(env, primary_user=pu, primary_user_display="")
+    r = _build(env)
+    assert r.ok is False
+    assert r.field == "primary_user"
+
+
+def test_read_order_display_before_self_lineage(env):
+    _set_config(env, primary_user_display=42, self_lineage=_DEL)
+    r = _build(env)
+    assert r.ok is False
+    assert r.field == "primary_user_display"
+
+
 def test_parts_human_with_display(env):
     _set_config(env, primary_user="aperson", primary_user_display="A. Person")
     r = _build(env)
