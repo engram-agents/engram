@@ -263,7 +263,7 @@ def _home_sites(skill):
     return [s for s in _python_c_sites(text) if "ENGRAM_HOME" in s[2] or "$MARKER" in s[2]]
 
 
-EXPECTED_HOME_SITES = {"engram-health-exam": 6, "engram-sleep": 1, "engram-upgrade": 1}
+EXPECTED_HOME_SITES = {"engram-health-exam": 5, "engram-sleep": 1, "engram-upgrade": 1}
 
 
 def _scratch_home(home):
@@ -329,7 +329,6 @@ class TestPythonSnippetsTakeArgv:
         wants = {
             "forum-surfaced-cursor": "forum-surfaced-cursor.txt",
             "user_version": "DB user_version (schema version): 7",
-            "check_fts_integrity": "{'status': 'ok', 'probed_terms': 3}",
             "['agent_name']": "zed",
             "drowsiness": "agent_name   : zed",
             "realpath": str(home / "tools"),

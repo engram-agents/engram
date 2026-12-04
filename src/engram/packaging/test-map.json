@@ -898,6 +898,12 @@
       ]
     },
     {
+      "path_prefix_or_glob": "tools/fts_integrity_check.py",
+      "test_globs": [
+        "tests/test_fts_integrity_tool_2652_row44.py"
+      ]
+    },
+    {
       "path_prefix_or_glob": "tools/install_selfcheck.py",
       "test_globs": [
         "tests/test_install_selfcheck.py",

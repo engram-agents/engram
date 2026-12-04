@@ -566,6 +566,10 @@
       "tier": "essential"
     },
     {
+      "path": "tools/fts_integrity_check.py",
+      "tier": "convenience"
+    },
+    {
       "path": "tools/install.sh",
       "tier": "essential"
     },

@@ -1,0 +1,1 @@
+../src/engram/tools/fts_integrity_check.py
