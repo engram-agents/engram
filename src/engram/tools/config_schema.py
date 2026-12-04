@@ -38,6 +38,8 @@ SCHEMA: list[dict] = [
         "type": "string",
         "control": "text",
         "label": "Primary user display name",
+        "pattern": r"(?s).*\S.*",
+        "pattern_error": "a name that is not blank; leave the key unset to use primary_user",
         "tooltip": "your human's name as it appears in signature lines; defaults to primary_user.",
         "editable": True,
         "restart_required": False,
