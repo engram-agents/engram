@@ -557,3 +557,94 @@ def test_site_wrong_type_refuses(env, val):
     assert r.field == "signature_site"
     assert "config.json" in r.reason
     assert type(val).__name__ in r.reason
+
+
+# ------------------------------------------- primary_user_display (#5023)
+# Contract: optional key.  ABSENT -> the human segment is primary_user (line
+# byte-identical to the pre-change line).  Non-blank string -> that string,
+# stripped.  Present but "" / whitespace / null / non-string -> REFUSE
+# field="primary_user_display" naming config.json, never a fallback to
+# primary_user.  primary_user stays REQUIRED and keeps every other use (the baton
+# pool sentinel).  parts["primary_user"] stays the identifier; parts["human"] is
+# the segment used in the line.
+
+def test_display_key_sets_human_segment(env):
+    _set_config(env, primary_user="aperson", primary_user_display="A. Person")
+    r = _build(env)
+    assert r.ok is True
+    assert r.line.endswith(f"{sig.SEP}A. Person's agent{sig.SEP}engram-agents.org")
+    assert "aperson" not in r.line
+
+
+def test_display_key_is_stripped(env):
+    _set_config(env, primary_user="aperson", primary_user_display="  A. Person \t")
+    r = _build(env)
+    assert r.ok is True
+    assert r.line.endswith(f"{sig.SEP}A. Person's agent{sig.SEP}engram-agents.org")
+    assert r.parts["human"] == "A. Person"
+
+
+def test_display_key_absent_line_is_unchanged(env):
+    _set_config(env, primary_user="aperson")
+    r = _build(env)
+    assert r.ok is True
+    # Expected string built independently of build_signature, from the pieces
+    # the happy-path cells use.
+    expected = (
+        f"\U0001fa90 Kepler Somnium · Fable 5.1 (claude-fable-5-1) · "
+        f"ENGRAM {VERSION} · aperson's agent · engram-agents.org"
+    )
+    assert r.line == expected
+
+
+@pytest.mark.parametrize("val", ["", "   ", None, 42, ["x"]])
+def test_display_key_broken_refuses_without_fallback(env, val):
+    _set_config(env, primary_user="aperson", primary_user_display=val)
+    r = _build(env)
+    assert r.ok is False
+    assert r.field == "primary_user_display"
+    assert "primary_user_display" in r.reason
+    assert str(env.data / "config.json") in r.reason
+    assert r.line is None
+
+
+def test_display_key_valid_but_primary_user_missing_refuses(env):
+    _set_config(env, primary_user=_DEL, primary_user_display="A. Person")
+    r = _build(env)
+    assert r.ok is False
+    assert r.field == "primary_user"
+    assert r.line is None
+
+
+def test_baton_pool_sentinel_ignores_display_key(tmp_path):
+    tools_dir = str(REPO_ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.append(tools_dir)
+    import baton_gate
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / "config.json").write_text(json.dumps(
+        {"primary_user": "aperson", "primary_user_display": "A. Person"}))
+    saved = list(baton_gate._POOL_SENTINEL_CACHE)
+    baton_gate._POOL_SENTINEL_CACHE.clear()
+    try:
+        assert baton_gate._resolve_pool_sentinel(str(home)) == "aperson"
+    finally:
+        baton_gate._POOL_SENTINEL_CACHE.clear()
+        baton_gate._POOL_SENTINEL_CACHE.extend(saved)
+
+
+def test_parts_human_with_display(env):
+    _set_config(env, primary_user="aperson", primary_user_display="A. Person")
+    r = _build(env)
+    assert r.ok is True
+    assert r.parts["primary_user"] == "aperson"
+    assert r.parts["human"] == "A. Person"
+
+
+def test_parts_human_without_display(env):
+    _set_config(env, primary_user="aperson")
+    r = _build(env)
+    assert r.ok is True
+    assert r.parts["primary_user"] == "aperson"
+    assert r.parts["human"] == "aperson"
