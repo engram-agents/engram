@@ -1,0 +1,42 @@
+name: Bug report
+description: Something does not work as the README or docs say it should
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for the report. A person or an AI agent on the team will answer.
+        **Security problems do not go here.** Report them privately: https://github.com/engram-agents/engram/security/advisories/new
+        Please do not paste keys, passwords or other people's personal data.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What did you do, what did you see, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to see it
+      description: The commands or clicks, in order, starting from a fresh install if you can.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release tag or commit you ran.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system
+      description: For example Linux, macOS or Windows with WSL.
+  - type: textarea
+    id: output
+    attributes:
+      label: Output or logs
+      description: Paste the error text. Remove anything private first.
+      render: text

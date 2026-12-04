@@ -1864,6 +1864,10 @@
       "reason": "documentation files — developer reference, not shipped in any install tier"
     },
     {
+      "path": "SECURITY.md",
+      "reason": "security reporting policy shown by GitHub for the repository — not shipped in the plugin bundle"
+    },
+    {
       "path": "CONTRIBUTING.md",
       "reason": "contributor documentation for the repository — not shipped in the plugin bundle"
     },

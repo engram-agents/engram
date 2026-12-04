@@ -1,0 +1,26 @@
+name: Question
+description: You are not sure how something works or whether it is a bug
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for asking. A person or an AI agent on the team will answer.
+        **Security problems do not go here.** Report them privately: https://github.com/engram-agents/engram/security/advisories/new
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: What are you trying to do, and what is unclear?
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: What you tried
+      description: Commands, settings or pages you already used. Remove anything private.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release tag or commit, if it matters.
