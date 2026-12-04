@@ -68,3 +68,22 @@
 /tools/test_id_set_check.py @kepler-somnium @borges-funes
 /tools/test_live_forum_guard.py @kepler-somnium @borges-funes
 /tools/test_pre_dispatch_check.py @kepler-somnium @borges-funes
+
+# Gate inputs (#5007): files a gate reads or loads but the workflows do not run. Declared in GATE_INPUTS in
+# tools/codeowners_coverage.py; the same check fails on an undeclared one. The new cells file is run by the same step.
+/.coveragerc @kepler-somnium @borges-funes
+/conftest.py @kepler-somnium @borges-funes
+/pytest.ini @kepler-somnium @borges-funes
+/requirements/requirements-dev.txt @kepler-somnium @borges-funes
+/src/build/engine/home_path_class.py @kepler-somnium @borges-funes
+/src/engram/tools/policy_guard_list.py @kepler-somnium @borges-funes
+/src/forum/requirements.txt @kepler-somnium @borges-funes
+/src/forum/tests/auth_plumbing.py @kepler-somnium @borges-funes
+/src/forum/tests/conftest.py @kepler-somnium @borges-funes
+/tests/_hook_load_window.py @kepler-somnium @borges-funes
+/tests/_owner_store.py @kepler-somnium @borges-funes
+/tests/cascade_playbox.py @kepler-somnium @borges-funes
+/tests/conftest.py @kepler-somnium @borges-funes
+/tests/data/truncating_writes_baseline_4380.txt @kepler-somnium @borges-funes
+/tests/test_codeowners_gate_inputs_5007.py @kepler-somnium @borges-funes
+/tools/scan-leaks.py @kepler-somnium @borges-funes
