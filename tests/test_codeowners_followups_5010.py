@@ -424,3 +424,37 @@ def test_r1_a_link_that_is_itself_a_reference_is_not_listed_twice(tmp_path):
     root = _chain_ref_repo(tmp_path, (f"/{_B}", f"/{_C}"))  # the first link `tools/zz_a.py` is the reference, and unowned
     rows = [(u[0], u[1], u[2]) for u in cc.check(root).uncovered]
     assert rows == [(_A, "w.yml", 9)], rows
+
+
+def test_r1_an_unresolvable_reference_named_in_two_places_is_unresolved_once_per_place(tmp_path, capsys):
+    """PIN (green before, green after). The out-and-back link of the cell above, run by two workflow steps (lines 9 and 10). The reference is
+    UNRESOLVED for both places, not for the first only (exit 1). Mutation: the `route is None` branch adding `files[path][0]` instead of
+    every place turns this red."""
+    root = _repo(tmp_path / "repo", {"tools/zz_real.py": "X = 1\n"}, run_lines=("python3 tools/zz_a.py", "python3 tools/zz_a.py"), codeowners_rules=("/tools/",))
+    (root / _A).unlink()
+    _link(root, _A, "../../repo/tools/zz_real.py")
+    assert cc._route(root, _A) is None  # the precondition: _route gives up on this route
+    report = cc.check(root)
+    assert sorted(report.unresolved.get(_A, [])) == [("w.yml", 9), ("w.yml", 10)], report.unresolved
+    assert _exit(root) == 1
+    out = capsys.readouterr().out
+    assert "UNRESOLVED" in out and re.search(rf"{re.escape(_A)}  \(.*w\.yml:9.*w\.yml:10.*\)", out.split("UNRESOLVED", 1)[1]), out
+
+
+def test_r1_a_directory_link_reached_by_two_references_names_both_on_every_row(tmp_path, capsys):
+    """PIN (green before, green after). `lnk` is an unowned directory link; two steps run `lnk/x.py` and `lnk/y.py`. The link has one row per
+    place (lines 9 and 10), and each row carries `(via lnk/x.py, lnk/y.py)`: the printer's fallback lists every reference whose route starts at
+    the link, whichever row it is. Mutation: the fallback naming only the first reference (`reached[:1]`) turns this red."""
+    root = _repo(
+        tmp_path,
+        {"src/real/x.py": "X = 1\n", "src/real/y.py": "Y = 1\n"},
+        run_lines=("python3 lnk/x.py", "python3 lnk/y.py"),
+        codeowners_rules=("/lnk/", "/src/"),
+    )
+    _link(root, "lnk", "src/real")
+    report = cc.check(root)
+    assert sorted((u[0], u[2]) for u in report.uncovered) == [("lnk", 9), ("lnk", 10)], report.uncovered
+    assert _exit(root) == 1
+    out = capsys.readouterr().out
+    for line in (9, 10):
+        assert re.search(rf"^  w\.yml:{line}  lnk \(via lnk/x\.py, lnk/y\.py\)$", out, re.M), out
