@@ -148,6 +148,7 @@ def main():
         while True:
             time.sleep(3600)
     elif mode == "exit":
+        print("last-line-before-exit", flush=True)
         raise SystemExit(int(sys.argv[3]))
     else:
         raise SystemExit(f"fake_child: unknown mode {mode!r}")
@@ -995,6 +996,11 @@ def test_bell_terminal_exit_stops_without_restart(tmp_path):
         data = json.loads(status_file.read_text())
         rec = data["children"]["bell"].get("stopped_terminal")
         assert isinstance(rec, dict) and rec.get("code") == 2, rec
+        # The record carries the evidence: the exited child's pid and the last
+        # stdout line it printed before exiting.
+        assert rec.get("pid") == data["children"]["bell"]["pid"], rec
+        assert not _pid_alive(rec["pid"]), f"the recorded stop pid is still alive: {rec}"
+        assert rec.get("last_line") == "last-line-before-exit", rec
         assert data["children"]["updates"]["alive"] is True
         assert data["children"]["mention"]["alive"] is True
     finally:

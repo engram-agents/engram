@@ -325,7 +325,10 @@ def _run_check(extra_args: list[str]) -> tuple[bool, str, str]:
     if cp.returncode == 0:
         return True, "pass", ""
     lines = [ln.strip() for ln in (cp.stdout or "").splitlines() if ln.strip()]
-    failing = [ln for ln in lines if "FAIL" in ln] or lines or [
+    # A terminal child stop renders as a STOPPED item line, which carries no
+    # "FAIL"; include it so the detail names the stopped child rather than only
+    # the tally line.
+    failing = [ln for ln in lines if "FAIL" in ln or "STOPPED" in ln] or lines or [
         ln.strip() for ln in (cp.stderr or "").splitlines() if ln.strip()
     ]
     quoted = [ln[:_MAX_LINE_CHARS] for ln in failing[-_MAX_QUOTED_LINES:]]

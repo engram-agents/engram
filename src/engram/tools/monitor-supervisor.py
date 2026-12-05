@@ -234,7 +234,11 @@ CHILD_NAMES = ("bell", "updates", "mention")
 # Exit codes that mean "do not restart this child" -- PER CHILD. The bell's 2
 # is umwelt's `client_auth.EXIT_TERMINAL_AUTH` (umwelt#773 / #825 / #709): a
 # TERMINAL authentication failure, so the bell stops rather than retrying.
-# Restarting it would wake the agent's session every 60s forever. The value is
+# Restarting it would wake the agent's session every 60s forever. A missing or
+# relocated bell script ALSO exits 2 at the interpreter level (`python3
+# <missing script>` -> 2), so a stop carrying that cause is a deployment fault,
+# not an authentication failure -- `last_line` in the recorded stop is the
+# discriminator. The value is
 # pinned here by a test because it crosses repos -- this supervisor cannot
 # import client_auth -- and it must stay per-child: BOTH forum monitor scripts
 # ALSO use exit 2 for top-level configuration errors (forum-updates-monitor.sh
@@ -509,11 +513,19 @@ class _Child:
         self.proc: subprocess.Popen | None = None
         self.restart_count = 0
         self.last_line_ts: float | None = None
+        # The last non-empty STDOUT line this child printed, whitespace-collapsed
+        # and clipped, kept as evidence for a terminal-stop record. stderr never
+        # sets it (an interpreter's traceback is not the child's last stdout).
+        self.last_line: str | None = None
+        # The stdout reader thread, joined before a terminal stop is recorded so
+        # a line printed just before exit is not lost to a scheduling race.
+        self.stdout_reader: threading.Thread | None = None
         self.started_at: float | None = None
         # Set when this child exited with a code in TERMINAL_EXIT_CODES[name];
-        # {"code": <int>, "at": <float>}, else None. Recorded in the status file
-        # so `--check` can tell a confirmed terminal stop from an ordinary dead
-        # child. In-memory only: it does not survive a supervisor restart.
+        # {"code": <int>, "at": <float>, "pid": <int>, "last_line": <str|null>},
+        # else None. Recorded in the status file so `--check` can tell a
+        # confirmed terminal stop from an ordinary dead child, and why it
+        # stopped. In-memory only: it does not survive a supervisor restart.
         self.stopped_terminal: dict | None = None
 
 
@@ -552,10 +564,11 @@ class Supervisor:
         )
         child.proc = proc
         child.started_at = time.time()
-        threading.Thread(
+        child.stdout_reader = threading.Thread(
             target=self._reader, args=(name, proc.stdout, sys.stdout, True),
             daemon=True,
-        ).start()
+        )
+        child.stdout_reader.start()
         threading.Thread(
             target=self._reader, args=(name, proc.stderr, sys.stderr, False),
             daemon=True,
@@ -579,7 +592,10 @@ class Supervisor:
                 with self.lock:
                     print(f"{tag} {line}", file=out_stream, flush=True)
                 if is_stdout:
-                    self.children[name].last_line_ts = time.time()
+                    child = self.children[name]
+                    child.last_line_ts = time.time()
+                    if line.strip():
+                        child.last_line = " ".join(line.split())[:200]
         finally:
             try:
                 pipe.close()
@@ -600,7 +616,16 @@ class Supervisor:
             # a 60s restart loop would wake the agent forever. One line, record
             # the stop for `--check`, leave this child stopped; the supervisor
             # and every other child keep running. No EXITED line, no backoff.
-            child.stopped_terminal = {"code": code, "at": time.time()}
+            # Join the stdout reader first: the child's last line is the record's
+            # evidence, and it was written before the exit that woke us.
+            if child.stdout_reader is not None:
+                child.stdout_reader.join(timeout=1.0)
+            child.stopped_terminal = {
+                "code": code,
+                "at": time.time(),
+                "pid": proc.pid,
+                "last_line": child.last_line,
+            }
             with self.lock:
                 print(f"[supervisor] CHILD {name} STOPPED code={code} "
                       f"(terminal; not restarting)", flush=True)

@@ -154,6 +154,23 @@ def test_b2_quoted_lines_are_bounded(env):
     assert reason is not None and len(reason) < 3000
 
 
+def test_b3_a_stopped_item_line_is_quoted_in_the_detail(env):
+    """A terminal child stop renders `STOPPED ...`, which carries no `FAIL`; the
+    quoted detail must still name it alongside the ordinary FAIL lines.
+    Mutation: quote only lines containing FAIL -> the STOPPED line is dropped
+    and only `CHECK FAIL 2/4 failed` is quoted -> red."""
+    armed(env)
+    env.out = ("bell:       STOPPED terminal exit 2\n"
+               "updates:    FAIL pid=123 not alive\n"
+               "CHECK FAIL 2/4 failed\n")
+    env.exit = 1
+    reason = env.blocked(env.stop())
+    assert reason is not None
+    assert "STOPPED terminal exit 2" in reason
+    assert "updates:    FAIL pid=123 not alive" in reason
+    assert "CHECK FAIL 2/4 failed" in reason
+
+
 def test_c_taskstop_of_the_arm_means_no_check(env):
     env.append(_arm("tu1", "tk1") + _stop("tu2", "tk1"))
     env.out, env.exit = FAIL_OUT, 1

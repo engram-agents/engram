@@ -304,8 +304,12 @@ def test_stale_status_never_claims_stopped(launch):
     generic FAIL: a stale record cannot claim STOPPED (it may belong to a
     previous supervisor run).
 
-    Mutation: read stopped_terminal before the staleness check -> red (the
-    bell line says STOPPED terminal exit 2)."""
+    Mutation: read the recorded stop BEFORE the staleness check, bypassing the
+    helper's stale guard (call the stop lookup directly rather than through the
+    stale-checked `_terminal_stop_code`, or drop both stale guards) -> red (the
+    bell line says STOPPED terminal exit 2). Dropping only the helper's
+    `stale is not None` term stays green: the caller's stale early return fires
+    first."""
     e = launch()
     dead = _dead_pid()
 
