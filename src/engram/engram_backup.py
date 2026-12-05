@@ -31,17 +31,23 @@ nodes_fts or `iterdump` itself raises `no such fts5 table: main.nodes_fts`.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import sysconfig
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+from engram_regular_io import write_regular_bytes_synced
 
 # First line of every dump: a SQL comment (every reader that runs the dump skips it) that says WHEN the dump was
 # taken. The restore drill reads it to tell a difference made after the dump from one that is not.
@@ -99,6 +105,506 @@ def keep_committed_dump_if_unchanged(git, sql_path, name: str = "knowledge.sql")
         return git("checkout", "HEAD", "--", name).returncode == 0
     except Exception:  # noqa: BLE001 - see the docstring
         return False
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Split dump (#5017): the single dump file as a directory of statement-aligned parts, and back.
+# --------------------------------------------------------------------------------------------------------------
+
+SPLIT_DIR_NAME = "knowledge.sql.d"
+SPLIT_MANIFEST_NAME = "MANIFEST.json"
+SPLIT_CAP_BYTES = 40 * 1024 * 1024  # under GitHub's 50 MiB warning, far under its 100 MiB refusal
+_SPLIT_TMP_MAX_AGE_S = 10 * 60  # a younger temp dir may belong to a live concurrent split
+_PART_NAME_RE = re.compile(r"^[0-9]{4}-[A-Za-z0-9_-]+\.sql\Z")
+_CREATE_TABLE_RE = re.compile(
+    r"""^CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"""
+    r"""("(?:[^"]|"")+"|\[[^\]]+\]|`(?:[^`]|``)+`|'(?:[^']|'')+'|[^\s(]+)""",
+    re.IGNORECASE,
+)
+_TAIL_START_RE = re.compile(
+    r"^CREATE\s+(?:UNIQUE\s+INDEX|INDEX|TRIGGER|VIEW|TEMP\s+TRIGGER|TEMP\s+VIEW)\b", re.IGNORECASE
+)
+
+
+class DumpSplitError(RuntimeError):
+    """The dump cannot be split safely; nothing was written."""
+
+
+class DumpJoinError(RuntimeError):
+    """The split dump is damaged or inconsistent; the message names the part."""
+
+
+_SPLIT_READ_CHUNK = 1 << 20
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _statement_body(stmt: str) -> str:
+    """``stmt`` without its leading blank and ``--`` comment lines (the marker rides on the first statement)."""
+    lines = stmt.split("\n")
+    i = 0
+    while i < len(lines) and (not lines[i].strip() or lines[i].lstrip().startswith("--")):
+        i += 1
+    return "\n".join(lines[i:]).lstrip()
+
+
+def _unquote_ident(token: str) -> str:
+    if len(token) >= 2 and token[0] in "\"'`" and token[-1] == token[0]:
+        return token[1:-1].replace(token[0] * 2, token[0])
+    if len(token) >= 2 and token[0] == "[" and token[-1] == "]":
+        return token[1:-1]
+    return token
+
+
+def _label_safe(label: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", label)
+
+
+def _statements_from_lines(lines):
+    """Yield the dump's statements as ``(text, raw)``: the exact text (newlines kept) from the end of the previous
+    one, and the same statement's original UTF-8 bytes. ``lines`` is an iterable of ``(line_text, line_bytes)``
+    (each line ending in "\\n" except possibly the last). Lines accumulate until ``sqlite3.complete_statement``
+    says the statement is whole, so a cut never lands inside a multi-line statement or a quoted value. A remainder
+    that never completes raises. The caller keeps the bytes (1 byte per ASCII character whatever else the dump
+    holds) and drops the text once the statement's boundary and label are decided."""
+    acc: list = []
+    raws: list = []
+    for line, raw in lines:
+        acc.append(line)
+        raws.append(raw)
+        joined = "".join(acc)
+        if sqlite3.complete_statement(joined):
+            yield joined, b"".join(raws)
+            acc = []
+            raws = []
+    if acc:
+        raise DumpSplitError(
+            "dump ends in an incomplete statement (no closing ';'): %r" % ("".join(acc)[:80],)
+        )
+
+
+def _split_prefixes(out_dir: str) -> tuple:
+    """The sibling prefixes of ``out_dir``'s split: ``(.<name>.tmp-, .<name>.old-)``."""
+    base = os.path.basename(out_dir)
+    return f".{base}.tmp-", f".{base}.old-"
+
+
+def _real_sibling_dirs(parent: str, prefix: str) -> list:
+    """The real directories (never a symlink) in ``parent`` whose names start with ``prefix``."""
+    try:
+        entries = list(os.scandir(parent))
+    except OSError:
+        return []
+    found = []
+    for entry in entries:
+        try:
+            if entry.name.startswith(prefix) and not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
+                found.append(entry)
+        except OSError:
+            continue
+    return found
+
+
+def _recover_interrupted_swap(parent: str, out_dir: str) -> None:
+    """If ``out_dir`` is missing, a crash may have come between the swap's two renames, leaving the only copy of
+    the old parts in ``.<name>.old-*``. Exactly one such directory: rename it back. More than one: raise, naming
+    them (never guess which is the good one). Runs before any cleanup, and does nothing when ``out_dir`` exists."""
+    if os.path.lexists(out_dir):
+        return
+    olds = _real_sibling_dirs(parent, _split_prefixes(out_dir)[1])
+    if len(olds) == 1:
+        os.rename(olds[0].path, out_dir)
+    elif len(olds) > 1:
+        names = ", ".join(sorted(e.name for e in olds))
+        raise DumpSplitError(
+            f"{os.path.basename(out_dir)} is missing and several old copies are left beside it ({names}); "
+            "not guessing which one to restore, nothing was removed"
+        )
+
+
+def _rmtree_split_dir(path: str, ignore_errors: bool = False) -> None:
+    """``shutil.rmtree`` of a split directory this module made, after giving its owner rwx back: a directory
+    without owner write (an earlier build gave a read-only dump's directory 0555) keeps its entries, so a plain
+    rmtree fails and the copy leaks. Callers pass real directories only; a symlink is never followed."""
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            os.chmod(path, stat.S_IMODE(os.lstat(path).st_mode) | stat.S_IRWXU)
+    except OSError:
+        if not ignore_errors:
+            raise
+    shutil.rmtree(path, ignore_errors=ignore_errors)
+
+
+def _remove_stale_split_siblings(parent: str, out_dir: str) -> None:
+    """Remove leftovers of an interrupted split of ``out_dir``: ``.<name>.old-*`` (only called while ``out_dir``
+    exists) and ``.<name>.tmp-*`` older than ten minutes (a younger one may belong to a live concurrent split).
+    Only these two prefixes, only real directories (a symlink is never followed and never removed through)."""
+    tmp_prefix, old_prefix = _split_prefixes(out_dir)
+    now = time.time()
+    for entry in _real_sibling_dirs(parent, tmp_prefix) + _real_sibling_dirs(parent, old_prefix):
+        try:
+            if entry.name.startswith(tmp_prefix) and now - entry.stat(follow_symlinks=False).st_mtime < _SPLIT_TMP_MAX_AGE_S:
+                continue
+            _rmtree_split_dir(entry.path)
+        except OSError as exc:
+            print(f"[engram backup] could not remove stale split dir {entry.path}: {exc}", file=sys.stderr)
+
+
+def _check_rev(rev) -> None:
+    if not isinstance(rev, str) or not rev or rev.startswith("-"):
+        raise ValueError(f"invalid git rev {rev!r}")
+
+
+def _fsync_dir(path: str) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
+    """Split the dump file at ``sql_path`` into statement-aligned parts under ``out_dir`` plus ``MANIFEST.json``.
+
+    Cuts only between statements. A new part starts at each ``CREATE TABLE`` (label: the table), at the first
+    index / trigger / view after the tables (label ``tail``), and when the next statement would take the part past
+    ``cap_bytes`` (label ``<label>-2``, ``-3``, ...). Statements before the first table go to ``head``. Part files
+    are ``<seq:04d>-<label>.sql``. A single statement over ``cap_bytes``, or a dump ending mid-statement, raises
+    ``DumpSplitError`` and writes nothing.
+
+    The parts are built in a temp directory beside ``out_dir`` and checked: joined in manifest order they must
+    equal the input file byte for byte (sha256 and length). Only then is ``out_dir`` swapped in (old one renamed
+    aside, new one renamed in, old one removed). Any failure before the final rename leaves ``out_dir`` as it was
+    and removes the temp. Deterministic. Returns ``{parts, bytes, sha256, largest_part}``."""
+    if not isinstance(cap_bytes, int) or cap_bytes <= 0:
+        raise DumpSplitError("cap_bytes must be a positive integer")
+    out_dir = os.path.abspath(str(out_dir))
+    parent = os.path.dirname(out_dir)
+    os.makedirs(parent, exist_ok=True)
+    if os.path.lexists(out_dir) and (os.path.islink(out_dir) or not os.path.isdir(out_dir)):
+        raise DumpSplitError(f"{out_dir} exists and is not a real directory; refusing to replace it")
+    # Recovery first, cleanup second: after a crash between the swap's two renames the only copy of the old parts
+    # is in .old-*, and it must be back in place before anything is deleted.
+    _recover_interrupted_swap(parent, out_dir)
+    _remove_stale_split_siblings(parent, out_dir)
+
+    # Never more exposed than the source dump: parts and manifest take its permission bits; the directory takes
+    # an existing out_dir's mode, else the dump's with each read bit's execute bit added. The owner always keeps
+    # rwx on the directory: without owner write a re-split cannot remove the swapped-out old directory, and every
+    # run would leave a full copy behind (a read-only dump, 0444, gave 0555). Only owner bits change, so no
+    # wider exposure.
+    file_mode = stat.S_IMODE(os.stat(sql_path).st_mode)
+    if os.path.isdir(out_dir):
+        dir_mode = stat.S_IMODE(os.stat(out_dir).st_mode)
+    else:
+        dir_mode = file_mode | ((file_mode & 0o444) >> 2)
+    dir_mode |= stat.S_IRWXU
+
+    tmp_prefix, old_prefix = _split_prefixes(out_dir)
+    tmp = tempfile.mkdtemp(prefix=tmp_prefix, dir=parent)
+    swapped = False
+    try:
+        entries: list = []
+        largest = 0
+
+        def write_part(label: str, stmts: list) -> None:
+            nonlocal largest
+            name = f"{len(entries):04d}-{_label_safe(label)}.sql"
+            data = b"".join(stmts)  # statements are kept as their original UTF-8 bytes, never as a wide str
+            path = os.path.join(tmp, name)
+            # One regular file, never through a link, fsynced (#4380 ratchet: no plain truncating open).
+            write_regular_bytes_synced(path, data)
+            os.chmod(path, file_mode)
+            entries.append({"name": name, "bytes": len(data), "sha256": _sha256(data)})
+            largest = max(largest, len(data))
+
+        # Parts are written as soon as they are complete; only the open part is held, never the whole dump twice.
+        base_label = "head"
+        k = 1
+        tables_seen = False
+        tail_started = False
+        cur_label = "head"
+        cur_stmts: list = []
+        cur_size = 0
+        # The input is streamed line by line (a "\n" never falls inside a multi-byte character, so decoding per
+        # line is exact), hashed and counted as it goes: the whole file is never held, in bytes or in text. Each
+        # line is decoded only to find statement boundaries; a part is accumulated as raw bytes, because a str is
+        # as wide per character as its widest character (one emoji makes a whole decoded part 4 bytes/char).
+        in_hash = hashlib.sha256()
+        want_len = 0
+        dumped_at = None
+
+        def lines():
+            nonlocal want_len, dumped_at
+            with open(sql_path, "rb") as src:
+                for n, raw in enumerate(src):
+                    in_hash.update(raw)
+                    want_len += len(raw)
+                    try:
+                        line = raw.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise DumpSplitError(f"dump is not valid UTF-8: {exc}") from exc
+                    if "\0" in line:
+                        raise DumpSplitError("dump contains a NUL character")
+                    if n == 0 and line.startswith(DUMP_MARKER_PREFIX):
+                        dumped_at = line[len(DUMP_MARKER_PREFIX):].split("\n", 1)[0].rstrip("\r")
+                    yield line, raw
+
+        for stmt, raw_stmt in _statements_from_lines(lines()):
+            size = len(raw_stmt)
+            body = _statement_body(stmt)
+            del stmt  # the decoded text is done with: only the label rules below need ``body``
+            m = _CREATE_TABLE_RE.match(body)
+            if m:
+                tables_seen = True
+                tail_started = False
+                base_label, k = _unquote_ident(m.group(1)), 1
+                if cur_stmts:
+                    write_part(cur_label, cur_stmts)
+                    cur_stmts, cur_size = [], 0
+                cur_label = base_label
+            elif tables_seen and not tail_started and _TAIL_START_RE.match(body):
+                tail_started = True
+                base_label, k = "tail", 1
+                if cur_stmts:
+                    write_part(cur_label, cur_stmts)
+                    cur_stmts, cur_size = [], 0
+                cur_label = "tail"
+            if size > cap_bytes:
+                raise DumpSplitError(
+                    f"a single statement in part {base_label!r} is {size} bytes, over the {cap_bytes}-byte cap; "
+                    "it cannot be split"
+                )
+            if cur_stmts and cur_size + size > cap_bytes:
+                write_part(cur_label, cur_stmts)
+                cur_stmts, cur_size = [], 0
+                k += 1
+                cur_label = f"{base_label}-{k}"
+            del body
+            cur_stmts.append(raw_stmt)
+            cur_size += size
+        if cur_stmts:
+            write_part(cur_label, cur_stmts)
+        del cur_stmts
+        if want_len == 0:
+            raise DumpSplitError("dump is empty")
+        want_sha = in_hash.hexdigest()
+
+        # The invariant, checked on what is on disk and streamed back in chunks: the parts in manifest order
+        # hash and count to the input's sha256 and length.
+        overall = hashlib.sha256()
+        total = 0
+        for e in entries:
+            with open(os.path.join(tmp, e["name"]), "rb") as rf:
+                while True:
+                    chunk = rf.read(_SPLIT_READ_CHUNK)
+                    if not chunk:
+                        break
+                    overall.update(chunk)
+                    total += len(chunk)
+        if total != want_len or overall.hexdigest() != want_sha:
+            raise DumpSplitError("split invariant failed: the joined parts differ from the input dump")
+        manifest = {
+            "format": 1,
+            "dumped_at": dumped_at,
+            "cap_bytes": cap_bytes,
+            "parts": entries,
+            "bytes": total,
+            "sha256": want_sha,
+        }
+        manifest_path = os.path.join(tmp, SPLIT_MANIFEST_NAME)
+        write_regular_bytes_synced(  # LAST
+            manifest_path,
+            (json.dumps(manifest, sort_keys=True, indent=1) + "\n").encode("utf-8"),
+        )
+        os.chmod(manifest_path, file_mode)
+        os.chmod(tmp, dir_mode)
+        _fsync_dir(tmp)
+
+        old = None
+        if os.path.lexists(out_dir):
+            old = os.path.join(parent, old_prefix + os.urandom(6).hex())
+            os.rename(out_dir, old)
+        try:
+            os.rename(tmp, out_dir)
+        except BaseException:
+            if old is not None:
+                os.rename(old, out_dir)  # put the old parts back
+            raise
+        swapped = True
+        _fsync_dir(parent)
+        if old is not None:
+            _rmtree_split_dir(old, ignore_errors=True)
+    finally:
+        if not swapped:
+            _rmtree_split_dir(tmp, ignore_errors=True)
+    return {"parts": len(entries), "bytes": total, "sha256": manifest["sha256"], "largest_part": largest}
+
+
+def _join_and_check(manifest_bytes: "bytes | None", read_part, listed_sql: "list | None", where: str) -> bytes:
+    """Shared by the directory and git joins. ``read_part(name)`` returns a part's bytes or None when absent;
+    ``listed_sql`` is every ``*.sql`` name actually present beside the manifest. Raises ``DumpJoinError``
+    naming the part (or the manifest) on any inconsistency; returns the joined bytes."""
+    if manifest_bytes is None:
+        raise DumpJoinError(f"{SPLIT_MANIFEST_NAME} is missing in {where}")
+    try:
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise DumpJoinError(f"{SPLIT_MANIFEST_NAME} in {where} is not valid JSON: {exc}") from exc
+    if not isinstance(manifest, dict) or manifest.get("format") != 1:
+        raise DumpJoinError(
+            f"{SPLIT_MANIFEST_NAME} in {where} has unsupported format "
+            f"{manifest.get('format') if isinstance(manifest, dict) else None!r} (expected 1)"
+        )
+    entries = manifest.get("parts")
+    if not isinstance(entries, list) or not entries:
+        raise DumpJoinError(f"{SPLIT_MANIFEST_NAME} in {where} lists no parts")
+    names: list = []
+    prev = None
+    for e in entries:
+        name = e.get("name") if isinstance(e, dict) else None
+        if not isinstance(name, str) or not _PART_NAME_RE.match(name):
+            raise DumpJoinError(f"{SPLIT_MANIFEST_NAME} in {where} lists an invalid part name: {name!r}")
+        if name in names:
+            raise DumpJoinError(f"part {name} is listed twice in {SPLIT_MANIFEST_NAME} in {where}")
+        if prev is not None and name <= prev:
+            raise DumpJoinError(
+                f"part {name} is out of order in {SPLIT_MANIFEST_NAME} in {where} (after {prev})"
+            )
+        names.append(name)
+        prev = name
+    chunks = []
+    overall = hashlib.sha256()
+    total = 0
+    for e in entries:
+        name = e["name"]
+        data = read_part(name)
+        if data is None:
+            raise DumpJoinError(f"part {name} is missing in {where}")
+        if len(data) != e.get("bytes"):
+            raise DumpJoinError(f"part {name} in {where} has {len(data)} bytes, manifest says {e.get('bytes')}")
+        if _sha256(data) != e.get("sha256"):
+            raise DumpJoinError(f"part {name} in {where} differs from the manifest (sha256 mismatch)")
+        overall.update(data)
+        total += len(data)
+        chunks.append(data)
+        del data
+    if listed_sql is not None:
+        extra = sorted(n for n in listed_sql if n not in set(names))
+        if extra:
+            raise DumpJoinError(f"extra part not in the manifest in {where}: {', '.join(extra)}")
+    if total != manifest.get("bytes") or overall.hexdigest() != manifest.get("sha256"):
+        raise DumpJoinError(f"joined parts in {where} differ from the manifest's total (parts: {', '.join(names)})")
+    # Checked while reading, so the join is the last step: the chunks are released the moment it is built (one
+    # extra full copy only for the instant of the join itself; a single part is returned as it is).
+    if len(chunks) == 1:
+        return chunks[0]
+    joined = b"".join(chunks)
+    chunks.clear()
+    return joined
+
+
+def join_dump(dir_path) -> bytes:
+    """The joined bytes of the split dump in ``dir_path``, checked against its ``MANIFEST.json``. Raises
+    ``DumpJoinError`` (naming the part) on a missing / unparseable / wrong-format manifest, a missing part, a part
+    whose size or sha256 differs, an extra ``*.sql`` the manifest does not list, or a joined total that differs."""
+    d = str(dir_path)
+
+    def read_part(name):
+        try:
+            with open(os.path.join(d, name), "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    try:
+        with open(os.path.join(d, SPLIT_MANIFEST_NAME), "rb") as f:
+            manifest_bytes = f.read()
+    except FileNotFoundError:
+        manifest_bytes = None
+    try:
+        present = [n for n in os.listdir(d) if n.endswith(".sql")]
+    except OSError as exc:
+        raise DumpJoinError(f"cannot list {d}: {exc}") from exc
+    return _join_and_check(manifest_bytes, read_part, present, d)
+
+
+def _git_bytes_runner(repo_dir: str):
+    def run(*args: str):
+        return subprocess.run(["git", "-C", repo_dir, *args], capture_output=True)
+    return run
+
+
+def _git_text_runner(repo_dir: str):
+    def run(*args: str):
+        return subprocess.run(["git", "-C", repo_dir, *args], capture_output=True, text=True)
+    return run
+
+
+def join_dump_from_git(git, rev: str, path: str = SPLIT_DIR_NAME, *, repo_dir: str, git_bytes=None) -> bytes:
+    """The joined bytes of the split dump stored at ``<rev>:<path>/``, with the same checks as ``join_dump``.
+
+    Signature (the one choice the contract left open): ``git`` is the caller's text-mode runner (like
+    ``engram_core._git``), used for ``ls-tree`` names; part blobs must be compared as BYTES, so they are read with
+    ``git cat-file blob`` through ``git_bytes`` (a ``git(*args)`` callable returning a CompletedProcess with
+    ``bytes`` stdout) when given, else through ``subprocess`` run as ``git -C <repo_dir>``. ``repo_dir`` is a
+    required keyword, so the fallback never depends on a cwd."""
+    _check_rev(rev)
+    run_bytes = git_bytes if git_bytes is not None else _git_bytes_runner(str(repo_dir))
+    where = f"{rev}:{path}"
+
+    listing = git("ls-tree", "--name-only", "-z", rev, f"{path}/")
+    if listing.returncode != 0:
+        raise DumpJoinError(f"git ls-tree failed for {where}: {str(listing.stderr).strip()}")
+    present = [n.rsplit("/", 1)[-1] for n in str(listing.stdout).split("\0") if n]
+    in_tree = set(present)
+
+    def blob(name):
+        """The blob's bytes; None when ``name`` is not in the tree; any other git failure raises."""
+        if name not in in_tree:
+            return None
+        r = run_bytes("cat-file", "blob", f"{rev}:{path}/{name}")
+        if r.returncode != 0:
+            err = r.stderr.decode("utf-8", "replace") if isinstance(r.stderr, bytes) else str(r.stderr or "")
+            first = (err.strip().splitlines() or ["no error text"])[0]
+            raise DumpJoinError(f"git could not read part {name}: {first}")
+        return r.stdout
+
+    return _join_and_check(blob(SPLIT_MANIFEST_NAME), blob, [n for n in present if n.endswith(".sql")], where)
+
+
+def read_committed_dump(rev: str = "HEAD", *, repo_dir) -> "bytes | None":
+    """The dump committed at ``rev`` in the git repo at ``repo_dir``, whichever layout it has: the split directory
+    (joined and checked) if ``knowledge.sql.d/MANIFEST.json`` is there, else the old single ``knowledge.sql``
+    blob, else ``None``. Never guesses: a git failure other than "path not in the tree" raises ``RuntimeError``."""
+    _check_rev(rev)
+    repo_dir = str(repo_dir)
+    git = _git_text_runner(repo_dir)
+    git_b = _git_bytes_runner(repo_dir)
+
+    def has(path: str) -> bool:
+        r = git("ls-tree", "--name-only", rev, "--", path)
+        if r.returncode != 0:
+            raise RuntimeError(f"git ls-tree {rev} -- {path} failed: {r.stderr.strip()}")
+        return bool(r.stdout.strip())
+
+    if has(f"{SPLIT_DIR_NAME}/{SPLIT_MANIFEST_NAME}"):
+        return join_dump_from_git(git, rev, SPLIT_DIR_NAME, repo_dir=repo_dir, git_bytes=git_b)
+    if has("knowledge.sql"):
+        r = git_b("cat-file", "blob", f"{rev}:knowledge.sql")
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"git cat-file {rev}:knowledge.sql failed: {r.stderr.decode('utf-8', 'replace').strip()}"
+            )
+        return r.stdout
+    return None
 
 
 class BackupCapabilityError(RuntimeError):
