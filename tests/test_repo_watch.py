@@ -792,6 +792,57 @@ def test_cursor_advances_to_start_minus_600(run):
     assert sorted(p.name for p in run.tmp.iterdir()) == ["cursor.json", "report.txt", "repos.txt"]
 
 
+HELD = "cursor not moved:"
+
+
+def test_window_starting_after_the_cursor_keeps_the_cursor_and_says_so(run):
+    assert run("--lookback-days", "2") == 0
+    assert run.cursor_value() == CURSOR_S
+    note = run.line(HELD)
+    assert "2026-11-12T12:00:00Z" in note and CURSOR_S in note
+    assert note in run.out.splitlines()
+    assert run.out == run.text()
+
+
+@pytest.mark.parametrize("cursor", ["2026-11-10T12:00:00Z",   # equal to the window start
+                                    "2026-11-11T00:00:00Z"])  # window starts before it
+def test_window_starting_at_or_before_the_cursor_advances(run, cursor):
+    run.cursor.write_text(json.dumps({"cursor": cursor}), encoding="utf-8")
+    assert run("--lookback-days", "4") == 0
+    assert run.cursor_value() == NEW_CURSOR
+    assert HELD not in run.text()
+
+
+def test_no_previous_cursor_advances_without_a_note(run):
+    run.cursor.unlink()
+    assert run("--lookback-days", "2") == 0
+    assert run.cursor_value() == NEW_CURSOR
+    assert HELD not in run.text()
+
+
+def test_outside_help_states_what_is_not_detected(run):
+    with pytest.raises(SystemExit):
+        repo_watch.main(["outside", "--help"])
+    text = " ".join(run.capsys.readouterr().out.split())
+    assert "NOT detected" in text
+    missed = text.split("NOT detected", 1)[1]
+    for words in ("title or body of an issue or pull request", "body of a review",
+                  "title or body of a discussion", "reactions"):
+        assert words in missed, words
+
+
+def test_edits_to_older_issues_reviews_and_discussions_are_not_listed(run):
+    run.gh.add(R1, "issues", [issue(created=OLD, updated=IN, title="edited old issue"),
+                              issue(created=OLD, updated=IN, pr=True, title="edited old pr")])
+    run.gh.pulls[R1] = [[pull(3)]]
+    run.gh.add(R1, "pulls/3/reviews", [review(submitted=OLD, body="edited old review")])
+    old = discussion(created=OLD, title="edited old discussion")
+    old["lastEditedAt"] = IN
+    run.gh.discussions[R1] = {None: conn([old])}
+    assert run() == 0
+    assert "edited old" not in run.text()
+
+
 def test_no_advance(run):
     assert run("--no-advance") == 0
     assert run.cursor_value() == CURSOR_S
@@ -899,6 +950,7 @@ def test_only_one_subprocess_site():
 
 
 def test_now_defaults_to_the_clock(run):
+    run.cursor.unlink()  # a one-day window would start after the fixture cursor and hold it
     run.monkeypatch.setattr(repo_watch, "_gh", run.gh)
     before = datetime.now(timezone.utc).replace(microsecond=0)
     rc = repo_watch.main(["outside", "--repos", str(run.repos), "--org", ORG, "--cursor", str(run.cursor),

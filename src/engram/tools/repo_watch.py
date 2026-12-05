@@ -83,7 +83,13 @@ each is printed as one cleaned line.
 
 A source that cannot be read is printed as ERROR, never as a count; the exit code is then 3 and the
 cursor does not move. Otherwise, after the report has been written, the cursor becomes the run's
-start minus 600 seconds, so an item may be listed twice and is not lost.
+start minus 600 seconds, so an item may be listed twice and is not lost. The cursor also stays when
+--lookback-days starts the window later than the cursor; the report then says "cursor not moved"
+with both times, and the exit code is not changed by it.
+
+NOT detected: an edit to the title or body of an issue or pull request created before the window; an
+edit to the body of a review submitted before the window; an edit to the title or body of a
+discussion created before the window; and reactions, which are not read at all.
 """
 
 
@@ -457,11 +463,12 @@ def failed_sources(results: dict) -> int:
 
 
 def render(org: str, now: datetime, start: datetime, team_size: int, members: int,
-           results: dict) -> str:
+           results: dict, note: str | None = None) -> str:
     out = [f"Outside watch: org={org} now={fmt_ts(now)} start={fmt_ts(start)}",
            f"Team: {team_size} logins ({members} organization members, "
            f"{team_size - members} more from --also-team)",
            f"Repositories: {len(results)}; sources not read: {failed_sources(results)}",
+           *([note] if note else []),
            "", "== COUNTS =="]
     for repo, sources in results.items():
         for name in REPO_SOURCES:
@@ -570,9 +577,14 @@ def outside_main(argv: list[str]) -> int:
         # An existing cursor is checked even when --lookback-days overrides it.
         cursor = read_cursor(args.cursor, now) if have_cursor else None
         start = cursor if args.lookback_days is None else now - timedelta(days=args.lookback_days)
+        # Moving the cursor past a window that began after it would skip what lies between.
+        held = None
+        if cursor is not None and start > cursor:
+            held = (f"cursor not moved: the window starts {fmt_ts(start)}, later than the cursor "
+                    f"{fmt_ts(cursor)}")
         team, members = read_team(args.org, also)
         results = {repo: collect_repo(repo, start, team) for repo in repos}
-        text = render(args.org, now, start, len(team), members, results)
+        text = render(args.org, now, start, len(team), members, results, held)
         _write_atomic(args.report, text)
         try:
             sys.stdout.write(text)
@@ -582,7 +594,7 @@ def outside_main(argv: list[str]) -> int:
         failed = failed_sources(results)
         if failed:
             raise IntegrityError(f"{failed} source(s) could not be read; the cursor was not moved")
-        if not args.no_advance:
+        if not args.no_advance and held is None:
             value = fmt_ts(now - timedelta(seconds=CURSOR_OVERLAP_SECONDS))
             _write_atomic(args.cursor, json.dumps({"cursor": value}) + "\n")
     except IntegrityError as exc:
