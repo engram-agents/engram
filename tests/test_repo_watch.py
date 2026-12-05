@@ -12,8 +12,9 @@ Contract (each cell written before the implementation and red against the absent
       refused, never reset.
   C4  Every source is read: issues, pull requests, issue comments, review comments, reviews,
       commit comments, discussions, discussion comments, replies.
-  C5  Every page is read, and a list of more than one page is read twice; a response of the
-      wrong shape is an error, never zero items.
+  C5  Every page is read, following the Link header's next URL on the API host only, and a list
+      of more than one page is read twice; a response of the wrong shape is an error, never zero
+      items.
   C6  An unreadable source is printed as ERROR (never as a count), the others are still
       reported, exit 3, cursor unmoved. Discussions turned off is not an error.
   C7  Per repository and source "read N, outside M"; ghost authors are outside; bots apart.
@@ -23,6 +24,8 @@ Contract (each cell written before the implementation and red against the absent
   C10 Only GET REST calls and GraphQL queries.
   C11 GitHub's time comes from the Date header; without it the run is refused.
   C12 --report, --cursor, --repos and --also-team name distinct files.
+  C13 A request that fails with HTTP 500, 502, 503 or 504 is tried up to 4 times, waiting 2, 5
+      and 15 seconds; nothing else is retried; the last failure names the number of attempts.
 
 DISPATCH
   D1  A missing or unknown subcommand is exit 2.
@@ -131,12 +134,35 @@ def cursors(**extra):
     return json.dumps({"repos": {R1: CURSOR_S, R2: CURSOR_S, **extra}})
 
 
-def http(body, date="Sat, 14 Nov 2026 12:00:00 GMT"):
-    """What ``gh api -i`` prints: status line, headers, blank line, body."""
+API = "https://api.github.com/"
+
+
+def raw_page(body, date="Sat, 14 Nov 2026 12:00:00 GMT", link=None):
+    """What ``gh api -i`` prints: status line, headers, blank line, body (given as text)."""
     head = "HTTP/2.0 200 OK\nContent-Type: application/json\n"
     if date is not None:
         head += f"Date: {date}\n"
-    return head + "\n" + json.dumps(body)
+    if link is not None:
+        head += f"Link: {link}\n"
+    return head + "\n" + body
+
+
+def http(body, date="Sat, 14 Nov 2026 12:00:00 GMT", link=None):
+    return raw_page(json.dumps(body), date, link)
+
+
+def next_link(url):
+    return f'<{url}>; rel="next", <{API}last?page=9>; rel="last"'
+
+
+def numbered(path, pages, number):
+    """Page ``number`` of ``pages`` as GitHub serves it."""
+    link = next_link(f"{API}{path}?page={number + 1}") if number < len(pages) else None
+    return http(pages[number - 1], link=link)
+
+
+def transient(status=502):
+    return repo_watch.ServerError(f"api: gh exited 1: gh: Server Error (HTTP {status})")
 
 
 def http_date(value):
@@ -172,6 +198,10 @@ def discussion(login="stranger", created=IN, title="a discussion", comments=None
             "title": title, "comments": comments if comments is not None else conn([])}
 
 
+def outside_error(message):
+    return repo_watch.IntegrityError(message)
+
+
 class FakeGH:
     """Stands in for repo_watch._gh and RECORDS every argv."""
 
@@ -180,6 +210,7 @@ class FakeGH:
         self.me = me
         self.date = http_date(NOW_S)
         self.sequence = {}       # path -> raw stdouts or exceptions, consumed one per call
+        self.gql_sequence = {}   # operation name -> exceptions raised before it answers
         self.lists = {}          # path -> list of pages (each a list)
         self.pulls = {}          # repo -> list of pages
         self.raw = {}            # path -> raw stdout
@@ -201,9 +232,10 @@ class FakeGH:
         if argv[1] == "graphql":
             return self._graphql(argv)
         assert argv[1:3] == ["-X", "GET"], argv
-        path = argv[3]
+        path, _, query = argv[3].removeprefix(API).partition("?")
+        followed = argv[3].startswith(API)
         rest = argv[4:]
-        paginate = "--paginate" in rest
+        assert "--paginate" not in rest, "pages are fetched one request at a time"
         params = dict(rest[i + 1].split("=", 1) for i, a in enumerate(rest) if a == "-f")
         if self.sequence.get(path):
             value = self.sequence[path].pop(0)
@@ -211,32 +243,36 @@ class FakeGH:
                 raise value
             return value
         if path in self.fail:
-            raise repo_watch.IntegrityError(f"{path}: {self.fail[path]}")
+            raise outside_error(f"{path}: {self.fail[path]}")
         if path in self.raw:
             return self.raw[path]
         if path == "user":
             assert "-i" in rest, "GitHub's time is read from the headers of this call"
             return http({"login": self.me}, self.date)
-        if path == f"orgs/{ORG}/members":
-            assert paginate
-            return "".join(json.dumps(p) for p in self.member_pages)
         parts = path.split("/")
         repo = "/".join(parts[1:3])
         if path == f"repos/{repo}/pulls":
-            assert not paginate, "the pulls walk pages by hand so that it can stop"
             assert params["state"] == "all" and params["sort"] == "updated"
             assert params["direction"] == "desc"
             pages = self.pulls.get(repo, [])
             n = int(params["page"])
             return json.dumps(pages[n - 1] if n <= len(pages) else [])
-        assert paginate, f"list endpoint without --paginate: {path}"
-        assert params["per_page"] == "100"
-        return "".join(json.dumps(p) for p in self.lists.get(path, [[]]))
+        assert "-i" in rest, f"list endpoint without its headers: {path}"
+        if followed:
+            assert not params, "a next URL is followed as it stands"
+            number = int(query.removeprefix("page="))
+        else:
+            assert params["per_page"] == "100"
+            number = 1
+        pages = self.member_pages if path == f"orgs/{ORG}/members" else self.lists.get(path, [[]])
+        return numbered(path, pages, number)
 
     def _graphql(self, argv):
         pairs = dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv) if a == "-f")
         query = pairs.pop("query")
         op = query.split()[1].split("(")[0].split("{")[0]
+        if self.gql_sequence.get(op):
+            raise self.gql_sequence[op].pop(0)
         if op in self.gql_override:
             value = self.gql_override[op]
             if isinstance(value, Exception):
@@ -257,7 +293,16 @@ class FakeGH:
         return json.dumps({"data": {"node": {"replies": self.replies[(pairs["id"], after)]}}})
 
     def paths(self):
-        return [c[3] for c in self.calls if c[1] != "graphql"]
+        return [c[3].removeprefix(API).partition("?")[0] for c in self.calls if c[1] != "graphql"]
+
+
+WAITS = []
+
+
+@pytest.fixture(autouse=True)
+def _no_sleeping(monkeypatch):
+    WAITS.clear()
+    monkeypatch.setattr(repo_watch, "_sleep", WAITS.append, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -392,9 +437,10 @@ def test_member_list_without_own_account_refused_even_if_also_team_has_it(run):
 
 
 @pytest.mark.parametrize("path,raw", [
-    (f"orgs/{ORG}/members", '{"message": "x"}'),
+    (f"orgs/{ORG}/members", raw_page('{"message": "x"}')),
     (f"orgs/{ORG}/members", ""),
-    (f"orgs/{ORG}/members", '[{"nologin": 1}]'),
+    (f"orgs/{ORG}/members", "[]"),
+    (f"orgs/{ORG}/members", raw_page('[{"nologin": 1}]')),
     ("user", http([])),
     ("user", "HTTP/2.0 200 OK\nDate: Sat, 14 Nov 2026 12:00:00 GMT\n\nnot json"),
 ])
@@ -625,37 +671,27 @@ def test_rest_multi_page(run):
     assert not any("page=3" in c for c in pages), "the walk stops at the end of the window"
 
 
-def merged(items):
-    """gh joins the pages of one --paginate run into a single array."""
-    return json.dumps(list(items))
-
-
 def reads(run, path):
     return run.gh.paths().count(path)
 
 
-@pytest.mark.parametrize("size", [100, 101])
-def test_long_list_is_read_twice_and_both_reads_count(run, size):
+def two_pages(path, first, second):
+    return [numbered(path, [first, second], 1), numbered(path, [first, second], 2)]
+
+
+def test_list_of_two_pages_is_read_twice_and_both_reads_count(run):
     path = f"repos/{R1}/comments"
-    first = [comment() for _ in range(size)]
-    late = comment(body="skipped by the first read")
-    run.gh.sequence[path] = [merged(first), merged(first[1:] + [late])]
+    a, b, late = comment(), comment(), comment(body="skipped by the first read")
+    run.gh.sequence[path] = two_pages(path, [a], [b]) + two_pages(path, [b], [late])
     assert run() == 0
-    assert reads(run, path) == 2
-    assert f"read {size + 1}, outside {size + 1}" in run.count("commit comments")
+    assert reads(run, path) == 4
+    assert "read 3, outside 3" in run.count("commit comments")
     assert "skipped by the first read" in run.text()
 
 
-def test_list_printed_as_two_arrays_is_read_twice(run):
-    path = f"repos/{R1}/comments"
-    run.gh.add(R1, "comments", [comment()], [comment()])
-    assert run() == 0
-    assert reads(run, path) == 2
-    assert "read 2, outside 2" in run.count("commit comments")
-
-
-def test_short_list_is_read_once(run):
-    run.gh.add(R1, "comments", [comment() for _ in range(99)])
+@pytest.mark.parametrize("size", [99, 100])
+def test_list_of_one_page_is_read_once(run, size):
+    run.gh.add(R1, "comments", [comment() for _ in range(size)])
     assert run() == 0
     assert reads(run, f"repos/{R1}/comments") == 1
 
@@ -666,23 +702,190 @@ def test_short_list_is_read_once(run):
 def test_failed_second_read_fails_the_source(run, tail, sources):
     path = f"repos/{R1}/{tail}"
     make = issue if tail == "issues" else comment
-    run.gh.sequence[path] = [merged(make() for _ in range(100)),
-                             repo_watch.IntegrityError(f"{path}: HTTP 502")]
+    run.gh.sequence[path] = two_pages(path, [make()], [make()]) + [
+        repo_watch.IntegrityError(f"{path}: HTTP 404")]
     assert_failed(run, run(), sources)
 
 
 def test_second_read_of_reviews_and_members(run):
     run.gh.pulls[R1] = [[pull(3)]]
     path = f"repos/{R1}/pulls/3/reviews"
-    first = [review() for _ in range(99)] + [review(state="PENDING", submitted=None)]
-    run.gh.sequence[path] = [merged(first), merged(first + [review(body="late review")])]
-    members = [{"login": "watcher"}] + [{"login": f"m{n}"} for n in range(99)]
-    run.gh.sequence[f"orgs/{ORG}/members"] = [merged(members),
-                                              merged(members[1:] + [{"login": "Joined"}])]
+    first = [review(), review(state="PENDING", submitted=None)]
+    run.gh.sequence[path] = (two_pages(path, first[:1], first[1:])
+                             + two_pages(path, first, [review(body="late review")]))
+    members = f"orgs/{ORG}/members"
+    me, other = [{"login": "watcher"}], [{"login": "m1"}]
+    run.gh.sequence[members] = (two_pages(members, me, other)
+                                + two_pages(members, me, [{"login": "Joined"}]))
     run.gh.add(R1, "comments", [comment("joined", body="from a member seen second")])
     assert run() == 0
-    assert "read 101, outside 100" in run.count("reviews")
+    assert "read 3, outside 2" in run.count("reviews")
     assert "late review" in run.text() and "from a member seen second" not in run.text()
+
+
+# ───────────────────────────── C5 the Link header ─────────────────────────────
+
+def test_next_url_is_followed_as_given(run):
+    path = f"repos/{R1}/comments"
+    run.gh.add(R1, "comments", [comment()], [comment(body="on page two")])
+    assert run() == 0
+    assert "on page two" in run.text()
+    assert ["api", "-X", "GET", f"{API}{path}?page=2", "-i"] in run.gh.calls
+
+
+@pytest.mark.parametrize("link", [
+    f'<{API}x?page=1>; rel="prev"', f'<{API}x?page=9>; rel="last", <{API}x?page=1>; rel="first"'])
+def test_link_without_next_is_the_last_page(run, link):
+    path = f"repos/{R1}/comments"
+    run.gh.raw[path] = http([comment()], link=link)
+    assert run() == 0
+    assert reads(run, path) == 1
+
+
+def test_link_header_name_and_order_of_entries(run):
+    path = f"repos/{R1}/comments"
+    last = numbered(path, [[], [comment(body="second")]], 2)
+    first = ("HTTP/2.0 200 OK\r\nlink: <" + API + "x?page=1>; rel=\"prev\", <" + API + path
+             + "?page=2>; rel=\"next\"\r\n\r\n" + json.dumps([comment(body="first")]))
+    run.gh.sequence[path] = [first, last, first, last]
+    assert run() == 0
+    assert "read 2, outside 2" in run.count("commit comments")
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com/repos/x?page=2", "http://api.github.com/repos/x?page=2",
+    "https://api.github.com.example.com/x", "https://api.github.com@example.com/x",
+    "/repos/x?page=2",
+])
+def test_next_link_off_the_api_host_is_an_error_and_not_followed(run, url):
+    path = f"repos/{R1}/comments"
+    run.gh.raw[path] = http([], link=next_link(url))
+    assert_failed(run, run(), ("commit comments",))
+    assert reads(run, path) == 1
+    assert not any(url in argv for argv in run.gh.calls)
+
+
+def test_next_link_that_repeats_is_an_error(run):
+    path = f"repos/{R1}/comments"
+    run.gh.raw[path] = http([comment()], link=next_link(f"{API}{path}?page=2"))
+    assert_failed(run, run(), ("commit comments",))
+    assert reads(run, path) == 2
+
+
+@pytest.mark.parametrize("link", [
+    "garbage", "", f'{API}x?page=2; rel="next"',
+    f'<{API}x?page=2>; rel="next", <{API}x?page=3>; rel="next"'])
+def test_unreadable_link_header_is_an_error(run, link):
+    run.gh.raw[f"repos/{R1}/comments"] = http([], link=link)
+    assert_failed(run, run(), ("commit comments",))
+
+
+@pytest.mark.parametrize("raw", ["[]", "HTTP/2.0 200 OK\nDate: x"])
+def test_page_without_headers_is_an_error(run, raw):
+    run.gh.raw[f"repos/{R1}/comments"] = raw
+    assert_failed(run, run(), ("commit comments",))
+
+
+# ───────────────────────────── C13 server errors ─────────────────────────────
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+def test_server_error_is_retried(run, status):
+    path = f"repos/{R1}/comments"
+    run.gh.sequence[path] = [transient(status), transient(status),
+                             http([comment(body="third time")])]
+    assert run() == 0
+    assert "third time" in run.text()
+    assert WAITS == [2, 5] and reads(run, path) == 3
+
+
+def test_only_the_failed_page_is_asked_again(run):
+    path = f"repos/{R1}/issues/comments"
+    pages = [[comment()], [comment()]]
+    one, two = numbered(path, pages, 1), numbered(path, pages, 2)
+    run.gh.sequence[path] = [one, transient(), two, one, two]
+    assert run() == 0
+    asked = [c[3] for c in run.gh.calls if c[1] != "graphql" and path in c[3]]
+    assert asked == [path, f"{API}{path}?page=2", f"{API}{path}?page=2", path,
+                     f"{API}{path}?page=2"]
+    assert WAITS == [2]
+
+
+def test_fourth_failure_is_an_error_naming_the_attempts(run):
+    path = f"repos/{R1}/comments"
+    run.gh.sequence[path] = [transient() for _ in range(5)]
+    assert_failed(run, run(), ("commit comments",))
+    assert "4 attempts" in run.line(f"ERROR {R1} commit comments: ")
+    assert WAITS == [2, 5, 15] and reads(run, path) == 4
+
+
+def test_fourth_attempt_may_succeed(run):
+    run.gh.sequence[f"repos/{R1}/comments"] = [transient(), transient(), transient(), http([])]
+    assert run() == 0
+    assert WAITS == [2, 5, 15]
+
+
+def test_other_failures_are_not_retried(run):
+    path = f"repos/{R1}/comments"
+    run.gh.sequence[path] = [repo_watch.IntegrityError(f"{path}: gh exited 1: (HTTP 404)")]
+    assert_failed(run, run(), ("commit comments",))
+    assert WAITS == [] and reads(run, path) == 1
+    assert "attempts" not in run.line(f"ERROR {R1} commit comments: ")
+
+
+def test_pulls_walk_reviews_user_and_members_are_retried(run):
+    run.gh.pulls[R1] = [[pull(3)]]
+    run.gh.add(R1, "pulls/3/reviews", [review(body="after retries")])
+    run.gh.sequence[f"repos/{R1}/pulls"] = [transient()]
+    run.gh.sequence[f"repos/{R1}/pulls/3/reviews"] = [transient()]
+    run.gh.sequence["user"] = [transient()]
+    run.gh.sequence[f"orgs/{ORG}/members"] = [transient()]
+    assert run() == 0
+    assert "after retries" in run.text()
+    assert WAITS == [2, 2, 2, 2]
+
+
+@pytest.mark.parametrize("op", ["Discussions", "DiscussionComments", "Replies"])
+def test_graphql_query_is_retried(run, op):
+    run.gh.discussions[R1] = {None: conn([discussion(comments=conn(
+        [dcomment(ident="C1", replies=conn([], "r2"))], "c2"), ident="D1")])}
+    run.gh.dcomments[("D1", "c2")] = conn([])
+    run.gh.replies[("C1", "r2")] = conn([])
+    run.gh.gql_sequence[op] = [transient(), transient(503)]
+    assert run() == 0
+    assert WAITS == [2, 5]
+
+
+def test_graphql_gives_up_after_four_attempts(run):
+    run.gh.gql_sequence["Discussions"] = [transient() for _ in range(4)]
+    assert_failed(run, run(), GQL_SOURCES)
+    assert "4 attempts" in run.line(f"ERROR {R1} discussions: ")
+
+
+def test_graphql_errors_in_the_body_are_not_retried(run):
+    run.gh.gql_override["Discussions"] = '{"errors": [{"message": "HTTP 502"}]}'
+    assert_failed(run, run(), GQL_SOURCES)
+    assert WAITS == []
+
+
+@pytest.mark.parametrize("stderr,server", [
+    ("gh: Server Error (HTTP 502)\n", True), ("gh: Bad Gateway (HTTP 500)\n", True),
+    ("gh: HTTP 503\n", True), ("gh: HTTP 504: Gateway Timeout (https://api.github.com/graphql)\n", True),
+    ("x" * 300 + "\ngh: Server Error (HTTP 502)\n", True),
+    ("gh: Not Found (HTTP 404)\n", False), ("gh: HTTP 429\n", False),
+    ("gh: Not Implemented (HTTP 501)\n", False), ("gh: Validation Failed (HTTP 422)\n", False),
+    ("dial tcp: i/o timeout\n", False),
+])
+def test_seam_tells_server_errors_apart(monkeypatch, stderr, server):
+    monkeypatch.setattr(repo_watch.subprocess, "run",
+                        lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", stderr))
+    with pytest.raises(repo_watch.IntegrityError) as exc:
+        repo_watch._gh(["api", "-X", "GET", "user"])
+    assert isinstance(exc.value, repo_watch.ServerError) is server
+
+
+def test_default_sleep_is_the_real_one():
+    src = _TOOL.read_text(encoding="utf-8")
+    assert "\n_sleep = time.sleep\n" in src
 
 
 def test_item_skipped_on_a_later_pulls_page_is_found(run):
@@ -789,8 +992,9 @@ TAILS = [("issues", ("issues", "pull requests")), ("issues/comments", ("issue co
 @pytest.mark.parametrize("raw", ["", '{"message": "Not Found"}', "not json", "[1]", "[null]",
                                  '[{"no": "fields"}]', '[] {"message": "late"}'])
 def test_wrong_shape_is_an_error_not_zero(run, tail, sources, raw):
-    run.gh.raw[f"repos/{R1}/{tail}"] = raw
+    run.gh.raw[f"repos/{R1}/{tail}"] = raw if tail == "pulls" else raw_page(raw)
     assert_failed(run, run(), sources)
+    assert reads(run, f"repos/{R1}/{tail}") == 1 and WAITS == []
 
 
 @pytest.mark.parametrize("bad", [

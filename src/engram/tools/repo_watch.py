@@ -27,6 +27,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -37,6 +38,13 @@ PAGE_SIZE = 100
 CURSOR_OVERLAP_SECONDS = 600
 CLOCK_TOLERANCE_SECONDS = 600
 TEXT_LIMIT = 160
+API_PREFIX = "https://api.github.com/"
+RETRY_WAITS = (2, 5, 15)  # seconds before the second, third and fourth attempt
+# The two forms in which ``gh api`` reports an HTTP status on standard error.
+_SERVER_ERROR_RE = re.compile(r"^gh: (?:.*\(HTTP 50[0234]\)|HTTP 50[0234]\b)", re.MULTILINE)
+_LINK_RE = re.compile(r"<([^<>]*)>([^<]*)")
+_REL_NEXT_RE = re.compile(r';\s*rel="?next"?(?=[\s;,]|$)')
+_sleep = time.sleep
 MAX_LOOKBACK_DAYS = 36500
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _ORG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
@@ -83,8 +91,10 @@ repository with no entry needs --lookback-days. --report, --cursor, --repos and 
 name distinct files.
 
 Read per repository: issues, pull requests, issue and pull request comments, review comments,
-reviews, commit comments, discussions, discussion comments and replies. A list of 100 items or more
-is read twice, so that a deletion during the paging does not hide an item. Items created in the
+reviews, commit comments, discussions, discussion comments and replies. Lists are read page by page,
+following the Link header's next URL; a list of more than one page is read twice, so that a deletion
+during the paging does not hide an item. A request that fails with HTTP 500, 502, 503 or 504 is
+tried up to 4 times, waiting 2, 5 and 15 seconds; other failures are not retried. Items created in the
 window are listed. A comment created earlier and updated in the window is listed too, marked
 "created before the window, updated in it" (it may be an edit, or a pending review comment submitted
 late); a discussion comment or reply edited in the window is marked "edited". Each source prints
@@ -115,6 +125,10 @@ class IntegrityError(Exception):
     """Something could not be read or written whole. It is never treated as an empty result."""
 
 
+class ServerError(IntegrityError):
+    """``gh`` reported HTTP 500, 502, 503 or 504; asking again may work."""
+
+
 # ───────────────────────────── the one network seam of `outside` ─────────────────────────────
 
 def _gh(argv: list[str]) -> str:
@@ -129,8 +143,23 @@ def _gh(argv: list[str]) -> str:
     except OSError as exc:
         raise IntegrityError(f"{what}: gh could not be run ({exc})") from exc
     if proc.returncode != 0:
-        raise IntegrityError(f"{what}: gh exited {proc.returncode}: {(proc.stderr or '')[:200]}")
+        stderr = proc.stderr or ""
+        kind = ServerError if _SERVER_ERROR_RE.search(stderr) else IntegrityError
+        raise kind(f"{what}: gh exited {proc.returncode}: {stderr[:200]}")
     return proc.stdout
+
+
+def _request(argv: list[str]) -> str:
+    """One request through the seam, asked again after a server error."""
+    attempt = 1
+    while True:
+        try:
+            return _gh(argv)
+        except ServerError as exc:
+            if attempt > len(RETRY_WAITS):
+                raise IntegrityError(f"{exc} (gave up after {attempt} attempts)") from exc
+            _sleep(RETRY_WAITS[attempt - 1])
+            attempt += 1
 
 
 def _loads(what: str, text: str) -> object:
@@ -153,37 +182,69 @@ def _object_list(what: str, value: object) -> list[dict]:
     return value
 
 
+def _with_headers(what: str, text: str) -> tuple[list[tuple[str, str]], str]:
+    """Split what ``gh api -i`` prints into (lower-cased header name, value) pairs and the body.
+
+    The first line is the status line; headers end at the first empty line.
+    """
+    parts = re.split(r"\r?\n\r?\n", text, maxsplit=1)
+    if len(parts) != 2 or not parts[0].startswith("HTTP/"):
+        raise IntegrityError(f"{what}: the response has no HTTP headers")
+    lines = (line.partition(":") for line in parts[0].splitlines()[1:])
+    return [(name.strip().lower(), value.strip()) for name, colon, value in lines if colon], parts[1]
+
+
+def _header(headers: list, name: str) -> list[str]:
+    return [value for key, value in headers if key == name]
+
+
+def _next_url(what: str, headers: list) -> str | None:
+    """The rel="next" URL of the Link header, or None on the last page."""
+    links = _header(headers, "link")
+    if not links:
+        return None
+    value = ", ".join(links)
+    entries = _LINK_RE.findall(value)
+    if not value.startswith("<") or not entries:
+        raise IntegrityError(f"{what}: the Link header cannot be read")
+    following = {url for url, params in entries if _REL_NEXT_RE.search(params)}
+    if len(following) > 1:
+        raise IntegrityError(f"{what}: the Link header names two next pages")
+    if not following:
+        return None
+    url = following.pop()
+    if not url.startswith(API_PREFIX):
+        raise IntegrityError(f"{what}: the next link points away from the GitHub API: {url[:200]}")
+    return url
+
+
 def _rest_pass(path: str, params: dict) -> tuple[list[dict], int]:
-    """One ``gh api --paginate`` run: (items, number of JSON arrays printed)."""
-    text = _gh(_rest_argv(path, {**params, "per_page": PAGE_SIZE}, ("--paginate",)))
-    decoder = json.JSONDecoder()
+    """One read of a list, page by page: (items, number of pages)."""
+    argv = _rest_argv(path, {**params, "per_page": PAGE_SIZE}, ("-i",))
     items: list[dict] = []
-    pos = arrays = 0
+    followed: set[str] = set()
+    pages = 0
     while True:
-        while pos < len(text) and text[pos].isspace():
-            pos += 1
-        if pos >= len(text):
-            break
-        try:
-            value, pos = decoder.raw_decode(text, pos)
-        except ValueError as exc:
-            raise IntegrityError(f"{path}: output was not JSON ({exc})") from exc
-        items.extend(_object_list(path, value))
-        arrays += 1
-    if not arrays:
-        raise IntegrityError(f"{path}: gh printed nothing")
-    return items, arrays
+        headers, body = _with_headers(path, _request(argv))
+        items.extend(_object_list(path, _loads(path, body)))
+        pages += 1
+        url = _next_url(path, headers)
+        if url is None:
+            return items, pages
+        if url in followed:
+            raise IntegrityError(f"{path}: the next link repeats: {url[:200]}")
+        followed.add(url)
+        argv = _rest_argv(url, {}, ("-i",))
 
 
 def _rest_all(path: str, params: dict | None = None) -> list[dict]:
     """Every item of a list endpoint; the caller must drop repeats.
 
-    Pages are numbered, so an item deleted from a page already read pulls a later one back past the
-    reader. A list of more than one page is therefore read again and both reads are returned. ``gh``
-    prints one array per page or joins them into one, so the item count is checked as well.
+    An item deleted from a page already read can pull a later one back past the reader. A list of
+    more than one page is therefore read again and both reads are returned.
     """
-    items, arrays = _rest_pass(path, params or {})
-    if arrays > 1 or len(items) >= PAGE_SIZE:
+    items, pages = _rest_pass(path, params or {})
+    if pages > 1:
         items += _rest_pass(path, params or {})[0]
     return items
 
@@ -196,7 +257,7 @@ def _graphql(query: str, variables: dict) -> dict:
     for key, value in variables.items():
         if value is not None:
             argv += ["-f", f"{key}={value}"]
-    body = _loads("api graphql", _gh(argv))
+    body = _loads("api graphql", _request(argv))
     if not isinstance(body, dict):
         raise IntegrityError("api graphql: response is not an object")
     if body.get("errors"):
@@ -328,7 +389,7 @@ def _updated_pulls(repo: str, start: datetime) -> list[int]:
         while True:
             params = {"state": "all", "sort": "updated", "direction": "desc",
                       "per_page": PAGE_SIZE, "page": page}
-            rows = _object_list(path, _loads(path, _gh(_rest_argv(path, params))))
+            rows = _object_list(path, _loads(path, _request(_rest_argv(path, params))))
             if not rows:
                 return
             past_window = False
@@ -459,11 +520,8 @@ def collect_repo(repo: str, start: datetime, team: frozenset) -> dict:
 
 def read_user() -> tuple[str, datetime]:
     """(login of the authenticated account, GitHub's time from the Date header of that response)."""
-    parts = re.split(r"\r?\n\r?\n", _gh(_rest_argv("user", {}, ("-i",))), maxsplit=1)
-    if len(parts) != 2 or not parts[0].startswith("HTTP/"):
-        raise IntegrityError("user: the response has no HTTP headers")
-    headers = (line.partition(":") for line in parts[0].splitlines()[1:])
-    dates = [value.strip() for name, _, value in headers if name.strip().lower() == "date"]
+    headers, body = _with_headers("user", _request(_rest_argv("user", {}, ("-i",))))
+    dates = _header(headers, "date")
     if len(dates) != 1:
         raise IntegrityError(f"user: expected one Date header, found {len(dates)}")
     try:
@@ -472,7 +530,7 @@ def read_user() -> tuple[str, datetime]:
         raise IntegrityError(f"user: the Date header cannot be read ({exc})") from exc
     if when.tzinfo is None:
         raise IntegrityError(f"user: the Date header {clean(dates[0])!r} names no time zone")
-    login = _field("user", _loads("user", parts[1]), "login")
+    login = _field("user", _loads("user", body), "login")
     return login, when.astimezone(timezone.utc).replace(microsecond=0)
 
 
