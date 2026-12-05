@@ -598,6 +598,13 @@ def stage_split_dump(git, data_dir, files=(), include_split=True) -> dict:
     import engram_backup, engram_regular_io  # lazy, like the other worker imports
     data_dir = Path(data_dir)
     files = list(files)
+
+    def left():
+        # "knowledge.sql left tracked" is true only while the single file is still tracked (the transition not done)
+        if git("ls-files", "--error-unmatch", "--", "knowledge.sql").returncode == 0:
+            return "knowledge.sql left tracked"
+        return "the previous commit's split stays in place"
+
     if not include_split or not (data_dir / "knowledge.sql.d").is_dir():
         if files:
             add = git("add", "--", *files)
@@ -609,7 +616,7 @@ def stage_split_dump(git, data_dir, files=(), include_split=True) -> dict:
     # without it is damaged or half-copied. Refuse before touching .gitignore or the index.
     if not (data_dir / "knowledge.sql.d" / "MANIFEST.json").is_file():
         return {"ok": False, "reason": "git add failed: knowledge.sql.d has no MANIFEST.json (incomplete split); "
-                                       "knowledge.sql left tracked"}
+                                       + left()}
 
     gi = data_dir / ".gitignore"
     gi_changed = False
@@ -643,7 +650,7 @@ def stage_split_dump(git, data_dir, files=(), include_split=True) -> dict:
         if missing is not None:
             why = (f"not in the index after git add: {', '.join(missing)} (an ignore rule matches "
                    f"{'it' if len(missing) == 1 else 'them'}; check .gitignore for a rule such as *.sql)")
-        return {"ok": False, "reason": f"git add failed: knowledge.sql.d incomplete, {why}; knowledge.sql left tracked"}
+        return {"ok": False, "reason": f"git add failed: knowledge.sql.d incomplete, {why}; {left()}"}
     tracked = git("ls-files", "--error-unmatch", "--", "knowledge.sql")
     if tracked.returncode == 0:
         rm = git("rm", "--cached", "-q", "--", "knowledge.sql")

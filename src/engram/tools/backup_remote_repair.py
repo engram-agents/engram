@@ -4,6 +4,7 @@
 
     python3 tools/backup_remote_repair.py --status [--home PATH]
     python3 tools/backup_remote_repair.py --repair [--home PATH] [--max-blob-bytes N]
+    python3 tools/backup_remote_repair.py --squash-unpushed [--home PATH] [--max-blob-bytes N] [--dry-run]
 
 ``--home`` overrides ``ENGRAM_HOME`` (default ``~/.engram``).  Stdlib only; refuses by default.
 
@@ -30,6 +31,30 @@ current branch against its upstream (local refs only, no network).
   5. ``git push --force-with-lease=<branch>:<upstream> <remote> <branch>`` (a plain ``git push``
      when nothing is behind), re-fetch, print ahead/behind and update the status file.
 
+``--squash-unpushed`` (#5017) squashes the commits not yet pushed into ONE commit of the current tree, for a
+seat whose unpushed history carries an oversize blob the host refuses.  Local refs only: no fetch, no push, no
+network.  Refuses (non-zero exit, one line on stderr, nothing changed) in this order:
+
+  1. HEAD is not on a branch whose upstream is a remote-tracking ref -> exit 1.
+  2. another process holds ``db-backup/.pending/drainer.lock`` (an active snapshot drain) -> exit 7.
+  3. the upstream is not an ancestor of the branch (the same condition as behind > 0) -> exit 3 (use --repair first);
+     ahead 0 -> "nothing to squash", exit 0.
+  4. no blob larger than ``--max-blob-bytes`` in the unpushed commits -> exit 6.  The gate is the fact, never
+     ``backup-push-status.json`` (a slow seat's push times out and records ``error``, never ``rejected-size``);
+     the file's ``result`` is printed as context only.
+  5. a blob larger than ``--max-blob-bytes`` in HEAD's own tree -> exit 4, paths printed: squashing cannot help.
+  6. ``--dry-run`` prints the plan and stops.
+
+Then, with OLD = the branch tip read once: (7) the local-only ref ``refs/engram/pre-squash/<UTC stamp>`` is
+written at OLD; (8) ``git commit-tree OLD^{tree} -p <upstream>`` makes the squash commit; (9) the branch moves
+with a compare-and-swap, ``git update-ref refs/heads/<branch> NEW OLD``: a commit that landed meanwhile (the
+sync snapshot path takes no lock) makes the swap refuse -> the kept ref is deleted, exit 8, nothing lost.  The
+index and the working tree are never read or written.  (10) the result is verified (tree equal to OLD's,
+parent == upstream, no oversize blob left); (11) the new HEAD, the kept ref and the size of the pack the next
+push sends are printed.  A hand push is then needed (the worker's push has a 15 s timeout).
+
+The kept ref holds the oversize blobs locally; ``--repair``'s history scan skips ``refs/engram/*`` for that reason.
+
 Never automatic: nothing calls this but a human or an agent that was told to.
 """
 
@@ -43,6 +68,11 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None
 
 _PKG_ROOT = str(Path(__file__).resolve().parent.parent)
 if _PKG_ROOT not in sys.path:
@@ -62,11 +92,14 @@ SECRET_PATTERNS = (
 )
 
 EXIT_ERROR, EXIT_SECRET, EXIT_NON_TWIN, EXIT_OVERSIZE, EXIT_CONTROL = 1, 2, 3, 4, 5
+EXIT_NOT_SIZE, EXIT_BUSY, EXIT_RACED = 6, 7, 8
+KEPT_REF_PREFIX = "refs/engram/pre-squash/"
+DRAINER_LOCK_REL = Path("db-backup") / ".pending" / "drainer.lock"  # the snapshot worker's _drainer_lock file
 
 
-def _git(home, *args):
+def _git(home, *args, input_=None):
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-    return subprocess.run(["git", *args], cwd=home, capture_output=True, text=True, env=env)
+    return subprocess.run(["git", *args], cwd=home, capture_output=True, text=True, env=env, input=input_)
 
 
 def _branch(home):
@@ -171,8 +204,10 @@ def _added_line_hits(home, rng):
     return hits
 
 
-def _oversize_blobs(home, limit):
-    revs = _git(home, "rev-list", "--objects", "--all")
+def _big_blobs(home, limit, rev_args):
+    """-> {blob sha: (size, path)} for every blob over `limit` in `git rev-list --objects <rev_args>`
+    (sizes from `git cat-file --batch-check`, local only)."""
+    revs = _git(home, "rev-list", "--objects", *rev_args)
     if revs.returncode != 0:
         raise RuntimeError(f"git rev-list failed: {revs.stderr.strip()}")
     r = subprocess.run(
@@ -187,6 +222,12 @@ def _oversize_blobs(home, limit):
         if len(parts) >= 3 and parts[0] == "blob" and parts[2].isdigit() and int(parts[2]) > limit:
             big[parts[1]] = (int(parts[2]), parts[3] if len(parts) > 3 else "")
     return big
+
+
+def _oversize_blobs(home, limit):
+    # `--exclude` must come before `--all`.  refs/engram/* is the local-only namespace (the kept ref of
+    # --squash-unpushed): it is never pushed, so what it holds is not history that will be pushed.
+    return _big_blobs(home, limit, ["--exclude=refs/engram/*", "--all"])
 
 
 def _messages(home, rng):
@@ -336,19 +377,195 @@ def cmd_repair(home, max_blob_bytes) -> int:
     return 0
 
 
+def _fail(msg, code):
+    print(f"refusing: {msg}", file=sys.stderr)
+    return code
+
+
+def _status_result(home):
+    """-> the status file's `result` (context only), or "absent" / "unreadable"."""
+    p = Path(home) / STATUS_NAME
+    if not p.exists():
+        return "absent"
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        return str(doc.get("result")) if isinstance(doc, dict) and "result" in doc else "unreadable"
+    except (OSError, ValueError):
+        return "unreadable"
+
+
+def _take_drainer_lock(home):
+    """Non-blocking exclusive flock on the worker's drainer lock -> (fd, None) when held (fd None when there is no
+    .pending directory: no worker has run here, and nothing is created), (None, "busy") when another process holds
+    it, (None, "<reason>") when the lock file cannot be opened (a symlink planted there, a permission error).  A
+    courtesy only (do not squash in the middle of an active drain): the sync snapshot path commits without it, so
+    correctness rests on the compare-and-swap, not on this."""
+    path = Path(home) / DRAINER_LOCK_REL
+    if not path.parent.is_dir():
+        return None, None
+    try:
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)  # constant flags, no O_TRUNC (#4380)
+    except OSError as e:
+        return None, f"cannot open the snapshot drainer lock {path}: {e.strerror or e}"
+    if fcntl is None:
+        return fd, None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None, "busy"
+    return fd, None
+
+
+def _pack_size(home, new, upstream_sha):
+    """Bytes of the pack `git push` would send for new..upstream (counted from the stream, never written)."""
+    p = subprocess.Popen(["git", "pack-objects", "--revs", "--stdout", "-q"], cwd=home, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    p.stdin.write(f"{new}\n^{upstream_sha}\n".encode())
+    p.stdin.close()
+    n = 0
+    while True:
+        chunk = p.stdout.read(1 << 20)
+        if not chunk:
+            break
+        n += len(chunk)
+    return n if p.wait() == 0 else None
+
+
+def cmd_squash(home, max_blob_bytes, dry_run) -> int:
+    branch = _branch(home)
+    if branch is None:
+        return _fail("HEAD is not on a branch", EXIT_ERROR)
+    full = _git(home, "rev-parse", "--symbolic-full-name", "@{u}")
+    upstream = full.stdout.strip()
+    if full.returncode != 0 or not upstream.startswith("refs/remotes/"):
+        return _fail(f"branch {branch} has no upstream that is a remote-tracking ref", EXIT_ERROR)
+
+    fd, why = _take_drainer_lock(home)
+    if why == "busy":
+        return _fail("another process holds the snapshot drainer lock (a drain is running); try again later", EXIT_BUSY)
+    if why:
+        return _fail(why, EXIT_ERROR)
+    try:
+        # OLD and the upstream are read ONCE here; everything below uses these values.
+        old = _git(home, "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}").stdout.strip()
+        up = _git(home, "rev-parse", "--verify", "-q", f"{upstream}^{{commit}}").stdout.strip()
+        if not old or not up:
+            return _fail("could not read the branch or its upstream", EXIT_ERROR)
+        ab = _ahead_behind(home, old, up)
+        if ab is None:
+            return _fail("could not compute ahead/behind", EXIT_ERROR)
+        ahead, behind = ab
+        # One condition, not two: "the upstream is an ancestor of OLD" holds exactly when nothing is behind (an
+        # upstream with no shared history, or one that moved on, counts its own commits as behind).
+        if _git(home, "merge-base", "--is-ancestor", up, old).returncode != 0:
+            return _fail(f"the upstream is not an ancestor of {branch} (behind {behind}): use --repair first",
+                         EXIT_NON_TWIN)
+        if ahead == 0:
+            print("nothing to squash: " + _fmt_ab(ab))
+            return 0
+        print(f"{STATUS_NAME} result (context only): {_status_result(home)}")
+        try:
+            if not _big_blobs(home, max_blob_bytes, [f"{up}..{old}"]):
+                return _fail("no oversize blob in the unpushed commits: nothing this mode fixes", EXIT_NOT_SIZE)
+            lt = _git(home, "ls-tree", "-r", "-l", old)
+            if lt.returncode != 0:
+                return _fail(f"git ls-tree failed: {lt.stderr.strip()}", EXIT_ERROR)
+        except RuntimeError as e:
+            return _fail(str(e), EXIT_ERROR)
+        live = []
+        for ln in lt.stdout.splitlines():
+            meta, _, path = ln.partition("\t")
+            f = meta.split()
+            if len(f) == 4 and f[1] == "blob" and f[3].isdigit() and int(f[3]) > max_blob_bytes:
+                live.append(f"{path} ({f[3]} bytes)")
+        if live:
+            return _fail(f"blob(s) over {max_blob_bytes} bytes live in the current tree, squashing would not help: "
+                         + "; ".join(live), EXIT_OVERSIZE)
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        kept = f"{KEPT_REF_PREFIX}{stamp}"
+        if dry_run:
+            print(f"dry run: branch {branch}, upstream {upstream}, ahead {ahead}, old tip {old}; "
+                  f"would write {kept} and squash {up[:8]}..{old[:8]} into one commit")
+            return 0
+
+        zero = "0" * len(old)
+        r = _git(home, "update-ref", kept, old, zero)
+        if r.returncode != 0:
+            return _fail(f"could not write {kept}: {r.stderr.strip()}", EXIT_ERROR)
+
+        def drop_kept():
+            _git(home, "update-ref", "-d", kept, old)
+
+        msg = (f"squash unpushed: {ahead} commits into one\n\n"
+               f"engram --squash-unpushed: squashed {ahead} commits {up[:8]}..{old[:8]} into one commit with the "
+               f"same tree; the old tip is kept at {kept}. Part of #5017.\n")
+        ct = _git(home, "commit-tree", f"{old}^{{tree}}", "-p", up, "-F", "-", input_=msg)
+        new = ct.stdout.strip()
+        if ct.returncode != 0 or not new:
+            drop_kept()
+            return _fail(f"git commit-tree failed: {ct.stderr.strip()}", EXIT_ERROR)
+
+        sw = _git(home, "update-ref", "-m", "engram: squash unpushed (#5017)", f"refs/heads/{branch}", new, old)
+        if sw.returncode != 0:
+            drop_kept()
+            now = _git(home, "rev-parse", "--verify", "-q", f"refs/heads/{branch}").stdout.strip()
+            if now and now != old:
+                return _fail("the branch moved during the squash; nothing changed; run it again", EXIT_RACED)
+            return _fail(f"the branch update was refused: {sw.stderr.strip()}", EXIT_ERROR)
+
+        # Past the swap: a failure below is a bug.  Print everything and do NOT move the branch back.
+        problems = []
+        # The branch may already have moved PAST new (a save committed on top right after the swap): that is
+        # fine, so the check is "new is on the branch", not "the branch is new".
+        if _git(home, "merge-base", "--is-ancestor", new, f"refs/heads/{branch}").returncode != 0:
+            problems.append("the new commit is not on the branch")
+        if _git(home, "rev-parse", f"{new}^{{tree}}").stdout.strip() != _git(home, "rev-parse", f"{old}^{{tree}}").stdout.strip():
+            problems.append("tree differs from the old tip's")
+        if _git(home, "rev-parse", f"{new}^").stdout.strip() != up:
+            problems.append("parent is not the upstream")
+        try:
+            if _big_blobs(home, max_blob_bytes, [f"{up}..{new}"]):
+                problems.append("an oversize blob is still in the unpushed commits")
+        except RuntimeError as e:
+            problems.append(str(e))
+        if problems:
+            print(f"squash verification FAILED ({'; '.join(problems)}): old tip {old}, new commit {new}, "
+                  f"kept ref {kept}; the branch was NOT moved back", file=sys.stderr)
+            return EXIT_ERROR
+        size = _pack_size(home, new, up)
+        print(f"squashed {ahead} commits into {new}")
+        print(f"kept the old tip at {kept} ({old})")
+        print(f"the next push sends a pack of {size if size is not None else 'unknown'} bytes")
+        print("the worker's push has a 15 s timeout; if the next push is recorded as 'error' (timed out), "
+              f"push once by hand: git -C {home} push origin HEAD")
+        return 0
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Read or explicitly repair a diverged off-disk backup remote (#4205).")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--status", action="store_true", help="print the push status file and live ahead/behind")
     g.add_argument("--repair", action="store_true", help="force-push with lease, only if every check passes")
+    g.add_argument("--squash-unpushed", action="store_true", dest="squash",
+                   help="squash the unpushed commits into one (local refs only; refuses unless one holds an oversize blob)")
+    ap.add_argument("--dry-run", action="store_true", help="with --squash-unpushed: print the plan and stop")
     ap.add_argument("--home", help="ENGRAM home (default: $ENGRAM_HOME, else ~/.engram)")
     ap.add_argument("--max-blob-bytes", type=int, default=DEFAULT_MAX_BLOB_BYTES,
                     help="refuse when a tracked blob is larger than this (default 100 MB)")
     args = ap.parse_args(argv)
+    if args.dry_run and not args.squash:
+        ap.error("--dry-run only applies to --squash-unpushed")
     home = args.home or str(owner_read.engram_home())
     if not (Path(home) / ".git").exists():
         print(f"not a git repository: {home}", file=sys.stderr)
         return EXIT_ERROR
+    if args.squash:
+        return cmd_squash(home, args.max_blob_bytes, args.dry_run)
     return cmd_status(home) if args.status else cmd_repair(home, args.max_blob_bytes)
 
 
