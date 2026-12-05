@@ -59,7 +59,7 @@ _ARGV_FRAGMENT = {
     "mention": "forum-mention-monitor",
     "bell": "umwelt-bell",
 }
-_ITEM_RE = re.compile(r"^(supervisor|updates|mention|bell):\s+(PASS|FAIL)\b(.*)$")
+_ITEM_RE = re.compile(r"^(supervisor|updates|mention|bell):\s+(PASS|FAIL|STOPPED)\b(.*)$")
 
 
 class _Env:
@@ -69,7 +69,9 @@ class _Env:
     rewrites the status file behind a test's back; tests that need a specific
     recorded interval set `status_interval` in the file themselves."""
 
-    def __init__(self, tmp_path: Path, stdout_kind: str = "socket"):
+    def __init__(self, tmp_path: Path, stdout_kind: str = "socket", *,
+                 bell_mode: str = "quiet", bell_args: tuple = (),
+                 settle_names: tuple | None = None):
         self.tmp = tmp_path
         self.uid = uuid.uuid4().hex[:10]
         self.pidfile = tmp_path / "sup.pid"
@@ -81,7 +83,7 @@ class _Env:
         args = [
             "--updates-cmd-json", _fake_cmd(fake, f"{self.uid}-forum-updates-monitor", "quiet"),
             "--mention-cmd-json", _fake_cmd(fake, f"{self.uid}-forum-mention-monitor", "quiet"),
-            "--bell-cmd-json", _fake_cmd(fake, f"{self.uid}-umwelt-bell", "quiet"),
+            "--bell-cmd-json", _fake_cmd(fake, f"{self.uid}-umwelt-bell", bell_mode, *bell_args),
             "--pidfile", str(self.pidfile),
             "--status-file", str(self.status),
             "--status-interval", "3600",
@@ -94,7 +96,9 @@ class _Env:
         )
         data = _wait_for_status_children(self.status, 3)
         self.children = {n: data["children"][n]["pid"] for n in _NAMES}
-        self._wait_exec_settled()
+        # A child that exits immediately (bell_mode="exit") has no live
+        # /proc/<pid>/cmdline to settle: its caller names the ones to wait for.
+        self._wait_exec_settled(settle_names if settle_names is not None else _NAMES)
 
     def _stdout_target(self, kind: str):
         if kind == "socket":
@@ -105,11 +109,12 @@ class _Env:
         self._files.append(f)
         return f
 
-    def _wait_exec_settled(self, timeout: float = 10.0) -> None:
+    def _wait_exec_settled(self, names, timeout: float = 10.0) -> None:
         deadline = time.time() + timeout
         while time.time() < deadline:
             ok = True
-            for n, pid in self.children.items():
+            for n in names:
+                pid = self.children[n]
                 try:
                     cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
                 except OSError:
@@ -160,8 +165,8 @@ class _Env:
 def launch(tmp_path):
     envs: list[_Env] = []
 
-    def _launch(stdout_kind: str = "socket") -> _Env:
-        e = _Env(tmp_path, stdout_kind)
+    def _launch(stdout_kind: str = "socket", **kwargs) -> _Env:
+        e = _Env(tmp_path, stdout_kind, **kwargs)
         envs.append(e)
         return e
 
@@ -256,6 +261,67 @@ def test_dead_status_pid_fails_that_child(launch):
     assert res.returncode == 1
     assert out["bell"][0] == "FAIL" and "not alive" in out["bell"][1], out["bell"]
     assert out["updates"][0] == "PASS" and out["mention"][0] == "PASS"
+
+
+# 4b --------------------------------------------------------------------
+def test_recorded_terminal_stop_is_reported_as_stopped(launch):
+    """A live supervisor whose bell exited 2 (terminal): the fresh status file
+    records stopped_terminal, so the bell's item line reads
+    `STOPPED terminal exit 2` instead of the generic FAIL -- still counted as
+    one of the four failed, and NOT an extra child. updates/mention PASS.
+
+    Mutation: --check always prints the generic FAIL for a dead child -> red
+    (the bell line says FAIL, not STOPPED)."""
+    e = launch(bell_mode="exit", bell_args=(2,), settle_names=("updates", "mention"))
+
+    deadline = time.time() + 10
+    rec = None
+    while time.time() < deadline:
+        try:
+            rec = (json.loads(e.status.read_text())
+                   .get("children", {}).get("bell", {}).get("stopped_terminal"))
+        except Exception:
+            rec = None
+        if isinstance(rec, dict) and rec.get("code") == 2:
+            break
+        time.sleep(0.05)
+    assert isinstance(rec, dict) and rec.get("code") == 2, (
+        f"the supervisor never recorded the bell's terminal stop: {rec!r}")
+
+    res = e.check()
+    out = _parse(res)
+    assert res.returncode == 1, res.stdout
+    assert out["bell"][0] == "STOPPED", out["bell"]
+    assert "terminal exit 2" in out["bell"][1], out["bell"]
+    assert out["updates"][0] == "PASS" and out["mention"][0] == "PASS", res.stdout
+    assert out["summary"].startswith("CHECK FAIL 1/4 failed"), out["summary"]
+    assert "extra child" not in out["summary"], out["summary"]
+
+
+# 4c --------------------------------------------------------------------
+def test_stale_status_never_claims_stopped(launch):
+    """A STALE status file recording a terminal stop must fall back to today's
+    generic FAIL: a stale record cannot claim STOPPED (it may belong to a
+    previous supervisor run).
+
+    Mutation: read stopped_terminal before the staleness check -> red (the
+    bell line says STOPPED terminal exit 2)."""
+    e = launch()
+    dead = _dead_pid()
+
+    def mutate(d):
+        d["children"]["bell"]["pid"] = dead
+        d["children"]["bell"]["stopped_terminal"] = {"code": 2, "at": time.time()}
+        d["generated_at"] = time.time() - 3600
+        d["status_interval"] = 10.0
+
+    e.rewrite_status(mutate)
+    res = e.check()
+    out = _parse(res)
+    assert res.returncode == 1, res.stdout
+    assert out["bell"][0] == "FAIL", out["bell"]
+    assert "stale" in out["bell"][1], out["bell"]
+    assert "STOPPED" not in out["bell"][1] and "terminal exit" not in out["bell"][1], out["bell"]
 
 
 # 5 ---------------------------------------------------------------------

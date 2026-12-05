@@ -147,6 +147,8 @@ def main():
             print(text, flush=True)
         while True:
             time.sleep(3600)
+    elif mode == "exit":
+        raise SystemExit(int(sys.argv[3]))
     else:
         raise SystemExit(f"fake_child: unknown mode {mode!r}")
 
@@ -949,3 +951,129 @@ def test_starts_and_tears_down_cleanly_as_session_leader(tmp_path):
     assert _count_matching(uid) == 0, (
         "a fake child survived teardown in the session-leader shape"
     )
+
+
+# ---------------------------------------------------------------------------
+# 14. Terminal exit (#773 follow-up) -- bell exits 2 (the bell's terminal
+#     authentication failure). Contract: exactly ONE stdout line
+#     "[supervisor] CHILD bell STOPPED code=2 (terminal; not restarting)", no
+#     EXITED line, NO restart even after the first 1s backoff has elapsed; the
+#     status file records the stop; the supervisor and the other children keep
+#     running.
+#
+# Mutation: remove the terminal branch in Supervisor._watcher (so exit 2 takes
+# today's EXITED + backoff-restart path) -> red (the restart line appears in
+# the 3s window and no stopped_terminal is recorded).
+# ---------------------------------------------------------------------------
+def test_bell_terminal_exit_stops_without_restart(tmp_path):
+    uid = _uid()
+    fake = _write_fake_child(tmp_path)
+    status_file = tmp_path / "status.json"
+    args = _base_fake_args(tmp_path, uid, fake, status_interval="0.2")
+    idx = args.index("--bell-cmd-json") + 1
+    args[idx] = _fake_cmd(fake, f"{uid}-bell", "exit", 2)
+
+    h = _SupervisorHarness(args)
+    try:
+        line = h.wait_for_stdout(
+            lambda l: l == "[supervisor] CHILD bell STOPPED code=2 "
+                       "(terminal; not restarting)",
+            timeout=10,
+        )
+        assert line, f"no terminal STOPPED line; stdout={h.snapshot()[0]}"
+
+        time.sleep(3.0)  # well past the first 1s backoff a restart would use
+        out, _ = h.snapshot()
+        stopped = [l for l in out if l.startswith("[supervisor] CHILD bell STOPPED")]
+        exited = [l for l in out if l.startswith("[supervisor] CHILD bell EXITED")]
+        restarts = [l for l in out if l.startswith("[supervisor] restarting bell")]
+        assert len(stopped) == 1, f"expected exactly one STOPPED line, got {stopped}"
+        assert not exited, f"a terminal exit also printed the EXITED line: {exited}"
+        assert not restarts, f"a terminal exit was restarted: {restarts}"
+        assert h.proc.poll() is None, "the supervisor exited after a child stopped terminally"
+
+        data = json.loads(status_file.read_text())
+        rec = data["children"]["bell"].get("stopped_terminal")
+        assert isinstance(rec, dict) and rec.get("code") == 2, rec
+        assert data["children"]["updates"]["alive"] is True
+        assert data["children"]["mention"]["alive"] is True
+    finally:
+        h.terminate()
+
+
+# ---------------------------------------------------------------------------
+# 15. Non-terminal exit for the SAME child -- bell exits 1. Contract: today's
+#     behavior is unchanged: EXITED line, then the restart announcement.
+#
+# Mutation: treat every non-zero exit as terminal -> red (no restart line).
+# ---------------------------------------------------------------------------
+def test_bell_nonterminal_exit_one_restarts(tmp_path):
+    uid = _uid()
+    fake = _write_fake_child(tmp_path)
+    args = _base_fake_args(tmp_path, uid, fake, status_interval="0.2")
+    idx = args.index("--bell-cmd-json") + 1
+    args[idx] = _fake_cmd(fake, f"{uid}-bell", "exit", 1)
+
+    h = _SupervisorHarness(args)
+    try:
+        exited = h.wait_for_stdout(
+            lambda l: l == "[supervisor] CHILD bell EXITED code=1", timeout=10,
+        )
+        assert exited, f"no EXITED line; stdout={h.snapshot()[0]}"
+        restart = h.wait_for_stdout(
+            lambda l: l.startswith("[supervisor] restarting bell in 1s"), timeout=10,
+        )
+        assert restart, f"no restart line; stdout={h.snapshot()[0]}"
+        out, _ = h.snapshot()
+        assert not any("[supervisor] CHILD bell STOPPED" in l for l in out), out
+    finally:
+        h.terminate()
+
+
+# ---------------------------------------------------------------------------
+# 16. The map is PER CHILD -- "updates" exits 2, and both real forum monitor
+#     scripts use exit 2 for top-level configuration errors, so it must keep
+#     today's restart path. Contract: EXITED + restart announcement.
+#
+# Mutation: make TERMINAL_EXIT_CODES a global rule (apply its union to every
+# child) -> red (updates prints STOPPED and never restarts).
+# ---------------------------------------------------------------------------
+def test_updates_exit_two_is_not_terminal_for_that_child(tmp_path):
+    uid = _uid()
+    fake = _write_fake_child(tmp_path)
+    args = _base_fake_args(tmp_path, uid, fake, status_interval="0.2")
+    idx = args.index("--updates-cmd-json") + 1
+    args[idx] = _fake_cmd(fake, f"{uid}-updates", "exit", 2)
+
+    h = _SupervisorHarness(args)
+    try:
+        exited = h.wait_for_stdout(
+            lambda l: l == "[supervisor] CHILD updates EXITED code=2", timeout=10,
+        )
+        assert exited, f"no EXITED line; stdout={h.snapshot()[0]}"
+        restart = h.wait_for_stdout(
+            lambda l: l.startswith("[supervisor] restarting updates in 1s"), timeout=10,
+        )
+        assert restart, f"no restart line; stdout={h.snapshot()[0]}"
+        out, _ = h.snapshot()
+        assert not any("[supervisor] CHILD updates STOPPED" in l for l in out), out
+    finally:
+        h.terminate()
+
+
+# ---------------------------------------------------------------------------
+# 17. The constant is PINNED: the bell's terminal code crosses repos (umwelt's
+#     client_auth.EXIT_TERMINAL_AUTH, which this module cannot import), so the
+#     literal 2 is asserted here. The structure is per child; both forum
+#     monitor scripts also exit 2 for configuration errors.
+#
+# Mutation: change the value, or flatten the map into a global set -> red.
+# ---------------------------------------------------------------------------
+def test_terminal_exit_codes_are_pinned_per_child():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "monitor_supervisor_terminal_codes", _SUPERVISOR_SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.TERMINAL_EXIT_CODES == {"bell": frozenset({2})}
