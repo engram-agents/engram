@@ -404,7 +404,7 @@ def _take_drainer_lock(home):
     if not path.parent.is_dir():
         return None, None
     try:
-        fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)  # constant flags, no O_TRUNC (#4380)
     except OSError as e:
         return None, f"cannot open the snapshot drainer lock {path}: {e.strerror or e}"
     if fcntl is None:
