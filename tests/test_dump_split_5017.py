@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -662,3 +663,97 @@ def test_rev_starting_with_dash_is_refused_before_git_is_called(tmp_path):
         engram_backup.join_dump_from_git(never, "--output=x", repo_dir=str(tmp_path), git_bytes=never)
     with pytest.raises(ValueError):
         engram_backup.read_committed_dump("-x", repo_dir=str(tmp_path))
+
+
+# ---- Round 3: memory bound and file modes ------------------------------------------------------------------
+
+_MEM_SCRIPT = r"""
+import os, resource, sys
+src_dir, sql_path, out_dir = sys.argv[1:4]
+sys.path.insert(0, src_dir)
+import engram_backup
+
+# Build a ~40 MB dump a few KB at a time, so building it does not raise the process's high-water mark.
+row = "INSERT INTO t%d VALUES(%d,'" + "v" * 180 + "');\n"
+with open(sql_path, "wb") as f:
+    f.write(b"-- engram-dumped-at: 2026-01-01T00:00:00.000000Z\nBEGIN TRANSACTION;\n")
+    for t in range(4):
+        f.write(("CREATE TABLE t%d (a, b);\n" % t).encode())
+        buf = []
+        for i in range(48000):
+            buf.append(row % (t, i))
+            if len(buf) == 500:
+                f.write("".join(buf).encode())
+                buf = []
+        f.write("".join(buf).encode())
+    f.write(b"COMMIT;\n")
+size = os.path.getsize(sql_path)
+
+
+def rss():
+    v = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return v if sys.platform == "darwin" else v * 1024
+
+
+import tracemalloc
+
+# The assertion is the tracemalloc peak (Python allocations, where the full copies live; deterministic).
+# ru_maxrss is only reported: it is a process-wide high-water mark and noisy.
+before = rss()
+tracemalloc.start()
+res = engram_backup.split_dump(sql_path, out_dir, cap_bytes=12 * 1024 * 1024)
+peak = tracemalloc.get_traced_memory()[1]
+tracemalloc.stop()
+after = rss()
+print(size, peak, before, after, res["parts"])
+"""
+
+
+def test_split_peak_memory_is_a_small_multiple_of_the_input(tmp_path):
+    src_dir = os.path.dirname(os.path.abspath(engram_backup.__file__))
+    proc = subprocess.run(
+        [sys.executable, "-c", _MEM_SCRIPT, src_dir, str(tmp_path / "big.sql"), str(tmp_path / "big.sql.d")],
+        capture_output=True, text=True, timeout=600,
+    )
+    assert proc.returncode == 0, proc.stderr
+    size, peak, before, after, parts = (int(x) for x in proc.stdout.split())
+    assert size > 36 * 1024 * 1024 and parts > 4, (size, parts)
+    print(f"input={size} tracemalloc_peak={peak} ratio={peak / size:.2f} rss_before={before} rss_after={after}")
+    assert peak <= 3 * size, f"peak traced memory {peak} bytes is {peak / size:.1f}x the {size}-byte input"
+
+
+def _mode(p):
+    return stat.S_IMODE(os.stat(p).st_mode)
+
+
+def _with_umask(mask, fn):
+    old = os.umask(mask)
+    try:
+        return fn()
+    finally:
+        os.umask(old)
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o077, 0o000])
+@pytest.mark.parametrize("dump_mode,dir_mode", [(0o600, 0o700), (0o644, 0o755), (0o640, 0o750)])
+def test_modes_follow_the_dump(dump, tmp_path, mask, dump_mode, dir_mode):
+    os.chmod(dump, dump_mode)
+    out = tmp_path / "knowledge.sql.d"
+    _with_umask(mask, lambda: _split(dump, out))
+    assert _mode(out) == dir_mode
+    names = os.listdir(out)
+    assert engram_backup.SPLIT_MANIFEST_NAME in names and len(names) > 2
+    for n in names:
+        assert _mode(out / n) == dump_mode, n
+
+
+def test_existing_out_dir_keeps_its_mode_across_a_resplit(dump, tmp_path):
+    out = tmp_path / "knowledge.sql.d"
+    out.mkdir()
+    os.chmod(out, 0o750)
+    os.chmod(dump, 0o600)
+    _with_umask(0o022, lambda: _split(dump, out))
+    assert _mode(out) == 0o750
+    assert all(_mode(out / n) == 0o600 for n in os.listdir(out))
+    _with_umask(0o077, lambda: _split(dump, out))
+    assert _mode(out) == 0o750

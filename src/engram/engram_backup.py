@@ -134,6 +134,9 @@ class DumpJoinError(RuntimeError):
     """The split dump is damaged or inconsistent; the message names the part."""
 
 
+_SPLIT_READ_CHUNK = 1 << 20
+
+
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -159,12 +162,11 @@ def _label_safe(label: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", label)
 
 
-def _iter_statements(text: str):
+def _statements_from_lines(lines):
     """Yield the dump's statements, each the exact text (newlines kept) from the end of the previous one.
-    Lines accumulate until ``sqlite3.complete_statement`` says the statement is whole, so a cut never lands
-    inside a multi-line statement or a quoted value. A remainder that never completes raises."""
-    pieces = text.split("\n")
-    lines = [p + "\n" for p in pieces[:-1]] + ([pieces[-1]] if pieces[-1] else [])
+    ``lines`` is an iterable of text lines (each ending in "\\n" except possibly the last). Lines accumulate
+    until ``sqlite3.complete_statement`` says the statement is whole, so a cut never lands inside a multi-line
+    statement or a quoted value. A remainder that never completes raises."""
     acc: list = []
     for line in lines:
         acc.append(line)
@@ -275,107 +277,129 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
     _recover_interrupted_swap(parent, out_dir)
     _remove_stale_split_siblings(parent, out_dir)
 
-    with open(sql_path, "rb") as f:
-        original = f.read()
-    try:
-        text = original.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise DumpSplitError(f"dump is not valid UTF-8: {exc}") from exc
-    if not text:
-        raise DumpSplitError("dump is empty")
-    if "\0" in text:
-        raise DumpSplitError("dump contains a NUL character")
-
-    dumped_at = None
-    if text.startswith(DUMP_MARKER_PREFIX):
-        dumped_at = text[len(DUMP_MARKER_PREFIX):].split("\n", 1)[0].rstrip("\r")
-
-    # Plan the parts in memory first (labels + statements); nothing touches the disk until it is all valid.
-    parts: list = []  # [label, [statements], bytes]
-    base_label = "head"
-    k = 1
-    tables_seen = False
-    tail_started = False
-
-    def open_part(label: str) -> list:
-        part = [label, [], 0]
-        parts.append(part)
-        return part
-
-    cur = open_part("head")
-    for stmt in _iter_statements(text):
-        size = len(stmt.encode("utf-8"))
-        body = _statement_body(stmt)
-        m = _CREATE_TABLE_RE.match(body)
-        if m:
-            tables_seen = True
-            tail_started = False
-            base_label, k = _unquote_ident(m.group(1)), 1
-            if cur[1]:
-                cur = open_part(base_label)
-            else:
-                cur[0] = base_label
-        elif tables_seen and not tail_started and _TAIL_START_RE.match(body):
-            tail_started = True
-            base_label, k = "tail", 1
-            if cur[1]:
-                cur = open_part("tail")
-            else:
-                cur[0] = "tail"
-        if size > cap_bytes:
-            raise DumpSplitError(
-                f"a single statement in part {base_label!r} is {size} bytes, over the {cap_bytes}-byte cap; "
-                "it cannot be split"
-            )
-        if cur[1] and cur[2] + size > cap_bytes:
-            k += 1
-            cur = open_part(f"{base_label}-{k}")
-        cur[1].append(stmt)
-        cur[2] += size
-    parts = [p for p in parts if p[1]]
+    # Never more exposed than the source dump: parts and manifest take its permission bits; the directory takes
+    # an existing out_dir's mode, else the dump's with each read bit's execute bit added.
+    file_mode = stat.S_IMODE(os.stat(sql_path).st_mode)
+    if os.path.isdir(out_dir):
+        dir_mode = stat.S_IMODE(os.stat(out_dir).st_mode)
+    else:
+        dir_mode = file_mode | ((file_mode & 0o444) >> 2)
 
     tmp_prefix, old_prefix = _split_prefixes(out_dir)
     tmp = tempfile.mkdtemp(prefix=tmp_prefix, dir=parent)
     swapped = False
     try:
-        os.chmod(tmp, 0o755)
-        entries = []
+        entries: list = []
+        largest = 0
+
+        def write_part(label: str, stmts: list) -> None:
+            nonlocal largest
+            name = f"{len(entries):04d}-{_label_safe(label)}.sql"
+            data = "".join(stmts).encode("utf-8")
+            path = os.path.join(tmp, name)
+            # One regular file, never through a link, fsynced (#4380 ratchet: no plain truncating open).
+            write_regular_bytes_synced(path, data)
+            os.chmod(path, file_mode)
+            entries.append({"name": name, "bytes": len(data), "sha256": _sha256(data)})
+            largest = max(largest, len(data))
+
+        # Parts are written as soon as they are complete; only the open part is held, never the whole dump twice.
+        base_label = "head"
+        k = 1
+        tables_seen = False
+        tail_started = False
+        cur_label = "head"
+        cur_stmts: list = []
+        cur_size = 0
+        # The input is streamed line by line (a "\n" never falls inside a multi-byte character, so decoding per
+        # line is exact), hashed and counted as it goes: the whole file is never held, in bytes or in text.
+        in_hash = hashlib.sha256()
+        want_len = 0
+        dumped_at = None
+
+        def lines():
+            nonlocal want_len, dumped_at
+            with open(sql_path, "rb") as src:
+                for n, raw in enumerate(src):
+                    in_hash.update(raw)
+                    want_len += len(raw)
+                    try:
+                        line = raw.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise DumpSplitError(f"dump is not valid UTF-8: {exc}") from exc
+                    if "\0" in line:
+                        raise DumpSplitError("dump contains a NUL character")
+                    if n == 0 and line.startswith(DUMP_MARKER_PREFIX):
+                        dumped_at = line[len(DUMP_MARKER_PREFIX):].split("\n", 1)[0].rstrip("\r")
+                    yield line
+
+        for stmt in _statements_from_lines(lines()):
+            size = len(stmt.encode("utf-8"))
+            body = _statement_body(stmt)
+            m = _CREATE_TABLE_RE.match(body)
+            if m:
+                tables_seen = True
+                tail_started = False
+                base_label, k = _unquote_ident(m.group(1)), 1
+                if cur_stmts:
+                    write_part(cur_label, cur_stmts)
+                    cur_stmts, cur_size = [], 0
+                cur_label = base_label
+            elif tables_seen and not tail_started and _TAIL_START_RE.match(body):
+                tail_started = True
+                base_label, k = "tail", 1
+                if cur_stmts:
+                    write_part(cur_label, cur_stmts)
+                    cur_stmts, cur_size = [], 0
+                cur_label = "tail"
+            if size > cap_bytes:
+                raise DumpSplitError(
+                    f"a single statement in part {base_label!r} is {size} bytes, over the {cap_bytes}-byte cap; "
+                    "it cannot be split"
+                )
+            if cur_stmts and cur_size + size > cap_bytes:
+                write_part(cur_label, cur_stmts)
+                cur_stmts, cur_size = [], 0
+                k += 1
+                cur_label = f"{base_label}-{k}"
+            cur_stmts.append(stmt)
+            cur_size += size
+        if cur_stmts:
+            write_part(cur_label, cur_stmts)
+        del cur_stmts
+        if want_len == 0:
+            raise DumpSplitError("dump is empty")
+        want_sha = in_hash.hexdigest()
+
+        # The invariant, checked on what is on disk and streamed back in chunks: the parts in manifest order
+        # hash and count to the input's sha256 and length.
         overall = hashlib.sha256()
         total = 0
-        largest = 0
-        for seq, (label, stmts, _size) in enumerate(parts):
-            name = f"{seq:04d}-{_label_safe(label)}.sql"
-            data = "".join(stmts).encode("utf-8")
-            # One regular file, never through a link, fsynced (#4380 ratchet: no plain truncating open).
-            write_regular_bytes_synced(os.path.join(tmp, name), data)
-            entries.append({"name": name, "bytes": len(data), "sha256": _sha256(data)})
-            overall.update(data)
-            total += len(data)
-            largest = max(largest, len(data))
+        for e in entries:
+            with open(os.path.join(tmp, e["name"]), "rb") as rf:
+                while True:
+                    chunk = rf.read(_SPLIT_READ_CHUNK)
+                    if not chunk:
+                        break
+                    overall.update(chunk)
+                    total += len(chunk)
+        if total != want_len or overall.hexdigest() != want_sha:
+            raise DumpSplitError("split invariant failed: the joined parts differ from the input dump")
         manifest = {
             "format": 1,
             "dumped_at": dumped_at,
             "cap_bytes": cap_bytes,
             "parts": entries,
             "bytes": total,
-            "sha256": overall.hexdigest(),
+            "sha256": want_sha,
         }
-        # The invariant, checked on what is on disk: the parts joined in manifest order ARE the input.
-        chunks = []
-        for e in entries:
-            with open(os.path.join(tmp, e["name"]), "rb") as rf:
-                chunks.append(rf.read())
-        joined = b"".join(chunks)
-        if (
-            len(joined) != len(original)
-            or _sha256(joined) != _sha256(original)
-            or manifest["sha256"] != _sha256(original)
-        ):
-            raise DumpSplitError("split invariant failed: the joined parts differ from the input dump")
+        manifest_path = os.path.join(tmp, SPLIT_MANIFEST_NAME)
         write_regular_bytes_synced(  # LAST
-            os.path.join(tmp, SPLIT_MANIFEST_NAME),
+            manifest_path,
             (json.dumps(manifest, sort_keys=True, indent=1) + "\n").encode("utf-8"),
         )
+        os.chmod(manifest_path, file_mode)
+        os.chmod(tmp, dir_mode)
         _fsync_dir(tmp)
 
         old = None
@@ -431,6 +455,8 @@ def _join_and_check(manifest_bytes: "bytes | None", read_part, listed_sql: "list
         names.append(name)
         prev = name
     chunks = []
+    overall = hashlib.sha256()
+    total = 0
     for e in entries:
         name = e["name"]
         data = read_part(name)
@@ -440,14 +466,22 @@ def _join_and_check(manifest_bytes: "bytes | None", read_part, listed_sql: "list
             raise DumpJoinError(f"part {name} in {where} has {len(data)} bytes, manifest says {e.get('bytes')}")
         if _sha256(data) != e.get("sha256"):
             raise DumpJoinError(f"part {name} in {where} differs from the manifest (sha256 mismatch)")
+        overall.update(data)
+        total += len(data)
         chunks.append(data)
+        del data
     if listed_sql is not None:
         extra = sorted(n for n in listed_sql if n not in set(names))
         if extra:
             raise DumpJoinError(f"extra part not in the manifest in {where}: {', '.join(extra)}")
-    joined = b"".join(chunks)
-    if len(joined) != manifest.get("bytes") or _sha256(joined) != manifest.get("sha256"):
+    if total != manifest.get("bytes") or overall.hexdigest() != manifest.get("sha256"):
         raise DumpJoinError(f"joined parts in {where} differ from the manifest's total (parts: {', '.join(names)})")
+    # Checked while reading, so the join is the last step: the chunks are released the moment it is built (one
+    # extra full copy only for the instant of the join itself; a single part is returned as it is).
+    if len(chunks) == 1:
+        return chunks[0]
+    joined = b"".join(chunks)
+    chunks.clear()
     return joined
 
 
