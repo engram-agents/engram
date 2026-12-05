@@ -844,5 +844,30 @@ class TestSelfLineagePatternValidation(ConfigWriteBase):
                       f"Error should describe lineage format; got: {error!r}")
 
 
+class TestPrimaryUserDisplayWrite(ConfigWriteBase):
+    """#5023: a blank primary_user_display must not be writable from the settings
+    page; build_signature refuses that state, so the write side must not make it."""
+
+    def test_blank_values_refused_and_file_unchanged(self):
+        for blank in ("", "   ", "\n", "\t\n"):
+            with self.subTest(blank=blank):
+                before = self.config_path.read_bytes()
+                result = viz_config_data.write_config_key(
+                    "test", "primary_user_display", blank)
+                self.assertFalse(result["ok"], result)
+                self.assertIn("primary_user_display", result.get("error", ""))
+                self.assertEqual(self.config_path.read_bytes(), before)
+
+    def test_valid_values_written(self):
+        for value in ("A. Person", " x "):
+            with self.subTest(value=value):
+                result = viz_config_data.write_config_key(
+                    "test", "primary_user_display", value)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(
+                    self._read_config()["primary_user_display"],
+                    result["validated_value"])
+
+
 if __name__ == "__main__":
     unittest.main()

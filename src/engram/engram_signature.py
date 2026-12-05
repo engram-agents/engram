@@ -4,14 +4,17 @@ One function, ``build_signature``, shared by the ``engram_sign`` MCP tool
 (``server.py``) and the ``tools/engram-sign.py`` CLI. It emits ONE predictable
 line that an agent appends to every external communication:
 
-    <emoji> <Full Name> . <marketing name> (<model id>) . ENGRAM <version> . <primary_user>'s agent . <site>
+    <emoji> <Full Name> . <marketing name> (<model id>) . ENGRAM <version> . <human>'s agent . <site>
 
 (the separator is U+00B7 MIDDLE DOT). When the harness reports no marketing
 name, the middle part is just ``<model id>``. When the deployed build is
 tagged and clean, the version renders as ``ENGRAM <version> (<alpha_tag>)``.
 The final ``<site>`` segment is the project website (default ``PROJECT_SITE``),
 so a reader of an externally posted signature can find where to get ENGRAM; it
-is omitted when ``signature_site`` is set to the empty string.
+is omitted when ``signature_site`` is set to the empty string. ``<human>`` is
+the optional config key ``primary_user_display`` when present (a non-blank
+string, stripped; a present-but-broken value REFUSES, no fallback), else
+``primary_user`` (engram-alpha#5023).
 
 Every field is read mechanically, none is typed from memory, and an unreadable
 field is a REFUSAL naming the field and how to fix it -- never a placeholder
@@ -21,7 +24,9 @@ network; no writes.
 Field sources:
   emoji / name / human / lineage  <data_dir>/config.json:
                                   signature_emoji, display_name, primary_user,
-                                  self_lineage
+                                  self_lineage; the human segment is
+                                  primary_user_display when present, else
+                                  primary_user
   site                            config.json signature_site, else PROJECT_SITE
   model                           the session transcript: newest JSONL row with
                                   attachment.type == "model"
@@ -88,6 +93,19 @@ SEP = " · "
 #     absent); do not "fix" it toward #4232.
 PROJECT_SITE = "engram-agents.org"
 
+# Optional config key ``primary_user_display`` in config.json (engram-alpha#5023):
+# the human's name as it appears in the line's "<human>'s agent" segment.
+# ``primary_user`` is also the baton pool marker (tools/baton_gate.py,
+# tools/baton.py) and cannot be edited for wording, so the signature has its own
+# key.  CONTRACT:
+#   - key ABSENT                  -> the segment is primary_user (line unchanged)
+#   - non-blank string            -> that string, verbatim after .strip()
+#   - "" / whitespace / non-string (incl. null) -> REFUSE
+#     (field="primary_user_display").  No fallback to primary_user: a key someone
+#     set but got wrong is a configuration error, and a silent fallback would
+#     hide it from the one place that shows it.
+# primary_user stays REQUIRED.  Nothing else reads the new key.
+
 
 @dataclass
 class SignatureResult:
@@ -145,6 +163,20 @@ def _cfg_site(cfg: dict, data_dir: Path) -> str:
             "signature_site",
             f"signature_site in {data_dir / 'config.json'} must be a string "
             f"(or removed), found {type(v).__name__}")
+    return v.strip()
+
+
+def _cfg_human_display(cfg: dict, data_dir: Path) -> str | None:
+    """The optional primary_user_display (None = key absent). See its contract."""
+    if "primary_user_display" not in cfg:
+        return None
+    v = cfg["primary_user_display"]
+    if not isinstance(v, str) or not v.strip():
+        raise _Refusal(
+            "primary_user_display",
+            f"primary_user_display in {data_dir / 'config.json'} must be a "
+            f"non-blank string (or removed), found "
+            f"{'a blank string' if isinstance(v, str) else type(v).__name__}")
     return v.strip()
 
 
@@ -645,7 +677,11 @@ def build_signature(data_dir: Path, session_id: str | None = None,
         cfg = _read_config(data_dir)
         emoji = _cfg_str(cfg, "signature_emoji", data_dir)
         name = _cfg_str(cfg, "display_name", data_dir)
-        human = _cfg_str(cfg, "primary_user", data_dir)
+        # Read order: ... primary_user, then primary_user_display, then
+        # self_lineage -- if two fields are broken, the earlier one refuses first.
+        primary_user = _cfg_str(cfg, "primary_user", data_dir)
+        display = _cfg_human_display(cfg, data_dir)
+        human = display if display is not None else primary_user
         lineage = _cfg_str(cfg, "self_lineage", data_dir)
         site = _cfg_site(cfg, data_dir)
 
@@ -693,6 +729,6 @@ def build_signature(data_dir: Path, session_id: str | None = None,
     return SignatureResult(ok=True, line=line, parts={
         "emoji": emoji, "display_name": name, "model_id": model_id,
         "marketing_name": marketing, "family": measured,
-        "version": version, "alpha_tag": tag, "primary_user": human,
-        "site": site,
+        "version": version, "alpha_tag": tag, "primary_user": primary_user,
+        "human": human, "site": site,
     })
