@@ -7,17 +7,22 @@ Contract (each cell written before the implementation and red against the absent
   C2  Team = organization members (all pages) plus --also-team, compared case-insensitively,
       never author_association. A failed, empty or partial member read is refused (exit 3,
       no report, cursor untouched).
-  C3  Start from the cursor file; --lookback-days overrides; neither is a usage error; a
-      cursor file that cannot be parsed is refused, never reset.
+  C3  Each repository starts at its own entry in the cursor file; --lookback-days overrides; a
+      listed repository with neither is a usage error; a cursor file that cannot be parsed is
+      refused, never reset.
   C4  Every source is read: issues, pull requests, issue comments, review comments, reviews,
       commit comments, discussions, discussion comments, replies.
-  C5  Every page is read; a response of the wrong shape is an error, never zero items.
+  C5  Every page is read, and a list of more than one page is read twice; a response of the
+      wrong shape is an error, never zero items.
   C6  An unreadable source is printed as ERROR (never as a count), the others are still
       reported, exit 3, cursor unmoved. Discussions turned off is not an error.
   C7  Per repository and source "read N, outside M"; ghost authors are outside; bots apart.
   C8  Outsider text is one cleaned line of at most 160 characters.
-  C9  The cursor moves only after the report was written, atomically, to now minus 600 s.
+  C9  An entry moves only after the report was written, atomically, to the earlier of the run's
+      now and GitHub's time, minus 600 s, and never past a window that began after it.
   C10 Only GET REST calls and GraphQL queries.
+  C11 GitHub's time comes from the Date header; without it the run is refused.
+  C12 --report, --cursor, --repos and --also-team name distinct files.
 
 DISPATCH
   D1  A missing or unknown subcommand is exit 2.
@@ -121,6 +126,23 @@ def review(login="stranger", submitted=IN, state="COMMENTED", body="a review", t
     return out
 
 
+def cursors(**extra):
+    """A cursor file body: both fixture repositories at CURSOR_S unless overridden."""
+    return json.dumps({"repos": {R1: CURSOR_S, R2: CURSOR_S, **extra}})
+
+
+def http(body, date="Sat, 14 Nov 2026 12:00:00 GMT"):
+    """What ``gh api -i`` prints: status line, headers, blank line, body."""
+    head = "HTTP/2.0 200 OK\nContent-Type: application/json\n"
+    if date is not None:
+        head += f"Date: {date}\n"
+    return head + "\n" + json.dumps(body)
+
+
+def http_date(value):
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+
 def author(login, typename="User"):
     return None if login is None else {"login": login, "__typename": typename}
 
@@ -156,6 +178,8 @@ class FakeGH:
     def __init__(self, members=("Alice", "Watcher"), me="watcher"):
         self.member_pages = [[{"login": m} for m in members]]
         self.me = me
+        self.date = http_date(NOW_S)
+        self.sequence = {}       # path -> raw stdouts or exceptions, consumed one per call
         self.lists = {}          # path -> list of pages (each a list)
         self.pulls = {}          # repo -> list of pages
         self.raw = {}            # path -> raw stdout
@@ -181,12 +205,18 @@ class FakeGH:
         rest = argv[4:]
         paginate = "--paginate" in rest
         params = dict(rest[i + 1].split("=", 1) for i, a in enumerate(rest) if a == "-f")
+        if self.sequence.get(path):
+            value = self.sequence[path].pop(0)
+            if isinstance(value, Exception):
+                raise value
+            return value
         if path in self.fail:
             raise repo_watch.IntegrityError(f"{path}: {self.fail[path]}")
         if path in self.raw:
             return self.raw[path]
         if path == "user":
-            return json.dumps({"login": self.me})
+            assert "-i" in rest, "GitHub's time is read from the headers of this call"
+            return http({"login": self.me}, self.date)
         if path == f"orgs/{ORG}/members":
             assert paginate
             return "".join(json.dumps(p) for p in self.member_pages)
@@ -246,7 +276,7 @@ class Run:
         self.repos = tmp_path / "repos.txt"
         self.repos.write_text(R1 + "\n", encoding="utf-8")
         self.cursor = tmp_path / "cursor.json"
-        self.cursor.write_text(json.dumps({"cursor": CURSOR_S}), encoding="utf-8")
+        self.cursor.write_text(cursors(), encoding="utf-8")
         self.report = tmp_path / "report.txt"
         self.out = self.err = ""
 
@@ -274,8 +304,11 @@ class Run:
         body = self.text().split(f"== {name} ==\n", 1)[1]
         return body.split("\n== ", 1)[0]
 
-    def cursor_value(self):
-        return json.loads(self.cursor.read_text(encoding="utf-8"))["cursor"]
+    def entries(self):
+        return json.loads(self.cursor.read_text(encoding="utf-8"))["repos"]
+
+    def cursor_value(self, repo=R1):
+        return self.entries()[repo]
 
     def refused(self, rc):
         assert rc == 3, (rc, self.err)
@@ -362,8 +395,8 @@ def test_member_list_without_own_account_refused_even_if_also_team_has_it(run):
     (f"orgs/{ORG}/members", '{"message": "x"}'),
     (f"orgs/{ORG}/members", ""),
     (f"orgs/{ORG}/members", '[{"nologin": 1}]'),
-    ("user", "[]"),
-    ("user", "not json"),
+    ("user", http([])),
+    ("user", "HTTP/2.0 200 OK\nDate: Sat, 14 Nov 2026 12:00:00 GMT\n\nnot json"),
 ])
 def test_member_or_user_wrong_shape_refused(run, path, raw):
     run.gh.raw[path] = raw
@@ -395,17 +428,65 @@ def test_members_all_pages_and_case_insensitive_and_association_ignored(run):
 
 # ───────────────────────────── C3 the start time ─────────────────────────────
 
-def test_start_comes_from_cursor(run):
-    run.gh.add(R1, "issues/comments", [comment(created=IN)])
+def since_sent(run, repo):
+    call = next(c for c in run.gh.calls if c[3:4] == [f"repos/{repo}/issues/comments"])
+    return next(a for a in call if a.startswith("since="))[len("since="):]
+
+
+def two_repos(run):
+    run.repos.write_text(f"{R1}\n{R2}\n", encoding="utf-8")
+
+
+def test_each_repository_starts_at_its_own_entry(run):
+    two_repos(run)
+    run.cursor.write_text(cursors(**{R2: "2026-11-13T00:00:00Z"}), encoding="utf-8")
+    run.gh.add(R1, "comments", [comment(created=IN, body="listed for one")])
+    run.gh.add(R2, "comments", [comment(created=IN, body="before the window of two")])
     assert run() == 0
-    assert f"start={CURSOR_S}" in run.text()
-    sent = [c for c in run.gh.calls if c[3:4] == [f"repos/{R1}/issues/comments"]]
-    assert f"since={CURSOR_S}" in sent[0]
+    assert since_sent(run, R1) == CURSOR_S and since_sent(run, R2) == "2026-11-13T00:00:00Z"
+    assert run.line(f"{R1} window start: ") == f"{R1} window start: {CURSOR_S}"
+    assert run.line(f"{R2} window start: ") == f"{R2} window start: 2026-11-13T00:00:00Z"
+    assert "listed for one" in run.text() and "before the window of two" not in run.text()
+    assert run.entries() == {R1: NEW_CURSOR, R2: NEW_CURSOR}
 
 
 def test_lookback_overrides_cursor(run):
     assert run("--lookback-days", "30") == 0
-    assert "start=2026-10-15T12:00:00Z" in run.text()
+    assert run.line(f"{R1} window start: ").endswith("2026-10-15T12:00:00Z")
+
+
+def test_listed_repository_without_an_entry_is_a_usage_error_naming_it(run):
+    two_repos(run)
+    body = json.dumps({"repos": {R1: CURSOR_S}})
+    run.cursor.write_text(body, encoding="utf-8")
+    usage(run)
+    assert run.cursor.read_text(encoding="utf-8") == body
+
+
+def test_usage_error_for_a_missing_entry_names_the_repository(run):
+    two_repos(run)
+    run.cursor.write_text(json.dumps({"repos": {R1: CURSOR_S}}), encoding="utf-8")
+    run.monkeypatch.setattr(repo_watch, "_gh", run.gh)
+    with pytest.raises(SystemExit):
+        repo_watch.main(["outside", "--repos", str(run.repos), "--org", ORG, "--cursor",
+                         str(run.cursor), "--report", str(run.report)])
+    err = run.capsys.readouterr().err
+    assert R2 in err and R1 not in err.split("error:", 1)[1]
+
+
+def test_new_repository_with_lookback_gets_an_entry_and_others_are_kept(run):
+    two_repos(run)
+    run.cursor.write_text(json.dumps({"repos": {R1: "2026-11-13T00:00:00Z",
+                                                "else/where": OLD}}), encoding="utf-8")
+    assert run("--lookback-days", "4") == 0
+    assert run.entries() == {R1: NEW_CURSOR, R2: NEW_CURSOR, "else/where": OLD}
+
+
+def test_entries_match_repositories_without_regard_to_case(run):
+    run.cursor.write_text(json.dumps({"repos": {"ACME/One": CURSOR_S}}), encoding="utf-8")
+    assert run() == 0
+    assert since_sent(run, R1) == CURSOR_S
+    assert run.entries() == {"ACME/One": NEW_CURSOR}
 
 
 def test_no_cursor_and_no_lookback_is_usage_error(run):
@@ -416,12 +497,22 @@ def test_no_cursor_and_no_lookback_is_usage_error(run):
 def test_no_cursor_with_lookback_creates_it(run):
     run.cursor.unlink()
     assert run("--lookback-days", "1") == 0
-    assert run.cursor_value() == NEW_CURSOR
+    assert run.entries() == {R1: NEW_CURSOR}
 
 
-@pytest.mark.parametrize("content", ["", "garbage", "{}", "[]", '{"cursor": 5}',
-                                     '{"cursor": "yesterday"}', "\udcff",
-                                     '{"cursor": "2027-01-01T00:00:00Z"}'])
+def _entry(value, key=R1):
+    return json.dumps({"repos": {key: value}})
+
+
+@pytest.mark.parametrize("content", [
+    "", "garbage", "{}", "[]", "\udcff",
+    json.dumps({"cursor": CURSOR_S}),                      # the single-cursor shape
+    '{"repos": []}', _entry(5), _entry("yesterday"), _entry(CURSOR_S, "nonsense"),
+    _entry("soon", "un/listed"),
+    json.dumps({"repos": {R1: CURSOR_S, "ACME/one": CURSOR_S}}),
+    '{"repos": {"acme/one": "%s", "acme/one": "%s"}}' % (CURSOR_S, OLD),
+    json.dumps({"repos": {R1: CURSOR_S}, "cursor": CURSOR_S}),
+])
 @pytest.mark.parametrize("extra", [(), ("--lookback-days", "2")])
 def test_unparseable_cursor_refused_never_reset(run, content, extra):
     data = content.encode("utf-8", "surrogateescape")
@@ -480,14 +571,26 @@ def test_every_source_counted_and_listed(run):
     assert f"repos/{R1}/pulls/5/reviews" not in run.gh.paths()
 
 
-def test_edited_comments_marked(run):
+UPDATED = "(created before the window, updated in it)"
+
+
+def test_markers_say_only_what_is_known(run):
     full(run)
+    run.gh.add(R1, "pulls/comments", [comment(created=OLD, updated=IN, body="late pending")])
+    run.gh.add(R1, "comments", [comment(created=OLD, updated=IN, body="old commit note")])
     assert run() == 0
     lines = run.section("OUTSIDE ITEMS").splitlines()
-    for text, edited in (("changed", True), ("edited dc", True), ("edited reply", True),
-                         ("conv", False), ("fresh dc", False)):
-        line = next(ln for ln in lines if ln.endswith("| " + text))
-        assert ("(edited)" in line) is edited, line
+
+    def line(text):
+        return next(ln for ln in lines if ln.endswith("| " + text))
+
+    for text, kind in (("changed", "issue comment"), ("late pending", "review comment"),
+                       ("old commit note", "commit comment")):
+        assert line(text).startswith(f"  - {kind} {UPDATED} | "), line(text)
+    for text, kind in (("edited dc", "discussion comment"), ("edited reply", "discussion reply")):
+        assert line(text).startswith(f"  - {kind} (edited) | "), line(text)
+    for text in ("conv", "fresh dc"):
+        assert "(" not in line(text).split("|")[0], line(text)
 
 
 def test_item_line_carries_kind_author_time_url_text(run):
@@ -520,6 +623,88 @@ def test_rest_multi_page(run):
     assert "second page review" in run.text()
     pages = [c for c in run.gh.calls if c[3:4] == [f"repos/{R1}/pulls"]]
     assert not any("page=3" in c for c in pages), "the walk stops at the end of the window"
+
+
+def merged(items):
+    """gh joins the pages of one --paginate run into a single array."""
+    return json.dumps(list(items))
+
+
+def reads(run, path):
+    return run.gh.paths().count(path)
+
+
+@pytest.mark.parametrize("size", [100, 101])
+def test_long_list_is_read_twice_and_both_reads_count(run, size):
+    path = f"repos/{R1}/comments"
+    first = [comment() for _ in range(size)]
+    late = comment(body="skipped by the first read")
+    run.gh.sequence[path] = [merged(first), merged(first[1:] + [late])]
+    assert run() == 0
+    assert reads(run, path) == 2
+    assert f"read {size + 1}, outside {size + 1}" in run.count("commit comments")
+    assert "skipped by the first read" in run.text()
+
+
+def test_list_printed_as_two_arrays_is_read_twice(run):
+    path = f"repos/{R1}/comments"
+    run.gh.add(R1, "comments", [comment()], [comment()])
+    assert run() == 0
+    assert reads(run, path) == 2
+    assert "read 2, outside 2" in run.count("commit comments")
+
+
+def test_short_list_is_read_once(run):
+    run.gh.add(R1, "comments", [comment() for _ in range(99)])
+    assert run() == 0
+    assert reads(run, f"repos/{R1}/comments") == 1
+
+
+@pytest.mark.parametrize("tail,sources", [
+    ("issues", ("issues", "pull requests")), ("issues/comments", ("issue comments",)),
+    ("pulls/comments", ("review comments",)), ("comments", ("commit comments",))])
+def test_failed_second_read_fails_the_source(run, tail, sources):
+    path = f"repos/{R1}/{tail}"
+    make = issue if tail == "issues" else comment
+    run.gh.sequence[path] = [merged(make() for _ in range(100)),
+                             repo_watch.IntegrityError(f"{path}: HTTP 502")]
+    assert_failed(run, run(), sources)
+
+
+def test_second_read_of_reviews_and_members(run):
+    run.gh.pulls[R1] = [[pull(3)]]
+    path = f"repos/{R1}/pulls/3/reviews"
+    first = [review() for _ in range(99)] + [review(state="PENDING", submitted=None)]
+    run.gh.sequence[path] = [merged(first), merged(first + [review(body="late review")])]
+    members = [{"login": "watcher"}] + [{"login": f"m{n}"} for n in range(99)]
+    run.gh.sequence[f"orgs/{ORG}/members"] = [merged(members),
+                                              merged(members[1:] + [{"login": "Joined"}])]
+    run.gh.add(R1, "comments", [comment("joined", body="from a member seen second")])
+    assert run() == 0
+    assert "read 101, outside 100" in run.count("reviews")
+    assert "late review" in run.text() and "from a member seen second" not in run.text()
+
+
+def test_item_skipped_on_a_later_pulls_page_is_found(run):
+    gh = run.gh
+    gh.pulls[R1] = [[pull(1)], [pull(2)], [pull(4)]]
+    gh.add(R1, "pulls/3/reviews", [review(body="shifted back a page")])
+    done = []
+
+    class Deleting:
+        calls = gh.calls
+
+        def __call__(self, argv):
+            out = gh(argv)
+            if argv[1] != "graphql" and argv[3] == f"repos/{R1}/pulls" and "page=3" in argv \
+                    and not done:
+                done.append(1)
+                gh.pulls[R1] = [[pull(1)], [pull(2), pull(3)], [pull(4)]]
+            return out
+
+    run.gh = Deleting()
+    assert run() == 0
+    assert "shifted back a page" in run.text()
 
 
 def test_pulls_walk_continues_after_a_short_page(run):
@@ -795,19 +980,28 @@ def test_cursor_advances_to_start_minus_600(run):
 HELD = "cursor not moved:"
 
 
-def test_window_starting_after_the_cursor_keeps_the_cursor_and_says_so(run):
+def test_window_starting_after_the_entry_keeps_it_and_says_so(run):
     assert run("--lookback-days", "2") == 0
     assert run.cursor_value() == CURSOR_S
     note = run.line(HELD)
-    assert "2026-11-12T12:00:00Z" in note and CURSOR_S in note
+    assert R1 in note and "2026-11-12T12:00:00Z" in note and CURSOR_S in note
     assert note in run.out.splitlines()
     assert run.out == run.text()
+
+
+def test_the_held_rule_applies_to_each_repository(run):
+    two_repos(run)
+    run.cursor.write_text(cursors(**{R2: "2026-11-13T00:00:00Z"}), encoding="utf-8")
+    assert run("--lookback-days", "2") == 0
+    assert run.entries() == {R1: CURSOR_S, R2: NEW_CURSOR}
+    note = run.line(HELD)
+    assert R1 in note and R2 not in note
 
 
 @pytest.mark.parametrize("cursor", ["2026-11-10T12:00:00Z",   # equal to the window start
                                     "2026-11-11T00:00:00Z"])  # window starts before it
 def test_window_starting_at_or_before_the_cursor_advances(run, cursor):
-    run.cursor.write_text(json.dumps({"cursor": cursor}), encoding="utf-8")
+    run.cursor.write_text(cursors(**{R1: cursor}), encoding="utf-8")
     assert run("--lookback-days", "4") == 0
     assert run.cursor_value() == NEW_CURSOR
     assert HELD not in run.text()
@@ -820,6 +1014,134 @@ def test_no_previous_cursor_advances_without_a_note(run):
     assert HELD not in run.text()
 
 
+def test_a_failed_source_moves_no_entry(run):
+    two_repos(run)
+    before = run.cursor.read_text(encoding="utf-8")
+    run.gh.fail[f"repos/{R2}/comments"] = "gh exited 1"
+    assert run() == 3
+    assert run.cursor.read_text(encoding="utf-8") == before
+
+
+# ───────────────────────────── C11 GitHub's time ─────────────────────────────
+
+@pytest.mark.parametrize("raw", [
+    http({"login": "watcher"}, None), http({"login": "watcher"}, "soon"),
+    http({"login": "watcher"}, ""), http({"login": "watcher"}, "Sat, 14 Nov 2026 12:00:00"),
+    json.dumps({"login": "watcher"}),
+    'Date: Sat, 14 Nov 2026 12:00:00 GMT\n\n{"login": "watcher"}',
+])
+def test_missing_or_unreadable_date_header_refused(run, raw):
+    run.gh.raw["user"] = raw
+    before = run.cursor.read_bytes()
+    run.refused(run())
+    assert run.cursor.read_bytes() == before
+
+
+def test_date_header_name_and_line_ends(run):
+    run.gh.raw["user"] = ("HTTP/2.0 200 OK\r\ndate: Sat, 14 Nov 2026 11:00:00 GMT\r\n\r\n"
+                          '{"login": "watcher"}')
+    assert run() == 0
+    assert run.cursor_value() == "2026-11-14T10:50:00Z"
+
+
+@pytest.mark.parametrize("github,value", [
+    ("2026-11-14T11:00:00Z", "2026-11-14T10:50:00Z"),
+    ("2026-11-14T13:00:00Z", NEW_CURSOR),
+])
+def test_entry_takes_the_earlier_clock(run, github, value):
+    run.gh.date = http_date(github)
+    assert run() == 0
+    assert run.cursor_value() == value
+    assert "clocks differ" not in run.text()  # --now was given
+
+
+def test_lookback_counts_from_the_earlier_clock(run):
+    run.gh.date = http_date("2026-11-14T11:00:00Z")
+    assert run("--lookback-days", "30") == 0
+    assert run.line(f"{R1} window start: ").endswith("2026-10-15T11:00:00Z")
+
+
+def without_now(run):
+    run.monkeypatch.setattr(repo_watch, "_gh", run.gh)
+    rc = repo_watch.main(["outside", "--repos", str(run.repos), "--org", ORG, "--cursor",
+                          str(run.cursor), "--report", str(run.report), "--lookback-days", "1"])
+    run.capsys.readouterr()
+    return rc
+
+
+@pytest.mark.parametrize("skew,noted", [(-3600, True), (3600, True), (-300, False), (0, False)])
+def test_clock_difference_is_reported(run, skew, noted):
+    run.cursor.unlink()
+    github = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=skew)
+    run.gh.date = http_date(github.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    assert without_now(run) == 0
+    assert ("clocks differ" in run.text()) is noted
+    value = datetime.strptime(run.cursor_value(), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    assert value <= github - timedelta(seconds=600)
+
+
+@pytest.mark.parametrize("extra", [(), ("--lookback-days", "2")])
+def test_entry_later_than_both_clocks_is_refused_with_exit_2(run, extra):
+    run.cursor.write_text(cursors(**{R1: "2027-01-01T00:00:00Z"}), encoding="utf-8")
+    before = run.cursor.read_bytes()
+    with pytest.raises(SystemExit) as exc:
+        run(*extra)
+    assert exc.value.code == 2
+    assert not run.report.exists() and run.cursor.read_bytes() == before
+
+
+@pytest.mark.parametrize("github,entry", [
+    ("2026-11-14T11:00:00Z", "2026-11-14T11:30:00Z"),   # later than GitHub, not than now
+    ("2026-11-14T13:00:00Z", "2026-11-14T12:30:00Z"),   # later than now, not than GitHub
+])
+def test_entry_later_than_only_one_clock_is_accepted(run, github, entry):
+    run.gh.date = http_date(github)
+    run.cursor.write_text(cursors(**{R1: entry}), encoding="utf-8")
+    assert run() == 0
+
+
+def test_future_entry_of_an_unlisted_repository_is_kept(run):
+    run.cursor.write_text(cursors(**{"else/where": "2027-01-01T00:00:00Z"}), encoding="utf-8")
+    assert run() == 0
+    assert run.entries()["else/where"] == "2027-01-01T00:00:00Z"
+    assert run.cursor_value() == NEW_CURSOR
+
+
+# ───────────────────────────── C12 four distinct files ─────────────────────────────
+
+@pytest.mark.parametrize("first,second", [
+    ("report", "cursor"), ("report", "repos"), ("cursor", "repos"),
+    ("report", "also"), ("cursor", "also"), ("repos", "also"),
+])
+@pytest.mark.parametrize("spelling", ["same", "dotted", "symlink"])
+def test_the_four_files_must_be_distinct(run, first, second, spelling):
+    also = run.tmp / "team.txt"
+    also.write_text("friend\n", encoding="utf-8")
+    paths = {"report": run.report, "cursor": run.cursor, "repos": run.repos, "also": also}
+    run.report.write_text("an earlier report\n", encoding="utf-8")
+    target = paths[second]
+    if spelling == "same":
+        alias = str(target)
+    elif spelling == "dotted":
+        alias = f"{run.tmp}/./{target.name}"
+    else:
+        link = run.tmp / "link"
+        link.symlink_to(target)
+        alias = str(link)
+    paths[first] = alias
+    watched = (run.cursor, run.repos, run.report, also)
+    before = {p.name: p.read_bytes() for p in watched}
+    run.monkeypatch.setattr(repo_watch, "_gh", run.gh)
+    with pytest.raises(SystemExit) as exc:
+        repo_watch.main(["outside", "--org", ORG, "--now", NOW_S, "--lookback-days", "2",
+                         "--repos", str(paths["repos"]), "--cursor", str(paths["cursor"]),
+                         "--report", str(paths["report"]), "--also-team", str(paths["also"])])
+    assert exc.value.code == 2
+    assert "distinct" in run.capsys.readouterr().err
+    assert run.gh.calls == []
+    assert {p.name: p.read_bytes() for p in watched} == before
+
+
 def test_outside_help_states_what_is_not_detected(run):
     with pytest.raises(SystemExit):
         repo_watch.main(["outside", "--help"])
@@ -827,7 +1149,8 @@ def test_outside_help_states_what_is_not_detected(run):
     assert "NOT detected" in text
     missed = text.split("NOT detected", 1)[1]
     for words in ("title or body of an issue or pull request", "body of a review",
-                  "title or body of a discussion", "reactions"):
+                  "title or body of a discussion", "reactions", "transferred or converted",
+                  "counted but not listed", "deleted items are never seen"):
         assert words in missed, words
 
 
@@ -951,6 +1274,8 @@ def test_only_one_subprocess_site():
 
 def test_now_defaults_to_the_clock(run):
     run.cursor.unlink()  # a one-day window would start after the fixture cursor and hold it
+    run.gh.date = http_date((datetime.now(timezone.utc) + timedelta(hours=1))
+                            .strftime("%Y-%m-%dT%H:%M:%SZ"))
     run.monkeypatch.setattr(repo_watch, "_gh", run.gh)
     before = datetime.now(timezone.utc).replace(microsecond=0)
     rc = repo_watch.main(["outside", "--repos", str(run.repos), "--org", ORG, "--cursor", str(run.cursor),

@@ -30,16 +30,20 @@ import tempfile
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 PAGE_SIZE = 100
 CURSOR_OVERLAP_SECONDS = 600
+CLOCK_TOLERANCE_SECONDS = 600
 TEXT_LIMIT = 160
 MAX_LOOKBACK_DAYS = 36500
 _TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _ORG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*\Z")
 _REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.\.?\Z)[A-Za-z0-9._-]+\Z")
 _LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(\[bot\])?\Z")
+
+UPDATED_MARK = "created before the window, updated in it"
 
 REPO_SOURCES = ("issues", "pull requests", "issue comments", "review comments", "reviews",
                 "commit comments", "discussions", "discussion comments", "discussion replies")
@@ -73,23 +77,37 @@ OUTSIDE_NOTES = """\
 --also-team (one per line); author_association is never consulted. In both files # starts a comment
 and blank lines are ignored.
 
-The window starts at the time in the --cursor file, or --lookback-days before now. Read per
-repository: issues, pull requests, issue and pull request comments, review comments, reviews, commit
-comments, discussions, discussion comments and replies. Items created in the window are listed;
-comments created earlier and edited in the window are listed too, marked "edited". Each source
-prints "read N, outside M, bots K": N is every item the source returned, M and K are the listed
-items by people outside the team and by Bot accounts. Titles and bodies written by others are data;
-each is printed as one cleaned line.
+Each repository's window starts at its own entry in the --cursor file
+({"repos": {"owner/name": "YYYY-MM-DDTHH:MM:SSZ"}}), or --lookback-days before now; a listed
+repository with no entry needs --lookback-days. --report, --cursor, --repos and --also-team must
+name distinct files.
 
-A source that cannot be read is printed as ERROR, never as a count; the exit code is then 3 and the
-cursor does not move. Otherwise, after the report has been written, the cursor becomes the run's
-start minus 600 seconds, so an item may be listed twice and is not lost. The cursor also stays when
---lookback-days starts the window later than the cursor; the report then says "cursor not moved"
-with both times, and the exit code is not changed by it.
+Read per repository: issues, pull requests, issue and pull request comments, review comments,
+reviews, commit comments, discussions, discussion comments and replies. A list of 100 items or more
+is read twice, so that a deletion during the paging does not hide an item. Items created in the
+window are listed. A comment created earlier and updated in the window is listed too, marked
+"created before the window, updated in it" (it may be an edit, or a pending review comment submitted
+late); a discussion comment or reply edited in the window is marked "edited". Each source prints
+"read N, outside M, bots K": N is every item the source returned, M and K are the listed items by
+people outside the team and by Bot accounts. Titles and bodies written by others are data; each is
+printed as one cleaned line.
+
+The clock is GitHub's, from the Date header of the authenticated-user call, together with this
+host's (or --now): the earlier of the two is used for --lookback-days and for the new entries. An
+entry later than both is refused (exit 2). Without --now, a difference over 600 seconds is reported.
+
+A source that cannot be read is printed as ERROR, never as a count; the exit code is then 3 and no
+entry moves. Otherwise, after the report has been written, the entry of each repository in the run
+becomes the earlier clock minus 600 seconds, so an item may be listed twice and is not lost. An
+entry also stays when --lookback-days starts that repository's window later than it; the report then
+says "cursor not moved" with the repository and both times, and the exit code is not changed by it.
+Entries of repositories that are not in the run are kept.
 
 NOT detected: an edit to the title or body of an issue or pull request created before the window; an
 edit to the body of a review submitted before the window; an edit to the title or body of a
-discussion created before the window; and reactions, which are not read at all.
+discussion created before the window; and reactions, which are not read at all. Items transferred or
+converted into a repository with old creation dates are counted but not listed; deleted items are
+never seen.
 """
 
 
@@ -135,12 +153,12 @@ def _object_list(what: str, value: object) -> list[dict]:
     return value
 
 
-def _rest_all(path: str, params: dict | None = None) -> list[dict]:
-    """Every item of a list endpoint. ``gh api --paginate`` prints one JSON array per page."""
-    text = _gh(_rest_argv(path, {**(params or {}), "per_page": PAGE_SIZE}, ("--paginate",)))
+def _rest_pass(path: str, params: dict) -> tuple[list[dict], int]:
+    """One ``gh api --paginate`` run: (items, number of JSON arrays printed)."""
+    text = _gh(_rest_argv(path, {**params, "per_page": PAGE_SIZE}, ("--paginate",)))
     decoder = json.JSONDecoder()
     items: list[dict] = []
-    pos = pages = 0
+    pos = arrays = 0
     while True:
         while pos < len(text) and text[pos].isspace():
             pos += 1
@@ -151,9 +169,22 @@ def _rest_all(path: str, params: dict | None = None) -> list[dict]:
         except ValueError as exc:
             raise IntegrityError(f"{path}: output was not JSON ({exc})") from exc
         items.extend(_object_list(path, value))
-        pages += 1
-    if not pages:
+        arrays += 1
+    if not arrays:
         raise IntegrityError(f"{path}: gh printed nothing")
+    return items, arrays
+
+
+def _rest_all(path: str, params: dict | None = None) -> list[dict]:
+    """Every item of a list endpoint; the caller must drop repeats.
+
+    Pages are numbered, so an item deleted from a page already read pulls a later one back past the
+    reader. A list of more than one page is therefore read again and both reads are returned. ``gh``
+    prints one array per page or joins them into one, so the item count is checked as well.
+    """
+    items, arrays = _rest_pass(path, params or {})
+    if arrays > 1 or len(items) >= PAGE_SIZE:
+        items += _rest_pass(path, params or {})[0]
     return items
 
 
@@ -238,7 +269,7 @@ class Item:
     created: datetime
     url: str
     text: str
-    edited: bool = False
+    mark: str = ""
 
 
 @dataclass
@@ -281,8 +312,9 @@ def _read_comments(path: str, kind: str, params: dict, start: datetime, team: fr
     for raw in _rest_all(path, params):
         item = _rest_item(path, raw, kind, "created_at", "body")
         updated = _time(path, raw, "updated_at")
-        item.edited = item.created < start
-        tally.add(item.url, item, not item.edited or updated >= start, team)
+        earlier = item.created < start
+        item.mark = UPDATED_MARK if earlier else ""
+        tally.add(item.url, item, not earlier or updated >= start, team)
     return tally
 
 
@@ -291,7 +323,7 @@ def _updated_pulls(repo: str, start: datetime) -> list[int]:
     path = f"repos/{repo}/pulls"
     found: dict[int, None] = {}
 
-    def walk(stop_when_nothing_new: bool) -> None:
+    def walk() -> None:
         page = 1
         while True:
             params = {"state": "all", "sort": "updated", "direction": "desc",
@@ -299,21 +331,21 @@ def _updated_pulls(repo: str, start: datetime) -> list[int]:
             rows = _object_list(path, _loads(path, _gh(_rest_argv(path, params))))
             if not rows:
                 return
-            new, past_window = 0, False
+            past_window = False
             for raw in rows:
                 number = _field(path, raw, "number", int)
                 if _time(path, raw, "updated_at") < start:
                     past_window = True
-                elif number not in found:
+                else:
                     found[number] = None
-                    new += 1
-            if past_window or (stop_when_nothing_new and not new):
+            if past_window:
                 return
             page += 1
 
-    walk(False)
-    # A pull request updated during the walk jumps to the front, behind the pages already read.
-    walk(True)
+    walk()
+    # Read again: a pull request updated during the walk jumps to the front, behind the pages
+    # already read, and one removed from a page already read pulls a later one back past the reader.
+    walk()
     return list(found)
 
 
@@ -366,10 +398,11 @@ def _graph_item(what: str, raw: dict, kind: str, text_key: str) -> Item:
 def _add_comment(tally: Tally, what: str, raw: dict, kind: str, start: datetime,
                  team: frozenset) -> None:
     item = _graph_item(what, raw, kind, "body")
-    item.edited = item.created < start
+    earlier = item.created < start
+    item.mark = "edited" if earlier else ""
     if "lastEditedAt" not in raw:
         raise IntegrityError(f"{what}: an item has no 'lastEditedAt'")
-    listed = not item.edited or (raw["lastEditedAt"] is not None
+    listed = not earlier or (raw["lastEditedAt"] is not None
                                  and _time(what, raw, "lastEditedAt") >= start)
     tally.add(item.url, item, listed, team)
 
@@ -424,23 +457,45 @@ def collect_repo(repo: str, start: datetime, team: frozenset) -> dict:
     return results
 
 
-def read_team(org: str, also: list[str]) -> tuple[frozenset, int]:
-    """(lower-cased team logins, number of organization members). Refuses a list that may be partial."""
+def read_user() -> tuple[str, datetime]:
+    """(login of the authenticated account, GitHub's time from the Date header of that response)."""
+    parts = re.split(r"\r?\n\r?\n", _gh(_rest_argv("user", {}, ("-i",))), maxsplit=1)
+    if len(parts) != 2 or not parts[0].startswith("HTTP/"):
+        raise IntegrityError("user: the response has no HTTP headers")
+    headers = (line.partition(":") for line in parts[0].splitlines()[1:])
+    dates = [value.strip() for name, _, value in headers if name.strip().lower() == "date"]
+    if len(dates) != 1:
+        raise IntegrityError(f"user: expected one Date header, found {len(dates)}")
+    try:
+        when = parsedate_to_datetime(dates[0])
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise IntegrityError(f"user: the Date header cannot be read ({exc})") from exc
+    if when.tzinfo is None:
+        raise IntegrityError(f"user: the Date header {clean(dates[0])!r} names no time zone")
+    login = _field("user", _loads("user", parts[1]), "login")
+    return login, when.astimezone(timezone.utc).replace(microsecond=0)
+
+
+def read_team(org: str, also: list[str]) -> tuple[frozenset, int, datetime]:
+    """(lower-cased team logins, number of organization members, GitHub's time).
+
+    Refuses a member list that may be partial.
+    """
     path = f"orgs/{org}/members"
     members = {_field(path, m, "login").lower() for m in _rest_all(path)}
     if not members:
         raise IntegrityError(f"{path}: the member list is empty")
-    me = _field("user", _loads("user", _gh(_rest_argv("user", {}))), "login")
+    me, github_now = read_user()
     if me.lower() not in members:
         raise IntegrityError(f"{path}: the member list does not contain the authenticated account "
                              f"{clean(me)}, so it may be only the public part")
-    return frozenset(members | {login.lower() for login in also}), len(members)
+    return frozenset(members | {login.lower() for login in also}), len(members), github_now
 
 
 # ───────────────────────────── rendering ─────────────────────────────
 
 def _item_line(item: Item) -> str:
-    kind = item.kind + (" (edited)" if item.edited else "")
+    kind = item.kind + (f" ({item.mark})" if item.mark else "")
     login = "ghost" if item.login is None else clean(item.login)
     return (f"  - {kind} | {login} | {fmt_ts(item.created)} | {clean(item.url)} | "
             f"{clean(item.text)[:TEXT_LIMIT]}")
@@ -462,15 +517,16 @@ def failed_sources(results: dict) -> int:
                for got in sources.values())
 
 
-def render(org: str, now: datetime, start: datetime, team_size: int, members: int,
-           results: dict, note: str | None = None) -> str:
-    out = [f"Outside watch: org={org} now={fmt_ts(now)} start={fmt_ts(start)}",
+def render(org: str, now: datetime, team_size: int, members: int, results: dict,
+           starts: dict, notes: list[str]) -> str:
+    out = [f"Outside watch: org={org} now={fmt_ts(now)}",
            f"Team: {team_size} logins ({members} organization members, "
            f"{team_size - members} more from --also-team)",
            f"Repositories: {len(results)}; sources not read: {failed_sources(results)}",
-           *([note] if note else []),
+           *notes,
            "", "== COUNTS =="]
     for repo, sources in results.items():
+        out.append(f"{repo} window start: {fmt_ts(starts[repo])}")
         for name in REPO_SOURCES:
             got = sources[name]
             if isinstance(got, IntegrityError):
@@ -503,15 +559,40 @@ def _read_list(parser: argparse.ArgumentParser, flag: str, path: str, pattern: r
     return entries
 
 
-def read_cursor(path: str, now: datetime) -> datetime:
+def _unique_keys(pairs: list) -> dict:
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise ValueError("a key appears twice")
+    return dict(pairs)
+
+
+def _require_distinct(parser: argparse.ArgumentParser, files: dict) -> None:
+    """Refuse two flags naming one file: writing the report or the cursor would destroy the other."""
+    seen: dict[str, str] = {}
+    for flag, path in files.items():
+        if path is None:
+            continue
+        other = seen.setdefault(os.path.realpath(path), flag)
+        if other != flag:
+            parser.error("--report, --cursor, --repos and --also-team must name distinct files; "
+                         f"{other} and {flag} name the same one")
+
+
+def read_cursors(path: str) -> dict[str, str]:
+    """The cursor file's entries, repository -> timestamp, spelled as in the file."""
     try:
-        body = json.loads(Path(path).read_text(encoding="utf-8"))
-        value = parse_ts(_field(path, body, "cursor"))
-    except (OSError, ValueError) as exc:
+        body = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+        if not isinstance(body, dict) or set(body) != {"repos"} or not isinstance(body["repos"], dict):
+            raise ValueError('it is not {"repos": {...}}')
+        entries = body["repos"]
+        if len({repo.lower() for repo in entries}) != len(entries):
+            raise ValueError("a repository appears twice")
+        for repo in entries:
+            if not _REPO_RE.match(repo):
+                raise ValueError(f"{repo!r} is not owner/name")
+            _time(repo, entries, repo)
+    except (OSError, ValueError, IntegrityError) as exc:
         raise IntegrityError(f"cursor {path} cannot be read ({exc}); it is left as it is") from exc
-    if value > now:
-        raise IntegrityError(f"cursor {path} is later than now ({fmt_ts(value)}); it is left as it is")
-    return value
+    return entries
 
 
 def _write_atomic(path: str, text: str) -> None:
@@ -554,7 +635,8 @@ def outside_main(argv: list[str]) -> int:
     parser.add_argument("--repos", required=True, help="file with one owner/name per line")
     parser.add_argument("--org", required=True, help="organization whose members are the team")
     parser.add_argument("--also-team", help="file with further team logins, one per line")
-    parser.add_argument("--cursor", required=True, help="file holding the start of the next window")
+    parser.add_argument("--cursor", required=True,
+                        help="file holding, per repository, the start of the next window")
     parser.add_argument("--report", required=True, help="file the report is written to")
     parser.add_argument("--lookback-days", type=_parse_days, help="start N days before now")
     parser.add_argument("--now", type=_parse_now, help="YYYY-MM-DDTHH:MM:SSZ (default: current UTC time)")
@@ -563,28 +645,44 @@ def outside_main(argv: list[str]) -> int:
 
     if not _ORG_RE.match(args.org):
         parser.error(f"--org: {args.org!r} is not an organization name")
+    _require_distinct(parser, {"--report": args.report, "--cursor": args.cursor,
+                               "--repos": args.repos, "--also-team": args.also_team})
     repos = _read_list(parser, "--repos", args.repos, _REPO_RE)
     if not repos:
         parser.error(f"--repos: {args.repos} names no repository")
     repos = list({repo.lower(): repo for repo in repos}.values())
     also = _read_list(parser, "--also-team", args.also_team, _LOGIN_RE) if args.also_team else []
-    have_cursor = os.path.lexists(args.cursor)
-    if not have_cursor and args.lookback_days is None:
-        parser.error(f"no cursor file at {args.cursor}; give --lookback-days")
 
     now = args.now or datetime.now(timezone.utc).replace(microsecond=0)
     try:
-        # An existing cursor is checked even when --lookback-days overrides it.
-        cursor = read_cursor(args.cursor, now) if have_cursor else None
-        start = cursor if args.lookback_days is None else now - timedelta(days=args.lookback_days)
-        # Moving the cursor past a window that began after it would skip what lies between.
-        held = None
-        if cursor is not None and start > cursor:
-            held = (f"cursor not moved: the window starts {fmt_ts(start)}, later than the cursor "
-                    f"{fmt_ts(cursor)}")
-        team, members = read_team(args.org, also)
-        results = {repo: collect_repo(repo, start, team) for repo in repos}
-        text = render(args.org, now, start, len(team), members, results, held)
+        # An existing cursor file is checked even when --lookback-days overrides it.
+        entries = read_cursors(args.cursor) if os.path.lexists(args.cursor) else {}
+        spelled = {repo.lower(): repo for repo in entries}
+        keys = {repo: spelled.get(repo.lower()) for repo in repos}
+        missing = [repo for repo, key in keys.items() if key is None]
+        if missing and args.lookback_days is None:
+            parser.error(f"no entry in cursor {args.cursor} for {', '.join(missing)}; "
+                         "give --lookback-days")
+        team, members, github_now = read_team(args.org, also)
+        clock = min(now, github_now)
+        starts, held, notes = {}, set(), []
+        if args.now is None and abs((now - github_now).total_seconds()) > CLOCK_TOLERANCE_SECONDS:
+            notes.append(f"clocks differ: this host says {fmt_ts(now)}, GitHub says "
+                         f"{fmt_ts(github_now)}; the earlier is used")
+        for repo, key in keys.items():
+            entry = None if key is None else parse_ts(entries[key])
+            if entry is not None and entry > max(now, github_now):
+                parser.error(f"the cursor entry for {repo} ({fmt_ts(entry)}) is later than both "
+                             f"now ({fmt_ts(now)}) and GitHub's time ({fmt_ts(github_now)})")
+            starts[repo] = (entry if args.lookback_days is None
+                            else clock - timedelta(days=args.lookback_days))
+            # Moving an entry past a window that began after it would skip what lies between.
+            if entry is not None and starts[repo] > entry:
+                held.add(repo)
+                notes.append(f"cursor not moved: {repo}: the window starts {fmt_ts(starts[repo])}, "
+                             f"later than its cursor {fmt_ts(entry)}")
+        results = {repo: collect_repo(repo, starts[repo], team) for repo in repos}
+        text = render(args.org, now, len(team), members, results, starts, notes)
         _write_atomic(args.report, text)
         try:
             sys.stdout.write(text)
@@ -593,15 +691,17 @@ def outside_main(argv: list[str]) -> int:
             raise IntegrityError(f"cannot write the report to standard output ({exc})") from exc
         failed = failed_sources(results)
         if failed:
-            raise IntegrityError(f"{failed} source(s) could not be read; the cursor was not moved")
-        if not args.no_advance and held is None:
-            value = fmt_ts(now - timedelta(seconds=CURSOR_OVERLAP_SECONDS))
-            _write_atomic(args.cursor, json.dumps({"cursor": value}) + "\n")
+            raise IntegrityError(f"{failed} source(s) could not be read; no cursor entry was moved")
+        if not args.no_advance:
+            value = fmt_ts(clock - timedelta(seconds=CURSOR_OVERLAP_SECONDS))
+            moved = {keys[repo] or repo: value for repo in repos if repo not in held}
+            if moved:
+                body = {"repos": {**entries, **moved}}
+                _write_atomic(args.cursor, json.dumps(body, indent=2, sort_keys=True) + "\n")
     except IntegrityError as exc:
         print(f"ERROR: {clean(str(exc))}", file=sys.stderr)
         return 3
     return 0
-
 
 
 # ───────────────────────────── dispatch ─────────────────────────────
