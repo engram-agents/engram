@@ -65,9 +65,19 @@ For each current person node: (a) non-string entries in `aliases` (the class
 that crashed the repair-hint path — legacy/hand-edited metadata carries
 ints/None/dicts); (b) empty/whitespace names; (c) two current person nodes
 whose name+alias vocabularies collide hard (duplicate-person suspicion —
-report, don't adjudicate). Suggested actions: metadata repair via
+report, don't adjudicate); (d) a person node that reads as an AI agent with
+no `model_family` (nothing stored marks a node as an agent, so judge from its
+claim, relation and aliases and report it as suspected, for the parent to
+confirm). An absent `lineage` is NOT a finding: `lineage` is set once at
+creation and `engram_update_person` refuses it, so no routine call can add it
+later (#5027, #1954). Suggested actions: metadata repair via
 `engram_update_person`; duplicate-person findings go to the parent's judgment
-with both nodes' snapshots.
+with both nodes' snapshots; for (d), `engram_set_person_lineage` with the
+agent's model id. That call writes `model_provider`, `model_family` and
+`model_version`, never `lineage`. It parses `claude-*` ids and a short table of
+other ids; any other id gets an empty provider and the raw id as its family
+(#2256), so for such an agent say that in the suggestion instead of calling the
+call a fix.
 
 **P5 — Unwired person-mentions.**
 The write path surfaces "mentions <name> — wire an about-edge?" hints that
