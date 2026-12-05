@@ -163,17 +163,22 @@ def _label_safe(label: str) -> str:
 
 
 def _statements_from_lines(lines):
-    """Yield the dump's statements, each the exact text (newlines kept) from the end of the previous one.
-    ``lines`` is an iterable of text lines (each ending in "\\n" except possibly the last). Lines accumulate
-    until ``sqlite3.complete_statement`` says the statement is whole, so a cut never lands inside a multi-line
-    statement or a quoted value. A remainder that never completes raises."""
+    """Yield the dump's statements as ``(text, raw)``: the exact text (newlines kept) from the end of the previous
+    one, and the same statement's original UTF-8 bytes. ``lines`` is an iterable of ``(line_text, line_bytes)``
+    (each line ending in "\\n" except possibly the last). Lines accumulate until ``sqlite3.complete_statement``
+    says the statement is whole, so a cut never lands inside a multi-line statement or a quoted value. A remainder
+    that never completes raises. The caller keeps the bytes (1 byte per ASCII character whatever else the dump
+    holds) and drops the text once the statement's boundary and label are decided."""
     acc: list = []
-    for line in lines:
+    raws: list = []
+    for line, raw in lines:
         acc.append(line)
+        raws.append(raw)
         joined = "".join(acc)
         if sqlite3.complete_statement(joined):
-            yield joined
+            yield joined, b"".join(raws)
             acc = []
+            raws = []
     if acc:
         raise DumpSplitError(
             "dump ends in an incomplete statement (no closing ';'): %r" % ("".join(acc)[:80],)
@@ -295,7 +300,7 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
         def write_part(label: str, stmts: list) -> None:
             nonlocal largest
             name = f"{len(entries):04d}-{_label_safe(label)}.sql"
-            data = "".join(stmts).encode("utf-8")
+            data = b"".join(stmts)  # statements are kept as their original UTF-8 bytes, never as a wide str
             path = os.path.join(tmp, name)
             # One regular file, never through a link, fsynced (#4380 ratchet: no plain truncating open).
             write_regular_bytes_synced(path, data)
@@ -312,7 +317,9 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
         cur_stmts: list = []
         cur_size = 0
         # The input is streamed line by line (a "\n" never falls inside a multi-byte character, so decoding per
-        # line is exact), hashed and counted as it goes: the whole file is never held, in bytes or in text.
+        # line is exact), hashed and counted as it goes: the whole file is never held, in bytes or in text. Each
+        # line is decoded only to find statement boundaries; a part is accumulated as raw bytes, because a str is
+        # as wide per character as its widest character (one emoji makes a whole decoded part 4 bytes/char).
         in_hash = hashlib.sha256()
         want_len = 0
         dumped_at = None
@@ -331,11 +338,12 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
                         raise DumpSplitError("dump contains a NUL character")
                     if n == 0 and line.startswith(DUMP_MARKER_PREFIX):
                         dumped_at = line[len(DUMP_MARKER_PREFIX):].split("\n", 1)[0].rstrip("\r")
-                    yield line
+                    yield line, raw
 
-        for stmt in _statements_from_lines(lines()):
-            size = len(stmt.encode("utf-8"))
+        for stmt, raw_stmt in _statements_from_lines(lines()):
+            size = len(raw_stmt)
             body = _statement_body(stmt)
+            del stmt  # the decoded text is done with: only the label rules below need ``body``
             m = _CREATE_TABLE_RE.match(body)
             if m:
                 tables_seen = True
@@ -362,7 +370,8 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
                 cur_stmts, cur_size = [], 0
                 k += 1
                 cur_label = f"{base_label}-{k}"
-            cur_stmts.append(stmt)
+            del body
+            cur_stmts.append(raw_stmt)
             cur_size += size
         if cur_stmts:
             write_part(cur_label, cur_stmts)

@@ -722,6 +722,155 @@ def test_split_peak_memory_is_a_small_multiple_of_the_input(tmp_path):
     assert peak <= 3 * size, f"peak traced memory {peak} bytes is {peak / size:.1f}x the {size}-byte input"
 
 
+# ---- Round 4: part memory independent of character width ---------------------------------------------------
+
+# CPython stores a str at 1, 2 or 4 bytes per character, set by its widest character, so one emoji makes a whole
+# decoded part 4 bytes/char. One big table (like a real "nodes" table) holds a share of astral and BMP rows.
+_WIDE_MEM_SCRIPT = r"""
+import os, sys
+src_dir, sql_path, out_dir = sys.argv[1:4]
+sys.path.insert(0, src_dir)
+import engram_backup
+
+sizes = [95000, 32000, 32000, 32000]  # rows per table: t0 is ~60% of the dump
+with open(sql_path, "wb") as f:
+    f.write(b"-- engram-dumped-at: 2026-01-01T00:00:00.000000Z\nBEGIN TRANSACTION;\n")
+    for t, n in enumerate(sizes):
+        f.write(("CREATE TABLE t%d (a, b);\n" % t).encode())
+        buf = []
+        for i in range(n):
+            v = "v" * 180
+            if i % 40 == 0:
+                v = "\U0001F331" + v
+            elif i % 9 == 0:
+                v = "é中" + v
+            buf.append("INSERT INTO t%d VALUES(%d,'%s');\n" % (t, i, v))
+            if len(buf) == 500:
+                f.write("".join(buf).encode())
+                buf = []
+        f.write("".join(buf).encode())
+    f.write(b"COMMIT;\n")
+size = os.path.getsize(sql_path)
+
+import tracemalloc
+
+tracemalloc.start()
+res = engram_backup.split_dump(sql_path, out_dir, cap_bytes=24 * 1024 * 1024)
+peak = tracemalloc.get_traced_memory()[1]
+tracemalloc.stop()
+print(size, peak, res["parts"], res["largest_part"])
+"""
+
+# One emoji in one SMALL table; every big table is pure ASCII. Any path that decodes the whole file (or a whole big
+# part) into one str would widen it to 4 bytes/char and blow the bound.
+_ONE_EMOJI_MEM_SCRIPT = r"""
+import os, sys
+src_dir, sql_path, out_dir = sys.argv[1:4]
+sys.path.insert(0, src_dir)
+import engram_backup
+
+with open(sql_path, "wb") as f:
+    f.write(b"-- engram-dumped-at: 2026-01-01T00:00:00.000000Z\nBEGIN TRANSACTION;\n")
+    f.write("CREATE TABLE small (a, b);\nINSERT INTO small VALUES(1,'\U0001F331');\n".encode())
+    for t, n in enumerate([60000, 60000, 60000]):
+        f.write(("CREATE TABLE t%d (a, b);\n" % t).encode())
+        buf = []
+        for i in range(n):
+            buf.append("INSERT INTO t%d VALUES(%d,'%s');\n" % (t, i, "v" * 180))
+            if len(buf) == 500:
+                f.write("".join(buf).encode())
+                buf = []
+        f.write("".join(buf).encode())
+    f.write(b"COMMIT;\n")
+size = os.path.getsize(sql_path)
+
+import tracemalloc
+
+tracemalloc.start()
+res = engram_backup.split_dump(sql_path, out_dir, cap_bytes=24 * 1024 * 1024)
+peak = tracemalloc.get_traced_memory()[1]
+tracemalloc.stop()
+print(size, peak, res["parts"], res["largest_part"])
+"""
+
+
+def _run_mem(script, tmp_path):
+    src_dir = os.path.dirname(os.path.abspath(engram_backup.__file__))
+    proc = subprocess.run(
+        [sys.executable, "-c", script, src_dir, str(tmp_path / "w.sql"), str(tmp_path / "w.sql.d")],
+        capture_output=True, text=True, timeout=600,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return (int(x) for x in proc.stdout.split())
+
+
+def test_split_peak_memory_follows_the_part_not_the_character_width(tmp_path):
+    size, peak, parts, largest = _run_mem(_WIDE_MEM_SCRIPT, tmp_path)
+    assert size > 30 * 1024 * 1024 and parts >= 4, (size, parts)
+    print(f"input={size} largest_part={largest} peak={peak} x_input={peak / size:.2f} x_part={peak / largest:.2f}")
+    assert peak <= 3 * size, f"peak {peak} bytes is {peak / size:.2f}x the {size}-byte wide-character input"
+    bound = 3 * largest + 8 * 1024 * 1024
+    assert peak <= bound, f"peak {peak} bytes is over 3x the largest part ({largest}) + 8 MiB = {bound}"
+
+
+def test_one_emoji_in_a_small_part_does_not_widen_the_big_ascii_parts(tmp_path):
+    size, peak, parts, largest = _run_mem(_ONE_EMOJI_MEM_SCRIPT, tmp_path)
+    assert size > 30 * 1024 * 1024 and parts >= 4, (size, parts)
+    print(f"input={size} largest_part={largest} peak={peak} x_input={peak / size:.2f}")
+    assert peak <= 3 * size, f"peak {peak} bytes is {peak / size:.2f}x the {size}-byte input"
+
+
+def _wide_dump_bytes() -> bytes:
+    lines = ["-- engram-dumped-at: 2026-01-01T00:00:00.000000Z\n", "BEGIN TRANSACTION;\n"]
+    lines.append("INSERT INTO meta VALUES('pre','café');\n")
+    for t in ("a", "b", "c"):
+        lines.append("CREATE TABLE %s (x, y);\n" % t)
+        for i in range(40):
+            val = {0: "\U0001F331 sprout", 1: "é中", 2: "plain", 3: "multi\nline;\n\U0001F600 'q'';"}[i % 4]
+            lines.append("INSERT INTO %s VALUES(%d,'%s%s');\n" % (t, i, val, "z" * (i * 7)))
+    lines.append("CREATE INDEX i1 ON a(x);\n")
+    lines.append("COMMIT;\n")
+    return "".join(lines).encode("utf-8")
+
+
+# [name, sha256] of each part, computed once from the round-3 code (03c5f392), cap 1500.
+_WIDE_PINNED = [
+    ["0000-head.sql", "03bd951c8bfe96843c5799690193bcf3f637a0192b1d0a54b9bbdfcc9d2257ad"],
+    ["0001-a.sql", "23267a53df12cb2fa1d1ca3f7d447fda2cf935d206316d512c3e5318763fe6c6"],
+    ["0002-a-2.sql", "4a5b70b1ec86f6f771ef04aa63ea320b61a0dce1a38844d840bdf4c50b21486e"],
+    ["0003-a-3.sql", "932e84b54b34a4be6712724ffb61ad9636e721838d7aab246e6e6e7f4e2a8e54"],
+    ["0004-a-4.sql", "7a8c6cd69689ab588c9091503c6233b9adffae5ebfa920a454861769ef21584a"],
+    ["0005-a-5.sql", "5fe852e684473f12e19dec403b85b311dbe49786d530261590f6760c569cea6b"],
+    ["0006-a-6.sql", "20c6b05ad15c364569cddd9b81c8454d1ee15f605c0f0c9aa44f590d663d2ce9"],
+    ["0007-a-7.sql", "5887a6aee6f6763a415dece0ad08a9118e46797edcf5adc1b42502c5d944c79a"],
+    ["0008-b.sql", "f7e9864fc1dd25cb8deb90ab5e0002f9a12e10406bf3ed849f73156e9d716cf4"],
+    ["0009-b-2.sql", "d618aa969afc5064c9a17ae4ebfdd4936bbed1834f824322e65c7edca57b7bee"],
+    ["0010-b-3.sql", "9af158b513205e5cc38da12a6726023f036640213447f3885a1673e7ac44f930"],
+    ["0011-b-4.sql", "20f9b29a39b009064fe9d8a214afb41d25010ea33d5d98c075beb4565a89a367"],
+    ["0012-b-5.sql", "61555208d218307bece83bab3cf26829c3f1e96de726e8a22defac52ea4048c2"],
+    ["0013-b-6.sql", "3e0ab52a4181000f4687eee3b349c3301c3216bdc0c792fad833ee6157930ed4"],
+    ["0014-b-7.sql", "5887a6aee6f6763a415dece0ad08a9118e46797edcf5adc1b42502c5d944c79a"],
+    ["0015-c.sql", "c9fc46fa122444318e07fa9edc7a5a44d84a99424e4c7bf674aded6f32f68abc"],
+    ["0016-c-2.sql", "5196cdd59a4f649ecc828d7ce92bc4e8beb545e279bc816207eabff4dcfd7ff0"],
+    ["0017-c-3.sql", "1e323c3b61183ff2fbf707a4f4c202de4b17d46b4c0540d2d0dfc0efdf174f0d"],
+    ["0018-c-4.sql", "0f179278dd9b995636873648588acc68ac3a9bf8c7b1f097ba99f2e63ab45545"],
+    ["0019-c-5.sql", "8e71b483610adde37997710be9d26e396b7f72625eaa26e1b871c09a82820fe1"],
+    ["0020-c-6.sql", "561e5af7fe94f75597e62eba62cb103f4833fcdceae301350aa0d8918d7cd77e"],
+    ["0021-c-7.sql", "5887a6aee6f6763a415dece0ad08a9118e46797edcf5adc1b42502c5d944c79a"],
+    ["0022-tail.sql", "7e55e1a21456e8b8813b939f8f2d4fe5d18bca2187c49cfb55fc524de5344395"],
+    ["MANIFEST.json", "de0ced8fff9aa8e363042ffdb3dc04708a1f1afa2bcec0077e0d39e508b842cd"],
+]
+
+
+def test_wide_character_parts_are_byte_identical_to_round_3(tmp_path):
+    sql = tmp_path / "wide.sql"
+    sql.write_bytes(_wide_dump_bytes())
+    out = tmp_path / "wide.sql.d"
+    engram_backup.split_dump(str(sql), str(out), cap_bytes=1500)
+    got = [[n, hashlib.sha256((out / n).read_bytes()).hexdigest()] for n in sorted(os.listdir(out))]
+    assert got == _WIDE_PINNED
+
+
 def _mode(p):
     return stat.S_IMODE(os.stat(p).st_mode)
 
