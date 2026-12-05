@@ -311,6 +311,31 @@ else
 
     SQL_SIZE=$(du -sh "$SQL_PATH" 2>/dev/null | awk '{print $1}' || echo "unknown")
     log "  knowledge.sql generated: $SQL_SIZE"
+
+    # Git tracks the dump as statement-aligned parts under knowledge.sql.d/ (#5017); the local knowledge.sql stays
+    # one file. A split failure aborts here, before Step 5 removes the old history. insert(0), never append:
+    # under `python -c` sys.path[0] is the cwd, which must not outrank the real module.
+    SPLIT_PY='import sys
+sys.path.insert(0, sys.argv[1])
+import engram_backup
+engram_backup.split_dump(sys.argv[2], sys.argv[3])'
+    SPLIT_ERR=$("$PY" -c "$SPLIT_PY" "$(dirname "$ENGRAM_BACKUP")" "$SQL_PATH" "$ENGRAM_HOME/knowledge.sql.d" 2>&1) \
+        || die "could not split $SQL_PATH into knowledge.sql.d: $SPLIT_ERR -- aborting before step 5"
+    log "  knowledge.sql.d generated (statement-aligned parts + MANIFEST.json)"
+
+    # `git add` skips ignored files inside a directory without an error, so a rule such as *.sql would leave the
+    # rebuilt repo with a manifest and no parts. Check while the old history still exists; with no .git there is
+    # no history to lose, and the index check after the add in Step 5 still refuses.
+    if [[ -d "$ENGRAM_HOME/.git" ]]; then
+        IGNORED_PY='import sys
+sys.path.insert(0, sys.argv[1])
+import engram_backup
+print(" ".join(engram_backup.split_parts_ignored(sys.argv[2], sys.argv[3])))'
+        IGNORED_PARTS=$("$PY" -c "$IGNORED_PY" "$(dirname "$ENGRAM_BACKUP")" "$ENGRAM_HOME" "$ENGRAM_HOME/knowledge.sql.d" 2>&1) \
+            || die "could not check knowledge.sql.d against .gitignore: $IGNORED_PARTS -- aborting before step 5"
+        [[ -z "$IGNORED_PARTS" ]] \
+            || die "an ignore rule in .gitignore matches knowledge.sql.d/ files ($IGNORED_PARTS), so git would commit the split dump without them; remove the rule (for example *.sql) and re-run -- aborting before step 5, the old history is untouched"
+    fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -366,7 +391,15 @@ else
             *) die "git check-ignore failed (exit $rc) on '$1' after the old .git was removed -- aborting" ;;
         esac
     }
-    for fname in "graph_snapshot.md" "knowledge.sql" "session_log.md" "config.json" "warm-briefing.md" ".gitignore"; do
+    # The single knowledge.sql is gitignored: git tracks the parts in knowledge.sql.d/ (#5017). The line goes in
+    # BEFORE the loop so .gitignore is staged with it, and a plain `git status` stays clean of the local file.
+    if ! grep -qxF '/knowledge.sql' "$ENGRAM_HOME/.gitignore" 2>/dev/null; then
+        if [[ -s "$ENGRAM_HOME/.gitignore" ]] && [[ -n "$(tail -c1 "$ENGRAM_HOME/.gitignore")" ]]; then
+            echo >> "$ENGRAM_HOME/.gitignore"
+        fi
+        echo '/knowledge.sql' >> "$ENGRAM_HOME/.gitignore"
+    fi
+    for fname in "graph_snapshot.md" "session_log.md" "config.json" "warm-briefing.md" ".gitignore"; do
         if [[ -f "$ENGRAM_HOME/$fname" ]]; then
             is_ignored "$fname"
             if [[ $IGNORED -eq 1 ]]; then
@@ -377,6 +410,20 @@ else
             STAGED_FILES+=("$fname")
         fi
     done
+
+    # Stage the split dump, removals included (a fresh repo has none, but the form is the one the nap uses).
+    if [[ -d "$ENGRAM_HOME/knowledge.sql.d" ]]; then
+        git -C "$ENGRAM_HOME" add -A -- knowledge.sql.d || die "git add of knowledge.sql.d failed after the old .git was removed -- aborting"
+        MISSING_PY='import sys
+sys.path.insert(0, sys.argv[1])
+import engram_backup
+print(" ".join(engram_backup.split_parts_not_in_index(sys.argv[2])))'
+        MISSING_PARTS=$("$PY" -c "$MISSING_PY" "$(dirname "$ENGRAM_BACKUP")" "$ENGRAM_HOME" 2>&1) \
+            || die "could not check the staged knowledge.sql.d: $MISSING_PARTS -- aborting before the commit"
+        [[ -z "$MISSING_PARTS" ]] \
+            || die "knowledge.sql.d is incomplete in the index ($MISSING_PARTS not staged; an ignore rule matches them) -- aborting before the commit"
+        STAGED_FILES+=("knowledge.sql.d")
+    fi
 
     # Stage diary contents (excluding .key and __pycache__)
     if [[ -d "$ENGRAM_HOME/diary" ]]; then

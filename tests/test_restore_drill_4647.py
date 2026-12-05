@@ -1342,7 +1342,8 @@ def commit():
         res = w._commit_snapshot_files("nap", "m")
     else:
         res = core._commit_snapshot_sync(conn, "m", "nap")
-    n = subprocess.run(["git", "-C", str(home), "rev-list", "--count", "HEAD", "--", "knowledge.sql"],
+    n = subprocess.run(["git", "-C", str(home), "rev-list", "--count", "HEAD", "--", "knowledge.sql",
+                        "knowledge.sql.d"],  # #5017: git tracks the dump as the parts in knowledge.sql.d
                        capture_output=True, text=True).stdout.strip()
     data = (home / "knowledge.sql").read_bytes()
     return {"committed": res.get("git_committed"), "sql_commits": int(n), "sha": hashlib.sha256(data).hexdigest(),

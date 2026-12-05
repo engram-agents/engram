@@ -364,7 +364,7 @@ decide. To discard one, after reading its reason and with the user's yes:
 This writes a request file; the running worker deletes the kept snapshot and clears the entry at its
 next wake. The gap itself stays named in git history by the `Skips-set-aside:` line of the commit
 that landed next. There is no retry: committing the older snapshot on top of newer commits would
-rewind `knowledge.sql` to an older graph. A set-aside job is not a failed backup (`backup_ok`
+rewind the committed dump (the parts in `knowledge.sql.d/`) to an older graph. A set-aside job is not a failed backup (`backup_ok`
 does not change).
 
 ---

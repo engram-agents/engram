@@ -75,8 +75,10 @@ __pycache__/
 
 
 def written_patterns(eh: Path) -> list:
+    # #5017: the script also writes `/knowledge.sql` (git tracks the dump as knowledge.sql.d parts); it is not part
+    # of the canonical constant these cells compare against.
     return [ln for ln in (eh / ".gitignore").read_text(encoding="utf-8").splitlines()
-            if ln.strip() and not ln.strip().startswith("!")]
+            if ln.strip() and not ln.strip().startswith("!") and ln.strip() != "/knowledge.sql"]
 
 
 # ---- A1-A4 ------------------------------------------------------------------------------------------
@@ -106,7 +108,9 @@ def test_a3_a_complete_gitignore_with_hand_lines_is_left_byte_identical(sandbox)
     (eh / ".gitignore").write_bytes(body.encode("utf-8"))
     r = run_script(SCRIPT, home, eh)
     assert r.returncode == 0, (r.stdout, r.stderr)
-    assert (eh / ".gitignore").read_bytes() == body.encode("utf-8")
+    # #5017: the one line the script adds to a complete file is `/knowledge.sql`; every other byte is untouched.
+    assert body.endswith("\n")  # the appended line must start on its own line
+    assert (eh / ".gitignore").read_bytes() == body.encode("utf-8") + b"/knowledge.sql\n"
 
 
 def test_a3b_a_rewrite_keeps_a_hand_negation(sandbox):
@@ -182,7 +186,9 @@ def test_a7_a_home_with_session_log_commits_everything_except_the_ignored_file(s
     git(eh, "rev-parse", "--verify", "HEAD")
     files = git(eh, "ls-tree", "-r", "--name-only", "HEAD").split()
     assert "session_log.md" not in files
-    for must in (".gitignore", "knowledge.sql", "warm-briefing.md", "config.json", "diary/d1.md"):
+    # #5017: the dump is committed as its parts; the single knowledge.sql is gitignored and not in the tree.
+    assert "knowledge.sql" not in files
+    for must in (".gitignore", "knowledge.sql.d/MANIFEST.json", "warm-briefing.md", "config.json", "diary/d1.md"):
         assert must in files, (must, files)
     skipped = [ln for ln in r.stdout.splitlines() if "skipped (gitignored)" in ln]
     assert len(skipped) == 1 and "session_log.md" in skipped[0], r.stdout

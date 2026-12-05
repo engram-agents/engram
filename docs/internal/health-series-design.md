@@ -82,7 +82,7 @@ Consequence, stated so nobody is surprised at the first plot: over git replay, `
 - `rebuild` — delete `series.db`, run `ingest` + `backfill` from scratch, diff against the previous db. The safety net for schema changes to the store itself.
 - `export --version health-v1.0 [--signal X]` — the JSON shape `/api/health/v2/series` serves (`{version, points: [{t, commit, turn, source, num, den, raw, score, unreplayable}]}`), so the API is a thin reader.
 
-**Where it runs:** replay uses `git show <sha>:knowledge.sql` into an **in-memory** sqlite — it never opens the live `knowledge.db`, never writes a temp DB, never touches the WAL. Environment measurements are never called during replay (§3), so `engram_core` is not imported on that path.
+**Where it runs:** replay reads the dump committed at `<sha>` (`engram_backup.read_committed_dump`: the split parts under `knowledge.sql.d`, or the older single `knowledge.sql`; #5017) into an **in-memory** sqlite — it never opens the live `knowledge.db`, never writes a temp DB, never touches the WAL. Environment measurements are never called during replay (§3), so `engram_core` is not imported on that path.
 
 **When it runs (making "regular" mechanical — what a machine can check should be a mechanism, not a vigilance rule):** `backfill` is called best-effort from the post-dream checkpoint (`engram_lifecycle`, same posture as `write_snapshot` — a failure can never break the checkpoint). Nightly cost is the gap only: seconds. A MAJOR bump therefore backfills itself the first night after it ships, and the run record says so. The CLI stays for on-demand use and for the first run on a seat.
 

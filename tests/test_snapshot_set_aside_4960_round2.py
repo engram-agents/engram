@@ -136,8 +136,15 @@ class _Crash(BaseException):
     """A process death: not an Exception, so no `except Exception` in the worker can absorb it."""
 
 
+def _dump_at_head(d):
+    """The dump committed at HEAD, as text. #5017: git tracks it as the parts in knowledge.sql.d (read_committed_dump
+    joins them), so ``git show HEAD:knowledge.sql`` no longer finds it."""
+    import engram_backup
+    return engram_backup.read_committed_dump("HEAD", repo_dir=str(d)).decode("utf-8")
+
+
 def _probe_sql_and_sha(d):
-    return _git(d, "show", "HEAD:knowledge.sql"), _git(d, "rev-parse", "HEAD").strip()
+    return _dump_at_head(d), _git(d, "rev-parse", "HEAD").strip()
 
 
 def _quiet():
@@ -183,8 +190,8 @@ def _two_jobs(server):
 
 
 def _assert_no_rewind(wk, d, probe_sql, probe_sha, head):
-    assert _git(d, "show", "HEAD:knowledge.sql") == probe_sql, "knowledge.sql at HEAD went back a state"
-    assert _git(d, "rev-list", f"{probe_sha}..HEAD", "--", "knowledge.sql").strip() == "", "a commit landed after the probe's"
+    assert _dump_at_head(d) == probe_sql, "knowledge.sql at HEAD went back a state"
+    assert _git(d, "rev-list", f"{probe_sha}..HEAD", "--", "knowledge.sql", "knowledge.sql.d").strip() == "", "a commit landed after the probe's"
     held = [(e["turn"], e["seq"]) for e in wk._set_aside_entries()]
     pending = [(j["turn"], j["seq"]) for j in wk._pending_jobs()]
     key = (head["turn"], head["seq"])
@@ -277,8 +284,8 @@ def test_c25c_a_set_aside_write_that_keeps_failing_holds_the_head(store, monkeyp
     for _ in range(3):  # the disk stays full: every wake must hold the head back
         with _quiet():
             wk._loop_iteration(threading.Event())
-    assert _git(d, "show", "HEAD:knowledge.sql") == probe_sql
-    assert _git(d, "rev-list", f"{probe_sha}..HEAD", "--", "knowledge.sql").strip() == ""
+    assert _dump_at_head(d) == probe_sql
+    assert _git(d, "rev-list", f"{probe_sha}..HEAD", "--", "knowledge.sql", "knowledge.sql.d").strip() == ""
     assert (head["turn"], head["seq"]) in [(j["turn"], j["seq"]) for j in wk._pending_jobs()], "held, not lost"
 
 

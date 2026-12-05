@@ -459,7 +459,15 @@ def _step2_out(text: str) -> str:
     text = re.sub(r"\[engram-fix-git-backup\] Step 2:.*?(?=\[engram-fix-git-backup\] Step 3:)", "<STEP2>\n", text,
                   flags=re.DOTALL)
     text = re.sub(r"(?m)^\[engram-fix-git-backup\]   skipped \(gitignored\): session_log\.md\n", "", text)
-    return text.replace("Staged: knowledge.sql session_log.md ", "Staged: knowledge.sql ")
+    text = text.replace("Staged: knowledge.sql session_log.md ", "Staged: knowledge.sql ")
+    # #5017: git tracks the dump as parts (knowledge.sql.d), so the new script logs the split and stages the
+    # directory instead of knowledge.sql. That is the one deliberate difference; drop both dump names from the
+    # Staged line on both sides and the split's own log line.
+    text = re.sub(r"(?m)^\[engram-fix-git-backup\]   knowledge\.sql\.d generated.*\n", "", text)
+    text = re.sub(r"(?m)^(\[engram-fix-git-backup\]   Staged:.*)$",
+                  lambda m: " ".join(t for t in m.group(1).split(" ") if t not in ("knowledge.sql", "knowledge.sql.d")),
+                  text)
+    return text
 
 
 def _tree(root: Path) -> dict:
@@ -468,6 +476,9 @@ def _tree(root: Path) -> dict:
         rel = str(p.relative_to(root))
         # #4506: .gitignore differs from the pinned dev script by design; T3 asserts its content separately.
         if rel == ".gitignore":
+            continue
+        # #5017: the split parts exist only in the new script's tree (git tracks them instead of knowledge.sql).
+        if rel.startswith("knowledge.sql.d"):
             continue
         if rel == ".git" or rel.startswith(".git" + os.sep) or rel.startswith("run" + os.sep) or p.is_dir():
             continue
@@ -569,10 +580,18 @@ def test_t3_flag_off_is_identical_to_the_dev_script(dev_script, variant):
             assert "session_log.md" not in new["git_files"].split()
             for r_ in (dev, new):
                 r_["git_files"] = "\n".join(f for f in r_["git_files"].split() if f != "session_log.md")
+        # #5017: the dump is committed as knowledge.sql.d/ parts, not as knowledge.sql, and /knowledge.sql is
+        # gitignored. Assert both sides of that difference, then drop it from the comparison.
+        if "git_files" in dev:
+            assert "knowledge.sql" in dev["git_files"].split()
+            assert "knowledge.sql" not in new["git_files"].split()
+            assert "knowledge.sql.d/MANIFEST.json" in new["git_files"].split()
+            dev["git_files"] = "\n".join(f for f in dev["git_files"].split() if f != "knowledge.sql")
+            new["git_files"] = "\n".join(f for f in new["git_files"].split() if not f.startswith("knowledge.sql.d/"))
         assert dev == new
         if variant.startswith("live"):
             assert new_gi is not None and new_gi.endswith("\n")
-            assert [ln for ln in new_gi.splitlines() if ln] == list(engram_core.ENGRAM_GITIGNORE_PATTERNS)
+            assert [ln for ln in new_gi.splitlines() if ln] == list(engram_core.ENGRAM_GITIGNORE_PATTERNS) + ["/knowledge.sql"]
             assert dev_gi is not None  # the dev script wrote one too (its own, shorter, list)
         else:
             assert dev_gi is None and new_gi is None

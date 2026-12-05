@@ -89,20 +89,60 @@ def dump_matches_committed(new_path, old) -> bool:
         return False
 
 
+_KEEP_CHUNK = 1024 * 1024
+
+
+def _same_dump_without_marker(new_path, committed: bytes) -> bool:
+    """True when the file at ``new_path`` equals ``committed`` EXCLUDING the marker line on either side. Streams the
+    file in chunks and compares against a ``memoryview`` of ``committed``: no second copy of the dump is built, and
+    the dump is never read into one ``str`` (#5017 memory contract)."""
+    marker = DUMP_MARKER_PREFIX.encode("ascii")
+    view = memoryview(committed)
+    if committed.startswith(marker):
+        nl = committed.find(b"\n")
+        view = view[len(committed) if nl < 0 else nl + 1:]
+    pos = 0
+    with open(new_path, "rb") as f:
+        chunk = f.readline()
+        if chunk.startswith(marker):
+            chunk = f.read(_KEEP_CHUNK)
+        while chunk:
+            if view[pos:pos + len(chunk)] != chunk:
+                return False
+            pos += len(chunk)
+            chunk = f.read(_KEEP_CHUNK)
+    return pos == len(view)
+
+
 def keep_committed_dump_if_unchanged(git, sql_path, name: str = "knowledge.sql") -> bool:
-    """The one skip-unchanged step both commit paths use. ``git`` runs git in the repo that tracks ``name`` (the
-    caller's own runner, text mode). When the fresh dump at ``sql_path`` differs from ``HEAD:name`` by the marker
-    line only, restore the committed file with ``git checkout HEAD -- name`` (exact bytes, old marker) and return
-    True; the caller's ``git status`` then shows nothing to commit for it. In every other case, including any git
-    failure or a committed file git cannot decode, return False and leave the fresh dump in place. Never raises:
-    "unchanged" is an optimisation, a failed check must fall back to committing."""
+    """The one skip-unchanged step both commit paths use. When the fresh dump at ``sql_path`` differs from the dump
+    committed at HEAD by the marker line only, rewrite the local file with the committed bytes (old marker, exact
+    bytes) and return True; the split of that file is deterministic, so the parts then equal HEAD's and the
+    caller's ``git status`` shows nothing to commit. The committed dump is read with ``read_committed_dump`` in
+    whichever layout HEAD has (the split directory or the old single file), in the repo that holds ``sql_path``.
+    In every other case, including any git failure or a damaged committed dump, return False and leave the fresh
+    dump in place. Never raises: "unchanged" is an optimisation, a failed check must fall back to committing.
+
+    ``git`` and ``name`` are kept for the callers' sake (both pass the runner of their own repo); the repo is the
+    directory of ``sql_path``."""
     try:
-        shown = git("show", f"HEAD:{name}")
-        if shown.returncode != 0 or not isinstance(shown.stdout, str):
+        repo_dir = os.path.dirname(os.path.abspath(str(sql_path)))
+        committed = read_committed_dump("HEAD", repo_dir=repo_dir)
+        if committed is None or not _same_dump_without_marker(sql_path, committed):
             return False
-        if not dump_matches_committed(sql_path, shown.stdout.encode("utf-8")):
-            return False
-        return git("checkout", "HEAD", "--", name).returncode == 0
+        mode = stat.S_IMODE(os.stat(sql_path).st_mode)
+        tmp = f"{sql_path}.keep.{os.getpid()}.tmp"
+        try:
+            write_regular_bytes_synced(tmp, committed)
+            os.chmod(tmp, mode)
+            os.replace(tmp, sql_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return True
     except Exception:  # noqa: BLE001 - see the docstring
         return False
 
@@ -448,10 +488,9 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
     return {"parts": len(entries), "bytes": total, "sha256": manifest["sha256"], "largest_part": largest}
 
 
-def _join_and_check(manifest_bytes: "bytes | None", read_part, listed_sql: "list | None", where: str) -> bytes:
-    """Shared by the directory and git joins. ``read_part(name)`` returns a part's bytes or None when absent;
-    ``listed_sql`` is every ``*.sql`` name actually present beside the manifest. Raises ``DumpJoinError``
-    naming the part (or the manifest) on any inconsistency; returns the joined bytes."""
+def _manifest_part_names(manifest_bytes: "bytes | None", where: str):
+    """The parsed manifest and its part names in order, after the checks every reader applies: present, valid
+    JSON, format 1, a non-empty ``parts`` list of valid, unique, ascending names. Raises ``DumpJoinError``."""
     if manifest_bytes is None:
         raise DumpJoinError(f"{SPLIT_MANIFEST_NAME} is missing in {where}")
     try:
@@ -480,6 +519,15 @@ def _join_and_check(manifest_bytes: "bytes | None", read_part, listed_sql: "list
             )
         names.append(name)
         prev = name
+    return manifest, names
+
+
+def _join_and_check(manifest_bytes: "bytes | None", read_part, listed_sql: "list | None", where: str) -> bytes:
+    """Shared by the directory and git joins. ``read_part(name)`` returns a part's bytes or None when absent;
+    ``listed_sql`` is every ``*.sql`` name actually present beside the manifest. Raises ``DumpJoinError``
+    naming the part (or the manifest) on any inconsistency; returns the joined bytes."""
+    manifest, names = _manifest_part_names(manifest_bytes, where)
+    entries = manifest["parts"]
     chunks = []
     overall = hashlib.sha256()
     total = 0
@@ -605,6 +653,53 @@ def read_committed_dump(rev: str = "HEAD", *, repo_dir) -> "bytes | None":
             )
         return r.stdout
     return None
+
+
+def split_parts_not_in_index(repo_dir=None, path: str = SPLIT_DIR_NAME, *, git=None) -> list:
+    """What a commit of the index would lack of the split dump: ``[MANIFEST.json]`` when the manifest is not
+    staged, else every part the STAGED manifest lists that is not staged, in manifest order. ``[]`` means the index
+    holds a complete split. ``git add -A -- <dir>`` skips files an ignore rule matches inside the directory without
+    an error (a ``*.sql`` rule stages the manifest and no part), so a caller checks this after the add and before
+    it untracks the single ``knowledge.sql``. ``git`` is the caller's text-mode runner (like ``engram_core._git``,
+    the one its own add went through); without it, git runs as ``git -C <repo_dir>``. Raises ``DumpJoinError`` on a
+    staged manifest that does not parse, ``RuntimeError`` on a git failure."""
+    if git is None:
+        git = _git_text_runner(str(repo_dir))
+    listing = git("ls-files", "-z", "--", f"{path}/")
+    if listing.returncode != 0:
+        raise RuntimeError(f"git ls-files -- {path}/ failed: {str(listing.stderr).strip()}")
+    staged = {n.rsplit("/", 1)[-1] for n in str(listing.stdout).split("\0") if n}
+    if SPLIT_MANIFEST_NAME not in staged:
+        return [SPLIT_MANIFEST_NAME]
+    r = git("cat-file", "blob", f":{path}/{SPLIT_MANIFEST_NAME}")
+    if r.returncode != 0:
+        raise RuntimeError(f"git cat-file :{path}/{SPLIT_MANIFEST_NAME} failed: {str(r.stderr).strip()}")
+    # The manifest is ASCII JSON (split_dump writes it with json.dumps), so the text runner reads it exactly.
+    _, names = _manifest_part_names(str(r.stdout).encode("utf-8"), f"the index ({path})")
+    return [n for n in names if n not in staged]
+
+
+def split_parts_ignored(repo_dir, dir_path, path: str = SPLIT_DIR_NAME) -> list:
+    """The files of the split dump in ``dir_path`` (its ``MANIFEST.json`` and every part it lists) that an ignore
+    rule of the repo at ``repo_dir`` matches, so ``git add`` of the directory into an empty index would skip them.
+    Checked with ``--no-index``: for a caller about to stage into a fresh repository, as engram-fix-git-backup.sh
+    is before it removes the old history. ``[]`` means none is ignored. Raises ``DumpJoinError`` on a manifest that
+    does not parse, ``RuntimeError`` on a git failure (including ``repo_dir`` not being a repository)."""
+    d = str(dir_path)
+    try:
+        with open(os.path.join(d, SPLIT_MANIFEST_NAME), "rb") as f:
+            manifest_bytes = f.read()
+    except FileNotFoundError:
+        manifest_bytes = None
+    _, names = _manifest_part_names(manifest_bytes, d)
+    rel = [f"{path}/{n}" for n in (SPLIT_MANIFEST_NAME, *names)]
+    r = subprocess.run(["git", "-C", str(repo_dir), "check-ignore", "--no-index", "-z", "--stdin"],
+                       input="\0".join(rel) + "\0", capture_output=True, text=True)
+    if r.returncode == 1:
+        return []
+    if r.returncode == 0:
+        return [p.rsplit("/", 1)[-1] for p in r.stdout.split("\0") if p]
+    raise RuntimeError(f"git check-ignore failed (exit {r.returncode}): {r.stderr.strip()}")
 
 
 class BackupCapabilityError(RuntimeError):
