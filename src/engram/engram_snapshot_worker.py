@@ -584,7 +584,7 @@ def compute_snapshot_lag() -> dict:
 
 
 
-def stage_split_dump(git, data_dir, files=()) -> dict:
+def stage_split_dump(git, data_dir, files=(), include_split=True) -> dict:
     """Stage ``files`` and the split dump for a commit (#5017) in ONE ``git add -A -- <files> [.gitignore]
     knowledge.sql.d`` (one index lock, not several: two processes racing on the same job collide less), so a part
     that no longer exists leaves the tree. Before it, the data dir's ``.gitignore`` gets the line ``/knowledge.sql``
@@ -592,12 +592,14 @@ def stage_split_dump(git, data_dir, files=()) -> dict:
     ``git rm --cached`` it in the same commit. Idempotent: once the directory is current, the line is there and the
     file is untracked, nothing more is staged. Returns ``{"ok": True}`` or ``{"ok": False, "reason": "git add
     failed: ..."}``; it never raises on a git failure, and a failure is the caller's to report (a job stays
-    pending). With no directory (the dump was not split) it stages ``files`` plainly and touches nothing else, in
-    particular it never untracks the old file: the old backup stays the only one."""
+    pending). With no directory (the dump was not split), or ``include_split=False`` (the caller's check-ignore
+    found the directory ignored), it stages ``files`` plainly and touches nothing else, in particular it never
+    untracks the old file: the old backup stays the only one. The caller decides; this helper never re-derives
+    "split ready" from the disk alone, or an ignored directory would be force-fed to ``git add``."""
     import engram_regular_io  # lazy, like the other worker imports
     data_dir = Path(data_dir)
     files = list(files)
-    if not (data_dir / "knowledge.sql.d").is_dir():
+    if not include_split or not (data_dir / "knowledge.sql.d").is_dir():
         if files:
             add = git("add", "--", *files)
             if add.returncode != 0:
@@ -671,7 +673,7 @@ def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] 
 
     # Stage the files and, when there is one, the split dump (#5017): its parts with removals, and the one-time
     # untracking of the single file. One `git add` either way.
-    staged = stage_split_dump(git, data_dir, files)
+    staged = stage_split_dump(git, data_dir, files, include_split=has_split)
     if not staged["ok"]:
         return {"git_committed": False, "reason": staged["reason"]}
 

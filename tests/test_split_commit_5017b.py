@@ -177,6 +177,24 @@ def test_4_a_table_that_shrinks_below_the_cap_loses_its_continuation_part(home):
     assert engram_backup.read_committed_dump("HEAD", repo_dir=str(home)) == local_dump(home)
 
 
+def test_4b_worker_with_the_split_dir_ignored_keeps_the_old_file_and_does_not_rewrite_gitignore(home):
+    # A user ignore rule on knowledge.sql.d is honoured by the worker exactly as by the sync path: the other files
+    # still commit, the parts are not staged, and nothing that only belongs to the split layout happens: no
+    # /knowledge.sql line in .gitignore, and the single knowledge.sql is NOT untracked (it stays the only backup).
+    gi = home / ".gitignore"
+    gi.write_text(gi.read_text() + "knowledge.sql.d/\n")
+    sh(home, "add", ".gitignore")
+    sh(home, "commit", "-q", "-m", "user ignores the split dir")
+    gi_before = gi.read_bytes()
+    r = nap(home)
+    assert r["git_committed"] is True, r
+    files = tree(home)
+    assert "knowledge.sql" in files
+    assert not [f for f in files if f.startswith("knowledge.sql.d/")]
+    assert gi.read_bytes() == gi_before
+    assert "knowledge.sql.d" not in r.get("files_committed", [])
+
+
 def test_5_a_split_failure_fails_the_job_loudly_commits_nothing_and_leaves_the_old_parts(home, monkeypatch):
     nap(home)
     committed, before_head = tree(home), head(home)

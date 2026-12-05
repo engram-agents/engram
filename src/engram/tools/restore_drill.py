@@ -8,8 +8,9 @@ What it does, in a SCRATCH directory (never in the live home):
   1. Loads the text dump ``knowledge.sql`` into a fresh ``knowledge.db`` with Python's sqlite3
      module. This tool never runs the ``sqlite3`` command-line program (it is missing on some
      machines), and restore instructions should not use it either.
-     Dump source: the working-tree ``knowledge.sql`` in the home (default), ``--from-git`` for
-     ``git show HEAD:knowledge.sql``, or ``--dump PATH``. The report names the source and its
+     Dump source: the working-tree ``knowledge.sql`` in the home (default), ``--from-git`` for the dump
+     committed at HEAD in either layout (the split parts under ``knowledge.sql.d``, joined and checked, or the
+     older single ``knowledge.sql``; #5017), or ``--dump PATH``. The report names the source and its
      mtime (or commit): a working-tree dump can be older than the last nap.
   2. Rebuilds the FTS index (``engram_backup.rebuild_fts_index``).
   3. Compares the restored rows with the live rows, table by table, keyed by primary key. Every
@@ -1608,7 +1609,8 @@ def _parse_args(argv):
     p.add_argument("--json", action="store_true", help="Print the report as JSON.")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--dump", default=None, metavar="PATH", help="Load this dump file instead of the home's knowledge.sql.")
-    g.add_argument("--from-git", action="store_true", help="Load `git show HEAD:knowledge.sql` from the home's repo.")
+    g.add_argument("--from-git", action="store_true", help="Load the dump committed at HEAD in the home's repo (split parts "
+                   "under knowledge.sql.d, or the older single knowledge.sql).")
     p.add_argument("--source", default=None, help="Live transcript root (default: ~/.claude/projects).")
     p.add_argument("--assert-quiescent", action="store_true",
                    help="Treat any change to the live db, its side files or sessions/ during the drill as a failure.")
