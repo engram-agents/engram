@@ -552,6 +552,12 @@ class Supervisor:
     # -- lifecycle -----------------------------------------------------
     def start_child(self, name: str) -> None:
         child = self.children[name]
+        # Per-process evidence: a restart reuses this _Child, so clear the
+        # previous process's last stdout line (and its reader handle) before
+        # the new process runs. Otherwise a terminal stop that printed nothing
+        # would record the OLD process's line as its failure evidence.
+        child.last_line = None
+        child.stdout_reader = None
         proc = subprocess.Popen(
             child.cmd,
             stdout=subprocess.PIPE,

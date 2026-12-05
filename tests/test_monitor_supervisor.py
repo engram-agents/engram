@@ -148,8 +148,27 @@ def main():
         while True:
             time.sleep(3600)
     elif mode == "exit":
+        code = int(sys.argv[3])
+        counter = sys.argv[4] if len(sys.argv) > 4 else None
+        if counter:
+            # Optional per-run mode for the restart-evidence test: the first
+            # run prints one line and exits 1 (an ordinary backoff restart);
+            # every later run prints NOTHING and exits `code`, so its own
+            # stdout carries no line the supervisor could record as evidence.
+            try:
+                with open(counter) as f:
+                    run = int(f.read().strip() or "0")
+            except FileNotFoundError:
+                run = 0
+            run += 1
+            with open(counter, "w") as f:
+                f.write(str(run))
+            if run == 1:
+                print("run-one-line", flush=True)
+                raise SystemExit(1)
+            raise SystemExit(code)
         print("last-line-before-exit", flush=True)
-        raise SystemExit(int(sys.argv[3]))
+        raise SystemExit(code)
     else:
         raise SystemExit(f"fake_child: unknown mode {mode!r}")
 
@@ -1083,3 +1102,72 @@ def test_terminal_exit_codes_are_pinned_per_child():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     assert mod.TERMINAL_EXIT_CODES == {"bell": frozenset({2})}
+
+
+# ---------------------------------------------------------------------------
+# 18. A restart clears the previous process's stdout evidence (#773 follow-up).
+#     The same _Child object is restarted in place, so `last_line` must not
+#     survive a re-spawn: run 1 prints one line and exits 1 (ordinary backoff
+#     restart), then run 2 prints NOTHING and exits 2 (the bell's terminal
+#     code). Contract: run 1's line is forwarded, the terminal STOPPED line
+#     appears, and the stop record's evidence is None -- NOT run 1's line,
+#     which came from a different process.
+#
+# Mutation: drop the `child.last_line = None` reset in Supervisor.start_child
+# -> red (the record carries run 1's line into run 2's stop).
+# ---------------------------------------------------------------------------
+def test_restart_clears_last_line_before_terminal_stop(tmp_path):
+    uid = _uid()
+    fake = _write_fake_child(tmp_path)
+    status_file = tmp_path / "status.json"
+    counter = tmp_path / "bell-runs.txt"
+    args = _base_fake_args(tmp_path, uid, fake, status_interval="0.2")
+    idx = args.index("--bell-cmd-json") + 1
+    args[idx] = _fake_cmd(fake, f"{uid}-bell", "exit", 2, counter)
+
+    h = _SupervisorHarness(args)
+    try:
+        # Run 1: its stdout line is forwarded, then it exits 1 and the
+        # ordinary EXITED + backoff-restart path follows.
+        run1 = h.wait_for_stdout(
+            lambda l: l == "[bell] run-one-line", timeout=10,
+        )
+        assert run1, f"run 1's line was not forwarded; stdout={h.snapshot()[0]}"
+        exited = h.wait_for_stdout(
+            lambda l: l == "[supervisor] CHILD bell EXITED code=1", timeout=10,
+        )
+        assert exited, f"no EXITED line for run 1; stdout={h.snapshot()[0]}"
+        restart = h.wait_for_stdout(
+            lambda l: l.startswith("[supervisor] restarting bell in 1s"),
+            timeout=10,
+        )
+        assert restart, f"no restart line; stdout={h.snapshot()[0]}"
+
+        # Run 2: prints nothing, exits 2 -> terminal stop, not restarted.
+        line = h.wait_for_stdout(
+            lambda l: l == "[supervisor] CHILD bell STOPPED code=2 "
+                       "(terminal; not restarting)",
+            timeout=10,
+        )
+        assert line, f"no terminal STOPPED line; stdout={h.snapshot()[0]}"
+
+        # The STOPPED line is printed just before the status write, so poll
+        # for the terminal record rather than assuming it already landed.
+        deadline = time.time() + 10
+        rec = None
+        while time.time() < deadline:
+            try:
+                data = json.loads(status_file.read_text())
+                rec = data["children"]["bell"].get("stopped_terminal")
+            except Exception:
+                rec = None
+            if isinstance(rec, dict):
+                break
+            time.sleep(0.05)
+        assert isinstance(rec, dict) and rec.get("code") == 2, rec
+        assert rec.get("last_line") is None, (
+            "the stop record carried the PREVIOUS process's stdout line: "
+            f"{rec!r}"
+        )
+    finally:
+        h.terminate()
