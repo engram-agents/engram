@@ -654,6 +654,8 @@ def read_cursors(path: str) -> dict[str, str]:
 
 
 def _write_atomic(path: str, text: str) -> None:
+    # The file ends 0600 on every write, on purpose: the cursor is one seat's saved reading
+    # position and only this tool reads it. The report is written here too, so it is 0600 as well.
     target = Path(path)
     try:
         fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")

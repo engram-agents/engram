@@ -519,6 +519,10 @@ PRIVATE_BY_DESIGN = {
     "src/engram/hooks/claude/engram-loop-arm-stop-hook.py": (
         "import-failure FALLBACK only; the normal path delegates to the shared writer"
     ),
+    "src/engram/tools/repo_watch.py": (
+        "one seat's saved reading position (the cursor), read only by this tool; "
+        "0600 on every write is intended"
+    ),
 }
 
 # Carried with a recorded reading, not unruled. The only in-tree caller of

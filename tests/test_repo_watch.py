@@ -1226,6 +1226,25 @@ def test_a_failed_source_moves_no_entry(run):
     assert run.cursor.read_text(encoding="utf-8") == before
 
 
+@pytest.mark.parametrize("existing", [None, 0o644], ids=["new file", "existing 0644 file"])
+def test_a_written_cursor_has_mode_0600(run, existing):
+    """The cursor is private by design: 0600 whether or not a wider file was there."""
+    if existing is None:
+        run.cursor.unlink()
+        extra = ("--lookback-days", "4")  # no entry to start from
+    else:
+        os.chmod(run.cursor, existing)
+        extra = ()  # a window starting after the entry would leave the cursor unwritten
+    old_umask = os.umask(0o022)
+    try:
+        assert run(*extra) == 0
+    finally:
+        os.umask(old_umask)
+    assert run.cursor.stat().st_mode & 0o777 == 0o600, oct(run.cursor.stat().st_mode)
+    assert run.entries() == {R1: NEW_CURSOR, **({} if existing is None else {R2: CURSOR_S})}
+    assert sorted(p.name for p in run.tmp.iterdir()) == ["cursor.json", "report.txt", "repos.txt"]
+
+
 # ───────────────────────────── C11 GitHub's time ─────────────────────────────
 
 @pytest.mark.parametrize("raw", [
