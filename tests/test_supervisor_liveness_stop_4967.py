@@ -154,6 +154,58 @@ def test_b2_quoted_lines_are_bounded(env):
     assert reason is not None and len(reason) < 3000
 
 
+def test_b3_a_stopped_item_line_is_quoted_in_the_detail(env):
+    """A terminal child stop renders `STOPPED ...`, which carries no `FAIL`; the
+    quoted detail must still name it alongside the ordinary FAIL lines.
+    Mutation: quote only lines containing FAIL -> the STOPPED line is dropped
+    and only `CHECK FAIL 2/4 failed` is quoted -> red."""
+    armed(env)
+    env.out = ("bell:       STOPPED terminal exit 2\n"
+               "updates:    FAIL pid=123 not alive\n"
+               "CHECK FAIL 2/4 failed\n")
+    env.exit = 1
+    reason = env.blocked(env.stop())
+    assert reason is not None
+    assert "STOPPED terminal exit 2" in reason
+    assert "updates:    FAIL pid=123 not alive" in reason
+    assert "CHECK FAIL 2/4 failed" in reason
+
+
+def test_b4_a_stopped_terminal_child_names_a_live_supervisor_and_no_rearm(env):
+    """A bell that stopped on its terminal auth exit leaves the supervisor RUNNING:
+    it just answered `--check`. The reason must say so, name the stopped child, and
+    must NOT claim the supervisor is dead or prescribe the unconditional re-arm -- a
+    re-arm before the cause is fixed repeats the same login failure one layer up. It
+    must never prescribe re-enrollment from this path.
+
+    Mutation: return the generic fail sentence for a STOPPED detail -> "is not
+    running" and the re-arm sentence reappear -> red."""
+    armed(env)
+    env.out = ("bell:       STOPPED terminal exit 2\n"
+               "CHECK FAIL 1/4 failed\n")
+    env.exit = 1
+    reason = env.blocked(env.stop())
+    assert reason is not None
+    assert "stopped" in reason.lower() and "terminal" in reason
+    assert "is running" in reason
+    assert "Re-arm the same Monitor command now" not in reason
+    assert "is not running" not in reason
+    assert "re-enroll" not in reason and "bind_client_agent" not in reason
+
+
+def test_b5_a_generic_fail_keeps_the_rearm_sentence(env):
+    """Control for b4: a generic dead child (no STOPPED item line) still gets
+    today's reason, including the unconditional re-arm sentence."""
+    armed(env)
+    env.out = ("bell:       FAIL pid=123 not alive\n"
+               "CHECK FAIL 1/4 failed\n")
+    env.exit = 1
+    reason = env.blocked(env.stop())
+    assert reason is not None
+    assert "is not running" in reason
+    assert "Re-arm the same Monitor command now" in reason
+
+
 def test_c_taskstop_of_the_arm_means_no_check(env):
     env.append(_arm("tu1", "tk1") + _stop("tu2", "tk1"))
     env.out, env.exit = FAIL_OUT, 1

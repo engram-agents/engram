@@ -110,22 +110,25 @@ class FakeRunner:
         raise AssertionError(f"unexpected command {argv!r}")
 
 
-def _write_status(tmp_path: Path, pids, age: float) -> Path:
+def _write_status(tmp_path: Path, pids, age: float, extra=None) -> Path:
+    children = {n: {"pid": v} for n, v in pids.items()}
+    for name, fields in (extra or {}).items():
+        children.setdefault(name, {}).update(fields)
     p = tmp_path / "status.json"
     p.write_text(json.dumps({"generated_at": time.time() - age, "status_interval": 3600,
-                             "children": {n: {"pid": v} for n, v in pids.items()}}))
+                             "children": children}))
     return p
 
 
 def run(tmp_path, monkeypatch, capsys, runner, *, pidfile_pid=SUP, status_pids=None,
-        status_age=0.0, no_pidfile=False, proc_root=None):
+        status_age=0.0, no_pidfile=False, proc_root=None, status_extra=None):
     mod = _load_module()
     monkeypatch.setattr(mod, "PROC_ROOT", str(proc_root or tmp_path / "no-such-proc"))
     monkeypatch.setattr(mod, "CHECK_RUNNER", runner)
     pidfile = tmp_path / "sup.pid"
     if not no_pidfile:
         pidfile.write_text(str(pidfile_pid))
-    status = _write_status(tmp_path, status_pids or KIDS, status_age)
+    status = _write_status(tmp_path, status_pids or KIDS, status_age, status_extra)
     with pytest.raises(SystemExit) as ei:
         mod.main(["--check", "--pidfile", str(pidfile), "--status-file", str(status)])
     return subprocess.CompletedProcess([], ei.value.code, capsys.readouterr().out, "")
@@ -472,6 +475,43 @@ def test_stale_status_file_shared_logic(tmp_path, monkeypatch, capsys):
     out = _parse(run(tmp_path, monkeypatch, capsys, FakeRunner(), status_age=999999))
     for n in ("updates", "mention", "bell"):
         assert out[n][0] == "FAIL" and "stale" in out[n][1]
+
+
+def test_ps_bell_terminal_stop_absent_from_snapshot_reads_stopped(tmp_path, monkeypatch, capsys):
+    """A fresh status entry records the bell's terminal exit 2, and the bell pid
+    is absent from the ps snapshot -> the bell item reads
+    `STOPPED terminal exit 2`, not the generic `not alive` FAIL.
+    Mutation: drop the terminal-stop lookup in _ps_child_item -> the reason is
+    `pid 65878 not alive` -> red."""
+    rec = {"code": 2, "at": time.time(), "pid": KIDS["bell"],
+           "last_line": "client_auth: terminal"}
+    res = run(tmp_path, monkeypatch, capsys,
+              FakeRunner(ps_text=ps_with(drop={KIDS["bell"]})),
+              status_extra={"bell": {"stopped_terminal": rec}})
+    out = _parse(res)
+    assert res.returncode == 1, res.stdout
+    assert out["bell"][0] == "STOPPED", out["bell"]
+    assert "terminal exit 2" in out["bell"][1], out["bell"]
+    assert out["updates"][0] == "PASS" and out["mention"][0] == "PASS", res.stdout
+
+
+def test_ps_stale_status_never_claims_stopped(tmp_path, monkeypatch, capsys):
+    """The same terminal-stop entry in a STALE status file -> the generic FAIL
+    naming staleness, never STOPPED.
+    Mutation: read the recorded stop before the staleness check, bypassing the
+    helper's stale guard (call the stop lookup directly rather than through the
+    stale-checked `_terminal_stop_code`, or drop both stale guards) -> red (the
+    bell line says STOPPED terminal exit 2)."""
+    rec = {"code": 2, "at": time.time() - 999999, "pid": KIDS["bell"],
+           "last_line": "client_auth: terminal"}
+    res = run(tmp_path, monkeypatch, capsys,
+              FakeRunner(ps_text=ps_with(drop={KIDS["bell"]})),
+              status_age=999999, status_extra={"bell": {"stopped_terminal": rec}})
+    out = _parse(res)
+    assert res.returncode == 1, res.stdout
+    assert out["bell"][0] == "FAIL", out["bell"]
+    assert "stale" in out["bell"][1], out["bell"]
+    assert "STOPPED" not in out["bell"][1] and "terminal exit" not in out["bell"][1], out["bell"]
 
 
 def test_fixtures_carry_only_placeholder_identity():

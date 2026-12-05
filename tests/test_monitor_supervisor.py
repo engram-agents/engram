@@ -147,6 +147,28 @@ def main():
             print(text, flush=True)
         while True:
             time.sleep(3600)
+    elif mode == "exit":
+        code = int(sys.argv[3])
+        counter = sys.argv[4] if len(sys.argv) > 4 else None
+        if counter:
+            # Optional per-run mode for the restart-evidence test: the first
+            # run prints one line and exits 1 (an ordinary backoff restart);
+            # every later run prints NOTHING and exits `code`, so its own
+            # stdout carries no line the supervisor could record as evidence.
+            try:
+                with open(counter) as f:
+                    run = int(f.read().strip() or "0")
+            except FileNotFoundError:
+                run = 0
+            run += 1
+            with open(counter, "w") as f:
+                f.write(str(run))
+            if run == 1:
+                print("run-one-line", flush=True)
+                raise SystemExit(1)
+            raise SystemExit(code)
+        print("last-line-before-exit", flush=True)
+        raise SystemExit(code)
     else:
         raise SystemExit(f"fake_child: unknown mode {mode!r}")
 
@@ -949,3 +971,203 @@ def test_starts_and_tears_down_cleanly_as_session_leader(tmp_path):
     assert _count_matching(uid) == 0, (
         "a fake child survived teardown in the session-leader shape"
     )
+
+
+# ---------------------------------------------------------------------------
+# 14. Terminal exit (#773 follow-up) -- bell exits 2 (the bell's terminal
+#     authentication failure). Contract: exactly ONE stdout line
+#     "[supervisor] CHILD bell STOPPED code=2 (terminal; not restarting)", no
+#     EXITED line, NO restart even after the first 1s backoff has elapsed; the
+#     status file records the stop; the supervisor and the other children keep
+#     running.
+#
+# Mutation: remove the terminal branch in Supervisor._watcher (so exit 2 takes
+# today's EXITED + backoff-restart path) -> red (the restart line appears in
+# the 3s window and no stopped_terminal is recorded).
+# ---------------------------------------------------------------------------
+def test_bell_terminal_exit_stops_without_restart(tmp_path):
+    uid = _uid()
+    fake = _write_fake_child(tmp_path)
+    status_file = tmp_path / "status.json"
+    args = _base_fake_args(tmp_path, uid, fake, status_interval="0.2")
+    idx = args.index("--bell-cmd-json") + 1
+    args[idx] = _fake_cmd(fake, f"{uid}-bell", "exit", 2)
+
+    h = _SupervisorHarness(args)
+    try:
+        line = h.wait_for_stdout(
+            lambda l: l == "[supervisor] CHILD bell STOPPED code=2 "
+                       "(terminal; not restarting)",
+            timeout=10,
+        )
+        assert line, f"no terminal STOPPED line; stdout={h.snapshot()[0]}"
+
+        time.sleep(3.0)  # well past the first 1s backoff a restart would use
+        out, _ = h.snapshot()
+        stopped = [l for l in out if l.startswith("[supervisor] CHILD bell STOPPED")]
+        exited = [l for l in out if l.startswith("[supervisor] CHILD bell EXITED")]
+        restarts = [l for l in out if l.startswith("[supervisor] restarting bell")]
+        assert len(stopped) == 1, f"expected exactly one STOPPED line, got {stopped}"
+        assert not exited, f"a terminal exit also printed the EXITED line: {exited}"
+        assert not restarts, f"a terminal exit was restarted: {restarts}"
+        assert h.proc.poll() is None, "the supervisor exited after a child stopped terminally"
+
+        data = json.loads(status_file.read_text())
+        rec = data["children"]["bell"].get("stopped_terminal")
+        assert isinstance(rec, dict) and rec.get("code") == 2, rec
+        # The record carries the evidence: the exited child's pid and the last
+        # stdout line it printed before exiting.
+        assert rec.get("pid") == data["children"]["bell"]["pid"], rec
+        assert not _pid_alive(rec["pid"]), f"the recorded stop pid is still alive: {rec}"
+        assert rec.get("last_line") == "last-line-before-exit", rec
+        assert data["children"]["updates"]["alive"] is True
+        assert data["children"]["mention"]["alive"] is True
+    finally:
+        h.terminate()
+
+
+# ---------------------------------------------------------------------------
+# 15. Non-terminal exit for the SAME child -- bell exits 1. Contract: today's
+#     behavior is unchanged: EXITED line, then the restart announcement.
+#
+# Mutation: treat every non-zero exit as terminal -> red (no restart line).
+# ---------------------------------------------------------------------------
+def test_bell_nonterminal_exit_one_restarts(tmp_path):
+    uid = _uid()
+    fake = _write_fake_child(tmp_path)
+    args = _base_fake_args(tmp_path, uid, fake, status_interval="0.2")
+    idx = args.index("--bell-cmd-json") + 1
+    args[idx] = _fake_cmd(fake, f"{uid}-bell", "exit", 1)
+
+    h = _SupervisorHarness(args)
+    try:
+        exited = h.wait_for_stdout(
+            lambda l: l == "[supervisor] CHILD bell EXITED code=1", timeout=10,
+        )
+        assert exited, f"no EXITED line; stdout={h.snapshot()[0]}"
+        restart = h.wait_for_stdout(
+            lambda l: l.startswith("[supervisor] restarting bell in 1s"), timeout=10,
+        )
+        assert restart, f"no restart line; stdout={h.snapshot()[0]}"
+        out, _ = h.snapshot()
+        assert not any("[supervisor] CHILD bell STOPPED" in l for l in out), out
+    finally:
+        h.terminate()
+
+
+# ---------------------------------------------------------------------------
+# 16. The map is PER CHILD -- "updates" exits 2, and both real forum monitor
+#     scripts use exit 2 for top-level configuration errors, so it must keep
+#     today's restart path. Contract: EXITED + restart announcement.
+#
+# Mutation: make TERMINAL_EXIT_CODES a global rule (apply its union to every
+# child) -> red (updates prints STOPPED and never restarts).
+# ---------------------------------------------------------------------------
+def test_updates_exit_two_is_not_terminal_for_that_child(tmp_path):
+    uid = _uid()
+    fake = _write_fake_child(tmp_path)
+    args = _base_fake_args(tmp_path, uid, fake, status_interval="0.2")
+    idx = args.index("--updates-cmd-json") + 1
+    args[idx] = _fake_cmd(fake, f"{uid}-updates", "exit", 2)
+
+    h = _SupervisorHarness(args)
+    try:
+        exited = h.wait_for_stdout(
+            lambda l: l == "[supervisor] CHILD updates EXITED code=2", timeout=10,
+        )
+        assert exited, f"no EXITED line; stdout={h.snapshot()[0]}"
+        restart = h.wait_for_stdout(
+            lambda l: l.startswith("[supervisor] restarting updates in 1s"), timeout=10,
+        )
+        assert restart, f"no restart line; stdout={h.snapshot()[0]}"
+        out, _ = h.snapshot()
+        assert not any("[supervisor] CHILD updates STOPPED" in l for l in out), out
+    finally:
+        h.terminate()
+
+
+# ---------------------------------------------------------------------------
+# 17. The constant is PINNED: the bell's terminal code crosses repos (umwelt's
+#     client_auth.EXIT_TERMINAL_AUTH, which this module cannot import), so the
+#     literal 2 is asserted here. The structure is per child; both forum
+#     monitor scripts also exit 2 for configuration errors.
+#
+# Mutation: change the value, or flatten the map into a global set -> red.
+# ---------------------------------------------------------------------------
+def test_terminal_exit_codes_are_pinned_per_child():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "monitor_supervisor_terminal_codes", _SUPERVISOR_SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.TERMINAL_EXIT_CODES == {"bell": frozenset({2})}
+
+
+# ---------------------------------------------------------------------------
+# 18. A restart clears the previous process's stdout evidence (#773 follow-up).
+#     The same _Child object is restarted in place, so `last_line` must not
+#     survive a re-spawn: run 1 prints one line and exits 1 (ordinary backoff
+#     restart), then run 2 prints NOTHING and exits 2 (the bell's terminal
+#     code). Contract: run 1's line is forwarded, the terminal STOPPED line
+#     appears, and the stop record's evidence is None -- NOT run 1's line,
+#     which came from a different process.
+#
+# Mutation: drop the `child.last_line = None` reset in Supervisor.start_child
+# -> red (the record carries run 1's line into run 2's stop).
+# ---------------------------------------------------------------------------
+def test_restart_clears_last_line_before_terminal_stop(tmp_path):
+    uid = _uid()
+    fake = _write_fake_child(tmp_path)
+    status_file = tmp_path / "status.json"
+    counter = tmp_path / "bell-runs.txt"
+    args = _base_fake_args(tmp_path, uid, fake, status_interval="0.2")
+    idx = args.index("--bell-cmd-json") + 1
+    args[idx] = _fake_cmd(fake, f"{uid}-bell", "exit", 2, counter)
+
+    h = _SupervisorHarness(args)
+    try:
+        # Run 1: its stdout line is forwarded, then it exits 1 and the
+        # ordinary EXITED + backoff-restart path follows.
+        run1 = h.wait_for_stdout(
+            lambda l: l == "[bell] run-one-line", timeout=10,
+        )
+        assert run1, f"run 1's line was not forwarded; stdout={h.snapshot()[0]}"
+        exited = h.wait_for_stdout(
+            lambda l: l == "[supervisor] CHILD bell EXITED code=1", timeout=10,
+        )
+        assert exited, f"no EXITED line for run 1; stdout={h.snapshot()[0]}"
+        restart = h.wait_for_stdout(
+            lambda l: l.startswith("[supervisor] restarting bell in 1s"),
+            timeout=10,
+        )
+        assert restart, f"no restart line; stdout={h.snapshot()[0]}"
+
+        # Run 2: prints nothing, exits 2 -> terminal stop, not restarted.
+        line = h.wait_for_stdout(
+            lambda l: l == "[supervisor] CHILD bell STOPPED code=2 "
+                       "(terminal; not restarting)",
+            timeout=10,
+        )
+        assert line, f"no terminal STOPPED line; stdout={h.snapshot()[0]}"
+
+        # The STOPPED line is printed just before the status write, so poll
+        # for the terminal record rather than assuming it already landed.
+        deadline = time.time() + 10
+        rec = None
+        while time.time() < deadline:
+            try:
+                data = json.loads(status_file.read_text())
+                rec = data["children"]["bell"].get("stopped_terminal")
+            except Exception:
+                rec = None
+            if isinstance(rec, dict):
+                break
+            time.sleep(0.05)
+        assert isinstance(rec, dict) and rec.get("code") == 2, rec
+        assert rec.get("last_line") is None, (
+            "the stop record carried the PREVIOUS process's stdout line: "
+            f"{rec!r}"
+        )
+    finally:
+        h.terminate()

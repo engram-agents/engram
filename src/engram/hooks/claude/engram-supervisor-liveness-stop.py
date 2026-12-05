@@ -325,7 +325,10 @@ def _run_check(extra_args: list[str]) -> tuple[bool, str, str]:
     if cp.returncode == 0:
         return True, "pass", ""
     lines = [ln.strip() for ln in (cp.stdout or "").splitlines() if ln.strip()]
-    failing = [ln for ln in lines if "FAIL" in ln] or lines or [
+    # A terminal child stop renders as a STOPPED item line, which carries no
+    # "FAIL"; include it so the detail names the stopped child rather than only
+    # the tally line.
+    failing = [ln for ln in lines if "FAIL" in ln or "STOPPED" in ln] or lines or [
         ln.strip() for ln in (cp.stderr or "").splitlines() if ln.strip()
     ]
     quoted = [ln[:_MAX_LINE_CHARS] for ln in failing[-_MAX_QUOTED_LINES:]]
@@ -339,6 +342,22 @@ _REARM_STEP = (
     "then run `monitor-supervisor.py --check` and see CHECK PASS. If you chose not to re-arm, "
     "say so and carry on; this hook stays quiet while the same result repeats, and speaks again when it changes."
 )
+# A `--check` item line for a child that stopped on a terminal exit renders as
+# `<name>: STOPPED terminal exit <code>` (monitor-supervisor._emit_verdict); it
+# is neither a FAIL reason nor the tally line.
+_STOPPED_ITEM_RE = re.compile(r"^([^\s:]+):\s+STOPPED terminal exit (\d+)\s*$")
+
+
+def _stopped_items(detail: str) -> list[tuple[str, int]]:
+    """(name, exit code) for each STOPPED item line in a check's quoted detail.
+    Line-anchored to the item grammar, so the tally (`CHECK FAIL n/4 failed`)
+    never matches."""
+    out = []
+    for line in detail.splitlines():
+        m = _STOPPED_ITEM_RE.match(line.strip())
+        if m:
+            out.append((m.group(1), int(m.group(2))))
+    return out
 
 
 def _reason(kind: str, detail: str) -> str:
@@ -346,6 +365,26 @@ def _reason(kind: str, detail: str) -> str:
         return (
             "I could not verify the monitor-supervisor this session armed: %s. "
             "Treat it as possibly not running. %s" % (detail, _REARM_STEP)
+        )
+    stopped = _stopped_items(detail)
+    if stopped:
+        # A terminal child stop leaves the supervisor RUNNING: it just answered
+        # --check. Re-arming cannot fix the child's own authentication exit.
+        names = ", ".join(name for name, _code in stopped)
+        codes = "/".join(str(code) for code in sorted({code for _name, code in stopped}))
+        if len(stopped) == 1:
+            subject, pronoun, fresh = "The child %s" % names, "it", "a fresh child"
+        else:
+            subject, pronoun, fresh = "The children %s" % names, "they", "fresh children"
+        return (
+            "The monitor-supervisor this session armed is running: its `--check` "
+            "answered, so this is not a dead supervisor.\n%s\n"
+            "%s stopped on a terminal authentication exit (exit %s), and %s will keep "
+            "stopping until the cause is fixed. Re-arming helps only after the cause "
+            "is fixed; a re-arm before that starts %s that fails the same login and "
+            "stops again. Look at the child's last line in the supervisor status file "
+            "(`stopped_terminal.last_line`) and at whether the world is reachable."
+            % (detail, subject, codes, pronoun, fresh)
         )
     return (
         "The monitor-supervisor this session armed is not running (its `--check` failed):\n%s\n%s"

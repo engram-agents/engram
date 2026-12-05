@@ -735,6 +735,7 @@
   "hooks/claude/engram-supervisor-liveness-stop.py:_apply_records",
   "hooks/claude/engram-supervisor-liveness-stop.py:_read_new_records",
   "hooks/claude/engram-supervisor-liveness-stop.py:_run_check",
+  "hooks/claude/engram-supervisor-liveness-stop.py:_stopped_items",
   "hooks/claude/engram-supervisor-liveness-stop.py:_reason",
   "hooks/claude/engram-supervisor-liveness-stop.py:_prune_old_state",
   "hooks/claude/engram-supervisor-liveness-stop.py:main"

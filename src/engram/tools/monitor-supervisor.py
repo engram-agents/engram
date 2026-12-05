@@ -36,7 +36,15 @@ rationale behind each):
       "[supervisor] CHILD <name> EXITED code=<n>", then a restart with
       capped exponential backoff (1s, 2s, 4s, 8s, ... capped at
       BACKOFF_CAP_SECONDS), with a second stdout line announcing each retry
-      attempt.
+      attempt. The one exception is an exit code listed for that child in
+      TERMINAL_EXIT_CODES (the bell's 2 = a terminal authentication failure,
+      which retrying cannot fix): the supervisor prints one
+      "[supervisor] CHILD <name> STOPPED code=<n> (terminal; not restarting)"
+      line, records the stop in the status file, and leaves that child
+      stopped while it and every other child keep running. A stopped state
+      does NOT survive a supervisor restart: the record lives in this run's
+      status file, not in persisted policy, so a fresh start starts all
+      children.
   R5  No child outlives the supervisor: the supervisor makes itself its own
       process-group leader (`os.setpgrp()`) before spawning any child, so
       every child inherits that pgid; SIGTERM/SIGINT to the supervisor kills
@@ -89,6 +97,13 @@ this item), and its fd 1 is a `pipe:[N]` that the supervisor itself also holds
 open. The supervisor's children are enumerated from the process table by
 ppid (never `pgrep -f`); any child the status file does not name is an
 "extra child" and fails the check (exit 1) even if all four items PASS.
+
+A child whose status entry records a terminal stop (and the status file is
+fresh) reads `STOPPED terminal exit <n>` in place of the generic FAIL; it
+still counts as one of the four failed items, and it is not an "extra
+child". A stale status file never claims STOPPED -- it falls back to the
+generic stale FAIL, because a record from a previous run's stop is not
+evidence about this run.
 
 Staleness: the supervisor records its own `status_interval` in the status
 file; the default max age is 3x that value, `--max-status-age` overrides, and
@@ -215,6 +230,23 @@ TAGS = {
     "mention": "[mention]",
 }
 CHILD_NAMES = ("bell", "updates", "mention")
+
+# Exit codes that mean "do not restart this child" -- PER CHILD. The bell's 2
+# is umwelt's `client_auth.EXIT_TERMINAL_AUTH` (umwelt#773 / #825 / #709): a
+# TERMINAL authentication failure, so the bell stops rather than retrying.
+# Restarting it would wake the agent's session every 60s forever. A missing or
+# relocated bell script ALSO exits 2 (`python3 <missing script>` -> 2). The
+# record carries the child's last non-empty stdout line and pid as context, but
+# this case leaves `last_line` null and its interpreter error in the forwarded
+# `[bell]` stderr stream -- so a null `last_line` with no preceding bell stdout
+# line is a local/deployment fault, not an auth failure. The value is
+# pinned here by a test because it crosses repos -- this supervisor cannot
+# import client_auth -- and it must stay per-child: BOTH forum monitor scripts
+# ALSO use exit 2 for top-level configuration errors (forum-updates-monitor.sh
+# lines 93 and 211; forum-mention-monitor.sh lines 104 and 212 -- each
+# `return 2 2>/dev/null || exit 2`), and those monitors must keep their restart
+# path.
+TERMINAL_EXIT_CODES: dict[str, frozenset[int]] = {"bell": frozenset({2})}
 
 # R4: capped exponential backoff. 1, 2, 4, 8, 16, 32, 60, 60, ... -- an
 # ambiguous-decision (the spec names the shape, not the exact cap): see the
@@ -482,7 +514,20 @@ class _Child:
         self.proc: subprocess.Popen | None = None
         self.restart_count = 0
         self.last_line_ts: float | None = None
+        # The last non-empty STDOUT line this child printed, whitespace-collapsed
+        # and clipped, kept as evidence for a terminal-stop record. stderr never
+        # sets it (an interpreter's traceback is not the child's last stdout).
+        self.last_line: str | None = None
+        # The stdout reader thread, joined before a terminal stop is recorded so
+        # a line printed just before exit is not lost to a scheduling race.
+        self.stdout_reader: threading.Thread | None = None
         self.started_at: float | None = None
+        # Set when this child exited with a code in TERMINAL_EXIT_CODES[name];
+        # {"code": <int>, "at": <float>, "pid": <int>, "last_line": <str|null>},
+        # else None. Recorded in the status file so `--check` can tell a
+        # confirmed terminal stop from an ordinary dead child, and why it
+        # stopped. In-memory only: it does not survive a supervisor restart.
+        self.stopped_terminal: dict | None = None
 
 
 class Supervisor:
@@ -498,12 +543,21 @@ class Supervisor:
         self.status_interval = status_interval
         self.pidfile = pidfile
         self.lock = threading.Lock()  # R3: shared across every reader thread
+        # R8's status file now has two possible writers: the periodic status
+        # loop and a watcher recording a terminal stop. Both write one shared
+        # temp path before os.replace, so their writes must not overlap.
+        self.status_lock = threading.Lock()
         self.shutdown = threading.Event()
         self._status_refusal_reported = False  # #3781: once per transition
 
     # -- lifecycle -----------------------------------------------------
     def start_child(self, name: str) -> None:
         child = self.children[name]
+        # Per-process evidence: a restart reuses this _Child, so clear the
+        # previous process's last stdout line before the new process runs.
+        # Otherwise a terminal stop that printed nothing would record the OLD
+        # process's line as its failure evidence.
+        child.last_line = None
         proc = subprocess.Popen(
             child.cmd,
             stdout=subprocess.PIPE,
@@ -516,10 +570,11 @@ class Supervisor:
         )
         child.proc = proc
         child.started_at = time.time()
-        threading.Thread(
+        child.stdout_reader = threading.Thread(
             target=self._reader, args=(name, proc.stdout, sys.stdout, True),
             daemon=True,
-        ).start()
+        )
+        child.stdout_reader.start()
         threading.Thread(
             target=self._reader, args=(name, proc.stderr, sys.stderr, False),
             daemon=True,
@@ -543,7 +598,10 @@ class Supervisor:
                 with self.lock:
                     print(f"{tag} {line}", file=out_stream, flush=True)
                 if is_stdout:
-                    self.children[name].last_line_ts = time.time()
+                    child = self.children[name]
+                    child.last_line_ts = time.time()
+                    if line.strip():
+                        child.last_line = " ".join(line.split())[:200]
         finally:
             try:
                 pipe.close()
@@ -559,6 +617,28 @@ class Supervisor:
         if self.shutdown.is_set():
             return
         code = proc.returncode
+        if code in TERMINAL_EXIT_CODES.get(name, ()):
+            # Terminal exit: retrying cannot help (the bell's auth failure), and
+            # a 60s restart loop would wake the agent forever. One line, record
+            # the stop for `--check`, leave this child stopped; the supervisor
+            # and every other child keep running. No EXITED line, no backoff.
+            # Join the stdout reader first: a line printed just before exit can
+            # otherwise be lost to scheduling, so the join narrows that race.
+            # No deterministic control pins it -- the terminal-stop cell stays
+            # green with the join removed if the reader happens to win.
+            if child.stdout_reader is not None:
+                child.stdout_reader.join(timeout=1.0)
+            child.stopped_terminal = {
+                "code": code,
+                "at": time.time(),
+                "pid": proc.pid,
+                "last_line": child.last_line,
+            }
+            with self.lock:
+                print(f"[supervisor] CHILD {name} STOPPED code={code} "
+                      f"(terminal; not restarting)", flush=True)
+            self.write_status()
+            return
         with self.lock:
             print(f"[supervisor] CHILD {name} EXITED code={code}", flush=True)
 
@@ -579,6 +659,12 @@ class Supervisor:
 
     # -- R8: no heartbeat print; a periodic status FILE instead --------
     def write_status(self) -> None:
+        # Called from the status loop, from start_all, and (on a terminal
+        # exit) from a watcher thread; serialize the shared temp path.
+        with self.status_lock:
+            self._write_status()
+
+    def _write_status(self) -> None:
         data = {"generated_at": time.time(),
                 "status_interval": self.status_interval, "children": {}}
         for name, child in self.children.items():
@@ -588,6 +674,7 @@ class Supervisor:
                 "alive": bool(proc and proc.poll() is None),
                 "last_line_ts": child.last_line_ts,
                 "restart_count": child.restart_count,
+                "stopped_terminal": child.stopped_terminal,
             }
         tmp = self.status_file + ".tmp"
         Path(tmp).parent.mkdir(parents=True, exist_ok=True)
@@ -752,6 +839,27 @@ def _check_supervisor_item(sup_pid: int, note: str) -> tuple[bool, str]:
     return True, f"stdout is {target}" + note
 
 
+# --check renders a confirmed terminal stop with this reason prefix in place of
+# the generic FAIL (see _emit_verdict). It is deliberately not "FAIL ...": the
+# stop is a recorded fact about the child, not a health-check failure reason.
+_STOPPED_TERMINAL_PREFIX = "STOPPED terminal exit "
+
+
+def _terminal_stop_code(entry, stale: str | None) -> int | None:
+    """The terminal exit code the (non-stale) status file records for a child,
+    or None. A stale status file NEVER claims STOPPED: its record may belong to
+    an earlier supervisor run, whose stopped state did not persist."""
+    if stale is not None or not isinstance(entry, dict):
+        return None
+    rec = entry.get("stopped_terminal")
+    if not isinstance(rec, dict):
+        return None
+    code = rec.get("code")
+    if isinstance(code, int) and not isinstance(code, bool):
+        return code
+    return None
+
+
 def _check_child_item(name: str, sup_pid: int, entry, stale: str | None,
                       sup_fds: set[str]) -> tuple[str, bool, str]:
     """Returns (pid-text, passed, reason). Steps run in the spec's order so
@@ -763,6 +871,9 @@ def _check_child_item(name: str, sup_pid: int, entry, stale: str | None,
     if pid_txt == "?":
         return pid_txt, False, "no pid in status file"
     if not _proc_alive(pid):
+        code = _terminal_stop_code(entry, stale)
+        if code is not None:
+            return pid_txt, False, f"{_STOPPED_TERMINAL_PREFIX}{code}"
         return pid_txt, False, f"pid {pid} not alive"
     st = _proc_stat(pid)
     ppid = st[1] if st else None
@@ -907,6 +1018,9 @@ def _ps_child_item(name: str, sup_pid: int, entry, stale: str | None, table: dic
     if pid_txt == "?":
         return pid_txt, False, "no pid in status file"
     if not _ps_alive(table, pid):
+        code = _terminal_stop_code(entry, stale)
+        if code is not None:
+            return pid_txt, False, f"{_STOPPED_TERMINAL_PREFIX}{code}"
         return pid_txt, False, f"pid {pid} not alive"
     ppid, _stat, args = table[pid]
     if ppid != sup_pid:
@@ -973,7 +1087,12 @@ def _load_status(status_file: str, max_status_age: float | None):
 def _emit_verdict(results: list[tuple[str, str, bool, str]], extras: list[int]) -> int:
     """The five stdout lines + exit code, shared by both backends."""
     for label, pid_txt, ok, reason in results:
-        print(f"{label + ':':<12}{'PASS' if ok else 'FAIL'} pid={pid_txt} {reason}")
+        if reason.startswith(_STOPPED_TERMINAL_PREFIX):
+            # A confirmed terminal stop, not an ordinary dead child: the item
+            # line names it as such. It still counts among the failed items.
+            print(f"{label + ':':<12}{reason}")
+        else:
+            print(f"{label + ':':<12}{'PASS' if ok else 'FAIL'} pid={pid_txt} {reason}")
     failed = sum(1 for r in results if not r[2])
     verdict = "PASS" if failed == 0 and not extras else "FAIL"
     tail = ""
