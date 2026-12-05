@@ -208,6 +208,43 @@ def test_4c_a_split_dir_without_its_manifest_is_refused_and_the_old_file_stays_t
     assert (home / ".gitignore").read_bytes() == gi_before
 
 
+def test_4d_parts_skipped_by_an_ignore_rule_are_refused_and_nothing_is_left_half_staged(home):
+    # `git add -A -- knowledge.sql.d` skips ignored files inside the directory without an error. With a *.sql rule
+    # the manifest is staged and no part is; untracking the single file then would commit an unreadable backup.
+    # Every part the staged manifest lists must be in the index first; on a refusal the half-staged directory is
+    # taken back out of the index, so no later commit can carry a manifest without its parts.
+    gi = home / ".gitignore"
+    gi.write_text(gi.read_text() + "*.sql\n")
+    sh(home, "add", ".gitignore")
+    sh(home, "commit", "-q", "-m", "user ignores sql files")
+    before = head(home)
+    w._regenerate_derived_files(home / "knowledge.db")
+    r = w.stage_split_dump(engram_core._git, home, ["config.json"])
+    assert r["ok"] is False, r
+    assert "0000-" in r["reason"] and "ignore" in r["reason"], r
+    assert "knowledge.sql" in sh(home, "ls-files").splitlines()
+    assert not [f for f in sh(home, "ls-files").splitlines() if f.startswith("knowledge.sql.d/")]
+    assert head(home) == before
+    assert engram_backup.read_committed_dump("HEAD", repo_dir=str(home)) is not None
+
+
+def test_4e_the_fix_script_refuses_ignored_parts_before_it_removes_the_old_history(tmp_path):
+    from test_fix_git_backup_owner_snapshot_2652 import SCRIPT, make_store, run_script, seed_git
+    home, eh = tmp_path / "h", tmp_path / "e"
+    home.mkdir()
+    eh.mkdir()
+    make_store(eh)
+    seeded = seed_git(eh)
+    # Step 2 keeps an already-complete canonical .gitignore as it is, so a user's extra rule survives into Step 3.
+    # (A file without the canonical patterns is rewritten, which drops the rule: no refusal is needed then.)
+    (eh / ".gitignore").write_text("\n".join(engram_core.ENGRAM_GITIGNORE_PATTERNS) + "\n*.sql\n")
+    r = run_script(SCRIPT, home, eh)
+    assert r.returncode != 0, (r.stdout, r.stderr)
+    out = r.stdout + r.stderr
+    assert "ignore rule" in out and "0000-head.sql" in out and "aborting before step 5" in out, out
+    assert sh(eh, "rev-parse", "HEAD") == seeded  # step 5 never ran: the old history is still there
+
+
 def test_5_a_split_failure_fails_the_job_loudly_commits_nothing_and_leaves_the_old_parts(home, monkeypatch):
     nap(home)
     committed, before_head = tree(home), head(home)

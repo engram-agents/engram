@@ -595,7 +595,7 @@ def stage_split_dump(git, data_dir, files=(), include_split=True) -> dict:
     found the directory ignored), it stages ``files`` plainly and touches nothing else, in particular it never
     untracks the old file: the old backup stays the only one. The caller decides; this helper never re-derives
     "split ready" from the disk alone, or an ignored directory would be force-fed to ``git add``."""
-    import engram_regular_io  # lazy, like the other worker imports
+    import engram_backup, engram_regular_io  # lazy, like the other worker imports
     data_dir = Path(data_dir)
     files = list(files)
     if not include_split or not (data_dir / "knowledge.sql.d").is_dir():
@@ -627,11 +627,23 @@ def stage_split_dump(git, data_dir, files=(), include_split=True) -> dict:
     if add.returncode != 0:
         return {"ok": False, "reason": f"git add failed: {add.stderr.strip()}"}
 
-    # The parts must be in the index before the single file leaves it, so no commit can hold neither layout.
-    staged_manifest = git("ls-files", "--error-unmatch", "--", "knowledge.sql.d/MANIFEST.json")
-    if staged_manifest.returncode != 0:
-        return {"ok": False, "reason": "git add failed: knowledge.sql.d/MANIFEST.json is not in the index; "
-                                       "knowledge.sql left tracked"}
+    # Every part the staged manifest lists must be in the index before the single file leaves it, so no commit can
+    # hold neither layout. `add -A` skips ignored files inside the directory without an error (a *.sql rule stages
+    # the manifest alone), so checking the manifest is not enough. On a refusal the directory goes back to its
+    # HEAD state in the index: a manifest left staged without its parts would make any later commit unreadable.
+    try:
+        missing = engram_backup.split_parts_not_in_index(data_dir)
+    except (engram_backup.DumpJoinError, RuntimeError) as e:
+        missing, why = None, f"{type(e).__name__}: {e}"
+    if missing != []:
+        if git("rev-parse", "-q", "--verify", "HEAD").returncode == 0:
+            git("reset", "-q", "HEAD", "--", "knowledge.sql.d")
+        else:
+            git("rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", "knowledge.sql.d")
+        if missing is not None:
+            why = (f"not in the index after git add: {', '.join(missing)} (an ignore rule matches "
+                   f"{'it' if len(missing) == 1 else 'them'}; check .gitignore for a rule such as *.sql)")
+        return {"ok": False, "reason": f"git add failed: knowledge.sql.d incomplete, {why}; knowledge.sql left tracked"}
     tracked = git("ls-files", "--error-unmatch", "--", "knowledge.sql")
     if tracked.returncode == 0:
         rm = git("rm", "--cached", "-q", "--", "knowledge.sql")

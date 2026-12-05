@@ -322,6 +322,20 @@ engram_backup.split_dump(sys.argv[2], sys.argv[3])'
     SPLIT_ERR=$("$PY" -c "$SPLIT_PY" "$(dirname "$ENGRAM_BACKUP")" "$SQL_PATH" "$ENGRAM_HOME/knowledge.sql.d" 2>&1) \
         || die "could not split $SQL_PATH into knowledge.sql.d: $SPLIT_ERR -- aborting before step 5"
     log "  knowledge.sql.d generated (statement-aligned parts + MANIFEST.json)"
+
+    # `git add` skips ignored files inside a directory without an error, so a rule such as *.sql would leave the
+    # rebuilt repo with a manifest and no parts. Check while the old history still exists; with no .git there is
+    # no history to lose, and the index check after the add in Step 5 still refuses.
+    if [[ -d "$ENGRAM_HOME/.git" ]]; then
+        IGNORED_PY='import sys
+sys.path.insert(0, sys.argv[1])
+import engram_backup
+print(" ".join(engram_backup.split_parts_ignored(sys.argv[2], sys.argv[3])))'
+        IGNORED_PARTS=$("$PY" -c "$IGNORED_PY" "$(dirname "$ENGRAM_BACKUP")" "$ENGRAM_HOME" "$ENGRAM_HOME/knowledge.sql.d" 2>&1) \
+            || die "could not check knowledge.sql.d against .gitignore: $IGNORED_PARTS -- aborting before step 5"
+        [[ -z "$IGNORED_PARTS" ]] \
+            || die "an ignore rule in .gitignore matches knowledge.sql.d/ files ($IGNORED_PARTS), so git would commit the split dump without them; remove the rule (for example *.sql) and re-run -- aborting before step 5, the old history is untouched"
+    fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -400,6 +414,14 @@ else
     # Stage the split dump, removals included (a fresh repo has none, but the form is the one the nap uses).
     if [[ -d "$ENGRAM_HOME/knowledge.sql.d" ]]; then
         git -C "$ENGRAM_HOME" add -A -- knowledge.sql.d || die "git add of knowledge.sql.d failed after the old .git was removed -- aborting"
+        MISSING_PY='import sys
+sys.path.insert(0, sys.argv[1])
+import engram_backup
+print(" ".join(engram_backup.split_parts_not_in_index(sys.argv[2])))'
+        MISSING_PARTS=$("$PY" -c "$MISSING_PY" "$(dirname "$ENGRAM_BACKUP")" "$ENGRAM_HOME" 2>&1) \
+            || die "could not check the staged knowledge.sql.d: $MISSING_PARTS -- aborting before the commit"
+        [[ -z "$MISSING_PARTS" ]] \
+            || die "knowledge.sql.d is incomplete in the index ($MISSING_PARTS not staged; an ignore rule matches them) -- aborting before the commit"
         STAGED_FILES+=("knowledge.sql.d")
     fi
 

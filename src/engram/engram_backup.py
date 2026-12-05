@@ -488,10 +488,9 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
     return {"parts": len(entries), "bytes": total, "sha256": manifest["sha256"], "largest_part": largest}
 
 
-def _join_and_check(manifest_bytes: "bytes | None", read_part, listed_sql: "list | None", where: str) -> bytes:
-    """Shared by the directory and git joins. ``read_part(name)`` returns a part's bytes or None when absent;
-    ``listed_sql`` is every ``*.sql`` name actually present beside the manifest. Raises ``DumpJoinError``
-    naming the part (or the manifest) on any inconsistency; returns the joined bytes."""
+def _manifest_part_names(manifest_bytes: "bytes | None", where: str):
+    """The parsed manifest and its part names in order, after the checks every reader applies: present, valid
+    JSON, format 1, a non-empty ``parts`` list of valid, unique, ascending names. Raises ``DumpJoinError``."""
     if manifest_bytes is None:
         raise DumpJoinError(f"{SPLIT_MANIFEST_NAME} is missing in {where}")
     try:
@@ -520,6 +519,15 @@ def _join_and_check(manifest_bytes: "bytes | None", read_part, listed_sql: "list
             )
         names.append(name)
         prev = name
+    return manifest, names
+
+
+def _join_and_check(manifest_bytes: "bytes | None", read_part, listed_sql: "list | None", where: str) -> bytes:
+    """Shared by the directory and git joins. ``read_part(name)`` returns a part's bytes or None when absent;
+    ``listed_sql`` is every ``*.sql`` name actually present beside the manifest. Raises ``DumpJoinError``
+    naming the part (or the manifest) on any inconsistency; returns the joined bytes."""
+    manifest, names = _manifest_part_names(manifest_bytes, where)
+    entries = manifest["parts"]
     chunks = []
     overall = hashlib.sha256()
     total = 0
@@ -645,6 +653,52 @@ def read_committed_dump(rev: str = "HEAD", *, repo_dir) -> "bytes | None":
             )
         return r.stdout
     return None
+
+
+def split_parts_not_in_index(repo_dir, path: str = SPLIT_DIR_NAME) -> list:
+    """What a commit of the index at ``repo_dir`` would lack of the split dump: ``[MANIFEST.json]`` when the
+    manifest is not staged, else every part the STAGED manifest lists that is not staged, in manifest order. ``[]``
+    means the index holds a complete split. ``git add -A -- <dir>`` skips files an ignore rule matches inside the
+    directory without an error (a ``*.sql`` rule stages the manifest and no part), so a caller checks this after the
+    add and before it untracks the single ``knowledge.sql``. Raises ``DumpJoinError`` on a staged manifest that does
+    not parse, ``RuntimeError`` on a git failure."""
+    repo_dir = str(repo_dir)
+    listing = _git_text_runner(repo_dir)("ls-files", "-z", "--", f"{path}/")
+    if listing.returncode != 0:
+        raise RuntimeError(f"git ls-files -- {path}/ failed: {listing.stderr.strip()}")
+    staged = {n.rsplit("/", 1)[-1] for n in listing.stdout.split("\0") if n}
+    if SPLIT_MANIFEST_NAME not in staged:
+        return [SPLIT_MANIFEST_NAME]
+    r = _git_bytes_runner(repo_dir)("cat-file", "blob", f":{path}/{SPLIT_MANIFEST_NAME}")
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"git cat-file :{path}/{SPLIT_MANIFEST_NAME} failed: {r.stderr.decode('utf-8', 'replace').strip()}"
+        )
+    _, names = _manifest_part_names(r.stdout, f"the index ({path})")
+    return [n for n in names if n not in staged]
+
+
+def split_parts_ignored(repo_dir, dir_path, path: str = SPLIT_DIR_NAME) -> list:
+    """The files of the split dump in ``dir_path`` (its ``MANIFEST.json`` and every part it lists) that an ignore
+    rule of the repo at ``repo_dir`` matches, so ``git add`` of the directory into an empty index would skip them.
+    Checked with ``--no-index``: for a caller about to stage into a fresh repository, as engram-fix-git-backup.sh
+    is before it removes the old history. ``[]`` means none is ignored. Raises ``DumpJoinError`` on a manifest that
+    does not parse, ``RuntimeError`` on a git failure (including ``repo_dir`` not being a repository)."""
+    d = str(dir_path)
+    try:
+        with open(os.path.join(d, SPLIT_MANIFEST_NAME), "rb") as f:
+            manifest_bytes = f.read()
+    except FileNotFoundError:
+        manifest_bytes = None
+    _, names = _manifest_part_names(manifest_bytes, d)
+    rel = [f"{path}/{n}" for n in (SPLIT_MANIFEST_NAME, *names)]
+    r = subprocess.run(["git", "-C", str(repo_dir), "check-ignore", "--no-index", "-z", "--stdin"],
+                       input="\0".join(rel) + "\0", capture_output=True, text=True)
+    if r.returncode == 1:
+        return []
+    if r.returncode == 0:
+        return [p.rsplit("/", 1)[-1] for p in r.stdout.split("\0") if p]
+    raise RuntimeError(f"git check-ignore failed (exit {r.returncode}): {r.stderr.strip()}")
 
 
 class BackupCapabilityError(RuntimeError):
