@@ -201,7 +201,9 @@ def test_join_refuses_edited_part(split_out):
     b = bytearray(p.read_bytes())
     b[len(b) // 2] ^= 0x01
     p.write_bytes(bytes(b))
-    with pytest.raises(engram_backup.DumpJoinError, match=victim):
+    # The per-part check must name THIS part. The joined-total check also refuses an edit, but its message
+    # lists every part, so matching the bare name alone would pass with the per-part check removed.
+    with pytest.raises(engram_backup.DumpJoinError, match=rf"part {re.escape(victim)} .*sha256 mismatch"):
         engram_backup.join_dump(str(split_out))
 
 
