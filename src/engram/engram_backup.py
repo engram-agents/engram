@@ -47,6 +47,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from engram_regular_io import write_regular_bytes_synced
+
 # First line of every dump: a SQL comment (every reader that runs the dump skips it) that says WHEN the dump was
 # taken. The restore drill reads it to tell a difference made after the dump from one that is not.
 DUMP_MARKER_PREFIX = "-- engram-dumped-at: "
@@ -344,10 +346,8 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
         for seq, (label, stmts, _size) in enumerate(parts):
             name = f"{seq:04d}-{_label_safe(label)}.sql"
             data = "".join(stmts).encode("utf-8")
-            with open(os.path.join(tmp, name), "wb") as pf:
-                pf.write(data)
-                pf.flush()
-                os.fsync(pf.fileno())
+            # One regular file, never through a link, fsynced (#4380 ratchet: no plain truncating open).
+            write_regular_bytes_synced(os.path.join(tmp, name), data)
             entries.append({"name": name, "bytes": len(data), "sha256": _sha256(data)})
             overall.update(data)
             total += len(data)
@@ -372,10 +372,10 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
             or manifest["sha256"] != _sha256(original)
         ):
             raise DumpSplitError("split invariant failed: the joined parts differ from the input dump")
-        with open(os.path.join(tmp, SPLIT_MANIFEST_NAME), "w", encoding="utf-8") as mf:  # LAST
-            mf.write(json.dumps(manifest, sort_keys=True, indent=1) + "\n")
-            mf.flush()
-            os.fsync(mf.fileno())
+        write_regular_bytes_synced(  # LAST
+            os.path.join(tmp, SPLIT_MANIFEST_NAME),
+            (json.dumps(manifest, sort_keys=True, indent=1) + "\n").encode("utf-8"),
+        )
         _fsync_dir(tmp)
 
         old = None
