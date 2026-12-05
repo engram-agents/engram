@@ -583,7 +583,6 @@ def compute_snapshot_lag() -> dict:
     return lag
 
 
-
 def stage_split_dump(git, data_dir, files=(), include_split=True) -> dict:
     """Stage ``files`` and the split dump for a commit (#5017) in ONE ``git add -A -- <files> [.gitignore]
     knowledge.sql.d`` (one index lock, not several: two processes racing on the same job collide less), so a part
@@ -606,6 +605,12 @@ def stage_split_dump(git, data_dir, files=(), include_split=True) -> dict:
                 return {"ok": False, "reason": f"git add failed: {add.stderr.strip()}"}
         return {"ok": True}
 
+    # Only a complete split may replace the single file: split_dump writes MANIFEST.json last, so a directory
+    # without it is damaged or half-copied. Refuse before touching .gitignore or the index.
+    if not (data_dir / "knowledge.sql.d" / "MANIFEST.json").is_file():
+        return {"ok": False, "reason": "git add failed: knowledge.sql.d has no MANIFEST.json (incomplete split); "
+                                       "knowledge.sql left tracked"}
+
     gi = data_dir / ".gitignore"
     gi_changed = False
     try:
@@ -622,6 +627,11 @@ def stage_split_dump(git, data_dir, files=(), include_split=True) -> dict:
     if add.returncode != 0:
         return {"ok": False, "reason": f"git add failed: {add.stderr.strip()}"}
 
+    # The parts must be in the index before the single file leaves it, so no commit can hold neither layout.
+    staged_manifest = git("ls-files", "--error-unmatch", "--", "knowledge.sql.d/MANIFEST.json")
+    if staged_manifest.returncode != 0:
+        return {"ok": False, "reason": "git add failed: knowledge.sql.d/MANIFEST.json is not in the index; "
+                                       "knowledge.sql left tracked"}
     tracked = git("ls-files", "--error-unmatch", "--", "knowledge.sql")
     if tracked.returncode == 0:
         rm = git("rm", "--cached", "-q", "--", "knowledge.sql")

@@ -195,6 +195,19 @@ def test_4b_worker_with_the_split_dir_ignored_keeps_the_old_file_and_does_not_re
     assert "knowledge.sql.d" not in r.get("files_committed", [])
 
 
+def test_4c_a_split_dir_without_its_manifest_is_refused_and_the_old_file_stays_tracked(home):
+    # A knowledge.sql.d that is not a complete split (no MANIFEST.json: outside damage, a half-copied directory)
+    # must never cause the single knowledge.sql to be untracked, or a commit could hold neither layout.
+    (home / "knowledge.sql.d").mkdir()
+    (home / "knowledge.sql.d" / "0000-head.sql").write_text("BEGIN TRANSACTION;\n")
+    gi_before = (home / ".gitignore").read_bytes()
+    r = w.stage_split_dump(engram_core._git, home, ["config.json"])
+    assert r["ok"] is False and "MANIFEST" in r["reason"], r
+    assert sh(home, "ls-files", "--", "knowledge.sql") == "knowledge.sql"
+    assert "knowledge.sql.d/0000-head.sql" not in sh(home, "ls-files")
+    assert (home / ".gitignore").read_bytes() == gi_before
+
+
 def test_5_a_split_failure_fails_the_job_loudly_commits_nothing_and_leaves_the_old_parts(home, monkeypatch):
     nap(home)
     committed, before_head = tree(home), head(home)

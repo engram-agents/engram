@@ -109,6 +109,7 @@ def test_a3_a_complete_gitignore_with_hand_lines_is_left_byte_identical(sandbox)
     r = run_script(SCRIPT, home, eh)
     assert r.returncode == 0, (r.stdout, r.stderr)
     # #5017: the one line the script adds to a complete file is `/knowledge.sql`; every other byte is untouched.
+    assert body.endswith("\n")  # the appended line must start on its own line
     assert (eh / ".gitignore").read_bytes() == body.encode("utf-8") + b"/knowledge.sql\n"
 
 
