@@ -395,21 +395,26 @@ def _status_result(home):
 
 
 def _take_drainer_lock(home):
-    """Non-blocking exclusive flock on the worker's drainer lock; -> (fd, True) held (fd None when there is no .pending directory), (None, False) when another
-    process holds it.  A courtesy only (do not squash in the middle of an active drain): the sync snapshot path
-    commits without it, so correctness rests on the compare-and-swap, not on this."""
+    """Non-blocking exclusive flock on the worker's drainer lock -> (fd, None) when held (fd None when there is no
+    .pending directory: no worker has run here, and nothing is created), (None, "busy") when another process holds
+    it, (None, "<reason>") when the lock file cannot be opened (a symlink planted there, a permission error).  A
+    courtesy only (do not squash in the middle of an active drain): the sync snapshot path commits without it, so
+    correctness rests on the compare-and-swap, not on this."""
     path = Path(home) / DRAINER_LOCK_REL
     if not path.parent.is_dir():
-        return None, True  # no .pending directory: no worker has run here, nothing to contend with (and nothing created)
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        return None, None
+    try:
+        fd = os.open(str(path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError as e:
+        return None, f"cannot open the snapshot drainer lock {path}: {e.strerror or e}"
     if fcntl is None:
-        return fd, True
+        return fd, None
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         os.close(fd)
-        return None, False
-    return fd, True
+        return None, "busy"
+    return fd, None
 
 
 def _pack_size(home, new, upstream_sha):
@@ -436,9 +441,11 @@ def cmd_squash(home, max_blob_bytes, dry_run) -> int:
     if full.returncode != 0 or not upstream.startswith("refs/remotes/"):
         return _fail(f"branch {branch} has no upstream that is a remote-tracking ref", EXIT_ERROR)
 
-    fd, held = _take_drainer_lock(home)
-    if not held:
+    fd, why = _take_drainer_lock(home)
+    if why == "busy":
         return _fail("another process holds the snapshot drainer lock (a drain is running); try again later", EXIT_BUSY)
+    if why:
+        return _fail(why, EXIT_ERROR)
     try:
         # OLD and the upstream are read ONCE here; everything below uses these values.
         old = _git(home, "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}").stdout.strip()
@@ -510,8 +517,10 @@ def cmd_squash(home, max_blob_bytes, dry_run) -> int:
 
         # Past the swap: a failure below is a bug.  Print everything and do NOT move the branch back.
         problems = []
-        if _git(home, "rev-parse", "HEAD").stdout.strip() != new:
-            problems.append("HEAD is not the new commit")
+        # The branch may already have moved PAST new (a save committed on top right after the swap): that is
+        # fine, so the check is "new is on the branch", not "the branch is new".
+        if _git(home, "merge-base", "--is-ancestor", new, f"refs/heads/{branch}").returncode != 0:
+            problems.append("the new commit is not on the branch")
         if _git(home, "rev-parse", f"{new}^{{tree}}").stdout.strip() != _git(home, "rev-parse", f"{old}^{{tree}}").stdout.strip():
             problems.append("tree differs from the old tip's")
         if _git(home, "rev-parse", f"{new}^").stdout.strip() != up:

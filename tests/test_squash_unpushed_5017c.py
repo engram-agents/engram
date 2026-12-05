@@ -155,6 +155,7 @@ def test_1_happy_path_squashes_to_one_commit_and_the_push_then_works(tmp_path, s
     assert kept[0] in msg and "#5017" in msg
     assert new in r.stdout and kept[0] in r.stdout and "bytes" in r.stdout and "push origin HEAD" in r.stdout
     assert not oversize_in_history(h, ["origin/master..HEAD"])
+    assert not (h / "db-backup").exists()  # no .pending here: the courtesy lock creates nothing
     # the mode does not push and does not edit the status file
     assert out(bare, "rev-parse", "master") == s["A"]
     if status is not None:
@@ -294,7 +295,7 @@ def test_8_commit_tree_failure_exits_1_with_no_kept_ref_left(tmp_path):
     r = squash(h, env_extra={"GIT_CONFIG_GLOBAL": nullcfg, "GIT_CONFIG_NOSYSTEM": "1"},
                drop=("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL"))
     assert r.returncode == 1, r.stdout + r.stderr
-    assert r.stderr.strip()
+    assert "commit-tree failed" in r.stderr
     assert snapshot(h) == before and not kept_refs(h)
 
 
@@ -335,6 +336,59 @@ def test_8b_a_commit_landing_before_the_swap_exits_8_loses_nothing_and_a_rerun_s
     assert len(kept_refs(h)) == 1
 
 
+def test_8c_a_save_landing_right_after_the_swap_is_not_a_verification_failure(tmp_path, monkeypatch, capsys):
+    """The sync snapshot path takes no lock, so a save can commit on top of the new commit between the swap and the
+    verify.  The squash is still correct: the verify checks the new commit is ON the branch, not that it IS the tip."""
+    h, _, s = make_seat(tmp_path)
+    mod = _load_tool()
+    real = mod._git
+    landed = {}
+
+    def after(home, *args, **kw):
+        r = real(home, *args, **kw)
+        if args[:1] == ("update-ref",) and "-d" not in args and any(a.startswith("refs/heads/") for a in args) \
+                and r.returncode == 0 and not landed:
+            git(home, "commit", "-q", "--allow-empty", "-m", "saved right after the swap")
+            landed["sha"] = out(home, "rev-parse", "HEAD")
+        return r
+
+    monkeypatch.setattr(mod, "_git", after)
+    rc = mod.main(["--squash-unpushed", "--home", str(h), "--max-blob-bytes", str(LIMIT)])
+    cap = capsys.readouterr()
+    assert rc == 0 and "verification FAILED" not in cap.err, cap.out + cap.err
+    assert landed and out(h, "rev-parse", "HEAD") == landed["sha"]
+    assert out(h, "rev-parse", "HEAD~2") == s["A"]  # landed -> squash -> A
+
+
+def test_8d_a_swap_refused_by_a_hook_with_the_branch_unmoved_exits_1_and_leaves_no_kept_ref(tmp_path):
+    h, _, s = make_seat(tmp_path)
+    hook = h / ".git" / "hooks" / "reference-transaction"
+    hook.write_text('#!/bin/sh\n[ "$1" = "prepared" ] || exit 0\n'
+                    'while read -r old new ref; do case "$ref" in refs/heads/*) echo "test hook: no" >&2; exit 1;; '
+                    'esac; done\nexit 0\n')
+    hook.chmod(0o755)
+    r = squash(h)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "branch update was refused" in r.stderr and "test hook: no" in r.stderr
+    assert out(h, "rev-parse", "HEAD") == s["D"] and not kept_refs(h)
+
+
+def test_3b_a_symlinked_drainer_lock_is_a_clean_refusal_not_a_traceback(tmp_path):
+    h, _, _ = make_seat(tmp_path)
+    (h / "db-backup" / ".pending").mkdir(parents=True)
+    target = tmp_path / "elsewhere"
+    target.write_text("")
+    (h / LOCK_REL).symlink_to(target)
+    git(h, "config", "--local", "core.excludesFile", os.devnull)
+    with open(h / ".git" / "info" / "exclude", "a") as f:
+        f.write("db-backup/\n")
+    before = snapshot(h)
+    r = squash(h)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "Traceback" not in r.stderr and "drainer lock" in r.stderr
+    assert snapshot(h) == before and not kept_refs(h)
+
+
 def test_10_a_squash_commit_with_the_wrong_tree_fails_verification_and_the_branch_is_not_moved_back(
         tmp_path, monkeypatch, capsys):
     """A plausible-wrong commit-tree (the empty tree instead of the old tip's) must be caught by the verify step:
@@ -369,6 +423,7 @@ def test_9_with_the_rewrite_guard_installed_the_squash_passes_and_a_pushed_rewri
     r = squash(h)
     assert r.returncode == 0, r.stdout + r.stderr
     assert out(h, "rev-parse", "HEAD^") == s["A"]
+    assert not (h / "backup-rewrite.log").exists()  # the guard's override was never used
     git(h, "push", "-q", "origin", "HEAD")
     pushed = out(h, "rev-parse", "HEAD")
     # hand-made: squash INTO a pushed commit (replace it by a commit on its parent) must still refuse
