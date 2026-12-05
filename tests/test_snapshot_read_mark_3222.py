@@ -85,10 +85,24 @@ def env():
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _staged_split(args):
+    """The split dump's index check (#5017) reads the index after the add; answer as if the add staged what is
+    on disk: the directory listing for ``ls-files``, the manifest for ``cat-file``. None for any other call."""
+    split = Path(sys.modules["engram_core"].DATA_DIR) / "knowledge.sql.d"
+    if args[:1] == ("ls-files",) and "knowledge.sql.d/" in args:
+        return "\0".join(f"knowledge.sql.d/{p.name}" for p in sorted(split.iterdir())) if split.is_dir() else ""
+    if args[:2] == ("cat-file", "blob") and args[-1] == ":knowledge.sql.d/MANIFEST.json":
+        return (split / "MANIFEST.json").read_text(encoding="utf-8")
+    return None
+
+
 def _fake_git(*args, **kwargs):
     r = mock.MagicMock()
     r.returncode = 1 if args and args[0] == "check-ignore" else 0
     r.stdout = "M knowledge.sql" if args and args[0] == "status" else ""
+    staged = _staged_split(args)
+    if staged is not None:
+        r.stdout = staged
     r.stderr = ""
     return r
 

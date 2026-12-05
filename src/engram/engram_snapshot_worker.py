@@ -632,7 +632,7 @@ def stage_split_dump(git, data_dir, files=(), include_split=True) -> dict:
     # the manifest alone), so checking the manifest is not enough. On a refusal the directory goes back to its
     # HEAD state in the index: a manifest left staged without its parts would make any later commit unreadable.
     try:
-        missing = engram_backup.split_parts_not_in_index(data_dir)
+        missing = engram_backup.split_parts_not_in_index(data_dir, git=git)
     except (engram_backup.DumpJoinError, RuntimeError) as e:
         missing, why = None, f"{type(e).__name__}: {e}"
     if missing != []:

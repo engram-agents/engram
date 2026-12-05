@@ -655,26 +655,27 @@ def read_committed_dump(rev: str = "HEAD", *, repo_dir) -> "bytes | None":
     return None
 
 
-def split_parts_not_in_index(repo_dir, path: str = SPLIT_DIR_NAME) -> list:
-    """What a commit of the index at ``repo_dir`` would lack of the split dump: ``[MANIFEST.json]`` when the
-    manifest is not staged, else every part the STAGED manifest lists that is not staged, in manifest order. ``[]``
-    means the index holds a complete split. ``git add -A -- <dir>`` skips files an ignore rule matches inside the
-    directory without an error (a ``*.sql`` rule stages the manifest and no part), so a caller checks this after the
-    add and before it untracks the single ``knowledge.sql``. Raises ``DumpJoinError`` on a staged manifest that does
-    not parse, ``RuntimeError`` on a git failure."""
-    repo_dir = str(repo_dir)
-    listing = _git_text_runner(repo_dir)("ls-files", "-z", "--", f"{path}/")
+def split_parts_not_in_index(repo_dir=None, path: str = SPLIT_DIR_NAME, *, git=None) -> list:
+    """What a commit of the index would lack of the split dump: ``[MANIFEST.json]`` when the manifest is not
+    staged, else every part the STAGED manifest lists that is not staged, in manifest order. ``[]`` means the index
+    holds a complete split. ``git add -A -- <dir>`` skips files an ignore rule matches inside the directory without
+    an error (a ``*.sql`` rule stages the manifest and no part), so a caller checks this after the add and before
+    it untracks the single ``knowledge.sql``. ``git`` is the caller's text-mode runner (like ``engram_core._git``,
+    the one its own add went through); without it, git runs as ``git -C <repo_dir>``. Raises ``DumpJoinError`` on a
+    staged manifest that does not parse, ``RuntimeError`` on a git failure."""
+    if git is None:
+        git = _git_text_runner(str(repo_dir))
+    listing = git("ls-files", "-z", "--", f"{path}/")
     if listing.returncode != 0:
-        raise RuntimeError(f"git ls-files -- {path}/ failed: {listing.stderr.strip()}")
-    staged = {n.rsplit("/", 1)[-1] for n in listing.stdout.split("\0") if n}
+        raise RuntimeError(f"git ls-files -- {path}/ failed: {str(listing.stderr).strip()}")
+    staged = {n.rsplit("/", 1)[-1] for n in str(listing.stdout).split("\0") if n}
     if SPLIT_MANIFEST_NAME not in staged:
         return [SPLIT_MANIFEST_NAME]
-    r = _git_bytes_runner(repo_dir)("cat-file", "blob", f":{path}/{SPLIT_MANIFEST_NAME}")
+    r = git("cat-file", "blob", f":{path}/{SPLIT_MANIFEST_NAME}")
     if r.returncode != 0:
-        raise RuntimeError(
-            f"git cat-file :{path}/{SPLIT_MANIFEST_NAME} failed: {r.stderr.decode('utf-8', 'replace').strip()}"
-        )
-    _, names = _manifest_part_names(r.stdout, f"the index ({path})")
+        raise RuntimeError(f"git cat-file :{path}/{SPLIT_MANIFEST_NAME} failed: {str(r.stderr).strip()}")
+    # The manifest is ASCII JSON (split_dump writes it with json.dumps), so the text runner reads it exactly.
+    _, names = _manifest_part_names(str(r.stdout).encode("utf-8"), f"the index ({path})")
     return [n for n in names if n not in staged]
 
 
