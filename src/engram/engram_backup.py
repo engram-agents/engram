@@ -112,9 +112,8 @@ def keep_committed_dump_if_unchanged(git, sql_path, name: str = "knowledge.sql")
 SPLIT_DIR_NAME = "knowledge.sql.d"
 SPLIT_MANIFEST_NAME = "MANIFEST.json"
 SPLIT_CAP_BYTES = 40 * 1024 * 1024  # under GitHub's 50 MiB warning, far under its 100 MiB refusal
-_SPLIT_TMP_PREFIX = ".knowledge.sql.d.tmp-"
-_SPLIT_OLD_PREFIX = ".knowledge.sql.d.old-"
-_PART_NAME_RE = re.compile(r"^\d{4}-[A-Za-z0-9_-]+\.sql$")
+_SPLIT_TMP_MAX_AGE_S = 10 * 60  # a younger temp dir may belong to a live concurrent split
+_PART_NAME_RE = re.compile(r"^[0-9]{4}-[A-Za-z0-9_-]+\.sql\Z")
 _CREATE_TABLE_RE = re.compile(
     r"""^CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"""
     r"""("(?:[^"]|"")+"|\[[^\]]+\]|`(?:[^`]|``)+`|'(?:[^']|'')+'|[^\s(]+)""",
@@ -177,22 +176,63 @@ def _iter_statements(text: str):
         )
 
 
-def _remove_stale_split_siblings(parent: str) -> None:
-    """Remove leftover temp / old directories of an interrupted split: only the two known prefixes, only real
-    directories (a symlink is never followed and never removed through)."""
+def _split_prefixes(out_dir: str) -> tuple:
+    """The sibling prefixes of ``out_dir``'s split: ``(.<name>.tmp-, .<name>.old-)``."""
+    base = os.path.basename(out_dir)
+    return f".{base}.tmp-", f".{base}.old-"
+
+
+def _real_sibling_dirs(parent: str, prefix: str) -> list:
+    """The real directories (never a symlink) in ``parent`` whose names start with ``prefix``."""
     try:
         entries = list(os.scandir(parent))
     except OSError:
-        return
+        return []
+    found = []
     for entry in entries:
-        if not entry.name.startswith((_SPLIT_TMP_PREFIX, _SPLIT_OLD_PREFIX)):
-            continue
         try:
-            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            if entry.name.startswith(prefix) and not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
+                found.append(entry)
+        except OSError:
+            continue
+    return found
+
+
+def _recover_interrupted_swap(parent: str, out_dir: str) -> None:
+    """If ``out_dir`` is missing, a crash may have come between the swap's two renames, leaving the only copy of
+    the old parts in ``.<name>.old-*``. Exactly one such directory: rename it back. More than one: raise, naming
+    them (never guess which is the good one). Runs before any cleanup, and does nothing when ``out_dir`` exists."""
+    if os.path.lexists(out_dir):
+        return
+    olds = _real_sibling_dirs(parent, _split_prefixes(out_dir)[1])
+    if len(olds) == 1:
+        os.rename(olds[0].path, out_dir)
+    elif len(olds) > 1:
+        names = ", ".join(sorted(e.name for e in olds))
+        raise DumpSplitError(
+            f"{os.path.basename(out_dir)} is missing and several old copies are left beside it ({names}); "
+            "not guessing which one to restore, nothing was removed"
+        )
+
+
+def _remove_stale_split_siblings(parent: str, out_dir: str) -> None:
+    """Remove leftovers of an interrupted split of ``out_dir``: ``.<name>.old-*`` (only called while ``out_dir``
+    exists) and ``.<name>.tmp-*`` older than ten minutes (a younger one may belong to a live concurrent split).
+    Only these two prefixes, only real directories (a symlink is never followed and never removed through)."""
+    tmp_prefix, old_prefix = _split_prefixes(out_dir)
+    now = time.time()
+    for entry in _real_sibling_dirs(parent, tmp_prefix) + _real_sibling_dirs(parent, old_prefix):
+        try:
+            if entry.name.startswith(tmp_prefix) and now - entry.stat(follow_symlinks=False).st_mtime < _SPLIT_TMP_MAX_AGE_S:
                 continue
             shutil.rmtree(entry.path)
         except OSError as exc:
             print(f"[engram backup] could not remove stale split dir {entry.path}: {exc}", file=sys.stderr)
+
+
+def _check_rev(rev) -> None:
+    if not isinstance(rev, str) or not rev or rev.startswith("-"):
+        raise ValueError(f"invalid git rev {rev!r}")
 
 
 def _fsync_dir(path: str) -> None:
@@ -226,7 +266,12 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
     out_dir = os.path.abspath(str(out_dir))
     parent = os.path.dirname(out_dir)
     os.makedirs(parent, exist_ok=True)
-    _remove_stale_split_siblings(parent)
+    if os.path.lexists(out_dir) and (os.path.islink(out_dir) or not os.path.isdir(out_dir)):
+        raise DumpSplitError(f"{out_dir} exists and is not a real directory; refusing to replace it")
+    # Recovery first, cleanup second: after a crash between the swap's two renames the only copy of the old parts
+    # is in .old-*, and it must be back in place before anything is deleted.
+    _recover_interrupted_swap(parent, out_dir)
+    _remove_stale_split_siblings(parent, out_dir)
 
     with open(sql_path, "rb") as f:
         original = f.read()
@@ -236,6 +281,8 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
         raise DumpSplitError(f"dump is not valid UTF-8: {exc}") from exc
     if not text:
         raise DumpSplitError("dump is empty")
+    if "\0" in text:
+        raise DumpSplitError("dump contains a NUL character")
 
     dumped_at = None
     if text.startswith(DUMP_MARKER_PREFIX):
@@ -285,7 +332,8 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
         cur[2] += size
     parts = [p for p in parts if p[1]]
 
-    tmp = tempfile.mkdtemp(prefix=_SPLIT_TMP_PREFIX, dir=parent)
+    tmp_prefix, old_prefix = _split_prefixes(out_dir)
+    tmp = tempfile.mkdtemp(prefix=tmp_prefix, dir=parent)
     swapped = False
     try:
         os.chmod(tmp, 0o755)
@@ -313,7 +361,11 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
             "sha256": overall.hexdigest(),
         }
         # The invariant, checked on what is on disk: the parts joined in manifest order ARE the input.
-        joined = b"".join(open(os.path.join(tmp, e["name"]), "rb").read() for e in entries)
+        chunks = []
+        for e in entries:
+            with open(os.path.join(tmp, e["name"]), "rb") as rf:
+                chunks.append(rf.read())
+        joined = b"".join(chunks)
         if (
             len(joined) != len(original)
             or _sha256(joined) != _sha256(original)
@@ -328,7 +380,7 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
 
         old = None
         if os.path.lexists(out_dir):
-            old = os.path.join(parent, _SPLIT_OLD_PREFIX + os.urandom(6).hex())
+            old = os.path.join(parent, old_prefix + os.urandom(6).hex())
             os.rename(out_dir, old)
         try:
             os.rename(tmp, out_dir)
@@ -444,17 +496,27 @@ def join_dump_from_git(git, rev: str, path: str = SPLIT_DIR_NAME, *, repo_dir: s
     ``git cat-file blob`` through ``git_bytes`` (a ``git(*args)`` callable returning a CompletedProcess with
     ``bytes`` stdout) when given, else through ``subprocess`` run as ``git -C <repo_dir>``. ``repo_dir`` is a
     required keyword, so the fallback never depends on a cwd."""
+    _check_rev(rev)
     run_bytes = git_bytes if git_bytes is not None else _git_bytes_runner(str(repo_dir))
     where = f"{rev}:{path}"
-
-    def blob(name):
-        r = run_bytes("cat-file", "blob", f"{rev}:{path}/{name}")
-        return r.stdout if r.returncode == 0 else None
 
     listing = git("ls-tree", "--name-only", "-z", rev, f"{path}/")
     if listing.returncode != 0:
         raise DumpJoinError(f"git ls-tree failed for {where}: {str(listing.stderr).strip()}")
     present = [n.rsplit("/", 1)[-1] for n in str(listing.stdout).split("\0") if n]
+    in_tree = set(present)
+
+    def blob(name):
+        """The blob's bytes; None when ``name`` is not in the tree; any other git failure raises."""
+        if name not in in_tree:
+            return None
+        r = run_bytes("cat-file", "blob", f"{rev}:{path}/{name}")
+        if r.returncode != 0:
+            err = r.stderr.decode("utf-8", "replace") if isinstance(r.stderr, bytes) else str(r.stderr or "")
+            first = (err.strip().splitlines() or ["no error text"])[0]
+            raise DumpJoinError(f"git could not read part {name}: {first}")
+        return r.stdout
+
     return _join_and_check(blob(SPLIT_MANIFEST_NAME), blob, [n for n in present if n.endswith(".sql")], where)
 
 
@@ -462,6 +524,7 @@ def read_committed_dump(rev: str = "HEAD", *, repo_dir) -> "bytes | None":
     """The dump committed at ``rev`` in the git repo at ``repo_dir``, whichever layout it has: the split directory
     (joined and checked) if ``knowledge.sql.d/MANIFEST.json`` is there, else the old single ``knowledge.sql``
     blob, else ``None``. Never guesses: a git failure other than "path not in the tree" raises ``RuntimeError``."""
+    _check_rev(rev)
     repo_dir = str(repo_dir)
     git = _git_text_runner(repo_dir)
     git_b = _git_bytes_runner(repo_dir)

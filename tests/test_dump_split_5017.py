@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -212,16 +213,17 @@ def test_join_refuses_changed_manifest_sha(split_out):
     victim = m["parts"][1]["name"]
     m["parts"][1]["sha256"] = "0" * 64
     _write_manifest(split_out, m)
-    with pytest.raises(engram_backup.DumpJoinError, match=victim):
+    with pytest.raises(engram_backup.DumpJoinError, match=rf"part {re.escape(victim)} .*sha256 mismatch"):
         engram_backup.join_dump(str(split_out))
 
 
 def test_join_refuses_reordered_manifest(split_out):
     m = _manifest(split_out)
     m["parts"][1], m["parts"][2] = m["parts"][2], m["parts"][1]
-    swapped = m["parts"][1]["name"]
+    swapped = m["parts"][2]["name"]  # the entry that now sorts before its predecessor
     _write_manifest(split_out, m)
-    with pytest.raises(engram_backup.DumpJoinError, match=swapped):
+    # The joined-total message also lists every part name: only the order check says "out of order".
+    with pytest.raises(engram_backup.DumpJoinError, match=rf"part {re.escape(swapped)} is out of order"):
         engram_backup.join_dump(str(split_out))
 
 
@@ -243,10 +245,16 @@ def test_join_refuses_unknown_format(split_out):
 
 
 # 8
+def _age(path, minutes):
+    t = time.time() - minutes * 60
+    os.utime(path, (t, t))
+
+
 def test_stale_siblings_cleaned(dump, tmp_path):
     for n in (".knowledge.sql.d.tmp-x", ".knowledge.sql.d.old-y", "unrelated"):
         (tmp_path / n).mkdir()
         (tmp_path / n / "f").write_text("x")
+    _age(tmp_path / ".knowledge.sql.d.tmp-x", 11)  # a tmp younger than 10 minutes is kept (see below)
     _split(dump, tmp_path / "knowledge.sql.d")
     assert not (tmp_path / ".knowledge.sql.d.tmp-x").exists()
     assert not (tmp_path / ".knowledge.sql.d.old-y").exists()
@@ -393,8 +401,264 @@ def test_git_edited_part_refused(dump, tmp_path):
     _split(dump, out)
     victim = _manifest(out)["parts"][1]["name"]
     p = out / victim
-    p.write_bytes(p.read_bytes() + b"-- x\n")
+    b = bytearray(p.read_bytes())
+    b[len(b) // 2] ^= 0x01  # same length: only the per-part sha256 check can name this part
+    p.write_bytes(bytes(b))
     run("add", "-A")
     run("commit", "-q", "-m", "edited")
-    with pytest.raises(engram_backup.DumpJoinError, match=victim):
+    with pytest.raises(engram_backup.DumpJoinError, match=rf"part {re.escape(victim)} .*sha256 mismatch"):
         engram_backup.join_dump_from_git(_git_text(repo), "HEAD", repo_dir=str(repo))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Round 2
+# ---------------------------------------------------------------------------------------------------------------
+
+def _old_or_tmp(parent):
+    return sorted(n for n in os.listdir(parent) if ".old-" in n or ".tmp-" in n)
+
+
+# R1: a crash between the two renames leaves out_dir missing and the only copy in .old-*
+def _crash_state(dump, tmp_path, old_name=".knowledge.sql.d.old-x"):
+    out = tmp_path / "knowledge.sql.d"
+    _split(dump, out)
+    snap = _snapshot_tree(out)
+    os.rename(out, tmp_path / old_name)
+    assert not out.exists()
+    return out, snap
+
+
+def test_crash_recovery_failed_split_restores_old_parts(dump, tmp_path):
+    out, snap = _crash_state(dump, tmp_path)
+    with pytest.raises(engram_backup.DumpSplitError):
+        _split(dump, out, cap=40)  # oversize statement: the new split fails
+    assert out.is_dir()
+    assert _snapshot_tree(out) == snap
+    assert _old_or_tmp(tmp_path) == []
+
+
+def test_crash_recovery_successful_split_replaces_parts(dump, tmp_path):
+    out, snap = _crash_state(dump, tmp_path)
+    other = tmp_path / "other.sql"
+    other.write_bytes(dump.read_bytes().replace(b"claim number 3 ", b"claim NUMBER 3 "))
+    _split(other, out)
+    assert engram_backup.join_dump(str(out)) == other.read_bytes()
+    assert _snapshot_tree(out) != snap
+    assert _old_or_tmp(tmp_path) == []
+
+
+def test_crash_recovery_two_olds_refused_nothing_deleted(dump, tmp_path):
+    out, snap = _crash_state(dump, tmp_path, ".knowledge.sql.d.old-a")
+    shutil.copytree(tmp_path / ".knowledge.sql.d.old-a", tmp_path / ".knowledge.sql.d.old-b")
+    with pytest.raises(engram_backup.DumpSplitError) as ei:
+        _split(dump, out)
+    assert ".knowledge.sql.d.old-a" in str(ei.value) and ".knowledge.sql.d.old-b" in str(ei.value)
+    assert not out.exists()
+    assert _snapshot_tree(tmp_path / ".knowledge.sql.d.old-a") == snap
+    assert _snapshot_tree(tmp_path / ".knowledge.sql.d.old-b") == snap
+
+
+def test_old_siblings_removed_when_out_dir_present(dump, tmp_path):
+    out = tmp_path / "knowledge.sql.d"
+    _split(dump, out)
+    (tmp_path / ".knowledge.sql.d.old-z").mkdir()
+    _split(dump, out)
+    assert not (tmp_path / ".knowledge.sql.d.old-z").exists()
+
+
+# R2: prefixes follow out_dir's name; a young tmp may belong to a live concurrent run
+def test_fresh_tmp_survives_old_tmp_removed(dump, tmp_path):
+    for n in (".knowledge.sql.d.tmp-fresh", ".knowledge.sql.d.tmp-aged"):
+        (tmp_path / n).mkdir()
+        (tmp_path / n / "f").write_text("x")
+    _age(tmp_path / ".knowledge.sql.d.tmp-aged", 11)
+    _split(dump, tmp_path / "knowledge.sql.d")
+    assert (tmp_path / ".knowledge.sql.d.tmp-fresh" / "f").exists()
+    assert not (tmp_path / ".knowledge.sql.d.tmp-aged").exists()
+
+
+def test_siblings_of_a_different_out_dir_name_survive(dump, tmp_path):
+    for n in (".knowledge.sql.d.tmp-x", ".knowledge.sql.d.old-y", ".kn.d.tmp-q", ".kn.d.old-q"):
+        (tmp_path / n).mkdir()
+        _age(tmp_path / n, 11)
+    _split(dump, tmp_path / "kn.d")
+    assert (tmp_path / ".knowledge.sql.d.tmp-x").exists() and (tmp_path / ".knowledge.sql.d.old-y").exists()
+    assert not (tmp_path / ".kn.d.tmp-q").exists() and not (tmp_path / ".kn.d.old-q").exists()
+    assert engram_backup.join_dump(str(tmp_path / "kn.d")) == dump.read_bytes()
+
+
+# R3: byte-exactness
+_BASE = "BEGIN TRANSACTION;\nCREATE TABLE t (x TEXT);\nINSERT INTO \"t\" VALUES('a');\nCOMMIT;\n"
+_ROUND_TRIP = {
+    "crlf": _BASE.replace("\n", "\r\n"),
+    "no_final_newline": _BASE.rstrip("\n"),
+    "bom": "﻿" + _BASE,
+    "fake_create_table": _BASE.replace("VALUES('a')", "VALUES('x\nCREATE TABLE fake (x);\ny')"),
+    "fake_create_index": _BASE.replace("VALUES('a')", "VALUES('x\nCREATE INDEX i ON t(x);\ny')"),
+    "semicolon_in_comment": _BASE.replace("INSERT", "-- a; b; c\nINSERT"),
+    "trigger_inner_semicolons": _BASE.replace(
+        "COMMIT;",
+        "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO t VALUES(1); INSERT INTO t VALUES(2); END;\nCOMMIT;",
+    ),
+    "lone_cr": _BASE.replace("VALUES('a')", "VALUES('a\rb')"),
+    "no_marker": _BASE,
+    "marker": "-- engram-dumped-at: 2026-01-01T00:00:00Z\n" + _BASE,
+}
+
+
+@pytest.mark.parametrize("case", sorted(_ROUND_TRIP))
+def test_round_trip_byte_exact(tmp_path, case):
+    src = tmp_path / "k.sql"
+    src.write_bytes(_ROUND_TRIP[case].encode("utf-8"))
+    out = tmp_path / "knowledge.sql.d"
+    _split(src, out, cap=400)
+    assert engram_backup.join_dump(str(out)) == src.read_bytes()
+
+
+def test_fake_create_table_inside_value_does_not_cut(tmp_path):
+    src = tmp_path / "k.sql"
+    src.write_bytes(_ROUND_TRIP["fake_create_table"].encode("utf-8"))
+    out = tmp_path / "knowledge.sql.d"
+    _split(src, out, cap=400)
+    assert [n[5:-4] for n in _names(out)] == ["head", "t"]
+
+
+_REFUSED = {
+    "non_utf8": b"BEGIN TRANSACTION;\nINSERT INTO t VALUES('\xff\xfe');\nCOMMIT;\n",
+    "comment_only_tail": (_BASE + "-- trailing comment\n").encode(),
+    "empty": b"",
+    "nul": _BASE.replace("'a'", "'a\0b'").encode(),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_REFUSED))
+def test_refusals_write_nothing(tmp_path, case):
+    src = tmp_path / "k.sql"
+    src.write_bytes(_REFUSED[case])
+    out = tmp_path / "knowledge.sql.d"
+    with pytest.raises(engram_backup.DumpSplitError):
+        _split(src, out)
+    assert not out.exists()
+    assert os.listdir(tmp_path) == ["k.sql"]
+
+
+# R4: git
+def _git_repo_noautocrlf(path):
+    run = _git_repo(path)
+    run("config", "core.autocrlf", "false")
+    return run
+
+
+def test_committed_split_keeps_crlf_and_non_ascii_bytes(tmp_path):
+    original = (
+        "BEGIN TRANSACTION;\r\nCREATE TABLE t (x TEXT);\r\n"
+        "INSERT INTO \"t\" VALUES('café 日本\r\nline2');\r\nCOMMIT;\r\n"
+    ).encode("utf-8")
+    src = tmp_path / "k.sql"
+    src.write_bytes(original)
+    repo = tmp_path / "repo"
+    run = _git_repo_noautocrlf(repo)
+    _split(src, repo / "knowledge.sql.d", cap=400)
+    run("add", "-A")
+    run("commit", "-q", "-m", "split")
+    assert engram_backup.read_committed_dump("HEAD", repo_dir=str(repo)) == original
+
+
+_BAD_NAMES = ["../x.sql", "a/b.sql", "/abs.sql", "0001-a.sql\n", "٠٠٠١-a.sql"]
+
+
+@pytest.mark.parametrize("bad", _BAD_NAMES)
+def test_join_refuses_bad_part_names_in_directory(split_out, bad):
+    m = _manifest(split_out)
+    m["parts"][1]["name"] = bad
+    _write_manifest(split_out, m)
+    with pytest.raises(engram_backup.DumpJoinError, match="invalid part name"):
+        engram_backup.join_dump(str(split_out))
+
+
+@pytest.mark.parametrize("bad", _BAD_NAMES)
+def test_join_refuses_bad_part_names_in_git(dump, tmp_path, bad):
+    repo = tmp_path / "repo"
+    run = _git_repo_noautocrlf(repo)
+    out = repo / "knowledge.sql.d"
+    _split(dump, out)
+    m = _manifest(out)
+    m["parts"][1]["name"] = bad
+    _write_manifest(out, m)
+    run("add", "-A")
+    run("commit", "-q", "-m", "bad name")
+    with pytest.raises(engram_backup.DumpJoinError, match="invalid part name"):
+        engram_backup.join_dump_from_git(_git_text(repo), "HEAD", repo_dir=str(repo))
+
+
+# R6: a git failure is not "missing"
+def _real_bytes_git(repo):
+    def run(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
+    return run
+
+
+def test_git_error_reading_a_part_is_not_reported_as_missing(dump, tmp_path):
+    repo = tmp_path / "repo"
+    run = _git_repo_noautocrlf(repo)
+    out = repo / "knowledge.sql.d"
+    _split(dump, out)
+    victim = _manifest(out)["parts"][1]["name"]
+    run("add", "-A")
+    run("commit", "-q", "-m", "split")
+    real = _real_bytes_git(repo)
+
+    def flaky(*args):
+        if args[0] == "cat-file" and args[-1].endswith("/" + victim):
+            return subprocess.CompletedProcess(args, 128, b"", b"fatal: unable to read blob\nsecond line")
+        return real(*args)
+
+    with pytest.raises(engram_backup.DumpJoinError) as ei:
+        engram_backup.join_dump_from_git(_git_text(repo), "HEAD", repo_dir=str(repo), git_bytes=flaky)
+    msg = str(ei.value)
+    assert f"git could not read part {victim}: fatal: unable to read blob" in msg
+    assert "missing" not in msg and "second line" not in msg
+
+
+def test_git_part_absent_from_tree_is_reported_missing(dump, tmp_path):
+    repo = tmp_path / "repo"
+    run = _git_repo_noautocrlf(repo)
+    out = repo / "knowledge.sql.d"
+    _split(dump, out)
+    victim = _manifest(out)["parts"][1]["name"]
+    os.unlink(out / victim)
+    run("add", "-A")
+    run("commit", "-q", "-m", "dropped a part")
+    with pytest.raises(engram_backup.DumpJoinError, match=rf"part {re.escape(victim)} is missing"):
+        engram_backup.join_dump_from_git(_git_text(repo), "HEAD", repo_dir=str(repo))
+
+
+# Nits
+@pytest.mark.parametrize("kind", ["file", "symlink"])
+def test_out_dir_that_is_not_a_directory_is_refused(dump, tmp_path, kind):
+    out = tmp_path / "knowledge.sql.d"
+    target = tmp_path / "elsewhere"
+    if kind == "file":
+        out.write_text("not a dir")
+    else:
+        target.mkdir()
+        (target / "keep").write_text("x")
+        os.symlink(target, out)
+    with pytest.raises(engram_backup.DumpSplitError):
+        _split(dump, out)
+    assert out.is_symlink() == (kind == "symlink")
+    if kind == "file":
+        assert out.read_text() == "not a dir"
+    else:
+        assert (target / "keep").read_text() == "x"
+    assert _old_or_tmp(tmp_path) == []
+
+
+def test_rev_starting_with_dash_is_refused_before_git_is_called(tmp_path):
+    def never(*a, **k):
+        raise AssertionError("git must not be called")
+
+    with pytest.raises(ValueError):
+        engram_backup.join_dump_from_git(never, "--output=x", repo_dir=str(tmp_path), git_bytes=never)
+    with pytest.raises(ValueError):
+        engram_backup.read_committed_dump("-x", repo_dir=str(tmp_path))
