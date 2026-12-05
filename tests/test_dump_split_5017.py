@@ -884,7 +884,9 @@ def _with_umask(mask, fn):
 
 
 @pytest.mark.parametrize("mask", [0o022, 0o077, 0o000])
-@pytest.mark.parametrize("dump_mode,dir_mode", [(0o600, 0o700), (0o644, 0o755), (0o640, 0o750)])
+@pytest.mark.parametrize(
+    "dump_mode,dir_mode", [(0o600, 0o700), (0o644, 0o755), (0o640, 0o750), (0o444, 0o755), (0o400, 0o700)]
+)
 def test_modes_follow_the_dump(dump, tmp_path, mask, dump_mode, dir_mode):
     os.chmod(dump, dump_mode)
     out = tmp_path / "knowledge.sql.d"
@@ -894,6 +896,43 @@ def test_modes_follow_the_dump(dump, tmp_path, mask, dump_mode, dir_mode):
     assert engram_backup.SPLIT_MANIFEST_NAME in names and len(names) > 2
     for n in names:
         assert _mode(out / n) == dump_mode, n
+
+
+def test_read_only_dump_resplits_leave_no_old_sibling(dump, tmp_path):
+    # A dump without owner write must not yield a directory its owner cannot clean: without owner write on the
+    # directory, the swapped-out old directory cannot be removed and every re-split leaves a full copy behind.
+    os.chmod(dump, 0o444)
+    out = tmp_path / "knowledge.sql.d"
+    for _ in range(3):
+        _with_umask(0o022, lambda: _split(dump, out))
+    leftovers = sorted(p.name for p in tmp_path.iterdir() if p.name.startswith(".knowledge.sql.d."))
+    assert leftovers == []
+    assert _mode(out) & 0o700 == 0o700
+
+
+def test_existing_out_dir_without_owner_write_is_repaired(dump, tmp_path):
+    # A directory an earlier build left at 0555 keeps its other bits but gets owner rwx back, and the re-split
+    # removes the old copy instead of leaking it.
+    out = tmp_path / "knowledge.sql.d"
+    os.chmod(dump, 0o444)
+    _with_umask(0o022, lambda: _split(dump, out))
+    os.chmod(out, 0o555)
+    _with_umask(0o022, lambda: _split(dump, out))
+    assert _mode(out) == 0o755
+    leftovers = sorted(p.name for p in tmp_path.iterdir() if p.name.startswith(".knowledge.sql.d."))
+    assert leftovers == []
+
+
+def test_stale_old_sibling_without_owner_write_is_removed(dump, tmp_path):
+    # The state an earlier build leaves behind: a swapped-out copy at 0555 that it could not remove.
+    out = tmp_path / "knowledge.sql.d"
+    _with_umask(0o022, lambda: _split(dump, out))
+    stale = tmp_path / ".knowledge.sql.d.old-deadbeef0000"
+    stale.mkdir()
+    (stale / "0000-head.sql").write_text("BEGIN TRANSACTION;\n")
+    os.chmod(stale, 0o555)
+    _with_umask(0o022, lambda: _split(dump, out))
+    assert not stale.exists()
 
 
 def test_existing_out_dir_keeps_its_mode_across_a_resplit(dump, tmp_path):

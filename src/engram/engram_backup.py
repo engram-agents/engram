@@ -224,6 +224,19 @@ def _recover_interrupted_swap(parent: str, out_dir: str) -> None:
         )
 
 
+def _rmtree_split_dir(path: str, ignore_errors: bool = False) -> None:
+    """``shutil.rmtree`` of a split directory this module made, after giving its owner rwx back: a directory
+    without owner write (an earlier build gave a read-only dump's directory 0555) keeps its entries, so a plain
+    rmtree fails and the copy leaks. Callers pass real directories only; a symlink is never followed."""
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            os.chmod(path, stat.S_IMODE(os.lstat(path).st_mode) | stat.S_IRWXU)
+    except OSError:
+        if not ignore_errors:
+            raise
+    shutil.rmtree(path, ignore_errors=ignore_errors)
+
+
 def _remove_stale_split_siblings(parent: str, out_dir: str) -> None:
     """Remove leftovers of an interrupted split of ``out_dir``: ``.<name>.old-*`` (only called while ``out_dir``
     exists) and ``.<name>.tmp-*`` older than ten minutes (a younger one may belong to a live concurrent split).
@@ -234,7 +247,7 @@ def _remove_stale_split_siblings(parent: str, out_dir: str) -> None:
         try:
             if entry.name.startswith(tmp_prefix) and now - entry.stat(follow_symlinks=False).st_mtime < _SPLIT_TMP_MAX_AGE_S:
                 continue
-            shutil.rmtree(entry.path)
+            _rmtree_split_dir(entry.path)
         except OSError as exc:
             print(f"[engram backup] could not remove stale split dir {entry.path}: {exc}", file=sys.stderr)
 
@@ -283,12 +296,16 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
     _remove_stale_split_siblings(parent, out_dir)
 
     # Never more exposed than the source dump: parts and manifest take its permission bits; the directory takes
-    # an existing out_dir's mode, else the dump's with each read bit's execute bit added.
+    # an existing out_dir's mode, else the dump's with each read bit's execute bit added. The owner always keeps
+    # rwx on the directory: without owner write a re-split cannot remove the swapped-out old directory, and every
+    # run would leave a full copy behind (a read-only dump, 0444, gave 0555). Only owner bits change, so no
+    # wider exposure.
     file_mode = stat.S_IMODE(os.stat(sql_path).st_mode)
     if os.path.isdir(out_dir):
         dir_mode = stat.S_IMODE(os.stat(out_dir).st_mode)
     else:
         dir_mode = file_mode | ((file_mode & 0o444) >> 2)
+    dir_mode |= stat.S_IRWXU
 
     tmp_prefix, old_prefix = _split_prefixes(out_dir)
     tmp = tempfile.mkdtemp(prefix=tmp_prefix, dir=parent)
@@ -424,10 +441,10 @@ def split_dump(sql_path, out_dir, cap_bytes: int = SPLIT_CAP_BYTES) -> dict:
         swapped = True
         _fsync_dir(parent)
         if old is not None:
-            shutil.rmtree(old, ignore_errors=True)
+            _rmtree_split_dir(old, ignore_errors=True)
     finally:
         if not swapped:
-            shutil.rmtree(tmp, ignore_errors=True)
+            _rmtree_split_dir(tmp, ignore_errors=True)
     return {"parts": len(entries), "bytes": total, "sha256": manifest["sha256"], "largest_part": largest}
 
 
