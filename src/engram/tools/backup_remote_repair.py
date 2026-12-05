@@ -37,7 +37,7 @@ network.  Refuses (non-zero exit, one line on stderr, nothing changed) in this o
 
   1. HEAD is not on a branch whose upstream is a remote-tracking ref -> exit 1.
   2. another process holds ``db-backup/.pending/drainer.lock`` (an active snapshot drain) -> exit 7.
-  3. behind the upstream, or the upstream is not an ancestor of the branch -> exit 3 (use --repair first);
+  3. the upstream is not an ancestor of the branch (the same condition as behind > 0) -> exit 3 (use --repair first);
      ahead 0 -> "nothing to squash", exit 0.
   4. no blob larger than ``--max-blob-bytes`` in the unpushed commits -> exit 6.  The gate is the fact, never
      ``backup-push-status.json`` (a slow seat's push times out and records ``error``, never ``rejected-size``);
@@ -449,10 +449,11 @@ def cmd_squash(home, max_blob_bytes, dry_run) -> int:
         if ab is None:
             return _fail("could not compute ahead/behind", EXIT_ERROR)
         ahead, behind = ab
-        if behind:
-            return _fail(f"behind {behind}: use --repair first", EXIT_NON_TWIN)
+        # One condition, not two: "the upstream is an ancestor of OLD" holds exactly when nothing is behind (an
+        # upstream with no shared history, or one that moved on, counts its own commits as behind).
         if _git(home, "merge-base", "--is-ancestor", up, old).returncode != 0:
-            return _fail(f"the upstream is not an ancestor of {branch}: use --repair first", EXIT_NON_TWIN)
+            return _fail(f"the upstream is not an ancestor of {branch} (behind {behind}): use --repair first",
+                         EXIT_NON_TWIN)
         if ahead == 0:
             print("nothing to squash: " + _fmt_ab(ab))
             return 0
@@ -528,8 +529,8 @@ def cmd_squash(home, max_blob_bytes, dry_run) -> int:
         print(f"squashed {ahead} commits into {new}")
         print(f"kept the old tip at {kept} ({old})")
         print(f"the next push sends a pack of {size if size is not None else 'unknown'} bytes")
-        print("the worker's push has a 15 s timeout; a first push this large may time out and be recorded as "
-              f"'error'. Push once by hand: git -C {home} push origin HEAD")
+        print("the worker's push has a 15 s timeout; if the next push is recorded as 'error' (timed out), "
+              f"push once by hand: git -C {home} push origin HEAD")
         return 0
     finally:
         if fd is not None:

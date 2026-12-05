@@ -9,7 +9,7 @@ Real tmp repos and a bare tmp remote; no git mocks.  Cells (the numbers follow t
   1   happy path (status file `error`, i.e. a timed-out push): HEAD^ == upstream, tree kept, kept ref, push works
   2   no oversize blob in @{u}..HEAD -> exit 6 whatever the status file says; the happy path with the file absent
   3   drainer lock held by another process -> exit 7, nothing changed
-  4   behind 1 -> exit 3; ahead 0 -> exit 0 "nothing to squash"
+  4   behind 1 / no shared history -> exit 3 (upstream not an ancestor); ahead 0 -> exit 0 "nothing to squash"
   5   a staged change survives untouched
   6   oversize blob in HEAD's own tree -> exit 4 naming the path
   7   --dry-run prints the plan, changes nothing
@@ -213,7 +213,7 @@ def test_4_behind_exits_3_and_ahead_zero_says_nothing_to_squash(tmp_path):
     before = snapshot(h)
     r = squash(h)
     assert r.returncode == 3, r.stdout + r.stderr
-    assert "behind 1: use --repair first" in r.stderr
+    assert "not an ancestor" in r.stderr and "(behind 1): use --repair first" in r.stderr
     assert snapshot(h) == before and not kept_refs(h)
 
     h2, _, _ = make_seat(tmp_path / "y", local_commits=False) if (tmp_path / "y").mkdir() is None else (None,) * 3
@@ -241,7 +241,7 @@ def test_4_an_upstream_with_no_shared_history_exits_3_and_changes_nothing(tmp_pa
     before = snapshot(h)
     r = squash(h)
     assert r.returncode == 3, r.stdout + r.stderr
-    assert "use --repair first" in r.stderr
+    assert "not an ancestor" in r.stderr and "use --repair first" in r.stderr
     assert snapshot(h) == before and not kept_refs(h)
 
 
