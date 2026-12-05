@@ -1005,17 +1005,26 @@ def _resolve_dump(home: Path, dump, from_git: bool) -> tuple:
         st = os.stat(p)
         return p.read_bytes(), {"kind": "path", "path": str(p), "mtime": _iso(st.st_mtime)}
     if from_git:
+        # Either layout (#5017): the split directory knowledge.sql.d/ (joined and checked part by part) or the old
+        # single knowledge.sql; the report says which.
         try:
-            show = subprocess.run(["git", "-C", str(home), "show", "HEAD:knowledge.sql"],
-                                  capture_output=True, timeout=300)
+            data = engram_backup.read_committed_dump("HEAD", repo_dir=str(home))
             rev = subprocess.run(["git", "-C", str(home), "rev-parse", "HEAD"],
                                  capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise DrillRefused(f"git could not be run to read HEAD:knowledge.sql ({exc})") from exc
-        if show.returncode != 0 or rev.returncode != 0:
-            raise DrillRefused(
-                f"{home}: git show HEAD:knowledge.sql failed: {show.stderr.decode('utf-8', 'replace').strip()[:300]}")
-        return show.stdout, {"kind": "git", "commit": rev.stdout.strip(), "path": "HEAD:knowledge.sql"}
+            split = bool(_git_out(home, "ls-tree", "--name-only", "HEAD", "--",
+                                  f"{engram_backup.SPLIT_DIR_NAME}/{engram_backup.SPLIT_MANIFEST_NAME}"))
+        except engram_backup.DumpJoinError as exc:
+            raise DrillRefused(f"{home}: the split dump at HEAD:{engram_backup.SPLIT_DIR_NAME} cannot be joined: "
+                               f"{exc}") from exc
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            raise DrillRefused(f"{home}: git could not read the dump at HEAD ({exc})") from exc
+        if rev.returncode != 0:
+            raise DrillRefused(f"{home}: git rev-parse HEAD failed: {rev.stderr.strip()[:300]}")
+        if data is None:
+            raise DrillRefused(f"{home}: HEAD has neither knowledge.sql nor {engram_backup.SPLIT_DIR_NAME}/ "
+                               "(use a working-tree dump or --dump PATH)")
+        where = f"HEAD:{engram_backup.SPLIT_DIR_NAME}" if split else "HEAD:knowledge.sql"
+        return data, {"kind": "git", "commit": rev.stdout.strip(), "path": where}
     p = home / "knowledge.sql"
     if not p.is_file():
         raise DrillRefused(f"{p}: no knowledge.sql in the home (use --from-git or --dump PATH)")
@@ -1038,9 +1047,11 @@ def _git_out(home: Path, *args) -> str:
 
 
 def _commit_window(home: Path, from_head: bool):
-    """(this commit time, previous commit time or None) of knowledge.sql in the home's repo, or None when there is
-    no git, no repo, or knowledge.sql has no commit. `git log -2` lists this commit and the one before it."""
-    args = ["log", "-2", "--format=%cI"] + (["HEAD"] if from_head else []) + ["--", "knowledge.sql"]
+    """(this commit time, previous commit time or None) of the dump in the home's repo, or None when there is
+    no git, no repo, or the dump has no commit. `git log -2` lists this commit and the one before it. The dump is
+    knowledge.sql (old layout) or knowledge.sql.d (split layout, #5017); a commit touching both lists once."""
+    args = (["log", "-2", "--format=%cI"] + (["HEAD"] if from_head else [])
+            + ["--", "knowledge.sql", engram_backup.SPLIT_DIR_NAME])
     lines = [ln for ln in _git_out(home, *args).splitlines() if ln.strip()]
     this = _parse_time(lines[0]) if lines else None
     if this is None:
@@ -1048,13 +1059,25 @@ def _commit_window(home: Path, from_head: bool):
     return this, (_parse_time(lines[1]) if len(lines) > 1 else None)
 
 
+def _matches_head(home: Path, dump_bytes: bytes) -> bool:
+    """True when ``dump_bytes`` equal the dump committed at HEAD (either layout). Any failure to read it (no git,
+    no commit, a damaged part) is False: the caller then has no commit window, and the drill goes on."""
+    try:
+        committed = engram_backup.read_committed_dump("HEAD", repo_dir=str(home))
+    except Exception:  # noqa: BLE001 - a dump-time bound must never crash the drill
+        return False
+    return committed is not None and committed == dump_bytes
+
+
 def _dump_time(home: Path, dump_bytes: bytes, source: dict) -> DumpTime:
     """When the dump being restored was taken. In this order:
       marker         a comment line `-- engram-dumped-at: <ISO time>` in the dump's first lines, written by
                      engram_backup.dump_stripped: exact. PREFERRED.
       commit-window  an older dump with no marker: the true time lies between the previous commit of
-                     knowledge.sql and this one (`git log -2 --format=%cI -- knowledge.sql` in the home's repo; for a
-                     working-tree file only when it is tracked and unmodified). NO slack window. With no previous
+                     dump and this one (`git log -2 --format=%cI -- knowledge.sql knowledge.sql.d` in the home's repo; for
+                     a working-tree file only when its bytes equal the dump committed at HEAD, in either layout: the
+                     split layout gitignores the local file, so git status cannot say; a HEAD that cannot be read
+                     means no window). NO slack window. With no previous
                      commit the earlier bound is UNKNOWN (None), never invented.
       mtime-fallback the file's mtime, for a dump with no marker and no repo (a --dump file, a home without
                      git). The WEAKEST source: it treats the whole file time as the dump time."""
@@ -1066,7 +1089,7 @@ def _dump_time(home: Path, dump_bytes: bytes, source: dict) -> DumpTime:
     window = None
     if source["kind"] == "git":
         window = _commit_window(home, True)
-    elif source["kind"] == "working-tree" and not _git_out(home, "status", "--porcelain", "--", "knowledge.sql"):
+    elif source["kind"] == "working-tree" and _matches_head(home, dump_bytes):
         window = _commit_window(home, False)
     if window:
         this, prev = window

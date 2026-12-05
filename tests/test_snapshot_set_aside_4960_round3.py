@@ -29,7 +29,7 @@ from test_snapshot_set_aside_4960 import (  # noqa: F401  (rig and store are fix
     _rewrite_head_as_sleep, _set_aside_once, _write_home_queue, _write_queue, rig, store, w,
 )
 from test_snapshot_set_aside_4960_round2 import (  # noqa: F401
-    CLEARED, _Crash, _failing_head_then, _intent, _probe_sql_and_sha, _quiet, _restart, _two_jobs,
+    CLEARED, _Crash, _dump_at_head, _failing_head_then, _intent, _probe_sql_and_sha, _quiet, _restart, _two_jobs,
 )
 
 
@@ -246,8 +246,8 @@ def test_c47_when_git_cannot_answer_for_an_open_intent_nothing_commits(store, mo
             wk._drain_pending()
     except Exception:  # noqa: BLE001 - whether a hold raises or returns is not this cell's question
         pass
-    assert _git(d, "show", "HEAD:knowledge.sql") == probe_sql, "the head committed over the probe"
-    assert _git(d, "rev-list", f"{probe_sha}..HEAD", "--", "knowledge.sql").strip() == ""
+    assert _dump_at_head(d) == probe_sql, "the head committed over the probe"
+    assert _git(d, "rev-list", f"{probe_sha}..HEAD", "--", "knowledge.sql", "knowledge.sql.d").strip() == ""
     assert (head["turn"], head["seq"]) in [(j["turn"], j["seq"]) for j in wk._pending_jobs()], "held, not lost"
     assert wk._set_aside_entries() == [], "no guess either way"
     # control: once git answers, the head is set aside and still nothing rewinds
@@ -255,7 +255,7 @@ def test_c47_when_git_cannot_answer_for_an_open_intent_nothing_commits(store, mo
     with _quiet():
         wk._drain_pending()
     assert (head["turn"], head["seq"]) in [(e["turn"], e["seq"]) for e in wk._set_aside_entries()]
-    assert _git(d, "show", "HEAD:knowledge.sql") == probe_sql
+    assert _dump_at_head(d) == probe_sql
 
 
 def test_c48_a_stale_trailer_below_base_does_not_set_the_current_head_aside(store, monkeypatch):

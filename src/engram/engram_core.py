@@ -3186,8 +3186,13 @@ _BACKUP_PUSH_FLARE_AGE_SECS = 24 * 3600
 def _classify_push(returncode: int, stderr: str, has_remote: bool) -> str:
     """-> "ok" | "refused" | "rejected-size" | "error" | "no-remote" for one push attempt.
 
-    rejected-size = the host refused an oversize blob (GH001); only a history
-    edit fixes it, which is never automatic.
+    rejected-size = the host refused an oversize blob (GH001). It has two causes
+    that this classifier cannot tell apart (the push text names the blob, not
+    its age): (a) one oversize blob already in unpushed history, which only a
+    history edit fixes, never automatic; (b) a live file over the limit in the
+    current tree, which the split dump layout (knowledge.sql.d, #5017) fixes,
+    because no single part exceeds the cap. Look at the tree before editing
+    history.
 
     refused = the remote turned the push away because histories diverged
     (non-fast-forward / [rejected] / fetch first). no-remote = nothing to push
@@ -11098,13 +11103,27 @@ def _commit_snapshot_sync(
     if _dump_stats is not None and _dump_error is None:
         import engram_backup as _eb
         _eb.keep_committed_dump_if_unchanged(_git, sql_dump_path)
+        # 2e. Git tracks the dump as statement-aligned parts (#5017); the local knowledge.sql stays one file. A split
+        #     failure is a dump failure: loud (stderr + sql_dump_error), and nothing of the dump is staged below, so
+        #     the old parts stay exactly as they were.
+        try:
+            import engram_snapshot_worker as _sw0
+            _sw0.split_knowledge_dump(sql_dump_path, DATA_DIR / "knowledge.sql.d")
+        except Exception as e:
+            import sys as _sys
+            print(f"[engram backup] CRITICAL: knowledge.sql split FAILED: {type(e).__name__}: {e}", file=_sys.stderr)
+            _dump_error = f"{type(e).__name__}: {e}"
+            _dump_fields["sql_dump_error"] = _dump_error
 
     # 3. Stage explicit files only (never `git add .` — would pull in backups,
     #    daemon sockets, etc.)
     files_to_stage = []
-    for fname in ("graph_snapshot.md", "knowledge.sql", "session_log.md", "config.json", "warm-briefing.md"):
+    for fname in ("graph_snapshot.md", "session_log.md", "config.json", "warm-briefing.md"):
         if (DATA_DIR / fname).exists():
             files_to_stage.append(fname)
+    # The dump is staged as its parts (stage_split_dump, below), never as the single knowledge.sql (#5017). Only
+    # when this run's dump AND split both succeeded: after a failure the old parts stay as committed.
+    _split_ready = _dump_stats is not None and _dump_error is None and (DATA_DIR / "knowledge.sql.d").is_dir()
     # Stage diary directory contents (identity-critical, added 2026-04-14)
     diary_dir = DATA_DIR / "diary"
     if diary_dir.is_dir():
@@ -11114,7 +11133,7 @@ def _commit_snapshot_sync(
 
     # Dead branch under normal operation — step above always writes graph_snapshot.md.
     # Can only fire if snapshot generation itself failed (class-5 signal).
-    if not files_to_stage:
+    if not files_to_stage and not _split_ready:
         return {"git_committed": False, "reason": "no tracked files exist", **_dump_fields}
 
     # Filter out gitignored paths before staging (#731).
@@ -11122,28 +11141,41 @@ def _commit_snapshot_sync(
     # Returncode: 0 = at least one ignored (stdout lists them), 1 = none ignored, >1 = error.
     # On error, keep all files (best-effort — don't let the guard itself break the backup).
     skipped_ignored: list[str] = []
-    ci_result = _git("check-ignore", "--", *files_to_stage)
-    if ci_result.returncode == 0:
+    # The split dump directory is checked like any other candidate (#5017): an ignored one is skipped, not staged.
+    _ci_paths = files_to_stage + (["knowledge.sql.d"] if _split_ready else [])
+    ci_result = _git("check-ignore", "--", *_ci_paths) if _ci_paths else None
+    if ci_result is not None and ci_result.returncode == 0:
         # At least one path is ignored; subtract the listed ones.
         ignored_set = {p.strip() for p in ci_result.stdout.splitlines() if p.strip()}
-        skipped_ignored = [p for p in files_to_stage if p in ignored_set]
+        skipped_ignored = [p for p in _ci_paths if p in ignored_set]
         files_to_stage = [p for p in files_to_stage if p not in ignored_set]
+        if "knowledge.sql.d" in ignored_set:
+            _split_ready = False
     # returncode == 1 → none ignored, keep all; returncode > 1 → git error, keep all (best-effort)
 
     if skipped_ignored:
         _dump_fields["skipped_ignored"] = skipped_ignored
 
-    if not files_to_stage:
+    if not files_to_stage and not _split_ready:
         # All candidate files were filtered out by check-ignore, not absent from disk.
         return {"git_committed": False, "reason": "all stageable files are gitignored", **_dump_fields}
 
-    add_result = _git("add", "--", *files_to_stage)
-    if add_result.returncode != 0:
-        return {
-            "git_committed": False,
-            "reason": f"git add failed: {add_result.stderr.strip()}",
-            **_dump_fields,
-        }
+    if _split_ready:
+        # One `git add -A` for the files and the split dump's parts (#5017), plus the one-time untracking of the
+        # single knowledge.sql; the same helper the snapshot worker uses.
+        import engram_snapshot_worker as _sw
+        _staged = _sw.stage_split_dump(_git, DATA_DIR, files_to_stage)
+        if not _staged["ok"]:
+            return {"git_committed": False, "reason": _staged["reason"], **_dump_fields}
+        files_to_stage = files_to_stage + ["knowledge.sql.d"]
+    else:
+        add_result = _git("add", "--", *files_to_stage)
+        if add_result.returncode != 0:
+            return {
+                "git_committed": False,
+                "reason": f"git add failed: {add_result.stderr.strip()}",
+                **_dump_fields,
+            }
 
     # 4. Check if there's actually anything to commit (skip empty commits)
     status_result = _git("status", "--porcelain")

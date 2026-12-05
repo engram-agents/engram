@@ -1084,8 +1084,10 @@ _RECORD_SEP = "\x1f"
 
 def knowledge_commits(repo_dir: str | Path) -> list[tuple[str, str]]:
     """``[(sha, committer_iso), ...]`` for every commit touching
-    ``knowledge.sql`` in ``repo_dir``, oldest first. Committer time
-    (``%cI``), not author time (design doc section 5)."""
+    ``knowledge.sql`` (old layout) or ``knowledge.sql.d`` (split layout,
+    #5017) in ``repo_dir``, oldest first; a commit touching both (the
+    transition) is listed once. Committer time (``%cI``), not author time
+    (design doc section 5)."""
     result = subprocess.run(
         [
             "git",
@@ -1094,6 +1096,7 @@ def knowledge_commits(repo_dir: str | Path) -> list[tuple[str, str]]:
             "--reverse",
             "--",
             "knowledge.sql",
+            "knowledge.sql.d",
         ],
         check=True,
         capture_output=True,
@@ -1136,6 +1139,7 @@ def _first_knowledge_commit_after(
             f"{anchor}..HEAD",
             "--",
             "knowledge.sql",
+            "knowledge.sql.d",
         ],
         check=True,
         capture_output=True,
@@ -2535,9 +2539,10 @@ def replay_commit(
     measurements.MEASUREMENTS``), honoring each def's declared ``replay``
     behaviour (see that field's own docstring for the three values).
 
-    Mechanism: ``git show <commit_sha>:knowledge.sql`` (a ``subprocess.run``
-    ARGUMENT LIST -- never ``shell=True``, never a piped string) reads the
-    dump's text straight from git's object store, without ever checking out
+    Mechanism: ``engram_backup.read_committed_dump(<commit_sha>)`` (git
+    ARGUMENT LISTS -- never ``shell=True``, never a piped string) reads the
+    dump's bytes, from the split directory or the old single file, straight
+    from git's object store, without ever checking out
     a working tree or touching the live ``~/.engram/knowledge.db`` (under ``$ENGRAM_HOME``) (design
     doc §4: "it never opens the live knowledge.db, never writes a temp DB,
     never touches the WAL"); ``sqlite3.connect(':memory:')`` +
@@ -2581,22 +2586,22 @@ def replay_commit(
     translated; an error inside a measurement's own SQL still propagates."""
     registry = registry if registry is not None else health_measurements.MEASUREMENTS
 
+    # Either layout (#5017): the split directory joined and checked, or the old single file.
+    import engram_backup  # lazy: only the replay needs it
+
     try:
-        result = subprocess.run(
-            ["git", "show", f"{commit_sha}:knowledge.sql"],
-            check=True,
-            capture_output=True,
-            text=True,
-            cwd=str(repo_dir),
-        )
-    except subprocess.CalledProcessError as e:
+        dump = engram_backup.read_committed_dump(commit_sha, repo_dir=str(repo_dir))
+        if dump is None:
+            raise FileNotFoundError(f"{commit_sha} holds neither knowledge.sql nor knowledge.sql.d")
+        dump_text = dump.decode("utf-8")
+    except (RuntimeError, ValueError, OSError, UnicodeDecodeError) as e:
         raise UnrestorableCommit(commit_sha, e) from e
 
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     try:
         try:
-            conn.executescript(result.stdout)
+            conn.executescript(dump_text)
         except sqlite3.Error as e:
             raise UnrestorableCommit(commit_sha, e) from e
 

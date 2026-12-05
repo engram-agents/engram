@@ -70,11 +70,12 @@ except ImportError:  # pragma: no cover
 _PENDING_SUBPATH = ("db-backup", ".pending")
 
 # Explicit commit set (never `git add .`). knowledge.db (binary) is gitignored;
-# knowledge.sql is the linear-diff-friendly text equivalent. This set moves here
+# the text dump is the linear-diff-friendly equivalent. This set moves here
 # from engram_core._commit_snapshot when the sync git step is gutted (increment 2).
+# The dump itself is NOT in this list (#5017): git tracks it as the statement-aligned parts under
+# knowledge.sql.d/, staged by stage_split_dump (deletions included); the local knowledge.sql is gitignored.
 _COMMIT_FILES = (
     "graph_snapshot.md",
-    "knowledge.sql",
     "session_log.md",
     "config.json",
     "warm-briefing.md",
@@ -112,6 +113,7 @@ _MIN_WAIT_SECS = 1.0
 # holder exits, however it exits, so a killed process never blocks the next one.
 _QUEUE_LOCK_NAME = "queue.lock"
 _DRAINER_LOCK_NAME = "drainer.lock"
+_SPLIT_LOCK_NAME = "split.lock"
 _LAST_SEQ_NAME = "last-seq"
 # Startup reclaim skips a snapshot file younger than this: another process may have captured it
 # and not yet enqueued it (capture to enqueue takes seconds; the daily git gc between them can
@@ -242,6 +244,22 @@ def _queue_locked():
             yield
         finally:
             os.close(fd)  # closing the descriptor releases the flock
+
+
+def split_knowledge_dump(sql_path, out_dir) -> dict:
+    """``engram_backup.split_dump(sql_path, out_dir)`` under an exclusive flock on .pending/split.lock (#5017), for
+    both commit paths. The split swaps its output directory in by rename; two splits of the SAME directory at once
+    (two processes on one data dir, or a duplicate job) can fail one of them with ENOTEMPTY, so they take turns.
+    Any error, DumpSplitError included, propagates: it is never swallowed here. A killed holder is harmless (the
+    kernel drops its flock)."""
+    import engram_backup  # lazy, like the other worker imports
+    fd = _open_lock_fd(_SPLIT_LOCK_NAME)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        return engram_backup.split_dump(str(sql_path), str(out_dir))
+    finally:
+        os.close(fd)  # closing the descriptor releases the flock
 
 
 @contextlib.contextmanager
@@ -565,6 +583,53 @@ def compute_snapshot_lag() -> dict:
     return lag
 
 
+
+def stage_split_dump(git, data_dir, files=()) -> dict:
+    """Stage ``files`` and the split dump for a commit (#5017) in ONE ``git add -A -- <files> [.gitignore]
+    knowledge.sql.d`` (one index lock, not several: two processes racing on the same job collide less), so a part
+    that no longer exists leaves the tree. Before it, the data dir's ``.gitignore`` gets the line ``/knowledge.sql``
+    (appended when missing; staged in the same add); after it, when the single ``knowledge.sql`` is still tracked,
+    ``git rm --cached`` it in the same commit. Idempotent: once the directory is current, the line is there and the
+    file is untracked, nothing more is staged. Returns ``{"ok": True}`` or ``{"ok": False, "reason": "git add
+    failed: ..."}``; it never raises on a git failure, and a failure is the caller's to report (a job stays
+    pending). With no directory (the dump was not split) it stages ``files`` plainly and touches nothing else, in
+    particular it never untracks the old file: the old backup stays the only one."""
+    import engram_regular_io  # lazy, like the other worker imports
+    data_dir = Path(data_dir)
+    files = list(files)
+    if not (data_dir / "knowledge.sql.d").is_dir():
+        if files:
+            add = git("add", "--", *files)
+            if add.returncode != 0:
+                return {"ok": False, "reason": f"git add failed: {add.stderr.strip()}"}
+        return {"ok": True}
+
+    gi = data_dir / ".gitignore"
+    gi_changed = False
+    try:
+        text = engram_regular_io.read_regular_text(str(gi), encoding="utf-8") if os.path.lexists(gi) else ""
+        if "/knowledge.sql" not in [ln.strip() for ln in text.splitlines()]:
+            if text and not text.endswith("\n"):
+                text += "\n"
+            engram_regular_io.write_regular_bytes_synced(str(gi), (text + "/knowledge.sql\n").encode("utf-8"))
+            gi_changed = True
+    except OSError as e:
+        return {"ok": False, "reason": f"git add failed: could not write {gi.name}: {e}"}
+
+    add = git("add", "-A", "--", *files, *([".gitignore"] if gi_changed else []), "knowledge.sql.d")
+    if add.returncode != 0:
+        return {"ok": False, "reason": f"git add failed: {add.stderr.strip()}"}
+
+    tracked = git("ls-files", "--error-unmatch", "--", "knowledge.sql")
+    if tracked.returncode == 0:
+        rm = git("rm", "--cached", "-q", "--", "knowledge.sql")
+        if rm.returncode != 0:
+            return {"ok": False, "reason": f"git add failed: git rm --cached knowledge.sql: {rm.stderr.strip()}"}
+    elif tracked.returncode != 1:
+        return {"ok": False, "reason": f"git add failed: git ls-files knowledge.sql: {tracked.stderr.strip()}"}
+    return {"ok": True}
+
+
 # ── Git commit of one snapshot's derived files (moved async from _commit_snapshot) ──
 def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] = None) -> dict:
     """Stage the explicit file set, commit, and push (best-effort). Mirrors the
@@ -581,26 +646,34 @@ def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] 
     data_dir = engram_core.DATA_DIR
 
     files = [f for f in _COMMIT_FILES if (data_dir / f).exists()]
+    has_split = (data_dir / "knowledge.sql.d").is_dir()
     diary = data_dir / "diary"
     if diary.is_dir():
         for f in diary.iterdir():
             if f.is_file() and f.name != ".key" and "__pycache__" not in str(f):
                 files.append(f"diary/{f.name}")
-    if not files:
+    if not files and not has_split:
         return {"git_committed": False, "reason": "no tracked files exist"}
 
     # Filter gitignored paths (#731). rc 0 → some ignored (listed on stdout);
     # rc 1 → none; rc >1 → git error, keep all (best-effort).
-    ci = git("check-ignore", "--", *files)
-    if ci.returncode == 0:
-        ignored = {p.strip() for p in ci.stdout.splitlines() if p.strip()}
-        files = [p for p in files if p not in ignored]
-    if not files:
+    # The split dump directory is checked like any other candidate (#5017): an ignored one is skipped, not staged.
+    cands = files + (["knowledge.sql.d"] if has_split else [])
+    if cands:
+        ci = git("check-ignore", "--", *cands)
+        if ci.returncode == 0:
+            ignored = {p.strip() for p in ci.stdout.splitlines() if p.strip()}
+            files = [p for p in files if p not in ignored]
+            if "knowledge.sql.d" in ignored:
+                has_split = False
+    if not files and not has_split:
         return {"git_committed": False, "reason": "all stageable files are gitignored"}
 
-    add = git("add", "--", *files)
-    if add.returncode != 0:
-        return {"git_committed": False, "reason": f"git add failed: {add.stderr.strip()}"}
+    # Stage the files and, when there is one, the split dump (#5017): its parts with removals, and the one-time
+    # untracking of the single file. One `git add` either way.
+    staged = stage_split_dump(git, data_dir, files)
+    if not staged["ok"]:
+        return {"git_committed": False, "reason": staged["reason"]}
 
     status = git("status", "--porcelain")
     if status.returncode == 0 and not status.stdout.strip():
@@ -624,7 +697,7 @@ def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] 
     result = {
         "git_committed": True,
         "commit_sha": sha.stdout.strip() if sha.returncode == 0 else "unknown",
-        "files_committed": files,
+        "files_committed": files + (["knowledge.sql.d"] if has_split else []),
     }
     # Wires up the upstream tracking ref on the first successful push if it's
     # missing, so `git status -sb` can report backlog instead of staying silent (#2046).
@@ -679,6 +752,9 @@ def _regenerate_derived_files(snapshot_path: Path, captured_at: Optional[str] = 
                                 dumped_at=captured_at)
     # A dump that differs from the committed one by the marker alone is unchanged: keep the old file.
     engram_backup.keep_committed_dump_if_unchanged(engram_core._git, engram_core.DATA_DIR / "knowledge.sql")
+    # Git tracks the dump as parts (#5017). A DumpSplitError is NOT caught here: it fails the job exactly as a dump
+    # failure does (the job stays pending, the reason is logged and reported), and the old parts stay as they were.
+    split_knowledge_dump(engram_core.DATA_DIR / "knowledge.sql", engram_core.DATA_DIR / "knowledge.sql.d")
     # graph_snapshot.md from the captured binary (read-only)
     # immutable=1: the captured snapshot never changes, so tell SQLite to skip all
     # locking and WAL/-shm handling — otherwise a WAL-header'd snapshot leaves -wal/

@@ -89,20 +89,60 @@ def dump_matches_committed(new_path, old) -> bool:
         return False
 
 
+_KEEP_CHUNK = 1024 * 1024
+
+
+def _same_dump_without_marker(new_path, committed: bytes) -> bool:
+    """True when the file at ``new_path`` equals ``committed`` EXCLUDING the marker line on either side. Streams the
+    file in chunks and compares against a ``memoryview`` of ``committed``: no second copy of the dump is built, and
+    the dump is never read into one ``str`` (#5017 memory contract)."""
+    marker = DUMP_MARKER_PREFIX.encode("ascii")
+    view = memoryview(committed)
+    if committed.startswith(marker):
+        nl = committed.find(b"\n")
+        view = view[len(committed) if nl < 0 else nl + 1:]
+    pos = 0
+    with open(new_path, "rb") as f:
+        chunk = f.readline()
+        if chunk.startswith(marker):
+            chunk = f.read(_KEEP_CHUNK)
+        while chunk:
+            if view[pos:pos + len(chunk)] != chunk:
+                return False
+            pos += len(chunk)
+            chunk = f.read(_KEEP_CHUNK)
+    return pos == len(view)
+
+
 def keep_committed_dump_if_unchanged(git, sql_path, name: str = "knowledge.sql") -> bool:
-    """The one skip-unchanged step both commit paths use. ``git`` runs git in the repo that tracks ``name`` (the
-    caller's own runner, text mode). When the fresh dump at ``sql_path`` differs from ``HEAD:name`` by the marker
-    line only, restore the committed file with ``git checkout HEAD -- name`` (exact bytes, old marker) and return
-    True; the caller's ``git status`` then shows nothing to commit for it. In every other case, including any git
-    failure or a committed file git cannot decode, return False and leave the fresh dump in place. Never raises:
-    "unchanged" is an optimisation, a failed check must fall back to committing."""
+    """The one skip-unchanged step both commit paths use. When the fresh dump at ``sql_path`` differs from the dump
+    committed at HEAD by the marker line only, rewrite the local file with the committed bytes (old marker, exact
+    bytes) and return True; the split of that file is deterministic, so the parts then equal HEAD's and the
+    caller's ``git status`` shows nothing to commit. The committed dump is read with ``read_committed_dump`` in
+    whichever layout HEAD has (the split directory or the old single file), in the repo that holds ``sql_path``.
+    In every other case, including any git failure or a damaged committed dump, return False and leave the fresh
+    dump in place. Never raises: "unchanged" is an optimisation, a failed check must fall back to committing.
+
+    ``git`` and ``name`` are kept for the callers' sake (both pass the runner of their own repo); the repo is the
+    directory of ``sql_path``."""
     try:
-        shown = git("show", f"HEAD:{name}")
-        if shown.returncode != 0 or not isinstance(shown.stdout, str):
+        repo_dir = os.path.dirname(os.path.abspath(str(sql_path)))
+        committed = read_committed_dump("HEAD", repo_dir=repo_dir)
+        if committed is None or not _same_dump_without_marker(sql_path, committed):
             return False
-        if not dump_matches_committed(sql_path, shown.stdout.encode("utf-8")):
-            return False
-        return git("checkout", "HEAD", "--", name).returncode == 0
+        mode = stat.S_IMODE(os.stat(sql_path).st_mode)
+        tmp = f"{sql_path}.keep.{os.getpid()}.tmp"
+        try:
+            write_regular_bytes_synced(tmp, committed)
+            os.chmod(tmp, mode)
+            os.replace(tmp, sql_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return True
     except Exception:  # noqa: BLE001 - see the docstring
         return False
 
