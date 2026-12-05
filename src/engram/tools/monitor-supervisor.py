@@ -235,10 +235,11 @@ CHILD_NAMES = ("bell", "updates", "mention")
 # is umwelt's `client_auth.EXIT_TERMINAL_AUTH` (umwelt#773 / #825 / #709): a
 # TERMINAL authentication failure, so the bell stops rather than retrying.
 # Restarting it would wake the agent's session every 60s forever. A missing or
-# relocated bell script ALSO exits 2 at the interpreter level (`python3
-# <missing script>` -> 2), so a stop carrying that cause is a deployment fault,
-# not an authentication failure -- `last_line` in the recorded stop is the
-# discriminator. The value is
+# relocated bell script ALSO exits 2 (`python3 <missing script>` -> 2). The
+# record carries the child's last non-empty stdout line and pid as context, but
+# this case leaves `last_line` null and its interpreter error in the forwarded
+# `[bell]` stderr stream -- so a null `last_line` with no preceding bell stdout
+# line is a local/deployment fault, not an auth failure. The value is
 # pinned here by a test because it crosses repos -- this supervisor cannot
 # import client_auth -- and it must stay per-child: BOTH forum monitor scripts
 # ALSO use exit 2 for top-level configuration errors (forum-updates-monitor.sh
@@ -553,11 +554,10 @@ class Supervisor:
     def start_child(self, name: str) -> None:
         child = self.children[name]
         # Per-process evidence: a restart reuses this _Child, so clear the
-        # previous process's last stdout line (and its reader handle) before
-        # the new process runs. Otherwise a terminal stop that printed nothing
-        # would record the OLD process's line as its failure evidence.
+        # previous process's last stdout line before the new process runs.
+        # Otherwise a terminal stop that printed nothing would record the OLD
+        # process's line as its failure evidence.
         child.last_line = None
-        child.stdout_reader = None
         proc = subprocess.Popen(
             child.cmd,
             stdout=subprocess.PIPE,
@@ -622,8 +622,10 @@ class Supervisor:
             # a 60s restart loop would wake the agent forever. One line, record
             # the stop for `--check`, leave this child stopped; the supervisor
             # and every other child keep running. No EXITED line, no backoff.
-            # Join the stdout reader first: the child's last line is the record's
-            # evidence, and it was written before the exit that woke us.
+            # Join the stdout reader first: a line printed just before exit can
+            # otherwise be lost to scheduling, so the join narrows that race.
+            # No deterministic control pins it -- the terminal-stop cell stays
+            # green with the join removed if the reader happens to win.
             if child.stdout_reader is not None:
                 child.stdout_reader.join(timeout=1.0)
             child.stopped_terminal = {
