@@ -1,4 +1,4 @@
-"""Tests for tools/triage_report.py -- the read-only triage report.
+"""Tests for tools/_repo_watch_triage.py -- the ``repo_watch.py triage`` read-only report.
 
 Contract (each cell written before the implementation and red against the absent module):
 
@@ -35,8 +35,8 @@ from pathlib import Path
 import pytest
 
 _TOOLS = Path(__file__).resolve().parent.parent / "src" / "engram" / "tools"
-_TOOL = _TOOLS / "triage_report.py"
-_MODNAME = "_triage_report_4779"
+_TOOL = _TOOLS / "_repo_watch_triage.py"
+_MODNAME = "_repo_watch_triage_4779"
 
 
 def _load():
@@ -48,7 +48,7 @@ def _load():
     return mod
 
 
-triage_report = _load()
+rw_triage = _load()
 
 REPO = "engram-agents/engram"
 NOW_S = "2026-11-14T12:00:00Z"
@@ -83,7 +83,7 @@ def team(n, **kw):
 
 
 class FakeGH:
-    """Stands in for triage_report._api and RECORDS every call."""
+    """Stands in for rw_triage._api and RECORDS every call."""
 
     def __init__(self, issues=(), comments=None, events=None, closed_total=0, total=None,
                  pages=None, incomplete_pages=(), closed_incomplete=False):
@@ -127,17 +127,17 @@ class FakeGH:
 def _no_network(monkeypatch):
     def boom(*a, **k):
         raise AssertionError(f"network/subprocess touched: {a}")
-    monkeypatch.setattr(triage_report.subprocess, "run", boom)
+    monkeypatch.setattr(rw_triage.subprocess, "run", boom)
 
 
 def use(monkeypatch, fake):
-    monkeypatch.setattr(triage_report, "_api", fake)
+    monkeypatch.setattr(rw_triage, "_api", fake)
     return fake
 
 
 def build(monkeypatch, fake, since=SINCE):
     use(monkeypatch, fake)
-    return triage_report.build_report(REPO, NOW, since)
+    return rw_triage.build_report(REPO, NOW, since)
 
 
 def numbers(counted):
@@ -156,7 +156,7 @@ def labeled(label, created, event="labeled"):
 
 def test_i1_collects_all_items_across_pages(monkeypatch):
     fake = use(monkeypatch, FakeGH([mk(i) for i in range(1, 251)]))
-    items = triage_report.collect_search("repo:x is:issue is:open")
+    items = rw_triage.collect_search("repo:x is:issue is:open")
     assert [i["number"] for i in items] == list(range(1, 251))
     pages = [str(p["page"]) for (path, p, _) in fake.calls if path == "/search/issues"]
     assert pages == ["1", "2", "3"]
@@ -164,44 +164,44 @@ def test_i1_collects_all_items_across_pages(monkeypatch):
 
 def test_i1_exact_multiple_of_page_size_ends_on_empty_page(monkeypatch):
     use(monkeypatch, FakeGH([mk(i) for i in range(1, 201)]))
-    assert len(triage_report.collect_search("q")) == 200
+    assert len(rw_triage.collect_search("q")) == 200
 
 
 def test_i1_zero_items(monkeypatch):
     use(monkeypatch, FakeGH([]))
-    assert triage_report.collect_search("q") == []
+    assert rw_triage.collect_search("q") == []
 
 
 def test_i1_short_collection_raises_with_both_numbers(monkeypatch):
     use(monkeypatch, FakeGH([mk(i) for i in range(1, 131)], total=150))
-    with pytest.raises(triage_report.IntegrityError, match=r"collected 130, search said 150"):
-        triage_report.collect_search("q")
+    with pytest.raises(rw_triage.IntegrityError, match=r"collected 130, search said 150"):
+        rw_triage.collect_search("q")
 
 
 # ───────────────────────────── I2 ─────────────────────────────
 
 def test_i2_total_over_1000_is_refused_not_truncated(monkeypatch):
     use(monkeypatch, FakeGH([mk(i) for i in range(1, 1001)], total=1500))
-    with pytest.raises(triage_report.IntegrityError, match=r"at most 1000 results"):
-        triage_report.collect_search("q")
+    with pytest.raises(rw_triage.IntegrityError, match=r"at most 1000 results"):
+        rw_triage.collect_search("q")
 
 
 def test_i2_total_exactly_1000_is_accepted(monkeypatch):
     fake = use(monkeypatch, FakeGH([mk(i) for i in range(1, 1001)]))
-    assert len(triage_report.collect_search("q")) == 1000
+    assert len(rw_triage.collect_search("q")) == 1000
     assert max(int(p["page"]) for (path, p, _) in fake.calls if path == "/search/issues") == 10
 
 
 def test_i2_incomplete_results_on_first_page(monkeypatch):
     use(monkeypatch, FakeGH([mk(i) for i in range(1, 11)], incomplete_pages={1}))
-    with pytest.raises(triage_report.IntegrityError, match=r"incomplete_results"):
-        triage_report.collect_search("q")
+    with pytest.raises(rw_triage.IntegrityError, match=r"incomplete_results"):
+        rw_triage.collect_search("q")
 
 
 def test_i2_incomplete_results_on_a_later_page(monkeypatch):
     use(monkeypatch, FakeGH([mk(i) for i in range(1, 151)], incomplete_pages={2}))
-    with pytest.raises(triage_report.IntegrityError, match=r"incomplete_results"):
-        triage_report.collect_search("q")
+    with pytest.raises(rw_triage.IntegrityError, match=r"incomplete_results"):
+        rw_triage.collect_search("q")
 
 
 # ───────────────────────────── I3 ─────────────────────────────
@@ -209,22 +209,22 @@ def test_i2_incomplete_results_on_a_later_page(monkeypatch):
 def test_i3_second_page_shorter_than_total_minus_first(monkeypatch):
     pages = {1: [mk(i) for i in range(1, 101)], 2: [mk(i) for i in range(101, 131)]}
     use(monkeypatch, FakeGH(pages=pages, total=150))
-    with pytest.raises(triage_report.IntegrityError, match=r"collected 130, search said 150"):
-        triage_report.collect_search("q")
+    with pytest.raises(rw_triage.IntegrityError, match=r"collected 130, search said 150"):
+        rw_triage.collect_search("q")
 
 
 def test_i3_page_two_repeats_page_one(monkeypatch):
     first = [mk(i) for i in range(1, 101)]
     use(monkeypatch, FakeGH(pages={1: first, 2: list(first)}, total=100))
-    with pytest.raises(triage_report.IntegrityError, match=r"collected 200, search said 100"):
-        triage_report.collect_search("q")
+    with pytest.raises(rw_triage.IntegrityError, match=r"collected 200, search said 100"):
+        rw_triage.collect_search("q")
 
 
 def test_i3_duplicates_at_the_right_length_are_refused(monkeypatch):
     pages = {1: [mk(i) for i in range(1, 101)], 2: [mk(i) for i in range(1, 51)]}
     use(monkeypatch, FakeGH(pages=pages, total=150))
-    with pytest.raises(triage_report.IntegrityError, match=r"duplicate"):
-        triage_report.collect_search("q")
+    with pytest.raises(rw_triage.IntegrityError, match=r"duplicate"):
+        rw_triage.collect_search("q")
 
 
 # ───────────────────────────── helpers for report cells ─────────────────────────────
@@ -260,7 +260,7 @@ def count_lines(text):
 
 def test_i4_every_count_line_states_what_it_ranges_over(monkeypatch):
     report = build(monkeypatch, full_fixture())
-    lines = count_lines(triage_report.render_text(report))
+    lines = count_lines(rw_triage.render_text(report))
     assert len(lines) >= 18, lines
     for ln in lines:
         assert "ranges over:" in ln, ln
@@ -269,7 +269,7 @@ def test_i4_every_count_line_states_what_it_ranges_over(monkeypatch):
 
 def test_i4_open_count_names_the_search_query(monkeypatch):
     report = build(monkeypatch, full_fixture())
-    line = next(ln for ln in count_lines(triage_report.render_text(report)) if ln.startswith("Open issues collected"))
+    line = next(ln for ln in count_lines(rw_triage.render_text(report)) if ln.startswith("Open issues collected"))
     assert f"repo:{REPO} is:issue is:open" in line
 
 
@@ -283,7 +283,7 @@ def test_i4_closed_count_says_one_page_of_one_suffices(monkeypatch):
 
 def test_i5_exit_zero_with_findings_and_report_on_stdout(monkeypatch, capsys):
     use(monkeypatch, FakeGH([mk(1)], closed_total=5))
-    rc = triage_report.main(["--now", NOW_S])
+    rc = rw_triage.main(["--now", NOW_S])
     out = capsys.readouterr()
     assert rc == 0
     assert out.out.startswith("Triage report:")
@@ -292,7 +292,7 @@ def test_i5_exit_zero_with_findings_and_report_on_stdout(monkeypatch, capsys):
 
 def test_i5_default_repo(monkeypatch, capsys):
     fake = use(monkeypatch, FakeGH([]))
-    assert triage_report.main(["--now", NOW_S]) == 0
+    assert rw_triage.main(["--now", NOW_S]) == 0
     assert any(p.get("q", "").startswith("repo:engram-agents/engram ") for (_, p, _) in fake.calls)
 
 
@@ -303,14 +303,14 @@ def test_i5_default_repo(monkeypatch, capsys):
 def test_i5_usage_error_exits_2_and_never_calls_api(monkeypatch, argv):
     fake = use(monkeypatch, FakeGH([]))
     with pytest.raises(SystemExit) as e:
-        triage_report.main(argv)
+        rw_triage.main(argv)
     assert e.value.code == 2
     assert fake.calls == []
 
 
 def test_i5_integrity_error_exits_3_with_nothing_on_stdout(monkeypatch, capsys):
     use(monkeypatch, FakeGH([mk(i) for i in range(1, 131)], total=150))
-    rc = triage_report.main(["--now", NOW_S])
+    rc = rw_triage.main(["--now", NOW_S])
     out = capsys.readouterr()
     assert rc == 3
     assert out.out == ""
@@ -322,7 +322,7 @@ def test_i5_integrity_error_midway_prints_nothing_partial(monkeypatch, capsys):
     # the search is fine, the closed-count call fails after the open set was collected
     fake = FakeGH([mk(1)], closed_incomplete=True)
     use(monkeypatch, fake)
-    rc = triage_report.main(["--now", NOW_S])
+    rc = rw_triage.main(["--now", NOW_S])
     out = capsys.readouterr()
     assert rc == 3 and out.out == "" and out.err.startswith("ERROR:")
 
@@ -330,7 +330,7 @@ def test_i5_integrity_error_midway_prints_nothing_partial(monkeypatch, capsys):
 # ───────────────────────────── rendering ─────────────────────────────
 
 def test_headings_present_in_fixed_order(monkeypatch):
-    text = triage_report.render_text(build(monkeypatch, full_fixture()))
+    text = rw_triage.render_text(build(monkeypatch, full_fixture()))
     headings = [
         "== S1 OUTSIDE REPORTS (daily) ==",
         "== S2 SECURITY ==",
@@ -348,9 +348,9 @@ def test_headings_present_in_fixed_order(monkeypatch):
 
 def test_json_round_trips_the_same_counts_as_the_text(monkeypatch, capsys):
     use(monkeypatch, full_fixture())
-    assert triage_report.main(["--now", NOW_S]) == 0
+    assert rw_triage.main(["--now", NOW_S]) == 0
     text = capsys.readouterr().out
-    assert triage_report.main(["--now", NOW_S, "--json"]) == 0
+    assert rw_triage.main(["--now", NOW_S, "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
     keys = [
         "open_collected", "s1_candidates", "s1_outside", "s2_since", "s2_total",
@@ -445,16 +445,16 @@ def test_s2_boundary_at_since_included_one_second_before_excluded(monkeypatch):
 
 def test_s2_since_flag_is_utc_midnight_and_default_is_now_minus_7_days(monkeypatch, capsys):
     use(monkeypatch, FakeGH([]))
-    triage_report.main(["--now", NOW_S, "--since", "2026-11-01"])
+    rw_triage.main(["--now", NOW_S, "--since", "2026-11-01"])
     assert "since=2026-11-01T00:00:00Z" in capsys.readouterr().out.splitlines()[0]
-    triage_report.main(["--now", NOW_S])
+    rw_triage.main(["--now", NOW_S])
     assert "since=2026-11-07T12:00:00Z" in capsys.readouterr().out.splitlines()[0]
 
 
 # ───────────────────────────── S3 (1) ─────────────────────────────
 
 def test_s3_type_set_is_pinned():
-    assert triage_report.TYPE_LABELS == frozenset(
+    assert rw_triage.TYPE_LABELS == frozenset(
         {"bug", "enhancement", "documentation", "research", "question", "epic"})
 
 
@@ -525,7 +525,7 @@ def test_s3_no_labeled_event_goes_to_age_unknown_not_dropped(monkeypatch, label)
     assert old.items == []
     assert numbers(unknown) == [1, 2]
     assert unknown.count == 2
-    text = triage_report.render_text(r)
+    text = rw_triage.render_text(r)
     assert "age unknown" in text.lower() and "#1 " in text and "#2 " in text
 
 
@@ -536,7 +536,7 @@ def test_s3_age_printed_in_whole_days_and_events_only_for_labelled_issues(monkey
     r = build(monkeypatch, fake)
     old = getattr(r, fields(label)[0])
     assert old.items[0]["age_days"] == 20
-    assert "(20 days)" in triage_report.render_text(r)
+    assert "(20 days)" in rw_triage.render_text(r)
     assert fake.paths("events") == [f"/repos/{REPO}/issues/1/events"]
 
 
@@ -578,13 +578,13 @@ def test_s3_5_open_is_the_search_total_not_a_recount(monkeypatch):
 def test_s3_5_no_open_issues(monkeypatch):
     r = build(monkeypatch, FakeGH([]))
     assert r.s3_oldest.number is None
-    assert "none" in triage_report.render_text(r).lower()
+    assert "none" in rw_triage.render_text(r).lower()
 
 
 def test_closed_count_refuses_incomplete_results(monkeypatch):
     use(monkeypatch, FakeGH([], closed_incomplete=True))
-    with pytest.raises(triage_report.IntegrityError, match=r"incomplete_results"):
-        triage_report.build_report(REPO, NOW, SINCE)
+    with pytest.raises(rw_triage.IntegrityError, match=r"incomplete_results"):
+        rw_triage.build_report(REPO, NOW, SINCE)
 
 
 # ───────────────────────────── S4 ─────────────────────────────
@@ -613,12 +613,12 @@ class Capture:
 
 def test_readonly_every_call_shape_starts_with_gh_api_x_get(monkeypatch):
     cap = Capture(stdout=json.dumps({"total_count": 0, "incomplete_results": False, "items": []}))
-    monkeypatch.setattr(triage_report.subprocess, "run", cap)
-    triage_report._api("/search/issues", {"q": "repo:a/b is:issue", "per_page": "1"})
-    triage_report._api("/search/issues", {"q": "repo:a/b is:issue"}, paginate=True)
+    monkeypatch.setattr(rw_triage.subprocess, "run", cap)
+    rw_triage._api("/search/issues", {"q": "repo:a/b is:issue", "per_page": "1"})
+    rw_triage._api("/search/issues", {"q": "repo:a/b is:issue"}, paginate=True)
     cap.__dict__["_out"] = "[]"
-    triage_report._api("/repos/a/b/issues/1/comments", paginate=True)
-    triage_report._api("/repos/a/b/issues/1")
+    rw_triage._api("/repos/a/b/issues/1/comments", paginate=True)
+    rw_triage._api("/repos/a/b/issues/1")
     assert len(cap.argvs) >= 4
     for argv in cap.argvs:
         assert argv[:4] == ["gh", "api", "-X", "GET"], argv
@@ -629,8 +629,8 @@ def test_readonly_every_call_shape_starts_with_gh_api_x_get(monkeypatch):
 
 def test_readonly_params_become_f_pairs_and_list_paginates(monkeypatch):
     cap = Capture(stdout="[]")
-    monkeypatch.setattr(triage_report.subprocess, "run", cap)
-    triage_report._api("/repos/a/b/issues/1/events", {"x": "y"}, paginate=True)
+    monkeypatch.setattr(rw_triage.subprocess, "run", cap)
+    rw_triage._api("/repos/a/b/issues/1/events", {"x": "y"}, paginate=True)
     argv = cap.argvs[0]
     assert "--paginate" in argv
     pairs = [argv[i + 1] for i, a in enumerate(argv) if a == "-f"]
@@ -645,22 +645,22 @@ def test_search_paginate_follows_pages_until_a_short_page(monkeypatch):
         body = {"total_count": 101, "incomplete_results": False, "items": pages[page]}
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(body), stderr="")
 
-    monkeypatch.setattr(triage_report.subprocess, "run", run)
-    out = triage_report._api("/search/issues", {"q": "x"}, paginate=True)
+    monkeypatch.setattr(rw_triage.subprocess, "run", run)
+    out = rw_triage._api("/search/issues", {"q": "x"}, paginate=True)
     assert len(out["items"]) == 101 and out["total_count"] == 101
 
 
 def test_list_paginate_concatenates_concatenated_json_arrays(monkeypatch):
     cap = Capture(stdout='[{"a":1},{"a":2}][{"a":3}]')
-    monkeypatch.setattr(triage_report.subprocess, "run", cap)
-    assert triage_report._api("/repos/a/b/issues/1/comments", paginate=True) == [{"a": 1}, {"a": 2}, {"a": 3}]
+    monkeypatch.setattr(rw_triage.subprocess, "run", cap)
+    assert rw_triage._api("/repos/a/b/issues/1/comments", paginate=True) == [{"a": 1}, {"a": 2}, {"a": 3}]
 
 
 def test_nonzero_exit_raises_integrity_error_naming_path_and_stderr_prefix(monkeypatch):
     cap = Capture(returncode=1, stderr="E" * 500)
-    monkeypatch.setattr(triage_report.subprocess, "run", cap)
-    with pytest.raises(triage_report.IntegrityError) as e:
-        triage_report._api("/repos/a/b/issues/9")
+    monkeypatch.setattr(rw_triage.subprocess, "run", cap)
+    with pytest.raises(rw_triage.IntegrityError) as e:
+        rw_triage._api("/repos/a/b/issues/9")
     msg = str(e.value)
     assert "/repos/a/b/issues/9" in msg and "E" * 200 in msg and "E" * 201 not in msg
 
@@ -668,22 +668,22 @@ def test_nonzero_exit_raises_integrity_error_naming_path_and_stderr_prefix(monke
 def test_missing_gh_binary_is_an_integrity_error(monkeypatch):
     def run(argv, **kw):
         raise FileNotFoundError("gh")
-    monkeypatch.setattr(triage_report.subprocess, "run", run)
-    with pytest.raises(triage_report.IntegrityError, match=r"gh"):
-        triage_report._api("/x")
+    monkeypatch.setattr(rw_triage.subprocess, "run", run)
+    with pytest.raises(rw_triage.IntegrityError, match=r"gh"):
+        rw_triage._api("/x")
 
 
 def test_unparseable_output_is_an_integrity_error(monkeypatch):
-    monkeypatch.setattr(triage_report.subprocess, "run", Capture(stdout="not json"))
-    with pytest.raises(triage_report.IntegrityError, match=r"/x"):
-        triage_report._api("/x")
+    monkeypatch.setattr(rw_triage.subprocess, "run", Capture(stdout="not json"))
+    with pytest.raises(rw_triage.IntegrityError, match=r"/x"):
+        rw_triage._api("/x")
 
 
 def test_source_names_no_write_verbs():
-    src = (_TOOLS / "triage_report.py").read_text(encoding="utf-8")
+    src = _TOOL.read_text(encoding="utf-8")
     for verb in ("POST", "PATCH", "PUT", "DELETE"):
         assert verb not in src, verb
-    assert dataclasses.is_dataclass(triage_report.Report)
+    assert dataclasses.is_dataclass(rw_triage.Report)
 
 
 def test_the_search_queries_sent_are_exactly_the_open_and_closed_queries(monkeypatch):

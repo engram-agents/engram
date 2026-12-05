@@ -1,12 +1,11 @@
-#!/usr/bin/env python3
-"""triage_report -- a read-only report over a repository's open issues, for the seat on triage duty.
+"""``repo_watch.py triage`` -- a read-only report over a repository's open issues, for triage duty.
 
 It READS issues through the GitHub API and prints numbers, each stating what it ranges over. It
 collects every open issue through the search API and refuses to report unless the number collected
 equals the number the search said it should return. It never writes, labels, comments or closes.
 
-Usage
-    triage_report.py [--repo OWNER/REPO] [--since YYYY-MM-DD] [--now YYYY-MM-DDTHH:MM:SSZ] [--json]
+Usage (this module has no command line of its own; repo_watch.py loads it)
+    repo_watch.py triage [--repo OWNER/REPO] [--since YYYY-MM-DD] [--now YYYY-MM-DDTHH:MM:SSZ] [--json]
 
 Sections: S1 outside reports (daily), S2 security line, S3 weekly (1 missing labels, 2 proposed-close,
 3 needs-decision, 4 priority:high, 5 totals), S4 rule 2B (deprioritized and quick-fix).
@@ -410,9 +409,9 @@ def _parse_now(value: str) -> datetime:
         raise argparse.ArgumentTypeError(f"{value!r} is not YYYY-MM-DDTHH:MM:SSZ")
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        prog="triage_report", description="Read-only triage report over a repository's open issues.")
+        prog="repo_watch.py triage", description="Read-only triage report over a repository's open issues.")
     parser.add_argument("--repo", default=DEFAULT_REPO, help="OWNER/REPO (default %(default)s)")
     parser.add_argument("--since", type=_parse_since, default=None,
                         help="YYYY-MM-DD, UTC midnight (default: now minus 7 days)")
@@ -433,7 +432,3 @@ def main(argv: list[str] | None = None) -> int:
     else:
         sys.stdout.write(render_text(report))
     return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
