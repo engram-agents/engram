@@ -282,15 +282,18 @@ def test_5_a_split_failure_fails_the_job_loudly_commits_nothing_and_leaves_the_o
 # ---------------------------------------------------------------- 2, 5b: the sync path
 
 @pytest.fixture
-def sync_env(tmp_path, monkeypatch):
+def sync_env(tmp_path, monkeypatch, request):
     """The sync _commit_snapshot_sync on a real data dir: the real server schema, a real git repo whose HEAD
     still tracks knowledge.sql."""
     home = tmp_path / "syncHome"
     home.mkdir()
     monkeypatch.setenv("ENGRAM_NO_EMBEDDINGS", "1")
     monkeypatch.setenv("ENGRAM_NO_DB_GUARDS", "1")
-    monkeypatch.setattr(engram_core, "DATA_DIR", home)
-    monkeypatch.setattr(engram_core, "DB_PATH", home / "knowledge.db")
+    # every module path global, not DATA_DIR and DB_PATH alone: a test that ran earlier in the process may have
+    # pointed SNAPSHOT_PATH and the rest at a home it has since deleted (EngramdOwner.start re-points them)
+    prior = engram_core.DATA_DIR
+    engram_core._configure_paths(home)
+    request.addfinalizer(lambda: engram_core._configure_paths(prior))
     conn = sqlite3.connect(home / "knowledge.db")
     conn.row_factory = sqlite3.Row
     engram_core._run_db_one_time_setup(conn)
