@@ -357,6 +357,63 @@ def test_4f_a_content_commit_that_fails_after_the_layout_commit_reports_the_layo
     assert len(commits_since(seat.home, layout)) == 1
 
 
+
+def fail_post_swap_reset(real):
+    def g(*a, **k):
+        if a and a[0] == "reset" and ".gitignore" in a:
+            r = subprocess.CompletedProcess([engram_core.GIT_EXE, *a], 1)
+            r.stdout, r.stderr = "", "fatal: Unable to create index.lock: File exists (injected)"
+            return r
+        return real(*a, **k)
+    return g
+
+
+def test_4h_a_failed_index_sync_after_the_swap_is_healed_by_the_next_run(seat, monkeypatch):
+    # Borges's probe on PR 5045: the swap lands, the index-only reset fails (a held index.lock), and the next run
+    # must not wedge on `git rm --cached knowledge.sql`
+    seat.change()
+    before = state(seat)
+    real = seat.patch_git(monkeypatch, fail_post_swap_reset)
+    first = seat.run()
+    assert first["git_committed"] is False, first
+    layout = head(seat.home)
+    assert layout != before["head"] and sh(seat.home, "log", "-1", "--format=%s") == SUBJECT
+    assert "knowledge.sql" in sh(seat.home, "ls-files").splitlines(), "the reset failed, so the index is stale"
+    monkeypatch.setattr(engram_core, "_git", real)
+    second = seat.run()
+    assert second["git_committed"] is True, second
+    assert commits_since(seat.home, layout) and len(commits_since(seat.home, layout)) == 1
+    assert "knowledge.sql" not in sh(seat.home, "ls-files").splitlines()
+    assert "/knowledge.sql" in blob_bytes(seat.home, "HEAD", ".gitignore").decode().splitlines()
+    assert "knowledge.sql" not in sh(seat.home, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+
+
+def test_4i_the_heal_leaves_an_unborn_or_unsplit_head_alone(tmp_path):
+    import engram_snapshot_worker as sw
+    h = tmp_path / "r"
+    h.mkdir()
+    sh(h, "init", "-q", "-b", "master")
+    (h / "knowledge.sql").write_text("SELECT 1;\n")
+    sh(h, "add", "knowledge.sql")  # no HEAD yet, the index tracks the single file: not a layout commit's state
+    calls = []
+
+    def git(*a, **k):
+        calls.append(a[0])
+        return subprocess.run(["git", "-C", str(h), *a], capture_output=True, text=True, env=GIT_ENV)
+    assert sw._heal_index_after_layout_commit(git) == ""
+    assert "reset" not in calls
+    assert sh(h, "ls-files") == "knowledge.sql"
+    # a HEAD that is not split (here it holds neither layout) with knowledge.sql staged: also not that state
+    sh(h, "rm", "--cached", "-q", "knowledge.sql")
+    (h / "config.json").write_text("{}\n")
+    sh(h, "add", "config.json")
+    sh(h, "commit", "-q", "-m", "first")
+    sh(h, "add", "knowledge.sql")
+    calls.clear()
+    assert sw._heal_index_after_layout_commit(git) == ""
+    assert "reset" not in calls
+    assert "knowledge.sql" in sh(h, "ls-files").splitlines()
+
 def test_4g_the_layout_step_git_failure_is_classified_by_the_add_rules_and_nothing_wider(tmp_path, monkeypatch):
     import engram_snapshot_worker as sw
     monkeypatch.setattr(engram_core, "DATA_DIR", tmp_path)

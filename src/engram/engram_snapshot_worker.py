@@ -661,6 +661,30 @@ def stage_split_dump(git, data_dir, files=(), include_split=True) -> dict:
     return {"ok": True}
 
 
+def _heal_index_after_layout_commit(git) -> str:
+    """Finish an index sync that a layout commit (#5039) left undone. After the swap HEAD holds the split layout, but
+    if the index-only reset failed (another git process held index.lock: ``update-ref`` does not take it) the index
+    still tracks the single ``knowledge.sql`` and the old ``.gitignore``. Then ``git rm --cached knowledge.sql`` in
+    stage_split_dump refuses on every later run, because HEAD is split now and no layout commit is made again. So:
+    when HEAD tracks the split manifest and not ``knowledge.sql`` while the index still tracks ``knowledge.sql``, run
+    the same index-only reset. In every other state (no HEAD yet, HEAD not split, the index already right) it does
+    nothing. Returns "" when nothing was needed or the heal worked, else the reason to fail the run with."""
+    tracked = git("ls-files", "--error-unmatch", "--", "knowledge.sql")
+    if tracked.returncode != 0:
+        return ""  # the index does not track it: the normal split state
+    at_head = git("ls-tree", "--name-only", "HEAD", "--", "knowledge.sql", "knowledge.sql.d/MANIFEST.json")
+    if at_head.returncode != 0:
+        return ""  # no HEAD yet (or git cannot say): not the state a layout commit leaves; the staging reports it
+    names = set(str(at_head.stdout).split())
+    if "knowledge.sql.d/MANIFEST.json" not in names or "knowledge.sql" in names:
+        return ""
+    sync = git("reset", "-q", "HEAD", "--", ".gitignore", "knowledge.sql", "knowledge.sql.d")
+    if sync.returncode != 0:
+        return f"index still tracks knowledge.sql after the layout commit; git reset failed: {str(sync.stderr).strip()}"
+    _log("index brought to HEAD after an earlier layout commit's sync failed (knowledge.sql untracked)")
+    return ""
+
+
 def make_layout_commit(git, data_dir) -> dict:
     """The first half of the split transition (#5039). When HEAD tracks the single ``knowledge.sql`` (and not the
     split manifest), commit the LAYOUT CHANGE alone: ``knowledge.sql.d/`` cut from the dump as committed at HEAD
@@ -677,7 +701,9 @@ def make_layout_commit(git, data_dir) -> dict:
 
     Returns ``{"ok": bool, "made": bool, "reason": str, "sha": str|None}``. ``ok`` False means nothing moved and the
     single layout is still what is tracked; the caller must fail its commit, never fall through to a one-commit
-    transition. ``made`` False with ``ok`` True: nothing to do (HEAD already split, or no commit yet). Never raises."""
+    transition. ``made`` False with ``ok`` True: nothing to do (HEAD already split, or no commit yet). When HEAD is
+    already split but an earlier run's index sync failed, the sync is finished first (_heal_index_after_layout_commit);
+    if that fails, ``ok`` is False and this run fails, so the next one tries again. Never raises."""
     import engram_backup  # lazy, like the other worker imports
     out = {"ok": False, "made": False, "reason": "", "sha": None}
     try:
@@ -686,6 +712,9 @@ def make_layout_commit(git, data_dir) -> dict:
         except RuntimeError as e:  # git cannot answer; the reason keeps git's own text (see _is_benign_no_commit)
             return {**out, "reason": str(e)}
         if not single:
+            healed = _heal_index_after_layout_commit(git)
+            if healed:
+                return {**out, "reason": healed}
             return {**out, "ok": True, "reason": "HEAD does not track the single knowledge.sql"}
         old = git("rev-parse", "--verify", "-q", "HEAD^{commit}")
         old_sha = str(old.stdout).strip()
@@ -693,9 +722,8 @@ def make_layout_commit(git, data_dir) -> dict:
             return {**out, "reason": f"git rev-parse HEAD failed: {str(old.stderr).strip()}"}
         built = engram_backup.build_layout_commit(
             git, data_dir, old_sha, tmp_parent=Path(data_dir).joinpath(*_PENDING_SUBPATH))
-        for k in ("cleanup_warning",):
-            if k in built:
-                _log(built[k])
+        if "cleanup_warning" in built:
+            _log(built["cleanup_warning"])
         if not built["ok"]:
             return {**out, "reason": built["reason"]}
         swap = git("update-ref", "-m", "backup: layout-only split commit (#5039)", "HEAD", built["sha"], old_sha)
