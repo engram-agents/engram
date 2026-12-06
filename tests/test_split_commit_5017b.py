@@ -61,6 +61,15 @@ def sh(cwd, *args, check=True):
     return r.stdout.strip() if check else r
 
 
+def git_init(cwd):
+    """A repo with its own identity: the product commit paths run git with the inherited environment, not GIT_ENV,
+    and conftest hides the global config, so without a local identity they only commit where git can fall back on
+    the account name (#5041)."""
+    sh(cwd, "init", "-q", "-b", "master")
+    sh(cwd, "config", "user.name", "t")
+    sh(cwd, "config", "user.email", "t@example.invalid")
+
+
 def tree(home, rev="HEAD"):
     return sorted(sh(home, "ls-tree", "-r", "--name-only", rev).splitlines())
 
@@ -71,7 +80,7 @@ def head(home):
 
 def init_old_layout(home, ignores=None):
     """The state of an install before this change: HEAD tracks knowledge.sql (and not the .d directory)."""
-    sh(home, "init", "-q", "-b", "master")
+    git_init(home)
     (home / ".gitignore").write_text(IGNORES if ignores is None else ignores)
     (home / "config.json").write_text("{}\n")
     sh(home, "add", ".gitignore", "config.json", "knowledge.sql")
@@ -337,7 +346,7 @@ def test_5b_sync_path_split_failure_is_reported_commits_no_dump_and_leaves_the_o
 # ---------------------------------------------------------------- 6: restore drill --from-git
 
 def commit_old(home):
-    sh(home, "init", "-q", "-b", "master")
+    git_init(home)
     (home / ".gitignore").write_text(IGNORES)
     sh(home, "add", ".gitignore", "knowledge.sql")
     sh(home, "commit", "-q", "-m", "old")
@@ -391,7 +400,7 @@ def test_7_series_walks_old_transition_and_split_commits_once_each(tmp_path):
     from health import series
     h = tmp_path / "hist"
     h.mkdir()
-    sh(h, "init", "-q", "-b", "master")
+    git_init(h)
     (h / ".gitignore").write_text("*.db\n")
     db = h / "knowledge.db"
     conn = sqlite3.connect(db)
