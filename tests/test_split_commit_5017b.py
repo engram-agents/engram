@@ -142,7 +142,8 @@ def test_1_worker_first_nap_commits_parts_and_leaves_the_tree_without_the_single
     assert "knowledge.sql.d/MANIFEST.json" in files
     assert [f for f in files if f.startswith("knowledge.sql.d/") and f.endswith(".sql")]
     assert "/knowledge.sql" in (home / ".gitignore").read_text().splitlines()
-    assert ".gitignore" in sh(home, "show", "--name-only", "--format=", "HEAD").splitlines()
+    # the transition is two commits (#5039): the layout-only one carries .gitignore, the content one follows
+    assert ".gitignore" in sh(home, "show", "--name-only", "--format=", "HEAD~1").splitlines()
     assert engram_backup.read_committed_dump("HEAD", repo_dir=str(home)) == local_dump(home)
     assert sh(home, "status", "--porcelain") == ""
     assert sh(home, "ls-files", "--", "knowledge.sql") == ""
@@ -281,15 +282,18 @@ def test_5_a_split_failure_fails_the_job_loudly_commits_nothing_and_leaves_the_o
 # ---------------------------------------------------------------- 2, 5b: the sync path
 
 @pytest.fixture
-def sync_env(tmp_path, monkeypatch):
+def sync_env(tmp_path, monkeypatch, request):
     """The sync _commit_snapshot_sync on a real data dir: the real server schema, a real git repo whose HEAD
     still tracks knowledge.sql."""
     home = tmp_path / "syncHome"
     home.mkdir()
     monkeypatch.setenv("ENGRAM_NO_EMBEDDINGS", "1")
     monkeypatch.setenv("ENGRAM_NO_DB_GUARDS", "1")
-    monkeypatch.setattr(engram_core, "DATA_DIR", home)
-    monkeypatch.setattr(engram_core, "DB_PATH", home / "knowledge.db")
+    # every module path global, not DATA_DIR and DB_PATH alone: a test that ran earlier in the process may have
+    # pointed SNAPSHOT_PATH and the rest at a home it has since deleted (EngramdOwner.start re-points them)
+    prior = engram_core.DATA_DIR
+    engram_core._configure_paths(home)
+    request.addfinalizer(lambda: engram_core._configure_paths(prior))
     conn = sqlite3.connect(home / "knowledge.db")
     conn.row_factory = sqlite3.Row
     engram_core._run_db_one_time_setup(conn)

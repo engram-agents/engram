@@ -661,6 +661,87 @@ def stage_split_dump(git, data_dir, files=(), include_split=True) -> dict:
     return {"ok": True}
 
 
+def _heal_index_after_layout_commit(git) -> str:
+    """Finish an index sync that a layout commit (#5039) left undone. After the swap HEAD holds the split layout, but
+    if the index-only reset failed (another git process held index.lock: ``update-ref`` does not take it) the index
+    still tracks the single ``knowledge.sql`` and the old ``.gitignore``. Then ``git rm --cached knowledge.sql`` in
+    stage_split_dump refuses on every later run, because HEAD is split now and no layout commit is made again. So:
+    when HEAD tracks the split manifest and not ``knowledge.sql`` while the index still tracks ``knowledge.sql``, run
+    the same index-only reset. In every other state (no HEAD yet, HEAD not split, the index already right) it does
+    nothing. Returns "" when nothing was needed or the heal worked, else the reason to fail the run with."""
+    tracked = git("ls-files", "--error-unmatch", "--", "knowledge.sql")
+    if tracked.returncode != 0:
+        return ""  # the index does not track it: the normal split state
+    at_head = git("ls-tree", "--name-only", "HEAD", "--", "knowledge.sql", "knowledge.sql.d/MANIFEST.json")
+    if at_head.returncode != 0:
+        return ""  # no HEAD yet (or git cannot say): not the state a layout commit leaves; the staging reports it
+    names = set(str(at_head.stdout).split())
+    if "knowledge.sql.d/MANIFEST.json" not in names or "knowledge.sql" in names:
+        return ""
+    sync = git("reset", "-q", "HEAD", "--", ".gitignore", "knowledge.sql", "knowledge.sql.d")
+    if sync.returncode != 0:
+        return f"index still tracks knowledge.sql after the layout commit; git reset failed: {str(sync.stderr).strip()}"
+    _log("index brought to HEAD after an earlier layout commit's sync failed (knowledge.sql untracked)")
+    return ""
+
+
+def make_layout_commit(git, data_dir) -> dict:
+    """The first half of the split transition (#5039). When HEAD tracks the single ``knowledge.sql`` (and not the
+    split manifest), commit the LAYOUT CHANGE alone: ``knowledge.sql.d/`` cut from the dump as committed at HEAD
+    (never the fresh one), the single file gone from the tree, ``/knowledge.sql`` in ``.gitignore``. Joined, the
+    parts equal the committed file byte for byte; the message carries the sha256 and length. The caller's ordinary
+    staging runs after it against the new HEAD, so the content change is the NEXT commit and shows as per-part diffs.
+    Both commit paths call this before ``stage_split_dump``, only when the split is enabled for the call.
+
+    The commit is built with plumbing through the CALLER'S ``git`` runner (``engram_backup.build_layout_commit``: no
+    index, no working tree), then HEAD moves with a compare-and-swap, ``update-ref HEAD <new> <old>``: a HEAD that
+    moved meanwhile refuses. The index is then brought to the new HEAD for ``.gitignore``, ``knowledge.sql`` and
+    ``knowledge.sql.d`` only (``git reset -q HEAD -- ...``; the working tree is never touched), so the ordinary
+    staging that follows starts from what HEAD holds, and ``knowledge.sql`` is already untracked.
+
+    Returns ``{"ok": bool, "made": bool, "reason": str, "sha": str|None}``. ``ok`` False means nothing moved and the
+    single layout is still what is tracked; the caller must fail its commit, never fall through to a one-commit
+    transition. ``made`` False with ``ok`` True: nothing to do (HEAD already split, or no commit yet). When HEAD is
+    already split but an earlier run's index sync failed, the sync is finished first (_heal_index_after_layout_commit);
+    if that fails, ``ok`` is False and this run fails, so the next one tries again. Never raises."""
+    import engram_backup  # lazy, like the other worker imports
+    out = {"ok": False, "made": False, "reason": "", "sha": None}
+    try:
+        try:
+            single = engram_backup.rev_tracks_single_dump(git, "HEAD")
+        except RuntimeError as e:  # git cannot answer; the reason keeps git's own text (see _is_benign_no_commit)
+            return {**out, "reason": str(e)}
+        if not single:
+            healed = _heal_index_after_layout_commit(git)
+            if healed:
+                return {**out, "reason": healed}
+            return {**out, "ok": True, "reason": "HEAD does not track the single knowledge.sql"}
+        old = git("rev-parse", "--verify", "-q", "HEAD^{commit}")
+        old_sha = str(old.stdout).strip()
+        if old.returncode != 0 or not old_sha:
+            return {**out, "reason": f"git rev-parse HEAD failed: {str(old.stderr).strip()}"}
+        built = engram_backup.build_layout_commit(
+            git, data_dir, old_sha, tmp_parent=Path(data_dir).joinpath(*_PENDING_SUBPATH))
+        if "cleanup_warning" in built:
+            _log(built["cleanup_warning"])
+        if not built["ok"]:
+            return {**out, "reason": built["reason"]}
+        swap = git("update-ref", "-m", "backup: layout-only split commit (#5039)", "HEAD", built["sha"], old_sha)
+        if swap.returncode != 0:
+            return {**out, "reason": f"git update-ref HEAD refused (HEAD moved or locked): {str(swap.stderr).strip()}"}
+        # HEAD now holds the parts and the new .gitignore and no knowledge.sql; the index still holds the old
+        # ones. Bring those paths to HEAD: otherwise a failure of the ordinary staging would leave the index
+        # looking like a deletion of the parts, and `git rm --cached knowledge.sql` in stage_split_dump would
+        # refuse ("staged content different from both the file and the HEAD"). Best effort; reset only writes
+        # the index, never the working tree.
+        sync = git("reset", "-q", "HEAD", "--", ".gitignore", "knowledge.sql", "knowledge.sql.d")
+        if sync.returncode != 0:
+            _log(f"layout commit {built['sha'][:12]} landed; index sync failed: {str(sync.stderr).strip()}")
+        return {"ok": True, "made": True, "reason": "", "sha": built["sha"]}
+    except Exception as e:  # noqa: BLE001 - never raises; the caller reports the reason
+        return {**out, "reason": f"{type(e).__name__}: {e}"}
+
+
 # ── Git commit of one snapshot's derived files (moved async from _commit_snapshot) ──
 def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] = None) -> dict:
     """Stage the explicit file set, commit, and push (best-effort). Mirrors the
@@ -700,14 +781,38 @@ def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] 
     if not files and not has_split:
         return {"git_committed": False, "reason": "all stageable files are gitignored"}
 
+    # The split transition is two commits (#5039): when HEAD still tracks the single knowledge.sql, a layout-only
+    # commit cut from the COMMITTED dump comes first; the ordinary commit below then carries this snapshot's content.
+    # A failure leaves the single layout tracked and is reported: never a one-commit transition in its place.
+    layout_sha = None
+    if has_split:
+        layout = make_layout_commit(git, data_dir)
+        if not layout["ok"]:
+            return {"git_committed": False, "reason": f"layout commit failed: {layout['reason']}"}
+        layout_sha = layout["sha"] if layout["made"] else None
+
     # Stage the files and, when there is one, the split dump (#5017): its parts with removals, and the one-time
     # untracking of the single file. One `git add` either way.
     staged = stage_split_dump(git, data_dir, files, include_split=has_split)
     if not staged["ok"]:
-        return {"git_committed": False, "reason": staged["reason"]}
+        return {"git_committed": False, "reason": staged["reason"],
+                **({"layout_commit_sha": layout_sha} if layout_sha else {})}
 
     status = git("status", "--porcelain")
     if status.returncode == 0 and not status.stdout.strip():
+        if layout_sha:
+            # The fresh dump equals the committed one: the layout commit IS this snapshot's commit. It is a commit
+            # the caller must report and push, not "no changes".
+            result = {
+                "git_committed": True,
+                "commit_sha": layout_sha,
+                "layout_commit_sha": layout_sha,
+                "files_committed": ["knowledge.sql.d"],
+            }
+            push = engram_core._push_head_ensuring_upstream()
+            result["remote_push"] = "success" if push.returncode == 0 else f"failed: {push.stderr.strip()[:200]}"
+            _record_push_status(engram_core, push, result["commit_sha"])
+            return result
         sha = git("rev-parse", "HEAD")
         return {
             "git_committed": False,
@@ -722,7 +827,9 @@ def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] 
         commit_msg += "\n\n" + "\n".join(extra_lines)
     commit = git("commit", "-m", commit_msg)
     if commit.returncode != 0:
-        return {"git_committed": False, "reason": f"git commit failed: {commit.stderr.strip()}"}
+        # a layout commit that already landed is reported, so the caller knows HEAD moved (#5039)
+        return {"git_committed": False, "reason": f"git commit failed: {commit.stderr.strip()}",
+                **({"layout_commit_sha": layout_sha} if layout_sha else {})}
 
     sha = git("rev-parse", "HEAD")
     result = {
@@ -730,6 +837,8 @@ def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] 
         "commit_sha": sha.stdout.strip() if sha.returncode == 0 else "unknown",
         "files_committed": files + (["knowledge.sql.d"] if has_split else []),
     }
+    if layout_sha:
+        result["layout_commit_sha"] = layout_sha
     # Wires up the upstream tracking ref on the first successful push if it's
     # missing, so `git status -sb` can report backlog instead of staying silent (#2046).
     push = engram_core._push_head_ensuring_upstream()
@@ -810,6 +919,12 @@ def _is_benign_no_commit(reason: str) -> bool:
         "all stageable files are gitignored",
     ):
         return True
+    # The layout step (#5039) reads HEAD before anything is added, so a missing repository or git binary now
+    # surfaces as ITS git failure ("layout commit failed: git ls-tree HEAD failed: <stderr>") instead of the
+    # add's. It is the same fact with the same stderr: classify it by the same rules, nothing wider.
+    _layout_pfx = "layout commit failed: git ls-tree HEAD failed: "
+    if reason.startswith(_layout_pfx):
+        reason = "git add failed: " + reason[len(_layout_pfx):]
     # S1 no repository. Two conditions, both required. (a) Read from git 2.43.0: `git add`
     # in a directory that is not a repository prints `fatal: not a git repository (or any of
     # the parent directories): .git`. (b) DATA_DIR/.git does not exist (os.path.lexists, so a
