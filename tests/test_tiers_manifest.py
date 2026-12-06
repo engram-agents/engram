@@ -520,7 +520,10 @@ def _dangling_non_mechanism_entries(manifest: dict) -> list[tuple[str, str]]:
     An entry exists when its path (trailing "/" stripped) exists under the repo
     root OR under source_root, or, if it has a "source" field, when that
     repo-root-relative path exists. Files and directories both count. These
-    buckets mix the two roots, so both are tried (#5035).
+    buckets mix the two roots, so both are tried (#5035). The gate is
+    intentionally as loose as the whole-tree gate's prefix match: it accepts a
+    same-named file under either root and does not tell which root the entry
+    meant.
     """
     source_root = manifest.get("source_root", ".")
     dangling: list[tuple[str, str]] = []
@@ -567,12 +570,26 @@ def test_dangling_non_mechanism_resolver_flags_each_bucket():
         manifest.setdefault(bucket, []).append({"path": fake, "reason": "fake"})
     # Directory-style entries that exist must not be flagged (C3).
     manifest["repo_only"].append({"path": "tests/", "reason": "real dir"})
+    # source field: an existing source rescues a path that resolves nowhere;
+    # when neither exists the entry is flagged.
+    manifest["repo_only"].append(
+        {"path": "no/such/gone.py", "source": "tools/selftest.py", "reason": "src ok"}
+    )
+    manifest["repo_only"].append(
+        {"path": "no/such/gone2.py", "source": "also/no/such.py", "reason": "src bad"}
+    )
     dangling = _dangling_non_mechanism_entries(manifest)
     for bucket, fake in fakes.items():
         assert (bucket, fake) in dangling, (
             f"RED-detector failure: fake {fake!r} in {bucket}[] was not flagged"
         )
     assert ("repo_only", "tests/") not in dangling
+    assert ("repo_only", "no/such/gone.py") not in dangling, (
+        "an entry whose source exists must not be flagged"
+    )
+    assert ("repo_only", "no/such/gone2.py") in dangling, (
+        "an entry whose path and source both resolve nowhere must be flagged"
+    )
 
 
 def test_valid_tier_values():
