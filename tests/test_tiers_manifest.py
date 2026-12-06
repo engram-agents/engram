@@ -556,8 +556,12 @@ def test_dangling_non_mechanism_resolver_flags_each_bucket():
     """RED-detector: one fake entry injected into EACH bucket is reported with
     its bucket name, and a real directory-style entry is not flagged."""
     manifest = json.loads(json.dumps(_load_manifest()))
+    # Literal bucket names, NOT _NON_MECHANISM_BUCKETS: the falsifier must not
+    # share the helper's own list, or a helper that drops a bucket drops its
+    # fake too and the cell stays green (caught by mutation M3).
     fakes = {
-        bucket: f"no/such/path_{bucket}.py" for bucket in _NON_MECHANISM_BUCKETS
+        bucket: f"no/such/path_{bucket}.py"
+        for bucket in ("excluded", "repo_only", "build_inputs")
     }
     for bucket, fake in fakes.items():
         manifest.setdefault(bucket, []).append({"path": fake, "reason": "fake"})
