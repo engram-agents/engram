@@ -510,6 +510,88 @@ def test_no_dangling_manifest_entries():
     )
 
 
+_NON_MECHANISM_BUCKETS = ("excluded", "repo_only", "build_inputs")
+
+
+def _dangling_non_mechanism_entries(manifest: dict) -> list[tuple[str, str]]:
+    """Return (bucket, path) for every excluded[]/repo_only[]/build_inputs[]
+    entry that resolves nowhere on disk.
+
+    An entry exists when its path (trailing "/" stripped) exists under the repo
+    root OR under source_root, or, if it has a "source" field, when that
+    repo-root-relative path exists. Files and directories both count. These
+    buckets mix the two roots, so both are tried (#5035). The gate is
+    intentionally as loose as the whole-tree gate's prefix match: it accepts a
+    same-named file under either root and does not tell which root the entry
+    meant.
+    """
+    source_root = manifest.get("source_root", ".")
+    dangling: list[tuple[str, str]] = []
+    for bucket in _NON_MECHANISM_BUCKETS:
+        for entry in manifest.get(bucket, []):
+            p = entry["path"]
+            rel = p.rstrip("/")
+            candidates = [
+                os.path.join(REPO_ROOT, rel),
+                os.path.join(REPO_ROOT, source_root, rel),
+            ]
+            if "source" in entry:
+                candidates.append(os.path.join(REPO_ROOT, entry["source"]))
+            if not any(os.path.exists(c) for c in candidates):
+                dangling.append((bucket, p))
+    return dangling
+
+
+def test_no_dangling_excluded_repo_only_build_inputs_entries():
+    """excluded[], repo_only[] and build_inputs[] entries must exist on disk (#5035).
+
+    Fails naming each dangling path and the bucket it sits in.
+    """
+    dangling = _dangling_non_mechanism_entries(_load_manifest())
+    assert not dangling, (
+        "packaging/tiers.json entries that do not exist in the repo — "
+        "remove or correct them:\n"
+        + "\n".join(f"  {bucket}: {p}" for bucket, p in sorted(dangling))
+    )
+
+
+def test_dangling_non_mechanism_resolver_flags_each_bucket():
+    """RED-detector: one fake entry injected into EACH bucket is reported with
+    its bucket name, and a real directory-style entry is not flagged."""
+    manifest = json.loads(json.dumps(_load_manifest()))
+    # Literal bucket names, NOT _NON_MECHANISM_BUCKETS: the falsifier must not
+    # share the helper's own list, or a helper that drops a bucket drops its
+    # fake too and the cell stays green (caught by mutation M3).
+    fakes = {
+        bucket: f"no/such/path_{bucket}.py"
+        for bucket in ("excluded", "repo_only", "build_inputs")
+    }
+    for bucket, fake in fakes.items():
+        manifest.setdefault(bucket, []).append({"path": fake, "reason": "fake"})
+    # Directory-style entries that exist must not be flagged (C3).
+    manifest["repo_only"].append({"path": "tests/", "reason": "real dir"})
+    # source field: an existing source rescues a path that resolves nowhere;
+    # when neither exists the entry is flagged.
+    manifest["repo_only"].append(
+        {"path": "no/such/gone.py", "source": "tools/selftest.py", "reason": "src ok"}
+    )
+    manifest["repo_only"].append(
+        {"path": "no/such/gone2.py", "source": "also/no/such.py", "reason": "src bad"}
+    )
+    dangling = _dangling_non_mechanism_entries(manifest)
+    for bucket, fake in fakes.items():
+        assert (bucket, fake) in dangling, (
+            f"RED-detector failure: fake {fake!r} in {bucket}[] was not flagged"
+        )
+    assert ("repo_only", "tests/") not in dangling
+    assert ("repo_only", "no/such/gone.py") not in dangling, (
+        "an entry whose source exists must not be flagged"
+    )
+    assert ("repo_only", "no/such/gone2.py") in dangling, (
+        "an entry whose path and source both resolve nowhere must be flagged"
+    )
+
+
 def test_valid_tier_values():
     """Every mechanisms[].tier must be one of the declared depth tiers."""
     manifest = _load_manifest()
