@@ -22,6 +22,7 @@ Real tmp repos and real dumps. The only fakes are wrappers around the real ``_gi
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -337,6 +338,40 @@ def test_4e_parts_that_join_cleanly_to_other_bytes_fail_the_read_back_before_hea
     assert_nothing_half_done(seat, before)
 
 
+
+def test_4f_a_content_commit_that_fails_after_the_layout_commit_reports_the_layout_sha(seat, monkeypatch):
+    # commit 1 lands, then the ordinary commit fails: HEAD has moved, and the report must say to where
+    seat.change()
+    before = state(seat)
+    real = seat.patch_git(monkeypatch, failing("commit"))
+    r = seat.run()
+    assert r["git_committed"] is False and r["reason"].startswith("git commit failed"), r
+    layout = r.get("layout_commit_sha")
+    assert layout and head(seat.home) == layout, r
+    assert sh(seat.home, "log", "-1", "--format=%s", layout) == SUBJECT
+    assert_layout_only(seat.home, before["head"], layout)
+    # the control: once git answers, the next run carries the content on top of it, one commit
+    monkeypatch.setattr(engram_core, "_git", real)
+    ok = seat.run()
+    assert ok["git_committed"] is True, ok
+    assert len(commits_since(seat.home, layout)) == 1
+
+
+def test_4g_the_layout_step_git_failure_is_classified_by_the_add_rules_and_nothing_wider(tmp_path, monkeypatch):
+    import engram_snapshot_worker as sw
+    monkeypatch.setattr(engram_core, "DATA_DIR", tmp_path)
+    pfx = "layout commit failed: git ls-tree HEAD failed: "
+    no_repo = "fatal: not a git repository (or any of the parent directories): .git"
+    no_git = f"[Errno 2] No such file or directory: {engram_core.GIT_EXE!r}"
+    assert sw._is_benign_no_commit(pfx + no_repo) is True  # S1: no repository at all
+    assert sw._is_benign_no_commit(pfx + no_git) is True  # S2: no git binary
+    (tmp_path / ".git").mkdir()
+    assert sw._is_benign_no_commit(pfx + no_repo) is False  # a damaged repository stays pending
+    assert sw._is_benign_no_commit(pfx + "fatal: bad object HEAD") is False
+    # only that one prefix is mapped: the same text after any other layout step is not benign
+    assert sw._is_benign_no_commit("layout commit failed: " + no_repo) is False
+    assert sw._is_benign_no_commit("layout commit failed: git rev-parse HEAD failed: " + no_repo) is False
+
 # ------------------------------------------------------------------ 6: --squash-unpushed
 
 LIMIT = 4000  # a MANIFEST.json of a many-part split is over 1 kB; the squash tool's own limit is set per run
@@ -450,5 +485,29 @@ def test_6c_a_layout_commit_that_cannot_be_made_stops_before_anything_moves(tmp_
     assert r.returncode != 0, (r.stdout, r.stderr)
     assert "layout" in r.stderr, r.stderr
     assert snapshot(h) == before, "no half transition: refs, HEAD, index unchanged"
+    assert kept_refs(h) == []
+    assert gout(h, "rev-list", "--count", f"{shas['A']}..HEAD") == "2", "never a one-commit squash instead"
+
+
+def test_6d_a_failed_read_of_the_tip_refuses_instead_of_a_one_commit_squash(tmp_path):
+    # the tip's manifest read fails (a git on PATH that refuses that one ls-tree): the tool must refuse, not
+    # decide "the tip is not split" and squash in one commit
+    h, shas = make_layout_seat(tmp_path)
+    old = gout(h, "rev-parse", "HEAD")
+    real_git = subprocess.run(["sh", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "git").write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = ls-tree ] && [ "$2" = --name-only ] && [ "$3" = {old} ]; then\n'
+        '  echo "fatal: injected read failure" >&2; exit 128\n'
+        "fi\n"
+        f'exec "{real_git}" "$@"\n')
+    (fake / "git").chmod(0o755)
+    before = snapshot(h)
+    r = squash(h, env_extra={"PATH": f"{fake}{os.pathsep}{os.environ.get('PATH', '')}"})
+    assert r.returncode != 0, (r.stdout, r.stderr)
+    assert "injected read failure" in r.stderr, r.stderr
+    assert snapshot(h) == before, "nothing moved"
     assert kept_refs(h) == []
     assert gout(h, "rev-list", "--count", f"{shas['A']}..HEAD") == "2", "never a one-commit squash instead"

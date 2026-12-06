@@ -799,7 +799,9 @@ def _commit_snapshot_files(mode: str, message: str, extra_lines: Optional[list] 
         commit_msg += "\n\n" + "\n".join(extra_lines)
     commit = git("commit", "-m", commit_msg)
     if commit.returncode != 0:
-        return {"git_committed": False, "reason": f"git commit failed: {commit.stderr.strip()}"}
+        # a layout commit that already landed is reported, so the caller knows HEAD moved (#5039)
+        return {"git_committed": False, "reason": f"git commit failed: {commit.stderr.strip()}",
+                **({"layout_commit_sha": layout_sha} if layout_sha else {})}
 
     sha = git("rev-parse", "HEAD")
     result = {

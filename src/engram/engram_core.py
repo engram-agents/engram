@@ -11225,6 +11225,7 @@ def _commit_snapshot_sync(
             "git_committed": False,
             "reason": f"git commit failed: {commit_result.stderr.strip()}",
             **_dump_fields,
+            **({"layout_commit_sha": _layout_sha} if _layout_sha else {}),
         }
 
     # 6. Capture the new commit SHA

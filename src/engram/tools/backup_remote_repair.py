@@ -499,9 +499,14 @@ def cmd_squash(home, max_blob_bytes, dry_run) -> int:
             return _git(home, *args, input_=input)
 
         try:
-            need_layout = (engram_backup.rev_tracks_single_dump(runner, up)
-                           and bool(_git(home, "ls-tree", "--name-only", old, "--",
-                                         f"{engram_backup.SPLIT_DIR_NAME}/{engram_backup.SPLIT_MANIFEST_NAME}").stdout.strip()))
+            need_layout = engram_backup.rev_tracks_single_dump(runner, up)
+            if need_layout:
+                # a failed read must refuse, never fall back to a one-commit squash (#5039)
+                tip = _git(home, "ls-tree", "--name-only", old, "--",
+                           f"{engram_backup.SPLIT_DIR_NAME}/{engram_backup.SPLIT_MANIFEST_NAME}")
+                if tip.returncode != 0:
+                    raise RuntimeError(f"git ls-tree {old[:12]} failed: {str(tip.stderr).strip()}")
+                need_layout = bool(str(tip.stdout).strip())
         except RuntimeError as e:
             return _fail(str(e), EXIT_ERROR)
 
