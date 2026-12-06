@@ -315,6 +315,28 @@ def test_4d_a_dump_that_cannot_be_split_is_a_reported_failure_not_a_one_commit_t
     assert not pending.is_dir() or not [p for p in pending.iterdir() if p.name.startswith("layout")]
 
 
+def test_4e_parts_that_join_cleanly_to_other_bytes_fail_the_read_back_before_head_moves(seat, monkeypatch):
+    # commit 1's split runs on bytes one line longer than the committed dump: the parts and manifest agree with
+    # each other, so the join's own checks pass, and only the builder's comparison with the parent's file can see it
+    seat.change()
+    before = state(seat)
+    real_split = engram_backup.split_dump
+    calls = []
+
+    def split(src, out_dir, *a, **k):
+        calls.append(src)
+        if len(calls) == 2:
+            Path(src).write_bytes(Path(src).read_bytes() + b"SELECT 1;\n")
+        return real_split(src, out_dir, *a, **k)
+
+    monkeypatch.setattr(engram_backup, "split_dump", split)
+    r = seat.run()
+    assert len(calls) >= 2, calls
+    assert r["git_committed"] is False and r["reason"].startswith("layout commit failed"), r
+    assert "verification failed" in r["reason"], r
+    assert_nothing_half_done(seat, before)
+
+
 # ------------------------------------------------------------------ 6: --squash-unpushed
 
 LIMIT = 4000  # a MANIFEST.json of a many-part split is over 1 kB; the squash tool's own limit is set per run
