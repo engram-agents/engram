@@ -198,6 +198,15 @@ Design decisions with teeth:
   shape. Sweep note: read the auto-resolved list on every resolve call; a
   loop that only re-reads `frontier` can miss nodes that never appeared
   there.
+- **Two ways to reach `acknowledged`, stored alike on purpose** (decision
+  recorded on #5033). A judged close comes through `engram_cascade_resolve`
+  and writes a `cascade_acknowledged` entry in `edit_history`; a trivial
+  auto-resolve writes no such entry, which is how to tell them apart. A
+  trivial close says only that no premise moved. It does not say that anyone
+  read the node, or that its claim was right when written, so a count of
+  `acknowledged` markers is not a count of judgments. Whether a claim was
+  sound is a matter for checks at filing time and for later review of new
+  and old nodes, not for the cascade; neither mechanism is designed here.
 - **No verdict-confidence; `UNKNOWN` renders and never resolves.** A verdict
   is an act, not a node — and a low-confidence verdict is an UNKNOWN wearing
   a number: permitting it would let an unresolved adjudication clear a
