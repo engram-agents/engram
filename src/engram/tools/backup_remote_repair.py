@@ -53,6 +53,13 @@ index and the working tree are never read or written.  (10) the result is verifi
 parent == upstream, no oversize blob left); (11) the new HEAD, the kept ref and the size of the pack the next
 push sends are printed.  A hand push is then needed (the worker's push has a 15 s timeout).
 
+Transition shape (#5039): when the upstream still tracks the single ``knowledge.sql`` and the branch tip holds the
+split layout, the squash keeps the two-commit shape.  A layout-only commit L, cut from the upstream's own committed
+dump (parent: the upstream), comes first; the squash commit sits on L, and the one compare-and-swap moves the branch
+onto it.  Verification also checks L (parts join to the upstream's file, diff is layout-only).  ``--dry-run`` names
+both commits.  A layout commit that cannot be made refuses (exit 1) with nothing changed.  An upstream that is
+already split: unchanged, one commit.
+
 The kept ref holds the oversize blobs locally; ``--repair``'s history scan skips ``refs/engram/*`` for that reason.
 
 Never automatic: nothing calls this but a human or an agent that was told to.
@@ -483,11 +490,30 @@ def cmd_squash(home, max_blob_bytes, dry_run) -> int:
             return _fail(f"blob(s) over {max_blob_bytes} bytes live in the current tree, squashing would not help: "
                          + "; ".join(live), EXIT_OVERSIZE)
 
+        # #5039: when the upstream still tracks the single knowledge.sql and the tip holds the split layout, the
+        # squash keeps the transition's shape: a layout-only commit L cut from the upstream's own dump comes first,
+        # the squash commit sits on L. Otherwise (the upstream is split, or nothing is split) nothing changes.
+        import engram_backup  # lazy: src/engram is on sys.path (above)
+
+        def runner(*args, input=None, **_kw):
+            return _git(home, *args, input_=input)
+
+        try:
+            need_layout = (engram_backup.rev_tracks_single_dump(runner, up)
+                           and bool(_git(home, "ls-tree", "--name-only", old, "--",
+                                         f"{engram_backup.SPLIT_DIR_NAME}/{engram_backup.SPLIT_MANIFEST_NAME}").stdout.strip()))
+        except RuntimeError as e:
+            return _fail(str(e), EXIT_ERROR)
+
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         kept = f"{KEPT_REF_PREFIX}{stamp}"
         if dry_run:
-            print(f"dry run: branch {branch}, upstream {upstream}, ahead {ahead}, old tip {old}; "
-                  f"would write {kept} and squash {up[:8]}..{old[:8]} into one commit")
+            plan = f"would write {kept} and squash {up[:8]}..{old[:8]} into one commit"
+            if need_layout:
+                plan = (f"would write {kept}, make a layout-only commit on {up[:8]} (knowledge.sql.d cut from the "
+                        f"knowledge.sql committed at {up[:8]}, content unchanged), then squash "
+                        f"{up[:8]}..{old[:8]} into one commit on top of it")
+            print(f"dry run: branch {branch}, upstream {upstream}, ahead {ahead}, old tip {old}; {plan}")
             return 0
 
         zero = "0" * len(old)
@@ -498,10 +524,22 @@ def cmd_squash(home, max_blob_bytes, dry_run) -> int:
         def drop_kept():
             _git(home, "update-ref", "-d", kept, old)
 
+        layout = None
+        if need_layout:
+            built = engram_backup.build_layout_commit(runner, home, up)
+            if not built["ok"]:
+                drop_kept()
+                return _fail(f"layout commit failed: {built['reason']}; nothing changed", EXIT_ERROR)
+            layout = built["sha"]
+        base = layout or up
+
         msg = (f"squash unpushed: {ahead} commits into one\n\n"
                f"engram --squash-unpushed: squashed {ahead} commits {up[:8]}..{old[:8]} into one commit with the "
                f"same tree; the old tip is kept at {kept}. Part of #5017.\n")
-        ct = _git(home, "commit-tree", f"{old}^{{tree}}", "-p", up, "-F", "-", input_=msg)
+        if layout:
+            msg += (f"The layout-only commit {layout[:8]} (knowledge.sql.d cut from the knowledge.sql of "
+                    f"{up[:8]}, content unchanged) comes first.\n")
+        ct = _git(home, "commit-tree", f"{old}^{{tree}}", "-p", base, "-F", "-", input_=msg)
         new = ct.stdout.strip()
         if ct.returncode != 0 or not new:
             drop_kept()
@@ -523,8 +561,21 @@ def cmd_squash(home, max_blob_bytes, dry_run) -> int:
             problems.append("the new commit is not on the branch")
         if _git(home, "rev-parse", f"{new}^{{tree}}").stdout.strip() != _git(home, "rev-parse", f"{old}^{{tree}}").stdout.strip():
             problems.append("tree differs from the old tip's")
-        if _git(home, "rev-parse", f"{new}^").stdout.strip() != up:
-            problems.append("parent is not the upstream")
+        if _git(home, "rev-parse", f"{new}^").stdout.strip() != base:
+            problems.append("parent is not the " + ("layout commit" if layout else "upstream"))
+        if layout:
+            try:
+                if _git(home, "rev-parse", f"{layout}^").stdout.strip() != up:
+                    problems.append("the layout commit's parent is not the upstream")
+                if engram_backup.read_committed_dump(layout, repo_dir=home) != engram_backup.read_committed_dump(up, repo_dir=home):
+                    problems.append("the layout commit's parts do not join to the upstream's knowledge.sql")
+                dt = _git(home, "diff-tree", "-r", "--no-renames", "--name-only", "-z", up, layout)
+                stray = [p for p in dt.stdout.split("\0") if p and p not in (".gitignore", "knowledge.sql")
+                         and not p.startswith("knowledge.sql.d/")]
+                if dt.returncode != 0 or stray:
+                    problems.append("the layout commit changes more than the layout: " + (", ".join(stray) or dt.stderr.strip()))
+            except (RuntimeError, ValueError, engram_backup.DumpJoinError) as e:
+                problems.append(f"the layout commit cannot be read back: {e}")
         try:
             if _big_blobs(home, max_blob_bytes, [f"{up}..{new}"]):
                 problems.append("an oversize blob is still in the unpushed commits")
@@ -535,6 +586,8 @@ def cmd_squash(home, max_blob_bytes, dry_run) -> int:
                   f"kept ref {kept}; the branch was NOT moved back", file=sys.stderr)
             return EXIT_ERROR
         size = _pack_size(home, new, up)
+        if layout:
+            print(f"layout-only commit {layout} (knowledge.sql.d, cut from the knowledge.sql of {up[:8]}) is its parent")
         print(f"squashed {ahead} commits into {new}")
         print(f"kept the old tip at {kept} ({old})")
         print(f"the next push sends a pack of {size if size is not None else 'unknown'} bytes")

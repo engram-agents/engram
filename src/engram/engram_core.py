@@ -11160,13 +11160,23 @@ def _commit_snapshot_sync(
         # All candidate files were filtered out by check-ignore, not absent from disk.
         return {"git_committed": False, "reason": "all stageable files are gitignored", **_dump_fields}
 
+    _layout_sha = None
     if _split_ready:
-        # One `git add -A` for the files and the split dump's parts (#5017), plus the one-time untracking of the
-        # single knowledge.sql; the same helper the snapshot worker uses.
+        # The split transition is two commits (#5039): while HEAD still tracks the single knowledge.sql, a layout-only
+        # commit cut from the COMMITTED dump comes first (the same helper the snapshot worker uses); the commit below
+        # then carries this run's content. A failure is reported and leaves the single layout tracked: never a
+        # one-commit transition in its place.
         import engram_snapshot_worker as _sw
+        _layout = _sw.make_layout_commit(_git, DATA_DIR)
+        if not _layout["ok"]:
+            return {"git_committed": False, "reason": f"layout commit failed: {_layout['reason']}", **_dump_fields}
+        _layout_sha = _layout["sha"] if _layout["made"] else None
+        # One `git add -A` for the files and the split dump's parts (#5017), plus the one-time untracking of the
+        # single knowledge.sql.
         _staged = _sw.stage_split_dump(_git, DATA_DIR, files_to_stage)
         if not _staged["ok"]:
-            return {"git_committed": False, "reason": _staged["reason"], **_dump_fields}
+            return {"git_committed": False, "reason": _staged["reason"], **_dump_fields,
+                    **({"layout_commit_sha": _layout_sha} if _layout_sha else {})}
         files_to_stage = files_to_stage + ["knowledge.sql.d"]
     else:
         add_result = _git("add", "--", *files_to_stage)
@@ -11179,6 +11189,21 @@ def _commit_snapshot_sync(
 
     # 4. Check if there's actually anything to commit (skip empty commits)
     status_result = _git("status", "--porcelain")
+    if status_result.returncode == 0 and not status_result.stdout.strip() and _layout_sha:
+        # The fresh dump equals the committed one (#5039): the layout commit IS this run's commit. It is reported
+        # and pushed as a commit, not skipped as "no changes".
+        import engram_backup as _eb_layout
+        _push = _push_head_ensuring_upstream()
+        return {
+            "git_committed": True,
+            "commit_sha": _layout_sha,
+            "layout_commit_sha": _layout_sha,
+            "files_committed": files_to_stage,
+            "commit_message": _eb_layout.LAYOUT_COMMIT_SUBJECT,
+            "remote_push": "success" if _push.returncode == 0 else f"failed: {_push.stderr.strip()[:200]}",
+            **_dump_fields,
+            **({"wal_warning": wal_warning} if wal_warning else {}),
+        }
     if status_result.returncode == 0 and not status_result.stdout.strip():
         # Get current HEAD so the caller knows the latest restore point
         sha_result = _git("rev-parse", "HEAD")
@@ -11213,6 +11238,8 @@ def _commit_snapshot_sync(
         "commit_message": commit_msg,
         **_dump_fields,
     }
+    if _layout_sha:
+        result["layout_commit_sha"] = _layout_sha
     if wal_warning:
         result["wal_warning"] = wal_warning
 

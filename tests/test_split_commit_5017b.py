@@ -142,7 +142,8 @@ def test_1_worker_first_nap_commits_parts_and_leaves_the_tree_without_the_single
     assert "knowledge.sql.d/MANIFEST.json" in files
     assert [f for f in files if f.startswith("knowledge.sql.d/") and f.endswith(".sql")]
     assert "/knowledge.sql" in (home / ".gitignore").read_text().splitlines()
-    assert ".gitignore" in sh(home, "show", "--name-only", "--format=", "HEAD").splitlines()
+    # the transition is two commits (#5039): the layout-only one carries .gitignore, the content one follows
+    assert ".gitignore" in sh(home, "show", "--name-only", "--format=", "HEAD~1").splitlines()
     assert engram_backup.read_committed_dump("HEAD", repo_dir=str(home)) == local_dump(home)
     assert sh(home, "status", "--porcelain") == ""
     assert sh(home, "ls-files", "--", "knowledge.sql") == ""

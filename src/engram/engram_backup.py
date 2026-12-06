@@ -702,6 +702,158 @@ def split_parts_ignored(repo_dir, dir_path, path: str = SPLIT_DIR_NAME) -> list:
     raise RuntimeError(f"git check-ignore failed (exit {r.returncode}): {r.stderr.strip()}")
 
 
+LAYOUT_COMMIT_SUBJECT = "backup: split knowledge.sql into knowledge.sql.d (layout only, content unchanged)"
+_SINGLE_DUMP_NAME = "knowledge.sql"
+_GITIGNORE_LINE = b"/knowledge.sql"
+
+
+def rev_tracks_single_dump(git, rev: str = "HEAD") -> bool:
+    """True when the commit ``rev`` tracks the single ``knowledge.sql`` and not the split directory's manifest: the
+    layout every install had before #5017, and the one the layout-only commit (#5039) leaves. A repository with no
+    commit yet is False. ``git`` is the caller's text-mode runner (like ``engram_core._git``). Raises
+    ``RuntimeError`` when git cannot answer, so a caller never takes "cannot tell" for "already split"."""
+    _check_rev(rev)
+    r = git("ls-tree", "--name-only", "-z", rev, "--", _SINGLE_DUMP_NAME, f"{SPLIT_DIR_NAME}/{SPLIT_MANIFEST_NAME}")
+    if r.returncode != 0:
+        if rev == "HEAD":
+            v = git("rev-parse", "-q", "--verify", "HEAD")
+            if v.returncode == 1 and not str(v.stderr or "").strip():
+                return False  # an unborn branch: nothing is tracked yet
+        raise RuntimeError(f"git ls-tree {rev} failed: {str(r.stderr).strip()}")
+    names = {n for n in str(r.stdout).split("\0") if n}
+    return _SINGLE_DUMP_NAME in names and f"{SPLIT_DIR_NAME}/{SPLIT_MANIFEST_NAME}" not in names
+
+
+def build_layout_commit(git, repo_dir, parent: str, *, tmp_parent=None) -> dict:
+    """Make the layout-only commit of the split transition (#5039) on top of ``parent`` and return it, WITHOUT moving
+    any ref, the index or the working tree. ``parent`` (a commit sha) tracks the single ``knowledge.sql``; the new
+    commit's tree is the parent's with ``knowledge.sql`` replaced by ``knowledge.sql.d/`` (the parts and manifest of
+    THAT committed dump, never of a fresh one) and ``/knowledge.sql`` added to ``.gitignore`` (the parent's blob plus
+    the line). Joined in manifest order the parts equal the parent's file byte for byte; the message says so and
+    names the sha256 and length of the joined bytes.
+
+    Built with plumbing only (``hash-object -w``, ``mktree``, ``commit-tree``), all through the caller's ``git``
+    runner (text mode; it must accept ``input=``); the parts are written into a private temp directory (under
+    ``tmp_parent`` when given) that is always removed. Before it returns ok the new commit is read back:
+    ``join_dump_from_git`` must equal the parent's bytes, and the diff against the parent may touch only
+    ``.gitignore``, ``knowledge.sql`` and ``knowledge.sql.d/*``. A part an ignore rule matches refuses (the commit
+    would hold files ``git add`` skips). Never raises: ``{"ok": False, "reason": ...}``, with nothing moved (loose
+    objects may remain; they are harmless). On success ``{"ok": True, "made": True, "sha", "sha256", "bytes",
+    "parts"}``; a temp-directory removal that fails adds ``cleanup_warning`` and is not fatal."""
+    res: dict = {"ok": False, "made": False, "reason": "", "sha": None}
+    tmp = None
+
+    def fail(msg: str) -> dict:
+        res["reason"] = msg
+        return res
+
+    def run(what: str, *args, **kw):
+        r = git(*args, **kw)
+        if r.returncode != 0:
+            raise RuntimeError(f"git {what} failed: {str(r.stderr).strip()}")
+        return str(r.stdout)
+
+    try:
+        _check_rev(parent)
+        repo_dir = str(repo_dir)
+        committed = read_committed_dump(parent, repo_dir=repo_dir)
+        if committed is None:
+            return fail(f"{parent[:12]} has no dump to split")
+        if tmp_parent:
+            os.makedirs(str(tmp_parent), mode=0o700, exist_ok=True)
+        tmp = tempfile.mkdtemp(prefix="layout-", dir=str(tmp_parent) if tmp_parent else None)
+        src = os.path.join(tmp, _SINGLE_DUMP_NAME)
+        write_regular_bytes_synced(src, committed)
+        out_dir = os.path.join(tmp, SPLIT_DIR_NAME)
+        split_dump(src, out_dir)
+        os.unlink(src)
+        names = sorted(os.listdir(out_dir))
+        if SPLIT_MANIFEST_NAME not in names:
+            return fail("the split of the committed dump has no manifest")
+
+        rel = [f"{SPLIT_DIR_NAME}/{n}" for n in names]
+        ig = git("check-ignore", "--no-index", "-z", "--stdin", input="\0".join(rel) + "\0")
+        if ig.returncode == 0:
+            hit = [p.rsplit("/", 1)[-1] for p in str(ig.stdout).split("\0") if p]
+            return fail("refused: an ignore rule matches " + ", ".join(hit)
+                        + " (check .gitignore for a rule such as *.sql); knowledge.sql left tracked")
+        if ig.returncode != 1:
+            return fail(f"git check-ignore failed: {str(ig.stderr).strip()}")
+
+        sub = []
+        for n in names:
+            sha = run(f"hash-object {n}", "hash-object", "-w", "--no-filters", "--", os.path.join(out_dir, n)).strip()
+            if not sha:
+                return fail(f"git hash-object gave no id for {n}")
+            sub.append(f"100644 blob {sha}\t{n}\n")
+        sub_tree = run("mktree (knowledge.sql.d)", "mktree", input="".join(sub)).strip()
+
+        root, gi_entry = [], None
+        for rec in run("ls-tree", "ls-tree", "-z", parent).split("\0"):
+            if not rec:
+                continue
+            meta, _, name = rec.partition("\t")
+            if name in (_SINGLE_DUMP_NAME, SPLIT_DIR_NAME):
+                continue
+            if name == ".gitignore":
+                gi_entry = meta.split()
+                continue
+            root.append(f"{rec}\0")
+        old_gi = b""
+        if gi_entry is not None:
+            if len(gi_entry) != 3 or gi_entry[1] != "blob" or gi_entry[0] not in ("100644", "100755"):
+                return fail(f".gitignore at {parent[:12]} is not a regular file")
+            r = _git_bytes_runner(repo_dir)("cat-file", "blob", f"{parent}:.gitignore")
+            if r.returncode != 0:
+                return fail(f"cannot read .gitignore at {parent[:12]}")
+            old_gi = r.stdout
+        if gi_entry is not None and _GITIGNORE_LINE in [ln.strip() for ln in old_gi.splitlines()]:
+            gi_mode, gi_sha = gi_entry[0], gi_entry[2]
+        else:
+            body = old_gi + (b"\n" if old_gi and not old_gi.endswith(b"\n") else b"") + _GITIGNORE_LINE + b"\n"
+            gi_path = os.path.join(tmp, "gitignore")
+            write_regular_bytes_synced(gi_path, body)
+            gi_mode = gi_entry[0] if gi_entry else "100644"
+            gi_sha = run("hash-object .gitignore", "hash-object", "-w", "--no-filters", "--", gi_path).strip()
+        root.append(f"{gi_mode} blob {gi_sha}\t.gitignore\0")
+        root.append(f"040000 tree {sub_tree}\t{SPLIT_DIR_NAME}\0")
+        new_tree = run("mktree (root)", "mktree", "-z", input="".join(root)).strip()
+
+        joined_sha, total = _sha256(committed), len(committed)
+        subject = LAYOUT_COMMIT_SUBJECT
+        detail = (f"The {len(names) - 1} parts of knowledge.sql.d, joined in manifest order, are byte for byte the\n"
+                  f"knowledge.sql of the parent commit {parent}. This commit changes where the\n"
+                  f"dump is stored, not what it says; the next commit carries the content as per-part diffs.\n\n"
+                  f"joined sha256: {joined_sha}\njoined length: {total} bytes\nparts: {len(names) - 1}\n"
+                  f"parent: {parent}\n")
+        new = run("commit-tree", "commit-tree", new_tree, "-p", parent, "-m", subject, "-m", detail).strip()
+        if not new:
+            return fail("git commit-tree gave no id")
+
+        # Read it back before anyone moves a ref onto it.
+        joined = join_dump_from_git(git, new, repo_dir=repo_dir)
+        if joined != committed:
+            return fail("verification failed: the parts do not join to the parent's knowledge.sql")
+        del joined
+        changed = [p for p in run("diff-tree", "diff-tree", "-r", "--no-renames", "--name-only", "-z", parent, new).split("\0") if p]
+        stray = [p for p in changed if p not in (".gitignore", _SINGLE_DUMP_NAME) and not p.startswith(f"{SPLIT_DIR_NAME}/")]
+        if stray:
+            return fail("verification failed: the commit touches " + ", ".join(stray))
+        if run("ls-tree", "ls-tree", "--name-only", new, "--", _SINGLE_DUMP_NAME).strip():
+            return fail("verification failed: knowledge.sql is still tracked in the layout commit")
+        res.update(ok=True, made=True, sha=new, sha256=joined_sha, bytes=total, parts=len(names) - 1, reason="")
+        return res
+    except Exception as e:  # noqa: BLE001 - every failure is the caller's to report; nothing has moved
+        return fail(f"{type(e).__name__}: {e}")
+    finally:
+        if tmp is not None:
+            try:
+                shutil.rmtree(tmp)
+            except OSError as e:
+                res["cleanup_warning"] = f"could not remove {tmp}: {e}"
+                print(f"[engram backup] could not remove layout temp dir {tmp}: {e}", file=sys.stderr)
+
+
 class BackupCapabilityError(RuntimeError):
     """This interpreter cannot make a verified SQL backup."""
 
