@@ -1679,22 +1679,6 @@
       "reason": "test file for tools/forum_backup.py — CI tooling only, never ships"
     },
     {
-      "path": "tools/test_baton_ci_guard.py",
-      "reason": "test file for tools/baton.py CI-green flip guard (#685) — CI tooling only, never ships"
-    },
-    {
-      "path": "tools/test_baton_approval_guard.py",
-      "reason": "test file for tools/baton.py post-approval re-check flip guard (#1002) — CI tooling only, never ships"
-    },
-    {
-      "path": "tools/test_baton_colleague_gate.py",
-      "reason": "test file for tools/baton.py colleague-gate enforcement (#1267) — CI tooling only, never ships"
-    },
-    {
-      "path": "tools/test_baton_merge_gate.py",
-      "reason": "test file for tools/baton.py merge verb (#999/#1000) — CI tooling only, never ships"
-    },
-    {
       "path": "tools/test_pre_dispatch_check.py",
       "reason": "test file for tools/pre-dispatch-check.sh (#1006) — CI tooling only, never ships"
     },
@@ -1927,14 +1911,6 @@
     {
       "path": ".gitignore",
       "reason": "git ignore rules — repo configuration, not shipped in the plugin bundle"
-    },
-    {
-      "path": "packaging/README.md",
-      "reason": "README for the packaging directory — documentation, not shipped inside the plugin bundle"
-    },
-    {
-      "path": "upgrade-guides/",
-      "reason": "operator upgrade guides — developer/operator reference documentation, not shipped in the plugin bundle"
     },
     {
       "path": "docs/internal/inter-agent/",
