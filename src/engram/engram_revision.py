@@ -300,9 +300,11 @@ def _resolve_own_markers(conn, node_id: str, resolution_kind: str, now: str,
     the node was withdrawn rather than fixed ('retracted', no replacement).
     'acknowledged' leaves the node unchanged and has two writers: the
     frontier verb, where an agent judged that the drift does not change the
-    claim, and _cascade_auto_resolve_trivial, where no premise moved and
-    nobody was asked to read the node. The two are stored alike on purpose (see
-    docs/cascade-machine.md, "Two ways to reach acknowledged").
+    claim, and _cascade_auto_resolve_trivial, where no affected premise was
+    superseded or retracted and nobody was asked to read the node. The two are stored alike on purpose (see
+    docs/cascade-machine.md, "Two ways to reach acknowledged"). The fourth
+    kind, 'resolved', is for contradictions only: the frontier verb writes
+    it with the settling node as replacement_id.
 
     NOTE this makes an existing read live rather than merely adding one:
     _dead_premises filters on status='resolved' AND resolution_kind IN
