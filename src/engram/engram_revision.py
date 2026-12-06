@@ -282,9 +282,10 @@ def _affected_contradiction_ids(conn, node_id: str) -> list:
 
 def _resolve_own_markers(conn, node_id: str, resolution_kind: str, now: str,
                           replacement_id: str = None) -> list:
-    """Resolve every PENDING marker sitting on node_id, because node_id has
-    itself just been superseded or retracted. Returns the cascade_event ids
-    that were resolved (for the caller's response payload).
+    """Resolve every PENDING marker sitting on node_id as resolution_kind.
+    Returns the cascade_event ids that were resolved (for the caller's
+    response payload). Callers: the supersede and retract paths, the
+    frontier verb, and the trivial auto-resolve rule.
 
     WHY THIS EXISTS (#2324, spec revision 2026-08-28 16:29Z): with
     backfilled and live markers both hard-blocking, a marked node's ONLY
@@ -297,10 +298,13 @@ def _resolve_own_markers(conn, node_id: str, resolution_kind: str, now: str,
     obvious one: superseding a marked node means the concern was addressed
     by a NEW claim ('superseded', replacement recorded); retracting it means
     the node was withdrawn rather than fixed ('retracted', no replacement).
-    Neither is 'acknowledged' — that third kind is reserved for the frontier
-    verb's "I looked, the drift does not change my claim" case, which by
-    definition leaves the node itself unchanged and so cannot be reached
-    from here.
+    'acknowledged' leaves the node unchanged and has two writers: the
+    frontier verb, where an agent judged that the drift does not change the
+    claim, and _cascade_auto_resolve_trivial, where no affected premise was
+    superseded or retracted and nobody was asked to read the node. The two are stored alike on purpose (see
+    docs/cascade-machine.md, "Two ways to reach acknowledged"). The fourth
+    kind, 'resolved', is for contradictions only: the frontier verb writes
+    it with the settling node as replacement_id.
 
     NOTE this makes an existing read live rather than merely adding one:
     _dead_premises filters on status='resolved' AND resolution_kind IN
