@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""repo_watch -- read-only reports over repositories, one command with subcommands.
+"""repo_watch -- reports over repositories, and website feedback drafts, one command with subcommands.
 
 USAGE
   repo_watch.py outside   what accounts outside the team wrote in a set of repositories
       repo_watch.py outside --repos repos.txt --org my-org --cursor cursor.json --report report.txt
   repo_watch.py triage    a report over one repository's open issues, for triage
       repo_watch.py triage --repo my-org/my-repo --since 2026-01-01
+  repo_watch.py feedback-draft   one saved feedback mail into an issue draft safe to post publicly
+      repo_watch.py feedback-draft --mail mail.json --redact sender.json --out draft.json
+  repo_watch.py feedback-seen    whether a feedback mail's marker is already the first line of an issue
+      repo_watch.py feedback-seen --repo my-org/my-repo --marker 'feedback-mail: 0123456789abcdef'
   repo_watch.py <subcommand> --help    the flags of that subcommand
 
 EXIT CODES
-  0  a complete report was produced (findings never change it)
+  0  a complete report was produced (findings never change it), or the draft was written
   2  usage error, including a missing or unknown subcommand
   3  integrity error (message on stderr starting ERROR:): the report was refused or is incomplete,
      or it could not be written
 
-Both subcommands only read. Standard library and the ``gh`` command-line tool.
+What each subcommand writes: outside writes only its --report file and its --cursor file; triage
+and feedback-seen write nothing (stdout only); feedback-draft writes only its --out file. Against
+GitHub, every subcommand only reads, and feedback-draft makes no network call at all. Standard
+library and the ``gh`` command-line tool.
 """
 
 from __future__ import annotations
@@ -779,6 +786,19 @@ def load_triage():
     return module
 
 
+def load_feedback():
+    """The ``feedback-draft`` and ``feedback-seen`` implementation, loaded from the file beside this one."""
+    path = Path(__file__).resolve().with_name("_repo_watch_feedback.py")
+    name = "_repo_watch_feedback_impl"
+    module = sys.modules.get(name)
+    if module is None or Path(module.__file__) != path:
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module  # before exec_module: dataclasses resolve their module here
+        spec.loader.exec_module(module)
+    return module
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
     command, rest = (argv[0], argv[1:]) if argv else (None, [])
@@ -789,8 +809,12 @@ def main(argv: list[str] | None = None) -> int:
         return outside_main(rest)
     if command == "triage":
         return load_triage().main(rest)
+    if command == "feedback-draft":
+        return load_feedback().draft_main(rest)
+    if command == "feedback-seen":
+        return load_feedback().seen_main(rest)
     problem = "no subcommand" if command is None else f"unknown subcommand {command!r}"
-    print(f"repo_watch.py: {problem}; use outside or triage (see --help)", file=sys.stderr)
+    print(f"repo_watch.py: {problem}; use outside, triage, feedback-draft or feedback-seen (see --help)", file=sys.stderr)
     return 2
 
 

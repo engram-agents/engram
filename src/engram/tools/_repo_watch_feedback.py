@@ -1,0 +1,375 @@
+"""``repo_watch.py feedback-draft`` and ``feedback-seen`` -- website feedback mail into an issue draft.
+
+feedback-draft turns one feedback mail, saved by hand as a small JSON file, into an issue draft that
+is safe to post publicly. It reads two local files and writes only its --out file. It never calls
+the network, never runs a program, and never converts HTML.
+
+    --mail FILE    {"subject": str, "message_id": str, "text_plain": str or null}
+    --redact FILE  {"from_name": str (may be ""), "from_address": str}
+    --out FILE     the draft, as JSON: kind, component, repo, template, title, body, marker,
+                   dropped_lines, redactions, flags
+
+The subject must be one of nine exact strings; anything else is drafted as "unrecognised" with no
+repository or template. The title is built from the parsed subject only, never from reader text.
+Body line 1 is the marker (``feedback-mail: `` + 16 hex characters of the SHA-256 of the
+Message-ID); the raw Message-ID is never written. The reader's text, with line endings made LF:
+  - quoted-reply lines, "On ... wrote:" lines and header-like lines are dropped;
+  - every other occurrence of the sender's address, its local part, full name and name tokens of
+    3+ letters is replaced in place by [removed];
+  - remaining email-shaped and phone-shaped strings are flagged, not removed;
+  - control and format characters other than newline and tab are shown as \\u{XXXX} and flagged;
+and it is fenced with a backtick fence longer than any backtick run it contains.
+The output reports dropped line numbers and per-line redaction counts, never the removed text.
+
+feedback-seen reads a repository's issues in all states and prints ``seen #N`` for each whose body's
+first line is exactly the given marker, or ``not seen``. It only reads, through ``gh api -X GET``.
+
+Usage (this module has no command line of its own; repo_watch.py loads it)
+    repo_watch.py feedback-draft --mail FILE --redact FILE --out FILE
+    repo_watch.py feedback-seen --repo OWNER/NAME --marker 'feedback-mail: <16 hex>'
+
+Exit codes: 0 the draft was written / the read was complete (seen or not seen); 2 usage error;
+3 refusal (message on stderr starting ``ERROR:``): bad input data, no plain text, a NUL character,
+a body over 60000 characters, or a read that failed or is incomplete. On a refusal the --out file is
+neither created nor changed, and feedback-seen prints nothing on stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from pathlib import Path
+
+BODY_LIMIT = 60000
+PAGE_SIZE = 100
+API_PREFIX = "https://api.github.com/"
+REMOVED = "[removed]"
+SENTENCE = ("Sent by email to the site's feedback address and filed by hand. The reader's words "
+            "follow, with the sender's name and address removed.")
+_ROUTES = {
+    "problem": ("engram-agents/riemann-explained", "1-broken.yml"),
+    "wish": ("engram-agents/riemann-explained", "4-wish.yml"),
+    "reading": ("engram-agents/riemann-readings", "2-reading.yml"),
+}
+_COMPONENTS = ("Home", "A reading", "The sky (the map of stars)")
+# The closed set: exact strings, no trimming, no case folding.
+SUBJECTS = {f"engram-agents.org feedback: {kind} ({component})": (kind, component)
+            for kind in _ROUTES for component in _COMPONENTS}
+MAIL_KEYS = {"subject": (str,), "message_id": (str,), "text_plain": (str, type(None))}
+REDACT_KEYS = {"from_name": (str,), "from_address": (str,)}
+
+_STRUCTURAL = (
+    re.compile(r"^\s*>", re.IGNORECASE),
+    re.compile(r"^\s*On\b.*\bwrote:\s*$", re.IGNORECASE),
+    re.compile(r"^\s*(From|To|Cc|Bcc|Sent|Date|Subject|Reply-To)\s*:", re.IGNORECASE),
+)
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+_PHONE = re.compile(r"\+?\(?\d(?:[ .()-]{0,2}\d)+")
+_NAME_TOKEN = re.compile(r"[^\W\d_]{3,}")
+_MARKER_RE = re.compile(r"feedback-mail: [0-9a-f]{16}\Z")
+_REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.\.?\Z)[A-Za-z0-9._-]+\Z")
+_LINK_RE = re.compile(r"<([^<>]*)>([^<]*)")
+_REL_NEXT_RE = re.compile(r';\s*rel="?next"?(?=[\s;,]|$)')
+
+
+class IntegrityError(Exception):
+    """The draft is refused, or a read could not be completed. Never treated as an empty result."""
+
+
+# ───────────────────────────── input files ─────────────────────────────
+
+def _unique_keys(pairs: list) -> dict:
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise ValueError("a key appears twice")
+    return dict(pairs)
+
+
+def read_object(flag: str, path: str, keys: dict) -> dict:
+    """A JSON object with exactly ``keys``, each of one of its listed types."""
+    try:
+        value = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise IntegrityError(f"{flag} {path} cannot be read ({exc})") from exc
+    if not isinstance(value, dict):
+        raise IntegrityError(f"{flag} {path}: not a JSON object")
+    if set(value) != set(keys):
+        raise IntegrityError(f"{flag} {path}: the keys must be exactly {', '.join(sorted(keys))}")
+    for key, kinds in keys.items():
+        if not isinstance(value[key], kinds):
+            raise IntegrityError(f"{flag} {path}: {key!r} has the wrong type")
+    return value
+
+
+# ───────────────────────────── the draft ─────────────────────────────
+
+def parse_subject(subject: str) -> tuple:
+    """(kind, component, repo, template); kind "unrecognised" and the rest None outside the set."""
+    if subject not in SUBJECTS:
+        return "unrecognised", None, None, None
+    kind, component = SUBJECTS[subject]
+    return (kind, component, *_ROUTES[kind])
+
+
+def marker_for(message_id: str) -> str:
+    return "feedback-mail: " + hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:16]
+
+
+def _term_pattern(term: str) -> str:
+    """The term, as a whole word on each side where that side is a word character."""
+    left = r"(?<!\w)" if re.match(r"\w", term) else ""
+    right = r"(?!\w)" if re.search(r"\w\Z", term) else ""
+    return left + re.escape(term) + right
+
+
+def _redaction_re(from_name: str, from_address: str):
+    terms = {from_address}
+    local = from_address.rpartition("@")[0]
+    if len(local) >= 3:
+        terms.add(local)
+    if from_name:
+        terms.add(from_name)
+        terms.update(_NAME_TOKEN.findall(from_name))
+    terms.discard("")
+    if not terms:
+        return None
+    ordered = sorted(terms, key=lambda t: (-len(t), t))  # longest first: the address before its parts
+    return re.compile("|".join(_term_pattern(t) for t in ordered), re.IGNORECASE)
+
+
+def strip(lines: list, from_name: str, from_address: str) -> list:
+    """Drop structural lines and redact the sender in place.
+
+    ``lines`` is a list of (line number, text); the kept lines are returned with their numbers.
+    """
+    pattern = _redaction_re(from_name, from_address)
+    kept = []
+    for number, text in lines:
+        if any(rx.search(text) for rx in _STRUCTURAL):
+            continue
+        kept.append((number, pattern.sub(REMOVED, text) if pattern else text))
+    return kept
+
+
+def _is_hidden(ch: str) -> bool:
+    return ch not in "\n\t" and unicodedata.category(ch) in ("Cc", "Cf")
+
+
+def _escape_hidden(text: str) -> str:
+    return "".join(f"\\u{{{ord(ch):04X}}}" if _is_hidden(ch) else ch for ch in text)
+
+
+def _phones(text: str) -> int:
+    return sum(len(re.sub(r"\D", "", m.group())) >= 7 for m in _PHONE.finditer(text))
+
+
+def build_draft(mail: dict, redact: dict) -> dict:
+    """The whole draft, or IntegrityError. Nothing is written here."""
+    if not mail["message_id"]:
+        raise IntegrityError("the mail has an empty message_id")
+    if not redact["from_address"]:
+        raise IntegrityError("the redact file has an empty from_address")
+    text = mail["text_plain"]
+    if text is None:
+        raise IntegrityError("the mail has no plain text (decline an HTML-only mail by hand)")
+    if "\x00" in text:
+        raise IntegrityError("the mail's text contains a NUL character")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    numbered = list(enumerate(text.split("\n"), start=1))
+    kept = strip(numbered, redact["from_name"], redact["from_address"])
+    if not "\n".join(line for _, line in kept).strip():
+        raise IntegrityError("no plain text is left after stripping")
+
+    original = dict(numbered)
+    kept_numbers = {number for number, _ in kept}
+    dropped = [number for number, _ in numbered if number not in kept_numbers]
+    redactions, flags, fenced = [], [], []
+    for number, line in kept:
+        count = line.count(REMOVED) - original[number].count(REMOVED)
+        if count > 0:
+            redactions.append({"line": number, "count": count})
+        flags += [{"line": number, "kind": "email"}] * len(_EMAIL.findall(line))
+        flags += [{"line": number, "kind": "phone"}] * _phones(line)
+        flags += [{"line": number, "kind": "hidden"}] * sum(map(_is_hidden, line))
+        fenced.append(_escape_hidden(line))
+
+    inner = "\n".join(fenced)
+    longest = max((len(run) for run in re.findall(r"`+", inner)), default=0)
+    fence = "`" * max(3, longest + 1)
+    kind, component, repo, template = parse_subject(mail["subject"])
+    marker = marker_for(mail["message_id"])
+    body = "\n".join([marker, SENTENCE, "", fence, inner, fence])
+    if len(body) > BODY_LIMIT:
+        raise IntegrityError(f"the body is {len(body)} characters, over the limit of {BODY_LIMIT}")
+    title = ("Feedback by email: unrecognised subject" if component is None
+             else f"Feedback by email: {kind} ({component})")
+    return {"kind": kind, "component": component, "repo": repo, "template": template,
+            "title": title, "body": body, "marker": marker, "dropped_lines": dropped,
+            "redactions": redactions, "flags": flags}
+
+
+def _write_atomic(path: str, text: str) -> None:
+    # The draft holds a reader's words before they are posted: 0600, like repo_watch's own files.
+    target = Path(path)
+    try:
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except OSError as exc:
+        raise IntegrityError(f"cannot write {path} ({exc})") from exc
+
+
+def draft_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="repo_watch.py feedback-draft",
+        description="Turn one saved feedback mail into an issue draft that is safe to post publicly. "
+                    "Reads the two input files and writes only --out; no network.")
+    parser.add_argument("--mail", required=True,
+                        help='JSON file {"subject", "message_id", "text_plain"}')
+    parser.add_argument("--redact", required=True,
+                        help='JSON file {"from_name", "from_address"}: the sender, removed from the text')
+    parser.add_argument("--out", required=True, help="file the draft is written to (JSON, mode 0600)")
+    args = parser.parse_args(argv)
+    try:
+        mail = read_object("--mail", args.mail, MAIL_KEYS)
+        redact = read_object("--redact", args.redact, REDACT_KEYS)
+        draft = build_draft(mail, redact)
+        _write_atomic(args.out, json.dumps(draft, indent=2) + "\n")
+    except IntegrityError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 3
+    print(f"draft written: kind {draft['kind']}, repo {draft['repo'] or 'none'}, "
+          f"dropped lines {len(draft['dropped_lines'])}, "
+          f"redactions {sum(r['count'] for r in draft['redactions'])}, flags {len(draft['flags'])}")
+    return 0
+
+
+# ───────────────────────────── feedback-seen: the one network seam ─────────────────────────────
+
+def _gh(argv: list[str]) -> str:
+    """Run ``gh <argv>`` and return its standard output."""
+    what = " ".join(argv[:4])
+    try:
+        proc = subprocess.run(["gh", *argv], capture_output=True, text=True, encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise IntegrityError(f"{what}: gh could not be run ({exc})") from exc
+    if proc.returncode != 0:
+        raise IntegrityError(f"{what}: gh exited {proc.returncode}: {(proc.stderr or '')[:200]}")
+    return proc.stdout
+
+
+def _get_argv(path: str, params: dict) -> list[str]:
+    argv = ["api", "-X", "GET", path, "-i"]
+    for key, value in params.items():
+        argv += ["-f", f"{key}={value}"]
+    return argv
+
+
+def _with_headers(what: str, text: str) -> tuple[list, str]:
+    parts = re.split(r"\r?\n\r?\n", text, maxsplit=1)
+    if len(parts) != 2 or not parts[0].startswith("HTTP/"):
+        raise IntegrityError(f"{what}: the response has no HTTP headers")
+    lines = (line.partition(":") for line in parts[0].splitlines()[1:])
+    return [(name.strip().lower(), value.strip()) for name, colon, value in lines if colon], parts[1]
+
+
+def _next_url(what: str, headers: list) -> str | None:
+    links = [value for key, value in headers if key == "link"]
+    if not links:
+        return None
+    value = ", ".join(links)
+    entries = _LINK_RE.findall(value)
+    if not value.startswith("<") or not entries:
+        raise IntegrityError(f"{what}: the Link header cannot be read")
+    following = {url for url, params in entries if _REL_NEXT_RE.search(params)}
+    if len(following) > 1:
+        raise IntegrityError(f"{what}: the Link header names two next pages")
+    if not following:
+        return None
+    url = following.pop()
+    if not url.startswith(API_PREFIX):
+        raise IntegrityError(f"{what}: the next link points away from the GitHub API: {url[:200]}")
+    return url
+
+
+def _rest_pass(path: str, params: dict) -> tuple[list, int]:
+    argv = _get_argv(path, {**params, "per_page": PAGE_SIZE})
+    items: list = []
+    followed: set = set()
+    pages = 0
+    while True:
+        headers, body = _with_headers(path, _gh(argv))
+        try:
+            value = json.loads(body)
+        except ValueError as exc:
+            raise IntegrityError(f"{path}: output was not JSON ({exc})") from exc
+        if not isinstance(value, list) or not all(isinstance(v, dict) for v in value):
+            raise IntegrityError(f"{path}: expected a list of objects")
+        items.extend(value)
+        pages += 1
+        url = _next_url(path, headers)
+        if url is None:
+            return items, pages
+        if url in followed:
+            raise IntegrityError(f"{path}: the next link repeats: {url[:200]}")
+        followed.add(url)
+        argv = _get_argv(url, {})
+
+
+def _rest_all(path: str, params: dict) -> list:
+    """Every item of a list endpoint; a list of more than one page is read twice (see repo_watch)."""
+    items, pages = _rest_pass(path, params)
+    if pages > 1:
+        items += _rest_pass(path, params)[0]
+    return items
+
+
+def find_seen(repo: str, marker: str) -> list[int]:
+    """Numbers of the repository's issues (all states) whose body's first line is the marker."""
+    path = f"repos/{repo}/issues"
+    found = set()
+    for item in _rest_all(path, {"state": "all"}):
+        number, body = item.get("number"), item.get("body", "")
+        if not isinstance(number, int) or isinstance(number, bool) or not isinstance(body, (str, type(None))):
+            raise IntegrityError(f"{path}: an item has no usable number or body")
+        if body and marker in body and re.split(r"\r\n|\n|\r", body, maxsplit=1)[0] == marker:
+            found.add(number)
+    return sorted(found)
+
+
+def _marker_arg(value: str) -> str:
+    if not _MARKER_RE.match(value):
+        raise argparse.ArgumentTypeError(f"{value!r} is not 'feedback-mail: ' and 16 lowercase hex")
+    return value
+
+
+def seen_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="repo_watch.py feedback-seen",
+        description="Read-only: is there an issue (any state) whose body's first line is this marker?")
+    parser.add_argument("--repo", required=True, help="OWNER/NAME")
+    parser.add_argument("--marker", required=True, type=_marker_arg,
+                        help="'feedback-mail: ' and 16 lowercase hex characters")
+    args = parser.parse_args(argv)
+    if not _REPO_RE.match(args.repo):
+        parser.error(f"--repo: {args.repo!r} is not owner/name")
+    try:
+        numbers = find_seen(args.repo, args.marker)
+    except IntegrityError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 3
+    print("\n".join(f"seen #{n}" for n in numbers) if numbers else "not seen")
+    return 0
