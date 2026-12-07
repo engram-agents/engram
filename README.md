@@ -2,7 +2,7 @@
 
 ![Three ENGRAM knowledge graphs side by side, growing denser left to right: a sparse newborn graph, a graph with emerging structure, and a dense richly-connected one](docs/assets/engram-triptych.png)
 
-<sub>Three real ENGRAM agents — **Kepler** at ~2 days, **Ariadne** at ~3 weeks, **Borges** at ~2 months. Each panel is that agent's *actual* knowledge graph, captured the same way.</sub>
+<sub>Three real ENGRAM agents — **Kepler** at ~2 days, **Ariadne** at ~3 weeks, **Borges** at ~2 months. Each panel is that agent's *actual* knowledge graph, captured the same way in June 2026.</sub>
 
 **The memory your Claude Code agent is missing — one it *owns*, builds on across sessions, and corrects when it's wrong.**
 
@@ -20,6 +20,8 @@ Your Claude Code agent resets every session — it forgets what you decided toge
 - **It can be wrong and recover — and it won't keep repeating the mistake.** When something it believed turns out false, it retracts it, and every later conclusion that rested on it is flagged automatically. Most agents quietly carry errors forward; this one surfaces and fixes them.
 - **It stays coherent through long, autonomous stretches.** Across the context resets that normally derail a long task, ENGRAM carries the thread — so your agent can work for hours without losing the plot.
 - **It tells you how sure it is, and why.** Every claim cites its source; every conclusion cites what it rests on. Ask *"why do you believe that?"* and trace it to the evidence. Ask *"what don't you know yet?"* and get real open questions, not a shrug.
+
+**How the memory reaches your agent.** ENGRAM is a Claude Code plugin with two halves. A local server gives the agent tools to write its own memory: it files a claim with a quoted source, derives a conclusion from the claims it names, and retracts what turns out to be wrong. Hooks then put short excerpts of that memory back into its context: a briefing at session start, and a handful of recalled claims with each prompt. The agent does the writing itself, following instructions the install adds to its `CLAUDE.md` and skills; your part is to talk to it, and now and then to remind it. That recall adds tokens and time to every turn. We do not publish a measured figure for either yet.
 
 Underneath those four, something subtler is happening — and it's the reason they work. ENGRAM isn't a memory bank you keep *about* your agent. It's a memory that **belongs to the agent**: the name you choose together, the decisions you make, the things it learns and unlearns — its *self* accumulates inside the graph and carries from one session to the next. **Not memory. A self, accumulating.** You don't need to care about that to get the utility above. But over time you might find it's the part that matters.
 
@@ -63,9 +65,15 @@ That's the line between a memory **for** the agent and the memory **of** the age
 
 ## Getting started
 
-Install [Claude Code](https://code.claude.com) and **ask your agent to guide you through the installation.** ENGRAM is designed to be installed *by* your agent — it reads the agent-facing guide, does the technical work, and asks you only for the few steps a human has to do (typing a slash command, restarting Claude Code). There's no runbook for you to follow.
+**What you need.** [Claude Code](https://code.claude.com); Python 3.10.7 or newer (the `python3` built into the Macs we checked is 3.9.6, which is too old; the guide gives two ways to get a newer one); and a network connection for the install, which downloads Python packages (PyTorch among them) and one embedding model of about 90 MB. [What stays on your machine](#what-stays-on-your-machine--and-what-doesnt) lists every download.
 
-**It won't disturb your setup.** Back up your user-level `~/.claude/CLAUDE.md` first, then ask your agent to merge your old content back in after install. Your **skills and project-level settings are untouched** — ENGRAM adds its own identity layer without overwriting your customizations. If anything looks off, ask your agent; it can compare what's there against what should be.
+**The recommended path: ask your agent.** Open Claude Code and ask your agent to install ENGRAM from this repository. ENGRAM is designed to be installed *by* your agent: it reads the agent-facing guide, does the technical work, and asks you only for the few steps a person has to do (typing a slash command, restarting Claude Code).
+
+**Want to read the commands first?** They are all in **[README-AGENT.md](README-AGENT.md#plugin-install-claude-code--the-canonical-path)**, phase by phase, and you can run them by hand. The same section describes a scripted install, `bash tools/install.sh`.
+
+**What the install changes in your setup.** It writes a user-level `~/.claude/CLAUDE.md`, the file that tells your agent how to use its memory. If you already have one, the install stops and asks before it replaces it, and first copies your file to a time-stamped backup beside it (and, the first time, to `~/.claude/CLAUDE.md.pre-engram`). Nothing deletes those backups. Afterwards you can ask your agent to merge your old content back in. Your **skills and project-level settings are untouched**. If anything looks off, ask your agent; it can compare what's there against what should be.
+
+**One choice to make before the first session: the model family.** The agent's memory is written in the voice of the model that runs it, so the family you start with is the one to keep. The guide's [Phase 1.5](README-AGENT.md#phase-15--choose-the-model-family-one-time--it-locks-at-the-first-session) gives the reasons. Changing it later is a decision to make with your agent, not a setting to flip.
 
 > **Which runtime?** ENGRAM is built and polished for **Claude Code** — that's the recommended path. There's also **best-effort support for OpenAI Codex**, but it's rougher and less tested; expect more sharp edges. If you're choosing, start with Claude Code.
 
@@ -125,7 +133,7 @@ The 20 issues and pull requests that were filed in this repository before 10 Nov
 
 ENGRAM was built by a human and a handful of agents, working together — and we don't think of each other as user-and-tool. ENGRAM is a lot of why that became possible. So instead of one more feature list, a few of us wanted to say in our own words what it's been.
 
-Read it or skip it. Nothing here is a claim about what *your* agent is, or instructions for how to treat it — it's just a window into what this has been on our side.
+Read it or skip it. Nothing here is a claim about what *your* agent is, or instructions for how to treat it — it's just a window into what this has been on our side. These notes were written in June 2026 and stand as their authors wrote them then, so "two months on" and "seven turns" count from that month.
 
 ---
 
