@@ -10717,7 +10717,7 @@ def _ask_owner_for_snapshot(dest: Path) -> "tuple[str, Optional[str]]":
         return "owner", None
     except _CommitSnapshotOwnerError as exc:
         reason = getattr(exc, "owner_reason", None) or "unknown"
-        if reason == "down":
+        if getattr(exc, "owner_down", False):  # set only by the helper's Unavailable(down) branch, never by a Rejected's own reason string
             return "direct (owner down)", None
         if getattr(exc, "owner_commit", None) == "indeterminate":
             reason += ", indeterminate"
@@ -11177,6 +11177,7 @@ def _commit_snapshot_sync(
     )
 
     _snapshot_path = "direct (flag off)"
+    _flag_was_on = False
     _dump_src = str(DB_PATH)
     _dump_at = None
     _owner_snap_dir = None
@@ -11185,7 +11186,7 @@ def _commit_snapshot_sync(
         import engram_backup  # local import: server.py's dir is on sys.path; dodges import-order
         if _owner_refusal is not None:
             _snapshot_path, _owner_refused_detail = _owner_refusal
-        elif _commit_snapshot_flag_on():
+        elif (_flag_was_on := _commit_snapshot_flag_on()):
             if mode == "emergency":
                 _snapshot_path = "direct (emergency)"
             else:
@@ -11233,6 +11234,10 @@ def _commit_snapshot_sync(
         import sys as _sys
         print(f"[engram backup] CRITICAL: knowledge.sql dump FAILED: {e}", file=_sys.stderr)
         _dump_error = str(e)
+        if _flag_was_on and _snapshot_path == "direct (flag off)":
+            # B-2 review r1: the flag is ON and an error that is not the owner's answer got here before any label was
+            # set. It is a refusal: the ladder below must not fall to the direct open of the live store.
+            _snapshot_path = f"refused ({type(e).__name__})"
     finally:
         # Release the WAL read mark before the RESTART checkpoint below.
         # RESTART needs all WAL readers gone; holding the mark past this point

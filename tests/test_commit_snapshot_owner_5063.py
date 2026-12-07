@@ -445,12 +445,40 @@ def test_cell4_every_unavailable_reason_but_down_is_refused(env, monkeypatch, ca
     ("snapshot_failed", None), ("deadline_exceeded", None), ("deadline_exceeded", "indeterminate"),
     ("contract_version", None), ("invalid_timeout", None), ("request_too_large", None),
     ("request_not_serializable", None), ("invalid_destination", None), ("busy", None),
+    ("down", None),  # review r1: an owner's OWN reason string "down" on a Rejected is not "no owner is listening"
 ])
 def test_cell4_rejected_in_any_form_is_refused(env, monkeypatch, capsys, reason, commit):
     env.set_flag(True)
     _inject(monkeypatch, lambda c: c.Rejected(reason=reason, detail="d", remedy="r", commit=commit))
     res = _refusal_run(env, monkeypatch, capsys)
     assert reason in res["snapshot_path"], res["snapshot_path"]
+
+
+def test_cell4_an_unexpected_error_after_the_flag_is_on_is_refused_not_a_direct_ladder_open(env, monkeypatch):
+    """Review r1: once the flag is ON, an exception that is not the owner's answer (here the private temp
+    directory's creation failing with a non-OSError) must not leave the label 'direct (flag off)' and let the
+    ladder open the live store."""
+    import tempfile
+    env.set_flag(True)
+    _seed_state(env)
+    ladder_before = env.ladder_files()
+    real = tempfile.mkdtemp
+
+    def boom(*a, **kw):
+        if str(kw.get("prefix", "")).startswith(".engram-ckpt-owner-"):
+            raise RuntimeError("injected: not an OSError")
+        return real(*a, **kw)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", boom)
+    rec = RecordingConn(env.conn)
+    spy = Spy().install(monkeypatch)
+    res = env.sync(conn=rec)  # the sync path: that is where the dump, the ladder and the temp directory live
+    assert isinstance(res, dict), res
+    assert res["snapshot_path"].startswith("refused ("), res["snapshot_path"]
+    assert live_connects(spy, env.db_path) == [], spy.connects
+    assert env.sql_path.read_bytes() == SEED_SQL
+    assert env.ladder_files() == ladder_before
+    assert not rec.restart_issued(), rec.executed
 
 
 def test_cell4_a_malformed_ok_is_refused(env, monkeypatch, capsys):

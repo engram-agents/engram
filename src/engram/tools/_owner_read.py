@@ -399,11 +399,13 @@ def snapshot(spec: OwnerReadSpec, dest_path: Path) -> Path:
         if result.reason == "down":
             # "down" = no owner listening (socket missing / refused): no request reached the owner, so nothing
             # is indeterminate. Every other reason (timeout, protocol, busy, ...) may have reached it.
-            raise _tagged(err(
+            down = _tagged(err(
                 "the engramd owner is DOWN (owner unavailable: down); no snapshot request reached it and "
                 "nothing was archived. Not reading the store directly. "
                 f"Start the owner and retry, or set engramd.{key} to false."
             ), "down", None)
+            down.owner_down = True  # B-2 review r1: only THIS branch is "no owner listening"; a Rejected whose own reason string is "down" is not
+            raise down
         if result.reason == "path_too_long":
             # #4868: the socket path cannot be addressed, so no request was sent: nothing reached the owner, as
             # for "down", but this says nothing about whether an owner runs, so the remedy is not "start it".
