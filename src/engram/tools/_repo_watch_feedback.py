@@ -33,7 +33,9 @@ normalised to NFC (as is every redaction term):
     A cased term, the full name among them, is taken together with any digits directly before or
     after it. The draft is posted publicly, so removing too much is accepted, too little is not;
   - remaining email-shaped and phone-shaped strings are flagged, not removed, and so is a
-    [removed] directly followed by @ and a domain or directly preceded by a local part and @;
+    [removed] directly followed by @ and a domain or directly preceded by a local part and @.
+    Two addresses joined with no separator (x@ex.com.y@ex.com) are counted as one email flag; the
+    line is still flagged;
   - control, format, surrogate and line or paragraph separator characters other than newline and
     tab, the variation selectors and the Hangul fillers are shown as \\u{XXXX} and flagged;
 and it is fenced with a backtick fence longer than any backtick run it contains.

@@ -445,6 +445,17 @@ def test_d5_a_remaining_email_address_is_flagged_and_kept(draft):
     assert {"line": 2, "kind": "email"} in d.data["flags"]
 
 
+def test_d5_two_addresses_joined_with_no_separator_are_one_email_flag_and_kept(draft):
+    d = draft.run(text="write x@ex.com.y@ex.com please")
+    assert d.data["flags"].count({"line": 1, "kind": "email"}) == 1
+    assert d.fenced()[1] == ["write x@ex.com.y@ex.com please"]
+
+
+def test_d5_two_addresses_separated_by_a_comma_are_two_email_flags(draft):
+    d = draft.run(text="write x@ex.com, y@ex.com please")
+    assert d.data["flags"].count({"line": 1, "kind": "email"}) == 2
+
+
 @pytest.mark.parametrize("phone", ["+1 (555) 123-4567", "555.123.4567", "0171 2345678"])
 def test_d5_a_phone_number_is_flagged_and_kept(draft, phone):
     d = draft.run(text=f"call me on {phone} tomorrow")
