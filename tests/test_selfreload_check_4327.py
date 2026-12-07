@@ -37,8 +37,10 @@ mode=sign
 for a in "$@"; do
   case "$a" in --verify) mode=verify ;; esac
 done
+# Drain stdin first, in every mode and before any exit: git pipes the signed payload in, and a shim
+# that exits early fails git's write, so verify-tag exits non-zero even with GOODSIG printed (#5070).
+cat > /dev/null
 if [ "$mode" = sign ]; then
-  cat > /dev/null
   echo "[GNUPG:] SIG_CREATED D 1 8 00 1700000000 ${FAKE_FPR}" >&2
   printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n-----END PGP SIGNATURE-----\\n'
 else
@@ -599,6 +601,39 @@ def test_g1_green_name_is_accepted_and_is_the_green_state(tmp_path, shims):
     assert got["state"] == "green"
     assert got["tag"] == _git(repo, "rev-parse", f"refs/tags/{GREEN_TAG}")
     assert got["tree"] == _git(repo, "rev-parse", "HEAD^{tree}")
+
+
+@pytest.mark.parametrize("name", BOTH)
+def test_g1_annotation_larger_than_the_pipe_buffer_still_verifies(tmp_path, shims, name):
+    """#5070: the payload git pipes to gpg's stdin can exceed the pipe buffer (64 KB on Linux). A fake gpg
+    that exits before reading it makes git's write fail, so verify-tag exits non-zero: this cell is red
+    every time under a non-draining shim, where small payloads only lose the race now and then."""
+    repo = make_repo(tmp_path / "r")
+    pad = tuple(f"pad{n:05d}: " + "x" * 90 for n in range(1000))  # ~100 KB of lines the parser ignores
+    message = annotation(repo, tester=_tester_for(name), extra=pad)
+    assert len(message) > 90_000
+    sign_tag(repo, shims, name, message=message)
+    r = _verify(repo, shims, name)
+    assert r.returncode == 0, r.stderr
+    assert tag_line(r)["annotation_digest"] == DIGEST
+
+
+@pytest.mark.parametrize("name", BOTH)
+def test_g1_good_lines_then_nonzero_exit_is_refused(tmp_path, shims, name):
+    """#5070 fail-closed pin: a gpg that reads its payload, prints GOODSIG and the pinned VALIDSIG, and then
+    exits non-zero is not a working verifier. verify-tag must refuse it; the shim fix must not loosen this."""
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, name)
+    failing = shims / "gpg"
+    failing.write_text(
+        "#!/bin/sh\ncat > /dev/null\n"
+        'echo "[GNUPG:] NEWSIG"\n'
+        'echo "[GNUPG:] GOODSIG 0123456789ABCDEF Test"\n'
+        'echo "[GNUPG:] VALIDSIG ${FAKE_FPR} 2026-12-01 1700000000 0 4 0 1 8 00 ${FAKE_FPR}"\n'
+        "exit 1\n"
+    )
+    failing.chmod(0o755)
+    _refused(_verify(repo, shims, name))
 
 
 @pytest.mark.parametrize(
