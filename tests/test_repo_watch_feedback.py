@@ -869,6 +869,13 @@ def test_g1_a_spaced_cjk_name_written_unspaced_is_removed(draft):
     assert "[removed]" in d.body
 
 
+def test_g1_a_name_of_one_character_tokens_written_unspaced_is_removed(draft):
+    # Neither token is a term (1 character each), so only the whitespace-free name removes it.
+    d = draft.run(text="我叫王明按钮坏了", from_name="王 明", from_address="wm@mail.example")
+    assert "王明" not in d.body
+    assert "我叫[removed]按钮坏了" in d.body
+
+
 def test_g2_a_two_character_japanese_token_on_its_own_is_removed(draft):
     d = draft.run(text="太郎です", from_name="山田 太郎", from_address="taro@mail.example")
     assert "太郎" not in d.body
