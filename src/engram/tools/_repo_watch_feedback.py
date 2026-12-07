@@ -50,7 +50,9 @@ Known limits of the redaction (each pinned by a test_known_limit_ cell); these f
     skips a run (analima for Ana Maria Lima);
   - the address's domain on its own (sunnyvalehome.net for me@sunnyvalehome.net);
   - a cased term followed by a visible combining mark (Lima + U+0331): the mark makes it a
-    different written word, and the hand read sees the draft.
+    different written word, and the hand read sees the draft;
+  - the name's letters spaced out (L I S A for Lisa);
+  - the name's letters separated by dots (L.i.s.a for Lisa).
 
 feedback-seen reads a repository's issues in all states and prints ``seen #N`` for each whose body's
 first line is exactly the given marker, or ``not seen``. It only reads, through ``gh api -X GET``.
@@ -61,8 +63,11 @@ Usage (this module has no command line of its own; repo_watch.py loads it)
 
 Exit codes: 0 the draft was written / the read was complete (seen or not seen); 2 usage error;
 3 refusal (message on stderr starting ``ERROR:``): bad input data, no plain text, a NUL character,
-a body over 60000 characters, or a read that failed or is incomplete. On a refusal the --out file is
-neither created nor changed, and feedback-seen prints nothing on stdout.
+a body over 60000 characters, a name, address or text over its limit (a from_name over 200
+characters or of more than 10 letter runs of 2+ letters, a from_address over 254 characters or with
+more than 10 such runs before its last @, a mail text over 60000 characters before stripping), or a
+read that failed or is incomplete. On a refusal the --out file is neither created nor changed, and
+feedback-seen prints nothing on stdout.
 """
 
 from __future__ import annotations
@@ -80,6 +85,12 @@ import unicodedata
 from pathlib import Path
 
 BODY_LIMIT = 60000
+# The sender chooses the name and the address, so their size is bounded before any term is built:
+# the joins grow with the square of the letter runs, the other term builders with the length.
+# Design choices, not quotations of a standard.
+MAX_JOIN_RUNS = 10
+NAME_LIMIT = 200
+ADDRESS_LIMIT = 254
 PAGE_SIZE = 100
 API_PREFIX = "https://api.github.com/"
 REMOVED = "[removed]"
@@ -102,7 +113,10 @@ _STRUCTURAL = (
     re.compile(r"^\s*On\b.*\bwrote:\s*$", re.IGNORECASE),
     re.compile(r"^\s*(From|To|Cc|Bcc|Sent|Date|Subject|Reply-To)\s*:", re.IGNORECASE),
 )
-_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
+# The lookbehind starts the local part only at the start of its run: a start inside the run sees
+# the same @ and domain, so it is rejected at once rather than rescanned (linear, not quadratic).
+_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*"
+                    r"\.[A-Za-z]{2,}")
 _PHONE = re.compile(r"\+?\(?\d(?:[ .()-]{0,2}\d)+")
 # A name token holding an unspaced-script character needs only this many characters (Latin keeps 3).
 # One is too few: a one-character surname such as 王 would remove a common character everywhere.
@@ -166,7 +180,7 @@ _LETTER_RUN = re.compile(f"{_LETTER}+")
 _EDGE = re.compile(f"[\\w{_MARK_CLASS}]")
 # A [removed] that was part of an address: [removed]@domain, or local@[removed].
 _REMOVED_EMAIL = re.compile(re.escape(REMOVED) + r"@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"
-                            + r"|[A-Za-z0-9._%+-]+@" + re.escape(REMOVED))
+                            + r"|(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@" + re.escape(REMOVED))
 
 # Shown escaped though not of a hidden category: variation selectors (category Mn) and the Hangul
 # fillers (category Lo), each of which renders as nothing.
@@ -320,9 +334,14 @@ def _unspaced_parts(name: str) -> set:
     return parts
 
 
+def _join_runs(text: str) -> list:
+    """The letter runs of 2+ letters: what _joins joins, and what MAX_JOIN_RUNS counts."""
+    return [run for run in _LETTER_RUN.findall(text) if len(run) >= _JOIN_RUN_FLOOR]
+
+
 def _joins(name: str) -> set:
     """Consecutive letter runs of 2+ letters, two or more at a time, joined in either order."""
-    runs = [run for run in _LETTER_RUN.findall(name) if len(run) >= _JOIN_RUN_FLOOR]
+    runs = _join_runs(name)
     joined = set()
     for i in range(len(runs)):
         for j in range(i + 2, len(runs) + 1):
@@ -344,6 +363,28 @@ def _local_pieces(local: str) -> set:
 def _one_character(name: str) -> bool:
     """A single letter or digit: as a term it would remove that character everywhere."""
     return len(name) == 1 and name.isalnum()
+
+
+def _check_sender(from_name: str, from_address: str) -> None:
+    """Refuse a name or address whose redaction terms would cost more than the bound.
+
+    Runs before any term or pattern is built. The message names the field and the limit, never
+    the text.
+    """
+    if len(from_name) > NAME_LIMIT:
+        raise IntegrityError(f"the redact file's from_name is {len(from_name)} characters, "
+                             f"over the limit of {NAME_LIMIT}")
+    if len(from_address) > ADDRESS_LIMIT:
+        raise IntegrityError(f"the redact file's from_address is {len(from_address)} characters, "
+                             f"over the limit of {ADDRESS_LIMIT}")
+    runs = len(_join_runs(_nfc(from_name)))
+    if runs > MAX_JOIN_RUNS:
+        raise IntegrityError(f"the redact file's from_name has {runs} letter runs, "
+                             f"over the limit of {MAX_JOIN_RUNS}")
+    runs = len(_join_runs(_nfc(from_address).rpartition("@")[0]))
+    if runs > MAX_JOIN_RUNS:
+        raise IntegrityError(f"the redact file's from_address has {runs} letter runs in its local "
+                             f"part, over the limit of {MAX_JOIN_RUNS}")
 
 
 def _redaction_re(from_name: str, from_address: str):
@@ -411,13 +452,17 @@ def build_draft(mail: dict, redact: dict) -> dict:
         raise IntegrityError("the mail has an empty message_id")
     if not redact["from_address"]:
         raise IntegrityError("the redact file has an empty from_address")
+    _check_sender(redact["from_name"], redact["from_address"])
     text = mail["text_plain"]
     if text is None:
         raise IntegrityError("the mail has no plain text (decline an HTML-only mail by hand)")
     if "\x00" in text:
         raise IntegrityError("the mail's text contains a NUL character")
     text = _nfc(text.replace("\r\n", "\n").replace("\r", "\n"))
-    numbered = list(enumerate(text.split("\n"), start=1))
+    if len(text) > BODY_LIMIT:  # before stripping: the text is the sender's, of any size
+        raise IntegrityError(f"the mail's text is {len(text)} characters, "
+                             f"over the limit of {BODY_LIMIT}")
+    numbered =list(enumerate(text.split("\n"), start=1))
     kept = strip(numbered, redact["from_name"], redact["from_address"])
     if not "\n".join(line for _, line in kept).strip():
         raise IntegrityError("no plain text is left after stripping")
