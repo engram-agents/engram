@@ -197,8 +197,8 @@ test('C17 fail closed: no ENGRAM_HOME and no HOME refuses', { options: { enabled
 })
 
 test('C17 HOME alone falls back to $HOME/.engram', ON, async ($, on) => {
-  const { seen } = rig(on, { env: { HOME: '/home/u' } })
-  seen.writes.set('/home/u/.engram/selfreload/rows/00000000000001-00001-server-stop.json', JSON.stringify(STOP))
+  const { seen } = rig(on, { env: { HOME: '/hm' } })
+  seen.writes.set('/hm/.engram/selfreload/rows/00000000000001-00001-server-stop.json', JSON.stringify(STOP))
   await $.session.start(START)
   expect((await callStep($, 'reconnect')).deny).toBeUndefined()
 })

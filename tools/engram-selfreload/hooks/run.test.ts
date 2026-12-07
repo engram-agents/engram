@@ -321,13 +321,13 @@ test('the row holds the exact literal command, the trigger, the pair and the out
 })
 
 test('rows fall back to $HOME/.engram when ENGRAM_HOME is unset', ON, async ($, on) => {
-  const { seen } = rig(on, { gate: PASS, env: { HOME: '/home/u/' } })
+  const { seen } = rig(on, { gate: PASS, env: { HOME: '/hm/' } })
   await $.session.start(START)
   await callStep($, 'update')
   await $.turn.complete(COMPLETE)
   const keys = [...seen.writes.keys()]
   expect(keys.length).toBe(1)
-  expect(keys[0]!.startsWith('/home/u/.engram/selfreload/rows/')).toBe(true)
+  expect(keys[0]!.startsWith('/hm/.engram/selfreload/rows/')).toBe(true)
 })
 
 test('only commands the mod ran leave rows: a status call or a typed prompt leaves none', ON, async ($, on) => {
