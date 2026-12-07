@@ -372,7 +372,7 @@ REFUSAL_CLIP_CHARS = 400            # the quoted line is clipped to this many ch
 _OWNER_PREFIX = "[engramd] "
 _OWNER_LISTENING = "[engramd] listening on "  # the success line, never a reason
 # #5058: the owner's UTC stamp, the launcher's form. Strict: this exact shape (a 20-character UTC time in brackets, one space), once.
-_UTC_STAMP_RE = re.compile(r"\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\] ")
+_UTC_STAMP_RE = re.compile(r"\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\] ")
 
 
 def refusal_since(home: str, offset: str) -> str:

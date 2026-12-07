@@ -149,6 +149,51 @@ def test_c3_the_threshold_is_unchanged_info_is_not_written(home):
     assert "[engramd] boom" in bodies, bodies
 
 
+_C3B_CODE = """
+import logging, sys
+sys.path.insert(0, %r)
+import engramd_owner as eo
+def fake_start(self, install_signal_handlers=False):
+    lg = logging.getLogger("some.chatty.module")
+    lg.setLevel(logging.INFO)   # a logger that lowers its OWN level must still not reach the log
+    lg.info("chatty-info-not-written")
+    lg.warning("chatty-warning-written")
+    raise eo.OwnerPidfileNotRegular("boom")
+eo.EngramdOwner.start = fake_start
+raise SystemExit(eo.main([]))
+""" % str(SRC)
+
+
+def test_c3b_a_logger_that_sets_its_own_level_to_info_stays_below_the_threshold(home):
+    """Review round 1: the handler itself carries the WARNING floor, so the threshold does not depend on
+    every module's logger staying at its default level."""
+    r = subprocess.run([sys.executable, "-c", _C3B_CODE], capture_output=True, text=True, env=_env(home),
+                       timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+    assert r.returncode == 4, r
+    assert "chatty-info-not-written" not in r.stderr, r.stderr
+    assert "chatty-warning-written" in [STAMP_RE.sub("", ln, count=1) for ln in r.stderr.splitlines()], r.stderr
+
+
+_C4B_CODE = """
+import logging, sys
+sys.path.insert(0, %r)
+import engramd_owner as eo
+def fake_start(self, install_signal_handlers=False):
+    raise eo.OwnerPidfileNotRegular("boom")
+eo.EngramdOwner.start = fake_start
+before = list(logging.getLogger().handlers)
+eo.main([]); eo.main([])      # twice: the handler never stacks and never outlives the call
+print(before == list(logging.getLogger().handlers), len(logging.getLogger().handlers))
+""" % str(SRC)
+
+
+def test_c4b_main_leaves_the_root_logger_as_it_found_it(home):
+    """Review round 1: an in-process caller of main() (the tests) gets its logging back when it returns."""
+    r = subprocess.run([sys.executable, "-c", _C4B_CODE], capture_output=True, text=True, env=_env(home),
+                       timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+    assert r.stdout.strip().endswith("True 0"), (r.stdout, r.stderr)
+
+
 # ---- C4 import configures nothing ---------------------------------------------------------------
 
 def test_c4_importing_the_module_adds_no_root_handler():

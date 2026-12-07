@@ -7103,7 +7103,7 @@ class _UtcFormatter(logging.Formatter):
 
 class _CurrentStderrHandler(logging.Handler):
     """Writes to whatever `sys.stderr` is AT EMIT TIME (not the stream captured when it was built), so a
-    handler that outlives a swapped stderr (an in-process caller of `main()`) never writes to a closed one."""
+    swapped stderr (an in-process caller of `main()` capturing it) is never written to through a stale handle."""
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -7117,16 +7117,30 @@ def _configure_service_logging() -> None:
     """Root-logger handler with the UTC prefix. Idempotent (a second call replaces ours, never stacks).
     The root level is left alone: the threshold stays WARNING, as before; this adds a time, not volume."""
     root = logging.getLogger()
-    for h in [h for h in root.handlers if isinstance(h, _CurrentStderrHandler)]:
-        root.removeHandler(h)
-    handler = _CurrentStderrHandler()
+    _remove_service_logging()
+    handler = _CurrentStderrHandler(level=logging.WARNING)  # the handler's own floor: a logger that sets itself to INFO stays quiet
     handler.setFormatter(_UtcFormatter(fmt="[%(asctime)s] %(message)s", datefmt=_LOG_TS_FORMAT))
     root.addHandler(handler)
 
 
+def _remove_service_logging() -> None:
+    root = logging.getLogger()
+    for h in [h for h in root.handlers if isinstance(h, _CurrentStderrHandler)]:
+        root.removeHandler(h)
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
+    """The service entry. The UTC-stamping root handler lives exactly as long as this call (#5058): an
+    in-process caller (a test) gets its logging back unchanged when `main()` returns."""
     _configure_service_logging()
+    try:
+        return _main(argv)
+    finally:
+        _remove_service_logging()
+
+
+def _main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
     owner = EngramdOwner()
     refusals = tuple(cls for cls, _code in _REFUSAL_EXIT)
     if "--preflight" in args:
