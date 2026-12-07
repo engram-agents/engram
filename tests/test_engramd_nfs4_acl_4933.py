@@ -297,3 +297,56 @@ def test_c5_empty_nfs4_blob_refuses_as_c1(xattrs):
     with pytest.raises(eo.OwnerAclNotStripped) as ei:
         _read()
     _assert_nfs4_refusal(str(ei.value), NFS4_ACL)
+
+
+# -- Every refusal cell over every non-POSIX name (#4933 fold, review r1) -------
+# C3 and C5 above exercise system.nfs4_acl only; an implementation that swallowed
+# errors on nfs4_dacl / nfs4_sacl / cifs_acl, or counted b"" as absent on them,
+# passed every cell. These run the same refusals on each of the four names.
+
+
+@pytest.mark.parametrize("code", [pytest.param(errno.EACCES, id="eacces"), pytest.param(errno.EIO, id="eio")])
+@pytest.mark.parametrize("name", NON_POSIX_NAMES)
+def test_c3b_other_errors_on_each_non_posix_name_refuse_as_unverified(xattrs, name, code):
+    for other in NON_POSIX_NAMES:
+        xattrs.answers[other] = _err(errno.ENODATA)
+    xattrs.answers[name] = _err(code)
+    xattrs.answers[ACCESS] = _err(errno.ENODATA)
+    xattrs.answers[DEFAULT] = _err(errno.ENODATA)
+    with pytest.raises(eo.OwnerAclNotStripped) as ei:
+        _read()
+    msg = str(ei.value)
+    assert "could not be verified" in msg, f"not refused as unverified: {msg!r}"
+    assert name in msg, f"refusal does not name {name}: {msg!r}"
+    assert errno.errorcode[code] in msg, f"refusal does not name {errno.errorcode[code]}: {msg!r}"
+    assert RUN_DIR in msg, f"refusal does not name the run dir: {msg!r}"
+
+
+@pytest.mark.parametrize("name", NON_POSIX_NAMES)
+def test_c5b_empty_blob_on_each_non_posix_name_refuses_as_c1(xattrs, name):
+    for other in NON_POSIX_NAMES:
+        xattrs.answers[other] = _err(errno.ENODATA)
+    xattrs.answers[name] = b""
+    xattrs.answers[ACCESS] = _err(errno.ENODATA)
+    xattrs.answers[DEFAULT] = _err(errno.ENODATA)
+    with pytest.raises(eo.OwnerAclNotStripped) as ei:
+        _read()
+    _assert_nfs4_refusal(str(ei.value), name)
+
+
+# -- C7: ERANGE on any non-POSIX name refuses (never absent) -------------------
+
+
+@pytest.mark.parametrize("name", NON_POSIX_NAMES)
+def test_c7_erange_on_each_non_posix_name_refuses_as_unverified(xattrs, name):
+    for other in NON_POSIX_NAMES:
+        xattrs.answers[other] = _err(errno.ENODATA)
+    xattrs.answers[name] = _err(errno.ERANGE)
+    xattrs.answers[ACCESS] = _err(errno.ENODATA)
+    xattrs.answers[DEFAULT] = _err(errno.ENODATA)
+    with pytest.raises(eo.OwnerAclNotStripped) as ei:
+        _read()
+    msg = str(ei.value)
+    assert "could not be verified" in msg, f"ERANGE not refused as unverified: {msg!r}"
+    assert name in msg, f"refusal does not name {name}: {msg!r}"
+    assert "ERANGE" in msg, f"refusal does not name ERANGE: {msg!r}"
