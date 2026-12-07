@@ -264,3 +264,16 @@ def test_p2_a_warning_on_the_helpers_stderr_does_not_reach_the_refusal_message(t
     assert "NOISE-WARNING" not in fail[0], fail[0]
     assert "The owner flags that resolve ON for this home: %s." % ",".join(LISTED) in fail[0], fail[0]
     assert "socket path is" in fail[0], fail[0]
+
+
+def test_p5_a_dangling_config_link_passes_the_preflight_like_the_directory_case(tmp_path):
+    """A link to a missing target is present but unreadable: every key OFF (the flags module's rule), so the
+    deep home is not refused at step 1. Mutation: drop the lstat branch in `_load_engramd` -> the link reads as
+    absent, the defaults turn the flag ON, step 1 refuses -> red."""
+    sb = _deep(tmp_path)
+    sb.engram.mkdir(parents=True)
+    (sb.engram / "config.json").symlink_to(sb.engram / "no-such-target.json")
+    assert of.owner_flags_on(sb.engram / "config.json") == [], "premise: every key resolves OFF"
+    r = sb.run("--yes")
+    assert _step1_ok(r), r.all
+    assert "FAIL: [step 1]" not in r.stderr, r.all

@@ -89,6 +89,13 @@ def _fifo(home):
     return p
 
 
+def _dangling_link(home):
+    home.mkdir(parents=True, exist_ok=True)
+    p = home / "config.json"
+    p.symlink_to(home / "no-such-target.json")
+    return p
+
+
 def _toplevel_list(home):
     return _write(home, "[1, 2]")
 
@@ -125,6 +132,7 @@ UNUSABLE = [
     ("malformed", _malformed),
     ("directory", _directory),
     ("fifo", _fifo),
+    ("dangling_link", _dangling_link),
     ("toplevel_list", _toplevel_list),
     ("engramd_string", _engramd_string),
     ("deeply_nested", _deeply_nested),
@@ -401,3 +409,49 @@ def test_d7_cli_opt_out_prints_the_keys_in_force(tmp_path):
     (home / "config.json").write_text(json.dumps({"engramd": {REAL_KEY: False}}))
     r = subprocess.run([sys.executable, str(MODULE_PATH), str(home), "--opt-out"], capture_output=True, text=True)
     assert r.returncode == 0 and r.stdout.strip() == "", (r.stdout, r.stderr)
+
+
+# -- a dangling `config.json` link is present but unreadable: unusable, every key OFF (design owner, round 4) ----
+
+def test_d8_a_dangling_config_link_turns_every_key_off_listed_included(real, tmp_path):
+    """open() follows the link and raises FileNotFoundError, which used to read as "absent" (defaults ON). The
+    entry exists, so it may hold an opt-out we cannot read: every key OFF. Mutation: drop the `os.lstat` branch
+    in `_load_engramd` -> the link reads as absent, the listed key turns ON -> red."""
+    p = _dangling_link(tmp_path / "h")
+    assert os.path.islink(p) and not os.path.exists(p)
+    assert real.owner_flags_on(p) == []
+    assert real.flag_on(REAL_KEY, p) is False
+    assert real.any_owner_flag_on(p) is False
+    assert real.default_on_keys_in_force(p) == []
+
+
+def test_d8_a_dangling_link_through_the_cli_prints_off(tmp_path):
+    home = tmp_path / "h"
+    _dangling_link(home)
+    r = subprocess.run([sys.executable, str(MODULE_PATH), str(home)], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.strip() == "off", (r.stdout, r.stderr)
+
+
+def test_d8_a_missing_file_and_a_missing_home_still_give_the_defaults(real, tmp_path):
+    (tmp_path / "h").mkdir()
+    for p in (tmp_path / "h" / "config.json", tmp_path / "nohome" / "config.json", tmp_path / "a" / "b" / "config.json"):
+        assert real.flag_on(REAL_KEY, p) is True, p
+        assert real.owner_flags_on(p) == sorted(real.DEFAULT_ON), p
+
+
+@pytest.mark.parametrize("written,expect", [(False, False), (True, True)], ids=["false", "true"])
+def test_d8_a_link_to_a_readable_file_is_followed_as_the_file_is(real, tmp_path, written, expect):
+    home = tmp_path / "h"
+    home.mkdir()
+    target = _write(tmp_path / "elsewhere", json.dumps({"engramd": {REAL_KEY: written}}))
+    link = home / "config.json"
+    link.symlink_to(target)
+    assert real.flag_on(REAL_KEY, link) is expect
+    assert real.owner_flags_on(link) == ([REAL_KEY] if expect else [])
+
+
+def test_d8_a_link_whose_target_dir_is_missing_is_dangling_too(real, tmp_path):
+    home = tmp_path / "h"
+    home.mkdir()
+    (home / "config.json").symlink_to(tmp_path / "gone-dir" / "config.json")
+    assert real.owner_flags_on(home / "config.json") == []

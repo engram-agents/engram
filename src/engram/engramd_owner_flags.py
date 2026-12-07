@@ -12,7 +12,8 @@ Every `engramd.*_via_owner` flag lives under the `engramd` object of
         -> OFF, listed or not (a written value is never read as consent);
       - the key is not written -> ON only if it is listed in `DEFAULT_ON`, else OFF.
     A config that is missing is a plain "nothing written": the defaults apply. A
-    config that exists but cannot be used (cannot be opened, is not a regular file,
+    config that exists but cannot be used (cannot be opened, is a link to a missing target,
+    is not a regular file,
     is malformed, is absurdly nested (json raises RecursionError), is not an object,
     or has an `engramd` entry that is not an object) turns EVERY key OFF, defaults
     included: we cannot see an opt-out we cannot read. A usable config with no
@@ -62,7 +63,16 @@ def _load_engramd(config_path) -> dict | None:
     try:
         fd = os.open(os.fspath(config_path), os.O_RDONLY | os.O_NONBLOCK)
     except FileNotFoundError:
-        return {}
+        # open() follows a link, so a dangling `config.json` link also lands here. A link is a config ENTRY
+        # whose content (possibly an opt-out) cannot be read: unusable, every key OFF. Only when nothing is
+        # there at all (a missing file, a missing home) is the config absent and the defaults apply.
+        try:
+            os.lstat(os.fspath(config_path))
+        except FileNotFoundError:
+            return {}
+        except (OSError, TypeError, ValueError):
+            return None
+        return None
     except (OSError, TypeError, ValueError):
         return None
     try:
