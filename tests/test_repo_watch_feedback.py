@@ -78,6 +78,15 @@ REVIEW ROUND 4 FOLD (B1-B5; written before the code, red against 1c86f121)
   B3  The local part's letter runs are joined as K3 joins the name's (ana_lima from ana.lima@).
   B4  A [removed] directly followed by @ and a domain, or directly preceded by a local part and @,
       is flagged as an email.
+FOLD 4b (U1-U5; written before the code, red against eaf5c6c5)
+  U1  A term holding a letter and no cased letter (Thai, Arabic, Hebrew, Devanagari ...), and no
+      unspaced-script character, has no word boundary and no digits: it matches anywhere. This
+      holds for every term (full name, tokens, joins, local-part pieces). A term with a cased
+      letter keeps B1's boundary; a term with no letter keeps its pattern.
+  U2  Cells: a Thai, Arabic, Hebrew or attached Devanagari name is removed inside a longer word;
+      in a mixed name the rule is per term (محمد anywhere, Ana still a whole word).
+  U3  The Li / Eve / Kevin cells stay unchanged and green.
+  U4  Known limit: a Latin term followed by a visible combining mark (Lima + U+0331) is kept.
 
 No test touches the network: feedback-seen tests patch the module's ``_gh`` seam, and an autouse
 fixture makes subprocess.run, subprocess.Popen and socket.socket raise unless a test restores them.
@@ -1094,12 +1103,13 @@ def test_b2_a_short_latin_full_name_is_removed_as_a_word(draft):
     assert inner == ["[removed] wrote"]
 
 
-def test_b1_a_visible_mark_continues_the_word(draft):
-    # राम is the start of रामायण, whose next character is a vowel sign (Mc): the word goes on, so
-    # राम is kept there (no orphaned vowel sign), and removed where it stands as a word.
+def test_u1_an_uncased_name_is_removed_inside_a_longer_word(draft):
+    # Was B1's mark cell (राम kept in रामायण). Devanagari has no case, so under U1 राम matches
+    # anywhere: removing too much is accepted. The mark boundary for a cased term is pinned by
+    # the U4 known-limit cell (Lima + U+0331).
     d = draft.run(text="रामायण पढ़ो, राम", from_name="राम", from_address="reader7@mail.example")
     _, inner = d.fenced()
-    assert inner == ["रामायण पढ़ो, [removed]"]
+    assert inner == ["[removed]ायण पढ़ो, [removed]"]
 
 
 @pytest.mark.parametrize("cp", [0x034F, 0xFE0F], ids=["U+034F-grapheme-joiner", "U+FE0F-selector"])
@@ -1127,12 +1137,40 @@ def test_b4_a_partly_removed_address_is_still_flagged_as_an_email(draft, name, t
     assert d.data["flags"] == [{"line": 1, "kind": "email"}]
 
 
+# ───────────────────────────── U no boundary in uncased scripts ─────────────────────────────
+
+_U2_UNCASED = [
+    ("thai-full-name", "สมชาย", "สมชายบอกว่าปุ่มเสีย", "[removed]บอกว่าปุ่มเสีย"),
+    ("thai-token", "สมชาย ใจดี", "ใจดีบอกว่า", "[removed]บอกว่า"),
+    ("arabic-and", "محمد علي", "ومحمد", "و[removed]"),
+    ("arabic-to", "محمد علي", "لمحمد", "ل[removed]"),
+    ("arabic-attached", "محمد علي", "شكراًمحمد", "شكراً[removed]"),
+    ("hebrew-and", "דוד כהן", "ודוד", "ו[removed]"),
+    ("hebrew-to", "דוד כהן", "לכהן", "ל[removed]"),
+    ("devanagari-attached", "राहुल शर्मा", "धन्यवादराहुल", "धन्यवाद[removed]"),
+]
+
+
+@pytest.mark.parametrize("name,text,expected", [c[1:] for c in _U2_UNCASED],
+                         ids=[c[0] for c in _U2_UNCASED])
+def test_u2_an_uncased_name_is_removed_inside_a_longer_word(draft, name, text, expected):
+    d = draft.run(text=text, from_name=name, from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert inner == [expected]
+
+
+def test_u2_the_rule_is_per_term_in_a_mixed_name(draft):
+    d = draft.run(text="ومحمد\nbanana bread\nAna wrote", from_name="Ana محمد",
+                  from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert inner == ["و[removed]", "banana bread", "[removed] wrote"]
+
+
 # Known limits (K6, K7): each cell asserts today's behaviour, so a change to it is seen.
 
 _KNOWN_LIMITS = [
     # K6
     ("fullwidth-latin", "Ana Lima", "reader7@mail.example", "I am Ａｎａ"),
-    ("thai", "สมชาย ใจดี", "reader7@mail.example", "สมชายบอกว่าปุ่มเสีย"),
     ("other-script", "王小明", "wxm@mail.example", "Wang Xiaoming here"),
     ("sharp-s", "Strauß", "reader7@mail.example", "Signed STRAUSS"),
     ("two-letter-latin-token", "Li Wei", "reader7@mail.example", "Thanks, Li"),
@@ -1145,6 +1183,8 @@ _KNOWN_LIMITS = [
     ("nickname", "Robert Smith", "reader7@mail.example", "Bob here"),
     ("domain-on-its-own", "Ana Lima", "me@sunnyvalehome.net", "see sunnyvalehome.net"),
     ("halfwidth-katakana", "ヤマダ", "ym@mail.example", "ﾔﾏﾀﾞです"),
+    # U4
+    ("latin-then-visible-mark", "Ana Lima", "reader7@mail.example", "Lima\u0331 wrote"),
 ]
 
 
