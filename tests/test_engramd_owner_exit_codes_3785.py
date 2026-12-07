@@ -20,6 +20,7 @@ owner script under a kill timeout.
 
 from __future__ import annotations
 
+import re
 import os
 import shutil
 import subprocess
@@ -86,6 +87,13 @@ def _raise(cls):
     return f
 
 
+def _unstamped(err: str) -> str:
+    """#5058: the owner stamps every line it writes (`[<UTC>] `); assert it is there, return the rest."""
+    stamp = r"\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\] "
+    assert re.match(stamp, err), err
+    return re.sub(stamp, "", err, count=1)
+
+
 def _run_main(monkeypatch, capsys, argv, cls):
     monkeypatch.setattr(eo.EngramdOwner, "check_start_refusals", _raise(cls))
     monkeypatch.setattr(eo.EngramdOwner, "start", _raise(cls))
@@ -99,13 +107,14 @@ def test_preflight_and_start_return_the_same_code_for_the_same_refusal(name, hom
     cls = getattr(eo, name)
     pre = _run_main(monkeypatch, capsys, ["--preflight"], cls)
     start = _run_main(monkeypatch, capsys, [], cls)
-    assert pre == start == (START_CODES[name], "", f"[engramd] boom-{name}\n"), (pre, start)
+    assert pre[:2] == start[:2] == (START_CODES[name], ""), (pre, start)
+    assert _unstamped(pre[2]) == _unstamped(start[2]) == f"[engramd] boom-{name}\n", (pre, start)
 
 
 @pytest.mark.parametrize("name", sorted(START_CODES))
 def test_start_code_is_pinned(name, home, monkeypatch, capsys):
     rc, out, err = _run_main(monkeypatch, capsys, [], getattr(eo, name))
-    assert (rc, out, err) == (START_CODES[name], "", f"[engramd] boom-{name}\n")
+    assert (rc, out, _unstamped(err)) == (START_CODES[name], "", f"[engramd] boom-{name}\n")
 
 
 def test_exit_constants_are_the_values_the_pins_assume():

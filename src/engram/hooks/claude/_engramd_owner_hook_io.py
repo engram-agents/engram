@@ -56,7 +56,11 @@ Subcommands (the shell switches on what they print; they never raise, and exit 0
   refusal_since <home> <offset>  -> the owner's own last line (not a `listening on`), or nothing
       #3775: the LAST line at or after byte `<offset>` of `<home>/engramd-owner.log` that
       starts with `[engramd] ` and is not a `listening on` line, prefix stripped, one clean
-      line, clipped to REFUSAL_CLIP_CHARS. The read goes through `open_regular_text` (never
+      line, clipped to REFUSAL_CLIP_CHARS. #5058: the owner's lines now read
+      `[YYYY-MM-DDTHH:MM:SSZ] [engramd] ...`, so ONE optional leading UTC stamp (the strict
+      20-character form) is stripped before that test, and is not part of the quote; an
+      unstamped `[engramd] ` line (an older owner) counts as before, and the hook's own
+      `[<UTC>] [start-engramd-owner] ...` lines still do not. The read goes through `open_regular_text` (never
       blocks on a FIFO) and stops REFUSAL_READ_CAP_BYTES past the offset. A missing /
       non-regular / unreadable log, a bad offset, or no matching line prints nothing. Reads
       only: nothing is written, and no reason is ever inferred from an exit code.
@@ -367,13 +371,17 @@ REFUSAL_READ_CAP_BYTES = 64 * 1024  # bytes read past the launch offset; its rea
 REFUSAL_CLIP_CHARS = 400            # the quoted line is clipped to this many characters
 _OWNER_PREFIX = "[engramd] "
 _OWNER_LISTENING = "[engramd] listening on "  # the success line, never a reason
+# #5058: the owner's UTC stamp, the launcher's form. Strict: this exact shape (a 20-character UTC time in brackets, one space), once.
+_UTC_STAMP_RE = re.compile(r"\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\] ")
 
 
 def refusal_since(home: str, offset: str) -> str:
     """The owner's own last `[engramd] ` line at/after byte `offset` of the log, or "" (see the module docstring).
     Never raises, never blocks (the open is the #3628 non-blocking regular-file helper), reads at most
-    REFUSAL_READ_CAP_BYTES. Only a line that STARTS with `[engramd] ` counts: the hook's own report lines
-    carry a timestamp first, and the owner's tracebacks and library noise do not carry the prefix."""
+    REFUSAL_READ_CAP_BYTES. Only a line that STARTS with `[engramd] ` counts, after ONE optional leading UTC
+    stamp (#5058: the owner stamps every line it writes) is removed: the hook's own report lines read
+    `[<UTC>] [start-engramd-owner] ...`, so after the stamp they start with something else, and the owner's
+    tracebacks and library noise do not carry the prefix. The stamp is not part of the quoted text."""
     try:
         start = int(offset)
         if start < 0:
@@ -384,6 +392,7 @@ def refusal_since(home: str, offset: str) -> str:
     except (OSError, ValueError):
         return ""
     for line in reversed(data.decode("utf-8", errors="replace").splitlines()):
+        line = _UTC_STAMP_RE.sub("", line, count=1) if _UTC_STAMP_RE.match(line) else line
         if line.startswith(_OWNER_PREFIX) and not line.startswith(_OWNER_LISTENING):
             text = " ".join("".join(c if c.isprintable() else " " for c in line[len(_OWNER_PREFIX):]).split())
             text = text.rstrip(". ")  # the wrapper supplies the sentence's own full stop
