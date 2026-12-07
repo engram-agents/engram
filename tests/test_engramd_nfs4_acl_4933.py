@@ -144,6 +144,17 @@ def _assert_nfs4_refusal(msg: str, name: str) -> None:
     assert _kind(name) in msg, f"refusal does not say {_kind(name)!r}: {msg!r}"
     assert RUN_DIR in msg, f"refusal does not name the run dir: {msg!r}"
     assert REMEDY in msg, f"refusal does not carry the remedy: {msg!r}"
+    # The reason sentence (#4933 fold): the owner "cannot judge" the ACL, so it
+    # cannot verify the socket's access -- never "insecure". The source names the
+    # kind with its article ("an NFSv4 ACL" / "a CIFS/SMB ACL").
+    article = "a" if name == CIFS_ACL else "an"
+    assert f"cannot judge {article} {_kind(name)}" in msg, f"refusal does not say it cannot judge the ACL: {msg!r}"
+    assert "cannot verify that no ACL entry widens access to its socket" in msg, (
+        f"refusal does not say what it cannot verify: {msg!r}"
+    )
+    assert "insecure" not in msg.lower(), f"refusal calls the ACL insecure: {msg!r}"
+    assert msg.startswith("refusing to start:"), f"refusal does not lead with 'refusing to start:': {msg!r}"
+    assert "(POSIX ACLs or none)" in msg, f"refusal remedy drops '(POSIX ACLs or none)': {msg!r}"
 
 
 # -- C1: refusal, newer-kernel shape (POSIX names ENODATA) ---------------------
