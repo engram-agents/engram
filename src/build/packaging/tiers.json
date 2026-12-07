@@ -629,7 +629,7 @@
     {
       "path": "tools/_repo_watch_feedback.py",
       "tier": "dev",
-      "note": "Private module behind `repo_watch.py feedback-draft` and `feedback-seen`: turns one saved website feedback mail into an issue draft safe to post publicly (closed subject set, the sender's name and address redacted in place, quoted replies and headers dropped, hidden characters shown, a fence the reader cannot close) and writes only its --out file with no network; feedback-seen only reads issues to check a mail's marker. Same tier as repo_watch.py, which loads it."
+      "note": "Private module behind `repo_watch.py feedback-draft` and `feedback-seen`: turns one saved website feedback mail into an issue draft for a hand read before posting (closed subject set, the sender's own name and address removed in place within documented limits and other contact-shaped text flagged, quoted replies and headers dropped, hidden characters shown, a fence the reader cannot close; nothing else personal is removed) and writes only its --out file with no network; feedback-seen only reads issues to check a mail's marker. Same tier as repo_watch.py, which loads it."
     },
     {
       "path": "tools/weakest_load_bearing.py",

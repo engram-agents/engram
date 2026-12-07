@@ -6,7 +6,7 @@ USAGE
       repo_watch.py outside --repos repos.txt --org my-org --cursor cursor.json --report report.txt
   repo_watch.py triage    a report over one repository's open issues, for triage
       repo_watch.py triage --repo my-org/my-repo --since 2026-01-01
-  repo_watch.py feedback-draft   one saved feedback mail into an issue draft safe to post publicly
+  repo_watch.py feedback-draft   one saved feedback mail into an issue draft for a hand read before posting
       repo_watch.py feedback-draft --mail mail.json --redact sender.json --out draft.json
   repo_watch.py feedback-seen    whether a feedback mail's marker is already the first line of an issue
       repo_watch.py feedback-seen --repo my-org/my-repo --marker 'feedback-mail: 0123456789abcdef'

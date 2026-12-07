@@ -1,7 +1,9 @@
 """``repo_watch.py feedback-draft`` and ``feedback-seen`` -- website feedback mail into an issue draft.
 
-feedback-draft turns one feedback mail, saved by hand as a small JSON file, into an issue draft that
-is safe to post publicly. It reads two local files and writes only its --out file. It never calls
+feedback-draft turns one feedback mail, saved by hand as a small JSON file, into an issue draft for
+a hand read before posting. It removes the sender's own name and address within its documented
+limits (below) and flags other contact-shaped text; it removes nothing else personal, so the hand
+read decides what is posted. It reads two local files and writes only its --out file. It never calls
 the network, never runs a program, and never converts HTML.
 
     --mail FILE    {"subject": str, "message_id": str, "text_plain": str or null}
@@ -97,7 +99,7 @@ PAGE_SIZE = 100
 API_PREFIX = "https://api.github.com/"
 REMOVED = "[removed]"
 SENTENCE = ("Sent by email to the site's feedback address and filed by hand. The reader's words "
-            "follow, with the sender's name and address removed.")
+            "follow; parts of the sender's name and address are removed.")
 _ROUTES = {
     "problem": ("engram-agents/riemann-explained", "1-broken.yml"),
     "wish": ("engram-agents/riemann-explained", "4-wish.yml"),
@@ -519,12 +521,16 @@ def _write_atomic(path: str, text: str) -> None:
 def draft_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="repo_watch.py feedback-draft",
-        description="Turn one saved feedback mail into an issue draft that is safe to post publicly. "
-                    "Reads the two input files and writes only --out; no network.")
+        description="Turn one saved feedback mail into an issue draft for a hand read before posting. "
+                    "It removes the sender's own name and address within its documented limits and "
+                    "flags other contact-shaped text; it removes nothing else personal, so the hand "
+                    "read decides what is posted. Reads the two input files and writes only --out; "
+                    "no network.")
     parser.add_argument("--mail", required=True,
                         help='JSON file {"subject", "message_id", "text_plain"}')
     parser.add_argument("--redact", required=True,
-                        help='JSON file {"from_name", "from_address"}: the sender, removed from the text')
+                        help='JSON file {"from_name", "from_address"}: the sender, removed from the text '
+                             'within the documented limits')
     parser.add_argument("--out", required=True, help="file the draft is written to (JSON, mode 0600)")
     args = parser.parse_args(argv)
     try:
