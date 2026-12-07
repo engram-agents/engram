@@ -85,7 +85,8 @@ FOLD 4b (U1-U5; written before the code, red against eaf5c6c5)
       letter keeps B1's boundary; a term with no letter keeps its pattern.
   U2  Cells: a Thai, Arabic, Hebrew or attached Devanagari name is removed inside a longer word;
       in a mixed name the rule is per term (محمد anywhere, Ana still a whole word).
-  U3  The Li / Eve / Kevin cells stay unchanged and green.
+  U3  The Li / Eve / Kevin cells stay unchanged and green; an all-lowercase Latin term (eve)
+      is cased too, and stays a whole word.
   U4  Known limit: a Latin term followed by a visible combining mark (Lima + U+0331) is kept.
 
 No test touches the network: feedback-seen tests patch the module's ``_gh`` seam, and an autouse
@@ -1164,6 +1165,15 @@ def test_u2_the_rule_is_per_term_in_a_mixed_name(draft):
                   from_address="reader7@mail.example")
     _, inner = d.fenced()
     assert inner == ["و[removed]", "banana bread", "[removed] wrote"]
+
+
+@pytest.mark.parametrize("name,address", [("eve", "reader7@mail.example"), ("", "eve.lima@x.org")],
+                         ids=["lowercase-full-name", "lowercase-local-piece"])
+def test_u3_an_all_lowercase_latin_term_is_still_a_whole_word(draft, name, address):
+    # Lower-case Latin has case: eve is not uncased, so it never matches inside every.
+    d = draft.run(text="However, every event", from_name=name, from_address=address)
+    _, inner = d.fenced()
+    assert inner == ["However, every event"]
 
 
 # Known limits (K6, K7): each cell asserts today's behaviour, so a change to it is seen.
