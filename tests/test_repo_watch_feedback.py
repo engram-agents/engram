@@ -88,6 +88,19 @@ FOLD 4b (U1-U5; written before the code, red against eaf5c6c5)
   U3  The Li / Eve / Kevin cells stay unchanged and green; an all-lowercase Latin term (eve)
       is cased too, and stays a whole word.
   U4  Known limit: a Latin term followed by a visible combining mark (Lima + U+0331) is kept.
+FOLD 5 (C1-C8; written before the code, red against 03c9933c except the accepted boundary
+cases, the correctness pair and the two limits): the cost a sender controls is bounded.
+  C1  A from_name of more than 10 join runs (letter runs of 2+ letters) is exit 3 within 5 s,
+      naming the field, never echoing it; --out is not created or changed.
+  C2  The same for the address's local part.
+  C3  Exactly 10 join runs is drafted (the tokens removed); 11 is refused. Both fields.
+  C4  A from_name over 200 characters or a from_address over 254 is refused; 200 and 254 are not.
+  C5  A mail text over BODY_LIMIT characters is refused before stripping, fast; at BODY_LIMIT it
+      passes that check and meets the existing check on the built body.
+  C6  _EMAIL and _REMOVED_EMAIL scan a long run with no @ in linear time, and still find an
+      address after such a run and a space.
+  C7  Known limit: a name with its letters spaced out (L I S A) is kept.
+  C8  Known limit: a name with its letters separated by dots (L.i.s.a) is kept.
 
 No test touches the network: feedback-seen tests patch the module's ``_gh`` seam, and an autouse
 fixture makes subprocess.run, subprocess.Popen and socket.socket raise unless a test restores them.
@@ -100,10 +113,12 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import socket
 import stat
 import subprocess
 import sys
+import time
 import unicodedata
 from pathlib import Path
 
@@ -1195,6 +1210,9 @@ _KNOWN_LIMITS = [
     ("halfwidth-katakana", "ヤマダ", "ym@mail.example", "ﾔﾏﾀﾞです"),
     # U4
     ("latin-then-visible-mark", "Ana Lima", "reader7@mail.example", "Lima\u0331 wrote"),
+    # Fold 5 (C7, C8)
+    ("letters-spaced-out", "Lisa Moreau", "reader7@mail.example", "Thanks, L I S A"),
+    ("letters-separated-by-dots", "Lisa Moreau", "reader7@mail.example", "Thanks, L.i.s.a"),
 ]
 
 
@@ -1309,3 +1327,150 @@ def test_f6_a_deeply_nested_api_response_is_exit_3(fb, monkeypatch, capsys):
     rc, out, err, _ = seen(fb, monkeypatch, capsys, {ISSUES: page([]).replace("[]", _DEEP)})
     assert rc == 3 and out == ""
     assert err.startswith("ERROR:")
+
+
+# ───────────────────────────── fold 5: the cost a sender controls ─────────────────────────────
+
+class _TooSlow(Exception):
+    pass
+
+
+def _within(seconds, call):
+    """call(), failing if it takes ``seconds`` of wall time or more.
+
+    An alarm stops the call at the limit, so a red cell fails in seconds rather than running a
+    quadratic build to its end.
+    """
+    def stop(signum, frame):
+        raise _TooSlow
+
+    previous = signal.signal(signal.SIGALRM, stop)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    start = time.monotonic()
+    try:
+        result = call()
+    except _TooSlow:
+        pytest.fail(f"still running after {seconds} s")
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    elapsed = time.monotonic() - start
+    assert elapsed < seconds, elapsed
+    return result
+
+
+def _join_runs(fb, text):
+    """The runs _joins uses, counted with the module's own definition."""
+    return [run for run in fb._LETTER_RUN.findall(text) if len(run) >= fb._JOIN_RUN_FLOOR]
+
+
+def _two_letter_words(n):
+    """n distinct words of two letters (Aa, Ab, ...): n join runs in 3n - 1 characters."""
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    return [letters[i // 26].upper() + letters[i % 26] for i in range(n)]
+
+
+def _check_out(draft, out):
+    if out == "pre-existing":
+        assert draft.out.read_text(encoding="utf-8") == "EARLIER DRAFT\n"
+    else:
+        assert not draft.out.exists()
+
+
+@pytest.mark.parametrize("out", ["pre-existing", "absent"])
+def test_c1_a_name_of_sixty_letter_runs_is_refused_fast(fb, draft, out):
+    # Two-letter words keep the name under the 200-character cap, so only the run count refuses it.
+    name = " ".join(_two_letter_words(60))
+    assert len(_join_runs(fb, name)) == 60 and len(name) <= 200
+    if out == "pre-existing":
+        draft.out.write_text("EARLIER DRAFT\n", encoding="utf-8")
+    d = _within(5, lambda: draft.run(from_name=name, from_address="reader7@mail.example"))
+    refused(d)
+    assert "from_name" in d.stderr and name not in d.stderr
+    _check_out(draft, out)
+
+
+@pytest.mark.parametrize("out", ["pre-existing", "absent"])
+def test_c2_a_local_part_of_sixty_letter_runs_is_refused_fast(fb, draft, out):
+    local = ".".join("q" + word.lower() for word in _two_letter_words(60))
+    address = local + "@example.org"
+    assert len(_join_runs(fb, local)) == 60 and len(address) <= 254
+    if out == "pre-existing":
+        draft.out.write_text("EARLIER DRAFT\n", encoding="utf-8")
+    d = _within(5, lambda: draft.run(from_name="Ana Lima", from_address=address))
+    refused(d)
+    assert "from_address" in d.stderr and local not in d.stderr
+    _check_out(draft, out)
+
+
+_RUN_WORDS = ["Ana", "Bea", "Cid", "Dan", "Eli", "Fay", "Gus", "Hal", "Ivy", "Jon", "Kim"]
+
+
+@pytest.mark.parametrize("runs", [10, 11])
+@pytest.mark.parametrize("field", ["name", "local"])
+def test_c3_ten_join_runs_are_drafted_and_eleven_refused(fb, draft, field, runs):
+    words = _RUN_WORDS[:runs]
+    if field == "name":
+        name, address = " ".join(words), "reader7@mail.example"
+        counted = name
+    else:
+        name, address = "", ".".join(w.lower() for w in words) + "@mail.example"
+        counted = address.rpartition("@")[0]
+    assert len(_join_runs(fb, counted)) == runs
+    d = draft.run(text="Thanks from " + " ".join(words), from_name=name, from_address=address)
+    if runs == 11:
+        refused(d)
+        assert ("from_name" if field == "name" else "from_address") in d.stderr
+        return
+    _, inner = d.fenced()
+    assert re.fullmatch(r"Thanks from (\[removed\] ?)+", inner[0]), inner
+
+
+@pytest.mark.parametrize("field,length", [("name", 200), ("name", 201), ("address", 254),
+                                          ("address", 255)])
+def test_c4_a_name_over_200_or_an_address_over_254_characters_is_refused(fb, draft, field, length):
+    if field == "name":
+        name, address = "Ana " + "l" * (length - 4), "reader7@mail.example"
+        given, counted = name, name
+    else:
+        name, address = "Ana Lima", "ana." + "l" * (length - 4 - len("@mail.example")) + "@mail.example"
+        given, counted = address, address.rpartition("@")[0]
+    assert len(given) == length and len(_join_runs(fb, counted)) <= 10  # isolates the length cap
+    d = draft.run(text="The button is broken.", from_name=name, from_address=address)
+    if length in (200, 254):
+        assert d.rc == 0, d.stderr
+        return
+    refused(d)
+    assert ("from_name" if field == "name" else "from_address") in d.stderr
+    assert "l" * 50 not in d.stderr
+
+
+@pytest.mark.parametrize("extra", [1, 0], ids=["over", "at-limit"])
+def test_c5_a_mail_text_over_the_limit_is_refused_before_stripping(fb, draft, extra):
+    line = "The button is broken.\n"
+    text = (line * (fb.BODY_LIMIT // len(line) + 1))[:fb.BODY_LIMIT + extra]
+    assert len(text) == fb.BODY_LIMIT + extra
+    d = _within(5, lambda: draft.run(text=text))
+    refused(d)
+    if extra:
+        assert f"text is {fb.BODY_LIMIT + 1} characters" in d.stderr, d.stderr
+        assert f"limit of {fb.BODY_LIMIT}" in d.stderr
+    else:  # past the raw check, refused by the check on the built body
+        assert "the body is" in d.stderr and "text is" not in d.stderr, d.stderr
+
+
+@pytest.mark.parametrize("name", ["_EMAIL", "_REMOVED_EMAIL"])
+def test_c6_an_email_scan_is_linear_in_a_long_run_with_no_at(fb, name):
+    # At 03c9933c a run of 59000 characters took about 1.9 s (0.87 s at 40000, about 4x per
+    # doubling); with the lookbehind it takes milliseconds. 0.5 s is a margin of about 4x either way.
+    rx = getattr(fb, name)
+    start = time.perf_counter()
+    found = rx.findall("a" * 59000)
+    elapsed = time.perf_counter() - start
+    assert found == []
+    assert elapsed < 0.5, elapsed
+
+
+@pytest.mark.parametrize("name,tail", [("_EMAIL", " x@example.org"), ("_REMOVED_EMAIL", " x@[removed]")])
+def test_c6_an_address_after_a_long_run_and_a_space_is_still_found(fb, name, tail):
+    assert getattr(fb, name).findall("a" * 50000 + tail) == [tail.strip()]
