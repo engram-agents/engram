@@ -953,11 +953,11 @@ def test_k1_a_mixed_run_gives_no_latin_fragments_and_its_latin_segment_is_a_toke
 
 
 def test_k1_a_two_character_unspaced_segment_of_a_mixed_run_is_removed_over_removal_accepted(draft):
-    d = draft.run(text="Lisaさんです。This is broken", from_name="Lisaさん",
+    # The text holds さん without the full name, so only the segment's own part can remove it.
+    d = draft.run(text="田中さんです。This is broken", from_name="Lisaさん",
                   from_address="reader7@mail.example")
     _, inner = d.fenced()
-    assert "さん" not in inner[0]
-    assert "This is broken" in inner[0]
+    assert inner == ["田中[removed]です。This is broken"]
 
 
 def test_k1_a_latin_segment_after_han_is_an_ordinary_latin_token(draft):
