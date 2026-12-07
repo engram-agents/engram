@@ -44,7 +44,7 @@ from pathlib import Path
 
 import pytest
 
-from _fake_owner import FakeOwner
+from _fake_owner import SnapshotOwner
 from _owner_platform import requires_linux_owner
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -222,91 +222,6 @@ def restore_rows(sql_path: Path) -> dict:
         return {n: sorted(repr(r) for r in conn.execute(f'SELECT * FROM "{n}"')) for n in names}
     finally:
         conn.close()
-
-
-# ---- the fake owner's snapshot op -------------------------------------------------------------------
-
-class SnapshotOwner(FakeOwner):
-    """FakeOwner + a `snapshot` op. `behavior` picks the answer:
-
-    ok            a consistent copy at dest_path, answered {"dest_path": dest}
-    corrupt       dest_path holds bytes that are not a database, answered ok
-    truncated     a real copy cut to its first 600 bytes, answered ok
-    empty_store   a real, healthy copy with every node deleted, answered ok
-    indeterminate the copy written, then Rejected(deadline_exceeded, commit="indeterminate")
-    drop          the connection closed with no answer (the client reads it as Unavailable(protocol))
-    hang          the connection held open and silent (the client reads it as Unavailable(timeout), after 35 s)
-    """
-
-    def __init__(self, home, behavior="ok"):
-        super().__init__(home)
-        self.behavior = behavior
-        self.snapshot_requests = []
-
-    def _copy(self, dest: str) -> None:
-        src = sqlite3.connect((self.home / "knowledge.db").resolve().as_uri() + "?mode=ro", uri=True)
-        try:
-            dst = sqlite3.connect(dest)
-            try:
-                src.backup(dst)
-            finally:
-                dst.close()
-        finally:
-            src.close()
-
-    def _handle(self, conn):
-        # `drop` and `hang` need the transport, which FakeOwner._handle owns: peek at the request first.
-        if self.behavior in ("drop", "hang"):
-            try:
-                conn.settimeout(2)
-                data = b""
-                while b"\n" not in data:
-                    chunk = conn.recv(65536)
-                    if not chunk:
-                        return
-                    data += chunk
-                request = json.loads(data.decode("utf-8").strip())
-                self.requests.append(request)
-                if request.get("method") == "snapshot":
-                    self.snapshot_requests.append(request["params"]["dest_path"])
-                    if self.behavior == "hang":
-                        self._stop.wait(timeout=45)
-                    return
-                conn.sendall((json.dumps(self._answer(request)) + "\n").encode("utf-8"))
-            except OSError:
-                pass
-            finally:
-                conn.close()
-            return
-        super()._handle(conn)
-
-    def _answer(self, request):
-        if request.get("method") != "snapshot":
-            return super()._answer(request)
-        dest = request["params"]["dest_path"]
-        self.snapshot_requests.append(dest)
-        b = self.behavior
-        if b == "corrupt":
-            Path(dest).write_bytes(b"this is not a sqlite database\n" * 40)
-        elif b == "truncated":
-            self._copy(dest)
-            with open(dest, "r+b") as fh:
-                fh.truncate(600)
-        elif b == "empty_store":
-            self._copy(dest)
-            c = sqlite3.connect(dest)
-            c.execute("PRAGMA foreign_keys=OFF")
-            c.execute("DELETE FROM edges")
-            c.execute("DELETE FROM edit_history")
-            c.execute("DELETE FROM nodes")
-            c.commit()
-            c.close()
-        else:
-            self._copy(dest)
-            if b == "indeterminate":
-                return {"status": "rejected", "reason": "deadline_exceeded", "detail": "d", "remedy": "r",
-                        "commit": "indeterminate"}
-        return {"status": "ok", "result": {"dest_path": dest}}
 
 
 @contextlib.contextmanager

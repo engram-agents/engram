@@ -536,6 +536,30 @@ def write_durable_snapshot(conn: sqlite3.Connection, turn: int, seq: int) -> dic
         return {"error": str(e)}
 
 
+def owner_snapshot_dest(turn: int, seq: int) -> Path:
+    """The final path of the per-turn snapshot for ``(turn, seq)``: where the owner is asked to put its copy
+    (B-2, #5063). The owner stages it as ``.<name>.<random>.snapshot-tmp`` in the SAME directory, fsyncs it and
+    ``os.replace()``s it onto this name, so nothing is ever at this name but a complete snapshot. A staged name
+    starts with a dot and ends ``.snapshot-tmp``, so none of this module's globs (``snapshot-*-*.db``,
+    ``set-aside-*-*.db``, ``snapshot-*.db``) matches a leftover one."""
+    return _pending_dir() / _snapshot_name(turn, seq)
+
+
+def adopt_owner_snapshot(final: Path, captured_at: Optional[str] = None) -> dict:
+    """Take the file the OWNER wrote at ``final`` (``owner_snapshot_dest``) as this turn's durable snapshot (B-2,
+    #5063). The owner has already fsynced the file and renamed it into place; what is left is the directory
+    entry, so this fsyncs the pending directory (what ``write_durable_snapshot`` does last), then reports the
+    same dict ``write_durable_snapshot`` does: ``{"path", "bytes", "fsynced": True, "captured_at"}`` or
+    ``{"error": str}``. ``captured_at`` is the time read BEFORE the owner was asked (#4647), as there."""
+    try:
+        _fsync_dir(final.parent)
+        return {"path": str(final), "bytes": final.stat().st_size, "fsynced": True,
+                **({"captured_at": captured_at} if captured_at else {})}
+    except Exception as e:
+        _log(f"CRITICAL: owner snapshot at {final} could not be adopted: {e}")
+        return {"error": str(e)}
+
+
 def enqueue_job(turn: int, seq: int, message: str, mode: str, captured_at: Optional[str] = None) -> dict:
     """Durably enqueue the async commit job for a captured snapshot and wake the
     worker. fsync'd before returning — advance_turn returns only after this.
