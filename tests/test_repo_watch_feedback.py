@@ -44,7 +44,7 @@ DISPATCH
       private sibling loaded like the triage module.
 REVIEW ROUND 1 FOLD (F1-F6; written before the code, red against 5d14b0b8 except F5)
   F1  The full from_name is matched as a plain substring, case-insensitive, with no word boundary.
-      A 3+-letter name token holding Han, Hiragana, Katakana or Hangul is also matched with no
+      A 2+-character name token holding Han, Hiragana, Katakana or Hangul is also matched with no
       boundary. Harm direction: with the full name given back its boundary, the cells fail.
   F2  The reader text (after CRLF -> LF) and every redaction term are normalised to NFC.
   F3  Hidden also covers Cs, Zl, Zp, the variation selectors U+FE00-FE0F and U+E0100-E01EF, and

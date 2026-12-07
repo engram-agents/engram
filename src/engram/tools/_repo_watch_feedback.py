@@ -16,17 +16,32 @@ Message-ID); the raw Message-ID is never written. The reader's text, with line e
 normalised to NFC (as is every redaction term):
   - quoted-reply lines, "On ... wrote:" lines and header-like lines are dropped;
   - every other occurrence of the sender's address, its local part, each 3+-character piece of the
-    local part split on ._-+, the full name, its name tokens of 3+ letters (2+ characters in Han,
-    Hiragana, Katakana or Hangul), those tokens joined with nothing, _, . or -, and a name holding
-    one of those scripts with its whitespace removed is replaced in place by [removed],
-    case-insensitively. The full name, its whitespace-free form, and a token in Han, Hiragana,
-    Katakana or Hangul, match anywhere; the other terms match as whole words. The draft is posted
-    publicly, so removing too much is accepted, too little is not;
+    local part split on ._-+ and each 3+-character letter piece of those split at digits, the full
+    name (unless it is one letter or digit), its name tokens of 3+ letters (2+ characters in Han,
+    Hiragana, Katakana or Hangul), every 2+-character part of a 3- to 12-character run of the name
+    in those scripts, its letter runs of 2+ letters joined two or more consecutive at a time, in
+    either order, with nothing, _, . or -, and a name holding one of those scripts with its
+    whitespace removed is replaced in place by [removed], case-insensitively. The full name, its
+    whitespace-free form, and a token or part in Han, Hiragana, Katakana or Hangul, match anywhere;
+    the other terms match as whole words, a Latin term together with any digits directly before or
+    after it. The draft is posted publicly, so removing too much is accepted, too little is not;
   - remaining email-shaped and phone-shaped strings are flagged, not removed;
   - control, format, surrogate and line or paragraph separator characters other than newline and
     tab, the variation selectors and the Hangul fillers are shown as \\u{XXXX} and flagged;
 and it is fenced with a backtick fence longer than any backtick run it contains.
 The output reports dropped line numbers and per-line redaction counts, never the removed text.
+
+Known limits of the redaction (each pinned by a test_known_limit_ cell); these forms are kept:
+  - fullwidth Latin (Ａｎａ is not matched by Ana), and halfwidth katakana (ﾔﾏﾀﾞ by ヤマダ);
+  - Thai and other unspaced scripts outside Han, kana and Hangul (matched as whole words only);
+  - a display name in one script with the text in another (王小明 and Wang Xiaoming);
+  - ß against SS (Strauß and STRAUSS);
+  - a 2-letter Latin name on its own (Li in "Thanks, Li" for Li Wei);
+  - a part of an unspaced run longer than 12 characters, and a 1-character part on its own;
+  - accents dropped (Jose for José), inflected forms (Anas for Ana) and nicknames (Bob for Robert);
+  - a handle from an initial (alima), a 1-letter run joined (obrien for O'Brien), or a join that
+    skips a run (analima for Ana Maria Lima);
+  - the address's domain on its own (sunnyvalehome.net for me@sunnyvalehome.net).
 
 feedback-seen reads a repository's issues in all states and prints ``seen #N`` for each whose body's
 first line is exactly the given marker, or ``not seen``. It only reads, through ``gh api -X GET``.
@@ -84,6 +99,12 @@ _LETTER_RUN = re.compile(r"[^\W\d_]+")
 # A name token holding an unspaced-script character needs only this many characters (Latin keeps 3).
 # One is too few: a one-character surname such as 王 would remove a common character everywhere.
 _UNSPACED_TOKEN_FLOOR = 2
+# A whitespace-separated run of an unspaced name longer than this gives no parts: it bounds the
+# term count (a run of n characters gives about n*n/2 parts), and no real unspaced name is longer.
+_UNSPACED_RUN_LIMIT = 12
+# Joined handles are built from letter runs of at least this many letters (Li Wei gives liwei).
+_JOIN_RUN_FLOOR = 2
+_JOIN_SEPARATORS = ("", "_", ".", "-")
 # Han, Hiragana, Katakana and Hangul: scripts written with no space between words, so a name token
 # holding one of their characters is matched with no word boundary.
 _UNSPACED_RANGES = (
@@ -186,24 +207,68 @@ def _name_tokens(name: str) -> list:
                 else _NAME_TOKEN.fullmatch(run))]
 
 
+def _latin_pattern(term: str) -> str:
+    """A term as a whole word, with any digits directly before or after it (ana_lima92, 92lima)."""
+    left = r"(?<!\w)\d*" if re.match(r"\w", term) else ""
+    right = r"\d*(?!\w)" if re.search(r"\w\Z", term) else ""
+    return left + re.escape(term) + right
+
+
+def _unspaced_parts(name: str) -> set:
+    """Every 2+-character part of each 3- to 12-character whitespace-separated unspaced run."""
+    parts = set()
+    for run in name.split():
+        if _unspaced(run) and _UNSPACED_TOKEN_FLOOR < len(run) <= _UNSPACED_RUN_LIMIT:
+            parts.update(run[i:j] for i in range(len(run))
+                         for j in range(i + _UNSPACED_TOKEN_FLOOR, len(run) + 1))
+    return parts
+
+
+def _joins(name: str) -> set:
+    """Consecutive letter runs of 2+ letters, two or more at a time, joined in either order."""
+    runs = [run for run in _LETTER_RUN.findall(name) if len(run) >= _JOIN_RUN_FLOOR]
+    joined = set()
+    for i in range(len(runs)):
+        for j in range(i + 2, len(runs) + 1):
+            for seq in (runs[i:j], runs[i:j][::-1]):
+                joined.update(sep.join(seq) for sep in _JOIN_SEPARATORS)
+    return joined
+
+
+def _local_pieces(local: str) -> set:
+    """Pieces of 3+ characters of the local part split on ._-+, and their letter pieces of 3+."""
+    pieces = set()
+    for part in re.split(r"[._+-]", local):
+        if len(part) >= 3:
+            pieces.add(part)
+        pieces.update(re.findall(r"\D{3,}", part))  # split at every letter/digit change
+    return pieces
+
+
+def _one_character(name: str) -> bool:
+    """A single letter or digit: as a term it would remove that character everywhere."""
+    return len(name) == 1 and name.isalnum()
+
+
 def _redaction_re(from_name: str, from_address: str):
     """One pattern for every redaction term, longest first; None when there is no term."""
     from_name, from_address = _nfc(from_name), _nfc(from_address)
     local = from_address.rpartition("@")[0]
-    terms = {from_address}
+    patterns = {from_address: _term_pattern(from_address)}
     if len(local) >= 3:
-        terms.add(local)
-    terms.update(part for part in re.split(r"[._+-]", local) if len(part) >= 3)
-    tokens = _name_tokens(from_name)
-    if len(tokens) > 1:
-        terms.update(sep.join(tokens) for sep in ("", "_", ".", "-"))
-    terms.discard("")
-    patterns = {term: _term_pattern(term) for term in terms}
-    for token in tokens:
-        patterns[token] = re.escape(token) if _unspaced(token) else _term_pattern(token)
-    if _unspaced(from_name):  # a spaced name written unspaced: 山田 太郎 as 山田太郎
-        patterns["".join(from_name.split())] = _name_pattern("".join(from_name.split()))
-    if from_name:
+        patterns[local] = _term_pattern(local)
+    latin = _local_pieces(local) | _joins(from_name)
+    for term in latin:
+        patterns[term] = _term_pattern(term) if _unspaced(term) else _latin_pattern(term)
+    for token in _name_tokens(from_name):
+        patterns[token] = re.escape(token) if _unspaced(token) else _latin_pattern(token)
+    for part in _unspaced_parts(from_name):  # 山田太郎 gives 山田, 太郎, 田太, ...
+        patterns[part] = re.escape(part)
+    patterns.pop("", None)
+    compact = "".join(from_name.split())
+    if _unspaced(from_name) and not _one_character(compact):  # 山田 太郎 written as 山田太郎
+        patterns[compact] = _name_pattern(compact)
+    if from_name.strip() and not _one_character(from_name.strip()):
         patterns[from_name] = _name_pattern(from_name)
     if not patterns:
         return None
@@ -401,6 +466,9 @@ def _rest_pass(path: str, params: dict) -> tuple[list, int]:
         argv = _get_argv(url, {})
 
 
+# _rest_pass and _rest_all are a copy of repo_watch's pager, so this module loads on its own. The
+# copy drops repo_watch's retry after HTTP 500, 502, 503 or 504, deliberately: here a server error
+# ends in exit 3, never in "not seen". A follow-up will share one pager between the two.
 def _rest_all(path: str, params: dict) -> list:
     """Every item of a list endpoint; a list of more than one page is read twice (see repo_watch)."""
     items, pages = _rest_pass(path, params)
