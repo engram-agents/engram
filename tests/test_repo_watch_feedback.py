@@ -1094,6 +1094,14 @@ def test_b2_a_short_latin_full_name_is_removed_as_a_word(draft):
     assert inner == ["[removed] wrote"]
 
 
+def test_b1_a_visible_mark_continues_the_word(draft):
+    # राम is the start of रामायण, whose next character is a vowel sign (Mc): the word goes on, so
+    # राम is kept there (no orphaned vowel sign), and removed where it stands as a word.
+    d = draft.run(text="रामायण पढ़ो, राम", from_name="राम", from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert inner == ["रामायण पढ़ो, [removed]"]
+
+
 @pytest.mark.parametrize("cp", [0x034F, 0xFE0F], ids=["U+034F-grapheme-joiner", "U+FE0F-selector"])
 def test_b1_an_invisible_mark_between_two_tokens_is_no_word_continuation(draft, cp):
     # A visible mark continues a word (राहुल); one that renders as nothing must not hide a name.
