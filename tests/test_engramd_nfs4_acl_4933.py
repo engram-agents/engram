@@ -1,6 +1,9 @@
 """Contract cells for the NFSv4 ACL refusal in the run/ read-back (#4933, part of #2652).
 
-Written before the implementation (contract-first). The contract:
+Written before the implementation (contract-first). The text below was first written
+for the three NFSv4 names; since v3 (the "v3" paragraph below), every rule it states
+for "each NFSv4 name" holds for `system.cifs_acl` too, whose refusal says
+"CIFS/SMB ACL" instead. The contract:
 
   `_read_acl_entries(fd, run_dir, notsup=...)` also reads `system.nfs4_acl`,
   `system.nfs4_dacl` and `system.nfs4_sacl` through `os.getxattr(fd, name)` -- the fd,
@@ -182,6 +185,8 @@ def test_c1c_each_nfs4_name_alone_refuses_and_is_named(xattrs, name):
         _read()
     msg = str(ei.value)
     _assert_nfs4_refusal(msg, name)
+    if name == CIFS_ACL:
+        assert "a CIFS/SMB ACL" in msg and "an CIFS" not in msg, f"wrong article: {msg!r}"
     for other in NON_POSIX_NAMES:
         if other != name:
             assert other not in msg, f"refusal names {other}, which answered ENODATA: {msg!r}"

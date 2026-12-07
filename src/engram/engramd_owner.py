@@ -1886,12 +1886,13 @@ _ACL_XATTR_NAMES = (_ACL_XATTR_ACCESS, _ACL_XATTR_DEFAULT)
 _ACL_NOTSUP_ERRNOS = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP})
 _ACL_ABSENT_ERRNOS = frozenset({errno.ENODATA}) | _ACL_NOTSUP_ERRNOS
 # Non-POSIX ACL xattrs this owner cannot judge (#4933), read before the POSIX names,
-# in this order, with the kind its refusal names. Any value at all refuses.
+# in this order, with the kind its refusal names (article included, so the text
+# reads "an NFSv4 ACL" / "a CIFS/SMB ACL"). Any value at all refuses.
 _ACL_XATTR_UNJUDGED = (
-    ("system.nfs4_acl", "NFSv4 ACL"),
-    ("system.nfs4_dacl", "NFSv4 ACL"),
-    ("system.nfs4_sacl", "NFSv4 ACL"),
-    ("system.cifs_acl", "CIFS/SMB ACL"),
+    ("system.nfs4_acl", "an NFSv4 ACL"),
+    ("system.nfs4_dacl", "an NFSv4 ACL"),
+    ("system.nfs4_sacl", "an NFSv4 ACL"),
+    ("system.cifs_acl", "a CIFS/SMB ACL"),
 )
 _ACL_XATTR_VERSION = 2
 _ACL_XATTR_ENTRY = struct.Struct("<HHI")
@@ -1987,8 +1988,8 @@ def _read_acl_entries(fd: int, run_dir=None, *, notsup: "list[str] | None" = Non
                 f"-- the ACL strip could not be verified"
             ) from exc
         raise OwnerAclNotStripped(
-            f"refusing to start: {where} carries an {kind} ({name}); this owner "
-            f"cannot judge an {kind}, so it cannot verify that no ACL entry widens "
+            f"refusing to start: {where} carries {kind} ({name}); this owner "
+            f"cannot judge {kind}, so it cannot verify that no ACL entry widens "
             f"access to its socket -- move ENGRAM_HOME to a local filesystem "
             f"(POSIX ACLs or none)"
         )
