@@ -202,6 +202,8 @@ def test_c15_format_one_line_per_file_sorted_bytewise_with_trailing_lf(tmp_path)
     assert rows[3].split(" ")[1] == "755"
     joined = ("\n".join(rows) + "\n").encode()
     assert hashlib.sha256(joined).hexdigest() == out.stdout.strip().splitlines()[-1]
+    # the plain `digest` is the same number, so the trailing LF is part of what plain digest hashes too
+    assert digest_of(root) == hashlib.sha256(joined).hexdigest()
 
 
 def test_c15_empty_tree_digest_is_stable(tmp_path):
@@ -383,7 +385,9 @@ def test_tag_whitespace_fingerprint_refuses(tmp_path, shims):
 def test_tag_lightweight_refuses(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
     _git(repo, "tag", "deploy/2026-12-01")
-    _refused(run("verify-tag", repo, "deploy/2026-12-01", FPR, shims=shims))
+    r = run("verify-tag", repo, "deploy/2026-12-01", FPR, shims=shims)
+    _refused(r)
+    assert "annotated" in r.stderr  # the helper's own reason, not whatever git says about a non-tag
 
 
 def test_tag_unsigned_annotated_refuses(tmp_path, shims):
@@ -409,9 +413,15 @@ def test_tag_unsigned_annotated_refuses(tmp_path, shims):
     ],
 )
 def test_tag_bad_name_refuses(tmp_path, shims, name):
+    """Where git allows the ref, the bad-named tag EXISTS and is signed: only the name rule can refuse it."""
     repo = make_repo(tmp_path / "r")
-    sign_tag(repo, shims, "deploy/2026-12-01")
-    _refused(run("verify-tag", repo, name, FPR, shims=shims))
+    try:
+        sign_tag(repo, shims, name)
+    except AssertionError:
+        pass  # git itself refuses to make such a ref; the name rule still has to refuse the name
+    r = run("verify-tag", repo, name, FPR, shims=shims)
+    _refused(r)
+    assert "deploy/YYYY-MM-DD" in r.stderr
 
 
 def test_tag_absent_refuses(tmp_path, shims):
@@ -457,7 +467,8 @@ def test_tag_repo_config_gpg_program_is_not_trusted(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, "deploy/2026-12-01")
     evil = tmp_path / "evil-gpg"
-    evil.write_text('#!/bin/sh\necho "[GNUPG:] GOODSIG 1 x"\necho "[GNUPG:] VALIDSIG %s 2026 1 0 4 0 1 8 00 %s"\n' % (OTHER_FPR, OTHER_FPR))
+    # a fully well-formed "good signature by OTHER_FPR" gpg: git itself accepts it (exit 0)
+    evil.write_text(FAKE_GPG.replace("${FAKE_FPR}", OTHER_FPR).replace("${FAKE_VERIFY:-good}", "good"))
     evil.chmod(0o755)
     _git(repo, "config", "gpg.program", str(evil))
     # the PATH gpg says BADSIG; the repo's program says VALIDSIG for OTHER_FPR
@@ -562,6 +573,41 @@ def test_export_symlink_in_the_tree_itself_refuses(tmp_path, shims):
     assert r.returncode != 0 and r.stderr.strip()
 
 
+def test_export_symlink_in_the_tree_says_so(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    (repo / "ln").symlink_to("a.txt")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "link")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    inst = _installed_copy(repo, tmp_path / "inst")
+    (inst / "ln").unlink()
+    r = run("export-and-compare", repo, tree, inst, shims=shims)
+    assert "symlink" in r.stderr
+
+
+def test_export_archive_failure_is_refused_with_its_own_reason(tmp_path, shims):
+    """A tree whose blob is gone: the tree id exists, `git archive` fails, nothing is compared."""
+    repo = make_repo(tmp_path / "r")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    inst = _installed_copy(repo, tmp_path / "inst")
+    blob = _git(repo, "rev-parse", "HEAD:a.txt")
+    loose = repo / ".git" / "objects" / blob[:2] / blob[2:]
+    assert loose.exists()
+    loose.unlink()
+    r = run("export-and-compare", repo, tree, inst, shims=shims)
+    assert r.returncode != 0
+    assert "git archive failed" in r.stderr
+
+
+def test_tag_on_a_tree_not_a_commit_refuses(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    _git(repo, "-c", f"gpg.program={shims / 'gpg'}", "tag", "-s", "-u", "KEYID", "-m", "tree", "deploy/2026-12-01", tree, shims=shims)
+    r = run("verify-tag", repo, "deploy/2026-12-01", FPR, shims=shims)
+    _refused(r)
+    assert "commit" in r.stderr
+
+
 def test_export_missing_installed_root_refuses(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
     tree = _git(repo, "rev-parse", "HEAD^{tree}")
@@ -657,7 +703,7 @@ def test_gate_refuses_every_step_while_the_pinned_fingerprint_is_empty(tmp_path)
 def test_gate_refuses_unknown_and_missing_steps(tmp_path):
     for args in (("gate",), ("gate", "status"), ("gate", "reconnect"), ("gate", "x"), ("gate", "update", "extra")):
         r = run(*args)
-        assert r.returncode != 0 and r.stderr.strip(), args
+        assert r.returncode != 0 and "usage" in r.stderr, args
 
 
 def test_pinned_fingerprint_constant_is_empty_in_this_pr():

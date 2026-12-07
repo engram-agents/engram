@@ -132,10 +132,13 @@ def tree_rows(root: str | bytes) -> list[bytes]:
     return [f"{sha} {mode:o} ".encode() + rel for rel, sha, mode in rows]
 
 
+def rows_digest(lines: list[bytes]) -> str:
+    """sha256 of the rows joined with LF, with ONE trailing LF after the last row."""
+    return hashlib.sha256(b"".join(line + b"\n" for line in lines)).hexdigest()
+
+
 def tree_digest(root: str | bytes) -> str:
-    lines = tree_rows(root)
-    joined = b"".join(line + b"\n" for line in lines)
-    return hashlib.sha256(joined).hexdigest()
+    return rows_digest(tree_rows(root))
 
 
 # --------------------------------------------------------------------------- git
@@ -279,7 +282,7 @@ def main(argv: list[str]) -> int:
             elif len(args) == 2 and args[1] == "--lines":
                 rows = tree_rows(args[0])
                 out = [r.decode("utf-8", "surrogateescape") for r in rows]
-                digest = hashlib.sha256(b"".join(r + b"\n" for r in rows)).hexdigest()
+                digest = rows_digest(rows)
                 sys.stdout.write("".join(line + "\n" for line in out) + digest + "\n")
             else:
                 raise _usage()
