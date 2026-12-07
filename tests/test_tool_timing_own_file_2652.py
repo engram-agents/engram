@@ -418,6 +418,56 @@ def test_c12_version_one_file_without_the_table_reads_zero_and_never_raises(work
     assert "read_tool_contention" not in r
 
 
+def _assert_unreadable(stats, r):
+    tt = r["tool_timing"]
+    assert tt["total_calls"] == 0 and tt["error_calls"] == 0 and tt["per_tool"] == {}, tt
+    assert tt.get("file") == "unreadable", tt
+    assert "tool_timing.db" in tt.get("reason", ""), tt
+    assert "read_tool_contention" not in r
+
+
+def test_c13_corrupt_data_pages_after_a_good_header_read_as_unreadable_not_raise(work):
+    """Colleague read (Sol) on 32bb4c60: the reads AFTER the open were outside the `try`; a file whose first
+    page is intact (so the open and the user_version read succeed) but whose data pages are garbage raised
+    `DatabaseError: database disk image is malformed` out of the whole diagnose call."""
+    stats, _core, home = _fresh_stats(work)
+    path = home / "tool_timing.db"
+    conn = sqlite3.connect(str(path))
+    conn.executescript(DDL)
+    conn.executemany(
+        "INSERT INTO tool_timing (timestamp, tool_name, duration_ms, status, turn) VALUES (?,?,?,?,0)",
+        [(_iso(datetime.now(timezone.utc)), f"tool_{i % 7}", 10 + i, "ok") for i in range(3000)])
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
+    page = sqlite3.connect(str(path)).execute("PRAGMA page_size").fetchone()[0]
+    size = path.stat().st_size
+    assert size > 3 * page, "fixture bug: the file must hold several pages"
+    with open(path, "r+b") as f:  # keep page 1 (schema, user_version); overwrite every later page
+        f.seek(page)
+        f.write(b"\xff" * (size - page))
+    r = json.loads(stats._diagnose_impl())  # no exception
+    _assert_unreadable(stats, r)
+
+
+@pytest.mark.parametrize("bad", ["'not-a-number'", "NULL"])
+def test_c14_a_non_integer_duration_reads_as_unreadable_not_raise(work, bad):
+    """Same class, hand-made shape: a version-1 table whose `duration_ms` is text or NULL made
+    `durations.sort()` raise TypeError out of the diagnose call."""
+    stats, _core, home = _fresh_stats(work)
+    conn = sqlite3.connect(str(home / "tool_timing.db"))
+    conn.execute("CREATE TABLE tool_timing (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, "
+                 "tool_name TEXT NOT NULL, duration_ms, status TEXT NOT NULL, turn INTEGER NOT NULL DEFAULT 0)")
+    ts = _iso(datetime.now(timezone.utc))
+    conn.execute(f"INSERT INTO tool_timing (timestamp, tool_name, duration_ms, status) VALUES ('{ts}','engram_query',12,'ok')")
+    conn.execute(f"INSERT INTO tool_timing (timestamp, tool_name, duration_ms, status) VALUES ('{ts}','engram_query',{bad},'ok')")
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
+    r = json.loads(stats._diagnose_impl())  # no exception
+    _assert_unreadable(stats, r)
+
+
 def test_c11_reader_opens_the_file_read_only(work, monkeypatch):
     stats, _core, home = _fresh_stats(work)
     _make_timing_db(home / "tool_timing.db", _fixture_rows())

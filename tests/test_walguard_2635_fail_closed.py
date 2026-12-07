@@ -224,10 +224,11 @@ class TestFailClosedOnDisplacement:
         # Keep a reference: the old holder lived in a module global (server._timing_conn);
         # a dropped local would be closed by the GC and the fixture would hold no stale fd.
         self._stale_holder = conn
-        conn.execute(
-            "INSERT INTO tool_timing (timestamp, tool_name, duration_ms, status, turn) "
-            "VALUES ('2026-01-01T00:00:00', 'warmup', 0, 'success', 0)"
-        )
+        # A write the seeded store can take: the minimal seeded store this file builds has no `tool_timing`
+        # table (the old fixture got it from the server's timing connection, which no longer touches this
+        # file), so the warm-up write goes to a table of its own. It is what forces the -wal/-shm pair.
+        conn.execute("CREATE TABLE IF NOT EXISTS _stale_holder_warmup (note TEXT)")
+        conn.execute("INSERT INTO _stale_holder_warmup (note) VALUES ('warmup')")
         conn.commit()
         assert os.path.exists(self.db_path + "-shm"), "fixture bug: shm not created"
         assert os.path.exists(self.db_path + "-wal"), "fixture bug: wal not created"

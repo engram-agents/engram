@@ -649,6 +649,74 @@ def _open_tool_timing_ro():
     return conn, None
 
 
+_TT_READ_TOOLS = (
+    "engram_query",
+    "engram_inspect",
+    "engram_list",
+    "engram_get_subgraph",
+)
+_TT_CONTENTION_MEAN_THRESHOLD_MS = 5000
+_TT_CONTENTION_MAX_THRESHOLD_MS = 15000
+
+
+def _read_tool_timing(tconn, cutoff: str):
+    """Every read of the open tool_timing.db, in one place so one `try` in the caller covers the class
+    (#2652 S-1, colleague read): `(timing_rows, error_count, total_flagged_buckets, contention_rows)`.
+    `timing_rows` is a list of `(tool_name, duration_ms)` with `duration_ms` checked to be a real integer
+    (a hand-made file with a text or NULL value raises ValueError here, not later in the sort). Raises
+    `sqlite3.Error` (corrupt pages, a lock outlasting the timeout, ...) or ValueError; the caller reports
+    both as `file: "unreadable"` and zero calls."""
+    timing_rows = []
+    for r in tconn.execute(
+        "SELECT tool_name, duration_ms FROM tool_timing WHERE timestamp >= ? ORDER BY tool_name",
+        (cutoff,),
+    ).fetchall():
+        d = r["duration_ms"]
+        if isinstance(d, bool) or not isinstance(d, int):
+            raise ValueError(f"duration_ms {d!r} is not an integer (tool {r['tool_name']!r})")
+        timing_rows.append((r["tool_name"], d))
+    error_count = tconn.execute(
+        "SELECT COUNT(*) as c FROM tool_timing WHERE timestamp >= ? AND status = 'error'",
+        (cutoff,),
+    ).fetchone()["c"]
+    placeholders = ",".join("?" * len(_TT_READ_TOOLS))
+    args = (cutoff, *_TT_READ_TOOLS, _TT_CONTENTION_MEAN_THRESHOLD_MS, _TT_CONTENTION_MAX_THRESHOLD_MS)
+    # total_flagged_buckets: un-limited count of all flagged (hour, tool) buckets.
+    total_flagged = tconn.execute(
+        f"""
+        SELECT COUNT(*) AS c FROM (
+            SELECT 1
+            FROM tool_timing
+            WHERE timestamp >= ?
+              AND tool_name IN ({placeholders})
+            GROUP BY SUBSTR(timestamp, 1, 13), tool_name
+            HAVING AVG(duration_ms) > ? OR MAX(duration_ms) > ?
+        )
+        """,
+        args,
+    ).fetchone()["c"]
+    # worst_hours_shown: the up-to-10 worst rows (for display in "worst" list).
+    contention_rows = tconn.execute(
+        f"""
+        SELECT
+            SUBSTR(timestamp, 1, 13) AS hour_utc,
+            tool_name,
+            COUNT(*) AS calls,
+            CAST(ROUND(AVG(duration_ms), 0) AS INTEGER) AS mean_ms,
+            CAST(MAX(duration_ms) AS INTEGER) AS max_ms
+        FROM tool_timing
+        WHERE timestamp >= ?
+          AND tool_name IN ({placeholders})
+        GROUP BY hour_utc, tool_name
+        HAVING AVG(duration_ms) > ? OR MAX(duration_ms) > ?
+        ORDER BY mean_ms DESC, max_ms DESC
+        LIMIT 10
+        """,
+        args,
+    ).fetchall()
+    return timing_rows, error_count, total_flagged, contention_rows
+
+
 def _diagnose_impl() -> str:
     """Impl for engram_diagnose — callable for in-server callers.
 
@@ -1309,13 +1377,21 @@ def _diagnose_impl() -> str:
         tconn, timing_marker = _open_tool_timing_ro()
         timing_cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
         per_tool = {}
-        timing_rows = [] if tconn is None else tconn.execute(
-            "SELECT tool_name, duration_ms FROM tool_timing WHERE timestamp >= ? ORDER BY tool_name",
-            (timing_cutoff,),
-        ).fetchall()
+        timing_rows, error_count, _total_flagged_buckets, _contention_rows = [], 0, 0, []
+        if tconn is not None:
+            try:
+                timing_rows, error_count, _total_flagged_buckets, _contention_rows = _read_tool_timing(
+                    tconn, timing_cutoff)
+            except (sqlite3.Error, TypeError, ValueError) as exc:
+                # The class "anything that fails while reading tool_timing.db" (corrupt pages, a lock that
+                # outlasts the timeout, a hand-made file with a non-integer duration): zero calls, labelled.
+                timing_rows, error_count, _total_flagged_buckets, _contention_rows = [], 0, 0, []
+                timing_marker = {"file": "unreadable", "reason": f"{_TOOL_TIMING_FILE}: {exc}"}
+            finally:
+                tconn.close()
         buckets: dict[str, list[int]] = {}
-        for r in timing_rows:
-            buckets.setdefault(r["tool_name"], []).append(r["duration_ms"])
+        for tool_name, duration in timing_rows:
+            buckets.setdefault(tool_name, []).append(duration)
         for tool_name, durations in buckets.items():
             durations.sort()
             n = len(durations)
@@ -1326,10 +1402,6 @@ def _diagnose_impl() -> str:
                 "p95_ms": durations[min(int(n * 0.95), n - 1)],
                 "max_ms": durations[-1],
             }
-        error_count = 0 if tconn is None else tconn.execute(
-            "SELECT COUNT(*) as c FROM tool_timing WHERE timestamp >= ? AND status = 'error'",
-            (timing_cutoff,),
-        ).fetchone()["c"]
         metrics["tool_timing"] = {
             "window_days": 7,
             "total_calls": len(timing_rows),
@@ -1345,53 +1417,6 @@ def _diagnose_impl() -> str:
         # any hours are flagged — no false-positive noise in the clean case.
         # Mechanism: the cornerstone-evolution derivation.  Dream-cycle mitigation: the cornerstone-evolution derivation.
         # Open case (awake-burst): the cornerstone-frame-evolution open question.
-        _READ_TOOLS = (
-            "engram_query",
-            "engram_inspect",
-            "engram_list",
-            "engram_get_subgraph",
-        )
-        _CONTENTION_MEAN_THRESHOLD_MS = 5000
-        _CONTENTION_MAX_THRESHOLD_MS = 15000
-        _contention_cutoff = (
-            datetime.now(timezone.utc) - timedelta(days=7)
-        ).isoformat()
-        _contention_placeholders = ",".join("?" * len(_READ_TOOLS))
-        # total_flagged_buckets: un-limited count of all flagged (hour, tool) buckets.
-        _total_flagged_buckets = 0 if tconn is None else tconn.execute(
-            f"""
-            SELECT COUNT(*) AS c FROM (
-                SELECT 1
-                FROM tool_timing
-                WHERE timestamp >= ?
-                  AND tool_name IN ({_contention_placeholders})
-                GROUP BY SUBSTR(timestamp, 1, 13), tool_name
-                HAVING AVG(duration_ms) > ? OR MAX(duration_ms) > ?
-            )
-            """,
-            (_contention_cutoff, *_READ_TOOLS,
-             _CONTENTION_MEAN_THRESHOLD_MS, _CONTENTION_MAX_THRESHOLD_MS),
-        ).fetchone()["c"]
-        # worst_hours_shown: the up-to-10 worst rows (for display in "worst" list).
-        _contention_rows = [] if tconn is None else tconn.execute(
-            f"""
-            SELECT
-                SUBSTR(timestamp, 1, 13) AS hour_utc,
-                tool_name,
-                COUNT(*) AS calls,
-                CAST(ROUND(AVG(duration_ms), 0) AS INTEGER) AS mean_ms,
-                CAST(MAX(duration_ms) AS INTEGER) AS max_ms
-            FROM tool_timing
-            WHERE timestamp >= ?
-              AND tool_name IN ({_contention_placeholders})
-            GROUP BY hour_utc, tool_name
-            HAVING AVG(duration_ms) > ? OR MAX(duration_ms) > ?
-            ORDER BY mean_ms DESC, max_ms DESC
-            LIMIT 10
-            """,
-            (_contention_cutoff, *_READ_TOOLS,
-             _CONTENTION_MEAN_THRESHOLD_MS, _CONTENTION_MAX_THRESHOLD_MS),
-        ).fetchall()
         if _contention_rows:
             metrics["read_tool_contention"] = {
                 "total_flagged_buckets": _total_flagged_buckets,
@@ -1411,9 +1436,6 @@ def _diagnose_impl() -> str:
                     for r in _contention_rows
                 ],
             }
-
-        if tconn is not None:
-            tconn.close()
 
         # ── Calibration ──────────────────────────────────────────────────
         # Use _compute_confidence_distribution directly (not engram_stats) so
