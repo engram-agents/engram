@@ -23,7 +23,8 @@ user_version; restart the owner") and never falls back to a direct open beside a
 
 Which path a run takes (the install self-check's ruled shape, #4118), decided once and named on ONE stderr line:
 
-  flag OFF (engramd.store_read_reads_via_owner, default OFF), or --db is not this home's store
+  flag OFF (engramd.store_read_reads_via_owner written false in config.json: the opt-out; the flag is
+  ON by default, #2652), or --db is not this home's store
                                        -> store_read: path=direct-ro (flag off or not this home's store)
   flag ON and the owner answers a ping -> store_read: path=owner
   flag ON and the ping is Unavailable with reason `down` (nothing is listening)

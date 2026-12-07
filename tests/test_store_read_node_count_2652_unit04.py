@@ -239,20 +239,22 @@ def _install(sb, *args, **kw):
 
 
 def test_c4_installer_stops_on_an_owner_refusal_and_never_reseeds(tmp_path):
-    # A sandbox deep enough that the owner socket path is over the AF_UNIX limit on every platform: the
-    # client's own `path_too_long`, a real refusal with nothing faked.
-    sb = Sandbox(tmp_path / ("p" * 120))
+    # A sandbox deep enough that the owner socket path is over the AF_UNIX limit on every platform. Since
+    # the step-1 deep-home preflight (#2652 round 2) this home is refused BEFORE step 6 counts anything:
+    # the refusal that used to arrive from the client's own `path_too_long` at step 6 now arrives at step 1.
+    # The cell's point is unchanged: an empty store under a refused home is never re-seeded.
+    sb = Sandbox(tmp_path / ("p" * 120), deep_home=True)
     sb.engram.mkdir(parents=True, exist_ok=True)
     (sb.engram / "config.json").write_text(json.dumps({"engramd": {"store_read_reads_via_owner": True}}))
     sb.make_db(0)  # an EMPTY store: reading the refusal as 0 would re-seed it, the dangerous direction
+    db_before = (sb.engram / "knowledge.db").read_bytes()
     r, boot = _install(sb)
     assert r.returncode != 0, r.all
-    assert "FAIL: [step 6]" in r.stderr, r.all
-    fail_line = [l for l in r.stderr.splitlines() if l.startswith("FAIL: [step 6]")][0]
-    assert "owner" in fail_line and "refused" in fail_line, fail_line
-    assert "release any lock" not in fail_line, fail_line
-    assert "store_read: refused (" in r.stderr and "path_too_long" in r.stderr, r.all
-    assert boot == [], "a refused count must never lead to a bootstrap run"
+    assert "FAIL: [step 1]" in r.stderr, r.all
+    assert "FAIL: [step 6]" not in r.stderr, r.all
+    assert "socket path is" in r.stderr and "AF_UNIX limit" in r.stderr, r.all
+    assert boot == [], "a refused home must never lead to a bootstrap run"
+    assert (sb.engram / "knowledge.db").read_bytes() == db_before, "the empty store was touched"
 
 
 def test_c6_installer_fails_with_the_lock_message_on_a_store_that_does_not_read(sb):

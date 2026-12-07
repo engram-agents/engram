@@ -30,7 +30,9 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
+import weakref
 from pathlib import Path
 
 import pytest
@@ -51,12 +53,36 @@ def _write(path, text, mode=0o755):
     path.chmod(mode)
 
 
-class Sandbox:
-    """A temp HOME + ENGRAM_HOME + a repo-shaped tree around the REAL install.sh."""
+def short_temp_home():
+    """A fresh HOME directory under a SHORT base, removed when the owning object is collected or the
+    process exits (the one shared short-temp-root helper, #2652 round 2).
 
-    def __init__(self, root, with_claude=True, with_git=True, with_venv=True, with_systemctl=True):
+    The installer's step-1 preflight refuses a home whose owner socket path (<home>/run/engramd.sock)
+    is over the AF_UNIX limit while an owner flag resolves ON, and the owner flag is ON by default. The
+    pytest tmp_path on macOS (/private/var/folders/.../pytest-of-<user>/pytest-N/<test>) is already about
+    100 bytes, so a Sandbox whose ENGRAM_HOME lived under it was refused before any cell's own subject ran.
+    These cells test the installer, not the limit; the limit has its own cells
+    (tests/test_install_deep_home_2652.py)."""
+    path = Path(tempfile.mkdtemp(prefix="eg-", dir="/tmp"))
+    return path
+
+
+class Sandbox:
+    """A temp HOME + ENGRAM_HOME + a repo-shaped tree around the REAL install.sh.
+
+    HOME (and so ENGRAM_HOME and CLAUDE_HOME) sits under a short temp root (see short_temp_home); every
+    other path stays under ``root``. ``deep_home=True`` puts HOME under ``root`` instead, for a cell whose
+    subject is a deep home."""
+
+    def __init__(self, root, with_claude=True, with_git=True, with_venv=True, with_systemctl=True,
+                 deep_home=False):
         self.root = root
-        self.home = root / "home"
+        if deep_home:
+            self.home = root / "home"
+        else:
+            short = short_temp_home()
+            weakref.finalize(self, shutil.rmtree, str(short), True)
+            self.home = short / "h"
         self.engram = self.home / ".engram"
         self.claude_home = self.home / ".claude"
         self.repo = root / "repo"
@@ -1045,8 +1071,10 @@ def test_retired_flag_is_ignored_with_one_stderr_line_and_the_same_config(flag, 
     strip = lambda t: [l for l in t.splitlines() if not l.startswith("[step 1]")]
     # Step 4 prints install-logs/<UTC timestamp to the second>/pip.log, and the two runs are
     # sequential: unmasked, the cell fails whenever they straddle a second boundary (#4260 round 1).
-    norm = lambda root, t: [re.sub(r"\d{8}T\d{6}Z", "TS", l.replace(str(root), "ROOT")) for l in strip(t)]
-    assert norm(flagged.root, b.stdout) == norm(plain.root, a.stdout)
+    # HOME sits under its own short temp root (short_temp_home), so that root is masked too.
+    norm = lambda sbx, t: [re.sub(r"\d{8}T\d{6}Z", "TS", l.replace(str(sbx.root), "ROOT").replace(str(sbx.home.parent), "ROOT"))
+                           for l in strip(t)]
+    assert norm(flagged, b.stdout) == norm(plain, a.stdout)
 
 
 def test_both_flags_and_repeats_print_one_line_per_distinct_flag(tmp_path):
