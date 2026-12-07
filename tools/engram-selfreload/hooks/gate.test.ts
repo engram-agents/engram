@@ -518,7 +518,7 @@ for (const length of [40, 64]) {
 // hooks/fixture.ts holds the bytes of ../fixtures/*.txt; tests/test_selfreload_check_4327.py pins the helper's
 // own output to the same files. Change the helper's format or this parser alone and one side turns red.
 
-const SAMPLE_REF = '0123456789abcdef0123456789abcdef01234567'
+const SAMPLE_REF = 'ab'.repeat(20)
 const SAMPLE_DIGEST = '0f'.repeat(32)
 
 test('V the mod parses the helper fixture for the TAGGED state into exactly these row fields', ON, async ($, on) => {
@@ -584,6 +584,21 @@ test('K status shows the digest pair, the state and the tester for a tagged step
   expect(resultText(await callStep($, 'status'))).toBe(
     `{"enabled":true,"lost_rows":0,"last":[{"step":"update","outcome":"ok","ref":"${SAMPLE_REF}","digest":"${SAMPLE_DIGEST}","annotation_digest":"${SAMPLE_DIGEST}","state":"tagged (tester-only)","tester":"sol"}]}`,
   )
+})
+
+test('R5 a turn that completes while the slot is reserved but not ready neither runs it nor consumes it', ON, async ($, on) => {
+  const { seen, release } = rig(on, { gate: PASS_GREEN, holdFirstGate: true })
+  await $.session.start(START)
+  const inFlight = callStep($, 'update') // the request-time check is now waiting on the helper
+  for (let i = 0; i < 100 && seen.processCalls.length < 1; i++) await Promise.resolve()
+  expect(seen.processCalls.length).toBe(1)
+  await $.turn.complete(COMPLETE) // the turn ends while the slot is reserved and not ready
+  expect(seen.commandCalls.length).toBe(0)
+  expect(seen.submits.length).toBe(0)
+  release()
+  expect((await inFlight).deny).toBeUndefined() // the slot survived: the call still queued
+  await $.turn.complete(COMPLETE)
+  expect(seen.commandCalls.length).toBe(1)
 })
 
 test('R5 parallel reconnect calls: one slot too', ON, async ($, on) => {

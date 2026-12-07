@@ -31,6 +31,8 @@ export type RigOptions = {
    * helper call, in order, the last repeating: the first call is the request-time check, the second the run-time one.
    */
   gate?: Gate | Gate[]
+  /** the FIRST helper call does not answer until the returned `release()` is called (a request-time check still in flight) */
+  holdFirstGate?: boolean
   /** what `command.run` does beneath the mod */
   command?: CommandBehaviour
   /** `fs.write` throws for any path whose basename includes one of these (or every write when 'all'); the returned `ctl` can change it mid-test */
@@ -80,6 +82,8 @@ export function rig(on: On, options: RigOptions = {}) {
   const ctl: { failWrites: 'all' | string[] | undefined } = { failWrites: options.failWrites }
   const gateAnswers: Gate[] = [options.gate ?? { exitCode: 1, stderr: 'selfreload_check: refused: no pinned key fingerprint is set' }].flat()
   let gateCalls = 0
+  let release: () => void = () => {}
+  const held = options.holdFirstGate ? new Promise<void>(resolve => (release = resolve)) : undefined
 
   on('session.start', async (_$, e) => ({ cwd: e.cwd }))
   on('turn.complete', async (_$, e) => ({ text: e.answer }))
@@ -113,6 +117,7 @@ export function rig(on: On, options: RigOptions = {}) {
     seen.events.push(`process:${e.argv.join(' ')}`)
     const gate = gateAnswers[Math.min(gateCalls, gateAnswers.length - 1)]!
     gateCalls += 1
+    if (held !== undefined && gateCalls === 1) await held
     if (gate === 'throw') throw new Error('python3 not found')
     return {
       value: {
@@ -162,7 +167,7 @@ export function rig(on: On, options: RigOptions = {}) {
     const names = [...seen.writes.keys()].filter(p => p.startsWith(dir) && !p.slice(dir.length).includes('/')).map(p => p.slice(dir.length))
     return { value: names.map(name => ({ name, kind: 'file' as const, size: 1, mtimeMs: 0, isLink: false })) as never }
   })
-  return { clock, seen, ctl }
+  return { clock, seen, ctl, release: () => release() }
 }
 
 /** Rows the mod wrote, parsed, oldest first (file names sort by time then sequence). */

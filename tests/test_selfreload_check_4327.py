@@ -1771,9 +1771,9 @@ def test_hex_a_sha256_repository_verifies_with_64_character_ids(tmp_path, shims)
 # ---- one vocabulary: the helper's success output, the fixtures, the mod's parser
 
 SAMPLE_REL = {
-    "tag": "0123456789abcdef0123456789abcdef01234567",
-    "tree": "89abcdef0123456789abcdef0123456789abcdef",
-    "commit": "fedcba9876543210fedcba9876543210fedcba98",
+    "tag": "ab" * 20,
+    "tree": "cd" * 20,
+    "commit": "ef" * 20,
     "annotation_digest": "0f" * 32,
 }
 SAMPLE_INSTALLED_DIGEST = "0f" * 32
