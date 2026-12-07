@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""selfreload_check.py: the content-binding helper of the engram-selfreload mod (#4327).
+
+The mod runs this by argument vector (never a shell string) before an `update` or
+`reload` step. It binds what is about to be installed to a signed tag, and what is
+installed to that tag's tree. It fails closed: anything missing, odd or unverifiable
+is a refusal (non-zero exit, the reason on stderr, nothing that looks like a pass on
+stdout).
+
+These checks live in files the agent can edit. They prevent accidents and make each
+upgrade visible in a record. The binding holds against an agent that can change data
+and configuration, not against one that edits the plugin tree, which is the boot path
+no mod gates.
+
+Subcommands
+-----------
+digest <root> [--lines]
+    The tree digest. Walk <root>; for every regular file print one line
+    `<sha256 hex> <octal mode> <relative path>`. Paths are BYTES (os.fsencode),
+    relative to <root>, '/'-separated, sorted bytewise. Lines are joined with LF and
+    there is ONE trailing LF after the last line (so the empty tree digests the empty
+    byte string). The digest is the sha256 of those joined bytes, in hex.
+    Excluded: any directory named `types` whose parent is named `.claude-plugin` (the engine writes it when
+    it loads a mod; it follows the Claude Code version, not the release; nothing else under `.claude-plugin/`
+    is excluded). Also any `.git/`, `__pycache__/` or `.pytest_cache/` directory (so a `.pyc`
+    inside `__pycache__/` is out). A `.pyc` anywhere else is COUNTED: Python can import
+    a sourceless `.pyc`, so a stray one is code. (An unchecked-hash `.pyc` inside
+    `__pycache__/` is therefore outside the binding; the README says so.) Refused (exit 1, reason on stderr, no digest printed): a missing or
+    non-directory root, ANY symlink (even one inside an excluded name), a path with LF
+    or CR in it, an unreadable file or directory, and any file that is not a regular
+    file or directory (a named pipe, a device node). `--lines` prints the rows, then the
+    digest as the last line, for debugging and for the tests.
+
+verify-tag <repo> <tagname> <fingerprint> [--seat-home <dir>]
+    Two states, ONE path. `deploy/YYYY-MM-DD` is the TAGGED state (only the seat the
+    annotation names as the tester may take it); `deploy/YYYY-MM-DD-green` is the GREEN
+    state (any seat). Both names go through the identical checks below; there is no
+    second, weaker path for green. Exit 0 prints `tag=<tag object id>`, `tree=<tree id>`,
+    `commit=<commit id>`, `state=tagged|green`, `tester=<name>` (tagged only) and
+    `annotation_digest=<64 hex>`. Refused: an empty fingerprint; any other tag name; a tag
+    that does not exist; a tag that is not an ANNOTATED tag object; a tag that does not
+    peel to a commit; a signature that git/gpg does not verify as GOODSIG with a VALIDSIG
+    whose key matches the fingerprint; an annotation that does not parse (below); and a
+    tagged-state tag on a seat that is not the named tester (reason: "tagged, not green").
+    The name is resolved ONCE to an object id; every later call names the id, never the
+    name again. The repo's own gpg.program is not trusted: gpg is the `gpg` on PATH.
+
+    The annotation is parsed ONLY AFTER the signature verifies, and only the signed part
+    of the message (nothing from the signature block on). Key lines, exactly
+    `key: value`, one per line: `tester: <seat name>` (tagged tags), `commit: <40 hex>`,
+    `tree: <40 or 64 hex>`, `digest: <64 hex>`. A duplicate key refuses; a line that begins with
+    a known key and is not exactly `key: value` with a valid value refuses; a required key
+    that is missing refuses; `commit` and `tree` must be the ones the tag points at. An
+    UNKNOWN key is ignored (never trusted, never printed): the green annotation also names
+    the second approval, and a later key must not break an older checker.
+
+    The seat's own name is config.json `agent_name` in the seat's ENGRAM home, the one place
+    this repo records it. The home is the ARGUMENT `--seat-home <absolute dir>` (the mod passes
+    the home it already resolved); this file reads no ENGRAM_HOME variable itself. No argument, a
+    relative path, an unreadable file, an empty value or a non-string: the seat is NOT the
+    tester. The match is exact, case-sensitive, never a substring. Green needs no identity.
+
+diff <rootA> <rootB>
+    The same comparison between two directories (tree_rows on each). Prints one line per path that is
+    missing on a side or whose `<sha256> <mode>` differs (`<path>: a=<sha256> <mode> b=absent`), sorted
+    bytewise, unbounded; paths and hashes only, never content. Exit 0 and no output when equal, exit 1
+    and a reason on stderr when different. Refuses on the inputs `digest` refuses.
+
+export-and-compare <repo> <tree-id> <installed-root>
+    When the digests differ the refusal names the differing paths the same way (`tag=` is the exported
+    tree, `installed=` the installed one), at most 20, then `and N more`. Export THAT tree id (by id, never by name) into a fresh temp dir, digest both
+    sides with the same exclusions, print `exported=<digest>` and `installed=<digest>`,
+    and exit 0 only when they are equal.
+
+gate <step>
+    What the mod runs. `step` is `update` or `reload`. Refuses everything while
+    PINNED_FINGERPRINT is empty, which it is in PR-A of #4327: the shipped state is
+    that update and reload are refused in every case. With a pinned fingerprint it
+    still refuses until the gate's inputs are wired (a later PR).
+
+No network. Standard library only.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import NamedTuple
+
+# The pinned release-key fingerprint. EMPTY in PR-A on purpose: `gate` refuses everything.
+PINNED_FINGERPRINT = ""
+
+# The two accepted tag names. `fullmatch` only: no trailing LF, no trailing space, no suffix.
+BASE_TAG_NAME = re.compile(r"deploy/[0-9]{4}-[0-9]{2}-[0-9]{2}")
+GREEN_TAG_NAME = re.compile(r"deploy/[0-9]{4}-[0-9]{2}-[0-9]{2}-green")
+# The annotation's key lines: a known key, then exactly `: ` and a value of this shape.
+ANNOTATION_VALUE = {
+    "tester": re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}"),
+    # 40 hex (SHA-1 repository) or 64 hex (SHA-256); the value must still equal what the tag points at
+    "commit": re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}"),
+    "tree": re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}"),
+    "digest": re.compile(r"[0-9a-f]{64}"),
+}
+KNOWN_KEY_LINE = re.compile(r"(tester|commit|tree|digest):")
+SIGNATURE_BLOCK = re.compile(r"^-----BEGIN [A-Z0-9 ]+-----$", re.MULTILINE)
+OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+FINGERPRINT = re.compile(r"[0-9A-Fa-f]{40,64}")
+EXCLUDED_DIRS = {b".git", b"__pycache__", b".pytest_cache"}
+
+
+class Refused(Exception):
+    """A fail-closed refusal; the message is the reason printed on stderr."""
+
+
+# --------------------------------------------------------------------------- digest
+
+
+def _walk(root_b: bytes, rel_b: bytes, rows: list[tuple[bytes, str, int]]) -> None:
+    here = os.path.join(root_b, rel_b) if rel_b else root_b
+    try:
+        entries = sorted(os.scandir(here), key=lambda e: e.name)
+    except OSError as err:
+        raise Refused(f"cannot read directory {os.fsdecode(rel_b) or '.'}: {err.strerror}") from err
+    for entry in entries:
+        name = entry.name  # bytes, because `here` is bytes
+        rel = rel_b + b"/" + name if rel_b else name
+        shown = os.fsdecode(rel)
+        try:
+            st = os.lstat(entry.path)
+        except OSError as err:
+            raise Refused(f"cannot stat {shown!r}: {err.strerror}") from err
+        if stat.S_ISLNK(st.st_mode):
+            raise Refused(f"symlink refused: {shown!r}")
+        is_dir = stat.S_ISDIR(st.st_mode)
+        if is_dir and name in EXCLUDED_DIRS:
+            continue
+        # Written by the engine itself when it loads a mod; its content follows the Claude Code version.
+        if is_dir and name == b"types" and rel_b.rsplit(b"/", 1)[-1] == b".claude-plugin":
+            continue
+        if b"\n" in name or b"\r" in name:
+            raise Refused(f"a path with LF or CR in it is refused: {shown!r}")
+        if is_dir:
+            _walk(root_b, rel, rows)
+        elif stat.S_ISREG(st.st_mode):
+            try:
+                h = hashlib.sha256()
+                with open(entry.path, "rb") as fh:
+                    for block in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(block)
+            except OSError as err:
+                raise Refused(f"unreadable file {shown!r}: {err.strerror}") from err
+            rows.append((rel, h.hexdigest(), stat.S_IMODE(st.st_mode)))
+        else:
+            raise Refused(f"not a regular file or directory: {shown!r}")
+
+
+def tree_rows(root: str | bytes) -> list[bytes]:
+    root_b = os.fsencode(root)
+    try:
+        st = os.lstat(root_b)
+    except OSError as err:
+        raise Refused(f"root is missing or unreadable: {err.strerror}") from err
+    if stat.S_ISLNK(st.st_mode):
+        raise Refused("symlink refused: the root itself")
+    if not stat.S_ISDIR(st.st_mode):
+        raise Refused("root is not a directory")
+    rows: list[tuple[bytes, str, int]] = []
+    _walk(root_b, b"", rows)
+    rows.sort(key=lambda r: r[0])
+    return [f"{sha} {mode:o} ".encode() + rel for rel, sha, mode in rows]
+
+
+def _row_parts(line: bytes) -> tuple[bytes, str]:
+    """A digest row `<sha256> <octal mode> <path>` -> (path, '<sha256> <mode>')."""
+    sha, mode, path = line.split(b" ", 2)
+    return path, f"{sha.decode()} {mode.decode()}"
+
+
+def diff_entries(rows_a: list[bytes], rows_b: list[bytes], label_a: str, label_b: str) -> list[str]:
+    """One line per path that is missing on a side or whose `<sha256> <mode>` differs, sorted bytewise.
+
+    Paths, hashes and modes only: never a file's content."""
+    a = dict(_row_parts(r) for r in rows_a)
+    b = dict(_row_parts(r) for r in rows_b)
+    out = []
+    for path in sorted(set(a) | set(b)):
+        if a.get(path) != b.get(path):
+            out.append(f"{os.fsdecode(path)}: {label_a}={a.get(path, 'absent')} {label_b}={b.get(path, 'absent')}")
+    return out
+
+
+DIFF_SHOWN = 20
+
+
+def bounded_entries(entries: list[str]) -> str:
+    """At most DIFF_SHOWN entries, indented, then `and N more`."""
+    lines = ["  " + e for e in entries[:DIFF_SHOWN]]
+    if len(entries) > DIFF_SHOWN:
+        lines.append(f"  and {len(entries) - DIFF_SHOWN} more")
+    return "\n".join(lines)
+
+
+def rows_digest(lines: list[bytes]) -> str:
+    """sha256 of the rows joined with LF, with ONE trailing LF after the last row."""
+    return hashlib.sha256(b"".join(line + b"\n" for line in lines)).hexdigest()
+
+
+def tree_digest(root: str | bytes) -> str:
+    return rows_digest(tree_rows(root))
+
+
+# --------------------------------------------------------------------------- git
+
+
+def _git(repo: str, *args: str, input_bytes: bytes | None = None) -> subprocess.CompletedProcess:
+    # No GIT_* variable of the caller reaches git (GIT_DIR, GIT_WORK_TREE, GIT_OBJECT_DIRECTORY,
+    # GIT_ALTERNATE_OBJECT_DIRECTORIES, GIT_CONFIG_*, GIT_EXEC_PATH, ...): each could redirect which
+    # repository or which configuration decides the verdict. Global and system config are off too.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update({"LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+    try:
+        return subprocess.run(
+            ["git", "-C", repo, "-c", "gpg.program=gpg", "-c", "gpg.format=openpgp", *args],
+            input=input_bytes,
+            capture_output=True,
+            env=env,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as err:
+        raise Refused(f"git could not run: {err}") from err
+
+
+def _git_text(repo: str, *args: str) -> str:
+    r = _git(repo, *args)
+    if r.returncode != 0:
+        raise Refused(f"git {args[0]} failed: {r.stderr.decode('utf-8', 'replace').strip()[:200]}")
+    return r.stdout.decode("utf-8", "replace").strip()
+
+
+def _need_repo(repo: str) -> None:
+    if not os.path.isdir(repo):
+        raise Refused("repo is missing or not a directory")
+    # `git -C <dir>` walks UP to a parent repository when <dir> is not itself one. The repository git
+    # found must keep its git dir inside <repo>, or a plain subdirectory would be read as the parent.
+    gitdir = _git_text(repo, "rev-parse", "--absolute-git-dir")
+    real_repo, real_git = os.path.realpath(repo), os.path.realpath(gitdir)
+    try:
+        inside = os.path.commonpath([real_repo, real_git]) == real_repo
+    except ValueError:
+        inside = False
+    if not inside:
+        raise Refused("the git dir of the repository found from <repo> is not inside <repo>: refused")
+
+
+def seat_identity(seat_home: str | None) -> str:
+    """This seat's own name: config.json `agent_name` in `seat_home`, the seat's ENGRAM home.
+
+    The one place this repo records a seat's name for ENGRAM; no other source is consulted
+    (not $USER, not $LOGNAME, no environment variable). Anything missing, relative (it would
+    resolve against the calling process's cwd), unreadable, empty or not a string gives "".
+
+    HONEST LIMIT: this file is agent-editable, so an agent on the seat can claim to be the
+    tester. That bounds an accident and leaves a trace in the record. It is not a fleet control:
+    widening the tagged state to another seat needs the release key (the tester name is in
+    the signed annotation), and a seat that claims the name early only upgrades itself.
+    Green, the only fleet path, needs no identity.
+    """
+    if not seat_home or not os.path.isabs(seat_home):
+        return ""
+    try:
+        with open(os.path.join(seat_home, "config.json"), "rb") as fh:
+            data = json.loads(fh.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return ""
+    value = data.get("agent_name") if isinstance(data, dict) else None
+    return value.strip() if isinstance(value, str) else ""
+
+
+def parse_annotation(raw: bytes) -> dict[str, str]:
+    """The key lines of a tag object's SIGNED message. Call ONLY after the signature verified."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise Refused("annotation: the tag message is not valid UTF-8") from err
+    _headers, sep, message = text.partition("\n\n")  # object/type/tag/tagger lines end at the first blank line
+    if not sep:
+        raise Refused("annotation: the tag has no message")
+    block = SIGNATURE_BLOCK.search(message)
+    if block:
+        message = message[: block.start()]  # nothing from the signature block on is signed text
+    found: dict[str, str] = {}
+    for line in message.split("\n"):  # split on LF only: a CR stays in the line and fails the value pattern
+        known = KNOWN_KEY_LINE.match(line)
+        if not known:
+            continue  # prose and unknown keys: ignored, never trusted, never printed
+        key = known.group(1)
+        if key in found:
+            raise Refused(f"annotation: duplicate key {key}")
+        value = line[len(key) + 2 :] if line.startswith(f"{key}: ") else None
+        if value is None or not ANNOTATION_VALUE[key].fullmatch(value):
+            raise Refused(f"annotation: malformed {key} line")
+        found[key] = value
+    return found
+
+
+def tag_object_name(raw: bytes) -> str:
+    """The `tag <name>` header of a tag object (the headers end at the first blank line)."""
+    head = raw.split(b"\n\n", 1)[0]
+    for line in head.split(b"\n"):
+        if line.startswith(b"tag "):
+            return line[4:].decode("utf-8", "replace")
+    return ""
+
+
+class Release(NamedTuple):
+    tag: str
+    tree: str
+    commit: str
+    state: str  # "tagged" or "green"
+    tester: str | None  # the annotation's tester, tagged state only
+    annotation_digest: str
+
+
+def verify_tag(repo: str, name: str, fingerprint: str, seat_home: str | None = None) -> Release:
+    if not fingerprint.strip():
+        raise Refused("empty fingerprint: nothing to verify a signature against")
+    if not FINGERPRINT.fullmatch(fingerprint):
+        raise Refused("fingerprint is not a hex key fingerprint")
+    if BASE_TAG_NAME.fullmatch(name):
+        state = "tagged"
+    elif GREEN_TAG_NAME.fullmatch(name):
+        state = "green"
+    else:
+        raise Refused("tag name must match deploy/YYYY-MM-DD or deploy/YYYY-MM-DD-green")
+    _need_repo(repo)
+    # Resolve the name ONCE. From here on only the object id is named.
+    tag_id = _git_text(repo, "rev-parse", "--verify", "-q", f"refs/tags/{name}")
+    if not OBJECT_ID.fullmatch(tag_id):
+        raise Refused("tag did not resolve to an object id")
+    if _git_text(repo, "cat-file", "-t", tag_id) != "tag":
+        raise Refused("tag is not an annotated tag object (a lightweight tag is refused)")
+    if _git_text(repo, "cat-file", "-t", f"{tag_id}^{{}}") != "commit":
+        raise Refused("tag does not peel to a commit")
+    v = _git(repo, "verify-tag", "--raw", tag_id)
+    status = (v.stdout + b"\n" + v.stderr).decode("utf-8", "replace")
+    good = valid = False
+    want = fingerprint.upper()
+    for line in status.splitlines():
+        if not line.startswith("[GNUPG:] "):
+            continue
+        parts = line[len("[GNUPG:] ") :].split()
+        if not parts:
+            continue
+        if parts[0] in ("BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG"):
+            raise Refused(f"signature did not verify ({parts[0]})")
+        if parts[0] == "GOODSIG":
+            good = True
+        if parts[0] == "VALIDSIG" and len(parts) >= 2:
+            signer = parts[10] if len(parts) >= 11 else parts[1]
+            if signer.upper() == want:
+                valid = True
+    if v.returncode != 0 or not (good and valid):
+        raise Refused("signature is not a good signature by the pinned fingerprint")
+    # The signature verified: only now is the annotation read.
+    raw = _git(repo, "cat-file", "tag", tag_id)
+    if raw.returncode != 0:
+        raise Refused("annotation: the tag object could not be read")
+    # The signed object carries its own `tag <name>` header. A ref is unsigned data: without this a
+    # signed object for an old release could be pointed at by a new ref name and replayed.
+    own_name = tag_object_name(raw.stdout)
+    if own_name != name:
+        raise Refused(f"the signed tag object is named {own_name or '(nothing)'}, not {name}: refused")
+    fields = parse_annotation(raw.stdout)
+    for key in ("commit", "tree", "digest") + (("tester",) if state == "tagged" else ()):
+        if key not in fields:
+            raise Refused(f"annotation: missing {key} line")
+    tree_id = _git_text(repo, "rev-parse", "--verify", f"{tag_id}^{{tree}}")
+    if not OBJECT_ID.fullmatch(tree_id):
+        raise Refused("tag did not peel to a tree id")
+    commit_id = _git_text(repo, "rev-parse", "--verify", f"{tag_id}^{{commit}}")
+    if fields["commit"] != commit_id:
+        raise Refused("annotation: commit is not the commit the tag points at")
+    if fields["tree"] != tree_id:
+        raise Refused("annotation: tree is not the tree the tag points at")
+    tester = None
+    if state == "tagged":
+        tester = fields["tester"]
+        mine = seat_identity(seat_home)
+        if not mine or mine != tester:  # exact, case-sensitive, never a substring; no identity is not the tester
+            raise Refused("tagged, not green: this release is only taken by the seat its tag annotation names as tester")
+    return Release(tag_id, tree_id, commit_id, state, tester, fields["digest"])
+
+
+def format_gate_success(rel: Release, installed_digest: str) -> str:
+    """The ONE place the gate's exit-0 stdout is written (`gate` will print this once it is wired; nothing calls
+    it yet, and the gate stays inert). `digest` is what this seat's installed tree digested to; `annotation_digest`
+    is what the signed tag annotation carries. The mod parses exactly these keys (fixtures/gate-success-*.txt
+    pin the bytes on both sides)."""
+    lines = [f"ref={rel.tag}", f"digest={installed_digest}", f"annotation_digest={rel.annotation_digest}", f"state={rel.state}"]
+    if rel.tester is not None:
+        lines.append(f"tester={rel.tester}")
+    return "".join(line + "\n" for line in lines)
+
+
+def export_tree(repo: str, tree_id: str, dest: str) -> None:
+    """Export the tree object `tree_id` into `dest` (a fresh directory). By id only.
+
+    NOT through `git archive`: it honours the repository's own attributes (export-ignore,
+    export-subst), which live in an agent-writable file and would change the bytes. The tree is
+    walked with `ls-tree -r -z` and every blob is read raw with `cat-file blob <id>`. Modes are
+    100644 and 100755 only; a symlink (120000) or submodule (160000) refuses.
+    """
+    if not OBJECT_ID.fullmatch(tree_id):
+        raise Refused("tree id must be a full hex object id")
+    _need_repo(repo)
+    if _git_text(repo, "cat-file", "-t", tree_id) != "tree":
+        raise Refused("that id is not a tree")
+    listing = _git(repo, "ls-tree", "-r", "-z", "--full-tree", tree_id)
+    if listing.returncode != 0:
+        raise Refused(f"git ls-tree failed: {listing.stderr.decode('utf-8', 'replace').strip()[:200]}")
+    root = os.path.realpath(dest)
+    try:
+        for entry in listing.stdout.split(b"\0"):
+            if not entry:
+                continue
+            meta, tab, raw_path = entry.partition(b"\t")
+            fields = meta.split(b" ")
+            if not tab or len(fields) != 3:
+                raise Refused("git ls-tree printed a line that cannot be read")
+            mode, kind, blob_id = fields[0].decode("ascii", "replace"), fields[1], fields[2].decode("ascii", "replace")
+            shown = os.fsdecode(raw_path)
+            parts = shown.split("/")
+            if shown.startswith("/") or any(p in ("", ".", "..") for p in parts):
+                raise Refused(f"unsafe path in export: {shown!r}")
+            if mode == "120000":
+                raise Refused(f"symlink in the tree refused: {shown!r}")
+            if mode == "160000" or kind == b"commit":
+                raise Refused(f"submodule in the tree refused: {shown!r}")
+            if mode not in ("100644", "100755") or kind != b"blob" or not OBJECT_ID.fullmatch(blob_id):
+                raise Refused(f"not a regular file in the tree: {shown!r} ({mode})")
+            blob = _git(repo, "cat-file", "blob", blob_id)
+            if blob.returncode != 0:
+                raise Refused(f"could not read blob for {shown!r}: {blob.stderr.decode('utf-8', 'replace').strip()[:200]}")
+            target = os.path.join(root, *parts)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as fh:
+                fh.write(blob.stdout)
+            os.chmod(target, 0o755 if mode == "100755" else 0o644)
+    except OSError as err:
+        raise Refused(f"export failed: {err}") from err
+
+
+def export_and_compare(repo: str, tree_id: str, installed: str) -> tuple[str, str, list[str]]:
+    """-> (exported digest, installed digest, the differing paths; empty when equal)."""
+    installed_rows = tree_rows(installed)
+    tmp = tempfile.mkdtemp(prefix="selfreload-export-")
+    try:
+        export_tree(repo, tree_id, tmp)
+        exported_rows = tree_rows(tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return rows_digest(exported_rows), rows_digest(installed_rows), diff_entries(exported_rows, installed_rows, "tag", "installed")
+
+
+# --------------------------------------------------------------------------- CLI
+
+
+def _usage() -> Refused:
+    return Refused(
+        "usage: selfreload_check.py digest <root> [--lines] | verify-tag <repo> <tag> <fingerprint> [--seat-home <dir>] | "
+        "export-and-compare <repo> <tree-id> <installed-root> | diff <rootA> <rootB> | gate <update|reload>"
+    )
+
+
+def main(argv: list[str]) -> int:
+    try:
+        if not argv:
+            raise _usage()
+        cmd, args = argv[0], argv[1:]
+        if cmd == "digest":
+            if len(args) == 1:
+                print(tree_digest(args[0]))
+            elif len(args) == 2 and args[1] == "--lines":
+                rows = tree_rows(args[0])
+                out = [r.decode("utf-8", "surrogateescape") for r in rows]
+                digest = rows_digest(rows)
+                sys.stdout.write("".join(line + "\n" for line in out) + digest + "\n")
+            else:
+                raise _usage()
+        elif cmd == "verify-tag":
+            seat_home = None
+            if len(args) == 5 and args[3] == "--seat-home":
+                seat_home = args[4]
+                args = args[:3]
+            if len(args) != 3:
+                raise _usage()
+            rel = verify_tag(args[0], args[1], args[2], seat_home)
+            print(f"tag={rel.tag}")
+            print(f"tree={rel.tree}")
+            print(f"commit={rel.commit}")
+            print(f"state={rel.state}")
+            if rel.tester is not None:
+                print(f"tester={rel.tester}")
+            print(f"annotation_digest={rel.annotation_digest}")
+        elif cmd == "export-and-compare":
+            if len(args) != 3:
+                raise _usage()
+            exported, installed, differing = export_and_compare(args[0], args[1], args[2])
+            print(f"exported={exported}")
+            print(f"installed={installed}")
+            if exported != installed:
+                raise Refused("the installed tree differs from the tagged tree\n" + bounded_entries(differing))
+        elif cmd == "diff":
+            if len(args) != 2:
+                raise _usage()
+            rows_a, rows_b = tree_rows(args[0]), tree_rows(args[1])
+            entries = diff_entries(rows_a, rows_b, "a", "b")
+            for entry in entries:
+                print(entry)
+            if entries:
+                raise Refused(f"the two trees differ in {len(entries)} path(s)")
+        elif cmd == "gate":
+            if len(args) != 1 or args[0] not in ("update", "reload"):
+                raise _usage()
+            if not PINNED_FINGERPRINT:
+                raise Refused("no pinned key fingerprint is set: update and reload are refused")
+            raise Refused("the gate's inputs are not wired in this build: refused")
+        else:
+            raise _usage()
+    except Refused as why:
+        sys.stderr.write(f"selfreload_check: refused: {why}\n")
+        return 1
+    except Exception as err:  # fail closed on anything unforeseen
+        sys.stderr.write(f"selfreload_check: refused: unexpected {type(err).__name__}: {err}\n")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

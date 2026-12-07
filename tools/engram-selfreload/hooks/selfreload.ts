@@ -1,0 +1,408 @@
+// The logic of engram-selfreload (#4327 PR-A), free of `$`: every hook is built from an `Io`
+// that register.ts makes (the engine follows `$` only into functions declared in register.ts).
+//
+// What the mod is: ONE model-callable tool, `selfreload_step`, whose single parameter is a
+// closed enum. A call only fills one pending slot; the step runs when the turn ends, and then
+// the mod submits ONE fixed continuation sentence so the agent wakes up and sees the outcome.
+// Nothing here is built from the tool's input, a config value, or a command's output.
+//
+// These checks live in files the agent can edit. They prevent accidents and make each upgrade
+// visible in a record. The binding holds against an agent that can change data and
+// configuration, not against one that edits the plugin tree, which is the boot path no mod gates.
+
+export const STEP_NAMES = ['update', 'reload', 'reconnect', 'status'] as const
+export type StepName = (typeof STEP_NAMES)[number]
+export type CommandStep = Exclude<StepName, 'status'>
+
+/**
+ * THE CLOSED COMMAND MAP (C12): a mod-internal step name to a LITERAL (command, args) pair.
+ * Nothing is built from the tool's input. `status` issues no command and is not in the map.
+ */
+export const COMMANDS = {
+  update: { command: 'plugin', args: 'marketplace update engram-local' },
+  reload: { command: 'reload-plugins', args: '--force' },
+  reconnect: { command: 'mcp', args: 'reconnect all' },
+} as const
+
+export const TOOL_SHORT_NAME = 'selfreload_step'
+/** `mcp__<plugin>__<name>`: how the model (and a `tool.call` matcher) names the tool. */
+export const TOOL_NAME = `mcp__engram-selfreload__${TOOL_SHORT_NAME}`
+
+/** At most this many mod-started turns in a row; a user-origin prompt resets the count. */
+export const MAX_CHAIN = 3
+/** A step that has not returned by now is a `timeout`. */
+export const STEP_TIMEOUT_MS = 120_000
+/** The content check is a local, bounded python run. */
+const GATE_TIMEOUT_MS = 20_000
+const LAST_KEPT = 5
+const REASON_MAX = 200
+
+/** The one fixed instruction sentence of every continuation. */
+export const CONTINUATION_INSTRUCTION =
+  'Read the record with selfreload_step status, tell the person what happened, and continue the plan; call selfreload_step again only if the plan needs another step.'
+
+/** `refused`: the content check said no at run time, so the command never ran. */
+export type Outcome = 'ok' | 'error' | 'timeout' | 'refused'
+
+/** The continuation text. `name` is a key of COMMANDS and `outcome` one of three literals. */
+export const continuationText = (name: CommandStep, outcome: Outcome): string =>
+  `engram-selfreload: the step '${name}' has run (outcome: ${outcome}). ${CONTINUATION_INSTRUCTION}`
+
+export const TOOL_SPEC = {
+  name: TOOL_SHORT_NAME,
+  description:
+    'Queue ONE fixed plugin-upgrade step for this session; it runs when your turn ends, and you are then ' +
+    'woken with a one-line outcome. step is a closed enum: update (refresh the plugin marketplace), ' +
+    'reload (reload plugins), reconnect (reconnect MCP servers; only after a gated memory-server stop), ' +
+    'status (what this mod ran this session; runs nothing). One step pending at a time, at most three ' +
+    'mod-started turns in a row. update and reload are refused unless the content check passes. ' +
+    'Use it only when the person has asked for an upgrade.',
+  inputSchema: {
+    type: 'object',
+    properties: { step: { type: 'string', enum: [...STEP_NAMES] } },
+    required: ['step'],
+    additionalProperties: false,
+  },
+  isDeferred: false,
+} as const
+
+/**
+ * What a passed content check leaves on a step. `digest` is the digest the MOD'S helper computed for the
+ * tree this seat loaded; `annotation_digest` is the one in the signed tag annotation. Both ride on the row
+ * and on `status` side by side, so a tester can compare them. `state` is the label of the release state the
+ * step was taken in (STATE_LABEL); `tester` is the name the tag annotation gave (tagged state only).
+ */
+type Claim = { ref: string | null; digest: string | null; annotation_digest: string | null; state: string | null; tester: string | null }
+const NO_CLAIM: Claim = { ref: null, digest: null, annotation_digest: null, state: null, tester: null }
+/** `ready` is false while the call that reserved the slot is still awaiting its check; such a slot is never run. */
+type Pending = Claim & { step: CommandStep; ready: boolean }
+type Last = Claim & { step: CommandStep; outcome: Outcome }
+
+/** The two release states and how the record names them. Anything else is never a state. */
+export const STATE_LABEL = { tagged: 'tagged (tester-only)', green: 'green' } as const
+
+export type State = {
+  pending: Pending | undefined
+  /** mod-started turns in a row since the last user-origin prompt */
+  chain: number
+  last: Last[]
+  seq: number
+  lost: number
+}
+export const newState = (): State => ({ pending: undefined, chain: 0, last: [], seq: 0, lost: 0 })
+
+export type Proc = { exitCode: number; stdout: string; stderr: string }
+export type Timer = { cancel: () => void }
+
+/** Everything the hooks need from the engine, built in register.ts from `$`. */
+export type Io = {
+  now: () => Promise<number>
+  read: (path: string) => Promise<string>
+  write: (path: string, text: string) => Promise<void>
+  list: (path: string) => Promise<string[]>
+  sessionId: () => Promise<string>
+  home: () => Promise<string | undefined>
+  pluginRoot: () => string
+  runProcess: (argv: string[], timeoutMs: number) => Promise<Proc>
+  runCommand: (command: string, args: string) => Promise<unknown>
+  submit: (text: string) => Promise<unknown>
+  after: (ms: number, fn: () => void) => Timer
+  registerTool: (spec: typeof TOOL_SPEC) => Promise<unknown>
+  log: (text: string) => void
+}
+
+type Next<R> = (e: any) => Promise<R>
+type Deny = { deny: string }
+
+const RESERVED = new Set(['tool', 'tool_use_id', 'agentId', 'requestMeta'])
+const isStep = (x: unknown): x is StepName => typeof x === 'string' && (STEP_NAMES as readonly string[]).includes(x)
+const isCommandStep = (x: StepName): x is CommandStep => x !== 'status'
+/** A tag object id: exactly 40 hex (SHA-1 repository) or exactly 64 (SHA-256). */
+const REF_HEX = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+
+/** One short printable line: the helper's words reach the model only after this. */
+const oneLine = (text: string): string => text.replace(/[^\x20-\x7e]+/g, ' ').trim().slice(0, REASON_MAX)
+
+// ------------------------------------------------------------------ the record
+
+/**
+ * One file per row under `<home>/selfreload/rows/`. `$.fs` has no append, so a shared file would
+ * be read-modify-write and two close events could lose a row (and a lost row is indistinguishable
+ * from an event that never fired). A failed write NEVER stops the step: it is counted, and the
+ * count rides on the next row that does get written (`lost_before`), so a gap reads as a gap.
+ */
+async function note(io: Io, state: State, row: Record<string, unknown>): Promise<void> {
+  try {
+    const home = await io.home()
+    if (home === undefined) {
+      state.lost += 1
+      return
+    }
+    const t = await io.now()
+    let session: string | null = null
+    try {
+      session = await io.sessionId()
+    } catch {
+      session = null
+    }
+    state.seq += 1
+    const name = `${String(t).padStart(14, '0')}-${String(state.seq).padStart(5, '0')}-${String(row.step)}.json`
+    const text = JSON.stringify({ t, ...(state.lost > 0 ? { lost_before: state.lost } : {}), session_id: session, trigger: 'tool', ...row }) + '\n'
+    await io.write(`${home}/selfreload/rows/${name}`, text)
+    state.lost = 0
+  } catch {
+    state.lost += 1
+  }
+}
+
+const refusedRow = (step: CommandStep, reason: string) => ({
+  step,
+  command: null,
+  args: null,
+  literal: null,
+  ...NO_CLAIM,
+  outcome: 'refused',
+  reason,
+})
+
+// ------------------------------------------------------------------ start
+
+export const startHook = (io: Io) => async (): Promise<void> => {
+  try {
+    await io.registerTool(TOOL_SPEC)
+  } catch (err) {
+    io.log(`engram-selfreload: tool registration failed: ${oneLine(String(err))}`)
+  }
+}
+
+// ------------------------------------------------------------------ tool.call
+
+type Gated = { ok: true; ref: string; digest: string; annotation_digest: string; state: string; tester: string | null } | { ok: false; reason: string }
+
+/** A seat name as the helper prints it (the same shape its annotation parser accepts). */
+const SEAT_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/
+const DIGEST64 = /^[0-9a-f]{64}$/
+
+/**
+ * update and reload: the content helper, by argument vector. Exit 0 must come with a ref, the digest the
+ * helper computed, the digest from the signed annotation, and a state (and a tester in the tagged state).
+ * Every value is read from the helper's stdout and validated; a key that is missing, repeated or malformed
+ * refuses. Nothing here defaults: a state that is not exactly `tagged` or `green` is no state.
+ */
+async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
+  let proc: Proc
+  try {
+    proc = await io.runProcess(['python3', `${io.pluginRoot()}/bin/selfreload_check.py`, 'gate', step], GATE_TIMEOUT_MS)
+  } catch (err) {
+    return { ok: false, reason: `the content check did not run (${oneLine(String(err))})` }
+  }
+  if (proc.exitCode !== 0) {
+    const why = oneLine(proc.stderr.split('\n').find(l => l.trim() !== '') ?? '') || `exit ${proc.exitCode}`
+    return { ok: false, reason: why }
+  }
+  const lines = (key: string): string[] => proc.stdout.split('\n').filter(l => l.startsWith(`${key}=`))
+  /** the one value of `key`, if it appears exactly once and fits `shape`; else undefined */
+  const field = (key: string, shape: RegExp): string | undefined => {
+    const found = lines(key)
+    if (found.length !== 1) return undefined
+    const value = found[0]!.slice(key.length + 1).trim()
+    return shape.test(value) ? value : undefined
+  }
+  const ref = field('ref', REF_HEX)
+  const digest = field('digest', DIGEST64)
+  if (ref === undefined || digest === undefined) return { ok: false, reason: 'the content check passed without a ref and digest pair' }
+  const annotation = field('annotation_digest', DIGEST64)
+  if (annotation === undefined) return { ok: false, reason: 'the content check passed without a valid annotation digest' }
+  const named = field('state', /^(tagged|green)$/)
+  if (named !== 'tagged' && named !== 'green') return { ok: false, reason: 'the content check passed without a valid release state' }
+  let tester: string | null = null
+  if (named === 'tagged') {
+    const who = field('tester', SEAT_NAME)
+    if (who === undefined) return { ok: false, reason: 'the content check passed a tagged release without a valid tester' }
+    tester = who
+  } else if (lines('tester').length > 0) {
+    return { ok: false, reason: 'the content check passed a green release with a tester line' }
+  }
+  return { ok: true, ref, digest, annotation_digest: annotation, state: STATE_LABEL[named], tester }
+}
+
+/** reconnect: the mod's own record must show a gated memory-server stop in THIS session, with no reconnect since. */
+async function stopRecorded(io: Io): Promise<boolean> {
+  try {
+    const home = await io.home()
+    if (home === undefined) return false
+    const sid = await io.sessionId()
+    if (typeof sid !== 'string' || sid === '') return false
+    const dir = `${home}/selfreload/rows`
+    const names = (await io.list(dir)).filter(n => n.endsWith('.json')).sort()
+    let granted = false
+    for (const name of names) {
+      const row = JSON.parse(await io.read(`${dir}/${name}`))
+      if (row === null || typeof row !== 'object') return false
+      if (row.session_id !== sid) continue
+      if (row.step === 'server-stop' && row.outcome === 'ok') granted = true
+      else if (row.step === 'reconnect' && ['ok', 'error', 'timeout'].includes(row.outcome)) granted = false
+    }
+    return granted
+  } catch {
+    return false
+  }
+}
+
+export const toolHook =
+  (io: Io, state: State, enabled: boolean) =>
+  async (e: Record<string, unknown>, _next: Next<unknown>): Promise<Deny | { result: string }> => {
+    const refuse = async (step: StepName | undefined, reason: string): Promise<Deny> => {
+      if (step !== undefined && isCommandStep(step)) await note(io, state, refusedRow(step, reason))
+      return { deny: `selfreload_step: ${reason}` }
+    }
+    const asked = isStep(e.step) ? e.step : undefined
+
+    // C21: a call carrying a sub-agent identity is refused, whatever it asks.
+    if (e.agentId !== undefined) return refuse(asked, 'refused: sub-agents may not call this tool (the call carries a sub-agent identity)')
+
+    // C4 / C2: exactly one key, `step`, and it is in the closed enum.
+    const extra = Object.keys(e).filter(k => !RESERVED.has(k) && k !== 'step')
+    if (extra.length > 0) return refuse(asked, `refused: unexpected keys (${oneLine(extra.join(', '))}); the only parameter is step`)
+    if (!isStep(e.step)) return refuse(undefined, `refused: step must be one of ${STEP_NAMES.join(' | ')}`)
+    const step = e.step
+
+    if (step === 'status') {
+      return { result: JSON.stringify({ enabled, lost_rows: state.lost, last: state.last }) }
+    }
+
+    // C3: one pending step at a time.
+    if (state.pending !== undefined) return refuse(step, `refused: one step per turn; ${state.pending.step} is already pending`)
+
+    // C5: the turn budget. Refuse loudly, submit nothing.
+    if (state.chain >= MAX_CHAIN) {
+      return refuse(step, `refused: turn budget spent (${MAX_CHAIN} mod-started turns in a row); wait for the person to write`)
+    }
+
+    // R5: claim the slot NOW, before the first await. Two calls issued in parallel both run this check
+    // before either finishes its own, so a claim made after the await would let both through.
+    const slot: Pending = { step, ...NO_CLAIM, ready: false }
+    state.pending = slot
+    const refuseFree = (why: CommandStep, reason: string): Promise<Deny> => {
+      if (state.pending === slot) state.pending = undefined
+      return refuse(why, reason)
+    }
+    try {
+      if (step === 'reconnect') {
+        if (!(await stopRecorded(io))) {
+          return await refuseFree(step, 'refused: reconnect needs a gated memory-server stop recorded in this session with no reconnect since')
+        }
+      } else {
+        const gate = await contentGate(io, step)
+        if (!gate.ok) return await refuseFree(step, `refused: ${gate.reason}`)
+        // The request-time pair is not kept: the row and `status` record what the run-time check saw.
+      }
+      slot.ready = true
+      return { result: `selfreload_step: ${step} queued; it runs when your turn ends, and you are woken with the outcome.` }
+    } finally {
+      // whatever happened above, a slot that never became ready is given back
+      if (!slot.ready && state.pending === slot) state.pending = undefined
+    }
+  }
+
+// ------------------------------------------------------------------ turn.complete
+
+async function runWithTimeout(io: Io, step: CommandStep): Promise<Outcome> {
+  const { command, args } = COMMANDS[step]
+  return new Promise<Outcome>(resolve => {
+    let settled = false
+    const finish = (outcome: Outcome, timer?: Timer) => {
+      if (settled) return
+      settled = true
+      timer?.cancel()
+      resolve(outcome)
+    }
+    const timer = io.after(STEP_TIMEOUT_MS, () => finish('timeout'))
+    Promise.resolve()
+      .then(() => io.runCommand(command, args))
+      .then(
+        () => finish('ok', timer),
+        () => finish('error', timer),
+      )
+  })
+}
+
+export const completeHook =
+  (io: Io, state: State) =>
+  async <R>(e: Record<string, any>, next: Next<R>): Promise<R> => {
+    // A sub-agent's turn is not the main loop's: it neither consumes nor runs the pending step.
+    if (e.agentId !== undefined) return next(e)
+    // Consume FIRST: the slot is free before anything is run, so a step can never run twice.
+    const p = state.pending
+    // a slot whose own call is still checking is not this turn's to run or to drop
+    if (p !== undefined && !p.ready) return next(e)
+    state.pending = undefined
+    if (p === undefined) return next(e)
+    // A turn that did not end in an answer (aborted, error, refusal) runs nothing and does not carry the step over.
+    if (e.reason !== 'answer') {
+      await note(io, state, { ...refusedRow(p.step, 'dropped: the turn did not end in an answer'), outcome: 'dropped' })
+      return next(e)
+    }
+    // (No second budget check here: the slot is only ever filled by a tool call that passed it, and
+    // the chain count only moves in this function, so a guard here could never fire. A later PR that
+    // adds another way to fill the slot must check the budget at that door.)
+    // R3: the check ran when the tool was called, and the model kept working after that. Run it AGAIN
+    // right before the command, and record what THIS run saw, never the request-time pair. (reconnect has
+    // no content check.)
+    let claim: Claim = p
+    if (p.step !== 'reconnect') {
+      const again = await contentGate(io, p.step)
+      if (!again.ok) {
+        await note(io, state, refusedRow(p.step, `refused at run time: ${again.reason}`))
+        state.last = [...state.last, { step: p.step, outcome: 'refused', ...NO_CLAIM }].slice(-LAST_KEPT)
+        wake(io, state, p.step, 'refused')
+        return next(e)
+      }
+      claim = again
+    }
+    const outcome = await runWithTimeout(io, p.step)
+    const { command, args } = COMMANDS[p.step]
+    const seen: Claim = {
+      ref: claim.ref,
+      digest: claim.digest,
+      annotation_digest: claim.annotation_digest,
+      state: claim.state,
+      tester: claim.tester,
+    }
+    await note(io, state, { step: p.step, command, args, literal: `/${command} ${args}`, ...seen, outcome })
+    state.last = [...state.last, { step: p.step, outcome, ...seen }].slice(-LAST_KEPT)
+    wake(io, state, p.step, outcome)
+    return next(e)
+  }
+
+/**
+ * Wake the agent with the FIXED sentence, only after the step has run or been refused. No command output,
+ * no input, no error text is interpolated: `step` is a key of COMMANDS and `outcome` one of four literals.
+ */
+function wake(io: Io, state: State, step: CommandStep, outcome: Outcome): void {
+  state.chain += 1
+  const fail = (err: unknown) => io.log(`engram-selfreload: the continuation could not be submitted: ${oneLine(String(err))}`)
+  try {
+    void io.submit(continuationText(step, outcome)).then(
+      // a hook above may DROP the prompt: that resolves, with the reason, instead of rejecting
+      r => {
+        const dropped = (r as { drop?: unknown } | undefined)?.drop
+        if (dropped !== undefined) fail(dropped)
+      },
+      fail,
+    )
+  } catch (err) {
+    fail(err)
+  }
+}
+
+// ------------------------------------------------------------------ prompt.submit
+
+/** Only a person's own gesture resets the turn budget; the mod's own continuation and every other origin do not. */
+export const promptHook =
+  (state: State) =>
+  async <R>(e: Record<string, any>, next: Next<R>): Promise<R> => {
+    const kind = e.origin?.kind
+    if (kind === 'composer' || kind === 'bridge') state.chain = 0
+    return next(e)
+  }
