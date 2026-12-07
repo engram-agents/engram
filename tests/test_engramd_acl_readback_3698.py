@@ -554,7 +554,15 @@ def test_getxattr_is_called_with_the_open_fd_not_a_path(tmp_base, standin):
     (home / "run").mkdir(parents=True)
     _owner(home)._harden_run_dir()
     gets = [(t, n) for (k, t, n) in standin.calls if k == "get"]
-    assert [n for _t, n in gets] == [ACCESS, DEFAULT]
+    # #4933: the four non-POSIX ACL names are read first, then the two POSIX names.
+    assert [n for _t, n in gets] == [
+        "system.nfs4_acl",
+        "system.nfs4_dacl",
+        "system.nfs4_sacl",
+        "system.cifs_acl",
+        ACCESS,
+        DEFAULT,
+    ]
     assert all(isinstance(t, int) for t, _n in gets), "read-back must use the fd, never a path"
 
 

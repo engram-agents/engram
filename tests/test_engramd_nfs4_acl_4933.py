@@ -17,6 +17,10 @@ Written before the implementation (contract-first). The contract:
 
   With all three absent, the result is today's entries list AND today's `notsup` list.
 
+v3 (security read): `system.cifs_acl` is a fourth non-POSIX name under the same
+table, read after the three NFSv4 names and before the POSIX names (six reads, each
+once); its refusal says "CIFS/SMB ACL". No non-POSIX name ever enters `notsup`.
+
 Cells (C6, the end-to-end start() drive, lives in tests/test_engramd_acl_readback_3698.py):
   C1   POSIX ENODATA + a blob on system.nfs4_acl -> refusal with every required part
   C1b  POSIX EOPNOTSUPP + the same blob -> refusal; `notsup` stays empty
@@ -59,6 +63,11 @@ NFS4_ACL = "system.nfs4_acl"
 NFS4_DACL = "system.nfs4_dacl"
 NFS4_SACL = "system.nfs4_sacl"
 NFS4_NAMES = (NFS4_ACL, NFS4_DACL, NFS4_SACL)
+CIFS_ACL = "system.cifs_acl"
+# v3 (security read): the four non-POSIX ACL names, in the contract's read order.
+NON_POSIX_NAMES = NFS4_NAMES + (CIFS_ACL,)
+# The exact read list (C4): each name once, the non-POSIX names before the POSIX ones.
+READ_ORDER = NON_POSIX_NAMES + (ACCESS, DEFAULT)
 
 FAKE_FD = 97531  # never a real fd: os.fstat is stood in for it
 RUN_DIR = "/srv/nfs-home/engram/run"
@@ -123,9 +132,13 @@ def _read(notsup=None):
     return eo._read_acl_entries(FAKE_FD, RUN_DIR, notsup=notsup)
 
 
+def _kind(name: str) -> str:
+    return "CIFS/SMB ACL" if name == CIFS_ACL else "NFSv4 ACL"
+
+
 def _assert_nfs4_refusal(msg: str, name: str) -> None:
     assert name in msg, f"refusal does not name {name}: {msg!r}"
-    assert "NFSv4 ACL" in msg, f"refusal does not say 'NFSv4 ACL': {msg!r}"
+    assert _kind(name) in msg, f"refusal does not say {_kind(name)!r}: {msg!r}"
     assert RUN_DIR in msg, f"refusal does not name the run dir: {msg!r}"
     assert REMEDY in msg, f"refusal does not carry the remedy: {msg!r}"
 
@@ -157,19 +170,19 @@ def test_c1b_nfs4_blob_refuses_when_posix_names_answer_eopnotsupp(xattrs):
     assert notsup == [], f"the refusal must win: notsup got the no-ACL entries {notsup!r}"
 
 
-# -- C1c: each NFSv4 name refuses alone ----------------------------------------
+# -- C1c: each non-POSIX name refuses alone (v3: system.cifs_acl too) ----------
 
 
-@pytest.mark.parametrize("name", NFS4_NAMES)
+@pytest.mark.parametrize("name", NON_POSIX_NAMES)
 def test_c1c_each_nfs4_name_alone_refuses_and_is_named(xattrs, name):
-    for other in NFS4_NAMES:
+    for other in NON_POSIX_NAMES:
         xattrs.answers[other] = _err(errno.ENODATA)
     xattrs.answers[name] = _NFS4_BLOB
     with pytest.raises(eo.OwnerAclNotStripped) as ei:
         _read()
     msg = str(ei.value)
     _assert_nfs4_refusal(msg, name)
-    for other in NFS4_NAMES:
+    for other in NON_POSIX_NAMES:
         if other != name:
             assert other not in msg, f"refusal names {other}, which answered ENODATA: {msg!r}"
 
@@ -188,12 +201,13 @@ _POSIX_SHAPES = [
 
 @pytest.mark.parametrize("access,default,want_entries,want_notsup", _POSIX_SHAPES)
 def test_c2_nfs4_enodata_leaves_todays_result_unchanged(xattrs, access, default, want_entries, want_notsup):
-    for n in NFS4_NAMES:
+    for n in NON_POSIX_NAMES:
         xattrs.answers[n] = _err(errno.ENODATA)
     xattrs.answers[ACCESS] = access
     xattrs.answers[DEFAULT] = default
     notsup: list[str] = []
     assert _read(notsup=notsup) == want_entries
+    assert not set(notsup) & set(NON_POSIX_NAMES), f"a non-POSIX name entered notsup: {notsup!r}"
     assert notsup == want_notsup
 
 
@@ -206,12 +220,13 @@ def test_c2b_nfs4_notsup_leaves_todays_result_unchanged(
 ):
     """The NFSv4 names answering ENOTSUP/EOPNOTSUPP must not add themselves to `notsup`:
     the caller's no-ACL log line counts exactly the two POSIX names."""
-    for n in NFS4_NAMES:
+    for n in NON_POSIX_NAMES:
         xattrs.answers[n] = _err(nfs4_errno)
     xattrs.answers[ACCESS] = access
     xattrs.answers[DEFAULT] = default
     notsup: list[str] = []
     assert _read(notsup=notsup) == want_entries
+    assert not set(notsup) & set(NON_POSIX_NAMES), f"a non-POSIX name entered notsup: {notsup!r}"
     assert notsup == want_notsup
 
 
@@ -240,7 +255,7 @@ def test_c3_other_nfs4_errors_refuse_as_unverified(xattrs, code):
     [pytest.param(_err(errno.ENODATA), id="access-absent"), pytest.param(_ACCESS_BLOB, id="access-present")],
 )
 def test_c4_every_read_is_by_fd_and_nfs4_names_come_first(xattrs, access):
-    for n in NFS4_NAMES:
+    for n in NON_POSIX_NAMES:
         xattrs.answers[n] = _err(errno.ENODATA)
     xattrs.answers[ACCESS] = access
     xattrs.answers[DEFAULT] = _err(errno.ENODATA)
@@ -250,6 +265,8 @@ def test_c4_every_read_is_by_fd_and_nfs4_names_come_first(xattrs, access):
     posix_at = [i for i, n in enumerate(names) if n in (ACCESS, DEFAULT)]
     nfs4_at = [i for i, n in enumerate(names) if n in NFS4_NAMES]
     assert posix_at and max(nfs4_at) < min(posix_at), f"NFSv4 names must be read before the POSIX names: {names!r}"
+    # v3: the exact read list -- six reads, each name once, in the contract's order.
+    assert names == list(READ_ORDER), f"read list is not exactly {list(READ_ORDER)!r}: {names!r}"
     for target, name in xattrs.calls:
         assert isinstance(target, int) and target == FAKE_FD, f"{name} read through {target!r}, not the fd"
 
