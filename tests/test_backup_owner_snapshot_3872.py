@@ -51,7 +51,7 @@ from pathlib import Path
 
 import pytest
 
-from _fake_owner import FakeOwner
+from _fake_owner import SnapshotOwner, Spy, live_connects
 from _owner_platform import requires_linux_owner
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -156,122 +156,6 @@ def run(mod, argv):
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = mod.main(argv)
     return rc, out.getvalue(), err.getvalue()
-
-
-# ---- the fake owner's snapshot op ---------------------------------------------------------------
-
-class SnapshotOwner(FakeOwner):
-    """FakeOwner + a `snapshot` op. `behavior` picks the answer:
-
-    ok            a consistent copy at dest_path, answered {"dest_path": dest}
-    drop_edges    like ok, but the copy lost every `edges` row (a faulty NEW side)
-    indeterminate Rejected(deadline_exceeded, commit="indeterminate"), the copy written
-    garbage       an unrecognised status -> the client's Unavailable("protocol")
-    other_dest    the copy written at dest_path, but the answer names a DIFFERENT path
-    non_dict      the copy written, the answer's result is a string
-    no_file       a well-formed answer, but nothing was written
-    rejected      Rejected(some_reason)
-    """
-
-    def __init__(self, home, behavior="ok"):
-        super().__init__(home)
-        self.behavior = behavior
-        self.snapshot_requests = []
-        self.dest_dir_modes = []
-
-    def _copy(self, dest: str, *, drop_edges=False) -> None:
-        src = sqlite3.connect((self.home / "knowledge.db").resolve().as_uri() + "?mode=ro", uri=True)
-        try:
-            dst = sqlite3.connect(dest)
-            try:
-                src.backup(dst)
-                if drop_edges:
-                    dst.execute("DELETE FROM edges")
-                    dst.commit()
-            finally:
-                dst.close()
-        finally:
-            src.close()
-
-    def _answer(self, request):
-        if request.get("method") != "snapshot":
-            return super()._answer(request)
-        dest = request["params"]["dest_path"]
-        self.snapshot_requests.append(dest)
-        self.dest_dir_modes.append(stat.S_IMODE(os.stat(os.path.dirname(dest)).st_mode))
-        b = self.behavior
-        if b == "garbage":
-            return {"status": "bogus"}
-        if b == "rejected":
-            return {"status": "rejected", "reason": "snapshot_failed", "detail": "d", "remedy": "r"}
-        if b == "indeterminate":
-            self._copy(dest)
-            return {"status": "rejected", "reason": "deadline_exceeded", "detail": "d", "remedy": "r",
-                    "commit": "indeterminate"}
-        if b == "no_file":
-            return {"status": "ok", "result": {"dest_path": dest}}
-        self._copy(dest, drop_edges=(b == "drop_edges"))
-        if b == "other_dest":
-            return {"status": "ok", "result": {"dest_path": dest + ".elsewhere"}}
-        if b == "non_dict":
-            return {"status": "ok", "result": "done"}
-        return {"status": "ok", "result": {"dest_path": dest}}
-
-
-class Spy:
-    """Record, on THIS thread only (the in-process fake owner serves from other threads), every sqlite3
-    connect and every builtins.open, plus every tempfile.mkdtemp result."""
-
-    def __init__(self):
-        self.connects, self.opens, self.mkdtemps = [], [], []
-        self._thread = threading.get_ident()
-
-    def install(self, monkeypatch):
-        real_connect, real_dbapi, real_open, real_mkdtemp = (
-            sqlite3.connect, sqlite3.dbapi2.connect, builtins.open, tempfile.mkdtemp)
-
-        def conn_guard(real):
-            def f(*a, **k):
-                if threading.get_ident() == self._thread:
-                    self.connects.append(str(a[0]) if a else "")
-                return real(*a, **k)
-            return f
-
-        def open_guard(*a, **k):
-            if threading.get_ident() == self._thread:
-                self.opens.append(str(a[0]) if a else "")
-            return real_open(*a, **k)
-
-        def mkdtemp_guard(*a, **k):
-            path = real_mkdtemp(*a, **k)
-            if threading.get_ident() == self._thread:
-                self.mkdtemps.append((path, k.get("dir"), k.get("prefix")))
-            return path
-
-        monkeypatch.setattr(sqlite3, "connect", conn_guard(real_connect))
-        monkeypatch.setattr(sqlite3.dbapi2, "connect", conn_guard(real_dbapi))
-        monkeypatch.setattr(builtins, "open", open_guard)
-        monkeypatch.setattr(tempfile, "mkdtemp", mkdtemp_guard)
-        return self
-
-    def connects_to(self, live: Path) -> list:
-        needles = {str(live), str(live.resolve()), live.resolve().as_uri()}
-        return [c for c in self.connects if any(n in c for n in needles)]
-
-
-def live_connects(spy: "Spy", live: Path) -> list:
-    """Every connect on the spy's thread whose target resolves (realpath, plain path / Path / `file:` URI,
-    query string dropped) to the live store. Stricter than Spy.connects_to: no substring matching."""
-    import urllib.parse
-    want = os.path.realpath(str(live))
-    hits = []
-    for c in spy.connects:
-        target = c
-        if target.startswith("file:"):
-            target = urllib.parse.unquote(urllib.parse.urlparse(target).path)
-        if target and os.path.realpath(target) == want:
-            hits.append(c)
-    return hits
 
 
 def snapshot_connects(spy: "Spy") -> list:
