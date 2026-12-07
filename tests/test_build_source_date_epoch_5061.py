@@ -116,7 +116,11 @@ def test_over_long_integer_refuses_naming_variable(monkeypatch, tmp_path):
     monkeypatch.setenv(VAR, "9" * 5000)
     with pytest.raises(RuntimeError) as ei:
         _cbv()(str(tmp_path), "0.1.0")
-    assert VAR in str(ei.value)
+    msg = str(ei.value)
+    assert VAR in msg
+    # The value is clipped in the message: its length is named, not the digits.
+    assert "(5000 characters)" in msg
+    assert "9" * 65 not in msg
 
 
 def _minimal_cli_repo(tmp_path):
