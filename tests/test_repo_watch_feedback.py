@@ -861,6 +861,39 @@ def test_f4_local_part_pieces_shorter_than_three_are_kept(draft):
     assert "li said ok is fine" in d.body
 
 
+# ───────────────────────────── G unspaced names, and an NFD address ─────────────────────────────
+
+def test_g1_a_spaced_cjk_name_written_unspaced_is_removed(draft):
+    d = draft.run(text="山田太郎です", from_name="山田 太郎", from_address="taro@mail.example")
+    assert "山田太郎" not in d.body
+    assert "[removed]" in d.body
+
+
+def test_g2_a_two_character_japanese_token_on_its_own_is_removed(draft):
+    d = draft.run(text="太郎です", from_name="山田 太郎", from_address="taro@mail.example")
+    assert "太郎" not in d.body
+    assert "[removed]です" in d.body
+
+
+def test_g2_a_two_character_chinese_token_on_its_own_is_removed(draft):
+    d = draft.run(text="小明说按钮坏了", from_name="王 小明", from_address="wxm@mail.example")
+    assert "小明" not in d.body
+    assert "[removed]说按钮坏了" in d.body
+
+
+def test_g2_known_limit_a_one_character_unspaced_token_is_kept(draft):
+    # A one-character surname is not a term: it would remove a common character everywhere.
+    d = draft.run(text="王先生说按钮坏了", from_name="王 小明", from_address="wxm@mail.example")
+    assert "王先生说按钮坏了" in d.body
+
+
+def test_g3_an_nfd_from_address_is_removed_from_an_nfc_body(draft):
+    address = _nfc("josé@x.org")
+    d = draft.run(text=f"write to {address} about it", from_name="", from_address=_nfd(address))
+    assert address not in d.body and _nfd(address) not in d.body
+    assert "write to [removed] about it" in d.body
+
+
 # ───────────────────────────── F5 feedback-seen refusals ─────────────────────────────
 
 def raw_page(link, items):
