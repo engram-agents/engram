@@ -39,6 +39,7 @@ import pytest
 # Reuse the #3663 harness by import (tests/ is on sys.path; the module imports cleanly).
 from test_owner_launcher_3663 import (  # noqa: E402
     _TINY_LAUNCHD_ENV,
+    _defaults_off,
     FLAG_ON,
     HOOK,
     HOOK_IO,
@@ -943,6 +944,13 @@ def test_c1b_the_refusal_for_a_very_long_home_keeps_its_lead_words_and_its_bound
     assert "OWNER REFUSED" in ctx and "stop hook blocks every stop" in ctx and "user_identity_reads_via_owner" in ctx, ctx[:400]
 
 
+def _flags_module(path):
+    spec = importlib.util.spec_from_file_location("engramd_owner_flags_c1b", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def test_c1b_flags_helper_names_exactly_the_on_flags_and_agrees_with_any_on(tmp_path):
     """`--names` and `any_owner_flag_on` are one rule: the names are non-empty iff the helper says `on`."""
     helper = SRC / "engramd_owner_flags.py"
@@ -952,7 +960,9 @@ def test_c1b_flags_helper_names_exactly_the_on_flags_and_agrees_with_any_on(tmp_
     for i, (engramd, names, verdict) in enumerate(cases):
         home = tmp_path / f"h{i}"
         home.mkdir()
-        (home / "config.json").write_text(json.dumps({"engramd": engramd}))
+        # #2652: keys on DEFAULT_ON are ON when absent; these cases are about the written keys only.
+        off = {k: False for k in _flags_module(helper).DEFAULT_ON}
+        (home / "config.json").write_text(json.dumps({"engramd": {**off, **engramd}}))
         got = subprocess.run([sys.executable, str(helper), str(home), "--names"], capture_output=True, encoding="utf-8")
         assert got.returncode == 0 and got.stdout.strip() == names, (engramd, got)
         v = subprocess.run([sys.executable, str(helper), str(home)], capture_output=True, encoding="utf-8")
@@ -980,6 +990,7 @@ def test_c4_the_reader_really_blocks_when_the_flag_is_on_and_the_owner_is_down()
 def test_a3_hook_with_the_flags_off_still_says_nothing(dseat):
     """Control: the gate on the owner flags is before the launchd question; a seat that never asked
     for an owner hears nothing about its missing GUI domain."""
+    dseat.config(_defaults_off())  # #2652: no config would mean the defaults apply (ON)
     dseat.launchctl("no_gui_domain")
     got = dseat.run_timed(limit=LAUNCHD_BOUND_SECONDS + LAUNCHD_SLACK_SECONDS + 10)
     assert got[0] == 0 and got[1].strip() == "" and dseat.launchctl_log() == [], got

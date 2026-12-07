@@ -897,7 +897,9 @@ def test_c6_only_this_flag_true_makes_any_owner_flag_on_true(home, monkeypatch):
     cfg.write_text(json.dumps({"engramd": {mod._OWNER_FLAG_KEY: True}}))
     assert mod._OWNER_FLAG_KEY == FLAG_KEY == "stop_reads_via_owner"
     assert eof.any_owner_flag_on(cfg) is True
-    cfg.write_text(json.dumps({"engramd": {mod._OWNER_FLAG_KEY: False}}))
+    # #2652: keys on DEFAULT_ON are ON when absent, so "all off" writes each of them false too.
+    all_off = {k: False for k in eof.DEFAULT_ON}
+    cfg.write_text(json.dumps({"engramd": {**all_off, mod._OWNER_FLAG_KEY: False}}))
     assert eof.any_owner_flag_on(cfg) is False
 
 

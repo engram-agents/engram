@@ -1,0 +1,341 @@
+"""#2652: the first default-ON flip. `engramd_owner_flags.DEFAULT_ON` lists keys that are ON when
+the config does not say otherwise; the first entry is `store_read_reads_via_owner`.
+
+Contract cells (each builds its own ENGRAM_HOME in tmp_path):
+  D1  key absent: listed -> ON, unlisted -> OFF
+  D2  explicit true -> ON; explicit false -> OFF, for a listed and an unlisted key
+  D3  a present value that is not a JSON boolean -> OFF, for a listed key
+  D4  config absent -> defaults apply; config present but unusable -> EVERY key OFF, defaults
+      included; config usable with no `engramd` key -> defaults apply
+  D5  any_owner_flag_on / owner_flags_on agree with flag_on
+  D6  the CLI reports a defaulted key like an explicit one
+  R   the same cells against the real shipped list
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+MODULE_PATH = REPO / "src" / "engram" / "engramd_owner_flags.py"
+
+LISTED = "alpha_reads_via_owner"
+UNLISTED = "beta_reads_via_owner"
+REAL_KEY = "store_read_reads_via_owner"
+REAL_OTHER = "surface_reads_via_owner"  # a real flag that is not on the shipped list
+
+
+def _load_module():
+    spec = importlib.util.spec_from_file_location("engramd_owner_flags_under_test_2652", MODULE_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture()
+def eof(monkeypatch):
+    """A private copy of the module whose DEFAULT_ON lists exactly LISTED."""
+    mod = _load_module()
+    monkeypatch.setattr(mod, "DEFAULT_ON", frozenset({LISTED}))
+    return mod
+
+
+@pytest.fixture()
+def real():
+    """A private copy of the module with the list exactly as shipped."""
+    return _load_module()
+
+
+def _write(home: Path, text: str) -> Path:
+    home.mkdir(parents=True, exist_ok=True)
+    p = home / "config.json"
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def _cfg(home: Path, engramd) -> Path:
+    return _write(home, json.dumps({"engramd": engramd}))
+
+
+# --- the config shapes shared by D4 and D5 ----------------------------------------------------------
+# (id, builder(home) -> config path, usable)  usable=False means present but unusable.
+
+def _absent(home):
+    home.mkdir(parents=True, exist_ok=True)
+    return home / "config.json"
+
+
+def _malformed(home):
+    return _write(home, "{not json")
+
+
+def _directory(home):
+    p = home / "config.json"
+    p.mkdir(parents=True)
+    return p
+
+
+def _fifo(home):
+    home.mkdir(parents=True)
+    p = home / "config.json"
+    os.mkfifo(p)
+    return p
+
+
+def _toplevel_list(home):
+    return _write(home, "[1, 2]")
+
+
+def _engramd_string(home):
+    return _write(home, json.dumps({"engramd": "yes"}))
+
+
+def _deeply_nested(home):
+    return _write(home, "[" * 200000 + "]" * 200000)
+
+
+def _no_engramd(home):
+    return _write(home, json.dumps({"other": 1}))
+
+
+def _empty_engramd(home):
+    return _cfg(home, {})
+
+
+def _written_true(home):
+    return _cfg(home, {LISTED: True, UNLISTED: True})
+
+
+def _written_false(home):
+    return _cfg(home, {LISTED: False, UNLISTED: False})
+
+
+def _written_mixed(home):
+    return _cfg(home, {LISTED: False, UNLISTED: True})
+
+
+UNUSABLE = [
+    ("malformed", _malformed),
+    ("directory", _directory),
+    ("fifo", _fifo),
+    ("toplevel_list", _toplevel_list),
+    ("engramd_string", _engramd_string),
+    ("deeply_nested", _deeply_nested),
+]
+DEFAULTS_APPLY = [
+    ("absent", _absent),
+    ("no_engramd", _no_engramd),
+    ("empty_engramd", _empty_engramd),
+]
+WRITTEN = [
+    ("written_true", _written_true),
+    ("written_false", _written_false),
+    ("written_mixed", _written_mixed),
+]
+
+
+# --- D1 ---------------------------------------------------------------------------------------------
+
+def test_d1_absent_key_listed_is_on_unlisted_is_off(eof, tmp_path):
+    cfg = _cfg(tmp_path, {"unrelated": True})
+    assert eof.flag_on(LISTED, cfg) is True
+    assert eof.flag_on(UNLISTED, cfg) is False
+
+
+# --- D2 ---------------------------------------------------------------------------------------------
+
+def test_d2_explicit_true_is_on_for_listed_and_unlisted(eof, tmp_path):
+    cfg = _cfg(tmp_path, {LISTED: True, UNLISTED: True})
+    assert eof.flag_on(LISTED, cfg) is True
+    assert eof.flag_on(UNLISTED, cfg) is True
+
+
+def test_d2_explicit_false_is_off_for_listed_and_unlisted(eof, tmp_path):
+    cfg = _cfg(tmp_path, {LISTED: False, UNLISTED: False})
+    assert eof.flag_on(LISTED, cfg) is False
+    assert eof.flag_on(UNLISTED, cfg) is False
+
+
+# --- D3 ---------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("value", ["false", "true", 0, 1, None, []], ids=repr)
+def test_d3_non_boolean_value_is_off_for_a_listed_key(eof, tmp_path, value):
+    cfg = _cfg(tmp_path, {LISTED: value})
+    assert eof.flag_on(LISTED, cfg) is False
+
+
+@pytest.mark.parametrize("value", ["false", "true", 0, 1, None, []], ids=repr)
+def test_d3_non_boolean_value_is_off_for_an_unlisted_key(eof, tmp_path, value):
+    cfg = _cfg(tmp_path, {UNLISTED: value})
+    assert eof.flag_on(UNLISTED, cfg) is False
+
+
+# --- D4 ---------------------------------------------------------------------------------------------
+
+def test_d4_config_absent_defaults_apply(eof, tmp_path):
+    cfg = _absent(tmp_path)
+    assert not cfg.exists()
+    assert eof.flag_on(LISTED, cfg) is True
+    assert eof.flag_on(UNLISTED, cfg) is False
+
+
+def test_d4_missing_parent_directory_defaults_apply(eof, tmp_path):
+    cfg = tmp_path / "no_such_home" / "config.json"
+    assert eof.flag_on(LISTED, cfg) is True
+
+
+@pytest.mark.parametrize("name,build", UNUSABLE, ids=[n for n, _ in UNUSABLE])
+def test_d4_unusable_config_turns_every_key_off(eof, tmp_path, name, build):
+    cfg = build(tmp_path / name)
+    assert eof.flag_on(LISTED, cfg) is False
+    assert eof.flag_on(UNLISTED, cfg) is False
+    assert eof.flag_on("anything_reads_via_owner", cfg) is False
+
+
+def test_d4_unusable_config_even_with_true_written_elsewhere_is_still_a_load_failure(eof, tmp_path):
+    # `engramd` is a string, so nothing under it can be read; listed key must NOT fall back to default.
+    cfg = _engramd_string(tmp_path)
+    assert eof.flag_on(LISTED, cfg) is False
+
+
+def test_d4_config_without_engramd_key_defaults_apply(eof, tmp_path):
+    cfg = _no_engramd(tmp_path)
+    assert eof.flag_on(LISTED, cfg) is True
+    assert eof.flag_on(UNLISTED, cfg) is False
+
+
+# --- D5 ---------------------------------------------------------------------------------------------
+
+def test_d5_no_owner_keys_at_all_listed_key_counts(eof, tmp_path):
+    cfg = _write(tmp_path, json.dumps({"engramd": {"unrelated": 1}, "x_via_owner": True}))
+    assert eof.any_owner_flag_on(cfg) is True
+    assert eof.owner_flags_on(cfg) == [LISTED]
+
+
+def test_d5_listed_key_explicit_false_is_off_in_both(eof, tmp_path):
+    cfg = _cfg(tmp_path, {LISTED: False})
+    assert eof.any_owner_flag_on(cfg) is False
+    assert eof.owner_flags_on(cfg) == []
+
+
+def test_d5_written_true_and_listed_default_are_both_named_sorted(eof, tmp_path):
+    cfg = _cfg(tmp_path, {UNLISTED: True})
+    assert eof.owner_flags_on(cfg) == sorted([LISTED, UNLISTED])
+    assert eof.any_owner_flag_on(cfg) is True
+
+
+def test_d5_non_suffix_keys_are_ignored(eof, tmp_path):
+    cfg = _cfg(tmp_path, {LISTED: False, "plain_flag": True})
+    assert eof.owner_flags_on(cfg) == []
+    assert eof.any_owner_flag_on(cfg) is False
+
+
+ALL_SHAPES = UNUSABLE + DEFAULTS_APPLY + WRITTEN
+
+
+@pytest.mark.parametrize("name,build", ALL_SHAPES, ids=[n for n, _ in ALL_SHAPES])
+def test_d5_any_and_names_agree_with_flag_on_for_every_shape(eof, tmp_path, name, build):
+    cfg = build(tmp_path / name)
+    # Only regular files are read here: Path.read_text on a FIFO would block.
+    keys = {LISTED, UNLISTED, "plain_flag"}
+    if Path(cfg).is_file() and name not in ("deeply_nested",):
+        try:
+            written = json.loads(Path(cfg).read_text(encoding="utf-8"))["engramd"]
+            keys |= {k for k in written if isinstance(k, str)}
+        except Exception:  # unusable / no engramd: the keys are just the fixed ones
+            pass
+    keys = {k for k in keys if k.endswith(eof.OWNER_FLAG_SUFFIX)}
+    expect_names = sorted(k for k in keys if eof.flag_on(k, cfg))
+    assert eof.owner_flags_on(cfg) == expect_names
+    assert eof.any_owner_flag_on(cfg) is bool(eof.owner_flags_on(cfg))
+    assert eof.any_owner_flag_on(cfg) is any(eof.flag_on(k, cfg) for k in keys)
+
+
+@pytest.mark.parametrize("name,build", UNUSABLE, ids=[n for n, _ in UNUSABLE])
+def test_d5_unusable_config_names_nothing_and_any_is_false(eof, tmp_path, name, build):
+    cfg = build(tmp_path / name)
+    assert eof.any_owner_flag_on(cfg) is False
+    assert eof.owner_flags_on(cfg) == []
+
+
+@pytest.mark.parametrize("name,build", DEFAULTS_APPLY, ids=[n for n, _ in DEFAULTS_APPLY])
+def test_d5_defaults_apply_shapes_name_the_listed_key(eof, tmp_path, name, build):
+    cfg = build(tmp_path / name)
+    assert eof.any_owner_flag_on(cfg) is True
+    assert eof.owner_flags_on(cfg) == [LISTED]
+
+
+# --- D6: the CLI -------------------------------------------------------------------------------------
+
+def _cli(home: Path, *extra: str) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    return subprocess.run(
+        [sys.executable, str(MODULE_PATH), str(home), *extra],
+        capture_output=True, text=True, env=env, timeout=30,
+    )
+
+
+def test_d6_cli_defaulted_key_bare_form_on_and_names(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()  # config absent: the shipped default applies
+    bare = _cli(home)
+    assert (bare.returncode, bare.stdout) == (0, "on\n")
+    names = _cli(home, "--names")
+    assert (names.returncode, names.stdout) == (0, REAL_KEY + "\n")
+
+
+def test_d6_cli_defaulted_key_with_other_engramd_content(tmp_path):
+    home = tmp_path / "home"
+    _cfg(home, {"unrelated": True})
+    assert _cli(home).stdout == "on\n"
+    assert _cli(home, "--names").stdout == REAL_KEY + "\n"
+
+
+def test_d6_cli_explicit_false_prints_off_and_empty_line(tmp_path):
+    home = tmp_path / "home"
+    _cfg(home, {REAL_KEY: False})
+    bare = _cli(home)
+    assert (bare.returncode, bare.stdout) == (0, "off\n")
+    names = _cli(home, "--names")
+    assert (names.returncode, names.stdout) == (0, "\n")
+
+
+def test_d6_cli_unusable_config_prints_off(tmp_path):
+    home = tmp_path / "home"
+    _write(home, "{not json")
+    assert _cli(home).stdout == "off\n"
+    assert _cli(home, "--names").stdout == "\n"
+
+
+# --- R: the real shipped list -------------------------------------------------------------------------
+
+def test_r_shipped_list_is_exactly_the_first_entry(real):
+    assert real.DEFAULT_ON == frozenset({REAL_KEY})
+
+
+def test_r_real_key_absent_is_on_and_another_real_flag_is_off(real, tmp_path):
+    cfg = _cfg(tmp_path, {"unrelated": True})
+    assert real.flag_on(REAL_KEY, cfg) is True
+    assert real.flag_on(REAL_OTHER, cfg) is False
+    assert real.owner_flags_on(cfg) == [REAL_KEY]
+    assert real.any_owner_flag_on(cfg) is True
+
+
+def test_r_real_key_opt_out_and_non_boolean(real, tmp_path):
+    assert real.flag_on(REAL_KEY, _cfg(tmp_path / "a", {REAL_KEY: False})) is False
+    assert real.flag_on(REAL_KEY, _cfg(tmp_path / "b", {REAL_KEY: "false"})) is False
+    assert real.flag_on(REAL_KEY, _cfg(tmp_path / "c", {REAL_KEY: True})) is True
+
+
+def test_r_real_key_config_absent_on_unusable_off(real, tmp_path):
+    assert real.flag_on(REAL_KEY, _absent(tmp_path / "a")) is True
+    assert real.flag_on(REAL_KEY, _malformed(tmp_path / "b")) is False
+    assert real.flag_on(REAL_KEY, _engramd_string(tmp_path / "c")) is False
+    assert real.any_owner_flag_on(_malformed(tmp_path / "d")) is False

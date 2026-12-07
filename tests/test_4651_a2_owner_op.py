@@ -449,10 +449,12 @@ def test_f6_any_owner_flag_on_starts_an_owner_for_the_new_flag_alone(home):
     home.mkdir(parents=True)
     assert eo.PUBLISH_PREPARED_FLAG_KEY == KEY
     assert KEY.endswith(flags.OWNER_FLAG_SUFFIX)
-    (home / "config.json").write_text(json.dumps({"engramd": {KEY: True}}))
+    # #2652: a key on DEFAULT_ON is ON when absent, so "the new flag alone" writes each of them false.
+    others_off = {k: False for k in flags.DEFAULT_ON}
+    (home / "config.json").write_text(json.dumps({"engramd": {**others_off, KEY: True}}))
     assert flags.any_owner_flag_on(home / "config.json") is True
     assert flags.owner_flags_on(home / "config.json") == [KEY]
-    (home / "config.json").write_text(json.dumps({"engramd": {KEY: "true"}}))
+    (home / "config.json").write_text(json.dumps({"engramd": {**others_off, KEY: "true"}}))
     assert flags.any_owner_flag_on(home / "config.json") is False
 
 

@@ -87,6 +87,7 @@ def test_c2_flag_on_owner_down_counts_direct_ro_and_names_the_reason(home, capsy
 
 
 def test_c3_flag_off_counts_direct_ro(home, capsys):
+    set_flag(home, False)  # #2652: the flag is ON when absent, so "flag off" is written out
     build_store(home)
     rc, out, err, opens = run(home, ["node-count"], capsys)
     assert rc == 0, err
@@ -298,6 +299,9 @@ def test_installer_refuses_an_answer_that_is_not_a_count(sb, printed):
 
 
 def test_c9_the_path_line_reaches_the_installer_output(sb):
+    # #2652: the flag is ON when absent, so "flag off" is written out (make_db leaves a planted config alone).
+    sb.engram.mkdir(parents=True, exist_ok=True)
+    (sb.engram / "config.json").write_text(json.dumps({"engramd": {"store_read_reads_via_owner": False}}))
     sb.make_db(4)
     r, boot = _install(sb)
     assert r.returncode == 0, r.all

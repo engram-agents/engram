@@ -238,6 +238,7 @@ def _store_with_version(home: Path, value: int = VERSION) -> Path:
 # ------------------------------------------------------------------------------------------ S1 .. S9
 
 def test_s1_flag_off_reads_direct_ro_and_prints_the_version(home, capsys):
+    set_flag(home, False)  # #2652: the flag is ON when absent, so "flag off" is written out
     _store_with_version(home)
     rc, out, err, opens = run(home, ["user-version"], capsys)
     assert rc == 0, err

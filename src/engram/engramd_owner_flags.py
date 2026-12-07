@@ -4,15 +4,25 @@
 Every `engramd.*_via_owner` flag lives under the `engramd` object of
 <ENGRAM_HOME>/config.json. Two questions, one rule:
 
-  * `flag_on(key, config_path)` -- is that ONE key on? The rule (the one U4d's
-    `user_identity_reads_via_owner` has always used): the JSON boolean `true` and
-    nothing else. A string "true", 1, null, a missing key or section, a config that
-    is absent, malformed, deeply nested (json raises RecursionError), not an object, or not
-    a regular file are all OFF.
-  * `any_owner_flag_on(config_path)` -- is ANY key matching `*_via_owner` under
-    `engramd` on (by the rule above)? Matched by PATTERN, so a future hook's flag is
-    covered with no edit here. The owner launcher's SessionStart fallback asks this
-    ("does anything on this seat need an owner?").
+  * `flag_on(key, config_path)` -- is that ONE key on? The rule:
+      - the key is written as the JSON boolean `true` -> ON;
+      - the key is written as the JSON boolean `false` -> OFF, even when the key is
+        on the default list (this is how a home opts out);
+      - the key is written with any other value ("true", "false", 0, 1, null, a list)
+        -> OFF, listed or not (a written value is never read as consent);
+      - the key is not written -> ON only if it is listed in `DEFAULT_ON`, else OFF.
+    A config that is missing is a plain "nothing written": the defaults apply. A
+    config that exists but cannot be used (cannot be opened, is not a regular file,
+    is malformed, is absurdly nested (json raises RecursionError), is not an object,
+    or has an `engramd` entry that is not an object) turns EVERY key OFF, defaults
+    included: we cannot see an opt-out we cannot read. A usable config with no
+    `engramd` entry counts as an empty section: the defaults apply.
+  * `any_owner_flag_on(config_path)` -- is ANY key matching `*_via_owner` on, by the
+    rule above? The keys looked at are the ones written under `engramd` plus the ones
+    in `DEFAULT_ON`, so a listed key that is not written counts as ON here too. Matched
+    by PATTERN, so a future hook's flag is covered with no edit here. The owner
+    launcher's SessionStart fallback asks this ("does anything on this seat need an
+    owner?").
 
 The config read never blocks: a FIFO or other non-regular file is OFF, not a hang (a
 hook runs under a timeout). This module imports only the standard library, so it
@@ -36,50 +46,74 @@ import sys
 
 OWNER_FLAG_SUFFIX = "_via_owner"
 
+# Keys that are ON when the config does not say otherwise. Each later flip PR adds one
+# line here plus its per-build runs (#2652). A home opts out by writing the key as false.
+DEFAULT_ON: frozenset[str] = frozenset({"store_read_reads_via_owner"})
 
-def _load_engramd(config_path) -> dict:
-    """The `engramd` object of the config at `config_path`, or {} for anything unusable."""
+_ABSENT = object()
+
+
+def _load_engramd(config_path) -> dict | None:
+    """The `engramd` object of the config at `config_path`.
+
+    {} when the config file is absent, or usable with no `engramd` entry (nothing is written, so
+    the defaults apply). None when the config is present but unusable (every key is then OFF)."""
     try:
         fd = os.open(os.fspath(config_path), os.O_RDONLY | os.O_NONBLOCK)
-    except (OSError, TypeError, ValueError):
+    except FileNotFoundError:
         return {}
+    except (OSError, TypeError, ValueError):
+        return None
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return {}
+            return None
         with os.fdopen(fd, "r", encoding="utf-8") as f:
             fd = -1  # the file object owns it now
             config = json.load(f)
     except (OSError, ValueError, RecursionError):
-        return {}  # RecursionError: valid but absurdly nested JSON is unusable, not a crash
+        return None  # RecursionError: valid but absurdly nested JSON is unusable, not a crash
     finally:
         if fd >= 0:
             os.close(fd)
     if not isinstance(config, dict):
+        return None
+    section = config.get("engramd", _ABSENT)
+    if section is _ABSENT:
         return {}
-    section = config.get("engramd")
-    return section if isinstance(section, dict) else {}
+    return section if isinstance(section, dict) else None
+
+
+def _key_on(section: dict | None, key) -> bool:
+    """The one rule for one key over an already-loaded section (None = unusable config)."""
+    if section is None:
+        return False
+    value = section.get(key, _ABSENT)
+    if value is _ABSENT:
+        return key in DEFAULT_ON
+    return value is True
 
 
 def flag_on(key: str, config_path) -> bool:
-    """True iff `engramd.<key>` in the config at `config_path` is the boolean `true`."""
-    return _load_engramd(config_path).get(key) is True
-
-
-def any_owner_flag_on(config_path) -> bool:
-    """True iff any `engramd.*_via_owner` key is the boolean `true`."""
-    return any(
-        isinstance(k, str) and k.endswith(OWNER_FLAG_SUFFIX) and v is True
-        for k, v in _load_engramd(config_path).items()
-    )
+    """True iff `engramd.<key>` is on by the module rule: written `true`, or not written and listed in DEFAULT_ON."""
+    return _key_on(_load_engramd(config_path), key)
 
 
 def owner_flags_on(config_path) -> list[str]:
-    """The sorted names of every `engramd.*_via_owner` key that is the boolean `true` (#3823: a refusal
-    names the flags it is about).  Same rule as `any_owner_flag_on`, so the two cannot disagree."""
+    """The sorted names of every `*_via_owner` key that is on, over the keys written under `engramd`
+    plus DEFAULT_ON (#3823: a refusal names the flags it is about).  Same rule as `flag_on`, so the
+    two cannot disagree."""
+    section = _load_engramd(config_path)
+    if section is None:
+        return []
+    keys = {k for k in section if isinstance(k, str)} | DEFAULT_ON
     return sorted(
-        k for k, v in _load_engramd(config_path).items()
-        if isinstance(k, str) and k.endswith(OWNER_FLAG_SUFFIX) and v is True
+        k for k in keys if k.endswith(OWNER_FLAG_SUFFIX) and _key_on(section, k)
     )
+
+
+def any_owner_flag_on(config_path) -> bool:
+    """True iff any `*_via_owner` key is on (same rule and key set as `owner_flags_on`)."""
+    return bool(owner_flags_on(config_path))
 
 
 def main(argv: list[str]) -> int:
