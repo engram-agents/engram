@@ -25,7 +25,7 @@ Contract (each cell written before the change, red first, by assertion):
   Contract version and docs:
     V1  CONTRACT_VERSION == "1.4", and an owner reports "1.4" in `ping`
     D1  SKILL.md Step 5 calls `store_read.py user-version` and holds no plain-path open
-    D2  the ledger checker passes with row 43 gone (its connect line is gone) and the direct ceiling at 12
+    D2  the ledger checker passes with row 43 gone (its connect line is gone)
 """
 
 from __future__ import annotations
@@ -397,16 +397,15 @@ def test_d1_step_5_calls_the_typed_read_and_holds_no_plain_path_open():
 
 def test_d2_row_43_leaves_the_direct_count_the_ceiling_is_12_and_the_checker_passes():
     """Row 43's channel is the SKILL.md connect line. The line is gone (the checker cannot cite an anchor that no
-    longer exists), so the row is removed like former rows 1 and 42, the direct count and the ceiling both go from
-    13 to 12, and the typed read is named on row 86 (the tool's own line)."""
+    longer exists), so the row is removed like former rows 1 and 42, and the typed read is named on row 86 (the
+    tool's own line). The name's "12" is historical: this cell pins no global number (the ledger's direct ceiling and
+    state line move with every PR that moves a row), because the checker run below already refuses a ledger whose
+    ceiling differs from its direct-row count."""
     text = LEDGER.read_text(encoding="utf-8")
     assert not any(ln.startswith("| 43 |") for ln in text.splitlines()), "row 43 has no connect line left to cite"
     assert "waits on a design ruling" not in text
     row86 = next(ln for ln in text.splitlines() if ln.startswith("| 86 |"))
     assert "user-version" in row86 and "`user_version`" in row86 and "store_read_reads_via_owner" in row86
-    # S-1 (#2652): row 40 moved to `other DB`, so the ceiling went 12 -> 11.
-    assert "- **direct ceiling:** 11." in text
-    assert "- **state:** owner 3 · direct 11 ·" in text
     done = subprocess.run([sys.executable, str(CHECKER)], capture_output=True, text=True, cwd=str(REPO), timeout=120)
     assert done.returncode == 0, done.stdout + done.stderr
 

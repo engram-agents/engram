@@ -24,7 +24,7 @@ Contract (each cell written before the tool existed):
   D1  SKILL.md Step 5.5 runs the tool (no `sqlite3.connect(` left there) and names the SKIP and the
       PARTIAL (time limit) verdicts
   D2  ledger: row 44 is behind-flag and names its flag, row 44 carries the sidecar sentence and the stated
-      exclusion, row 43 stays direct with the one-sentence note, the direct ceiling is 13
+      exclusion, row 43 stays direct with the one-sentence note, and the ledger checker passes
 """
 
 from __future__ import annotations
@@ -612,8 +612,10 @@ def _ledger_row(n):
 
 
 def test_d2_ledger_row_44_is_behind_flag_row_43_stays_direct_and_the_ceiling_is_13():
-    # The name is kept for a stable test id. Row 43 (the schema-version snippet) left the ledger with its connect
-    # line in #2652 row 43's PR, which also took the direct ceiling from 13 to 12; row 44's own cells are unchanged.
+    # The name is kept for a stable test id; the number in it ("13") is historical. This cell pins no global number:
+    # the ledger's direct ceiling moves with every PR that moves a row onto a flag, and `check_2652_ledger.py` (run in
+    # `test_d2_the_ledger_checker_passes` below) already refuses a ledger whose ceiling differs from its direct count.
+    # Row 43 (the schema-version snippet) left the ledger with its connect line in #2652 row 43's PR.
     r44 = _ledger_row(44)
     cells = [c.strip() for c in r44.strip().strip("|").split("|")]
     assert "behind-flag" in cells and "direct" not in cells, cells
@@ -622,8 +624,6 @@ def test_d2_ledger_row_44_is_behind_flag_row_43_stays_direct_and_the_ceiling_is_
     assert "`selftest --smoke` runs the pytest suite on fixtures; not audited for live-store opens by this unit" in r44
     text = LEDGER.read_text()
     assert not re.search(r"^\| 43 \|", text, re.M), "row 43 has no connect line left"
-    # S-1 (#2652): row 40 moved to `other DB`, so the ceiling went 12 -> 11.
-    assert re.search(r"^- \*\*direct ceiling:\*\* 11\b", text, re.M), "direct ceiling must read 11"
 
 
 def test_d2_the_ledger_checker_passes():
