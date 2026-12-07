@@ -1885,6 +1885,15 @@ _ACL_XATTR_NAMES = (_ACL_XATTR_ACCESS, _ACL_XATTR_DEFAULT)
 # nothing can be set (EOPNOTSUPP is a different number on some kernels).
 _ACL_NOTSUP_ERRNOS = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP})
 _ACL_ABSENT_ERRNOS = frozenset({errno.ENODATA}) | _ACL_NOTSUP_ERRNOS
+# Non-POSIX ACL xattrs this owner cannot judge (#4933), read before the POSIX names,
+# in this order, with the kind its refusal names (article included, so the text
+# reads "an NFSv4 ACL" / "a CIFS/SMB ACL"). Any value at all refuses.
+_ACL_XATTR_UNJUDGED = (
+    ("system.nfs4_acl", "an NFSv4 ACL"),
+    ("system.nfs4_dacl", "an NFSv4 ACL"),
+    ("system.nfs4_sacl", "an NFSv4 ACL"),
+    ("system.cifs_acl", "a CIFS/SMB ACL"),
+)
 _ACL_XATTR_VERSION = 2
 _ACL_XATTR_ENTRY = struct.Struct("<HHI")
 _ACL_XATTR_TAGS = {1: "user", 2: "user", 4: "group", 8: "group", 16: "mask", 32: "other"}
@@ -1957,13 +1966,33 @@ def _read_acl_entries(fd: int, run_dir=None, *, notsup: "list[str] | None" = Non
     given, receives the names that answered ENOTSUP (the caller logs the
     no-ACL-filesystem branch from it).
 
-    Bound: ENOTSUP/ENODATA from the POSIX ACL xattrs means no POSIX ACL, NOT
-    no ACL enforcement. NFSv4 keeps its ACLs in `system.nfs4_acl`, which this
-    read does not look at, and newer kernels answer ENODATA rather than
-    EOPNOTSUPP for the POSIX names there, so even the no-ACL log line stays
-    silent. run/ must be on a filesystem whose ACLs are POSIX ACLs (or none);
-    `getfacl` had the same blind spot."""
+    Non-POSIX ACLs (#4933): before the POSIX names, the same fd is read for
+    `system.nfs4_acl`, `system.nfs4_dacl`, `system.nfs4_sacl` and
+    `system.cifs_acl`, in that order, whatever the POSIX names answer. Any value
+    (an empty one included) raises OwnerAclNotStripped: this owner cannot judge
+    an NFSv4 or CIFS/SMB ACL, so it cannot verify that no entry widens access to
+    its socket -- the refusal says "cannot judge", not "insecure". ENODATA,
+    ENOTSUP or EOPNOTSUPP means absent (and never enters `notsup`); any other
+    OSError refuses as "could not be verified". Bound: a filesystem that keeps
+    its ACLs under some other xattr name is not covered by this read."""
     where = str(run_dir) if run_dir is not None else f"fd {fd}"
+    for name, kind in _ACL_XATTR_UNJUDGED:
+        try:
+            os.getxattr(fd, name)
+        except OSError as exc:
+            if exc.errno in _ACL_ABSENT_ERRNOS:
+                continue
+            raise OwnerAclNotStripped(
+                f"refusing to start: `os.getxattr` of {name} on {where} (via "
+                f"its open fd) failed with {_errno_name(exc)} ({exc.strerror}) "
+                f"-- the ACL strip could not be verified"
+            ) from exc
+        raise OwnerAclNotStripped(
+            f"refusing to start: {where} carries {kind} ({name}); this owner "
+            f"cannot judge {kind}, so it cannot verify that no ACL entry widens "
+            f"access to its socket -- move ENGRAM_HOME to a local filesystem "
+            f"(POSIX ACLs or none)"
+        )
     entries: list[str] = []
     access_present = False
     for name in _ACL_XATTR_NAMES:
