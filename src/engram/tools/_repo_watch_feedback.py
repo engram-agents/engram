@@ -12,12 +12,17 @@ the network, never runs a program, and never converts HTML.
 The subject must be one of nine exact strings; anything else is drafted as "unrecognised" with no
 repository or template. The title is built from the parsed subject only, never from reader text.
 Body line 1 is the marker (``feedback-mail: `` + 16 hex characters of the SHA-256 of the
-Message-ID); the raw Message-ID is never written. The reader's text, with line endings made LF:
+Message-ID); the raw Message-ID is never written. The reader's text, with line endings made LF and
+normalised to NFC (as is every redaction term):
   - quoted-reply lines, "On ... wrote:" lines and header-like lines are dropped;
-  - every other occurrence of the sender's address, its local part, full name and name tokens of
-    3+ letters is replaced in place by [removed];
+  - every other occurrence of the sender's address, its local part, each 3+-character piece of the
+    local part split on ._-+, the full name, its name tokens of 3+ letters, and those tokens joined
+    with nothing, _, . or - is replaced in place by [removed], case-insensitively. The full name,
+    and a token in Han, Hiragana, Katakana or Hangul, match anywhere; the other terms match as whole
+    words. The draft is posted publicly, so removing too much is accepted, too little is not;
   - remaining email-shaped and phone-shaped strings are flagged, not removed;
-  - control and format characters other than newline and tab are shown as \\u{XXXX} and flagged;
+  - control, format, surrogate and line or paragraph separator characters other than newline and
+    tab, the variation selectors and the Hangul fillers are shown as \\u{XXXX} and flagged;
 and it is fenced with a backtick fence longer than any backtick run it contains.
 The output reports dropped line numbers and per-line redaction counts, never the removed text.
 
@@ -73,6 +78,18 @@ _STRUCTURAL = (
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 _PHONE = re.compile(r"\+?\(?\d(?:[ .()-]{0,2}\d)+")
 _NAME_TOKEN = re.compile(r"[^\W\d_]{3,}")
+# Han, Hiragana, Katakana and Hangul: scripts written with no space between words, so a name token
+# holding one of their characters is matched with no word boundary.
+_UNSPACED_RANGES = (
+    (0x1100, 0x11FF), (0x2E80, 0x2FDF), (0x3005, 0x3007), (0x3021, 0x3029), (0x3038, 0x303B),
+    (0x3040, 0x30FF), (0x3130, 0x318F), (0x31F0, 0x31FF), (0x3400, 0x4DBF), (0x4E00, 0x9FFF),
+    (0xA960, 0xA97F), (0xAC00, 0xD7FF), (0xF900, 0xFAFF), (0xFF66, 0xFFDC), (0x20000, 0x323AF),
+)
+# Shown escaped though not of a hidden category: variation selectors (category Mn) and the Hangul
+# fillers (category Lo), each of which renders as nothing.
+_HIDDEN_CATEGORIES = ("Cc", "Cf", "Cs", "Zl", "Zp")
+_HIDDEN_RANGES = ((0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
+_HIDDEN_POINTS = frozenset({0x115F, 0x1160, 0x3164, 0xFFA0})
 _MARKER_RE = re.compile(r"feedback-mail: [0-9a-f]{16}\Z")
 _REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.\.?\Z)[A-Za-z0-9._-]+\Z")
 _LINK_RE = re.compile(r"<([^<>]*)>([^<]*)")
@@ -81,6 +98,20 @@ _REL_NEXT_RE = re.compile(r';\s*rel="?next"?(?=[\s;,]|$)')
 
 class IntegrityError(Exception):
     """The draft is refused, or a read could not be completed. Never treated as an empty result."""
+
+
+def _clean(text: str) -> str:
+    """repo_watch.clean, copied: this module loads without repo_watch, as the triage module does.
+
+    One line with no control, format, surrogate or separator characters.
+    """
+    out = []
+    for ch in text:
+        if ch in "\t\n\v\f\r\x85  ":
+            out.append(" ")
+        elif unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Zl", "Zp"):
+            out.append(ch)
+    return " ".join("".join(out).split())
 
 
 # ───────────────────────────── input files ─────────────────────────────
@@ -95,7 +126,7 @@ def read_object(flag: str, path: str, keys: dict) -> dict:
     """A JSON object with exactly ``keys``, each of one of its listed types."""
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
-    except (OSError, UnicodeError, ValueError) as exc:
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         raise IntegrityError(f"{flag} {path} cannot be read ({exc})") from exc
     if not isinstance(value, dict):
         raise IntegrityError(f"{flag} {path}: not a JSON object")
@@ -121,6 +152,10 @@ def marker_for(message_id: str) -> str:
     return "feedback-mail: " + hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:16]
 
 
+def _nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", text)
+
+
 def _term_pattern(term: str) -> str:
     """The term, as a whole word on each side where that side is a word character."""
     left = r"(?<!\w)" if re.match(r"\w", term) else ""
@@ -128,19 +163,37 @@ def _term_pattern(term: str) -> str:
     return left + re.escape(term) + right
 
 
+def _name_pattern(name: str) -> str:
+    """The full name: a plain substring, with no word boundary (names are written without spaces)."""
+    return re.escape(name)
+
+
+def _unspaced(term: str) -> bool:
+    """Holds a character of a script written without spaces between words (Han, kana, Hangul)."""
+    return any(lo <= ord(ch) <= hi for ch in term for lo, hi in _UNSPACED_RANGES)
+
+
 def _redaction_re(from_name: str, from_address: str):
-    terms = {from_address}
+    """One pattern for every redaction term, longest first; None when there is no term."""
+    from_name, from_address = _nfc(from_name), _nfc(from_address)
     local = from_address.rpartition("@")[0]
+    terms = {from_address}
     if len(local) >= 3:
         terms.add(local)
-    if from_name:
-        terms.add(from_name)
-        terms.update(_NAME_TOKEN.findall(from_name))
+    terms.update(part for part in re.split(r"[._+-]", local) if len(part) >= 3)
+    tokens = _NAME_TOKEN.findall(from_name)
+    if len(tokens) > 1:
+        terms.update(sep.join(tokens) for sep in ("", "_", ".", "-"))
     terms.discard("")
-    if not terms:
+    patterns = {term: _term_pattern(term) for term in terms}
+    for token in tokens:
+        patterns[token] = re.escape(token) if _unspaced(token) else _term_pattern(token)
+    if from_name:
+        patterns[from_name] = _name_pattern(from_name)
+    if not patterns:
         return None
-    ordered = sorted(terms, key=lambda t: (-len(t), t))  # longest first: the address before its parts
-    return re.compile("|".join(_term_pattern(t) for t in ordered), re.IGNORECASE)
+    ordered = sorted(patterns, key=lambda t: (-len(t), t))  # longest first: the address before its parts
+    return re.compile("|".join(patterns[t] for t in ordered), re.IGNORECASE)
 
 
 def strip(lines: list, from_name: str, from_address: str) -> list:
@@ -158,7 +211,11 @@ def strip(lines: list, from_name: str, from_address: str) -> list:
 
 
 def _is_hidden(ch: str) -> bool:
-    return ch not in "\n\t" and unicodedata.category(ch) in ("Cc", "Cf")
+    if ch in "\n\t":
+        return False
+    cp = ord(ch)
+    return (unicodedata.category(ch) in _HIDDEN_CATEGORIES or cp in _HIDDEN_POINTS
+            or any(lo <= cp <= hi for lo, hi in _HIDDEN_RANGES))
 
 
 def _escape_hidden(text: str) -> str:
@@ -180,7 +237,7 @@ def build_draft(mail: dict, redact: dict) -> dict:
         raise IntegrityError("the mail has no plain text (decline an HTML-only mail by hand)")
     if "\x00" in text:
         raise IntegrityError("the mail's text contains a NUL character")
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _nfc(text.replace("\r\n", "\n").replace("\r", "\n"))
     numbered = list(enumerate(text.split("\n"), start=1))
     kept = strip(numbered, redact["from_name"], redact["from_address"])
     if not "\n".join(line for _, line in kept).strip():
@@ -249,7 +306,7 @@ def draft_main(argv: list[str]) -> int:
         draft = build_draft(mail, redact)
         _write_atomic(args.out, json.dumps(draft, indent=2) + "\n")
     except IntegrityError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        print(f"ERROR: {_clean(str(exc))}", file=sys.stderr)
         return 3
     print(f"draft written: kind {draft['kind']}, repo {draft['repo'] or 'none'}, "
           f"dropped lines {len(draft['dropped_lines'])}, "
@@ -314,7 +371,7 @@ def _rest_pass(path: str, params: dict) -> tuple[list, int]:
         headers, body = _with_headers(path, _gh(argv))
         try:
             value = json.loads(body)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise IntegrityError(f"{path}: output was not JSON ({exc})") from exc
         if not isinstance(value, list) or not all(isinstance(v, dict) for v in value):
             raise IntegrityError(f"{path}: expected a list of objects")
@@ -369,7 +426,7 @@ def seen_main(argv: list[str]) -> int:
     try:
         numbers = find_seen(args.repo, args.marker)
     except IntegrityError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        print(f"ERROR: {_clean(str(exc))}", file=sys.stderr)
         return 3
     print("\n".join(f"seen #{n}" for n in numbers) if numbers else "not seen")
     return 0

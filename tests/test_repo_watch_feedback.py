@@ -857,8 +857,8 @@ def test_f4_local_part_pieces_are_removed_with_no_name_over_removal_accepted(dra
 
 
 def test_f4_local_part_pieces_shorter_than_three_are_kept(draft):
-    d = draft.run(text="li said wei is fine", from_name="", from_address="li_wei-chen@x.org")
-    assert "li said wei is fine" in d.body
+    d = draft.run(text="li said ok is fine", from_name="", from_address="li_ok-chen@x.org")
+    assert "li said ok is fine" in d.body
 
 
 # ───────────────────────────── F5 feedback-seen refusals ─────────────────────────────
