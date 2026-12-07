@@ -2,7 +2,8 @@
 //   C6  update and reload run the content check first and refuse unless it exits 0
 //   C17 reconnect needs the mod's own record of a gated memory-server stop, fail closed
 import { expect, test } from 'claude-code/testing'
-import { COMPLETE, EH, PASS, ROWS, SESSION, START, callStep, resultText, rig, rows, seedRow } from './kit.ts'
+import { continuationText } from './selfreload.ts'
+import { ANNOTATION_DIGEST, COMPLETE, DIGEST, EH, PASS, PASS_GREEN, PASS_TAGGED, REF, ROWS, SESSION, START, callStep, resultText, rig, rows, seedRow } from './kit.ts'
 
 const ON = { options: { enabled: true } }
 const REFUSE = { exitCode: 1, stderr: 'selfreload_check: refused: no pinned key fingerprint is set: update and reload are refused' }
@@ -92,8 +93,8 @@ test('C6 only exit 0 with the pair queues the step; the pair rides on the row', 
   await $.turn.complete(COMPLETE)
   expect(seen.commandCalls).toEqual([{ command: 'plugin', args: 'marketplace update engram-local' }])
   const row = rows(seen).at(-1)!
-  expect(row.ref).toBe('aaaa1111')
-  expect(row.digest).toBe('bbbb2222')
+  expect(row.ref).toBe(REF)
+  expect(row.digest).toBe(DIGEST)
 })
 
 test('C6 a very long helper reason is cut before it reaches the model', ON, async ($, on) => {
@@ -233,4 +234,279 @@ test('C17 the mod never stops the server itself: no step but the three literal c
   ])
   void EH
   void resultText
+})
+
+// ---------------------------------------------------------------- G: tagged vs green, and the record that shows it
+// The helper decides (signature, annotation, tester match). The mod only refuses on its exit code, then
+// takes state, tester and the two digests from the helper's stdout, validated, and from nowhere else.
+
+const TAGGED_LABEL = 'tagged (tester-only)'
+const stdoutOf = (lines: string[]) => ({ exitCode: 0, stdout: lines.join('\n') + '\n' })
+const BASE_LINES = [`ref=${REF}`, `digest=${DIGEST}`, `annotation_digest=${ANNOTATION_DIGEST}`]
+
+test('G6 a green step: the row says green and shows BOTH digests side by side', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: PASS_GREEN })
+  await $.session.start(START)
+  expect((await callStep($, 'update')).deny).toBeUndefined()
+  await $.turn.complete(COMPLETE)
+  const row = rows(seen).at(-1)!
+  expect(row.state).toBe('green')
+  expect(row.tester).toBeNull()
+  expect(row.digest).toBe(DIGEST) // the digest the mod computed for the tree this seat loaded
+  expect(row.annotation_digest).toBe(ANNOTATION_DIGEST) // the digest the signed tag annotation carries
+  expect(row.ref).toBe(REF)
+})
+
+test('G6 a tagged step: the row says tagged (tester-only) and names the tester', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: PASS_TAGGED })
+  await $.session.start(START)
+  expect((await callStep($, 'reload')).deny).toBeUndefined()
+  await $.turn.complete(COMPLETE)
+  const row = rows(seen).at(-1)!
+  expect(row.state).toBe(TAGGED_LABEL)
+  expect(row.tester).toBe('sol')
+  expect(row.digest).toBe(DIGEST)
+  expect(row.annotation_digest).toBe(ANNOTATION_DIGEST)
+})
+
+test('G6 status exposes both digests, the state and the tester for each step it ran', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: PASS_TAGGED })
+  await $.session.start(START)
+  await callStep($, 'update')
+  await $.turn.complete(COMPLETE)
+  const s = JSON.parse(resultText(await callStep($, 'status')))
+  expect(s.last[0]).toEqual({
+    step: 'update',
+    outcome: 'ok',
+    ref: REF,
+    digest: DIGEST,
+    annotation_digest: ANNOTATION_DIGEST,
+    state: TAGGED_LABEL,
+    tester: 'sol',
+  })
+  expect(seen.touched.process).toBe(2) // the request-time and the run-time check; status itself ran no helper
+})
+
+test('G3 the refusal on a seat that is not the tester reaches the model and the row with the exact words', ON, async ($, on) => {
+  const { seen } = rig(on, {
+    gate: { exitCode: 1, stderr: 'selfreload_check: refused: tagged, not green: this release is only taken by the seat its tag annotation names as tester' },
+  })
+  await $.session.start(START)
+  const r = await callStep($, 'update')
+  expect(r.deny).toContain('tagged, not green')
+  await $.turn.complete(COMPLETE)
+  expect(seen.commandCalls.length).toBe(0)
+  const row = rows(seen)[0]!
+  expect(row.outcome).toBe('refused')
+  expect(row.reason).toContain('tagged, not green')
+  expect(row.state).toBeNull()
+  expect(row.tester).toBeNull()
+})
+
+const BAD_ANSWERS: [string, ReturnType<typeof stdoutOf>][] = [
+  ['no state line', stdoutOf(BASE_LINES)],
+  ['an unknown state', stdoutOf([...BASE_LINES, 'state=Green'])],
+  ['a state with trailing text', stdoutOf([...BASE_LINES, 'state=green now'])],
+  ['an empty state', stdoutOf([...BASE_LINES, 'state='])],
+  ['two state lines', stdoutOf([...BASE_LINES, 'state=green', 'state=tagged', 'tester=sol'])],
+  ['tagged with no tester', stdoutOf([...BASE_LINES, 'state=tagged'])],
+  ['tagged with an empty tester', stdoutOf([...BASE_LINES, 'state=tagged', 'tester='])],
+  ['tagged with a tester that is not a name', stdoutOf([...BASE_LINES, 'state=tagged', 'tester=sol; rm -rf'])],
+  ['tagged with a tester that is too long', stdoutOf([...BASE_LINES, 'state=tagged', `tester=${'s'.repeat(65)}`])],
+  ['green with a tester line', stdoutOf([...BASE_LINES, 'state=green', 'tester=sol'])],
+  ['no annotation digest', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, 'state=green'])],
+  ['a short annotation digest', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, `annotation_digest=${'c'.repeat(63)}`, 'state=green'])],
+  ['an upper-case annotation digest', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, `annotation_digest=${'C'.repeat(64)}`, 'state=green'])],
+  ['an annotation digest that is not hex', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, `annotation_digest=${'g'.repeat(64)}`, 'state=green'])],
+  ['two annotation digest lines', stdoutOf([...BASE_LINES, `annotation_digest=${'d'.repeat(64)}`, 'state=green'])],
+]
+
+for (const [label, answer] of BAD_ANSWERS) {
+  test(`G6 exit 0 with ${label} is refused: nothing is queued, nothing runs`, ON, async ($, on) => {
+    const { seen } = rig(on, { gate: answer })
+    await $.session.start(START)
+    expect((await callStep($, 'update')).deny).toBeDefined()
+    await $.turn.complete(COMPLETE)
+    expect(seen.commandCalls.length).toBe(0)
+    expect(seen.submits.length).toBe(0)
+    expect(rows(seen)[0]!.outcome).toBe('refused')
+  })
+}
+
+test('G6 the state is read from the helper stdout only: the same words on stderr do not count', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: { exitCode: 0, stdout: BASE_LINES.join('\n') + '\n', stderr: 'state=green\n' } })
+  await $.session.start(START)
+  expect((await callStep($, 'update')).deny).toBeDefined()
+  await $.turn.complete(COMPLETE)
+  expect(seen.commandCalls.length).toBe(0)
+})
+
+test('G6 a refused attempt leaves no state on the record and never defaults to green', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: stdoutOf(BASE_LINES) })
+  await $.session.start(START)
+  await callStep($, 'update')
+  await $.turn.complete(COMPLETE)
+  const row = rows(seen)[0]!
+  expect(row.state).toBeNull()
+  expect(JSON.stringify(row)).not.toContain('"green"')
+})
+
+test('G6 reconnect carries no state (it ran no content check)', ON, async ($, on) => {
+  const { seen } = rig(on)
+  seedRow(seen, '00000000000001-00001-server-stop', STOP)
+  await $.session.start(START)
+  await callStep($, 'reconnect')
+  await $.turn.complete(COMPLETE)
+  const row = rows(seen).at(-1)!
+  expect(row.step).toBe('reconnect')
+  expect(row.state).toBeNull()
+  expect(row.annotation_digest).toBeNull()
+})
+
+// ---------------------------------------------------------------- R3: the gate runs again right before the command
+
+const TREE_CHANGED = { exitCode: 1, stderr: 'selfreload_check: refused: the installed tree differs from the tagged tree' }
+const passWith = (digest: string, extra: string[] = ['state=green']) =>
+  stdoutOf([`ref=${REF}`, `digest=${digest}`, `annotation_digest=${ANNOTATION_DIGEST}`, ...extra])
+
+test('R3 a tree that changed after the tool call is refused at run time: nothing runs, a row says so', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: [PASS_GREEN, TREE_CHANGED] })
+  await $.session.start(START)
+  expect((await callStep($, 'update')).deny).toBeUndefined() // the request-time check passed
+  await $.turn.complete(COMPLETE)
+  expect(seen.commandCalls.length).toBe(0)
+  expect(seen.processCalls.length).toBe(2)
+  const row = rows(seen).at(-1)!
+  expect(row.step).toBe('update')
+  expect(row.outcome).toBe('refused')
+  expect(row.command).toBeNull()
+  expect(row.reason).toContain('differs')
+  expect(row.state).toBeNull()
+  expect(row.digest).toBeNull()
+})
+
+test('R3 a run-time refusal still wakes the agent, with the fixed sentence and the outcome literal refused', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: [PASS_GREEN, TREE_CHANGED] })
+  await $.session.start(START)
+  await callStep($, 'update')
+  await $.turn.complete(COMPLETE)
+  expect(seen.submits).toEqual([continuationText('update', 'refused')])
+  expect(seen.submits[0]).not.toContain('differs')
+  const s = JSON.parse(resultText(await callStep($, 'status')))
+  expect(s.last.at(-1).outcome).toBe('refused')
+})
+
+test('R3 a run-time helper that cannot run refuses; it never runs the command by default', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: [PASS_GREEN, 'throw'] })
+  await $.session.start(START)
+  await callStep($, 'reload')
+  await $.turn.complete(COMPLETE)
+  expect(seen.commandCalls.length).toBe(0)
+  expect(rows(seen).at(-1)!.outcome).toBe('refused')
+})
+
+test('R3 the run-time check runs the helper by the same argument vector, before the command', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: PASS_GREEN })
+  await $.session.start(START)
+  await callStep($, 'reload')
+  await $.turn.complete(COMPLETE)
+  expect(seen.processCalls.length).toBe(2)
+  expect(seen.processCalls[1]).toEqual(seen.processCalls[0])
+  const order = seen.events.filter(e => e.startsWith('process:') || e.startsWith('command:'))
+  expect(order.map(e => e.split(':')[0])).toEqual(['process', 'process', 'command'])
+})
+
+test('R3 the row and status hold the RUN-TIME pair, not the request-time pair', ON, async ($, on) => {
+  const later = 'd'.repeat(64)
+  const { seen } = rig(on, { gate: [PASS_GREEN, passWith(later)] })
+  await $.session.start(START)
+  await callStep($, 'update')
+  await $.turn.complete(COMPLETE)
+  expect(rows(seen).at(-1)!.digest).toBe(later)
+  const s = JSON.parse(resultText(await callStep($, 'status')))
+  expect(s.last[0].digest).toBe(later)
+})
+
+test('R3 a run-time answer that is not a valid pass refuses even though exit was 0', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: [PASS_GREEN, { exitCode: 0, stdout: 'ok\n' }] })
+  await $.session.start(START)
+  await callStep($, 'update')
+  await $.turn.complete(COMPLETE)
+  expect(seen.commandCalls.length).toBe(0)
+})
+
+test('R3 reconnect is not re-gated by the content helper', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: [PASS_GREEN, TREE_CHANGED] })
+  seedRow(seen, '00000000000001-00001-server-stop', STOP)
+  await $.session.start(START)
+  await callStep($, 'reconnect')
+  await $.turn.complete(COMPLETE)
+  expect(seen.processCalls.length).toBe(0)
+  expect(seen.commandCalls.length).toBe(1)
+})
+
+// ---------------------------------------------------------------- R4: exact shapes
+
+const STRICT: [string, string[]][] = [
+  ['a 7-character digest', [`ref=${REF}`, 'digest=bbbbbbb']],
+  ['a 63-character digest', [`ref=${REF}`, `digest=${'b'.repeat(63)}`]],
+  ['a 65-character digest', [`ref=${REF}`, `digest=${'b'.repeat(65)}`]],
+  ['an upper-case digest', [`ref=${REF}`, `digest=${'B'.repeat(64)}`]],
+  ['a 7-character ref', ['ref=aaaaaaa', `digest=${DIGEST}`]],
+  ['a 39-character ref', [`ref=${'a'.repeat(39)}`, `digest=${DIGEST}`]],
+  ['a 41-character ref', [`ref=${'a'.repeat(41)}`, `digest=${DIGEST}`]],
+  ['a 64-character ref', [`ref=${'a'.repeat(64)}`, `digest=${DIGEST}`]],
+]
+for (const [label, head] of STRICT) {
+  test(`R4 ${label} is refused`, ON, async ($, on) => {
+    const { seen } = rig(on, { gate: stdoutOf([...head, `annotation_digest=${ANNOTATION_DIGEST}`, 'state=green']) })
+    await $.session.start(START)
+    expect((await callStep($, 'update')).deny).toBeDefined()
+    await $.turn.complete(COMPLETE)
+    expect(seen.commandCalls.length).toBe(0)
+  })
+}
+
+// ---------------------------------------------------------------- R5: one slot, claimed before any await
+
+test('R5 two parallel calls in one turn: one is queued, the other is denied cleanly', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: PASS_GREEN })
+  await $.session.start(START)
+  const answers = await Promise.all([callStep($, 'update'), callStep($, 'update')])
+  expect(answers.filter(a => a.deny === undefined).length).toBe(1)
+  const denied = answers.find(a => a.deny !== undefined)!
+  expect(denied.deny).toContain('one step per turn')
+  expect(seen.processCalls.length).toBe(1) // the denied call never reached the helper
+  await $.turn.complete(COMPLETE)
+  expect(seen.commandCalls.length).toBe(1)
+})
+
+test('R5 two parallel calls for different steps: still one slot', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: PASS_GREEN })
+  await $.session.start(START)
+  const answers = await Promise.all([callStep($, 'update'), callStep($, 'reload')])
+  expect(answers.filter(a => a.deny === undefined).length).toBe(1)
+  await $.turn.complete(COMPLETE)
+  expect(seen.commandCalls.length).toBe(1)
+})
+
+test('R5 a call whose gate refuses gives the slot back', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: [TREE_CHANGED, PASS_GREEN] })
+  await $.session.start(START)
+  const [first, second] = await Promise.all([callStep($, 'update'), callStep($, 'update')])
+  expect(first.deny).toContain('differs')
+  expect(second.deny).toContain('one step per turn')
+  expect((await callStep($, 'update')).deny).toBeUndefined() // the slot was released by the refusal
+  await $.turn.complete(COMPLETE)
+  expect(seen.commandCalls.length).toBe(1)
+})
+
+test('R5 parallel reconnect calls: one slot too', ON, async ($, on) => {
+  const { seen } = rig(on)
+  seedRow(seen, '00000000000001-00001-server-stop', STOP)
+  await $.session.start(START)
+  const answers = await Promise.all([callStep($, 'reconnect'), callStep($, 'reconnect')])
+  expect(answers.filter(a => a.deny === undefined).length).toBe(1)
+  await $.turn.complete(COMPLETE)
+  expect(seen.commandCalls.length).toBe(1)
 })

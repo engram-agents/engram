@@ -5,7 +5,7 @@
 import { expect, test } from 'claude-code/testing'
 import { register } from './register.ts'
 import { COMMANDS, STEP_NAMES } from './selfreload.ts'
-import { COMPLETE, ON, PASS, START, callStep, resultText, rig, rows, typed } from './kit.ts'
+import { COMPLETE, DIGEST, ON, PASS, REF, START, callStep, resultText, rig, rows, typed } from './kit.ts'
 
 const ENUM_TEXT = 'update | reload | reconnect | status'
 
@@ -251,7 +251,15 @@ test('C11 status after a run names the step, outcome, and the ref and digest pai
   const processBefore = seen.touched.process
   const s = JSON.parse(resultText(await callStep($, 'status')))
   expect(s.last.length).toBe(1)
-  expect(s.last[0]).toEqual({ step: 'update', outcome: 'ok', ref: 'aaaa1111', digest: 'bbbb2222' })
+  expect(s.last[0]).toEqual({
+    step: 'update',
+    outcome: 'ok',
+    ref: REF,
+    digest: DIGEST,
+    annotation_digest: 'c'.repeat(64),
+    state: 'green',
+    tester: null,
+  })
   expect(seen.touched.read.length).toBe(readsBefore)
   expect(seen.touched.process).toBe(processBefore)
 })

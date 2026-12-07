@@ -41,7 +41,8 @@ const REASON_MAX = 200
 export const CONTINUATION_INSTRUCTION =
   'Read the record with selfreload_step status, tell the person what happened, and continue the plan; call selfreload_step again only if the plan needs another step.'
 
-export type Outcome = 'ok' | 'error' | 'timeout'
+/** `refused`: the content check said no at run time, so the command never ran. */
+export type Outcome = 'ok' | 'error' | 'timeout' | 'refused'
 
 /** The continuation text. `name` is a key of COMMANDS and `outcome` one of three literals. */
 export const continuationText = (name: CommandStep, outcome: Outcome): string =>
@@ -65,8 +66,20 @@ export const TOOL_SPEC = {
   isDeferred: false,
 } as const
 
-type Pending = { step: CommandStep; ref: string | null; digest: string | null }
-type Last = { step: CommandStep; outcome: Outcome; ref: string | null; digest: string | null }
+/**
+ * What a passed content check leaves on a step. `digest` is the digest the MOD'S helper computed for the
+ * tree this seat loaded; `annotation_digest` is the one in the signed tag annotation. Both ride on the row
+ * and on `status` side by side, so a tester can compare them. `state` is the label of the release state the
+ * step was taken in (STATE_LABEL); `tester` is the name the tag annotation gave (tagged state only).
+ */
+type Claim = { ref: string | null; digest: string | null; annotation_digest: string | null; state: string | null; tester: string | null }
+const NO_CLAIM: Claim = { ref: null, digest: null, annotation_digest: null, state: null, tester: null }
+/** `ready` is false while the call that reserved the slot is still awaiting its check; such a slot is never run. */
+type Pending = Claim & { step: CommandStep; ready: boolean }
+type Last = Claim & { step: CommandStep; outcome: Outcome }
+
+/** The two release states and how the record names them. Anything else is never a state. */
+export const STATE_LABEL = { tagged: 'tagged (tester-only)', green: 'green' } as const
 
 export type State = {
   pending: Pending | undefined
@@ -104,7 +117,8 @@ type Deny = { deny: string }
 const RESERVED = new Set(['tool', 'tool_use_id', 'agentId', 'requestMeta'])
 const isStep = (x: unknown): x is StepName => typeof x === 'string' && (STEP_NAMES as readonly string[]).includes(x)
 const isCommandStep = (x: StepName): x is CommandStep => x !== 'status'
-const HEX = /^[0-9a-f]{7,64}$/
+/** A tag object id: exactly 40 hex (the helper prints no other shape). */
+const REF_HEX = /^[0-9a-f]{40}$/
 
 /** One short printable line: the helper's words reach the model only after this. */
 const oneLine = (text: string): string => text.replace(/[^\x20-\x7e]+/g, ' ').trim().slice(0, REASON_MAX)
@@ -146,8 +160,7 @@ const refusedRow = (step: CommandStep, reason: string) => ({
   command: null,
   args: null,
   literal: null,
-  ref: null,
-  digest: null,
+  ...NO_CLAIM,
   outcome: 'refused',
   reason,
 })
@@ -164,9 +177,18 @@ export const startHook = (io: Io) => async (): Promise<void> => {
 
 // ------------------------------------------------------------------ tool.call
 
-type Gated = { ok: true; ref: string; digest: string } | { ok: false; reason: string }
+type Gated = { ok: true; ref: string; digest: string; annotation_digest: string; state: string; tester: string | null } | { ok: false; reason: string }
 
-/** update and reload: the content helper, by argument vector, exit 0 and a ref and digest pair. */
+/** A seat name as the helper prints it (the same shape its annotation parser accepts). */
+const SEAT_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/
+const DIGEST64 = /^[0-9a-f]{64}$/
+
+/**
+ * update and reload: the content helper, by argument vector. Exit 0 must come with a ref, the digest the
+ * helper computed, the digest from the signed annotation, and a state (and a tester in the tagged state).
+ * Every value is read from the helper's stdout and validated; a key that is missing, repeated or malformed
+ * refuses. Nothing here defaults: a state that is not exactly `tagged` or `green` is no state.
+ */
 async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
   let proc: Proc
   try {
@@ -178,15 +200,30 @@ async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
     const why = oneLine(proc.stderr.split('\n').find(l => l.trim() !== '') ?? '') || `exit ${proc.exitCode}`
     return { ok: false, reason: why }
   }
-  const field = (key: string): string | undefined => {
-    const line = proc.stdout.split('\n').find(l => l.startsWith(`${key}=`))
-    const value = line?.slice(key.length + 1).trim()
-    return value !== undefined && HEX.test(value) ? value : undefined
+  const lines = (key: string): string[] => proc.stdout.split('\n').filter(l => l.startsWith(`${key}=`))
+  /** the one value of `key`, if it appears exactly once and fits `shape`; else undefined */
+  const field = (key: string, shape: RegExp): string | undefined => {
+    const found = lines(key)
+    if (found.length !== 1) return undefined
+    const value = found[0]!.slice(key.length + 1).trim()
+    return shape.test(value) ? value : undefined
   }
-  const ref = field('ref')
-  const digest = field('digest')
+  const ref = field('ref', REF_HEX)
+  const digest = field('digest', DIGEST64)
   if (ref === undefined || digest === undefined) return { ok: false, reason: 'the content check passed without a ref and digest pair' }
-  return { ok: true, ref, digest }
+  const annotation = field('annotation_digest', DIGEST64)
+  if (annotation === undefined) return { ok: false, reason: 'the content check passed without a valid annotation digest' }
+  const named = field('state', /^(tagged|green)$/)
+  if (named !== 'tagged' && named !== 'green') return { ok: false, reason: 'the content check passed without a valid release state' }
+  let tester: string | null = null
+  if (named === 'tagged') {
+    const who = field('tester', SEAT_NAME)
+    if (who === undefined) return { ok: false, reason: 'the content check passed a tagged release without a valid tester' }
+    tester = who
+  } else if (lines('tester').length > 0) {
+    return { ok: false, reason: 'the content check passed a green release with a tester line' }
+  }
+  return { ok: true, ref, digest, annotation_digest: annotation, state: STATE_LABEL[named], tester }
 }
 
 /** reconnect: the mod's own record must show a gated memory-server stop in THIS session, with no reconnect since. */
@@ -242,17 +279,34 @@ export const toolHook =
       return refuse(step, `refused: turn budget spent (${MAX_CHAIN} mod-started turns in a row); wait for the person to write`)
     }
 
-    if (step === 'reconnect') {
-      if (!(await stopRecorded(io))) {
-        return refuse(step, 'refused: reconnect needs a gated memory-server stop recorded in this session with no reconnect since')
-      }
-      state.pending = { step, ref: null, digest: null }
-    } else {
-      const gate = await contentGate(io, step)
-      if (!gate.ok) return refuse(step, `refused: ${gate.reason}`)
-      state.pending = { step, ref: gate.ref, digest: gate.digest }
+    // R5: claim the slot NOW, before the first await. Two calls issued in parallel both run this check
+    // before either finishes its own, so a claim made after the await would let both through.
+    const slot: Pending = { step, ...NO_CLAIM, ready: false }
+    state.pending = slot
+    const refuseFree = (why: CommandStep, reason: string): Promise<Deny> => {
+      if (state.pending === slot) state.pending = undefined
+      return refuse(why, reason)
     }
-    return { result: `selfreload_step: ${step} queued; it runs when your turn ends, and you are woken with the outcome.` }
+    try {
+      if (step === 'reconnect') {
+        if (!(await stopRecorded(io))) {
+          return await refuseFree(step, 'refused: reconnect needs a gated memory-server stop recorded in this session with no reconnect since')
+        }
+      } else {
+        const gate = await contentGate(io, step)
+        if (!gate.ok) return await refuseFree(step, `refused: ${gate.reason}`)
+        slot.ref = gate.ref
+        slot.digest = gate.digest
+        slot.annotation_digest = gate.annotation_digest
+        slot.state = gate.state
+        slot.tester = gate.tester
+      }
+      slot.ready = true
+      return { result: `selfreload_step: ${step} queued; it runs when your turn ends, and you are woken with the outcome.` }
+    } finally {
+      // whatever happened above, a slot that never became ready is given back
+      if (!slot.ready && state.pending === slot) state.pending = undefined
+    }
   }
 
 // ------------------------------------------------------------------ turn.complete
@@ -284,6 +338,8 @@ export const completeHook =
     if (e.agentId !== undefined) return next(e)
     // Consume FIRST: the slot is free before anything is run, so a step can never run twice.
     const p = state.pending
+    // a slot whose own call is still checking is not this turn's to run or to drop
+    if (p !== undefined && !p.ready) return next(e)
     state.pending = undefined
     if (p === undefined) return next(e)
     // A turn that did not end in an answer (aborted, error, refusal) runs nothing and does not carry the step over.
@@ -294,36 +350,55 @@ export const completeHook =
     // (No second budget check here: the slot is only ever filled by a tool call that passed it, and
     // the chain count only moves in this function, so a guard here could never fire. A later PR that
     // adds another way to fill the slot must check the budget at that door.)
+    // R3: the check ran when the tool was called, and the model kept working after that. Run it AGAIN
+    // right before the command, and record what THIS run saw, never the request-time pair. (reconnect has
+    // no content check.)
+    let claim: Claim = p
+    if (p.step !== 'reconnect') {
+      const again = await contentGate(io, p.step)
+      if (!again.ok) {
+        await note(io, state, refusedRow(p.step, `refused at run time: ${again.reason}`))
+        state.last = [...state.last, { step: p.step, outcome: 'refused', ...NO_CLAIM }].slice(-LAST_KEPT)
+        wake(io, state, p.step, 'refused')
+        return next(e)
+      }
+      claim = again
+    }
     const outcome = await runWithTimeout(io, p.step)
     const { command, args } = COMMANDS[p.step]
-    await note(io, state, {
-      step: p.step,
-      command,
-      args,
-      literal: `/${command} ${args}`,
-      ref: p.ref,
-      digest: p.digest,
-      outcome,
-    })
-    state.last = [...state.last, { step: p.step, outcome, ref: p.ref, digest: p.digest }].slice(-LAST_KEPT)
-    // Only now, after the run: wake the agent with the FIXED sentence. No command output, no input,
-    // no error text is interpolated: `p.step` is a key of COMMANDS and `outcome` one of three literals.
-    state.chain += 1
-    const fail = (err: unknown) => io.log(`engram-selfreload: the continuation could not be submitted: ${oneLine(String(err))}`)
-    try {
-      void io.submit(continuationText(p.step, outcome)).then(
-        // a hook above may DROP the prompt: that resolves, with the reason, instead of rejecting
-        r => {
-          const dropped = (r as { drop?: unknown } | undefined)?.drop
-          if (dropped !== undefined) fail(dropped)
-        },
-        fail,
-      )
-    } catch (err) {
-      fail(err)
+    const seen: Claim = {
+      ref: claim.ref,
+      digest: claim.digest,
+      annotation_digest: claim.annotation_digest,
+      state: claim.state,
+      tester: claim.tester,
     }
+    await note(io, state, { step: p.step, command, args, literal: `/${command} ${args}`, ...seen, outcome })
+    state.last = [...state.last, { step: p.step, outcome, ...seen }].slice(-LAST_KEPT)
+    wake(io, state, p.step, outcome)
     return next(e)
   }
+
+/**
+ * Wake the agent with the FIXED sentence, only after the step has run or been refused. No command output,
+ * no input, no error text is interpolated: `step` is a key of COMMANDS and `outcome` one of four literals.
+ */
+function wake(io: Io, state: State, step: CommandStep, outcome: Outcome): void {
+  state.chain += 1
+  const fail = (err: unknown) => io.log(`engram-selfreload: the continuation could not be submitted: ${oneLine(String(err))}`)
+  try {
+    void io.submit(continuationText(step, outcome)).then(
+      // a hook above may DROP the prompt: that resolves, with the reason, instead of rejecting
+      r => {
+        const dropped = (r as { drop?: unknown } | undefined)?.drop
+        if (dropped !== undefined) fail(dropped)
+      },
+      fail,
+    )
+  } catch (err) {
+    fail(err)
+  }
+}
 
 // ------------------------------------------------------------------ prompt.submit
 

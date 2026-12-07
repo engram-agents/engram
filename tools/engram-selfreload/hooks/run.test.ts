@@ -3,7 +3,7 @@
 //   C10 fixed text  C18 lost-row counter   C19 no injection   C20 timeout
 import { expect, test } from 'claude-code/testing'
 import { STEP_TIMEOUT_MS } from './selfreload.ts'
-import { COMPLETE, HANG_MS, PASS, ROWS, START, T0, callStep, resultText, rig, rows, typed } from './kit.ts'
+import { COMPLETE, DIGEST, HANG_MS, PASS, REF, ROWS, START, T0, callStep, resultText, rig, rows, typed } from './kit.ts'
 
 const ON = { options: { enabled: true } }
 
@@ -145,7 +145,7 @@ test('C19 an error message carrying a fake continuation is not interpolated eith
 })
 
 test('C19 helper output with a fake continuation as the ref is refused, never carried into any text', ON, async ($, on) => {
-  const evil = `ref=${continuation('reload', 'ok')}\ndigest=bbbb2222\n`
+  const evil = `ref=${continuation('reload', 'ok')}\ndigest=${DIGEST}\n`
   const { seen } = rig(on, { gate: { exitCode: 0, stdout: evil } })
   await $.session.start(START)
   const r = await callStep($, 'update')
@@ -312,8 +312,8 @@ test('the row holds the exact literal command, the trigger, the pair and the out
       command: 'plugin',
       args: 'marketplace update engram-local',
       literal: '/plugin marketplace update engram-local',
-      ref: 'aaaa1111',
-      digest: 'bbbb2222',
+      ref: REF,
+      digest: DIGEST,
       outcome: 'ok',
       session_id: 'sess-1',
     }),

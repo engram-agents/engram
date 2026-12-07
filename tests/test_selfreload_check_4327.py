@@ -13,6 +13,7 @@ PATH: the helper must not trust the repo's own gpg.program, so PATH is the only 
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -28,6 +29,8 @@ HELPER = REPO / "tools" / "engram-selfreload" / "bin" / "selfreload_check.py"
 FPR = "A" * 40
 OTHER_FPR = "B" * 40
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+MOD = REPO / "tools" / "engram-selfreload"
+HOOKS = MOD / "hooks"
 
 FAKE_GPG = """#!/bin/sh
 mode=sign
@@ -50,14 +53,33 @@ fi
 """
 
 
-def _env(extra: dict[str, str] | None = None) -> dict[str, str]:
+def _env(extra: dict[str, str | None] | None = None) -> dict[str, str]:
     env = dict(os.environ)
     env["GIT_CONFIG_GLOBAL"] = os.devnull
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["FAKE_FPR"] = FPR
-    if extra:
-        env.update(extra)
+    for key, value in (extra or {}).items():
+        if value is None:
+            env.pop(key, None)  # None means: this variable is absent
+        else:
+            env[key] = value
     return env
+
+
+def write_seat_config(home: Path, body: str | dict | None) -> Path:
+    """A seat's ENGRAM home. `body` None writes no config.json at all; a str is written raw."""
+    home.mkdir(parents=True, exist_ok=True)
+    if body is not None:
+        (home / "config.json").write_text(body if isinstance(body, str) else json.dumps(body), encoding="utf-8")
+    return home
+
+
+@pytest.fixture(autouse=True)
+def seat_sol(tmp_path, monkeypatch):
+    """Every cell runs as the seat named `sol`, in a throwaway ENGRAM home: never the real seat's."""
+    home = write_seat_config(tmp_path / "seat-home", {"agent_name": "sol"})
+    monkeypatch.setenv("ENGRAM_HOME", str(home))
+    return home
 
 
 @pytest.fixture
@@ -76,7 +98,7 @@ def shims(tmp_path: Path) -> Path:
     return bin_dir
 
 
-def run(*args: object, shims: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+def run(*args: object, shims: Path | None = None, env: dict[str, str | None] | None = None) -> subprocess.CompletedProcess:
     full = _env(env)
     if shims is not None:
         full["PATH"] = f"{shims}{os.pathsep}{full['PATH']}"
@@ -159,7 +181,7 @@ def test_c15_renaming_a_file_changes_digest(tmp_path):
 def test_c15_pyc_and_pycache_on_one_side_only_still_equal(tmp_path):
     a = make_tree(tmp_path / "a", BASE)
     b = make_tree(tmp_path / "b", BASE)
-    make_tree(b, {"sub/__pycache__/b.cpython-312.pyc": b"\x00\x01", "sub/stray.pyc": b"\x02", ".pytest_cache/v/x": "1"})
+    make_tree(b, {"sub/__pycache__/b.cpython-312.pyc": b"\x00\x01", ".pytest_cache/v/x": "1"})
     (b / ".git").mkdir()
     (b / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
     assert digest_of(a) == digest_of(b)
@@ -321,7 +343,7 @@ def test_digest_usage_errors_refuse(tmp_path):
 # ------------------------------------------------------------------ git fixtures
 
 
-def _git(repo: Path, *args: str, shims: Path | None = None, env: dict[str, str] | None = None) -> str:
+def _git(repo: Path, *args: str, shims: Path | None = None, env: dict[str, str | None] | None = None) -> str:
     full = _env(env)
     if shims is not None:
         full["PATH"] = f"{shims}{os.pathsep}{full['PATH']}"
@@ -342,11 +364,44 @@ def make_repo(path: Path, files: dict[str, str | bytes] = BASE) -> Path:
     return path
 
 
-def sign_tag(repo: Path, shims: Path, name: str, *, force: bool = False) -> None:
-    args = ["tag", "-s", "-u", "KEYID", "-m", "deploy", name]
+DIGEST = "c" * 64
+BASE_TAG = "deploy/2026-12-01"
+GREEN_TAG = "deploy/2026-12-01-green"
+
+
+def annotation(repo: Path, *, tester: str | None = "sol", digest: str = DIGEST, extra: tuple[str, ...] = (), drop: tuple[str, ...] = ()) -> str:
+    """The key lines the release key signs into a tag: tester (base tags only), commit, tree, digest."""
+    lines = []
+    if tester is not None:
+        lines.append(f"tester: {tester}")
+    lines += [f"commit: {_git(repo, 'rev-parse', 'HEAD')}", f"tree: {_git(repo, 'rev-parse', 'HEAD^{tree}')}", f"digest: {digest}"]
+    lines += list(extra)
+    lines = [l for l in lines if not l.startswith(tuple(f"{k}:" for k in drop))]
+    return "deploy\n\n" + "\n".join(lines) + "\n"
+
+
+def sign_tag(repo: Path, shims: Path, name: str, *, force: bool = False, message: str | None = None) -> None:
+    """A signed annotated tag whose message is a correct annotation (green names carry no tester line)."""
+    if message is None:
+        message = annotation(repo, tester=None if name.endswith("-green") else "sol")
+    args = ["tag", "-s", "-u", "KEYID", "--cleanup=verbatim", "-m", message, name]
     if force:
         args.insert(1, "-f")
     _git(repo, "-c", f"gpg.program={shims / 'gpg'}", *args, shims=shims)
+
+
+def rewrite_tag(repo: Path, name: str, edit) -> None:
+    """Replace the tag object behind `name` with an edited copy of its raw text (the fake gpg still says GOOD)."""
+    raw = _git(repo, "cat-file", "tag", f"refs/tags/{name}") + "\n"
+    new_id = subprocess.run(
+        ["git", "-C", str(repo), "hash-object", "-t", "tag", "-w", "--stdin"],
+        input=edit(raw),
+        capture_output=True,
+        text=True,
+        env=_env(),
+        check=True,
+    ).stdout.strip()
+    _git(repo, "update-ref", f"refs/tags/{name}", new_id)
 
 
 def tag_line(proc: subprocess.CompletedProcess) -> dict[str, str]:
@@ -487,6 +542,508 @@ def test_tag_name_is_resolved_exactly_once(tmp_path, shims):
     assert len(naming) == 1, naming
 
 
+# ------------------------------------------------------------------ two states: tagged and green (round 2)
+#
+# `deploy/YYYY-MM-DD` is the tagged state (only the named tester seat may take it);
+# `deploy/YYYY-MM-DD-green` is the green state (any seat). One key, one check: both names go
+# through the SAME path, so green is exactly as hard to forge as tagged.
+
+BOTH = [BASE_TAG, GREEN_TAG]
+EXPECTED_BASE_KEYS = {"tag", "tree", "commit", "state", "tester", "annotation_digest"}
+EXPECTED_GREEN_KEYS = {"tag", "tree", "commit", "state", "annotation_digest"}
+
+
+def _verify(repo, shims, name, *, env=None):
+    return run("verify-tag", repo, name, FPR, shims=shims, env=env)
+
+
+def _seat(tmp_path: Path, config) -> dict[str, str | None]:
+    """Env for a seat whose ENGRAM home holds `config` (None: no config.json at all)."""
+    return {"ENGRAM_HOME": str(write_seat_config(tmp_path / "other-seat", config))}
+
+
+def _tester_for(name: str) -> str | None:
+    return None if name.endswith("-green") else "sol"
+
+
+# ---- G1: the name rule
+
+
+def test_g1_base_name_is_accepted_and_is_the_tagged_state(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG)
+    r = _verify(repo, shims, BASE_TAG)
+    assert r.returncode == 0, r.stderr
+    got = tag_line(r)
+    assert set(got) == EXPECTED_BASE_KEYS
+    assert got["state"] == "tagged" and got["tester"] == "sol"
+    assert got["commit"] == _git(repo, "rev-parse", "HEAD") and got["annotation_digest"] == DIGEST
+
+
+def test_g1_green_name_is_accepted_and_is_the_green_state(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG)
+    r = _verify(repo, shims, GREEN_TAG)
+    assert r.returncode == 0, r.stderr
+    got = tag_line(r)
+    assert set(got) == EXPECTED_GREEN_KEYS, "green names no tester"
+    assert got["state"] == "green"
+    assert got["tag"] == _git(repo, "rev-parse", f"refs/tags/{GREEN_TAG}")
+    assert got["tree"] == _git(repo, "rev-parse", "HEAD^{tree}")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "deploy/2026-12-01-green2",
+        "deploy/2026-12-01-Green",
+        "deploy/2026-12-01-GREEN",
+        "deploy/2026-12-01-greenx",
+        "deploy/2026-12-01-green-",
+        "deploy/2026-12-01--green",
+        "deploy/2026-12-01green",
+        "deploy/2026-12-01-green/x",
+        "deploy/2026-12-01-green ",
+        "deploy/2026-12-01-green\n",
+        "deploy/2026-12-01 ",
+        "deploy/2026-12-01\t",
+        "deploy/-green",
+        "deploy/green",
+        "green",
+        "deploy/2026-12-1-green",
+        "deploy/26-12-01-green",
+        "-green",
+        "deploy/2026-12-01-green-green",
+    ],
+)
+def test_g1_only_the_two_exact_names_are_accepted(tmp_path, shims, name):
+    """Where git allows the ref the odd-named tag EXISTS, signed, with a perfect annotation: only the name rule can refuse it."""
+    repo = make_repo(tmp_path / "r")
+    try:
+        sign_tag(repo, shims, name, message=annotation(repo, tester=None if "green" in name else "sol"))
+    except AssertionError:
+        pass  # git itself refuses such a ref name; the rule must still refuse the name
+    r = _verify(repo, shims, name)
+    _refused(r)
+    assert "deploy/YYYY-MM-DD" in r.stderr and "-green" in r.stderr, "the reason names both accepted shapes"
+
+
+# ---- G2: green and tagged go through ONE path
+
+
+@pytest.mark.parametrize("name", BOTH)
+def test_g2_a_tag_signed_by_another_key_refuses(tmp_path, shims, name):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, name)
+    _refused(run("verify-tag", repo, name, OTHER_FPR, shims=shims))
+
+
+@pytest.mark.parametrize("name", BOTH)
+def test_g2_a_bad_signature_refuses(tmp_path, shims, name):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, name)
+    _refused(_verify(repo, shims, name, env={"FAKE_VERIFY": "bad"}))
+
+
+@pytest.mark.parametrize("name", BOTH)
+def test_g2_a_lightweight_tag_refuses(tmp_path, shims, name):
+    repo = make_repo(tmp_path / "r")
+    _git(repo, "tag", name)
+    r = _verify(repo, shims, name)
+    _refused(r)
+    assert "annotated" in r.stderr
+
+
+@pytest.mark.parametrize("name", BOTH)
+def test_g2_an_unsigned_annotated_tag_refuses(tmp_path, shims, name):
+    repo = make_repo(tmp_path / "r")
+    _git(repo, "tag", "-a", "--cleanup=verbatim", "-m", annotation(repo, tester=_tester_for(name)), name)
+    _refused(_verify(repo, shims, name))
+
+
+@pytest.mark.parametrize("name", BOTH)
+def test_g2_an_empty_fingerprint_refuses(tmp_path, shims, name):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, name)
+    _refused(run("verify-tag", repo, name, "", shims=shims))
+
+
+@pytest.mark.parametrize("name", BOTH)
+def test_g2_the_name_is_resolved_exactly_once(tmp_path, shims, name):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, name)
+    log = tmp_path / "git-argv.log"
+    log.write_text("")
+    r = _verify(repo, shims, name)
+    assert r.returncode == 0, r.stderr
+    naming = [l for l in log.read_text().splitlines() if name in l]
+    assert len(naming) == 1, naming
+
+
+@pytest.mark.parametrize("name", BOTH)
+def test_g2_the_repos_own_gpg_program_is_not_trusted(tmp_path, shims, name):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, name)
+    evil = tmp_path / "evil-gpg"
+    evil.write_text(FAKE_GPG.replace("${FAKE_FPR}", OTHER_FPR))
+    evil.chmod(0o755)
+    _git(repo, "config", "gpg.program", str(evil))
+    _refused(run("verify-tag", repo, name, OTHER_FPR, shims=shims, env={"FAKE_VERIFY": "bad"}))
+
+
+# ---- G3: the tester match (base tags only)
+
+
+def test_g3_base_tag_named_tester_is_allowed_past_the_tester_check(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG, message=annotation(repo, tester="sol"))
+    r = _verify(repo, shims, BASE_TAG)  # the autouse seat is `sol`
+    assert r.returncode == 0, r.stderr
+    assert tag_line(r)["tester"] == "sol" and tag_line(r)["state"] == "tagged"
+
+
+def test_g3_base_tag_for_another_seat_is_refused_as_tagged_not_green(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG, message=annotation(repo, tester="borges"))
+    r = _verify(repo, shims, BASE_TAG)
+    _refused(r)
+    assert "tagged, not green" in r.stderr
+    assert r.stdout.strip() == "", "a refusal prints no state and no ref"
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        None,
+        "",
+        "{ not json",
+        "[]",
+        '"sol"',
+        {},
+        {"agent_name": None},
+        {"agent_name": 42},
+        {"agent_name": ["sol"]},
+        {"agent_name": ""},
+        {"agent_name": "   "},
+        {"agent": "sol"},
+        {"name": "sol"},
+        {"AGENT_NAME": "sol"},
+    ],
+)
+def test_g3_an_unreadable_identity_is_not_the_tester(tmp_path, shims, config):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG)
+    r = _verify(repo, shims, BASE_TAG, env=_seat(tmp_path, config))
+    _refused(r)
+    assert "tagged, not green" in r.stderr
+
+
+def test_g3_no_fallback_to_the_login_name_when_the_config_has_no_identity(tmp_path, shims):
+    """The one source is config agent_name. $USER and $LOGNAME are other agent-settable surfaces, not a second source."""
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG)
+    env = {**_seat(tmp_path, {}), "USER": "sol", "LOGNAME": "sol"}
+    r = _verify(repo, shims, BASE_TAG, env=env)
+    _refused(r)
+    assert "tagged, not green" in r.stderr
+
+
+def test_g3_no_home_at_all_is_an_unreadable_identity(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG)
+    r = _verify(repo, shims, BASE_TAG, env={"ENGRAM_HOME": None, "HOME": None})
+    _refused(r)
+    assert "tagged, not green" in r.stderr
+
+
+def test_g3_with_engram_home_unset_the_identity_is_read_from_home_dot_engram(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG)
+    write_seat_config(tmp_path / "fakehome" / ".engram", {"agent_name": "sol"})
+    r = _verify(repo, shims, BASE_TAG, env={"ENGRAM_HOME": None, "HOME": str(tmp_path / "fakehome")})
+    assert r.returncode == 0, r.stderr
+
+
+def test_g3_an_empty_engram_home_falls_back_to_home_dot_engram_like_the_mod(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG)
+    write_seat_config(tmp_path / "fakehome" / ".engram", {"agent_name": "sol"})
+    r = _verify(repo, shims, BASE_TAG, env={"ENGRAM_HOME": "", "HOME": str(tmp_path / "fakehome")})
+    assert r.returncode == 0, r.stderr
+
+
+def test_g3_the_config_value_is_trimmed_like_every_other_reader_of_it(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG)
+    r = _verify(repo, shims, BASE_TAG, env=_seat(tmp_path, {"agent_name": "  sol\n"}))
+    assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize(
+    "identity, named",
+    [
+        ("Sol", "sol"),  # case
+        ("sol", "Sol"),
+        ("SOL", "sol"),
+        ("sol-x", "sol"),  # the annotation is a substring of the identity
+        ("sol", "sol-x"),  # the identity is a substring of the annotation
+        ("xsol", "sol"),
+        ("so", "sol"),
+        ("sol.", "sol"),
+        ("sol 2", "sol"),
+    ],
+)
+def test_g3_the_match_is_exact_case_sensitive_and_not_a_substring(tmp_path, shims, identity, named):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG, message=annotation(repo, tester=named))
+    r = _verify(repo, shims, BASE_TAG, env=_seat(tmp_path, {"agent_name": identity}))
+    _refused(r)
+    assert "tagged, not green" in r.stderr
+
+
+@pytest.mark.parametrize("config", [None, "{ not json", {"agent_name": "somebody-else"}, {"agent_name": None}])
+def test_g3_green_needs_no_identity(tmp_path, shims, config):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG)
+    r = _verify(repo, shims, GREEN_TAG, env=_seat(tmp_path, config))
+    assert r.returncode == 0, r.stderr
+    assert tag_line(r)["state"] == "green"
+
+
+def test_g3_a_tester_line_on_a_green_tag_is_not_surfaced(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG, message=annotation(repo, tester="borges"))
+    r = _verify(repo, shims, GREEN_TAG)
+    assert r.returncode == 0, r.stderr
+    assert set(tag_line(r)) == EXPECTED_GREEN_KEYS and "borges" not in r.stdout
+
+
+def test_g3_the_identity_comment_says_what_this_bounds_and_what_it_does_not():
+    text = HELPER.read_text().lower()
+    assert "agent-editable" in text and "not a fleet control" in text
+
+
+# ---- G4: the annotation is read only AFTER the signature verifies
+
+
+@pytest.mark.parametrize("name", BOTH)
+def test_g4_an_unsigned_tag_with_a_perfect_annotation_is_refused_before_parsing(tmp_path, shims, name):
+    repo = make_repo(tmp_path / "r")
+    _git(repo, "tag", "-a", "--cleanup=verbatim", "-m", annotation(repo, tester=_tester_for(name)), name)
+    r = _verify(repo, shims, name)
+    _refused(r)
+    assert "signature" in r.stderr
+
+
+@pytest.mark.parametrize("name", BOTH)
+@pytest.mark.parametrize("how", ["unsigned", "bad-signature", "other-key"])
+def test_g4_the_parser_never_runs_on_an_unverified_tag(tmp_path, shims, name, how):
+    """A tag that fails verification AND has a broken annotation must give the SIGNATURE reason: an annotation reason would show the parser ran first."""
+    repo = make_repo(tmp_path / "r")
+    broken = annotation(repo, tester=_tester_for(name), extra=("digest: not-a-digest", "tester: a", "tester: b"))
+    env = None
+    fpr = FPR
+    if how == "unsigned":
+        _git(repo, "tag", "-a", "--cleanup=verbatim", "-m", broken, name)
+    else:
+        sign_tag(repo, shims, name, message=broken)
+        if how == "bad-signature":
+            env = {"FAKE_VERIFY": "bad"}
+        else:
+            fpr = OTHER_FPR
+    r = run("verify-tag", repo, name, fpr, shims=shims, env=env)
+    _refused(r)
+    assert "signature" in r.stderr
+    assert "annotation" not in r.stderr, r.stderr
+
+
+def test_g4_text_after_the_signature_block_is_not_signed_and_is_never_read(tmp_path, shims):
+    """The signed message lacks `digest:`; a perfect `digest:` line sits AFTER the signature block. That text is not covered by the signature."""
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG, message=annotation(repo, tester=None, drop=("digest",)))
+    rewrite_tag(repo, GREEN_TAG, lambda raw: raw + f"\ndigest: {DIGEST}\n")
+    assert f"digest: {DIGEST}" in _git(repo, "cat-file", "tag", f"refs/tags/{GREEN_TAG}")
+    r = _verify(repo, shims, GREEN_TAG)
+    _refused(r)
+    assert "digest" in r.stderr and r.stdout.strip() == ""
+
+
+def test_g4_a_duplicate_key_after_the_signature_block_does_not_poison_a_good_tag(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG)
+    rewrite_tag(repo, GREEN_TAG, lambda raw: raw + f"\ndigest: {'d' * 64}\n")
+    r = _verify(repo, shims, GREEN_TAG)
+    assert r.returncode == 0, r.stderr
+    assert tag_line(r)["annotation_digest"] == DIGEST
+
+
+def test_g4_header_lines_of_the_tag_object_are_not_annotation_lines(tmp_path, shims):
+    """`object`, `type`, `tag` and `tagger` come before the message; only the message is parsed."""
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG)
+    head = _git(repo, "cat-file", "tag", f"refs/tags/{GREEN_TAG}").split("\n\n", 1)[0]
+    assert "tagger" in head and "digest:" not in head
+    assert _verify(repo, shims, GREEN_TAG).returncode == 0
+
+
+# ---- G5: the annotation format (exact `key: value`, one per line)
+# DECISION, pinned here: an unknown key is IGNORED (never trusted, never printed): the green tag's annotation
+# also names the second approval, and a later key must not break an older checker. A line that begins with a
+# KNOWN key and is not exactly `key: value` is REFUSED, never skipped.
+
+
+@pytest.mark.parametrize("key", ["tester", "commit", "tree", "digest"])
+def test_g5_a_duplicate_key_refuses_even_with_the_same_value(tmp_path, shims, key):
+    repo = make_repo(tmp_path / "r")
+    msg = annotation(repo)
+    line = next(l for l in msg.splitlines() if l.startswith(f"{key}:"))
+    sign_tag(repo, shims, BASE_TAG, message=msg + line + "\n")
+    r = _verify(repo, shims, BASE_TAG)
+    _refused(r)
+    assert "duplicate" in r.stderr and key in r.stderr
+
+
+def test_g5_a_duplicate_tester_with_a_different_value_refuses(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG, message=annotation(repo, extra=("tester: borges",)))
+    r = _verify(repo, shims, BASE_TAG)
+    _refused(r)
+    assert "duplicate" in r.stderr
+
+
+@pytest.mark.parametrize(
+    "digest",
+    ["c" * 63, "c" * 65, "C" * 64, "g" * 64, "", "c" * 64 + " ", " " + "c" * 64, "c" * 64 + "\r", "0x" + "c" * 62, "c" * 32 + " " + "c" * 32],
+)
+def test_g5_a_malformed_digest_refuses(tmp_path, shims, digest):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG, message=annotation(repo, tester=None, digest=digest))
+    r = _verify(repo, shims, GREEN_TAG)
+    _refused(r)
+    assert "digest" in r.stderr and r.stdout.strip() == ""
+
+
+@pytest.mark.parametrize("line", ["digest:" + "c" * 64, "digest:  " + "c" * 64, "digest:\t" + "c" * 64])
+def test_g5_a_known_key_line_that_is_not_exactly_key_colon_space_value_refuses(tmp_path, shims, line):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG, message=annotation(repo, tester=None, drop=("digest",), extra=(line,)))
+    _refused(_verify(repo, shims, GREEN_TAG))
+
+
+@pytest.mark.parametrize("bad", ["sol x", "sol\t", "", " sol", "-sol", "sol/../x", "s" * 65, "sol;ls", "soé"])
+def test_g5_a_malformed_tester_refuses(tmp_path, shims, bad):
+    """Refused for the annotation, even when the seat's own identity is the very same string."""
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG, message=annotation(repo, tester=bad))
+    r = _verify(repo, shims, BASE_TAG, env=_seat(tmp_path, {"agent_name": bad}))
+    _refused(r)
+    assert "annotation" in r.stderr and "tester" in r.stderr
+
+
+@pytest.mark.parametrize("key", ["commit", "tree"])
+@pytest.mark.parametrize("bad", ["a" * 39, "a" * 41, "A" * 40, "z" * 40, ""])
+def test_g5_a_malformed_commit_or_tree_refuses(tmp_path, shims, key, bad):
+    repo = make_repo(tmp_path / "r")
+    good = {"commit": _git(repo, "rev-parse", "HEAD"), "tree": _git(repo, "rev-parse", "HEAD^{tree}")}
+    lines = [f"commit: {bad if key == 'commit' else good['commit']}", f"tree: {bad if key == 'tree' else good['tree']}", f"digest: {DIGEST}"]
+    sign_tag(repo, shims, GREEN_TAG, message="deploy\n\n" + "\n".join(lines) + "\n")
+    r = _verify(repo, shims, GREEN_TAG)
+    _refused(r)
+    assert key in r.stderr
+
+
+@pytest.mark.parametrize("key", ["commit", "tree", "digest"])
+def test_g5_a_missing_required_key_refuses_on_both_states(tmp_path, shims, key):
+    repo = make_repo(tmp_path / "r")
+    for name in BOTH:
+        sign_tag(repo, shims, name, message=annotation(repo, tester=_tester_for(name), drop=(key,)))
+        r = _verify(repo, shims, name)
+        _refused(r)
+        assert key in r.stderr
+
+
+def test_g5_a_base_tag_without_a_tester_line_refuses(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG, message=annotation(repo, tester=None))
+    r = _verify(repo, shims, BASE_TAG)
+    _refused(r)
+    assert "tester" in r.stderr
+
+
+def test_g5_the_annotation_must_name_the_commit_and_tree_the_tag_points_at(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    other = "e" * 40
+    for lines, word in (
+        (f"commit: {other}\ntree: {_git(repo, 'rev-parse', 'HEAD^{tree}')}\ndigest: {DIGEST}", "commit"),
+        (f"commit: {_git(repo, 'rev-parse', 'HEAD')}\ntree: {other}\ndigest: {DIGEST}", "tree"),
+    ):
+        sign_tag(repo, shims, GREEN_TAG, force=True, message="deploy\n\n" + lines + "\n")
+        r = _verify(repo, shims, GREEN_TAG)
+        _refused(r)
+        assert word in r.stderr and "annotation" in r.stderr
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["Tester: sol", "TESTER: sol", " tester: sol", "\ttester: sol", "> tester: sol", "tester sol", "testers: sol", "x tester: sol", "tester-: sol"],
+)
+def test_g5_lines_that_only_look_like_the_tester_key_are_not_the_key(tmp_path, shims, line):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG, message=annotation(repo, tester=None, extra=(line,)))
+    r = _verify(repo, shims, BASE_TAG)
+    _refused(r)
+    assert "tester" in r.stderr and "tagged, not green" not in r.stderr, "no tester LINE is an annotation fault, not a tester mismatch"
+
+
+def test_g5_unknown_keys_are_ignored_and_never_printed(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG, message=annotation(repo, tester=None, extra=("approval: ariadne", "note: free text", "approval: second one")))
+    r = _verify(repo, shims, GREEN_TAG)
+    assert r.returncode == 0, r.stderr
+    assert set(tag_line(r)) == EXPECTED_GREEN_KEYS
+    assert "ariadne" not in r.stdout and "free text" not in r.stdout
+
+
+def test_g5_prose_around_the_key_lines_is_ignored(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    msg = "Release notes for the day.\n\nSecond paragraph, with: colons in it.\n\n" + annotation(repo, tester=None).split("\n\n", 1)[1] + "\nclosing words\n"
+    sign_tag(repo, shims, GREEN_TAG, message=msg)
+    assert _verify(repo, shims, GREEN_TAG).returncode == 0
+
+
+def test_g5_a_non_utf8_annotation_refuses(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG)
+    raw = subprocess.run(["git", "-C", str(repo), "cat-file", "tag", f"refs/tags/{GREEN_TAG}"], capture_output=True, env=_env(), check=True).stdout
+    head, _, rest = raw.partition(b"\n\n")
+    forged = head + b"\n\ndeploy \xff\xfe\n\n" + rest.split(b"\n\n", 1)[1]
+    new_id = subprocess.run(["git", "-C", str(repo), "hash-object", "-t", "tag", "-w", "--stdin"], input=forged, capture_output=True, env=_env(), check=True).stdout.decode().strip()
+    _git(repo, "update-ref", f"refs/tags/{GREEN_TAG}", new_id)
+    r = _verify(repo, shims, GREEN_TAG)
+    _refused(r)
+    assert "annotation" in r.stderr
+
+
+# ---- gate: still inert in this PR (inputs not wired), even with a pinned key
+
+
+def test_g_gate_with_a_pinned_fingerprint_still_refuses_until_the_inputs_are_wired(tmp_path):
+    pinned = tmp_path / "pinned_check.py"
+    pinned.write_text(re.sub(r'^PINNED_FINGERPRINT\s*=\s*""', f'PINNED_FINGERPRINT = "{FPR}"', HELPER.read_text(), flags=re.MULTILINE))
+    assert f'PINNED_FINGERPRINT = "{FPR}"' in pinned.read_text()
+    for step in ("update", "reload"):
+        r = subprocess.run([sys.executable, str(pinned), "gate", step], capture_output=True, text=True, env=_env(), timeout=60)
+        assert r.returncode != 0
+        assert "not wired" in r.stderr
+        assert r.stdout.strip() == ""
+
+
+def test_the_readme_documents_both_states_the_stdout_keys_and_the_tester_limit():
+    readme = (MOD / "README.md").read_text(encoding="utf-8")
+    for word in ("deploy/YYYY-MM-DD-green", "tagged, not green", "tagged (tester-only)", "annotation_digest", "agent_name"):
+        assert word in readme, word
+
+
 # ------------------------------------------------------------------ export-and-compare
 
 
@@ -537,7 +1094,7 @@ def test_export_pyc_only_on_installed_side_still_equal(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
     tree = _git(repo, "rev-parse", "HEAD^{tree}")
     inst = _installed_copy(repo, tmp_path / "inst")
-    make_tree(inst, {"sub/__pycache__/b.cpython-312.pyc": b"\x00", "sub/z.pyc": b"\x01"})
+    make_tree(inst, {"sub/__pycache__/b.cpython-312.pyc": b"\x00"})
     assert run("export-and-compare", repo, tree, inst, shims=shims).returncode == 0
 
 
@@ -596,7 +1153,7 @@ def test_export_archive_failure_is_refused_with_its_own_reason(tmp_path, shims):
     loose.unlink()
     r = run("export-and-compare", repo, tree, inst, shims=shims)
     assert r.returncode != 0
-    assert "git archive failed" in r.stderr
+    assert "could not read blob" in r.stderr and "archive" not in r.stderr
 
 
 def test_tag_on_a_tree_not_a_commit_refuses(tmp_path, shims):
@@ -730,10 +1287,6 @@ def test_helper_is_a_single_file_with_a_stated_digest_format():
 # The mod's behaviour is pinned by its *.test.ts files (`claude plugin test`). What is about its
 # SOURCE cannot be seen from inside that harness, so it is pinned here.
 
-import json  # noqa: E402
-
-MOD = REPO / "tools" / "engram-selfreload"
-HOOKS = MOD / "hooks"
 HONEST_SCOPE = (
     "These checks live in files the agent can edit. They prevent accidents and make each upgrade visible "
     "in a record. The binding holds against an agent that can change data and configuration, not against "
@@ -833,3 +1386,157 @@ def test_tiers_manifest_has_the_entry():
     assert entry["tier"] == "dev"
     assert entry["source"] == "tools/engram-selfreload"
     assert "#4327" in entry["note"]
+
+
+# ------------------------------------------------------------------ round 2b: the reviewer's findings (PR comment, round 1)
+
+
+def _commit_change(repo: Path, text: str = "changed\n") -> None:
+    (repo / "a.txt").write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "next")
+
+
+# ---- R1: a signed tag object is bound to ITS OWN name (no replay under another ref)
+
+
+def test_r1_an_old_signed_tag_object_under_a_new_ref_name_is_refused(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, "deploy/2026-01-01")
+    old = _git(repo, "rev-parse", "refs/tags/deploy/2026-01-01")
+    _commit_change(repo)
+    sign_tag(repo, shims, BASE_TAG)
+    _git(repo, "update-ref", "refs/tags/deploy/2026-12-07", old)  # the ref is unsigned data
+    r = _verify(repo, shims, "deploy/2026-12-07")
+    _refused(r)
+    assert "named deploy/2026-01-01" in r.stderr
+    # the same object under its own name still verifies
+    assert _verify(repo, shims, "deploy/2026-01-01").returncode == 0
+
+
+def test_r1_a_tagged_state_object_cannot_be_presented_under_the_green_name(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG)
+    _git(repo, "update-ref", f"refs/tags/{GREEN_TAG}", _git(repo, "rev-parse", f"refs/tags/{BASE_TAG}"))
+    r = _verify(repo, shims, GREEN_TAG)
+    _refused(r)
+    assert "named" in r.stderr and r.stdout.strip() == ""
+
+
+# ---- R2: the export never goes through `git archive` (repo-local attributes must not change the bytes)
+
+
+def _attributes(repo: Path, text: str) -> None:
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "attributes").write_text(text)
+
+
+def test_r2_export_ignore_in_repo_attributes_does_not_hide_a_missing_file(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    inst = _installed_copy(repo, tmp_path / "inst")
+    (inst / "sub" / "b.py").unlink()  # the installed tree is missing a signed file
+    _attributes(repo, "b.py export-ignore\nsub/** export-ignore\n")
+    r = run("export-and-compare", repo, tree, inst, shims=shims)
+    assert r.returncode != 0
+    got = tag_line(r)
+    assert got["exported"] != got["installed"]
+
+
+def test_r2_export_subst_in_repo_attributes_does_not_rewrite_the_exported_bytes(tmp_path, shims):
+    repo = make_repo(tmp_path / "r", {**BASE, "v.txt": "$Format:%H$\n"})
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    inst = _installed_copy(repo, tmp_path / "inst")
+    _attributes(repo, "v.txt export-subst\n")
+    r = run("export-and-compare", repo, tree, inst, shims=shims)
+    assert r.returncode == 0, r.stderr  # the literal bytes of the signed blob equal the installed literal bytes
+
+
+def test_r2_a_submodule_entry_in_the_tree_refuses(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},mod")
+    _git(repo, "commit", "-q", "-m", "gitlink")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    inst = _installed_copy(repo, tmp_path / "inst")
+    r = run("export-and-compare", repo, tree, inst, shims=shims)
+    assert r.returncode != 0 and "submodule" in r.stderr
+
+
+def test_r2_the_helper_source_never_calls_git_archive():
+    code = "\n".join(l for l in HELPER.read_text().splitlines() if not l.lstrip().startswith("#"))
+    assert '"archive"' not in code and "'archive'" not in code
+
+
+# ---- R6: a stray .pyc outside __pycache__ is importable code and is counted
+
+
+def test_r6_a_stray_pyc_at_the_root_changes_the_digest(tmp_path):
+    a = make_tree(tmp_path / "a", BASE)
+    b = make_tree(tmp_path / "b", {**BASE, "x.pyc": b"\x00"})
+    assert digest_of(a) != digest_of(b)
+
+
+def test_r6_a_stray_pyc_on_the_installed_side_refuses_the_comparison(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    inst = _installed_copy(repo, tmp_path / "inst")
+    (inst / "x.pyc").write_bytes(b"\x00")
+    assert run("export-and-compare", repo, tree, inst, shims=shims).returncode != 0
+
+
+def test_r6_pyc_inside_pycache_stays_excluded_at_any_depth(tmp_path):
+    a = make_tree(tmp_path / "a", BASE)
+    b = make_tree(tmp_path / "b", {**BASE, "p/q/__pycache__/m.cpython-312.pyc": b"\x00", "__pycache__/n.pyc": b"\x01"})
+    assert digest_of(a) == digest_of(b)
+
+
+# ---- R7: GIT_* variables in the environment cannot redirect what is verified
+
+
+def test_r7_a_hostile_git_dir_does_not_change_what_is_verified(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG)
+    decoy = make_repo(tmp_path / "decoy", {"z.txt": "decoy\n"})
+    sign_tag(decoy, shims, GREEN_TAG)
+    want = _git(repo, "rev-parse", f"refs/tags/{GREEN_TAG}")
+    assert want != _git(decoy, "rev-parse", f"refs/tags/{GREEN_TAG}")
+    hostile = {
+        "GIT_DIR": str(decoy / ".git"),
+        "GIT_WORK_TREE": str(decoy),
+        "GIT_OBJECT_DIRECTORY": str(decoy / ".git" / "objects"),
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(decoy / ".git" / "objects"),
+        "GIT_EXEC_PATH": str(tmp_path / "no-exec-path"),
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.hooksPath",
+        "GIT_CONFIG_VALUE_0": str(tmp_path),
+    }
+    r = _verify(repo, shims, GREEN_TAG, env=hostile)
+    assert r.returncode == 0, r.stderr
+    assert tag_line(r)["tag"] == want
+
+
+def test_r7_a_hostile_object_directory_does_not_hide_the_tag(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG)
+    empty = tmp_path / "empty-objects"
+    empty.mkdir()
+    r = _verify(repo, shims, GREEN_TAG, env={"GIT_OBJECT_DIRECTORY": str(empty)})
+    assert r.returncode == 0, r.stderr
+
+
+def test_r7_export_is_not_redirected_either(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    inst = _installed_copy(repo, tmp_path / "inst")
+    decoy = make_repo(tmp_path / "decoy", {"z.txt": "decoy\n"})
+    r = run("export-and-compare", repo, tree, inst, shims=shims, env={"GIT_DIR": str(decoy / ".git")})
+    assert r.returncode == 0, r.stderr
+
+
+# ---- R8: the README states the real reconnect rule
+
+
+def test_r8_the_readme_does_not_claim_reconnect_is_refused_in_every_case():
+    readme = (MOD / "README.md").read_text(encoding="utf-8")
+    assert "refused in every case here too" not in readme
+    assert "stop row" in readme and "nothing in this PR writes one" in readme

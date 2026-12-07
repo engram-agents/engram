@@ -26,8 +26,11 @@ export type CommandBehaviour = 'ok' | 'throw' | 'hang' | { text: string } | { de
 export type RigOptions = {
   /** env the mod sees; default ENGRAM_HOME=/eh */
   env?: Record<string, string>
-  /** what the helper answers; default: exit 1, refused (the shipped state) */
-  gate?: Gate
+  /**
+   * what the helper answers; default: exit 1, refused (the shipped state). An array is one answer per
+   * helper call, in order, the last repeating: the first call is the request-time check, the second the run-time one.
+   */
+  gate?: Gate | Gate[]
   /** what `command.run` does beneath the mod */
   command?: CommandBehaviour
   /** `fs.write` throws for any path whose basename includes one of these (or every write when 'all'); the returned `ctl` can change it mid-test */
@@ -75,7 +78,8 @@ export function rig(on: On, options: RigOptions = {}) {
     engineToolCalls: 0,
   }
   const ctl: { failWrites: 'all' | string[] | undefined } = { failWrites: options.failWrites }
-  const gate: Gate = options.gate ?? { exitCode: 1, stderr: 'selfreload_check: refused: no pinned key fingerprint is set' }
+  const gateAnswers: Gate[] = [options.gate ?? { exitCode: 1, stderr: 'selfreload_check: refused: no pinned key fingerprint is set' }].flat()
+  let gateCalls = 0
 
   on('session.start', async (_$, e) => ({ cwd: e.cwd }))
   on('turn.complete', async (_$, e) => ({ text: e.answer }))
@@ -107,6 +111,8 @@ export function rig(on: On, options: RigOptions = {}) {
     seen.touched.process += 1
     seen.processCalls.push([...e.argv])
     seen.events.push(`process:${e.argv.join(' ')}`)
+    const gate = gateAnswers[Math.min(gateCalls, gateAnswers.length - 1)]!
+    gateCalls += 1
     if (gate === 'throw') throw new Error('python3 not found')
     return {
       value: {
@@ -172,8 +178,20 @@ export function seedRow(seen: Seen, name: string, row: Record<string, unknown>) 
   seen.writes.set(`${ROWS}/${name}.json`, JSON.stringify(row) + '\n')
 }
 
-/** A helper answer that passes the content check, with a ref and digest pair. */
-export const PASS: Gate = { exitCode: 0, stdout: 'ref=aaaa1111\ndigest=bbbb2222\n' }
+/** A tag object id (40 hex) and a tree digest (64 hex): the only shapes the mod accepts for `ref` and `digest`. */
+export const REF = 'a'.repeat(40)
+export const DIGEST = 'b'.repeat(64)
+/** The digest the helper reads out of the verified tag annotation (the mod's own `digest` is a different field). */
+export const ANNOTATION_DIGEST = 'c'.repeat(64)
+/** A helper answer that passes the content check in the GREEN state: ref, digest, annotation digest, state. */
+export const PASS_GREEN: Gate = { exitCode: 0, stdout: `ref=${REF}\ndigest=${DIGEST}\nannotation_digest=${ANNOTATION_DIGEST}\nstate=green\n` }
+/** The same in the TAGGED state: the helper also names the tester. */
+export const PASS_TAGGED: Gate = {
+  exitCode: 0,
+  stdout: `ref=${REF}\ndigest=${DIGEST}\nannotation_digest=${ANNOTATION_DIGEST}\nstate=tagged\ntester=sol\n`,
+}
+/** The default passing answer. */
+export const PASS: Gate = PASS_GREEN
 
 export const callStep = ($: any, step: unknown, extra: Record<string, unknown> = {}) =>
   $.tool.call({ tool: TOOL, step, ...extra } as never) as Promise<{ result?: string; deny?: string }>
