@@ -1,0 +1,5 @@
+ref=0123456789abcdef0123456789abcdef01234567
+digest=0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f
+annotation_digest=0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f
+state=tagged
+tester=sol

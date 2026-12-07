@@ -117,8 +117,8 @@ type Deny = { deny: string }
 const RESERVED = new Set(['tool', 'tool_use_id', 'agentId', 'requestMeta'])
 const isStep = (x: unknown): x is StepName => typeof x === 'string' && (STEP_NAMES as readonly string[]).includes(x)
 const isCommandStep = (x: StepName): x is CommandStep => x !== 'status'
-/** A tag object id: exactly 40 hex (the helper prints no other shape). */
-const REF_HEX = /^[0-9a-f]{40}$/
+/** A tag object id: exactly 40 hex (SHA-1 repository) or exactly 64 (SHA-256). */
+const REF_HEX = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 
 /** One short printable line: the helper's words reach the model only after this. */
 const oneLine = (text: string): string => text.replace(/[^\x20-\x7e]+/g, ' ').trim().slice(0, REASON_MAX)

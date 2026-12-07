@@ -3,6 +3,7 @@
 //   C17 reconnect needs the mod's own record of a gated memory-server stop, fail closed
 import { expect, test } from 'claude-code/testing'
 import { continuationText } from './selfreload.ts'
+import { GATE_GREEN, GATE_TAGGED, REFUSAL_TAGGED_NOT_GREEN } from './fixture.ts'
 import { ANNOTATION_DIGEST, COMPLETE, DIGEST, EH, PASS, PASS_GREEN, PASS_TAGGED, REF, ROWS, SESSION, START, callStep, resultText, rig, rows, seedRow } from './kit.ts'
 
 const ON = { options: { enabled: true } }
@@ -455,7 +456,8 @@ const STRICT: [string, string[]][] = [
   ['a 7-character ref', ['ref=aaaaaaa', `digest=${DIGEST}`]],
   ['a 39-character ref', [`ref=${'a'.repeat(39)}`, `digest=${DIGEST}`]],
   ['a 41-character ref', [`ref=${'a'.repeat(41)}`, `digest=${DIGEST}`]],
-  ['a 64-character ref', [`ref=${'a'.repeat(64)}`, `digest=${DIGEST}`]],
+  ['a 63-character ref', [`ref=${'a'.repeat(63)}`, `digest=${DIGEST}`]],
+  ['a 65-character ref', [`ref=${'a'.repeat(65)}`, `digest=${DIGEST}`]],
 ]
 for (const [label, head] of STRICT) {
   test(`R4 ${label} is refused`, ON, async ($, on) => {
@@ -499,6 +501,89 @@ test('R5 a call whose gate refuses gives the slot back', ON, async ($, on) => {
   expect((await callStep($, 'update')).deny).toBeUndefined() // the slot was released by the refusal
   await $.turn.complete(COMPLETE)
   expect(seen.commandCalls.length).toBe(1)
+})
+
+for (const length of [40, 64]) {
+  test(`R4 a ${length}-character ref (a SHA-1 or a SHA-256 object id) is accepted`, ON, async ($, on) => {
+    const ref = 'a'.repeat(length)
+    const { seen } = rig(on, { gate: stdoutOf([`ref=${ref}`, `digest=${DIGEST}`, `annotation_digest=${ANNOTATION_DIGEST}`, 'state=green']) })
+    await $.session.start(START)
+    expect((await callStep($, 'update')).deny).toBeUndefined()
+    await $.turn.complete(COMPLETE)
+    expect(rows(seen).at(-1)!.ref).toBe(ref)
+  })
+}
+
+// ---------------------------------------------------------------- V: the helper's vocabulary, from the shared fixtures
+// hooks/fixture.ts holds the bytes of ../fixtures/*.txt; tests/test_selfreload_check_4327.py pins the helper's
+// own output to the same files. Change the helper's format or this parser alone and one side turns red.
+
+const SAMPLE_REF = '0123456789abcdef0123456789abcdef01234567'
+const SAMPLE_DIGEST = '0f'.repeat(32)
+
+test('V the mod parses the helper fixture for the TAGGED state into exactly these row fields', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: { exitCode: 0, stdout: GATE_TAGGED } })
+  await $.session.start(START)
+  expect((await callStep($, 'update')).deny).toBeUndefined()
+  await $.turn.complete(COMPLETE)
+  const row = rows(seen).at(-1)!
+  expect([row.ref, row.digest, row.annotation_digest, row.state, row.tester]).toEqual([SAMPLE_REF, SAMPLE_DIGEST, SAMPLE_DIGEST, TAGGED_LABEL, 'sol'])
+})
+
+test('V the mod parses the helper fixture for the GREEN state into exactly these row fields', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: { exitCode: 0, stdout: GATE_GREEN } })
+  await $.session.start(START)
+  expect((await callStep($, 'reload')).deny).toBeUndefined()
+  await $.turn.complete(COMPLETE)
+  const row = rows(seen).at(-1)!
+  expect([row.ref, row.digest, row.annotation_digest, row.state, row.tester]).toEqual([SAMPLE_REF, SAMPLE_DIGEST, SAMPLE_DIGEST, 'green', null])
+})
+
+// ---------------------------------------------------------------- L: the refusal literal, whole
+
+const FULL_REASON = 'refused: selfreload_check: refused: tagged, not green: this release is only taken by the seat its tag annotation names as tester'
+
+test('L the record row for a base tag on a seat that is not the tester carries this exact reason, and the model is denied with this exact text', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: { exitCode: 1, stderr: REFUSAL_TAGGED_NOT_GREEN } })
+  await $.session.start(START)
+  const r = await callStep($, 'update')
+  expect(r.deny).toBe(`selfreload_step: ${FULL_REASON}`)
+  await $.turn.complete(COMPLETE)
+  expect(rows(seen)[0]!.reason).toBe(FULL_REASON)
+})
+
+// ---------------------------------------------------------------- K: the record's exact keys
+
+test('K a refused base-tag row has exactly these keys', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: { exitCode: 1, stderr: REFUSAL_TAGGED_NOT_GREEN } })
+  await $.session.start(START)
+  await callStep($, 'update')
+  const row = rows(seen)[0]!
+  expect(Object.keys(row)).toEqual(['t', 'session_id', 'trigger', 'step', 'command', 'args', 'literal', 'ref', 'digest', 'annotation_digest', 'state', 'tester', 'outcome', 'reason'])
+  expect(row.step).toBe('update')
+  expect(row.outcome).toBe('refused')
+})
+
+test('K a green row has exactly these keys, and the file is <home>/selfreload/rows/<t>-<seq>-<step>.json', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: { exitCode: 0, stdout: GATE_GREEN } })
+  await $.session.start(START)
+  await callStep($, 'update')
+  await $.turn.complete(COMPLETE)
+  const row = rows(seen).at(-1)!
+  expect(Object.keys(row)).toEqual(['t', 'session_id', 'trigger', 'step', 'command', 'args', 'literal', 'ref', 'digest', 'annotation_digest', 'state', 'tester', 'outcome'])
+  const path = [...seen.writes.keys()].find(p => p.startsWith(`${ROWS}/`))!
+  expect(path).toMatch(new RegExp(`^${EH}/selfreload/rows/\\d{14}-\\d{5}-update\\.json$`))
+})
+
+test('K status shows the digest pair, the state and the tester for a tagged step (the whole answer)', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: { exitCode: 0, stdout: GATE_TAGGED } })
+  await $.session.start(START)
+  await callStep($, 'update')
+  await $.turn.complete(COMPLETE)
+  void seen
+  expect(resultText(await callStep($, 'status'))).toBe(
+    `{"enabled":true,"lost_rows":0,"last":[{"step":"update","outcome":"ok","ref":"${SAMPLE_REF}","digest":"${SAMPLE_DIGEST}","annotation_digest":"${SAMPLE_DIGEST}","state":"tagged (tester-only)","tester":"sol"}]}`,
+  )
 })
 
 test('R5 parallel reconnect calls: one slot too', ON, async ($, on) => {

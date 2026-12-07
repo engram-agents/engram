@@ -20,7 +20,9 @@ digest <root> [--lines]
     relative to <root>, '/'-separated, sorted bytewise. Lines are joined with LF and
     there is ONE trailing LF after the last line (so the empty tree digests the empty
     byte string). The digest is the sha256 of those joined bytes, in hex.
-    Excluded: any `.git/`, `__pycache__/` or `.pytest_cache/` directory (so a `.pyc`
+    Excluded: any directory named `types` whose parent is named `.claude-plugin` (the engine writes it when
+    it loads a mod; it follows the Claude Code version, not the release; nothing else under `.claude-plugin/`
+    is excluded). Also any `.git/`, `__pycache__/` or `.pytest_cache/` directory (so a `.pyc`
     inside `__pycache__/` is out). A `.pyc` anywhere else is COUNTED: Python can import
     a sourceless `.pyc`, so a stray one is code. (An unchecked-hash `.pyc` inside
     `__pycache__/` is therefore outside the binding; the README says so.) Refused (exit 1, reason on stderr, no digest printed): a missing or
@@ -46,7 +48,7 @@ verify-tag <repo> <tagname> <fingerprint> [--seat-home <dir>]
     The annotation is parsed ONLY AFTER the signature verifies, and only the signed part
     of the message (nothing from the signature block on). Key lines, exactly
     `key: value`, one per line: `tester: <seat name>` (tagged tags), `commit: <40 hex>`,
-    `tree: <40 hex>`, `digest: <64 hex>`. A duplicate key refuses; a line that begins with
+    `tree: <40 or 64 hex>`, `digest: <64 hex>`. A duplicate key refuses; a line that begins with
     a known key and is not exactly `key: value` with a valid value refuses; a required key
     that is missing refuses; `commit` and `tree` must be the ones the tag points at. An
     UNKNOWN key is ignored (never trusted, never printed): the green annotation also names
@@ -58,8 +60,15 @@ verify-tag <repo> <tagname> <fingerprint> [--seat-home <dir>]
     relative path, an unreadable file, an empty value or a non-string: the seat is NOT the
     tester. The match is exact, case-sensitive, never a substring. Green needs no identity.
 
+diff <rootA> <rootB>
+    The same comparison between two directories (tree_rows on each). Prints one line per path that is
+    missing on a side or whose `<sha256> <mode>` differs (`<path>: a=<sha256> <mode> b=absent`), sorted
+    bytewise, unbounded; paths and hashes only, never content. Exit 0 and no output when equal, exit 1
+    and a reason on stderr when different. Refuses on the inputs `digest` refuses.
+
 export-and-compare <repo> <tree-id> <installed-root>
-    Export THAT tree id (by id, never by name) into a fresh temp dir, digest both
+    When the digests differ the refusal names the differing paths the same way (`tag=` is the exported
+    tree, `installed=` the installed one), at most 20, then `and N more`. Export THAT tree id (by id, never by name) into a fresh temp dir, digest both
     sides with the same exclusions, print `exported=<digest>` and `installed=<digest>`,
     and exit 0 only when they are equal.
 
@@ -93,8 +102,9 @@ GREEN_TAG_NAME = re.compile(r"deploy/[0-9]{4}-[0-9]{2}-[0-9]{2}-green")
 # The annotation's key lines: a known key, then exactly `: ` and a value of this shape.
 ANNOTATION_VALUE = {
     "tester": re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}"),
-    "commit": re.compile(r"[0-9a-f]{40}"),
-    "tree": re.compile(r"[0-9a-f]{40}"),
+    # 40 hex (SHA-1 repository) or 64 hex (SHA-256); the value must still equal what the tag points at
+    "commit": re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}"),
+    "tree": re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}"),
     "digest": re.compile(r"[0-9a-f]{64}"),
 }
 KNOWN_KEY_LINE = re.compile(r"(tester|commit|tree|digest):")
@@ -130,6 +140,9 @@ def _walk(root_b: bytes, rel_b: bytes, rows: list[tuple[bytes, str, int]]) -> No
         is_dir = stat.S_ISDIR(st.st_mode)
         if is_dir and name in EXCLUDED_DIRS:
             continue
+        # Written by the engine itself when it loads a mod; its content follows the Claude Code version.
+        if is_dir and name == b"types" and rel_b.rsplit(b"/", 1)[-1] == b".claude-plugin":
+            continue
         if b"\n" in name or b"\r" in name:
             raise Refused(f"a path with LF or CR in it is refused: {shown!r}")
         if is_dir:
@@ -161,6 +174,36 @@ def tree_rows(root: str | bytes) -> list[bytes]:
     _walk(root_b, b"", rows)
     rows.sort(key=lambda r: r[0])
     return [f"{sha} {mode:o} ".encode() + rel for rel, sha, mode in rows]
+
+
+def _row_parts(line: bytes) -> tuple[bytes, str]:
+    """A digest row `<sha256> <octal mode> <path>` -> (path, '<sha256> <mode>')."""
+    sha, mode, path = line.split(b" ", 2)
+    return path, f"{sha.decode()} {mode.decode()}"
+
+
+def diff_entries(rows_a: list[bytes], rows_b: list[bytes], label_a: str, label_b: str) -> list[str]:
+    """One line per path that is missing on a side or whose `<sha256> <mode>` differs, sorted bytewise.
+
+    Paths, hashes and modes only: never a file's content."""
+    a = dict(_row_parts(r) for r in rows_a)
+    b = dict(_row_parts(r) for r in rows_b)
+    out = []
+    for path in sorted(set(a) | set(b)):
+        if a.get(path) != b.get(path):
+            out.append(f"{os.fsdecode(path)}: {label_a}={a.get(path, 'absent')} {label_b}={b.get(path, 'absent')}")
+    return out
+
+
+DIFF_SHOWN = 20
+
+
+def bounded_entries(entries: list[str]) -> str:
+    """At most DIFF_SHOWN entries, indented, then `and N more`."""
+    lines = ["  " + e for e in entries[:DIFF_SHOWN]]
+    if len(entries) > DIFF_SHOWN:
+        lines.append(f"  and {len(entries) - DIFF_SHOWN} more")
+    return "\n".join(lines)
 
 
 def rows_digest(lines: list[bytes]) -> str:
@@ -203,6 +246,16 @@ def _git_text(repo: str, *args: str) -> str:
 def _need_repo(repo: str) -> None:
     if not os.path.isdir(repo):
         raise Refused("repo is missing or not a directory")
+    # `git -C <dir>` walks UP to a parent repository when <dir> is not itself one. The repository git
+    # found must keep its git dir inside <repo>, or a plain subdirectory would be read as the parent.
+    gitdir = _git_text(repo, "rev-parse", "--absolute-git-dir")
+    real_repo, real_git = os.path.realpath(repo), os.path.realpath(gitdir)
+    try:
+        inside = os.path.commonpath([real_repo, real_git]) == real_repo
+    except ValueError:
+        inside = False
+    if not inside:
+        raise Refused("the git dir of the repository found from <repo> is not inside <repo>: refused")
 
 
 def seat_identity(seat_home: str | None) -> str:
@@ -344,6 +397,17 @@ def verify_tag(repo: str, name: str, fingerprint: str, seat_home: str | None = N
     return Release(tag_id, tree_id, commit_id, state, tester, fields["digest"])
 
 
+def format_gate_success(rel: Release, installed_digest: str) -> str:
+    """The ONE place the gate's exit-0 stdout is written (`gate` will print this once it is wired; nothing calls
+    it yet, and the gate stays inert). `digest` is what this seat's installed tree digested to; `annotation_digest`
+    is what the signed tag annotation carries. The mod parses exactly these keys (fixtures/gate-success-*.txt
+    pin the bytes on both sides)."""
+    lines = [f"ref={rel.tag}", f"digest={installed_digest}", f"annotation_digest={rel.annotation_digest}", f"state={rel.state}"]
+    if rel.tester is not None:
+        lines.append(f"tester={rel.tester}")
+    return "".join(line + "\n" for line in lines)
+
+
 def export_tree(repo: str, tree_id: str, dest: str) -> None:
     """Export the tree object `tree_id` into `dest` (a fresh directory). By id only.
 
@@ -392,15 +456,16 @@ def export_tree(repo: str, tree_id: str, dest: str) -> None:
         raise Refused(f"export failed: {err}") from err
 
 
-def export_and_compare(repo: str, tree_id: str, installed: str) -> tuple[str, str]:
-    installed_digest = tree_digest(installed)
+def export_and_compare(repo: str, tree_id: str, installed: str) -> tuple[str, str, list[str]]:
+    """-> (exported digest, installed digest, the differing paths; empty when equal)."""
+    installed_rows = tree_rows(installed)
     tmp = tempfile.mkdtemp(prefix="selfreload-export-")
     try:
         export_tree(repo, tree_id, tmp)
-        exported_digest = tree_digest(tmp)
+        exported_rows = tree_rows(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    return exported_digest, installed_digest
+    return rows_digest(exported_rows), rows_digest(installed_rows), diff_entries(exported_rows, installed_rows, "tag", "installed")
 
 
 # --------------------------------------------------------------------------- CLI
@@ -409,7 +474,7 @@ def export_and_compare(repo: str, tree_id: str, installed: str) -> tuple[str, st
 def _usage() -> Refused:
     return Refused(
         "usage: selfreload_check.py digest <root> [--lines] | verify-tag <repo> <tag> <fingerprint> [--seat-home <dir>] | "
-        "export-and-compare <repo> <tree-id> <installed-root> | gate <update|reload>"
+        "export-and-compare <repo> <tree-id> <installed-root> | diff <rootA> <rootB> | gate <update|reload>"
     )
 
 
@@ -446,11 +511,20 @@ def main(argv: list[str]) -> int:
         elif cmd == "export-and-compare":
             if len(args) != 3:
                 raise _usage()
-            exported, installed = export_and_compare(args[0], args[1], args[2])
+            exported, installed, differing = export_and_compare(args[0], args[1], args[2])
             print(f"exported={exported}")
             print(f"installed={installed}")
             if exported != installed:
-                raise Refused("the installed tree differs from the tagged tree")
+                raise Refused("the installed tree differs from the tagged tree\n" + bounded_entries(differing))
+        elif cmd == "diff":
+            if len(args) != 2:
+                raise _usage()
+            rows_a, rows_b = tree_rows(args[0]), tree_rows(args[1])
+            entries = diff_entries(rows_a, rows_b, "a", "b")
+            for entry in entries:
+                print(entry)
+            if entries:
+                raise Refused(f"the two trees differ in {len(entries)} path(s)")
         elif cmd == "gate":
             if len(args) != 1 or args[0] not in ("update", "reload"):
                 raise _usage()

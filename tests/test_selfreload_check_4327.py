@@ -1473,6 +1473,11 @@ def test_r2_export_ignore_in_repo_attributes_does_not_hide_a_missing_file(tmp_pa
 
 
 def test_r2_export_subst_in_repo_attributes_does_not_rewrite_the_exported_bytes(tmp_path, shims):
+    """WHAT THIS PROVES: with `export-subst` in .git/info/attributes the export still holds the blob's literal bytes
+    (`$Format:%H$` stays), so an installed copy holding those bytes compares equal.
+    WHAT IT DOES NOT PROVE: that the implementation is not `git archive`. Measured in round 2: `git archive` given a TREE
+    id never substitutes (there is no commit to expand), so a git-archive mutant passes this cell. The cells that go red
+    under that mutant are the export-ignore ones (test_r2_export_ignore_... and test_b2_...)."""
     repo = make_repo(tmp_path / "r", {**BASE, "v.txt": "$Format:%H$\n"})
     tree = _git(repo, "rev-parse", "HEAD^{tree}")
     inst = _installed_copy(repo, tmp_path / "inst")
@@ -1569,3 +1574,481 @@ def test_r8_the_readme_does_not_claim_reconnect_is_refused_in_every_case():
     readme = (MOD / "README.md").read_text(encoding="utf-8")
     assert "refused in every case here too" not in readme
     assert "stop row" in readme and "nothing in this PR writes one" in readme
+
+
+# ------------------------------------------------------------------ round 3: the security read's folds
+# (issue #4327 comment 7490361455, read of head 6410827c)
+
+
+FIXTURES = MOD / "fixtures"
+TS_FIXTURE = HOOKS / "fixture.ts"
+
+
+def _helper_namespace() -> dict:
+    """The helper's own source, executed into a throwaway namespace (no .pyc is written next to it)."""
+    ns: dict = {"__name__": "selfreload_check_under_test", "__file__": str(HELPER)}
+    exec(compile(HELPER.read_text(encoding="utf-8"), str(HELPER), "exec"), ns)
+    return ns
+
+
+# ---- B1: the signed object's own name, compared exactly
+
+
+@pytest.mark.parametrize("asked", ["Deploy/2026-12-01", "DEPLOY/2026-12-01", "deploy/2026-12-01-GREEN"])
+def test_b1_a_requested_name_differing_only_in_case_refuses(tmp_path, shims, asked):
+    """Covered before by test_g1_only_the_two_exact_names_are_accepted (the -Green / -GREEN spellings); named here for the read."""
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG)
+    _refused(_verify(repo, shims, asked))
+    assert _verify(repo, shims, BASE_TAG).returncode == 0, "the exactly matching name still passes"
+
+
+def test_b1_a_refs_tags_prefixed_name_refuses_and_the_plain_name_passes(tmp_path, shims):
+    """Covered before by test_tag_bad_name_refuses[refs/tags/deploy/2026-12-01]; named here for the read."""
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG)
+    r = _verify(repo, shims, f"refs/tags/{BASE_TAG}")
+    _refused(r)
+    assert _verify(repo, shims, BASE_TAG).returncode == 0
+
+
+@pytest.mark.parametrize("own", ["Deploy/2026-12-01", "deploy/2026-12-02", "deploy/2026-12-01x"])
+def test_b1_the_signed_objects_own_name_must_equal_the_requested_name_exactly(tmp_path, shims, own):
+    """The ref name is right and passes the name rule; the SIGNED header says something else, by case, a date, or a suffix (git itself refuses to write a tag header with a trailing space)."""
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG)
+    rewrite_tag(repo, BASE_TAG, lambda raw: raw.replace(f"tag {BASE_TAG}\n", f"tag {own}\n", 1))
+    assert f"tag {own}\n" in _git(repo, "cat-file", "tag", f"refs/tags/{BASE_TAG}") + "\n"
+    r = _verify(repo, shims, BASE_TAG)
+    _refused(r)
+    assert "named" in r.stderr
+
+
+# ---- B2: the signed tree's own .gitattributes cannot change the export
+
+
+def _repo_with_tree_attributes(path: Path, attributes: str) -> Path:
+    return make_repo(path, {**BASE, ".gitattributes": attributes, "v.txt": "$Format:%H$\n"})
+
+
+def test_b2_a_gitattributes_inside_the_signed_tree_that_rewrites_files_does_not_change_the_export(tmp_path, shims):
+    """export-ignore on b.py, export-subst on v.txt and an eol rule on markdown, all in the signed tree: the blobs' bytes are the truth."""
+    repo = _repo_with_tree_attributes(tmp_path / "r", "b.py export-ignore\nv.txt export-subst\n*.md text eol=crlf\n")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    inst = _installed_copy(repo, tmp_path / "inst")  # holds exactly the blobs' bytes
+    r = run("export-and-compare", repo, tree, inst, shims=shims)
+    assert r.returncode == 0, r.stderr
+    got = tag_line(r)
+    assert got["exported"] == got["installed"]
+
+
+def test_b2_a_gitattributes_inside_the_signed_tree_cannot_hide_a_missing_file(tmp_path, shims):
+    """Only export-ignore here (an eol rule would make the two sides differ for another reason and hide a git-archive mutant)."""
+    repo = _repo_with_tree_attributes(tmp_path / "r", "b.py export-ignore\n")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    inst = _installed_copy(repo, tmp_path / "inst")
+    (inst / "sub" / "b.py").unlink()
+    r = run("export-and-compare", repo, tree, inst, shims=shims)
+    assert r.returncode != 0
+    assert tag_line(r)["exported"] != tag_line(r)["installed"]
+
+
+def test_b2_a_symlink_entry_in_the_tree_refuses_with_its_own_reason(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    (repo / "ln").symlink_to("a.txt")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "link")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    inst = _installed_copy(repo, tmp_path / "inst")
+    (inst / "ln").unlink()
+    r = run("export-and-compare", repo, tree, inst, shims=shims)
+    assert r.returncode != 0 and "symlink" in r.stderr and "submodule" not in r.stderr
+
+
+# ---- mode bits: setuid, setgid and sticky are part of the digest line
+
+
+def test_digest_lines_keep_the_setuid_setgid_and_sticky_bits(tmp_path):
+    root = make_tree(tmp_path / "t", {"u": "1", "g": "2", "s": "3", "p": "4"})
+    wanted = {"u": 0o4755, "g": 0o2755, "s": 0o1755, "p": 0o755}
+    for name, mode in wanted.items():
+        (root / name).chmod(mode)
+        if (root / name).stat().st_mode & 0o7777 != mode:
+            pytest.skip("this filesystem or user cannot hold that special mode bit")
+    out = run("digest", root, "--lines")
+    assert out.returncode == 0, out.stderr
+    modes = {r.split(" ", 2)[2]: r.split(" ", 2)[1] for r in out.stdout.strip().splitlines()[:-1]}
+    assert modes == {"u": "4755", "g": "2755", "s": "1755", "p": "755"}
+
+
+def test_each_special_bit_changes_the_digest(tmp_path):
+    plain = make_tree(tmp_path / "a", {"f": "x"})
+    plain.joinpath("f").chmod(0o755)
+    base = digest_of(plain)
+    for bit in (0o4000, 0o2000, 0o1000):
+        other = make_tree(tmp_path / f"b{bit:o}", {"f": "x"})
+        other.joinpath("f").chmod(0o755 | bit)
+        if other.joinpath("f").stat().st_mode & 0o7777 != 0o755 | bit:
+            pytest.skip("this filesystem or user cannot hold that special mode bit")
+        assert digest_of(other) != base, oct(bit)
+
+
+# ---- the git dir must be inside <repo>
+
+
+def test_a_repo_that_is_a_subdirectory_of_another_repository_refuses(tmp_path, shims):
+    parent = make_repo(tmp_path / "parent")
+    sign_tag(parent, shims, GREEN_TAG)
+    sub = parent / "sub"
+    assert _verify(parent, shims, GREEN_TAG).returncode == 0
+    r = _verify(sub, shims, GREEN_TAG)  # `git -C sub` would find the parent's tags
+    _refused(r)
+    assert "git dir" in r.stderr and r.stdout.strip() == ""
+
+
+def test_export_from_a_subdirectory_of_another_repository_refuses(tmp_path, shims):
+    parent = make_repo(tmp_path / "parent")
+    tree = _git(parent, "rev-parse", "HEAD^{tree}")
+    inst = _installed_copy(parent, tmp_path / "inst")
+    r = run("export-and-compare", parent / "sub", tree, inst, shims=shims)
+    assert r.returncode != 0 and "git dir" in r.stderr
+
+
+def test_a_plain_repo_still_passes_the_git_dir_check_and_the_scrub_stays(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG)
+    r = _verify(repo, shims, GREEN_TAG, env={"GIT_DIR": str(tmp_path / "nowhere")})
+    assert r.returncode == 0, r.stderr
+    text = HELPER.read_text()
+    assert "GIT_CONFIG_GLOBAL" in text and 'startswith("GIT_")' in text
+
+
+# ---- hex rules: ref 40 or 64, annotation commit/tree 40 or 64, digests exactly 64
+
+
+@pytest.mark.parametrize("key", ["commit", "tree"])
+@pytest.mark.parametrize("bad", ["a" * 39, "a" * 41, "a" * 63, "a" * 65])
+def test_hex_commit_and_tree_of_the_wrong_length_refuse(tmp_path, shims, key, bad):
+    repo = make_repo(tmp_path / "r")
+    good = {"commit": _git(repo, "rev-parse", "HEAD"), "tree": _git(repo, "rev-parse", "HEAD^{tree}")}
+    lines = [f"commit: {bad if key == 'commit' else good['commit']}", f"tree: {bad if key == 'tree' else good['tree']}", f"digest: {DIGEST}"]
+    sign_tag(repo, shims, GREEN_TAG, message="deploy\n\n" + "\n".join(lines) + "\n")
+    r = _verify(repo, shims, GREEN_TAG)
+    _refused(r)
+    assert f"malformed {key}" in r.stderr
+
+
+@pytest.mark.parametrize("key", ["commit", "tree"])
+def test_hex_a_64_character_commit_or_tree_that_is_not_the_tags_is_refused_as_a_mismatch(tmp_path, shims, key):
+    repo = make_repo(tmp_path / "r")
+    good = {"commit": _git(repo, "rev-parse", "HEAD"), "tree": _git(repo, "rev-parse", "HEAD^{tree}")}
+    lines = [f"commit: {'e' * 64 if key == 'commit' else good['commit']}", f"tree: {'e' * 64 if key == 'tree' else good['tree']}", f"digest: {DIGEST}"]
+    sign_tag(repo, shims, GREEN_TAG, message="deploy\n\n" + "\n".join(lines) + "\n")
+    r = _verify(repo, shims, GREEN_TAG)
+    _refused(r)
+    assert "malformed" not in r.stderr and key in r.stderr and "points at" in r.stderr
+
+
+def test_hex_a_sha256_repository_verifies_with_64_character_ids(tmp_path, shims):
+    repo = tmp_path / "r256"
+    repo.mkdir()
+    probe = subprocess.run(["git", "-C", str(repo), "init", "-q", "--object-format=sha256", "-b", "main"], capture_output=True, env=_env())
+    if probe.returncode != 0:
+        pytest.skip("this git cannot make a sha256 repository")
+    _git(repo, "config", "user.name", "T")
+    _git(repo, "config", "user.email", "t@example.invalid")
+    _git(repo, "config", "commit.gpgsign", "false")
+    make_tree(repo, BASE)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "c1")
+    sign_tag(repo, shims, GREEN_TAG)
+    r = _verify(repo, shims, GREEN_TAG)
+    assert r.returncode == 0, r.stderr
+    got = tag_line(r)
+    assert all(len(got[k]) == 64 for k in ("tag", "tree", "commit"))
+
+
+# ---- one vocabulary: the helper's success output, the fixtures, the mod's parser
+
+SAMPLE_REL = {
+    "tag": "0123456789abcdef0123456789abcdef01234567",
+    "tree": "89abcdef0123456789abcdef0123456789abcdef",
+    "commit": "fedcba9876543210fedcba9876543210fedcba98",
+    "annotation_digest": "0f" * 32,
+}
+SAMPLE_INSTALLED_DIGEST = "0f" * 32
+
+
+def _sample_output(state: str) -> str:
+    ns = _helper_namespace()
+    rel = ns["Release"](SAMPLE_REL["tag"], SAMPLE_REL["tree"], SAMPLE_REL["commit"], state, "sol" if state == "tagged" else None, SAMPLE_REL["annotation_digest"])
+    return ns["format_gate_success"](rel, SAMPLE_INSTALLED_DIGEST)
+
+
+@pytest.mark.parametrize("state, fixture", [("tagged", "gate-success-tagged.txt"), ("green", "gate-success-green.txt")])
+def test_the_gate_success_output_equals_its_fixture_byte_for_byte(state, fixture):
+    assert _sample_output(state).encode() == (FIXTURES / fixture).read_bytes()
+
+
+def test_the_gate_success_output_has_the_keys_the_mod_reads_and_no_others():
+    keys = lambda text: [l.split("=", 1)[0] for l in text.splitlines()]
+    assert keys(_sample_output("tagged")) == ["ref", "digest", "annotation_digest", "state", "tester"]
+    assert keys(_sample_output("green")) == ["ref", "digest", "annotation_digest", "state"]
+
+
+def _ts_fixture_strings() -> dict[str, bytes]:
+    found = re.findall(r"^export const (\w+) = (\".*\")$", TS_FIXTURE.read_text(encoding="utf-8"), flags=re.MULTILINE)
+    return {name: json.loads(literal).encode() for name, literal in found}
+
+
+def test_the_mods_fixture_module_carries_the_same_bytes_as_the_fixture_files():
+    """The mod's test harness cannot read a repo file, so hooks/fixture.ts embeds the text; this pins it to the files."""
+    got = _ts_fixture_strings()
+    assert got == {
+        "GATE_TAGGED": (FIXTURES / "gate-success-tagged.txt").read_bytes(),
+        "GATE_GREEN": (FIXTURES / "gate-success-green.txt").read_bytes(),
+        "REFUSAL_TAGGED_NOT_GREEN": (FIXTURES / "refusal-tagged-not-green.txt").read_bytes(),
+    }
+
+
+# ---- the refusal literal, whole
+
+REFUSAL_STDERR = "selfreload_check: refused: tagged, not green: this release is only taken by the seat its tag annotation names as tester\n"
+
+
+def test_the_helper_refusal_for_a_base_tag_on_another_seat_is_this_exact_text(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG, message=annotation(repo, tester="borges"))
+    r = _verify(repo, shims, BASE_TAG)
+    assert r.returncode == 1
+    assert r.stdout == ""
+    assert r.stderr == REFUSAL_STDERR
+    assert (FIXTURES / "refusal-tagged-not-green.txt").read_bytes() == REFUSAL_STDERR.encode()
+
+
+# ---- README
+
+
+def test_the_readme_digest_exclusions_and_the_reconnect_sentence_are_the_rulings_words():
+    readme = (MOD / "README.md").read_text(encoding="utf-8")
+    digest_line = next(l for l in readme.splitlines() if l.startswith("- `digest <root>`"))
+    assert "*.pyc" not in digest_line
+    assert "every file under a `__pycache__/` directory is outside the binding" in readme
+    assert "refused unless a stop row for this session exists; nothing in this PR writes one" in readme
+
+
+# ---- item 9: a refusal for a differing tree NAMES the differing paths (paths and hashes only, never content)
+
+SECRET = "SECRET-FILE-CONTENT-DO-NOT-PRINT"
+
+
+def _entry_lines(stderr: str) -> list[str]:
+    return [l for l in stderr.splitlines() if l.startswith("  ") and not l.startswith("  and ")]
+
+
+def _compare(tmp_path, shims, edit):
+    repo = make_repo(tmp_path / "r")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    inst = _installed_copy(repo, tmp_path / "inst")
+    edit(inst)
+    return run("export-and-compare", repo, tree, inst, shims=shims)
+
+
+def test_item9_an_extra_file_is_named_with_the_tag_side_absent(tmp_path, shims):
+    r = _compare(tmp_path, shims, lambda i: (i / "extra.sh").write_text(SECRET))
+    assert r.returncode != 0
+    (entry,) = _entry_lines(r.stderr)
+    sha = hashlib_sha(SECRET)
+    assert entry == f"  extra.sh: tag=absent installed={sha} 644"
+    assert SECRET not in r.stderr and SECRET not in r.stdout
+
+
+def test_item9_a_missing_file_is_named_with_the_installed_side_absent(tmp_path, shims):
+    r = _compare(tmp_path, shims, lambda i: (i / "sub" / "b.py").unlink())
+    (entry,) = _entry_lines(r.stderr)
+    assert entry == f"  sub/b.py: tag={hashlib_sha('print(1)' + chr(10))} 644 installed=absent"
+
+
+def test_item9_a_content_change_shows_both_hashes_and_no_content(tmp_path, shims):
+    r = _compare(tmp_path, shims, lambda i: (i / "a.txt").write_text(SECRET))
+    (entry,) = _entry_lines(r.stderr)
+    assert entry == f"  a.txt: tag={hashlib_sha('alpha' + chr(10))} 644 installed={hashlib_sha(SECRET)} 644"
+    assert SECRET not in r.stderr
+
+
+def test_item9_a_mode_change_shows_both_modes(tmp_path, shims):
+    r = _compare(tmp_path, shims, lambda i: (i / "a.txt").chmod(0o755))
+    (entry,) = _entry_lines(r.stderr)
+    sha = hashlib_sha("alpha" + chr(10))
+    assert entry == f"  a.txt: tag={sha} 644 installed={sha} 755"
+
+
+def test_item9_25_differences_are_cut_at_20_then_and_5_more_sorted_bytewise(tmp_path, shims):
+    def edit(inst):
+        for n in range(25):
+            (inst / f"x{n:02d}.txt").write_text("x")
+
+    r = _compare(tmp_path, shims, edit)
+    entries = _entry_lines(r.stderr)
+    assert len(entries) == 20
+    assert [e.split(":")[0].strip() for e in entries] == [f"x{n:02d}.txt" for n in range(20)]
+    assert r.stderr.rstrip().splitlines()[-1] == "  and 5 more"
+
+
+def test_item9_exactly_20_differences_print_no_and_more_line(tmp_path, shims):
+    def edit(inst):
+        for n in range(20):
+            (inst / f"y{n:02d}.txt").write_text("y")
+
+    r = _compare(tmp_path, shims, edit)
+    assert len(_entry_lines(r.stderr)) == 20 and "more" not in r.stderr
+
+
+def test_item9_equal_trees_exit_zero_with_no_entries(tmp_path, shims):
+    r = _compare(tmp_path, shims, lambda i: None)
+    assert r.returncode == 0 and _entry_lines(r.stderr) == []
+
+
+def test_item9_the_headline_is_still_the_first_stderr_line(tmp_path, shims):
+    r = _compare(tmp_path, shims, lambda i: (i / "extra.sh").write_text("x"))
+    assert r.stderr.splitlines()[0] == "selfreload_check: refused: the installed tree differs from the tagged tree"
+
+
+def hashlib_sha(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _diff(a: Path, b: Path):
+    return run("diff", a, b)
+
+
+def _two(tmp_path):
+    a = make_tree(tmp_path / "a", BASE)
+    b = make_tree(tmp_path / "b", BASE)
+    return a, b
+
+
+def test_item9_diff_of_equal_trees_exits_zero_and_prints_nothing(tmp_path):
+    a, b = _two(tmp_path)
+    r = _diff(a, b)
+    assert r.returncode == 0 and r.stdout == "" and r.stderr == ""
+
+
+def test_item9_diff_extra_missing_content_and_mode_each_exit_one_and_name_the_path(tmp_path):
+    a, b = _two(tmp_path)
+    (b / "extra.sh").write_text(SECRET)
+    (b / "sub" / "b.py").unlink()
+    (b / "a.txt").write_text(SECRET)
+    (b / "sub" / "deeper" / "c.md").chmod(0o755)
+    r = _diff(a, b)
+    assert r.returncode == 1
+    lines = r.stdout.splitlines()
+    assert [l.split(":")[0] for l in lines] == ["a.txt", "extra.sh", "sub/b.py", "sub/deeper/c.md"]
+    assert lines[1] == f"extra.sh: a=absent b={hashlib_sha(SECRET)} 644"
+    assert lines[2] == f"sub/b.py: a={hashlib_sha('print(1)' + chr(10))} 644 b=absent"
+    assert lines[3].endswith(" 644 b=" + lines[3].split("b=")[1]) and " 755" in lines[3].split("b=")[1]
+    assert SECRET not in r.stdout + r.stderr
+    assert r.stderr.strip() and "differ" in r.stderr
+
+
+def test_item9_diff_is_unbounded(tmp_path):
+    a, b = _two(tmp_path)
+    for n in range(25):
+        (b / f"x{n:02d}.txt").write_text("x")
+    r = _diff(a, b)
+    assert r.returncode == 1 and len(r.stdout.splitlines()) == 25 and "more" not in r.stdout
+
+
+def test_item9_diff_refuses_on_the_inputs_digest_refuses(tmp_path):
+    a, b = _two(tmp_path)
+    (b / "link").symlink_to("a.txt")
+    for args in ((a, b), (b, a), (a, tmp_path / "nope"), (tmp_path / "nope", a)):
+        r = _diff(*args)
+        assert r.returncode == 1 and r.stderr.strip() and r.stdout == ""
+    f = tmp_path / "f"
+    f.write_text("x")
+    assert _diff(a, f).returncode == 1
+    assert run("diff", a).returncode == 1 and "usage" in run("diff", a).stderr
+
+
+def test_item9_the_readme_has_one_line_for_diff():
+    readme = (MOD / "README.md").read_text(encoding="utf-8")
+    assert sum(1 for l in readme.splitlines() if l.startswith("- `diff <rootA> <rootB>`")) == 1
+
+
+# ---- item 10: the engine-written `.claude-plugin/types/` is outside the digest, and nothing else is
+
+MOD_FILES = {
+    ".claude-plugin/plugin.json": "{}\n",
+    "hooks/hooks.json": "{}\n",
+    "hooks/register.ts": "export {}\n",
+    "tsconfig.json": "{}\n",
+    ".gitignore": "node_modules/\n",
+}
+ENGINE_TYPES = {".claude-plugin/types/index.d.ts": "declare const x: 1\n", ".claude-plugin/types/claude-code.d.ts": "declare const y: 2\n"}
+
+
+def test_item10_the_engine_written_types_directory_is_not_in_the_digest(tmp_path):
+    without = make_tree(tmp_path / "a", MOD_FILES)
+    with_types = make_tree(tmp_path / "b", {**MOD_FILES, **ENGINE_TYPES})
+    assert digest_of(without) == digest_of(with_types)
+
+
+def test_item10_the_exclusion_holds_at_any_depth_and_for_nested_content(tmp_path):
+    without = make_tree(tmp_path / "a", {**MOD_FILES, "pkgs/m/f.txt": "1"})
+    with_types = make_tree(tmp_path / "b", {**MOD_FILES, "pkgs/m/f.txt": "1", "pkgs/m/.claude-plugin/types/deep/x.d.ts": "1", **ENGINE_TYPES})
+    assert digest_of(without) == digest_of(with_types)
+
+
+def test_item10_tsconfig_and_gitignore_stay_in_the_digest(tmp_path):
+    a = make_tree(tmp_path / "a", MOD_FILES)
+    for name in ("tsconfig.json", ".gitignore"):
+        b = make_tree(tmp_path / f"b-{name}", MOD_FILES)
+        (b / name).write_text("changed\n")
+        assert digest_of(a) != digest_of(b), name
+
+
+def test_item10_the_manifest_beside_the_types_directory_still_counts(tmp_path):
+    a = make_tree(tmp_path / "a", {**MOD_FILES, **ENGINE_TYPES})
+    b = make_tree(tmp_path / "b", {**MOD_FILES, **ENGINE_TYPES})
+    (b / ".claude-plugin" / "plugin.json").write_text('{"x": 1}\n')
+    assert digest_of(a) != digest_of(b)
+
+
+def test_item10_a_types_directory_under_any_other_parent_counts(tmp_path):
+    a = make_tree(tmp_path / "a", MOD_FILES)
+    for rel in ("x/types/a.ts", "types/a.ts", ".claude-plugin/sub/types/a.ts", "types/.claude-plugin/a.ts"):
+        b = make_tree(tmp_path / f"b-{rel.replace('/', '_')}", {**MOD_FILES, rel: "1"})
+        assert digest_of(a) != digest_of(b), rel
+
+
+def test_item10_dot_claude_still_counts(tmp_path):
+    a = make_tree(tmp_path / "a", MOD_FILES)
+    b = make_tree(tmp_path / "b", {**MOD_FILES, ".claude/settings.json": "{}\n"})
+    assert digest_of(a) != digest_of(b)
+
+
+def test_item10_a_regular_file_named_types_inside_claude_plugin_counts(tmp_path):
+    """DECISION: counted (not refused). Only a DIRECTORY named `types` is the engine's, so a file of that name is content."""
+    a = make_tree(tmp_path / "a", MOD_FILES)
+    b = make_tree(tmp_path / "b", {**MOD_FILES, ".claude-plugin/types": "not a directory\n"})
+    assert digest_of(a) != digest_of(b)
+
+
+def test_item10_a_symlink_named_types_inside_claude_plugin_still_refuses(tmp_path):
+    root = make_tree(tmp_path / "a", MOD_FILES)
+    (root / ".claude-plugin" / "types").symlink_to("../hooks")
+    _refused(run("digest", root))
+
+
+def test_item10_export_and_compare_and_diff_ignore_it_too(tmp_path, shims):
+    repo = make_repo(tmp_path / "r", MOD_FILES)
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    inst = _installed_copy(repo, tmp_path / "inst")
+    make_tree(inst, ENGINE_TYPES)
+    assert run("export-and-compare", repo, tree, inst, shims=shims).returncode == 0
+    clean = _installed_copy(repo, tmp_path / "clean")
+    r = run("diff", clean, inst)
+    assert r.returncode == 0 and r.stdout == ""
