@@ -404,8 +404,9 @@ def test_d2_row_43_leaves_the_direct_count_the_ceiling_is_12_and_the_checker_pas
     assert "waits on a design ruling" not in text
     row86 = next(ln for ln in text.splitlines() if ln.startswith("| 86 |"))
     assert "user-version" in row86 and "`user_version`" in row86 and "store_read_reads_via_owner" in row86
-    assert "- **direct ceiling:** 12." in text
-    assert "- **state:** owner 3 · direct 12 ·" in text
+    # S-1 (#2652): row 40 moved to `other DB`, so the ceiling went 12 -> 11.
+    assert "- **direct ceiling:** 11." in text
+    assert "- **state:** owner 3 · direct 11 ·" in text
     done = subprocess.run([sys.executable, str(CHECKER)], capture_output=True, text=True, cwd=str(REPO), timeout=120)
     assert done.returncode == 0, done.stdout + done.stderr
 

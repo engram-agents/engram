@@ -216,7 +216,8 @@ class TestConcurrentGetDbAndToolTiming:
         # All N timing rows should have landed (never-raises contract does
         # not mean silently-dropped — the dedicated connection + lock must
         # actually serialize writes through, not swallow them).
-        conn = server._get_db()
+        # #2652 S-1: the rows land in tool_timing.db beside the store, not in knowledge.db.
+        conn = sqlite3.connect(os.path.join(TEST_DIR, "concurrent", "tool_timing.db"))
         row_count = conn.execute(
             "SELECT COUNT(*) FROM tool_timing WHERE tool_name LIKE 'fake_tool_%'"
         ).fetchone()[0]

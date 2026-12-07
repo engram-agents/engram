@@ -58,10 +58,33 @@ def _make_fresh_mods():
     core = sys.modules["engram_core"]
     core._configure_paths(TEST_DIR)
     core._ensure_data_dir()
-    # Trigger schema creation so tool_timing (and all other tables) exist
-    # before any direct SQLite inserts in test fixtures.
+    # Trigger schema creation of the store (the timing rows live in their own file since #2652 S-1,
+    # created lazily by _ensure_timing_file below).
     core._get_db().close()
     return stats, core
+
+
+_TIMING_DDL = """
+CREATE TABLE IF NOT EXISTS tool_timing (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp   TEXT NOT NULL,
+    tool_name   TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    status      TEXT NOT NULL,
+    turn        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_tool_timing_name_ts ON tool_timing(tool_name, timestamp);
+CREATE INDEX IF NOT EXISTS idx_tool_timing_turn ON tool_timing(turn);
+"""
+
+
+def _ensure_timing_file(db_path: str) -> None:
+    """Create the (empty, user_version 1) tool_timing.db the server's writer would create."""
+    conn = sqlite3.connect(db_path)
+    conn.executescript(_TIMING_DDL)
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
 
 
 def _insert_timing_rows(
@@ -71,7 +94,8 @@ def _insert_timing_rows(
     count: int,
     timestamp_iso: str,
 ) -> None:
-    """Insert synthetic tool_timing rows directly into the DB."""
+    """Insert synthetic tool_timing rows directly into tool_timing.db (#2652 S-1)."""
+    _ensure_timing_file(db_path)
     conn = sqlite3.connect(db_path)
     for _ in range(count):
         conn.execute(
@@ -84,7 +108,7 @@ def _insert_timing_rows(
 
 
 def _db_path() -> str:
-    return os.path.join(TEST_DIR, "knowledge.db")
+    return os.path.join(TEST_DIR, "tool_timing.db")
 
 
 # ── 1. Tripwire fires for a high-contention hour ─────────────────────────────
@@ -189,7 +213,8 @@ def test_contention_section_absent_when_clean():
 def test_contention_section_absent_with_empty_timing():
     """read_tool_contention must NOT appear when tool_timing table is empty."""
     stats, _core = _make_fresh_mods()
-    # Fresh DB: no rows at all.
+    # A valid tool_timing.db with the table present and no rows at all.
+    _ensure_timing_file(_db_path())
     r = json.loads(stats._diagnose_impl())
     assert "read_tool_contention" not in r, (
         "read_tool_contention appeared with empty tool_timing table"

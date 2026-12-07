@@ -112,7 +112,8 @@ def listing():
     return sorted(n for n in os.listdir(home) if n.startswith("knowledge.db"))
 
 def timing_rows():
-    c = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
+    # #2652 S-1: the timing rows live in tool_timing.db, not in knowledge.db.
+    c = sqlite3.connect("file:%s?mode=ro" % os.path.join(home, "tool_timing.db"), uri=True)
     try:
         return c.execute("SELECT count(*) FROM tool_timing").fetchone()[0]
     finally:
