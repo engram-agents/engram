@@ -677,3 +677,113 @@ def test_helper_is_a_single_file_with_a_stated_digest_format():
     doc = HELPER.read_text()
     assert "trailing LF" in doc or "trailing newline" in doc.lower()
     assert stat.S_IMODE(HELPER.stat().st_mode) & 0o111, "the helper is executable"
+
+
+# ------------------------------------------------------------------ source-level cells for the mod
+#
+# The mod's behaviour is pinned by its *.test.ts files (`claude plugin test`). What is about its
+# SOURCE cannot be seen from inside that harness, so it is pinned here.
+
+import json  # noqa: E402
+
+MOD = REPO / "tools" / "engram-selfreload"
+HOOKS = MOD / "hooks"
+HONEST_SCOPE = (
+    "These checks live in files the agent can edit. They prevent accidents and make each upgrade visible "
+    "in a record. The binding holds against an agent that can change data and configuration, not against "
+    "one that edits the plugin tree, which is the boot path no mod gates."
+)
+
+
+def _mod_sources() -> dict[str, str]:
+    return {p.name: p.read_text(encoding="utf-8") for p in sorted(HOOKS.glob("*.ts")) if ".test." not in p.name and p.name != "kit.ts"}
+
+
+def _code(text: str) -> str:
+    return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith(("//", "*", "/*")))
+
+
+def test_manifest_switch_is_a_boolean_and_defaults_off():
+    manifest = json.loads((MOD / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    assert manifest["name"] == "engram-selfreload"
+    assert manifest["version"] == "0.1.0"
+    enabled = manifest["userConfig"]["enabled"]
+    assert enabled["type"] == "boolean"
+    assert enabled["default"] is False
+    assert "off" in enabled["description"].lower()
+    assert HONEST_SCOPE in manifest["description"]
+
+
+def test_hooks_json_names_the_one_module():
+    assert json.loads((HOOKS / "hooks.json").read_text(encoding="utf-8")) == {"modules": ["./register.ts"]}
+
+
+def test_every_registration_has_a_catch_replaying_next_and_is_behind_the_switch():
+    text = (HOOKS / "register.ts").read_text(encoding="utf-8")
+    registrations = re.findall(r"^\s*on\(", text, flags=re.MULTILINE)
+    catches = re.findall(r"\.catch\(\(\$, e, next\) => next\(e\)\)", text)
+    assert len(registrations) == 4
+    assert len(catches) == len(registrations)
+    assert text.index("options.enabled !== true") < text.index("on('session.start'")
+
+
+def test_dollar_appears_only_in_register_ts():
+    for name, text in _mod_sources().items():
+        if name == "register.ts":
+            continue
+        assert not re.search(r"\$\.[a-z]", _code(text)), name
+
+
+def test_no_model_no_network_no_shell_string():
+    for name, text in _mod_sources().items():
+        code = _code(text)
+        for banned in ("$.model", "$.http", "fetch(", "$.process.spawn", "child_process", "eval(", "new Function"):
+            assert banned not in code, (name, banned)
+    reg = _code((HOOKS / "register.ts").read_text(encoding="utf-8"))
+    # the one process call takes an argument VECTOR from the logic, never a string
+    assert re.search(r"\$\.process\.run\(argv,", reg)
+    assert len(re.findall(r"\$\.process\.run\(", reg)) == 1
+    logic = _code((HOOKS / "selfreload.ts").read_text(encoding="utf-8"))
+    assert "io.runProcess(['python3', `${io.pluginRoot()}/bin/selfreload_check.py`, 'gate', step]" in logic
+    assert len(re.findall(r"runProcess\(", logic)) == 1  # the one call (the Io type is `runProcess:`)
+
+
+def test_command_run_is_called_only_with_the_closed_map():
+    logic = _code((HOOKS / "selfreload.ts").read_text(encoding="utf-8"))
+    assert len(re.findall(r"io\.runCommand\(", logic)) == 1
+    assert "io.runCommand(command, args)" in logic
+    assert "const { command, args } = COMMANDS[step]" in logic
+
+
+def test_the_continuation_has_no_interpolated_output_or_error_text():
+    logic = (HOOKS / "selfreload.ts").read_text(encoding="utf-8")
+    m = re.search(r"export const continuationText = .*?\n  `(.*?)`\n", logic, flags=re.DOTALL)
+    assert m is not None
+    assert re.findall(r"\$\{(.*?)\}", m.group(1)) == ["name", "outcome", "CONTINUATION_INSTRUCTION"]
+
+
+def test_readme_states_off_by_default_and_the_honest_scope():
+    readme = (MOD / "README.md").read_text(encoding="utf-8")
+    assert "off by default" in readme.lower()
+    assert HONEST_SCOPE in readme
+
+
+def test_tiers_manifest_has_the_entry():
+    tiers = json.loads((REPO / "src" / "build" / "packaging" / "tiers.json").read_text(encoding="utf-8"))
+    flat = json.dumps(tiers)
+    assert '"path": "tools/engram-selfreload"' in flat
+
+    def find(node):
+        if isinstance(node, dict):
+            if node.get("path") == "tools/engram-selfreload":
+                yield node
+            for v in node.values():
+                yield from find(v)
+        elif isinstance(node, list):
+            for v in node:
+                yield from find(v)
+
+    (entry,) = list(find(tiers))
+    assert entry["tier"] == "dev"
+    assert entry["source"] == "tools/engram-selfreload"
+    assert "#4327" in entry["note"]

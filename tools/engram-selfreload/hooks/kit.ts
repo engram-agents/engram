@@ -98,7 +98,7 @@ export function rig(on: On, options: RigOptions = {}) {
   })
   on('prompt.submit', async (_$, e) => {
     if (e.text === TYPED_TEXT) return { text: e.text } // the test's own "person" prompt: not a continuation
-    if (options.submitThrows) throw new Error('refused')
+    if (options.submitThrows) return { drop: 'refused by a hook above' } as never
     seen.events.push('submit')
     seen.submits.push(e.text)
     return { text: e.text }

@@ -398,10 +398,11 @@ test('C18 no home at all is a lost row, counted, not a silent return', ON, async
 // ---------------------------------------------------------------- the continuation's own failure
 
 test('a continuation that cannot be submitted is logged; the run and the session are unaffected', ON, async ($, on) => {
-  const { seen } = rig(on, { gate: PASS, submitThrows: true })
+  const { seen, clock } = rig(on, { gate: PASS, submitThrows: true })
   await $.session.start(START)
   await callStep($, 'update')
   const out = await $.turn.complete(COMPLETE)
+  await clock.settle()
   expect(out.text).toBe('done')
   expect(seen.commandCalls.length).toBe(1)
   expect(seen.logs.some(l => l.includes('engram-selfreload'))).toBe(true)

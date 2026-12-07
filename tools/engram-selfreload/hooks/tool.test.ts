@@ -3,6 +3,7 @@
 //   C1 off unless enabled === true   C2 enum   C3 one pending   C4 extra keys
 //   C11 status   C12 the command map   C21 sub-agent identity
 import { expect, test } from 'claude-code/testing'
+import { register } from './register.ts'
 import { COMMANDS, STEP_NAMES } from './selfreload.ts'
 import { COMPLETE, ON, PASS, START, callStep, resultText, rig, rows, typed } from './kit.ts'
 
@@ -13,9 +14,6 @@ const ENUM_TEXT = 'update | reload | reconnect | status'
 for (const [label, value] of [
   ['false', false],
   ['absent', undefined],
-  ['the string "true"', 'true'],
-  ['the number 1', 1],
-  ['null', null],
 ] as const) {
   test(`C1 enabled = ${label} registers nothing at all`, { options: { enabled: value as never } }, async ($, on) => {
     const { seen } = rig(on, { gate: PASS })
@@ -33,6 +31,39 @@ for (const [label, value] of [
     expect(seen.writes.size).toBe(0)
   })
 }
+
+// The harness refuses a non-boolean `enabled` before the module loads (the manifest types it), so the
+// register function itself is called here with a counting `on`: anything but a real `true` adds no hook.
+for (const [label, value] of [
+  ['the string "true"', 'true'],
+  ['the number 1', 1],
+  ['null', null],
+  ['the string "false"', 'false'],
+  ['an empty object', {}],
+  ['an array', [true]],
+  ['absent', undefined],
+  ['false', false],
+] as const) {
+  test(`C1 register() with enabled = ${label} registers nothing at all`, async () => {
+    let registered = 0
+    const counting = (() => {
+      registered += 1
+      return { catch: () => undefined }
+    }) as never
+    register(counting, { enabled: value } as never)
+    expect(registered).toBe(0)
+  })
+}
+
+test('C1 control: register() with enabled = true does register hooks', async () => {
+  let registered = 0
+  const counting = (() => {
+    registered += 1
+    return { catch: () => undefined }
+  }) as never
+  register(counting, { enabled: true } as never)
+  expect(registered).toBe(4)
+})
 
 test('C1 enabled = true registers the tool at session start', ON, async ($, on) => {
   const { seen } = rig(on)
