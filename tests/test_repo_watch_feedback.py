@@ -943,6 +943,29 @@ def test_k1_a_twelve_character_run_still_gives_its_parts(draft):
     assert inner == ["[removed]です"]
 
 
+def test_k1_a_mixed_run_gives_no_latin_fragments_and_its_latin_segment_is_a_token(draft):
+    d = draft.run(text="This is broken, said Lisa. Thanks", from_name="Lisaさん",
+                  from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert "This is broken, said" in inner[0]
+    assert "Thanks" in inner[0]
+    assert "Lisa" not in inner[0]
+
+
+def test_k1_a_two_character_unspaced_segment_of_a_mixed_run_is_removed_over_removal_accepted(draft):
+    d = draft.run(text="Lisaさんです。This is broken", from_name="Lisaさん",
+                  from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert "さん" not in inner[0]
+    assert "This is broken" in inner[0]
+
+
+def test_k1_a_latin_segment_after_han_is_an_ordinary_latin_token(draft):
+    d = draft.run(text="Wei says hi", from_name="李Wei", from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert inner == ["[removed] says hi"]
+
+
 def test_known_limit_a_run_over_twelve_characters_gives_no_parts(draft):
     name = "アレクサンドル・ペトロフス"
     assert len(name) == 13
