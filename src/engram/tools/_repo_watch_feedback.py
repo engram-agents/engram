@@ -18,8 +18,9 @@ normalised to NFC (as is every redaction term):
   - every other occurrence of the sender's address, its local part, each 3+-character piece of the
     local part split on ._-+ and each 3+-character letter piece of those split at digits, the full
     name (unless it is one letter or digit), its name tokens of 3+ letters (2+ characters in Han,
-    Hiragana, Katakana or Hangul), every 2+-character part of a 3- to 12-character run of the name
-    in those scripts, its letter runs of 2+ letters joined two or more consecutive at a time, in
+    Hiragana, Katakana or Hangul), every 2+-character part of a 2- to 12-character segment of the
+    name written wholly in those scripts (a run such as Lisaさん splits into Lisa, a Latin token,
+    and さん), its letter runs of 2+ letters joined two or more consecutive at a time, in
     either order, with nothing, _, . or -, and a name holding one of those scripts with its
     whitespace removed is replaced in place by [removed], case-insensitively. The full name, its
     whitespace-free form, and a token or part in Han, Hiragana, Katakana or Hangul, match anywhere;
@@ -60,6 +61,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -200,11 +202,27 @@ def _unspaced(term: str) -> bool:
     return any(lo <= ord(ch) <= hi for ch in term for lo, hi in _UNSPACED_RANGES)
 
 
+def _segments(run: str) -> list:
+    """The run split into maximal segments of unspaced and of other characters (Lisaさん: Lisa, さん)."""
+    return ["".join(seg) for _, seg in itertools.groupby(run, key=_unspaced)]
+
+
 def _name_tokens(name: str) -> list:
-    """Letter runs of 3+ letters, or of 2+ characters when the run holds an unspaced character."""
-    return [run for run in _LETTER_RUN.findall(name)
-            if (len(run) >= _UNSPACED_TOKEN_FLOOR if _unspaced(run)
-                else _NAME_TOKEN.fullmatch(run))]
+    """Letter runs of 3+ letters, or of 2+ characters when the run holds an unspaced character.
+
+    A run mixing an unspaced script with another also gives each other-script segment of 3+
+    letters, as an ordinary Latin token (李Wei gives Wei).
+    """
+    tokens = []
+    for run in _LETTER_RUN.findall(name):
+        if _unspaced(run):
+            if len(run) >= _UNSPACED_TOKEN_FLOOR:
+                tokens.append(run)
+            tokens.extend(seg for seg in _segments(run)
+                          if not _unspaced(seg) and _NAME_TOKEN.fullmatch(seg))
+        elif _NAME_TOKEN.fullmatch(run):
+            tokens.append(run)
+    return tokens
 
 
 def _latin_pattern(term: str) -> str:
@@ -215,12 +233,17 @@ def _latin_pattern(term: str) -> str:
 
 
 def _unspaced_parts(name: str) -> set:
-    """Every 2+-character part of each 3- to 12-character whitespace-separated unspaced run."""
+    """Every 2+-character part of each 2- to 12-character unspaced segment of a whitespace run.
+
+    Every character of a part is unspaced: a mixed run (Lisaさん) is split into segments first,
+    so no Latin fragment (is, sa) becomes a no-boundary term.
+    """
     parts = set()
     for run in name.split():
-        if _unspaced(run) and _UNSPACED_TOKEN_FLOOR < len(run) <= _UNSPACED_RUN_LIMIT:
-            parts.update(run[i:j] for i in range(len(run))
-                         for j in range(i + _UNSPACED_TOKEN_FLOOR, len(run) + 1))
+        for seg in _segments(run):
+            if _unspaced(seg) and _UNSPACED_TOKEN_FLOOR <= len(seg) <= _UNSPACED_RUN_LIMIT:
+                parts.update(seg[i:j] for i in range(len(seg))
+                             for j in range(i + _UNSPACED_TOKEN_FLOOR, len(seg) + 1))
     return parts
 
 
