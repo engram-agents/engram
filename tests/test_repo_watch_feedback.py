@@ -55,6 +55,17 @@ REVIEW ROUND 1 FOLD (F1-F6; written before the code, red against 5d14b0b8 except
       second read pass each have a cell (green before the fold: they pin existing behaviour).
   F6  ERROR: messages are one cleaned line (a local copy of repo_watch.clean); JSON nested deeply
       enough to raise RecursionError is exit 3 with --out unchanged.
+REVIEW ROUND 3 FOLD (K1-K7; written before the code, red against 490a640b except the limits)
+  K1  Each whitespace-separated run of from_name holding an unspaced-script character, 3 to 12
+      characters long, gives every contiguous part of 2+ characters as a term, with no boundary.
+  K2  A Latin term (token, joined handle, local-part piece) also matches with digits directly
+      before or after it, and the digits are removed with it.
+  K3  Joined handles are built from every letter run of 2+ letters (Li Wei gives liwei).
+  K4  The local part also splits at every letter/digit change; each letter piece of 3+ is a term.
+  K5  A from_name of a single letter or digit (after NFC and trimming) is not a term.
+  K6  Stated limits, each pinned by a test_known_limit_ cell asserting today's behaviour.
+  K7  The sweep: joins of consecutive runs in either order are removed; the other forms found are
+      limits with cells.
 
 No test touches the network: feedback-seen tests patch the module's ``_gh`` seam, and an autouse
 fixture makes subprocess.run, subprocess.Popen and socket.socket raise unless a test restores them.
@@ -765,6 +776,9 @@ def _f1_cells(d):
     for text in ("我叫王小明按钮坏了", "我叫王小明，按钮坏了"):
         test_f1_a_chinese_name_inside_unspaced_text_is_removed(d, text)
     test_f1_a_japanese_name_inside_unspaced_text_is_removed(d)
+    # K1's parts also remove a 3+-character unspaced name, so these two carry the harm direction.
+    test_f1_a_two_character_chinese_name_is_removed_by_the_full_name_alone(d)
+    test_f1_the_full_name_has_no_boundary_over_removal_accepted(d)
 
 
 def test_f1_harm_direction_the_full_name_with_a_boundary_fails_the_cells(fb, draft, monkeypatch):
@@ -899,6 +913,127 @@ def test_g3_an_nfd_from_address_is_removed_from_an_nfc_body(draft):
     d = draft.run(text=f"write to {address} about it", from_name="", from_address=_nfd(address))
     assert address not in d.body and _nfd(address) not in d.body
     assert "write to [removed] about it" in d.body
+
+
+# ───────────────────────────── K every written form of the sender's name ─────────────────────────────
+
+_K1_CELLS = [("山田太郎", "taro@mail.example", "山田です。", "[removed]です。"),
+             ("王小明", "wxm@mail.example", "小明说按钮坏了", "[removed]说按钮坏了"),
+             ("김민수", "kms@mail.example", "민수입니다", "[removed]입니다")]
+
+
+@pytest.mark.parametrize("name,address,text,expected", _K1_CELLS, ids=["ja", "zh", "ko"])
+def test_k1_a_part_of_an_unspaced_name_is_removed(draft, name, address, text, expected):
+    d = draft.run(text=text, from_name=name, from_address=address)
+    _, inner = d.fenced()
+    assert inner == [expected]
+
+
+def test_k1_a_part_spanning_two_name_parts_is_removed_over_removal_accepted(draft):
+    d = draft.run(text="王小说", from_name="王小明", from_address="wxm@mail.example")
+    _, inner = d.fenced()
+    assert inner == ["[removed]说"]
+
+
+def test_k1_a_twelve_character_run_still_gives_its_parts(draft):
+    name = "アレクサンドル・ペトロフ"
+    assert len(name) == 12
+    d = draft.run(text="アレクです", from_name=name, from_address="ap@mail.example")
+    _, inner = d.fenced()
+    assert inner == ["[removed]です"]
+
+
+def test_known_limit_a_run_over_twelve_characters_gives_no_parts(draft):
+    name = "アレクサンドル・ペトロフス"
+    assert len(name) == 13
+    d = draft.run(text="アレクです", from_name=name, from_address="ap@mail.example")
+    _, inner = d.fenced()
+    assert inner == ["アレクです"]
+
+
+@pytest.mark.parametrize("handle", ["ana_lima92", "AnaLima1990", "92lima"])
+def test_k2_a_latin_term_with_digits_is_removed_with_the_digits(draft, handle):
+    d = draft.run(text=f"my handle is {handle} on the forum", from_name="Ana Lima",
+                  from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert inner == ["my handle is [removed] on the forum"]
+
+
+def test_k2_digits_apart_from_the_term_are_kept(draft):
+    d = draft.run(text="Lima 1990 and x7lima", from_name="Ana Lima",
+                  from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert inner == ["[removed] 1990 and x7lima"]
+
+
+@pytest.mark.parametrize("name,handle", [("Li Wei", "liwei"), ("Li Wei", "li_wei"),
+                                         ("Li Wei", "LiWei"), ("Wu Li", "wuli")])
+def test_k3_a_handle_joined_from_two_letter_runs_is_removed(draft, name, handle):
+    d = draft.run(text=f"my handle is {handle} on the forum", from_name=name,
+                  from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert inner == ["my handle is [removed] on the forum"]
+
+
+@pytest.mark.parametrize("address,text,expected", [
+    ("jsmith1987@x.org", "thanks, jsmith", "thanks, [removed]"),
+    ("ana.lima92@x.org", "the lima picture is missing", "the [removed] picture is missing"),
+])
+def test_k4_a_letter_piece_of_the_local_part_split_at_digits_is_removed(draft, address, text,
+                                                                         expected):
+    d = draft.run(text=text, from_name="", from_address=address)
+    _, inner = d.fenced()
+    assert inner == [expected]
+
+
+@pytest.mark.parametrize("name,text", [("A", "it is a button, broken 7 times"),
+                                       (" A ", "it is a button, broken 7 times"),
+                                       ("7", "it is a button, broken 7 times"),
+                                       ("王", "王先生说按钮坏了")])
+def test_k5_a_one_character_full_name_is_not_a_term(draft, name, text):
+    d = draft.run(text=text, from_name=name, from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert inner == [text]
+
+
+@pytest.mark.parametrize("name,handle", [("Xiaoming Wang", "wangxiaoming"),
+                                         ("Xiaoming Wang", "wang_xiaoming"),
+                                         ("Mary Ann Smith", "maryann"),
+                                         ("Ana Lima-Souza", "limasouza")])
+def test_k7_a_handle_joined_from_consecutive_runs_in_either_order_is_removed(draft, name, handle):
+    d = draft.run(text=f"my handle is {handle} on the forum", from_name=name,
+                  from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert inner == ["my handle is [removed] on the forum"]
+
+
+# Known limits (K6, K7): each cell asserts today's behaviour, so a change to it is seen.
+
+_KNOWN_LIMITS = [
+    # K6
+    ("fullwidth-latin", "Ana Lima", "reader7@mail.example", "I am Ａｎａ"),
+    ("thai", "สมชาย ใจดี", "reader7@mail.example", "สมชายบอกว่าปุ่มเสีย"),
+    ("other-script", "王小明", "wxm@mail.example", "Wang Xiaoming here"),
+    ("sharp-s", "Strauß", "reader7@mail.example", "Signed STRAUSS"),
+    ("two-letter-latin-token", "Li Wei", "reader7@mail.example", "Thanks, Li"),
+    # K7
+    ("accents-dropped", "José Núñez", "reader7@mail.example", "Jose Nunez here"),
+    ("inflected", "Ana Lima", "reader7@mail.example", "Anas Bericht"),
+    ("handle-from-an-initial", "Ana Lima", "reader7@mail.example", "my handle is alima"),
+    ("one-letter-run-joined", "Sean O'Brien", "reader7@mail.example", "my handle is obrien"),
+    ("join-skipping-a-run", "Ana Maria Lima", "reader7@mail.example", "my handle is analima"),
+    ("nickname", "Robert Smith", "reader7@mail.example", "Bob here"),
+    ("domain-on-its-own", "Ana Lima", "me@sunnyvalehome.net", "see sunnyvalehome.net"),
+    ("halfwidth-katakana", "ヤマダ", "ym@mail.example", "ﾔﾏﾀﾞです"),
+]
+
+
+@pytest.mark.parametrize("name,address,text", [c[1:] for c in _KNOWN_LIMITS],
+                         ids=[c[0] for c in _KNOWN_LIMITS])
+def test_known_limit_this_form_of_the_name_is_kept(draft, name, address, text):
+    d = draft.run(text=text, from_name=name, from_address=address)
+    _, inner = d.fenced()
+    assert inner == [text]
 
 
 # ───────────────────────────── F5 feedback-seen refusals ─────────────────────────────
