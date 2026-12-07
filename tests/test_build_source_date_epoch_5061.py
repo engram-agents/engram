@@ -54,6 +54,20 @@ def test_set_integer_gives_utc_stamp(monkeypatch, tmp_path):
     assert v.startswith("0.1.0-dev.20231114221320."), v
 
 
+def test_stamp_is_utc_under_a_non_utc_zone(monkeypatch, tmp_path):
+    """The stamp is UTC whatever the host's zone; on a UTC runner the cell
+    above cannot tell UTC from local time, so pin a zone that differs."""
+    monkeypatch.setenv(VAR, "1700000000")
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    time.tzset()
+    try:
+        v = _cbv()(str(tmp_path), "0.1.0")
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert v.startswith("0.1.0-dev.20231114221320."), v
+
+
 def test_set_same_value_twice_is_identical_across_seconds(monkeypatch, tmp_path):
     monkeypatch.setenv(VAR, "1700000000")
     a = _cbv()(str(tmp_path), "0.1.0")

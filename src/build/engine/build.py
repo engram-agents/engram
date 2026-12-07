@@ -215,7 +215,9 @@ def compute_build_version(repo_root: str, base_version: str, stamp: str | None =
     of the clock.  Two builds of one commit with the same value then carry the
     same version string, which is what lets a release key holder sign a digest
     of the built plugin root into a tag (the #4327 self-reload gate).  Releases
-    set it to the tagged commit's committer time.  A set value that is empty,
+    should set it to the tagged commit's committer time
+    (``git log -1 --format=%ct <commit>``); no release step sets it yet
+    (#5061).  A set value that is empty,
     unparseable, negative or out of range for ``datetime.fromtimestamp`` makes
     the build REFUSE (``RuntimeError`` through ``_die``, naming the variable and
     the value) and never falls back to the clock: a silent fallback would make a
