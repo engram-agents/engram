@@ -601,6 +601,21 @@ def test_g1_green_name_is_accepted_and_is_the_green_state(tmp_path, shims):
     assert got["tree"] == _git(repo, "rev-parse", "HEAD^{tree}")
 
 
+@pytest.mark.parametrize("name", BOTH)
+def test_g1_annotation_larger_than_the_pipe_buffer_still_verifies(tmp_path, shims, name):
+    """#5070: the payload git pipes to gpg's stdin can exceed the pipe buffer (64 KB on Linux). A fake gpg
+    that exits before reading it makes git's write fail, so verify-tag exits non-zero: this cell is red
+    every time under a non-draining shim, where small payloads only lose the race now and then."""
+    repo = make_repo(tmp_path / "r")
+    pad = tuple(f"pad{n:05d}: " + "x" * 90 for n in range(1000))  # ~100 KB of lines the parser ignores
+    message = annotation(repo, tester=_tester_for(name), extra=pad)
+    assert len(message) > 90_000
+    sign_tag(repo, shims, name, message=message)
+    r = _verify(repo, shims, name)
+    assert r.returncode == 0, r.stderr
+    assert tag_line(r)["annotation_digest"] == DIGEST
+
+
 @pytest.mark.parametrize(
     "name",
     [
