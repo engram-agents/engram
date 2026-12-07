@@ -54,8 +54,9 @@ def _write(path, text, mode=0o755):
 
 
 def short_temp_home():
-    """A fresh HOME directory under a SHORT base, removed when the owning object is collected or the
-    process exits (the one shared short-temp-root helper, #2652 round 2).
+    """A fresh HOME directory under a SHORT base (the one shared short-temp-root helper, #2652 round 2).
+    This function only makes the directory; `Sandbox.__init__` owns the cleanup (a `weakref.finalize` that
+    removes it when the Sandbox is collected or the process exits), so any other caller must remove it itself.
 
     The installer's step-1 preflight refuses a home whose owner socket path (<home>/run/engramd.sock)
     is over the AF_UNIX limit while an owner flag resolves ON, and the owner flag is ON by default. The
@@ -112,8 +113,9 @@ class Sandbox:
         shutil.copy(REPO_ROOT / "src" / "engram" / "engram_file_guard.py", self.tools_src.parent / "engram_file_guard.py")
         # Step 6 counts nodes with the checkout's own tools/store_read.py (#2652 unit 04), which needs its
         # owner-read helper and, with the owner flag ON, the runtime client beside tools/. A file missing from
-        # this list fails quietly (the flag read falls back to OFF); the unit-04 installer C4 cell, which asserts
-        # the client's own `path_too_long`, is the canary for it.
+        # this list fails quietly (the flag read falls back to OFF); the step-1 deep-home preflight imports the
+        # client and the flags module from this tree (a missing one is a step-1 "could not run" failure), and
+        # the unit-04 installer C4 cell, which asserts the preflight's own socket-path text, is the canary.
         for rel in ("tools/store_read.py", "tools/_owner_read.py", "tools/__init__.py", "engramd_client.py",
                     "engramd_owner_flags.py", "engram_home_resolver.py", "engram_pidfile.py", "engram_regular_io.py"):
             shutil.copy(REPO_ROOT / "src" / "engram" / rel, self.tools_src.parent / rel)

@@ -435,7 +435,10 @@ fi
 # #2652: the deep-home preflight. Before the deploy-tag guard and before anything below writes (the first
 # write is the mkdir of CLAUDE_HOME). The ruling: step 6 keeps its refusal; the root is found here.
 _rc=0
-_deep_out="$(python3 -c "$PY_DEEP_HOME" "$ENGRAM_HOME" "$REPO_ROOT/src/engram" 2>&1)" || _rc=$?
+# stdout only: the exit-4 parse reads line 1 (the keys) and line 2 (the text) of the helper's OWN output, so a
+# warning Python writes to stderr (a DeprecationWarning from an import) must not land there. stderr goes to the
+# terminal; the helper prints its own import failure on stdout.
+_deep_out="$(python3 -c "$PY_DEEP_HOME" "$ENGRAM_HOME" "$REPO_ROOT/src/engram")" || _rc=$?
 case "$_rc" in
   0) ;;
   3) fail "the deep-home check could not run: $_deep_out" "run this script from a complete engram checkout" ;;

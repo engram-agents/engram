@@ -245,3 +245,22 @@ def test_p5_a_config_that_is_a_directory_passes_the_preflight_too(tmp_path):
     assert of.owner_flags_on(sb.engram / "config.json") == []
     r = sb.run("--yes")
     assert "FAIL: [step 1]" not in r.stderr, r.all
+
+
+def test_p2_a_warning_on_the_helpers_stderr_does_not_reach_the_refusal_message(tmp_path):
+    """The refusal reads line 1 (the keys) and line 2 (the text) of the helper's own stdout. A sitecustomize on
+    PYTHONPATH makes every python3 the installer starts write a warning line to stderr first; the FAIL line must
+    still carry the keys and the limit function's text, and not the warning. Mutation: merge stderr back into
+    the captured output (`2>&1`) -> the warning becomes line 1 -> red."""
+    sb = _deep(tmp_path)
+    noise = tmp_path / "noise"
+    noise.mkdir()
+    (noise / "sitecustomize.py").write_text("import sys\nsys.stderr.write('NOISE-WARNING from sitecustomize\\n')\n")
+    r = sb.run("--yes", env={"PYTHONPATH": str(noise)})
+    assert _refused_at_step_1(r), r.all
+    assert "NOISE-WARNING" in r.stderr, "premise: the warning was emitted (to the terminal)"
+    fail = [l for l in r.stderr.splitlines() if l.startswith("FAIL: [step 1]")]
+    assert len(fail) == 1, r.stderr
+    assert "NOISE-WARNING" not in fail[0], fail[0]
+    assert "The owner flags that resolve ON for this home: %s." % ",".join(LISTED) in fail[0], fail[0]
+    assert "socket path is" in fail[0], fail[0]

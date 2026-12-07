@@ -10,8 +10,10 @@ Contract (each cell written before the change, red first):
   C2  flag ON, nothing listening (`down`): `path=direct-ro (owner down)`, the same count as C1 on the same store
   C3  flag OFF: `path=direct-ro (flag off ...)`, the same count
   C4  the owner refuses (any non-`down` failure, `path_too_long` included): exit 3, nothing on stdout, the store is
-      never opened; and the INSTALLER stops with a message naming the owner refusal, distinct from the "release any
-      lock" message, and never re-seeds (a refusal must never read as 0: 0 means re-seed)
+      never opened (the unit cells). At the INSTALLER level `path_too_long` is no longer a step-6 case: a deep
+      home with an owner flag ON is refused at step 1 (the deep-home preflight, #2652 round 2), before any count,
+      and the C4 installer cell asserts that refusal and that an empty store is never re-seeded. A step-6 owner
+      refusal reads as a refusal, never as 0 (0 means re-seed): the other reasons keep their unit cells
   C5  a store file with no `nodes` table (a zero-byte file, or other tables only), direct path: prints 0. This is
       the ONE read problem that yields 0, kept on purpose: such a file is an empty store, and re-seeding it is
       what the installer has always done
