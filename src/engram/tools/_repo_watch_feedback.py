@@ -25,11 +25,13 @@ normalised to NFC (as is every redaction term):
     those scripts with its whitespace removed is replaced in place by [removed],
     case-insensitively. A letter run includes its combining marks (राहुल is one run). A full name,
     its whitespace-free form, a token or a part holding Han, Hiragana, Katakana or Hangul matches
-    anywhere; every other term matches as a whole word: the character on each side is no word
-    continuation (a letter, digit, _ or visible combining mark; a Han, kana or Hangul character is
-    none, so Lisa is a whole word in 我是Lisa). A Latin term, the full name among them, is taken
-    together with any digits directly before or after it. The draft is posted publicly, so
-    removing too much is accepted, too little is not;
+    anywhere. The rest split by case: a term holding a letter and no cased letter (Thai, Arabic,
+    Hebrew, Devanagari ...) also matches anywhere, as those scripts attach words and clitics to a
+    name (ومحمد, สมชายบอกว่า); a term with a cased letter (Latin, Greek, Cyrillic ...) matches as a
+    whole word: the character on each side is no word continuation (a letter, digit, _ or visible
+    combining mark; a Han, kana or Hangul character is none, so Lisa is a whole word in 我是Lisa).
+    A cased term, the full name among them, is taken together with any digits directly before or
+    after it. The draft is posted publicly, so removing too much is accepted, too little is not;
   - remaining email-shaped and phone-shaped strings are flagged, not removed, and so is a
     [removed] directly followed by @ and a domain or directly preceded by a local part and @;
   - control, format, surrogate and line or paragraph separator characters other than newline and
@@ -39,7 +41,6 @@ The output reports dropped line numbers and per-line redaction counts, never the
 
 Known limits of the redaction (each pinned by a test_known_limit_ cell); these forms are kept:
   - fullwidth Latin (Ａｎａ is not matched by Ana), and halfwidth katakana (ﾔﾏﾀﾞ by ヤマダ);
-  - Thai and other unspaced scripts outside Han, kana and Hangul (matched as whole words only);
   - a display name in one script with the text in another (王小明 and Wang Xiaoming);
   - ß against SS (Strauß and STRAUSS);
   - a 2-letter Latin name on its own (Li in "Thanks, Li" for Li Wei);
@@ -47,7 +48,9 @@ Known limits of the redaction (each pinned by a test_known_limit_ cell); these f
   - accents dropped (Jose for José), inflected forms (Anas for Ana) and nicknames (Bob for Robert);
   - a handle from an initial (alima), a 1-letter run joined (obrien for O'Brien), or a join that
     skips a run (analima for Ana Maria Lima);
-  - the address's domain on its own (sunnyvalehome.net for me@sunnyvalehome.net).
+  - the address's domain on its own (sunnyvalehome.net for me@sunnyvalehome.net);
+  - a cased term followed by a visible combining mark (Lima + U+0331): the mark makes it a
+    different written word, and the hand read sees the draft.
 
 feedback-seen reads a repository's issues in all states and prints ``seen #N`` for each whose body's
 first line is exactly the given marker, or ``not seen``. It only reads, through ``gh api -X GET``.
@@ -238,7 +241,12 @@ def _nfc(text: str) -> str:
 
 def _bounded(term: str, digits: str = "") -> str:
     """The term with the one word boundary (see _CONTINUATION) on each side that ends in a word
-    character or mark; ``digits`` is put between the boundary and the term on both sides."""
+    character or mark; ``digits`` is put between the boundary and the term on both sides.
+
+    An uncased term that is not unspaced gets neither: it matches anywhere (see _uncased).
+    """
+    if _uncased(term) and not _unspaced(term):
+        return re.escape(term)
     cont = _CONTINUATION_UNSPACED if _unspaced(term) else _CONTINUATION
     left = f"(?<!{cont}){digits}" if _EDGE.match(term) else ""
     right = f"{digits}(?!{cont})" if _EDGE.match(term[-1:]) else ""
@@ -253,6 +261,15 @@ def _term_pattern(term: str) -> str:
 def _name_pattern(name: str) -> str:
     """The full name: a plain substring, with no word boundary (names are written without spaces)."""
     return re.escape(name)
+
+
+def _uncased(term: str) -> bool:
+    """Holds a letter and no cased letter (Thai, Arabic, Hebrew, Devanagari ...).
+
+    Those scripts attach words and clitics to a name (ومحمد, สมชายบอกว่า), so a word boundary would
+    keep it; the boundary is for cased scripts, where Li must not match inside link.
+    """
+    return any(ch.isalpha() for ch in term) and all(ch.lower() == ch.upper() for ch in term)
 
 
 def _unspaced(term: str) -> bool:
