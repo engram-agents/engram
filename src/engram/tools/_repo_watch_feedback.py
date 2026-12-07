@@ -16,10 +16,12 @@ Message-ID); the raw Message-ID is never written. The reader's text, with line e
 normalised to NFC (as is every redaction term):
   - quoted-reply lines, "On ... wrote:" lines and header-like lines are dropped;
   - every other occurrence of the sender's address, its local part, each 3+-character piece of the
-    local part split on ._-+, the full name, its name tokens of 3+ letters, and those tokens joined
-    with nothing, _, . or - is replaced in place by [removed], case-insensitively. The full name,
-    and a token in Han, Hiragana, Katakana or Hangul, match anywhere; the other terms match as whole
-    words. The draft is posted publicly, so removing too much is accepted, too little is not;
+    local part split on ._-+, the full name, its name tokens of 3+ letters (2+ characters in Han,
+    Hiragana, Katakana or Hangul), those tokens joined with nothing, _, . or -, and a name holding
+    one of those scripts with its whitespace removed is replaced in place by [removed],
+    case-insensitively. The full name, its whitespace-free form, and a token in Han, Hiragana,
+    Katakana or Hangul, match anywhere; the other terms match as whole words. The draft is posted
+    publicly, so removing too much is accepted, too little is not;
   - remaining email-shaped and phone-shaped strings are flagged, not removed;
   - control, format, surrogate and line or paragraph separator characters other than newline and
     tab, the variation selectors and the Hangul fillers are shown as \\u{XXXX} and flagged;
@@ -78,6 +80,10 @@ _STRUCTURAL = (
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 _PHONE = re.compile(r"\+?\(?\d(?:[ .()-]{0,2}\d)+")
 _NAME_TOKEN = re.compile(r"[^\W\d_]{3,}")
+_LETTER_RUN = re.compile(r"[^\W\d_]+")
+# A name token holding an unspaced-script character needs only this many characters (Latin keeps 3).
+# One is too few: a one-character surname such as 王 would remove a common character everywhere.
+_UNSPACED_TOKEN_FLOOR = 2
 # Han, Hiragana, Katakana and Hangul: scripts written with no space between words, so a name token
 # holding one of their characters is matched with no word boundary.
 _UNSPACED_RANGES = (
@@ -173,6 +179,13 @@ def _unspaced(term: str) -> bool:
     return any(lo <= ord(ch) <= hi for ch in term for lo, hi in _UNSPACED_RANGES)
 
 
+def _name_tokens(name: str) -> list:
+    """Letter runs of 3+ letters, or of 2+ characters when the run holds an unspaced character."""
+    return [run for run in _LETTER_RUN.findall(name)
+            if (len(run) >= _UNSPACED_TOKEN_FLOOR if _unspaced(run)
+                else _NAME_TOKEN.fullmatch(run))]
+
+
 def _redaction_re(from_name: str, from_address: str):
     """One pattern for every redaction term, longest first; None when there is no term."""
     from_name, from_address = _nfc(from_name), _nfc(from_address)
@@ -181,13 +194,15 @@ def _redaction_re(from_name: str, from_address: str):
     if len(local) >= 3:
         terms.add(local)
     terms.update(part for part in re.split(r"[._+-]", local) if len(part) >= 3)
-    tokens = _NAME_TOKEN.findall(from_name)
+    tokens = _name_tokens(from_name)
     if len(tokens) > 1:
         terms.update(sep.join(tokens) for sep in ("", "_", ".", "-"))
     terms.discard("")
     patterns = {term: _term_pattern(term) for term in terms}
     for token in tokens:
         patterns[token] = re.escape(token) if _unspaced(token) else _term_pattern(token)
+    if _unspaced(from_name):  # a spaced name written unspaced: 山田 太郎 as 山田太郎
+        patterns["".join(from_name.split())] = _name_pattern("".join(from_name.split()))
     if from_name:
         patterns[from_name] = _name_pattern(from_name)
     if not patterns:
