@@ -40,6 +40,7 @@ ENGRAM_HOME / HOME are never read (test_main_* sets ENGRAM_HOME itself).
 
 from __future__ import annotations
 
+import re
 import errno
 import os
 import shutil
@@ -299,6 +300,8 @@ def test_main_exits_nonzero_with_message_on_nfs4_acl(tmp_base, monkeypatch, stan
     monkeypatch.setattr(eo.EngramdOwner, "wait_forever", _no_serve)
     assert eo.main() == 1
     err = capsys.readouterr().err
+    assert re.match(r"\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\] ", err), err  # #5058: the owner stamps every line it writes
+    err = re.sub(r"\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\] ", "", err, count=1)
     assert err.startswith("[engramd] ")
     assert "NFSv4 ACL" in err and NFS4_ACL in err and str(run) in err
 
@@ -610,5 +613,7 @@ def test_main_exits_nonzero_with_message_on_leftover_acl(tmp_base, monkeypatch, 
     monkeypatch.setattr(eo.EngramdOwner, "wait_forever", _no_serve)
     assert eo.main() == 1
     err = capsys.readouterr().err
+    assert re.match(r"\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\] ", err), err  # #5058: the owner stamps every line it writes
+    err = re.sub(r"\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\] ", "", err, count=1)
     assert err.startswith("[engramd] ")
     assert str(run) in err and f"user:{_NOBODY}:" in err
