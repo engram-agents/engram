@@ -339,3 +339,65 @@ def test_r_real_key_config_absent_on_unusable_off(real, tmp_path):
     assert real.flag_on(REAL_KEY, _malformed(tmp_path / "b")) is False
     assert real.flag_on(REAL_KEY, _engramd_string(tmp_path / "c")) is False
     assert real.any_owner_flag_on(_malformed(tmp_path / "d")) is False
+
+
+# -- only ENOENT is "absent" (reviewer round 1, #2652) --------------------------------------------------------
+
+def test_d4_an_unreadable_config_turns_every_key_off_listed_included(real, tmp_path):
+    """EACCES (mode 000) is an open error other than ENOENT: the config exists but cannot be used, so every
+    key is OFF, the listed one included. We cannot see an opt-out we cannot read, and must not read it as
+    'no opt-out'. Mutation: `except FileNotFoundError` -> `except OSError` in _load_engramd -> the config
+    reads as absent, the listed key turns ON -> red."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root reads a mode-000 file")
+    p = _write(tmp_path / "h", json.dumps({"engramd": {REAL_KEY: False}}))
+    os.chmod(p, 0)
+    try:
+        assert real.flag_on(REAL_KEY, p) is False
+        assert real.owner_flags_on(p) == []
+        assert real.any_owner_flag_on(p) is False
+    finally:
+        os.chmod(p, 0o600)
+
+
+def test_d4_a_config_path_under_a_regular_file_turns_every_key_off(real, tmp_path):
+    """ENOTDIR (a parent that is a regular file) is not ENOENT either: every key OFF, listed included.
+    Same mutation as above."""
+    parent = tmp_path / "afile"
+    parent.write_text("x")
+    p = parent / "config.json"
+    assert real.flag_on(REAL_KEY, p) is False
+    assert real.owner_flags_on(p) == []
+    assert real.any_owner_flag_on(p) is False
+
+
+def test_d4_only_a_missing_file_is_absent_and_the_defaults_then_apply(real, tmp_path):
+    """The control for the two cells above: the same shape with the file simply missing IS 'absent'."""
+    p = tmp_path / "nohome" / "config.json"
+    assert real.flag_on(REAL_KEY, p) is True
+    assert real.owner_flags_on(p) == sorted(real.DEFAULT_ON)
+
+
+# -- the opt-out list a notice names ---------------------------------------------------------------------------
+
+def test_d7_opt_out_keys_are_the_default_on_keys_in_force(real, tmp_path):
+    """`default_on_keys_in_force` / CLI `--opt-out`: the listed keys that are ON, from the one list. A listed
+    key written false is not named; a written-true key outside the list is not named; an unusable config names
+    none."""
+    p = _write(tmp_path / "a", json.dumps({"engramd": {REAL_OTHER: True}}))
+    assert real.default_on_keys_in_force(p) == sorted(real.DEFAULT_ON)
+    p = _write(tmp_path / "b", json.dumps({"engramd": {k: False for k in real.DEFAULT_ON}}))
+    assert real.default_on_keys_in_force(p) == []
+    assert real.default_on_keys_in_force(tmp_path / "missing" / "config.json") == sorted(real.DEFAULT_ON)
+    p = _write(tmp_path / "c", "{ not json")
+    assert real.default_on_keys_in_force(p) == []
+
+
+def test_d7_cli_opt_out_prints_the_keys_in_force(tmp_path):
+    home = tmp_path / "h"
+    home.mkdir()
+    r = subprocess.run([sys.executable, str(MODULE_PATH), str(home), "--opt-out"], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.strip() == REAL_KEY, (r.stdout, r.stderr)
+    (home / "config.json").write_text(json.dumps({"engramd": {REAL_KEY: False}}))
+    r = subprocess.run([sys.executable, str(MODULE_PATH), str(home), "--opt-out"], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.strip() == "", (r.stdout, r.stderr)

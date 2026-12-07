@@ -894,12 +894,28 @@ def test_c6_only_this_flag_true_makes_any_owner_flag_on_true(home, monkeypatch):
     pattern does not match (or a typo) -> red."""
     mod = load_hook(home, monkeypatch)
     cfg = home / "config.json"
-    cfg.write_text(json.dumps({"engramd": {mod._OWNER_FLAG_KEY: True}}))
+    # #2652: keys on DEFAULT_ON are ON when absent, so for the stop key to be the ONLY thing that makes `any`
+    # true, each listed key is written false too (without that the defaulted key alone makes it true, and the
+    # assertion would no longer discriminate the stop key).
+    all_off = {k: False for k in eof.DEFAULT_ON}
+    cfg.write_text(json.dumps({"engramd": {**all_off, mod._OWNER_FLAG_KEY: True}}))
     assert mod._OWNER_FLAG_KEY == FLAG_KEY == "stop_reads_via_owner"
     assert eof.any_owner_flag_on(cfg) is True
-    # #2652: keys on DEFAULT_ON are ON when absent, so "all off" writes each of them false too.
-    all_off = {k: False for k in eof.DEFAULT_ON}
     cfg.write_text(json.dumps({"engramd": {**all_off, mod._OWNER_FLAG_KEY: False}}))
+    assert eof.any_owner_flag_on(cfg) is False
+
+
+def test_c6_a_defaulted_key_alone_makes_any_true_and_writing_it_false_takes_it_away(home, monkeypatch):
+    """#2652 (reviewer round 1): the discriminating pair for the defaulted key. With the stop key not written
+    at all, `any_owner_flag_on` is True only because a listed key is ON by default; writing each listed key
+    false makes it False. Mutation: `any_owner_flag_on` ignoring DEFAULT_ON -> the first assertion is red."""
+    mod = load_hook(home, monkeypatch)
+    cfg = home / "config.json"
+    assert mod._OWNER_FLAG_KEY not in eof.DEFAULT_ON, "premise: the stop key is not the defaulted one"
+    cfg.write_text(json.dumps({"engramd": {}}))
+    assert eof.any_owner_flag_on(cfg) is bool(eof.DEFAULT_ON)
+    assert eof.owner_flags_on(cfg) == sorted(eof.DEFAULT_ON)
+    cfg.write_text(json.dumps({"engramd": {k: False for k in eof.DEFAULT_ON}}))
     assert eof.any_owner_flag_on(cfg) is False
 
 

@@ -795,9 +795,22 @@ _alive() {
 # $1) lands in the clipped middle at 3+ flags while the owner's own "the supervisor will retry" survives
 # in the tail. It is true for every caller on this path: no launchd GUI domain means nothing to retry.
 _launch_failed() {
-    local _names _fate
+    local _names _fate _optout _k _opt_note
     if [ "${_nogui:-0}" -ne 1 ]; then
-        _report "ENGRAM owner could not be started: $1. ENGRAM_HOME=$ENGRAM_HOME. $2"
+        # #2652: a seat that never opted in meets this refusal now (a listed flag is ON by default), so the
+        # notice also names the opt-out, built from the flags module's own default-ON list (--opt-out), never
+        # from a list of this script's. Appended LAST: report() clips the middle of a long message, so the
+        # tail survives. The owner's own text ($1) is relayed unchanged.
+        _opt_note=""
+        _optout="$("$PYTHON_BIN" "$PLUGIN_ROOT/engramd_owner_flags.py" "$ENGRAM_HOME" --opt-out 2>/dev/null)"
+        if [ -n "$_optout" ]; then
+            _opt_note=" To opt out of the owner, set false in config.json:"
+            for _k in $(printf '%s' "$_optout" | tr ',' ' '); do
+                _opt_note="$_opt_note engramd.$_k=false;"
+            done
+            _opt_note="${_opt_note%;}."
+        fi
+        _report "ENGRAM owner could not be started: $1. ENGRAM_HOME=$ENGRAM_HOME. $2$_opt_note"
         return
     fi
     _names="$("$PYTHON_BIN" "$PLUGIN_ROOT/engramd_owner_flags.py" "$ENGRAM_HOME" --names 2>/dev/null)"

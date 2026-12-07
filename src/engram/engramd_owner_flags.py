@@ -30,7 +30,8 @@ resolves wherever the plugin root is (never import hook code from here).
 
 CLI (used by hooks/start-engramd-owner.sh): `engramd_owner_flags.py <ENGRAM_HOME>`
 prints `on` or `off` on stdout and exits 0; with `--names` it prints the comma-joined names of the
-ON flags instead (empty when none). A caller that gets anything else (a crash,
+ON flags instead (empty when none); with `--opt-out` it prints the comma-joined DEFAULT_ON keys that
+are ON (the ones a notice tells the seat to write `false`; empty when none). A caller that gets anything else (a crash,
 no python) cannot tell, and must treat that as ambiguous rather than as off.
 
 U4d's `_owner_reads_enabled` (engram-user-identity-hook.py) calls `flag_on`. New readers
@@ -116,12 +117,23 @@ def any_owner_flag_on(config_path) -> bool:
     return bool(owner_flags_on(config_path))
 
 
+def default_on_keys_in_force(config_path) -> list[str]:
+    """The sorted DEFAULT_ON keys that are ON for this config: the ones a seat that never opted in
+    can turn off by writing them `false`. The one list a notice names for the opt-out (#2652), so no
+    notice carries its own copy of DEFAULT_ON. A key the seat wrote `true` itself is on the list only
+    if it is also listed; a written-true key outside DEFAULT_ON is the seat's own choice, not a default."""
+    return [k for k in owner_flags_on(config_path) if k in DEFAULT_ON]
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) == 3 and argv[2] == "--opt-out":
+        print(",".join(default_on_keys_in_force(os.path.join(argv[1], "config.json"))))
+        return 0
     if len(argv) == 3 and argv[2] == "--names":
         print(",".join(owner_flags_on(os.path.join(argv[1], "config.json"))))
         return 0
     if len(argv) != 2:
-        print("usage: engramd_owner_flags.py <ENGRAM_HOME> [--names]", file=sys.stderr)
+        print("usage: engramd_owner_flags.py <ENGRAM_HOME> [--names|--opt-out]", file=sys.stderr)
         return 2
     print("on" if any_owner_flag_on(os.path.join(argv[1], "config.json")) else "off")
     return 0

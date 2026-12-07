@@ -819,6 +819,55 @@ def test_f4_missing_owner_script_is_a_loud_failure_too(seat):
     assert any("could not be started" in ln for ln in context_lines(r))
 
 
+# ---- #2652: no config.json at all -> a listed key is ON, so the launcher launches (it replaces the
+# removed `[absent]` case of test_f1, which asserted "nothing launches" for a seat with no config) ----
+
+def test_f1_no_config_at_all_launches_the_owner_for_the_defaulted_key(seat):
+    assert not (seat.eh / "config.json").exists(), "premise: this seat has no config.json"
+    seat.systemctl("nobus")
+    r = seat.run()
+    assert r.returncode == 0, r.stderr
+    argv = seat.launched()
+    assert len(argv) == 1 and "engramd_owner" in argv[0], "the defaulted key is ON: an owner is launched; got %r" % argv
+    assert len([ln for ln in context_lines(r) if "UNSUPERVISED" in ln]) == 1, r.stdout
+
+
+def test_f1_every_listed_key_written_false_launches_nothing_even_with_no_other_key(seat):
+    seat.config(_defaults_off())
+    seat.systemctl("nobus")
+    r = seat.run()
+    assert r.returncode == 0 and r.stdout == "" and r.stderr == "", (r.stdout, r.stderr)
+    assert seat.launched() == []
+
+
+# ---- #2652: the notice on an owner-start refusal also names the opt-out ----------------
+
+def test_f4_the_refusal_notice_names_each_listed_key_with_false(seat):
+    # No config.json: every listed key is ON by default, and the seat never chose that.
+    seat.systemctl("nobus")
+    seat.fail_flag.write_text("x")
+    r = seat.run()
+    assert r.returncode == 0
+    lines = context_lines(r)
+    assert len(lines) == 1 and "could not be started" in lines[0], r.stdout
+    for key in sorted(_flags().DEFAULT_ON):
+        assert "engramd.%s=false" % key in lines[0], (key, lines[0])
+    assert "config.json" in lines[0]
+
+
+def test_f4_the_refusal_notice_names_only_the_keys_in_force(seat):
+    # A seat that already opted a listed key out is not told to opt it out again; the other flag it chose
+    # itself (a written true outside the list) is not a default either.
+    seat.config({**_defaults_off(), "user_identity_reads_via_owner": True})
+    seat.systemctl("nobus")
+    seat.fail_flag.write_text("x")
+    r = seat.run()
+    lines = context_lines(r)
+    assert len(lines) == 1 and "could not be started" in lines[0], r.stdout
+    assert "=false" not in lines[0], lines[0]
+    assert "opt out" not in lines[0], lines[0]
+
+
 # ---- neighbours: live owner, ambiguity, helper failure, Darwin ---------------------
 
 def _fake_live_owner(seat: Seat, with_marker: bool = True):
