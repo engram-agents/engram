@@ -671,19 +671,38 @@ def seat(tmp_path):
     return Seat(tmp_path)
 
 
-FLAG_ON = {"user_identity_reads_via_owner": True}
+def _default_on_written_false() -> dict:
+    """#2652: every key on DEFAULT_ON, written false (read from the shipped module, no second copy)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("engramd_owner_flags_flag_on_2652", FLAGS_PY)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return {k: False for k in mod.DEFAULT_ON}
+
+
+# One flag on, and ONLY that one: a listed key is ON when not written (#2652), so each is written false here.
+# The cells that import this name mean "the user_identity flag is the only one on", as before the default list.
+FLAG_ON = {**_default_on_written_false(), "user_identity_reads_via_owner": True}
 
 
 # ---- F1: all flags off -> nothing at all ----------------------------------------
 
-@pytest.mark.parametrize("cfg", ["absent", "false", "other-key", "string-true", "malformed"])
+def _defaults_off() -> dict:
+    """#2652: a key on DEFAULT_ON is ON when absent, so "every flag off" writes each of them false."""
+    return {k: False for k in _flags().DEFAULT_ON}
+
+
+# "absent" (no config file at all) is no longer an all-off shape: the defaults apply there (#2652).
+@pytest.mark.parametrize("cfg", ["defaults-false-only", "false", "other-key", "string-true", "malformed"])
 def test_f1_all_flags_off_launches_nothing_and_says_nothing(seat, cfg):
-    if cfg == "false":
-        seat.config({"user_identity_reads_via_owner": False})
+    if cfg == "defaults-false-only":
+        seat.config(_defaults_off())
+    elif cfg == "false":
+        seat.config({**_defaults_off(), "user_identity_reads_via_owner": False})
     elif cfg == "other-key":
-        seat.config({"foo": True})
+        seat.config({**_defaults_off(), "foo": True})
     elif cfg == "string-true":
-        seat.config({"user_identity_reads_via_owner": "true"})
+        seat.config({**_defaults_off(), "user_identity_reads_via_owner": "true"})
     elif cfg == "malformed":
         seat.config(None, raw="{ not json")
     seat.systemctl("nobus")
@@ -811,6 +830,55 @@ def test_f4_missing_owner_script_is_a_loud_failure_too(seat):
     assert any("could not be started" in ln for ln in context_lines(r))
 
 
+# ---- #2652: no config.json at all -> a listed key is ON, so the launcher launches (it replaces the
+# removed `[absent]` case of test_f1, which asserted "nothing launches" for a seat with no config) ----
+
+def test_f1_no_config_at_all_launches_the_owner_for_the_defaulted_key(seat):
+    assert not (seat.eh / "config.json").exists(), "premise: this seat has no config.json"
+    seat.systemctl("nobus")
+    r = seat.run()
+    assert r.returncode == 0, r.stderr
+    argv = seat.launched()
+    assert len(argv) == 1 and "engramd_owner" in argv[0], "the defaulted key is ON: an owner is launched; got %r" % argv
+    assert len([ln for ln in context_lines(r) if "UNSUPERVISED" in ln]) == 1, r.stdout
+
+
+def test_f1_every_listed_key_written_false_launches_nothing_even_with_no_other_key(seat):
+    seat.config(_defaults_off())
+    seat.systemctl("nobus")
+    r = seat.run()
+    assert r.returncode == 0 and r.stdout == "" and r.stderr == "", (r.stdout, r.stderr)
+    assert seat.launched() == []
+
+
+# ---- #2652: the notice on an owner-start refusal also names the opt-out ----------------
+
+def test_f4_the_refusal_notice_names_each_listed_key_with_false(seat):
+    # No config.json: every listed key is ON by default, and the seat never chose that.
+    seat.systemctl("nobus")
+    seat.fail_flag.write_text("x")
+    r = seat.run()
+    assert r.returncode == 0
+    lines = context_lines(r)
+    assert len(lines) == 1 and "could not be started" in lines[0], r.stdout
+    for key in sorted(_flags().DEFAULT_ON):
+        assert "engramd.%s=false" % key in lines[0], (key, lines[0])
+    assert "config.json" in lines[0]
+
+
+def test_f4_the_refusal_notice_names_only_the_keys_in_force(seat):
+    # A seat that already opted a listed key out is not told to opt it out again; the other flag it chose
+    # itself (a written true outside the list) is not a default either.
+    seat.config({**_defaults_off(), "user_identity_reads_via_owner": True})
+    seat.systemctl("nobus")
+    seat.fail_flag.write_text("x")
+    r = seat.run()
+    lines = context_lines(r)
+    assert len(lines) == 1 and "could not be started" in lines[0], r.stdout
+    assert "=false" not in lines[0], lines[0]
+    assert "opt out" not in lines[0], lines[0]
+
+
 # ---- neighbours: live owner, ambiguity, helper failure, Darwin ---------------------
 
 def _fake_live_owner(seat: Seat, with_marker: bool = True):
@@ -881,6 +949,7 @@ def test_other_non_linux_os_with_a_flag_on_names_that_os_not_macos(tmp_path):
 
 def test_darwin_with_all_flags_off_is_silent(tmp_path):
     seat = Seat(tmp_path, os_name="Darwin")
+    seat.config(_defaults_off())  # #2652: no config file would mean the defaults apply (ON)
     r = seat.run()
     assert r.returncode == 0 and r.stdout == "" and r.stderr == "" and seat.launched() == []
 
@@ -1014,7 +1083,8 @@ def test_h_flag_on_never_blocks_on_a_fifo(tmp_path):
 
 def test_h_any_owner_flag_on_matches_the_pattern_not_one_literal_key(tmp_path):
     f = _flags()
-    on = lambda e: f.any_owner_flag_on(str(_cfg(tmp_path, e)))  # noqa: E731
+    off = {k: False for k in f.DEFAULT_ON}  # #2652: listed keys are ON when absent; the cases below are about the written keys
+    on = lambda e: f.any_owner_flag_on(str(_cfg(tmp_path, {**off, **e})))  # noqa: E731
     assert on({"user_identity_reads_via_owner": True}) is True
     assert on({"xyz_via_owner": True}) is True, "a future hook's flag must be covered"
     assert on({"stop_hook_via_owner": True, "user_identity_reads_via_owner": False}) is True
@@ -1027,7 +1097,8 @@ def test_h_any_owner_flag_on_matches_the_pattern_not_one_literal_key(tmp_path):
 
 def test_h_any_owner_flag_on_false_for_absent_malformed_and_wrong_shapes(tmp_path):
     f = _flags()
-    assert f.any_owner_flag_on(str(tmp_path / "nope.json")) is False
+    # #2652: a config file that is absent is "nothing written": the defaults apply (ON iff any key is listed).
+    assert f.any_owner_flag_on(str(tmp_path / "nope.json")) is bool(f.DEFAULT_ON)
     p = tmp_path / "c.json"
     for text in ("{ bad", "[]", '{"engramd": []}', '{"engramd": null}', "null"):
         p.write_text(text)
@@ -1040,8 +1111,10 @@ def test_h_cli_prints_on_or_off_for_an_engram_home(tmp_path):
     home.mkdir()
     def run():
         return subprocess.run([sys.executable, str(FLAGS_PY), str(home)], capture_output=True, encoding="utf-8", errors="replace")
+    off = {k: False for k in _flags().DEFAULT_ON}  # #2652: with no config the defaults apply, so write them false
+    (home / "config.json").write_text(json.dumps({"engramd": off}))
     assert run().stdout.strip() == "off"
-    (home / "config.json").write_text(json.dumps({"engramd": {"a_via_owner": True}}))
+    (home / "config.json").write_text(json.dumps({"engramd": {**off, "a_via_owner": True}}))
     r = run()
     assert r.returncode == 0 and r.stdout.strip() == "on"
 
@@ -1944,6 +2017,7 @@ def test_k14_a_normal_run_logs_to_a_regular_log_and_the_launched_argv_carries_th
 
 
 def test_k14_flags_off_never_calls_the_python_io_helper(seat):
+    seat.config(_defaults_off())  # #2652: no config would mean the defaults apply (ON)
     seat.systemctl("nobus")
     r = seat.run()
     assert r.returncode == 0 and r.stdout == "" and r.stderr == ""

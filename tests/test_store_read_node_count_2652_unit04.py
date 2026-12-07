@@ -10,8 +10,10 @@ Contract (each cell written before the change, red first):
   C2  flag ON, nothing listening (`down`): `path=direct-ro (owner down)`, the same count as C1 on the same store
   C3  flag OFF: `path=direct-ro (flag off ...)`, the same count
   C4  the owner refuses (any non-`down` failure, `path_too_long` included): exit 3, nothing on stdout, the store is
-      never opened; and the INSTALLER stops with a message naming the owner refusal, distinct from the "release any
-      lock" message, and never re-seeds (a refusal must never read as 0: 0 means re-seed)
+      never opened (the unit cells). At the INSTALLER level `path_too_long` is no longer a step-6 case: a deep
+      home with an owner flag ON is refused at step 1 (the deep-home preflight, #2652 round 2), before any count,
+      and the C4 installer cell asserts that refusal and that an empty store is never re-seeded. A step-6 owner
+      refusal reads as a refusal, never as 0 (0 means re-seed): the other reasons keep their unit cells
   C5  a store file with no `nodes` table (a zero-byte file, or other tables only), direct path: prints 0. This is
       the ONE read problem that yields 0, kept on purpose: such a file is an empty store, and re-seeding it is
       what the installer has always done
@@ -87,6 +89,7 @@ def test_c2_flag_on_owner_down_counts_direct_ro_and_names_the_reason(home, capsy
 
 
 def test_c3_flag_off_counts_direct_ro(home, capsys):
+    set_flag(home, False)  # #2652: the flag is ON when absent, so "flag off" is written out
     build_store(home)
     rc, out, err, opens = run(home, ["node-count"], capsys)
     assert rc == 0, err
@@ -238,20 +241,22 @@ def _install(sb, *args, **kw):
 
 
 def test_c4_installer_stops_on_an_owner_refusal_and_never_reseeds(tmp_path):
-    # A sandbox deep enough that the owner socket path is over the AF_UNIX limit on every platform: the
-    # client's own `path_too_long`, a real refusal with nothing faked.
-    sb = Sandbox(tmp_path / ("p" * 120))
+    # A sandbox deep enough that the owner socket path is over the AF_UNIX limit on every platform. Since
+    # the step-1 deep-home preflight (#2652 round 2) this home is refused BEFORE step 6 counts anything:
+    # the refusal that used to arrive from the client's own `path_too_long` at step 6 now arrives at step 1.
+    # The cell's point is unchanged: an empty store under a refused home is never re-seeded.
+    sb = Sandbox(tmp_path / ("p" * 120), deep_home=True)
     sb.engram.mkdir(parents=True, exist_ok=True)
     (sb.engram / "config.json").write_text(json.dumps({"engramd": {"store_read_reads_via_owner": True}}))
     sb.make_db(0)  # an EMPTY store: reading the refusal as 0 would re-seed it, the dangerous direction
+    db_before = (sb.engram / "knowledge.db").read_bytes()
     r, boot = _install(sb)
     assert r.returncode != 0, r.all
-    assert "FAIL: [step 6]" in r.stderr, r.all
-    fail_line = [l for l in r.stderr.splitlines() if l.startswith("FAIL: [step 6]")][0]
-    assert "owner" in fail_line and "refused" in fail_line, fail_line
-    assert "release any lock" not in fail_line, fail_line
-    assert "store_read: refused (" in r.stderr and "path_too_long" in r.stderr, r.all
-    assert boot == [], "a refused count must never lead to a bootstrap run"
+    assert "FAIL: [step 1]" in r.stderr, r.all
+    assert "FAIL: [step 6]" not in r.stderr, r.all
+    assert "socket path is" in r.stderr and "AF_UNIX limit" in r.stderr, r.all
+    assert boot == [], "a refused home must never lead to a bootstrap run"
+    assert (sb.engram / "knowledge.db").read_bytes() == db_before, "the empty store was touched"
 
 
 def test_c6_installer_fails_with_the_lock_message_on_a_store_that_does_not_read(sb):
@@ -298,6 +303,9 @@ def test_installer_refuses_an_answer_that_is_not_a_count(sb, printed):
 
 
 def test_c9_the_path_line_reaches_the_installer_output(sb):
+    # #2652: the flag is ON when absent, so "flag off" is written out (make_db leaves a planted config alone).
+    sb.engram.mkdir(parents=True, exist_ok=True)
+    (sb.engram / "config.json").write_text(json.dumps({"engramd": {"store_read_reads_via_owner": False}}))
     sb.make_db(4)
     r, boot = _install(sb)
     assert r.returncode == 0, r.all

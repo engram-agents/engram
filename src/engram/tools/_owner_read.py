@@ -169,8 +169,9 @@ def flag_applies(spec: OwnerReadSpec, db_path: Path) -> bool:
     except (Exception, SystemExit) as exc:
         # The flag's state is UNKNOWN (a broken runtime bundle, not a config that says off): read OFF, but
         # visibly, as U4d does (#3663): ONE class-name-only stderr line, printable-sanitised, at most 80
-        # characters, on every run. An absent or malformed CONFIG is not this case: flag_on reads that as
-        # OFF itself, silently. KeyboardInterrupt is deliberately not caught.
+        # characters, on every run. An absent or unusable CONFIG is not this case: flag_on reads it by its own
+        # rule (#2652): no config.json at all means the defaults apply (a listed key is ON); a config that
+        # exists but cannot be used (malformed, unreadable, not an object) turns every key OFF, silently. KeyboardInterrupt is deliberately not caught.
         _report_flag_failure(spec, exc)
         return False
     if not on:
@@ -179,8 +180,9 @@ def flag_applies(spec: OwnerReadSpec, db_path: Path) -> bool:
 
 
 def failure(spec: OwnerReadSpec, client, failed) -> Exception:
-    """The spec's error for an owner that did not give rows. Three refusals, three messages, because
-    their remedies differ: down -> start it; unregistered_template -> the running owner is OLDER than this
+    """The spec's error for an owner that did not give rows. Four refusals, four messages, because
+    their remedies differ: down -> start it; path_too_long -> shorten ENGRAM_HOME (no owner can listen
+    there, so starting one cannot help); unregistered_template -> the running owner is OLDER than this
     tool, restart it on the new build; refused_at_load -> the STORE failed classification, a restart will
     not fix it. `failed` is an OwnerReadError, an Unavailable or a Rejected."""
     err, key, home = spec.error_cls, spec.flag_key, spec.home
@@ -189,6 +191,15 @@ def failure(spec: OwnerReadSpec, client, failed) -> Exception:
     never_empty = f" {spec.never_empty}"
     if isinstance(result, client.Unavailable):
         why = result.reason or "unavailable"
+        if why == "path_too_long":
+            # #4868: the socket path cannot be addressed, so no owner can be reached on it and "start the
+            # owner" cannot help (an owner under a shorter spelling of this home may be live). The same remedy
+            # as the snapshot and write paths below.
+            return err(
+                f"the engramd owner socket path is too long (owner unavailable: path_too_long): Shorten "
+                f"ENGRAM_HOME and retry, or set engramd.{key} to false in {home / 'config.json'} to read the "
+                f"store directly.{never_empty}"
+            )
         return err(
             f"engramd owner unavailable ({why}): start the owner (the SessionStart hook "
             f"start-engramd-owner.sh launches it), or set engramd.{key} to false in "
