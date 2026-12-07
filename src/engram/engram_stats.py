@@ -607,6 +607,43 @@ def _principle_cheapest_fix(ptype: str, nid: str) -> str:
     return anchor
 
 
+_TOOL_TIMING_FILE = "tool_timing.db"
+_TOOL_TIMING_USER_VERSION = 1  # the only layout this reader knows
+
+
+def _open_tool_timing_ro():
+    """Open the server's tool-timing file READ-ONLY (#2652 unit S-1).
+
+    Returns `(conn, marker)`. A usable file gives `(conn, None)`. Otherwise `conn` is None and
+    `marker` is a dict merged into the `tool_timing` section: `file` is `absent` (no such file; a
+    fresh install or a deploy that has not yet served a call), `unknown_user_version` (a layout this
+    reader does not know; the reason names the version), or `unreadable` (the open or the version
+    read failed; the reason carries the error). Never raises, never creates the file, and never
+    falls back to the old `tool_timing` table that knowledge.db still carries, unwritten.
+    """
+    path = Path(core.DATA_DIR) / _TOOL_TIMING_FILE
+    if not path.exists():
+        return None, {"file": "absent",
+                      "reason": f"{_TOOL_TIMING_FILE} not found in the data directory; "
+                                "no timing calls recorded since it moved out of knowledge.db"}
+    conn = None
+    try:
+        conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
+        conn.row_factory = sqlite3.Row
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+    except sqlite3.Error as exc:
+        if conn is not None:
+            conn.close()
+        return None, {"file": "unreadable", "reason": f"{_TOOL_TIMING_FILE}: {exc}"}
+    if version != _TOOL_TIMING_USER_VERSION:
+        conn.close()
+        return None, {"file": "unknown_user_version",
+                      "reason": f"{_TOOL_TIMING_FILE} user_version {version} is not "
+                                f"{_TOOL_TIMING_USER_VERSION}, the only version this reader knows; "
+                                "no rows read"}
+    return conn, None
+
+
 def _diagnose_impl() -> str:
     """Impl for engram_diagnose — callable for in-server callers.
 
@@ -1261,9 +1298,13 @@ def _diagnose_impl() -> str:
         }
 
         # ── Tool Timing (latency by tool, last 7 days) ──────────────────
+        # #2652 S-1: the rows live in their own file (tool_timing.db), opened read-only. An absent
+        # file or an unknown user_version reads zero rows and says why in the section; there is no
+        # fallback to the old table in knowledge.db.
+        tconn, timing_marker = _open_tool_timing_ro()
         timing_cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
         per_tool = {}
-        timing_rows = conn.execute(
+        timing_rows = [] if tconn is None else tconn.execute(
             "SELECT tool_name, duration_ms FROM tool_timing WHERE timestamp >= ? ORDER BY tool_name",
             (timing_cutoff,),
         ).fetchall()
@@ -1280,7 +1321,7 @@ def _diagnose_impl() -> str:
                 "p95_ms": durations[min(int(n * 0.95), n - 1)],
                 "max_ms": durations[-1],
             }
-        error_count = conn.execute(
+        error_count = 0 if tconn is None else tconn.execute(
             "SELECT COUNT(*) as c FROM tool_timing WHERE timestamp >= ? AND status = 'error'",
             (timing_cutoff,),
         ).fetchone()["c"]
@@ -1290,6 +1331,8 @@ def _diagnose_impl() -> str:
             "error_calls": error_count,
             "per_tool": per_tool,
         }
+        if timing_marker is not None:
+            metrics["tool_timing"].update(timing_marker)
 
         # ── Read-Tool Contention Tripwire ────────────────────────────────
         # Flags hour-buckets where read-tool latency exceeded thresholds
@@ -1310,7 +1353,7 @@ def _diagnose_impl() -> str:
         ).isoformat()
         _contention_placeholders = ",".join("?" * len(_READ_TOOLS))
         # total_flagged_buckets: un-limited count of all flagged (hour, tool) buckets.
-        _total_flagged_buckets = conn.execute(
+        _total_flagged_buckets = 0 if tconn is None else tconn.execute(
             f"""
             SELECT COUNT(*) AS c FROM (
                 SELECT 1
@@ -1325,7 +1368,7 @@ def _diagnose_impl() -> str:
              _CONTENTION_MEAN_THRESHOLD_MS, _CONTENTION_MAX_THRESHOLD_MS),
         ).fetchone()["c"]
         # worst_hours_shown: the up-to-10 worst rows (for display in "worst" list).
-        _contention_rows = conn.execute(
+        _contention_rows = [] if tconn is None else tconn.execute(
             f"""
             SELECT
                 SUBSTR(timestamp, 1, 13) AS hour_utc,
@@ -1363,6 +1406,9 @@ def _diagnose_impl() -> str:
                     for r in _contention_rows
                 ],
             }
+
+        if tconn is not None:
+            tconn.close()
 
         # ── Calibration ──────────────────────────────────────────────────
         # Use _compute_confidence_distribution directly (not engram_stats) so

@@ -33,12 +33,12 @@ Coverage, matching the spec's own lettering:
         string.
 
 Fixture note (judgment call, flagged in the handoff): the "stale long-lived
-connection standing in for the server's real long-lived _timing_conn" is
-built via `server._get_timing_conn()` itself (the spec's stated preference)
-rather than a plain sqlite3.connect() stand-in — it is cleanly reachable
-from these tests (module-level function + lock, both accessible off the
-imported `server` module), so the "ideally" branch of the spec is taken
-for every test in this file rather than only the primary harm case.
+connection standing in for the server's real long-lived _timing_conn" WAS
+built via `server._get_timing_conn()` itself. Since #2652 S-1 the server's
+timing connection is on its own file (tool_timing.db) and no longer holds
+knowledge.db, so the stand-in is now a plain long-lived sqlite3 connection to
+knowledge.db (WAL, one write to force the -wal/-shm pair), which is the same
+shape of fd the incident's holder had.
 
 These tests exercise the REAL, guard-ON `_get_db()` path — unlike most of
 test_walguard_786.py's classes, which set ENGRAM_NO_DB_GUARDS=1 and call
@@ -197,6 +197,12 @@ class TestFailClosedOnDisplacement:
         self.db_path = str(self.tmp / "knowledge.db")
 
     def teardown_method(self):
+        holder = getattr(self, "_stale_holder", None)
+        if holder is not None:
+            try:
+                holder.close()
+            except Exception:
+                pass
         shutil.rmtree(self.tmp, ignore_errors=True)
         if self._saved_no_db_guards is not None:
             os.environ["ENGRAM_NO_DB_GUARDS"] = self._saved_no_db_guards
@@ -210,11 +216,14 @@ class TestFailClosedOnDisplacement:
     # -- fixture helper -----------------------------------------------------
 
     def _open_stale_holder(self) -> sqlite3.Connection:
-        """Open (and force WAL/shm creation on) the server's real long-lived
-        tool-timing connection — the spec's preferred stand-in for "the
-        server's real long-lived _timing_conn"."""
-        with self.server._timing_conn_lock:
-            conn = self.server._get_timing_conn()
+        """Open (and force WAL/shm creation on) a long-lived connection to
+        knowledge.db: the stand-in for the stale holder the server's timing
+        connection used to be before #2652 S-1 moved it onto tool_timing.db."""
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        # Keep a reference: the old holder lived in a module global (server._timing_conn);
+        # a dropped local would be closed by the GC and the fixture would hold no stale fd.
+        self._stale_holder = conn
         conn.execute(
             "INSERT INTO tool_timing (timestamp, tool_name, duration_ms, status, turn) "
             "VALUES ('2026-01-01T00:00:00', 'warmup', 0, 'success', 0)"
@@ -270,9 +279,6 @@ class TestFailClosedOnDisplacement:
         # Close the stale holder BEFORE the tool call — the process now
         # holds no fd on the deleted pair.
         stale.close()
-        with self.server._timing_conn_lock:
-            self.server._timing_conn = None
-            self.server._timing_conn_path = None
 
         raw = self.server.engram_add_goal(json.dumps({
             "claim": "c1b should be written",
