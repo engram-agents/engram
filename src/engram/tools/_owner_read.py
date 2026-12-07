@@ -364,77 +364,85 @@ def snapshot(spec: OwnerReadSpec, dest_path: Path) -> Path:
 
     A well-formed success is an `Ok` whose result is a dict naming exactly `dest_path`, with a regular file
     there. An `Ok` that fails any of those (a different path, a non-dict result, no file) is the
-    malformed-but-ok class and raises too."""
+    malformed-but-ok class and raises too.
+
+    Every error raised carries `owner_reason` and `owner_commit` (B-2, #5063: see `_tagged`), so a caller that
+    must tell "no owner is listening" from every other failure reads the tag and never matches the message.
+    `owner_reason` is "down" for a down owner, the owner's own reason for a Rejected or an Unavailable, and
+    one of "invalid_params" / "client_unavailable" / "client_failed" / "unusable_answer" / "malformed" /
+    "no_file" for the failures the owner did not name. `owner_commit` is "indeterminate" where the message
+    says the outcome is INDETERMINATE, the Rejected `commit` otherwise, else None. The messages are unchanged."""
     err, key = spec.error_cls, spec.flag_key
     dest = str(dest_path)
     if not Path(dest_path).is_absolute():
         # The owner does not require an absolute path; a relative one would resolve against ITS cwd.
-        raise err("snapshot dest_path must be absolute (a relative path would resolve against the owner's cwd)")
+        raise _tagged(err("snapshot dest_path must be absolute (a relative path would resolve against the owner's cwd)"),
+                      "invalid_params", None)
     try:
         client = import_runtime("engramd_client")
     except Exception as exc:
-        raise err(
+        raise _tagged(err(
             f"engramd.{key} is on but engramd_client could not be loaded "
             f"({type(exc).__name__}: {exc}); not reading the store directly. Fix the plugin install, or set "
             f"the flag to false."
-        ) from exc
+        ), "client_unavailable", None) from exc
     try:
         result = client.read(
             "snapshot", {"dest_path": dest}, timeout=spec.snapshot_timeout, socket_path=_socket(client, spec)
         )
     except (Exception, SystemExit) as exc:  # client.read does not raise by contract (#3717); belt, as ping
-        raise err(
+        raise _tagged(err(
             f"the engramd owner snapshot failed ({type(exc).__name__}); the outcome is INDETERMINATE and nothing "
             f"was archived. Not reading the store directly. Start the owner, or set engramd.{key} to false."
-        ) from exc
+        ), "client_failed", "indeterminate") from exc
     if isinstance(result, client.Unavailable):
         if result.reason == "down":
             # "down" = no owner listening (socket missing / refused): no request reached the owner, so nothing
             # is indeterminate. Every other reason (timeout, protocol, busy, ...) may have reached it.
-            raise err(
+            raise _tagged(err(
                 "the engramd owner is DOWN (owner unavailable: down); no snapshot request reached it and "
                 "nothing was archived. Not reading the store directly. "
                 f"Start the owner and retry, or set engramd.{key} to false."
-            )
+            ), "down", None)
         if result.reason == "path_too_long":
             # #4868: the socket path cannot be addressed, so no request was sent: nothing reached the owner, as
             # for "down", but this says nothing about whether an owner runs, so the remedy is not "start it".
-            raise err(
+            raise _tagged(err(
                 "the engramd owner socket path is too long (owner unavailable: path_too_long); no snapshot request "
                 "was sent and nothing was archived. Not reading the store directly. "
                 f"Shorten ENGRAM_HOME and retry, or set engramd.{key} to false."
-            )
-        raise err(
+            ), "path_too_long", None)
+        raise _tagged(err(
             f"the engramd owner snapshot outcome is INDETERMINATE (owner unavailable: {result.reason or 'unavailable'}); "
             f"nothing was archived and the snapshot file was not trusted. Not reading the store directly. "
             f"Start the owner and retry, or set engramd.{key} to false."
-        )
+        ), result.reason or "unavailable", "indeterminate")
     if isinstance(result, client.Rejected):
         if getattr(result, "commit", None) == "indeterminate":
-            raise err(
+            raise _tagged(err(
                 f"the engramd owner snapshot outcome is INDETERMINATE ({result.reason}: {result.detail}); "
                 f"nothing was archived and the snapshot file was not trusted. Not reading the store directly. "
                 f"Retry once the owner is healthy, or set engramd.{key} to false."
-            )
-        raise failure(spec, client, result)
+            ), result.reason, "indeterminate")
+        raise _tagged(failure(spec, client, result), result.reason, getattr(result, "commit", None))
     if not isinstance(result, client.Ok):
-        raise failure(spec, client, result)
+        raise _tagged(failure(spec, client, result), "unusable_answer", None)
     answer = result.result
     if not isinstance(answer, dict) or answer.get("dest_path") != dest:
-        raise err(
+        raise _tagged(err(
             "the engramd owner answered the snapshot malformed (the result is not {'dest_path': <the requested "
             "path>}); nothing was archived and the snapshot file was not trusted. Not reading the store "
             f"directly. Check the owner build, or set engramd.{key} to false."
-        )
+        ), "malformed", None)
     try:
         is_file = os.path.isfile(dest)
     except OSError:
         is_file = False
     if not is_file:
-        raise err(
+        raise _tagged(err(
             "the engramd owner reported a snapshot but no regular file is at the requested path; nothing was "
             f"archived. Not reading the store directly. Check the owner build, or set engramd.{key} to false."
-        )
+        ), "no_file", None)
     return Path(dest)
 
 

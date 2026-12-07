@@ -542,9 +542,10 @@
         "tests/test_anchoring_report_owner_3881.py",
         "tests/test_tools_engram_home_3863.py",
         "tests/test_store_path_precheck_3960.py",
-        "tests/test_owner_path_too_long_4868.py"
+        "tests/test_owner_path_too_long_4868.py",
+        "tests/test_commit_snapshot_owner_5063.py"
       ],
-      "note": "engram-alpha#3862, #3872, #3879, #2652 (tools-7). The shared owner-read helper for tools/: the tools that use it load by path (spec_from_file_location) in their cells, so the layer-1 import graph does not see it; a change here must rerun every consumer's cells."
+      "note": "engram-alpha#3862, #3872, #3879, #2652 (tools-7), #5063 (B-2: engram_core's checkpoint calls snapshot() and reads the owner_reason tag). The shared owner-read helper for tools/: the tools that use it load by path (spec_from_file_location) in their cells, so the layer-1 import graph does not see it; a change here must rerun every consumer's cells."
     },
     {
       "path_prefix_or_glob": "tools/backup_knowledge_db.py",

@@ -10439,6 +10439,7 @@ def _write_binary_backup(
     max_keep: int = 7,
     filename: str | None = None,
     glob_pattern: str = "knowledge-*.db",
+    src_snapshot: "Path | None" = None,
 ) -> dict:
     """Write a timestamped binary hot-copy of knowledge.db to backup_dir.
 
@@ -10463,6 +10464,11 @@ def _write_binary_backup(
     (with its own `max_keep`) to give a copy family its own rotation,
     isolated from the daily ladder's.
 
+    `src_snapshot` (B-2, #5063): a checkpoint that already holds the owner's one snapshot of
+    the store passes that file, and the ladder file is a byte copy of IT (staged beside the
+    destination, then renamed into place) -- `src_db_path` is then not opened at all, so the
+    owner's store lock is taken once per checkpoint. Default None: today's behaviour.
+
     Returns:
         {"path": str, "bytes": int, "pruned": int}  — successful write
         {"skipped": "same-day copy exists", "path": str}  — idempotent skip
@@ -10486,15 +10492,24 @@ def _write_binary_backup(
             if dest_path.exists():
                 return {"skipped": "same-day copy exists", "path": str(dest_path)}
 
-        src_conn = sqlite3.connect(src_db_path)
-        try:
-            dest_conn = sqlite3.connect(str(dest_path))
+        if src_snapshot is not None:
+            import shutil
+            staged = dest_path.with_name("." + dest_path.name + ".tmp")
             try:
-                src_conn.backup(dest_conn)
+                shutil.copyfile(str(src_snapshot), str(staged))
+                os.replace(str(staged), str(dest_path))
             finally:
-                dest_conn.close()
-        finally:
-            src_conn.close()
+                staged.unlink(missing_ok=True)
+        else:
+            src_conn = sqlite3.connect(src_db_path)
+            try:
+                dest_conn = sqlite3.connect(str(dest_path))
+                try:
+                    src_conn.backup(dest_conn)
+                finally:
+                    dest_conn.close()
+            finally:
+                src_conn.close()
 
         backup_bytes = dest_path.stat().st_size
 
@@ -10637,6 +10652,105 @@ def _maybe_run_daily_git_gc(data_dir: "Path") -> dict:
         return {"error": str(e)}
 
 
+# -- B-2 (#5063, part of #2652): a checkpoint reads ONE owner snapshot -----------------------------------------
+# Behind `engramd.commit_snapshot_reads_via_owner` (default OFF, read through the shared flag resolver by
+# tools/_owner_read.flag_applies) a checkpoint asks the engramd owner for ONE `snapshot` and feeds the async
+# per-turn durable snapshot, the sync knowledge.sql dump and the daily binary ladder from that copy. Every
+# result dict carries `snapshot_path`: "direct (flag off)" | "owner" | "direct (owner down)" |
+# "refused (<the owner's answer>)", plus "direct (emergency)" / "direct (degraded)" for the two paths that stay
+# direct (they run during corruption handling; their owner path belongs to the writes unit). With the flag ON
+# and the owner up but failing, the checkpoint NEVER opens the live store: it reports like a failed dump
+# (one CRITICAL stderr line, no knowledge.sql rewrite, no ladder file, no RESTART) and the next one retries.
+COMMIT_SNAPSHOT_FLAG_KEY = "commit_snapshot_reads_via_owner"
+# A JUDGEMENT, not a measurement: the helper's own default (the owner's snapshot deadline is 30 s; the client
+# waits past it so the owner's typed timeout reply arrives instead of this side giving up first).
+COMMIT_SNAPSHOT_OWNER_TIMEOUT_SECONDS = 35.0
+
+
+class _CommitSnapshotOwnerError(RuntimeError):
+    """The owner could not give the checkpoint its snapshot (flag ON). Raised by tools/_owner_read.snapshot,
+    tagged with `owner_reason` / `owner_commit`; turned into a `refused (...)` label by the checkpoint."""
+
+
+def _commit_snapshot_owner():
+    """``(tools._owner_read, OwnerReadSpec)`` for the checkpoint. home is the data directory THIS server is
+    configured for (the flag and the socket are resolved against it)."""
+    from tools import _owner_read as owner_read
+    return owner_read, owner_read.OwnerReadSpec(
+        flag_key=COMMIT_SNAPSHOT_FLAG_KEY,
+        error_cls=_CommitSnapshotOwnerError,
+        home=Path(DATA_DIR),
+        never_empty="The checkpoint did not fall back to reading the live store directly.",
+        snapshot_timeout=COMMIT_SNAPSHOT_OWNER_TIMEOUT_SECONDS,
+    )
+
+
+def _commit_snapshot_flag_on() -> bool:
+    """True iff the owner flag is ON and this server's store is this home's store (``flag_applies``). A flag that
+    cannot be read is OFF (the U4d precedent), but not silently when the helper itself cannot be loaded."""
+    try:
+        owner_read, spec = _commit_snapshot_owner()
+        return bool(owner_read.flag_applies(spec, Path(DB_PATH)))
+    except Exception as e:
+        print(
+            f"[engram snapshot] engramd.{COMMIT_SNAPSHOT_FLAG_KEY}: owner-read helper unavailable "
+            f"({type(e).__name__}); reading as OFF",
+            file=sys.stderr,
+        )
+        return False
+
+
+def _ask_owner_for_snapshot(dest: Path) -> "tuple[str, Optional[str]]":
+    """Ask the owner for one snapshot at ``dest``. Returns ``(label, detail)``:
+
+      ("owner", None)                    a well-formed answer and a regular file at ``dest``
+      ("direct (owner down)", None)      no owner was listening: nothing reached it, so the direct path is safe
+      ("refused (<answer>)", <text>)     every other outcome -- a Rejected (indeterminate or not), an
+                                         Unavailable that is not ``down`` (timeout, busy, busy_or_stuck,
+                                         protocol, path_too_long, local, ...), a malformed Ok -- the file at
+                                         ``dest`` is never trusted, and the caller must NOT open the live store
+
+    ``down`` is told from the rest by the `owner_reason` tag the helper sets, never by the message text."""
+    try:
+        owner_read, spec = _commit_snapshot_owner()
+        owner_read.snapshot(spec, dest)
+        return "owner", None
+    except _CommitSnapshotOwnerError as exc:
+        reason = getattr(exc, "owner_reason", None) or "unknown"
+        if reason == "down":
+            return "direct (owner down)", None
+        if getattr(exc, "owner_commit", None) == "indeterminate":
+            reason += ", indeterminate"
+        return f"refused ({reason})", " ".join(str(exc).split())
+    except Exception as exc:  # belt: the helper raises its own typed error by contract; anything else is still a refusal
+        return f"refused ({type(exc).__name__})", f"{type(exc).__name__}: {' '.join(str(exc).split())}"
+
+
+def _commit_capture_time() -> "Optional[str]":
+    """The CAPTURE time, read before the owner is asked, so it is never later than the state it stamps (#4647)."""
+    try:
+        import engram_backup  # lazy, like the other checkpoint imports
+        return engram_backup.format_dump_time()
+    except Exception:  # noqa: BLE001 - a missing stamp must never fail the checkpoint
+        return None
+
+
+def _capture_async_snapshot(conn: sqlite3.Connection, turn: int, seq: int, sw) -> "tuple[Optional[dict], str, Optional[str]]":
+    """The async path's per-turn durable snapshot: ``(capture, snapshot_path, refusal_detail)``. ``capture`` is the
+    dict ``write_durable_snapshot`` returns (or ``{"error"}``), or None when the owner refused (then
+    ``refusal_detail`` is set and the live store was NOT opened)."""
+    if not _commit_snapshot_flag_on():
+        return sw.write_durable_snapshot(conn, turn, seq), "direct (flag off)", None
+    captured_at = _commit_capture_time()
+    final = sw.owner_snapshot_dest(turn, seq)
+    label, detail = _ask_owner_for_snapshot(final)
+    if label == "owner":
+        return sw.adopt_owner_snapshot(final, captured_at), "owner", None
+    if label == "direct (owner down)":
+        return sw.write_durable_snapshot(conn, turn, seq), label, None
+    return None, label, detail
+
+
 def _commit_snapshot(
     conn: sqlite3.Connection,
     message: str,
@@ -10665,13 +10779,19 @@ def _commit_snapshot(
     except Exception:
         pass  # can't read marker → conservative: treat as not-degraded, dispatch normally
 
+    owner_refusal = None
     if mode != "emergency" and not degraded:
-        async_result = _commit_snapshot_async(conn, message, mode, skip_checkpoint)
+        refusal_out: dict = {}
+        async_result = _commit_snapshot_async(conn, message, mode, skip_checkpoint, _refusal_out=refusal_out)
         if async_result is not None:
             return async_result
         # async unavailable or capture failed → fall through; durability preserved sync.
+        # B-2 (#5063): an owner that REFUSED the async snapshot is carried to the sync path, which reports it
+        # (one CRITICAL line, no dump, no ladder) without asking again: a second request to an owner that just
+        # timed out would double the stall, and a refusal is not a durability gap the sync path could fill.
+        owner_refusal = refusal_out.get("refusal")
 
-    result = _commit_snapshot_sync(conn, message, mode, skip_checkpoint)
+    result = _commit_snapshot_sync(conn, message, mode, skip_checkpoint, _owner_refusal=owner_refusal)
     # R3 on the sync path too: an emergency/degraded/fallback checkpoint should still
     # surface the async worker's backlog loudly (a git history that silently stops
     # advancing is a false-in-the-graph failure). Best-effort; never blocks the commit.
@@ -10752,6 +10872,7 @@ def _commit_snapshot_async(
     message: str,
     mode: str,
     skip_checkpoint: bool,
+    _refusal_out: Optional[dict] = None,
 ) -> Optional[dict]:
     """#1673 async path. Returns the result dict on success, or None to signal the
     caller to fall back to the synchronous path (git unavailable / worker cannot
@@ -10769,6 +10890,11 @@ def _commit_snapshot_async(
     #3222: when this returns None (fallback to sync), its own read-mark outcome
     (read_mark_error / read_mark_release_error) appears only on stderr; the caller
     sees the sync path's ``read_mark``.
+
+    B-2 (#5063): behind ``engramd.commit_snapshot_reads_via_owner`` step 2 asks the owner for the snapshot and
+    step 4 copies it for the ladder (see ``_commit_snapshot_flag_on``). An owner that REFUSES returns None and,
+    when the caller passed ``_refusal_out``, leaves ``{"refusal": (label, detail)}`` in it; the live store is not
+    opened. The result dict carries ``snapshot_path``.
     """
     global _git_available
 
@@ -10811,6 +10937,8 @@ def _commit_snapshot_async(
     #    takes the sync commit (which never touches the queue or the seq handout).
     seq = None
     capture = None
+    _snapshot_path = "direct (flag off)"
+    _refusal_detail = None
     try:
         try:
             seq = _sw.next_seq()
@@ -10821,7 +10949,7 @@ def _commit_snapshot_async(
                 file=sys.stderr,
             )
         if seq is not None:
-            capture = _sw.write_durable_snapshot(conn, turn, seq)
+            capture, _snapshot_path, _refusal_detail = _capture_async_snapshot(conn, turn, seq, _sw)
     finally:
         _read_mark_release_error = _release_read_mark(
             conn, _held_read_txn, "_commit_snapshot_async"
@@ -10829,6 +10957,13 @@ def _commit_snapshot_async(
 
     # next_seq() failed (logged above): fall back to sync, durability preserved.
     if seq is None:
+        return None
+
+    # B-2: the owner refused. Not a capture failure the sync path could repair by reading the live store:
+    # hand the refusal to the caller, who reports it through the sync path.
+    if capture is None:
+        if _refusal_out is not None:
+            _refusal_out["refusal"] = (_snapshot_path, _refusal_detail)
         return None
 
     # If the sync capture failed, we have NOT secured this turn — fall back to sync
@@ -10846,7 +10981,12 @@ def _commit_snapshot_async(
 
     # 4. Daily coarse binary ladder (best-effort, unchanged) — retained alongside the
     #    per-turn snapshots for the coarse 7-day restore window.
-    _db_backup_result = _write_binary_backup(str(DB_PATH), DATA_DIR / "db-backup")
+    #    B-2: on the owner path the ladder file is a copy of THIS checkpoint's snapshot (no second owner call).
+    if _snapshot_path == "owner":
+        _db_backup_result = _write_binary_backup(
+            str(DB_PATH), DATA_DIR / "db-backup", src_snapshot=Path(capture["path"]))
+    else:
+        _db_backup_result = _write_binary_backup(str(DB_PATH), DATA_DIR / "db-backup")
 
     # 4b. Daily git gc (best-effort, once per calendar day) — see
     #     _maybe_run_daily_git_gc's docstring for why this is needed: loose
@@ -10878,6 +11018,7 @@ def _commit_snapshot_async(
         "git_gc": _git_gc_result,
         "snapshot_lag": _sw.compute_snapshot_lag(),
         "read_mark": _read_mark,
+        "snapshot_path": _snapshot_path,
     }
     if _read_mark_error is not None:
         result["read_mark_error"] = _read_mark_error
@@ -10893,6 +11034,7 @@ def _commit_snapshot_sync(
     message: str,
     mode: str,
     skip_checkpoint: bool = False,
+    _owner_refusal: "Optional[tuple]" = None,
 ) -> dict:
     """Synchronous snapshot + git commit (the pre-#1673 path, kept as the emergency
     and fallback carrier). Generate the markdown snapshot, write it, and commit ~/.engram/.git ($ENGRAM_HOME).
@@ -10939,6 +11081,14 @@ def _commit_snapshot_sync(
 
     skip_checkpoint=True or a degraded marker present: checkpoint is
     omitted entirely (the #786 degraded-state override is unchanged).
+
+    B-2 (#5063): behind ``engramd.commit_snapshot_reads_via_owner`` (see ``_commit_snapshot_flag_on``) the dump
+    and the daily ladder both read the owner's ONE snapshot, written to a private temp directory that is removed
+    afterwards, and the live store is not opened. An owner that is up but failing is a failed dump: one CRITICAL
+    stderr line, ``sql_dump_error`` set, knowledge.sql untouched, no ladder file, no RESTART. ``mode ==
+    "emergency"`` and a degraded marker stay on the direct path. ``_owner_refusal`` is the async path's refusal
+    handed over by ``_commit_snapshot`` (reported here without a second request). Every result dict that
+    reaches the dump carries ``snapshot_path``.
 
     Args:
         conn: Live database connection.
@@ -11026,9 +11176,56 @@ def _commit_snapshot_sync(
         conn, "_commit_snapshot_sync"
     )
 
+    _snapshot_path = "direct (flag off)"
+    _dump_src = str(DB_PATH)
+    _dump_at = None
+    _owner_snap_dir = None
+    _owner_refused_detail = None
     try:
         import engram_backup  # local import: server.py's dir is on sys.path; dodges import-order
-        _dump_stats = engram_backup.dump_stripped(str(DB_PATH), str(sql_dump_path))
+        if _owner_refusal is not None:
+            _snapshot_path, _owner_refused_detail = _owner_refusal
+        elif _commit_snapshot_flag_on():
+            if mode == "emergency":
+                _snapshot_path = "direct (emergency)"
+            else:
+                try:
+                    import engram_walguard as _wg_d
+                    _degraded_now = _wg_d.read_degraded_marker(DATA_DIR) is not None
+                except Exception:
+                    _degraded_now = False  # can't read marker: as _commit_snapshot, treat as not degraded
+                if _degraded_now:
+                    _snapshot_path = "direct (degraded)"
+                else:
+                    import tempfile as _tempfile
+                    _dump_at = _commit_capture_time()
+                    try:
+                        (DATA_DIR / "db-backup").mkdir(parents=True, exist_ok=True)
+                        _owner_snap_dir = Path(_tempfile.mkdtemp(prefix=".engram-ckpt-owner-", dir=str(DATA_DIR / "db-backup")))
+                    except OSError as e:
+                        _snapshot_path, _owner_refused_detail = (
+                            "refused (temp_dir)", f"cannot create the private temp directory: {e}")
+                    else:
+                        _snapshot_path, _owner_refused_detail = _ask_owner_for_snapshot(_owner_snap_dir / "knowledge.snap.db")
+                        if _snapshot_path == "owner":
+                            _dump_src = str(_owner_snap_dir / "knowledge.snap.db")
+                        else:
+                            _dump_at = None
+                            if _snapshot_path == "direct (owner down)":
+                                import shutil as _shutil
+                                _shutil.rmtree(_owner_snap_dir, ignore_errors=True)
+                                _owner_snap_dir = None
+        if _snapshot_path.startswith("refused ("):
+            # An owner that is up but failing is NEVER answered by opening the live store: report it like a
+            # failed dump (loud, no knowledge.sql rewrite, no ladder file, RESTART skipped by the gate below).
+            import sys as _sys
+            print(f"[engram snapshot] CRITICAL: owner snapshot {_snapshot_path}: {_owner_refused_detail} "
+                  "\u2014 knowledge.sql and the daily ladder not written this checkpoint", file=_sys.stderr)
+            _dump_error = f"owner snapshot {_snapshot_path}"
+        elif _dump_at is not None and _snapshot_path == "owner":
+            _dump_stats = engram_backup.dump_stripped(_dump_src, str(sql_dump_path), dumped_at=_dump_at)
+        else:
+            _dump_stats = engram_backup.dump_stripped(_dump_src, str(sql_dump_path))
     except Exception as e:
         # LOUD, not silent: the class-5 failure this PR exists to prevent is a
         # backup that fails without anyone noticing. Record + log; do NOT `pass`,
@@ -11049,7 +11246,25 @@ def _commit_snapshot_sync(
     #     raises, never blocks the nap.  7-day rotating window; one file per day.
     #     Note: db-backup/ should be in ~/.engram/.gitignore ($ENGRAM_HOME) — binary files, not
     #     line-diff friendly.  The .gitignore lives at runtime, not in the source tree.
-    _db_backup_result = _write_binary_backup(str(DB_PATH), DATA_DIR / "db-backup")
+    #     B-2: on the owner path the ladder file is a copy of THIS checkpoint's snapshot (no second owner call,
+    #     no live open) once the dump of that copy has succeeded; a refused snapshot writes no ladder file; the
+    #     private temp directory goes either way.
+    try:
+        if _snapshot_path == "owner" and _dump_error is None:
+            _db_backup_result = _write_binary_backup(
+                str(DB_PATH), DATA_DIR / "db-backup", src_snapshot=Path(_dump_src))
+        elif _snapshot_path == "owner":
+            # The dump of the owner's copy failed, so the copy is not known to be usable; a ladder file made
+            # from it would also be the file the same-day skip then protects for the rest of the day.
+            _db_backup_result = {"skipped": "owner snapshot not usable: the dump of it failed"}
+        elif _snapshot_path.startswith("refused ("):
+            _db_backup_result = {"skipped": "owner snapshot refused"}
+        else:
+            _db_backup_result = _write_binary_backup(str(DB_PATH), DATA_DIR / "db-backup")
+    finally:
+        if _owner_snap_dir is not None:
+            import shutil as _shutil_c
+            _shutil_c.rmtree(_owner_snap_dir, ignore_errors=True)
 
     # 2c. Daily git gc (best-effort, once per calendar day) — see
     #     _maybe_run_daily_git_gc's docstring: loose objects carry no delta
@@ -11090,6 +11305,8 @@ def _commit_snapshot_sync(
         _dump_fields["sql_dump_error"] = _dump_error
     _dump_fields["db_backup"] = _db_backup_result
     _dump_fields["git_gc"] = _git_gc_result
+    # B-2 (#5063): which path took the checkpoint's snapshot, on every return path after this point.
+    _dump_fields["snapshot_path"] = _snapshot_path
     # #3222: read-mark outcome rides on every return path after this point.
     _dump_fields["read_mark"] = _read_mark
     if _read_mark_error is not None:
