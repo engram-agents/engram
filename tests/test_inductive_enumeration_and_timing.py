@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -72,8 +73,11 @@ def test_inductive_enumeration_and_timing():
 
         # ── Test 3: tool_timing table populated ──
         print("Test 3: tool_timing table populated after tool calls")
-        conn = server._get_db()
+        # #2652 S-1: the timing rows live in tool_timing.db in the sandbox, not in knowledge.db.
+        conn = sqlite3.connect(os.path.join(str(sandbox_dir), "tool_timing.db"))
+        conn.row_factory = sqlite3.Row
         rows = conn.execute("SELECT tool_name, duration_ms, status FROM tool_timing ORDER BY id").fetchall()
+        conn.close()
         print(f"  Found {len(rows)} timing rows")
         tool_counts = {}
         for r in rows:

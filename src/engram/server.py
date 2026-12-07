@@ -1123,7 +1123,8 @@ mcp = FastMCP("engram_mcp")
 # Tool-call timing instrumentation
 #
 # Monkey-patch mcp.tool so every @mcp.tool()-decorated function automatically
-# records its wall-clock duration to the tool_timing table. The instrumentation
+# records its wall-clock duration to the tool_timing table (its own file,
+# tool_timing.db, since #2652 unit S-1). The instrumentation
 # is best-effort: any failure is swallowed rather than allowed to break the
 # tool call. Query via engram_diagnose (see the "tool_timing" section).
 #
@@ -1131,7 +1132,7 @@ mcp = FastMCP("engram_mcp")
 # #1668) purely to write one INSERT. It now uses a dedicated, lazily-created
 # module-level connection that skips _get_db()'s full setup/backfill/
 # DAG-check machinery entirely — just WAL + busy_timeout pragmas and the
-# tool_timing table/index DDL (idempotent, same as _get_db()'s copy).
+# tool_timing table/index DDL (idempotent).
 # Guarded by _timing_conn_lock so create+insert+commit never race across
 # FastMCP's threadpool workers.
 # ---------------------------------------------------------------------------
@@ -1211,9 +1212,12 @@ def _ensure_schema_bootstrap() -> None:
 def _get_timing_conn() -> sqlite3.Connection:
     """Return the shared tool-timing connection, (re)creating it if needed.
 
-    Caller MUST hold _timing_conn_lock. Reopens if the resolved DB path
-    changed (test isolation via engram_sandbox()/_configure_paths reroutes
-    core.DB_PATH mid-process) or if the cached connection went stale.
+    Caller MUST hold _timing_conn_lock. Reopens if the resolved path of
+    tool_timing.db changed (test isolation via engram_sandbox()/_configure_paths
+    reroutes core.DATA_DIR mid-process) or if the cached connection went stale.
+
+    #2652 unit S-1: the connection is on `core.DATA_DIR / "tool_timing.db"`,
+    its own file; it never opens knowledge.db.
 
     This function's ONLY job is tool-timing connection lifecycle — creating
     the connection and its own tool_timing table/index DDL. It does NOT touch
@@ -1222,9 +1226,9 @@ def _get_timing_conn() -> sqlite3.Connection:
     two — they used to be smuggled together here).
     """
     global _timing_conn, _timing_conn_path
-    # .resolve() keeps this path key consistent with _get_db()'s guard key
-    # (symlink/relative aliases collapse to one identity; see engram_core).
-    resolved_path = str(core.DB_PATH.resolve())
+    # .resolve() collapses symlink/relative aliases to one identity, the same
+    # way the store path's key is built (see engram_core).
+    resolved_path = str((core.DATA_DIR / "tool_timing.db").resolve())
     if _timing_conn is not None and _timing_conn_path == resolved_path:
         return _timing_conn
     if _timing_conn is not None:
@@ -1233,20 +1237,34 @@ def _get_timing_conn() -> sqlite3.Connection:
         except Exception:
             pass
 
-    # #4107: NON-CREATING open. A plain sqlite3.connect creates a missing file,
-    # and this runs from the finally-block of every tool call -- including a
-    # first call that just failed because _get_db() refused the absent
-    # knowledge.db. The empty file it left behind then passed the daemon's
-    # missing-file guard, ran the full one-time setup on a 0-node store, and
-    # made bootstrap.py refuse. Only bootstrap creates knowledge.db; here an
-    # absent file raises sqlite3.OperationalError, which _record_tool_timing
-    # swallows (timing for that call is skipped) and nothing is cached, so the
-    # next call retries once the file exists.
+    # #2652 S-1: this file MAY be created here (mode=rwc: unlike knowledge.db,
+    # #4107, nothing else owns its creation), but the DATA DIRECTORY is never
+    # created: sqlite3 does not make parent directories, so a missing home
+    # raises sqlite3.OperationalError, which _record_tool_timing swallows
+    # (timing for that call is skipped), and nothing is cached, so the next call
+    # retries once the directory exists.
     conn = sqlite3.connect(
-        Path(resolved_path).absolute().as_uri() + "?mode=rw",
+        Path(resolved_path).absolute().as_uri() + "?mode=rwc",
         uri=True,
         check_same_thread=False,
     )
+    try:
+        _init_timing_conn(conn)
+    except BaseException:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+    _timing_conn = conn
+    _timing_conn_path = resolved_path
+    return conn
+
+
+def _init_timing_conn(conn: sqlite3.Connection) -> None:
+    """PRAGMAs, DDL and the schema-version stamp of a fresh tool_timing.db connection."""
+    # A new file does not inherit the store's journal mode (it used to ride on
+    # knowledge.db's): set WAL explicitly (#2652 S-1).
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
     # #1685 (blueprint H6 follow-up to #1672/#1684): apply the same
@@ -1277,9 +1295,9 @@ def _get_timing_conn() -> sqlite3.Connection:
     # #1685's own note that these are "less relevant" for a write-only
     # connection; confirmed by reading _record_tool_timing() rather than
     # assumed.
-    # Same DDL as the tool_timing table/indexes created in _get_db()'s
-    # one-time setup — idempotent (CREATE ... IF NOT EXISTS), so whichever
-    # of the two paths gets there first is fine.
+    # Same DDL as the (now unwritten) tool_timing table/indexes that
+    # _get_db()'s one-time setup still creates in knowledge.db — idempotent
+    # (CREATE ... IF NOT EXISTS).
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS tool_timing (
@@ -1296,9 +1314,16 @@ def _get_timing_conn() -> sqlite3.Connection:
             ON tool_timing(turn);
         """
     )
-    _timing_conn = conn
-    _timing_conn_path = resolved_path
-    return conn
+    # Schema version of THIS file (the reader, engram_stats, reads only version 1).
+    # Stamped only on a fresh file (0); a version already set is never overwritten.
+    # A version this writer does not know is refused (raises; _record_tool_timing
+    # swallows it) rather than written into under a layout it cannot vouch for.
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version == 0:
+        conn.execute("PRAGMA user_version = 1")
+    elif version != 1:
+        raise sqlite3.DatabaseError(
+            f"tool_timing.db user_version {version} is not 1; timing write skipped")
 
 
 def _record_tool_timing(tool_name: str, duration_ms: int, status: str) -> None:

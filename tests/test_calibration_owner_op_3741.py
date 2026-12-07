@@ -214,7 +214,12 @@ def live_store(home: Path, *, flag, turn=41) -> Path:
 
 
 def tool_timing_rows(db: Path) -> int:
-    conn = sqlite3.connect(str(db))
+    """Rows in the home's tool_timing.db (#2652 S-1: the timing rows left the store); 0 when the
+    file does not exist yet. `db` is the store path, as before: the file sits beside it."""
+    timing = db.parent / "tool_timing.db"
+    if not timing.exists():
+        return 0
+    conn = sqlite3.connect(str(timing))
     try:
         try:
             return conn.execute("SELECT count(*) FROM tool_timing").fetchone()[0]

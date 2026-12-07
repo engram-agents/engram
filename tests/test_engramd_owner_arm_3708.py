@@ -23,6 +23,7 @@ unsupported seat; (f) a failing Linux xattr strip refuses by name (#4929: was a 
 
 from __future__ import annotations
 
+import re
 import os
 import shutil
 import socket
@@ -205,7 +206,10 @@ def test_e_main_exits_cleanly_when_the_seat_is_unsupported(home, monkeypatch, ca
     )
     assert eo.main() == 1
     err = capsys.readouterr().err
-    assert err.splitlines() == ["[engramd] refusing to start: no such tool on this seat"]
+    # #5058: the owner stamps every line it writes (`[<UTC>] `); everything after the stamp is unchanged.
+    assert [re.sub(r"\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\] ", "", ln, count=1) for ln in err.splitlines()] == [
+        "[engramd] refusing to start: no such tool on this seat"]
+    assert re.match(r"\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\] ", err), err
     assert "Traceback" not in err
 
 

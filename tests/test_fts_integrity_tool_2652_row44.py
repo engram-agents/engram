@@ -622,7 +622,8 @@ def test_d2_ledger_row_44_is_behind_flag_row_43_stays_direct_and_the_ceiling_is_
     assert "`selftest --smoke` runs the pytest suite on fixtures; not audited for live-store opens by this unit" in r44
     text = LEDGER.read_text()
     assert not re.search(r"^\| 43 \|", text, re.M), "row 43 has no connect line left"
-    assert re.search(r"^- \*\*direct ceiling:\*\* 12\b", text, re.M), "direct ceiling must read 12"
+    # S-1 (#2652): row 40 moved to `other DB`, so the ceiling went 12 -> 11.
+    assert re.search(r"^- \*\*direct ceiling:\*\* 11\b", text, re.M), "direct ceiling must read 11"
 
 
 def test_d2_the_ledger_checker_passes():

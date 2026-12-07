@@ -908,7 +908,7 @@ else
     # so the wrapper says so BEFORE the quote: report() clips the middle of a long message, and with a
     # long ENGRAM_HOME the correction must not be the part that is clipped away while the owner's
     # clause survives. The quoted line is only "its last line": the filter takes the last `[engramd] `
-    # line that is not `listening on`, which may be a shutdown notice, so the hook does not call it a
+    # line (after the owner's own UTC stamp, #5058) that is not `listening on`, which may be a shutdown notice, so the hook does not call it a
     # refusal (and does not classify the owner's text).
     _reason=""
     if [ -n "$_off" ]; then

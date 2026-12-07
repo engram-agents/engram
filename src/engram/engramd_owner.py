@@ -1885,6 +1885,15 @@ _ACL_XATTR_NAMES = (_ACL_XATTR_ACCESS, _ACL_XATTR_DEFAULT)
 # nothing can be set (EOPNOTSUPP is a different number on some kernels).
 _ACL_NOTSUP_ERRNOS = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP})
 _ACL_ABSENT_ERRNOS = frozenset({errno.ENODATA}) | _ACL_NOTSUP_ERRNOS
+# Non-POSIX ACL xattrs this owner cannot judge (#4933), read before the POSIX names,
+# in this order, with the kind its refusal names (article included, so the text
+# reads "an NFSv4 ACL" / "a CIFS/SMB ACL"). Any value at all refuses.
+_ACL_XATTR_UNJUDGED = (
+    ("system.nfs4_acl", "an NFSv4 ACL"),
+    ("system.nfs4_dacl", "an NFSv4 ACL"),
+    ("system.nfs4_sacl", "an NFSv4 ACL"),
+    ("system.cifs_acl", "a CIFS/SMB ACL"),
+)
 _ACL_XATTR_VERSION = 2
 _ACL_XATTR_ENTRY = struct.Struct("<HHI")
 _ACL_XATTR_TAGS = {1: "user", 2: "user", 4: "group", 8: "group", 16: "mask", 32: "other"}
@@ -1957,13 +1966,33 @@ def _read_acl_entries(fd: int, run_dir=None, *, notsup: "list[str] | None" = Non
     given, receives the names that answered ENOTSUP (the caller logs the
     no-ACL-filesystem branch from it).
 
-    Bound: ENOTSUP/ENODATA from the POSIX ACL xattrs means no POSIX ACL, NOT
-    no ACL enforcement. NFSv4 keeps its ACLs in `system.nfs4_acl`, which this
-    read does not look at, and newer kernels answer ENODATA rather than
-    EOPNOTSUPP for the POSIX names there, so even the no-ACL log line stays
-    silent. run/ must be on a filesystem whose ACLs are POSIX ACLs (or none);
-    `getfacl` had the same blind spot."""
+    Non-POSIX ACLs (#4933): before the POSIX names, the same fd is read for
+    `system.nfs4_acl`, `system.nfs4_dacl`, `system.nfs4_sacl` and
+    `system.cifs_acl`, in that order, whatever the POSIX names answer. Any value
+    (an empty one included) raises OwnerAclNotStripped: this owner cannot judge
+    an NFSv4 or CIFS/SMB ACL, so it cannot verify that no entry widens access to
+    its socket -- the refusal says "cannot judge", not "insecure". ENODATA,
+    ENOTSUP or EOPNOTSUPP means absent (and never enters `notsup`); any other
+    OSError refuses as "could not be verified". Bound: a filesystem that keeps
+    its ACLs under some other xattr name is not covered by this read."""
     where = str(run_dir) if run_dir is not None else f"fd {fd}"
+    for name, kind in _ACL_XATTR_UNJUDGED:
+        try:
+            os.getxattr(fd, name)
+        except OSError as exc:
+            if exc.errno in _ACL_ABSENT_ERRNOS:
+                continue
+            raise OwnerAclNotStripped(
+                f"refusing to start: `os.getxattr` of {name} on {where} (via "
+                f"its open fd) failed with {_errno_name(exc)} ({exc.strerror}) "
+                f"-- the ACL strip could not be verified"
+            ) from exc
+        raise OwnerAclNotStripped(
+            f"refusing to start: {where} carries {kind} ({name}); this owner "
+            f"cannot judge {kind}, so it cannot verify that no ACL entry widens "
+            f"access to its socket -- move ENGRAM_HOME to a local filesystem "
+            f"(POSIX ACLs or none)"
+        )
     entries: list[str] = []
     access_present = False
     for name in _ACL_XATTR_NAMES:
@@ -3897,8 +3926,9 @@ class EngramdOwner:
         except UnblockStateError as exc:
             msg = (f"unblock runs: the state file is unusable and every unblock-run call will be refused until it is "
                    f"repaired or removed: {exc}")
+            # #5058: the logger line is the one write (the root handler `main()` installs puts it on stderr,
+            # with the UTC prefix); a second print() of the same text would now write it twice.
             logging.getLogger("engramd_owner").error(msg)
-            print(msg, file=sys.stderr)
 
     @staticmethod
     def _kind_of_mode(mode: int) -> str:
@@ -4522,10 +4552,7 @@ class EngramdOwner:
                     engram_walguard.assert_not_displaced(str(self.store_path))
                 except engram_walguard.SubstrateDisplaced as exc:
                     self._displaced = True
-                    print(
-                        f"[engramd] substrate displaced detected at shutdown: {exc}",
-                        file=sys.stderr,
-                    )
+                    _stderr_line(f"[engramd] substrate displaced detected at shutdown: {exc}")
             if self._displaced:
                 # #3240 item 2: displaced substrate -- NEVER close. Park the
                 # connections in the module-level keepalive list: dropping
@@ -7052,7 +7079,67 @@ def _refusal_exit_code(exc: BaseException) -> int | None:
     return None
 
 
+# #5058: every line the owner writes to its log carries a UTC prefix, `[YYYY-MM-DDTHH:MM:SSZ] ` (the
+# launcher's own form). Two pieces, both installed/used only from `main()` (importing this module
+# configures nothing): a root-logger handler, so ANY logger in the process (the read registry's,
+# engram_core's, ...) is stamped, and `_stderr_line` for the owner's direct stderr lines.
+_LOG_TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _utc_stamp() -> str:
+    return time.strftime(_LOG_TS_FORMAT, time.gmtime())
+
+
+def _stderr_line(msg: str) -> None:
+    """One line on stderr, `[<UTC>] <msg>`. The one place the owner writes a bare stderr line (a static
+    test bans `print(..., file=sys.stderr)` in this module)."""
+    sys.stderr.write(f"[{_utc_stamp()}] {msg}\n")
+    sys.stderr.flush()
+
+
+class _UtcFormatter(logging.Formatter):
+    converter = time.gmtime  # UTC whatever TZ is
+
+
+class _CurrentStderrHandler(logging.Handler):
+    """Writes to whatever `sys.stderr` is AT EMIT TIME (not the stream captured when it was built), so a
+    swapped stderr (an in-process caller of `main()` capturing it) is never written to through a stale handle."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            sys.stderr.write(self.format(record) + "\n")
+            sys.stderr.flush()
+        except Exception:
+            self.handleError(record)
+
+
+def _configure_service_logging() -> None:
+    """Root-logger handler with the UTC prefix. Idempotent (a second call replaces ours, never stacks).
+    The root level is left alone: the threshold stays WARNING, as before; this adds a time, not volume."""
+    root = logging.getLogger()
+    _remove_service_logging()
+    handler = _CurrentStderrHandler(level=logging.WARNING)  # the handler's own floor: a logger that sets itself to INFO stays quiet
+    handler.setFormatter(_UtcFormatter(fmt="[%(asctime)s] %(message)s", datefmt=_LOG_TS_FORMAT))
+    root.addHandler(handler)
+
+
+def _remove_service_logging() -> None:
+    root = logging.getLogger()
+    for h in [h for h in root.handlers if isinstance(h, _CurrentStderrHandler)]:
+        root.removeHandler(h)
+
+
 def main(argv: list[str] | None = None) -> int:
+    """The service entry. The UTC-stamping root handler lives exactly as long as this call (#5058): an
+    in-process caller (a test) gets its logging back unchanged when `main()` returns."""
+    _configure_service_logging()
+    try:
+        return _main(argv)
+    finally:
+        _remove_service_logging()
+
+
+def _main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     owner = EngramdOwner()
     refusals = tuple(cls for cls, _code in _REFUSAL_EXIT)
@@ -7064,25 +7151,24 @@ def main(argv: list[str] | None = None) -> int:
         try:
             owner.check_start_refusals()
         except refusals as exc:
-            print(f"[engramd] {exc}", file=sys.stderr)
+            _stderr_line(f"[engramd] {exc}")
             return _refusal_exit_code(exc)
         except NotADirectoryError as exc:
             # #3780: the pidfile path sits under something that is not a directory (ENGRAM_HOME is
             # a regular file, or a path component is). The `lstat` in check 4 raised ENOTDIR and it
             # escaped as a traceback (still exit 1). One line, same style, same exit code (1).
-            print(f"[engramd] refusing to start: a path the preflight checks under ENGRAM_HOME has a "
-                  f"component that is not a directory (e.g. the pidfile path {owner.pid_path}; "
-                  f"{exc.strerror or 'ENOTDIR'}); nothing was bound. Fix ENGRAM_HOME and start again",
-                  file=sys.stderr)
+            _stderr_line(f"[engramd] refusing to start: a path the preflight checks under ENGRAM_HOME has a "
+                         f"component that is not a directory (e.g. the pidfile path {owner.pid_path}; "
+                         f"{exc.strerror or 'ENOTDIR'}); nothing was bound. Fix ENGRAM_HOME and start again")
             return 1
         return 0
     try:
         owner.start(install_signal_handlers=True)
     except refusals as exc:
-        print(f"[engramd] {exc}", file=sys.stderr)
+        _stderr_line(f"[engramd] {exc}")
         return _refusal_exit_code(exc)
     if not owner._stop_requested.is_set():  # #4282: start() already ran the pending stop; not listening
-        print(f"[engramd] listening on {owner.socket_path} (pid {os.getpid()})", file=sys.stderr)
+        _stderr_line(f"[engramd] listening on {owner.socket_path} (pid {os.getpid()})")
     owner.wait_forever()
     # Reading _displaced right after wait_forever() is safe because stop()
     # (and so _cleanup(), which can set the flag) runs in the signal handler
@@ -7095,11 +7181,10 @@ def main(argv: list[str] | None = None) -> int:
         # finalization would still close them (and the last close
         # checkpoints an orphan WAL over newer data). Socket and pidfile
         # were already removed by _cleanup().
-        print(
+        _stderr_line(
             f"[engramd] exiting WITHOUT closing the store connections: the "
             f"substrate was displaced (exit {EXIT_DISPLACED}); restart the "
-            f"owner against the current store",
-            file=sys.stderr,
+            f"owner against the current store"
         )
         sys.stderr.flush()
         sys.stdout.flush()

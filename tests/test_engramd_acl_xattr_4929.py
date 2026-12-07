@@ -210,7 +210,15 @@ def test_c_noop_remove_with_a_named_user_still_present_is_refused(tmp_base, stan
     assert str(home / "run") in msg
     # the read-back really ran after the remove
     assert standin.names("rm") == [ACCESS, DEFAULT]
-    assert standin.names("get") == [ACCESS, DEFAULT]
+    # #4933: the four non-POSIX ACL names are read first, then the two POSIX names.
+    assert standin.names("get") == [
+        "system.nfs4_acl",
+        "system.nfs4_dacl",
+        "system.nfs4_sacl",
+        "system.cifs_acl",
+        ACCESS,
+        DEFAULT,
+    ]
 
 
 def test_c2_a_strip_that_really_clears_is_accepted(tmp_base, standin):
@@ -235,7 +243,8 @@ def test_c3_strip_and_readback_use_one_int_fd_that_is_the_run_dir(tmp_base, stan
     monkeypatch.setattr(eo.os, "getxattr", spy_get, raising=False)
     _owner(home)._harden_run_dir()
     targets = standin.targets()
-    assert len(targets) == 4 and all(isinstance(t, int) for t in targets), targets
+    # 2 removes + 6 reads (4 non-POSIX names, #4933, then the 2 POSIX names)
+    assert len(targets) == 8 and all(isinstance(t, int) for t in targets), targets
     assert len(set(targets)) == 1, "strip and read-back must use the same fd"
     assert seen["ino"] == os.stat(home / "run").st_ino
 

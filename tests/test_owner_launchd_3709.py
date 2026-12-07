@@ -1353,7 +1353,8 @@ def test_k6_d_preflight_under_a_non_directory_is_a_one_line_refusal_not_a_traceb
     assert "Traceback" not in err and "NotADirectoryError" not in err, err
     lines = [ln for ln in err.splitlines() if ln.strip()]
     assert len(lines) == 1, err
-    assert lines[0].startswith("[engramd] "), err
+    assert re.match(r"\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\] \[engramd\] ", lines[0]), err  # #5058: stamped
+    lines[0] = re.sub(r"^\[[^\]]+\] ", "", lines[0], count=1)
     assert str(planted) in lines[0], err
     assert "not a directory" in lines[0], err
     assert out == ""
