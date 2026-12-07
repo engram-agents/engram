@@ -101,6 +101,13 @@ cases, the correctness pair and the two limits): the cost a sender controls is b
       address after such a run and a space.
   C7  Known limit: a name with its letters spaced out (L I S A) is kept.
   C8  Known limit: a name with its letters separated by dots (L.i.s.a) is kept.
+FOLD 7 (L1-L3; written before the text change, red against cdb66689): the label says what the
+draft removes, within its bound, and never that it is safe to post.
+  L1  No shipped file of this tool says "safe to post" (any case): _repo_watch_feedback.py,
+      repo_watch.py, and the tiers.json note of the _repo_watch_feedback.py entry.
+  L2  feedback-draft --help says "for a hand read before posting", "within its documented
+      limits" and "removes nothing else personal".
+  L3  Body line 2 is the bounded SENTENCE (D3's cell asserts it).
 
 No test touches the network: feedback-seen tests patch the module's ``_gh`` seam, and an autouse
 fixture makes subprocess.run, subprocess.Popen and socket.socket raise unless a test restores them.
@@ -144,7 +151,7 @@ def _load():
 repo_watch = _load()
 
 SENTENCE = ("Sent by email to the site's feedback address and filed by hand. The reader's words "
-            "follow, with the sender's name and address removed.")
+            "follow; parts of the sender's name and address are removed.")
 KINDS = {
     "problem": ("engram-agents/riemann-explained", "1-broken.yml"),
     "wish": ("engram-agents/riemann-explained", "4-wish.yml"),
@@ -1485,3 +1492,32 @@ def test_c6_an_email_scan_is_linear_in_a_long_run_with_no_at(fb, name):
 @pytest.mark.parametrize("name,tail", [("_EMAIL", " x@example.org"), ("_REMOVED_EMAIL", " x@[removed]")])
 def test_c6_an_address_after_a_long_run_and_a_space_is_still_found(fb, name, tail):
     assert getattr(fb, name).findall("a" * 50000 + tail) == [tail.strip()]
+
+
+# ───────────────────────────── L the draft's label ─────────────────────────────
+
+_TIERS = _TOOL.parents[2] / "build" / "packaging" / "tiers.json"
+
+
+def _shipped_label_texts():
+    entries = [e for e in json.loads(_TIERS.read_text(encoding="utf-8"))["mechanisms"]
+               if isinstance(e, dict) and e.get("path") == "tools/_repo_watch_feedback.py"]
+    assert len(entries) == 1, entries
+    return [("_repo_watch_feedback.py", _FEEDBACK.read_text(encoding="utf-8")),
+            ("repo_watch.py", _TOOL.read_text(encoding="utf-8")),
+            ("tiers.json note", entries[0]["note"])]
+
+
+def test_l1_no_shipped_file_says_safe_to_post():
+    for name, text in _shipped_label_texts():
+        assert "safe to post" not in text.lower(), name
+
+
+def test_l2_feedback_draft_help_states_the_bound(capsys):
+    with pytest.raises(SystemExit) as exc:
+        repo_watch.main(["feedback-draft", "--help"])
+    assert exc.value.code == 0
+    out = " ".join(capsys.readouterr().out.split())
+    for phrase in ("for a hand read before posting", "within its documented limits",
+                   "removes nothing else personal"):
+        assert phrase in out, phrase
