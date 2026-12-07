@@ -12,6 +12,9 @@ src/engram/engram_core.py::_ensure_engram_gitignore::write_text
 src/engram/engram_core.py::_install_rewrite_guard::write_bytes
 src/engram/engram_core.py::_maybe_run_daily_git_gc::write_text
 src/engram/engram_core.py::_reset_principle_enactments._do_reset::open:w
+# B-2 (#5063, reviewed): the owner-snapshot copy writes a fresh dot-led staging file beside the backup, then os.replace()s it
+# into place. The target is never an existing state path, and the source is a 90 MB database a strict bytes write would hold in memory.
+src/engram/engram_core.py::_write_binary_backup::shutil.copy*
 src/engram/engram_core.py::_write_feeling_nudge::write_text
 src/engram/engram_home_registry.py::read_entry::os.open:nonconst-flags
 src/engram/engram_lifecycle.py::_append_nap_to_history._do_append::open:w
