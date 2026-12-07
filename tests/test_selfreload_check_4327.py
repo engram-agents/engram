@@ -418,7 +418,7 @@ def tag_line(proc: subprocess.CompletedProcess) -> dict[str, str]:
 def test_tag_happy_path_prints_tag_object_and_tree(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, "deploy/2026-12-01")
-    r = run("verify-tag", repo, "deploy/2026-12-01", FPR, shims=shims)
+    r = _verify(repo, shims, "deploy/2026-12-01")
     assert r.returncode == 0, r.stderr
     got = tag_line(r)
     assert got["tag"] == _git(repo, "rev-parse", "refs/tags/deploy/2026-12-01")
@@ -440,7 +440,7 @@ def test_tag_whitespace_fingerprint_refuses(tmp_path, shims):
 def test_tag_lightweight_refuses(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
     _git(repo, "tag", "deploy/2026-12-01")
-    r = run("verify-tag", repo, "deploy/2026-12-01", FPR, shims=shims)
+    r = _verify(repo, shims, "deploy/2026-12-01")
     _refused(r)
     assert "annotated" in r.stderr  # the helper's own reason, not whatever git says about a non-tag
 
@@ -448,7 +448,7 @@ def test_tag_lightweight_refuses(tmp_path, shims):
 def test_tag_unsigned_annotated_refuses(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
     _git(repo, "tag", "-a", "-m", "unsigned", "deploy/2026-12-01")
-    _refused(run("verify-tag", repo, "deploy/2026-12-01", FPR, shims=shims))
+    _refused(_verify(repo, shims, "deploy/2026-12-01"))
 
 
 @pytest.mark.parametrize(
@@ -481,7 +481,7 @@ def test_tag_bad_name_refuses(tmp_path, shims, name):
 
 def test_tag_absent_refuses(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
-    _refused(run("verify-tag", repo, "deploy/2026-12-01", FPR, shims=shims))
+    _refused(_verify(repo, shims, "deploy/2026-12-01"))
 
 
 def test_tag_signed_by_another_key_refuses(tmp_path, shims):
@@ -536,7 +536,7 @@ def test_tag_name_is_resolved_exactly_once(tmp_path, shims):
     sign_tag(repo, shims, "deploy/2026-12-01")
     log = tmp_path / "git-argv.log"
     log.write_text("")
-    r = run("verify-tag", repo, "deploy/2026-12-01", FPR, shims=shims)
+    r = _verify(repo, shims, "deploy/2026-12-01")
     assert r.returncode == 0, r.stderr
     naming = [l for l in log.read_text().splitlines() if "deploy/2026-12-01" in l]
     assert len(naming) == 1, naming
@@ -553,13 +553,22 @@ EXPECTED_BASE_KEYS = {"tag", "tree", "commit", "state", "tester", "annotation_di
 EXPECTED_GREEN_KEYS = {"tag", "tree", "commit", "state", "annotation_digest"}
 
 
-def _verify(repo, shims, name, *, env=None):
-    return run("verify-tag", repo, name, FPR, shims=shims, env=env)
+_DEFAULT_SEAT = object()
 
 
-def _seat(tmp_path: Path, config) -> dict[str, str | None]:
-    """Env for a seat whose ENGRAM home holds `config` (None: no config.json at all)."""
-    return {"ENGRAM_HOME": str(write_seat_config(tmp_path / "other-seat", config))}
+def _verify(repo, shims, name, *, env=None, home=_DEFAULT_SEAT):
+    """verify-tag as the mod will run it. The seat's home is an explicit argument (`--seat-home`), the way the
+    mod resolves it; by default the autouse seat `sol`. `home=None` passes no home at all."""
+    args = ["verify-tag", repo, name, FPR]
+    seat = os.environ["ENGRAM_HOME"] if home is _DEFAULT_SEAT else home
+    if seat is not None:
+        args += ["--seat-home", seat]
+    return run(*args, shims=shims, env=env)
+
+
+def _seat(tmp_path: Path, config) -> str:
+    """A seat home whose config.json holds `config` (None: no config.json at all)."""
+    return str(write_seat_config(tmp_path / "other-seat", config))
 
 
 def _tester_for(name: str) -> str | None:
@@ -733,7 +742,7 @@ def test_g3_base_tag_for_another_seat_is_refused_as_tagged_not_green(tmp_path, s
 def test_g3_an_unreadable_identity_is_not_the_tester(tmp_path, shims, config):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, BASE_TAG)
-    r = _verify(repo, shims, BASE_TAG, env=_seat(tmp_path, config))
+    r = _verify(repo, shims, BASE_TAG, home=_seat(tmp_path, config))
     _refused(r)
     assert "tagged, not green" in r.stderr
 
@@ -742,40 +751,60 @@ def test_g3_no_fallback_to_the_login_name_when_the_config_has_no_identity(tmp_pa
     """The one source is config agent_name. $USER and $LOGNAME are other agent-settable surfaces, not a second source."""
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, BASE_TAG)
-    env = {**_seat(tmp_path, {}), "USER": "sol", "LOGNAME": "sol"}
-    r = _verify(repo, shims, BASE_TAG, env=env)
+    r = _verify(repo, shims, BASE_TAG, home=_seat(tmp_path, {}), env={"USER": "sol", "LOGNAME": "sol"})
     _refused(r)
     assert "tagged, not green" in r.stderr
 
 
-def test_g3_no_home_at_all_is_an_unreadable_identity(tmp_path, shims):
+def test_g3_no_seat_home_is_an_unreadable_identity(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, BASE_TAG)
-    r = _verify(repo, shims, BASE_TAG, env={"ENGRAM_HOME": None, "HOME": None})
+    r = _verify(repo, shims, BASE_TAG, home=None)
     _refused(r)
     assert "tagged, not green" in r.stderr
 
 
-def test_g3_with_engram_home_unset_the_identity_is_read_from_home_dot_engram(tmp_path, shims):
+def test_g3_the_helper_reads_no_environment_for_the_identity(tmp_path, shims):
+    """ENGRAM_HOME and HOME name a perfectly good `sol` seat, and are ignored: the home is the argument or nothing."""
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, BASE_TAG)
     write_seat_config(tmp_path / "fakehome" / ".engram", {"agent_name": "sol"})
-    r = _verify(repo, shims, BASE_TAG, env={"ENGRAM_HOME": None, "HOME": str(tmp_path / "fakehome")})
-    assert r.returncode == 0, r.stderr
+    r = _verify(repo, shims, BASE_TAG, home=None, env={"HOME": str(tmp_path / "fakehome")})
+    _refused(r)
+    assert "tagged, not green" in r.stderr
+    assert os.environ["ENGRAM_HOME"], "the autouse seat is set in the environment the helper ran with"
 
 
-def test_g3_an_empty_engram_home_falls_back_to_home_dot_engram_like_the_mod(tmp_path, shims):
+def test_g3_a_relative_seat_home_is_not_read(tmp_path, shims):
+    """A relative path resolves against the CALLING process's cwd: the very hazard the home resolvers refuse."""
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, BASE_TAG)
-    write_seat_config(tmp_path / "fakehome" / ".engram", {"agent_name": "sol"})
-    r = _verify(repo, shims, BASE_TAG, env={"ENGRAM_HOME": "", "HOME": str(tmp_path / "fakehome")})
-    assert r.returncode == 0, r.stderr
+    rel = os.path.relpath(os.environ["ENGRAM_HOME"], os.getcwd())
+    assert not os.path.isabs(rel)
+    r = _verify(repo, shims, BASE_TAG, home=rel)
+    _refused(r)
+    assert "tagged, not green" in r.stderr
+
+
+@pytest.mark.parametrize("tail", [["--seat-home"], ["--seat-home", "a", "--seat-home", "b"], ["--seat-home", "a", "extra"], ["--seat-hom", "a"]])
+def test_g3_a_malformed_seat_home_option_is_a_usage_refusal(tmp_path, shims, tail):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG)
+    r = run("verify-tag", repo, GREEN_TAG, FPR, *tail, shims=shims)
+    _refused(r)
+    assert "usage" in r.stderr
+
+
+def test_g3_the_helper_makes_no_raw_engram_home_read():
+    """The repo's raw-home-read gate counts a read of that variable outside the pinned resolvers; this file has none."""
+    code = "\n".join(l for l in HELPER.read_text().splitlines() if not l.lstrip().startswith("#"))
+    assert not re.search(r"(environ|getenv)[^\n]*ENGRAM_HOME", HELPER.read_text())
 
 
 def test_g3_the_config_value_is_trimmed_like_every_other_reader_of_it(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, BASE_TAG)
-    r = _verify(repo, shims, BASE_TAG, env=_seat(tmp_path, {"agent_name": "  sol\n"}))
+    r = _verify(repo, shims, BASE_TAG, home=_seat(tmp_path, {"agent_name": "  sol\n"}))
     assert r.returncode == 0, r.stderr
 
 
@@ -796,7 +825,7 @@ def test_g3_the_config_value_is_trimmed_like_every_other_reader_of_it(tmp_path, 
 def test_g3_the_match_is_exact_case_sensitive_and_not_a_substring(tmp_path, shims, identity, named):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, BASE_TAG, message=annotation(repo, tester=named))
-    r = _verify(repo, shims, BASE_TAG, env=_seat(tmp_path, {"agent_name": identity}))
+    r = _verify(repo, shims, BASE_TAG, home=_seat(tmp_path, {"agent_name": identity}))
     _refused(r)
     assert "tagged, not green" in r.stderr
 
@@ -805,7 +834,7 @@ def test_g3_the_match_is_exact_case_sensitive_and_not_a_substring(tmp_path, shim
 def test_g3_green_needs_no_identity(tmp_path, shims, config):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, GREEN_TAG)
-    r = _verify(repo, shims, GREEN_TAG, env=_seat(tmp_path, config))
+    r = _verify(repo, shims, GREEN_TAG, home=_seat(tmp_path, config))
     assert r.returncode == 0, r.stderr
     assert tag_line(r)["state"] == "green"
 
@@ -935,7 +964,7 @@ def test_g5_a_malformed_tester_refuses(tmp_path, shims, bad):
     """Refused for the annotation, even when the seat's own identity is the very same string."""
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, BASE_TAG, message=annotation(repo, tester=bad))
-    r = _verify(repo, shims, BASE_TAG, env=_seat(tmp_path, {"agent_name": bad}))
+    r = _verify(repo, shims, BASE_TAG, home=_seat(tmp_path, {"agent_name": bad}))
     _refused(r)
     assert "annotation" in r.stderr and "tester" in r.stderr
 
@@ -1160,7 +1189,7 @@ def test_tag_on_a_tree_not_a_commit_refuses(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
     tree = _git(repo, "rev-parse", "HEAD^{tree}")
     _git(repo, "-c", f"gpg.program={shims / 'gpg'}", "tag", "-s", "-u", "KEYID", "-m", "tree", "deploy/2026-12-01", tree, shims=shims)
-    r = run("verify-tag", repo, "deploy/2026-12-01", FPR, shims=shims)
+    r = _verify(repo, shims, "deploy/2026-12-01")
     _refused(r)
     assert "commit" in r.stderr
 
@@ -1230,7 +1259,7 @@ def test_moved_tag_name_does_not_change_what_is_exported(tmp_path, shims):
     """verify-tag hands out an id; the name moving afterwards cannot change the export."""
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, "deploy/2026-12-01")
-    v = run("verify-tag", repo, "deploy/2026-12-01", FPR, shims=shims)
+    v = _verify(repo, shims, "deploy/2026-12-01")
     assert v.returncode == 0, v.stderr
     tree_at_verify = tag_line(v)["tree"]
     inst = _installed_copy(repo, tmp_path / "inst")
@@ -1239,7 +1268,7 @@ def test_moved_tag_name_does_not_change_what_is_exported(tmp_path, shims):
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "c2")
     sign_tag(repo, shims, "deploy/2026-12-01", force=True)
-    moved = run("verify-tag", repo, "deploy/2026-12-01", FPR, shims=shims)
+    moved = _verify(repo, shims, "deploy/2026-12-01")
     assert tag_line(moved)["tree"] != tree_at_verify
     # the export of the id taken at verify time still equals the old installed tree
     r = run("export-and-compare", repo, tree_at_verify, inst, shims=shims)

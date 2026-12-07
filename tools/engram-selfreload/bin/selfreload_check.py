@@ -29,7 +29,7 @@ digest <root> [--lines]
     file or directory (a named pipe, a device node). `--lines` prints the rows, then the
     digest as the last line, for debugging and for the tests.
 
-verify-tag <repo> <tagname> <fingerprint>
+verify-tag <repo> <tagname> <fingerprint> [--seat-home <dir>]
     Two states, ONE path. `deploy/YYYY-MM-DD` is the TAGGED state (only the seat the
     annotation names as the tester may take it); `deploy/YYYY-MM-DD-green` is the GREEN
     state (any seat). Both names go through the identical checks below; there is no
@@ -52,9 +52,11 @@ verify-tag <repo> <tagname> <fingerprint>
     UNKNOWN key is ignored (never trusted, never printed): the green annotation also names
     the second approval, and a later key must not break an older checker.
 
-    The seat's own name is config.json `agent_name` under $ENGRAM_HOME (else $HOME/.engram),
-    the one place this repo records it. Unreadable, empty, or not a string: the seat is NOT
-    the tester. The match is exact, case-sensitive, never a substring. Green needs no identity.
+    The seat's own name is config.json `agent_name` in the seat's ENGRAM home, the one place
+    this repo records it. The home is the ARGUMENT `--seat-home <absolute dir>` (the mod passes
+    the home it already resolved); this file reads no ENGRAM_HOME variable itself. No argument, a
+    relative path, an unreadable file, an empty value or a non-string: the seat is NOT the
+    tester. The match is exact, case-sensitive, never a substring. Green needs no identity.
 
 export-and-compare <repo> <tree-id> <installed-root>
     Export THAT tree id (by id, never by name) into a fresh temp dir, digest both
@@ -203,11 +205,12 @@ def _need_repo(repo: str) -> None:
         raise Refused("repo is missing or not a directory")
 
 
-def seat_identity() -> str:
-    """This seat's own name: config.json `agent_name` under $ENGRAM_HOME (else $HOME/.engram).
+def seat_identity(seat_home: str | None) -> str:
+    """This seat's own name: config.json `agent_name` in `seat_home`, the seat's ENGRAM home.
 
     The one place this repo records a seat's name for ENGRAM; no other source is consulted
-    (not $USER, not $LOGNAME). Anything unreadable, empty or not a string gives "".
+    (not $USER, not $LOGNAME, no environment variable). Anything missing, relative (it would
+    resolve against the calling process's cwd), unreadable, empty or not a string gives "".
 
     HONEST LIMIT: this file is agent-editable, so an agent on the seat can claim to be the
     tester. That bounds an accident and leaves a trace in the record. It is not a fleet control:
@@ -215,14 +218,10 @@ def seat_identity() -> str:
     the signed annotation), and a seat that claims the name early only upgrades itself.
     Green, the only fleet path, needs no identity.
     """
-    home = os.environ.get("ENGRAM_HOME", "")
-    if not home:
-        base = os.environ.get("HOME", "")
-        if not base:
-            return ""
-        home = base.rstrip("/") + "/.engram"
+    if not seat_home or not os.path.isabs(seat_home):
+        return ""
     try:
-        with open(os.path.join(home, "config.json"), "rb") as fh:
+        with open(os.path.join(seat_home, "config.json"), "rb") as fh:
             data = json.loads(fh.read().decode("utf-8"))
     except (OSError, ValueError):
         return ""
@@ -275,7 +274,7 @@ class Release(NamedTuple):
     annotation_digest: str
 
 
-def verify_tag(repo: str, name: str, fingerprint: str) -> Release:
+def verify_tag(repo: str, name: str, fingerprint: str, seat_home: str | None = None) -> Release:
     if not fingerprint.strip():
         raise Refused("empty fingerprint: nothing to verify a signature against")
     if not FINGERPRINT.fullmatch(fingerprint):
@@ -339,7 +338,7 @@ def verify_tag(repo: str, name: str, fingerprint: str) -> Release:
     tester = None
     if state == "tagged":
         tester = fields["tester"]
-        mine = seat_identity()
+        mine = seat_identity(seat_home)
         if not mine or mine != tester:  # exact, case-sensitive, never a substring; no identity is not the tester
             raise Refused("tagged, not green: this release is only taken by the seat its tag annotation names as tester")
     return Release(tag_id, tree_id, commit_id, state, tester, fields["digest"])
@@ -409,7 +408,7 @@ def export_and_compare(repo: str, tree_id: str, installed: str) -> tuple[str, st
 
 def _usage() -> Refused:
     return Refused(
-        "usage: selfreload_check.py digest <root> [--lines] | verify-tag <repo> <tag> <fingerprint> | "
+        "usage: selfreload_check.py digest <root> [--lines] | verify-tag <repo> <tag> <fingerprint> [--seat-home <dir>] | "
         "export-and-compare <repo> <tree-id> <installed-root> | gate <update|reload>"
     )
 
@@ -430,9 +429,13 @@ def main(argv: list[str]) -> int:
             else:
                 raise _usage()
         elif cmd == "verify-tag":
+            seat_home = None
+            if len(args) == 5 and args[3] == "--seat-home":
+                seat_home = args[4]
+                args = args[:3]
             if len(args) != 3:
                 raise _usage()
-            rel = verify_tag(args[0], args[1], args[2])
+            rel = verify_tag(args[0], args[1], args[2], seat_home)
             print(f"tag={rel.tag}")
             print(f"tree={rel.tree}")
             print(f"commit={rel.commit}")
