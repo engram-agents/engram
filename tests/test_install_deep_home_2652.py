@@ -21,7 +21,9 @@ Cells:
 
 import json
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -49,11 +51,30 @@ def _deep(tmp_path):
     home exists before the run)."""
     probe = Sandbox(tmp_path / "probe", deep_home=True, with_venv=False)
     base = len(os.fsencode(str(ec.socket_path_for_home(probe.engram))))
-    pad = max(1, LIMIT + MARGIN - base + len("probe") - 1)  # replace the "probe" dir name by a name of this length
+    pad = max(1, LIMIT + MARGIN - base + len("probe"))  # replace the "probe" dir name by a name of this length
     sb = Sandbox(tmp_path / ("d" * pad), deep_home=True, with_venv=False)
     n = len(os.fsencode(str(ec.socket_path_for_home(sb.engram))))
-    assert n == LIMIT + MARGIN or n > LIMIT, "premise: the home is over the limit (%d bytes, limit %d)" % (n, LIMIT)
+    assert n >= LIMIT + MARGIN, "premise: the home is over the limit (%d bytes, limit %d)" % (n, LIMIT)
     assert _too_long(sb) is not None
+    return sb
+
+
+@pytest.fixture
+def short_base():
+    """A short base directory (so a socket path of an exact length can be built under it on any platform)."""
+    base = Path(tempfile.mkdtemp(prefix="eg-", dir="/tmp"))
+    yield base
+    shutil.rmtree(str(base), ignore_errors=True)
+
+
+def _sized(base, over):
+    """A Sandbox whose socket path is exactly LIMIT + over bytes (over=0: the longest that fits)."""
+    probe = Sandbox(base / "probe", deep_home=True, with_venv=False)
+    n0 = len(os.fsencode(str(ec.socket_path_for_home(probe.engram))))
+    pad = LIMIT + over - n0 + len("probe")
+    assert pad >= 1, "premise: the base is short enough to build this length"
+    sb = Sandbox(base / ("d" * pad), deep_home=True, with_venv=False)
+    assert len(os.fsencode(str(ec.socket_path_for_home(sb.engram)))) == LIMIT + over
     return sb
 
 
@@ -146,6 +167,19 @@ def test_p2_the_message_names_both_remedies(tmp_path):
     assert "write each of those keys false" in err and "config.json" in err and "re-run" in err, err
     for key in LISTED:
         assert key in err, "the listed key %s is not named:\n%s" % (key, err)
+
+
+def test_p1_the_boundary_exactly_at_the_limit_fits_and_one_byte_over_is_refused(short_base):
+    """The limit is the function's, not a number in the shell: a home whose socket path is exactly the limit
+    passes, and one byte more is refused (computed from the real limit on this platform)."""
+    fits = _sized(short_base / "fit", 0)
+    assert _too_long(fits) is None
+    r = fits.run("--yes")
+    assert _step1_ok(r) and "FAIL: [step 1]" not in r.stderr, r.all
+    over = _sized(short_base / "over", 1)
+    assert _too_long(over) is not None
+    r = over.run("--yes")
+    assert _refused_at_step_1(r), r.all
 
 
 # -- P3 ---------------------------------------------------------------------------------------------------
