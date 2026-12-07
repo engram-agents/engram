@@ -91,7 +91,7 @@ import re
 import shutil
 import subprocess
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NoReturn
 
 from .manifest import select_shippables, load_manifest, resolve_tier
 from .home_path_class import disallowed_home_path_regex
@@ -158,9 +158,12 @@ def resolve_build_stamp() -> tuple[str, str]:
     if raw is None:
         return datetime.now(tz=timezone.utc).strftime("%Y%m%d%H%M%S"), "clock"
 
-    def _refuse(why: str) -> None:
+    # A value past a few dozen characters is clipped in the message only.
+    shown = repr(raw) if len(raw) <= 64 else f"{raw[:32]!r}... ({len(raw)} characters)"
+
+    def _refuse(why: str) -> NoReturn:
         _die(
-            f"{SOURCE_DATE_EPOCH_VAR}={raw!r} {why}. It must be a base-10 integer "
+            f"{SOURCE_DATE_EPOCH_VAR}={shown} {why}. It must be a base-10 integer "
             f"count of Unix seconds, not before 1970 (refusing rather than "
             f"falling back to the clock, which would make this build look "
             f"reproducible when it is not)"
@@ -171,10 +174,12 @@ def resolve_build_stamp() -> tuple[str, str]:
     # is a plain count of seconds, so the shape is checked first.
     if not _EPOCH_RE.fullmatch(text):
         _refuse("is not a base-10 integer")
-    ts = int(text)
-    if ts < 0:
-        _refuse("is negative")
+    # int() sits inside the try: past Python's int-string digit limit (4300)
+    # it raises ValueError itself, and that must be the same named refusal.
     try:
+        ts = int(text)
+        if ts < 0:
+            _refuse("is negative")
         stamp = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y%m%d%H%M%S")
     except (OverflowError, OSError, ValueError):
         _refuse("is out of range")
@@ -789,7 +794,7 @@ def _log(msg: str) -> None:
     print(f"[build-plugin] {msg}")
 
 
-def _die(msg: str) -> None:
+def _die(msg: str) -> NoReturn:
     """Print an error and raise RuntimeError, matching build-plugin.sh die()."""
     import sys
     print(f"[build-plugin] ERROR: {msg}", file=sys.stderr)
