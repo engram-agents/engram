@@ -1094,6 +1094,13 @@ def test_b2_a_short_latin_full_name_is_removed_as_a_word(draft):
     assert inner == ["[removed] wrote"]
 
 
+@pytest.mark.parametrize("cp", [0x034F, 0xFE0F], ids=["U+034F-grapheme-joiner", "U+FE0F-selector"])
+def test_b1_an_invisible_mark_between_two_tokens_is_no_word_continuation(draft, cp):
+    # A visible mark continues a word (राहुल); one that renders as nothing must not hide a name.
+    d = draft.run(text=f"Ana{chr(cp)}Lima", from_name="Ana Lima", from_address="reader7@mail.example")
+    assert "Ana" not in d.body and "Lima" not in d.body
+
+
 @pytest.mark.parametrize("handle", ["ana_lima", "analima"])
 def test_b3_the_local_parts_letter_runs_are_joined(draft, handle):
     d = draft.run(text=f"my handle is {handle}", from_name="", from_address="ana.lima@x.org")

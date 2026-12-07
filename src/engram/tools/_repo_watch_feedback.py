@@ -20,13 +20,18 @@ normalised to NFC (as is every redaction term):
     name (unless it is one letter or digit), its name tokens of 3+ letters (2+ characters in Han,
     Hiragana, Katakana or Hangul), every 2+-character part of a 2- to 12-character segment of the
     name written wholly in those scripts (a run such as Lisaさん splits into Lisa, a Latin token,
-    and さん), its letter runs of 2+ letters joined two or more consecutive at a time, in
-    either order, with nothing, _, . or -, and a name holding one of those scripts with its
-    whitespace removed is replaced in place by [removed], case-insensitively. The full name, its
-    whitespace-free form, and a token or part in Han, Hiragana, Katakana or Hangul, match anywhere;
-    the other terms match as whole words, a Latin term together with any digits directly before or
-    after it. The draft is posted publicly, so removing too much is accepted, too little is not;
-  - remaining email-shaped and phone-shaped strings are flagged, not removed;
+    and さん), the letter runs of 2+ letters of the name and of the local part joined two or more
+    consecutive at a time, in either order, with nothing, _, . or -, and a name holding one of
+    those scripts with its whitespace removed is replaced in place by [removed],
+    case-insensitively. A letter run includes its combining marks (राहुल is one run). A full name,
+    its whitespace-free form, a token or a part holding Han, Hiragana, Katakana or Hangul matches
+    anywhere; every other term matches as a whole word: the character on each side is no word
+    continuation (a letter, digit, _ or visible combining mark; a Han, kana or Hangul character is
+    none, so Lisa is a whole word in 我是Lisa). A Latin term, the full name among them, is taken
+    together with any digits directly before or after it. The draft is posted publicly, so
+    removing too much is accepted, too little is not;
+  - remaining email-shaped and phone-shaped strings are flagged, not removed, and so is a
+    [removed] directly followed by @ and a domain or directly preceded by a local part and @;
   - control, format, surrogate and line or paragraph separator characters other than newline and
     tab, the variation selectors and the Hangul fillers are shown as \\u{XXXX} and flagged;
 and it is fenced with a backtick fence longer than any backtick run it contains.
@@ -96,8 +101,6 @@ _STRUCTURAL = (
 )
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 _PHONE = re.compile(r"\+?\(?\d(?:[ .()-]{0,2}\d)+")
-_NAME_TOKEN = re.compile(r"[^\W\d_]{3,}")
-_LETTER_RUN = re.compile(r"[^\W\d_]+")
 # A name token holding an unspaced-script character needs only this many characters (Latin keeps 3).
 # One is too few: a one-character surname such as 王 would remove a common character everywhere.
 _UNSPACED_TOKEN_FLOOR = 2
@@ -114,6 +117,54 @@ _UNSPACED_RANGES = (
     (0x3040, 0x30FF), (0x3130, 0x318F), (0x31F0, 0x31FF), (0x3400, 0x4DBF), (0x4E00, 0x9FFF),
     (0xA960, 0xA97F), (0xAC00, 0xD7FF), (0xF900, 0xFAFF), (0xFF66, 0xFFDC), (0x20000, 0x323AF),
 )
+
+
+def _class_of(ranges) -> str:
+    """A regex character-class body for (lo, hi) code-point ranges."""
+    return "".join(re.escape(chr(lo)) + ("-" + re.escape(chr(hi)) if hi > lo else "")
+                   for lo, hi in ranges)
+
+
+# Marks that render as nothing (default-ignorable: the grapheme joiner, Khmer inherent vowels,
+# Mongolian and other variation selectors). They are no word continuation, so Ana<U+034F>Lima is
+# still two words, as it was before marks counted.
+_IGNORABLE_MARKS = ((0x034F, 0x034F), (0x17B4, 0x17B5), (0x180B, 0x180D), (0x180F, 0x180F),
+                    (0xFE00, 0xFE0F), (0xE0100, 0xE01EF))
+
+
+def _mark_ranges() -> list:
+    """The code points of categories Mn, Mc and Me other than _IGNORABLE_MARKS, as ranges.
+
+    Python's re has no \\p{M}, so the boundary classes are built from this list.
+    """
+    ranges, start = [], None
+    for cp in range(sys.maxunicode + 2):
+        mark = (cp <= sys.maxunicode and unicodedata.category(chr(cp)) in ("Mn", "Mc", "Me")
+                and not any(lo <= cp <= hi for lo, hi in _IGNORABLE_MARKS))
+        if mark and start is None:
+            start = cp
+        elif not mark and start is not None:
+            ranges.append((start, cp - 1))
+            start = None
+    return ranges
+
+
+# The word boundary, built as explicit classes once at load. A "word continuation" character is a
+# letter, a digit, _ or a visible combining mark (Mn, Mc, Me). For a term holding no unspaced-script
+# character, an unspaced-script character is not one: a Latin name written next to Han or kana
+# is a whole word (我是Lisa). A term holding one keeps every word character as a continuation.
+_UNSPACED_CLASS = _class_of(_UNSPACED_RANGES)
+_MARK_CLASS = _class_of(_mark_ranges())
+_CONTINUATION = f"[^\\W{_UNSPACED_CLASS}]|(?![{_UNSPACED_CLASS}])[{_MARK_CLASS}]"
+_CONTINUATION_UNSPACED = f"[\\w{_MARK_CLASS}]"
+_LETTER = f"(?:[^\\W\\d_]|[{_MARK_CLASS}])"  # a letter or a combining mark (राहुल is one run)
+_NAME_TOKEN = re.compile(f"{_LETTER}{{3,}}")
+_LETTER_RUN = re.compile(f"{_LETTER}+")
+_EDGE = re.compile(f"[\\w{_MARK_CLASS}]")
+# A [removed] that was part of an address: [removed]@domain, or local@[removed].
+_REMOVED_EMAIL = re.compile(re.escape(REMOVED) + r"@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"
+                            + r"|[A-Za-z0-9._%+-]+@" + re.escape(REMOVED))
+
 # Shown escaped though not of a hidden category: variation selectors (category Mn) and the Hangul
 # fillers (category Lo), each of which renders as nothing.
 _HIDDEN_CATEGORIES = ("Cc", "Cf", "Cs", "Zl", "Zp")
@@ -185,11 +236,18 @@ def _nfc(text: str) -> str:
     return unicodedata.normalize("NFC", text)
 
 
+def _bounded(term: str, digits: str = "") -> str:
+    """The term with the one word boundary (see _CONTINUATION) on each side that ends in a word
+    character or mark; ``digits`` is put between the boundary and the term on both sides."""
+    cont = _CONTINUATION_UNSPACED if _unspaced(term) else _CONTINUATION
+    left = f"(?<!{cont}){digits}" if _EDGE.match(term) else ""
+    right = f"{digits}(?!{cont})" if _EDGE.match(term[-1:]) else ""
+    return left + re.escape(term) + right
+
+
 def _term_pattern(term: str) -> str:
     """The term, as a whole word on each side where that side is a word character."""
-    left = r"(?<!\w)" if re.match(r"\w", term) else ""
-    right = r"(?!\w)" if re.search(r"\w\Z", term) else ""
-    return left + re.escape(term) + right
+    return _bounded(term)
 
 
 def _name_pattern(name: str) -> str:
@@ -227,9 +285,7 @@ def _name_tokens(name: str) -> list:
 
 def _latin_pattern(term: str) -> str:
     """A term as a whole word, with any digits directly before or after it (ana_lima92, 92lima)."""
-    left = r"(?<!\w)\d*" if re.match(r"\w", term) else ""
-    right = r"\d*(?!\w)" if re.search(r"\w\Z", term) else ""
-    return left + re.escape(term) + right
+    return _bounded(term, r"\d*")
 
 
 def _unspaced_parts(name: str) -> set:
@@ -280,7 +336,7 @@ def _redaction_re(from_name: str, from_address: str):
     patterns = {from_address: _term_pattern(from_address)}
     if len(local) >= 3:
         patterns[local] = _term_pattern(local)
-    latin = _local_pieces(local) | _joins(from_name)
+    latin = _local_pieces(local) | _joins(from_name) | _joins(local)  # ana.lima@ gives ana_lima
     for term in latin:
         patterns[term] = _term_pattern(term) if _unspaced(term) else _latin_pattern(term)
     for token in _name_tokens(from_name):
@@ -292,7 +348,10 @@ def _redaction_re(from_name: str, from_address: str):
     if _unspaced(from_name) and not _one_character(compact):  # 山田 太郎 written as 山田太郎
         patterns[compact] = _name_pattern(compact)
     if from_name.strip() and not _one_character(from_name.strip()):
-        patterns[from_name] = _name_pattern(from_name)
+        # Unspaced: matched anywhere. Otherwise bounded like a Latin term, so Li or Eve never
+        # matches inside link or every.
+        patterns[from_name] = (_name_pattern(from_name) if _unspaced(from_name)
+                               else _latin_pattern(from_name))
     if not patterns:
         return None
     ordered = sorted(patterns, key=lambda t: (-len(t), t))  # longest first: the address before its parts
@@ -354,7 +413,8 @@ def build_draft(mail: dict, redact: dict) -> dict:
         count = line.count(REMOVED) - original[number].count(REMOVED)
         if count > 0:
             redactions.append({"line": number, "count": count})
-        flags += [{"line": number, "kind": "email"}] * len(_EMAIL.findall(line))
+        emails = len(_EMAIL.findall(line)) + len(_REMOVED_EMAIL.findall(line))
+        flags += [{"line": number, "kind": "email"}] * emails
         flags += [{"line": number, "kind": "phone"}] * _phones(line)
         flags += [{"line": number, "kind": "hidden"}] * sum(map(_is_hidden, line))
         fenced.append(_escape_hidden(line))
@@ -491,7 +551,7 @@ def _rest_pass(path: str, params: dict) -> tuple[list, int]:
 
 # _rest_pass and _rest_all are a copy of repo_watch's pager, so this module loads on its own. The
 # copy drops repo_watch's retry after HTTP 500, 502, 503 or 504, deliberately: here a server error
-# ends in exit 3, never in "not seen". A follow-up will share one pager between the two.
+# ends in exit 3, never in "not seen". A follow-up (issue 5051) will share one pager between the two.
 def _rest_all(path: str, params: dict) -> list:
     """Every item of a list endpoint; a list of more than one page is read twice (see repo_watch)."""
     items, pages = _rest_pass(path, params)
