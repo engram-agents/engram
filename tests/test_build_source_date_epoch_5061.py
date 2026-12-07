@@ -110,6 +110,15 @@ def test_bad_value_refuses_naming_variable_and_value(monkeypatch, tmp_path, bad)
     assert repr(bad) in msg
 
 
+def test_over_long_integer_refuses_naming_variable(monkeypatch, tmp_path):
+    """Past Python's int-string digit limit (4300), int() itself raises; that
+    must still be the named refusal, not an escape to the generic handler."""
+    monkeypatch.setenv(VAR, "9" * 5000)
+    with pytest.raises(RuntimeError) as ei:
+        _cbv()(str(tmp_path), "0.1.0")
+    assert VAR in str(ei.value)
+
+
 def _minimal_cli_repo(tmp_path):
     (tmp_path / "src" / "engram").mkdir(parents=True)
     (tmp_path / "src" / "engram" / "server.py").write_text("")
@@ -196,3 +205,34 @@ def test_short_sha_still_follows_stamp(monkeypatch, git_repo):
     if head.isdigit():
         head = "g" + head
     assert v == f"0.1.0-dev.20231114221320.{head}"
+
+
+# ---- end to end: the purpose of the whole change ---------------------------
+
+
+def _selfreload_tree_digest():
+    """The merged #4327 helper's tree_digest, loaded by file path (its directory
+    name has a hyphen, and no sys.path entry is needed)."""
+    import importlib.util
+    path = os.path.join(REPO_ROOT, "tools", "engram-selfreload", "bin", "selfreload_check.py")
+    spec = importlib.util.spec_from_file_location("selfreload_check_5061", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.tree_digest
+
+
+def test_two_builds_same_epoch_have_equal_tree_digest_unset_differs(monkeypatch, tmp_path):
+    digest = _selfreload_tree_digest()
+
+    monkeypatch.setenv(VAR, "1700000000")
+    _build_real(tmp_path, "a")
+    time.sleep(1.1)  # a clock read anywhere in the build would now differ
+    _build_real(tmp_path, "b")
+    assert digest(str(tmp_path / "a")) == digest(str(tmp_path / "b"))
+
+    # Control: with the variable unset, the same helper says the roots differ.
+    monkeypatch.delenv(VAR, raising=False)
+    _build_real(tmp_path, "c")
+    time.sleep(1.1)
+    _build_real(tmp_path, "d")
+    assert digest(str(tmp_path / "c")) != digest(str(tmp_path / "d"))
