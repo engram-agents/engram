@@ -295,11 +295,7 @@ export const toolHook =
       } else {
         const gate = await contentGate(io, step)
         if (!gate.ok) return await refuseFree(step, `refused: ${gate.reason}`)
-        slot.ref = gate.ref
-        slot.digest = gate.digest
-        slot.annotation_digest = gate.annotation_digest
-        slot.state = gate.state
-        slot.tester = gate.tester
+        // The request-time pair is not kept: the row and `status` record what the run-time check saw.
       }
       slot.ready = true
       return { result: `selfreload_step: ${step} queued; it runs when your turn ends, and you are woken with the outcome.` }

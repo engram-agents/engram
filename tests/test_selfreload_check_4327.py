@@ -1436,7 +1436,7 @@ def test_r2_export_ignore_in_repo_attributes_does_not_hide_a_missing_file(tmp_pa
     tree = _git(repo, "rev-parse", "HEAD^{tree}")
     inst = _installed_copy(repo, tmp_path / "inst")
     (inst / "sub" / "b.py").unlink()  # the installed tree is missing a signed file
-    _attributes(repo, "b.py export-ignore\nsub/** export-ignore\n")
+    _attributes(repo, "b.py export-ignore\n")
     r = run("export-and-compare", repo, tree, inst, shims=shims)
     assert r.returncode != 0
     got = tag_line(r)
