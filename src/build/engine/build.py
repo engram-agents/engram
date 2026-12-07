@@ -142,7 +142,46 @@ SKIP_FILES = {"scan-leaks.py"}
 # ---------------------------------------------------------------------------
 
 
-def compute_build_version(repo_root: str, base_version: str) -> str:
+SOURCE_DATE_EPOCH_VAR = "SOURCE_DATE_EPOCH"
+
+_EPOCH_RE = re.compile(r"-?[0-9]+", re.ASCII)
+
+
+def resolve_build_stamp() -> tuple[str, str]:
+    """Return ``(stamp, source)`` for this build.
+
+    ``source`` is ``"SOURCE_DATE_EPOCH"`` when that variable is set, else
+    ``"clock"``.  A set-but-bad value REFUSES (``_die``) and never falls back
+    to the clock; see :func:`compute_build_version` for why.
+    """
+    raw = os.environ.get(SOURCE_DATE_EPOCH_VAR)
+    if raw is None:
+        return datetime.now(tz=timezone.utc).strftime("%Y%m%d%H%M%S"), "clock"
+
+    def _refuse(why: str) -> None:
+        _die(
+            f"{SOURCE_DATE_EPOCH_VAR}={raw!r} {why}. It must be a base-10 integer "
+            f"count of Unix seconds, not before 1970 (refusing rather than "
+            f"falling back to the clock, which would make this build look "
+            f"reproducible when it is not)"
+        )
+
+    text = raw.strip()
+    # int() would also take "+5", "1_000" and non-ASCII digits; none of those
+    # is a plain count of seconds, so the shape is checked first.
+    if not _EPOCH_RE.fullmatch(text):
+        _refuse("is not a base-10 integer")
+    ts = int(text)
+    if ts < 0:
+        _refuse("is negative")
+    try:
+        stamp = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y%m%d%H%M%S")
+    except (OverflowError, OSError, ValueError):
+        _refuse("is out of range")
+    return stamp, SOURCE_DATE_EPOCH_VAR
+
+
+def compute_build_version(repo_root: str, base_version: str, stamp: str | None = None) -> str:
     """Compute a unique per-rebuild plugin version string.
 
     Format: ``<base_version>-dev.<YYYYMMDDHHMMss>.<sha7>``
@@ -163,6 +202,24 @@ def compute_build_version(repo_root: str, base_version: str) -> str:
     Within a single build invocation this function should be called ONCE and the
     result threaded through to every place that emits a version string — callers
     must not call it multiple times, as the timestamp component moves between calls.
+
+    Reproducible builds (#5061): when the environment variable
+    ``SOURCE_DATE_EPOCH`` is set, it must be a base-10 integer count of Unix
+    seconds (outer whitespace is stripped; ``+``, ``_``, inner whitespace and
+    non-ASCII digits are refused), and the stamp is that instant in UTC instead
+    of the clock.  Two builds of one commit with the same value then carry the
+    same version string, which is what lets a release key holder sign a digest
+    of the built plugin root into a tag (the #4327 self-reload gate).  Releases
+    set it to the tagged commit's committer time.  A set value that is empty,
+    unparseable, negative or out of range for ``datetime.fromtimestamp`` makes
+    the build REFUSE (``RuntimeError`` through ``_die``, naming the variable and
+    the value) and never falls back to the clock: a silent fallback would make a
+    release build look reproducible while it is not.  Unset, the clock is used
+    as before.
+
+    ``stamp`` lets a caller that already resolved the stamp (via
+    :func:`resolve_build_stamp`, to also record its source in the build
+    manifest) pass it in so the clock is read once.
 
     The sha7 reflects committed HEAD, not working-tree state; uncommitted changes
     do not alter the sha component — the timestamp provides per-rebuild uniqueness.
@@ -205,7 +262,8 @@ def compute_build_version(repo_root: str, base_version: str) -> str:
 
     # UTC timestamp — second-level granularity so consecutive dirty-tree
     # rebuilds at the same SHA produce distinct version strings
-    stamp = datetime.now(tz=timezone.utc).strftime("%Y%m%d%H%M%S")
+    if stamp is None:
+        stamp, _source = resolve_build_stamp()
 
     # Timestamp leads the prerelease chain: semver identifiers compare
     # left-to-right, so timestamp-first is strictly monotonic under
@@ -1018,7 +1076,8 @@ def build_plugin(
 
     # Compute build version once — threaded through to all version-bearing outputs
     # so all emitted files carry the same stamp within a single build invocation.
-    build_version = compute_build_version(repo_root, base_version)
+    build_stamp, build_stamp_source = resolve_build_stamp()
+    build_version = compute_build_version(repo_root, base_version, stamp=build_stamp)
 
     # Load platform profile
     profile = load_platform_profile(repo_root, target)
@@ -1373,6 +1432,8 @@ def build_plugin(
         "target": target,
         "identity": identity,
         "shipped_paths": copied_paths,
+        "build_stamp": build_stamp,
+        "build_stamp_source": build_stamp_source,
     }
     with open(build_manifest_path, "w", encoding="utf-8") as f:
         json.dump(build_manifest, f, indent=2)
