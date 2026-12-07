@@ -1,0 +1,715 @@
+"""Tests for tools/_repo_watch_feedback.py -- ``repo_watch.py feedback-draft`` and ``feedback-seen``.
+
+Contract (each cell written before the implementation and red against the absent module):
+
+INPUT
+  IN1 --mail is {"subject": str, "message_id": str, "text_plain": str or null} and --redact is
+      {"from_name": str, "from_address": str}: a missing key, an extra key, a wrong type, an
+      unreadable file or invalid JSON is exit 3 with ERROR: on stderr. A missing flag is exit 2.
+FEEDBACK-DRAFT
+  D1  Subject, closed set: the 9 exact strings map to kind, component, repo and template; anything
+      else (Re:/Fwd: prefix, trailing or extra space, other case, unknown component) is
+      "unrecognised" with repo and template null, exit 0, draft still built.
+  D2  Title from the parsed strings only; never reader text.
+  D3  Body line 1 the marker (feedback-mail: + 16 hex of sha256(message_id)), line 2 the fixed
+      sentence, line 3 blank, line 4 the fence. The raw Message-ID appears nowhere in the output.
+      Empty or missing message_id is exit 3.
+  D4  Strip, asserted by ABSENCE: structural lines (quoted reply, "On ... wrote:", header-like)
+      are dropped; every other occurrence of the address, its local part, the full name and
+      each 3+-letter name token is replaced in place by [removed]. dropped_lines and redactions
+      ({line, count}) are reported, never the removed text.
+      Cells 1-5 below; cell 6 is the harm direction: with the strip patched to return its input
+      unchanged, cells 1-4 fail.
+  D5  Remaining email-shaped and phone-shaped strings are flagged with their line, not removed;
+      a 4-digit year is not flagged.
+  D6  Every Cc/Cf character other than \\n and \\t is escaped as \\u{XXXX} and flagged; NUL is
+      exit 3.
+  D7  text_plain null, empty, or whitespace-only after stripping is exit 3.
+  D8  The fence is backticks, longer than any backtick run in the text (at least 3); the reader
+      text can never close it (``` and ````, trailing backticks, ~~~, CRLF and CR input).
+  D9  A body over 60000 characters is exit 3. The --out file is written atomically, mode 0600,
+      only after the whole draft is built; on every refusal it is not created or changed.
+  D10 Offline: no subprocess, no socket (autouse fixture); a real run with a gh stub first on
+      PATH never runs the stub.
+  OUT --out holds exactly the ten keys; stdout is a short summary without the reader's text.
+FEEDBACK-SEEN
+  S1  A marker on the body's first line is "seen #N".
+  S2  A marker only inside the fence (not line 1) is "not seen".
+  S3  A failed or malformed read is exit 3 and never prints "not seen".
+  S4  A --marker not matching ^feedback-mail: [0-9a-f]{16}$ is exit 2.
+  S5  Every page is read, following the Link header's next URL.
+  S6  Read-only: every gh call is ``gh api -X GET``.
+DISPATCH
+  R1  --help and the unknown-subcommand message name both new subcommands; the module is a
+      private sibling loaded like the triage module.
+
+No test touches the network: feedback-seen tests patch the module's ``_gh`` seam, and an autouse
+fixture makes subprocess.run, subprocess.Popen and socket.socket raise unless a test restores them.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import socket
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+_TOOL = Path(__file__).resolve().parent.parent / "src" / "engram" / "tools" / "repo_watch.py"
+_FEEDBACK = _TOOL.with_name("_repo_watch_feedback.py")
+_MODNAME = "_repo_watch_feedback_under_test"
+_REAL_RUN = subprocess.run
+_REAL_POPEN = subprocess.Popen
+_REAL_SOCKET = socket.socket
+
+
+def _load():
+    """Load repo_watch by file path: a rank-0 sys.path insert would outrank src/ packages."""
+    spec = importlib.util.spec_from_file_location(_MODNAME, _TOOL)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[_MODNAME] = mod  # before exec_module: dataclasses resolve their module here
+    spec.loader.exec_module(mod)
+    return mod
+
+
+repo_watch = _load()
+
+SENTENCE = ("Sent by email to the site's feedback address and filed by hand. The reader's words "
+            "follow, with the sender's name and address removed.")
+KINDS = {
+    "problem": ("engram-agents/riemann-explained", "1-broken.yml"),
+    "wish": ("engram-agents/riemann-explained", "4-wish.yml"),
+    "reading": ("engram-agents/riemann-readings", "2-reading.yml"),
+}
+COMPONENTS = ("Home", "A reading", "The sky (the map of stars)")
+SUBJECT = "engram-agents.org feedback: problem (Home)"
+MID = "<CAB123.xyz@mail.example>"
+OUT_KEYS = {"kind", "component", "repo", "template", "title", "body", "marker",
+            "dropped_lines", "redactions", "flags"}
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError(f"network/subprocess touched: {a}")
+    monkeypatch.setattr(subprocess, "run", boom)
+    monkeypatch.setattr(subprocess, "Popen", boom)
+    monkeypatch.setattr(socket, "socket", boom)
+
+
+@pytest.fixture
+def fb():
+    loader = getattr(repo_watch, "load_feedback", None)
+    if loader is None:
+        pytest.fail("repo_watch.load_feedback is absent")
+    return loader()
+
+
+class Draft:
+    """One feedback-draft run: writes the two input files and calls repo_watch.main."""
+
+    def __init__(self, tmp_path, capsys):
+        self.tmp = tmp_path
+        self.capsys = capsys
+        self.mail = tmp_path / "mail.json"
+        self.redact = tmp_path / "redact.json"
+        self.out = tmp_path / "draft.json"
+
+    def run(self, text="The button is broken.", subject=SUBJECT, message_id=MID,
+            from_name="Ana Lima", from_address="ana.lima@mail.example", mail=None, redact=None):
+        if mail is None:
+            mail = {"subject": subject, "message_id": message_id, "text_plain": text}
+        if redact is None:
+            redact = {"from_name": from_name, "from_address": from_address}
+        for path, value in ((self.mail, mail), (self.redact, redact)):
+            path.write_text(value if isinstance(value, str) else json.dumps(value), encoding="utf-8")
+        self.rc = repo_watch.main(["feedback-draft", "--mail", str(self.mail), "--redact",
+                                   str(self.redact), "--out", str(self.out)])
+        captured = self.capsys.readouterr()
+        self.stdout, self.stderr = captured.out, captured.err
+        self.raw = self.out.read_text(encoding="utf-8") if self.out.exists() else None
+        self.data = json.loads(self.raw) if self.rc == 0 and self.raw is not None else None
+        return self
+
+    @property
+    def body(self):
+        assert self.rc == 0, self.stderr
+        return self.data["body"]
+
+    def fenced(self):
+        """The lines between the opening and closing fence."""
+        lines = self.body.split("\n")
+        fence = lines[3]
+        assert re.fullmatch(r"`{3,}", fence), fence
+        assert lines[-1] == fence
+        return fence, lines[4:-1]
+
+
+@pytest.fixture
+def draft(tmp_path, capsys):
+    return Draft(tmp_path, capsys)
+
+
+def refused(d):
+    assert d.rc == 3, (d.rc, d.stderr)
+    assert d.stderr.startswith("ERROR:"), d.stderr
+    return d
+
+
+# ───────────────────────────── IN1 input files ─────────────────────────────
+
+GOOD_MAIL = {"subject": SUBJECT, "message_id": MID, "text_plain": "hello"}
+GOOD_REDACT = {"from_name": "Ana Lima", "from_address": "ana.lima@mail.example"}
+
+
+@pytest.mark.parametrize("mail", [
+    {k: v for k, v in GOOD_MAIL.items() if k != "subject"},
+    {k: v for k, v in GOOD_MAIL.items() if k != "text_plain"},
+    {**GOOD_MAIL, "extra": "x"},
+    {**GOOD_MAIL, "subject": 7},
+    {**GOOD_MAIL, "message_id": None},
+    {**GOOD_MAIL, "text_plain": 12},
+    ["not", "an", "object"],
+    "{not json",
+], ids=["no-subject", "no-text", "extra-key", "subject-int", "mid-null", "text-int", "array",
+        "invalid-json"])
+def test_in1_bad_mail_file_is_exit_3(draft, mail):
+    refused(draft.run(mail=mail))
+    assert not draft.out.exists()
+
+
+@pytest.mark.parametrize("redact", [
+    {"from_name": "Ana"},
+    {"from_address": "a@b.example"},
+    {**GOOD_REDACT, "extra": 1},
+    {**GOOD_REDACT, "from_name": None},
+    {**GOOD_REDACT, "from_address": 3},
+    "[]",
+    "{",
+], ids=["no-address", "no-name", "extra-key", "name-null", "address-int", "array", "invalid-json"])
+def test_in1_bad_redact_file_is_exit_3(draft, redact):
+    refused(draft.run(redact=redact))
+    assert not draft.out.exists()
+
+
+def test_in1_unreadable_mail_file_is_exit_3(tmp_path, capsys):
+    redact = tmp_path / "r.json"
+    redact.write_text(json.dumps(GOOD_REDACT), encoding="utf-8")
+    rc = repo_watch.main(["feedback-draft", "--mail", str(tmp_path / "absent.json"), "--redact",
+                          str(redact), "--out", str(tmp_path / "o.json")])
+    assert rc == 3
+    assert capsys.readouterr().err.startswith("ERROR:")
+
+
+@pytest.mark.parametrize("drop", ["--mail", "--redact", "--out"])
+def test_in1_missing_flag_is_exit_2(tmp_path, drop):
+    argv = []
+    for flag in ("--mail", "--redact", "--out"):
+        if flag != drop:
+            argv += [flag, str(tmp_path / f"{flag[2:]}.json")]
+    with pytest.raises(SystemExit) as exc:
+        repo_watch.main(["feedback-draft", *argv])
+    assert exc.value.code == 2
+
+
+# ───────────────────────────── D1 subject ─────────────────────────────
+
+@pytest.mark.parametrize("kind", sorted(KINDS))
+@pytest.mark.parametrize("component", COMPONENTS)
+def test_d1_all_nine_subjects_are_accepted(draft, kind, component):
+    d = draft.run(subject=f"engram-agents.org feedback: {kind} ({component})")
+    assert d.rc == 0, d.stderr
+    assert (d.data["kind"], d.data["component"]) == (kind, component)
+    assert (d.data["repo"], d.data["template"]) == KINDS[kind]
+
+
+@pytest.mark.parametrize("subject", [
+    "Re: engram-agents.org feedback: problem (Home)",
+    "Fwd: engram-agents.org feedback: problem (Home)",
+    "engram-agents.org feedback: problem (Home) ",
+    "engram-agents.org feedback:  problem (Home)",
+    "engram-agents.org feedback: Problem (Home)",
+    "engram-agents.org feedback: problem (home)",
+    "engram-agents.org feedback: problem (The forum)",
+], ids=["re-prefix", "fwd-prefix", "trailing-space", "extra-space", "Problem-capitalised",
+        "home-lowercase", "unknown-component"])
+def test_d1_anything_else_is_unrecognised_and_still_drafted(draft, subject):
+    d = draft.run(subject=subject)
+    assert d.rc == 0, d.stderr
+    assert d.data["kind"] == "unrecognised"
+    assert d.data["component"] is None
+    assert d.data["repo"] is None and d.data["template"] is None
+    assert "The button is broken." in d.body
+
+
+# ───────────────────────────── D2 title ─────────────────────────────
+
+def test_d2_title_of_a_recognised_subject(draft):
+    d = draft.run(subject="engram-agents.org feedback: wish (The sky (the map of stars))")
+    assert d.data["title"] == "Feedback by email: wish (The sky (the map of stars))"
+
+
+def test_d2_a_subject_carrying_an_address_or_url_never_reaches_the_title(draft):
+    d = draft.run(subject="engram-agents.org feedback: problem (x@evil.example https://evil.example/p)")
+    assert d.data["title"] == "Feedback by email: unrecognised subject"
+    for needle in ("@", "evil", "https"):
+        assert needle not in d.data["title"]
+
+
+# ───────────────────────────── D3 marker ─────────────────────────────
+
+def test_d3_marker_and_the_three_lines_before_the_fence(draft):
+    d = draft.run()
+    marker = "feedback-mail: " + hashlib.sha256(MID.encode("utf-8")).hexdigest()[:16]
+    assert d.data["marker"] == marker
+    lines = d.body.split("\n")
+    assert lines[0] == marker
+    assert lines[1] == SENTENCE
+    assert lines[2] == ""
+    assert re.fullmatch(r"`{3,}", lines[3])
+
+
+def test_d3_the_raw_message_id_and_the_address_in_it_appear_nowhere(draft):
+    mid = "<20261207.1234.ana.lima@mail.example>"
+    d = draft.run(message_id=mid)
+    assert d.rc == 0, d.stderr
+    for text in (d.raw, d.stdout, d.stderr):
+        assert mid not in text
+        assert mid.strip("<>") not in text
+        assert "ana.lima@mail.example" not in text
+
+
+@pytest.mark.parametrize("mail", [{**GOOD_MAIL, "message_id": ""},
+                                  {k: v for k, v in GOOD_MAIL.items() if k != "message_id"}],
+                         ids=["empty", "missing"])
+def test_d3_empty_or_missing_message_id_is_exit_3(draft, mail):
+    refused(draft.run(mail=mail))
+
+
+# ───────────────────────────── D4 strip ─────────────────────────────
+
+def cell_1(d):
+    d.run(text="My name is Ana and the button is broken", from_name="Ana Lima")
+    assert "the button is broken" in d.body
+    assert "Ana" not in d.body
+
+
+def cell_2(d):
+    d.run(text="The page is blank.\n-- \nAna Lima", from_name="Ana Lima")
+    assert "Ana" not in d.body and "Lima" not in d.body
+    assert "[removed]" in d.body
+    assert "The page is blank." in d.body
+
+
+def cell_3(d):
+    d.run(text="please write to ana.lima@mail.example about it\nsigned ana.lima today",
+          from_name="", from_address="ana.lima@mail.example")
+    assert "ana.lima" not in d.body
+    assert "mail.example" not in d.body
+    for word in ("please write to", "about it", "signed", "today"):
+        assert word in d.body
+
+
+def cell_4(d):
+    d.run(text=("Thanks for the site.\n"
+                "On Mon, 1 Dec 2026 at 10:00, Sol <feedback@engram-agents.org> wrote:\n"
+                "> QUOTEDWORD from the earlier mail\n"
+                "From: Somebody Else <someone@else.example>\n"
+                "The end."))
+    assert "QUOTEDWORD" not in d.body
+    assert "wrote:" not in d.body
+    assert "From:" not in d.body and "someone@else.example" not in d.body
+    assert "Thanks for the site." in d.body and "The end." in d.body
+
+
+@pytest.mark.parametrize("cell", [cell_1, cell_2, cell_3, cell_4],
+                         ids=["1-name-in-prose", "2-signature", "3-address", "4-quoted-reply"])
+def test_d4_cells_1_to_4(draft, cell):
+    cell(draft)
+
+
+def test_d4_1_reports_line_and_count_never_the_text(draft):
+    d = draft.run(text="first line\nMy name is Ana and the button is broken", from_name="Ana Lima")
+    assert d.data["redactions"] == [{"line": 2, "count": 1}]
+    assert d.data["dropped_lines"] == []
+    assert "Ana" not in d.raw and "Lima" not in d.raw
+
+
+def test_d4_4_dropped_lines_are_reported_by_number(draft):
+    cell_4(draft)
+    assert draft.data["dropped_lines"] == [2, 3, 4]
+    assert "Somebody" not in draft.raw
+
+
+@pytest.mark.parametrize("line", ["  > indented quote", "on Tuesday Bob wrote:  ",
+                                  "to: x", "Reply-To : y", "BCC: z", "Sent: now", "Date: today",
+                                  "Subject: s", "Cc: c"])
+def test_d4_each_structural_shape_is_dropped(draft, line):
+    d = draft.run(text=f"keep me\n{line}")
+    assert d.data["dropped_lines"] == [2]
+    assert line.strip() not in d.body
+
+
+def test_d4_5_lowercase_name_token_in_prose_is_replaced_over_removal_accepted(draft):
+    d = draft.run(text="the lima bean picture is missing", from_name="Ana Lima")
+    assert "lima" not in d.body.lower()
+    assert "the [removed] bean picture is missing" in d.body
+
+
+def test_d4_tokens_shorter_than_three_letters_are_kept(draft):
+    d = draft.run(text="Jo said it is broken", from_name="Jo Ng")
+    assert "Jo said it is broken" in d.body
+
+
+def test_d4_6_harm_direction_a_noop_strip_fails_cells_1_to_4(fb, draft, monkeypatch):
+    monkeypatch.setattr(fb, "strip", lambda lines, from_name, from_address: lines)
+    for cell in (cell_1, cell_2, cell_3, cell_4):
+        with pytest.raises(AssertionError):
+            cell(draft)
+
+
+# ───────────────────────────── D5 flags ─────────────────────────────
+
+def test_d5_a_remaining_email_address_is_flagged_and_kept(draft):
+    d = draft.run(text="ok\ncc my colleague bob@other.example please")
+    assert "bob@other.example" in d.body
+    assert {"line": 2, "kind": "email"} in d.data["flags"]
+
+
+@pytest.mark.parametrize("phone", ["+1 (555) 123-4567", "555.123.4567", "0171 2345678"])
+def test_d5_a_phone_number_is_flagged_and_kept(draft, phone):
+    d = draft.run(text=f"call me on {phone} tomorrow")
+    assert phone in d.body
+    assert {"line": 1, "kind": "phone"} in d.data["flags"]
+
+
+def test_d5_a_four_digit_year_is_not_flagged(draft):
+    d = draft.run(text="Since 2026 the page has been broken.")
+    assert d.data["flags"] == []
+
+
+# ───────────────────────────── D6 hidden characters ─────────────────────────────
+
+_HIDDEN = [*range(0x202A, 0x202F), *range(0x2066, 0x206A), *range(0x200B, 0x2010), 0xFEFF]
+
+
+@pytest.mark.parametrize("cp", _HIDDEN, ids=[f"U+{cp:04X}" for cp in _HIDDEN])
+def test_d6_each_listed_hidden_character_is_escaped_and_flagged(draft, cp):
+    d = draft.run(text=f"plain\nbe{chr(cp)}fore")
+    assert chr(cp) not in d.raw
+    assert f"be\\u{{{cp:04X}}}fore" in d.body
+    assert {"line": 2, "kind": "hidden"} in d.data["flags"]
+
+
+@pytest.mark.parametrize("ch,escape", [("\x07", "\\u{0007}"), ("\x0b", "\\u{000B}"),
+                                       ("\U000E0041", "\\u{E0041}")],
+                         ids=["bell", "vertical-tab", "tag-letter-astral"])
+def test_d6_other_cc_and_cf_characters_use_the_same_escape(draft, ch, escape):
+    d = draft.run(text=f"a{ch}b")
+    assert f"a{escape}b" in d.body
+
+
+def test_d6_tab_and_newline_are_kept(draft):
+    d = draft.run(text="a\tb\nc")
+    _, inner = d.fenced()
+    assert inner == ["a\tb", "c"]
+    assert d.data["flags"] == []
+
+
+def test_d6_nul_is_exit_3(draft):
+    refused(draft.run(text="before\x00after"))
+
+
+# ───────────────────────────── D7 no plain text ─────────────────────────────
+
+@pytest.mark.parametrize("text", [None, "", "  \n\t \n", "> only a quote\nOn Mon, x wrote:"],
+                         ids=["null", "empty", "whitespace", "nothing-left-after-strip"])
+def test_d7_no_plain_text_is_exit_3(draft, text):
+    refused(draft.run(text=text))
+
+
+# ───────────────────────────── D8 fence ─────────────────────────────
+
+def assert_fence_holds(d):
+    fence, inner = d.fenced()
+    for line in inner:
+        m = re.match(r" {0,3}(`+)", line)
+        assert m is None or len(m.group(1)) < len(fence), (fence, line)
+    return fence, inner
+
+
+def test_d8_plain_text_gets_a_three_backtick_fence(draft):
+    fence, inner = assert_fence_holds(draft.run(text="no ticks here"))
+    assert fence == "```" and inner == ["no ticks here"]
+
+
+def test_d8_text_with_three_and_four_backticks(draft):
+    fence, inner = assert_fence_holds(draft.run(text="```\ncode\n````\n  ````` five"))
+    assert fence == "``````"
+    assert inner == ["```", "code", "````", "  ````` five"]
+
+
+def test_d8_text_that_ends_in_backticks_with_no_newline(draft):
+    fence, inner = assert_fence_holds(draft.run(text="it broke ```"))
+    assert fence == "````"
+    assert inner == ["it broke ```"]
+
+
+def test_d8_a_tilde_fence_inside(draft):
+    fence, inner = assert_fence_holds(draft.run(text="~~~\ninside\n~~~"))
+    assert fence == "```" and inner == ["~~~", "inside", "~~~"]
+
+
+@pytest.mark.parametrize("text", ["one\r\n```\r\ntwo\r\n", "one\r```\rtwo"], ids=["crlf", "cr"])
+def test_d8_crlf_and_cr_input(draft, text):
+    fence, inner = assert_fence_holds(draft.run(text=text))
+    assert "\r" not in draft.body
+    assert inner[:3] == ["one", "```", "two"]
+
+
+# ───────────────────────────── D9 size and atomicity ─────────────────────────────
+
+def _body_overhead(draft):
+    probe = draft.run(text="x")
+    return len(probe.body) - 1
+
+
+def test_d9_a_body_of_exactly_60000_characters_is_written(draft):
+    overhead = _body_overhead(draft)
+    d = draft.run(text="y" * (60000 - overhead))
+    assert d.rc == 0, d.stderr
+    assert len(d.body) == 60000
+
+
+def test_d9_a_body_over_60000_characters_is_exit_3(draft):
+    overhead = _body_overhead(draft)
+    draft.out.unlink()
+    refused(draft.run(text="y" * (60001 - overhead)))
+    assert not draft.out.exists()
+
+
+REFUSALS = {
+    "invalid-json": {"mail": "{"},
+    "nul": {"text": "a\x00b"},
+    "no-text": {"text": None},
+    "empty-message-id": {"message_id": ""},
+    "oversize": {"text": "z" * 70000},
+    "bad-redact": {"redact": {"from_name": "x"}},
+}
+
+
+@pytest.mark.parametrize("why", sorted(REFUSALS))
+def test_d9_a_pre_existing_out_file_survives_each_refusal(draft, why):
+    draft.out.write_text("EARLIER DRAFT\n", encoding="utf-8")
+    refused(draft.run(**REFUSALS[why]))
+    assert draft.out.read_text(encoding="utf-8") == "EARLIER DRAFT\n"
+    assert sorted(p.name for p in draft.tmp.iterdir()) == ["draft.json", "mail.json", "redact.json"]
+
+
+@pytest.mark.parametrize("why", sorted(REFUSALS))
+def test_d9_no_out_file_is_created_on_refusal(draft, why):
+    refused(draft.run(**REFUSALS[why]))
+    assert not draft.out.exists()
+    assert sorted(p.name for p in draft.tmp.iterdir()) == ["mail.json", "redact.json"]
+
+
+def test_d9_the_draft_is_mode_0600_and_leaves_no_temp_file(draft):
+    d = draft.run()
+    assert d.rc == 0, d.stderr
+    assert stat.S_IMODE(os.stat(d.out).st_mode) == 0o600
+    assert sorted(p.name for p in d.tmp.iterdir()) == ["draft.json", "mail.json", "redact.json"]
+
+
+# ───────────────────────────── D10 offline ─────────────────────────────
+
+def test_d10_the_fixture_is_live():
+    with pytest.raises(AssertionError):
+        subprocess.run(["true"])
+    with pytest.raises(AssertionError):
+        socket.socket()
+
+
+def test_d10_subprocess_level_run_never_calls_gh(tmp_path, monkeypatch):
+    monkeypatch.setattr(subprocess, "run", _REAL_RUN)
+    monkeypatch.setattr(subprocess, "Popen", _REAL_POPEN)
+    monkeypatch.setattr(socket, "socket", _REAL_SOCKET)
+    stub_dir = tmp_path / "bin"
+    stub_dir.mkdir()
+    called = tmp_path / "gh-was-run"
+    gh = stub_dir / "gh"
+    gh.write_text(f"#!/bin/sh\ntouch '{called}'\nexit 9\n", encoding="utf-8")
+    gh.chmod(0o755)
+    mail, redact, out = tmp_path / "m.json", tmp_path / "r.json", tmp_path / "o.json"
+    mail.write_text(json.dumps({**GOOD_MAIL, "text_plain": "it is broken"}), encoding="utf-8")
+    redact.write_text(json.dumps(GOOD_REDACT), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_PLUGIN_ROOT", "PYTHONPATH")}
+    env["PATH"] = f"{stub_dir}{os.pathsep}{env.get('PATH', '')}"
+    proc = _REAL_RUN([sys.executable, str(_TOOL), "feedback-draft", "--mail", str(mail),
+                      "--redact", str(redact), "--out", str(out)],
+                     cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(out.read_text(encoding="utf-8"))["kind"] == "problem"
+    assert not called.exists()
+
+
+# ───────────────────────────── OUT ─────────────────────────────
+
+def test_out_has_exactly_the_ten_keys(draft):
+    assert set(draft.run().data) == OUT_KEYS
+
+
+def test_out_stdout_is_a_summary_without_the_readers_text(draft):
+    d = draft.run(text="ZQXREADERWORD is in the text\nsecond ZQXOTHER line\nkeep: me\n> q",
+                  from_name="Ana Lima")
+    assert d.rc == 0, d.stderr
+    assert "ZQX" not in d.stdout and "ZQX" not in d.stderr
+    assert "problem" in d.stdout
+    assert "engram-agents/riemann-explained" in d.stdout
+
+
+# ───────────────────────────── feedback-seen ─────────────────────────────
+
+MARKER = "feedback-mail: 0123456789abcdef"
+REPO = "engram-agents/riemann-explained"
+
+
+def page(items, next_url=None):
+    head = "HTTP/2.0 200 OK\nContent-Type: application/json"
+    if next_url:
+        head += f'\nLink: <{next_url}>; rel="next", <https://api.github.com/x?page=9>; rel="last"'
+    return head + "\n\n" + json.dumps(items)
+
+
+class FakeGH:
+    def __init__(self, pages):
+        self.pages = pages  # url-or-path -> response text
+        self.calls = []
+
+    def __call__(self, argv):
+        self.calls.append(list(argv))
+        target = argv[3]
+        if target not in self.pages:
+            raise AssertionError(f"unexpected request {argv}")
+        result = self.pages[target]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def seen(fb, monkeypatch, capsys, pages, marker=MARKER):
+    fake = FakeGH(pages)
+    monkeypatch.setattr(fb, "_gh", fake)
+    rc = repo_watch.main(["feedback-seen", "--repo", REPO, "--marker", marker])
+    out = capsys.readouterr()
+    return rc, out.out, out.err, fake
+
+
+def issue(n, body):
+    return {"number": n, "title": f"issue {n}", "body": body}
+
+
+ISSUES = f"repos/{REPO}/issues"
+
+
+def test_s1_marker_on_the_first_line_is_seen(fb, monkeypatch, capsys):
+    rc, out, err, _ = seen(fb, monkeypatch, capsys, {ISSUES: page([
+        issue(3, "something else"), issue(7, f"{MARKER}\n{SENTENCE}\n\n```\nhi\n```"), issue(9, None)])})
+    assert rc == 0, err
+    assert out == "seen #7\n"
+
+
+def test_s1_a_crlf_body_still_has_the_marker_as_its_first_line(fb, monkeypatch, capsys):
+    rc, out, _, _ = seen(fb, monkeypatch, capsys, {ISSUES: page([issue(4, f"{MARKER}\r\nrest")])})
+    assert (rc, out) == (0, "seen #4\n")
+
+
+def test_s2_marker_only_inside_the_fence_is_not_seen(fb, monkeypatch, capsys):
+    body = f"feedback-mail: ffffffffffffffff\n{SENTENCE}\n\n```\n{MARKER}\n```"
+    rc, out, _, _ = seen(fb, monkeypatch, capsys, {ISSUES: page([issue(5, body),
+                                                                 issue(6, f"x {MARKER}")])})
+    assert (rc, out) == (0, "not seen\n")
+
+
+@pytest.mark.parametrize("response", ["error", "not-json", "not-a-list", "no-headers", "bad-item"])
+def test_s3_a_failed_read_is_exit_3_and_never_not_seen(fb, monkeypatch, capsys, response):
+    pages = {
+        "error": fb.IntegrityError("gh exited 1: boom"),
+        "not-json": page([]).replace("[]", "{nope"),
+        "not-a-list": page({"message": "x"}),
+        "no-headers": json.dumps([]),
+        "bad-item": page([{"number": "seven", "body": MARKER}]),
+    }
+    rc, out, err, _ = seen(fb, monkeypatch, capsys, {ISSUES: pages[response]})
+    assert rc == 3
+    assert "not seen" not in out and out == ""
+    assert err.startswith("ERROR:")
+
+
+def test_s3_a_failure_on_a_later_page_is_exit_3(fb, monkeypatch, capsys):
+    nxt = f"https://api.github.com/repositories/1/issues?state=all&page=2"
+    rc, out, _, _ = seen(fb, monkeypatch, capsys, {
+        ISSUES: page([issue(1, "a")], next_url=nxt), nxt: fb.IntegrityError("gh exited 1")})
+    assert rc == 3 and out == ""
+
+
+@pytest.mark.parametrize("marker", [
+    "feedback-mail: 0123456789ABCDEF", "feedback-mail: 0123456789abcde",
+    "feedback-mail: 0123456789abcdef0", "feedback-mail:0123456789abcdef",
+    "0123456789abcdef", f"{MARKER}\n", f" {MARKER}",
+])
+def test_s4_a_malformed_marker_is_exit_2(fb, monkeypatch, marker):
+    monkeypatch.setattr(fb, "_gh", FakeGH({}))
+    with pytest.raises(SystemExit) as exc:
+        repo_watch.main(["feedback-seen", "--repo", REPO, "--marker", marker])
+    assert exc.value.code == 2
+
+
+def test_s5_every_page_is_read(fb, monkeypatch, capsys):
+    nxt = "https://api.github.com/repositories/1/issues?state=all&page=2"
+    rc, out, _, fake = seen(fb, monkeypatch, capsys, {
+        ISSUES: page([issue(1, "a")], next_url=nxt), nxt: page([issue(12, MARKER)])})
+    assert (rc, out) == (0, "seen #12\n")
+    assert any(call[3] == nxt for call in fake.calls)
+    assert all(call[3] in (ISSUES, nxt) for call in fake.calls)
+
+
+def test_s6_every_gh_call_is_a_get(fb, monkeypatch, capsys):
+    calls = []
+
+    def recorder(argv, *a, **k):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout=page([issue(2, MARKER)]), stderr="")
+    monkeypatch.setattr(fb.subprocess, "run", recorder)
+    rc = repo_watch.main(["feedback-seen", "--repo", REPO, "--marker", MARKER])
+    assert rc == 0
+    assert capsys.readouterr().out == "seen #2\n"
+    assert calls and all(c[:4] == ["gh", "api", "-X", "GET"] for c in calls)
+
+
+# ───────────────────────────── R1 dispatch ─────────────────────────────
+
+def test_r1_help_names_the_new_subcommands(capsys):
+    assert repo_watch.main(["--help"]) == 0
+    out = capsys.readouterr().out
+    assert "repo_watch.py feedback-draft --mail" in out
+    assert "repo_watch.py feedback-seen --repo" in out
+
+
+def test_r1_unknown_subcommand_names_all_four(capsys):
+    assert repo_watch.main(["nonsense"]) == 2
+    err = capsys.readouterr().err
+    for name in ("outside", "triage", "feedback-draft", "feedback-seen"):
+        assert name in err
+
+
+def test_r1_feedback_is_a_private_sibling_without_a_command_line(fb):
+    path = Path(fb.__file__)
+    assert path == _FEEDBACK
+    assert "__main__" not in path.read_text(encoding="utf-8")
