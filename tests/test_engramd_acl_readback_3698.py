@@ -258,6 +258,51 @@ def test_noop_strip_over_an_entry_is_refused_by_name(tmp_base, standin, xname, e
     assert not bound, "socket was bound despite the refusal"
 
 
+# -- #4933 C6: an NFSv4 ACL on run/ refuses the start, end to end ----------------
+
+NFS4_ACL = "system.nfs4_acl"
+_NFS4_BLOB = b"\x00\x00\x00\x03" + b"\x00" * 60  # opaque to the owner; any bytes count
+
+
+def test_nfs4_acl_on_run_dir_refuses_start_and_binds_no_socket(tmp_base, standin):
+    """#4933 C6: the POSIX names answer ENODATA (the stand-in's default) and
+    system.nfs4_acl returns a blob. start() must refuse by name and leave no socket
+    file at the owner's socket path."""
+    home, run = _home_with_run(tmp_base)
+    _skip_if_socket_path_too_long(home)
+    standin.blobs[NFS4_ACL] = _NFS4_BLOB
+    owner = _owner(home)
+    try:
+        with pytest.raises(eo.OwnerAclNotStripped) as ei:
+            owner.start(install_signal_handlers=False)
+        bound = owner.socket_path.exists()
+    finally:
+        owner.stop()  # a pre-fix start() succeeds; never leave its threads running
+    msg = str(ei.value)
+    assert "NFSv4 ACL" in msg and NFS4_ACL in msg
+    assert str(run) in msg
+    assert not bound, "socket was bound despite the refusal"
+
+
+def test_main_exits_nonzero_with_message_on_nfs4_acl(tmp_base, monkeypatch, standin, capsys):
+    """#4933 C6, main() half: the refusal reaches stderr with the same exit status (1)
+    as the other OwnerAclNotStripped refusals (compare the T7 cell)."""
+    home, run = _home_with_run(tmp_base)
+    _skip_if_socket_path_too_long(home)
+    monkeypatch.setenv("ENGRAM_HOME", str(home))
+    standin.blobs[NFS4_ACL] = _NFS4_BLOB
+
+    def _no_serve(self):  # a pre-fix start() succeeds; never block forever
+        self.stop()
+        raise AssertionError("owner started despite the NFSv4 ACL")
+
+    monkeypatch.setattr(eo.EngramdOwner, "wait_forever", _no_serve)
+    assert eo.main() == 1
+    err = capsys.readouterr().err
+    assert err.startswith("[engramd] ")
+    assert "NFSv4 ACL" in err and NFS4_ACL in err and str(run) in err
+
+
 @_linux_only
 @pytest.mark.parametrize("xname,entries,needle", _LEFTOVER_CASES)
 def test_real_noop_strip_over_a_planted_entry_is_refused_by_name(tmp_base, monkeypatch, xname, entries, needle):
