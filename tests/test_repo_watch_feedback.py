@@ -66,6 +66,18 @@ REVIEW ROUND 3 FOLD (K1-K7; written before the code, red against 490a640b except
   K6  Stated limits, each pinned by a test_known_limit_ cell asserting today's behaviour.
   K7  The sweep: joins of consecutive runs in either order are removed; the other forms found are
       limits with cells.
+REVIEW ROUND 4 FOLD (B1-B5; written before the code, red against 1c86f121)
+  B1  One boundary for every bounded term (tokens, joins, local-part pieces, the address, and the
+      full name when it holds no unspaced-script character): the character on each side is not a
+      word continuation. Continuation = letters and digits, combining marks (Mn, Mc, Me) and _;
+      for a term holding no unspaced-script character, an unspaced-script character is not one.
+      Letter runs of the name include combining marks, so Indic names give tokens.
+  B2  Cells: a Latin name, handle or address directly next to Han or kana is removed; a
+      Devanagari or Tamil name word is removed; a short Latin full name (Li, Eve) does not match
+      inside other words.
+  B3  The local part's letter runs are joined as K3 joins the name's (ana_lima from ana.lima@).
+  B4  A [removed] directly followed by @ and a domain, or directly preceded by a local part and @,
+      is flagged as an email.
 
 No test touches the network: feedback-seen tests patch the module's ``_gh`` seam, and an autouse
 fixture makes subprocess.run, subprocess.Popen and socket.socket raise unless a test restores them.
@@ -765,20 +777,22 @@ def test_f1_a_two_character_chinese_name_is_removed_by_the_full_name_alone(draft
     assert "我叫[removed]按钮坏了" in d.body
 
 
-def test_f1_the_full_name_has_no_boundary_over_removal_accepted(draft):
+def test_f1_a_latin_full_name_is_bounded_and_takes_digits_like_a_latin_term(draft):
+    # Round 4 (B1): a full name with no unspaced-script character is a bounded term, and, like a
+    # Latin token, takes digits directly before or after it. Round 1 pinned it unbounded here.
     d = draft.run(text="ticket-Ana Lima7 is broken", from_name="Ana Lima",
                   from_address="reader7@mail.example")
     assert "Ana Lima" not in d.body
-    assert "ticket-[removed]7 is broken" in d.body
+    assert "ticket-[removed] is broken" in d.body
 
 
 def _f1_cells(d):
     for text in ("我叫王小明按钮坏了", "我叫王小明，按钮坏了"):
         test_f1_a_chinese_name_inside_unspaced_text_is_removed(d, text)
     test_f1_a_japanese_name_inside_unspaced_text_is_removed(d)
-    # K1's parts also remove a 3+-character unspaced name, so these two carry the harm direction.
+    # K1's parts also remove a 3+-character unspaced name, so this one carries the harm direction
+    # (a Latin full name is bounded since round 4, so it no longer belongs here).
     test_f1_a_two_character_chinese_name_is_removed_by_the_full_name_alone(d)
-    test_f1_the_full_name_has_no_boundary_over_removal_accepted(d)
 
 
 def test_f1_harm_direction_the_full_name_with_a_boundary_fails_the_cells(fb, draft, monkeypatch):
@@ -1028,6 +1042,74 @@ def test_k7_a_handle_joined_from_consecutive_runs_in_either_order_is_removed(dra
                   from_address="reader7@mail.example")
     _, inner = d.fenced()
     assert inner == ["my handle is [removed] on the forum"]
+
+
+# ───────────────────────────── B one word boundary ─────────────────────────────
+
+_B2_CJK = [
+    ("Lisa Wang", "reader7@mail.example", "我是Lisa，按钮坏了", "我是[removed]，按钮坏了"),
+    ("Kevin", "reader7@mail.example", "Kevinです", "[removed]です"),
+    ("Kevin Zhang", "reader7@mail.example", "Kevinです", "[removed]です"),
+    ("Lisa Wang", "reader7@mail.example", "我是lisawang88", "我是[removed]"),
+    ("Lisa Wang", "lisa.wang@x.com", "我的邮箱是lisa.wang@x.com谢谢", "我的邮箱是[removed]谢谢"),
+    ("", "lisa.wang@x.com", "我是Lisa", "我是[removed]"),
+]
+
+
+@pytest.mark.parametrize("name,address,text,expected", _B2_CJK,
+                         ids=["name-zh", "full-name-ja", "token-ja", "join-digits-zh", "address-zh", "local-piece-zh"])
+def test_b2_a_latin_term_next_to_han_or_kana_is_removed(draft, name, address, text, expected):
+    d = draft.run(text=text, from_name=name, from_address=address)
+    _, inner = d.fenced()
+    assert inner == [expected]
+    assert "@x.com" not in d.body
+
+
+_B2_MARKS = [
+    ("राहुल शर्मा", "धन्यवाद, राहुल", "धन्यवाद, [removed]"),
+    ("राहुल शर्मा", "शर्मा जी", "[removed] जी"),
+    ("ராஜேஷ் குமார்", "நன்றி, ராஜேஷ்", "நன்றி, [removed]"),  # ே and ் are vowel sign / virama
+]
+
+
+@pytest.mark.parametrize("name,text,expected", _B2_MARKS,
+                         ids=["devanagari-given", "devanagari-surname", "tamil-given"])
+def test_b2_a_name_word_with_vowel_signs_is_removed(draft, name, text, expected):
+    d = draft.run(text=text, from_name=name, from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert inner == [expected]
+
+
+@pytest.mark.parametrize("name,text", [("Li", "I like the link list"),
+                                       ("Eve", "However, every event")])
+def test_b2_a_short_latin_full_name_does_not_match_inside_words(draft, name, text):
+    d = draft.run(text=text, from_name=name, from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert inner == [text]
+
+
+def test_b2_a_short_latin_full_name_is_removed_as_a_word(draft):
+    d = draft.run(text="Eve wrote", from_name="Eve", from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert inner == ["[removed] wrote"]
+
+
+@pytest.mark.parametrize("handle", ["ana_lima", "analima"])
+def test_b3_the_local_parts_letter_runs_are_joined(draft, handle):
+    d = draft.run(text=f"my handle is {handle}", from_name="", from_address="ana.lima@x.org")
+    _, inner = d.fenced()
+    assert inner == ["my handle is [removed]"]
+
+
+@pytest.mark.parametrize("name,text,expected", [
+    ("Ana Lima", "write to ana.lima@gmail.com", "write to [removed]@gmail.com"),
+    ("Lima", "ask ana@lima.org", "ask ana@[removed].org"),
+], ids=["removed-then-at-domain", "local-at-then-removed"])
+def test_b4_a_partly_removed_address_is_still_flagged_as_an_email(draft, name, text, expected):
+    d = draft.run(text=text, from_name=name, from_address="reader7@mail.example")
+    _, inner = d.fenced()
+    assert inner == [expected]
+    assert d.data["flags"] == [{"line": 1, "kind": "email"}]
 
 
 # Known limits (K6, K7): each cell asserts today's behaviour, so a change to it is seen.
