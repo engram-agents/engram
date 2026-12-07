@@ -42,6 +42,19 @@ FEEDBACK-SEEN
 DISPATCH
   R1  --help and the unknown-subcommand message name both new subcommands; the module is a
       private sibling loaded like the triage module.
+REVIEW ROUND 1 FOLD (F1-F6; written before the code, red against 5d14b0b8 except F5)
+  F1  The full from_name is matched as a plain substring, case-insensitive, with no word boundary.
+      A 3+-letter name token holding Han, Hiragana, Katakana or Hangul is also matched with no
+      boundary. Harm direction: with the full name given back its boundary, the cells fail.
+  F2  The reader text (after CRLF -> LF) and every redaction term are normalised to NFC.
+  F3  Hidden also covers Cs, Zl, Zp, the variation selectors U+FE00-FE0F and U+E0100-E01EF, and
+      the Hangul fillers U+115F, U+1160, U+3164, U+FFA0; category Mn as a whole stays readable.
+  F4  The 3+-letter name tokens joined with nothing, _, . or - are removed, and so is each 3+-char
+      part of the address's local part split on ._-+, even with an empty from_name.
+  F5  feedback-seen refusals: an unreadable Link header, a next link off the GitHub API, and the
+      second read pass each have a cell (green before the fold: they pin existing behaviour).
+  F6  ERROR: messages are one cleaned line (a local copy of repo_watch.clean); JSON nested deeply
+      enough to raise RecursionError is exit 3 with --out unchanged.
 
 No test touches the network: feedback-seen tests patch the module's ``_gh`` seam, and an autouse
 fixture makes subprocess.run, subprocess.Popen and socket.socket raise unless a test restores them.
@@ -58,6 +71,7 @@ import socket
 import stat
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -713,3 +727,240 @@ def test_r1_feedback_is_a_private_sibling_without_a_command_line(fb):
     path = Path(fb.__file__)
     assert path == _FEEDBACK
     assert "__main__" not in path.read_text(encoding="utf-8")
+
+
+# ───────────────────────────── F1 names written without separators ─────────────────────────────
+
+@pytest.mark.parametrize("text", ["我叫王小明按钮坏了", "我叫王小明，按钮坏了"], ids=["no-punctuation", "comma"])
+def test_f1_a_chinese_name_inside_unspaced_text_is_removed(draft, text):
+    d = draft.run(text=text, from_name="王小明", from_address="wxm@mail.example")
+    assert "王小明" not in d.body
+    assert "[removed]" in d.body
+    assert "按钮坏了" in d.body
+
+
+def test_f1_a_japanese_name_inside_unspaced_text_is_removed(draft):
+    d = draft.run(text="山田太郎です。ボタンが壊れています", from_name="山田太郎",
+                  from_address="taro@mail.example")
+    assert "山田太郎" not in d.body
+    assert "[removed]" in d.body
+    assert "ボタンが壊れています" in d.body
+
+
+def test_f1_a_two_character_chinese_name_is_removed_by_the_full_name_alone(draft):
+    # 2 characters: not a name token, so only the full-name term can remove it.
+    d = draft.run(text="我叫王明按钮坏了", from_name="王明", from_address="wm@mail.example")
+    assert "王明" not in d.body
+    assert "我叫[removed]按钮坏了" in d.body
+
+
+def test_f1_the_full_name_has_no_boundary_over_removal_accepted(draft):
+    d = draft.run(text="ticket-Ana Lima7 is broken", from_name="Ana Lima",
+                  from_address="reader7@mail.example")
+    assert "Ana Lima" not in d.body
+    assert "ticket-[removed]7 is broken" in d.body
+
+
+def _f1_cells(d):
+    for text in ("我叫王小明按钮坏了", "我叫王小明，按钮坏了"):
+        test_f1_a_chinese_name_inside_unspaced_text_is_removed(d, text)
+    test_f1_a_japanese_name_inside_unspaced_text_is_removed(d)
+
+
+def test_f1_harm_direction_the_full_name_with_a_boundary_fails_the_cells(fb, draft, monkeypatch):
+    monkeypatch.setattr(fb, "_name_pattern", fb._term_pattern)
+    with pytest.raises(AssertionError):
+        _f1_cells(draft)
+
+
+# ───────────────────────────── F2 Unicode normalisation ─────────────────────────────
+
+def _nfd(s):
+    return unicodedata.normalize("NFD", s)
+
+
+def _nfc(s):
+    return unicodedata.normalize("NFC", s)
+
+
+def test_f2_an_nfc_name_is_removed_from_an_nfd_body(draft):
+    d = draft.run(text=f"Hola, soy {_nfd('José')}.\nFirma: {_nfd('Núñez')}", from_name="José Núñez",
+                  from_address="reader7@mail.example")
+    for word in ("José", "Núñez"):
+        assert _nfc(word) not in d.body and _nfd(word) not in d.body
+    assert d.body.count("[removed]") == 2
+
+
+def test_f2_an_nfd_name_is_removed_from_an_nfc_body(draft):
+    d = draft.run(text="Hola, soy José.\nFirma: Núñez", from_name=_nfd("José Núñez"),
+                  from_address="reader7@mail.example")
+    for word in ("José", "Núñez"):
+        assert _nfc(word) not in d.body and _nfd(word) not in d.body
+    assert d.body.count("[removed]") == 2
+
+
+def test_f2_an_nfd_body_with_no_name_stays_readable_and_comes_out_nfc(draft):
+    text = _nfc("La página está vacía")
+    d = draft.run(text=_nfd(text))
+    _, inner = d.fenced()
+    assert inner == [text]
+    assert d.body == _nfc(d.body)
+    assert "\\u{" not in d.body
+    assert d.data["flags"] == []
+
+
+# ───────────────────────────── F3 hidden characters, widened ─────────────────────────────
+
+_F3_HIDDEN = [0x2028, 0x2029, 0xFE00, 0xFE0F, 0xE0100, 0xE0101, 0xE01EF, 0x115F, 0x1160, 0x3164, 0xFFA0]
+
+
+@pytest.mark.parametrize("cp", _F3_HIDDEN, ids=[f"U+{cp:04X}" for cp in _F3_HIDDEN])
+def test_f3_each_widened_hidden_character_is_escaped_and_flagged(draft, cp):
+    d = draft.run(text=f"plain\nbe{chr(cp)}fore")
+    assert chr(cp) not in d.body
+    assert f"be\\u{{{cp:04X}}}fore" in d.body
+    assert {"line": 2, "kind": "hidden"} in d.data["flags"]
+
+
+def test_f3_a_lone_surrogate_from_the_json_escape_is_escaped_and_flagged(draft):
+    d = draft.run(mail='{"subject": "%s", "message_id": "%s", "text_plain": "a\\ud800b"}' % (SUBJECT, MID))
+    assert "\ud800" not in d.body
+    assert "a\\u{D800}b" in d.body
+    assert {"line": 1, "kind": "hidden"} in d.data["flags"]
+
+
+def test_f3_ordinary_combining_marks_stay_readable(draft):
+    text = "नमस्ते, the button is broken"  # U+094D VIRAMA is category Mn and has no composed form
+    d = draft.run(text=text)
+    _, inner = d.fenced()
+    assert inner == [text]
+    assert d.data["flags"] == []
+
+
+# ───────────────────────────── F4 joined handles ─────────────────────────────
+
+@pytest.mark.parametrize("handle", ["ana_lima", "analima", "AnaLima", "ana-lima", "Ana.Lima"])
+def test_f4_joined_name_handles_are_removed_over_removal_accepted(draft, handle):
+    d = draft.run(text=f"my handle is {handle} on the forum", from_name="Ana Lima",
+                  from_address="reader7@mail.example")
+    assert "ana" not in d.body.lower() and "lima" not in d.body.lower()
+    assert "my handle is [removed] on the forum" in d.body
+
+
+@pytest.mark.parametrize("address,word", [("ana.lima@x.org", "lima"), ("ana.lima@x.org", "ana"),
+                                          ("li_wei-chen+news@x.org", "chen"),
+                                          ("li_wei-chen+news@x.org", "news")])
+def test_f4_local_part_pieces_are_removed_with_no_name_over_removal_accepted(draft, address, word):
+    d = draft.run(text=f"the {word} picture is missing", from_name="", from_address=address)
+    assert word not in d.body.lower()
+    assert "the [removed] picture is missing" in d.body
+
+
+def test_f4_local_part_pieces_shorter_than_three_are_kept(draft):
+    d = draft.run(text="li said wei is fine", from_name="", from_address="li_wei-chen@x.org")
+    assert "li said wei is fine" in d.body
+
+
+# ───────────────────────────── F5 feedback-seen refusals ─────────────────────────────
+
+def raw_page(link, items):
+    return f"HTTP/2.0 200 OK\nContent-Type: application/json\nLink: {link}\n\n" + json.dumps(items)
+
+
+class SeqGH(FakeGH):
+    """Each target answers its listed responses in order (one read pass after another)."""
+
+    def __call__(self, argv):
+        self.calls.append(list(argv))
+        queue = self.pages.get(argv[3])
+        if not queue:
+            raise AssertionError(f"unexpected request {argv}")
+        return queue.pop(0)
+
+
+@pytest.mark.parametrize("link", ["garbage", 'https://api.github.com/x; rel="next"'],
+                         ids=["garbage", "no-angle-brackets"])
+def test_f5_a_an_unreadable_link_header_is_exit_3_not_the_last_page(fb, monkeypatch, capsys, link):
+    rc, out, err, _ = seen(fb, monkeypatch, capsys, {ISSUES: raw_page(link, [issue(1, "a")])})
+    assert rc == 3
+    assert "not seen" not in out and out == ""
+    assert err.startswith("ERROR:")
+
+
+@pytest.mark.parametrize("url", ["https://evil.example/repos/x/issues?page=2",
+                                 "https://api.github.com.evil.example/repos/x/issues?page=2",
+                                 "http://api.github.com/repos/x/issues?page=2"],
+                         ids=["other-host", "lookalike-host", "plain-http"])
+def test_f5_b_a_next_link_off_the_github_api_is_exit_3_and_never_fetched(fb, monkeypatch, capsys, url):
+    rc, out, err, fake = seen(fb, monkeypatch, capsys, {
+        ISSUES: page([issue(1, "a")], next_url=url), url: page([issue(12, MARKER)])})
+    assert rc == 3
+    assert "not seen" not in out and out == ""
+    assert err.startswith("ERROR:")
+    assert all(call[3] != url for call in fake.calls)
+
+
+def test_f5_c_the_second_pass_finds_an_item_a_deletion_hid_from_the_first(fb, monkeypatch, capsys):
+    # Pass 1: #12 sat at the top of page 2, and a deletion on page 1 moved it up after page 1 was read.
+    nxt = "https://api.github.com/repositories/1/issues?state=all&page=2"
+    fake = SeqGH({
+        ISSUES: [page([issue(1, "a")], next_url=nxt), page([issue(12, MARKER)], next_url=nxt)],
+        nxt: [page([issue(2, "b")]), page([issue(2, "b")])],
+    })
+    monkeypatch.setattr(fb, "_gh", fake)
+    rc = repo_watch.main(["feedback-seen", "--repo", REPO, "--marker", MARKER])
+    out = capsys.readouterr().out
+    assert (rc, out) == (0, "seen #12\n")
+    assert [call[3] for call in fake.calls] == [ISSUES, nxt, ISSUES, nxt]
+
+
+# ───────────────────────────── F6 nits ─────────────────────────────
+
+_F6_SAMPLES = ["plain", "a\nb", "tab\there", "\x1b[31mred\x1b[0m", "rtl‮flip", "x y z",
+               "  spaced   out  ", "zero​width", "a\ud800b", "nbsp and　ideographic"]
+
+
+def test_f6_the_local_clean_equals_repo_watch_clean(fb):
+    for sample in _F6_SAMPLES:
+        assert fb._clean(sample) == repo_watch.clean(sample), repr(sample)
+
+
+def test_f6_a_feedback_seen_error_is_one_cleaned_line(fb, monkeypatch, capsys):
+    def failing(argv, *a, **k):
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="\x1b[31mboom\nsecond‮line")
+    monkeypatch.setattr(fb.subprocess, "run", failing)
+    rc = repo_watch.main(["feedback-seen", "--repo", REPO, "--marker", MARKER])
+    out = capsys.readouterr()
+    assert rc == 3 and out.out == ""
+    assert out.err.startswith("ERROR:") and out.err.endswith("\n")
+    assert out.err.count("\n") == 1
+    assert "\x1b" not in out.err and "‮" not in out.err
+    assert "boom second" in out.err
+
+
+def test_f6_a_feedback_draft_error_is_one_cleaned_line(tmp_path, capsys):
+    redact = tmp_path / "r.json"
+    redact.write_text(json.dumps(GOOD_REDACT), encoding="utf-8")
+    absent = tmp_path / "ab\x1b[2Jsent\n.json"
+    rc = repo_watch.main(["feedback-draft", "--mail", str(absent), "--redact", str(redact),
+                          "--out", str(tmp_path / "o.json")])
+    err = capsys.readouterr().err
+    assert rc == 3
+    assert err.startswith("ERROR:") and err.count("\n") == 1
+    assert "\x1b" not in err
+
+
+_DEEP = "[" * 100000 + "]" * 100000
+
+
+@pytest.mark.parametrize("which", ["mail", "redact"])
+def test_f6_deeply_nested_json_is_exit_3_and_out_unchanged(draft, which):
+    draft.out.write_text("EARLIER DRAFT\n", encoding="utf-8")
+    refused(draft.run(**{which: _DEEP}))
+    assert draft.out.read_text(encoding="utf-8") == "EARLIER DRAFT\n"
+
+
+def test_f6_a_deeply_nested_api_response_is_exit_3(fb, monkeypatch, capsys):
+    rc, out, err, _ = seen(fb, monkeypatch, capsys, {ISSUES: page([]).replace("[]", _DEEP)})
+    assert rc == 3 and out == ""
+    assert err.startswith("ERROR:")
