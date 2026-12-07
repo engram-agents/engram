@@ -631,6 +631,11 @@ def _open_tool_timing_ro():
         conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
         conn.row_factory = sqlite3.Row
         version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version == _TOOL_TIMING_USER_VERSION:
+            # A version-1 file the writer could not have produced (truncated, hand-made) may lack the
+            # table or its columns: probe the columns the queries below read, so that case is
+            # `unreadable` here and never an exception out of the diagnose call (review round 1).
+            conn.execute("SELECT timestamp, tool_name, duration_ms, status FROM tool_timing LIMIT 0")
     except sqlite3.Error as exc:
         if conn is not None:
             conn.close()

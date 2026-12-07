@@ -398,6 +398,26 @@ def test_c6_unknown_user_version_reads_no_rows_and_names_the_reason(work, uv):
     assert "read_tool_contention" not in r
 
 
+@pytest.mark.parametrize("shape", ["no_table", "missing_columns"])
+def test_c12_version_one_file_without_the_table_reads_zero_and_never_raises(work, shape):
+    """A user_version-1 file the writer could not have produced (truncated, hand-made) must read
+    as `unreadable` with zero calls, not raise out of the whole diagnose call (review round 1)."""
+    stats, _core, home = _fresh_stats(work)
+    path = home / "tool_timing.db"
+    conn = sqlite3.connect(str(path))
+    if shape == "missing_columns":
+        conn.execute("CREATE TABLE tool_timing (id INTEGER PRIMARY KEY, tool_name TEXT)")
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
+    r = json.loads(stats._diagnose_impl())  # no exception
+    tt = r["tool_timing"]
+    assert tt["total_calls"] == 0 and tt["error_calls"] == 0 and tt["per_tool"] == {}, tt
+    assert tt.get("file") == "unreadable", tt
+    assert "tool_timing" in tt.get("reason", ""), tt
+    assert "read_tool_contention" not in r
+
+
 def test_c11_reader_opens_the_file_read_only(work, monkeypatch):
     stats, _core, home = _fresh_stats(work)
     _make_timing_db(home / "tool_timing.db", _fixture_rows())
