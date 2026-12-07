@@ -671,7 +671,18 @@ def seat(tmp_path):
     return Seat(tmp_path)
 
 
-FLAG_ON = {"user_identity_reads_via_owner": True}
+def _default_on_written_false() -> dict:
+    """#2652: every key on DEFAULT_ON, written false (read from the shipped module, no second copy)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("engramd_owner_flags_flag_on_2652", FLAGS_PY)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return {k: False for k in mod.DEFAULT_ON}
+
+
+# One flag on, and ONLY that one: a listed key is ON when not written (#2652), so each is written false here.
+# The cells that import this name mean "the user_identity flag is the only one on", as before the default list.
+FLAG_ON = {**_default_on_written_false(), "user_identity_reads_via_owner": True}
 
 
 # ---- F1: all flags off -> nothing at all ----------------------------------------

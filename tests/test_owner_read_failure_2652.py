@@ -8,11 +8,25 @@ and, like every refusal here, names the opt-out for the reader's own key.
 import sys
 from pathlib import Path
 
-sys.path.append(str(Path(__file__).resolve().parents[1] / "src" / "engram"))
-sys.path.append(str(Path(__file__).resolve().parents[1] / "src" / "engram" / "tools"))
+import importlib.util
+
+SRC = Path(__file__).resolve().parents[1] / "src" / "engram"
+sys.path.append(str(SRC))
 
 import engramd_client as client  # noqa: E402
-from tools import _owner_read as orr  # noqa: E402
+
+
+def _load_owner_read():
+    """This checkout's _owner_read.py by path, as a private copy: the name `tools` is shared by two packages
+    in this suite (#2565), so an import by package name can return another tree's copy."""
+    spec = importlib.util.spec_from_file_location("_owner_read_under_test_2652", SRC / "tools" / "_owner_read.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # a dataclass resolves its own module by name
+    spec.loader.exec_module(mod)
+    return mod
+
+
+orr = _load_owner_read()
 
 
 class _Err(Exception):
