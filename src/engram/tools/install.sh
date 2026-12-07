@@ -366,6 +366,37 @@ walk(data)
 sys.exit(0 if found and all(v is True for v in found) else 1)
 PY
 
+# The deep-home preflight (#2652): a home whose owner socket path would not fit an AF_UNIX address, while an
+# owner flag resolves ON for it, is refused in step 1, before anything is written. Both rules come from their
+# single sources in this checkout (engramd_owner_flags.owner_flags_on over the home's config.json, DEFAULT_ON
+# included; engramd_client.socket_path_too_long_reason over socket_path_for_home); the shell holds neither.
+# Output: exit 0 = pass (nothing printed); exit 4 = refuse (line 1 the ON keys, comma-joined; line 2 the
+# length text); exit 3 = a module is missing from this checkout. Stdlib only: runs before the venv exists.
+read -r -d '' PY_DEEP_HOME <<'PY' || true
+import os, sys
+from pathlib import Path
+home, src = sys.argv[1], sys.argv[2]
+sys.dont_write_bytecode = True
+sys.path.insert(0, src)
+try:
+    import engramd_client as ec
+    import engramd_owner_flags as of
+except ImportError as exc:
+    print("could not import %s" % exc)
+    sys.exit(3)
+flags = of.owner_flags_on(os.path.join(home, "config.json"))
+if not flags:
+    sys.exit(0)
+sock = ec.socket_path_for_home(Path(home))
+if ec.socket_path_too_long_reason(sock) is None:
+    sys.exit(0)
+# The same function's text in its `relative` form: it states the byte length, the limit and the longest
+# ENGRAM_HOME allowed (the default form omits that last number). The layout name comes from the client too.
+print(",".join(flags))
+print(ec.socket_path_too_long_reason(sock, relative="%s/%s" % (ec.SOCKET_DIR_NAME, ec.DEFAULT_SOCKET_NAME)))
+sys.exit(4)
+PY
+
 # ── Step 1: preflight ────────────────────────────────────────────────────────────────────────
 begin_step 1 "preflight"
 
@@ -400,6 +431,23 @@ fi
   || fail "requirements/requirements.txt missing under $REPO_ROOT" "run this script from a complete engram checkout"
 [ -f "$REPO_ROOT/src/engram/engram_file_guard.py" ] \
   || fail "src/engram/engram_file_guard.py missing under $REPO_ROOT (it makes the backup before any config change)" "run this script from a complete engram checkout"
+
+# #2652: the deep-home preflight. Before the deploy-tag guard and before anything below writes (the first
+# write is the mkdir of CLAUDE_HOME). The ruling: step 6 keeps its refusal; the root is found here.
+_rc=0
+# stdout only: the exit-4 parse reads line 1 (the keys) and line 2 (the text) of the helper's OWN output, so a
+# warning Python writes to stderr (a DeprecationWarning from an import) must not land there. stderr goes to the
+# terminal; the helper prints its own import failure on stdout.
+_deep_out="$(python3 -c "$PY_DEEP_HOME" "$ENGRAM_HOME" "$REPO_ROOT/src/engram")" || _rc=$?
+case "$_rc" in
+  0) ;;
+  3) fail "the deep-home check could not run: $_deep_out" "run this script from a complete engram checkout" ;;
+  4)
+    _deep_flags="$(printf '%s\n' "$_deep_out" | sed -n '1p')"
+    _deep_text="$(printf '%s\n' "$_deep_out" | sed -n '2p')"
+    fail "$_deep_text The owner flags that resolve ON for this home: $_deep_flags." "either shorten ENGRAM_HOME to fit, or write each of those keys false under \"engramd\" in $CONFIG_PATH (a flag written false opts this home out) and re-run" ;;
+  *) fail "the deep-home check failed unexpectedly (exit $_rc): $_deep_out" "read the message above; fix it and re-run" ;;
+esac
 
 # L1: refuse here what install-local-marketplace.sh's step-5 guard would refuse, before the venv
 # and pip are spent. Same rule, same code: src/build/engine/deploy_tag.py deployable_tag_at

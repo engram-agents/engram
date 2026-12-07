@@ -143,7 +143,7 @@ def test_step_1_decision_agrees_with_the_step_5_rule_on_every_fixture(tmp_path):
 # ── L2 ──────────────────────────────────────────────────────────────────────────────────────
 def test_venv_is_created_under_home_even_when_engram_home_differs(tmp_path):
     sb2 = Sandbox(tmp_path, with_venv=False)
-    other = tmp_path / "elsewhere" / "engram-data"
+    other = sb2.home.parent / "elsewhere" / "engram-data"  # short: the subject is the venv location, not the socket limit
     _write(sb2.safebin / "python3", """#!/bin/sh
 if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then
   echo "venv-created $3" >> "$CALLS_LOG"

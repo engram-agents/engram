@@ -356,7 +356,13 @@ def test_cell8_report_carries_the_c4_fields(script, tmp_path, live, tree, capsys
     assert rep["seat"] == platform.node() or rep["seat"]
     assert rep["sqlite_version"] == sqlite3.sqlite_version
     assert rep["deployed_tag"] == "deploy/2026-01-01-v9.9.9"
-    assert rep["flags_on"] == ["fake_good_reads_via_owner"], "ON flags only, from the LIVE seat config"
+    # #2652: a key on DEFAULT_ON that the live config does not write is ON too, so the report names it.
+    flags_py = Path(__file__).resolve().parent.parent / "src" / "engram" / "engramd_owner_flags.py"
+    fspec = importlib.util.spec_from_file_location("_cell8_owner_flags", flags_py)
+    fmod = importlib.util.module_from_spec(fspec)
+    fspec.loader.exec_module(fmod)
+    assert rep["flags_on"] == sorted(["fake_good_reads_via_owner", *fmod.DEFAULT_ON]), \
+        "ON flags only, from the LIVE seat config (written true, plus unwritten keys on DEFAULT_ON)"
     (t,) = rep["tools"]
     for key in ("verdict", "basis", "on_opens", "off_opens", "reason"):
         assert key in t

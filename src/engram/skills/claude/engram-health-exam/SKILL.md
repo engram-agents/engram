@@ -230,8 +230,9 @@ grep -n "user_version <\|PRAGMA user_version =" \
     "${ENGRAM_HOME:-$HOME/.engram}"/marketplace/plugins/engram/engram_core.py | head -5
 ```
 
-With `engramd.store_read_reads_via_owner` OFF (the default) the tool opens the store read-only; with it ON and a
-live owner it asks the owner for the same number through the typed `user_version` method.
+`engramd.store_read_reads_via_owner` is ON by default: with a live owner the tool asks the owner for the same number
+through the typed `user_version` method. With the flag written `false` in `config.json` (the opt-out) it opens the
+store read-only instead.
 
 **`exit 3` is not a pass; report it.** It means the owner refused, or its answer could not be used, and the owner's
 answer is printed on stderr (an owner that predates the method says to restart the owner). The tool never falls back

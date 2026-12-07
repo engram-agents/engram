@@ -27,13 +27,21 @@ over an AF_UNIX stream socket) for exactly four methods:
 
 It is a stand-in for the transport and the registry gate, NOT a re-implementation of the
 owner (no authorizer, no deadline, no size cap). Live-owner cells stay the Linux seat's.
+
+`SnapshotOwner` (at the bottom) adds a `snapshot` op with per-test behaviours; it was lifted here from
+test_backup_owner_snapshot_3872.py and test_fix_git_backup_owner_snapshot_2652.py (engram-alpha#5063, B-2)
+so the checkpoint cells share ONE definition. `Spy` and `live_connects` were lifted with it.
 """
 from __future__ import annotations
 
+import builtins
 import json
+import os
 import re
 import socket
 import sqlite3
+import stat
+import tempfile
 import threading
 from pathlib import Path
 
@@ -313,3 +321,184 @@ class FakeOwner:
         except sqlite3.Error as exc:
             return _read_failed(exc)
         return {"status": "ok", "result": rows}
+
+
+# ---- the `snapshot` op (lifted from the #3872 and #2652 tests, engram-alpha#5063) ------------------------
+
+class SnapshotOwner(FakeOwner):
+    """FakeOwner + a `snapshot` op. `behavior` picks the answer:
+
+    ok            a consistent copy at dest_path, answered {"dest_path": dest}
+    drop_edges    like ok, but the copy lost every `edges` row (a faulty NEW side)
+    corrupt       dest_path holds bytes that are not a database, answered ok
+    truncated     a real copy cut to its first 600 bytes, answered ok
+    empty_store   a real, healthy copy with every node deleted, answered ok
+    indeterminate the copy written, then Rejected(deadline_exceeded, commit="indeterminate")
+    garbage       an unrecognised status -> the client's Unavailable("protocol")
+    drop          the connection closed with no answer (the client reads it as Unavailable(protocol))
+    hang          the connection held open and silent (the client reads it as Unavailable(timeout) once its
+                  own snapshot timeout passes: 35 s by default)
+    other_dest    the copy written at dest_path, but the answer names a DIFFERENT path
+    non_dict      the copy written, the answer's result is a string
+    no_file       a well-formed answer, but nothing was written
+    rejected      Rejected(some_reason)
+
+    Records, per answered snapshot request: `snapshot_requests` (dest_path), `dest_dir_modes` (the mode of
+    dest's directory), `written_sha256` (the hex digest of the file this fake wrote, None when it wrote
+    none). `on_answer`, when set, is called with the dest path just BEFORE a success reply is sent (a test's
+    ordering probe).
+    """
+
+    def __init__(self, home, behavior="ok"):
+        super().__init__(home)
+        self.behavior = behavior
+        self.snapshot_requests = []
+        self.dest_dir_modes = []
+        self.written_sha256 = []
+        self.on_answer = None
+
+    def _copy(self, dest: str, *, drop_edges=False) -> None:
+        src = sqlite3.connect((self.home / "knowledge.db").resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            dst = sqlite3.connect(dest)
+            try:
+                src.backup(dst)
+                if drop_edges:
+                    dst.execute("DELETE FROM edges")
+                    dst.commit()
+            finally:
+                dst.close()
+        finally:
+            src.close()
+
+    def _handle(self, conn):
+        # `drop` and `hang` need the transport, which FakeOwner._handle owns: peek at the request first.
+        if self.behavior in ("drop", "hang"):
+            try:
+                conn.settimeout(2)
+                data = b""
+                while b"\n" not in data:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        return
+                    data += chunk
+                request = json.loads(data.decode("utf-8").strip())
+                self.requests.append(request)
+                if request.get("method") == "snapshot":
+                    self.snapshot_requests.append(request["params"]["dest_path"])
+                    if self.behavior == "hang":
+                        self._stop.wait(timeout=45)
+                    return
+                conn.sendall((json.dumps(self._answer(request)) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+            finally:
+                conn.close()
+            return
+        super()._handle(conn)
+
+    def _record_written(self, dest: str) -> None:
+        import hashlib
+        try:
+            self.written_sha256.append(hashlib.sha256(Path(dest).read_bytes()).hexdigest())
+        except OSError:
+            self.written_sha256.append(None)
+
+    def _answer(self, request):
+        if request.get("method") != "snapshot":
+            return super()._answer(request)
+        dest = request["params"]["dest_path"]
+        self.snapshot_requests.append(dest)
+        self.dest_dir_modes.append(stat.S_IMODE(os.stat(os.path.dirname(dest)).st_mode))
+        b = self.behavior
+        if b == "garbage":
+            return {"status": "bogus"}
+        if b == "rejected":
+            return {"status": "rejected", "reason": "snapshot_failed", "detail": "d", "remedy": "r"}
+        if b == "no_file":
+            return {"status": "ok", "result": {"dest_path": dest}}
+        if b == "corrupt":
+            Path(dest).write_bytes(b"this is not a sqlite database\n" * 40)
+        elif b == "truncated":
+            self._copy(dest)
+            with open(dest, "r+b") as fh:
+                fh.truncate(600)
+        elif b == "empty_store":
+            self._copy(dest)
+            c = sqlite3.connect(dest)
+            c.execute("PRAGMA foreign_keys=OFF")
+            c.execute("DELETE FROM edges")
+            c.execute("DELETE FROM edit_history")
+            c.execute("DELETE FROM nodes")
+            c.commit()
+            c.close()
+        else:
+            self._copy(dest, drop_edges=(b == "drop_edges"))
+            if b == "indeterminate":
+                self._record_written(dest)
+                return {"status": "rejected", "reason": "deadline_exceeded", "detail": "d", "remedy": "r",
+                        "commit": "indeterminate"}
+        self._record_written(dest)
+        if self.on_answer is not None:
+            self.on_answer(dest)
+        if b == "other_dest":
+            return {"status": "ok", "result": {"dest_path": dest + ".elsewhere"}}
+        if b == "non_dict":
+            return {"status": "ok", "result": "done"}
+        return {"status": "ok", "result": {"dest_path": dest}}
+
+
+class Spy:
+    """Record, on THIS thread only (the in-process fake owner serves from other threads), every sqlite3
+    connect and every builtins.open, plus every tempfile.mkdtemp result."""
+
+    def __init__(self):
+        self.connects, self.opens, self.mkdtemps = [], [], []
+        self._thread = threading.get_ident()
+
+    def install(self, monkeypatch):
+        real_connect, real_dbapi, real_open, real_mkdtemp = (
+            sqlite3.connect, sqlite3.dbapi2.connect, builtins.open, tempfile.mkdtemp)
+
+        def conn_guard(real):
+            def f(*a, **k):
+                if threading.get_ident() == self._thread:
+                    self.connects.append(str(a[0]) if a else "")
+                return real(*a, **k)
+            return f
+
+        def open_guard(*a, **k):
+            if threading.get_ident() == self._thread:
+                self.opens.append(str(a[0]) if a else "")
+            return real_open(*a, **k)
+
+        def mkdtemp_guard(*a, **k):
+            path = real_mkdtemp(*a, **k)
+            if threading.get_ident() == self._thread:
+                self.mkdtemps.append((path, k.get("dir"), k.get("prefix")))
+            return path
+
+        monkeypatch.setattr(sqlite3, "connect", conn_guard(real_connect))
+        monkeypatch.setattr(sqlite3.dbapi2, "connect", conn_guard(real_dbapi))
+        monkeypatch.setattr(builtins, "open", open_guard)
+        monkeypatch.setattr(tempfile, "mkdtemp", mkdtemp_guard)
+        return self
+
+    def connects_to(self, live: Path) -> list:
+        needles = {str(live), str(live.resolve()), live.resolve().as_uri()}
+        return [c for c in self.connects if any(n in c for n in needles)]
+
+
+def live_connects(spy: "Spy", live: Path) -> list:
+    """Every connect on the spy's thread whose target resolves (realpath, plain path / Path / `file:` URI,
+    query string dropped) to the live store. Stricter than Spy.connects_to: no substring matching."""
+    import urllib.parse
+    want = os.path.realpath(str(live))
+    hits = []
+    for c in spy.connects:
+        target = c
+        if target.startswith("file:"):
+            target = urllib.parse.unquote(urllib.parse.urlparse(target).path)
+        if target and os.path.realpath(target) == want:
+            hits.append(c)
+    return hits
