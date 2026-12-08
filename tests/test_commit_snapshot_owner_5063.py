@@ -132,6 +132,13 @@ class Env:
         import engram_snapshot_worker as sw
         self.sw = sw
         self.conn = server._get_db()
+        # How this store gets the schema version the owner requires (#3753): server._get_db() runs
+        # engram_core._run_db_one_time_setup, the real migration ladder, so the store lands at the latest
+        # version and needs no stamp. Asserted, so a change that stopped doing so fails here and not at
+        # owner start.
+        # (The token _run_db_one_time_setup above is also what tests/test_owner_test_stamp_discipline_3753.py
+        # test_5 reads as this module's evidence; keep the sentence if you reword the comment.)
+        assert self.conn.execute("PRAGMA user_version").fetchone()[0] == self.core.LATEST_SCHEMA_VERSION
         for i in range(N_BASE):
             self.conn.execute(
                 "INSERT OR IGNORE INTO nodes (id, type, claim, created_at) VALUES (?, 'observation', ?, ?)",
