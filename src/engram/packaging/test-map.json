@@ -1392,7 +1392,7 @@
         "tests/test_retired_multi_agent_axis_4255.py",
         "tests/test_toolcall_repair_tombstone_3249.py"
       ],
-      "note": "#5076: tests that run the build (as a subprocess, or by calling it in-process) are invisible to layers 1 and 3 for a change under src/build/: PR #5071 changed src/build/engine/build.py and test_retired_multi_agent_axis_4255.py, which runs the build, went red on dev. The list is a floor, not a census: a new test that runs the build adds itself here."
+      "note": "#5076: tests that run the build (as a subprocess, or by calling it in-process) are invisible to layers 1 and 3 for a change under src/build/: PR #5071 changed src/build/engine/build.py and the #4255 build test, which runs the build, went red on dev. The list is a floor, not a census: a new test that runs the build adds itself here."
     }
   ],
   "unmapped": [
