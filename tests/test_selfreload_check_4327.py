@@ -2267,7 +2267,8 @@ def test_run_gate_step3_an_unreadable_record_refuses(make_seat):
         ({"alpha_sha": None}, "alpha_sha is missing"),
         ({"alpha_sha": "abc123"}, "alpha_sha is not 7 to 40 hex"),
         ({"alpha_sha": "a" * 41}, "alpha_sha is not 7 to 40 hex"),
-        ({"alpha_sha": "xyz1234"}, "alpha_sha is not 7 to 40 hex"),
+        ({"alpha_sha": "xyz1234"}, "alpha_sha is not 7 to 40 hex: 'xyz1234'"),
+        ({"alpha_sha": "z" * 200}, "alpha_sha is not 7 to 40 hex: '" + "z" * 64 + "'"),
         ({"alpha_dirty": None}, "alpha_dirty is not clean"),
         ({"alpha_dirty": "dirty"}, "alpha_dirty is not clean"),
         ({"alpha_dirty": "Clean"}, "alpha_dirty is not clean"),
@@ -2288,7 +2289,7 @@ def test_run_gate_step4_the_clone_key_is_required_a_string_absolute_and_a_reposi
     for config, match in [
         ({"selfreload_source_clone": None}, "selfreload_source_clone is not set"),
         ({"selfreload_source_clone": 7}, "selfreload_source_clone is not a string"),
-        ({"selfreload_source_clone": ""}, "selfreload_source_clone is not a string"),
+        ({"selfreload_source_clone": ""}, "selfreload_source_clone is empty"),
         ({"selfreload_source_clone": "clone"}, "selfreload_source_clone is not an absolute path"),
         ({"selfreload_source_clone": str(tmp_path / "no-such-dir")}, "selfreload_source_clone is not a git repository"),
     ]:

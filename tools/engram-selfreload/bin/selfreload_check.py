@@ -495,7 +495,8 @@ def run_gate(step: str, seat_home: str | None, fingerprint: str) -> str:
     if not record.get("alpha_sha"):
         raise Refused("the deploy record has no commit: alpha_sha is missing")
     if not ALPHA_SHA.fullmatch(alpha_sha):
-        raise Refused("the deploy record's alpha_sha is not 7 to 40 hex")
+        # Echo the value, bounded and quoted: the record is agent-writable.
+        raise Refused(f"the deploy record's alpha_sha is not 7 to 40 hex: {record.get('alpha_sha', '')[:64]!r}")
     if record.get("alpha_dirty") != "clean":
         raise Refused("the deploy record says the install was not from a clean tree: alpha_dirty is not clean")
     try:
@@ -508,8 +509,10 @@ def run_gate(step: str, seat_home: str | None, fingerprint: str) -> str:
     clone = config.get("selfreload_source_clone")
     if clone is None:
         raise Refused("selfreload_source_clone is not set in config.json")
-    if not isinstance(clone, str) or not clone:
+    if not isinstance(clone, str):
         raise Refused("selfreload_source_clone is not a string")
+    if not clone:
+        raise Refused("selfreload_source_clone is empty")
     if not os.path.isabs(clone):
         raise Refused("selfreload_source_clone is not an absolute path")
     try:
