@@ -37,15 +37,43 @@ for (const step of ['update', 'reload']) {
     await callStep($, step)
     expect(seen.processCalls.length).toBe(1)
     const argv = seen.processCalls[0]!
-    expect(argv.length).toBe(4)
+    expect(argv.length).toBe(6)
     expect(argv[0]).toBe('python3')
     expect(argv[1]!.endsWith('/bin/selfreload_check.py')).toBe(true)
     expect(argv[2]).toBe('gate')
     expect(argv[3]).toBe(step)
+    expect(argv[4]).toBe('--seat-home')
+    expect(argv[5]).toBe(EH)
     // the helper ran before any command, any submit
     expect(seen.events.findIndex(e => e.startsWith('process:'))).toBe(0)
   })
 }
+
+test('C6 the helper gets the same home the rows go under: ENGRAM_HOME with trailing slashes cut', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: REFUSE, env: { ENGRAM_HOME: '/eh-x//' } })
+  await $.session.start(START)
+  await callStep($, 'update')
+  expect(seen.processCalls[0]!.slice(4)).toEqual(['--seat-home', '/eh-x'])
+})
+
+test('C6 the helper gets $HOME/.engram when ENGRAM_HOME is not set', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: REFUSE, env: { HOME: '/hm/' } })
+  await $.session.start(START)
+  await callStep($, 'reload')
+  expect(seen.processCalls[0]!.slice(4)).toEqual(['--seat-home', '/hm/.engram'])
+})
+
+test('C6 no home at all: the gate refuses with its own reason, the helper is not run, a refusal row is attempted', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: PASS, env: {} })
+  await $.session.start(START)
+  const r = await callStep($, 'update')
+  expect(r.deny).toContain('refused')
+  expect(r.deny).toContain('seat home')
+  expect(seen.processCalls.length).toBe(0)
+  await $.turn.complete(COMPLETE)
+  expect(seen.commandCalls.length).toBe(0)
+  expect(JSON.parse(resultText(await callStep($, 'status'))).lost_rows).toBe(1)
+})
 
 test('C6 the shipped state: update and reload are refused every time, every call', ON, async ($, on) => {
   const { seen } = rig(on) // the default helper answer is the shipped refusal

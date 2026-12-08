@@ -50,7 +50,8 @@ else
     exit 1
   fi
   echo "[GNUPG:] GOODSIG 0123456789ABCDEF Test"
-  echo "[GNUPG:] VALIDSIG ${FAKE_FPR} 2026-12-01 1700000000 0 4 0 1 8 00 ${FAKE_FPR}"
+  # field 1 is the signing key (a subkey, when FAKE_SUBFPR is set); the LAST field is the primary key
+  echo "[GNUPG:] VALIDSIG ${FAKE_SUBFPR:-${FAKE_FPR}} 2026-12-01 1700000000 0 4 0 1 8 00 ${FAKE_FPR}"
 fi
 """
 
@@ -371,12 +372,14 @@ BASE_TAG = "deploy/2026-12-01"
 GREEN_TAG = "deploy/2026-12-01-green"
 
 
-def annotation(repo: Path, *, tester: str | None = "sol", digest: str = DIGEST, extra: tuple[str, ...] = (), drop: tuple[str, ...] = ()) -> str:
-    """The key lines the release key signs into a tag: tester (base tags only), commit, tree, digest."""
+def annotation(repo: Path, *, tester: str | None = "sol", digest: str = DIGEST, tier: str | None = "dev", extra: tuple[str, ...] = (), drop: tuple[str, ...] = ()) -> str:
+    """The key lines the release key signs into a tag: tester (base tags only), commit, tree, digest, tier."""
     lines = []
     if tester is not None:
         lines.append(f"tester: {tester}")
     lines += [f"commit: {_git(repo, 'rev-parse', 'HEAD')}", f"tree: {_git(repo, 'rev-parse', 'HEAD^{tree}')}", f"digest: {digest}"]
+    if tier is not None:
+        lines.append(f"tier: {tier}")
     lines += list(extra)
     lines = [l for l in lines if not l.startswith(tuple(f"{k}:" for k in drop))]
     return "deploy\n\n" + "\n".join(lines) + "\n"
@@ -1012,14 +1015,14 @@ def test_g5_a_malformed_tester_refuses(tmp_path, shims, bad):
 def test_g5_a_malformed_commit_or_tree_refuses(tmp_path, shims, key, bad):
     repo = make_repo(tmp_path / "r")
     good = {"commit": _git(repo, "rev-parse", "HEAD"), "tree": _git(repo, "rev-parse", "HEAD^{tree}")}
-    lines = [f"commit: {bad if key == 'commit' else good['commit']}", f"tree: {bad if key == 'tree' else good['tree']}", f"digest: {DIGEST}"]
+    lines = [f"commit: {bad if key == 'commit' else good['commit']}", f"tree: {bad if key == 'tree' else good['tree']}", f"digest: {DIGEST}", "tier: dev"]
     sign_tag(repo, shims, GREEN_TAG, message="deploy\n\n" + "\n".join(lines) + "\n")
     r = _verify(repo, shims, GREEN_TAG)
     _refused(r)
     assert key in r.stderr
 
 
-@pytest.mark.parametrize("key", ["commit", "tree", "digest"])
+@pytest.mark.parametrize("key", ["commit", "tree", "digest", "tier"])
 def test_g5_a_missing_required_key_refuses_on_both_states(tmp_path, shims, key):
     repo = make_repo(tmp_path / "r")
     for name in BOTH:
@@ -1041,8 +1044,8 @@ def test_g5_the_annotation_must_name_the_commit_and_tree_the_tag_points_at(tmp_p
     repo = make_repo(tmp_path / "r")
     other = "e" * 40
     for lines, word in (
-        (f"commit: {other}\ntree: {_git(repo, 'rev-parse', 'HEAD^{tree}')}\ndigest: {DIGEST}", "commit"),
-        (f"commit: {_git(repo, 'rev-parse', 'HEAD')}\ntree: {other}\ndigest: {DIGEST}", "tree"),
+        (f"commit: {other}\ntree: {_git(repo, 'rev-parse', 'HEAD^{tree}')}\ndigest: {DIGEST}\ntier: dev", "commit"),
+        (f"commit: {_git(repo, 'rev-parse', 'HEAD')}\ntree: {other}\ndigest: {DIGEST}\ntier: dev", "tree"),
     ):
         sign_tag(repo, shims, GREEN_TAG, force=True, message="deploy\n\n" + lines + "\n")
         r = _verify(repo, shims, GREEN_TAG)
@@ -1091,20 +1094,7 @@ def test_g5_a_non_utf8_annotation_refuses(tmp_path, shims):
     assert "annotation" in r.stderr
 
 
-# ---- gate: still inert in this PR (inputs not wired), even with a pinned key
-
-
-def test_g_gate_with_a_pinned_fingerprint_still_refuses_until_the_inputs_are_wired(tmp_path):
-    pinned = tmp_path / "pinned_check.py"
-    pinned.write_text(re.sub(r'^PINNED_FINGERPRINT\s*=\s*""', f'PINNED_FINGERPRINT = "{FPR}"', HELPER.read_text(), flags=re.MULTILINE))
-    assert f'PINNED_FINGERPRINT = "{FPR}"' in pinned.read_text()
-    for step in ("update", "reload"):
-        r = subprocess.run([sys.executable, str(pinned), "gate", step], capture_output=True, text=True, env=_env(), timeout=60)
-        assert r.returncode != 0
-        assert "not wired" in r.stderr
-        assert r.stdout.strip() == ""
-
-
+# Removed-test: tests/test_selfreload_check_4327.py::test_g_gate_with_a_pinned_fingerprint_still_refuses_until_the_inputs_are_wired — the gate's inputs are wired in #4327 PR B; the "not wired" refusal no longer exists, and the run_gate and cli_gate cells at the end of this file replace it.
 def test_the_readme_documents_both_states_the_stdout_keys_and_the_tester_limit():
     readme = (MOD / "README.md").read_text(encoding="utf-8")
     for word in ("deploy/YYYY-MM-DD-green", "tagged, not green", "tagged (tester-only)", "annotation_digest", "agent_name"):
@@ -1410,7 +1400,7 @@ def test_no_model_no_network_no_shell_string():
     assert re.search(r"\$\.process\.run\(argv,", reg)
     assert len(re.findall(r"\$\.process\.run\(", reg)) == 1
     logic = _code((HOOKS / "selfreload.ts").read_text(encoding="utf-8"))
-    assert "io.runProcess(['python3', `${io.pluginRoot()}/bin/selfreload_check.py`, 'gate', step]" in logic
+    assert "io.runProcess(['python3', `${io.pluginRoot()}/bin/selfreload_check.py`, 'gate', step, '--seat-home', home]" in logic
     assert len(re.findall(r"runProcess\(", logic)) == 1  # the one call (the Io type is `runProcess:`)
 
 
@@ -1769,7 +1759,7 @@ def test_a_plain_repo_still_passes_the_git_dir_check_and_the_scrub_stays(tmp_pat
 def test_hex_commit_and_tree_of_the_wrong_length_refuse(tmp_path, shims, key, bad):
     repo = make_repo(tmp_path / "r")
     good = {"commit": _git(repo, "rev-parse", "HEAD"), "tree": _git(repo, "rev-parse", "HEAD^{tree}")}
-    lines = [f"commit: {bad if key == 'commit' else good['commit']}", f"tree: {bad if key == 'tree' else good['tree']}", f"digest: {DIGEST}"]
+    lines = [f"commit: {bad if key == 'commit' else good['commit']}", f"tree: {bad if key == 'tree' else good['tree']}", f"digest: {DIGEST}", "tier: dev"]
     sign_tag(repo, shims, GREEN_TAG, message="deploy\n\n" + "\n".join(lines) + "\n")
     r = _verify(repo, shims, GREEN_TAG)
     _refused(r)
@@ -1780,7 +1770,7 @@ def test_hex_commit_and_tree_of_the_wrong_length_refuse(tmp_path, shims, key, ba
 def test_hex_a_64_character_commit_or_tree_that_is_not_the_tags_is_refused_as_a_mismatch(tmp_path, shims, key):
     repo = make_repo(tmp_path / "r")
     good = {"commit": _git(repo, "rev-parse", "HEAD"), "tree": _git(repo, "rev-parse", "HEAD^{tree}")}
-    lines = [f"commit: {'e' * 64 if key == 'commit' else good['commit']}", f"tree: {'e' * 64 if key == 'tree' else good['tree']}", f"digest: {DIGEST}"]
+    lines = [f"commit: {'e' * 64 if key == 'commit' else good['commit']}", f"tree: {'e' * 64 if key == 'tree' else good['tree']}", f"digest: {DIGEST}", "tier: dev"]
     sign_tag(repo, shims, GREEN_TAG, message="deploy\n\n" + "\n".join(lines) + "\n")
     r = _verify(repo, shims, GREEN_TAG)
     _refused(r)
@@ -1819,7 +1809,7 @@ SAMPLE_INSTALLED_DIGEST = "0f" * 32
 
 def _sample_output(state: str) -> str:
     ns = _helper_namespace()
-    rel = ns["Release"](SAMPLE_REL["tag"], SAMPLE_REL["tree"], SAMPLE_REL["commit"], state, "sol" if state == "tagged" else None, SAMPLE_REL["annotation_digest"])
+    rel = ns["Release"](SAMPLE_REL["tag"], SAMPLE_REL["tree"], SAMPLE_REL["commit"], state, "sol" if state == "tagged" else None, SAMPLE_REL["annotation_digest"], "dev")
     return ns["format_gate_success"](rel, SAMPLE_INSTALLED_DIGEST)
 
 
@@ -2090,3 +2080,340 @@ def test_item10_export_and_compare_and_diff_ignore_it_too(tmp_path, shims):
     clean = _installed_copy(repo, tmp_path / "clean")
     r = run("diff", clean, inst)
     assert r.returncode == 0 and r.stdout == ""
+
+
+# ------------------------------------------------------------------ #4327 PR B: tier, fingerprint regex, VALIDSIG field, the wired gate
+
+TIERS = ("essential", "convenience", "dev")
+
+
+@pytest.mark.parametrize("name", BOTH)
+def test_tier_a_missing_tier_refuses(tmp_path, shims, name):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, name, message=annotation(repo, tester=_tester_for(name), tier=None))
+    r = _verify(repo, shims, name)
+    _refused(r)
+    assert "missing tier line" in r.stderr
+
+
+@pytest.mark.parametrize("bad", ["", "Dev", "DEV", "developer", "essential ", "dev,essential", "all", "0"])
+@pytest.mark.parametrize("name", BOTH)
+def test_tier_an_invalid_value_refuses(tmp_path, shims, name, bad):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, name, message=annotation(repo, tester=_tester_for(name), tier=bad))
+    r = _verify(repo, shims, name)
+    _refused(r)
+    assert "malformed tier line" in r.stderr
+
+
+@pytest.mark.parametrize("name", BOTH)
+def test_tier_a_duplicate_refuses_even_with_the_same_value(tmp_path, shims, name):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, name, message=annotation(repo, tester=_tester_for(name), extra=("tier: dev",)))
+    r = _verify(repo, shims, name)
+    _refused(r)
+    assert "duplicate key tier" in r.stderr
+
+
+@pytest.mark.parametrize("tier", TIERS)
+@pytest.mark.parametrize("name", BOTH)
+def test_tier_each_valid_value_is_accepted_and_rides_on_the_release(tmp_path, shims, name, tier, monkeypatch):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, name, message=annotation(repo, tester=_tester_for(name), tier=tier))
+    r = _verify(repo, shims, name)
+    assert r.returncode == 0, r.stderr
+    assert "tier" not in tag_line(r), "the CLI's printed keys are unchanged"
+    monkeypatch.setenv("PATH", f"{shims}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_FPR", FPR)
+    rel = _helper_namespace()["verify_tag"](str(repo), name, FPR, os.environ["ENGRAM_HOME"])
+    assert rel.tier == tier
+
+
+def test_tier_an_unknown_other_key_is_still_ignored(tmp_path, shims):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG, message=annotation(repo, tester=None, extra=("tiers: nonsense",)))
+    assert _verify(repo, shims, GREEN_TAG).returncode == 0
+
+
+@pytest.mark.parametrize("length", [39, 41, 63, 65])
+def test_regex_a_fingerprint_of_the_wrong_length_refuses(tmp_path, shims, length):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG)
+    r = run("verify-tag", repo, GREEN_TAG, "A" * length, shims=shims, env={"FAKE_FPR": "A" * length})
+    _refused(r)
+    assert "not a hex key fingerprint" in r.stderr
+
+
+@pytest.mark.parametrize("length", [40, 64])
+def test_regex_a_fingerprint_of_40_or_64_hex_is_accepted(tmp_path, shims, length):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG)
+    r = run("verify-tag", repo, GREEN_TAG, "A" * length, shims=shims, env={"FAKE_FPR": "A" * length})
+    assert r.returncode == 0, r.stderr
+
+
+def test_validsig_the_primary_fingerprint_is_what_the_pin_matches(tmp_path, shims):
+    """(i) The signature was made by a subkey (VALIDSIG field 1); the pin is the primary (the last field): accepted."""
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG)
+    r = run("verify-tag", repo, GREEN_TAG, FPR, shims=shims, env={"FAKE_SUBFPR": OTHER_FPR})
+    assert r.returncode == 0, r.stderr
+
+
+def test_validsig_a_signing_subkeys_fingerprint_does_not_verify(tmp_path, shims):
+    """(ii) The pin is the signing subkey's fingerprint (VALIDSIG field 1): refused as not a good signature."""
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, GREEN_TAG)
+    r = run("verify-tag", repo, GREEN_TAG, OTHER_FPR, shims=shims, env={"FAKE_SUBFPR": OTHER_FPR})
+    _refused(r)
+    assert "not a good signature by the pinned fingerprint" in r.stderr
+
+
+# ---- the gate, in process (the CLI has no way to pass a fingerprint, so the cells call run_gate)
+
+
+class Seat:
+    """A seat home with an installed root, a configured clone holding a signed tag, and a deploy record."""
+
+    def __init__(self, ns, tmp_path, shims, tag, record, config, tier, signed_tier, tester):
+        self.ns, self.tag = ns, tag
+        self.home = write_seat_config(tmp_path / "gate-seat", None)
+        self.root = self.home / "marketplace" / "plugins" / "engram"
+        make_tree(self.root, {"mod/a.txt": "alpha\n", "mod/b.py": "print(1)\n", ".engram-build-manifest.json": json.dumps({"tier": tier})})
+        self.digest = digest_of(self.root)
+        self.repo = make_repo(tmp_path / "clone")
+        sign_tag(self.repo, shims, tag, message=annotation(self.repo, tester=tester, digest=self.digest, tier=signed_tier))
+        self.sha = _git(self.repo, "rev-parse", "HEAD")
+        rec = {"alpha_tag": tag, "alpha_sha": self.sha[:12], "alpha_dirty": "clean", **record}
+        (self.home / ".deployed-version").write_text("".join(f"{k}={v}\n" for k, v in rec.items() if v is not None), encoding="utf-8")
+        cfg = {"agent_name": "sol", "selfreload_source_clone": str(self.repo), **config}
+        (self.home / "config.json").write_text(json.dumps({k: v for k, v in cfg.items() if v is not None}), encoding="utf-8")
+
+    def gate(self, step="update", fingerprint=FPR, home="default"):
+        return self.ns["run_gate"](step, str(self.home) if home == "default" else home, fingerprint)
+
+
+@pytest.fixture
+def make_seat(tmp_path, shims, monkeypatch):
+    monkeypatch.setenv("PATH", f"{shims}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_FPR", FPR)
+    built = []
+
+    def build(tag=BASE_TAG, record=None, config=None, tier="dev", signed_tier="dev", tester="sol"):
+        # one seat per call: a second call in one cell gets its own directories
+        n = len(built)
+        built.append(n)
+        sub = tmp_path / f"seat{n}"
+        sub.mkdir()
+        return Seat(_helper_namespace(), sub, shims, tag, record or {}, config or {}, tier, signed_tier, tester)
+
+    return build
+
+
+def _refusal(seat, match, **kw):
+    with pytest.raises(seat.ns["Refused"]) as info:
+        seat.gate(**kw)
+    assert match in str(info.value), str(info.value)
+    return str(info.value)
+
+
+def test_run_gate_success_prints_the_five_lines_and_digest_is_the_installed_trees(make_seat):
+    seat = make_seat()
+    out = seat.gate()
+    lines = out.splitlines()
+    assert [l.split("=", 1)[0] for l in lines] == ["ref", "digest", "annotation_digest", "state", "tester"]
+    got = dict(l.split("=", 1) for l in lines)
+    assert got["ref"] == _git(seat.repo, "rev-parse", f"refs/tags/{BASE_TAG}")
+    assert got["digest"] == seat.ns["tree_digest"](str(seat.root)) == seat.digest
+    assert got["annotation_digest"] == seat.digest
+    assert got["state"] == "tagged" and got["tester"] == "sol"
+
+
+def test_run_gate_the_reload_step_passes_too(make_seat):
+    assert make_seat().gate("reload").startswith("ref=")
+
+
+def test_run_gate_step1_an_empty_pin_refuses_first_whatever_else_is_wrong(make_seat):
+    seat = make_seat()
+    for home in (None, "relative/dir", str(seat.home / "nope")):
+        _refusal(seat, "no pinned key fingerprint is set: update and reload are refused", fingerprint="", home=home)
+
+
+def test_run_gate_step2_the_seat_home_must_be_given_absolute_and_exist(make_seat):
+    seat = make_seat()
+    _refusal(seat, "seat home is not an absolute path", home="relative/dir")
+    _refusal(seat, "seat home does not exist", home=str(seat.home / "nope"))
+    _refusal(seat, "seat home does not exist", home=str(seat.home / "config.json"))
+    _refusal(seat, "--seat-home", home=None)
+
+
+def test_run_gate_step3_a_missing_record_refuses(make_seat):
+    seat = make_seat()
+    (seat.home / ".deployed-version").unlink()
+    _refusal(seat, "deploy record is missing or unreadable")
+
+
+def test_run_gate_step3_an_unreadable_record_refuses(make_seat):
+    seat = make_seat()
+    (seat.home / ".deployed-version").write_bytes(b"\xff\xfe\x00 not utf-8 \xff")
+    _refusal(seat, "deploy record is missing or unreadable")
+
+
+@pytest.mark.parametrize(
+    "record, match",
+    [
+        ({"alpha_tag": None}, "alpha_tag is missing"),
+        ({"alpha_tag": "none"}, "alpha_tag is none"),
+        ({"alpha_sha": None}, "alpha_sha is missing"),
+        ({"alpha_sha": "abc123"}, "alpha_sha is not 7 to 40 hex"),
+        ({"alpha_sha": "a" * 41}, "alpha_sha is not 7 to 40 hex"),
+        ({"alpha_sha": "xyz1234"}, "alpha_sha is not 7 to 40 hex"),
+        ({"alpha_dirty": None}, "alpha_dirty is not clean"),
+        ({"alpha_dirty": "dirty"}, "alpha_dirty is not clean"),
+        ({"alpha_dirty": "Clean"}, "alpha_dirty is not clean"),
+    ],
+)
+def test_run_gate_step3_each_bad_record_field_has_its_own_reason(make_seat, record, match):
+    _refusal(make_seat(record=record), match)
+
+
+def test_run_gate_step3_a_repeated_record_key_refuses(make_seat):
+    seat = make_seat()
+    with open(seat.home / ".deployed-version", "a", encoding="utf-8") as fh:
+        fh.write("alpha_dirty=clean\n")
+    _refusal(seat, "alpha_dirty appears more than once")
+
+
+def test_run_gate_step4_the_clone_key_is_required_a_string_absolute_and_a_repository(make_seat, tmp_path):
+    for config, match in [
+        ({"selfreload_source_clone": None}, "selfreload_source_clone is not set"),
+        ({"selfreload_source_clone": 7}, "selfreload_source_clone is not a string"),
+        ({"selfreload_source_clone": ""}, "selfreload_source_clone is not a string"),
+        ({"selfreload_source_clone": "clone"}, "selfreload_source_clone is not an absolute path"),
+        ({"selfreload_source_clone": str(tmp_path / "no-such-dir")}, "selfreload_source_clone is not a git repository"),
+    ]:
+        _refusal(make_seat(config=config), match)
+
+
+def test_run_gate_step4_a_plain_directory_is_not_a_repository(make_seat, tmp_path):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    _refusal(make_seat(config={"selfreload_source_clone": str(plain)}), "selfreload_source_clone is not a git repository")
+
+
+def test_run_gate_step4_a_missing_or_unparseable_config_refuses(make_seat):
+    seat = make_seat()
+    (seat.home / "config.json").write_text("{ not json")
+    _refusal(seat, "config.json is missing or unreadable")
+    (seat.home / "config.json").unlink()
+    _refusal(seat, "config.json is missing or unreadable")
+
+
+def test_run_gate_step5_a_tag_that_is_not_in_the_configured_clone_says_so(make_seat):
+    seat = make_seat()
+    _git(seat.repo, "tag", "-d", BASE_TAG)
+    _refusal(seat, f"tag {BASE_TAG} not found in the repository")
+
+
+def test_run_gate_step5_the_signature_refusals_pass_through(make_seat):
+    seat = make_seat()
+    _refusal(seat, "not a good signature by the pinned fingerprint", fingerprint=OTHER_FPR)
+
+
+def test_run_gate_step6_a_signed_commit_that_differs_from_the_record_refuses(make_seat):
+    seat = make_seat()
+    flipped = ("0" if seat.sha[0] != "0" else "1") + seat.sha[1:12]
+    (seat.home / ".deployed-version").write_text(f"alpha_tag={BASE_TAG}\nalpha_sha={flipped}\nalpha_dirty=clean\n")
+    _refusal(seat, "signed commit differs from the installed record")
+
+
+def test_run_gate_step6_an_upper_case_alpha_sha_still_matches(make_seat):
+    seat = make_seat()
+    (seat.home / ".deployed-version").write_text(f"alpha_tag={BASE_TAG}\nalpha_sha={seat.sha[:12].upper()}\nalpha_dirty=clean\n")
+    assert seat.gate().startswith("ref=")
+
+
+def test_run_gate_step7_a_missing_or_unreadable_manifest_refuses(make_seat):
+    seat = make_seat()
+    manifest = seat.root / ".engram-build-manifest.json"
+    manifest.write_text("{ not json")
+    _refusal(seat, "build manifest is missing or unreadable")
+    manifest.unlink()
+    _refusal(seat, "build manifest is missing or unreadable")
+
+
+def test_run_gate_step7_a_manifest_without_a_tier_refuses(make_seat):
+    seat = make_seat()
+    (seat.root / ".engram-build-manifest.json").write_text("{}")
+    _refusal(seat, "build manifest has no tier")
+
+
+def test_run_gate_step7_a_different_tier_refuses_naming_both(make_seat):
+    seat = make_seat(tier="dev", signed_tier="essential")
+    _refusal(seat, "installed tier dev, signed tier essential")
+
+
+def test_run_gate_step8_a_changed_tree_refuses_with_both_digests_and_no_paths(make_seat):
+    seat = make_seat()
+    (seat.root / "mod" / "a.txt").write_text("tampered\n")
+    now = seat.ns["tree_digest"](str(seat.root))
+    why = _refusal(seat, "the installed tree differs from the signed digest")
+    assert now in why and seat.digest in why
+    assert "a.txt" not in why and "mod/" not in why, "the signed side is one digest: no path can be named"
+
+
+# ---- the gate on the command line
+
+CLI_PIN = 'PINNED_FINGERPRINT = "' + FPR + '"'
+
+
+def _pinned_helper(tmp_path: Path) -> Path:
+    pinned = tmp_path / "pinned_check.py"
+    pinned.write_text(re.sub(r'^PINNED_FINGERPRINT\s*=\s*""', CLI_PIN, HELPER.read_text(), flags=re.MULTILINE))
+    assert CLI_PIN in pinned.read_text()
+    return pinned
+
+
+def _cli(pinned: Path, shims: Path, *args: str) -> subprocess.CompletedProcess:
+    env = _env()
+    env["PATH"] = f"{shims}{os.pathsep}{env['PATH']}"
+    return subprocess.run([sys.executable, str(pinned), "gate", *args], capture_output=True, text=True, env=env, timeout=60)
+
+
+def test_cli_gate_without_seat_home_refuses_as_usage(tmp_path, shims):
+    pinned = _pinned_helper(tmp_path)
+    for step in ("update", "reload"):
+        r = _cli(pinned, shims, step)
+        assert r.returncode == 1 and r.stdout == ""
+        assert "usage" in r.stderr and "--seat-home" in r.stderr
+
+
+def test_cli_gate_has_no_way_to_pass_a_fingerprint(make_seat, tmp_path, shims):
+    seat = make_seat()
+    pinned = _pinned_helper(tmp_path)
+    home = str(seat.home)
+    for args in (
+        ["update", "--seat-home", home, "--fingerprint", OTHER_FPR],
+        ["update", "--seat-home", home, OTHER_FPR],
+        ["update", "--fingerprint", OTHER_FPR, "--seat-home", home],
+        ["update", OTHER_FPR, "--seat-home", home],
+        ["update", "--seat-home"],
+        ["update", "--seat-home", home, "--seat-home", home],
+    ):
+        r = _cli(pinned, shims, *args)
+        assert r.returncode == 1 and r.stdout == "", args
+        assert "usage" in r.stderr, (args, r.stderr)
+
+
+def test_cli_gate_with_the_pin_set_and_a_good_seat_prints_the_five_lines(make_seat, tmp_path, shims):
+    seat = make_seat()
+    r = _cli(_pinned_helper(tmp_path), shims, "update", "--seat-home", str(seat.home))
+    assert r.returncode == 0, r.stderr
+    assert [l.split("=", 1)[0] for l in r.stdout.splitlines()] == ["ref", "digest", "annotation_digest", "state", "tester"]
+
+
+def test_cli_gate_with_the_shipped_empty_pin_still_refuses_with_a_seat_home(make_seat, shims):
+    seat = make_seat()
+    r = run("gate", "update", "--seat-home", seat.home, shims=shims)
+    assert r.returncode == 1 and r.stdout == ""
+    assert "no pinned key fingerprint is set" in r.stderr
