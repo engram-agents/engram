@@ -116,8 +116,10 @@ from typing import NamedTuple
 
 # The pinned release-key fingerprint. EMPTY on purpose: `gate` refuses everything until a key is pinned.
 #
-# The pinned value is the PRIMARY key's fingerprint (the last field of gpg's VALIDSIG line); the
-# fingerprint of a signing subkey will not verify.
+# The pinned value is the PRIMARY key's fingerprint; the fingerprint of a signing subkey will not
+# verify. The pin is compared with VALIDSIG's field 10 (the primary key's fingerprint); if gpg prints
+# a line too short to carry it, with field 1 (the signing key's own), so a subkey-signed tag then
+# refuses and only a tag signed by the primary itself verifies.
 # The constant is in agent-editable code: it binds tag and key substitution for an unedited tree and
 # is no control against an agent that can write the plugin tree.
 # The gate cannot install or rotate its own pin: the helper runs from the OLD tree and checks the NEW
@@ -501,7 +503,9 @@ def run_gate(step: str, seat_home: str | None, fingerprint: str) -> str:
             config = json.loads(fh.read().decode("utf-8"))
     except (OSError, ValueError) as err:
         raise Refused("the seat's config.json is missing or unreadable") from err
-    clone = config.get("selfreload_source_clone") if isinstance(config, dict) else None
+    if not isinstance(config, dict):
+        raise Refused("the seat's config.json is not a JSON object")
+    clone = config.get("selfreload_source_clone")
     if clone is None:
         raise Refused("selfreload_source_clone is not set in config.json")
     if not isinstance(clone, str) or not clone:

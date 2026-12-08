@@ -2301,6 +2301,12 @@ def test_run_gate_step4_a_plain_directory_is_not_a_repository(make_seat, tmp_pat
     _refusal(make_seat(config={"selfreload_source_clone": str(plain)}), "selfreload_source_clone is not a git repository")
 
 
+def test_run_gate_step4_a_config_that_is_not_an_object_refuses_with_its_own_reason(make_seat):
+    seat = make_seat()
+    (seat.home / "config.json").write_text('["selfreload_source_clone"]')
+    _refusal(seat, "config.json is not a JSON object")
+
+
 def test_run_gate_step4_a_missing_or_unparseable_config_refuses(make_seat):
     seat = make_seat()
     (seat.home / "config.json").write_text("{ not json")
