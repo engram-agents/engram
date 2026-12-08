@@ -369,6 +369,16 @@ else
   log "Deployable tag(s) at HEAD: $ALPHA_TAG"
 fi
 
+# "clean" or "dirty": the one read of the working tree, used for alpha_dirty in .deployed-version
+# AND (#5061) for the build-epoch decision before the build. Untracked files do not count.
+_worktree_state() {
+  if [[ -n "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+    printf 'dirty\n'
+  else
+    printf 'clean\n'
+  fi
+}
+
 ENGRAM_HOME="${ENGRAM_HOME:-$HOME/.engram}"
 MARKETPLACE_ROOT="$ENGRAM_HOME/marketplace"
 PLUGIN_SRC="${ENGRAM_BUILD_DIR:-$REPO_ROOT/build/plugin}"
@@ -472,8 +482,41 @@ PY
   # #2586 guard above, so the override must be forwarded explicitly or an
   # explicit --allow-untagged deploy fails one call downstream.
   [[ $ALLOW_UNTAGGED -eq 1 ]] && build_flags+=("--allow-untagged")
+  # ── Build epoch (#5061, #4327) ─────────────────────────────────────────────
+  # A reproducible build stamp (SOURCE_DATE_EPOCH = HEAD's committer time) only where the content
+  # is a signed, clean tag: the tag guard confirmed a deployable tag (v* / deploy/*), HEAD IS that
+  # tag's commit, the tree is clean (read as alpha_dirty reads it, below, but before the build),
+  # and no override flag was passed. Development rebuilds keep the clock stamp, so each one has a
+  # unique version. A value the caller already set is kept: it lands in the built version string,
+  # so a wrong one changes the digest and shows as a mismatch at the gate, never silently.
+  # The variable is handed to the build call ONLY (never exported here): no later step sees it.
+  _epoch_ok=0
+  if [[ $ALLOW_UNTAGGED -eq 0 && $ALLOW_BRANCH -eq 0 && -n "$DEPLOYABLE_TAG" && "$(_worktree_state)" == "clean" ]]; then
+    _head_oid="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+    if [[ -n "$_head_oid" ]]; then
+      # DEPLOYABLE_TAG is the wrapper's comma-joined, sorted list; every tag must peel to HEAD.
+      # (`git tag --points-at` already peels, so this re-check is defence in depth.)
+      _all_peel=1
+      IFS=, read -r -a _epoch_tags <<<"$DEPLOYABLE_TAG"
+      for _epoch_tag in "${_epoch_tags[@]}"; do
+        _tag_oid="$(git -C "$REPO_ROOT" rev-parse "refs/tags/${_epoch_tag}^{}" 2>/dev/null || true)"
+        [[ "$_tag_oid" == "$_head_oid" ]] || _all_peel=0
+      done
+      _epoch_ok=$_all_peel
+    fi
+  fi
+  _build_env=()
+  if [[ -n "${SOURCE_DATE_EPOCH-}" ]]; then
+    log "build epoch: $SOURCE_DATE_EPOCH (from the caller's SOURCE_DATE_EPOCH)"
+  elif [[ $_epoch_ok -eq 1 ]]; then
+    _build_epoch="$(git -C "$REPO_ROOT" log -1 --format=%ct HEAD)"
+    log "build epoch: $_build_epoch (committer time of $DEPLOYABLE_TAG)"
+    _build_env=("SOURCE_DATE_EPOCH=$_build_epoch")
+  else
+    log "build epoch: none (not a clean confirmed deploy tag; the build uses the clock)"
+  fi
   log "Building plugin tree (target: $TARGET, flags: ${build_flags[*]:-none})"
-  bash "$REPO_ROOT/tools/build-plugin.sh" ${build_flags[@]+"${build_flags[@]}"}
+  env ${_build_env[@]+"${_build_env[@]}"} bash "$REPO_ROOT/tools/build-plugin.sh" ${build_flags[@]+"${build_flags[@]}"}
 fi
 
 if [[ ! -f "$PLUGIN_SRC/plugin.json" ]]; then
@@ -545,11 +588,7 @@ log "Marketplace assembled at $MARKETPLACE_ROOT"
 OLD_ALPHA_SHA="$(grep '^alpha_sha=' "$ENGRAM_HOME/.deployed-version" 2>/dev/null | cut -d= -f2- || true)"
 ALPHA_SHA="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 ALPHA_BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
-if [[ -n "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
-  ALPHA_DIRTY="dirty"
-else
-  ALPHA_DIRTY="clean"
-fi
+ALPHA_DIRTY="$(_worktree_state)"
 {
   printf 'alpha_sha=%s\n' "$ALPHA_SHA"
   printf 'alpha_branch=%s\n' "$ALPHA_BRANCH"
