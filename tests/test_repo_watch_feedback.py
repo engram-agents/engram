@@ -106,7 +106,8 @@ draft removes, within its bound, and never that it is safe to post.
   L1  No shipped file of this tool says "safe to post" (any case): _repo_watch_feedback.py,
       repo_watch.py, and the tiers.json note of the _repo_watch_feedback.py entry.
   L2  feedback-draft --help says "for a hand read before posting", "within its documented
-      limits" and "removes nothing else personal".
+      limits" and "removes nothing else personal", and its --redact help says "removed from the
+      text within the documented limits".
   L3  Body line 2 is the bounded SENTENCE (D3's cell asserts it).
 
 No test touches the network: feedback-seen tests patch the module's ``_gh`` seam, and an autouse
@@ -1519,5 +1520,6 @@ def test_l2_feedback_draft_help_states_the_bound(capsys):
     assert exc.value.code == 0
     out = " ".join(capsys.readouterr().out.split())
     for phrase in ("for a hand read before posting", "within its documented limits",
-                   "removes nothing else personal"):
+                   "removes nothing else personal",
+                   "removed from the text within the documented limits"):
         assert phrase in out, phrase
