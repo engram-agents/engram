@@ -40,8 +40,13 @@ BUILD_INPUT_PATHS = {"hooks/hooks.json", "packaging/mcp.json", "platform.json", 
 _TS = re.compile(rb"-dev\.\d{14}\.")
 
 
+# One fixed build time for every build in this file (#5076): the manifest records the stamp
+# since #5061, so two builds compare equal only under the same SOURCE_DATE_EPOCH.
+FIXED_EPOCH = str(1_700_000_000)  # Unix seconds, 2023-11-14T22:13:20Z
+
+
 def _env(**extra):
-    env = {**os.environ, "LC_ALL": "C"}
+    env = {**os.environ, "LC_ALL": "C", "SOURCE_DATE_EPOCH": FIXED_EPOCH}
     env.update(extra)
     return env
 
@@ -210,7 +215,9 @@ def test_built_manifest_and_build_log_do_not_mention_the_axis(conv_flagless):
     out, r = conv_flagless
     raw = (out / ".engram-build-manifest.json").read_text()
     assert "multi_agent" not in raw
-    assert set(json.loads(raw)) == {"tier", "target", "identity", "shipped_paths"}
+    manifest = json.loads(raw)
+    assert set(manifest) == {"tier", "target", "identity", "shipped_paths", "build_stamp", "build_stamp_source"}
+    assert (manifest["build_stamp"], manifest["build_stamp_source"]) == ("20231114221320", "SOURCE_DATE_EPOCH")
     # Slice 3 deleted the second CLAUDE.md template, so the log holds no such word at all.
     assert not re.search(r"multi[-_]agent", r.stdout + r.stderr, re.I)
 
