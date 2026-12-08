@@ -371,8 +371,13 @@ fi
 
 # "clean" or "dirty": the one read of the working tree, used for alpha_dirty in .deployed-version
 # AND (#5061) for the build-epoch decision before the build. Untracked files do not count.
+# Fail closed (#5085): a `git status` that exits non-zero prints nothing, which must not read as
+# clean, so the exit status is checked as well as the output.
 _worktree_state() {
-  if [[ -n "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+  local _status_out
+  if ! _status_out="$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no 2>/dev/null)"; then
+    printf 'dirty\n'
+  elif [[ -n "$_status_out" ]]; then
     printf 'dirty\n'
   else
     printf 'clean\n'

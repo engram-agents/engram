@@ -1398,7 +1398,7 @@ def test_install_local_marketplace_skip_build_omitted_keys_default_cleanly(tmp_p
 # tag in the real engram-alpha checkout (hard scope bound, #2586).
 
 
-def _make_scratch_repo(tmp_path, *, tags=(), configure_origin=False, extra_files=None, commit_date=None):
+def _make_scratch_repo(tmp_path, *, tags=(), configure_origin=False, extra_files=None, commit_date=None, author_date=None):
     """A minimal standalone git repo carrying its own copy of the installer.
 
     tags: tag names to apply to the single commit at HEAD.
@@ -1413,7 +1413,8 @@ def _make_scratch_repo(tmp_path, *, tags=(), configure_origin=False, extra_files
 
     extra_files (#5061): {relative path: text}, written (executable) BEFORE the first
     commit, so they are tracked and the tree stays clean. commit_date: a date string for
-    the one commit, so its committer time is not the clock.
+    the one commit, so its committer time is not the clock. author_date (#5085): when given,
+    the author date of that commit (default: the same as commit_date).
     """
     repo = tmp_path / "scratch-repo"
     (repo / "tools").mkdir(parents=True)
@@ -1450,7 +1451,8 @@ def _make_scratch_repo(tmp_path, *, tags=(), configure_origin=False, extra_files
         subprocess.run(
             ["git", "commit", "-q", "-m", "init"], cwd=repo, check=True,
             capture_output=True, text=True,
-            env={**os.environ, "GIT_COMMITTER_DATE": commit_date, "GIT_AUTHOR_DATE": commit_date},
+            env={**os.environ, "GIT_COMMITTER_DATE": commit_date,
+                 "GIT_AUTHOR_DATE": author_date if author_date is not None else commit_date},
         )
     for tag in tags:
         _git("tag", tag)
@@ -3154,7 +3156,7 @@ _EPOCH_COMMIT_TIME = str(_EPOCH_COMMIT_SECONDS)
 _EPOCH_UNSET = "<unset>"
 
 
-def _epoch_fixture(tmp_path, *, tags=("v9.9.9-epoch",)):
+def _epoch_fixture(tmp_path, *, tags=("v9.9.9-epoch",), author_date=None):
     """A scratch repo whose build-plugin.sh and check_stale_processes.py stubs record
     SOURCE_DATE_EPOCH. Returns (repo, build_dir, build_capture, later_capture)."""
     build_capture = tmp_path / "epoch-seen-by-build.txt"
@@ -3164,6 +3166,7 @@ def _epoch_fixture(tmp_path, *, tags=("v9.9.9-epoch",)):
         tags=tags,
         configure_origin=True,
         commit_date=_EPOCH_COMMIT_DATE,
+        author_date=author_date,
         extra_files={
             "tools/build-plugin.sh": (
                 "#!/usr/bin/env bash\n"
@@ -3180,8 +3183,10 @@ def _epoch_fixture(tmp_path, *, tags=("v9.9.9-epoch",)):
     return repo, build_dir, build_capture, later_capture
 
 
-def _run_epoch_installer(repo, tmp_path, build_dir, *, extra_args=(), caller_epoch=None):
+def _run_epoch_installer(repo, tmp_path, build_dir, *, extra_args=(), caller_epoch=None, path=None):
     env = _env(tmp_path / "engram-home", ENGRAM_BUILD_DIR=str(build_dir))
+    if path is not None:
+        env["PATH"] = path  # a shimmed PATH (#5085)
     env.pop("SOURCE_DATE_EPOCH", None)  # the outer environment must not leak into a cell
     if caller_epoch is not None:
         env["SOURCE_DATE_EPOCH"] = caller_epoch
@@ -3262,3 +3267,42 @@ def test_epoch_does_not_reach_a_step_that_runs_after_the_build(tmp_path):
     assert result.returncode == 0, result.stderr
     assert build_capture.read_text() == _EPOCH_COMMIT_TIME  # the variable was set for the build...
     assert later_capture.read_text() == _EPOCH_UNSET  # ...and for nothing the script runs after it
+
+
+def test_epoch_is_the_committer_time_not_the_author_time(tmp_path):
+    # #5085: a rebase or cherry-pick changes the committer time and keeps the author time, so the
+    # epoch must follow the committer time. Author and committer dates differ on HEAD here.
+    author_seconds = 1262304000  # 2010-01-01T00:00:00Z, not the committer time
+    repo, build_dir, build_capture, _ = _epoch_fixture(tmp_path, author_date=f"{author_seconds} +0000")
+    result = _run_epoch_installer(repo, tmp_path, build_dir)
+
+    assert result.returncode == 0, result.stderr
+    assert build_capture.read_text() == _EPOCH_COMMIT_TIME
+    assert build_capture.read_text() != str(author_seconds)
+    assert f"build epoch: {_EPOCH_COMMIT_TIME} (committer time of v9.9.9-epoch)" in result.stdout
+
+
+def test_a_failing_git_status_reads_as_dirty_and_leaves_the_epoch_unset(tmp_path):
+    # #5085: a `git status` that fails prints nothing, which used to read as clean. Fail closed.
+    repo, build_dir, build_capture, _ = _epoch_fixture(tmp_path)
+    real_git = shutil.which("git")
+    shim_dir = tmp_path / "status-failing-git-bin"
+    shim_dir.mkdir()
+    shim = shim_dir / "git"
+    shim.write_text(
+        "#!/usr/bin/env bash\n"
+        'for a in "$@"; do\n'
+        '  if [ "$a" = "status" ]; then exit 1; fi\n'
+        "done\n"
+        f'exec "{real_git}" "$@"\n'
+    )
+    shim.chmod(0o755)
+    path = f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+    result = _run_epoch_installer(repo, tmp_path, build_dir, path=path)
+
+    assert result.returncode == 0, result.stderr
+    marker = (tmp_path / "engram-home" / ".deployed-version").read_text()
+    assert "alpha_tag=v9.9.9-epoch" in marker
+    assert "alpha_dirty=dirty" in marker
+    assert build_capture.read_text() == _EPOCH_UNSET
+    assert "build epoch: none" in result.stdout
