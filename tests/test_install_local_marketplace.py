@@ -1398,7 +1398,7 @@ def test_install_local_marketplace_skip_build_omitted_keys_default_cleanly(tmp_p
 # tag in the real engram-alpha checkout (hard scope bound, #2586).
 
 
-def _make_scratch_repo(tmp_path, *, tags=(), configure_origin=False):
+def _make_scratch_repo(tmp_path, *, tags=(), configure_origin=False, extra_files=None, commit_date=None):
     """A minimal standalone git repo carrying its own copy of the installer.
 
     tags: tag names to apply to the single commit at HEAD.
@@ -1410,6 +1410,10 @@ def _make_scratch_repo(tmp_path, *, tags=(), configure_origin=False):
     Without local origin refs, the wrapper fails closed. Mirrors
     test_deploy_tag_guard.py's own `_make_simple_repo(..., configure_origin=...)`
     convention.
+
+    extra_files (#5061): {relative path: text}, written (executable) BEFORE the first
+    commit, so they are tracked and the tree stays clean. commit_date: a date string for
+    the one commit, so its committer time is not the clock.
     """
     repo = tmp_path / "scratch-repo"
     (repo / "tools").mkdir(parents=True)
@@ -1425,6 +1429,11 @@ def _make_scratch_repo(tmp_path, *, tags=(), configure_origin=False):
     scratch_installer = repo / "tools" / "install-local-marketplace.sh"
     scratch_installer.write_text(INSTALLER.read_text())
     scratch_installer.chmod(0o755)
+    for rel, text in (extra_files or {}).items():
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        target.chmod(0o755)
 
     def _git(*args):
         subprocess.run(
@@ -1435,7 +1444,14 @@ def _make_scratch_repo(tmp_path, *, tags=(), configure_origin=False):
     _git("config", "user.email", "test@example.com")
     _git("config", "user.name", "Test")
     _git("add", "-A")
-    _git("commit", "-q", "-m", "init")
+    if commit_date is None:
+        _git("commit", "-q", "-m", "init")
+    else:
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "init"], cwd=repo, check=True,
+            capture_output=True, text=True,
+            env={**os.environ, "GIT_COMMITTER_DATE": commit_date, "GIT_AUTHOR_DATE": commit_date},
+        )
     for tag in tags:
         _git("tag", tag)
 
@@ -3122,3 +3138,110 @@ def test_the_shell_block_words_its_not_done_item_by_the_exit_code():
     assert "_persist_rc" in text and "may be incomplete" in text
     state_3 = text.split("_persist_rc -eq 3", 1)[1].split("else", 1)[0]
     assert "left exactly as it was" not in state_3 and "may be incomplete" in state_3
+
+
+# ── #5061 / #4327 — SOURCE_DATE_EPOCH only for a clean, confirmed deploy tag ──
+#
+# The installer sets the build epoch to HEAD's committer time only when the tag guard confirmed a
+# deployable tag, HEAD is that tag's commit, the tree is clean, and neither override flag was
+# passed. The build sees the value; no later step does. A stub build-plugin.sh and a stub
+# check_stale_processes.py (a real step the installer runs after the build) record what they see.
+
+_EPOCH_COMMIT_SECONDS = 1577836800  # 2020-01-01T00:00:00Z: nothing like the clock (an int, so the
+# full-length-hash guard does not read the digits as an abbreviated commit id)
+_EPOCH_COMMIT_DATE = f"{_EPOCH_COMMIT_SECONDS} +0000"
+_EPOCH_COMMIT_TIME = str(_EPOCH_COMMIT_SECONDS)
+_EPOCH_UNSET = "<unset>"
+
+
+def _epoch_fixture(tmp_path, *, tags=("v9.9.9-epoch",)):
+    """A scratch repo whose build-plugin.sh and check_stale_processes.py stubs record
+    SOURCE_DATE_EPOCH. Returns (repo, build_dir, build_capture, later_capture)."""
+    build_capture = tmp_path / "epoch-seen-by-build.txt"
+    later_capture = tmp_path / "epoch-seen-by-later-step.txt"
+    repo = _make_scratch_repo(
+        tmp_path,
+        tags=tags,
+        configure_origin=True,
+        commit_date=_EPOCH_COMMIT_DATE,
+        extra_files={
+            "tools/build-plugin.sh": (
+                "#!/usr/bin/env bash\n"
+                f'printf "%s" "${{SOURCE_DATE_EPOCH-{_EPOCH_UNSET}}}" > "{build_capture}"\n'
+            ),
+            "tools/check_stale_processes.py": (
+                "import os\n"
+                f"open({str(later_capture)!r}, 'w').write(os.environ.get('SOURCE_DATE_EPOCH', {_EPOCH_UNSET!r}))\n"
+            ),
+        },
+    )
+    build_dir = tmp_path / "build" / "plugin"
+    _write_fake_plugin(build_dir, platform="claude-code")
+    return repo, build_dir, build_capture, later_capture
+
+
+def _run_epoch_installer(repo, tmp_path, build_dir, *, extra_args=(), caller_epoch=None):
+    env = _env(tmp_path / "engram-home", ENGRAM_BUILD_DIR=str(build_dir))
+    env.pop("SOURCE_DATE_EPOCH", None)  # the outer environment must not leak into a cell
+    if caller_epoch is not None:
+        env["SOURCE_DATE_EPOCH"] = caller_epoch
+    return subprocess.run(
+        ["bash", str(repo / "tools" / "install-local-marketplace.sh"), "--skip-add", *extra_args],
+        cwd=repo, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+
+
+def test_epoch_is_the_committer_time_for_a_clean_confirmed_deploy_tag(tmp_path):
+    repo, build_dir, build_capture, _ = _epoch_fixture(tmp_path)
+    result = _run_epoch_installer(repo, tmp_path, build_dir)
+
+    assert result.returncode == 0, result.stderr
+    assert build_capture.read_text() == _EPOCH_COMMIT_TIME
+    assert f"build epoch: {_EPOCH_COMMIT_TIME} (committer time of v9.9.9-epoch)" in result.stdout
+
+
+def test_a_caller_epoch_is_kept_for_a_clean_confirmed_deploy_tag(tmp_path):
+    repo, build_dir, build_capture, _ = _epoch_fixture(tmp_path)
+    result = _run_epoch_installer(repo, tmp_path, build_dir, caller_epoch="1234567890")
+
+    assert result.returncode == 0, result.stderr
+    assert build_capture.read_text() == "1234567890"
+    assert "build epoch: 1234567890 (from the caller's SOURCE_DATE_EPOCH)" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "tags, extra_args",
+    [
+        ((), ["--allow-untagged"]),
+        (("v9.9.9-epoch",), ["--allow-untagged"]),
+        (("v9.9.9-epoch",), ["--allow-branch"]),
+    ],
+    ids=["no-deployable-tag", "allow-untagged-over-a-tag", "allow-branch-over-a-tag"],
+)
+def test_epoch_is_unset_without_a_confirmed_deploy_build(tmp_path, tags, extra_args):
+    repo, build_dir, build_capture, _ = _epoch_fixture(tmp_path, tags=tags)
+    result = _run_epoch_installer(repo, tmp_path, build_dir, extra_args=extra_args)
+
+    assert result.returncode == 0, result.stderr
+    assert build_capture.read_text() == _EPOCH_UNSET
+    assert "build epoch: none (not a clean confirmed deploy tag; the build uses the clock)" in result.stdout
+
+
+def test_epoch_is_unset_for_a_deploy_tag_with_a_dirty_tree(tmp_path):
+    repo, build_dir, build_capture, _ = _epoch_fixture(tmp_path)
+    (repo / "src" / "engram" / "server.py").write_text("# stub, edited after the tag\n")
+    result = _run_epoch_installer(repo, tmp_path, build_dir)
+
+    assert result.returncode == 0, result.stderr
+    assert "alpha_tag=v9.9.9-epoch" in (tmp_path / "engram-home" / ".deployed-version").read_text()
+    assert build_capture.read_text() == _EPOCH_UNSET
+    assert "build epoch: none" in result.stdout
+
+
+def test_epoch_does_not_reach_a_step_that_runs_after_the_build(tmp_path):
+    repo, build_dir, build_capture, later_capture = _epoch_fixture(tmp_path)
+    result = _run_epoch_installer(repo, tmp_path, build_dir)
+
+    assert result.returncode == 0, result.stderr
+    assert build_capture.read_text() == _EPOCH_COMMIT_TIME  # the variable was set for the build...
+    assert later_capture.read_text() == _EPOCH_UNSET  # ...and for nothing the script runs after it
