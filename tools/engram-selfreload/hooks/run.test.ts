@@ -385,14 +385,14 @@ test('C18 several lost rows add up', ON, async ($, on) => {
   expect(rows(seen)[0]!.lost_before).toBe(3)
 })
 
-test('C18 no home at all is a lost row, counted, not a silent return', ON, async ($, on) => {
+test('C18 no home at all is a lost row, counted, not a silent return (the gate refuses: no home to give the helper)', ON, async ($, on) => {
   const { seen } = rig(on, { gate: PASS, env: {} })
   await $.session.start(START)
   await callStep($, 'update')
   await $.turn.complete(COMPLETE)
   expect(seen.writes.size).toBe(0)
   expect(JSON.parse(resultText(await callStep($, 'status'))).lost_rows).toBe(1)
-  expect(seen.commandCalls.length).toBe(1)
+  expect(seen.commandCalls.length).toBe(0)
 })
 
 // ---------------------------------------------------------------- the continuation's own failure

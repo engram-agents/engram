@@ -190,9 +190,18 @@ const DIGEST64 = /^[0-9a-f]{64}$/
  * refuses. Nothing here defaults: a state that is not exactly `tagged` or `green` is no state.
  */
 async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
+  // The helper is told the seat's home as an argument (it reads no ENGRAM_HOME itself): the SAME home the
+  // record rows go under. No home, no gate.
+  let home: string | undefined
+  try {
+    home = await io.home()
+  } catch {
+    home = undefined
+  }
+  if (home === undefined) return { ok: false, reason: 'the content check needs the seat home and none could be resolved' }
   let proc: Proc
   try {
-    proc = await io.runProcess(['python3', `${io.pluginRoot()}/bin/selfreload_check.py`, 'gate', step], GATE_TIMEOUT_MS)
+    proc = await io.runProcess(['python3', `${io.pluginRoot()}/bin/selfreload_check.py`, 'gate', step, '--seat-home', home], GATE_TIMEOUT_MS)
   } catch (err) {
     return { ok: false, reason: `the content check did not run (${oneLine(String(err))})` }
   }

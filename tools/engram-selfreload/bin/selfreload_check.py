@@ -48,7 +48,8 @@ verify-tag <repo> <tagname> <fingerprint> [--seat-home <dir>]
     The annotation is parsed ONLY AFTER the signature verifies, and only the signed part
     of the message (nothing from the signature block on). Key lines, exactly
     `key: value`, one per line: `tester: <seat name>` (tagged tags), `commit: <40 hex>`,
-    `tree: <40 or 64 hex>`, `digest: <64 hex>`. A duplicate key refuses; a line that begins with
+    `tree: <40 or 64 hex>`, `digest: <64 hex>`, `tier: essential|convenience|dev` (required in both
+    states; `Release` carries it). A duplicate key refuses; a line that begins with
     a known key and is not exactly `key: value` with a valid value refuses; a required key
     that is missing refuses; `commit` and `tree` must be the ones the tag points at. An
     UNKNOWN key is ignored (never trusted, never printed): the green annotation also names
@@ -72,11 +73,31 @@ export-and-compare <repo> <tree-id> <installed-root>
     sides with the same exclusions, print `exported=<digest>` and `installed=<digest>`,
     and exit 0 only when they are equal.
 
-gate <step>
-    What the mod runs. `step` is `update` or `reload`. Refuses everything while
-    PINNED_FINGERPRINT is empty, which it is in PR-A of #4327: the shipped state is
-    that update and reload are refused in every case. With a pinned fingerprint it
-    still refuses until the gate's inputs are wired (a later PR).
+gate <update|reload> --seat-home <absolute dir>
+    What the mod runs. `main()` calls `run_gate(step, seat_home, PINNED_FINGERPRINT)`; there is NO
+    command-line way to pass another fingerprint (any extra argument is a usage refusal). Exit 0
+    prints `format_gate_success` (the five lines); any refusal is a reason on stderr. The first
+    failure refuses, in this order:
+      1. an empty pin (`no pinned key fingerprint is set: update and reload are refused`; the
+         shipped state, and it stays FIRST);
+      2. `seat_home` is absolute and exists (no `--seat-home` refuses here, with a usage reason);
+      3. `<seat_home>/.deployed-version` (`key=value` lines) is readable, with `alpha_tag` set and
+         not `none`, `alpha_sha` 7 to 40 hex (compared in lower case) and `alpha_dirty` equal to `clean`;
+      4. `selfreload_source_clone` in `<seat_home>/config.json` is an absolute path to a git repository;
+      5. `verify_tag(clone, alpha_tag, pin, seat_home)` passes (its refusals pass through; a tag
+         that is not in that clone has its own reason);
+      6. the signed `commit:` starts with `alpha_sha`;
+      7. the `tier` in `<seat_home>/marketplace/plugins/engram/.engram-build-manifest.json` equals
+         the signed `tier:` (an early, clear refusal; the digest is the binding, and it covers the manifest);
+      8. `tree_digest(<that root>)` equals the signed `digest:`. The signed side is one digest, not a
+         per-file list, so the refusal gives both digests and cannot name the differing paths.
+
+    `alpha_tag`, `alpha_sha` and the configured clone are agent-writable SELECTORS: they choose
+    what to verify, and the tag signature is the evidence. Because the selectors are agent-writable,
+    a seat can point them at an OLDER signed tag and pass the gate with that older signed tree;
+    that is a legitimate rollback of a signed release, not a break of the binding. The gate claims
+    "this folder is a tree the key signed", never "this is the newest release"; it has no freshness
+    control.
 
 No network. Standard library only.
 """
@@ -93,7 +114,17 @@ import sys
 import tempfile
 from typing import NamedTuple
 
-# The pinned release-key fingerprint. EMPTY in PR-A on purpose: `gate` refuses everything.
+# The pinned release-key fingerprint. EMPTY on purpose: `gate` refuses everything until a key is pinned.
+#
+# The pinned value is the PRIMARY key's fingerprint; the fingerprint of a signing subkey will not
+# verify. The pin is compared with VALIDSIG's field 10 (the primary key's fingerprint); if gpg prints
+# a line too short to carry it, with field 1 (the signing key's own), so a subkey-signed tag then
+# refuses and only a tag signed by the primary itself verifies.
+# The constant is in agent-editable code: it binds tag and key substitution for an unedited tree and
+# is no control against an agent that can write the plugin tree.
+# The gate cannot install or rotate its own pin: the helper runs from the OLD tree and checks the NEW
+# tree against the OLD pin. So the first pin is installed by hand, outside the gate, and every later
+# rotation needs a manual step or a transition signed by the old key.
 PINNED_FINGERPRINT = ""
 
 # The two accepted tag names. `fullmatch` only: no trailing LF, no trailing space, no suffix.
@@ -106,11 +137,12 @@ ANNOTATION_VALUE = {
     "commit": re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}"),
     "tree": re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}"),
     "digest": re.compile(r"[0-9a-f]{64}"),
+    "tier": re.compile(r"essential|convenience|dev"),
 }
-KNOWN_KEY_LINE = re.compile(r"(tester|commit|tree|digest):")
+KNOWN_KEY_LINE = re.compile(r"(tester|commit|tree|digest|tier):")
 SIGNATURE_BLOCK = re.compile(r"^-----BEGIN [A-Z0-9 ]+-----$", re.MULTILINE)
 OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
-FINGERPRINT = re.compile(r"[0-9A-Fa-f]{40,64}")
+FINGERPRINT = re.compile(r"(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})")
 EXCLUDED_DIRS = {b".git", b"__pycache__", b".pytest_cache"}
 
 
@@ -325,6 +357,7 @@ class Release(NamedTuple):
     state: str  # "tagged" or "green"
     tester: str | None  # the annotation's tester, tagged state only
     annotation_digest: str
+    tier: str  # "essential", "convenience" or "dev", from the signed annotation
 
 
 def verify_tag(repo: str, name: str, fingerprint: str, seat_home: str | None = None) -> Release:
@@ -340,7 +373,10 @@ def verify_tag(repo: str, name: str, fingerprint: str, seat_home: str | None = N
         raise Refused("tag name must match deploy/YYYY-MM-DD or deploy/YYYY-MM-DD-green")
     _need_repo(repo)
     # Resolve the name ONCE. From here on only the object id is named.
-    tag_id = _git_text(repo, "rev-parse", "--verify", "-q", f"refs/tags/{name}")
+    found = _git(repo, "rev-parse", "--verify", "-q", f"refs/tags/{name}")
+    if found.returncode != 0:
+        raise Refused(f"tag {name} not found in the repository")
+    tag_id = found.stdout.decode("utf-8", "replace").strip()
     if not OBJECT_ID.fullmatch(tag_id):
         raise Refused("tag did not resolve to an object id")
     if _git_text(repo, "cat-file", "-t", tag_id) != "tag":
@@ -377,7 +413,7 @@ def verify_tag(repo: str, name: str, fingerprint: str, seat_home: str | None = N
     if own_name != name:
         raise Refused(f"the signed tag object is named {own_name or '(nothing)'}, not {name}: refused")
     fields = parse_annotation(raw.stdout)
-    for key in ("commit", "tree", "digest") + (("tester",) if state == "tagged" else ()):
+    for key in ("commit", "tree", "digest", "tier") + (("tester",) if state == "tagged" else ()):
         if key not in fields:
             raise Refused(f"annotation: missing {key} line")
     tree_id = _git_text(repo, "rev-parse", "--verify", f"{tag_id}^{{tree}}")
@@ -394,18 +430,114 @@ def verify_tag(repo: str, name: str, fingerprint: str, seat_home: str | None = N
         mine = seat_identity(seat_home)
         if not mine or mine != tester:  # exact, case-sensitive, never a substring; no identity is not the tester
             raise Refused("tagged, not green: this release is only taken by the seat its tag annotation names as tester")
-    return Release(tag_id, tree_id, commit_id, state, tester, fields["digest"])
+    return Release(tag_id, tree_id, commit_id, state, tester, fields["digest"], fields["tier"])
 
 
 def format_gate_success(rel: Release, installed_digest: str) -> str:
-    """The ONE place the gate's exit-0 stdout is written (`gate` will print this once it is wired; nothing calls
-    it yet, and the gate stays inert). `digest` is what this seat's installed tree digested to; `annotation_digest`
+    """The ONE place the gate's exit-0 stdout is written (`run_gate` returns it and `gate` prints it). `digest` is what this seat's installed tree digested to; `annotation_digest`
     is what the signed tag annotation carries. The mod parses exactly these keys (fixtures/gate-success-*.txt
     pin the bytes on both sides)."""
     lines = [f"ref={rel.tag}", f"digest={installed_digest}", f"annotation_digest={rel.annotation_digest}", f"state={rel.state}"]
     if rel.tester is not None:
         lines.append(f"tester={rel.tester}")
     return "".join(line + "\n" for line in lines)
+
+
+# --------------------------------------------------------------------------- gate
+
+ALPHA_SHA = re.compile(r"[0-9a-f]{7,40}")
+BUILD_MANIFEST = ".engram-build-manifest.json"
+GATE_USAGE = "usage: selfreload_check.py gate <update|reload> --seat-home <absolute dir>"
+
+
+def _read_record(path: str) -> dict[str, str]:
+    """`key=value` lines of the deploy record. A key that appears twice is ambiguous: refused."""
+    try:
+        with open(path, "rb") as fh:
+            text = fh.read().decode("utf-8")
+    except (OSError, ValueError) as err:
+        raise Refused("the deploy record is missing or unreadable (.deployed-version)") from err
+    record: dict[str, str] = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            continue
+        if key in record:
+            raise Refused(f"the deploy record is ambiguous: {key} appears more than once")
+        record[key] = value.strip()
+    return record
+
+
+def run_gate(step: str, seat_home: str | None, fingerprint: str) -> str:
+    """The content gate in front of `update` and `reload`: the success text, or `Refused`.
+
+    The fingerprint is a PARAMETER so a test can pass its own; `main()` passes PINNED_FINGERPRINT and the
+    command line has no way to pass another. The first failure refuses, in the order of the module docstring.
+    """
+    if not fingerprint:
+        raise Refused("no pinned key fingerprint is set: update and reload are refused")
+    if step not in ("update", "reload"):
+        raise Refused(GATE_USAGE)
+    if not seat_home:
+        raise Refused(f"no seat home was given: {GATE_USAGE}")
+    if not os.path.isabs(seat_home):
+        raise Refused("the seat home is not an absolute path")
+    if not os.path.isdir(seat_home):
+        raise Refused("the seat home does not exist")
+    record = _read_record(os.path.join(seat_home, ".deployed-version"))
+    alpha_tag = record.get("alpha_tag", "")
+    if not alpha_tag:
+        raise Refused("the deploy record has no tag: alpha_tag is missing")
+    if alpha_tag == "none":
+        raise Refused("the deploy record names no release: alpha_tag is none")
+    alpha_sha = record.get("alpha_sha", "").lower()
+    if not record.get("alpha_sha"):
+        raise Refused("the deploy record has no commit: alpha_sha is missing")
+    if not ALPHA_SHA.fullmatch(alpha_sha):
+        # Echo the value, bounded and quoted: the record is agent-writable.
+        raise Refused(f"the deploy record's alpha_sha is not 7 to 40 hex: {record.get('alpha_sha', '')[:64]!r}")
+    if record.get("alpha_dirty") != "clean":
+        raise Refused("the deploy record says the install was not from a clean tree: alpha_dirty is not clean")
+    try:
+        with open(os.path.join(seat_home, "config.json"), "rb") as fh:
+            config = json.loads(fh.read().decode("utf-8"))
+    except (OSError, ValueError) as err:
+        raise Refused("the seat's config.json is missing or unreadable") from err
+    if not isinstance(config, dict):
+        raise Refused("the seat's config.json is not a JSON object")
+    clone = config.get("selfreload_source_clone")
+    if clone is None:
+        raise Refused("selfreload_source_clone is not set in config.json")
+    if not isinstance(clone, str):
+        raise Refused("selfreload_source_clone is not a string")
+    if not clone:
+        raise Refused("selfreload_source_clone is empty")
+    if not os.path.isabs(clone):
+        raise Refused("selfreload_source_clone is not an absolute path")
+    try:
+        _need_repo(clone)
+    except Refused as why:
+        raise Refused(f"selfreload_source_clone is not a git repository ({why})") from why
+    rel = verify_tag(clone, alpha_tag, fingerprint, seat_home)
+    if not rel.commit.lower().startswith(alpha_sha):
+        raise Refused("the signed commit differs from the installed record (alpha_sha)")
+    root = os.path.join(seat_home, "marketplace", "plugins", "engram")
+    try:
+        with open(os.path.join(root, BUILD_MANIFEST), "rb") as fh:
+            manifest = json.loads(fh.read().decode("utf-8"))
+    except (OSError, ValueError) as err:
+        raise Refused(f"the build manifest is missing or unreadable ({BUILD_MANIFEST})") from err
+    installed_tier = manifest.get("tier") if isinstance(manifest, dict) else None
+    if not isinstance(installed_tier, str) or not installed_tier:
+        raise Refused("the build manifest has no tier")
+    if installed_tier != rel.tier:
+        raise Refused(f"installed tier {installed_tier}, signed tier {rel.tier}")
+    installed = tree_digest(root)
+    if installed != rel.annotation_digest:
+        # The signed side is one digest, not a per-file list: the differing paths cannot be named from it.
+        raise Refused(f"the installed tree differs from the signed digest (installed {installed}, signed {rel.annotation_digest})")
+    return format_gate_success(rel, installed)
 
 
 def export_tree(repo: str, tree_id: str, dest: str) -> None:
@@ -474,7 +606,7 @@ def export_and_compare(repo: str, tree_id: str, installed: str) -> tuple[str, st
 def _usage() -> Refused:
     return Refused(
         "usage: selfreload_check.py digest <root> [--lines] | verify-tag <repo> <tag> <fingerprint> [--seat-home <dir>] | "
-        "export-and-compare <repo> <tree-id> <installed-root> | diff <rootA> <rootB> | gate <update|reload>"
+        "export-and-compare <repo> <tree-id> <installed-root> | diff <rootA> <rootB> | gate <update|reload> --seat-home <absolute dir>"
     )
 
 
@@ -526,11 +658,14 @@ def main(argv: list[str]) -> int:
             if entries:
                 raise Refused(f"the two trees differ in {len(entries)} path(s)")
         elif cmd == "gate":
+            # `gate <step> [--seat-home <dir>]` and nothing else: there is no way to name a fingerprint here.
+            seat_home = None
+            if len(args) == 3 and args[1] == "--seat-home":
+                seat_home = args[2]
+                args = args[:1]
             if len(args) != 1 or args[0] not in ("update", "reload"):
                 raise _usage()
-            if not PINNED_FINGERPRINT:
-                raise Refused("no pinned key fingerprint is set: update and reload are refused")
-            raise Refused("the gate's inputs are not wired in this build: refused")
+            sys.stdout.write(run_gate(args[0], seat_home, PINNED_FINGERPRINT))
         else:
             raise _usage()
     except Refused as why:
