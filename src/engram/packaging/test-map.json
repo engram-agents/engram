@@ -1376,6 +1376,23 @@
         "tests/test_probe_mods_recall.py"
       ],
       "note": "census 2026-11-18: narrow-directory enumerators of this directory; a new or edited file in it must select them"
+    },
+    {
+      "path_prefix_or_glob": "src/build/",
+      "test_globs": [
+        "tests/test_build_declared_vs_copied.py",
+        "tests/test_build_plugin_hooks_consistency.py",
+        "tests/test_build_source_date_epoch_5061.py",
+        "tests/test_deploy_tag_guard.py",
+        "tests/test_dream_master_tools_list_4323.py",
+        "tests/test_engine_phase3.py",
+        "tests/test_engine_unit.py",
+        "tests/test_engramd_a6_layout_3678.py",
+        "tests/test_prev_release_hooks_gate.py",
+        "tests/test_retired_multi_agent_axis_4255.py",
+        "tests/test_toolcall_repair_tombstone_3249.py"
+      ],
+      "note": "#5076: tests that run the build (as a subprocess, or by calling it in-process) are invisible to layers 1 and 3 for a change under src/build/: PR #5071 changed src/build/engine/build.py and test_retired_multi_agent_axis_4255.py, which runs the build, went red on dev. The list is a floor, not a census: a new test that runs the build adds itself here."
     }
   ],
   "unmapped": [
