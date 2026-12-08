@@ -68,6 +68,8 @@ ALLOWED = (
     ("src/engram/viz/agents.py", "viz-server-multi-agent-2026-05-04.md", "the real filename of a dated design note (active-work/); renaming it in prose would cite a file that does not exist"),
     # -- a fixture of the past -------------------------------------------------------------------------
     ("tools/test_migrate_to_plugin.sh", '{"multi_agent": false}', "fixture of a pre-retirement scatter-era config: the legacy key written on purpose"),
+    # -- a test-map row that names a test by its exact filename (#5076) ---------------------------------
+    ("src/engram/packaging/test-map.json", '"tests/test_retired_multi_agent_axis_4255.py",', "the src/build/ row of the test map names the build-running test by its exact filename, which carries the retired word; the selector globs that name", True),
 )
 
 
@@ -269,6 +271,7 @@ DOC_ALLOWED = (
     ("docs/internal/PR-MERGE-POLICY.md", "Single-agent: it gates surfacing the PR as ready", "verbatim move record (2026-10-03, #3322): the quoted rule text"),
     ("docs/internal/PR-MERGE-POLICY.md", "maintainer. Same rule, different surface", "verbatim move record (2026-10-03, #3322): the quoted rule text, also the pin's last sentence"),
     ("docs/internal/PR-MERGE-POLICY.md", "tests/test_retired_multi_agent_axis_4255s3.py", "a guard-set entry: item 4 must name the test by its exact filename, which carries the retired word, and the runner reads that name from the policy"),
+    ("docs/internal/PR-MERGE-POLICY.md", "`tests/test_retired_multi_agent_axis_4255.py`", "a guard-set entry (#5076): item 4 must name the test by its exact filename, which carries the retired word, and the runner reads that name from the policy"),
 )
 
 

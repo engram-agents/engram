@@ -473,6 +473,12 @@ seat can run it and any other seat can check that it ran.
    at `dev` `9174f642`); with the union of matching rows and the census directory rows it selects the
    guard set plus the three tests that scan the hook directories (measured at the head of the
    union change).
+   Two more, added for #5076 and #5079:
+   `tests/test_retired_multi_agent_axis_4255.py` (it runs the real build, as a subprocess, and compares
+   the built tree, so a change to any built file or to the build itself can redden it while no
+   changed file names it; PR #5071 changed `src/build/engine/build.py` and dev went red, #5076) and
+   `tests/test_owner_test_stamp_discipline_3753.py` (its `test_5` walks every `tests/test_*.py`, so a PR
+   that only adds a test module can redden it; PR #5066 did, #5079).
    The list is a floor, not a census: a PR that adds a test with this property adds
    its name here in the same PR, and a seat that finds one missing adds it. Verify
    the list with `git ls-files` **in a checkout of the base tip**, not the seat's
@@ -878,7 +884,8 @@ seat's run is:
    (Kepler, 2026-11-16). A changed test file selects itself. Docs, skills, templates and configs
    are test inputs in this repo, so a doc change selects the tests that name it. A changed file
    that no test names selects nothing beyond the guard set. The selection is never the whole
-   suite. **The forum's tests** (`src/forum/tests/`) are a separate selection by the same rule,
+   suite. A change under `src/build/` also selects the tests that run the build, through the
+   `src/build/` row of `src/engram/packaging/test-map.json` (#5076). **The forum's tests** (`src/forum/tests/`) are a separate selection by the same rule,
    run in the forum's own environment and never mixed into the `tests/` run. The tool refuses
    instead of printing an empty selection: exit 2 for an unknown ref, 3 for a guard file named in
    item 4 of *Owner merge* that is missing, 4 when it cannot read that list here, 5 when nothing

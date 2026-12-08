@@ -228,6 +228,12 @@ def test_d1_union_equals_first_match_on_the_corpus_except_the_two_hook_prs():
     assert len(base["mappings"]) < len(REAL_MAP["mappings"]) or not any(
         r.get("note", "").startswith(CENSUS_NOTE_PREFIX) for r in REAL_MAP["mappings"]
     )
+    # The src/build/ row (#5076) postdates the 2026-11-18 corpus and adds tests on purpose
+    # for the corpus PRs that touch src/build/; this cell measures the union change alone.
+    base = {
+        **base,
+        "mappings": [r for r in base["mappings"] if r.get("path_prefix_or_glob") != "src/build/"],
+    }
     differing: dict[int, set[str]] = {}
     for pr in CORPUS:
         new = _selection(pr["files"], base)
@@ -257,3 +263,56 @@ def test_d2_directory_rows_add_exactly_what_the_census_says():
         touched_any = touched_any or bool(expected)
         assert after - before == expected, (pr["pr"], sorted(after - before), sorted(expected))
     assert touched_any, "no PR of the corpus touches a census directory; the cell would be vacuous"
+
+
+# ---------------------------------------------------------------------------
+# (e) #5076: a change under src/build/ selects the tests that RUN the build
+# ---------------------------------------------------------------------------
+# PR #5071 changed src/build/engine/build.py. test_retired_multi_agent_axis_4255.py
+# runs the build as a subprocess, so no import and no name reference reached it, and
+# dev went red. The src/build/ row of the real map is the repair; these cells run on
+# the REAL map and the REAL policy, not a synthetic one.
+
+BUILD_ROW_PREFIX = "src/build/"
+BUILD_RUNNER = "tests/test_retired_multi_agent_axis_4255.py"
+STAMP_GUARD = "tests/test_owner_test_stamp_discipline_3753.py"
+GUARDS_ADDED_FOR_5076 = [
+    BUILD_RUNNER,
+    "tests/test_retired_multi_agent_axis_4255s3.py",
+    STAMP_GUARD,
+]
+
+
+def _build_row() -> dict:
+    rows = [r for r in REAL_MAP["mappings"] if r.get("path_prefix_or_glob") == BUILD_ROW_PREFIX]
+    assert len(rows) == 1, f"expected exactly one {BUILD_ROW_PREFIX} row, found {len(rows)}"
+    return rows[0]
+
+
+def test_e1_a_change_to_the_build_selects_the_subprocess_build_test_through_layer_2():
+    # Mutation: delete the src/build/ row -> red (nothing else reaches this test).
+    selected, is_full, _reasons, map_selected = rtt.select_tests(
+        ["src/build/engine/build.py"], str(REPO)
+    )
+    assert is_full is False
+    assert BUILD_RUNNER in selected
+    assert BUILD_RUNNER in map_selected, "reached, but not through the convention map"
+
+
+def test_e2_the_real_guard_set_holds_the_three_whole_tree_guards_of_5076():
+    # Mutation: remove an entry from Owner-merge item 4 of the policy -> red.
+    tests, _tools = rtt.guard_set(str(REPO))
+    missing = [t for t in GUARDS_ADDED_FOR_5076 if t not in tests]
+    assert not missing, f"not in the guard set read from the policy: {missing}"
+
+
+def test_e3_every_test_the_build_row_names_is_a_real_file():
+    # A glob that matches nothing selects nothing, silently (_resolve_convention_map
+    # expands with glob.glob). So each entry must be an exact path to a file that exists.
+    # Mutation: mistype one path in the row -> red, naming it.
+    globs = _build_row()["test_globs"]
+    assert globs, "the src/build/ row names no tests"
+    assert len(globs) == len(set(globs)), "duplicate entry in the src/build/ row"
+    bad = [g for g in globs if not (REPO / g).is_file()]
+    assert not bad, f"the src/build/ row names files that do not exist: {bad}"
+    assert BUILD_RUNNER in globs
