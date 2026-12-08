@@ -619,12 +619,17 @@
     {
       "path": "tools/repo_watch.py",
       "tier": "dev",
-      "note": "Read-only repository reports under one command: `outside` lists what accounts outside the team wrote across a file of repositories since a saved cursor (a source it cannot read is reported as an error and the cursor does not move); `triage` is the open-issue triage report in tools/_repo_watch_triage.py. A team tool, not a user tool."
+      "note": "Read-only repository reports under one command: `outside` lists what accounts outside the team wrote across a file of repositories since a saved cursor (a source it cannot read is reported as an error and the cursor does not move); `triage` is the open-issue triage report in tools/_repo_watch_triage.py; `feedback-draft` and `feedback-seen` are the website feedback-mail draft and its already-filed check in tools/_repo_watch_feedback.py. A team tool, not a user tool."
     },
     {
       "path": "tools/_repo_watch_triage.py",
       "tier": "dev",
       "note": "Private module behind `repo_watch.py triage`: read-only triage report over a repository's open issues (outside reports, security line, weekly label sweeps, rule 2B); it asserts that what it collected equals what the search said, and never writes, labels, comments or closes. Same tier as repo_watch.py, which loads it."
+    },
+    {
+      "path": "tools/_repo_watch_feedback.py",
+      "tier": "dev",
+      "note": "Private module behind `repo_watch.py feedback-draft` and `feedback-seen`: turns one saved website feedback mail into an issue draft for a hand read before posting (closed subject set, the sender's own name and address removed in place within documented limits and other contact-shaped text flagged, quoted replies and headers dropped, hidden characters shown, a fence the reader cannot close; nothing else personal is removed) and writes only its --out file with no network; feedback-seen only reads issues to check a mail's marker. Same tier as repo_watch.py, which loads it."
     },
     {
       "path": "tools/weakest_load_bearing.py",

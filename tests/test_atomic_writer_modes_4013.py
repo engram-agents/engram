@@ -523,6 +523,10 @@ PRIVATE_BY_DESIGN = {
         "one seat's saved reading position (the cursor), read only by this tool; "
         "0600 on every write is intended"
     ),
+    "src/engram/tools/_repo_watch_feedback.py": (
+        "a reader's feedback mail draft before it is posted, read only by the seat that filed it; "
+        "0600 on every write is intended"
+    ),
 }
 
 # Carried with a recorded reading, not unruled. The only in-tree caller of
