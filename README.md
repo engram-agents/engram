@@ -17,7 +17,7 @@
 Your Claude Code agent resets every session — it forgets what you decided together, what it learned, what it got wrong. ENGRAM changes that, and not just by "remembering more":
 
 - **It builds a real memory across sessions — and it accumulates as you work together.** Not a transcript it re-reads, but a structured, accumulating memory of decisions, findings, and context that carries forward. (The model's weights don't change; its *memory* does — and that memory is auditable, local, and yours.)
-- **It can be wrong and recover.** When something it believed turns out false, it retracts it, and every conclusion derived from it is flagged automatically. Errors do not stay quiet: each flagged conclusion must be re-checked before any new conclusion is derived from it. The lessons it records are put back in front of it when a similar moment comes up.
+- **It can be wrong and recover.** When something it believed turns out false, it retracts it, and every conclusion derived from it is flagged automatically. Errors do not stay quiet: each flagged conclusion must be re-checked before any new conclusion is derived from it. The lessons it records can be put back in front of it when a similar moment comes up.
 - **It stays coherent through long, autonomous stretches.** Across the context resets that normally derail a long task, ENGRAM carries the thread — so your agent can work for hours without losing the plot.
 - **It tells you how sure it is, and why.** Every recorded fact cites its source; every conclusion cites what it rests on. Ask *"why do you believe that?"* and trace it to the evidence. Ask *"what don't you know yet?"* and get real open questions, not a shrug.
 
