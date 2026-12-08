@@ -3200,6 +3200,23 @@ def test_epoch_is_the_committer_time_for_a_clean_confirmed_deploy_tag(tmp_path):
     assert f"build epoch: {_EPOCH_COMMIT_TIME} (committer time of v9.9.9-epoch)" in result.stdout
 
 
+def test_epoch_is_the_commit_time_not_the_tagger_time_for_an_annotated_tag(tmp_path):
+    # Release tags are annotated (and signed): the epoch must come from the tagged COMMIT, and the
+    # tag must still be recognised when its object id is not the commit's (the peel).
+    repo, build_dir, build_capture, _ = _epoch_fixture(tmp_path)
+    git_env = {**os.environ, "GIT_COMMITTER_DATE": "2021-06-01T00:00:00Z"}
+    for args in (["tag", "-d", "v9.9.9-epoch"], ["tag", "-a", "v9.9.9-epoch", "-m", "annotated release tag"]):
+        subprocess.run(["git", "-C", str(repo), *args], env=git_env, check=True, capture_output=True)
+    tag_object = subprocess.run(["git", "-C", str(repo), "cat-file", "-t", "refs/tags/v9.9.9-epoch"],
+                                check=True, capture_output=True, text=True).stdout.strip()
+    assert tag_object == "tag"  # the fixture really is annotated now
+    result = _run_epoch_installer(repo, tmp_path, build_dir)
+
+    assert result.returncode == 0, result.stderr
+    assert build_capture.read_text() == _EPOCH_COMMIT_TIME
+    assert f"build epoch: {_EPOCH_COMMIT_TIME} (committer time of v9.9.9-epoch)" in result.stdout
+
+
 def test_a_caller_epoch_is_kept_for_a_clean_confirmed_deploy_tag(tmp_path):
     repo, build_dir, build_capture, _ = _epoch_fixture(tmp_path)
     result = _run_epoch_installer(repo, tmp_path, build_dir, caller_epoch="1234567890")

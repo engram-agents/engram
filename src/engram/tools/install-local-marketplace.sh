@@ -494,13 +494,15 @@ PY
   if [[ $ALLOW_UNTAGGED -eq 0 && $ALLOW_BRANCH -eq 0 && -n "$DEPLOYABLE_TAG" && "$(_worktree_state)" == "clean" ]]; then
     _head_oid="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
     if [[ -n "$_head_oid" ]]; then
-      _epoch_ok=1
       # DEPLOYABLE_TAG is the wrapper's comma-joined, sorted list; every tag must peel to HEAD.
+      # (`git tag --points-at` already peels, so this re-check is defence in depth.)
+      _all_peel=1
       IFS=, read -r -a _epoch_tags <<<"$DEPLOYABLE_TAG"
       for _epoch_tag in "${_epoch_tags[@]}"; do
         _tag_oid="$(git -C "$REPO_ROOT" rev-parse "refs/tags/${_epoch_tag}^{}" 2>/dev/null || true)"
-        [[ "$_tag_oid" == "$_head_oid" ]] || _epoch_ok=0
+        [[ "$_tag_oid" == "$_head_oid" ]] || _all_peel=0
       done
+      _epoch_ok=$_all_peel
     fi
   fi
   _build_env=()
