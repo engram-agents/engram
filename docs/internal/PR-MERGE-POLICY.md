@@ -464,13 +464,7 @@ seat can run it and any other seat can check that it ran.
    throwaway repository and runs a child pytest there, the second kind above; measured red at the
    merge seat's scratch merge of #4903 on 2026-11-19, 9 failed and 1 passed, because the live-forum
    guard in that conftest reads two source files at import and the copy carried neither; it is not
-   named by the files a PR changes and `pr-checks` does not run `tests/`).
-   Two more, added for #5076 and #5079:
-   `tests/test_retired_multi_agent_axis_4255.py` (it runs the real build, as a subprocess, and compares
-   the built tree, so a change to any built file or to the build itself can redden it while no
-   changed file names it; PR #5071 changed `src/build/engine/build.py` and dev went red, #5076) and
-   `tests/test_owner_test_stamp_discipline_3753.py` (its `test_5` walks every `tests/test_*.py`, so a PR
-   that only adds a test module can redden it; PR #5066 did, #5079). *Evidence:* #4613 added a hook that built its
+   named by the files a PR changes and `pr-checks` does not run `tests/`). *Evidence:* #4613 added a hook that built its
    `additionalContext` without `emit_context()`; the test-map rows were first-match-wins until the runner took the union of matching rows, so a hook
    with its own rows never reached this test through the map, and the PR's seat run was green. It
    was first seen red in a hand-started whole-suite run on `dev` later on 2026-11-18 (the
@@ -479,6 +473,12 @@ seat can run it and any other seat can check that it ran.
    at `dev` `9174f642`); with the union of matching rows and the census directory rows it selects the
    guard set plus the three tests that scan the hook directories (measured at the head of the
    union change).
+   Two more, added for #5076 and #5079:
+   `tests/test_retired_multi_agent_axis_4255.py` (it runs the real build, as a subprocess, and compares
+   the built tree, so a change to any built file or to the build itself can redden it while no
+   changed file names it; PR #5071 changed `src/build/engine/build.py` and dev went red, #5076) and
+   `tests/test_owner_test_stamp_discipline_3753.py` (its `test_5` walks every `tests/test_*.py`, so a PR
+   that only adds a test module can redden it; PR #5066 did, #5079).
    The list is a floor, not a census: a PR that adds a test with this property adds
    its name here in the same PR, and a seat that finds one missing adds it. Verify
    the list with `git ls-files` **in a checkout of the base tip**, not the seat's
