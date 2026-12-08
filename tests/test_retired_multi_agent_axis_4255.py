@@ -37,7 +37,6 @@ TIER_RANK = {"essential": 0, "convenience": 1, "dev": 2}
 RETIRED = "--multi-agent is retired and has no effect (#4255)"
 # Paths every build ships that are not manifest `mechanisms` entries (build inputs).
 BUILD_INPUT_PATHS = {"hooks/hooks.json", "packaging/mcp.json", "platform.json", "plugin.json"}
-_TS = re.compile(rb"-dev\.\d{14}\.")
 
 
 # One fixed build time for every build in this file (#5076): the manifest records the stamp
@@ -67,12 +66,12 @@ def _via_cli(out, *args):
 
 
 def _tree(root):
-    """relative path -> sha256, with the per-build timestamp in the version stamp masked."""
+    """relative path -> sha256 of the exact bytes (every build here runs under one fixed SOURCE_DATE_EPOCH)."""
     out = {}
     for dp, _dn, fns in os.walk(root):
         for fn in fns:
             p = os.path.join(dp, fn)
-            out[os.path.relpath(p, root)] = hashlib.sha256(_TS.sub(b"-dev.TS.", Path(p).read_bytes())).hexdigest()
+            out[os.path.relpath(p, root)] = hashlib.sha256(Path(p).read_bytes()).hexdigest()
     return out
 
 
@@ -217,6 +216,8 @@ def test_built_manifest_and_build_log_do_not_mention_the_axis(conv_flagless):
     assert "multi_agent" not in raw
     manifest = json.loads(raw)
     assert set(manifest) == {"tier", "target", "identity", "shipped_paths", "build_stamp", "build_stamp_source"}
+    # This pin is the deterministic guard for the epoch. The two-build comparisons catch an ignored
+    # epoch only when the two builds land in different seconds.
     assert (manifest["build_stamp"], manifest["build_stamp_source"]) == ("20231114221320", "SOURCE_DATE_EPOCH")
     # Slice 3 deleted the second CLAUDE.md template, so the log holds no such word at all.
     assert not re.search(r"multi[-_]agent", r.stdout + r.stderr, re.I)

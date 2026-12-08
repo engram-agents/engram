@@ -633,7 +633,10 @@ def test_g1_good_lines_then_nonzero_exit_is_refused(tmp_path, shims, name):
         "exit 1\n"
     )
     failing.chmod(0o755)
-    _refused(_verify(repo, shims, name))
+    r = _verify(repo, shims, name)
+    _refused(r)
+    # The refusal is the one meant, not any other (a broken shim would also exit non-zero).
+    assert "not a good signature" in r.stderr, r.stderr
 
 
 @pytest.mark.parametrize(
