@@ -1018,6 +1018,42 @@ def check_hooks_consistency(plugin_root: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# output mode normalization — #5117
+# ---------------------------------------------------------------------------
+
+
+def _normalize_tree_modes(plugin_root: str) -> None:
+    """Give the assembled tree a fixed mode set, independent of the process umask and of the modes
+    of the checkout the sources came from (#5117).
+
+    The self-reload release digest hashes each entry's octal mode, so a build that inherits modes
+    from its environment produces a digest only a seat sharing that environment can reproduce.
+    Directories become 0o755; a regular file becomes 0o755 when any execute bit is set and 0o644
+    otherwise. The execute bit is the only source mode this deliberately carries forward.
+    """
+    if not os.path.isdir(plugin_root):
+        return
+    if not os.path.islink(plugin_root):
+        os.chmod(plugin_root, 0o755)
+    for dirpath, dirnames, filenames in os.walk(plugin_root):
+        for dname in dirnames:
+            full = os.path.join(dirpath, dname)
+            # Never chmod through a symlink, and never descend into one (os.walk's
+            # default followlinks=False already stops the descent).
+            if os.path.islink(full):
+                continue
+            os.chmod(full, 0o755)
+        for fname in filenames:
+            full = os.path.join(dirpath, fname)
+            if os.path.islink(full):
+                continue
+            if not os.path.isfile(full):
+                continue
+            mode = os.stat(full).st_mode
+            os.chmod(full, 0o755 if mode & 0o111 else 0o644)
+
+
+# ---------------------------------------------------------------------------
 # file-copy plan + execution — the main build orchestrator
 # ---------------------------------------------------------------------------
 
@@ -1445,6 +1481,12 @@ def build_plugin(
     with open(build_manifest_path, "w", encoding="utf-8") as f:
         json.dump(build_manifest, f, indent=2)
         f.write("\n")
+
+    # ── 7b. Output mode normalization ────────────────────────────────────────
+    # Modes are an input to the self-reload tree digest, so they must come from
+    # the build, not from the caller's umask or the source checkout's modes.
+    # Called after the manifest is written so the manifest is normalized too (#5117).
+    _normalize_tree_modes(plugin_root)
 
     # ── 8. Leak-scan VALIDATE step (foreign bundles only) ────────────────────
 
