@@ -3057,6 +3057,50 @@ def _ready_parse_time(value) -> Optional[datetime]:
     return parsed
 
 
+# pytest's summary line: a count followed by an outcome word, or "no tests ran".
+# Case-sensitive on purpose: a verbose (-v) progress line ends in upper-case
+# PASSED/FAILED and must not be mistaken for the lower-case summary.
+_READY_PYTEST_SUMMARY_RE = re.compile(
+    r"\b\d+\s+(?:passed|failed|errors?)\b|\bno tests ran\b"
+)
+_READY_PYTEST_PASSED_RE = re.compile(r"\b(\d+)\s+passed\b")
+_READY_PYTEST_FAILED_RE = re.compile(r"\b(\d+)\s+failed\b")
+_READY_PYTEST_ERROR_RE = re.compile(r"\b(\d+)\s+errors?\b")
+
+
+def _ready_pytest_summary(ran_text):
+    """Judge a guard-set run log by its pytest summary line.
+
+    Returns ``(summary_line, refusal)``. ``summary_line`` is the LAST non-empty
+    line that looks like a pytest summary; lines after it that are not
+    summaries (a caller may append an exit marker) are ignored. ``refusal`` is
+    None only when that summary reports at least one passing test and no
+    failures or errors; otherwise it is the message saying why.
+    """
+    summary_line = None
+    for line in reversed(ran_text.splitlines()):
+        stripped = line.strip()
+        if stripped and _READY_PYTEST_SUMMARY_RE.search(stripped):
+            summary_line = stripped
+            break
+    if summary_line is None:
+        return None, "run file carries no pytest summary"
+    failed = sum(
+        int(m.group(1)) for m in _READY_PYTEST_FAILED_RE.finditer(summary_line)
+    )
+    errors = sum(
+        int(m.group(1)) for m in _READY_PYTEST_ERROR_RE.finditer(summary_line)
+    )
+    if failed or errors:
+        return summary_line, f"run failed: {summary_line}"
+    passed = sum(
+        int(m.group(1)) for m in _READY_PYTEST_PASSED_RE.finditer(summary_line)
+    )
+    if passed == 0:
+        return summary_line, f"run reports no passing test: {summary_line}"
+    return summary_line, None
+
+
 def _ready_rows(
     *,
     baton_fields,
@@ -3230,12 +3274,15 @@ def _ready_rows(
         rows.append(("tip", "ok" if tip_ok else "NO", tip_value))
 
     # 5. scope -- the guard set is read from the policy; the caller must
-    # declare where the guard-set run wrote its output. Three checks: the
+    # declare where the guard-set run wrote its output. Four checks: the
     # file exists and is non-empty; every guard path appears in its text; its
-    # mtime is at or after the head commit's committer time. The text check is
-    # containment, not whole-line equality: the declaration is a test-RUN log
-    # (verbose pytest writes `tests/test_x.py::test_name PASSED`, quiet runs
-    # write dots), so a bare-line match would refuse every realistic input.
+    # mtime is at or after the head commit's committer time; and its pytest
+    # summary reports at least one passing test with no failures or errors.
+    # The text check is containment, not whole-line equality: the declaration
+    # is a test-RUN log (verbose pytest writes `tests/test_x.py::test_name
+    # PASSED`, quiet runs write dots), so a bare-line match would refuse every
+    # realistic input. Naming the guard files only proves they RAN; the summary
+    # is what proves they PASSED.
     # The tool cannot judge the scope; it can refuse to say ready when the
     # declaration does not hold up.
     guard_tests, tool_checks = (
@@ -3295,6 +3342,15 @@ def _ready_rows(
                                     f"head committer time {scope_head_dt.isoformat()}"
                                 )
                                 scope_verdict = "NO"
+                            else:
+                                summary_line, summary_refusal = (
+                                    _ready_pytest_summary(ran_text)
+                                )
+                                if summary_refusal is not None:
+                                    scope_value += f" ({summary_refusal})"
+                                    scope_verdict = "NO"
+                                else:
+                                    scope_value += f" {summary_line}"
         # Same line: the documented format is one line per surface (#5123
         # review).
         scope_value += " tools=" + tools_line
@@ -4044,8 +4100,10 @@ def build_parser() -> argparse.ArgumentParser:
             "            --claimed-tip (never a local ref)\n"
             "  scope     the policy guard set, with --guard-set-ran naming the\n"
             "            output file the guard-set run wrote; every guard path\n"
-            "            must appear in it and its mtime must be at or after the\n"
-            "            head commit time (or 'declared' when that is unknown)\n\n"
+            "            must appear in it and its mtime must be at or after\n"
+            "            the head commit time (or 'declared' when that is\n"
+            "            unknown), and its pytest summary must report a pass\n"
+            "            with at least one test (no failures or errors)\n\n"
             "Read-only: it never flips, advances, closes or merges, and writes\n"
             "neither the baton nor GitHub.\n\n"
             "Output: one line per surface, 'SURFACE<TAB>ok|declared|NO<TAB>value',\n"
@@ -4078,9 +4136,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--guard-set-ran", metavar="PATH", default=None,
         help=(
             "Path to the output file of the guard-set run. It must exist, be "
-            "non-empty, contain every guard path, and be at least as new as "
-            "the head commit; the tool cannot judge the scope, only whether "
-            "you declared it."
+            "non-empty, contain every guard path, be at least as new as the "
+            "head commit, and carry a pytest summary reporting at least one "
+            "passing test and no failures or errors; the tool cannot judge "
+            "the scope, only whether you declared it. Pytest output modes "
+            "that name the test files: the default and -v do, and -rA does; "
+            "-q does not, so a -q log refuses on the path check."
         ),
     )
     p_ready.add_argument(

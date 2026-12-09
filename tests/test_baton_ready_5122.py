@@ -48,11 +48,14 @@ _GUARD_TESTS = ["tests/test_a.py", "tests/test_b.py"]
 _TOOL_CHECKS = ["tools/x.py", "tools/y.py"]
 
 
+_GREEN_SUMMARY = "=== 393 passed, 1 skipped in 8.21s ==="
+
+
 def _ran_file(tmp_path: Path, content: str = None, mtime: float = _AFTER_HEAD_EPOCH) -> str:
     """Write a declared guard-set run file with a deterministic mtime."""
     ran = tmp_path / "guards.txt"
     if content is None:
-        content = "\n".join(_GUARD_TESTS) + "\n"
+        content = "\n".join(_GUARD_TESTS) + "\n" + _GREEN_SUMMARY + "\n"
     ran.write_text(content)
     os.utime(ran, (mtime, mtime))
     return str(ran)
@@ -581,6 +584,7 @@ def test_c6b_scope_accepts_verbose_pytest_log_lines(tmp_path):
         content=(
             "tests/test_baton.py::test_a PASSED\n"
             "tests/test_baton_ready_5122.py::test_b PASSED\n"
+            + _GREEN_SUMMARY + "\n"
         ),
     )
     rows, status = _baton._ready_rows(**kw)
@@ -627,6 +631,106 @@ def test_c6_guard_set_ran_all_three_hold_is_scope_ok(tmp_path):
     assert "guard_tests=2" in scope[2]
     assert "tool_checks=2" in scope[2]
     assert "tools/x.py" in scope[2]
+    assert status == 0
+
+
+def test_c6c_failed_guard_set_run_is_scope_no_and_prints_the_summary(tmp_path):
+    # A log naming every guard path, fresh, but whose pytest run FAILED must
+    # refuse: naming the files proves they RAN, not that they PASSED. Before
+    # this cell existed, the same input read ok and `baton ready` printed READY
+    # over a red guard set.
+    kw = _ok_kwargs(tmp_path)
+    kw["guard_set_ran"] = _ran_file(
+        tmp_path,
+        content="\n".join(_GUARD_TESTS) + "\n=== 56 failed in 3.2s ===\n",
+    )
+    rows, status = _baton._ready_rows(**kw)
+    scope = _row(rows, "scope")
+    assert scope[1] == "NO"
+    assert "56 failed in 3.2s" in scope[2]
+    assert status == 1
+
+
+def test_c6c_green_guard_set_run_control_is_scope_ok_and_prints_the_summary(
+    tmp_path,
+):
+    # Control on the SAME paths and mtime: only the summary differs, so the
+    # refusal above is the failure report and not another axis of the fixture.
+    kw = _ok_kwargs(tmp_path)
+    kw["guard_set_ran"] = _ran_file(
+        tmp_path,
+        content="\n".join(_GUARD_TESTS) + "\n" + _GREEN_SUMMARY + "\n",
+    )
+    rows, status = _baton._ready_rows(**kw)
+    scope = _row(rows, "scope")
+    assert scope[1] == "ok"
+    assert _GREEN_SUMMARY in scope[2]
+    assert status == 0
+
+
+def test_c6d_one_failure_beside_passes_is_scope_no(tmp_path):
+    kw = _ok_kwargs(tmp_path)
+    kw["guard_set_ran"] = _ran_file(
+        tmp_path,
+        content=(
+            "\n".join(_GUARD_TESTS)
+            + "\n=== 1 failed, 55 passed in 3.2s ===\n"
+        ),
+    )
+    rows, status = _baton._ready_rows(**kw)
+    scope = _row(rows, "scope")
+    assert scope[1] == "NO"
+    assert "1 failed, 55 passed" in scope[2]
+    assert status == 1
+
+
+def test_c6d_no_summary_line_is_scope_no_naming_the_missing_summary(tmp_path):
+    # Paths named, fresh, but no pytest summary at all: the run's outcome is
+    # unknown, so the row refuses rather than assuming it passed.
+    kw = _ok_kwargs(tmp_path)
+    kw["guard_set_ran"] = _ran_file(tmp_path, content="\n".join(_GUARD_TESTS) + "\n")
+    rows, status = _baton._ready_rows(**kw)
+    scope = _row(rows, "scope")
+    assert scope[1] == "NO"
+    assert "no pytest summary" in scope[2]
+    assert status == 1
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "=== no tests ran in 0.01s ===",
+        "=== 0 passed in 0.02s ===",
+    ],
+)
+def test_c6d_summary_with_no_passing_test_is_scope_no(tmp_path, summary):
+    kw = _ok_kwargs(tmp_path)
+    kw["guard_set_ran"] = _ran_file(
+        tmp_path,
+        content="\n".join(_GUARD_TESTS) + "\n" + summary + "\n",
+    )
+    rows, status = _baton._ready_rows(**kw)
+    scope = _row(rows, "scope")
+    assert scope[1] == "NO"
+    assert "no passing test" in scope[2]
+    assert status == 1
+
+
+def test_c6d_trailing_non_summary_line_after_the_summary_is_ignored(tmp_path):
+    # A caller may append an exit marker after pytest's output; the summary
+    # lookup reads the last SUMMARY line, not simply the last line.
+    kw = _ok_kwargs(tmp_path)
+    kw["guard_set_ran"] = _ran_file(
+        tmp_path,
+        content=(
+            "\n".join(_GUARD_TESTS)
+            + "\n" + _GREEN_SUMMARY + "\nexit code: 0\n"
+        ),
+    )
+    rows, status = _baton._ready_rows(**kw)
+    scope = _row(rows, "scope")
+    assert scope[1] == "ok"
+    assert _GREEN_SUMMARY in scope[2]
     assert status == 0
 
 
