@@ -79,6 +79,16 @@ _LABEL_OK = re.compile(r"[A-Za-z0-9:_.-]+")
 _HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
+def _lines(text):
+    """Split on newlines only (``str.splitlines`` also splits on form feed, NEL, U+2028 and a lone
+    carriage return, which would shift the line numbers this tool reports and the hunk counts it
+    follows). One trailing carriage return per line is dropped, so CRLF text reads as LF."""
+    parts = text.split("\n")
+    if parts and parts[-1] == "":
+        parts.pop()
+    return [x[:-1] if x.endswith("\r") else x for x in parts]
+
+
 def _is_placeholder(capture):
     c = capture.casefold()
     return (
@@ -111,7 +121,7 @@ def _line_families(line):
 def scan_text(label, text):
     """Return ``[(label, lineno, family), ...]``, one per (line, family), in line order."""
     hits = []
-    for lineno, line in enumerate(text.splitlines(), start=1):
+    for lineno, line in enumerate(_lines(text), start=1):
         for family in _line_families(line):
             hits.append((label, lineno, family))
     return hits
@@ -127,7 +137,7 @@ def scan_diff(text):
     """Scan the ADDED lines of a unified diff; line numbers are new-file ones."""
     hits = []
     seen = set()
-    lines = text.splitlines()
+    lines = _lines(text)
     i = 0
     path = None
     while i < len(lines):

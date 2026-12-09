@@ -373,12 +373,12 @@ def test_workflow_step_emits_family_only_annotation(wf):
     assert "GITHUB_STEP_SUMMARY" in run
 
 
-def test_workflow_step_executes_and_reports_labels_only(wf, tmp_path):
+def _run_step(wf, tmp_path, tool_path=None):
     bash = shutil.which("bash", path="/usr/bin:/bin")
     if bash is None or shutil.which("git") is None:
         pytest.skip("needs bash and git")
-    run = str(_step(wf)["run"]).replace("tools/host_fact_advise.py", str(TOOL))
-    run = run.replace("${{ env.BASE_REF }}", "$BASE_REF")
+    run = str(_step(wf)["run"]).replace("tools/host_fact_advise.py", str(tool_path or TOOL))
+    # the shipped script is run as written: it holds no workflow expression at all
     assert "${{" not in run
     repo = tmp_path / "r"
     repo.mkdir()
@@ -408,10 +408,43 @@ def test_workflow_step_executes_and_reports_labels_only(wf, tmp_path):
     }
     r = subprocess.run([bash, "-eo", "pipefail", "-c", run], cwd=repo, env=env,
                        capture_output=True, text=True, timeout=60)
-    out = r.stdout + r.stderr
+    return r, r.stdout + r.stderr, summary.read_text() if summary.exists() else ""
+
+
+def test_workflow_step_executes_and_reports_labels_only(wf, tmp_path):
+    r, out, text = _run_step(wf, tmp_path)
     assert r.returncode == 0, out
-    text = summary.read_text()
     assert "::warning file=f.txt,line=2::host-fact advise: home-linux" in out, out
     assert "quux" not in out + text
     assert "body:1 gid" in text and "f.txt:2 home-linux" in text
     assert re.search(r"commit:[0-9a-f]{7}:1 acl-long", text), text
+
+
+def test_workflow_step_says_did_not_run_when_the_scanner_fails(wf, tmp_path):
+    # continue-on-error would turn a crashed scan green; the step must say so itself
+    r, out, text = _run_step(wf, tmp_path, tool_path=tmp_path / "missing_tool.py")
+    assert r.returncode != 0, out
+    assert "DID NOT RUN" in text, text
+    assert "flagged" not in text, text
+
+
+def test_workflow_base_ref_reaches_git_only_as_a_quoted_variable(wf):
+    run = str(_step(wf)["run"])
+    assert "${{" not in run
+    assert run.count('"$BASE_REF"') >= 2 or run.count('"$BASE_REF..HEAD"') + run.count('"$BASE_REF"...HEAD') >= 2
+
+
+# -- line splitting: only a newline ends a line ------------------------------------------------------------------
+@pytest.mark.parametrize("sep", ["\x0c", "\x1c", "\x85", "\u2028", "\r"])
+def test_q_odd_line_separators_do_not_shift_text_line_numbers(tool, sep):
+    text = "a" + sep + "b\n" + linux("quux") + "\n"
+    assert tool.scan_text("body", text) == [("body", 2, "home-linux")]
+
+
+@pytest.mark.parametrize("sep", ["\x0c", "\x1c", "\x85", "\u2028", "\r"])
+def test_q_odd_line_separators_do_not_break_diff_counts(tool, sep):
+    diff = (
+        "diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -0,0 +1,2 @@\n"
+        "+a" + sep + "b\n+" + linux("quux") + "\n"
+    )
+    assert tool.scan_diff(diff) == [("f.txt", 2, "home-linux")]

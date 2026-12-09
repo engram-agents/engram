@@ -562,8 +562,9 @@ jobs:
       # Advisory: reports WHERE a host fact (home path, ACL entry, numeric gid)
       # appears in the PR title, body, commit messages or added diff lines, and
       # which family it is. It never prints the text it found. continue-on-error
-      # keeps it from ever blocking. Title and body reach the shell only through
-      # env: and printf into files, never interpolated into the script. Not
+      # keeps it from ever blocking, so a scanner failure is written to the step summary
+      # as DID NOT RUN. Title, body and the base ref reach the shell only as env
+      # variables (never a workflow expression inside the script). Not
       # scanned: hostnames (a hostname rule needs a list, and the list is the
       # fact), so the issue's "real hostnames" bullet is out of this step.
       # skipped on merge_group: reads the PR payload, which the queue ref does not carry; the gate already ran on the PR's own head
@@ -577,14 +578,21 @@ jobs:
           d=$(mktemp -d)
           printf '%s' "$PR_TITLE" > "$d/title.txt"
           printf '%s' "$PR_BODY" > "$d/body.txt"
-          git diff "${{ env.BASE_REF }}"...HEAD > "$d/pr.diff"
+          git diff "$BASE_REF"...HEAD > "$d/pr.diff"
           args=(--text "title=$d/title.txt" --text "body=$d/body.txt" --diff-file "$d/pr.diff")
-          for full in $(git rev-list --no-merges "${{ env.BASE_REF }}..HEAD"); do
+          for full in $(git rev-list --no-merges "$BASE_REF..HEAD"); do
             short=${full:0:7}
             git log -1 --format=%B "$full" > "$d/commit-$short.txt"
             args+=(--text "commit:$short=$d/commit-$short.txt")
           done
-          python3 tools/host_fact_advise.py "${args[@]}" > "$d/hits.txt"
+          rc=0
+          python3 tools/host_fact_advise.py "${args[@]}" > "$d/hits.txt" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            # continue-on-error would turn a crashed scan green: say so in the summary
+            echo "### host-fact advise: DID NOT RUN (scanner exit $rc)" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::host-fact advise did not run (scanner exit $rc)"
+            exit "$rc"
+          fi
           {
             echo "### host-fact advise: $(wc -l < "$d/hits.txt") line(s) flagged"
             echo '(advisory only; labels and families, never the text)'
