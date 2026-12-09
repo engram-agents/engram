@@ -81,21 +81,22 @@ CLOSED_SHAPES = SHAPES + (SPECIAL,)
 GATE_HELPERS = frozenset({"_owner_reads_enabled", "_owner_active"})
 
 
-# ===================================================================== scanner (stub)
+# ========================================================================== the scanner
 
 
 @dataclass
 class Module:
     path: str
-    tree: object = None
-    parents: dict = field(default_factory=dict)
+    tree: object
+    parents: dict
+    aliases: frozenset  # names bound to the opener by `from ... import connect_regular_ro [as x]`
 
 
 @dataclass
 class Site:
     module: Module
     call: object
-    func: object
+    func: object  # innermost enclosing def, or None at module level
     qualname: str
     ordinal: int
 
@@ -104,45 +105,348 @@ class Site:
         return (self.module.path, self.qualname, self.ordinal)
 
 
-class Population:
-    def __init__(self, modules):
-        self.modules = list(modules)
-
-    @classmethod
-    def from_sources(cls, mapping):
-        raise NotImplementedError
+_FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def parse_module(source, path):
-    raise NotImplementedError
+    tree = ast.parse(source, filename=path)
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+    aliases = {OPENER}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                if a.name == OPENER:
+                    aliases.add(a.asname or a.name)
+    return Module(path, tree, parents, frozenset(aliases))
+
+
+def _is_opener_callee(func, module):
+    if isinstance(func, ast.Name):
+        return func.id in module.aliases
+    if isinstance(func, ast.Attribute):
+        return func.attr == OPENER
+    return False
+
+
+def _scope_of(node, module):
+    """(innermost enclosing def or None, dotted qualified name or '<module>')."""
+    names, func = [], None
+    cur = module.parents.get(node)
+    while cur is not None:
+        if isinstance(cur, _FUNCS + (ast.ClassDef,)):
+            names.append(cur.name)
+            if func is None and isinstance(cur, _FUNCS):
+                func = cur
+        cur = module.parents.get(cur)
+    return func, (".".join(reversed(names)) if names else "<module>")
+
+
+def _sites_of_module(module):
+    found = []
+    for node in ast.walk(module.tree):
+        if isinstance(node, ast.Call) and _is_opener_callee(node.func, module):
+            func, qualname = _scope_of(node, module)
+            found.append((qualname, node.lineno, node.col_offset, node, func))
+    found.sort(key=lambda t: (t[0], t[1], t[2]))
+    sites, counts = [], {}
+    for qualname, _l, _c, node, func in found:
+        counts[qualname] = counts.get(qualname, 0) + 1
+        sites.append(Site(module, node, func, qualname, counts[qualname]))
+    sites.sort(key=lambda s: (s.call.lineno, s.call.col_offset))
+    return sites
 
 
 def find_sites(source, path):
-    raise NotImplementedError
+    return _sites_of_module(parse_module(source, path))
 
 
 def find_definitions(source, path):
-    raise NotImplementedError
+    """`[path]` once per `def connect_regular_ro` in the source."""
+    tree = ast.parse(source, filename=path)
+    return [path for n in ast.walk(tree) if isinstance(n, _FUNCS) and n.name == OPENER]
+
+
+class Population:
+    """Every scanned module, plus an index of every reference to a name."""
+
+    def __init__(self, modules):
+        self.modules = list(modules)
+        self._refs = {}
+        for module in self.modules:
+            for node in ast.walk(module.tree):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                    self._refs.setdefault(node.id, []).append((module, node))
+                elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+                    self._refs.setdefault(node.attr, []).append((module, node))
+                elif isinstance(node, ast.ImportFrom):
+                    for a in node.names:
+                        self._refs.setdefault(a.name, []).append((module, node))
+
+    @classmethod
+    def from_sources(cls, mapping):
+        return cls([parse_module(src, path) for path, src in mapping.items()])
+
+    def refs(self, name):
+        return self._refs.get(name, [])
+
+
+def _ancestors(node, module):
+    cur = module.parents.get(node)
+    while cur is not None:
+        yield cur
+        cur = module.parents.get(cur)
+
+
+# ---- owner gate and polarity
+
+
+def _last_identifier(expr):
+    if isinstance(expr, ast.Call):
+        expr = expr.func
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return None
+
+
+def _is_gate_ref(expr):
+    if not isinstance(expr, (ast.Name, ast.Attribute, ast.Call)):
+        return False
+    name = _last_identifier(expr)
+    if name is None:
+        return False
+    low = name.lower()
+    return "owner" in low or "owned" in low or name in GATE_HELPERS
+
+
+def _polarity(test):
+    """True: the test is a bare gate. False: it is `not <gate>`. None: anything else."""
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        inner = _polarity(test.operand)
+        return None if inner is None else (not inner)
+    return True if _is_gate_ref(test) else None
+
+
+def _in_flag_off_branch(call, module, kind):
+    """`call` sits in the flag-OFF branch of an owner-gated `kind` (ast.IfExp or ast.If)
+    between it and its enclosing def."""
+    child = call
+    for cur in _ancestors(call, module):
+        if isinstance(cur, _FUNCS):
+            return False
+        if isinstance(cur, kind):
+            pol = _polarity(cur.test)
+            if pol is not None:
+                off = cur.orelse if pol else cur.body
+                if isinstance(off, list):
+                    if any(child is s for s in off):
+                        return True
+                elif child is off:
+                    return True
+        child = cur
+    return False
+
+
+def _stmt_exits(stmt):
+    if isinstance(stmt, (ast.Return, ast.Raise)):
+        return True
+    if isinstance(stmt, ast.If):
+        return _always_exits(stmt.body) and bool(stmt.orelse) and _always_exits(stmt.orelse)
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return _always_exits(stmt.body)
+    if isinstance(stmt, ast.Try):
+        if _always_exits(stmt.finalbody):
+            return True
+        normal = _always_exits(stmt.body) or _always_exits(stmt.orelse)
+        return normal and all(_always_exits(h.body) for h in stmt.handlers)
+    return False
+
+
+def _always_exits(stmts):
+    return any(_stmt_exits(s) for s in stmts)
+
+
+def _early_return_guard(call, module):
+    child = call
+    for cur in _ancestors(call, module):
+        for fld in ("body", "orelse", "finalbody"):
+            block = getattr(cur, fld, None)
+            if isinstance(block, list) and any(child is s for s in block):
+                for earlier in block[: [i for i, s in enumerate(block) if s is child][0]]:
+                    if isinstance(earlier, ast.If) and _polarity(earlier.test) is True and _always_exits(earlier.body):
+                        return True
+        if isinstance(cur, _FUNCS):
+            return False  # the def's own body was the last block to read
+        child = cur
+    return False
+
+
+def _no_supplied_connection(site):
+    func, module = site.func, site.module
+    if func is None:
+        return False
+    params = {a.arg for a in func.args.posonlyargs + func.args.args + func.args.kwonlyargs}
+    bound = set()  # names assigned `<param> is None`
+    for node in ast.walk(func):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Compare)
+            and len(node.value.ops) == 1
+            and isinstance(node.value.ops[0], ast.Is)
+            and isinstance(node.value.left, ast.Name)
+            and node.value.left.id in params
+            and isinstance(node.value.comparators[0], ast.Constant)
+            and node.value.comparators[0].value is None
+        ):
+            bound.add(node.targets[0].id)
+    child = site.call
+    for cur in _ancestors(site.call, module):
+        if cur is func:
+            return False
+        if (
+            isinstance(cur, ast.If)
+            and isinstance(cur.test, ast.Name)
+            and cur.test.id in bound
+            and any(child is s for s in cur.body)
+        ):
+            return True
+        child = cur
+    return False
+
+
+def _basic_flag_off(call, module):
+    """The three shapes that only need the call's own function: the shapes (i)-(iii)."""
+    out = []
+    if _in_flag_off_branch(call, module, ast.IfExp):
+        out.append("ifexp-orelse")
+    if _in_flag_off_branch(call, module, ast.If):
+        out.append("if-else-branch")
+    if _early_return_guard(call, module):
+        out.append("early-return-guard")
+    return out
+
+
+def _sole_caller_gated(site, population):
+    func, module = site.func, site.module
+    if func is None or not isinstance(module.parents.get(func), ast.Module):
+        return False
+    refs = []
+    for ref_module, node in population.refs(func.name):
+        if ref_module is module and any(a is func for a in _ancestors(node, module)):
+            continue  # inside F's own def
+        refs.append((ref_module, node))
+    if len(refs) != 1:
+        return False
+    ref_module, node = refs[0]
+    if isinstance(node, ast.ImportFrom):
+        return False
+    caller = ref_module.parents.get(node)
+    if not (isinstance(caller, ast.Call) and caller.func is node):
+        return False
+    caller_func, _ = _scope_of(caller, ref_module)
+    if caller_func is None or not _basic_flag_off(caller, ref_module):
+        return False
+    # F holds no other unguarded path to the opener
+    for other in _sites_of_module(module):
+        if other.call is site.call or not any(a is func for a in _ancestors(other.call, module)):
+            continue
+        if not _basic_flag_off(other.call, module):
+            return False
+    for n in ast.walk(func):
+        if isinstance(n, ast.Name) and n.id in module.aliases or isinstance(n, ast.Attribute) and n.attr == OPENER:
+            par = module.parents.get(n)
+            if not (isinstance(par, ast.Call) and par.func is n):
+                return False
+    return True
 
 
 def shapes_holding(site, population=None):
-    raise NotImplementedError
+    population = population or Population([site.module])
+    holds = _basic_flag_off(site.call, site.module)
+    if _no_supplied_connection(site):
+        holds.append("no-supplied-connection")
+    if _sole_caller_gated(site, population):
+        holds.append("gated-by-sole-caller")
+    return holds
 
 
 def classify(site, population=None):
-    raise NotImplementedError
+    holds = shapes_holding(site, population)
+    return holds[0] if holds else NO_SHAPE
 
 
 def tracked_py_files():
-    raise NotImplementedError
+    try:
+        out = subprocess.run(
+            ["git", "ls-files", "-z", "--", SRC_ROOT],
+            cwd=REPO, capture_output=True, check=True, text=True,
+        ).stdout
+        files = [f for f in out.split("\0") if f.endswith(".py")]
+    except (OSError, subprocess.CalledProcessError):
+        files = []
+    if not files:  # no git metadata: walk the tree
+        files = [p.relative_to(REPO).as_posix() for p in (REPO / SRC_ROOT).rglob("*.py")]
+    return sorted(files)
 
 
-# ============================================================ the named table (empty)
+# ============================================================ the named table
 
 H = "src/engram/hooks/claude/"
 
+_TRIP = H + "engram-lesson-tripwire-hook.py"
+_START = H + "engram-session-start-hook.py"
+_SURF = H + "engram-surface-hook.py"
+_IFX, _IFE, _ERG, _NSC, _SOLE = SHAPES
+
 # key (path, qualname, ordinal) -> (shape, reason). `reason` is required for `special`.
-NAMED_SITES = {}
+NAMED_SITES = {
+    # the caller supplies a connection (the owner shim when its flag is ON); this open is
+    # the no-connection branch
+    (H + "_hooklib.py", "_focused_ids", 1): (_NSC, ""),
+    # lesson-tripwire hook
+    (_TRIP, "load_tripwires", 1): (_IFX, ""),
+    (_TRIP, "render_triggered_principles", 1): (_IFE, ""),
+    (_TRIP, "load_prevention_lessons", 1): (_IFX, ""),
+    (_TRIP, "check_in_turn_recall", 1): (_IFX, ""),
+    # session-start hook
+    (_START, "_check_backup_staleness", 1): (_IFX, ""),
+    (_START, "_check_embedding_restore_flag", 1): (_IFX, ""),
+    (_START, "focus_block", 1): (_IFX, ""),
+    (_START, "saved_focus_sets_block", 1): (_IFX, ""),
+    (_START, "session_checkpoint_block", 1): (_IFX, ""),
+    (_START, "sleep_status_block", 1): (_IFX, ""),
+    (_START, "sleep_status_block", 2): (_IFX, ""),
+    (_START, "_main_impl", 1): (
+        SPECIAL,
+        "the flag-OFF calibration branch opens the store read-only only to test user_version > 0, "
+        "so a flag-OFF fire never builds a store (#3741); a deliberate guard, not a data read",
+    ),
+    # stop hook
+    (H + "engram-stop-hook.py", "_maturity_muted", 1): (_ERG, ""),
+    # surface hook
+    (_SURF, "_check_db_liveness", 1): (
+        SPECIAL,
+        "the liveness probe runs only after the owner block has returned on every path; "
+        "authorizer-governed (the connection reads PRAGMA user_version and nothing else)",
+    ),
+    (_SURF, "_check_embedding_restore_flag", 1): (_IFX, ""),
+    (_SURF, "_dormant_focus_set_candidates", 1): (_IFX, ""),
+    (_SURF, "_render_triggered_principles_section", 1): (_IFX, ""),
+    (_SURF, "_query_attached_packs", 1): (
+        SPECIAL,
+        "opens an attached pack database (uri_params mode=ro&immutable=1), not the store; "
+        "declared out of scope in the ledger registry",
+    ),
+    (_SURF, "_main_impl", 1): (_IFX, ""),
+    # user-identity hook: the gate is in the function's only caller
+    (H + "engram-user-identity-hook.py", "get_person_nodes", 1): (_SOLE, ""),
+}
 
 
 # ============================================================================ the real tree
@@ -439,8 +743,8 @@ def test_no_supplied_connection_needs_the_name_bound_to_a_parameter_none_test():
             return conn
 
         def ids3(read_conn=None):
-            owned = read_conn is None
-            if not owned:
+            no_conn = read_conn is None
+            if not no_conn:
                 conn = connect_regular_ro("p")
             return conn
     """) == [NO_SHAPE] * 3
