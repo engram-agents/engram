@@ -6,11 +6,14 @@ binding, CI, tip claim, guard-set scope) and exits non-zero when any of them
 says no. It never merges.
 
 The cells below target the single PURE function that turns already-fetched
-inputs into five ``(surface, ok, value)`` rows plus the exit status. The
-gathering step (the only place that shells out) is exercised separately by the
-command's own smoke test at the bottom; every cell here injects its inputs.
+inputs into five ``(surface, verdict, value)`` rows plus the exit status, where
+``verdict`` is ``ok`` / ``declared`` / ``NO``. The gathering step (the only
+place that shells out) is exercised separately by the seam cells near the
+bottom; every cell here injects its inputs.
 """
 
+import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -36,11 +39,32 @@ OTHER = "3" * 40
 
 SURFACES = ("baton", "approval", "ci", "tip", "scope")
 
+# Epochs for the fixture times below, computed once so the mtime cells are
+# deterministic rather than depending on the wall clock.
+_HEAD_EPOCH = 1796788800.0    # 2026-12-09T04:00:00Z
+_AFTER_HEAD_EPOCH = 1796796000.0  # 2026-12-09T06:00:00Z
+
+_GUARD_TESTS = ["tests/test_a.py", "tests/test_b.py"]
+_TOOL_CHECKS = ["tools/x.py", "tools/y.py"]
+
+
+def _ran_file(tmp_path: Path, content: str = None, mtime: float = _AFTER_HEAD_EPOCH) -> str:
+    """Write a declared guard-set run file with a deterministic mtime."""
+    ran = tmp_path / "guards.txt"
+    if content is None:
+        content = "\n".join(_GUARD_TESTS) + "\n"
+    ran.write_text(content)
+    os.utime(ran, (mtime, mtime))
+    return str(ran)
+
+
+def _check_runs(*runs) -> dict:
+    """A check-runs API payload holding *runs* (one page)."""
+    return {"total_count": len(runs), "check_runs": list(runs)}
+
 
 def _ok_kwargs(tmp_path: Path) -> dict:
     """A fully-passing input set; each cell overrides exactly one axis."""
-    ran = tmp_path / "guards.txt"
-    ran.write_text("tests/test_a.py\ntests/test_b.py\n")
     return dict(
         baton_fields={
             "turn": "borges",
@@ -58,20 +82,25 @@ def _ok_kwargs(tmp_path: Path) -> dict:
                 "user": {"login": "ariadne"},
             }
         ],
-        checks=[
+        check_runs_payload=_check_runs(
             {
+                "id": 11,
                 "name": "pr-checks",
                 "status": "COMPLETED",
                 "conclusion": "SUCCESS",
-                "completedAt": "2026-12-09T04:10:00Z",
             }
-        ],
+        ),
+        merge_state="CLEAN",
+        pr_state="OPEN",
+        pr_is_draft=False,
         head_sha=HEAD,
         head_committer_time="2026-12-09T04:00:00Z",
         claimed_tip=CLAIMED,
-        fetched_base_sha=CLAIMED,
-        guard_set=(["tests/test_a.py", "tests/test_b.py"], ["tools/x.py", "tools/y.py"]),
-        guard_set_ran=str(ran),
+        base_sha=CLAIMED,
+        base_sha_why=None,
+        guard_set=(list(_GUARD_TESTS), list(_TOOL_CHECKS)),
+        guard_set_why=None,
+        guard_set_ran=_ran_file(tmp_path),
     )
 
 
@@ -81,19 +110,23 @@ def _row(rows, surface):
     return matches[0]
 
 
+def _verdict(rows, surface):
+    return _row(rows, surface)[1]
+
+
 # ---------------------------------------------------------------------------
-# C1 — all five ok -> exit 0, five rows in the fixed order
+# C1 -- all five ok -> exit 0, five rows in the fixed order
 # ---------------------------------------------------------------------------
 
 def test_c1_all_ok_exits_0_with_five_rows_in_fixed_order(tmp_path):
     rows, status = _baton._ready_rows(**_ok_kwargs(tmp_path))
     assert [r[0] for r in rows] == list(SURFACES)
-    assert all(ok for _s, ok, _v in rows), rows
+    assert all(r[1] == "ok" for r in rows), rows
     assert status == 0
 
 
 # ---------------------------------------------------------------------------
-# C2 — turn is another participant -> baton NO, exit 1
+# C2 -- turn is another participant -> baton NO, exit 1
 # ---------------------------------------------------------------------------
 
 def test_c2_turn_with_another_participant_is_baton_no(tmp_path):
@@ -101,7 +134,7 @@ def test_c2_turn_with_another_participant_is_baton_no(tmp_path):
     kw["baton_fields"] = dict(kw["baton_fields"], turn="ariadne")
     rows, status = _baton._ready_rows(**kw)
     baton = _row(rows, "baton")
-    assert baton[1] is False
+    assert baton[1] == "NO"
     assert "turn=ariadne" in baton[2]
     assert status == 1
 
@@ -110,7 +143,7 @@ def test_c2_turn_with_caller_is_baton_ok(tmp_path):
     # Control: the same baton with the turn back at the caller passes, so the
     # C2 refusal above is not the row failing for some unrelated reason.
     rows, status = _baton._ready_rows(**_ok_kwargs(tmp_path))
-    assert _row(rows, "baton")[1] is True
+    assert _row(rows, "baton")[1] == "ok"
     assert status == 0
 
 
@@ -123,20 +156,20 @@ def test_c2b_closed_baton_with_our_turn_is_baton_no(tmp_path):
         kw["baton_fields"] = dict(kw["baton_fields"], status=closed)
         rows, exit_status = _baton._ready_rows(**kw)
         baton = _row(rows, "baton")
-        assert baton[1] is False, closed
+        assert baton[1] == "NO", closed
         assert f"status={closed}" in baton[2]
         assert exit_status == 1, closed
 
 
 # ---------------------------------------------------------------------------
-# C3 — approval binding is the head, not merely "approved"
+# C3 -- approval binding is the head, not merely "approved"
 # ---------------------------------------------------------------------------
 
 def test_c3_no_approved_review_is_approval_no(tmp_path):
     kw = _ok_kwargs(tmp_path)
     kw["reviews"] = []
     rows, status = _baton._ready_rows(**kw)
-    assert _row(rows, "approval")[1] is False
+    assert _row(rows, "approval")[1] == "NO"
     assert status == 1
 
 
@@ -154,7 +187,7 @@ def test_c3_approval_on_an_older_commit_is_approval_no(tmp_path):
     ]
     rows, status = _baton._ready_rows(**kw)
     approval = _row(rows, "approval")
-    assert approval[1] is False
+    assert approval[1] == "NO"
     assert "head=" in approval[2]
     assert status == 1
 
@@ -164,75 +197,240 @@ def test_c3_approval_on_the_head_but_before_the_commit_time_is_no(tmp_path):
     kw = _ok_kwargs(tmp_path)
     kw["head_committer_time"] = "2026-12-09T06:00:00Z"
     rows, status = _baton._ready_rows(**kw)
-    assert _row(rows, "approval")[1] is False
+    assert _row(rows, "approval")[1] == "NO"
     assert status == 1
 
 
 # ---------------------------------------------------------------------------
-# C4 — CI uses the deduped latest run per check name
+# Approval: the LATEST review per reviewer login decides
 # ---------------------------------------------------------------------------
 
-def test_c4_cancelled_same_sha_run_does_not_block_a_later_success(tmp_path):
+def test_a1_approved_then_later_changes_requested_by_same_login_is_no(tmp_path):
+    # A re-review that withdraws the approval must win over the earlier
+    # APPROVED row. Reading "any APPROVED row exists" is the bug.
     kw = _ok_kwargs(tmp_path)
-    kw["checks"] = [
+    kw["reviews"] = [
         {
-            "name": "pr-checks",
-            "status": "COMPLETED",
-            "conclusion": "SUCCESS",
-            "completedAt": "2026-12-09T04:10:00Z",
+            "state": "APPROVED",
+            "commit_id": HEAD,
+            "submitted_at": "2026-12-09T05:00:00Z",
+            "user": {"login": "ariadne"},
         },
         {
-            "name": "pr-checks",
-            "status": "COMPLETED",
-            "conclusion": "CANCELLED",
-            "completedAt": "2026-12-09T04:05:00Z",
+            "state": "CHANGES_REQUESTED",
+            "commit_id": HEAD,
+            "submitted_at": "2026-12-09T07:00:00Z",
+            "user": {"login": "ariadne"},
         },
     ]
     rows, status = _baton._ready_rows(**kw)
-    ci = _row(rows, "ci")
-    assert ci[1] is True
+    assert _row(rows, "approval")[1] == "NO"
+    assert status == 1
+
+
+def test_a1b_later_approved_over_earlier_changes_requested_is_ok(tmp_path):
+    # The same rule, opposite order: an approval submitted after the objection
+    # is the reviewer's current opinion.
+    kw = _ok_kwargs(tmp_path)
+    kw["reviews"] = [
+        {
+            "state": "CHANGES_REQUESTED",
+            "commit_id": HEAD,
+            "submitted_at": "2026-12-09T04:30:00Z",
+            "user": {"login": "ariadne"},
+        },
+        {
+            "state": "APPROVED",
+            "commit_id": HEAD,
+            "submitted_at": "2026-12-09T05:00:00Z",
+            "user": {"login": "ariadne"},
+        },
+    ]
+    rows, _status = _baton._ready_rows(**kw)
+    assert _row(rows, "approval")[1] == "ok"
+
+
+def test_a2_one_logins_latest_approval_survives_another_logins_changes_requested(
+    tmp_path,
+):
+    # Grouping is PER LOGIN: a second reviewer's objection does not erase the
+    # approving reviewer's current APPROVED opinion.
+    kw = _ok_kwargs(tmp_path)
+    kw["reviews"] = [
+        {
+            "state": "APPROVED",
+            "commit_id": HEAD,
+            "submitted_at": "2026-12-09T05:00:00Z",
+            "user": {"login": "ariadne"},
+        },
+        {
+            "state": "CHANGES_REQUESTED",
+            "commit_id": HEAD,
+            "submitted_at": "2026-12-09T06:00:00Z",
+            "user": {"login": "sol"},
+        },
+    ]
+    rows, status = _baton._ready_rows(**kw)
+    assert _row(rows, "approval")[1] == "ok"
     assert status == 0
 
 
-def test_c4_pending_required_check_is_ci_no(tmp_path):
+# ---------------------------------------------------------------------------
+# C4 -- CI: the STRICT question over every run of the required check on this
+# head, with mergeStateStatus the only fallback
+# ---------------------------------------------------------------------------
+
+def test_c4_strict_success_passes_whatever_merge_state_says(tmp_path):
+    # The ci row answers only the CI question; a BLOCKED mergeStateStatus
+    # belongs to the approval row, not here.
     kw = _ok_kwargs(tmp_path)
-    kw["checks"] = [
-        {"name": "pr-checks", "status": "IN_PROGRESS", "conclusion": None}
-    ]
+    kw["merge_state"] = "BLOCKED"
+    rows, _status = _baton._ready_rows(**kw)
+    assert _row(rows, "ci")[1] == "ok"
+
+
+def test_c4_cancelled_same_sha_run_blocks_even_beside_successes(tmp_path):
+    # FLIPPED from the pre-#4646 reading: the merge policy says a cancelled
+    # same-SHA run can block a merge even when another run of the check
+    # passed, so the strict read must NOT dedupe it away.
+    kw = _ok_kwargs(tmp_path)
+    kw["check_runs_payload"] = _check_runs(
+        {
+            "id": 11,
+            "name": "pr-checks",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+        },
+        {
+            "id": 12,
+            "name": "pr-checks",
+            "status": "COMPLETED",
+            "conclusion": "CANCELLED",
+        },
+    )
+    kw["merge_state"] = "BLOCKED"
     rows, status = _baton._ready_rows(**kw)
-    assert _row(rows, "ci")[1] is False
+    ci = _row(rows, "ci")
+    assert ci[1] == "NO"
+    assert "strict=not-all-success" in ci[2]
     assert status == 1
 
 
-def test_c4_unknown_ci_payload_is_no(tmp_path):
-    # Fail closed: an unreadable/absent checks payload is not a pass.
+def test_c4_not_all_success_passes_on_clean_and_prints_both_readings(tmp_path):
+    # mergeStateStatus=CLEAN is GitHub's own merge gate answer, so a stale
+    # cancelled run cannot false-block a PR GitHub says is mergeable. Both raw
+    # readings appear in the value so the owner can see the disagreement.
     kw = _ok_kwargs(tmp_path)
-    kw["checks"] = None
+    kw["check_runs_payload"] = _check_runs(
+        {
+            "id": 11,
+            "name": "pr-checks",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+        },
+        {
+            "id": 12,
+            "name": "pr-checks",
+            "status": "COMPLETED",
+            "conclusion": "CANCELLED",
+        },
+    )
+    kw["merge_state"] = "CLEAN"
     rows, status = _baton._ready_rows(**kw)
-    assert _row(rows, "ci")[1] is False
+    ci = _row(rows, "ci")
+    assert ci[1] == "ok"
+    assert "strict=not-all-success" in ci[2]
+    assert "mergeStateStatus=CLEAN" in ci[2]
+    assert status == 0
+
+
+def test_c4_unknown_payload_with_clean_is_ok_with_blocked_is_no(tmp_path):
+    # Fail closed where GitHub will not answer: an unavailable check-runs
+    # payload is never a pass on its own, but a CLEAN mergeStateStatus is.
+    clean = _ok_kwargs(tmp_path)
+    clean["check_runs_payload"] = None
+    clean["merge_state"] = "CLEAN"
+    rows, _status = _baton._ready_rows(**clean)
+    assert _row(rows, "ci")[1] == "ok"
+    assert "strict=unknown" in _row(rows, "ci")[2]
+
+    blocked = _ok_kwargs(tmp_path)
+    blocked["check_runs_payload"] = None
+    blocked["merge_state"] = "BLOCKED"
+    rows, status = _baton._ready_rows(**blocked)
+    assert _row(rows, "ci")[1] == "NO"
+    assert "mergeStateStatus=BLOCKED" in _row(rows, "ci")[2]
+    assert status == 1
+
+
+def test_c4_pending_required_check_without_clean_is_no(tmp_path):
+    kw = _ok_kwargs(tmp_path)
+    kw["check_runs_payload"] = _check_runs(
+        {"id": 11, "name": "pr-checks", "status": "IN_PROGRESS", "conclusion": None}
+    )
+    kw["merge_state"] = "BLOCKED"
+    rows, status = _baton._ready_rows(**kw)
+    assert _row(rows, "ci")[1] == "NO"
+    assert "strict=pending" in _row(rows, "ci")[2]
     assert status == 1
 
 
 def test_c4_missing_required_check_is_no(tmp_path):
     kw = _ok_kwargs(tmp_path)
-    kw["checks"] = [
-        {"name": "some-other-check", "status": "COMPLETED", "conclusion": "SUCCESS"}
-    ]
+    kw["check_runs_payload"] = _check_runs(
+        {"id": 11, "name": "some-other-check", "status": "COMPLETED", "conclusion": "SUCCESS"}
+    )
+    kw["merge_state"] = "BLOCKED"
     rows, status = _baton._ready_rows(**kw)
-    assert _row(rows, "ci")[1] is False
+    assert _row(rows, "ci")[1] == "NO"
     assert status == 1
 
 
+def test_c4c_non_dict_check_run_does_not_crash(tmp_path):
+    kw = _ok_kwargs(tmp_path)
+    kw["check_runs_payload"] = {
+        "total_count": 2,
+        "check_runs": [
+            {"id": 11, "name": "pr-checks", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            "junk",  # a malformed element must be filtered, not indexed
+        ],
+    }
+    rows, _status = _baton._ready_rows(**kw)
+    assert _row(rows, "ci")[1] == "ok"
+
+
 # ---------------------------------------------------------------------------
-# C5 — the tip claim handshake
+# C5 -- the tip claim handshake reads the base from the API, not a local ref
 # ---------------------------------------------------------------------------
+
+def test_c5_base_sha_equal_to_claim_is_tip_ok(tmp_path):
+    rows, status = _baton._ready_rows(**_ok_kwargs(tmp_path))
+    tip = _row(rows, "tip")
+    assert tip[1] == "ok"
+    assert "claimed=" in tip[2] and "origin=" in tip[2]
+    assert status == 0
+
+
+def test_c5_base_sha_unavailable_is_tip_no_and_prints_the_reason(tmp_path):
+    # A failed read must never fall back to a locally-cached value: that is the
+    # failure the surface exists to catch.
+    kw = _ok_kwargs(tmp_path)
+    kw["base_sha"] = None
+    kw["base_sha_why"] = "gh not found on PATH"
+    rows, status = _baton._ready_rows(**kw)
+    tip = _row(rows, "tip")
+    assert tip[1] == "NO"
+    assert "origin=unavailable" in tip[2]
+    assert "gh not found on PATH" in tip[2]
+    assert status == 1
+
 
 def test_c5_claimed_tip_mismatch_is_tip_no(tmp_path):
     kw = _ok_kwargs(tmp_path)
-    kw["fetched_base_sha"] = OTHER
+    kw["base_sha"] = OTHER
     rows, status = _baton._ready_rows(**kw)
     tip = _row(rows, "tip")
-    assert tip[1] is False
+    assert tip[1] == "NO"
     assert "claimed=" in tip[2] and "origin=" in tip[2]
     assert status == 1
 
@@ -240,23 +438,35 @@ def test_c5_claimed_tip_mismatch_is_tip_no(tmp_path):
 def test_c5_claimed_tip_absent_is_tip_no(tmp_path):
     kw = _ok_kwargs(tmp_path)
     kw["claimed_tip"] = None
-    kw["fetched_base_sha"] = None
+    kw["base_sha"] = None
     rows, status = _baton._ready_rows(**kw)
     tip = _row(rows, "tip")
-    assert tip[1] is False
+    assert tip[1] == "NO"
     assert tip[2] == "--claimed-tip not given"
     assert status == 1
 
 
 # ---------------------------------------------------------------------------
-# C6 — the guard-set declaration
+# C6 -- the guard-set declaration: existence, every guard path, and freshness
 # ---------------------------------------------------------------------------
+
+def test_c6_guard_set_unavailable_is_scope_no_and_names_why(tmp_path):
+    kw = _ok_kwargs(tmp_path)
+    kw["guard_set"] = None
+    kw["guard_set_why"] = "no repo root (pytest.ini + tests/) found; tried --repo-root"
+    rows, status = _baton._ready_rows(**kw)
+    scope = _row(rows, "scope")
+    assert scope[1] == "NO"
+    assert "no repo root" in scope[2]
+    assert scope[2].strip() != "guard_set unavailable"
+    assert status == 1
+
 
 def test_c6_guard_set_ran_missing_file_is_scope_no(tmp_path):
     kw = _ok_kwargs(tmp_path)
     kw["guard_set_ran"] = str(tmp_path / "does-not-exist.txt")
     rows, status = _baton._ready_rows(**kw)
-    assert _row(rows, "scope")[1] is False
+    assert _row(rows, "scope")[1] == "NO"
     assert status == 1
 
 
@@ -266,19 +476,49 @@ def test_c6_guard_set_ran_empty_file_is_scope_no(tmp_path):
     kw = _ok_kwargs(tmp_path)
     kw["guard_set_ran"] = str(empty)
     rows, status = _baton._ready_rows(**kw)
-    assert _row(rows, "scope")[1] is False
+    assert _row(rows, "scope")[1] == "NO"
     assert status == 1
 
 
-def test_c6_guard_set_ran_real_non_empty_file_is_scope_ok(tmp_path):
+def test_c6_guard_set_ran_missing_one_guard_path_is_scope_no_naming_it(tmp_path):
+    kw = _ok_kwargs(tmp_path)
+    kw["guard_set_ran"] = _ran_file(tmp_path, content="tests/test_a.py\n")
+    rows, status = _baton._ready_rows(**kw)
+    scope = _row(rows, "scope")
+    assert scope[1] == "NO"
+    assert "tests/test_b.py" in scope[2]
+    assert status == 1
+
+
+def test_c6_guard_set_ran_older_than_head_is_scope_no_naming_mtime(tmp_path):
+    kw = _ok_kwargs(tmp_path)
+    kw["guard_set_ran"] = _ran_file(tmp_path, mtime=_HEAD_EPOCH - 3600.0)
+    rows, status = _baton._ready_rows(**kw)
+    scope = _row(rows, "scope")
+    assert scope[1] == "NO"
+    assert "mtime" in scope[2]
+    assert status == 1
+
+
+def test_c6_guard_set_ran_all_three_hold_is_scope_ok(tmp_path):
     kw = _ok_kwargs(tmp_path)
     rows, status = _baton._ready_rows(**kw)
     scope = _row(rows, "scope")
-    assert scope[1] is True
+    assert scope[1] == "ok"
     assert "guard_tests=2" in scope[2]
     assert "tool_checks=2" in scope[2]
     assert "tools/x.py" in scope[2]
     assert status == 0
+
+
+def test_c6_head_time_unavailable_makes_scope_declared_not_refused(tmp_path):
+    # Without the head's committer time the freshness check cannot be
+    # evaluated; the surface must say so rather than refuse or claim ok.
+    kw = _ok_kwargs(tmp_path)
+    kw["head_committer_time"] = None
+    rows, _status = _baton._ready_rows(**kw)
+    scope = _row(rows, "scope")
+    assert scope[1] == "declared"
 
 
 def test_c6_guard_set_ran_absent_is_scope_no(tmp_path):
@@ -286,13 +526,20 @@ def test_c6_guard_set_ran_absent_is_scope_no(tmp_path):
     kw["guard_set_ran"] = None
     rows, status = _baton._ready_rows(**kw)
     scope = _row(rows, "scope")
-    assert scope[1] is False
+    assert scope[1] == "NO"
     assert "--guard-set-ran not given" in scope[2]
     assert status == 1
 
 
+def test_c6b_scope_row_is_one_line(tmp_path):
+    # The documented format is one line per surface.
+    rows, _status = _baton._ready_rows(**_ok_kwargs(tmp_path))
+    assert "\n" not in _row(rows, "scope")[2]
+    assert "tools=tools/x.py" in _row(rows, "scope")[2]
+
+
 # ---------------------------------------------------------------------------
-# C7 — a missing baton file is a refusal row, not a traceback
+# C7 -- a missing baton file is a refusal row, not a traceback
 # ---------------------------------------------------------------------------
 
 def test_c7_missing_baton_file_is_baton_no_without_traceback(tmp_path):
@@ -300,13 +547,60 @@ def test_c7_missing_baton_file_is_baton_no_without_traceback(tmp_path):
     kw["baton_fields"] = None
     rows, status = _baton._ready_rows(**kw)
     baton = _row(rows, "baton")
-    assert baton[1] is False
+    assert baton[1] == "NO"
     assert baton[2] == "no baton file"
     assert status == 1
 
 
 # ---------------------------------------------------------------------------
-# C8 — the pure function never shells out
+# Baton row: the live PR state and draft flag
+# ---------------------------------------------------------------------------
+
+def test_b1_planning_open_not_draft_passes_but_blocked_refuses(tmp_path):
+    kw = _ok_kwargs(tmp_path)
+    kw["baton_fields"] = dict(kw["baton_fields"], status="planning")
+    rows, status = _baton._ready_rows(**kw)
+    assert _row(rows, "baton")[1] == "ok"
+    assert status == 0
+
+    kw["baton_fields"] = dict(kw["baton_fields"], status="blocked")
+    rows, status = _baton._ready_rows(**kw)
+    assert _row(rows, "baton")[1] == "NO"
+    assert "status=blocked" in _row(rows, "baton")[2]
+    assert status == 1
+
+
+def test_b2_closed_pr_state_refuses(tmp_path):
+    kw = _ok_kwargs(tmp_path)
+    kw["pr_state"] = "CLOSED"
+    rows, status = _baton._ready_rows(**kw)
+    baton = _row(rows, "baton")
+    assert baton[1] == "NO"
+    assert "state=CLOSED" in baton[2]
+    assert status == 1
+
+
+def test_b2_draft_pr_refuses(tmp_path):
+    kw = _ok_kwargs(tmp_path)
+    kw["pr_is_draft"] = True
+    rows, status = _baton._ready_rows(**kw)
+    baton = _row(rows, "baton")
+    assert baton[1] == "NO"
+    assert "draft=True" in baton[2]
+    assert status == 1
+
+
+def test_b2_unavailable_pr_state_or_draft_refuses(tmp_path):
+    for axis in ("pr_state", "pr_is_draft"):
+        kw = _ok_kwargs(tmp_path)
+        kw[axis] = None
+        rows, status = _baton._ready_rows(**kw)
+        assert _row(rows, "baton")[1] == "NO", axis
+        assert status == 1, axis
+
+
+# ---------------------------------------------------------------------------
+# C8 -- the pure function never shells out
 # ---------------------------------------------------------------------------
 
 def test_c8_pure_function_returns_rows_with_subprocess_booby_trapped(
@@ -329,12 +623,22 @@ def test_c8_pure_function_returns_rows_with_subprocess_booby_trapped(
 def test_ready_subcommand_parses_its_arguments():
     parser = _baton.build_parser()
     args = parser.parse_args(
-        ["ready", "PR-5121", "--claimed-tip", "abc", "--guard-set-ran", "/tmp/g.txt"]
+        [
+            "ready",
+            "PR-5121",
+            "--claimed-tip",
+            "abc",
+            "--guard-set-ran",
+            "/tmp/g.txt",
+            "--repo-root",
+            "/tmp/repo",
+        ]
     )
     assert args.subcommand == "ready"
     assert args.project_id == "PR-5121"
     assert args.claimed_tip == "abc"
     assert args.guard_set_ran == "/tmp/g.txt"
+    assert args.repo_root == "/tmp/repo"
 
 
 def test_ready_subcommand_documents_exit_codes():
@@ -346,7 +650,103 @@ def test_ready_subcommand_documents_exit_codes():
 
 
 # ---------------------------------------------------------------------------
-# The gather seam -- the fail-closed composition, injected (#5123 review)
+# The verdict line and the stderr reminder
+# ---------------------------------------------------------------------------
+
+def _gather_kwargs(tmp_path: Path, **overrides) -> dict:
+    """`_ok_kwargs` as the gather seam would return it (caller is separate)."""
+    kwargs = _ok_kwargs(tmp_path)
+    kwargs.pop("caller")
+    kwargs.update(overrides)
+    return kwargs
+
+
+def test_v1_last_stdout_line_is_the_verdict_and_counts_no_rows(
+    monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(
+        _baton,
+        "_ready_gather",
+        lambda *a, **kw: _gather_kwargs(
+            tmp_path,
+            baton_fields=dict(_ok_kwargs(tmp_path)["baton_fields"], turn="ariadne"),
+        ),
+    )
+    args = argparse.Namespace(
+        project_id="PR-1", claimed_tip=None, guard_set_ran=None, repo_root=None
+    )
+    with pytest.raises(SystemExit) as exc:
+        _baton.cmd_ready(args, {}, "borges", None)
+    assert exc.value.code == 1
+    out = capsys.readouterr().out.splitlines()
+    assert out[-1] == "verdict\tNOT READY\t1 of 5 refused"
+    assert len(out) == 6
+
+
+def test_v2_clean_run_reads_ready_zero_refused(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(
+        _baton, "_ready_gather", lambda *a, **kw: _gather_kwargs(tmp_path)
+    )
+    args = argparse.Namespace(
+        project_id="PR-1", claimed_tip=None, guard_set_ran=None, repo_root=None
+    )
+    with pytest.raises(SystemExit) as exc:
+        _baton.cmd_ready(args, {}, "borges", None)
+    assert exc.value.code == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[-1] == "verdict\tREADY\t0 of 5 refused"
+
+
+def test_v3_declared_rows_are_not_counted_as_refused(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(
+        _baton,
+        "_ready_gather",
+        lambda *a, **kw: _gather_kwargs(tmp_path, head_committer_time=None),
+    )
+    args = argparse.Namespace(
+        project_id="PR-1", claimed_tip=None, guard_set_ran=None, repo_root=None
+    )
+    with pytest.raises(SystemExit):
+        _baton.cmd_ready(args, {}, "borges", None)
+    out = capsys.readouterr().out.splitlines()
+    # scope is `declared` (not refused); only the approval row refuses here.
+    assert out[-1] == "verdict\tNOT READY\t1 of 5 refused"
+
+
+def test_v4_one_stderr_reminder_line_on_every_run(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(
+        _baton, "_ready_gather", lambda *a, **kw: _gather_kwargs(tmp_path)
+    )
+    args = argparse.Namespace(
+        project_id="PR-1", claimed_tip=None, guard_set_ran=None, repo_root=None
+    )
+    with pytest.raises(SystemExit):
+        _baton.cmd_ready(args, {}, "borges", None)
+    err = capsys.readouterr().err.splitlines()
+    assert len([line for line in err if "presser" in line]) == 1
+
+
+def test_v5_repo_root_reaches_the_gather(monkeypatch, tmp_path, capsys):
+    seen = {}
+
+    def _gather(*args, **kw):
+        seen.update(kw)
+        return _gather_kwargs(tmp_path)
+
+    monkeypatch.setattr(_baton, "_ready_gather", _gather)
+    args = argparse.Namespace(
+        project_id="PR-1",
+        claimed_tip=None,
+        guard_set_ran=None,
+        repo_root="/tmp/some-repo",
+    )
+    with pytest.raises(SystemExit):
+        _baton.cmd_ready(args, {}, "borges", None)
+    assert seen.get("repo_root") == "/tmp/some-repo"
+
+
+# ---------------------------------------------------------------------------
+# The gather seam -- the fail-closed composition, injected
 #
 # `_ready_gather` is the only shelling step, so these cells inject every
 # helper it calls: no baton file on disk, no gh, no network, no git.
@@ -363,7 +763,16 @@ body
 """
 
 
-def _wire(monkeypatch, *, raw=_RAW_BATON, gh=None, reviews=([], None), base=CLAIMED):
+def _wire(
+    monkeypatch,
+    *,
+    raw=_RAW_BATON,
+    gh=None,
+    reviews=([], None),
+    base=(CLAIMED, None),
+    guard=((["tests/test_a.py"], ["tools/scan-leaks.py"]), None),
+    check_runs=None,
+):
     """Point every gather helper at an injected value; return the gh call log."""
     calls = []
 
@@ -374,9 +783,12 @@ def _wire(monkeypatch, *, raw=_RAW_BATON, gh=None, reviews=([], None), base=CLAI
     monkeypatch.setattr(_baton, "_ready_read_baton", lambda client, pid: raw)
     monkeypatch.setattr(_baton, "_ready_gh_json", _gh)
     monkeypatch.setattr(_baton, "_rest_review_rows", lambda repo, pr: reviews)
-    monkeypatch.setattr(_baton, "_ready_fetch_base", lambda branch: base)
+    monkeypatch.setattr(_baton, "_ready_base_sha", lambda repo, branch: base)
+    monkeypatch.setattr(_baton, "_ready_guard_set", lambda repo_root=None: guard)
     monkeypatch.setattr(
-        _baton, "_ready_guard_set", lambda: (["tests/test_a.py"], ["tools/scan-leaks.py"])
+        _baton,
+        "_head_check_runs",
+        lambda repo, sha: check_runs if check_runs is not None else _check_runs(),
     )
     return calls
 
@@ -387,8 +799,8 @@ def test_g1_no_anchor_means_no_gh_call_and_refusals(monkeypatch):
     kw = _baton._ready_gather(None, "PR-5123", None, None)
     assert calls == []  # no anchor -> never shell out to gh
     rows, status = _baton._ready_rows(caller="zephyr", **kw)
-    assert _row(rows, "approval")[1] is False
-    assert _row(rows, "ci")[1] is False
+    assert _row(rows, "approval")[1] == "NO"
+    assert _row(rows, "ci")[1] == "NO"
     assert status == 1
 
 
@@ -397,7 +809,7 @@ def test_g2_gh_view_failure_refuses_ci(monkeypatch):
     kw = _baton._ready_gather(None, "PR-5123", None, None)
     rows, _status = _baton._ready_rows(caller="zephyr", **kw)
     assert _row(rows, "ci")[0] == "ci"
-    assert _row(rows, "ci")[1] is False
+    assert _row(rows, "ci")[1] == "NO"
     assert "unavailable" in _row(rows, "ci")[2]
 
 
@@ -406,7 +818,9 @@ def test_g3_review_read_failure_is_flagged_not_silent(monkeypatch):
         return {
             "headRefOid": HEAD,
             "baseRefName": "dev",
-            "statusCheckRollup": [],
+            "state": "OPEN",
+            "isDraft": False,
+            "mergeStateStatus": "CLEAN",
         }
 
     _wire(monkeypatch, gh=gh, reviews=([], "boom"))
@@ -414,6 +828,30 @@ def test_g3_review_read_failure_is_flagged_not_silent(monkeypatch):
     assert kw["reviews"] is None
     rows, _status = _baton._ready_rows(caller="zephyr", **kw)
     assert "reviews unavailable" in _row(rows, "approval")[2]
+
+
+def test_g5_view_reads_state_draft_and_merge_state(monkeypatch):
+    seen_jsons = []
+
+    def gh(args):
+        if args[:2] == ["pr", "view"]:
+            seen_jsons.append(args[args.index("--json") + 1])
+            return {
+                "headRefOid": HEAD,
+                "baseRefName": "dev",
+                "state": "OPEN",
+                "isDraft": False,
+                "mergeStateStatus": "CLEAN",
+            }
+        return {"commit": {"committer": {"date": "2026-01-01T00:00:00Z"}}}
+
+    _wire(monkeypatch, gh=gh)
+    kw = _baton._ready_gather(None, "PR-5123", None, None)
+    assert kw["pr_state"] == "OPEN"
+    assert kw["pr_is_draft"] is False
+    assert kw["merge_state"] == "CLEAN"
+    fields = seen_jsons[0].split(",")
+    assert "state" in fields and "isDraft" in fields and "mergeStateStatus" in fields
 
 
 def _moving_head_gh(heads):
@@ -426,7 +864,9 @@ def _moving_head_gh(heads):
             return {
                 "headRefOid": head,
                 "baseRefName": "dev",
-                "statusCheckRollup": [],
+                "state": "OPEN",
+                "isDraft": False,
+                "mergeStateStatus": "CLEAN",
             }
         return {"commit": {"committer": {"date": "2026-01-01T00:00:00Z"}}}
 
@@ -451,7 +891,7 @@ def test_g4_head_move_between_the_two_reads_refuses_approval(monkeypatch):
     kw = _baton._ready_gather(None, "PR-5123", None, None)
     assert kw["head_stable"] is False
     rows, status = _baton._ready_rows(caller="zephyr", **kw)
-    assert _row(rows, "approval")[1] is False
+    assert _row(rows, "approval")[1] == "NO"
     assert "head moved during read" in _row(rows, "approval")[2]
     assert status == 1
 
@@ -463,36 +903,46 @@ def test_g4b_stable_head_with_the_same_inputs_passes(monkeypatch):
     kw = _baton._ready_gather(None, "PR-5123", None, None)
     assert kw["head_stable"] is True
     rows, _status = _baton._ready_rows(caller="zephyr", **kw)
-    assert _row(rows, "approval")[1] is True
+    assert _row(rows, "approval")[1] == "ok"
 
 
 # ---------------------------------------------------------------------------
-# Rows for the review-round folds
+# The guard-set resolver from an installed (flattened) bundle layout
 # ---------------------------------------------------------------------------
 
-def test_c4b_status_context_entry_is_judged_green(tmp_path):
-    # A status-context rollup entry carries `context` + `state`, not
-    # `name` + `conclusion`; without the normalisation a green status read as
-    # "not-all-success" -- a false NO on an instrument meant to be trusted.
-    kw = _ok_kwargs(tmp_path)
-    kw["checks"] = [{"context": "pr-checks", "state": "SUCCESS"}]
-    rows, status = _baton._ready_rows(**kw)
-    assert _row(rows, "ci")[1] is True
-    assert status == 0
+def _plugin_shaped_tools_dir(tmp_path: Path) -> Path:
+    """A ``.../plugins/engram/tools`` directory with no repo markers above it."""
+    tools = tmp_path / "plugins" / "engram" / "tools"
+    tools.mkdir(parents=True)
+    return tools
 
 
-def test_c4c_non_dict_rollup_element_does_not_crash(tmp_path):
-    kw = _ok_kwargs(tmp_path)
-    kw["checks"] = [
-        {"name": "pr-checks", "status": "COMPLETED", "conclusion": "SUCCESS"},
-        "junk",  # a malformed element must be filtered, not indexed by dedupe
-    ]
-    rows, _status = _baton._ready_rows(**kw)
-    assert _row(rows, "ci")[1] is True
+def test_s1_flattened_layout_without_a_repo_root_returns_a_reason(
+    monkeypatch, tmp_path
+):
+    # In an installed plugin the module sits at .../plugins/engram/tools and
+    # there is no pytest.ini/tests above it; the resolver must return a human
+    # reason, not raise and not claim a guard set.
+    tools = _plugin_shaped_tools_dir(tmp_path)
+    monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
+    monkeypatch.setattr(_baton, "__file__", str(tools / "baton.py"))
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    guard, why = _baton._ready_guard_set(None)
+    assert guard is None
+    assert isinstance(why, str) and why
+    assert "guard_set unavailable" != why.strip()
 
 
-def test_c6b_scope_row_is_one_line(tmp_path):
-    # The documented format is one line per surface.
-    rows, _status = _baton._ready_rows(**_ok_kwargs(tmp_path))
-    assert "\n" not in _row(rows, "scope")[2]
-    assert "tools=tools/x.py" in _row(rows, "scope")[2]
+def test_s2_flattened_layout_accepts_an_explicit_repo_root(monkeypatch, tmp_path):
+    tools = _plugin_shaped_tools_dir(tmp_path)
+    monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
+    monkeypatch.setattr(_baton, "__file__", str(tools / "baton.py"))
+
+    repo_root = Path(__file__).parent.parent
+    guard, why = _baton._ready_guard_set(str(repo_root))
+    assert why is None
+    assert guard is not None
+    guard_tests, tool_checks = guard
+    assert guard_tests and tool_checks

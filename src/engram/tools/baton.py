@@ -79,6 +79,7 @@ from baton_gate import (
     _parse_github_anchor,
     _dedupe_checks_by_latest,
     _strict_required_check_state,
+    _head_check_runs,
     _pr_ci_state,
     _pr_approval_state,
     _GITHUB_ANCHOR_RE,
@@ -3030,8 +3031,8 @@ def cmd_merge(args: argparse.Namespace, config: dict, agent_name: str, client: F
 # owner path then re-does every gate by hand. `ready` is the single read that
 # covers every surface which can say no before a press. It is READ-ONLY: it
 # never flips, advances, closes or merges, and it writes neither the baton nor
-# GitHub. (It does refresh the local remote-tracking ref for the base branch,
-# because the tip surface has to compare against a freshly fetched tip.)
+# GitHub. The tip surface reads the base branch tip from the GitHub API, never
+# from a local (possibly stale) ref and never relative to the caller's cwd.
 # ---------------------------------------------------------------------------
 
 # Fixed output order: the surfaces an owner press must check.
@@ -3055,12 +3056,17 @@ def _ready_rows(
     baton_fields,
     caller,
     reviews,
-    checks,
+    check_runs_payload,
+    merge_state,
+    pr_state,
+    pr_is_draft,
     head_sha,
     head_committer_time,
     claimed_tip,
-    fetched_base_sha,
+    base_sha,
+    base_sha_why=None,
     guard_set,
+    guard_set_why=None,
     guard_set_ran,
     head_stable=True,
 ):
@@ -3072,61 +3078,85 @@ def _ready_rows(
     file, a live PR, or a guard-set run on disk.
 
     Returns ``(rows, exit_status)`` where each row is
-    ``(surface, ok, value)``. ``value`` carries the RAW value read -- a bare
-    verdict cannot be diagnosed afterwards. The order is fixed
-    (``_READY_SURFACES``). ``exit_status`` is ``EXIT_OK`` only when every
-    surface is ok, else ``EXIT_VALIDATION``.
+    ``(surface, verdict, value)`` and ``verdict`` is ``"ok"``, ``"declared"``
+    or ``"NO"``. ``"declared"`` means the surface could not evaluate one leg
+    but did not refuse; it is NOT counted as refused. ``value`` carries the
+    RAW value read -- a bare verdict cannot be diagnosed afterwards. The order
+    is fixed (``_READY_SURFACES``). ``exit_status`` is ``EXIT_OK`` iff no row
+    is ``"NO"``, else ``EXIT_VALIDATION``.
     """
     rows = []
 
-    # 1. baton -- the turn must be with this seat. This is the check that
-    # failed when the owner pressed while the turn had just moved to the merge
-    # seat.
+    # 1. baton -- the turn must be with this seat, the baton must still be in
+    # flight, and the live PR must be OPEN and not a draft. This is the check
+    # that failed when the owner pressed while the turn had just moved to the
+    # merge seat.
+    pr_state_label = pr_state if isinstance(pr_state, str) and pr_state else "unavailable"
+    draft_label = pr_is_draft if isinstance(pr_is_draft, bool) else "unavailable"
     if not baton_fields:
-        rows.append(("baton", False, "no baton file"))
+        rows.append(("baton", "NO", "no baton file"))
     else:
         turn = str(baton_fields.get("turn", "")).strip()
         phase = str(baton_fields.get("phase", "")).strip()
         colleague = str(baton_fields.get("colleague", "")).strip()
         status = str(baton_fields.get("status", "")).strip()
-        value = f"turn={turn} phase={phase} colleague={colleague} status={status}"
+        value = (
+            f"turn={turn} phase={phase} colleague={colleague} status={status} "
+            f"state={pr_state_label} draft={draft_label}"
+        )
         # A CLOSED baton (merged/cancelled) keeps whatever `turn` it had, so
         # the turn test alone would call an already-merged PR "ready". The
         # readiness question is about a baton still in flight, so a closed
-        # status is a NO even when the turn is ours.
+        # status is a NO even when the turn is ours. The GitHub PR state and
+        # draft flag are a second, independent view of the same question.
         ok = (
             bool(caller)
             and bool(turn)
             and turn.lower() == caller.strip().lower()
             and status in ACTIVE_STATUSES
+            and pr_state == "OPEN"
+            and pr_is_draft is False
         )
-        rows.append(("baton", ok, value))
+        rows.append(("baton", "ok" if ok else "NO", value))
 
     # 2. approval -- an APPROVED review on the CURRENT head, submitted at or
-    # after that head commit's committer time. `reviewDecision` alone is never
-    # sufficient: it survives a push.
+    # after that head commit's committer time. Only each reviewer's LATEST
+    # review counts: a later CHANGES_REQUESTED from the same login withdraws
+    # the approval. `reviewDecision` alone is never sufficient: it survives a
+    # push.
     head8 = head_sha[:8] if isinstance(head_sha, str) and head_sha else "unknown"
-    approval_parts = []
-    approval_ok = False
     head_dt = _ready_parse_time(head_committer_time)
+    # Group by login, keeping each login's latest review by submitted_at. An
+    # unparseable timestamp sorts first (never as the latest opinion).
+    latest_by_login = {}
     for review in reviews if isinstance(reviews, list) else []:
         if not isinstance(review, dict):
             continue
-        if str(review.get("state") or "").upper() != "APPROVED":
-            continue
         user = review.get("user")
         login = user.get("login") if isinstance(user, dict) else None
-        login = login if isinstance(login, str) else ""
-        cid = review.get("commit_id")
-        cid = cid if isinstance(cid, str) else ""
+        login = login.strip() if isinstance(login, str) and login.strip() else ""
+        if not login:
+            continue
         submitted = review.get("submitted_at")
         submitted = submitted if isinstance(submitted, str) else ""
-        approval_parts.append(
-            f"{login or '?'}@{cid[:8] if cid else 'none'}@{submitted or 'none'}"
-        )
         submitted_dt = _ready_parse_time(submitted)
+        sort_key = submitted_dt or datetime.min.replace(tzinfo=timezone.utc)
+        existing = latest_by_login.get(login)
+        if existing is None or sort_key >= existing[0]:
+            latest_by_login[login] = (sort_key, review, submitted, submitted_dt)
+    approval_parts = []
+    approval_ok = False
+    for login, (_key, review, submitted, submitted_dt) in latest_by_login.items():
+        review_state = str(review.get("state") or "").upper()
+        cid = review.get("commit_id")
+        cid = cid if isinstance(cid, str) else ""
+        approval_parts.append(
+            f"{login}@{cid[:8] if cid else 'none'}@{submitted or 'none'}"
+            f"@{review_state or '?'}"
+        )
         if (
-            cid == head_sha
+            review_state == "APPROVED"
+            and cid == head_sha
             and head_dt is not None
             and submitted_dt is not None
             and submitted_dt >= head_dt
@@ -3136,7 +3166,7 @@ def _ready_rows(
     if approval_parts:
         approval_value += " " + " ".join(approval_parts)
     else:
-        approval_value += " (no APPROVED review)"
+        approval_value += " (no reviews)"
     if not isinstance(reviews, list):
         approval_value += " (reviews unavailable)"
     if not head_stable:
@@ -3144,96 +3174,119 @@ def _ready_rows(
         # between them, an approval of the OLD head could read as current.
         approval_ok = False
         approval_value += " (head moved during read)"
-    rows.append(("approval", approval_ok, approval_value))
+    rows.append(("approval", "ok" if approval_ok else "NO", approval_value))
 
-    # 3. ci -- the deduped latest run per check name. A pending run is NO; an
-    # unknown verdict is NO (fail closed: unknown must not read as permitted).
-    if not isinstance(checks, list):
-        rows.append(("ci", False, "unknown (checks payload unavailable)"))
-    else:
-        # Filter to dicts FIRST: the dedupe indexes on fields, so a malformed
-        # element must not reach it.
-        dict_checks = [c for c in checks if isinstance(c, dict)]
-        deduped = _dedupe_checks_by_latest(dict_checks)
-        # Normalise the two shapes the rollup can carry: a check-run
-        # (`name` + `conclusion`) and a status-context (`context` + `state`).
-        # The strict helper judges on `conclusion`, so a status-context needs
-        # its `state` mirrored there or a green status reads as not-success.
-        runs = []
-        for check in deduped:
-            run = dict(check)
-            if not run.get("name"):
-                run["name"] = check.get("context") or ""
-            if not run.get("conclusion") and run.get("state"):
-                run["conclusion"] = run["state"]
-            runs.append(run)
-        printed = []
-        for run in runs:
-            raw = run.get("conclusion") or run.get("state") or run.get("status") or ""
-            printed.append(f"{run.get('name') or 'unknown'}={raw or 'none'}")
-        state, detail = _strict_required_check_state(
-            {"check_runs": runs, "total_count": len(runs)},
-            _READY_REQUIRED_CHECK,
-        )
-        ci_value = " ".join(printed) if printed else "(no checks)"
-        ci_value += f" required={state}"
-        if state != "success":
-            ci_value += f" ({detail})"
-        rows.append(("ci", state == "success", ci_value))
+    # 3. ci -- the STRICT question over EVERY run of the required check on
+    # this head (GitHub's merge gate: a cancelled same-SHA run can block the
+    # merge even when another run passed). `mergeStateStatus` is the only
+    # fallback: GitHub's own answer that the PR is mergeable. The ci row
+    # answers only the CI question -- a BLOCKED mergeStateStatus belongs to the
+    # approval row, so a strict success is ok whatever it says.
+    check_state, check_detail = _strict_required_check_state(
+        check_runs_payload, _READY_REQUIRED_CHECK
+    )
+    merge_label = merge_state if isinstance(merge_state, str) and merge_state else "unavailable"
+    ci_value = (
+        f"strict={check_state} ({check_detail}) mergeStateStatus={merge_label}"
+    )
+    ci_ok = check_state == "success" or merge_state == "CLEAN"
+    rows.append(("ci", "ok" if ci_ok else "NO", ci_value))
 
     # 4. tip -- the TIP CLAIM handshake, made mechanical rather than
-    # remembered. A press that skipped it is not ready.
+    # remembered. `base_sha` is the base branch tip read from the GitHub API;
+    # a failed read is never replaced by a local ref.
     if not claimed_tip:
-        rows.append(("tip", False, "--claimed-tip not given"))
+        rows.append(("tip", "NO", "--claimed-tip not given"))
     else:
         claimed8 = claimed_tip[:8] if len(claimed_tip) >= 8 else claimed_tip
         origin8 = (
-            fetched_base_sha[:8]
-            if isinstance(fetched_base_sha, str) and fetched_base_sha
-            else "unknown"
+            base_sha[:8]
+            if isinstance(base_sha, str) and base_sha
+            else "unavailable"
         )
-        ok = (
-            isinstance(fetched_base_sha, str)
-            and bool(fetched_base_sha)
-            and claimed_tip.strip() == fetched_base_sha.strip()
+        tip_ok = (
+            isinstance(base_sha, str)
+            and bool(base_sha)
+            and claimed_tip.strip() == base_sha.strip()
         )
-        rows.append(("tip", ok, f"claimed={claimed8} origin={origin8}"))
+        tip_value = f"claimed={claimed8} origin={origin8}"
+        if not tip_ok:
+            if isinstance(base_sha, str) and base_sha:
+                tip_value += " (claimed tip differs from the base tip)"
+            else:
+                tip_value += f" ({base_sha_why or 'base tip unavailable'})"
+        rows.append(("tip", "ok" if tip_ok else "NO", tip_value))
 
     # 5. scope -- the guard set is read from the policy; the caller must
-    # declare where the guard-set run wrote its output. The tool cannot judge
-    # the scope; it can refuse to say ready when the caller has not declared
-    # it.
+    # declare where the guard-set run wrote its output. Three checks: the
+    # file exists and is non-empty; every guard path appears as a line in it;
+    # its mtime is at or after the head commit's committer time. The tool
+    # cannot judge the scope; it can refuse to say ready when the declaration
+    # does not hold up.
     guard_tests, tool_checks = (
         guard_set
         if isinstance(guard_set, tuple) and len(guard_set) == 2
         else (None, None)
     )
     if guard_tests is None or tool_checks is None:
-        rows.append(("scope", False, "guard_set unavailable"))
+        rows.append(("scope", "NO", guard_set_why or "guard_set unavailable"))
     else:
         scope_value = f"guard_tests={len(guard_tests)} tool_checks={len(tool_checks)}"
         tools_line = " ".join(str(p) for p in tool_checks) or "(none)"
+        scope_verdict = "ok"
         if not guard_set_ran:
             scope_value += " --guard-set-ran not given"
-            scope_ok = False
+            scope_verdict = "NO"
         else:
             try:
-                with open(guard_set_ran, encoding="utf-8") as fh:
-                    line_count = sum(1 for _ in fh)
+                ran_text = Path(guard_set_ran).read_text(encoding="utf-8")
             except OSError:
-                line_count = 0
-            if line_count > 0:
-                scope_value += f" ran={guard_set_ran} lines={line_count}"
-                scope_ok = True
-            else:
+                ran_text = ""
+            if not ran_text.strip():
                 scope_value += f" ran={guard_set_ran} (missing or empty)"
-                scope_ok = False
+                scope_verdict = "NO"
+            else:
+                ran_lines = [line.strip() for line in ran_text.splitlines()]
+                scope_value += (
+                    f" ran={guard_set_ran} "
+                    f"lines={len([line for line in ran_lines if line])}"
+                )
+                missing = [str(p) for p in guard_tests if str(p) not in ran_lines]
+                if missing:
+                    scope_value += f" missing declared guard test {missing[0]}"
+                    scope_verdict = "NO"
+                else:
+                    scope_head_dt = _ready_parse_time(head_committer_time)
+                    if scope_head_dt is None:
+                        scope_value += (
+                            " (head time unavailable; freshness not checked)"
+                        )
+                        scope_verdict = "declared"
+                    else:
+                        try:
+                            ran_mtime = os.path.getmtime(guard_set_ran)
+                        except OSError:
+                            ran_mtime = None
+                        if ran_mtime is None:
+                            scope_value += " (mtime unavailable)"
+                            scope_verdict = "NO"
+                        else:
+                            ran_dt = datetime.fromtimestamp(
+                                ran_mtime, tz=timezone.utc
+                            )
+                            if ran_dt < scope_head_dt:
+                                scope_value += (
+                                    f" mtime {ran_dt.isoformat()} is older than "
+                                    f"head committer time {scope_head_dt.isoformat()}"
+                                )
+                                scope_verdict = "NO"
         # Same line: the documented format is one line per surface (#5123
         # review).
         scope_value += " tools=" + tools_line
-        rows.append(("scope", scope_ok, scope_value))
+        rows.append(("scope", scope_verdict, scope_value))
 
-    status = EXIT_OK if all(ok for _s, ok, _v in rows) else EXIT_VALIDATION
+    refused = sum(1 for _s, verdict, _v in rows if verdict == "NO")
+    status = EXIT_OK if refused == 0 else EXIT_VALIDATION
     return rows, status
 
 
@@ -3271,54 +3324,92 @@ def _ready_gh_json(args_list):
     return body
 
 
-def _ready_fetch_base(base_branch):
-    """Fetch ``origin/<base>`` and return the fetched tip, or None."""
-    try:
-        subprocess.run(
-            ["git", "fetch", "origin", base_branch],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        proc = subprocess.run(
-            ["git", "rev-parse", f"origin/{base_branch}"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    return proc.stdout.strip() or None
+def _ready_base_sha(repo, base_branch):
+    """Read the base branch tip from the GitHub API: ``(sha, why)``.
+
+    ``gh api repos/<repo>/git/ref/heads/<base>`` ``.object.sha``. No git, no
+    subprocess beyond the shared gh identity read, and no dependence on the
+    caller's cwd. Never returns a locally-cached value: a failed fetch of the
+    LOCAL ref is exactly the stale-read failure this surface exists to catch.
+    On any failure (bad slug, non-200, missing field, gh unavailable) the
+    answer is ``(None, <short reason>)`` and the tip row refuses.
+    """
+    if not (isinstance(repo, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", repo)):
+        return None, "repo is not a plain owner/name slug"
+    if not (isinstance(base_branch, str) and base_branch.strip()):
+        return None, "no base branch"
+    body, why = _gh_read_json(
+        ["api", f"repos/{repo}/git/ref/heads/{base_branch.strip()}"]
+    )
+    if why is not None:
+        return None, why
+    obj = body.get("object") if isinstance(body, dict) else None
+    sha = obj.get("sha") if isinstance(obj, dict) else None
+    if not (isinstance(sha, str) and sha.strip()):
+        return None, "base ref payload has no object.sha"
+    return sha.strip(), None
 
 
-def _ready_guard_set():
-    """Call ``guard_set()`` from tools/run_touched_tests.py (lazy import).
+def _ready_guard_set(repo_root=None):
+    """Resolve the repo root and read the policy guard set: ``(guard_set, why)``.
+
+    Resolution order: ``--repo-root`` (when given), then the module's own
+    location (the source tree), then the caller's cwd. A candidate counts only
+    when walking up from it finds ``pytest.ini`` and a ``tests/`` directory.
+    In an installed (flattened) plugin the module sits at
+    ``.../plugins/engram/tools`` with no repo markers above it, so the cwd
+    fallback and the flag are what make the surface usable there.
 
     tools/run_touched_tests.py is a DEV-tier module while baton.py is
     CONVENIENCE-tier, so the import is deliberately inside this function: a
     convenience-only install must still be able to run every other baton
-    command. On such an install the scope surface reports the guard set as
-    unavailable. A ``GuardSetError`` prints its own message (its codes 3/4
-    name the missing path or document) and exits non-zero.
+    command. On such an install ``why`` says so. A ``GuardSetError`` prints
+    its own message (its codes 3/4 name the missing path or document) and
+    exits non-zero.
     """
     try:
         from run_touched_tests import GuardSetError, _find_repo_root, guard_set
     except Exception:
-        return None
+        return None, (
+            "run_touched_tests is not importable from this install (the guard "
+            "set is DEV-tier; pass --repo-root from a source checkout)"
+        )
+    tried = []
+    root = None
+    if repo_root:
+        # The flag names the root itself, so it is checked directly: a bad
+        # path must not silently resolve to some ancestor repository.
+        given = Path(repo_root)
+        if (given / "pytest.ini").exists() and (given / "tests").is_dir():
+            root = given
+        else:
+            tried.append(f"--repo-root ({given}): no pytest.ini + tests/")
+    if root is None:
+        # The other candidates are places baton may be running FROM, so the
+        # walk upward to the enclosing checkout is what is wanted there.
+        for label, start in (
+            ("module location", Path(__file__).resolve().parent),
+            ("cwd", Path.cwd()),
+        ):
+            try:
+                root = _find_repo_root(start)
+            except Exception:
+                tried.append(f"{label} ({start})")
+                continue
+            break
+    if root is None:
+        return None, (
+            "no repo root (pytest.ini + tests/) found above any candidate; "
+            "tried " + ", ".join(tried)
+        )
     try:
-        repo_root = str(_find_repo_root(Path(__file__).resolve().parent))
-    except Exception:
-        return None
-    try:
-        return guard_set(repo_root)
+        return guard_set(str(root)), None
     except GuardSetError as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(exc.code)
 
 
-def _ready_gather(client, project_id, claimed_tip, guard_set_ran):
+def _ready_gather(client, project_id, claimed_tip, guard_set_ran, repo_root=None):
     """Fetch everything `_ready_rows` needs. The ONLY shelling-out step."""
     raw = _ready_read_baton(client, project_id)
     fields = _parse_frontmatter(raw)[0] if raw else None
@@ -3331,7 +3422,10 @@ def _ready_gather(client, project_id, claimed_tip, guard_set_ran):
 
     head_sha = None
     head_committer_time = None
-    checks = None
+    check_runs_payload = None
+    merge_state = None
+    pr_state = None
+    pr_is_draft = None
     reviews = None
     head_stable = True
     base_branch = _READY_DEFAULT_BASE
@@ -3343,7 +3437,7 @@ def _ready_gather(client, project_id, claimed_tip, guard_set_ran):
                 "view",
                 pr_number,
                 "--json",
-                "headRefOid,baseRefName,statusCheckRollup",
+                "headRefOid,baseRefName,state,isDraft,mergeStateStatus",
                 "--repo",
                 repo,
             ]
@@ -3355,9 +3449,15 @@ def _ready_gather(client, project_id, claimed_tip, guard_set_ran):
             base = view.get("baseRefName")
             if isinstance(base, str) and base.strip():
                 base_branch = base.strip()
-            rollup = view.get("statusCheckRollup")
-            if isinstance(rollup, list):
-                checks = rollup
+            github_state = view.get("state")
+            if isinstance(github_state, str):
+                pr_state = github_state
+            draft = view.get("isDraft")
+            if isinstance(draft, bool):
+                pr_is_draft = draft
+            merge = view.get("mergeStateStatus")
+            if isinstance(merge, str):
+                merge_state = merge
         if head_sha:
             commit = _ready_gh_json(["api", f"repos/{repo}/commits/{head_sha}"])
             if isinstance(commit, dict):
@@ -3372,6 +3472,11 @@ def _ready_gather(client, project_id, claimed_tip, guard_set_ran):
                 )
                 if isinstance(date, str):
                     head_committer_time = date
+            # The strict CI read: every run of the required check on this
+            # head, from the check-runs API. `_head_check_runs` never raises;
+            # a failure is a dict that `_strict_required_check_state` reads as
+            # "unknown" (never as a pass).
+            check_runs_payload = _head_check_runs(repo, head_sha)
         rows, failure = _rest_review_rows(repo, pr_number)
         if failure is None:
             reviews = rows
@@ -3384,19 +3489,27 @@ def _ready_gather(client, project_id, claimed_tip, guard_set_ran):
         if not isinstance(after, dict) or after.get("headRefOid") != head_sha:
             head_stable = False
 
-    fetched_base_sha = None
+    base_sha = None
+    base_sha_why = None
     if claimed_tip:
-        fetched_base_sha = _ready_fetch_base(base_branch)
+        base_sha, base_sha_why = _ready_base_sha(repo, base_branch)
+
+    guard_set, guard_set_why = _ready_guard_set(repo_root)
 
     return dict(
         baton_fields=fields,
         reviews=reviews,
-        checks=checks,
+        check_runs_payload=check_runs_payload,
+        merge_state=merge_state,
+        pr_state=pr_state,
+        pr_is_draft=pr_is_draft,
         head_sha=head_sha,
         head_committer_time=head_committer_time,
         claimed_tip=claimed_tip,
-        fetched_base_sha=fetched_base_sha,
-        guard_set=_ready_guard_set(),
+        base_sha=base_sha,
+        base_sha_why=base_sha_why,
+        guard_set=guard_set,
+        guard_set_why=guard_set_why,
         guard_set_ran=guard_set_ran,
         head_stable=head_stable,
     )
@@ -3404,15 +3517,27 @@ def _ready_gather(client, project_id, claimed_tip, guard_set_ran):
 
 def cmd_ready(args: argparse.Namespace, config: dict, agent_name: str, client: ForumClient) -> None:
     """Report every surface that can say no before an owner press. Never merges."""
+    print(
+        "baton ready: mechanics only — the security/⛔ classes, any "
+        "non-clearance state, and the decision to press remain the presser's "
+        "call.",
+        file=sys.stderr,
+    )
     gathered = _ready_gather(
         client=client,
         project_id=args.project_id,
         claimed_tip=getattr(args, "claimed_tip", None),
         guard_set_ran=getattr(args, "guard_set_ran", None),
+        repo_root=getattr(args, "repo_root", None),
     )
     rows, status = _ready_rows(caller=agent_name, **gathered)
-    for surface, ok, value in rows:
-        print(f"{surface}\t{'ok' if ok else 'NO'}\t{value}")
+    for surface, verdict, value in rows:
+        print(f"{surface}\t{verdict}\t{value}")
+    refused = sum(1 for _s, verdict, _v in rows if verdict == "NO")
+    print(
+        f"verdict\t{'READY' if refused == 0 else 'NOT READY'}\t"
+        f"{refused} of {len(rows)} refused"
+    )
     sys.exit(status)
 
 
@@ -3893,21 +4018,28 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Report every surface that can say no before a press, one line\n"
             "each, and exit non-zero when any of them says no:\n"
-            "  baton     the turn is with this seat (turn/phase/colleague/status)\n"
-            "  approval  an APPROVED review on the current head, submitted at or\n"
-            "            after that head commit's committer time\n"
-            "  ci        the required 'pr-checks' check is SUCCESS, from the\n"
-            "            deduped latest run per check name (pending/unknown = NO)\n"
-            "  tip       origin/<base> equals --claimed-tip\n"
+            "  baton     the turn is with this seat, the baton is in flight,\n"
+            "            and the live PR is OPEN and not a draft\n"
+            "  approval  each reviewer's LATEST review is APPROVED on the current\n"
+            "            head, submitted at or after its committer time\n"
+            "  ci        EVERY run of the required 'pr-checks' check on this head\n"
+            "            succeeded, or mergeStateStatus is CLEAN (a cancelled\n"
+            "            same-SHA run can block the merge, so nothing is deduped)\n"
+            "  tip       the base branch tip read from the GitHub API equals\n"
+            "            --claimed-tip (never a local ref)\n"
             "  scope     the policy guard set, with --guard-set-ran naming the\n"
-            "            non-empty output file the guard-set run wrote\n\n"
+            "            output file the guard-set run wrote; every guard path\n"
+            "            must appear in it and its mtime must be at or after the\n"
+            "            head commit time (or 'declared' when that is unknown)\n\n"
             "Read-only: it never flips, advances, closes or merges, and writes\n"
             "neither the baton nor GitHub.\n\n"
-            "Output: one line per surface, 'SURFACE<TAB>ok|NO<TAB>value', in the\n"
-            "fixed order baton, approval, ci, tip, scope. value is the RAW value\n"
-            "read, so a refusal can be diagnosed afterwards.\n\n"
+            "Output: one line per surface, 'SURFACE<TAB>ok|declared|NO<TAB>value',\n"
+            "in the fixed order baton, approval, ci, tip, scope, then one final\n"
+            "line 'verdict<TAB>READY|NOT READY<TAB><n> of 5 refused'. value is\n"
+            "the RAW value read, so a refusal can be diagnosed afterwards.\n"
+            "'declared' means a leg could not be evaluated but is not refused.\n\n"
             "Exit codes:\n"
-            "  0  all five surfaces are ok\n"
+            "  0  no surface refused (ok or declared)\n"
             "  1  at least one surface says NO\n"
             "  3  the guard set names a path absent from the tree\n"
             "  4  the policy document or its anchors are missing"
@@ -3922,16 +4054,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_ready.add_argument(
         "--claimed-tip", metavar="SHA", default=None,
         help=(
-            "The tip you published before fetching. Compared with the fetched "
-            "origin/<base>; a press that skipped this handshake is not ready."
+            "The tip you published before fetching. Compared with the base "
+            "branch tip read from the GitHub API; a press that skipped this "
+            "handshake is not ready."
         ),
     )
     p_ready.add_argument(
         "--guard-set-ran", metavar="PATH", default=None,
         help=(
-            "Path to the output file of the guard-set run. Must exist and be "
-            "non-empty; the tool cannot judge the scope, only whether you "
-            "declared it."
+            "Path to the output file of the guard-set run. It must exist, be "
+            "non-empty, contain every guard path, and be at least as new as "
+            "the head commit; the tool cannot judge the scope, only whether "
+            "you declared it."
+        ),
+    )
+    p_ready.add_argument(
+        "--repo-root", metavar="PATH", default=None,
+        help=(
+            "Repository root to resolve the policy guard set from. Needed when "
+            "baton runs from an installed plugin tree, where the module's own "
+            "location is not inside a source checkout; the caller's cwd is "
+            "tried as a fallback."
         ),
     )
 
