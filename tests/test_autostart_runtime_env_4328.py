@@ -42,6 +42,9 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux",
 SCRIPT =Path(__file__).resolve().parent.parent / "deploy" / "autostart" / "agent-session-launch.sh"
 RUNNER_LINE = 'RUNNER="/usr/local/lib/agentctl/autostart/agent-session-run.sh"'
 WARN = "WARNING: autostart session env:"
+# Key `_launch` adds to the child dict for the umask the stub tmux inherited.
+# Not an environment variable: a process attribute, captured by the stub.
+INHERITED_UMASK_KEY = "__inherited_umask__"
 UID = os.getuid()
 
 
@@ -101,12 +104,14 @@ def rt():
 
 
 def _launch(tmp_path: Path, *, run_user: Path | None, boot_env: str | None = None,
-            fake_uid: int | None = None, id_fails: bool = False):
+            fake_uid: int | None = None, id_fails: bool = False,
+            start_umask: str | None = None):
     home = tmp_path / "home"
     (home / ".engram").mkdir(parents=True)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     env_dump = tmp_path / "child-env.txt"
+    umask_dump = tmp_path / "child-umask.txt"
     runner = tmp_path / "runner.sh"
     _stub(runner, "exit 0")
     script = tmp_path / "agent-session-launch.sh"
@@ -116,7 +121,8 @@ def _launch(tmp_path: Path, *, run_user: Path | None, boot_env: str | None = Non
     _stub(bin_dir / "claude", "exit 0")
     _stub(bin_dir / "agentctl", 'echo "Usage: agentctl session <a> [--charge-file <f>]"; exit 2')
     _stub(bin_dir / "tmux",
-          f'if [[ "${{1:-}}" == has-session ]]; then exit 1; fi\nenv > "{env_dump}"\nexit 0')
+          f'if [[ "${{1:-}}" == has-session ]]; then exit 1; fi\n'
+          f'umask > "{umask_dump}"\nenv > "{env_dump}"\nexit 0')
     if id_fails:
         _stub(bin_dir / "id", 'if [[ "${1:-}" == -u ]]; then exit 1; fi\nexit 0')
     elif fake_uid is not None:
@@ -132,12 +138,21 @@ def _launch(tmp_path: Path, *, run_user: Path | None, boot_env: str | None = Non
     }
     if run_user is not None:
         env["AGENT_RUN_USER_BASE"] = str(run_user)
-    proc = subprocess.run(["/bin/bash", str(script), "zed"], env=env,
+    if start_umask is None:
+        cmd = ["/bin/bash", str(script), "zed"]
+    else:
+        # Force a known caller umask so an EFFECT cell can tell an inherited
+        # 0027 apart from the caller's own value (systemd's default is 0022).
+        cmd = ["/bin/bash", "-c",
+               f'umask {start_umask}; exec /bin/bash "$1" zed', "--", str(script)]
+    proc = subprocess.run(cmd, env=env,
                           capture_output=True, text=True, timeout=30)
     child = None
     if env_dump.exists():
         child = dict(ln.split("=", 1) for ln in env_dump.read_text(encoding="utf-8").splitlines()
                      if "=" in ln)
+        if umask_dump.exists():
+            child[INHERITED_UMASK_KEY] = umask_dump.read_text(encoding="utf-8").strip()
     return proc, child
 
 

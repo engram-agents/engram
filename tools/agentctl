@@ -1533,6 +1533,12 @@ _codex_managed_session() {
         esac
     done
 
+    # The Claude launch prologue (and its umask 027) is built AFTER the Codex
+    # branch returns in cmd_session, so this path never runs it. Set the same
+    # 027 here: the login shell inherits 0002, and 027 keeps group read while
+    # removing world access for files the Codex TUI creates.
+    umask 027
+
     local socket_path
     socket_path="$(_codex_daemon_socket)" || return 1
     local tmux_session="agent-${name}"
@@ -1596,8 +1602,9 @@ _codex_managed_session() {
 # Claude launch branch of cmd_session, before `cd`/`exec`. Same semantics as
 # deploy/autostart/agent-session-launch.sh (source ~/.engram/boot-env with
 # set -a/+a), so a manual `agentctl session` restart gives the seat the same
-# environment as a booted one. umask 022 matches the autostart status quo (the
-# `sudo -i` login shell inherits 0002). boot-env ABSENT is the normal state for
+# environment as a booted one. umask 027 is explicit because the `sudo -i`
+# login shell inherits 0002: 027 keeps group read (seats share the agents
+# group) and removes world access. boot-env ABSENT is the normal state for
 # most seats: a true optional, silent. Present-but-unreadable is loud (one
 # stderr line) and not fatal. The HOST-COMMON file (default
 # /home/agents-shared/autostart/boot-env.common, /Users/Shared/autostart/ when
@@ -1610,7 +1617,7 @@ _codex_managed_session() {
 # string, which the login shell reads as a line continuation (joining lines).
 session_prologue_text() {
     cat <<'PROLOGUE'
-umask 022; _ec="$AGENT_BOOT_ENV_COMMON"; if [ -z "$_ec" ]; then if [ -d /Users/Shared ]; then _ec=/Users/Shared/autostart/boot-env.common; else _ec=/home/agents-shared/autostart/boot-env.common; fi; fi; if [ -e "$_ec" ]; then if [ -r "$_ec" ]; then set -a; . "$_ec"; set +a; else echo "agentctl: WARNING: host-common boot-env $_ec exists but is not readable; launching without it" >&2; fi; fi; unset _ec; if [ -e "$HOME/.engram/boot-env" ]; then if [ -r "$HOME/.engram/boot-env" ]; then set -a; . "$HOME/.engram/boot-env"; set +a; else echo "agentctl: WARNING: $HOME/.engram/boot-env exists but is not readable; launching without it" >&2; fi; fi
+umask 027; _ec="$AGENT_BOOT_ENV_COMMON"; if [ -z "$_ec" ]; then if [ -d /Users/Shared ]; then _ec=/Users/Shared/autostart/boot-env.common; else _ec=/home/agents-shared/autostart/boot-env.common; fi; fi; if [ -e "$_ec" ]; then if [ -r "$_ec" ]; then set -a; . "$_ec"; set +a; else echo "agentctl: WARNING: host-common boot-env $_ec exists but is not readable; launching without it" >&2; fi; fi; unset _ec; if [ -e "$HOME/.engram/boot-env" ]; then if [ -r "$HOME/.engram/boot-env" ]; then set -a; . "$HOME/.engram/boot-env"; set +a; else echo "agentctl: WARNING: $HOME/.engram/boot-env exists but is not readable; launching without it" >&2; fi; fi
 PROLOGUE
 }
 

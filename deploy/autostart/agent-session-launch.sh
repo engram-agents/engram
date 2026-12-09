@@ -38,6 +38,8 @@
 
 set -euo pipefail
 
+umask 027  # group-readable but not world: seats share the agents group
+
 AGENT_NAME="${1:?Usage: agent-session-launch.sh <agent-name>}"
 
 RUNNER="/usr/local/lib/agentctl/autostart/agent-session-run.sh"

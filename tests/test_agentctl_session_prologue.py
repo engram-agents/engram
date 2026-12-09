@@ -48,13 +48,13 @@ def _boot_env(home: Path, content: str, mode: int = 0o644) -> Path:
     return f
 
 
-def test_boot_env_absent_runs_clean_and_umask_022(tmp_path):
+def test_boot_env_absent_runs_clean_and_umask_027(tmp_path):
     # Absence is the normal state for most seats: a true optional, not a
     # hidden failure -- no message, exit 0.
     proc = _launch(tmp_path, "sh -c umask")
     assert proc.returncode == 0
     assert proc.stderr == ""
-    assert proc.stdout.strip() == "0022"
+    assert proc.stdout.strip() == "0027"
 
 
 def test_boot_env_present_exports_vars_to_child(tmp_path):
@@ -151,12 +151,12 @@ def test_common_hostile_content_does_not_abort_launch(tmp_path):
 
 
 @needs_gnu_stat
-def test_umask_forced_to_022_from_0002(tmp_path):
+def test_umask_forced_to_027_from_0002(tmp_path):
     proc = _launch(tmp_path, "sh -c umask", start_umask="0002")
-    assert proc.stdout.strip() == "0022"
-    # And a file the child creates is 644, not 664.
+    assert proc.stdout.strip() == "0027"
+    # And a file the child creates is 640, not 664.
     proc = _launch(tmp_path, f"touch {tmp_path}/f; stat -c %a {tmp_path}/f", start_umask="0002")
-    assert proc.stdout.strip() == "644"
+    assert proc.stdout.strip() == "640"
 
 
 def test_as_self_form_is_insulated_from_boot_env_errors(tmp_path):
