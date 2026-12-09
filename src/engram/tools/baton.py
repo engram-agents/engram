@@ -3029,7 +3029,9 @@ def cmd_merge(args: argparse.Namespace, config: dict, agent_name: str, client: F
 # cannot use it: the turn is theirs, so the tool refuses by construction. The
 # owner path then re-does every gate by hand. `ready` is the single read that
 # covers every surface which can say no before a press. It is READ-ONLY: it
-# never flips, advances, closes or merges, and it writes nothing.
+# never flips, advances, closes or merges, and it writes neither the baton nor
+# GitHub. (It does refresh the local remote-tracking ref for the base branch,
+# because the tip surface has to compare against a freshly fetched tip.)
 # ---------------------------------------------------------------------------
 
 # Fixed output order: the surfaces an owner press must check.
@@ -3060,6 +3062,7 @@ def _ready_rows(
     fetched_base_sha,
     guard_set,
     guard_set_ran,
+    head_stable=True,
 ):
     """Turn already-fetched inputs into the five readiness rows and the status.
 
@@ -3136,6 +3139,11 @@ def _ready_rows(
         approval_value += " (no APPROVED review)"
     if not isinstance(reviews, list):
         approval_value += " (reviews unavailable)"
+    if not head_stable:
+        # The head and the reviews are read in two calls; if the PR moved
+        # between them, an approval of the OLD head could read as current.
+        approval_ok = False
+        approval_value += " (head moved during read)"
     rows.append(("approval", approval_ok, approval_value))
 
     # 3. ci -- the deduped latest run per check name. A pending run is NO; an
@@ -3143,16 +3151,21 @@ def _ready_rows(
     if not isinstance(checks, list):
         rows.append(("ci", False, "unknown (checks payload unavailable)"))
     else:
-        deduped = _dedupe_checks_by_latest(checks)
-        # Normalise to the `name` field the strict helper matches on (a
-        # status-context entry carries `context` instead).
+        # Filter to dicts FIRST: the dedupe indexes on fields, so a malformed
+        # element must not reach it.
+        dict_checks = [c for c in checks if isinstance(c, dict)]
+        deduped = _dedupe_checks_by_latest(dict_checks)
+        # Normalise the two shapes the rollup can carry: a check-run
+        # (`name` + `conclusion`) and a status-context (`context` + `state`).
+        # The strict helper judges on `conclusion`, so a status-context needs
+        # its `state` mirrored there or a green status reads as not-success.
         runs = []
         for check in deduped:
-            if not isinstance(check, dict):
-                continue
             run = dict(check)
             if not run.get("name"):
                 run["name"] = check.get("context") or ""
+            if not run.get("conclusion") and run.get("state"):
+                run["conclusion"] = run["state"]
             runs.append(run)
         printed = []
         for run in runs:
@@ -3215,7 +3228,9 @@ def _ready_rows(
             else:
                 scope_value += f" ran={guard_set_ran} (missing or empty)"
                 scope_ok = False
-        scope_value += "\n\t" + tools_line
+        # Same line: the documented format is one line per surface (#5123
+        # review).
+        scope_value += " tools=" + tools_line
         rows.append(("scope", scope_ok, scope_value))
 
     status = EXIT_OK if all(ok for _s, ok, _v in rows) else EXIT_VALIDATION
@@ -3318,6 +3333,7 @@ def _ready_gather(client, project_id, claimed_tip, guard_set_ran):
     head_committer_time = None
     checks = None
     reviews = None
+    head_stable = True
     base_branch = _READY_DEFAULT_BASE
 
     if repo and pr_number:
@@ -3359,6 +3375,14 @@ def _ready_gather(client, project_id, claimed_tip, guard_set_ran):
         rows, failure = _rest_review_rows(repo, pr_number)
         if failure is None:
             reviews = rows
+        # Stability: the head and the reviews come from two calls. Re-read the
+        # head; if it moved, the approval row refuses rather than binding the
+        # old head's review to the new one.
+        after = _ready_gh_json(
+            ["pr", "view", pr_number, "--json", "headRefOid", "--repo", repo]
+        )
+        if not isinstance(after, dict) or after.get("headRefOid") != head_sha:
+            head_stable = False
 
     fetched_base_sha = None
     if claimed_tip:
@@ -3374,6 +3398,7 @@ def _ready_gather(client, project_id, claimed_tip, guard_set_ran):
         fetched_base_sha=fetched_base_sha,
         guard_set=_ready_guard_set(),
         guard_set_ran=guard_set_ran,
+        head_stable=head_stable,
     )
 
 

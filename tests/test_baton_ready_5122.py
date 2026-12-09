@@ -343,3 +343,156 @@ def test_ready_subcommand_documents_exit_codes():
     description = " ".join((ready.description or "").split())
     assert "Exit codes" in description
     assert "0" in description and "1" in description
+
+
+# ---------------------------------------------------------------------------
+# The gather seam -- the fail-closed composition, injected (#5123 review)
+#
+# `_ready_gather` is the only shelling step, so these cells inject every
+# helper it calls: no baton file on disk, no gh, no network, no git.
+# ---------------------------------------------------------------------------
+
+_RAW_BATON = """---
+turn: zephyr
+phase: merge
+colleague: ariadne
+status: in-progress
+github: pr/engram-agents/engram/5123
+---
+body
+"""
+
+
+def _wire(monkeypatch, *, raw=_RAW_BATON, gh=None, reviews=([], None), base=CLAIMED):
+    """Point every gather helper at an injected value; return the gh call log."""
+    calls = []
+
+    def _gh(args):
+        calls.append(list(args))
+        return gh(args) if callable(gh) else None
+
+    monkeypatch.setattr(_baton, "_ready_read_baton", lambda client, pid: raw)
+    monkeypatch.setattr(_baton, "_ready_gh_json", _gh)
+    monkeypatch.setattr(_baton, "_rest_review_rows", lambda repo, pr: reviews)
+    monkeypatch.setattr(_baton, "_ready_fetch_base", lambda branch: base)
+    monkeypatch.setattr(
+        _baton, "_ready_guard_set", lambda: (["tests/test_a.py"], ["tools/scan-leaks.py"])
+    )
+    return calls
+
+
+def test_g1_no_anchor_means_no_gh_call_and_refusals(monkeypatch):
+    raw = _RAW_BATON.replace("github: pr/engram-agents/engram/5123\n", "")
+    calls = _wire(monkeypatch, raw=raw)
+    kw = _baton._ready_gather(None, "PR-5123", None, None)
+    assert calls == []  # no anchor -> never shell out to gh
+    rows, status = _baton._ready_rows(caller="zephyr", **kw)
+    assert _row(rows, "approval")[1] is False
+    assert _row(rows, "ci")[1] is False
+    assert status == 1
+
+
+def test_g2_gh_view_failure_refuses_ci(monkeypatch):
+    _wire(monkeypatch, gh=lambda args: None)
+    kw = _baton._ready_gather(None, "PR-5123", None, None)
+    rows, _status = _baton._ready_rows(caller="zephyr", **kw)
+    assert _row(rows, "ci")[0] == "ci"
+    assert _row(rows, "ci")[1] is False
+    assert "unavailable" in _row(rows, "ci")[2]
+
+
+def test_g3_review_read_failure_is_flagged_not_silent(monkeypatch):
+    def gh(args):
+        return {
+            "headRefOid": HEAD,
+            "baseRefName": "dev",
+            "statusCheckRollup": [],
+        }
+
+    _wire(monkeypatch, gh=gh, reviews=([], "boom"))
+    kw = _baton._ready_gather(None, "PR-5123", None, None)
+    assert kw["reviews"] is None
+    rows, _status = _baton._ready_rows(caller="zephyr", **kw)
+    assert "reviews unavailable" in _row(rows, "approval")[2]
+
+
+def _moving_head_gh(heads):
+    """A gh stub whose `pr view` walks `heads`; commits read is static."""
+    pending = list(heads)
+
+    def gh(args):
+        if args[:2] == ["pr", "view"]:
+            head = pending.pop(0) if pending else heads[-1]
+            return {
+                "headRefOid": head,
+                "baseRefName": "dev",
+                "statusCheckRollup": [],
+            }
+        return {"commit": {"committer": {"date": "2026-01-01T00:00:00Z"}}}
+
+    return gh
+
+
+_APPROVED_ON_HEAD = (
+    [
+        {
+            "state": "APPROVED",
+            "user": {"login": "peer"},
+            "commit_id": HEAD,
+            "submitted_at": "2026-01-02T00:00:00Z",
+        }
+    ],
+    None,
+)
+
+
+def test_g4_head_move_between_the_two_reads_refuses_approval(monkeypatch):
+    _wire(monkeypatch, gh=_moving_head_gh([HEAD, OTHER]), reviews=_APPROVED_ON_HEAD)
+    kw = _baton._ready_gather(None, "PR-5123", None, None)
+    assert kw["head_stable"] is False
+    rows, status = _baton._ready_rows(caller="zephyr", **kw)
+    assert _row(rows, "approval")[1] is False
+    assert "head moved during read" in _row(rows, "approval")[2]
+    assert status == 1
+
+
+def test_g4b_stable_head_with_the_same_inputs_passes(monkeypatch):
+    # Control: identical inputs with the head unchanged, so the G4 refusal is
+    # the head-stability rule and not some other axis of the same fixture.
+    _wire(monkeypatch, gh=_moving_head_gh([HEAD, HEAD]), reviews=_APPROVED_ON_HEAD)
+    kw = _baton._ready_gather(None, "PR-5123", None, None)
+    assert kw["head_stable"] is True
+    rows, _status = _baton._ready_rows(caller="zephyr", **kw)
+    assert _row(rows, "approval")[1] is True
+
+
+# ---------------------------------------------------------------------------
+# Rows for the review-round folds
+# ---------------------------------------------------------------------------
+
+def test_c4b_status_context_entry_is_judged_green(tmp_path):
+    # A status-context rollup entry carries `context` + `state`, not
+    # `name` + `conclusion`; without the normalisation a green status read as
+    # "not-all-success" -- a false NO on an instrument meant to be trusted.
+    kw = _ok_kwargs(tmp_path)
+    kw["checks"] = [{"context": "pr-checks", "state": "SUCCESS"}]
+    rows, status = _baton._ready_rows(**kw)
+    assert _row(rows, "ci")[1] is True
+    assert status == 0
+
+
+def test_c4c_non_dict_rollup_element_does_not_crash(tmp_path):
+    kw = _ok_kwargs(tmp_path)
+    kw["checks"] = [
+        {"name": "pr-checks", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        "junk",  # a malformed element must be filtered, not indexed by dedupe
+    ]
+    rows, _status = _baton._ready_rows(**kw)
+    assert _row(rows, "ci")[1] is True
+
+
+def test_c6b_scope_row_is_one_line(tmp_path):
+    # The documented format is one line per surface.
+    rows, _status = _baton._ready_rows(**_ok_kwargs(tmp_path))
+    assert "\n" not in _row(rows, "scope")[2]
+    assert "tools=tools/x.py" in _row(rows, "scope")[2]
