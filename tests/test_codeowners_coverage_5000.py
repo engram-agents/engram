@@ -168,6 +168,7 @@ REFERENCES: dict[str, set[str]] = {
     ".github/ci/nightly_run_shards.sh": {"tests.yml", "nightly.yml"},
     ".github/ci/nightly_shard_summary.py": {"nightly.yml"},
     "tools/stray_master_ref_check.py": _PRC,
+    "tools/host_fact_advise.py": _PRC,
     "tools/stray_baton_path_check.py": _PRC,
     "tools/check_2652_ledger.py": _PRC,
     "tools/home_path_gate.py": _PRC,

@@ -1706,6 +1706,10 @@
       "reason": "repo-CI infrastructure: the pure decision function consumed only by .github/workflows/name-leak-gate.yml (#4429, trusted-context name-leak gate); runs in GitHub Actions, not shipped in any install tier"
     },
     {
+      "path": "tools/host_fact_advise.py",
+      "reason": "repo-CI infrastructure consumed only by .github/workflows/pr-checks.yml's host-fact-advise step (#5134, advisory scan of PR text and added lines for host facts); runs in GitHub Actions, not shipped in any install tier"
+    },
+    {
       "path": "tools/stray_master_ref_check.py",
       "reason": "repo-CI infrastructure consumed only by .github/workflows/pr-checks.yml's stray-master-ref-check step (#1884, warn-only whole-tree scan); runs in GitHub Actions, not shipped in any install tier"
     },

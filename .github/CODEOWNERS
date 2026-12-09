@@ -60,6 +60,7 @@
 /tools/raw_home_read_gate.py @kepler-somnium @borges-funes
 /tools/release_issues.py @kepler-somnium @borges-funes
 /tools/stray_baton_path_check.py @kepler-somnium @borges-funes
+/tools/host_fact_advise.py @kepler-somnium @borges-funes
 /tools/stray_master_ref_check.py @kepler-somnium @borges-funes
 /tools/test_backup_claude_projects.py @kepler-somnium @borges-funes
 /tools/test_backup_session_logs.py @kepler-somnium @borges-funes

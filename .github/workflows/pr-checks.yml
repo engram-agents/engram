@@ -558,6 +558,60 @@ jobs:
             gh pr comment "$PR_NUMBER" --body "$BODY"
           fi
 
+      # ── 4b. host-fact-advise (#5134 item 2) ────────────────────────────
+      # Advisory: reports WHERE a host fact (home path, ACL entry, numeric gid)
+      # appears in the PR title, body, commit messages or added diff lines, and
+      # which family it is. The tool and this step's summary never print the text
+      # it found; the job log still shows PR_TITLE and PR_BODY under env: (GitHub
+      # prints a step's env), so that bound is for the tool and the summary only. continue-on-error
+      # keeps it from ever blocking, so a scanner failure is written to the step summary
+      # as DID NOT RUN. Title, body and the base ref reach the shell only as env
+      # variables (never a workflow expression inside the script). Not
+      # scanned: hostnames (a hostname rule needs a list, and the list is the
+      # fact), so the issue's "real hostnames" bullet is out of this step.
+      # skipped on merge_group: reads the PR payload, which the queue ref does not carry; the gate already ran on the PR's own head
+      - name: host-fact-advise — report host facts in PR text and added lines (advisory)
+        if: github.event_name == 'pull_request' && (success() || failure())
+        continue-on-error: true
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          d=$(mktemp -d)
+          printf '%s' "$PR_TITLE" > "$d/title.txt"
+          printf '%s' "$PR_BODY" > "$d/body.txt"
+          git diff "$BASE_REF"...HEAD > "$d/pr.diff"
+          args=(--text "title=$d/title.txt" --text "body=$d/body.txt" --diff-file "$d/pr.diff")
+          for full in $(git rev-list --no-merges "$BASE_REF..HEAD"); do
+            short=${full:0:7}
+            git log -1 --format=%B "$full" > "$d/commit-$short.txt"
+            args+=(--text "commit:$short=$d/commit-$short.txt")
+          done
+          rc=0
+          python3 tools/host_fact_advise.py "${args[@]}" > "$d/hits.txt" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            # continue-on-error would turn a crashed scan green: say so in the summary
+            echo "### host-fact advise: DID NOT RUN (scanner exit $rc)" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::host-fact advise did not run (scanner exit $rc)"
+            exit "$rc"
+          fi
+          {
+            echo "### host-fact advise: $(wc -l < "$d/hits.txt") line(s) flagged"
+            echo '(advisory only; labels and families, never the text)'
+            sed 's/^/- /' "$d/hits.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+          while read -r loc fam; do
+            label=${loc%:*}
+            line=${loc##*:}
+            case "$label" in
+              title|body|commit:*) ;;
+              *)
+                # escape the workflow-command property characters of a file name
+                esc=${label//'%'/%25}; esc=${esc//$'\r'/%0D}; esc=${esc//$'\n'/%0A}; esc=${esc//:/%3A}; esc=${esc//,/%2C}
+                echo "::warning file=$esc,line=$line::host-fact advise: $fam" ;;
+            esac
+          done < "$d/hits.txt"
+
       # ── 5. stray-master-ref-check ───────────────────────────────────────
       # #1884 — the 2026-07-03 master->main rename (#1645) left three stray
       # `master` references undetected for five weeks in live workflow/ops
