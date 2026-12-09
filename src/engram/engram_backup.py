@@ -2172,6 +2172,77 @@ def _reclaim_cli(args) -> int:
     return 1 if (args.apply and had_errors) else 0
 
 
+# --- verify through the owner (#5093, part of #2652, ledger row 6) ---------------------------------------
+VERIFY_OWNER_FLAG_KEY = "verify_roundtrip_reads_via_owner"
+_VERIFY_OWNER_TMP_PREFIX = ".engram-vr-owner-"
+_VERIFY_OWNER_SNAPSHOT_NAME = "knowledge.snap.db"
+
+
+class VerifyOwnerError(RuntimeError):
+    """The owner could not give `verify` its snapshot (flag ON). Raised by the shared owner-read helper and
+    answered with exit 1, never with a direct read of the live store: a verification that silently came from
+    somewhere else, or from a half-written snapshot, is the failure this exists to prevent."""
+
+
+def _print_verify_report(rep: dict) -> None:
+    print(f"round-trip OK: nodes={rep['nodes']} fts_hits={rep['fts_hits']} "
+          f"dump={rep['bytes']/1024/1024:.2f}MB stmts={rep['statements']}")
+
+
+def _verify_owner_applies(src_db: str):
+    """(owner_read, spec) when `engramd.verify_roundtrip_reads_via_owner` is ON and `src_db` is this home's
+    store, else None. The flag is read ONLY through the shared resolver (`tools/_owner_read.flag_applies`);
+    anything that stops it being read (the helper module missing, a relative ENGRAM_HOME, a broken runtime
+    bundle) reads as OFF with ONE stderr line, so `verify` keeps working exactly as before."""
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.append(here)  # append, not insert(0): see backup_knowledge_db.py (#2565)
+        from tools import _owner_read as owner_read
+
+        spec = owner_read.OwnerReadSpec(
+            flag_key=VERIFY_OWNER_FLAG_KEY,
+            error_cls=VerifyOwnerError,
+            home=owner_read.engram_home(),
+            never_empty="Did not fall back to reading the live store directly: nothing was verified.",
+        )
+    except Exception as exc:
+        cls = "".join(ch if ch.isprintable() else "?" for ch in type(exc).__name__)[:80]
+        sys.stderr.write(f"engramd.{VERIFY_OWNER_FLAG_KEY}: engramd_owner_flags failed: {cls}\n")
+        return None
+    if owner_read.flag_applies(spec, Path(src_db)):
+        return owner_read, spec
+    return None
+
+
+def _verify_cli(src_db: str) -> int:
+    """The `verify` command. Flag OFF (the default), or `src_db` is any file but this home's store: today's
+    direct `verify_roundtrip(src_db)`. Flag ON and `src_db` is this home's store: ONE owner snapshot into a
+    0700 temp dir, `verify_roundtrip` on THAT copy, the copy removed on every exit; the live store is never
+    opened and an owner that is down, refusing, indeterminate or malformed is exit 1 with one stderr line,
+    never a fallback to a direct read (turn the flag OFF for that).
+
+    Known limit: a SIGKILL mid-run skips the `finally` and leaves one full-store copy in the temp dir; this
+    command has no stale-temp sweep (it is run by hand or by the already-flagged repair script)."""
+    applies = _verify_owner_applies(src_db)
+    if applies is None:
+        _print_verify_report(verify_roundtrip(src_db))
+        return 0
+    owner_read, spec = applies
+    tmpdir = tempfile.mkdtemp(prefix=_VERIFY_OWNER_TMP_PREFIX)  # 0700 by construction
+    try:
+        os.chmod(tmpdir, 0o700)
+        try:
+            snap = owner_read.snapshot(spec, Path(os.path.abspath(tmpdir)) / _VERIFY_OWNER_SNAPSHOT_NAME)
+        except VerifyOwnerError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        _print_verify_report(verify_roundtrip(str(snap)))
+        return 0
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def _main(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -2208,9 +2279,7 @@ def _main(argv: list[str] | None = None) -> int:
         ran = rebuild_fts_index(args.db)
         print("FTS rebuilt" if ran else "no nodes_fts table to rebuild")
     elif args.cmd == "verify":
-        rep = verify_roundtrip(args.src_db)
-        print(f"round-trip OK: nodes={rep['nodes']} fts_hits={rep['fts_hits']} "
-              f"dump={rep['bytes']/1024/1024:.2f}MB stmts={rep['statements']}")
+        return _verify_cli(args.src_db)
     return 0
 
 

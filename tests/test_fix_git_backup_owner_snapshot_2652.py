@@ -652,7 +652,13 @@ def test_t6_a_broken_runtime_bundle_reads_off_with_one_stderr_line(sandbox, inst
     assert r.returncode == 0, (r.stdout, r.stderr)
     assert owner.requests == [] and len(opens_of(instrument[1], live)) >= 4
     lines = [ln for ln in r.stderr.splitlines() if ln]
-    assert lines == [f"{FLAG_DOTTED}: engramd_owner_flags failed: RuntimeError"], r.stderr
+    # The script's own flag read prints ONE line; its step-4 `engram_backup.py verify` is a second flagged
+    # consumer (#5093, engramd.verify_roundtrip_reads_via_owner) and reads the same broken bundle, so it
+    # prints its own one line (the resolver's rule: a flag that cannot be read is OFF, visibly, per consumer).
+    assert lines == [
+        f"{FLAG_DOTTED}: engramd_owner_flags failed: RuntimeError",
+        "engramd.verify_roundtrip_reads_via_owner: engramd_owner_flags failed: RuntimeError",
+    ], r.stderr
 
 
 # ---- T6b: the helper is the real one, and a crash reading the flag is one stable line --------------

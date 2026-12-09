@@ -11,6 +11,18 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
+- `python3 engram_backup.py verify <store>` can read one owner snapshot instead of the live store (part of
+  #2652, #5093). The setting is `engramd.verify_roundtrip_reads_via_owner`; it is off unless the value is the
+  boolean `true` in `$ENGRAM_HOME/config.json`. When it is on and `<store>` is this home's store, the command
+  asks the owner for one snapshot into a private directory (mode 0700) in the system temp directory, checks
+  that copy, prints the same `round-trip OK: ...` line, and removes the copy, so the live store is not opened.
+  If the owner is down, refuses, answers with an indeterminate outcome or answers malformed, the command
+  prints one line to stderr, exits 1, and does not fall back to the live store (turn the setting off to read
+  it directly). A `<store>` that is any other file is read directly, as before. With the setting off, the
+  command is the one it was before; `verify_roundtrip()` itself is unchanged. Known limit: a SIGKILL during
+  the run skips the clean-up and leaves one full copy of the store in the temp directory; this command does
+  not sweep for such leftovers.
+
 - The build honours `SOURCE_DATE_EPOCH`: set to an integer count of Unix seconds, it replaces the clock in the build version stamp, so two builds of one commit with the same value carry the same version, and the build manifest (`.engram-build-manifest.json`) gains two fields: `build_stamp` (the 14-digit stamp used) and `build_stamp_source` (`SOURCE_DATE_EPOCH` or `clock`), so a digest mismatch can say which epoch each side built with (for the #4327 self-reload gate). A set value that is empty, not a plain base-10 integer, negative or out of range makes the build refuse and name the value (a value of thousands of digits too); it never falls back to the clock. Unset, nothing changes. (part of #5061)
 - A checkpoint can read one engramd owner snapshot instead of opening the live store (unit B-2 of #2652,
   #5063). The setting is `engramd.commit_snapshot_reads_via_owner` in `config.json`; it is off unless the

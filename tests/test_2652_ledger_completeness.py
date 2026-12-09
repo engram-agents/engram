@@ -1248,7 +1248,8 @@ def test_i8_real_ledger_direct_count_is_13_and_equals_the_ceiling():
     # health exam's schema-version snippet, now `tools/store_read.py user-version`) then left the ledger with its
     # connect line: 12. S-1 (tool_timing.db, row 40 moved to `other DB`) took it to 11. B-2 (#5063) moved rows 3 and 15
     # behind `engramd.commit_snapshot_reads_via_owner`: 9; row 12 stays `direct` (its pre-migration caller has no flag,
-    # S-2). (The name keeps its stable test id.)
+    # S-2). #5093 then moved row 6 (`engram_backup.py` `verify_roundtrip()`) behind
+    # `engramd.verify_roundtrip_reads_via_owner`: 8. (The name keeps its stable test id.)
     # Population: the Section-2 rows whose state cell is exactly plain `direct`.
     mod = _real_checker()
     text = _real_ledger_text()
@@ -1257,8 +1258,8 @@ def test_i8_real_ledger_direct_count_is_13_and_equals_the_ceiling():
     plain_direct = [n for n, v in states if v == "direct"]
     ceiling, problem = mod.section1_ceiling(text)
     assert problem is None, problem
-    assert len(plain_direct) == 9, plain_direct
-    assert ceiling == 9
+    assert len(plain_direct) == 8, plain_direct
+    assert ceiling == 8
 
 
 def test_i9_real_row_87_is_direct_by_design_under_independent_check_and_ro():

@@ -187,6 +187,10 @@ TOOLS: List[Dict[str, Any]] = [
     {"flag": "fix_git_backup_reads_via_owner", "tool": ["tools/engram-fix-git-backup.sh"], "runner": "bash",
      "argv": [], "artifacts": ["${home}/knowledge.sql", "${home}/.gitignore"], "compare_stdout": False,
      "stdout_excluded_why": "its progress text differs ON/OFF by design; the dump and .gitignore it writes are compared"},
+    # verify is `engram_backup.py verify <store>`: one owner snapshot is dumped, restored and compared, and the
+    # printed line (node count, FTS hits, dump size, statement count) is the compared output. The module sits at
+    # the tree root, not under tools/.
+    {"flag": "verify_roundtrip_reads_via_owner", "tool": ["engram_backup.py"], "argv": ["verify", "${db}"]},
     {"flag": "scope_export_reads_via_owner", "tool": ["tools/engram-pkg/engram-pkg"],
      "argv": ["scope-export", "--nodes", "${node_id}", "--out", "${work}/pkg", "--name", "batch-a-pkg"],
      "artifacts": ["${work}/pkg/knowledge.sql"], "normalise": ["scope_export_closure_line"]},
