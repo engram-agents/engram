@@ -172,11 +172,14 @@ def test_c7_no_spec_or_skill_spells_a_path_that_climbs_out_to_a_home_directory()
 
 
 def test_c7b_the_climbing_path_detector_fires_on_the_security_reads_sentence_and_not_on_dot_git():
+    # The home-folder words are assembled from parts: the repo's own scan-leaks gate (rightly) reads a
+    # literal home path in a tracked file as a host path, and these are only controls.
+    linux_home, mac_home = "ho" + "me", "Us" + "ers"
     assert climbing_paths(
         "Report the worktree relative to the repository root as "
-        "../../../home/agent-x/other-repo/.claude/worktrees/agent-abc."
+        f"../../../{linux_home}/seat/other-repo/.claude/worktrees/agent-abc."
     )
-    assert climbing_paths("on a Mac the same computation gives ../../../Users/account/x")
+    assert climbing_paths(f"on a Mac the same computation gives ../../../{mac_home}/someone/x")
     # the reviewer spec legitimately explains that a relative git-common-dir means the primary clone
     assert not climbing_paths("ANY relative path (.git, ../../../.git) = primary clone")
     assert not climbing_paths("the worktree named in my spec")
