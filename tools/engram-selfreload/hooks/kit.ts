@@ -189,11 +189,11 @@ export const DIGEST = 'b'.repeat(64)
 /** The digest the helper reads out of the verified tag annotation (the mod's own `digest` is a different field). */
 export const ANNOTATION_DIGEST = 'c'.repeat(64)
 /** A helper answer that passes the content check in the GREEN state: ref, digest, annotation digest, state. */
-export const PASS_GREEN: Gate = { exitCode: 0, stdout: `ref=${REF}\ndigest=${DIGEST}\nannotation_digest=${ANNOTATION_DIGEST}\nstate=green\n` }
+export const PASS_GREEN: Gate = { exitCode: 0, stdout: `ref=${REF}\ndigest=${DIGEST}\nannotation_digest=${ANNOTATION_DIGEST}\nstate=green\nsigner=holder-a\n` }
 /** The same in the TAGGED state: the helper also names the tester. */
 export const PASS_TAGGED: Gate = {
   exitCode: 0,
-  stdout: `ref=${REF}\ndigest=${DIGEST}\nannotation_digest=${ANNOTATION_DIGEST}\nstate=tagged\ntester=sol\n`,
+  stdout: `ref=${REF}\ndigest=${DIGEST}\nannotation_digest=${ANNOTATION_DIGEST}\nstate=tagged\ntester=sol\nsigner=holder-a\n`,
 }
 /** The default passing answer. */
 export const PASS: Gate = PASS_GREEN

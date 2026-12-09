@@ -31,17 +31,24 @@ digest <root> [--lines]
     file or directory (a named pipe, a device node). `--lines` prints the rows, then the
     digest as the last line, for debugging and for the tests.
 
-verify-tag <repo> <tagname> <fingerprint> [--seat-home <dir>]
+verify-tag <repo> <tagname> <fingerprint>=<holder>[,<fingerprint>=<holder>...] [--seat-home <dir>]
     Two states, ONE path. `deploy/YYYY-MM-DD` is the TAGGED state (only the seat the
     annotation names as the tester may take it); `deploy/YYYY-MM-DD-green` is the GREEN
     state (any seat). Both names go through the identical checks below; there is no
     second, weaker path for green. Exit 0 prints `tag=<tag object id>`, `tree=<tree id>`,
-    `commit=<commit id>`, `state=tagged|green`, `tester=<name>` (tagged only) and
-    `annotation_digest=<64 hex>`. Refused: an empty fingerprint; any other tag name; a tag
+    `commit=<commit id>`, `state=tagged|green`, `tester=<name>` (tagged only),
+    `annotation_digest=<64 hex>` and `signer=<holder>`. The pin is the argument: a comma-separated list of
+    `<fingerprint>=<holder>` entries, the same shape as PINNED_KEYS (example:
+    `AAAA...40hex=holder-a,BBBB...40hex=holder-b`). EITHER key verifies; `signer` is the holder whose key did,
+    taken from the pin and never from the annotation. Refused: an empty pin; a malformed fingerprint (not 40 or
+    64 hex), a malformed holder (not a seat name) or the same fingerprint twice (case-normalized), each before any
+    tag work; any other tag name; a tag
     that does not exist; a tag that is not an ANNOTATED tag object; a tag that does not
     peel to a commit; a signature that git/gpg does not verify as GOODSIG with a VALIDSIG
-    whose key matches the fingerprint; an annotation that does not parse (below); and a
-    tagged-state tag on a seat that is not the named tester (reason: "tagged, not green").
+    whose primary key is one of the pinned keys; an annotation that does not parse (below); and a
+    tagged-state tag whose `tester` is the seat of the key that signed it (a holder never signs a release its
+    own seat tests; checked after the signature and annotation, before the seat identity) and a tagged-state tag
+    on a seat that is not the named tester (reason: "tagged, not green").
     The name is resolved ONCE to an object id; every later call names the id, never the
     name again. The repo's own gpg.program is not trusted: gpg is the `gpg` on PATH.
 
@@ -74,12 +81,12 @@ export-and-compare <repo> <tree-id> <installed-root>
     and exit 0 only when they are equal.
 
 gate <update|reload> --seat-home <absolute dir>
-    What the mod runs. `main()` calls `run_gate(step, seat_home, PINNED_FINGERPRINT)`; there is NO
-    command-line way to pass another fingerprint (any extra argument is a usage refusal). Exit 0
-    prints `format_gate_success` (the five lines); any refusal is a reason on stderr. The first
+    What the mod runs. `main()` calls `run_gate(step, seat_home, PINNED_KEYS)`; there is NO
+    command-line way to pass another key (any extra argument is a usage refusal). Exit 0
+    prints `format_gate_success` (the lines `ref`, `digest`, `annotation_digest`, `state`, `tester` (tagged only), `signer`); any refusal is a reason on stderr. The first
     failure refuses, in this order:
-      1. an empty pin (`no pinned key fingerprint is set: update and reload are refused`; the
-         shipped state, and it stays FIRST);
+      1. an empty pin (`no pinned release key is set: update and reload are refused`; the
+         shipped state, and it stays FIRST), then a malformed or duplicate pin entry;
       2. `seat_home` is absolute and exists (no `--seat-home` refuses here, with a usage reason);
       3. `<seat_home>/.deployed-version` (`key=value` lines) is readable, with `alpha_tag` set and
          not `none`, `alpha_sha` 7 to 40 hex (compared in lower case) and `alpha_dirty` equal to `clean`;
@@ -114,18 +121,23 @@ import sys
 import tempfile
 from typing import NamedTuple
 
-# The pinned release-key fingerprint. EMPTY on purpose: `gate` refuses everything until a key is pinned.
+# The pinned release keys: primary-key fingerprint -> the holder's seat name. EMPTY on purpose: `gate` refuses
+# everything until a key is pinned.
 #
-# The pinned value is the PRIMARY key's fingerprint; the fingerprint of a signing subkey will not
-# verify. The pin is compared with VALIDSIG's field 10 (the primary key's fingerprint); if gpg prints
-# a line too short to carry it, with field 1 (the signing key's own), so a subkey-signed tag then
-# refuses and only a tag signed by the primary itself verifies.
+# Two holders, each with a key of their OWN (never a copy). EITHER key verifies a release: a git tag carries one
+# signature, so "either" is the shape, not a threshold. Each entry is the PRIMARY key's fingerprint (40 or 64 hex);
+# the fingerprint of a signing subkey will not verify. The key is compared with VALIDSIG's field 10 (the primary
+# key's fingerprint); if gpg prints a line too short to carry it, with field 1 (the signing key's own), so a
+# subkey-signed tag then refuses and only a tag signed by the primary itself verifies. The holder is a seat name
+# in the shape the annotation's `tester` uses. A key is retired by deleting its entry ALONE, in a release signed
+# by the surviving key (older tags are not re-verified). One entry is a valid pin. The pin is validated inside
+# `verify_tag` and `run_gate` (never at import: `digest` is the build path and does not use it).
 # The constant is in agent-editable code: it binds tag and key substitution for an unedited tree and
 # is no control against an agent that can write the plugin tree.
 # The gate cannot install or rotate its own pin: the helper runs from the OLD tree and checks the NEW
-# tree against the OLD pin. So the first pin is installed by hand, outside the gate, and every later
-# rotation needs a manual step or a transition signed by the old key.
-PINNED_FINGERPRINT = ""
+# tree against the OLD pin. So the first pins are installed by hand, outside the gate, and every later
+# change needs a manual step or a reviewed release signed by a surviving key.
+PINNED_KEYS: dict[str, str] = {}
 
 # The two accepted tag names. `fullmatch` only: no trailing LF, no trailing space, no suffix.
 BASE_TAG_NAME = re.compile(r"deploy/[0-9]{4}-[0-9]{2}-[0-9]{2}")
@@ -358,13 +370,49 @@ class Release(NamedTuple):
     tester: str | None  # the annotation's tester, tagged state only
     annotation_digest: str
     tier: str  # "essential", "convenience" or "dev", from the signed annotation
+    signer: str  # the pinned holder whose key verified the signature (from the pin, never from the annotation)
 
 
-def verify_tag(repo: str, name: str, fingerprint: str, seat_home: str | None = None) -> Release:
-    if not fingerprint.strip():
-        raise Refused("empty fingerprint: nothing to verify a signature against")
-    if not FINGERPRINT.fullmatch(fingerprint):
-        raise Refused("fingerprint is not a hex key fingerprint")
+def parse_pin_argument(text: str) -> list[tuple[str, str]]:
+    """The `verify-tag` pin argument: comma-separated `<fingerprint>=<holder>` entries -> pairs, in order.
+    A blank argument is no entry (it refuses as an empty pin); an entry without `=` is malformed."""
+    if not text.strip():
+        return []
+    pairs = []
+    for entry in text.split(","):
+        fingerprint, sep, holder = entry.partition("=")
+        if not sep:
+            raise Refused("pin entry is not <fingerprint>=<holder>")
+        pairs.append((fingerprint, holder))
+    return pairs
+
+
+def _pinned_keys(raw) -> dict[str, str]:
+    """Validate a pin (a mapping, or a list of (fingerprint, holder) pairs) -> {UPPER fingerprint: holder}.
+    Shared by `verify_tag` and `run_gate`, called only there: a bad pin refuses the two commands that depend on
+    it and leaves `digest`, `diff` and `export-and-compare` working. Refused: an empty pin, a fingerprint that is
+    not 40 or 64 hex, a holder that is not a seat name, and the same fingerprint twice (case-normalized)."""
+    pairs = list(raw.items()) if isinstance(raw, dict) else list(raw)
+    if not pairs:
+        raise Refused("empty pin: nothing to verify a signature against")
+    keys: dict[str, str] = {}
+    for fingerprint, holder in pairs:
+        if not isinstance(fingerprint, str) or not FINGERPRINT.fullmatch(fingerprint):
+            raise Refused("fingerprint is not a hex key fingerprint")
+        if not isinstance(holder, str) or not ANNOTATION_VALUE["tester"].fullmatch(holder):
+            raise Refused("a pinned holder is not a seat name")
+        if fingerprint.upper() in keys:
+            raise Refused("the same fingerprint is pinned twice")
+        keys[fingerprint.upper()] = holder
+    return keys
+
+
+def verify_tag(repo: str, name: str, pin, seat_home: str | None = None) -> Release:
+    """`pin`: fingerprint -> holder (see PINNED_KEYS). EITHER pinned key verifies; the matched holder rides on the
+    Release as `signer`. In the tagged state, after the signature verifies and the annotation parses, and BEFORE
+    the seat-identity check: a tag whose `tester` is the signing holder's own seat is refused (a holder never
+    signs a release its own seat tests)."""
+    keys = _pinned_keys(pin)
     if BASE_TAG_NAME.fullmatch(name):
         state = "tagged"
     elif GREEN_TAG_NAME.fullmatch(name):
@@ -385,8 +433,8 @@ def verify_tag(repo: str, name: str, fingerprint: str, seat_home: str | None = N
         raise Refused("tag does not peel to a commit")
     v = _git(repo, "verify-tag", "--raw", tag_id)
     status = (v.stdout + b"\n" + v.stderr).decode("utf-8", "replace")
-    good = valid = False
-    want = fingerprint.upper()
+    good = False
+    signer: str | None = None
     for line in status.splitlines():
         if not line.startswith("[GNUPG:] "):
             continue
@@ -398,11 +446,11 @@ def verify_tag(repo: str, name: str, fingerprint: str, seat_home: str | None = N
         if parts[0] == "GOODSIG":
             good = True
         if parts[0] == "VALIDSIG" and len(parts) >= 2:
-            signer = parts[10] if len(parts) >= 11 else parts[1]
-            if signer.upper() == want:
-                valid = True
-    if v.returncode != 0 or not (good and valid):
-        raise Refused("signature is not a good signature by the pinned fingerprint")
+            primary = (parts[10] if len(parts) >= 11 else parts[1]).upper()
+            if primary in keys and signer is None:
+                signer = keys[primary]
+    if v.returncode != 0 or not (good and signer is not None):
+        raise Refused("signature is not a good signature by a pinned key")
     # The signature verified: only now is the annotation read.
     raw = _git(repo, "cat-file", "tag", tag_id)
     if raw.returncode != 0:
@@ -427,10 +475,12 @@ def verify_tag(repo: str, name: str, fingerprint: str, seat_home: str | None = N
     tester = None
     if state == "tagged":
         tester = fields["tester"]
+        if tester == signer:
+            raise Refused(f"the key that signed is holder {signer}, and the tag names {signer} as tester: refused")
         mine = seat_identity(seat_home)
         if not mine or mine != tester:  # exact, case-sensitive, never a substring; no identity is not the tester
             raise Refused("tagged, not green: this release is only taken by the seat its tag annotation names as tester")
-    return Release(tag_id, tree_id, commit_id, state, tester, fields["digest"], fields["tier"])
+    return Release(tag_id, tree_id, commit_id, state, tester, fields["digest"], fields["tier"], signer)
 
 
 def format_gate_success(rel: Release, installed_digest: str) -> str:
@@ -440,6 +490,7 @@ def format_gate_success(rel: Release, installed_digest: str) -> str:
     lines = [f"ref={rel.tag}", f"digest={installed_digest}", f"annotation_digest={rel.annotation_digest}", f"state={rel.state}"]
     if rel.tester is not None:
         lines.append(f"tester={rel.tester}")
+    lines.append(f"signer={rel.signer}")
     return "".join(line + "\n" for line in lines)
 
 
@@ -469,14 +520,15 @@ def _read_record(path: str) -> dict[str, str]:
     return record
 
 
-def run_gate(step: str, seat_home: str | None, fingerprint: str) -> str:
+def run_gate(step: str, seat_home: str | None, pin) -> str:
     """The content gate in front of `update` and `reload`: the success text, or `Refused`.
 
-    The fingerprint is a PARAMETER so a test can pass its own; `main()` passes PINNED_FINGERPRINT and the
-    command line has no way to pass another. The first failure refuses, in the order of the module docstring.
+    The pin is a PARAMETER so a test can pass its own; `main()` passes PINNED_KEYS and the command line has no
+    way to pass another. The first failure refuses, in the order of the module docstring.
     """
-    if not fingerprint:
-        raise Refused("no pinned key fingerprint is set: update and reload are refused")
+    if not pin:
+        raise Refused("no pinned release key is set: update and reload are refused")
+    _pinned_keys(pin)  # a malformed or duplicate entry refuses here, before any seat or tag work
     if step not in ("update", "reload"):
         raise Refused(GATE_USAGE)
     if not seat_home:
@@ -519,7 +571,7 @@ def run_gate(step: str, seat_home: str | None, fingerprint: str) -> str:
         _need_repo(clone)
     except Refused as why:
         raise Refused(f"selfreload_source_clone is not a git repository ({why})") from why
-    rel = verify_tag(clone, alpha_tag, fingerprint, seat_home)
+    rel = verify_tag(clone, alpha_tag, pin, seat_home)
     if not rel.commit.lower().startswith(alpha_sha):
         raise Refused("the signed commit differs from the installed record (alpha_sha)")
     root = os.path.join(seat_home, "marketplace", "plugins", "engram")
@@ -605,7 +657,7 @@ def export_and_compare(repo: str, tree_id: str, installed: str) -> tuple[str, st
 
 def _usage() -> Refused:
     return Refused(
-        "usage: selfreload_check.py digest <root> [--lines] | verify-tag <repo> <tag> <fingerprint> [--seat-home <dir>] | "
+        "usage: selfreload_check.py digest <root> [--lines] | verify-tag <repo> <tag> <fingerprint>=<holder>[,<fingerprint>=<holder>...] [--seat-home <dir>] | "
         "export-and-compare <repo> <tree-id> <installed-root> | diff <rootA> <rootB> | gate <update|reload> --seat-home <absolute dir>"
     )
 
@@ -632,7 +684,7 @@ def main(argv: list[str]) -> int:
                 args = args[:3]
             if len(args) != 3:
                 raise _usage()
-            rel = verify_tag(args[0], args[1], args[2], seat_home)
+            rel = verify_tag(args[0], args[1], parse_pin_argument(args[2]), seat_home)
             print(f"tag={rel.tag}")
             print(f"tree={rel.tree}")
             print(f"commit={rel.commit}")
@@ -640,6 +692,7 @@ def main(argv: list[str]) -> int:
             if rel.tester is not None:
                 print(f"tester={rel.tester}")
             print(f"annotation_digest={rel.annotation_digest}")
+            print(f"signer={rel.signer}")
         elif cmd == "export-and-compare":
             if len(args) != 3:
                 raise _usage()
@@ -658,14 +711,14 @@ def main(argv: list[str]) -> int:
             if entries:
                 raise Refused(f"the two trees differ in {len(entries)} path(s)")
         elif cmd == "gate":
-            # `gate <step> [--seat-home <dir>]` and nothing else: there is no way to name a fingerprint here.
+            # `gate <step> [--seat-home <dir>]` and nothing else: there is no way to name a key here.
             seat_home = None
             if len(args) == 3 and args[1] == "--seat-home":
                 seat_home = args[2]
                 args = args[:1]
             if len(args) != 1 or args[0] not in ("update", "reload"):
                 raise _usage()
-            sys.stdout.write(run_gate(args[0], seat_home, PINNED_FINGERPRINT))
+            sys.stdout.write(run_gate(args[0], seat_home, PINNED_KEYS))
         else:
             raise _usage()
     except Refused as why:

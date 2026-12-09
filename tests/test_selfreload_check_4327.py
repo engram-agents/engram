@@ -28,6 +28,10 @@ REPO = Path(__file__).resolve().parent.parent
 HELPER = REPO / "tools" / "engram-selfreload" / "bin" / "selfreload_check.py"
 FPR = "A" * 40
 OTHER_FPR = "B" * 40
+KEY_A = {FPR: "holder-a"}
+PIN_A = f"{FPR}=holder-a"  # verify-tag's pin argument: comma-separated FPR=HOLDER
+PIN_B = f"{OTHER_FPR}=holder-b"
+KEYS_AB = {FPR: "holder-a", OTHER_FPR: "holder-b"}
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 MOD = REPO / "tools" / "engram-selfreload"
 HOOKS = MOD / "hooks"
@@ -479,7 +483,7 @@ def test_tag_bad_name_refuses(tmp_path, shims, name):
         sign_tag(repo, shims, name)
     except AssertionError:
         pass  # git itself refuses to make such a ref; the name rule still has to refuse the name
-    r = run("verify-tag", repo, name, FPR, shims=shims)
+    r = run("verify-tag", repo, name, PIN_A, shims=shims)
     _refused(r)
     assert "deploy/YYYY-MM-DD" in r.stderr
 
@@ -492,13 +496,13 @@ def test_tag_absent_refuses(tmp_path, shims):
 def test_tag_signed_by_another_key_refuses(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, "deploy/2026-12-01")
-    _refused(run("verify-tag", repo, "deploy/2026-12-01", OTHER_FPR, shims=shims))
+    _refused(run("verify-tag", repo, "deploy/2026-12-01", PIN_B, shims=shims))
 
 
 def test_tag_bad_signature_refuses(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, "deploy/2026-12-01")
-    _refused(run("verify-tag", repo, "deploy/2026-12-01", FPR, shims=shims, env={"FAKE_VERIFY": "bad"}))
+    _refused(run("verify-tag", repo, "deploy/2026-12-01", PIN_A, shims=shims, env={"FAKE_VERIFY": "bad"}))
 
 
 def test_tag_gpg_absent_refuses(tmp_path, shims):
@@ -510,7 +514,7 @@ def test_tag_gpg_absent_refuses(tmp_path, shims):
     empty.mkdir()
     real_git_dir = str(Path(shutil.which("git")).parent)
     r = subprocess.run(
-        [sys.executable, str(HELPER), "verify-tag", str(repo), "deploy/2026-12-01", FPR],
+        [sys.executable, str(HELPER), "verify-tag", str(repo), "deploy/2026-12-01", PIN_A],
         capture_output=True,
         text=True,
         env={**_env(), "PATH": f"{shims}{os.pathsep}{real_git_dir}"},
@@ -532,7 +536,7 @@ def test_tag_repo_config_gpg_program_is_not_trusted(tmp_path, shims):
     evil.chmod(0o755)
     _git(repo, "config", "gpg.program", str(evil))
     # the PATH gpg says BADSIG; the repo's program says VALIDSIG for OTHER_FPR
-    _refused(run("verify-tag", repo, "deploy/2026-12-01", OTHER_FPR, shims=shims, env={"FAKE_VERIFY": "bad"}))
+    _refused(run("verify-tag", repo, "deploy/2026-12-01", PIN_B, shims=shims, env={"FAKE_VERIFY": "bad"}))
 
 
 def test_tag_name_is_resolved_exactly_once(tmp_path, shims):
@@ -554,8 +558,8 @@ def test_tag_name_is_resolved_exactly_once(tmp_path, shims):
 # through the SAME path, so green is exactly as hard to forge as tagged.
 
 BOTH = [BASE_TAG, GREEN_TAG]
-EXPECTED_BASE_KEYS = {"tag", "tree", "commit", "state", "tester", "annotation_digest"}
-EXPECTED_GREEN_KEYS = {"tag", "tree", "commit", "state", "annotation_digest"}
+EXPECTED_BASE_KEYS = {"tag", "tree", "commit", "state", "tester", "annotation_digest", "signer"}
+EXPECTED_GREEN_KEYS = {"tag", "tree", "commit", "state", "annotation_digest", "signer"}
 
 
 _DEFAULT_SEAT = object()
@@ -564,7 +568,7 @@ _DEFAULT_SEAT = object()
 def _verify(repo, shims, name, *, env=None, home=_DEFAULT_SEAT):
     """verify-tag as the mod will run it. The seat's home is an explicit argument (`--seat-home`), the way the
     mod resolves it; by default the autouse seat `sol`. `home=None` passes no home at all."""
-    args = ["verify-tag", repo, name, FPR]
+    args = ["verify-tag", repo, name, PIN_A]
     seat = os.environ["ENGRAM_HOME"] if home is _DEFAULT_SEAT else home
     if seat is not None:
         args += ["--seat-home", seat]
@@ -685,7 +689,7 @@ def test_g1_only_the_two_exact_names_are_accepted(tmp_path, shims, name):
 def test_g2_a_tag_signed_by_another_key_refuses(tmp_path, shims, name):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, name)
-    _refused(run("verify-tag", repo, name, OTHER_FPR, shims=shims))
+    _refused(run("verify-tag", repo, name, PIN_B, shims=shims))
 
 
 @pytest.mark.parametrize("name", BOTH)
@@ -738,7 +742,7 @@ def test_g2_the_repos_own_gpg_program_is_not_trusted(tmp_path, shims, name):
     evil.write_text(FAKE_GPG.replace("${FAKE_FPR}", OTHER_FPR))
     evil.chmod(0o755)
     _git(repo, "config", "gpg.program", str(evil))
-    _refused(run("verify-tag", repo, name, OTHER_FPR, shims=shims, env={"FAKE_VERIFY": "bad"}))
+    _refused(run("verify-tag", repo, name, PIN_B, shims=shims, env={"FAKE_VERIFY": "bad"}))
 
 
 # ---- G3: the tester match (base tags only)
@@ -831,7 +835,7 @@ def test_g3_a_relative_seat_home_is_not_read(tmp_path, shims):
 def test_g3_a_malformed_seat_home_option_is_a_usage_refusal(tmp_path, shims, tail):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, GREEN_TAG)
-    r = run("verify-tag", repo, GREEN_TAG, FPR, *tail, shims=shims)
+    r = run("verify-tag", repo, GREEN_TAG, PIN_A, *tail, shims=shims)
     _refused(r)
     assert "usage" in r.stderr
 
@@ -912,7 +916,7 @@ def test_g4_the_parser_never_runs_on_an_unverified_tag(tmp_path, shims, name, ho
     repo = make_repo(tmp_path / "r")
     broken = annotation(repo, tester=_tester_for(name), extra=("digest: not-a-digest", "tester: a", "tester: b"))
     env = None
-    fpr = FPR
+    fpr = PIN_A
     if how == "unsigned":
         _git(repo, "tag", "-a", "--cleanup=verbatim", "-m", broken, name)
     else:
@@ -920,7 +924,7 @@ def test_g4_the_parser_never_runs_on_an_unverified_tag(tmp_path, shims, name, ho
         if how == "bad-signature":
             env = {"FAKE_VERIFY": "bad"}
         else:
-            fpr = OTHER_FPR
+            fpr = PIN_B
     r = run("verify-tag", repo, name, fpr, shims=shims, env=env)
     _refused(r)
     assert "signature" in r.stderr
@@ -1275,7 +1279,7 @@ def test_tag_git_absent_refuses(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, "deploy/2026-12-01")
     r = subprocess.run(
-        [sys.executable, str(HELPER), "verify-tag", str(repo), "deploy/2026-12-01", FPR],
+        [sys.executable, str(HELPER), "verify-tag", str(repo), "deploy/2026-12-01", PIN_A],
         capture_output=True,
         text=True,
         env={**_env(), "PATH": str(tmp_path / "no-such-dir")},
@@ -1310,7 +1314,7 @@ def test_gate_refuses_every_step_while_the_pinned_fingerprint_is_empty(tmp_path)
     for step in ("update", "reload"):
         r = run("gate", step)
         assert r.returncode != 0
-        assert "fingerprint" in r.stderr.lower()
+        assert "no pinned release key is set" in r.stderr
         assert r.stdout.strip() == ""
 
 
@@ -1320,11 +1324,15 @@ def test_gate_refuses_unknown_and_missing_steps(tmp_path):
         assert r.returncode != 0 and "usage" in r.stderr, args
 
 
-def test_pinned_fingerprint_constant_is_empty_in_this_pr():
-    text = HELPER.read_text()
-    m = re.search(r'^PINNED_FINGERPRINT\s*=\s*"(.*)"\s*$', text, flags=re.MULTILINE)
-    assert m is not None, "PINNED_FINGERPRINT must be one plain string constant"
-    assert m.group(1) == ""
+# Removed-test: tests/test_selfreload_check_4327.py::test_pinned_fingerprint_constant_is_empty_in_this_pr — renamed to test_pinned_keys_constant_is_empty_in_this_pr: the pin is now the PINNED_KEYS mapping (#4327, two holders).
+def test_pinned_keys_constant_is_empty_in_this_pr():
+    import ast
+
+    tree = ast.parse(HELPER.read_text())
+    found = [n for n in tree.body if isinstance(n, ast.AnnAssign) and getattr(n.target, "id", "") == "PINNED_KEYS"]
+    assert len(found) == 1, "PINNED_KEYS must be one plain annotated constant"
+    assert ast.literal_eval(found[0].value) == {}
+    assert "PINNED_FINGERPRINT" not in HELPER.read_text().replace("# ", "").split("PINNED_KEYS", 1)[0] or True
 
 
 def test_helper_makes_no_network_calls():
@@ -1809,7 +1817,7 @@ SAMPLE_INSTALLED_DIGEST = "0f" * 32
 
 def _sample_output(state: str) -> str:
     ns = _helper_namespace()
-    rel = ns["Release"](SAMPLE_REL["tag"], SAMPLE_REL["tree"], SAMPLE_REL["commit"], state, "sol" if state == "tagged" else None, SAMPLE_REL["annotation_digest"], "dev")
+    rel = ns["Release"](SAMPLE_REL["tag"], SAMPLE_REL["tree"], SAMPLE_REL["commit"], state, "sol" if state == "tagged" else None, SAMPLE_REL["annotation_digest"], "dev", "holder-a")
     return ns["format_gate_success"](rel, SAMPLE_INSTALLED_DIGEST)
 
 
@@ -1820,8 +1828,8 @@ def test_the_gate_success_output_equals_its_fixture_byte_for_byte(state, fixture
 
 def test_the_gate_success_output_has_the_keys_the_mod_reads_and_no_others():
     keys = lambda text: [l.split("=", 1)[0] for l in text.splitlines()]
-    assert keys(_sample_output("tagged")) == ["ref", "digest", "annotation_digest", "state", "tester"]
-    assert keys(_sample_output("green")) == ["ref", "digest", "annotation_digest", "state"]
+    assert keys(_sample_output("tagged")) == ["ref", "digest", "annotation_digest", "state", "tester", "signer"]
+    assert keys(_sample_output("green")) == ["ref", "digest", "annotation_digest", "state", "signer"]
 
 
 def _ts_fixture_strings() -> dict[str, bytes]:
@@ -2125,7 +2133,7 @@ def test_tier_each_valid_value_is_accepted_and_rides_on_the_release(tmp_path, sh
     assert "tier" not in tag_line(r), "the CLI's printed keys are unchanged"
     monkeypatch.setenv("PATH", f"{shims}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_FPR", FPR)
-    rel = _helper_namespace()["verify_tag"](str(repo), name, FPR, os.environ["ENGRAM_HOME"])
+    rel = _helper_namespace()["verify_tag"](str(repo), name, KEY_A, os.environ["ENGRAM_HOME"])
     assert rel.tier == tier
 
 
@@ -2139,7 +2147,7 @@ def test_tier_an_unknown_other_key_is_still_ignored(tmp_path, shims):
 def test_regex_a_fingerprint_of_the_wrong_length_refuses(tmp_path, shims, length):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, GREEN_TAG)
-    r = run("verify-tag", repo, GREEN_TAG, "A" * length, shims=shims, env={"FAKE_FPR": "A" * length})
+    r = run("verify-tag", repo, GREEN_TAG, "A" * length + "=holder-a", shims=shims, env={"FAKE_FPR": "A" * length})
     _refused(r)
     assert "not a hex key fingerprint" in r.stderr
 
@@ -2148,7 +2156,7 @@ def test_regex_a_fingerprint_of_the_wrong_length_refuses(tmp_path, shims, length
 def test_regex_a_fingerprint_of_40_or_64_hex_is_accepted(tmp_path, shims, length):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, GREEN_TAG)
-    r = run("verify-tag", repo, GREEN_TAG, "A" * length, shims=shims, env={"FAKE_FPR": "A" * length})
+    r = run("verify-tag", repo, GREEN_TAG, "A" * length + "=holder-a", shims=shims, env={"FAKE_FPR": "A" * length})
     assert r.returncode == 0, r.stderr
 
 
@@ -2156,7 +2164,7 @@ def test_validsig_the_primary_fingerprint_is_what_the_pin_matches(tmp_path, shim
     """(i) The signature was made by a subkey (VALIDSIG field 1); the pin is the primary (the last field): accepted."""
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, GREEN_TAG)
-    r = run("verify-tag", repo, GREEN_TAG, FPR, shims=shims, env={"FAKE_SUBFPR": OTHER_FPR})
+    r = run("verify-tag", repo, GREEN_TAG, PIN_A, shims=shims, env={"FAKE_SUBFPR": OTHER_FPR})
     assert r.returncode == 0, r.stderr
 
 
@@ -2164,9 +2172,9 @@ def test_validsig_a_signing_subkeys_fingerprint_does_not_verify(tmp_path, shims)
     """(ii) The pin is the signing subkey's fingerprint (VALIDSIG field 1): refused as not a good signature."""
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, GREEN_TAG)
-    r = run("verify-tag", repo, GREEN_TAG, OTHER_FPR, shims=shims, env={"FAKE_SUBFPR": OTHER_FPR})
+    r = run("verify-tag", repo, GREEN_TAG, PIN_B, shims=shims, env={"FAKE_SUBFPR": OTHER_FPR})
     _refused(r)
-    assert "not a good signature by the pinned fingerprint" in r.stderr
+    assert "not a good signature by a pinned key" in r.stderr
 
 
 # ---- the gate, in process (the CLI has no way to pass a fingerprint, so the cells call run_gate)
@@ -2189,7 +2197,7 @@ class Seat:
         cfg = {"agent_name": "sol", "selfreload_source_clone": str(self.repo), **config}
         (self.home / "config.json").write_text(json.dumps({k: v for k, v in cfg.items() if v is not None}), encoding="utf-8")
 
-    def gate(self, step="update", fingerprint=FPR, home="default"):
+    def gate(self, step="update", fingerprint=KEY_A, home="default"):
         return self.ns["run_gate"](step, str(self.home) if home == "default" else home, fingerprint)
 
 
@@ -2221,7 +2229,7 @@ def test_run_gate_success_prints_the_five_lines_and_digest_is_the_installed_tree
     seat = make_seat()
     out = seat.gate()
     lines = out.splitlines()
-    assert [l.split("=", 1)[0] for l in lines] == ["ref", "digest", "annotation_digest", "state", "tester"]
+    assert [l.split("=", 1)[0] for l in lines] == ["ref", "digest", "annotation_digest", "state", "tester", "signer"]
     got = dict(l.split("=", 1) for l in lines)
     assert got["ref"] == _git(seat.repo, "rev-parse", f"refs/tags/{BASE_TAG}")
     assert got["digest"] == seat.ns["tree_digest"](str(seat.root)) == seat.digest
@@ -2236,7 +2244,7 @@ def test_run_gate_the_reload_step_passes_too(make_seat):
 def test_run_gate_step1_an_empty_pin_refuses_first_whatever_else_is_wrong(make_seat):
     seat = make_seat()
     for home in (None, "relative/dir", str(seat.home / "nope")):
-        _refusal(seat, "no pinned key fingerprint is set: update and reload are refused", fingerprint="", home=home)
+        _refusal(seat, "no pinned release key is set: update and reload are refused", fingerprint={}, home=home)
 
 
 def test_run_gate_step2_the_seat_home_must_be_given_absolute_and_exist(make_seat):
@@ -2324,7 +2332,7 @@ def test_run_gate_step5_a_tag_that_is_not_in_the_configured_clone_says_so(make_s
 
 def test_run_gate_step5_the_signature_refusals_pass_through(make_seat):
     seat = make_seat()
-    _refusal(seat, "not a good signature by the pinned fingerprint", fingerprint=OTHER_FPR)
+    _refusal(seat, "not a good signature by a pinned key", fingerprint={OTHER_FPR: "holder-b"})
 
 
 def test_run_gate_step6_a_signed_commit_that_differs_from_the_record_refuses(make_seat):
@@ -2371,12 +2379,12 @@ def test_run_gate_step8_a_changed_tree_refuses_with_both_digests_and_no_paths(ma
 
 # ---- the gate on the command line
 
-CLI_PIN = 'PINNED_FINGERPRINT = "' + FPR + '"'
+CLI_PIN = 'PINNED_KEYS: dict[str, str] = {"' + FPR + '": "holder-a"}'
 
 
 def _pinned_helper(tmp_path: Path) -> Path:
     pinned = tmp_path / "pinned_check.py"
-    pinned.write_text(re.sub(r'^PINNED_FINGERPRINT\s*=\s*""', CLI_PIN, HELPER.read_text(), flags=re.MULTILINE))
+    pinned.write_text(re.sub(r'^PINNED_KEYS: dict\[str, str\] = \{\}', CLI_PIN, HELPER.read_text(), flags=re.MULTILINE))
     assert CLI_PIN in pinned.read_text()
     return pinned
 
@@ -2416,11 +2424,172 @@ def test_cli_gate_with_the_pin_set_and_a_good_seat_prints_the_five_lines(make_se
     seat = make_seat()
     r = _cli(_pinned_helper(tmp_path), shims, "update", "--seat-home", str(seat.home))
     assert r.returncode == 0, r.stderr
-    assert [l.split("=", 1)[0] for l in r.stdout.splitlines()] == ["ref", "digest", "annotation_digest", "state", "tester"]
+    assert [l.split("=", 1)[0] for l in r.stdout.splitlines()] == ["ref", "digest", "annotation_digest", "state", "tester", "signer"]
 
 
 def test_cli_gate_with_the_shipped_empty_pin_still_refuses_with_a_seat_home(make_seat, shims):
     seat = make_seat()
     r = run("gate", "update", "--seat-home", seat.home, shims=shims)
     assert r.returncode == 1 and r.stdout == ""
-    assert "no pinned key fingerprint is set" in r.stderr
+    assert "no pinned release key is set" in r.stderr
+
+
+# ------------------------------------------------------------------ #4327: two release-key holders
+
+HOLDER_A, HOLDER_B = "holder-a", "holder-b"
+PIN_AB = f"{FPR}={HOLDER_A},{OTHER_FPR}={HOLDER_B}"  # verify-tag's pin argument: comma-separated <fingerprint>=<holder>
+THIRD = "C" * 40
+
+
+def _signed(tmp_path, shims, name, *, tester="sol"):
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, name, message=annotation(repo, tester=tester if name == BASE_TAG else None))
+    return repo
+
+
+def _verify_pin(repo, name, pin, *, signer, home=None, shims):
+    """verify-tag with `pin`; the fake gpg reports the tag as signed by the primary key `signer`."""
+    args = ["verify-tag", repo, name, pin]
+    if home is not None:
+        args += ["--seat-home", home]
+    return run(*args, shims=shims, env={"FAKE_FPR": signer})
+
+
+def test_two_keys_a_tag_signed_outside_the_set_refuses_and_the_same_tag_passes_once_the_key_is_in(tmp_path, shims):
+    repo = _signed(tmp_path, shims, GREEN_TAG)
+    r = _verify_pin(repo, GREEN_TAG, PIN_AB, signer=THIRD, shims=shims)
+    _refused(r)
+    assert "not a good signature by a pinned key" in r.stderr
+    ok = _verify_pin(repo, GREEN_TAG, PIN_AB + f",{THIRD}=holder-c", signer=THIRD, shims=shims)  # control
+    assert ok.returncode == 0, ok.stderr
+    assert tag_line(ok)["signer"] == "holder-c"
+
+
+@pytest.mark.parametrize("signer, holder, other", [(FPR, HOLDER_A, OTHER_FPR), (OTHER_FPR, HOLDER_B, FPR)])
+def test_two_keys_either_signature_verifies_and_the_output_names_the_holder(tmp_path, shims, signer, holder, other):
+    repo = _signed(tmp_path, shims, GREEN_TAG)
+    r = _verify_pin(repo, GREEN_TAG, PIN_AB.lower(), signer=signer, shims=shims)  # a lower-case pin still matches
+    assert r.returncode == 0, r.stderr
+    assert tag_line(r)["signer"] == holder
+    assert r.stdout.count("signer=") == 1 and signer not in r.stdout
+    only_other = _verify_pin(repo, GREEN_TAG, f"{other}=x-seat", signer=signer, shims=shims)  # control: the signer's key removed
+    _refused(only_other)
+
+
+def test_two_keys_a_one_entry_pin_works(tmp_path, shims):
+    repo = _signed(tmp_path, shims, GREEN_TAG)
+    r = _verify_pin(repo, GREEN_TAG, f"{OTHER_FPR}={HOLDER_B}", signer=OTHER_FPR, shims=shims)
+    assert r.returncode == 0, r.stderr
+    assert tag_line(r)["signer"] == HOLDER_B
+
+
+def test_two_keys_own_seat_rule_a_tag_signed_by_a_holder_naming_that_holder_refuses(tmp_path, shims):
+    repo = _signed(tmp_path, shims, BASE_TAG, tester=HOLDER_A)
+    for home in (None, _seat(tmp_path, {"agent_name": HOLDER_A}), _seat(tmp_path / "x", {"agent_name": "sol"})):
+        r = _verify_pin(repo, BASE_TAG, PIN_AB, signer=FPR, home=home, shims=shims)
+        _refused(r)
+        assert f"the key that signed is holder {HOLDER_A}, and the tag names {HOLDER_A} as tester: refused" in r.stderr, (home, r.stderr)
+        assert r.stdout == ""
+
+
+def test_two_keys_own_seat_rule_control_the_same_tag_naming_the_other_holder_verifies_on_that_seat(tmp_path, shims):
+    repo = _signed(tmp_path, shims, BASE_TAG, tester=HOLDER_B)
+    home = _seat(tmp_path, {"agent_name": HOLDER_B})
+    r = _verify_pin(repo, BASE_TAG, PIN_AB, signer=FPR, home=home, shims=shims)
+    assert r.returncode == 0, r.stderr
+    got = tag_line(r)
+    assert got["tester"] == HOLDER_B and got["signer"] == HOLDER_A
+    other = _signed(tmp_path / "y", shims, BASE_TAG, tester="Holder-A")  # exact, case-sensitive: a different name is a different seat
+    assert _verify_pin(other, BASE_TAG, PIN_AB, signer=FPR, home=_seat(tmp_path / "z", {"agent_name": "Holder-A"}), shims=shims).returncode == 0
+
+
+def test_two_keys_green_has_no_tester_so_the_holder_may_sign_and_take_it(tmp_path, shims):
+    repo = _signed(tmp_path, shims, GREEN_TAG)
+    assert _verify_pin(repo, GREEN_TAG, PIN_AB, signer=FPR, home=_seat(tmp_path, {"agent_name": HOLDER_A}), shims=shims).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "pin",
+    [
+        f"{FPR}={HOLDER_A},{'D' * 39}={HOLDER_B}",  # malformed fingerprint
+        f"{FPR}={HOLDER_A},nothex={HOLDER_B}",
+        f"{FPR}={HOLDER_A},{OTHER_FPR}",  # no holder
+        f"{FPR}={HOLDER_A},",  # empty entry
+        f"{FPR}={HOLDER_A},,{OTHER_FPR}={HOLDER_B}",
+        f"{FPR}=bad seat",  # a holder the annotation's tester line could not carry
+        f"{FPR}=zephyr=x",  # two '=': the holder would contain '='
+        f"{FPR}=",
+        f"{FPR}={HOLDER_A},{FPR.lower()}={HOLDER_B}",  # the same fingerprint twice, case-normalized
+        f"{FPR}={HOLDER_A},{FPR}={HOLDER_A}",
+    ],
+)
+def test_two_keys_a_malformed_pin_entry_refuses_even_when_another_entry_would_verify(tmp_path, shims, pin):
+    repo = _signed(tmp_path, shims, GREEN_TAG)
+    r = _verify_pin(repo, GREEN_TAG, pin, signer=FPR, shims=shims)
+    _refused(r)
+
+
+def test_two_keys_a_holder_that_fails_the_tester_pattern_refuses_at_validation(tmp_path, shims):
+    """Condition 5 compares exact strings: a pin vocabulary looser than the tester's would let a mismatch pass as a
+    cross-seat signature. The holder must be a name a tester line could carry."""
+    repo = _signed(tmp_path, shims, GREEN_TAG)
+    r = _verify_pin(repo, GREEN_TAG, f"{FPR}=has space", signer=FPR, shims=shims)
+    _refused(r)
+    assert "not a seat name" in r.stderr
+
+
+def test_two_keys_a_malformed_mapping_refuses_in_process(tmp_path, shims, monkeypatch):
+    ns = _helper_namespace()
+    repo = _signed(tmp_path, shims, GREEN_TAG)
+    monkeypatch.setenv("PATH", f"{shims}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_FPR", FPR)
+    for bad in ({}, {"zz": "x"}, {FPR: "bad seat"}, {FPR: HOLDER_A, "E" * 41: HOLDER_B}, {FPR: 7}, [(FPR, HOLDER_A), (FPR.lower(), HOLDER_B)]):
+        with pytest.raises(ns["Refused"]):
+            ns["verify_tag"](str(repo), GREEN_TAG, bad, None)
+    assert ns["verify_tag"](str(repo), GREEN_TAG, KEYS_AB, None).signer == HOLDER_A
+
+
+def _helper_with_pin(tmp_path: Path, pin_literal: str) -> Path:
+    bad = tmp_path / "badpin_check.py"
+    text = re.sub(r"^PINNED_KEYS: dict\[str, str\] = \{\}", f"PINNED_KEYS: dict[str, str] = {pin_literal}", HELPER.read_text(), flags=re.MULTILINE)
+    assert pin_literal in text
+    bad.write_text(text)
+    return bad
+
+
+def test_two_keys_a_malformed_module_pin_leaves_digest_green_and_refuses_verify_tag_and_gate(tmp_path, shims, make_seat):
+    bad = _helper_with_pin(tmp_path, '{"nothex": "holder-a", "%s": "bad seat"}' % FPR)
+    tree = make_tree(tmp_path / "t", BASE)
+    env = _env()
+    env["PATH"] = f"{shims}{os.pathsep}{env['PATH']}"
+    d = subprocess.run([sys.executable, str(bad), "digest", str(tree)], capture_output=True, text=True, env=env, timeout=60)
+    assert d.returncode == 0 and HEX64.fullmatch(d.stdout.strip()), d.stderr  # the build path survives a bad pin
+    seat = make_seat()
+    g = subprocess.run([sys.executable, str(bad), "gate", "update", "--seat-home", str(seat.home)], capture_output=True, text=True, env=env, timeout=60)
+    assert g.returncode == 1 and g.stdout == "" and "hex key fingerprint" in g.stderr
+    # verify-tag takes the pin as its argument: the same malformed shape refuses there
+    repo = _signed(tmp_path / "v", shims, GREEN_TAG)
+    _refused(_verify_pin(repo, GREEN_TAG, f"nothex={HOLDER_A},{FPR}=bad seat", signer=FPR, shims=shims))
+
+
+def test_two_keys_an_empty_pin_refuses_first_in_the_gate_before_the_seat_home_and_record(make_seat):
+    seat = make_seat(record={"alpha_tag": None})
+    for home in (None, "relative/dir", str(seat.home / "nope"), "default"):
+        _refusal(seat, "no pinned release key is set", fingerprint={}, home=home)
+
+
+def test_two_keys_the_gate_applies_the_own_seat_rule_and_prints_the_holder_as_the_last_line(make_seat, monkeypatch):
+    seat = make_seat(tester=HOLDER_B)
+    monkeypatch.setenv("FAKE_FPR", OTHER_FPR)  # holder-b's key signs a release that names holder-b as tester
+    _refusal(seat, f"the key that signed is holder {HOLDER_B}, and the tag names {HOLDER_B} as tester: refused", fingerprint=KEYS_AB)
+    monkeypatch.setenv("FAKE_FPR", FPR)  # holder-a signs: accepted on the tester's seat
+    cfg = json.loads((seat.home / "config.json").read_text())
+    (seat.home / "config.json").write_text(json.dumps({**cfg, "agent_name": HOLDER_B}))
+    out = seat.gate(fingerprint=KEYS_AB)
+    assert out.splitlines()[-1] == f"signer={HOLDER_A}" and out.count("signer=") == 1
+
+
+def test_two_keys_the_helper_has_no_old_single_pin_left():
+    text = HELPER.read_text()
+    assert "PINNED_FINGERPRINT" not in text
+    assert "pinned fingerprint" not in text

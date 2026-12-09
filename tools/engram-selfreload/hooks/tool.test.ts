@@ -259,6 +259,7 @@ test('C11 status after a run names the step, outcome, and the ref and digest pai
     annotation_digest: 'c'.repeat(64),
     state: 'green',
     tester: null,
+    signer: 'holder-a',
   })
   expect(seen.touched.read.length).toBe(readsBefore)
   expect(seen.touched.process).toBe(processBefore)
