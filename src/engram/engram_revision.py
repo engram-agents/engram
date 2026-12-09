@@ -3893,9 +3893,39 @@ def _supersede_impl(
         # toward the replacement. Keys absent when there is nothing to hint.
         result.update(_bears_on_best_effort(
             _bears_on_hint_fields, conn, old_node_id, new_node_id))
+        # #5111 — the revision changes what the derived registry is built
+        # from; refresh it before returning so the hot path cannot keep
+        # serving the superseded node.
+        _refresh_principle_triggers_after_revision(result)
         return json.dumps(result)
     finally:
         conn.close()
+
+
+def _refresh_principle_triggers_after_revision(result: dict) -> None:
+    """#5111: refresh the derived tripwire registry after a revision commits.
+
+    The surface hook reads ONLY ``principle_triggers.json`` for the lesson /
+    axiom / cornerstone / goal tripwires. That file is derived from edges, so
+    flipping ``is_current`` on a node changes it -- but the retract and
+    supersede paths never rebuilt it, and the only refresh was an unrelated
+    principle-affecting write or a server restart (#1740). Measured live
+    2026-12-09: a retracted duplicate lesson kept firing its nudge on the next
+    two prompts, while the tool had returned a clean ``{"status": "retracted"}``.
+
+    Rebuilt unconditionally, for the reason #1740 gives at startup: one
+    indexed query over edges, milliseconds at our graph sizes, and
+    unconditional also self-heals a deleted or corrupted registry.
+
+    Best-effort by contract. The revision has already committed, so a rebuild
+    failure must never turn a successful retract into an error; the outcome is
+    surfaced under ``cache_rebuild`` so a caller can see that the hot path
+    lagged, mirroring ``_register_exemplar_impl``'s shape.
+    """
+    try:
+        result["cache_rebuild"] = core._rebuild_principle_triggers()
+    except Exception as exc:  # noqa: BLE001 — best-effort by contract
+        result["cache_rebuild"] = {"status": "error", "detail": str(exc)}
 
 
 def _retract_impl(
@@ -4773,6 +4803,10 @@ def _retract_impl(
             except Exception:
                 pass
 
+        # #5111 — the retract has committed; refresh the derived registry so
+        # a retracted principle stops firing immediately rather than at the
+        # next unrelated rebuild or server start.
+        _refresh_principle_triggers_after_revision(result)
         return json.dumps(result)
     finally:
         conn.close()
