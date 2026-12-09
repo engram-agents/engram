@@ -125,6 +125,9 @@ EXCEPTIONS = {
     ("tests/test_model_gate_fallback_log_5081.py", "20261209"): (
         "a fixed UTC day stamp (YYYYMMDD) for the day-file name, not a commit reference"
     ),
+    ("tests/test_build_umask_reproducible_5117.py", "1700000000"): (
+        "a reproducible-build epoch (SOURCE_DATE_EPOCH) fixture value, not a commit reference"
+    ),
 }
 
 # (repo-relative path, ref) -> why the scan cannot see this ref and it is a named skip.
