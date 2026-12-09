@@ -574,10 +574,14 @@ def _outgrow_cornerstone_impl(
         conn.commit()
 
         # #5113: the registry the surface hook reads is derived from the edges
-        # just changed, so it is rebuilt here -- after the commit, and before
-        # the durability read-back, because the transaction has landed and the
-        # hot path must stop serving the retired frame whichever verdict the
-        # read-back returns. Best-effort: the outgrow has committed.
+        # just changed, so a rebuild is attempted here -- after the commit, and
+        # before the durability read-back, so that a write which committed but
+        # failed its read-back is not the one path that leaves the retired
+        # frame firing. The attempt is not a guarantee on those two branches:
+        # the rebuild opens its own connection, which may not observe this
+        # commit when the verdict is not durable, so the registry can lag there
+        # until the next rebuild. Best-effort either way -- the outgrow has
+        # already committed.
         _rebuild_block: dict = {}
         core.refresh_principle_triggers_best_effort(_rebuild_block)
 
@@ -634,7 +638,7 @@ def _outgrow_cornerstone_impl(
             "supporting_nodes_linked": linked_supports,
             "missing_supporting_ids": missing_supports,
             "preserved_about_edges": linked_abouts,
-            "preserved_exemplifies": linked_exemplars,
+            "preserved_exemplifies_edges": linked_exemplars,
             "preserved_generalizes_parents": linked_generalizes_parents,
             "preserved_generalizes_children": linked_generalizes_children,
             **({"non_current_supporting_ids": non_current_supports} if non_current_supports else {}),

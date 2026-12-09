@@ -26,7 +26,8 @@ failure shape in a quieter register.
 
 Contract:
   C1  a successful outgrow drops the predecessor from ``principle_triggers.json``,
-      puts the successor at the same trigger key, carries the exemplar edge, and
+      puts the successor at the same trigger key, carries the exemplar edge, KEEPS
+      the predecessor's own edge (the convention is add-a-copy, not move), and
       surfaces ``cache_rebuild`` with status "rebuilt".
   C2  a REFUSED outgrow does not rebuild: the registry is only refreshed after
       the graph change actually committed.
@@ -36,6 +37,10 @@ Contract:
   C4  a non-current exemplar is NOT carried to the successor (it would be a dead
       trigger key), and it is reported rather than silently dropped -- the same
       convention the about / supported_by copies follow.
+  C5  an exemplar whose node row is gone is reported as ``missing_exemplar_ids``,
+      a bucket separate from the non-current one. Edges carry no enforcing FK, so
+      an orphaned ``exemplifies`` edge is reachable exactly as #1024's
+      ``missing_about_ids`` case is.
 """
 
 import atexit
@@ -146,8 +151,26 @@ def test_c1_outgrow_replaces_the_retired_cornerstone_in_the_registry():
     assert (r.get("cache_rebuild") or {}).get("status") == "rebuilt", (
         "the refresh outcome must be surfaced, not just performed"
     )
-    assert ob in (r.get("preserved_exemplifies") or []), (
+    assert ob in (r.get("preserved_exemplifies_edges") or []), (
         "the exemplar edge must be carried to the successor, and reported"
+    )
+
+    # The convention is "add a copy, don't delete the old": the predecessor's
+    # own exemplar edges are its history and must survive the outgrow. Without
+    # this assertion, a copy-and-delete implementation passes every other cell.
+    import sqlite3
+    import engram_core as core
+    conn = sqlite3.connect(core.DB_PATH)
+    try:
+        kept = conn.execute(
+            "SELECT COUNT(*) FROM edges WHERE source_id = ? AND target_id = ? "
+            "AND relation = 'exemplifies'",
+            (ob, old),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert kept == 1, (
+        "the predecessor must KEEP its own exemplar edge; the carry is a copy"
     )
 
     reg = _registry()
@@ -245,4 +268,38 @@ def test_c4_non_current_exemplar_is_not_carried_and_is_reported():
     reg = _registry()
     assert dead not in reg, (
         "the retracted exemplar is not a live trigger key at all"
+    )
+
+
+# ── C5 — a dangling exemplar is reported as missing ───────────────────────
+
+
+def test_c5_absent_exemplar_node_is_reported_as_missing():
+    """An exemplar edge whose node row is gone is reported, not silently dropped.
+
+    Edges carry no enforcing foreign key, so an orphaned ``exemplifies`` edge is
+    reachable exactly as the ``about`` analogue is (#1024's missing_about_ids).
+    """
+    server = fresh_server()
+    ob = _seed_observation(server)
+    old = _seed_cornerstone(server)
+    _register_exemplar(server, old, ob)
+
+    import sqlite3
+    import engram_core as core
+    conn = sqlite3.connect(core.DB_PATH)
+    try:
+        conn.execute("DELETE FROM nodes WHERE id = ?", (ob,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    r = _outgrow(server, old)
+    assert "error" not in r, r
+    assert ob in (r.get("missing_exemplar_ids") or []), r
+    assert ob not in (r.get("preserved_exemplifies_edges") or []), (
+        "a dangling exemplar must not be copied onto the successor"
+    )
+    assert ob not in (r.get("non_current_exemplar_ids") or []), (
+        "absent and non-current are separate buckets"
     )

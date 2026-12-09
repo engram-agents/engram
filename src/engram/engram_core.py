@@ -12910,11 +12910,14 @@ def _rebuild_principle_triggers() -> dict:
 def refresh_principle_triggers_best_effort(result: dict) -> None:
     """Refresh the derived tripwire registry after a graph change commits.
 
-    Shared by every verb whose write can change what the surface hook reads:
+    The shared best-effort wrapper for the verbs that had no refresh at all:
     retract / supersede (#5111) and cornerstone outgrowth (#5113). The registry
     is derived from edges, so flipping ``is_current`` or replacing a principle
     changes it -- but a verb that never rebuilds leaves the hot path serving a
-    node the graph has retired.
+    node the graph has retired. Existing callers that rebuild directly
+    (``_add_edge_impl``, ``_register_exemplar_impl``, the lesson and task add
+    paths) are unchanged; a new registry-writing verb should route through
+    this.
 
     Best-effort by contract. The caller's write has already committed, so a
     rebuild failure must never turn it into an error; the outcome is surfaced
