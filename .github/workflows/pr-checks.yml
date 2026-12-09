@@ -558,6 +558,47 @@ jobs:
             gh pr comment "$PR_NUMBER" --body "$BODY"
           fi
 
+      # ── 4b. host-fact-advise (#5134 item 2) ────────────────────────────
+      # Advisory: reports WHERE a host fact (home path, ACL entry, numeric gid)
+      # appears in the PR title, body, commit messages or added diff lines, and
+      # which family it is. It never prints the text it found. continue-on-error
+      # keeps it from ever blocking. Title and body reach the shell only through
+      # env: and printf into files, never interpolated into the script. Not
+      # scanned: hostnames (a hostname rule needs a list, and the list is the
+      # fact), so the issue's "real hostnames" bullet is out of this step.
+      # skipped on merge_group: reads the PR payload, which the queue ref does not carry; the gate already ran on the PR's own head
+      - name: host-fact-advise — report host facts in PR text and added lines (advisory)
+        if: github.event_name == 'pull_request' && (success() || failure())
+        continue-on-error: true
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          d=$(mktemp -d)
+          printf '%s' "$PR_TITLE" > "$d/title.txt"
+          printf '%s' "$PR_BODY" > "$d/body.txt"
+          git diff "${{ env.BASE_REF }}"...HEAD > "$d/pr.diff"
+          args=(--text "title=$d/title.txt" --text "body=$d/body.txt" --diff-file "$d/pr.diff")
+          for full in $(git rev-list --no-merges "${{ env.BASE_REF }}..HEAD"); do
+            short=${full:0:7}
+            git log -1 --format=%B "$full" > "$d/commit-$short.txt"
+            args+=(--text "commit:$short=$d/commit-$short.txt")
+          done
+          python3 tools/host_fact_advise.py "${args[@]}" > "$d/hits.txt"
+          {
+            echo "### host-fact advise: $(wc -l < "$d/hits.txt") line(s) flagged"
+            echo '(advisory only; labels and families, never the text)'
+            sed 's/^/- /' "$d/hits.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+          while read -r loc fam; do
+            label=${loc%:*}
+            line=${loc##*:}
+            case "$label" in
+              title|body|commit:*) ;;
+              *) echo "::warning file=$label,line=$line::host-fact advise: $fam" ;;
+            esac
+          done < "$d/hits.txt"
+
       # ── 5. stray-master-ref-check ───────────────────────────────────────
       # #1884 — the 2026-07-03 master->main rename (#1645) left three stray
       # `master` references undetected for five weeks in live workflow/ops
