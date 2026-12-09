@@ -23,8 +23,8 @@ Exit codes:
     0 — the scan ran (hits or not: this tool advises, it never blocks)
     2 — bad arguments or an unreadable input file (never 0 on those)
 
-Diff mode skips three files by WHOLE path (they carry these shapes on purpose):
-this tool, its test file, and the pr-checks workflow. A file with the same base
+Diff mode skips two files by WHOLE path (they carry these shapes on purpose):
+this tool and its test file. The pr-checks workflow is scanned like any other file. A file with the same base
 name in another directory is scanned.
 
 ``scan_text(label, text)`` is the pure function the CLI wraps; import it to run
@@ -71,7 +71,6 @@ _WORKTREE_ID = re.compile(r"agent-[0-9a-f]{8,}")
 SELF_PATHS = frozenset({
     "tools/host_fact_advise.py",
     "tests/test_host_fact_advise.py",
-    ".github/workflows/pr-checks.yml",
 })
 
 OUTSIDE = "<outside-repo>"

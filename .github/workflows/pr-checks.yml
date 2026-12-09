@@ -561,7 +561,9 @@ jobs:
       # ── 4b. host-fact-advise (#5134 item 2) ────────────────────────────
       # Advisory: reports WHERE a host fact (home path, ACL entry, numeric gid)
       # appears in the PR title, body, commit messages or added diff lines, and
-      # which family it is. It never prints the text it found. continue-on-error
+      # which family it is. The tool and this step's summary never print the text
+      # it found; the job log still shows PR_TITLE and PR_BODY under env: (GitHub
+      # prints a step's env), so that bound is for the tool and the summary only. continue-on-error
       # keeps it from ever blocking, so a scanner failure is written to the step summary
       # as DID NOT RUN. Title, body and the base ref reach the shell only as env
       # variables (never a workflow expression inside the script). Not
@@ -603,7 +605,10 @@ jobs:
             line=${loc##*:}
             case "$label" in
               title|body|commit:*) ;;
-              *) echo "::warning file=$label,line=$line::host-fact advise: $fam" ;;
+              *)
+                # escape the workflow-command property characters of a file name
+                esc=${label//'%'/%25}; esc=${esc//$'\r'/%0D}; esc=${esc//$'\n'/%0A}; esc=${esc//:/%3A}; esc=${esc//,/%2C}
+                echo "::warning file=$esc,line=$line::host-fact advise: $fam" ;;
             esac
           done < "$d/hits.txt"
 

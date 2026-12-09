@@ -134,7 +134,6 @@ HIT_LINE = "see " + linux("quux")
 @pytest.mark.parametrize("path", [
     "tools/host_fact_advise.py",
     "tests/test_host_fact_advise.py",
-    ".github/workflows/pr-checks.yml",
 ])
 def test_f_own_paths_quiet_other_paths_fire(tmp_path, path):
     d = tmp_path / "own.diff"
@@ -146,6 +145,15 @@ def test_f_own_paths_quiet_other_paths_fire(tmp_path, path):
     assert r.stdout.strip() == "other/" + path + ":1 home-linux"
     d.write_text(mkdiff("docs/x.md", [HIT_LINE]))
     assert run_cli("--diff-file", d).stdout.strip() == "docs/x.md:1 home-linux"
+
+
+def test_f_the_workflow_file_is_scanned_and_the_shipped_one_is_clean(tool, tmp_path):
+    # the gate-machinery file is the likeliest place for a runner path to land: it must not be exempt
+    d = tmp_path / "wf.diff"
+    d.write_text(mkdiff(".github/workflows/pr-checks.yml", [HIT_LINE]))
+    assert run_cli("--diff-file", d).stdout.strip() == ".github/workflows/pr-checks.yml:1 home-linux"
+    # ...and the file as shipped holds none (the step's own text included)
+    assert tool.scan_text("wf", WORKFLOW.read_text()) == []
 
 
 def test_f_same_base_name_other_directory_is_scanned(tmp_path):
@@ -373,7 +381,7 @@ def test_workflow_step_emits_family_only_annotation(wf):
     assert "GITHUB_STEP_SUMMARY" in run
 
 
-def _run_step(wf, tmp_path, tool_path=None):
+def _run_step(wf, tmp_path, tool_path=None, file_name="f.txt"):
     bash = shutil.which("bash", path="/usr/bin:/bin")
     if bash is None or shutil.which("git") is None:
         pytest.skip("needs bash and git")
@@ -390,12 +398,12 @@ def _run_step(wf, tmp_path, tool_path=None):
         ).stdout.strip()
 
     git("init", "-q", "-b", "main")
-    (repo / "f.txt").write_text("one\n")
-    git("add", "f.txt")
+    (repo / file_name).write_text("one\n")
+    git("add", file_name)
     git("commit", "-q", "-m", "base")
     base = git("rev-parse", "HEAD")
-    (repo / "f.txt").write_text("one\n" + linux("quux") + "\n")
-    git("add", "f.txt")
+    (repo / file_name).write_text("one\n" + linux("quux") + "\n")
+    git("add", file_name)
     git("commit", "-q", "-m", "msg " + acl("quux", "rwx"))
     summary = tmp_path / "summary.md"
     env = {
@@ -448,3 +456,10 @@ def test_q_odd_line_separators_do_not_break_diff_counts(tool, sep):
         "+a" + sep + "b\n+" + linux("quux") + "\n"
     )
     assert tool.scan_diff(diff) == [("f.txt", 2, "home-linux")]
+
+
+def test_workflow_warning_property_is_escaped(wf, tmp_path):
+    # a changed file whose name holds a comma or a colon must not break out of the ::warning file= property
+    r, out, text = _run_step(wf, tmp_path, file_name="a,b:c.txt")
+    assert r.returncode == 0, out
+    assert "file=a%2Cb%3Ac.txt,line=2::host-fact advise: home-linux" in out, out
