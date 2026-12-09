@@ -32,8 +32,8 @@ Cells:
 - C4b: the degenerate block ``---\\n---\\n`` (no blank line) IS refused.
 - C4c: an unclosed block ``---\\ntitle: x\\n`` IS refused.
 - C4d (#4540): a baton that is otherwise well-formed but starts with a BOM, a
-  blank line or spaces BEFORE the opening ``---`` is refused and counted, not
-  listed; a clean control file in the same store is still served. This is a
+  blank line (LF or CRLF), spaces, a tab or a no-break space BEFORE the opening
+  ``---`` is refused and counted, not listed; a clean control file in the same store is still served. This is a
   deliberate behaviour change from the pre-#4528 board filter
   (``raw.lstrip().startswith("---")``), which tolerated leading whitespace.
 - C5a: ``init`` of the exact id of an unparseable file SUCCEEDS (repair path)
@@ -235,6 +235,9 @@ _OTHERWISE_WELL_FORMED = (
         pytest.param("﻿", id="bom"),
         pytest.param("\n", id="blank-line"),
         pytest.param("   ", id="leading-spaces"),
+        pytest.param("\t", id="leading-tab"),
+        pytest.param("\r\n", id="crlf-blank-line"),
+        pytest.param(" ", id="leading-nbsp"),
     ],
 )
 def test_c4d_leading_bom_blank_line_or_spaces_before_fence_is_refused(
@@ -257,8 +260,10 @@ def test_c4d_leading_bom_blank_line_or_spaces_before_fence_is_refused(
     # `_FRONTMATTER_RE.match(raw.lstrip())`) would list LEAD and report 0.
     assert scan.refused == 1
     assert "LEAD" not in {r.project_id for r in scan.records}
-    # In-cell control: the same block without the prefix parses and is served,
-    # so an implementation that refuses everything fails here.
+    # In-cell control: the same block without the prefix parses and is served.
+    # An implementation that refuses everything fails the cell on the
+    # `refused == 1` line above (it counts 2); this line pins that CONTROL is
+    # the record that survives.
     assert [r.project_id for r in scan.records] == ["CONTROL"]
 
 
