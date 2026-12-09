@@ -744,6 +744,36 @@ def test_c6_head_time_unavailable_makes_scope_declared_not_refused(tmp_path):
     assert scope[1] == "declared"
 
 
+def test_c6c_failed_run_with_head_time_unavailable_is_still_scope_no(tmp_path):
+    # The pytest-summary leg proves the guard set PASSED; it must not depend
+    # on the mtime leg, which cannot even be evaluated here. Before this cell
+    # existed the summary lived inside the mtime `else`, so an unparseable
+    # head time skipped it and a red guard set read `declared` -- not a
+    # refusal.
+    kw = _ok_kwargs(tmp_path)
+    kw["head_committer_time"] = None
+    kw["guard_set_ran"] = _ran_file(
+        tmp_path,
+        content="\n".join(_GUARD_TESTS) + "\n=== 56 failed in 3.2s ===\n",
+    )
+    rows, status = _baton._ready_rows(**kw)
+    scope = _row(rows, "scope")
+    assert scope[1] == "NO"
+    assert "56 failed in 3.2s" in scope[2]
+    assert status == 1
+
+
+def test_c6c_green_run_with_head_time_unavailable_control_is_declared(tmp_path):
+    # Control on the SAME path: a green summary with the head time unavailable
+    # still reads `declared` -- the summary leg passing does not turn the
+    # unevaluable freshness check into `ok`.
+    kw = _ok_kwargs(tmp_path)
+    kw["head_committer_time"] = None
+    rows, _status = _baton._ready_rows(**kw)
+    scope = _row(rows, "scope")
+    assert scope[1] == "declared"
+
+
 def test_c6_guard_set_ran_absent_is_scope_no(tmp_path):
     kw = _ok_kwargs(tmp_path)
     kw["guard_set_ran"] = None

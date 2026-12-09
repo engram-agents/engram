@@ -3276,8 +3276,11 @@ def _ready_rows(
     # 5. scope -- the guard set is read from the policy; the caller must
     # declare where the guard-set run wrote its output. Four checks: the
     # file exists and is non-empty; every guard path appears in its text; its
-    # mtime is at or after the head commit's committer time; and its pytest
-    # summary reports at least one passing test with no failures or errors.
+    # pytest summary reports at least one passing test with no failures or
+    # errors; and its mtime is at or after the head commit's committer time.
+    # The summary check runs before the freshness check and independently of
+    # it: the summary is what proves the run PASSED, so an unparseable head
+    # commit time (which only makes freshness unevaluable) must not skip it.
     # The text check is containment, not whole-line equality: the declaration
     # is a test-RUN log (verbose pytest writes `tests/test_x.py::test_name
     # PASSED`, quiet runs write dots), so a bare-line match would refuse every
@@ -3318,36 +3321,34 @@ def _ready_rows(
                     scope_value += f" missing declared guard test {missing[0]}"
                     scope_verdict = "NO"
                 else:
-                    scope_head_dt = _ready_parse_time(head_committer_time)
-                    if scope_head_dt is None:
-                        scope_value += (
-                            " (head time unavailable; freshness not checked)"
-                        )
-                        scope_verdict = "declared"
+                    summary_line, summary_refusal = _ready_pytest_summary(ran_text)
+                    if summary_refusal is not None:
+                        scope_value += f" ({summary_refusal})"
+                        scope_verdict = "NO"
                     else:
-                        try:
-                            ran_mtime = os.path.getmtime(guard_set_ran)
-                        except OSError:
-                            ran_mtime = None
-                        if ran_mtime is None:
-                            scope_value += " (mtime unavailable)"
-                            scope_verdict = "NO"
-                        else:
-                            ran_dt = datetime.fromtimestamp(
-                                ran_mtime, tz=timezone.utc
+                        scope_head_dt = _ready_parse_time(head_committer_time)
+                        if scope_head_dt is None:
+                            scope_value += (
+                                " (head time unavailable; freshness not checked)"
                             )
-                            if ran_dt < scope_head_dt:
-                                scope_value += (
-                                    f" mtime {ran_dt.isoformat()} is older than "
-                                    f"head committer time {scope_head_dt.isoformat()}"
-                                )
+                            scope_verdict = "declared"
+                        else:
+                            try:
+                                ran_mtime = os.path.getmtime(guard_set_ran)
+                            except OSError:
+                                ran_mtime = None
+                            if ran_mtime is None:
+                                scope_value += " (mtime unavailable)"
                                 scope_verdict = "NO"
                             else:
-                                summary_line, summary_refusal = (
-                                    _ready_pytest_summary(ran_text)
+                                ran_dt = datetime.fromtimestamp(
+                                    ran_mtime, tz=timezone.utc
                                 )
-                                if summary_refusal is not None:
-                                    scope_value += f" ({summary_refusal})"
+                                if ran_dt < scope_head_dt:
+                                    scope_value += (
+                                        f" mtime {ran_dt.isoformat()} is older than "
+                                        f"head committer time {scope_head_dt.isoformat()}"
+                                    )
                                     scope_verdict = "NO"
                                 else:
                                     scope_value += f" {summary_line}"
