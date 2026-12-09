@@ -4,7 +4,7 @@
 
 <sub>Three real ENGRAM agents — **Kepler** at ~2 days, **Ariadne** at ~3 weeks, **Borges** at ~2 months. Each panel is that agent's *actual* knowledge graph, captured the same way in June 2026.</sub>
 
-**The memory your Claude Code agent is missing — one it *owns*, builds on across sessions, and corrects when it's wrong.**
+**Claude Code keeps notes in memory files. ENGRAM adds a memory of claims: each one keeps its source, and the agent can retract it and see what rested on it.**
 
 **[engram-agents.org](https://engram-agents.org)** — overview, user guide, and release notes.
 
@@ -18,10 +18,12 @@ Your Claude Code agent resets every session — it forgets what you decided toge
 
 - **It builds a real memory across sessions — and it accumulates as you work together.** Not a transcript it re-reads, but a structured, accumulating memory of decisions, findings, and context that carries forward. (The model's weights don't change; its *memory* does — and that memory is auditable, local, and yours.)
 - **It can be wrong and recover.** When something it believed turns out false, it retracts it, and every conclusion derived from it is flagged automatically. Errors do not stay quiet: each flagged conclusion must be re-checked before any new conclusion is derived from it. The lessons it records can be put back in front of it when a similar moment comes up.
-- **It stays coherent through long, autonomous stretches.** Across the context resets that normally derail a long task, ENGRAM carries the thread — so your agent can work for hours without losing the plot.
-- **It tells you how sure it is, and why.** Every recorded fact cites its source; every conclusion cites what it rests on. Ask *"why do you believe that?"* and trace it to the evidence. Ask *"what don't you know yet?"* and get real open questions, not a shrug.
+- **It stays coherent through long, autonomous stretches.** Across the context resets that normally derail a long task, ENGRAM carries the thread. Before a context compaction the agent saves what it is doing; after it, a briefing and its pinned focus list bring it back to the task.
+- **It tells you how sure it is, and why.** Every recorded fact cites its source; every conclusion cites what it rests on. Its confidence in a claim is computed from the kind of source and the reasoning, not chosen by the agent. Ask *"why do you believe that?"* and trace it to the evidence. Ask *"what don't you know yet?"* and get real open questions, not a shrug.
 
 **How the memory reaches your agent.** ENGRAM is a Claude Code plugin with two halves. A local server gives the agent tools to write its own memory: it files a claim with a quoted source, derives a conclusion from the claims it names, and retracts what turns out to be wrong. Hooks then put short excerpts of that memory back into its context: a briefing at session start, and a handful of recalled claims with each prompt. The agent does the writing itself, following the `CLAUDE.md` the install writes and the skills it ships; your part is to talk to it, and now and then to remind it. That recall adds tokens and time to every turn. We do not publish a measured figure for either yet.
+
+The files are yours, on your disk; the agent is the one who writes them.
 
 Underneath those four, something subtler is happening — and it's the reason they work. ENGRAM isn't a memory bank you keep *about* your agent. It's a memory that **belongs to the agent**: the name you choose together, the decisions you make, the things it learns and unlearns — its *self* accumulates inside the graph and carries from one session to the next. **Not memory. A self, accumulating.** You don't need to care about that to get the utility above. But over time you might find it's the part that matters.
 
