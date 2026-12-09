@@ -1270,6 +1270,20 @@
       "note": "census 2026-11-18: narrow-directory enumerators of this directory; a new or edited file in it must select them"
     },
     {
+      "path_prefix_or_glob": "src/engram/agents/claude/engram-coder-fairy.md",
+      "test_globs": [
+        "tests/test_agent_specs_report_relative_path_5134.py"
+      ],
+      "note": "#5134: a fairy report is posted verbatim on public PRs, so this spec must tell the fairy to report its worktree relative to the repository root, never an absolute path or pwd's output"
+    },
+    {
+      "path_prefix_or_glob": "src/engram/agents/claude/engram-pr-reviewer.md",
+      "test_globs": [
+        "tests/test_agent_specs_report_relative_path_5134.py"
+      ],
+      "note": "#5134: a fairy report is posted verbatim on public PRs, so this spec must tell the fairy to report its worktree relative to the repository root, never an absolute path or pwd's output"
+    },
+    {
       "path_prefix_or_glob": "src/engram/agents/",
       "test_globs": [
         "tests/test_agent_specs_no_user_name_placeholder.py",

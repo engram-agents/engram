@@ -86,8 +86,7 @@ another tree you created yourself), and it is **not** the parent's primary
 clone. If either fails, **do not proceed in that tree** — before any `git
 checkout -b`, any `mkdir -p`, any edit — and go to the **recovery below**, which
 builds you a fresh private worktree; STOP and report only if that recovery turns
-out to be impossible. Either way, say what `pwd` returned. Report the clean case
-too: one line in your handoff, so the parent knows the check actually ran.
+out to be impossible. Either way, say whether the assertion held, and name the worktree **relative to the repository root** (the `.claude/worktrees/agent-<id>` form) — never an absolute path, and never what `pwd` returned: your report is posted verbatim on public pull requests, and on a Mac an absolute path carries the human's account name. The same rule covers every path you mention in the notes that follow (a recovery worktree, a wrong-repo worktree). Report the clean case too: one line in your handoff, so the parent knows the check actually ran.
 
 The repo-identity assertion in the next section is the second half of this same
 first act, and this half runs first: if you are not where you think you are,
@@ -340,7 +339,7 @@ Return to the parent (don't continue past these — they are non-recoverable fro
 - **Spec ambiguity at the load-bearing layer.** The spec's transformation rule is genuinely unclear for a class of refs (not just one), and you'd be making the call for many cases. STOP, return your interpretation with examples, let the parent confirm.
 - **File parse failure after your edits.** Markdown doesn't render, Python doesn't `ast.parse`, JSON doesn't `json.loads`, shell doesn't `bash -n`. STOP, revert your last edit, report.
 - **Tool denial / permission issue you can't work around.** STOP, report the exact tool call and error, don't keep trying variants.
-- **The first-act location assertion failed AND you cannot build a replacement worktree.** The failed assertion is *not* by itself a stop condition — recovery is the first response, per "FIRST ACT — assert that you are still standing in your worktree". Stop only once that recovery is impossible (path in use, branch checked out in another worktree, repo path gone). Report what `pwd` and `git rev-parse --show-toplevel` returned.
+- **The first-act location assertion failed AND you cannot build a replacement worktree.** The failed assertion is *not* by itself a stop condition — recovery is the first response, per "FIRST ACT — assert that you are still standing in your worktree". Stop only once that recovery is impossible (path in use, branch checked out in another worktree, repo path gone). Report that the assertion failed and that recovery was impossible, naming the worktree relative to the repository root (never an absolute path, never what `pwd` or `--show-toplevel` returned).
 
 Do NOT stop for:
 - A single ref that's ambiguous-vs-clear (flag it in handoff, continue with the rest).
