@@ -25,8 +25,9 @@ with an `-alpha` suffix during the alpha phase.
   leftovers.
   Coupling to note: with `engram_backup_cli_reads_via_owner` ON and `fix_git_backup_reads_via_owner` OFF, steps 3
   (`dump`) and 4 (`verify`) of `tools/engram-fix-git-backup.sh` pass the live store to a command that now goes
-  through the owner, so an owner that is down makes those steps exit 1. Turn both settings on together, or leave
-  both off.
+  through the owner, so an owner that is down makes those steps exit 1. That is the only failing combination:
+  with `fix_git_backup_reads_via_owner` ON the script passes its own snapshot copy and nothing changes, and with
+  the CLI setting OFF both commands behave as before.
 
 - The build honours `SOURCE_DATE_EPOCH`: set to an integer count of Unix seconds, it replaces the clock in the build version stamp, so two builds of one commit with the same value carry the same version, and the build manifest (`.engram-build-manifest.json`) gains two fields: `build_stamp` (the 14-digit stamp used) and `build_stamp_source` (`SOURCE_DATE_EPOCH` or `clock`), so a digest mismatch can say which epoch each side built with (for the #4327 self-reload gate). A set value that is empty, not a plain base-10 integer, negative or out of range makes the build refuse and name the value (a value of thousands of digits too); it never falls back to the clock. Unset, nothing changes. (part of #5061)
 - A checkpoint can read one engramd owner snapshot instead of opening the live store (unit B-2 of #2652,
