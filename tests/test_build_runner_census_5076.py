@@ -180,4 +180,8 @@ def test_5_dropping_one_row_entry_from_a_copy_of_the_map_is_reported():
     victim = "tests/test_engine_unit.py"
     assert victim in row["test_globs"], "victim must be a row entry"
     row["test_globs"].remove(victim)
-    assert unaccounted(TESTS_DIR, m, REPO, EXCLUSIONS) == [victim]
+    # Compare against the unmodified map, so a real violation elsewhere in the tree reddens
+    # test_1 only and a red test_5 still means "the copy-of-the-map control broke" (#5130).
+    before = set(unaccounted(TESTS_DIR, REAL_MAP, REPO, EXCLUSIONS))
+    after = set(unaccounted(TESTS_DIR, m, REPO, EXCLUSIONS))
+    assert after - before == {victim}
