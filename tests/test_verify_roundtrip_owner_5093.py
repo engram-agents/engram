@@ -654,3 +654,16 @@ def test_r7_control_a_real_copy_is_not_refused_as_a_hard_link(home, stale_live):
     rc, so, se = run_cli(["rebuild-fts", str(copy)])
     assert (rc, so, se) == (0, "FTS rebuilt\n", ""), (rc, so, se)
     assert fts_hits(copy) == N_LIVE
+
+
+def test_r8_a_link_to_a_store_that_does_not_exist_yet_is_refused_and_creates_nothing(home, tmp_path):
+    """With the samefile check, the resolved-path test is the only one that sees a path whose target is not
+    there yet (samefile needs both files). A dangling link to this home's store would otherwise make the
+    rebuild CREATE the live store."""
+    live = home / "knowledge.db"
+    assert not live.exists()
+    link = tmp_path / "dangling.db"
+    link.symlink_to(live)
+    rc, so, se = run_cli(["rebuild-fts", str(link)])
+    assert_refused(rc, so, se)
+    assert not live.exists(), "the rebuild created the live store through the link"
