@@ -91,7 +91,9 @@ full store copy) in --out-dir, where neither --retain nor anything else removes 
 starts by sweeping stale ones, with three properties: prefix-exact (a plain string prefix, never a
 glob; only real directories owned by the running user, never a symlink or file), age-bound (older
 than 6 h, so a concurrent run's live temp dir is never touched), and failure-proof (the sweep's
-own error prints one warning and never fails the backup). It runs on both flag paths, since an
+own error prints one warning and never fails the backup). The loop itself is the shared
+`tools/_owner_read.sweep_stale_tmpdirs` (#5105), which the engram_backup CLI's verify/dump reuse for their own
+`.engram-cli-owner-*` dirs. It runs on both flag paths, since an
 orphan outlives a flag turned back OFF. The uid check cannot be pinned by a test cell on a
 single-uid seat (ownership cannot be faked without root).
 
@@ -407,35 +409,18 @@ def _write_binary_copy(out_dir: str, source_path: str) -> None:
 def _sweep_stale_owner_tmpdirs(out_dir: str, dry_run: bool, now: float | None = None) -> None:
     """Remove `.engram-bk-owner-*` temp dirs a killed run left in out_dir (see module docstring).
 
-    Prefix-exact, age-bound (_OWNER_TMP_STALE_SECONDS), real dirs owned by this uid only. Never raises:
-    any failure prints one warning line to stderr and returns.
+    The loop is `tools/_owner_read.sweep_stale_tmpdirs` (shared with the CLI's sweep, #5105): prefix-exact,
+    age-bound (_OWNER_TMP_STALE_SECONDS), real dirs owned by this uid only. Never raises: a failure prints one
+    warning line to stderr and returns, after the lines for what it removed before it.
     """
-    try:
-        if not os.path.isdir(out_dir):
-            return
-        if now is None:
-            now = time.time()
-        uid = os.getuid()
-        with os.scandir(out_dir) as it:
-            entries = list(it)
-        for entry in entries:
-            if not entry.name.startswith(_OWNER_TMP_PREFIX):
-                continue
-            path = os.path.join(out_dir, entry.name)
-            st = os.lstat(path)
-            if not stat.S_ISDIR(st.st_mode):
-                continue
-            if st.st_uid != uid:
-                continue
-            if not now - st.st_mtime > _OWNER_TMP_STALE_SECONDS:
-                continue
-            if dry_run:
-                print(f"[dry-run] would remove stale owner temp dir: {path}")
-            else:
-                shutil.rmtree(path)
-                print(f"removed stale owner temp dir: {path} (age {(now - st.st_mtime) / 3600:.0f}h)")
-    except Exception as exc:
-        print(f"warning: stale owner temp-dir sweep failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+    res = owner_read.sweep_stale_tmpdirs(out_dir, _OWNER_TMP_PREFIX, _OWNER_TMP_STALE_SECONDS,
+                                         dry_run=dry_run, now=now)
+    for path, age in res.removed:
+        print(f"removed stale owner temp dir: {path} (age {age / 3600:.0f}h)")
+    for path, _age in res.would_remove:
+        print(f"[dry-run] would remove stale owner temp dir: {path}")
+    if res.error is not None:
+        print(f"warning: stale owner temp-dir sweep failed: {res.error}", file=sys.stderr)
 
 
 def _watermark_path(out_dir: str) -> str:

@@ -444,6 +444,47 @@ def test_h9_nothing_outside_parent_and_no_recursion_into_unswept_entries(sweep, 
 
 
 # =====================================================================================================
+# U15 (backup_knowledge_db) keeps its exact output (its behaviour cells are test_backup_owner_snapshot_3872.py C9,
+# unedited). Those cells check the lines only by substring, so this one pins the lines whole.
+# =====================================================================================================
+
+def load_u15(monkeypatch):
+    import importlib.util
+
+    sys.path.append(_SRC_ENGRAM)
+    spec = importlib.util.spec_from_file_location("backup_knowledge_db_5105",
+                                                  str(REPO_ROOT / "src" / "engram" / "tools" / "backup_knowledge_db.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_u15_the_wrapper_prints_exactly_the_lines_it_always_printed(tmp_path, monkeypatch, capsys):
+    mod = load_u15(monkeypatch)
+    p = ".engram-bk-owner-"
+    stale = plant(tmp_path, p + "stale", 7 * HOUR)
+    mod._sweep_stale_owner_tmpdirs(str(tmp_path), False)
+    cap = capsys.readouterr()
+    assert cap.out == f"removed stale owner temp dir: {stale} (age 7h)\n" and cap.err == "", cap
+    assert not stale.exists()
+    dry = plant(tmp_path, p + "dry", 7 * HOUR)
+    mod._sweep_stale_owner_tmpdirs(str(tmp_path), True)
+    cap = capsys.readouterr()
+    assert cap.out == f"[dry-run] would remove stale owner temp dir: {dry}\n" and cap.err == "", cap
+    assert dry.is_dir()
+    real = shutil.rmtree
+
+    def rmtree(path, *a, **k):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    mod._sweep_stale_owner_tmpdirs(str(tmp_path), False)
+    cap = capsys.readouterr()
+    assert cap.out == "" and cap.err == "warning: stale owner temp-dir sweep failed: PermissionError: denied\n", cap
+    monkeypatch.setattr(shutil, "rmtree", real)
+
+
+# =====================================================================================================
 # The CLI: S1-S8
 # =====================================================================================================
 

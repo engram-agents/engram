@@ -543,9 +543,10 @@
         "tests/test_tools_engram_home_3863.py",
         "tests/test_store_path_precheck_3960.py",
         "tests/test_owner_path_too_long_4868.py",
-        "tests/test_commit_snapshot_owner_5063.py"
+        "tests/test_commit_snapshot_owner_5063.py",
+        "tests/test_cli_owner_sweep_5105.py"
       ],
-      "note": "engram-alpha#3862, #3872, #3879, #2652 (tools-7), #5063 (B-2: engram_core's checkpoint calls snapshot() and reads the owner_reason tag). The shared owner-read helper for tools/: the tools that use it load by path (spec_from_file_location) in their cells, so the layer-1 import graph does not see it; a change here must rerun every consumer's cells."
+      "note": "engram-alpha#3862, #3872, #3879, #2652 (tools-7), #5063 (B-2: engram_core's checkpoint calls snapshot() and reads the owner_reason tag). The shared owner-read helper for tools/: the tools that use it load by path (spec_from_file_location) in their cells, so the layer-1 import graph does not see it; a change here must rerun every consumer's cells. engram-alpha#5105: `sweep_stale_tmpdirs` is the one stale-temp-dir loop, shared by U15 (backup_knowledge_db) and the engram_backup CLI; tests/test_cli_owner_sweep_5105.py."
     },
     {
       "path_prefix_or_glob": "tools/backup_knowledge_db.py",
@@ -936,9 +937,10 @@
       "path_prefix_or_glob": "engram_backup.py",
       "test_globs": [
         "tests/test_engram_backup.py",
-        "tests/test_verify_roundtrip_owner_5093.py"
+        "tests/test_verify_roundtrip_owner_5093.py",
+        "tests/test_cli_owner_sweep_5105.py"
       ],
-      "note": "engram-alpha#5093 (ledger rows 3, 5, 6): the `verify` and `dump` commands, flag ON (engramd.engram_backup_cli_reads_via_owner), read one owner snapshot, and `rebuild-fts` refuses this home's store whatever the flag says; flag OFF and the direct functions are test_engram_backup.py unedited."
+      "note": "engram-alpha#5093 (ledger rows 3, 5, 6): the `verify` and `dump` commands, flag ON (engramd.engram_backup_cli_reads_via_owner), read one owner snapshot, and `rebuild-fts` refuses this home's store whatever the flag says; flag OFF and the direct functions are test_engram_backup.py unedited. engram-alpha#5105: `verify` and `dump` first sweep stale `.engram-cli-owner-*` temp dirs (older than 6 h) from the system temp dir, on both flag paths, stderr only; tests/test_cli_owner_sweep_5105.py."
     },
     {
       "path_prefix_or_glob": "tools/forum-mention-monitor.sh",
