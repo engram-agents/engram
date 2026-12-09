@@ -191,14 +191,14 @@ def _make_store(tmp_path, *, canary=None, name="store"):
     n_nodes = i
 
     ids = [_nid(k, canary) for k in range(1, n_nodes + 1)]
-    rels = ["supports", "supersedes", "contradicts", "derives_from"]
+    rels = ["supported_by", "supersedes", "contradicts", "derives_from"]
     for k in range(12):
         _insert(c, "edges", source_id=ids[k], target_id=ids[k + 5], relation=rels[k % 4],
                 created_at=_z(NOW - timedelta(hours=k)), metadata=json.dumps({"n": cn}))
     for j, delta in enumerate((-SEC, timedelta(0), SEC)):
         _insert(c, "edges", source_id=ids[0], target_id=ids[30 + j], relation="supersedes",
                 created_at=_z(C24 + delta), metadata=json.dumps({"n": cn}))
-    _insert(c, "edges", source_id=ids[0], target_id="ghost-node", relation="supports",
+    _insert(c, "edges", source_id=ids[0], target_id="ghost-node", relation="supported_by",
             created_at=_z(NOW), metadata=None)
 
     def marker(node_id, event, created, *, status="pending", op="supersede"):
@@ -392,7 +392,12 @@ def test_n2_canary_in_every_off_list_column_is_absent_from_the_file(canary_store
               "id LIKE '%_001'", (json.dumps({"source_class": CANARY}),))
     c.execute("UPDATE nodes SET metadata = ? WHERE type='derivation' AND id LIKE '%_015'",
               (json.dumps({"reasoning_type": CANARY}),))
+    # canary as an edge's relation (the store has no CHECK on edges.relation; the build is
+    # what bounds it)
+    c.execute("UPDATE edges SET relation = ? WHERE rowid = (SELECT MIN(rowid) FROM edges)",
+              (CANARY,))
     c.commit()
+    assert c.execute("SELECT COUNT(*) FROM edges WHERE relation = ?", (CANARY,)).fetchone()[0]
     out = _build(c, tmp_path)
     _assert_no_canary(out)
     _assert_no_sidecars(out)
@@ -866,7 +871,7 @@ def test_n7_a_write_by_another_connection_mid_build_is_neither_or_both(store, tm
             other.execute("INSERT INTO nodes (id, type, created_at, is_current, status) "
                           "VALUES ('zz_new', 'lesson', '2026-12-09T11:00:00Z', 1, 'active')")
             other.execute("INSERT INTO edges (source_id, target_id, relation, created_at) "
-                          "VALUES ('zz_new', 'n001', 'supports', '2026-12-09T11:00:00Z')")
+                          "VALUES ('zz_new', 'n001', 'supported_by', '2026-12-09T11:00:00Z')")
             other.commit()
             other.close()
         return real(action, a1, a2, db_name, src)
@@ -987,3 +992,138 @@ def test_module_is_stdlib_plus_project_only():
     assert "SystemRandom" in src
     assert "import random" in src or "from random" in src
     _ = random
+
+
+# --- round 2: engine function, relation enum, root_op, edge order, timestamp wording ---------
+
+
+def test_r2_the_supersede_count_is_one_engine_function_the_writer_calls(store, tmp_path,
+                                                                        monkeypatch):
+    """The narrow writer does not carry its own copy of the engine's supersede-count query:
+    it calls the engine's function (so the edge-liveness guard's one allow-list entry covers
+    both, and no parameter-binding trick is needed to get past that guard)."""
+    db, c = store
+    cut = _z(NOW - timedelta(hours=24))
+    want = c.execute("SELECT COUNT(*) FROM edges WHERE relation = 'supersedes' "
+                     "AND created_at >= ?", (cut,)).fetchone()[0]
+    assert want > 0
+    assert health_engine.supersede_edges_since(c, cut) == want
+    seen = []
+
+    def fake(conn, cutoff_iso):
+        seen.append(cutoff_iso)
+        return 4242
+
+    monkeypatch.setattr(health_engine, "supersede_edges_since", fake)
+    out = _build(c, tmp_path)
+    assert seen == [cut]  # called once, with the writer's own reference-time cutoff
+    wc = {r["name"]: r["count"] for r in _rows(out, "window_counts")}
+    assert wc["supersede_edges_last_24h"] == 4242
+
+
+def test_r2_the_activity_diagnostics_use_the_same_engine_function(store, monkeypatch):
+    db, c = store
+    monkeypatch.setattr(health_engine, "supersede_edges_since", lambda conn, cutoff: 4243)
+    assert health_engine._activity_diagnostics(c)["supersede_edges_last_24h"] == 4243
+
+
+def test_r2_the_writer_holds_no_relation_parameter_binding():
+    """No `relation = ?` anywhere in the writer: binding the relation as a parameter is the
+    one shape the edge-liveness guard documents it cannot see."""
+    src = Path(nr.__file__).read_text()
+    assert not re.search(r"relation\s*(=|IN|in)\s*\(?\s*\?", src)
+    assert "'supersedes'" not in src and '"supersedes"' not in src
+
+
+def test_r2_edge_relations_are_checked_against_the_stores_enum(store, tmp_path):
+    db, c = store
+    c.execute("UPDATE edges SET relation = ? WHERE rowid = (SELECT MIN(rowid) FROM edges)",
+              (CANARY,))
+    c.commit()
+    out = _build(c, tmp_path)
+    _assert_no_canary(out)
+    rels = [r["relation"] for r in _rows(out, "edges")]
+    assert rels.count("unrecognized") == 1
+    assert set(rels) - {"unrecognized"} <= set(core.VALID_RELATIONS)
+    assert {"supersedes", "contradicts", "derives_from", "supported_by"} <= set(rels)
+
+
+def test_r2_the_relation_enum_is_read_from_where_it_is_defined(store, tmp_path, monkeypatch):
+    db, c = store
+    c.execute("UPDATE edges SET relation = 'brand_new_relation' "
+              "WHERE rowid = (SELECT MIN(rowid) FROM edges)")
+    c.commit()
+    assert "brand_new_relation" not in {r["relation"] for r in
+                                        _rows(_build(c, tmp_path, "before.db"), "edges")}
+    monkeypatch.setattr(core, "VALID_RELATIONS", set(core.VALID_RELATIONS)
+                        | {"brand_new_relation"})
+    assert "brand_new_relation" in {r["relation"] for r in
+                                    _rows(_build(c, tmp_path, "after.db"), "edges")}
+
+
+def test_r2_the_store_refuses_an_off_list_root_op(store, tmp_path):
+    """cascade_markers.root_op is copied raw because the STORE bounds it (a CHECK in the
+    table definition). Pin that: the fixture's store refuses an off-list value, and the same
+    insert with a listed value is accepted (so the refusal is the CHECK, not another rule)."""
+    db, c = store
+    base = dict(node_id="n001", cascade_event="ev_probe", root_node="x", status="pending",
+                created_at=_z(NOW))
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+        _insert(c, "cascade_markers", root_op=CANARY, **base)
+    c.rollback()
+    _insert(c, "cascade_markers", root_op="retract", **base)
+    c.rollback()
+    out = _build(c, tmp_path)
+    assert {r["root_op"] for r in _rows(out, "cascade_markers")} <= {"retract", "supersede"}
+
+
+def test_r2_edges_and_markers_are_written_in_surrogate_order_not_store_order(store, tmp_path):
+    db, c = store
+    out = _build(c, tmp_path)
+    edges = [(r["source_sid"], r["target_sid"], r["relation"]) for r in _rows(out, "edges")]
+    assert len(edges) >= 15
+    key = lambda e: (e[0] or 0, e[1] or 0, str(e[2]))  # noqa: E731
+    assert edges == sorted(edges, key=key)
+    markers = [(r["node_sid"], r["root_op"]) for r in _rows(out, "cascade_markers")]
+    assert len(markers) >= 6
+    assert markers == sorted(markers, key=lambda m: (m[0] or 0, str(m[1])))
+    # control: the same edges in the STORE's order are not sorted by sid (the sids are a
+    # random permutation), so a store-order write cannot pass the check above
+    nodes_by_store = [r[0] for r in c.execute("SELECT id FROM nodes ORDER BY rowid")]
+    sid_of = dict(zip(nodes_by_store, nr._new_surrogates(len(nodes_by_store))))
+    store_edges = [(sid_of[s], sid_of.get(t), rel) for s, t, rel in c.execute(
+        "SELECT source_id, target_id, relation FROM edges ORDER BY id")]
+    assert store_edges != sorted(store_edges, key=key)
+
+
+_TS_LIKE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def test_r2_dates_in_the_file_live_only_in_the_three_documented_columns(store, tmp_path):
+    db, c = store
+    out = _build(c, tmp_path)
+    where = set()
+    x = sqlite3.connect(f"file:{out}?mode=ro", uri=True)
+    try:
+        for table, cols in nr.NARROW_SCHEMA.items():
+            for col, _t in cols:
+                for (v,) in x.execute(f'SELECT "{col}" FROM "{table}"'):
+                    if isinstance(v, str) and _TS_LIKE.search(v):
+                        where.add((table, col))
+    finally:
+        x.close()
+    trend = [r["timestamp"] for r in _rows(out, "health_trend") if r["timestamp"]]
+    days = [r["day"] for r in _rows(out, "edit_counts") if r["day"]]
+    assert where == {("health_trend", "timestamp"), ("edit_counts", "day"),
+                     ("snapshot_meta", "built_at")}
+    assert trend and all(re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", t) for t in trend)
+    assert days and all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", d) for d in days)
+
+
+def test_r2_the_docstring_says_exactly_which_timestamps_leave():
+    doc = " ".join((nr.__doc__ or "").split())
+    assert "No node, edge or marker timestamp leaves the store" in doc
+    assert "`health_trend.timestamp` keeps the checkpoint time to the minute" in doc
+    assert "`edit_counts.day` keeps the day" in doc
+    assert "the health page displays exactly those" in doc
+    assert "`snapshot_meta.built_at` is the build's own time" in doc

@@ -23,11 +23,12 @@ What the file does and does not say:
     appear only as 0/1 presence flags, by the same rules the health measurements use.
   * It is NOT silent about who the material came from. `source_class = user_stated` marks
     the nodes whose source is the human, and the calibration table carries that bucket.
-  * No record timestamp leaves the store. `snapshot_meta.built_at` is this build's own time.
-    The only dates in the file are aggregates the pages already show: the per-day edit
-    counts (day = the first ten characters of a timestamp, kept only when it is a date) and
-    the health trend's checkpoint stamps (first sixteen characters, kept only when they are a
-    minute-resolution stamp), both as `viz.data.health` groups them.
+  * No node, edge or marker timestamp leaves the store. Two dates do, because the health page
+    displays exactly those: `health_trend.timestamp` keeps the checkpoint time to the minute
+    (first sixteen characters, kept only when they are a minute-resolution stamp) and
+    `edit_counts.day` keeps the day (first ten characters of an edit's timestamp, kept only
+    when they are a date), both as `viz.data.health` groups them. `snapshot_meta.built_at` is
+    the build's own time, not a record's. Marker ages feed only the age histogram.
   * `sid` is a per-build surrogate: the integers 1..N assigned by a random permutation, used
     in `nodes`, `edges` and `cascade_markers` and discarded after the build, so one node
     cannot be followed across builds and the id sequence does not date anything. Rows of
@@ -43,7 +44,12 @@ documented enum (a node type, `engram_confidence.VALID_QUOTE_TYPES`, `.REASONING
 `.VALID_SOURCE_CLASSES`, plus the default `legacy_untyped`); a value outside its enum is
 counted under the key `unrecognized`, never under its raw string. calibration.py turns any
 string in `metadata` into a bucket key, which would make `metadata` a text channel into the
-file. The same rule bounds the raw `type` and `quote_type` columns copied into `nodes`.
+file. The same rule bounds the raw `type` and `quote_type` columns copied into `nodes` and
+`edges.relation` (against `engram_core.VALID_RELATIONS`). `cascade_markers.root_op` is copied
+as stored because the store itself bounds it (a CHECK in the table definition; a test pins
+that). `nodes.status` and `edit_counts.action` are ALSO copied as stored, but nothing bounds
+them: no store CHECK and no single constant (each writer validates its own subset), so they
+are an open text channel into the file until an owner-approved list exists.
 `drift_by_type` is not computed: a reader derives it from `corpus` and `this_turn`.
 
 One reference time: `now` is taken ONCE at the start (or passed in) and every cutoff derives
@@ -126,9 +132,6 @@ _SQL_MARKER_AGES = (
     "SELECT m.created_at FROM cascade_markers m JOIN nodes n ON n.id = m.node_id "
     "WHERE m.status = 'pending' AND n.is_current = 1")
 _SQL_NODES_CREATED = "SELECT COUNT(*) FROM nodes WHERE created_at >= ?"
-# The relation is a bound parameter (the engine's own count names it in the SQL): this is a
-# flat count of one relation's rows, not a DAG judgement or walk.
-_SQL_SUPERSEDE_EDGES = "SELECT COUNT(*) FROM edges WHERE relation = ? AND created_at >= ?"
 _SQL_EDITS = ("SELECT SUBSTR(timestamp, 1, 10) AS day, action, COUNT(*) FROM edit_history "
               "WHERE timestamp > ? GROUP BY day, action ORDER BY day")
 _SQL_TREND = "SELECT turn, timestamp, metrics FROM diagnostic_history ORDER BY id DESC LIMIT 20"
@@ -304,7 +307,7 @@ def _no_such_table(exc: sqlite3.OperationalError) -> bool:
 
 def _extract(conn, now: datetime) -> dict:
     """Every table's rows, read through `conn` inside the caller's transaction."""
-    import engram_core as core  # lazy: the project's node-type enum lives there
+    import engram_core as core  # lazy: the node-type and relation enums live there
     from health import engine as health_engine  # lazy: the engine's own age buckets
 
     cut24 = (now - timedelta(hours=24)).strftime(_TS_FMT)
@@ -313,6 +316,7 @@ def _extract(conn, now: datetime) -> dict:
     enums = (set(core.VALID_NODE_TYPES), set(_conf.VALID_QUOTE_TYPES),
              set(_conf.REASONING_TYPES) | {LEGACY_UNTYPED}, set(_conf.VALID_SOURCE_CLASSES))
     type_ok, qt_ok = enums[0], enums[1]
+    relation_ok = set(core.VALID_RELATIONS)
 
     # nodes (every row, current or not) and the per-build surrogates
     raw_nodes = conn.execute(_SQL_NODES).fetchall()
@@ -329,7 +333,8 @@ def _extract(conn, now: datetime) -> dict:
     nodes.sort(key=lambda row: row[0])
 
     edges = sorted(
-        ((sids.get(s), sids.get(t), rel) for s, t, rel in conn.execute(_SQL_EDGES).fetchall()),
+        ((sids.get(s), sids.get(t), _enum_key(rel, relation_ok))
+         for s, t, rel in conn.execute(_SQL_EDGES).fetchall()),
         key=lambda e: (e[0] or 0, e[1] or 0, str(e[2])))
     markers = sorted(
         ((sids.get(n), op) for n, op in conn.execute(_SQL_MARKERS).fetchall()),
@@ -353,8 +358,8 @@ def _extract(conn, now: datetime) -> dict:
 
     window_counts = [
         ("nodes_created_last_24h", conn.execute(_SQL_NODES_CREATED, (cut24,)).fetchone()[0]),
-        ("supersede_edges_last_24h",
-         conn.execute(_SQL_SUPERSEDE_EDGES, ("supersedes", cut24)).fetchone()[0]),
+        # the engine's own function: one supersede-count query, not a copy of it here
+        ("supersede_edges_last_24h", health_engine.supersede_edges_since(conn, cut24)),
     ]
 
     calibration = []
