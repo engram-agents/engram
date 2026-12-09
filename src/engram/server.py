@@ -1827,10 +1827,16 @@ def engram_add_observation(payload_json: str) -> str:
     NOT be combined with either — passing it alongside url or evidence_id is an
     error.
 
-    The quote must be a VERBATIM substring of the source. This is checked
-    server-side on every path, session_id included, and fails loud. A quote
-    under 10 characters (stripped) is refused unless it is the whole source
-    line or the whole message; an unreadable source (https URL) always refuses.
+    The quote must be a VERBATIM substring of the source. For a file:// source
+    (a session transcript, a committed file, an archived snapshot) this is
+    checked server-side on every path, session_id included, and fails loud.
+    A quote cited to a web URL (http or https) is never fetched or checked: it
+    is filed with quote_verified false and a quote_provenance_warning. For a
+    checked web quote, archive the page with engram-snapshot and cite the
+    file:// copy it emits. A quote under 10 characters (stripped) is refused
+    unless it is the whole source line or the whole message; a web URL's
+    whole-line exception cannot be checked, so a short web quote is always
+    refused.
 
     Ephemeral sources (forum threads, web pages, local files not committed to a
     repo) must be archived with engram-snapshot first and cited by the file://
