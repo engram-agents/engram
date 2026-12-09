@@ -387,9 +387,10 @@ def test_refuses_to_run_as_root_and_never_execs_the_child(tmp_path):
 
 # --- the prologue is NOT touched (sudo -i escapes braces and parens) --------
 
-# sha256 of `agentctl __session-prologue` on dev 4f3270dc. Changing the prologue
-# text means re-deciding the sudo -i constraint; do that deliberately.
-_PROLOGUE_SHA256 = "760ae66c52b2f7c3533db8dd7885beea358f5681081aaa6dcce3a36ce1834b90"
+# sha256 of `agentctl __session-prologue` after #4340 (B) set `umask 027`
+# (was 760ae66c... on dev 4f3270dc). Changing the prologue text means
+# re-deciding the sudo -i constraint; do that deliberately.
+_PROLOGUE_SHA256 = "a8c2a10f931e947e9a88deea45479d0c723780f242439f5e35578b671e39c5b7"
 
 
 def _prologue() -> str:

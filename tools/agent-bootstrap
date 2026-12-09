@@ -482,6 +482,7 @@ cat >"$USER_HOME/.runtime/start.sh" <<'RUN'
 # Adapter: invoke claude. All flags forwarded.
 # env -u ANTHROPIC_API_KEY: defensive scrub in case API key leaked
 # into env via operator-side inheritance (billing-leak guard).
+umask 027                                    # group-readable but not world
 exec env -u ANTHROPIC_API_KEY claude "$@"
 RUN
 chmod 0755 "$USER_HOME/.runtime/start.sh"
