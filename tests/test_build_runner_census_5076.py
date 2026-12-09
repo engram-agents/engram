@@ -184,4 +184,8 @@ def test_5_dropping_one_row_entry_from_a_copy_of_the_map_is_reported():
     # test_1 only and a red test_5 still means "the copy-of-the-map control broke" (#5130).
     before = set(unaccounted(TESTS_DIR, REAL_MAP, REPO, EXCLUSIONS))
     after = set(unaccounted(TESTS_DIR, m, REPO, EXCLUSIONS))
+    # Dropping a row entry can only add to the unaccounted set, never remove from it.
+    assert before <= after
     assert after - before == {victim}
+    # Trade-off: a census that ignores EXCLUSIONS, or reports an extra hit, no longer reddens this
+    # cell (the difference cancels it). test_1 and test_3 cover those; this cell guards the map.
