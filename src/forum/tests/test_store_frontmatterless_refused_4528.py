@@ -31,6 +31,11 @@ Cells:
 - C4: a valid EMPTY block (note the blank line) is NOT refused and DOES appear.
 - C4b: the degenerate block ``---\\n---\\n`` (no blank line) IS refused.
 - C4c: an unclosed block ``---\\ntitle: x\\n`` IS refused.
+- C4d (#4540): a baton that is otherwise well-formed but starts with a BOM, a
+  blank line (LF or CRLF), spaces, a tab or a no-break space BEFORE the opening
+  ``---`` is refused and counted, not listed; a clean control file in the same store is still served. This is a
+  deliberate behaviour change from the pre-#4528 board filter
+  (``raw.lstrip().startswith("---")``), which tolerated leading whitespace.
 - C5a: ``init`` of the exact id of an unparseable file SUCCEEDS (repair path)
   and the file is replaced by a well-formed baton.
 - C5d: ``init`` of the exact id of an UNCLOSED block (``---\\ntitle: x\\n``)
@@ -213,6 +218,53 @@ def test_c4c_unclosed_block_is_refused(tmp_path):
 
     assert scan.refused == 1
     assert "UNCLOSED" not in {r.project_id for r in scan.records}
+
+
+# ---------------------------------------------------------------------------
+# C4d (#4540): anything before the opening fence means the block does not parse
+# ---------------------------------------------------------------------------
+_OTHERWISE_WELL_FORMED = (
+    "---\nproject: LEAD\ntitle: lead\nstatus: in-progress\nturn: ariadne\n---\n"
+    "# body\n"
+)
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        pytest.param("﻿", id="bom"),
+        pytest.param("\n", id="blank-line"),
+        pytest.param("   ", id="leading-spaces"),
+        pytest.param("\t", id="leading-tab"),
+        pytest.param("\r\n", id="crlf-blank-line"),
+        pytest.param(" ", id="leading-nbsp"),
+    ],
+)
+def test_c4d_leading_bom_blank_line_or_spaces_before_fence_is_refused(
+    tmp_path, prefix
+):
+    store = FileStore(tmp_path)
+    store.projects_dir.mkdir(parents=True, exist_ok=True)
+    # The ONLY difference from CONTROL.md is the prefix, so the refusal below
+    # cannot be about the block's content. write_bytes keeps the BOM exact.
+    (store.projects_dir / "LEAD.md").write_bytes(
+        (prefix + _OTHERWISE_WELL_FORMED).encode("utf-8")
+    )
+    (store.projects_dir / "CONTROL.md").write_bytes(
+        _OTHERWISE_WELL_FORMED.encode("utf-8")
+    )
+
+    scan = store.scan_projects(active_only=False)
+
+    # Refused and counted, never listed: a lenient predicate (for example
+    # `_FRONTMATTER_RE.match(raw.lstrip())`) would list LEAD and report 0.
+    assert scan.refused == 1
+    assert "LEAD" not in {r.project_id for r in scan.records}
+    # In-cell control: the same block without the prefix parses and is served.
+    # An implementation that refuses everything fails the cell on the
+    # `refused == 1` line above (it counts 2); this line pins that CONTROL is
+    # the record that survives.
+    assert [r.project_id for r in scan.records] == ["CONTROL"]
 
 
 # ---------------------------------------------------------------------------
