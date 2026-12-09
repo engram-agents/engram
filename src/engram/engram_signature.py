@@ -438,20 +438,26 @@ def _read_window(transcript) -> tuple:
     """(data, truncated, reason): the last ``CALL_WINDOW_BYTES`` of ``transcript``, opened non-blocking
     and refused unless a regular file (a FIFO cannot hang a hook).  When ``truncated`` the first, partial
     line is already dropped.  ``reason`` is ``transcript_not_found`` / ``transcript_unreadable`` or None."""
+    return _read_window_sized(transcript)[:3]
+
+
+def _read_window_sized(transcript, window=CALL_WINDOW_BYTES) -> tuple:
+    """``_read_window`` plus the file size the read saw (None when the read failed): (data, truncated,
+    reason, size).  The size is the poll loop's own, for the #5081 fallback log."""
     import errno
     import stat
     try:
         fd = os.open(os.fspath(transcript), os.O_RDONLY | os.O_NONBLOCK)
     except (FileNotFoundError, NotADirectoryError):
-        return b"", False, "transcript_not_found"
+        return b"", False, "transcript_not_found", None
     except OSError:
-        return b"", False, "transcript_unreadable"
+        return b"", False, "transcript_unreadable", None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return b"", False, "transcript_unreadable"
+            return b"", False, "transcript_unreadable", None
         size = st.st_size
-        start = max(0, size - CALL_WINDOW_BYTES)
+        start = max(0, size - window)
         os.lseek(fd, start, os.SEEK_SET)
         chunks, left = [], size - start
         while left > 0:
@@ -462,14 +468,14 @@ def _read_window(transcript) -> tuple:
             left -= len(b)
         data = b"".join(chunks)
     except OSError as e:
-        return b"", False, ("transcript_not_found" if e.errno == errno.ENOENT else "transcript_unreadable")
+        return b"", False, ("transcript_not_found" if e.errno == errno.ENOENT else "transcript_unreadable"), None
     finally:
         os.close(fd)
     truncated = start > 0
     if truncated:
         nl = data.find(b"\n")
         data = b"" if nl < 0 else data[nl + 1:]
-    return data, truncated, None
+    return data, truncated, None, size
 
 
 def _calling_row_model(data: bytes, needle: bytes, tool_use_id: str):
@@ -499,7 +505,8 @@ def _calling_row_model(data: bytes, needle: bytes, tool_use_id: str):
     return False, None
 
 
-def model_of_call(transcript_path, tool_use_id, budget_s, step_s, agent_id=None, session_id=None) -> tuple:
+def model_of_call(transcript_path, tool_use_id, budget_s, step_s, agent_id=None, session_id=None,
+                  stats=None) -> tuple:
     """``(model_id | None, source, reason | None)``: the model that made one tool call (#4596).
 
     The harness starts a PreToolUse hook before the calling assistant row reaches the transcript, so a
@@ -524,9 +531,13 @@ def model_of_call(transcript_path, tool_use_id, budget_s, step_s, agent_id=None,
       or holds ``/``, ``\\``, NUL or ``..``; ``session_id`` empty or absent too), ``subagent_transcript_missing``,
       ``subagent_transcript_unreadable``.
     * Never raises: every failure is a reason code (the closed set of ``read_model_tail``, plus
-      ``transcript_path_missing``, ``budget_expired_no_row``, ``internal_error`` and the three above)."""
+      ``transcript_path_missing``, ``budget_expired_no_row``, ``internal_error`` and the three above).
+    * ``stats`` (optional dict, #5081): filled with ``polls`` (window reads in the poll loop, 0 when it
+      never ran) and, after at least one successful read, ``size_at_expiry`` (the file size the LAST poll
+      read saw).  Diagnostics only: the return value never depends on it; anything but a dict is ignored."""
     try:
-        return _model_of_call(transcript_path, tool_use_id, budget_s, step_s, agent_id, session_id)
+        return _model_of_call(transcript_path, tool_use_id, budget_s, step_s, agent_id, session_id,
+                              stats if isinstance(stats, dict) else None)
     except Exception:  # noqa: BLE001
         return None, "fallback_newest_row", "internal_error"
 
@@ -547,8 +558,12 @@ _SUBAGENT_CODES = {"transcript_not_found": "subagent_transcript_missing",
                    "transcript_unreadable": "subagent_transcript_unreadable"}
 
 
-def _model_of_call(transcript_path, tool_use_id, budget_s, step_s, agent_id=None, session_id=None) -> tuple:
+def _model_of_call(transcript_path, tool_use_id, budget_s, step_s, agent_id=None, session_id=None,
+                   stats=None) -> tuple:
     fb = "fallback_newest_row"
+    if stats is None:
+        stats = {}
+    stats["polls"] = 0
     if isinstance(transcript_path, str):
         if not transcript_path.strip():
             return None, fb, "transcript_path_missing"
@@ -572,7 +587,10 @@ def _model_of_call(transcript_path, tool_use_id, budget_s, step_s, agent_id=None
         needle = tool_use_id.encode("utf-8", errors="replace")
         deadline = time.monotonic() + budget
         while True:
-            data, _truncated, reason = _read_window(transcript_path)
+            data, _truncated, reason, size = _read_window_sized(transcript_path)
+            stats["polls"] += 1
+            if size is not None:
+                stats["size_at_expiry"] = size
             if reason is not None:
                 return None, fb, (_SUBAGENT_CODES.get(reason, reason) if helper else reason)
             found, mid = _calling_row_model(data, needle, tool_use_id)
@@ -591,6 +609,44 @@ def _model_of_call(transcript_path, tool_use_id, budget_s, step_s, agent_id=None
     if res.reason == "no_model_row" and polled:
         return None, fb, "budget_expired_no_row"
     return None, fb, (_SUBAGENT_CODES.get(res.reason, res.reason) if helper else res.reason)
+
+
+def classify_fallback(transcript_path, tool_use_id, size_at_expiry, window=CALL_WINDOW_BYTES) -> str:
+    """Offline (#5081 step b): why the calling row of a logged ``fallback_newest_row`` was not found.
+
+    Reads the whole transcript as it is NOW and places the newest assistant row holding a ``tool_use`` block
+    with id ``tool_use_id`` (the row the scan answers with, r17) against ``size_at_expiry``, the size the
+    poll loop last saw:
+
+    * ``late``: the row starts at or after ``size_at_expiry``; it was not in the file yet.
+    * ``in_flight``: it starts before and its JSON text ends after; the line was partial at expiry.
+    * ``out_of_window``: it starts at or before ``size_at_expiry - window`` (window start > 0): the scan
+      drops the line holding the window's first byte (r16), so the row was not read.
+    * ``missed``: complete and inside the window at expiry, and still not found: read it by hand.
+    * ``absent``: no such row in the file now (a line still partial NOW fails to parse and reads as absent
+      too); ``unreadable``: the file cannot be read.
+
+    Never used by the gate at write time."""
+    try:
+        data = Path(os.fspath(transcript_path)).read_bytes()
+    except (OSError, TypeError, ValueError):
+        return "unreadable"
+    needle = str(tool_use_id).encode("utf-8", errors="replace")
+    found, offset = None, 0
+    for text in data.split(b"\n"):
+        if needle in text and _calling_row_model(text, needle, tool_use_id)[0]:
+            found = (offset, offset + len(text))  # the newest match wins (r17)
+        offset += len(text) + 1
+    if found is None:
+        return "absent"
+    start, end = found
+    if start >= size_at_expiry:
+        return "late"
+    if end > size_at_expiry:
+        return "in_flight"
+    if size_at_expiry - window > 0 and start <= size_at_expiry - window:
+        return "out_of_window"
+    return "missed"
 
 
 # --------------------------------------------------------------- version

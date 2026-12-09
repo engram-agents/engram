@@ -58,6 +58,7 @@ import json
 import os
 import re
 import sys
+import time
 
 _this_dir = os.path.dirname(os.path.abspath(__file__))
 if _this_dir not in sys.path:
@@ -66,6 +67,7 @@ if _this_dir not in sys.path:
 BUDGET_S = 1.0
 STEP_S = 0.02
 STDIN_MAX_BYTES = 1 << 20
+FALLBACK_LOG_KEEP_DAYS = 14  # #5081 step (b): day files of the fallback log kept, today included
 WRITE_TOOLS_FILE = "model_gate_write_tools.json"
 _DEFAULT_PREFIXES = ("mcp__engram__", "mcp__plugin_engram_engram__")
 
@@ -169,6 +171,68 @@ def _unverified(code):
     budget = get_harness_budgets(detect_harness())["budget"]
     block = _emit_context(_unverified_text(code), [], budget=budget, target=budget)
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": block}}
+
+
+# --------------------------------------------------------------- fallback log (#5081 step b)
+
+_FALLBACK_LOG_HEADER = ("ENGRAM model-family gate fallback log (#5081 step b): one line per write allowed with the "
+                        "fallback_newest_row notice, with the transcript size the poll loop last saw. A diagnostics "
+                        "side channel, not the record of the write; nothing reads it at write time. Kept "
+                        f"{FALLBACK_LOG_KEEP_DAYS} days. This line is the one with the key 'header'; when two "
+                        "sessions create the day file at once it may not be the first line.")
+_DAY_FILE_RE = re.compile(r"\Afallbacks-(\d{8})\.jsonl\Z")
+
+
+def _now():
+    return time.time()
+
+
+def _log_fallback(home, payload, stats, helper):
+    """Append one line to ``<home>/logs/fallbacks-YYYYMMDD.jsonl`` (UTC day).  The writer that creates the
+    day file (O_EXCL) writes the header; a second session racing it can append its row between the create and
+    the header, so readers find the header by its ``header`` key, never by position.  Never raises: any failure
+    (no directory, read-only, disk full) skips the line and leaves the gate's result as it is.  The write is
+    synchronous, so a hung filesystem would add its latency to the hook (named residual)."""
+    try:
+        now = _now()
+        day = time.strftime("%Y%m%d", time.gmtime(now))
+        tpath = payload.get("transcript_path")
+        if helper is not None:
+            base = f"agent-{helper[1]}.jsonl"
+        else:
+            base = os.path.basename(str(tpath)) if tpath else ""
+        row = {"t": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + f".{int(now % 1 * 1000):03d}Z",
+               "id": payload.get("tool_use_id"), "size_at_expiry": stats.get("size_at_expiry"),
+               "budget_s": BUDGET_S, "polls": stats.get("polls"), "transcript": base}
+        if helper is not None:
+            row["session_id"] = payload.get("session_id")
+        from engram_regular_io import append_regular_line  # on sys.path: _load_runtime ran before this
+        logs = os.path.join(os.fspath(home), "logs")
+        os.makedirs(logs, exist_ok=True)
+        path = os.path.join(logs, f"fallbacks-{day}.jsonl")
+        try:  # O_EXCL: exactly one writer creates the day file and writes its header (two sessions may race)
+            os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+        except FileExistsError:
+            pass
+        else:
+            append_regular_line(path, json.dumps({"header": _FALLBACK_LOG_HEADER}))
+            _prune_fallback_logs(logs, now)
+        append_regular_line(path, json.dumps(row))
+    except Exception:  # noqa: BLE001 - a side channel never changes the decision
+        pass
+
+
+def _prune_fallback_logs(logs, now):
+    """Delete day files older than ``FALLBACK_LOG_KEEP_DAYS`` days (today counts as one).  Runs only on the
+    write that creates a new day file; only ``fallbacks-YYYYMMDD.jsonl`` names are touched."""
+    oldest = time.strftime("%Y%m%d", time.gmtime(now - (FALLBACK_LOG_KEEP_DAYS - 1) * 86400))
+    for name in os.listdir(logs):
+        m = _DAY_FILE_RE.match(name)
+        if m and m.group(1) < oldest:
+            try:
+                os.unlink(os.path.join(logs, name))
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------- tool list
@@ -287,13 +351,14 @@ def _decide(payload, home):
     tpath, tid = payload.get("transcript_path"), payload.get("tool_use_id")
     agent_id = payload.get("agent_id")
     helper = None
+    stats = {}
     if agent_id is None or agent_id == "":
-        mid, source, reason = model_of_call(tpath, tid, BUDGET_S, STEP_S)
+        mid, source, reason = model_of_call(tpath, tid, BUDGET_S, STEP_S, stats=stats)
     else:  # a helper agent's call: its own transcript, never the parent's (R2.1)
         at = payload.get("agent_type")
         helper = (at if isinstance(at, str) and at.strip() else "unknown", agent_id)
         mid, source, reason = model_of_call(tpath, tid, BUDGET_S, STEP_S, agent_id=agent_id,
-                                            session_id=payload.get("session_id"))
+                                            session_id=payload.get("session_id"), stats=stats)
     source_text = _SOURCE_CALL if source == "calling_entry" else _SOURCE_PREVIOUS
     if reason == "mixed_harness":
         return _deny(_deny_mixed_text(self_lineage, home))
@@ -303,7 +368,10 @@ def _decide(payload, home):
             return _unmapped(mid, source_text, self_lineage, home, helper)
         if lineage != self_lineage:
             return _deny(_deny_text(source_text, mid, lineage, self_lineage, home, helper))
-        return None if source == "calling_entry" else _unverified("fallback_newest_row")
+        if source == "calling_entry":
+            return None
+        _log_fallback(home, payload, stats, helper)
+        return _unverified("fallback_newest_row")
     return _unverified(reason or "internal_error")
 
 
