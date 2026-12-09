@@ -11,6 +11,24 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
+- `python3 engram_backup.py verify <store>` and `dump <store> <out.sql>` can read one owner snapshot instead
+  of the live store (part of #2652, #5093). One setting covers both: `engramd.engram_backup_cli_reads_via_owner`;
+  it is off unless the value is the boolean `true` in `$ENGRAM_HOME/config.json`. When it is on and `<store>` is
+  this home's store, the command asks the owner for one snapshot into a private directory (mode 0700) in the
+  system temp directory, works on that copy, prints the same line as before, and removes the copy, so the live
+  store is not opened. If the owner is down, refuses, answers with an indeterminate outcome or answers
+  malformed, the command prints one line to stderr, exits 1, and does not fall back to the live store (turn the
+  setting off to read it directly); `dump` also leaves `<out.sql>` as it was. A `<store>` that is any other
+  file is read directly, as before. With the setting off, both commands are the ones they were before;
+  `verify_roundtrip()` and `dump_stripped()` are unchanged. Known limit: a SIGKILL during the run skips the
+  clean-up and leaves one full copy of the store in the temp directory; these commands do not sweep for such
+  leftovers.
+  Coupling to note: with `engram_backup_cli_reads_via_owner` ON and `fix_git_backup_reads_via_owner` OFF, steps 3
+  (`dump`) and 4 (`verify`) of `tools/engram-fix-git-backup.sh` pass the live store to a command that now goes
+  through the owner, so an owner that is down makes those steps exit 1. That is the only failing combination:
+  with `fix_git_backup_reads_via_owner` ON the script passes its own snapshot copy and nothing changes, and with
+  the CLI setting OFF both commands behave as before.
+
 - The build honours `SOURCE_DATE_EPOCH`: set to an integer count of Unix seconds, it replaces the clock in the build version stamp, so two builds of one commit with the same value carry the same version, and the build manifest (`.engram-build-manifest.json`) gains two fields: `build_stamp` (the 14-digit stamp used) and `build_stamp_source` (`SOURCE_DATE_EPOCH` or `clock`), so a digest mismatch can say which epoch each side built with (for the #4327 self-reload gate). A set value that is empty, not a plain base-10 integer, negative or out of range makes the build refuse and name the value (a value of thousands of digits too); it never falls back to the clock. Unset, nothing changes. (part of #5061)
 - A checkpoint can read one engramd owner snapshot instead of opening the live store (unit B-2 of #2652,
   #5063). The setting is `engramd.commit_snapshot_reads_via_owner` in `config.json`; it is off unless the
@@ -38,6 +56,13 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- `python3 engram_backup.py rebuild-fts <db>` now refuses this home's store (part of #2652, #5093): it prints one
+  line to stderr, asks you to run it on a copy, exits 2 and changes nothing, whatever any setting says. An
+  invocation on the live store, which used to rewrite it in place, now fails. The check compares resolved paths,
+  so a symlink to the store, or a relative spelling of its path, is refused; a hard link to it is refused too
+  (this verb checks that the two paths are the same file, which the `verify` and `dump` checks do not). A copy of
+  the store anywhere else, even one named `knowledge.db`, is rebuilt as before. The live store is not rebuilt by
+  this command; the owner's rebuild path is migrated separately (S-2).
 - The engramd owner flags now have a default-ON list (`DEFAULT_ON` in `engramd_owner_flags.py`). A key on the list is ON when `config.json` does not write it; a key written as the JSON boolean `false` is OFF (the opt-out), and a key written as anything but `true` or `false` is OFF. A missing `config.json` means the defaults apply; a `config.json` that exists but cannot be used (malformed, not a regular file, not an object, or an `engramd` entry that is not an object; a dangling link included) turns every key OFF, defaults included. The first listed key is `store_read_reads_via_owner`. On a home where the owner cannot start (an NFSv4 run directory, after #4933), set each listed flag to false in `config.json`. The installer's step 1 now refuses a home that is too deep for the owner socket while a flag resolves ON for it: if `ENGRAM_HOME` is longer than 86 bytes (macOS) or 90 (Linux), shorten it or set each listed flag to `false`; the refusal happens before anything is written. The length is measured on `ENGRAM_HOME` as spelled (no symlink is resolved), the same way the owner measures it. (part of #2652)
 - The per-call tool timing now lives in its own file, `tool_timing.db` in the data directory, instead of the `tool_timing` table inside `knowledge.db`; `engram_stats` reads it there, read-only. A missing file reads as zero calls and says so; the old table stays in `knowledge.db`, unwritten, and is not read. So the 7-day timing window restarts at deploy and shows only calls made since. (#2652, S-1, #5055)
 - The Codex install now merges its identity keys into `~/.codex/config.toml` from the file as it is when bootstrap writes it, not from a copy read earlier in the run, so an edit made to that file in between is kept together with the other stanzas (the `CLAUDE.md` text already worked this way). A `config.toml` with CRLF line endings is still written with LF, as before. Tested at the file-guard level and by running bootstrap end to end on scratch configs; it was not run on a real Codex config. (part of #4939)

@@ -39,6 +39,7 @@ __all__ = [
     "default_db_path",
     "runtime_dir",
     "import_runtime",
+    "is_home_store",
     "flag_applies",
     "failure",
     "ping",
@@ -160,6 +161,14 @@ def _report_flag_failure(spec: OwnerReadSpec, exc: BaseException) -> None:
         pass
 
 
+def is_home_store(home: Path, db_path) -> bool:
+    """True iff `db_path` is `home`'s store (`home/knowledge.db`), compared by RESOLVED path, never by string:
+    a symlink to the store and a relative spelling of it both match, a copy that only shares the basename in
+    another directory does not. The one definition `flag_applies` and every tool that must refuse the store
+    regardless of any flag use (#5093); it reads no flag and contacts no owner."""
+    return os.path.realpath(db_path) == os.path.realpath(Path(home) / "knowledge.db")
+
+
 def flag_applies(spec: OwnerReadSpec, db_path: Path) -> bool:
     """True iff the owner flag is ON and `db_path` is THIS home's store. A flag that cannot be read is
     OFF (the U4d precedent: fail to false); an explicit --db naming another store keeps the direct path."""
@@ -176,7 +185,7 @@ def flag_applies(spec: OwnerReadSpec, db_path: Path) -> bool:
         return False
     if not on:
         return False
-    return os.path.realpath(db_path) == os.path.realpath(spec.home / "knowledge.db")
+    return is_home_store(spec.home, db_path)
 
 
 def failure(spec: OwnerReadSpec, client, failed) -> Exception:

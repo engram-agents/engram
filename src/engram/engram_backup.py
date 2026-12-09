@@ -2172,6 +2172,139 @@ def _reclaim_cli(args) -> int:
     return 1 if (args.apply and had_errors) else 0
 
 
+# --- the CLI and the live store (#5093, part of #2652, ledger rows 3, 5, 6) -----------------------------
+# ONE flag covers the verbs that READ a store: `verify` and `dump`. `rebuild-fts` writes in place, so no
+# snapshot can serve it: it refuses this home's store whatever the flag says.
+CLI_OWNER_FLAG_KEY = "engram_backup_cli_reads_via_owner"
+_CLI_OWNER_TMP_PREFIX = ".engram-cli-owner-"
+_CLI_OWNER_SNAPSHOT_NAME = "knowledge.snap.db"
+
+
+class CliOwnerError(RuntimeError):
+    """The owner could not give a CLI verb its snapshot (flag ON). Raised by the shared owner-read helper and
+    answered with exit 1, never with a direct read of the live store: a result that silently came from
+    somewhere else, or from a half-written snapshot, is the failure this exists to prevent."""
+
+
+def _cli_owner_unreadable(exc: BaseException) -> None:
+    # Duplicates `_owner_read._report_flag_failure` (same line, same sanitising) on purpose: the helper module
+    # itself may be what failed to import, so this cannot call it.
+    cls = "".join(ch if ch.isprintable() else "?" for ch in type(exc).__name__)[:80]
+    sys.stderr.write(f"engramd.{CLI_OWNER_FLAG_KEY}: engramd_owner_flags failed: {cls}\n")
+
+
+def _cli_owner_read_module():
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.append(here)  # append, not insert(0): see backup_knowledge_db.py (#2565)
+    from tools import _owner_read as owner_read
+
+    return owner_read
+
+
+def _cli_owner_applies(src_db: str):
+    """(owner_read, spec) when `engramd.engram_backup_cli_reads_via_owner` is ON and `src_db` is this home's
+    store, else None. The flag is read ONLY through the shared resolver (`tools/_owner_read.flag_applies`);
+    anything that stops it being read (the helper module missing, a relative ENGRAM_HOME, a broken runtime
+    bundle) reads as OFF with ONE stderr line, so the verbs keep working exactly as before."""
+    try:
+        owner_read = _cli_owner_read_module()
+        spec = owner_read.OwnerReadSpec(
+            flag_key=CLI_OWNER_FLAG_KEY,
+            error_cls=CliOwnerError,
+            home=owner_read.engram_home(),
+            never_empty="Did not fall back to reading the live store directly: nothing was done.",
+        )
+    except Exception as exc:
+        _cli_owner_unreadable(exc)
+        return None
+    if owner_read.flag_applies(spec, Path(src_db)):
+        return owner_read, spec
+    return None
+
+
+def _run_on_owner_snapshot(src_db: str, run) -> int:
+    """The ONE gate for the verbs that read a store (`verify`, `dump`), so they cannot drift. `run(path)`
+    does the verb's work on `path` and returns the exit code.
+
+    Flag OFF (the default), or `src_db` is any file but this home's store: `run(src_db)`, today's behaviour.
+    Flag ON and `src_db` is this home's store: ONE owner snapshot into a 0700 temp dir, `run(<copy>)`, the
+    copy removed on every exit; the live store is never opened, and an owner that is down, refusing,
+    indeterminate or malformed is exit 1 with one stderr line, never a fallback to a direct read (turn the
+    flag OFF for that).
+
+    The store is recognised by `flag_applies`' resolver (one definition, resolved paths): a symlink or a
+    relative spelling of it counts, a HARD link to it does not (it has its own realpath). That is accepted
+    for these read verbs; `rebuild-fts`, which writes, needed the stronger `samefile` check.
+
+    Known limit: a SIGKILL mid-run skips the `finally` and leaves one full-store copy in the temp dir; these
+    commands have no stale-temp sweep (they are run by hand or by the already-flagged repair script)."""
+    applies = _cli_owner_applies(src_db)
+    if applies is None:
+        return run(src_db)
+    owner_read, spec = applies
+    tmpdir = tempfile.mkdtemp(prefix=_CLI_OWNER_TMP_PREFIX)  # 0700 by construction
+    try:
+        os.chmod(tmpdir, 0o700)
+        try:
+            snap = owner_read.snapshot(spec, Path(os.path.abspath(tmpdir)) / _CLI_OWNER_SNAPSHOT_NAME)
+        except CliOwnerError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        return run(str(snap))
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _verify_cli(src_db: str) -> int:
+    def run(path: str) -> int:
+        rep = verify_roundtrip(path)
+        print(f"round-trip OK: nodes={rep['nodes']} fts_hits={rep['fts_hits']} "
+              f"dump={rep['bytes']/1024/1024:.2f}MB stmts={rep['statements']}")
+        return 0
+
+    return _run_on_owner_snapshot(src_db, run)
+
+
+def _dump_cli(src_db: str, out_sql: str) -> int:
+    def run(path: str) -> int:
+        stats = dump_stripped(path, out_sql)
+        print(f"dump: {stats['statements']} stmts, {stats['bytes']/1024/1024:.2f} MB "
+              f"(fts_excluded={stats['fts_excluded']} vec_excluded={stats['vec_excluded']})")
+        return 0
+
+    return _run_on_owner_snapshot(src_db, run)
+
+
+def _rebuild_fts_cli(db: str) -> int:
+    """`rebuild-fts` REWRITES the store it is given, so it refuses this home's store always (flag-independent,
+    no owner probe): the live store is not rebuilt by this command; the owner's rebuild path is migrated
+    separately (S-2, ledger row 5). Same shape and exit code as `tools/s2_clause_sheet.py`
+    `_refuse_live_store` (2, a `refused:` line); the path test is the shared resolver's, by RESOLVED path,
+    plus `os.path.samefile` (when both paths exist): a hard link has its own realpath but is the store's
+    inode, and this verb rewrites in place. If the test cannot be made (a relative ENGRAM_HOME, the helper
+    missing, a `samefile` OSError), the command refuses too: it cannot tell."""
+    try:
+        owner_read = _cli_owner_read_module()
+        home = owner_read.engram_home()
+        is_home = owner_read.is_home_store(home, db)
+        live = home / "knowledge.db"
+        if not is_home and os.path.exists(db) and live.exists():
+            is_home = os.path.samefile(db, live)
+    except Exception as exc:
+        print(f"refused: cannot tell whether {db} is this home's store ({type(exc).__name__}: {exc}); "
+              f"run rebuild-fts on a copy of the store", file=sys.stderr)
+        return 2
+    if is_home:
+        print(f"refused: {db} is this home's store, or a link to it ({live}); rebuild-fts rewrites the "
+              f"database in place, so run it on a copy (a backup-API copy in a scratch directory)",
+              file=sys.stderr)
+        return 2
+    ran = rebuild_fts_index(db)
+    print("FTS rebuilt" if ran else "no nodes_fts table to rebuild")
+    return 0
+
+
 def _main(argv: list[str] | None = None) -> int:
     import argparse
 
@@ -2201,16 +2334,11 @@ def _main(argv: list[str] | None = None) -> int:
     if args.cmd == "reclaim-temps":
         return _reclaim_cli(args)
     if args.cmd == "dump":
-        stats = dump_stripped(args.src_db, args.out_sql)
-        print(f"dump: {stats['statements']} stmts, {stats['bytes']/1024/1024:.2f} MB "
-              f"(fts_excluded={stats['fts_excluded']} vec_excluded={stats['vec_excluded']})")
+        return _dump_cli(args.src_db, args.out_sql)
     elif args.cmd == "rebuild-fts":
-        ran = rebuild_fts_index(args.db)
-        print("FTS rebuilt" if ran else "no nodes_fts table to rebuild")
+        return _rebuild_fts_cli(args.db)
     elif args.cmd == "verify":
-        rep = verify_roundtrip(args.src_db)
-        print(f"round-trip OK: nodes={rep['nodes']} fts_hits={rep['fts_hits']} "
-              f"dump={rep['bytes']/1024/1024:.2f}MB stmts={rep['statements']}")
+        return _verify_cli(args.src_db)
     return 0
 
 

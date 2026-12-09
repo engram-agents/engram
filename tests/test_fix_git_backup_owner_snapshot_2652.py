@@ -652,7 +652,12 @@ def test_t6_a_broken_runtime_bundle_reads_off_with_one_stderr_line(sandbox, inst
     assert r.returncode == 0, (r.stdout, r.stderr)
     assert owner.requests == [] and len(opens_of(instrument[1], live)) >= 4
     lines = [ln for ln in r.stderr.splitlines() if ln]
-    assert lines == [f"{FLAG_DOTTED}: engramd_owner_flags failed: RuntimeError"], r.stderr
+    # The script's own flag read prints ONE line; its step-3 `engram_backup.py dump` and step-4 `verify` are
+    # two more flagged consumers (#5093, engramd.engram_backup_cli_reads_via_owner, one flag for the CLI) and
+    # read the same broken bundle, so each process prints its own one line (the resolver's rule: a flag that
+    # cannot be read is OFF, visibly, per consumer).
+    cli_line = "engramd.engram_backup_cli_reads_via_owner: engramd_owner_flags failed: RuntimeError"
+    assert lines == [f"{FLAG_DOTTED}: engramd_owner_flags failed: RuntimeError", cli_line, cli_line], r.stderr
 
 
 # ---- T6b: the helper is the real one, and a crash reading the flag is one stable line --------------

@@ -933,6 +933,14 @@
       ]
     },
     {
+      "path_prefix_or_glob": "engram_backup.py",
+      "test_globs": [
+        "tests/test_engram_backup.py",
+        "tests/test_verify_roundtrip_owner_5093.py"
+      ],
+      "note": "engram-alpha#5093 (ledger rows 3, 5, 6): the `verify` and `dump` commands, flag ON (engramd.engram_backup_cli_reads_via_owner), read one owner snapshot, and `rebuild-fts` refuses this home's store whatever the flag says; flag OFF and the direct functions are test_engram_backup.py unedited."
+    },
+    {
       "path_prefix_or_glob": "tools/forum-mention-monitor.sh",
       "test_globs": [
         "tests/test_forum_mention_monitor_coalesce.py",

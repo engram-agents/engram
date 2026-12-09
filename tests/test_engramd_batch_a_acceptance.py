@@ -574,7 +574,7 @@ def test_cell16_the_only_flag_limits_the_run(script, tmp_path, live, tree, capsy
 # --- the shipped table -------------------------------------------------------------------------
 
 def test_cell17_the_shipped_table_names_the_batch_a_flags_and_each_resolves_in_the_dev_tree(script):
-    """The shipped table lists the fourteen Batch A flags in nineteen rows (anchoring_report and
+    """The shipped table lists the fifteen Batch A flags in twenty rows (anchoring_report and
     quote_quality_survey share one flag, and store_read has five rows on one, so those are rows told apart by label), and every row resolves to
     a tool file in this checkout that carries its flag key, with every named normalisation defined. A table
     that drifted from the tree would SKIP silently (a SKIPPED is not a failure), so this is where drift turns
@@ -582,7 +582,7 @@ def test_cell17_the_shipped_table_names_the_batch_a_flags_and_each_resolves_in_t
     tree = REPO_ROOT / "src" / "engram"
     flags = [e["flag"] for e in script.TOOLS]
     labels = [script._label(e) for e in script.TOOLS]
-    assert len(flags) == 19 and len(set(flags)) == 14 and len(set(labels)) == 19
+    assert len(flags) == 20 and len(set(flags)) == 15 and len(set(labels)) == 20
     for e in script.TOOLS:
         path = script._resolve_tool(tree, e)
         assert path is not None, e["flag"]
@@ -634,12 +634,14 @@ def _flag_decl():
 
 def _shipped_owner_flags(tree):
     found = {}
-    for sub in ("tools", "hooks"):
-        for path in sorted((tree / sub).rglob("*")):
-            if not path.is_file() or path.suffix in {".pyc", ".json", ".md"} or "__pycache__" in path.parts:
-                continue
-            for key in _flag_decl().findall(path.read_text(errors="replace")):
-                found.setdefault(key, set()).add(str(path.relative_to(tree)))
+    # tools/ and hooks/, plus the one runtime module that carries a flag outside them: engram_backup.py (its
+    # `verify` command, #5093), which sits at the tree root.
+    paths = [p for sub in ("tools", "hooks") for p in sorted((tree / sub).rglob("*"))] + [tree / "engram_backup.py"]
+    for path in paths:
+        if not path.is_file() or path.suffix in {".pyc", ".json", ".md"} or "__pycache__" in path.parts:
+            continue
+        for key in _flag_decl().findall(path.read_text(errors="replace")):
+            found.setdefault(key, set()).add(str(path.relative_to(tree)))
     return found
 
 
