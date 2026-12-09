@@ -750,3 +750,116 @@ def test_s8_the_direct_functions_do_not_sweep(home, live, mk_tmp):
     stats = engram_backup.dump_stripped(str(live), str(home / "direct.sql"))
     assert stats["statements"] > 0
     assert stale.is_dir() and (stale / "knowledge.snap.db").exists()
+
+
+# =====================================================================================================
+# Round 2 (reviewer-fairy round 1 and a reproduced defect)
+# =====================================================================================================
+
+# ---- a helper module that cannot be loaded never fails the command (the sweep adds no line of its own) ----
+
+def _planted_load_failure(exc_cls):
+    def broken():
+        raise exc_cls("module top-level failed")
+
+    return broken
+
+
+@pytest.mark.parametrize("exc_cls", [RuntimeError, SyntaxError])
+def test_s9_a_helper_module_that_fails_to_load_never_fails_the_command(home, live, mk_tmp, verb, monkeypatch, exc_cls):
+    """The flag gate around the same load catches Exception and prints ONE line; the sweep must neither raise nor
+    add a line (control: with `except ImportError` only, the sweep raises out of verify/dump)."""
+    make, use = mk_tmp
+    use(make())
+    want = baseline(verb, mk_tmp, live)
+    assert want[0] == 0 and want[2] == "", want
+    tmp = make()
+    use(tmp)
+    stale = plant(tmp, PREFIX + "stale", 7 * HOUR)
+    monkeypatch.setattr(engram_backup, "_cli_owner_read_module", _planted_load_failure(exc_cls))
+    rc, so, se = run_cli(verb.argv(live))
+    assert (rc, so) == (want[0], want[1]), (rc, so, se)
+    assert se == f"engramd.{FLAG_KEY}: engramd_owner_flags failed: {exc_cls.__name__}\n", se  # the gate's one line
+    assert "Traceback" not in se and "sweep failed" not in se
+    assert stale.is_dir()  # nothing could be swept without the helper
+
+
+# ---- U15's wrapper passes `now=` through to the helper ----------------------------------------------------
+
+def test_u15_the_wrapper_uses_the_now_it_is_given_not_the_wall_clock(tmp_path, monkeypatch, capsys):
+    mod = load_u15(monkeypatch)
+    t0 = 1_700_000_000
+    now = t0 + 10 * HOUR
+    old = tmp_path / ".engram-bk-owner-old"
+    mid = tmp_path / ".engram-bk-owner-mid"
+    for d, m in ((old, t0), (mid, now - HOUR)):
+        d.mkdir()
+        (d / "f").write_text("x")
+        os.utime(d, (m, m))
+    # at the wall clock BOTH are years old and would be swept; at the given now only `old` is past the 6 h bound
+    mod._sweep_stale_owner_tmpdirs(str(tmp_path), False, now=now)
+    cap = capsys.readouterr()
+    assert cap.out == f"removed stale owner temp dir: {old} (age 10h)\n" and cap.err == "", cap
+    assert not old.exists() and mid.is_dir()
+
+
+# ---- H10: an entry that vanishes is skipped and the sweep continues -------------------------------------------
+
+def test_h10a_an_entry_gone_before_lstat_is_skipped_and_the_next_stale_one_is_still_removed(sweep, tmp_path, monkeypatch):
+    a = plant(tmp_path, PREFIX + "a", 7 * HOUR)
+    b = plant(tmp_path, PREFIX + "b", 7 * HOUR)
+    real = os.lstat
+
+    def lstat(p, *args, **kw):
+        if os.path.basename(str(p)) == PREFIX + "a":
+            raise FileNotFoundError(2, "vanished", str(p))
+        return real(p, *args, **kw)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    res = sweep(str(tmp_path), PREFIX, BOUND)
+    assert res.error is None, res
+    assert paths_of(res.removed) == [str(b)] and not b.exists(), res
+    assert a.is_dir()  # skipped, not removed
+
+
+def test_h10b_an_entry_gone_during_rmtree_is_skipped_and_the_next_stale_one_is_still_removed(sweep, tmp_path, monkeypatch):
+    a = plant(tmp_path, PREFIX + "a", 7 * HOUR)
+    b = plant(tmp_path, PREFIX + "b", 7 * HOUR)
+    real = shutil.rmtree
+
+    def rmtree(path, *args, **kw):
+        if os.path.basename(str(path)) == PREFIX + "a":
+            raise FileNotFoundError(2, "vanished", str(path))
+        return real(path, *args, **kw)
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    res = sweep(str(tmp_path), PREFIX, BOUND)
+    assert res.error is None, res
+    assert paths_of(res.removed) == [str(b)] and not b.exists(), res
+    assert a.is_dir()  # the raise happened before anything was removed: not reported as removed
+
+
+@pytest.mark.parametrize("where", ["lstat", "rmtree"])
+def test_h10c_control_any_other_error_on_one_entry_still_stops_the_sweep_with_error_set(sweep, tmp_path, monkeypatch, where):
+    plant(tmp_path, PREFIX + "a", 7 * HOUR)
+    plant(tmp_path, PREFIX + "b", 7 * HOUR)
+    real_lstat, real_rmtree = os.lstat, shutil.rmtree
+    attempts = []
+
+    def lstat(p, *args, **kw):
+        if where == "lstat" and os.path.basename(str(p)) == PREFIX + "a":
+            attempts.append(str(p))
+            raise PermissionError(13, "planted", str(p))
+        return real_lstat(p, *args, **kw)
+
+    def rmtree(path, *args, **kw):
+        if where == "rmtree" and os.path.basename(str(path)) == PREFIX + "a":
+            attempts.append(str(path))
+            raise PermissionError(13, "planted", str(path))
+        return real_rmtree(path, *args, **kw)
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    res = sweep(str(tmp_path), PREFIX, BOUND)
+    assert res.error is not None and res.error.startswith("PermissionError: "), res
+    assert len(attempts) == 1

@@ -97,6 +97,17 @@ def _restore_imports():
     sys.path[:] = path
 
 
+@pytest.fixture(autouse=True)
+def _private_system_tmpdir(monkeypatch, tmp_path_factory):
+    """The CLI sweeps stale `.engram-cli-owner-*` dirs from the system temp dir at the start of every run (#5105),
+    so a cell that runs `verify`/`dump` and asserts an empty stderr must not look at the HOST's real temp dir: a
+    real orphan there would redden it once. Point TMPDIR (and the cached tempfile.tempdir) at a per-test dir."""
+    d = tmp_path_factory.mktemp("systmp")
+    monkeypatch.setenv("TMPDIR", str(d))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    yield d
+
+
 @pytest.fixture
 def home(monkeypatch):
     """A temp ENGRAM_HOME (short, under /tmp: an AF_UNIX path is <= 104 bytes) and a temp HOME, so a red run
