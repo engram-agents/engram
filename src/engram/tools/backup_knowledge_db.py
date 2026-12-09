@@ -111,11 +111,9 @@ import os
 import re
 import shutil
 import sqlite3
-import stat
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 # append (not insert(0)) -- #2565: putting src/engram at sys.path

@@ -89,7 +89,9 @@ def sweep_stale_tmpdirs(parent, prefix, max_age_seconds, *, dry_run=False, now=N
     unless it is removed, and nothing outside `parent` is touched.
 
     Never raises an `Exception`: the first failure (scandir, lstat or rmtree) stops the sweep and comes back as
-    `error`, with whatever was removed before it. `KeyboardInterrupt` and friends are not swallowed. With
+    `error`, with whatever was removed before it. One exception is skipped instead: a `FileNotFoundError` for ONE
+    entry (it vanished between the listing and its lstat or removal: another sweep, or its own run, took it) is
+    ignored and the sweep goes on with the next entry; every other error, a PermissionError included, still stops. `KeyboardInterrupt` and friends are not swallowed. With
     `dry_run`, nothing is removed and each sweepable dir is listed in `would_remove`.
     """
     removed: list = []
@@ -107,19 +109,22 @@ def sweep_stale_tmpdirs(parent, prefix, max_age_seconds, *, dry_run=False, now=N
             if not entry.name.startswith(prefix):
                 continue
             path = os.path.join(parent, entry.name)
-            st = os.lstat(path)
-            if not stat.S_ISDIR(st.st_mode):
+            try:
+                st = os.lstat(path)
+                if not stat.S_ISDIR(st.st_mode):
+                    continue
+                if st.st_uid != uid:
+                    continue
+                age = now - st.st_mtime
+                if not age > max_age_seconds:
+                    continue
+                if dry_run:
+                    would_remove.append((path, age))
+                else:
+                    shutil.rmtree(path)
+                    removed.append((path, age))
+            except FileNotFoundError:
                 continue
-            if st.st_uid != uid:
-                continue
-            age = now - st.st_mtime
-            if not age > max_age_seconds:
-                continue
-            if dry_run:
-                would_remove.append((path, age))
-            else:
-                shutil.rmtree(path)
-                removed.append((path, age))
     except Exception as exc:
         return SweepResult(removed, would_remove, f"{type(exc).__name__}: {exc}")
     return SweepResult(removed, would_remove, None)

@@ -2212,8 +2212,9 @@ def _sweep_stale_cli_owner_tmpdirs() -> None:
     cannot be imported skips the sweep silently (the gate prints its own line for that)."""
     try:
         owner_read = _cli_owner_read_module()
-    except ImportError:
-        return
+    except Exception:
+        return  # any load failure (ImportError, a RuntimeError or SyntaxError at module top level): the flag gate
+        # around the same load prints its own single line, so the sweep adds none and never fails the command
     try:
         res = owner_read.sweep_stale_tmpdirs(tempfile.gettempdir(), _CLI_OWNER_TMP_PREFIX,
                                              _CLI_OWNER_TMP_STALE_SECONDS)

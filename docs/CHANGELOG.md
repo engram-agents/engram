@@ -37,7 +37,7 @@ with an `-alpha` suffix during the alpha phase.
   `engramd.engram_backup_cli_reads_via_owner` off, since a leftover outlives the setting being turned off, and
   before the owner is contacted. It reports on stderr only (`removed stale CLI owner temp dir: <path> (age Nh)`),
   so stdout of both commands is as before, and a sweep that fails prints one `warning:` line and never changes
-  the command's result or exit code. `rebuild-fts` and the direct functions do not sweep. The loop is now one
+  the command's result or exit code (a directory that another sweep removes while this one runs is skipped, and the sweep goes on). `rebuild-fts` and the direct functions do not sweep. The loop is now one
   shared helper, `sweep_stale_tmpdirs` in `tools/_owner_read.py`; `tools/backup_knowledge_db.py` uses it for its
   own `.engram-bk-owner-*` directories with the same output as before.
 

@@ -25,6 +25,8 @@ The helper, `sweep_stale_tmpdirs(parent, prefix, max_age_seconds, *, dry_run=Fal
   H7  dry_run=True: nothing removed, the dir is listed in would_remove.
   H8  any Exception (scandir denied, lstat raised, rmtree raised) is never raised out: stop at the FIRST failure,
       return what was removed before it and error set; KeyboardInterrupt is never swallowed.
+  H10 (round 2) a FileNotFoundError for ONE entry (it vanished before lstat or during rmtree) is skipped and the
+      sweep continues with the next entry; every other error (PermissionError included) still stops (H8).
   H9  never touches anything outside `parent` and never recurses into entries that are not swept.
 
 The CLI: ONE call at the START of `_run_on_owner_snapshot`, before the flag is read, before any owner contact and
