@@ -18,8 +18,9 @@ Rules:
     group; the directory's mode is exactly 0750 or 2750 (no other bit, no group write); an
     existing `latest.db` is a regular file owned by the effective uid.
   * Write order: check, sweep stale staged files, stage a 0600 file in the directory
-    (keeping the inode mkstemp made), run the writer, refuse any -wal/-shm/-journal sidecar,
-    lstat the staged path (it must still be that same inode, a regular file, single-linked
+    (keeping the inode mkstemp made, and mkstemp's descriptor OPEN until after the rename, so
+    no substitute can be given that inode number), run the writer, refuse any
+    -wal/-shm/-journal sidecar, lstat the staged path (it must still be that same inode, a regular file, single-linked
     and non-empty), reopen it and compare the inode again, fsync, fstat and check the group
     (while the file is still 0600: on Linux a directory without setgid gives the file the
     process's group), fchmod 0640, fstat (mode must be 0640), fsync, os.replace onto
@@ -50,8 +51,8 @@ from engram_regular_io import read_regular_text
 REASONS = frozenset({
     "disabled", "config_unreadable", "config_invalid", "dir_missing", "dir_symlink",
     "dir_not_directory", "dir_wrong_owner", "group_unknown", "dir_wrong_group",
-    "dir_wrong_mode", "dest_not_regular", "dest_wrong_owner", "writer_failed",
-    "sidecar_present", "staged_not_regular", "staged_replaced", "staged_empty",
+    "dir_wrong_mode", "dest_not_regular", "dest_wrong_owner",
+    "stage_failed", "writer_failed", "sidecar_present", "staged_not_regular", "staged_replaced", "staged_empty",
     "staged_wrong_group", "staged_wrong_mode", "fsync_failed", "replace_failed", "published", "checked",
 })
 
@@ -248,16 +249,30 @@ def publish(cfg: PublishConfig, writer) -> PublishResult:
     sweep_stale_staged(d)
 
     try:
-        fd, staged = tempfile.mkstemp(dir=d, prefix=".latest.db.", suffix=".publish-tmp")
-        try:
-            mk = os.fstat(fd)
-        finally:
-            os.close(fd)
-        made = (mk.st_dev, mk.st_ino)
+        pin, staged = tempfile.mkstemp(dir=d, prefix=".latest.db.", suffix=".publish-tmp")
     except OSError as exc:
-        return _refuse("writer_failed",
+        return _refuse("stage_failed",
                        f"could not create the staged file in {d}: {_type_name(exc)}: {exc}")
+    # `pin` stays open until after the rename (closed in the finally below, on every path).
+    # An open descriptor keeps the inode alive, so no file made at the staged path meanwhile
+    # can be given its number: the identity compares below hold on any filesystem.
+    try:
+        try:
+            mk = os.fstat(pin)
+        except OSError as exc:
+            _remove_quiet(staged)
+            return _refuse("stage_failed",
+                           f"could not stat the staged file in {d}: {_type_name(exc)}: {exc}")
+        return _publish_staged(cfg, writer, d, dest, staged, (mk.st_dev, mk.st_ino))
+    finally:
+        try:
+            os.close(pin)
+        except OSError:
+            pass
 
+
+def _publish_staged(cfg, writer, d, dest, staged, made) -> PublishResult:
+    """Everything after staging. The caller holds a descriptor on `made` until this returns."""
     try:
         writer(staged)
     except Exception as exc:  # the caller's writer: any failure is a refusal, not a crash

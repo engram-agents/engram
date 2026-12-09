@@ -589,6 +589,40 @@ def test_c3_publish_sweeps_stale_staged(tmp_path):
     assert not os.path.exists(stale)
 
 
+def _open_fds():
+    """The set of open descriptor numbers in this process (the listing's own fd is excluded)."""
+    names = os.listdir("/dev/fd")
+    return {int(n) for n in names if n.isdigit()} - _listing_fds(names)
+
+
+def _listing_fds(names):
+    # os.listdir opens a descriptor for the directory; it is closed by the time it returns, but
+    # its number is in `names`. It is not open now, so keep only numbers that fstat succeeds on.
+    gone = set()
+    for n in names:
+        if not n.isdigit():
+            continue
+        try:
+            os.fstat(int(n))
+        except OSError:
+            gone.add(int(n))
+    return gone
+
+
+def _fds_holding(path):
+    """Descriptors in this process open on the very file now at `path` (dev + inode)."""
+    st = os.lstat(path)
+    held = []
+    for fd in _open_fds():
+        try:
+            fs = os.fstat(fd)
+        except OSError:
+            continue
+        if (fs.st_dev, fs.st_ino) == (st.st_dev, st.st_ino):
+            held.append(fd)
+    return held
+
+
 # --- C3 the staged file is the file mkstemp made ------------------------------------------
 
 
@@ -691,10 +725,156 @@ def test_c3_inode_swap_between_lstat_and_open_is_replaced(tmp_path, monkeypatch)
     _assert_refused_clean(res, "staged_replaced", d, dest, payload)
 
 
+def test_c3_staged_inode_is_pinned_by_an_open_descriptor_while_the_writer_runs(tmp_path):
+    # An open descriptor keeps the inode alive, so no substitute can be given its number.
+    # Deterministic on any filesystem: it does not rely on the allocator recycling a number.
+    d = _mkdir(tmp_path)
+    seen = {}
+
+    def w(path):
+        seen["held"] = _fds_holding(path)
+        _writer(path)
+
+    assert sp.publish(_cfg(d), w).ok
+    assert len(seen["held"]) == 1, seen
+
+
+def test_c3_staged_inode_is_still_pinned_at_the_reopen_and_at_the_replace(tmp_path, monkeypatch):
+    d = _mkdir(tmp_path)
+    real_open, real_replace = os.open, os.replace
+    held_at = {}
+
+    def spying_open(path, flags, *a, **k):
+        if str(path).endswith(".publish-tmp") and not flags & os.O_CREAT:
+            held_at["reopen"] = len(_fds_holding(path))
+        return real_open(path, flags, *a, **k)
+
+    def spying_replace(src, dst):
+        held_at["replace"] = len(_fds_holding(src))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "open", spying_open)
+    monkeypatch.setattr(os, "replace", spying_replace)
+    assert sp.publish(_cfg(d), _writer).ok
+    # the pinned descriptor, plus the reopened one at the replace (closed just before it)
+    assert held_at["reopen"] == 1 and held_at["replace"] == 1, held_at
+
+
+def test_c3_substitute_made_while_the_inode_is_pinned_never_shares_its_number(
+        tmp_path, monkeypatch):
+    # The race cell above, with its premise checked: the substituted file gets a DIFFERENT
+    # (dev, ino) than the pinned one, so the identity compare refuses it on every filesystem.
+    d = _mkdir(tmp_path)
+    dest, payload = _seed_dest(d)
+    real_open = os.open
+    seen = {}
+
+    def swapping_open(path, flags, *a, **k):
+        if str(path).endswith(".publish-tmp") and not flags & os.O_CREAT:
+            pinned = os.fstat(_fds_holding(path)[0])
+            os.unlink(path)
+            with open(path, "wb") as f:
+                f.write(b"someone else's file")
+            new = os.lstat(path)
+            seen["same"] = (new.st_dev, new.st_ino) == (pinned.st_dev, pinned.st_ino)
+        return real_open(path, flags, *a, **k)
+
+    monkeypatch.setattr(os, "open", swapping_open)
+    res = sp.publish(_cfg(d), _writer)
+    _assert_refused_clean(res, "staged_replaced", d, dest, payload)
+    assert seen["same"] is False
+
+
+def _refusal_cases(tmp_path, monkeypatch):
+    """(name, writer, patch) for every refusal path after staging, plus one success."""
+    target = tmp_path / "leak-target"
+    target.write_bytes(b"t")
+
+    def unlink_and_fifo(path):
+        os.unlink(path)
+        os.mkfifo(path)
+
+    def unlink_and_symlink(path):
+        os.unlink(path)
+        os.symlink(str(target), path)
+
+    def hard_link(path):
+        _writer(path)
+        os.link(path, path + ".x")
+
+    def wal(path):
+        _writer(path)
+        with open(path + "-wal", "wb") as f:
+            f.write(b"x")
+
+    def boom(path):
+        raise RuntimeError("boom")
+
+    def bad(*a, **k):
+        raise OSError(5, "injected")
+
+    cases = [
+        ("success", _writer, None),
+        ("writer_raises", boom, None),
+        ("empty", lambda p: None, None),
+        ("fifo", unlink_and_fifo, None),
+        ("symlink", unlink_and_symlink, None),
+        ("hard_link", hard_link, None),
+        ("sidecar", wal, None),
+        ("fsync", _writer, ("fsync", bad)),
+        ("fchmod", _writer, ("fchmod", bad)),
+        ("replace", _writer, ("replace", bad)),
+    ]
+    return cases
+
+
+@pytest.mark.parametrize("name", ["success", "writer_raises", "empty", "fifo", "symlink",
+                                  "hard_link", "sidecar", "fsync", "fchmod", "replace",
+                                  "swap_race", "wrong_group"])
+def test_c3_no_path_leaks_the_held_descriptor(tmp_path, monkeypatch, name):
+    d = _mkdir(tmp_path)
+    cases = {n: (w, p) for n, w, p in _refusal_cases(tmp_path, monkeypatch)}
+    before = _open_fds()  # measured before any patch, so the listing helpers are unpatched
+    real_open, real_fstat = os.open, os.fstat
+    writer = _writer
+    if name == "swap_race":
+        def swapping_open(path, flags, *a, **k):
+            if str(path).endswith(".publish-tmp") and not flags & os.O_CREAT:
+                os.unlink(path)
+                with open(path, "wb") as f:
+                    f.write(b"x")
+            return real_open(path, flags, *a, **k)
+
+        monkeypatch.setattr(os, "open", swapping_open)
+    elif name == "wrong_group":
+        def other_group_fstat(fd):
+            st = real_fstat(fd)
+            if stat.S_ISREG(st.st_mode):
+                lst = list(st)
+                lst[5] = st.st_gid + 1
+                return os.stat_result(lst)
+            return st
+
+        monkeypatch.setattr(os, "fstat", other_group_fstat)
+    else:
+        writer, patch = cases[name]
+        if patch is not None:
+            monkeypatch.setattr(os, patch[0], patch[1])
+    res = sp.publish(_cfg(d), writer)
+    monkeypatch.undo()
+    after = _open_fds()
+    for n in os.listdir(d):
+        if n.endswith(".x"):
+            os.unlink(os.path.join(d, n))
+    assert res.reason in sp.REASONS
+    assert (res.reason == "published") == (name == "success"), res
+    assert after == before, (name, res, sorted(after - before))
+
+
 # --- C3 the three previously uncovered behaviours -----------------------------------------
 
 
-def test_c3_mkstemp_failure_is_writer_failed_and_writes_nothing(tmp_path, monkeypatch):
+def test_c3_mkstemp_failure_is_stage_failed_and_writes_nothing(tmp_path, monkeypatch):
     d = _mkdir(tmp_path)
     called = []
 
@@ -703,9 +883,28 @@ def test_c3_mkstemp_failure_is_writer_failed_and_writes_nothing(tmp_path, monkey
 
     monkeypatch.setattr(sp.tempfile, "mkstemp", bad)
     res = sp.publish(_cfg(d), lambda p: called.append(p))
-    assert res.ok is False and res.reason == "writer_failed"
-    assert "staged file" in res.detail and "no space for staging" in res.detail
+    assert res.ok is False and res.reason == "stage_failed"
+    assert "stage_failed" in sp.REASONS
+    assert d in res.detail and "no space for staging" in res.detail
     assert called == [] and os.listdir(d) == []
+
+
+def test_c3_fstat_failure_right_after_mkstemp_is_stage_failed_and_cleans_up(
+        tmp_path, monkeypatch):
+    d = _mkdir(tmp_path)
+    called = []
+    before = _open_fds()
+
+    def bad(fd):
+        raise OSError(5, "fstat refused")
+
+    monkeypatch.setattr(os, "fstat", bad)
+    res = sp.publish(_cfg(d), lambda p: called.append(p))
+    monkeypatch.undo()
+    assert res.ok is False and res.reason == "stage_failed"
+    assert d in res.detail and "fstat refused" in res.detail
+    assert called == [] and os.listdir(d) == []
+    assert _open_fds() == before
 
 
 def test_c3_fchmod_raising_is_staged_wrong_mode(tmp_path, monkeypatch):
