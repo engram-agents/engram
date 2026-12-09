@@ -531,6 +531,7 @@
   "hooks/claude/engram-surface-daemon.py:_ps_listing_text",
   "hooks/claude/engram-surface-daemon.py:_ps_enumeration",
   "hooks/claude/engram-surface-daemon.py:_socket_path_too_long_reason",
+  "hooks/claude/engram-surface-daemon.py:_bind_server_socket",
   "hooks/claude/engram-surface-daemon.py:main",
   "hooks/claude/engram-surface-hook.py:_resolve_engram_home",
   "hooks/claude/engram-surface-hook.py:_check_db_liveness",
