@@ -1033,8 +1033,10 @@ def _normalize_tree_modes(plugin_root: str) -> None:
     """
     if not os.path.isdir(plugin_root):
         return
-    if not os.path.islink(plugin_root):
-        os.chmod(plugin_root, 0o755)
+    # A symlinked root is normalised THROUGH the link, on the directory it names, because the walk
+    # below reaches the children the same way. Skipping the root while still chmod'ing its children
+    # left one directory unnormalised and was the only path that walked a link (#5117 review).
+    os.chmod(os.path.realpath(plugin_root), 0o755)
     for dirpath, dirnames, filenames in os.walk(plugin_root):
         for dname in dirnames:
             full = os.path.join(dirpath, dname)

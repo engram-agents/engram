@@ -269,3 +269,43 @@ def test_idempotent_from_arbitrary_input(tmp_path):
     first = {p: _mode(p) for p in (root, f)}
     _normalize(root)
     assert {p: _mode(p) for p in (root, f)} == first
+
+
+def test_any_execute_bit_not_owner_only(tmp_path):
+    """C5b: group-exec without owner-exec still counts as executable.
+
+    Added from the colleague round: a mutant testing `mode & 0o100` (owner-exec
+    only) passed all eight earlier cells, because every executable fixture was
+    0700. 0o614 is rw- --x r--, so only the group execute bit is set.
+    """
+    root = tmp_path / "tree"
+    root.mkdir()
+    f = root / "group-exec"
+    f.write_text("x", encoding="utf-8")
+    os.chmod(f, 0o614)
+
+    _normalize(root)
+
+    assert _mode(f) == 0o755, "only the group execute bit was set; it must count"
+
+
+def test_symlinked_root_is_normalised_through_the_link(tmp_path):
+    """C6c: a symlinked root has the directory it names normalised too.
+
+    Before this cell the root chmod was skipped for a link while the walk still
+    reached the children, so the named directory stayed at its old mode.
+    """
+    real = tmp_path / "real"
+    real.mkdir()
+    os.chmod(real, 0o700)
+    child = real / "f"
+    child.write_text("x", encoding="utf-8")
+    os.chmod(child, 0o600)
+    link = tmp_path / "link"
+    os.symlink(real, link)
+
+    _normalize(link)
+
+    assert _mode(real) == 0o755
+    assert _mode(child) == 0o644
+    assert os.path.islink(link)
