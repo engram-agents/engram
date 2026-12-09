@@ -938,7 +938,7 @@
         "tests/test_engram_backup.py",
         "tests/test_verify_roundtrip_owner_5093.py"
       ],
-      "note": "engram-alpha#5093 (ledger row 6): the `verify` command, flag ON (engramd.verify_roundtrip_reads_via_owner), reads one owner snapshot; flag OFF and verify_roundtrip() itself are test_engram_backup.py unedited."
+      "note": "engram-alpha#5093 (ledger rows 3, 5, 6): the `verify` and `dump` commands, flag ON (engramd.engram_backup_cli_reads_via_owner), read one owner snapshot, and `rebuild-fts` refuses this home's store whatever the flag says; flag OFF and the direct functions are test_engram_backup.py unedited."
     },
     {
       "path_prefix_or_glob": "tools/forum-mention-monitor.sh",
