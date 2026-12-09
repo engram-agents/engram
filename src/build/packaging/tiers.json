@@ -280,6 +280,11 @@
       "note": "engram-alpha#4445: tighten_data_home(), the owner-only permission rule for the ENGRAM data home (0700 dirs, no group/other bits on files, ACL-aware, never follows symlinks). Stdlib-only. Essential because bootstrap.py and the SessionStart hook run it; both degrade to 'not tightened' if the module is missing, but a privacy control that silently ships absent is worse than one that is loud, so it is not Convenience."
     },
     {
+      "path": "engram_snapshot_publish.py",
+      "tier": "convenience",
+      "note": "engram#5100 slice 1: the snapshot publish primitive (config opt-in, destination checks, fsync/fchmod/replace write order) a seat's owner will use to publish a group-readable snapshot for the viz reader. Stdlib-only apart from engram_regular_io (essential). Convenience: nothing imports it yet (no trigger, not wired into the owner), and a seat without it simply publishes nothing."
+    },
+    {
       "path": "engram_file_guard.py",
       "tier": "essential",
       "note": "The one place that decides, backs up and writes a protected file during setup (plan / refusal / apply; stamped backup, exclusive copy, atomic write). Stdlib-only. Essential because bootstrap.py imports it at module level (a hard dependency): without it setup cannot run, and a copy that silently went missing must not fall back to writing without the guard."
