@@ -10,8 +10,10 @@ harmful instruction is absent.
 The contract (stated before the implementation):
 
   C1  both fairy specs, inside their "FIRST ACT" section, say to report the worktree relative to the
-      repository root, say "never an absolute path", and say the rule covers every path anywhere in
-      the report.
+      repository root, say "never an absolute path", say the rule covers every path anywhere in
+      the report, say a path outside the repository is named by its role and never by a relative path
+      that climbs out with `..`, and say pasted output has its paths removed or truncated at the repo
+      root (never "shortened").
   C2  neither fairy spec still carries the old sentence "say what `pwd` returned".
   C3  across EVERY agent spec and skill: no sentence tells the reader to say, report, state, record,
       include, paste, give, print or quote `pwd`, `--show-toplevel` or an absolute path, unless the
@@ -26,6 +28,10 @@ The contract (stated before the implementation):
       any absolute path, not for raw command output: pytest's default header prints
       "rootdir: <absolute path of the worktree>" (measured inside a worktree: with -q no path line is
       printed; a pytest traceback there prints relative paths).
+  C7  no agent spec or skill spells a path that climbs out of the repository to a home directory
+      ("../../../home/<seat>/..."): "relative to the repository root" does not hide a path OUTSIDE the
+      repository, because the leading ".." components give away how far the repo sits from "/"
+      (the security read's blocker). A path outside the repository is named by its role instead.
 
 What this does NOT see (the reviewer-fairy's probes on the first version of this test, kept so the
 limit is on the record): a verb that is not in REPORT_VERBS ("tell the parent your tree path"
@@ -35,7 +41,8 @@ angle-bracket placeholder (a bullet "- Location: the pwd output"); and an instru
 output ("paste the full pytest output", "report the exact tool call and error"): the colleague's probe
 found the detector quiet on both, so that class is pinned by wording only (C1 names pasted command output,
 C6 pins the reviewer's placeholder), not detected. C1, C2 and C6 are tighter than C3 because they check
-exact wording in the two fairy specs.
+exact wording in the two fairy specs. The population floor in C3 (6 agent files, 20 skill files) is a
+floor against an emptied scan, not a census: the audit found 7 and 30 when this was written.
 """
 
 from __future__ import annotations
@@ -92,6 +99,14 @@ def template_hits(text: str) -> list[str]:
     ]
 
 
+CLIMBING = re.compile(r"(?:\.\./)+(?:home|Users)/")
+
+
+def climbing_paths(text: str) -> list[str]:
+    """Spelled-out relative paths that climb out of the repository to a home directory."""
+    return CLIMBING.findall(text)
+
+
 def first_act_section(text: str) -> str:
     m = re.search(r"^## FIRST ACT.*?(?=^## )", text, re.DOTALL | re.MULTILINE)
     assert m, "no '## FIRST ACT' section found"
@@ -113,6 +128,11 @@ def test_c1_first_act_says_to_report_the_worktree_relative_to_the_repo_root(name
     assert "every path anywhere in your report" in section, section[-600:]
     # pasted command output is a path-bearing place too (the colleague's finding: pytest's rootdir line)
     assert "pasted command output" in section and "rootdir:" in section, section[-700:]
+    # relative-to-the-root does not hide a path OUTSIDE the repository (the security read's blocker)
+    assert "named by its role" in section and "climbs out with `..`" in section, section[-900:]
+    # pasted output: remove or truncate at the repository root; "shorten" keeps the account name
+    assert "truncate it at the repository root" in section, section[-900:]
+    assert "strip or shorten" not in section and "shorten any path" not in section, section[-900:]
 
 
 @pytest.mark.parametrize("name", sorted(FAIRIES))
@@ -140,6 +160,26 @@ def test_c6_the_reviewer_tests_run_placeholder_asks_for_result_lines_without_pat
     text = _norm(FAIRIES["reviewer"].read_text(encoding="utf-8"))
     assert "<output of any sandbox tests / dry-runs you executed>" not in text
     assert "result lines of any sandbox tests" in text and "without any absolute path" in text
+
+
+def test_c7_no_spec_or_skill_spells_a_path_that_climbs_out_to_a_home_directory():
+    offenders = {}
+    for p in _spec_files():
+        text = p.read_text(encoding="utf-8", errors="replace")
+        if climbing_paths(text):
+            offenders[str(p.relative_to(REPO))] = climbing_paths(text)
+    assert not offenders, offenders
+
+
+def test_c7b_the_climbing_path_detector_fires_on_the_security_reads_sentence_and_not_on_dot_git():
+    assert climbing_paths(
+        "Report the worktree relative to the repository root as "
+        "../../../home/agent-x/other-repo/.claude/worktrees/agent-abc."
+    )
+    assert climbing_paths("on a Mac the same computation gives ../../../Users/account/x")
+    # the reviewer spec legitimately explains that a relative git-common-dir means the primary clone
+    assert not climbing_paths("ANY relative path (.git, ../../../.git) = primary clone")
+    assert not climbing_paths("the worktree named in my spec")
 
 
 def test_c5_no_template_placeholder_asks_for_an_absolute_path():
