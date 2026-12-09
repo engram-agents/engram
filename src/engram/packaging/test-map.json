@@ -1391,17 +1391,21 @@
         "tests/test_build_declared_vs_copied.py",
         "tests/test_build_plugin_hooks_consistency.py",
         "tests/test_build_source_date_epoch_5061.py",
+        "tests/test_build_umask_reproducible_5117.py",
         "tests/test_deploy_tag_guard.py",
         "tests/test_dream_master_tools_list_4323.py",
         "tests/test_engine_generic_copy.py",
         "tests/test_engine_phase3.py",
         "tests/test_engine_unit.py",
+        "tests/test_engramd_a6_latency.py",
         "tests/test_engramd_a6_layout_3678.py",
+        "tests/test_engramd_a6_session_start_3747.py",
+        "tests/test_engramd_stage_profile_3678.py",
         "tests/test_prev_release_hooks_gate.py",
         "tests/test_retired_multi_agent_axis_4255.py",
         "tests/test_toolcall_repair_tombstone_3249.py"
       ],
-      "note": "#5076: tests that run the build (as a subprocess, or by calling it in-process) are invisible to layers 1 and 3 for a change under src/build/: PR #5071 changed src/build/engine/build.py and the #4255 build test, which runs the build, went red on dev. The list is a floor, not a census: a new test that runs the build adds itself here."
+      "note": "#5076: tests that run the build (as a subprocess, or by calling it in-process) are invisible to layers 1 and 3 for a change under src/build/: PR #5071 changed src/build/engine/build.py and the #4255 build test, which runs the build, went red on dev. The list is a floor, not a census: a new test that runs the build adds itself here. Tests that build through tools/engramd_a6_latency.py's build_installed_layout count too."
     }
   ],
   "unmapped": [

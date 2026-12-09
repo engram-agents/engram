@@ -479,6 +479,10 @@ seat can run it and any other seat can check that it ran.
    changed file names it; PR #5071 changed `src/build/engine/build.py` and dev went red, #5076) and
    `tests/test_owner_test_stamp_discipline_3753.py` (its `test_5` walks every `tests/test_*.py`, so a PR
    that only adds a test module can redden it; PR #5066 did, #5079).
+   One more, added for #5076 item 3: `tests/test_build_runner_census_5076.py` (it scans every
+   `tests/test_*.py` for the ways a test starts a build and fails when one is in neither the `src/build/`
+   row of `test-map.json` nor its exclusion list, so a PR that only adds a build-running test can
+   redden it while no changed file names it).
    The list is a floor, not a census: a PR that adds a test with this property adds
    its name here in the same PR, and a seat that finds one missing adds it. Verify
    the list with `git ls-files` **in a checkout of the base tip**, not the seat's
