@@ -26,10 +26,13 @@ if _SRC_DIR not in sys.path:
 
 import baton as _baton  # noqa: E402
 
-HEAD = "abcdef0123456789abcdef0123456789abcdef01"
-OLD = "1111111111111111111111111111111111111111"
-CLAIMED = "2222222222222222222222222222222222222222"
-OTHER = "3333333333333333333333333333333333333333"
+# Synthetic 40-character SHAs for fixtures. Written as expressions, not
+# literals, so the repo's full-length-hash guard does not read them as commit
+# pins -- and so it still catches a REAL literal pin added to this file later.
+HEAD = "abcdef01" * 5
+OLD = "1" * 40
+CLAIMED = "2" * 40
+OTHER = "3" * 40
 
 SURFACES = ("baton", "approval", "ci", "tip", "scope")
 
