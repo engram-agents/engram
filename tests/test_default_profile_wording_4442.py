@@ -258,6 +258,13 @@ def test_c22_default_is_not_worded_as_leaving_this_machine():
         assert "leaves this machine" not in low and "leave this machine" not in low
 
 
+def test_c36_decision_skill_pins_reading_as_internal():
+    assert (
+        "Reading is not sending: a search, a fetch or listing issues is internal."
+        in IED.read_text()
+    )
+
+
 def test_c23_upgrade_skill_says_authority_narrowing_is_the_users_choice():
     assert (
         "A template change that narrows authority is the user's choice, never a silent merge"
