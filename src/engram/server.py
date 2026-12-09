@@ -7435,6 +7435,10 @@ def engram_supersede(payload_json: str) -> str:
     Returns:
         JSON with old_node_id, new_node_id, the stale downstream list,
         and stale_count. On payload-parsing failure, returns {"error": "..."}.
+        Also `cache_rebuild`: the outcome of the tripwire-registry refresh this
+        revision performs (#5111 — `{"status": "rebuilt", ...}`, or
+        `{"status": "error", "detail": ...}` when the refresh failed without
+        failing the revision).
         When a current question has a `bears_on` edge to old_node_id, also
         `bears_on_hints` + `bears_on_hint_prompt` (#3625; read-only; each
         entry carries the exact engram_add_edge call, the old edge stays as
@@ -7587,6 +7591,10 @@ def engram_retract(payload_json: str) -> str:
     Returns:
         JSON with retraction details, tainted downstream nodes, and optional
         replacement. On payload-parsing failure, returns {"error": "..."}.
+        Also `cache_rebuild`: the outcome of the tripwire-registry refresh this
+        retraction performs (#5111 — `{"status": "rebuilt", ...}`, or
+        `{"status": "error", "detail": ...}` when the refresh failed without
+        failing the retraction).
         With a replacement_id, also `bears_on_hints` +
         `bears_on_hint_prompt` (#3625; read-only) for current questions that
         bore on the retracted node; declining leaves no trace, so engram_resolve

@@ -3920,7 +3920,9 @@ def _refresh_principle_triggers_after_revision(result: dict) -> None:
     Best-effort by contract. The revision has already committed, so a rebuild
     failure must never turn a successful retract into an error; the outcome is
     surfaced under ``cache_rebuild`` so a caller can see that the hot path
-    lagged, mirroring ``_register_exemplar_impl``'s shape.
+    lagged. It reuses ``_register_exemplar_impl``'s ``{"status": "error",
+    "detail": ...}`` wrapper shape — and improves on that precedent, which
+    surfaces the legacy incidents cache while swallowing the unified rebuild.
     """
     try:
         result["cache_rebuild"] = core._rebuild_principle_triggers()

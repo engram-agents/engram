@@ -113,6 +113,9 @@ def test_c1_retracting_a_lesson_removes_it_from_the_registry():
         "replacement_absent_because": "NONE_BECAUSE_DUPLICATE",
     })))
     assert "error" not in r, r
+    assert (r.get("cache_rebuild") or {}).get("status") == "rebuilt", (
+        "the refresh outcome must be surfaced, not just performed"
+    )
 
     assert lesson not in _principle_ids(_registry()), (
         "a retracted lesson must not remain in the registry the hook reads"
@@ -134,6 +137,9 @@ def test_c2_superseding_a_lesson_registers_the_successor_only():
         "supersede_reason": "clarified",
     })))
     assert "error" not in r, r
+    assert (r.get("cache_rebuild") or {}).get("status") == "rebuilt", (
+        "the refresh outcome must be surfaced, not just performed"
+    )
 
     ids = _principle_ids(_registry())
     assert new in ids, "the successor must be in the registry"
@@ -183,7 +189,6 @@ def test_c3_refused_retract_does_not_rebuild_the_registry(monkeypatch):
 
 # ── C4 — a failing rebuild cannot fail the revision ───────────────────────
 
-
 def test_c4_a_failing_rebuild_does_not_fail_the_retract(monkeypatch):
     server = fresh_server()
     import engram_core as core
@@ -207,3 +212,38 @@ def test_c4_a_failing_rebuild_does_not_fail_the_retract(monkeypatch):
     rebuild = r.get("cache_rebuild") or {}
     assert rebuild.get("status") == "error", r
     assert "registry unwritable" in json.dumps(rebuild), r
+
+
+# ── C5 — the refresh is type-agnostic, not principle-only ─────────────────
+
+
+def test_c5_retracting_the_trigger_observation_removes_its_registry_entry():
+    """Retracting an INCIDENT changes the registry too, by removing a trigger.
+
+    This is why the refresh is unconditional rather than conditioned on
+    `type in ("lesson", "cornerstone")` -- the shape issue #5111 itself
+    suggested. A type-conditioned rebuild passes every other cell in this
+    file, because they all revise a lesson, and would miss exactly the case
+    that motivated going unconditional: the registry's keyspace is the
+    TRIGGER node, so retiring an observation retires an entry.
+    """
+    server = fresh_server()
+    ob = _seed_observation(server)
+    _seed_lesson(server, ob, "A lesson whose trigger observation is retracted.")
+
+    assert ob in _registry(), (
+        "fixture precondition: the incident observation is a registry trigger key"
+    )
+
+    r = json.loads(server.engram_retract(payload_json=json.dumps({
+        "node_id": ob,
+        "error_type": "duplicate",
+        "reason": "duplicate incident observation",
+        "replacement_absent_because": "NONE_BECAUSE_DUPLICATE",
+    })))
+    assert "error" not in r, r
+
+    assert ob not in _registry(), (
+        "retracting the trigger observation must drop its key from the registry; "
+        "a type-conditioned refresh would leave it firing"
+    )
