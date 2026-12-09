@@ -4,13 +4,13 @@
 One-shot, idempotent, fleet-wide repair: grant the cross-user operator viz
 account a readable POSIX ACL on every EXISTING seat's
 ``~/.engram/health-snapshots/`` directory. Productionizes the issue's own
-one-liner (below, using ``spt`` only as an illustrative example — this tool
+one-liner (below, using ``carol`` only as an illustrative example — this tool
 carries NO default operator account; see "No default operator" further
 down):
 
     for h in /home/agent-*; do
       d="$h/.engram/health-snapshots"
-      [ -d "$d" ] && sudo setfacl -R -m u:spt:rX,m::rX,d:u:spt:rX,d:m::rX "$d"
+      [ -d "$d" ] && sudo setfacl -R -m u:carol:rX,m::rX,d:u:carol:rX,d:m::rX "$d"
     done
 
 Why this is a SEPARATE tool from the SessionStart hook's
@@ -25,7 +25,7 @@ inherited ACL for future files). No marker was ever written for those
 seats, so nothing will ever consume one for them — this tool is the
 retroactive repair. Scoped to ``health-snapshots/`` specifically (narrower
 than the hook's whole-``~/.engram`` grant), matching the issue's own
-one-liner and Lei's "read-only for spt on snapshots, rw only on the config
+one-liner and Lei's "read-only for carol on snapshots, rw only on the config
 file" framing (the config.json half of that framing was later narrowed to
 read-only, #341) — this tool does not touch ``config.json`` at all; that grant
 belongs to the (already-existing, in-repo) deferred-marker consumer, which
@@ -68,7 +68,7 @@ done; ``apply_seat_plan`` is the side-effecting half that actually shells
 out to the real ``setfacl`` binary. The "what would I change" logic is
 therefore fully unit-testable without invoking ``setfacl`` at all.
 
-No default operator (engram-alpha#2720, Lei's ruling): a hardcoded ``spt``
+No default operator (engram-alpha#2720, Lei's ruling): a hardcoded ``carol``
 default here was a functional leak of one host's personal setting into
 every other install. There is no built-in operator account; ``--viz-operator``
 resolves in this order and refuses loudly (non-zero exit, before touching
@@ -280,8 +280,8 @@ def resolve_viz_operator(cli_value: str | None) -> str | None:
 # setfacl ACL-entry string (e.g. ``u:{viz_operator}:rX`` in plan_for_seat).
 # setfacl parses its entry-list argument as COMMA-separated ACL entries, so
 # an unvalidated value containing a comma could inject an additional,
-# unintended ACL entry -- e.g. ``spt,u:evil:rwx`` would grant "evil" rwx
-# too, not merely fail to match "spt" (engram-alpha#2734 suggestion 2).
+# unintended ACL entry -- e.g. ``carol,u:evil:rwx`` would grant "evil" rwx
+# too, not merely fail to match "carol" (engram-alpha#2734 suggestion 2).
 # Identical regex to hooks/claude/engram-session-start-hook.py's
 # ``_apply_pending_viz_acl`` charset check and tools/agentctl's
 # ``_viz_operator_charset_ok`` -- kept in sync by hand across all three

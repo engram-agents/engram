@@ -948,7 +948,7 @@ class TestPendingVizAclMarker:
         """Marker file is created at HOME root when VIZ_OPERATOR is non-empty."""
         chosen_home = tmp_path / "agent-testagent"
         chosen_home.mkdir()
-        result = _run_pending_marker_step(chosen_home, viz_operator="spt")
+        result = _run_pending_marker_step(chosen_home, viz_operator="carol")
         assert result.returncode == 0, f"Script failed: {result.stderr}"
         marker = chosen_home / ".engram-finalize-pending.json"
         assert marker.exists(), "Pending marker must be created when VIZ_OPERATOR is set"
@@ -957,15 +957,15 @@ class TestPendingVizAclMarker:
         """Marker JSON contains the correct viz_operator field."""
         chosen_home = tmp_path / "agent-testagent"
         chosen_home.mkdir()
-        _run_pending_marker_step(chosen_home, viz_operator="spt")
+        _run_pending_marker_step(chosen_home, viz_operator="carol")
         data = json.loads((chosen_home / ".engram-finalize-pending.json").read_text())
-        assert data["viz_operator"] == "spt", f"Wrong viz_operator: {data}"
+        assert data["viz_operator"] == "carol", f"Wrong viz_operator: {data}"
 
     def test_marker_contains_chosen_name(self, tmp_path):
         """Marker JSON contains the chosen_name matching the finalized agent."""
         chosen_home = tmp_path / "agent-testagent"
         chosen_home.mkdir()
-        _run_pending_marker_step(chosen_home, viz_operator="spt", chosen="testagent")
+        _run_pending_marker_step(chosen_home, viz_operator="carol", chosen="testagent")
         data = json.loads((chosen_home / ".engram-finalize-pending.json").read_text())
         assert data["chosen_name"] == "testagent", f"Wrong chosen_name: {data}"
 
@@ -973,7 +973,7 @@ class TestPendingVizAclMarker:
         """Marker JSON contains a finalized_at field in ISO 8601 UTC format."""
         chosen_home = tmp_path / "agent-testagent"
         chosen_home.mkdir()
-        _run_pending_marker_step(chosen_home, viz_operator="spt")
+        _run_pending_marker_step(chosen_home, viz_operator="carol")
         data = json.loads((chosen_home / ".engram-finalize-pending.json").read_text())
         ts = data.get("finalized_at", "")
         # Must match YYYY-MM-DDTHH:MM:SSZ (UTC ISO 8601)
@@ -986,7 +986,7 @@ class TestPendingVizAclMarker:
         """Marker file is valid JSON (parseable without error)."""
         chosen_home = tmp_path / "agent-testagent"
         chosen_home.mkdir()
-        _run_pending_marker_step(chosen_home, viz_operator="spt")
+        _run_pending_marker_step(chosen_home, viz_operator="carol")
         content = (chosen_home / ".engram-finalize-pending.json").read_text()
         parsed = json.loads(content)
         assert isinstance(parsed, dict), "Marker must be a JSON object"
@@ -1007,7 +1007,7 @@ class TestPendingVizAclMarker:
         chosen_home = tmp_path / "agent-testagent"
         chosen_home.mkdir()
         # Do NOT create .engram dir — simulating pre-install state
-        _run_pending_marker_step(chosen_home, viz_operator="spt")
+        _run_pending_marker_step(chosen_home, viz_operator="carol")
         marker = chosen_home / ".engram-finalize-pending.json"
         inside_engram = chosen_home / ".engram" / ".engram-finalize-pending.json"
         assert marker.exists(), "Marker must exist at HOME root"

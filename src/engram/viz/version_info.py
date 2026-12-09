@@ -38,7 +38,7 @@ Never raises: every subprocess invocation is wrapped and any failure
 result carrying a ``"reason"`` string, never an exception out of this
 module.
 
-PR #3174: the production viz server runs as OS user ``spt``, serving a
+PR #3174: the production viz server runs as OS user ``carol``, serving a
 checkout (``/home/agents-shared/engram-alpha``) owned by a different user.
 An earlier round of this module bypassed git's dubious-ownership refusal
 with a per-call ``-c safe.directory=<root>`` override (plus
