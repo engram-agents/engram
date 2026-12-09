@@ -718,14 +718,15 @@ def build_checks(engram_home) -> list[ProcessCheck]:
     """The two checks this probe runs. The daemon's unit and label are keyed on the home; when the
     key cannot be computed both are None and the check says why (#4333), so its line reads
     `supervisor=unknown:home-key-not-computed`, never the measured-absent `none`."""
-    unit = daemon_systemd_unit(engram_home)
-    label = daemon_launchd_label(engram_home)
+    # One key read for both names, so the unit and the label cannot disagree (two helper calls could:
+    # each is its own subprocess with its own timeout).
+    key = _home_key(engram_home)
     daemon = ProcessCheck(
         name="daemon",
         pattern=resolve_daemon_script_path(engram_home),
-        systemd_unit=unit,
-        launchd_label=label,
-        unit_unresolved="home-key-not-computed" if unit is None or label is None else None,
+        systemd_unit=None if key is None else f"engram-surface-daemon-{key}.service",
+        launchd_label=None if key is None else f"com.engram.surface-daemon.{key}",
+        unit_unresolved="home-key-not-computed" if key is None else None,
     )
     mcp_server = ProcessCheck(
         name="mcp-server",

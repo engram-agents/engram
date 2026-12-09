@@ -205,6 +205,7 @@ class TestProbeOnePidResolutionShapes:
         assert "111" not in line
         assert "222" not in line
         assert "ERROR:2-matches" in line
+        assert line.endswith(" supervisor=unknown"), line  # bare: the pid, not the unit, is unknown (#4333)
         assert is_ok is False
 
 
@@ -411,6 +412,23 @@ class TestSupervisorUnknownWhenUnitUnresolved:
         assert daemon.systemd_unit == "engram-surface-daemon-0123abcd.service"
         assert daemon.unit_unresolved is None
         assert mcp.unit_unresolved is None
+
+    def test_build_checks_reads_the_key_once_and_names_agree(self, monkeypatch, tmp_path):
+        """Sol's read: two helper calls could disagree (one times out, one answers). One read means the
+        unit and the label are both set or both None, and the marker follows them."""
+        monkeypatch.setattr(sp, "resolve_daemon_script_path", lambda home: "/d.py")
+        monkeypatch.setattr(sp, "resolve_own_server_py_path", lambda home: "/s.py")
+        answers = iter([None, "0123abcd"])
+        calls = []
+
+        def flaky(home):
+            calls.append(home)
+            return next(answers)
+
+        monkeypatch.setattr(sp, "_home_key", flaky)
+        daemon, _ = sp.build_checks(tmp_path)
+        assert len(calls) == 1
+        assert (daemon.systemd_unit, daemon.launchd_label, daemon.unit_unresolved) == (None, None, self.REASON)
 
 
 class TestProcStatStartSeconds:
