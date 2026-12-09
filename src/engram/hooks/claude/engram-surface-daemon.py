@@ -800,9 +800,22 @@ def _bind_server_socket(path):
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         server.bind(path)
+    except BaseException:
+        server.close()
+        raise
+    # bind() succeeded, so this process created the inode and owns it. If the
+    # chmod fails, remove the inode before re-raising: main() never sets
+    # _bound_socket on this path, so cleanup() would not unlink it, and the
+    # file would sit at its umask mode until the next start's stale-socket
+    # gate cleared it.
+    try:
         os.chmod(path, SOCKET_FILE_MODE)
     except BaseException:
         server.close()
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
         raise
     return server
 

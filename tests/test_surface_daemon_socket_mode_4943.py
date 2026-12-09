@@ -10,7 +10,8 @@ could connect and ask for recall over this home's store.
 Contract:
   C1  ``_bind_server_socket(path)`` returns a bound, not-yet-listening
       AF_UNIX socket whose inode mode is exactly 0700, under a permissive
-      umask (002) as well as a wide-open one (000). The cell must use a
+      umask (002) as well as a wide-open one (000), and a client connecting
+      to it is refused (not listening yet). The cell must use a
       permissive umask to discriminate: under 022 the unfixed bind already
       yields 0755, which is not group-writable, so a cell run only under the
       default umask passes against the bug.
@@ -20,6 +21,9 @@ Contract:
   C3  ``main()`` binds through the helper and calls ``listen`` only after
       it, so no client can connect while the inode still carries the
       umask-derived mode.
+  C4  if the chmod fails, the helper re-raises, closes the socket and
+      removes the inode it bound (main() never marks it as bound on that
+      path, so cleanup() would not remove it).
 """
 
 from __future__ import annotations
@@ -77,8 +81,39 @@ def test_c1_socket_is_owner_only_under_a_permissive_umask(short_dir, umask):
         st = os.stat(path)
         assert stat.S_ISSOCK(st.st_mode)
         assert stat.S_IMODE(st.st_mode) == 0o700, oct(stat.S_IMODE(st.st_mode))
+        # Not yet listening: the caller listens only after the chmod, so a
+        # client connecting now must be refused.
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            with pytest.raises(ConnectionRefusedError):
+                probe.connect(path)
+        finally:
+            probe.close()
     finally:
         server.close()
+
+
+def test_c4_a_failed_chmod_reraises_closes_and_removes_the_inode(short_dir, monkeypatch):
+    mod = _load_daemon_module()
+    path = os.path.join(short_dir, "recall-daemon.sock")
+    created = []
+    real_socket = socket.socket
+
+    def recording_socket(*a, **kw):
+        s = real_socket(*a, **kw)
+        created.append(s)
+        return s
+
+    def failing_chmod(p, mode):
+        raise PermissionError(1, "chmod refused", p)
+
+    monkeypatch.setattr(mod.socket, "socket", recording_socket)
+    monkeypatch.setattr(mod.os, "chmod", failing_chmod)
+    with pytest.raises(PermissionError):
+        mod._bind_server_socket(path)
+    assert len(created) == 1
+    assert created[0].fileno() == -1, "the socket must be closed"
+    assert not os.path.exists(path), "the bound inode must be removed"
 
 
 def test_c2_helper_leaves_the_process_umask_unchanged(short_dir):
