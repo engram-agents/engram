@@ -33,16 +33,23 @@ The contract (stated before the implementation):
       repository, because the leading ".." components give away how far the repo sits from "/"
       (the security read's blocker). A path outside the repository is named by its role instead.
 
-What this does NOT see (the reviewer-fairy's probes on the first version of this test, kept so the
-limit is on the record): a verb that is not in REPORT_VERBS ("tell the parent your tree path"
-has no location word at all); a location word that is not in LOCATION ("worktree path");
-a verb more than 60 characters before the location; and any instruction that is not a sentence or an
-angle-bracket placeholder (a bullet "- Location: the pwd output"); and an instruction to paste command
-output ("paste the full pytest output", "report the exact tool call and error"): the colleague's probe
-found the detector quiet on both, so that class is pinned by wording only (C1 names pasted command output,
-C6 pins the reviewer's placeholder), not detected. C1, C2 and C6 are tighter than C3 because they check
-exact wording in the two fairy specs. The population floor in C3 (6 agent files, 20 skill files) is a
-floor against an emptied scan, not a census: the audit found 7 and 30 when this was written.
+What this does NOT see (kept so the instrument's bound is on the record; an omission here would later
+read as coverage):
+  - a report verb that is not in REPORT_VERBS ("tell the parent your tree path" has no location word at
+    all), a location word that is not in LOCATION ("worktree path"), and a verb more than 60 characters
+    before the location (the reviewer-fairy's probes on the first version of this test);
+  - any instruction that is not a sentence or an angle-bracket placeholder, for example a bullet
+    "- Location: the pwd output";
+  - an instruction to paste command output ("paste the full pytest output", "report the exact tool
+    call and error"): the colleague's probe found the detector quiet on both, so that class is pinned
+    by wording only (C1 names pasted command output, C6 pins the reviewer's placeholder), not detected;
+  - a climbing path that encodes an account name in a form other than a literal home-folder component
+    (the security read's residual: Claude Code's session scratchpad names a directory with a hyphenated
+    home-folder component, and a parent-provisioned cross-repo worktree can live under it; C7 keys on the
+    literal component, so such a path passes).
+C1, C2 and C6 are tighter than C3 because they check exact wording in the two fairy specs. The population
+floor in C3 (6 agent files, 20 skill files) is a floor against an emptied scan, not a census: the audit
+found 7 and 30 when this was written.
 """
 
 from __future__ import annotations
