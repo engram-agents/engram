@@ -4311,9 +4311,9 @@ class EngramdOwner:
         swap in a symlink (out of design doc SS2.0's excluded "hostile
         process at the owner's own uid" case, but potentially in-scope if
         some OTHER identity can write there -- Mira measured her own
-        $ENGRAM_HOME carries a named `spt` ACL entry with rwx; the
+        $ENGRAM_HOME carries a named operator ACL entry with rwx; the
         premise this ruling rests on is that ONLY the owning uid and
-        `spt` can write $ENGRAM_HOME on this fleet, and `spt` can already
+        that operator account can write $ENGRAM_HOME on this fleet, and it can already
         replace `knowledge.db` directly, so it is not a NEW privilege
         this gap would grant). Peer-credential checking still refuses a
         foreign uid wherever the socket ends up bound, regardless of this

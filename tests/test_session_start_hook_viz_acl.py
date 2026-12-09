@@ -54,7 +54,7 @@ def _load_hook_module(monkeypatch, engram_home: Path):
     return module
 
 
-def _write_marker(home: Path, viz_operator: str = "spt", chosen_name: str = "testagent") -> Path:
+def _write_marker(home: Path, viz_operator: str = "carol", chosen_name: str = "testagent") -> Path:
     """Write a synthetic pending marker at HOME root."""
     marker = home / ".engram-finalize-pending.json"
     marker.write_text(json.dumps({
@@ -126,7 +126,7 @@ class TestMarkerAppliesAcl:
         engram_home.mkdir()
         config_json = engram_home / "config.json"
         config_json.write_text(json.dumps({"agent_name": "testagent"}))
-        marker = _write_marker(home, viz_operator="spt", chosen_name="testagent")
+        marker = _write_marker(home, viz_operator="carol", chosen_name="testagent")
 
         mod = _load_hook_module(monkeypatch, engram_home)
         monkeypatch.setenv("HOME", str(home))
@@ -157,7 +157,7 @@ class TestMarkerAppliesAcl:
              and "-d" not in c and "rX" in " ".join(c)),
             None,
         )
-        assert rX_call is not None, f"Expected setfacl -R -m u:spt:rX call, got: {calls}"
+        assert rX_call is not None, f"Expected setfacl -R -m u:carol:rX call, got: {calls}"
 
     def test_calls_setfacl_default_acl(self, tmp_path, monkeypatch):
         """setfacl -R -d -m u:<op>:rX (default ACL for inheritance) is called."""
@@ -168,7 +168,7 @@ class TestMarkerAppliesAcl:
             (c for c in calls if "setfacl" in c and "-d" in c and "rX" in " ".join(c)),
             None,
         )
-        assert default_call is not None, f"Expected setfacl -R -d -m u:spt:rX call, got: {calls}"
+        assert default_call is not None, f"Expected setfacl -R -d -m u:carol:rX call, got: {calls}"
 
     def test_calls_setfacl_config_read_only(self, tmp_path, monkeypatch):
         """#341: setfacl -m u:<op>:rX config.json is called, and NO call grants write."""
@@ -182,7 +182,7 @@ class TestMarkerAppliesAcl:
         assert config_calls, f"Expected a direct setfacl call on config.json, got: {calls}"
         for c in config_calls:
             assert c[:2] == ["setfacl", "-m"], c
-            assert c[2] == "u:spt:rX", f"config.json grant must be exactly u:spt:rX, got: {c}"
+            assert c[2] == "u:carol:rX", f"config.json grant must be exactly u:carol:rX, got: {c}"
         for c in calls:
             joined = " ".join(str(x) for x in c)
             assert not re.search(r":rwx?\b|m::rw", joined), f"no setfacl call may grant write: {c}"
@@ -217,7 +217,7 @@ class TestMarkerRetainedWhenEngramAbsent:
         engram_home = home / ".engram"
         assert not engram_home.exists()
 
-        marker = _write_marker(home, viz_operator="spt")
+        marker = _write_marker(home, viz_operator="carol")
 
         mod = _load_hook_module(monkeypatch, engram_home)
         monkeypatch.setenv("HOME", str(home))
@@ -239,7 +239,7 @@ class TestMarkerRetainedWhenEngramAbsent:
         home = tmp_path / "agent-home"
         home.mkdir()
         engram_home = home / ".engram"
-        _write_marker(home, viz_operator="spt")
+        _write_marker(home, viz_operator="carol")
 
         mod = _load_hook_module(monkeypatch, engram_home)
         monkeypatch.setenv("HOME", str(home))
@@ -264,7 +264,7 @@ class TestIdempotency:
         home.mkdir()
         engram_home = home / ".engram"
         engram_home.mkdir()
-        marker = _write_marker(home, viz_operator="spt")
+        marker = _write_marker(home, viz_operator="carol")
 
         mod = _load_hook_module(monkeypatch, engram_home)
         monkeypatch.setenv("HOME", str(home))
@@ -276,7 +276,7 @@ class TestIdempotency:
         # getfacl already shows the operator entry
         def fake_run(cmd, **kwargs):
             if cmd[0] == "getfacl":
-                return _Completed(0, stdout="user:spt:r-x\ngroup::r-x\n")
+                return _Completed(0, stdout="user:carol:r-x\ngroup::r-x\n")
             return _Completed(0)
 
         run_mock = MagicMock(side_effect=fake_run)
@@ -292,7 +292,7 @@ class TestIdempotency:
         home.mkdir()
         engram_home = home / ".engram"
         engram_home.mkdir()
-        _write_marker(home, viz_operator="spt")
+        _write_marker(home, viz_operator="carol")
 
         mod = _load_hook_module(monkeypatch, engram_home)
         monkeypatch.setenv("HOME", str(home))
@@ -305,7 +305,7 @@ class TestIdempotency:
 
         def fake_run(cmd, **kwargs):
             if cmd[0] == "getfacl":
-                return _Completed(0, stdout="user:spt:r-x\n")
+                return _Completed(0, stdout="user:carol:r-x\n")
             setfacl_calls.append(cmd)
             return _Completed(0)
 
@@ -326,7 +326,7 @@ class TestSetfaclFailure:
         home.mkdir()
         engram_home = home / ".engram"
         engram_home.mkdir()
-        marker = _write_marker(home, viz_operator="spt")
+        marker = _write_marker(home, viz_operator="carol")
 
         mod = _load_hook_module(monkeypatch, engram_home)
         monkeypatch.setenv("HOME", str(home))
@@ -342,7 +342,7 @@ class TestSetfaclFailure:
 
         def fake_run(cmd, **kwargs):
             if cmd[0] == "getfacl":
-                return _Completed(0, stdout="user::rwx\n")  # no spt entry
+                return _Completed(0, stdout="user::rwx\n")  # no carol entry
             # setfacl -R -m fails
             return _Completed(1)
 
@@ -425,7 +425,7 @@ class TestInvalidVizOperator:
     def test_uppercase_operator_removed_not_run(self, tmp_path, monkeypatch):
         """viz_operator with uppercase letters (not POSIX username chars) removes marker."""
         mod, engram_home, marker, run_mock = self._setup_with_operator(
-            tmp_path, monkeypatch, viz_operator="SPT"
+            tmp_path, monkeypatch, viz_operator="CAROL"
         )
         mod._apply_pending_viz_acl(str(engram_home))
         assert not marker.exists(), "Marker must be removed for uppercase viz_operator"
@@ -440,12 +440,12 @@ class TestInvalidVizOperator:
         run_mock.assert_not_called()
 
     def test_valid_operator_passes_validation(self, tmp_path, monkeypatch):
-        """A valid POSIX-username viz_operator (e.g. 'spt') passes charset validation."""
+        """A valid POSIX-username viz_operator (e.g. 'carol') passes charset validation."""
         home = tmp_path / "agent-home"
         home.mkdir()
         engram_home = home / ".engram"
         engram_home.mkdir()
-        marker = _write_marker(home, viz_operator="spt")
+        marker = _write_marker(home, viz_operator="carol")
 
         mod = _load_hook_module(monkeypatch, engram_home)
         monkeypatch.setenv("HOME", str(home))
@@ -468,7 +468,7 @@ class TestInvalidVizOperator:
 
         mod._apply_pending_viz_acl(str(engram_home))
 
-        assert setfacl_was_called, "Valid operator 'spt' must proceed to setfacl calls"
+        assert setfacl_was_called, "Valid operator 'carol' must proceed to setfacl calls"
 
 
 # ---------------------------------------------------------------------------
@@ -505,7 +505,7 @@ class TestNeverRaises:
         home.mkdir()
         engram_home = home / ".engram"
         engram_home.mkdir()
-        _write_marker(home, viz_operator="spt")
+        _write_marker(home, viz_operator="carol")
 
         mod = _load_hook_module(monkeypatch, engram_home)
         monkeypatch.setenv("HOME", str(home))
@@ -531,7 +531,7 @@ class TestNeverRaises:
         home.mkdir()
         engram_home = home / ".engram"
         engram_home.mkdir()
-        _write_marker(home, viz_operator="spt")
+        _write_marker(home, viz_operator="carol")
 
         mod = _load_hook_module(monkeypatch, engram_home)
         monkeypatch.setenv("HOME", str(home))

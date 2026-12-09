@@ -5,7 +5,7 @@ Cells:
     setfacl a user entry (``u:`` or ``user:``, ``d:`` / ``default:`` too) whose
     permission carries write (a letter ``w``, or octal 2/3/6/7), or a
     ``m::`` / ``mask::`` carrying write. The grantee can be any text or any
-    shell variable, so ``u:$SUDO_USER:rw`` and ``u:spt:rw`` are caught as well
+    shell variable, so ``u:$SUDO_USER:rw`` and ``u:carol:rw`` are caught as well
     as the operator names. Group entries (``g:``) are out of scope. Roots: src,
     tools, deploy, tests/spawn, README.md, USER_GUIDE.md, docs.
     Shell and other text: backslash-continued lines are joined, quote characters
@@ -284,7 +284,7 @@ class TestStructuralGuard:
         'setfacl -m "u:$USER:rw" "$f"',
         'setfacl -m "u:${VIZ_USER}:rw" "$f"',
         'setfacl -m "u:${OP}:rwx" "$f"',
-        'setfacl -m u:spt:rw "$f"',
+        'setfacl -m u:carol:rw "$f"',
         'setfacl -m "user:${OPERATOR}:rw" "$f"',
         'setfacl -m "d:u:${OP}:rw" "$f"',
         'setfacl -m "default:user:${OP}:rw" "$f"',

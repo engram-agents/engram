@@ -158,9 +158,9 @@ umask is a setting some other part of the process can change.
 **Mode bits are not the whole access rule where the parent carries an inheritable ACL.** A `chmod 0700`
 does not remove ACL entries, and a subdirectory inherits its parent's inheritable ones:
 
-- **Linux, measured by Borges on #3194:** `~/.engram` carries `default:user:spt:rw-` with
+- **Linux, measured by Borges on #3194:** `~/.engram` carries `default:user:<operator>:rw-` with
   `default:mask::rwx`. A fresh `run/` at mode 0700 keeps the inherited default ACL, so a socket created
-  inside it gets `spt rw-`. The directory's own `x` is masked for `spt` today, so the path is not
+  inside it gets `<operator> rw-`. The directory's own `x` is masked for `<operator>` today, so the path is not
   traversable, but the rule is one mask change away from opening.
 - **Darwin, measured by me (2026-09-28):** a parent with an inheritable `allow read,write` entry gives a
   `mkdir -m 0700` child the entry (`drwx------+`, *inherited*), and a socket bound inside inherits it

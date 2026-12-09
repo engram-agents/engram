@@ -143,7 +143,7 @@ class TestPlanForSeat:
 
     def test_builds_expected_setfacl_command_for_a_real_seat(self, tmp_path, g):
         seat = _make_seat(tmp_path, "agent-alice")
-        plan = g.plan_for_seat(str(seat), viz_operator="spt")
+        plan = g.plan_for_seat(str(seat), viz_operator="carol")
         assert plan.actionable
         assert len(plan.commands) == 1
         cmd = plan.commands[0]
@@ -153,9 +153,9 @@ class TestPlanForSeat:
         entries = cmd[cmd.index("-m") + 1]
         # Named access entry + explicit access mask + named default entry +
         # explicit default mask -- engram-alpha#2720 item 2.
-        assert "u:spt:rX" in entries
+        assert "u:carol:rX" in entries
         assert "m::rX" in entries
-        assert "d:u:spt:rX" in entries
+        assert "d:u:carol:rX" in entries
         assert "d:m::rX" in entries
         assert cmd[-1] == str(seat / ".engram" / "health-snapshots")
 
@@ -164,7 +164,7 @@ class TestPlanForSeat:
         plan = g.plan_for_seat(str(seat), viz_operator="custom_op")
         entries = plan.commands[0][plan.commands[0].index("-m") + 1]
         assert "u:custom_op:rX" in entries
-        assert "spt" not in entries
+        assert "carol" not in entries
 
     def test_is_pure_no_subprocess_calls(self, tmp_path, g, monkeypatch):
         """PURE: calling plan_for_seat must never shell out."""
@@ -207,11 +207,11 @@ class TestApplySeatPlanDryRun:
 
     def test_dry_run_reports_the_commands_it_would_run(self, tmp_path, g):
         seat = _make_seat(tmp_path, "agent-alice")
-        plan = g.plan_for_seat(str(seat), viz_operator="spt")
+        plan = g.plan_for_seat(str(seat), viz_operator="carol")
         result = g.apply_seat_plan(plan, dry_run=True)
         assert len(result["commands"]) == 1
         assert "setfacl" in result["commands"][0]
-        assert "u:spt:rX" in result["commands"][0]
+        assert "u:carol:rX" in result["commands"][0]
 
     def test_dry_run_on_a_skipped_seat_reports_skip_reason(self, tmp_path, g):
         seat = _make_seat(tmp_path, "agent-bob", with_snapshots=False)
@@ -464,7 +464,7 @@ class TestFalsificationRealSubprocessIsReachable:
 class TestNoDefaultVizOperator:
     def test_plan_for_seat_requires_viz_operator_explicitly(self, tmp_path, g):
         """No default -- omitting viz_operator is a TypeError, not a silent
-        'spt'. This is the control proving the old default is actually gone
+        default operator. This is the control proving the old default is actually gone
         (not merely unused by every existing call site)."""
         seat = _make_seat(tmp_path, "agent-alice")
         with pytest.raises(TypeError):
@@ -476,7 +476,7 @@ class TestNoDefaultVizOperator:
             g.run(root_glob=str(tmp_path / "agent-*"))  # type: ignore[call-arg]
 
     def test_module_has_no_default_viz_operator_constant(self, g):
-        """The old DEFAULT_VIZ_OPERATOR = 'spt' constant must not survive
+        """The old DEFAULT_VIZ_OPERATOR constant (a hardcoded operator name) must not survive
         anywhere in the module."""
         assert not hasattr(g, "DEFAULT_VIZ_OPERATOR")
 
@@ -669,25 +669,25 @@ class TestReadVizOperatorFromConfigWithProvenanceCheck:
 
 class TestVizOperatorCharsetGate:
     def test_plain_lowercase_name_ok(self, g):
-        assert g._viz_operator_charset_ok("spt") is True
+        assert g._viz_operator_charset_ok("carol") is True
 
     def test_name_with_underscore_and_hyphen_ok(self, g):
         assert g._viz_operator_charset_ok("some_op-name") is True
 
     def test_uppercase_rejected(self, g):
-        assert g._viz_operator_charset_ok("Spt") is False
+        assert g._viz_operator_charset_ok("Carol") is False
 
     def test_comma_injection_rejected(self, g):
         """The reviewer-fairy's suggested attack: a comma lets the value
         inject an ADDITIONAL, unintended setfacl ACL entry
-        (e.g. 'spt,u:evil:rwx' grants 'evil' rwx too)."""
-        assert g._viz_operator_charset_ok("spt,u:evil:rwx") is False
+        (e.g. 'carol,u:evil:rwx' grants 'evil' rwx too)."""
+        assert g._viz_operator_charset_ok("carol,u:evil:rwx") is False
 
     def test_semicolon_rejected(self, g):
-        assert g._viz_operator_charset_ok("spt; rm -rf /") is False
+        assert g._viz_operator_charset_ok("carol; rm -rf /") is False
 
     def test_space_rejected(self, g):
-        assert g._viz_operator_charset_ok("spt evil") is False
+        assert g._viz_operator_charset_ok("carol evil") is False
 
     def test_empty_string_rejected(self, g):
         assert g._viz_operator_charset_ok("") is False
@@ -706,12 +706,12 @@ class TestVizOperatorCharsetGate:
         monkeypatch.setattr(g.shutil, "which", _boom)
         rc = g.main([
             "--root-glob", str(tmp_path / "agent-*"),
-            "--viz-operator", "spt,u:evil:rwx",
+            "--viz-operator", "carol,u:evil:rwx",
         ])
         assert rc != 0
         err = capsys.readouterr().err
         assert "VIZ_OPERATOR" in err
-        assert "spt,u:evil:rwx" in err
+        assert "carol,u:evil:rwx" in err
 
     def test_main_never_reaches_subprocess_on_invalid_charset(
         self, tmp_path, g, monkeypatch, capsys
@@ -726,7 +726,7 @@ class TestVizOperatorCharsetGate:
         monkeypatch.setattr(g.subprocess, "run", _boom)
         rc = g.main([
             "--root-glob", str(tmp_path / "agent-*"),
-            "--viz-operator", "spt,u:evil:rwx",
+            "--viz-operator", "carol,u:evil:rwx",
             "--apply",
         ])
         assert rc != 0

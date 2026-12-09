@@ -1629,12 +1629,12 @@ def build_snapshot(
 
 # engram-alpha#2720: explicit, umask-independent permissions for
 # health-snapshots/ and everything written into it, so the operator viz
-# (spt, cross-user) can read snapshots without depending on a seat's
+# (the cross-user operator account) can read snapshots without depending on a seat's
 # ENGRAM-home ACL having been set up (or set up with `-d`, or set up at all
 # before this directory first existed) -- see the module docstring's
 # "The multi-tenant viz" framing in the issue for the failure this fixes.
-# Group-read, NOT group-write or world-anything: spt is a member of every
-# seat's private group (`id spt` lists every `agent-*` group), so plain
+# Group-read, NOT group-write or world-anything: the operator account is a member of every
+# seat's private group (`id <operator>` lists every `agent-*` group), so plain
 # POSIX group permissions already suffice without relying on ACLs at all;
 # ACLs (agentctl Step 7 / tools/*viz-operator-acl* one-shot repair) are a
 # belt-and-suspenders grant on TOP of these bits, not a replacement.
@@ -2151,7 +2151,7 @@ def write_snapshot(
     ``os.chmod`` right after each ``write_text`` call, rather than relying
     on the process umask -- a restrictive umask (or none at all) previously
     left snapshots unreadable by the cross-user, multi-tenant operator viz
-    on seats whose ENGRAM home (``$ENGRAM_HOME``, default ``~/.engram``) never got a `default:user:spt:r-x` ACL (or
+    on seats whose ENGRAM home (``$ENGRAM_HOME``, default ``~/.engram``) never got a `default:user:carol:r-x` ACL (or
     got one before ``health-snapshots/`` existed). Group-read is
     sufficient because the operator viz account is a member of every
     seat's private group; this is belt-and-suspenders with, not a

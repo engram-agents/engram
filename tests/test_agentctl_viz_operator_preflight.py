@@ -1,8 +1,8 @@
 """Tests for agentctl's VIZ_OPERATOR preflight gate (engram-alpha#2720).
 
 Lei's ruling (relayed by Kepler, 2026-09-07): no default operator account
-("spt" was a functional leak of one host's personal setting into shipped
-code). VIZ_OPERATOR must have NO default; cmd_spawn and cmd_finalize_name
+(a hardcoded local account name was a functional leak of one host's personal
+setting into shipped code). VIZ_OPERATOR must have NO default; cmd_spawn and cmd_finalize_name
 must refuse loudly -- before any useradd/usermod -- when it is unset, with
 a message that names the variable and shows how to set it (persistently
 via agentctl's shared config file, or per-invocation via env var). Every
@@ -34,6 +34,7 @@ assumed-flaky.
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -174,11 +175,28 @@ class TestPreflightOrdering:
 # ---------------------------------------------------------------------------
 
 
+_VIZ_OPERATOR_DEFAULT = re.compile(r"VIZ_OPERATOR:-[^}]")
+
+
 class TestNoDefaultSurvives:
     def test_no_bash_parameter_expansion_default_for_viz_operator(self):
-        """grep -n ':-spt' across tools/agentctl must find nothing -- the
-        exact control named in engram-alpha#2720's addendum."""
-        assert ":-spt" not in AGENTCTL_SOURCE
+        """No `${VIZ_OPERATOR:-<anything>}` default in tools/agentctl -- the
+        control named in engram-alpha#2720's addendum, stated without any
+        account name so it still fails for a reintroduced default of ANY name.
+        The legitimate forms are all the empty default `${VIZ_OPERATOR:-}`."""
+        assert not _VIZ_OPERATOR_DEFAULT.search(AGENTCTL_SOURCE)
+
+    def test_default_pattern_sees_a_planted_default_of_any_name(self):
+        """Control with a failing partner: planting a non-empty default into
+        the real source makes the pattern fire, whatever the name."""
+        for name in ("operator", "someone_else", "x"):
+            planted = AGENTCTL_SOURCE + f': "${{VIZ_OPERATOR:-{name}}}"\n'
+            assert _VIZ_OPERATOR_DEFAULT.search(planted), name
+
+    def test_default_pattern_ignores_the_empty_default(self):
+        """The partner that stays green: the empty default is legitimate."""
+        assert not _VIZ_OPERATOR_DEFAULT.search(': "${VIZ_OPERATOR:-}"\n')
+        assert not _VIZ_OPERATOR_DEFAULT.search(AGENTCTL_SOURCE)
 
     def test_unrelated_subcommands_do_not_reference_require_viz_operator(self):
         """health/session/attach/bash/share/unshare/share-status must NOT
@@ -254,13 +272,13 @@ class TestReadVizOperatorFromConfig:
         downstream, see TestVizOperatorCharsetGate)."""
         cfg = tmp_path / "agentctl.conf"
         marker = tmp_path / "PWNED_MARKER"
-        cfg.write_text(f"VIZ_OPERATOR=spt; touch {marker}\n")
+        cfg.write_text(f"VIZ_OPERATOR=carol; touch {marker}\n")
         proc = _run_read_config(cfg)
         assert not marker.exists(), (
             "injection must NOT execute -- source-based parsing would have "
             "created this marker"
         )
-        assert proc.stdout.strip() == f"spt; touch {marker}", (
+        assert proc.stdout.strip() == f"carol; touch {marker}", (
             "the literal (unexecuted) text must still be extracted verbatim"
         )
 
@@ -277,10 +295,10 @@ class TestReadVizOperatorFromConfig:
         never executed -- `source` would have run it as a statement."""
         cfg = tmp_path / "agentctl.conf"
         marker = tmp_path / "PWNED_MARKER"
-        cfg.write_text(f"touch {marker}\nVIZ_OPERATOR=spt\n")
+        cfg.write_text(f"touch {marker}\nVIZ_OPERATOR=carol\n")
         proc = _run_read_config(cfg)
         assert not marker.exists()
-        assert proc.stdout.strip() == "spt"
+        assert proc.stdout.strip() == "carol"
 
     def test_no_source_or_eval_in_agentctl_source(self):
         """Control (engram-alpha#2734): the fixed `source "$AGENTCTL_CONFIG"`
@@ -469,24 +487,24 @@ def _run_charset_check(value: str) -> subprocess.CompletedProcess:
 
 class TestVizOperatorCharsetGate:
     def test_plain_lowercase_name_ok(self):
-        assert _run_charset_check("spt").returncode == 0
+        assert _run_charset_check("carol").returncode == 0
 
     def test_name_with_underscore_and_hyphen_ok(self):
         assert _run_charset_check("some_op-name").returncode == 0
 
     def test_uppercase_rejected(self):
-        assert _run_charset_check("Spt").returncode != 0
+        assert _run_charset_check("Carol").returncode != 0
 
     def test_comma_injection_rejected(self):
         """The reviewer-fairy's suggested attack: a comma lets the value
         inject an ADDITIONAL, unintended setfacl ACL entry."""
-        assert _run_charset_check("spt,u:evil:rwx").returncode != 0
+        assert _run_charset_check("carol,u:evil:rwx").returncode != 0
 
     def test_semicolon_rejected(self):
-        assert _run_charset_check("spt; rm -rf /").returncode != 0
+        assert _run_charset_check("carol; rm -rf /").returncode != 0
 
     def test_space_rejected(self):
-        assert _run_charset_check("spt evil").returncode != 0
+        assert _run_charset_check("carol evil").returncode != 0
 
     def test_empty_string_rejected(self):
         assert _run_charset_check("").returncode != 0
