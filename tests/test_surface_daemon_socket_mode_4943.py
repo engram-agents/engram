@@ -24,11 +24,14 @@ Contract:
   C4  if the chmod fails, the helper re-raises, closes the socket and
       removes the inode it bound (main() never marks it as bound on that
       path, so cleanup() would not remove it).
+  C5  a second instance that loses the bind race (EADDRINUSE) raises and
+      leaves the winner's socket in place and connectable (Zephyr's cell).
 """
 
 from __future__ import annotations
 
 import ast
+import errno
 import importlib.util
 import os
 import socket
@@ -149,3 +152,28 @@ def test_c3_main_binds_through_the_helper_before_listen():
     assert "bind" not in calls, "main() must not bind the socket itself"
     assert "listen" in calls
     assert calls.index("_bind_server_socket") < calls.index("listen")
+
+
+def test_c5_a_losing_bind_leaves_the_winner_socket_alone(short_dir):
+    """A second instance that loses the bind race must not remove the socket."""
+    mod = _load_daemon_module()
+    path = os.path.join(short_dir, "recall-daemon.sock")
+    incumbent = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    incumbent.bind(path)
+    incumbent.listen(1)
+    try:
+        with pytest.raises(OSError) as ei:
+            mod._bind_server_socket(path)
+        assert ei.value.errno == errno.EADDRINUSE, ei.value
+        assert os.path.exists(path), "a losing bind must not unlink the winner's inode"
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            probe.connect(path)
+            conn, _ = incumbent.accept()
+            conn.close()
+        finally:
+            probe.close()
+    finally:
+        incumbent.close()
+        if os.path.exists(path):
+            os.unlink(path)
