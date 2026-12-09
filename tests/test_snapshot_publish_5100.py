@@ -10,8 +10,9 @@ C1  `read_publish_config(config.json path)`: the `snapshot_publish` block is opt
 C2  `check_destination(cfg)`: nine ordered checks, the first failing one is the reason
     (disabled, dir_missing, dir_symlink, dir_not_directory, dir_wrong_owner, group_unknown,
     dir_wrong_group, dir_wrong_mode, dest_not_regular / dest_wrong_owner), else `checked`.
-C3  `publish(cfg, writer)`: check, sweep, stage 0600, writer, sidecar refusal, fsync, fchmod
-    0640, fstat (mode and group), fsync, replace, directory fsync. The call ORDER is part of
+C3  `publish(cfg, writer)`: check, sweep, stage 0600, writer, sidecar refusal, staged-file
+    identity checks, fsync, fstat (group, still 0600), fchmod 0640, fstat (mode), fsync, replace,
+    directory fsync. The call ORDER is part of
     the contract. Every refusal after staging leaves no staged file and the destination
     byte-identical.
 C4  `sweep_stale_staged`: only old, own, regular files named `.latest.db.*.publish-tmp`;
@@ -405,10 +406,10 @@ def test_c3_staged_is_0600_while_writer_runs(tmp_path):
     assert re.match(r"^\.latest\.db\..+\.publish-tmp$", seen["name"])
 
 
-def test_c3_call_order_fsync_fchmod_fsync_replace(tmp_path, monkeypatch):
+def test_c3_call_order_fsync_group_fchmod_mode_fsync_replace(tmp_path, monkeypatch):
     d = _mkdir(tmp_path)
     calls = []
-    r_fsync, r_fchmod, r_replace = os.fsync, os.fchmod, os.replace
+    r_fsync, r_fchmod, r_replace, r_fstat = os.fsync, os.fchmod, os.replace, os.fstat
 
     def fsync(fd):
         calls.append("fsync")
@@ -422,12 +423,20 @@ def test_c3_call_order_fsync_fchmod_fsync_replace(tmp_path, monkeypatch):
         calls.append("replace")
         return r_replace(a, b)
 
+    def fstat(fd):
+        calls.append("fstat")
+        return r_fstat(fd)
+
     monkeypatch.setattr(os, "fsync", fsync)
     monkeypatch.setattr(os, "fchmod", fchmod)
     monkeypatch.setattr(os, "replace", replace)
+    monkeypatch.setattr(os, "fstat", fstat)
     assert sp.publish(_cfg(d), _writer).ok
-    assert calls[:4] == ["fsync", ("fchmod", 0o640), "fsync", "replace"]
-    assert calls[4:] == ["fsync"]  # the directory fsync, after the rename
+    # fstat (inode kept at mkstemp), fstat (inode compared after the reopen), fsync, fstat
+    # (group, file still 0600), fchmod 0640, fstat (mode), fsync, replace, then the directory
+    # fsync after the rename. The whole sequence is strict: no fchmod anywhere earlier.
+    assert calls == ["fstat", "fstat", "fsync", "fstat", ("fchmod", 0o640), "fstat", "fsync",
+                     "replace", "fsync"]
 
 
 def test_c3_writer_raises(tmp_path):
@@ -478,9 +487,13 @@ def test_c3_staged_wrong_group(tmp_path, monkeypatch):
             return os.stat_result(lst)
         return st
 
+    chmods = []
+    r_fchmod = os.fchmod
     monkeypatch.setattr(os, "fstat", fstat)
+    monkeypatch.setattr(os, "fchmod", lambda fd, m: (chmods.append(m), r_fchmod(fd, m))[1])
     res = sp.publish(_cfg(d), _writer)
     _assert_refused_clean(res, "staged_wrong_group", d, dest, payload)
+    assert chmods == []  # refused while the file was still 0600
 
 
 def test_c3_staged_wrong_mode(tmp_path, monkeypatch):
@@ -576,6 +589,150 @@ def test_c3_publish_sweeps_stale_staged(tmp_path):
     assert not os.path.exists(stale)
 
 
+# --- C3 the staged file is the file mkstemp made ------------------------------------------
+
+
+def _hang_guard(seconds=15):
+    import signal
+
+    def boom(signum, frame):
+        raise AssertionError("publish hung")
+
+    signal.signal(signal.SIGALRM, boom)
+    signal.alarm(seconds)
+
+
+def test_c3_writer_does_nothing_is_staged_empty(tmp_path):
+    d = _mkdir(tmp_path)
+    dest, payload = _seed_dest(d)
+    res = sp.publish(_cfg(d), lambda path: None)
+    _assert_refused_clean(res, "staged_empty", d, dest, payload)
+
+
+def test_c3_writer_swaps_in_a_fifo_is_not_regular_and_does_not_hang(tmp_path):
+    d = _mkdir(tmp_path)
+    dest, payload = _seed_dest(d)
+
+    def w(path):
+        os.unlink(path)
+        os.mkfifo(path)
+
+    _hang_guard()
+    try:
+        res = sp.publish(_cfg(d), w)
+    finally:
+        import signal
+        signal.alarm(0)
+    _assert_refused_clean(res, "staged_not_regular", d, dest, payload)
+
+
+def test_c3_writer_renames_its_own_file_over_staged_is_replaced(tmp_path):
+    d = _mkdir(tmp_path)
+    dest, payload = _seed_dest(d)
+
+    def w(path):
+        own = path + ".own"
+        with open(own, "wb") as f:
+            f.write(b"writer's own bytes")
+        os.chmod(own, 0o644)
+        os.rename(own, path)
+
+    res = sp.publish(_cfg(d), w)
+    _assert_refused_clean(res, "staged_replaced", d, dest, payload)
+
+
+def test_c3_writer_adds_a_hard_link_is_replaced(tmp_path):
+    d = _mkdir(tmp_path)
+    dest, payload = _seed_dest(d)
+    extra = []
+
+    def w(path):
+        _writer(path)
+        os.link(path, path + ".x")
+        extra.append(path + ".x")
+
+    res = sp.publish(_cfg(d), w)
+    for p in extra:
+        if os.path.lexists(p):
+            os.unlink(p)
+    _assert_refused_clean(res, "staged_replaced", d, dest, payload)
+
+
+def test_c3_writer_swaps_in_a_symlink_is_not_regular(tmp_path):
+    d = _mkdir(tmp_path)
+    dest, payload = _seed_dest(d)
+    target = tmp_path / "target"
+    target.write_bytes(b"target bytes")
+
+    def w(path):
+        os.unlink(path)
+        os.symlink(str(target), path)
+
+    res = sp.publish(_cfg(d), w)
+    _assert_refused_clean(res, "staged_not_regular", d, dest, payload)
+    assert target.read_bytes() == b"target bytes"
+
+
+def test_c3_inode_swap_between_lstat_and_open_is_replaced(tmp_path, monkeypatch):
+    # closes the lstat -> open race: the file at the path changes after lstat passed
+    d = _mkdir(tmp_path)
+    dest, payload = _seed_dest(d)
+    real_open = os.open
+
+    def swapping_open(path, flags, *a, **k):
+        if str(path).endswith(".publish-tmp") and not flags & os.O_CREAT:
+            os.unlink(path)
+            with open(path, "wb") as f:
+                f.write(b"someone else's file")
+        return real_open(path, flags, *a, **k)
+
+    monkeypatch.setattr(os, "open", swapping_open)
+    res = sp.publish(_cfg(d), _writer)
+    _assert_refused_clean(res, "staged_replaced", d, dest, payload)
+
+
+# --- C3 the three previously uncovered behaviours -----------------------------------------
+
+
+def test_c3_mkstemp_failure_is_writer_failed_and_writes_nothing(tmp_path, monkeypatch):
+    d = _mkdir(tmp_path)
+    called = []
+
+    def bad(*a, **k):
+        raise OSError(28, "no space for staging")
+
+    monkeypatch.setattr(sp.tempfile, "mkstemp", bad)
+    res = sp.publish(_cfg(d), lambda p: called.append(p))
+    assert res.ok is False and res.reason == "writer_failed"
+    assert "staged file" in res.detail and "no space for staging" in res.detail
+    assert called == [] and os.listdir(d) == []
+
+
+def test_c3_fchmod_raising_is_staged_wrong_mode(tmp_path, monkeypatch):
+    d = _mkdir(tmp_path)
+    dest, payload = _seed_dest(d)
+
+    def bad(fd, mode):
+        raise OSError(1, "chmod refused")
+
+    monkeypatch.setattr(os, "fchmod", bad)
+    res = sp.publish(_cfg(d), _writer)
+    _assert_refused_clean(res, "staged_wrong_mode", d, dest, payload)
+
+
+def test_c3_writer_raising_after_wal_removes_the_sidecar_too(tmp_path):
+    d = _mkdir(tmp_path)
+    dest, payload = _seed_dest(d)
+
+    def w(path):
+        with open(path + "-wal", "wb") as f:
+            f.write(b"x")
+        raise RuntimeError("after the wal")
+
+    res = sp.publish(_cfg(d), w)
+    _assert_refused_clean(res, "writer_failed", d, dest, payload)
+
+
 # --- C4 sweep -----------------------------------------------------------------------------
 
 
@@ -669,6 +826,15 @@ def test_c4_unlink_error_is_skipped(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "unlink", bad)
     monkeypatch.setattr(os, "remove", bad)
     assert sp.sweep_stale_staged(d) == []
+
+
+def test_c4_symlinked_directory_is_not_followed(tmp_path):
+    real = _mkdir(tmp_path, "real")
+    p = _touch(real, ".latest.db.abc.publish-tmp", 7200)
+    link = str(tmp_path / "link")
+    os.symlink(real, link)
+    assert sp.sweep_stale_staged(link) == []
+    assert os.path.exists(p)
 
 
 # --- REASONS ------------------------------------------------------------------------------

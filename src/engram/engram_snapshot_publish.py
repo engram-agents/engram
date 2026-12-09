@@ -17,13 +17,19 @@ Rules:
     is owned by the effective uid; the reader group exists; the directory's group is that
     group; the directory's mode is exactly 0750 or 2750 (no other bit, no group write); an
     existing `latest.db` is a regular file owned by the effective uid.
-  * Write order: check, sweep stale staged files, stage a 0600 file in the directory,
-    run the writer, refuse any -wal/-shm/-journal sidecar, fsync, fchmod 0640, fstat (mode
-    and group must be as expected: on Linux a directory without setgid gives the file the
-    process's group), fsync, os.replace onto `latest.db`, fsync the directory. The ORDER
-    fsync, fchmod, fsync, replace is part of the contract. The file is never readable by
-    the group before its content is complete and synced.
-  * Every refusal after staging removes the staged file and leaves `latest.db` untouched.
+  * Write order: check, sweep stale staged files, stage a 0600 file in the directory
+    (keeping the inode mkstemp made), run the writer, refuse any -wal/-shm/-journal sidecar,
+    lstat the staged path (it must still be that same inode, a regular file, single-linked
+    and non-empty), reopen it and compare the inode again, fsync, fstat and check the group
+    (while the file is still 0600: on Linux a directory without setgid gives the file the
+    process's group), fchmod 0640, fstat (mode must be 0640), fsync, os.replace onto
+    `latest.db`, fsync the directory. The ORDER fsync, group check, fchmod, mode check,
+    fsync, replace is part of the contract. The file is never readable by the group before
+    its content is complete and synced, and never at all if its group is wrong.
+  * Every refusal after staging removes the staged file and its sidecars and leaves
+    `latest.db` untouched. Removal is a plain unlink that swallows OSError: a FIFO or symlink
+    left at the staged path is unlinked (never opened or followed); a directory left there
+    makes unlink raise, which is swallowed, and the directory stays (no recursive removal).
   * `sweep_stale_staged` removes only old, own, REGULAR files named
     `.latest.db.*.publish-tmp`; a symlink with such a name is never followed or removed.
 """
@@ -45,8 +51,8 @@ REASONS = frozenset({
     "disabled", "config_unreadable", "config_invalid", "dir_missing", "dir_symlink",
     "dir_not_directory", "dir_wrong_owner", "group_unknown", "dir_wrong_group",
     "dir_wrong_mode", "dest_not_regular", "dest_wrong_owner", "writer_failed",
-    "sidecar_present", "staged_wrong_group", "staged_wrong_mode", "fsync_failed",
-    "replace_failed", "published", "checked",
+    "sidecar_present", "staged_not_regular", "staged_replaced", "staged_empty",
+    "staged_wrong_group", "staged_wrong_mode", "fsync_failed", "replace_failed", "published", "checked",
 })
 
 DEST_NAME = "latest.db"
@@ -243,7 +249,11 @@ def publish(cfg: PublishConfig, writer) -> PublishResult:
 
     try:
         fd, staged = tempfile.mkstemp(dir=d, prefix=".latest.db.", suffix=".publish-tmp")
-        os.close(fd)
+        try:
+            mk = os.fstat(fd)
+        finally:
+            os.close(fd)
+        made = (mk.st_dev, mk.st_ino)
     except OSError as exc:
         return _refuse("writer_failed",
                        f"could not create the staged file in {d}: {_type_name(exc)}: {exc}")
@@ -260,6 +270,31 @@ def publish(cfg: PublishConfig, writer) -> PublishResult:
                             f"writer left {[os.path.basename(p) for p in present]} beside the "
                             "staged file, expected a single self-contained file")
 
+    # The path must still be the very file mkstemp made: lstat (never following) BEFORE any
+    # open, so a FIFO left there cannot block the open and a symlink is never followed.
+    try:
+        lst = os.lstat(staged)
+    except FileNotFoundError:
+        return _fail_staged(staged, "staged_not_regular",
+                            "the staged file is gone after the writer, expected a regular file")
+    except OSError as exc:
+        return _fail_staged(staged, "staged_not_regular",
+                            f"cannot stat the staged file: {_type_name(exc)}: {exc}")
+    if not stat.S_ISREG(lst.st_mode):
+        return _fail_staged(staged, "staged_not_regular",
+                            f"the staged path is not a regular file (mode {oct(lst.st_mode)}), "
+                            "expected the regular file created for it")
+    if (lst.st_dev, lst.st_ino) != made:
+        return _fail_staged(staged, "staged_replaced",
+                            "the staged path is not the file created for it (the writer "
+                            "replaced it), expected the original inode")
+    if lst.st_nlink != 1:
+        return _fail_staged(staged, "staged_replaced",
+                            f"the staged file has {lst.st_nlink} links, expected exactly 1")
+    if lst.st_size == 0:
+        return _fail_staged(staged, "staged_empty",
+                            "the writer left the staged file empty, expected a snapshot")
+
     try:
         # O_NOFOLLOW exists wherever this module can import (grp is POSIX-only).
         fd = os.open(staged, os.O_RDWR | os.O_NOFOLLOW)
@@ -268,10 +303,35 @@ def publish(cfg: PublishConfig, writer) -> PublishResult:
                             f"cannot reopen the staged file: {_type_name(exc)}: {exc}")
     try:
         try:
+            opened = os.fstat(fd)
+        except OSError as exc:
+            return _fail_staged(staged, "fsync_failed",
+                                f"cannot stat the reopened staged file: "
+                                f"{_type_name(exc)}: {exc}")
+        if (opened.st_dev, opened.st_ino) != made:  # closes the lstat -> open race
+            return _fail_staged(staged, "staged_replaced",
+                                "the staged path changed between the check and the reopen, "
+                                "expected the original inode")
+        try:
             os.fsync(fd)
         except OSError as exc:
             return _fail_staged(staged, "fsync_failed",
                                 f"first fsync failed: {_type_name(exc)}: {exc}")
+        # the group is checked while the file is still 0600: a wrong group never sees 0640
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            return _fail_staged(staged, "staged_wrong_group",
+                                f"fstat of the staged file failed: {_type_name(exc)}: {exc}")
+        try:
+            want_gid = grp.getgrnam(cfg.reader_group).gr_gid
+        except (KeyError, TypeError, ValueError):
+            want_gid = None  # the group vanished since the check: refuse below
+        if st.st_gid != want_gid:
+            return _fail_staged(staged, "staged_wrong_group",
+                                f"staged file has group {_group_label(st.st_gid)}, expected "
+                                f"group {cfg.reader_group} (a directory without setgid gives "
+                                "the file the process's group)")
         try:
             os.fchmod(fd, STAGED_MODE)
             st = os.fstat(fd)
@@ -284,15 +344,6 @@ def publish(cfg: PublishConfig, writer) -> PublishResult:
             return _fail_staged(staged, "staged_wrong_mode",
                                 f"staged file has mode {oct(got_mode)}, "
                                 f"expected {oct(STAGED_MODE)}")
-        try:
-            want_gid = grp.getgrnam(cfg.reader_group).gr_gid
-        except (KeyError, TypeError, ValueError):
-            want_gid = None  # the group vanished since the check: refuse below
-        if st.st_gid != want_gid:
-            return _fail_staged(staged, "staged_wrong_group",
-                                f"staged file has group {_group_label(st.st_gid)}, expected "
-                                f"group {cfg.reader_group} (a directory without setgid gives "
-                                "the file the process's group)")
         try:
             os.fsync(fd)
         except OSError as exc:
@@ -329,6 +380,9 @@ def sweep_stale_staged(dir_path: str, older_than_s: float = 3600) -> list[str]:
     """Remove old staged files left by a crashed publish; return the names removed."""
     removed: list[str] = []
     try:
+        dst = os.lstat(dir_path)  # never list through a symlinked directory
+        if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+            return removed
         names = os.listdir(dir_path)
         euid = os.geteuid()
         now = time.time()
