@@ -598,7 +598,7 @@ def test_n5_flag_rules_per_row(store, tmp_path):
             kw = None
         want[r["id"]] = (int(summ is not None and bool(summ.strip())),
                          int(isinstance(kw, list) and len(kw) > 0),
-                         int(bool(r["evidence_id"])), int(r["embedding"] is not None))
+                         int(r["evidence_id"] is not None), int(r["embedding"] is not None))
     got = sorted((r["has_recall_summary"], r["has_recall_keywords"], r["has_evidence"],
                   r["has_embedding"]) for r in _rows(out, "nodes"))
     assert got == sorted(want.values())
@@ -1174,7 +1174,13 @@ def _strs(node):
 def _status_literals(source):
     """{literal: [line, ...]}: every nodes.status value a reader compares against, found in
     (a) SQL string literals (docstrings excluded), (b) `x["status"] ==/!=/in/not in <literals>`,
-    (c) the resolved-status tuple of every `_resolution_rate(type, (...))` call."""
+    (c) the resolved-status tuple of every `_resolution_rate(type, (...))` call.
+
+    It does NOT see every way a reader can test a status: a parameter-bound `status = ?`, a
+    placeholder `IN`, a local alias (`st = r["status"]`), `.get("status")`, attribute access,
+    a reversed comparison, SQL built by concatenation or an f-string, or an alias other than
+    `n.`. Today's readers use none of these; the scan is a drift check on the idioms they do
+    use, not a proof that no reader tests another status."""
     tree = ast.parse(source)
     skip = _docstring_ids(tree)
     found: dict = {}
@@ -1692,3 +1698,256 @@ def test_r4_a_non_ascii_digit_is_not_a_date(store, tmp_path):
     assert all(d is None or d.isascii() for d in days)
     assert all(s is None or s.isascii() for s in stamps)
     assert any(d is None for d in days) and any(s is None for s in stamps)
+
+
+# =======================================================================================================================================
+# Round 5: the round-1 review's folds.
+#
+#   root_op is bounded in code (not by the store's CHECK, which a connection can switch off)
+#   the two date columns hold a real date / minute inside the window the page shows, else NULL
+#   has_evidence follows the readers' rule (`evidence_id IS NOT NULL`)
+#   a failing COMMIT rolls back and leaves the owner's connection out of a transaction
+#   two docstring claims are narrowed, and the slice-3 hand-off is written down
+# =======================================================================================================================================
+
+_CORE_SRC = Path(core.__file__).resolve()
+_ROOT_OP_CHECK = re.compile(
+    r"root_op\s+TEXT\s+NOT\s+NULL\s+CHECK\s*\(\s*root_op\s+IN\s*\(([^)]*)\)\s*\)")
+
+
+def _check_lists(source):
+    """The `IN (...)` value set of every `root_op ... CHECK (root_op IN (...))` in `source`."""
+    return [set(re.findall(r"'([^']*)'", m.group(1))) for m in _ROOT_OP_CHECK.finditer(source)]
+
+
+def _plant_root_ops(c):
+    """Markers whose root_op the store's CHECK would refuse, inserted with the CHECK switched
+    off on this connection (what a writer with store access can do)."""
+    c.execute("PRAGMA ignore_check_constraints=1")
+    try:
+        for k, val in enumerate((CANARY, sqlite3.Binary(CANARY.encode()), 5, "")):
+            _insert(c, "cascade_markers", node_id=f"n{20 + k:03d}", cascade_event=f"ev_r5_{k}",
+                    root_node="x", root_op=val, status="pending", created_at=_z(NOW))
+        c.commit()
+    finally:
+        c.execute("PRAGMA ignore_check_constraints=0")
+
+
+def test_r5_a_root_op_the_store_check_would_refuse_never_reaches_the_file(store, tmp_path):
+    db, c = store
+    _plant_root_ops(c)
+    planted = c.execute("SELECT COUNT(*) FROM cascade_markers WHERE cascade_event LIKE "
+                        "'ev_r5_%'").fetchone()[0]
+    assert planted == 4  # the bypass worked: the store holds all four off-list values
+    out = _build(c, tmp_path)
+    _assert_no_canary(out)
+    ops = [r["root_op"] for r in _rows(out, "cascade_markers")]
+    assert ops.count(nr.UNRECOGNIZED) == 4
+    assert set(ops) <= {"retract", "supersede", nr.UNRECOGNIZED}
+    assert {"retract", "supersede"} <= set(ops)  # the listed values keep their own
+
+
+def test_r5_root_ops_equal_the_value_set_of_both_create_statements():
+    """The tuple is local (the store's definition is SQL text), so it is pinned to BOTH
+    CREATE TABLE statements that carry the CHECK."""
+    lists = _check_lists(_CORE_SRC.read_text())
+    assert len(lists) == 2, lists  # the migration's table and the fresh-install table
+    for found in lists:
+        assert found == set(nr.ROOT_OPS), (found, nr.ROOT_OPS)
+    assert len(set(nr.ROOT_OPS)) == len(nr.ROOT_OPS)
+
+
+def test_r5_the_root_op_drift_check_can_fail():
+    assert _check_lists("root_op TEXT NOT NULL CHECK (root_op IN ('retract', 'supersede'))") == [
+        {"retract", "supersede"}]
+    assert _check_lists("root_op TEXT NOT NULL CHECK (root_op IN ('retract', 'zz_new'))") == [
+        {"retract", "zz_new"}]
+    assert _check_lists("root_op TEXT") == []
+
+
+def test_r5_the_docstring_no_longer_says_root_op_is_copied_raw():
+    doc = " ".join((nr.__doc__ or "").split())
+    assert "copied as stored" not in doc
+    assert "`cascade_markers.root_op`" in doc and "ROOT_OPS" in doc
+
+
+# --- the dates ------------------------------------------------------------------------------
+
+_CUT_DAY = (NOW - timedelta(days=7)).date().isoformat()  # 2026-12-02: the day the cutoff is in
+_TODAY = NOW.date().isoformat()
+
+
+@pytest.mark.parametrize("value, kept", [
+    ("2999-99-99", False),            # matches the digit pattern, is no date
+    ("9999-12-31", False),            # a date, in the far future
+    ("2026-12-01", False),            # the day before the day the cutoff falls in
+    ("2026-02-30", False),            # not a calendar day
+    ("2026-13-01", False),
+    ("2026-12-10", False),            # tomorrow
+    ("2026-12-05\n", False),          # the old `$` accepted a trailing newline
+    ("٢٠٢٦-12-05", False),  # non-ASCII digits
+    ("", False), (None, False), (20261205, False), (b"2026-12-05", False),
+    (_CUT_DAY, True),                 # inclusive of the day the cutoff falls in
+    ("2026-12-05", True),
+    (_TODAY, True),                   # inclusive of today
+])
+def test_r5_an_edit_day_is_kept_only_when_it_is_a_date_inside_the_window(value, kept):
+    assert nr._window_day(value, NOW) == (value if kept else None)
+
+
+@pytest.mark.parametrize("value, kept", [
+    ("2999-01-01T00:00", False), ("9999-12-31T23:59", False),
+    ("2026-12-09T12:06", False),      # beyond the tolerance
+    ("2026-13-01T00:00", False), ("2026-12-09T25:00", False), ("2026-12-09T12:60", False),
+    ("2026-02-30T10:00", False), ("2026-12-09T10:00\n", False),
+    ("٢٠٢٦-12-09T10:00", False), ("", False), (None, False), (5, False),
+    ("2026-12-09T11:59", True), ("2026-12-09 11:59", True), ("2026-12-09T12:00", True),
+    ("2026-12-09T12:05", True),       # the tolerance's edge is kept
+    ("2020-01-01T00:00", True),       # a past checkpoint is never out of range
+])
+def test_r5_a_checkpoint_minute_is_kept_only_when_it_is_a_minute_not_in_the_future(value, kept):
+    assert nr._checkpoint_minute(value, NOW) == (value if kept else None)
+
+
+def test_r5_the_checkpoint_tolerance_is_small_and_named():
+    assert timedelta(0) < nr.CHECKPOINT_SKEW <= timedelta(minutes=10)
+
+
+def _plant_bad_dates(c):
+    for k, ts in enumerate(("2999-99-99T00:00:00+00:00", "9999-12-31T00:00:00+00:00",
+                            "2026-12-10T00:00:00+00:00", "2026-13-40T00:00:00+00:00")):
+        _insert(c, "edit_history", timestamp=ts, turn=800 + k, action="created",
+                node_id="n001", node_type="x", details="{}")
+    for k, ts in enumerate(("2999-01-01T00:00:00Z", "9999-12-31T23:59:00Z",
+                            "2026-12-09T12:06:00Z")):
+        _insert(c, "diagnostic_history", timestamp=ts, turn=850 + k, checkpoint_mode="nap",
+                metrics=json.dumps({"health_score": 1, "structure": {"total_current": 1}}))
+    c.commit()
+
+
+def test_r5_planted_far_and_future_dates_are_null_in_the_file(store, tmp_path):
+    db, c = store
+    _plant_bad_dates(c)
+    out = _build(c, tmp_path)
+    days = [r["day"] for r in _rows(out, "edit_counts") if r["day"]]
+    stamps = [r["timestamp"] for r in _rows(out, "health_trend") if r["timestamp"]]
+    assert days and stamps
+    assert all(_CUT_DAY <= d <= _TODAY for d in days), days
+    for bad in ("2999", "9999", "2026-12-10", "2026-13"):
+        assert not any(bad in d for d in days), (bad, days)
+    # the three planted checkpoints are in the last 20 (highest ids) and are all NULL
+    last = _rows(out, "health_trend")[-3:]
+    assert [r["timestamp"] for r in last] == [None, None, None]
+    # NULL-ing the day loses no edit: the totals still equal the reader's query
+    cut = (NOW - timedelta(days=7)).isoformat()
+    assert sum(r["count"] for r in _rows(out, "edit_counts")) == c.execute(
+        "SELECT COUNT(*) FROM edit_history WHERE timestamp > ?", (cut,)).fetchone()[0]
+
+
+def test_r5_the_dates_of_the_ordinary_fixture_are_unchanged(store, tmp_path, frozen_readers):
+    """The window bound drops nothing the page shows: the file still equals viz.data.health."""
+    db, c = store
+    out = _build(c, tmp_path)
+    ref = viz_health.get_health_data(db)
+    want = sorted((day, act, n) for day, acts in ref["edit_by_day"].items()
+                  for act, n in acts.items())
+    assert sorted((r["day"], r["action"], r["count"]) for r in _rows(out, "edit_counts")) == want
+    assert [r["timestamp"] for r in _rows(out, "health_trend")] == [
+        t["timestamp"] for t in ref["health_trend"]]
+
+
+# --- has_evidence / has_embedding follow the readers ----------------------------------------
+
+
+def _file_without_evidence_count(path):
+    return sum(1 for r in _rows(path, "nodes")
+               if r["is_current"] == 1 and r["type"] in ("observation_factual",
+                                                         "observation_predictive")
+               and not r["has_evidence"])
+
+
+def test_r5_has_evidence_agrees_with_the_readers_including_an_empty_string(store, tmp_path):
+    db, c = store
+    _insert(c, "nodes", id="r5_ev_empty", type="observation_factual", created_at=_z(NOW),
+            confidence=0.8, is_current=1, status="active", quote_type="hard_data",
+            evidence_id="", metadata=None)
+    _insert(c, "nodes", id="r5_ev_null", type="observation_predictive", created_at=_z(NOW),
+            confidence=0.8, is_current=1, status="active", evidence_id=None, metadata=None)
+    c.commit()
+    assert c.execute("SELECT COUNT(*) FROM nodes WHERE evidence_id = ''").fetchone()[0] >= 2
+    out = _build(c, tmp_path)
+    # the readers: m_observations_without_evidence_id and metrics.uncited are `IS NULL`
+    n_reader = hm.m_observations_without_evidence_id(c)
+    assert _file_without_evidence_count(out) == n_reader > 0
+    # and on every node: the flag is 1 exactly when evidence_id IS NOT NULL
+    n_present = c.execute("SELECT COUNT(*) FROM nodes WHERE evidence_id IS NOT NULL"
+                          ).fetchone()[0]
+    assert sum(r["has_evidence"] for r in _rows(out, "nodes")) == n_present
+
+
+def test_r5_has_embedding_agrees_with_the_readers_including_an_empty_blob(store, tmp_path,
+                                                                        frozen_readers):
+    """The flag was already `IS NOT NULL`; this pins it to the measurement, empty blob too."""
+    db, c = store
+    c.execute("UPDATE nodes SET embedding = zeroblob(0) WHERE id IN "
+              "(SELECT id FROM nodes WHERE embedding IS NULL AND is_current = 1 "
+              "AND type = 'lesson' LIMIT 1)")
+    c.commit()
+    assert c.execute("SELECT COUNT(*) FROM nodes WHERE length(embedding) = 0"
+                     ).fetchone()[0] == 1
+    out = _build(c, tmp_path)
+    _s, _k, e = _claim_bearing_flag_zero_counts(out)
+    assert e == hm.m_claim_bearing_null_embedding(c) > 0
+    n_present = c.execute("SELECT COUNT(*) FROM nodes WHERE embedding IS NOT NULL"
+                          ).fetchone()[0]
+    assert sum(r["has_embedding"] for r in _rows(out, "nodes")) == n_present
+
+
+# --- COMMIT is inside the rollback guard ----------------------------------------------------
+
+
+class _CommitFails(sqlite3.Connection):
+    def execute(self, sql, *a, **k):
+        if sql.strip().upper() == "COMMIT":
+            raise sqlite3.OperationalError("disk I/O error (planted)")
+        return super().execute(sql, *a, **k)
+
+
+def test_r5_a_failing_commit_rolls_back_and_the_error_propagates(store, tmp_path):
+    db, _c = store
+    c = sqlite3.connect(db, factory=_CommitFails)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="planted"):
+            _build(c, tmp_path)
+        assert not c.in_transaction
+        # and the authorizer is gone: a column outside the allow-list reads again
+        assert c.execute("SELECT claim FROM nodes LIMIT 1").fetchone() is not None
+        assert not os.path.exists(str(Path(tmp_path) / "out.db"))
+    finally:
+        c.close()
+
+
+# --- two narrowed claims and the slice-3 hand-off, in the docstrings ------------------------
+
+
+def test_r5_the_status_drift_claim_names_what_it_catches_and_what_it_does_not():
+    doc = " ".join((nr.__doc__ or "").split())
+    for form in ("quoted status literals in SQL strings", 'direct comparisons of `x["status"]`',
+                 "`_resolution_rate` tuples"):
+        assert form in doc, form
+    assert "does not catch every way a reader can test a status" in doc
+    scan = " ".join((_status_literals.__doc__ or "").split())
+    assert "does NOT see" in scan and "parameter" in scan and ".get(" in scan
+
+
+def test_r5_the_node_linkage_claim_is_narrowed_to_the_id():
+    doc = " ".join((nr.__doc__ or "").split())
+    assert "one node cannot be followed across builds" not in doc
+    assert "cannot link one node across builds" in doc
+    assert "content" in doc and "distinctive confidence" in doc
+
+
+def test_r5_the_docstring_hands_slice_3_the_connection_rules():
+    doc = " ".join((nr.__doc__ or "").split())
+    assert "exclusively" in doc and "dedicated read connection" in doc
+    assert "drops any authorizer" in doc

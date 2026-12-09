@@ -25,14 +25,21 @@ What the file does and does not say:
     the nodes whose source is the human, and the calibration table carries that bucket.
   * No node, edge or marker timestamp leaves the store. Two dates do, because the health page
     displays exactly those: `health_trend.timestamp` keeps the checkpoint time to the minute
-    (first sixteen characters, kept only when they are a minute-resolution stamp) and
+    (first sixteen characters, kept only when they are a real minute-resolution stamp that is
+    not later than the build's `now` plus a few minutes of clock tolerance) and
     `edit_counts.day` keeps the day (first ten characters of an edit's timestamp, kept only
-    when they are a date), both as `viz.data.health` groups them. `snapshot_meta.built_at` is
-    the build's own time, not a record's. Marker ages feed only the age histogram.
+    when it is a real calendar day inside the 7-day window the edit query selects, from the
+    day the cutoff falls in to today), both as `viz.data.health` groups them; a value that is
+    not such a date is NULL. `snapshot_meta.built_at` is the build's own time, not a record's.
+    Marker ages feed only the age histogram.
   * `sid` is a per-build surrogate: the integers 1..N assigned by a random permutation, used
-    in `nodes`, `edges` and `cascade_markers` and discarded after the build, so one node
-    cannot be followed across builds and the id sequence does not date anything. Rows of
-    each table are written in sid order, not store order, for the same reason.
+    in `nodes`, `edges` and `cascade_markers` and discarded after the build, so the id alone
+    cannot link one node across builds and the id sequence does not date anything. Rows of
+    each table are written in sid order, not store order, for the same reason. It does not
+    hide content: a node's type, flags and a distinctive confidence (a derivation carries an
+    arbitrary float) can still match one node across two builds, and its status changes can
+    be watched that way. `confidence` is written unrounded (whether to round it is a decision
+    for the security seat, not made here).
   * The health-v2 panel's history (the health-snapshot JSON files in the seat's home) is
     outside the store and outside this file.
 
@@ -45,16 +52,21 @@ documented enum (a node type, `engram_confidence.VALID_QUOTE_TYPES`, `.REASONING
 counted under the key `unrecognized`, never under its raw string. calibration.py turns any
 string in `metadata` into a bucket key, which would make `metadata` a text channel into the
 file. The same rule bounds the raw `type` and `quote_type` columns copied into `nodes` and
-`edges.relation` (against `engram_core.VALID_RELATIONS`). `cascade_markers.root_op` is copied
-as stored because the store itself bounds it (a CHECK in the table definition; a test pins
-that). `nodes.status` and `edit_counts.action` have neither a store CHECK nor one constant,
+`edges.relation` (against `engram_core.VALID_RELATIONS`). `cascade_markers.root_op` is checked
+against `ROOT_OPS`, the two values of the store's CHECK, in code, because a connection can
+switch that CHECK off; a test parses both CREATE TABLE statements and pins the tuple to them.
+`nodes.status` and `edit_counts.action` have neither a store CHECK nor one constant,
 so each is bounded by what the code itself fixes, and anything else is written as `other`:
   * `nodes.status` is kept when it is in `STATUS_KEYS` (or NULL): exactly the status values
     the readers (health measurements, metrics and engine, and the viz health, calibration and
     health_v2 data modules) compare against. Folding every unlisted value into one key leaves
     every `=`, `IN` and `NOT IN` those readers compute unchanged, as long as `other` is not
     itself a value any reader tests; a test asserts that. A drift test scans those reader
-    files for status literals and fails when one is not in `STATUS_KEYS`.
+    files and fails when it finds a status literal that is not in `STATUS_KEYS`. It detects
+    quoted status literals in SQL strings, direct comparisons of `x["status"]`, and the
+    `_resolution_rate` tuples. It does not catch every way a reader can test a status (a
+    parameter-bound `status = ?`, `.get("status")`, a local alias, SQL built by
+    concatenation, and others pass unseen), and it scans only the reader files named above.
   * `edit_counts.action` is kept when it is in `EDIT_ACTIONS`: exactly the string literals the
     code writes into `edit_history` (every `_log_edit` call site, plus the direct INSERTs that
     name a literal action). A drift test scans the package by AST and fails when a call site's
@@ -65,7 +77,7 @@ channel unless it is bounded too: `nodes.is_current` is written as 1 or 0 when t
 exactly that integer and NULL otherwise, `nodes.confidence` is written only when it is a
 number (else NULL), and the calibration reads only numeric confidences (a text one is skipped
 as a NULL is). A test checks `typeof()` of every column of the built file against its
-declared type. The two date columns accept ASCII digits only.
+declared type. The two date columns accept ASCII digits only, and only a real date in range.
 `drift_by_type` is not computed: a reader derives it from `corpus` and `this_turn`.
 
 One reference time: `now` is taken ONCE at the start (or passed in) and every cutoff derives
@@ -74,8 +86,15 @@ readers compare them (the edit-history cutoff is the readers' `isoformat()` stri
 
 One read transaction (BEGIN ... COMMIT) covers the whole extraction, so every table describes
 the same store state. A connection already inside a transaction is refused: that state is not
-ours to commit. The output file is written afterwards, with journal_mode=DELETE and closed
-before returning, so no -wal / -shm / -journal sits beside it.
+ours to commit. A failure anywhere between BEGIN and COMMIT, the COMMIT included, rolls back.
+The output file is written afterwards, with journal_mode=DELETE and closed before returning,
+so no -wal / -shm / -journal sits beside it.
+
+For the caller (slice 3, the trigger): the build installs an authorizer and opens a transaction
+on the connection it is given. While it runs, any other statement on that connection is denied
+or joins the read transaction, so the caller must hold that connection exclusively for the
+whole build (its lock held), or pass a dedicated read connection. When the build ends it calls
+`set_authorizer(None)`, which drops any authorizer the caller had set on that connection.
 """
 
 from __future__ import annotations
@@ -164,9 +183,20 @@ _ALLOWED_FUNCTIONS = frozenset({"avg", "count", "substr", "typeof"})
 _CONFIDENCE_BEARING_TYPES = ("observation_factual", "derivation", "conjecture", "lesson",
                              "axiom", "definition")
 
+# The two values the store's own CHECK allows for cascade_markers.root_op. The definition is SQL
+# text in engram_core (two CREATE TABLE statements), so this is a local copy, and a test parses
+# both statements and asserts they carry exactly this set. A connection can switch the CHECK off
+# (PRAGMA ignore_check_constraints), so the build checks the value itself.
+ROOT_OPS = ("retract", "supersede")
+
+# A checkpoint is stamped by the owner's own clock before the build reads it, so it cannot lie in
+# the future. The tolerance only absorbs a clock stepped back a little (an NTP correction)
+# between the checkpoint and the build; it is not there to police skew.
+CHECKPOINT_SKEW = timedelta(minutes=5)
+
 _TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
-_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
-_MINUTE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}$", re.ASCII)
+_DAY_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})", re.ASCII)
+_MINUTE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})", re.ASCII)
 
 _SQL_NODES = "SELECT " + ", ".join(
     "embedding IS NOT NULL" if c == "embedding" else c for c in _NODE_OUT_COLS) + " FROM nodes"
@@ -239,6 +269,40 @@ def _percentile(sorted_vals: list, p: float) -> float:
 
 def _enum_key(value, allowed) -> str:
     return value if isinstance(value, str) and value in allowed else UNRECOGNIZED
+
+
+def _window_day(value, now: datetime):
+    """`value` when it is a real calendar day (ASCII digits) inside the 7-day window the edit
+    query selects, relative to `now`: from the day the cutoff falls in to today, both
+    inclusive. Anything else (a non-date such as 2999-99-99, a day outside the window, a
+    non-string) is None."""
+    if not isinstance(value, str):
+        return None
+    m = _DAY_RE.fullmatch(value)
+    if m is None:
+        return None
+    try:
+        day = datetime(int(m[1]), int(m[2]), int(m[3])).date()
+    except ValueError:
+        return None
+    now_utc = now.astimezone(timezone.utc)
+    first = (now_utc - timedelta(days=7)).date()
+    return value if first <= day <= now_utc.date() else None
+
+
+def _checkpoint_minute(value, now: datetime):
+    """`value` when it is a real minute-resolution stamp (ASCII digits) that is not later than
+    `now` plus CHECKPOINT_SKEW (a checkpoint cannot be in the future). Else None."""
+    if not isinstance(value, str):
+        return None
+    m = _MINUTE_RE.fullmatch(value)
+    if m is None:
+        return None
+    try:
+        stamp = datetime(*(int(g) for g in m.groups()), tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return value if stamp <= now.astimezone(timezone.utc) + CHECKPOINT_SKEW else None
 
 
 def _bounded(value, listed):
@@ -391,7 +455,7 @@ def _extract(conn, now: datetime) -> dict:
             perm[i], _enum_key(ntype, type_ok), _bounded(status, STATUS_KEYS),
             _flag(is_current), _number(confidence),
             None if qt is None else _enum_key(qt, qt_ok),
-            1 if evidence else 0, 1 if has_emb else 0,
+            0 if evidence is None else 1, 1 if has_emb else 0,  # IS NOT NULL, as the readers
             _presence_summary(summ), _presence_keywords(kw)))
     nodes.sort(key=lambda row: row[0])
 
@@ -400,7 +464,8 @@ def _extract(conn, now: datetime) -> dict:
          for s, t, rel in conn.execute(_SQL_EDGES).fetchall()),
         key=lambda e: (e[0] or 0, e[1] or 0, str(e[2])))
     markers = sorted(
-        ((sids.get(n), op) for n, op in conn.execute(_SQL_MARKERS).fetchall()),
+        ((sids.get(n), _enum_key(op, ROOT_OPS))
+         for n, op in conn.execute(_SQL_MARKERS).fetchall()),
         key=lambda m: (m[0] or 0, str(m[1])))
 
     # the engine's marker-age histogram: its buckets, its population, its age rule
@@ -439,7 +504,7 @@ def _extract(conn, now: datetime) -> dict:
     edit_counts: dict = {}
     try:
         for day, action, count in conn.execute(_SQL_EDITS, (edit_cut,)).fetchall():
-            day = day if isinstance(day, str) and _DAY_RE.match(day) else None
+            day = _window_day(day, now)
             action = _bounded(action, EDIT_ACTIONS)
             edit_counts[(day, action)] = edit_counts.get((day, action), 0) + count
     except sqlite3.OperationalError as exc:
@@ -457,7 +522,7 @@ def _extract(conn, now: datetime) -> dict:
             structure = m.get("structure", {}) if m is not None else None
             trend.append((
                 turn if isinstance(turn, int) and not isinstance(turn, bool) else None,
-                ts[:16] if isinstance(ts, str) and _MINUTE_RE.match(ts[:16]) else None,
+                _checkpoint_minute(ts[:16] if isinstance(ts, str) else None, now),
                 _number(m.get("health_score", 0)) if m is not None else None,
                 _number(structure.get("total_current", 0))
                 if isinstance(structure, dict) else None))
@@ -523,10 +588,10 @@ def write_narrow(conn, path, *, now=None) -> None:
         conn.execute("BEGIN")
         try:
             data = _extract(conn, now)
+            conn.execute("COMMIT")
         except BaseException:
-            _rollback(conn)
+            _rollback(conn)  # a failing COMMIT leaves the transaction open: end it
             raise
-        conn.execute("COMMIT")
     finally:
         conn.set_authorizer(None)
     _write_file(path, data)
