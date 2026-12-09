@@ -94,6 +94,7 @@ class Module:
     tree: object
     parents: dict
     aliases: frozenset  # names bound to the opener by `from ... import connect_regular_ro [as x]`
+    gate_cache: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -217,22 +218,63 @@ def _last_identifier(expr):
     return None
 
 
-def _is_gate_ref(expr):
-    if not isinstance(expr, (ast.Name, ast.Attribute, ast.Call)):
-        return False
-    name = _last_identifier(expr)
-    if name is None:
-        return False
-    low = name.lower()
-    return "owner" in low or "owned" in low or name in GATE_HELPERS
+def _is_helper_call(expr):
+    return isinstance(expr, ast.Call) and _last_identifier(expr) in GATE_HELPERS
 
 
-def _polarity(test):
+def _scope_root(node, module):
+    for anc in _ancestors(node, module):
+        if isinstance(anc, _FUNCS):
+            return anc
+    return module.tree
+
+
+def _scope_nodes(scope):
+    """The nodes of one scope, not descending into nested defs, classes or lambdas."""
+    stack = list(ast.iter_child_nodes(scope))
+    while stack:
+        n = stack.pop()
+        yield n
+        if not isinstance(n, _FUNCS + (ast.ClassDef, ast.Lambda)):
+            stack.extend(ast.iter_child_nodes(n))
+
+
+def _gate_locals(scope, module):
+    """Names of `scope` that are owner gates: every binding of the name in this scope is
+    `name = <gate helper>(...)`. A parameter, a loop or with target, an augmented or
+    walrus assignment, or a second assignment from anything else disqualifies the name."""
+    cached = module.gate_cache.get(scope)
+    if cached is not None:
+        return cached
+    good, bad = set(), set()
+    if isinstance(scope, _FUNCS):
+        a = scope.args
+        bad.update(x.arg for x in a.posonlyargs + a.args + a.kwonlyargs)
+        bad.update(x.arg for x in (a.vararg, a.kwarg) if x is not None)
+    for n in _scope_nodes(scope):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            par = module.parents.get(n)
+            if isinstance(par, ast.Assign) and len(par.targets) == 1 and par.targets[0] is n and _is_helper_call(par.value):
+                good.add(n.id)
+            else:
+                bad.add(n.id)
+    module.gate_cache[scope] = good - bad
+    return module.gate_cache[scope]
+
+
+def _is_gate_ref(expr, gates):
+    """A call to a gate helper, or a local of the same function that is one (see _gate_locals)."""
+    if _is_helper_call(expr):
+        return True
+    return isinstance(expr, ast.Name) and expr.id in gates
+
+
+def _polarity(test, gates):
     """True: the test is a bare gate. False: it is `not <gate>`. None: anything else."""
     if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
-        inner = _polarity(test.operand)
+        inner = _polarity(test.operand, gates)
         return None if inner is None else (not inner)
-    return True if _is_gate_ref(test) else None
+    return True if _is_gate_ref(test, gates) else None
 
 
 def _in_flag_off_branch(call, module, kind):
@@ -243,7 +285,7 @@ def _in_flag_off_branch(call, module, kind):
         if isinstance(cur, _FUNCS):
             return False
         if isinstance(cur, kind):
-            pol = _polarity(cur.test)
+            pol = _polarity(cur.test, _gate_locals(_scope_root(cur, module), module))
             if pol is not None:
                 off = cur.orelse if pol else cur.body
                 if isinstance(off, list):
@@ -281,7 +323,11 @@ def _early_return_guard(call, module):
             block = getattr(cur, fld, None)
             if isinstance(block, list) and any(child is s for s in block):
                 for earlier in block[: [i for i, s in enumerate(block) if s is child][0]]:
-                    if isinstance(earlier, ast.If) and _polarity(earlier.test) is True and _always_exits(earlier.body):
+                    if (
+                        isinstance(earlier, ast.If)
+                        and _polarity(earlier.test, _gate_locals(_scope_root(earlier, module), module)) is True
+                        and _always_exits(earlier.body)
+                    ):
                         return True
         if isinstance(cur, _FUNCS):
             return False  # the def's own body was the last block to read
@@ -386,7 +432,14 @@ def classify(site, population=None):
 
 
 def attached_pack_uri(site):
-    raise NotImplementedError
+    """The call's `uri_params` argument (keyword, or the second positional) is a string
+    constant naming `immutable=1`: the pack-database form. It does not prove the first
+    argument is a pack path, which is the reason string's claim."""
+    call = site.call
+    arg = next((k.value for k in call.keywords if k.arg == "uri_params"), None)
+    if arg is None and len(call.args) > 1:
+        arg = call.args[1]
+    return isinstance(arg, ast.Constant) and isinstance(arg.value, str) and "immutable=1" in arg.value.split("&")
 
 
 def tracked_py_files():
