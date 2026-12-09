@@ -2054,6 +2054,8 @@ class TestClaim:
             'subcommand:set-colleague:help': 'Set or change the colleague: field on an existing baton (#2764)',
             'subcommand:merge:metavar': 'merge',
             'subcommand:merge:help': 'Gate-checked squash merge for a PR baton',
+            'subcommand:ready:metavar': 'ready',
+            'subcommand:ready:help': 'Read-only owner-press readiness check (never merges)',
         }, (
             "the authored `--help` strings on the top-level `baton` "
             "parser changed -- most likely a subcommand's `help=` "
