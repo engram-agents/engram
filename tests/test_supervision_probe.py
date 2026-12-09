@@ -363,6 +363,56 @@ def _real_clk_tck() -> float:
         return 100
 
 
+class TestSupervisorUnknownWhenUnitUnresolved:
+    """#4333: `supervisor=none` must mean measured-absent only. When the daemon's unit name could
+    not be computed (no home key), the field reads `unknown:<why>` on every path; a process with
+    no supervisor by design (the MCP server today) still reads `none`."""
+
+    REASON = "home-key-not-computed"
+
+    def _unresolved(self):
+        return sp.ProcessCheck("daemon", "/some/daemon.py", None, None, self.REASON)
+
+    def test_linux_found_pid_reads_unknown_with_reason(self, monkeypatch, synthetic_proc):
+        _write_cgroup(synthetic_proc, "4242", b"irrelevant\n")
+        monkeypatch.setattr(subprocess, "run", _dispatch_by_command(pgrep_pid="4242", grep_rc=1))
+        line, _ = sp.probe_one("testseat", self._unresolved(), proc_root=str(synthetic_proc))
+        assert line.endswith(" supervisor=unknown:home-key-not-computed"), line
+
+    def test_darwin_found_pid_reads_unknown_with_reason(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(subprocess, "run", _dispatch_by_command(pgrep_pid="4242"))
+        line, _ = sp.probe_one("testseat", self._unresolved(), proc_root=str(tmp_path / "no-proc-here"))
+        assert line.endswith(" supervisor=unknown:home-key-not-computed"), line
+
+    def test_not_found_pid_reads_unknown_with_reason(self, monkeypatch, synthetic_proc):
+        monkeypatch.setattr(subprocess, "run", _dispatch_by_command(pgrep_pid=""))
+        line, is_ok = sp.probe_one("testseat", self._unresolved(), proc_root=str(synthetic_proc))
+        assert "cgroup=FAIL:not-found" in line
+        assert line.endswith(" supervisor=unknown:home-key-not-computed"), line
+        assert is_ok is False
+
+    def test_no_unit_by_design_still_reads_none(self, monkeypatch, synthetic_proc):
+        """Control: the MCP server's shape (no unit, nothing to compute) is not an unknown."""
+        _write_cgroup(synthetic_proc, "4242", b"irrelevant\n")
+        monkeypatch.setattr(subprocess, "run", _dispatch_by_command(pgrep_pid="4242", grep_rc=1))
+        check = sp.ProcessCheck("mcp-server", "/some/server.py", None, None)
+        line, _ = sp.probe_one("testseat", check, proc_root=str(synthetic_proc))
+        assert line.endswith(" supervisor=none"), line
+
+    def test_build_checks_marks_the_daemon_unresolved_only_when_the_key_fails(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(sp, "resolve_daemon_script_path", lambda home: "/d.py")
+        monkeypatch.setattr(sp, "resolve_own_server_py_path", lambda home: "/s.py")
+        monkeypatch.setattr(sp, "_home_key", lambda home: None)
+        daemon, mcp = sp.build_checks(tmp_path)
+        assert (daemon.systemd_unit, daemon.launchd_label, daemon.unit_unresolved) == (None, None, self.REASON)
+        assert mcp.unit_unresolved is None
+        monkeypatch.setattr(sp, "_home_key", lambda home: "0123abcd")
+        daemon, mcp = sp.build_checks(tmp_path)
+        assert daemon.systemd_unit == "engram-surface-daemon-0123abcd.service"
+        assert daemon.unit_unresolved is None
+        assert mcp.unit_unresolved is None
+
+
 class TestProcStatStartSeconds:
     def test_parses_field_22_correctly(self, synthetic_proc):
         _write_stat(synthetic_proc, "200", starttime_ticks=5000)

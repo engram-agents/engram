@@ -27,7 +27,12 @@ property phase 0 exists to establish.
 
 One line per (seat, process) on stdout:
 
-    <seat> <process> pid=<n> cgroup=<PASS|FAIL|FAIL:<why>|ERROR:<why>> start=<UNCHANGED|MOVED|UNKNOWN> supervisor=<unit-or-label|none>
+    <seat> <process> pid=<n> cgroup=<PASS|FAIL|FAIL:<why>|ERROR:<why>> start=<UNCHANGED|MOVED|UNKNOWN> supervisor=<unit-or-label|none|unknown|unknown:<why>>
+
+`supervisor=none` means measured absent: the unit name was known and no such unit is registered, or
+the process has no supervisor by design. `supervisor=unknown:<why>` means the unit name could not be
+computed (for the surface daemon, `home-key-not-computed`: the per-ENGRAM_HOME key helper gave no
+answer), so registration was never checked (#4333). A bare `unknown` is the ambiguous-pid line.
 
 `:<why>` follows whenever a FAIL or ERROR verdict carries a reason (a
 diagnostic tool that discards its own reason string defeats its own purpose
@@ -632,6 +637,9 @@ class ProcessCheck(NamedTuple):
     pattern: str
     systemd_unit: Optional[str]
     launchd_label: Optional[str]
+    # #4333: why a supervisor name that should exist could not be computed (None = nothing to compute,
+    # or it was computed). Set, it turns every `supervisor=none` on this line into `unknown:<why>`.
+    unit_unresolved: Optional[str] = None
 
 
 def probe_one(seat: str, check: ProcessCheck, *, proc_root: str = "/proc") -> tuple[str, bool]:
@@ -639,13 +647,14 @@ def probe_one(seat: str, check: ProcessCheck, *, proc_root: str = "/proc") -> tu
     any FAIL or ERROR anywhere in it -- callers sum this for the exit code.
     """
     resolution = resolve_pid(check.pattern)
+    absent = f"unknown:{check.unit_unresolved}" if check.unit_unresolved else "none"
 
     if resolution.status == "not-found":
         # Pinned rule: zero matches is a FAIL, not an ERROR -- the process
         # is not independently discoverable by its own launch identity.
         line = (
             f"{seat} {check.name} pid=none cgroup=FAIL:not-found "
-            f"start=UNKNOWN supervisor=none"
+            f"start=UNKNOWN supervisor={absent}"
         )
         return line, False
 
@@ -671,7 +680,7 @@ def probe_one(seat: str, check: ProcessCheck, *, proc_root: str = "/proc") -> tu
         # well-formed answer for "no such unit"; anything else non-empty
         # (registered, whatever its current activity) reports the unit name.
         if check.systemd_unit is None or unit_state.load_state in ("", "not-found"):
-            supervisor = "none"
+            supervisor = absent
         else:
             supervisor = check.systemd_unit
         start = _start_verdict(pid, unit_state, proc_root)
@@ -679,7 +688,7 @@ def probe_one(seat: str, check: ProcessCheck, *, proc_root: str = "/proc") -> tu
         launchd_state = _launchd_state(check.launchd_label) if check.launchd_label else None
         cgroup_verdict = _read_launchd_verdict(pid, check.launchd_label, launchd_state)
         registered = launchd_state is not None and launchd_state.registered
-        supervisor = check.launchd_label if registered else "none"
+        supervisor = check.launchd_label if registered else absent
         start = "UNKNOWN"  # no boot-relative timestamp on Darwin -- see module docstring
 
     # Append :<why> whenever there IS a why -- consistent across FAIL and
@@ -703,6 +712,28 @@ def probe_one(seat: str, check: ProcessCheck, *, proc_root: str = "/proc") -> tu
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
+
+
+def build_checks(engram_home) -> list[ProcessCheck]:
+    """The two checks this probe runs. The daemon's unit and label are keyed on the home; when the
+    key cannot be computed both are None and the check says why (#4333), so its line reads
+    `supervisor=unknown:home-key-not-computed`, never the measured-absent `none`."""
+    unit = daemon_systemd_unit(engram_home)
+    label = daemon_launchd_label(engram_home)
+    daemon = ProcessCheck(
+        name="daemon",
+        pattern=resolve_daemon_script_path(engram_home),
+        systemd_unit=unit,
+        launchd_label=label,
+        unit_unresolved="home-key-not-computed" if unit is None or label is None else None,
+    )
+    mcp_server = ProcessCheck(
+        name="mcp-server",
+        pattern=resolve_own_server_py_path(engram_home),
+        systemd_unit=_MCP_SERVER_SYSTEMD_UNIT,
+        launchd_label=_MCP_SERVER_LAUNCHD_LABEL,
+    )
+    return [daemon, mcp_server]
 
 
 def main(argv: list[str]) -> int:
@@ -729,23 +760,8 @@ def main(argv: list[str]) -> int:
         engram_home = Path(args.engram_home).expanduser()
     seat = seat_name(engram_home)
 
-    checks = [
-        ProcessCheck(
-            name="daemon",
-            pattern=resolve_daemon_script_path(engram_home),
-            systemd_unit=daemon_systemd_unit(engram_home),
-            launchd_label=daemon_launchd_label(engram_home),
-        ),
-        ProcessCheck(
-            name="mcp-server",
-            pattern=resolve_own_server_py_path(engram_home),
-            systemd_unit=_MCP_SERVER_SYSTEMD_UNIT,
-            launchd_label=_MCP_SERVER_LAUNCHD_LABEL,
-        ),
-    ]
-
     any_bad = False
-    for check in checks:
+    for check in build_checks(engram_home):
         line, is_ok = probe_one(seat, check, proc_root=args.proc_root)
         print(line)
         if not is_ok:
