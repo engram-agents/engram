@@ -1249,7 +1249,8 @@ def test_i8_real_ledger_direct_count_is_13_and_equals_the_ceiling():
     # connect line: 12. S-1 (tool_timing.db, row 40 moved to `other DB`) took it to 11. B-2 (#5063) moved rows 3 and 15
     # behind `engramd.commit_snapshot_reads_via_owner`: 9; row 12 stays `direct` (its pre-migration caller has no flag,
     # S-2). #5093 then moved row 6 (`engram_backup.py` `verify_roundtrip()`) behind
-    # `engramd.engram_backup_cli_reads_via_owner`: 8. (The name keeps its stable test id.)
+    # `engramd.engram_backup_cli_reads_via_owner`: 8. Row 33 (the shared hook opener, whose callers are all behind
+    # their own flags) then moved to `behind-flag` (#5099): 7. (The name keeps its stable test id.)
     # Population: the Section-2 rows whose state cell is exactly plain `direct`.
     mod = _real_checker()
     text = _real_ledger_text()
@@ -1258,8 +1259,8 @@ def test_i8_real_ledger_direct_count_is_13_and_equals_the_ceiling():
     plain_direct = [n for n, v in states if v == "direct"]
     ceiling, problem = mod.section1_ceiling(text)
     assert problem is None, problem
-    assert len(plain_direct) == 8, plain_direct
-    assert ceiling == 8
+    assert len(plain_direct) == 7, plain_direct
+    assert ceiling == 7
 
 
 def test_i9_real_row_87_is_direct_by_design_under_independent_check_and_ro():
