@@ -10,14 +10,25 @@ harmful instruction is absent.
 The contract (stated before the implementation):
 
   C1  both fairy specs, inside their "FIRST ACT" section, say to report the worktree relative to the
-      repository root and say "never an absolute path".
+      repository root, say "never an absolute path", and say the rule covers every path anywhere in
+      the report.
   C2  neither fairy spec still carries the old sentence "say what `pwd` returned".
   C3  across EVERY agent spec and skill: no sentence tells the reader to say, report, state, record,
       include, paste, give, print or quote `pwd`, `--show-toplevel` or an absolute path, unless the
       same sentence also forbids it (never / not / don't). A scan that finds fewer than the known
       population fails, so an emptied scan cannot pass.
   C4  the detector itself: it fires on a planted harmful sentence in several phrasings, including
-      one broken across lines, and stays quiet on the negated form and on the new rule's own text.
+      one broken across lines, a far-from-the-verb negation and a synonym for the location, and
+      stays quiet on the negated form and on the new rule's own text.
+  C5  no agent spec or skill carries a template placeholder that asks for an absolute path (the
+      coder's handoff template did: "<absolute path the parent should diff against>").
+
+What this does NOT see (the reviewer-fairy's probes on the first version of this test, kept so the
+limit is on the record): a verb that is not in REPORT_VERBS ("tell the parent your tree path"
+has no location word at all); a location word that is not in LOCATION ("worktree path");
+a verb more than 60 characters before the location; and any instruction that is not a sentence or an
+angle-bracket placeholder (a bullet "- Location: the pwd output"). C1 and C2 are tighter than C3
+because they check exact wording in the two fairy specs.
 """
 
 from __future__ import annotations
@@ -35,8 +46,8 @@ FAIRIES = {
     "coder": AGENTS_DIR / "claude" / "engram-coder-fairy.md",
 }
 
-REPORT_VERBS = r"(?:say|report|state|record|include|paste|give|print|echo|quote)"
-LOCATION = r"(?:`?pwd`?\b|show-toplevel|absolute path)"
+REPORT_VERBS = r"(?:say|report|state|record|include|paste|give|print|echo|quote|tell|write (?:down|out)|show|output|display|list)"
+LOCATION = r"(?:`?pwd`?\b|show-toplevel|absolute path|full path|where you (?:are|stand|stood|were standing))"
 HARMFUL = re.compile(rf"\b{REPORT_VERBS}\b[^.]{{0,60}}{LOCATION}", re.IGNORECASE)
 NEGATION = re.compile(r"\b(?:never|not|don't|do not|without)\b", re.IGNORECASE)
 
@@ -46,12 +57,32 @@ def _norm(text: str) -> str:
 
 
 def harmful_sentences(text: str) -> list[str]:
-    """Sentences that tell the reader to report a location, with no negation in the sentence."""
+    """Sentences that tell the reader to report a location.
+
+    A sentence is excused only when a negation sits between the report verb and the location, or in
+    the 25 characters before the verb ("Never report ...", "... never an absolute path"). A negation
+    elsewhere in the sentence ("Do not worry about style, and then say what `pwd` returned") excuses
+    nothing.
+    """
     out = []
     for sentence in re.split(r"(?<=[.!?])\s+", _norm(text)):
-        if HARMFUL.search(sentence) and not NEGATION.search(sentence):
+        m = HARMFUL.search(sentence)
+        if m and not NEGATION.search(sentence[max(0, m.start() - 25): m.end()]):
             out.append(sentence)
     return out
+
+
+TEMPLATE = re.compile(r"<[^<>\n`]{0,100}\b(?:absolute path|pwd)\b[^<>\n`]{0,100}>", re.IGNORECASE)
+
+
+def template_hits(text: str) -> list[str]:
+    """Angle-bracket placeholders that ask for an absolute path or pwd's output, unless the placeholder
+    itself says relative or forbids it."""
+    return [
+        m.group(0)
+        for m in TEMPLATE.finditer(text)
+        if not NEGATION.search(m.group(0)) and "relative" not in m.group(0).lower()
+    ]
 
 
 def first_act_section(text: str) -> str:
@@ -71,6 +102,8 @@ def test_c1_first_act_says_to_report_the_worktree_relative_to_the_repo_root(name
     section = _norm(first_act_section(FAIRIES[name].read_text(encoding="utf-8")))
     assert "relative to the repository root" in section, section[-600:]
     assert "never an absolute path" in section, section[-600:]
+    # the rule must not depend on section order (the reviewer-fairy's finding): it covers the whole report
+    assert "every path anywhere in your report" in section, section[-600:]
 
 
 @pytest.mark.parametrize("name", sorted(FAIRIES))
@@ -94,6 +127,24 @@ def test_c3_no_agent_spec_or_skill_tells_the_reader_to_report_a_location():
     assert not offenders, offenders
 
 
+def test_c5_no_template_placeholder_asks_for_an_absolute_path():
+    offenders = {}
+    for p in _spec_files():
+        found = template_hits(p.read_text(encoding="utf-8", errors="replace"))
+        if found:
+            offenders[str(p.relative_to(REPO))] = found
+    assert not offenders, offenders
+
+
+def test_c4b_the_template_detector_fires_on_the_old_template_and_not_on_the_new_one():
+    assert template_hits("## Worktree\n<absolute path the parent should diff against>")
+    assert template_hits("<the pwd output>")
+    assert not template_hits(
+        "## Worktree\n<the worktree, relative to the repository root, for example `.claude/worktrees/agent-<id>`; "
+        "never an absolute path: the parent resolves it>"
+    )
+
+
 def test_c4_the_detector_fires_on_planted_phrasings_and_not_on_the_negated_rule():
     must_fire = [
         "Either way, say what `pwd` returned.",
@@ -101,12 +152,17 @@ def test_c4_the_detector_fires_on_planted_phrasings_and_not_on_the_negated_rule(
         "Include the output of `git rev-parse --show-toplevel` in your handoff.",
         "Paste pwd into the first line of the report.",
         "Say what `pwd`\nreturned and report the clean case too.",  # broken across lines
+        "Give the full path of the tree you are in.",  # synonym for the location
+        "Tell the parent where you are standing (the output of pwd).",  # verb "tell", phrase "where you are"
+        "Write down what pwd printed.",
+        "Do not worry about style, and when you finish, then say what `pwd` returned.",  # negation far from the verb
     ]
     for s in must_fire:
         assert harmful_sentences(s), s
     must_stay_quiet = [
         "Report the worktree relative to the repository root; never an absolute path, never what `pwd` returned.",
         "Never report the absolute path of your worktree.",
+        "Never tell the parent the full path of the tree you are in.",
         "Run `pwd` first and keep its output to yourself.",
         "The toplevel is the `.claude/worktrees/agent-<id>/` path you were provisioned.",
     ]

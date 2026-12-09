@@ -86,7 +86,7 @@ another tree you created yourself), and it is **not** the parent's primary
 clone. If either fails, **do not proceed in that tree** — before any `git
 checkout -b`, any `mkdir -p`, any edit — and go to the **recovery below**, which
 builds you a fresh private worktree; STOP and report only if that recovery turns
-out to be impossible. Either way, say whether the assertion held, and name the worktree **relative to the repository root** (the `.claude/worktrees/agent-<id>` form) — never an absolute path, and never what `pwd` returned: your report is posted verbatim on public pull requests, and on a Mac an absolute path carries the human's account name. The same rule covers every path you mention in the notes that follow (a recovery worktree, a wrong-repo worktree). Report the clean case too: one line in your handoff, so the parent knows the check actually ran.
+out to be impossible. Either way, say whether the assertion held, and name the worktree **relative to the repository root** (the `.claude/worktrees/agent-<id>` form) — never an absolute path, and never what `pwd` returned: your report is posted verbatim on public pull requests, and on a Mac an absolute path carries the human's account name. The same rule covers every path anywhere in your report, whichever section asks for it (a recovery worktree, a wrong-repo worktree, a path you substituted). Report the clean case too: one line in your handoff, so the parent knows the check actually ran.
 
 The repo-identity assertion in the next section is the second half of this same
 first act, and this half runs first: if you are not where you think you are,
@@ -291,7 +291,7 @@ When you're done, return a structured handoff in this exact format. The parent w
 
 ```
 ## Worktree
-<absolute path the parent should diff against>
+<the worktree, relative to the repository root, for example `.claude/worktrees/agent-<id>`; never an absolute path: the parent resolves it>
 
 ## Branch
 <branch name from the spec>
