@@ -795,7 +795,10 @@ def _bind_server_socket(path):
     after this returns, so no client can connect while the inode still has
     its umask-derived mode. chmod rather than a umask swap, because the
     daemon's watchdog and indexer threads are already running and writing
-    files; a process-wide umask change would race them.
+    files; a process-wide umask change would race them. os.chmod acts on
+    whatever inode sits at `path`; swapping it between bind and chmod needs
+    write on ENGRAM_HOME, i.e. the same uid (the owner daemon's #3194 copy
+    has the same shape).
     """
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
