@@ -1,28 +1,37 @@
-"""engram-alpha#5093 (part of #2652, ledger row 6) -- `engram_backup.py verify <src_db>` reads one owner snapshot.
+"""engram-alpha#5093 (part of #2652, ledger rows 3, 5, 6) -- the `engram_backup.py` CLI and the live store.
 
-Behind `engramd.verify_roundtrip_reads_via_owner` (default OFF) the CLI verify command, when `<src_db>` is
-this home's store, asks the engramd owner for ONE snapshot into a 0700 temp dir, runs `verify_roundtrip` on
-THAT copy and removes the copy. `verify_roundtrip()` itself stays "path in, report out": no flag logic, no
-owner contact. The gate lives in the CLI (`_main`), the way U15's `_main_via_owner` does.
+Behind ONE flag, `engramd.engram_backup_cli_reads_via_owner` (default OFF), the two CLI verbs that read a
+store, `verify <src_db>` and `dump <src_db> <out_sql>`, ask the engramd owner for ONE snapshot into a 0700
+temp dir when `<src_db>` is this home's store, run on THAT copy and remove it. `verify_roundtrip()` and
+`dump_stripped()` stay "path in, result out": no flag logic, no owner contact. The gate lives in the CLI.
+The third verb, `rebuild-fts <db>`, writes in place, so no snapshot can serve it: it REFUSES this home's
+store, always, whatever the flag says (ledger row 5's rewrite is S-2, out of scope here).
 
-Contract (each cell written before the implementation; V1, V3, V9 are green on the unmodified code, V2 and
-V4-V8 are red):
+Contract. Every V cell runs once per verb ("verify" is V1-V9, "dump" is D1-D9: the same cells, the same ids
+with the verb as the parameter):
 
-  V1  flag OFF / absent / malformed config / flag unreadable: exactly today's line and exit 0, the owner
-      never contacted.
-  V2  flag ON, src_db is this home's store, owner answers: ONE snapshot into a 0700 temp dir, the report is of
-      THAT copy, the line has V1's shape, exit 0, temp dir removed, the live store never opened.
+  V1  flag OFF / absent / malformed config / another flag ON / the retired round-1 flag name ON / flag
+      unreadable: exactly today's output and exit 0, the owner never contacted.
+  V2  flag ON, src_db is this home's store, owner answers: ONE snapshot into a 0700 temp dir, the run is of
+      THAT copy, today's output shape, exit 0, temp dir removed, the live store never opened.
   V3  flag ON, src_db is any OTHER file: the direct path, the owner never contacted.
   V4  flag ON, store is this home's, owner DOWN: exit 1, ONE stderr line naming the reason and that the live
       store was not read, nothing on stdout, temp dir removed, no fallback to a direct read.
-  V5  the same when the owner REFUSES (a typed Rejected).
-  V6  the same when the answer is INDETERMINATE (connection dropped; Rejected with commit "indeterminate").
-  V7  the same when the owner answers Ok but MALFORMED (a different path, a non-dict, no file).
-  V8  flag ON, verify_roundtrip raises: the exception propagates, the temp dir is removed anyway.
-  V9  verify_roundtrip(path) called directly: unchanged (signature, report, no owner contact even flag ON).
+  V5  the same when the owner REFUSES.      V6  ... INDETERMINATE (dropped; Rejected indeterminate).
+  V7  ... answers Ok but MALFORMED (a different path, a non-dict, no file).
+  V8  the direct function raises: the exception propagates, the temp dir is removed anyway.
+  V9  the direct function called directly: unchanged (signature, result, no owner contact even flag ON).
+  D+  (dump only) on any failure `out_sql` is not created, and an existing one keeps its bytes.
+
+  R1  rebuild-fts on a COPY behaves exactly as today.
+  R2  on this home's store it is refused (exit 2, one stderr line naming "copy"); the file's bytes and the
+      FTS index are UNCHANGED (the live index is made stale first, so a rebuild WOULD change it).
+  R3  the refusal does not depend on the flag (absent, false, true), and contacts no owner.
+  R4  a symlink to the live store and a relative spelling of its path are refused (resolved paths).
+  R5  a copy that merely shares the basename `knowledge.db` in another directory is NOT refused.
 
 Two controls make "the live store is never opened" discriminate rather than merely pass:
-  (a) the owner's snapshot and the live store hold DIFFERENT numbers of nodes, so the printed `nodes=N` says
+  (a) the owner's snapshot and the live store hold DIFFERENT numbers of nodes, so what the run reports says
       which file was read;
   (b) the live file is made unreadable (chmod 000) in V2 and V4-V7; the flag-OFF run on that same setup is
       shown to FAIL on the file, so the file really was unreadable.
@@ -31,6 +40,7 @@ Two controls make "the live store is never opened" discriminate rather than mere
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -55,13 +65,20 @@ import engram_backup  # noqa: E402
 import engram_core  # noqa: E402
 
 ENGRAM_BACKUP = REPO_ROOT / "src" / "engram" / "engram_backup.py"
-FLAG_KEY = "verify_roundtrip_reads_via_owner"
-TMP_PREFIX = ".engram-vr-owner-"
+FLAG_KEY = "engram_backup_cli_reads_via_owner"
+RETIRED_FLAG_KEY = "verify_roundtrip_reads_via_owner"  # round 1's name: it must switch nothing on any more
+TMP_PREFIX = ".engram-cli-owner-"
 N_LIVE = 30   # nodes in the live store
-N_SNAP = 12   # nodes in the owner's snapshot: DIFFERENT, so a printed nodes=N says which file was read
+N_SNAP = 12   # nodes in the owner's snapshot: DIFFERENT, so what a run reports says which file was read
 assert N_LIVE != N_SNAP
 
-LINE_RE = re.compile(r"^round-trip OK: nodes=(\d+) fts_hits=(\d+) dump=\d+\.\d\dMB stmts=\d+\n$")
+VERBS = ["verify", "dump"]
+DIRECT_FN = {"verify": "verify_roundtrip", "dump": "dump_stripped"}
+LINE_RE = {
+    "verify": re.compile(r"^round-trip OK: nodes=(\d+) fts_hits=(\d+) dump=\d+\.\d\dMB stmts=\d+\n$"),
+    "dump": re.compile(r"^dump: \d+ stmts, \d+\.\d\d MB \(fts_excluded=\w+ vec_excluded=\w+\)\n$"),
+}
+NODE_INSERT = re.compile(r'^INSERT INTO "nodes" ', re.MULTILINE)
 
 needs_non_root = pytest.mark.skipif(
     hasattr(os, "geteuid") and os.geteuid() == 0, reason="chmod 000 does not stop root from reading"
@@ -140,7 +157,7 @@ def view(home):
 
 class ViewOwner(SnapshotOwner):
     """A SnapshotOwner whose snapshot is a copy of `view_db`, not of home/knowledge.db: the owner's own
-    consistent view, which differs from the live file here so that reading the live file would print a
+    consistent view, which differs from the live file here so that reading the live file would report a
     different node count (control a)."""
 
     def __init__(self, home, view_db, behavior="ok"):
@@ -162,8 +179,8 @@ class ViewOwner(SnapshotOwner):
             src.close()
 
 
-def set_flag(home: Path, value=True) -> None:
-    (home / "config.json").write_text(json.dumps({"engramd": {FLAG_KEY: value}}), encoding="utf-8")
+def set_flag(home: Path, value=True, key: str = FLAG_KEY) -> None:
+    (home / "config.json").write_text(json.dumps({"engramd": {key: value}}), encoding="utf-8")
 
 
 def run_cli(argv):
@@ -171,12 +188,6 @@ def run_cli(argv):
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = engram_backup._main(argv)
     return rc, out.getvalue(), err.getvalue()
-
-
-def fmt(rep: dict) -> str:
-    """The line the CLI prints today for a report (copied from the CLI so a changed shape is red)."""
-    return (f"round-trip OK: nodes={rep['nodes']} fts_hits={rep['fts_hits']} "
-            f"dump={rep['bytes']/1024/1024:.2f}MB stmts={rep['statements']}\n")
 
 
 @contextlib.contextmanager
@@ -196,10 +207,43 @@ def assert_no_owner_contact(owner) -> None:
     assert owner.requests == [], owner.requests
 
 
+class Verb:
+    """What differs between the two verbs, so every cell is written once."""
+
+    def __init__(self, name: str, home: Path):
+        self.name = name
+        self.out = home / "out.sql"
+
+    def argv(self, src) -> list:
+        return ["verify", str(src)] if self.name == "verify" else ["dump", str(src), str(self.out)]
+
+    def nodes(self, so: str) -> int:
+        """How many nodes the run covered: verify prints it; dump's file holds one INSERT per node."""
+        if self.name == "verify":
+            return int(LINE_RE["verify"].match(so).group(1))
+        return len(NODE_INSERT.findall(self.out.read_text(encoding="utf-8")))
+
+    def direct_line(self, path, scratch: Path) -> str:
+        """The line today's CLI prints for `path`, computed by the direct function and the CLI's own format."""
+        if self.name == "verify":
+            rep = engram_backup.verify_roundtrip(str(path))
+            return (f"round-trip OK: nodes={rep['nodes']} fts_hits={rep['fts_hits']} "
+                    f"dump={rep['bytes']/1024/1024:.2f}MB stmts={rep['statements']}\n")
+        stats = engram_backup.dump_stripped(str(path), str(scratch / "expect.sql"))
+        return (f"dump: {stats['statements']} stmts, {stats['bytes']/1024/1024:.2f} MB "
+                f"(fts_excluded={stats['fts_excluded']} vec_excluded={stats['vec_excluded']})\n")
+
+
+@pytest.fixture(params=VERBS)
+def verb(request, home):
+    return Verb(request.param, home)
+
+
 # ---- V1: flag OFF is today's behaviour -------------------------------------------------------------------
 
-@pytest.mark.parametrize("mode", ["false", "absent_config", "malformed_config", "non_boolean", "other_key_on"])
-def test_v1_flag_off_is_todays_line_and_never_contacts_the_owner(home, live, view, monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["false", "absent_config", "malformed_config", "non_boolean", "other_key_on",
+                                  "retired_name_on"])
+def test_v1_flag_off_is_todays_line_and_never_contacts_the_owner(home, live, view, monkeypatch, verb, mode):
     if mode == "false":
         set_flag(home, False)
     elif mode == "malformed_config":
@@ -207,18 +251,21 @@ def test_v1_flag_off_is_todays_line_and_never_contacts_the_owner(home, live, vie
     elif mode == "non_boolean":
         set_flag(home, "yes")
     elif mode == "other_key_on":
-        (home / "config.json").write_text(json.dumps({"engramd": {"backup_reads_via_owner": True}}), encoding="utf-8")
-    want = fmt(engram_backup.verify_roundtrip(str(live)))
+        set_flag(home, True, key="backup_reads_via_owner")
+    elif mode == "retired_name_on":
+        set_flag(home, True, key=RETIRED_FLAG_KEY)
+    want = verb.direct_line(live, home)
     spy = Spy().install(monkeypatch)
     with ViewOwner(home, view) as owner:
-        rc, so, se = run_cli(["verify", str(live)])
+        rc, so, se = run_cli(verb.argv(live))
     assert rc == 0 and se == "", (rc, so, se)
-    assert so == want and f"nodes={N_LIVE} " in so, (so, want)
+    assert so == want, (so, want)
+    assert verb.nodes(so) == N_LIVE
     assert_no_owner_contact(owner)
     assert vr_tmpdirs(spy) == []
 
 
-def test_v1_a_flag_that_cannot_be_read_is_off_with_the_resolvers_one_stderr_line(home, live, view, monkeypatch):
+def test_v1_a_flag_that_cannot_be_read_is_off_with_the_resolvers_one_stderr_line(home, live, view, monkeypatch, verb):
     set_flag(home)  # ON in the config, but the runtime bundle that reads it is broken
     import tools._owner_read as owner_read  # the module the CLI reaches the resolver through
 
@@ -226,9 +273,9 @@ def test_v1_a_flag_that_cannot_be_read_is_off_with_the_resolvers_one_stderr_line
         raise ImportError("planted: no runtime bundle")
 
     monkeypatch.setattr(owner_read, "import_runtime", broken)
-    want = fmt(engram_backup.verify_roundtrip(str(live)))
+    want = verb.direct_line(live, home)
     with ViewOwner(home, view) as owner:
-        rc, so, se = run_cli(["verify", str(live)])
+        rc, so, se = run_cli(verb.argv(live))
     assert rc == 0 and so == want, (rc, so, se)
     assert se.count("\n") == 1 and se.startswith(f"engramd.{FLAG_KEY}: engramd_owner_flags failed: "), se
     assert_no_owner_contact(owner)
@@ -236,15 +283,15 @@ def test_v1_a_flag_that_cannot_be_read_is_off_with_the_resolvers_one_stderr_line
 
 # ---- V2: flag ON, this home's store, owner answers -------------------------------------------------------
 
-def check_v2(home, live, view, monkeypatch):
+def check_v2(home, live, view, monkeypatch, verb):
     set_flag(home)
     spy = Spy().install(monkeypatch)
     with ViewOwner(home, view) as owner:
-        rc, so, se = run_cli(["verify", str(live)])
+        rc, so, se = run_cli(verb.argv(live))
     assert rc == 0 and se == "", (rc, so, se)
-    m = LINE_RE.match(so)
-    assert m, so
-    assert int(m.group(1)) == N_SNAP, f"printed nodes={m.group(1)}: the report is not of the owner's snapshot ({N_SNAP})"
+    assert LINE_RE[verb.name].match(so), so
+    got = verb.nodes(so)
+    assert got == N_SNAP, f"covered nodes={got}: the run is not of the owner's snapshot ({N_SNAP})"
     assert len(owner.snapshot_requests) == 1, owner.snapshot_requests
     dest = owner.snapshot_requests[0]
     tmp = Path(dest).parent
@@ -256,49 +303,49 @@ def check_v2(home, live, view, monkeypatch):
     assert any(str(tmp) in c for c in spy.connects), ("vacuous: the CLI never opened the snapshot", spy.connects)
 
 
-def test_v2_flag_on_verifies_the_owners_snapshot_and_never_opens_the_live_store(home, live, view, monkeypatch):
-    check_v2(home, live, view, monkeypatch)
+def test_v2_flag_on_runs_on_the_owners_snapshot_and_never_opens_the_live_store(home, live, view, monkeypatch, verb):
+    check_v2(home, live, view, monkeypatch, verb)
 
 
 @needs_non_root
-def test_v2_with_the_live_file_unreadable_the_run_still_succeeds(home, live, view, monkeypatch):
+def test_v2_with_the_live_file_unreadable_the_run_still_succeeds(home, live, view, monkeypatch, verb):
     with unreadable(live):
-        check_v2(home, live, view, monkeypatch)
+        check_v2(home, live, view, monkeypatch, verb)
 
 
 @needs_non_root
-def test_v2_control_the_same_unreadable_setup_with_the_flag_off_fails_on_the_file(home, live, view, monkeypatch):
+def test_v2_control_the_same_unreadable_setup_with_the_flag_off_fails_on_the_file(home, live, view, monkeypatch, verb):
     set_flag(home, False)
     with unreadable(live):
         with pytest.raises(sqlite3.OperationalError):
-            run_cli(["verify", str(live)])
+            run_cli(verb.argv(live))
 
 
-def test_v2_the_real_script_entry_point_does_the_same(home, live, view):
-    """The CLI as the repair script and an operator run it: `python engram_backup.py verify <db>` in a child
+def test_v2_the_real_script_entry_point_does_the_same(home, live, view, verb):
+    """The CLI as the repair script and an operator run it: `python engram_backup.py <verb> ...` in a child
     process (the script-mode import of tools._owner_read, not the in-process one)."""
     set_flag(home)
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "CLAUDE_PLUGIN_ROOT", "ENGRAM_RUNTIME_DIR")}
     with ViewOwner(home, view) as owner:
-        r = subprocess.run([sys.executable, str(ENGRAM_BACKUP), "verify", str(live)],
+        r = subprocess.run([sys.executable, str(ENGRAM_BACKUP), *verb.argv(live)],
                            capture_output=True, text=True, env=env, cwd=str(home), timeout=120)
     assert r.returncode == 0, (r.stdout, r.stderr)
-    m = LINE_RE.match(r.stdout)
-    assert m and int(m.group(1)) == N_SNAP, r.stdout
+    assert LINE_RE[verb.name].match(r.stdout), r.stdout
+    assert verb.nodes(r.stdout) == N_SNAP
     assert len(owner.snapshot_requests) == 1
     assert not Path(owner.snapshot_requests[0]).parent.exists()
 
 
 # ---- V3: any other file is read directly ---------------------------------------------------------------
 
-def test_v3_flag_on_another_file_takes_the_direct_path_and_never_contacts_the_owner(home, live, view, monkeypatch, tmp_path):
+def test_v3_flag_on_another_file_takes_the_direct_path_and_never_contacts_the_owner(home, live, view, monkeypatch, tmp_path, verb):
     set_flag(home)
     other = str(shutil.copy(live, tmp_path / "copy.db"))
-    want = fmt(engram_backup.verify_roundtrip(other))
+    want = verb.direct_line(other, home)
     spy = Spy().install(monkeypatch)
     with ViewOwner(home, view) as owner:
-        rc, so, se = run_cli(["verify", other])
-    assert rc == 0 and se == "" and so == want and f"nodes={N_LIVE} " in so, (rc, so, se)
+        rc, so, se = run_cli(verb.argv(other))
+    assert rc == 0 and se == "" and so == want and verb.nodes(so) == N_LIVE, (rc, so, se)
     assert_no_owner_contact(owner)
     assert vr_tmpdirs(spy) == []
 
@@ -319,15 +366,15 @@ FAILURES = [
 ]
 
 
-def check_failure(home, live, view, monkeypatch, behavior, reason):
+def check_failure(home, live, view, monkeypatch, verb, behavior, reason):
     set_flag(home)
     spy = Spy().install(monkeypatch)
     if behavior is None:  # owner DOWN: nothing listens on the socket
-        rc, so, se = run_cli(["verify", str(live)])
+        rc, so, se = run_cli(verb.argv(live))
         owner = None
     else:
         with ViewOwner(home, view, behavior) as owner:
-            rc, so, se = run_cli(["verify", str(live)])
+            rc, so, se = run_cli(verb.argv(live))
         assert len(owner.snapshot_requests) == 1, "the CLI never asked the owner for a snapshot"
     assert rc == 1, (rc, so, se)
     assert so == "", so
@@ -342,51 +389,169 @@ def check_failure(home, live, view, monkeypatch, behavior, reason):
 
 
 @pytest.mark.parametrize("case", FAILURES, ids=[c[0] for c in FAILURES])
-def test_v4_to_v7_an_untrustworthy_snapshot_is_exit_1_with_one_line_and_no_fallback(home, live, view, monkeypatch, case):
+def test_v4_to_v7_an_untrustworthy_snapshot_is_exit_1_with_one_line_and_no_fallback(home, live, view, monkeypatch, verb, case):
     _id, behavior, reason = case
-    check_failure(home, live, view, monkeypatch, behavior, reason)
+    check_failure(home, live, view, monkeypatch, verb, behavior, reason)
 
 
 @needs_non_root
 @pytest.mark.parametrize("case", FAILURES, ids=[c[0] for c in FAILURES])
-def test_v4_to_v7_with_the_live_file_unreadable_the_refusal_is_the_same(home, live, view, monkeypatch, case):
+def test_v4_to_v7_with_the_live_file_unreadable_the_refusal_is_the_same(home, live, view, monkeypatch, verb, case):
     """A direct fallback would die on the unreadable file with a traceback instead of this clean refusal."""
     _id, behavior, reason = case
     with unreadable(live):
-        check_failure(home, live, view, monkeypatch, behavior, reason)
+        check_failure(home, live, view, monkeypatch, verb, behavior, reason)
+
+
+@pytest.mark.parametrize("out_state", ["absent", "existing"])
+@pytest.mark.parametrize("case", FAILURES, ids=[c[0] for c in FAILURES])
+def test_d_a_failed_dump_does_not_create_or_modify_out_sql(home, live, view, monkeypatch, case, out_state):
+    """The dump verb's own obligation: out_sql is the operator's file, so a refusal leaves it as it was."""
+    dump = Verb("dump", home)
+    before = None
+    if out_state == "existing":
+        dump.out.write_bytes(b"-- the operator's previous dump\n")
+        before = dump.out.read_bytes()
+    _id, behavior, reason = case
+    check_failure(home, live, view, monkeypatch, dump, behavior, reason)
+    if out_state == "absent":
+        assert not dump.out.exists(), "a failed dump created out_sql"
+    else:
+        assert dump.out.read_bytes() == before, "a failed dump modified out_sql"
+    assert not list(home.glob(".engram-bk-*")), "a temp copy of the store was left beside the source"
 
 
 # ---- V8: the exception propagates, the temp dir goes anyway --------------------------------------------
 
-def test_v8_a_verify_roundtrip_failure_propagates_and_the_temp_dir_is_removed(home, live, view, monkeypatch):
+def test_v8_a_direct_function_failure_propagates_and_the_temp_dir_is_removed(home, live, view, monkeypatch, verb):
     set_flag(home)
     seen = []
 
-    def boom(path):
+    def boom(path, *a, **k):
         seen.append(path)
         raise AssertionError("planted divergence")
 
-    monkeypatch.setattr(engram_backup, "verify_roundtrip", boom)
+    monkeypatch.setattr(engram_backup, DIRECT_FN[verb.name], boom)
     spy = Spy().install(monkeypatch)
     with ViewOwner(home, view) as owner:
         with pytest.raises(AssertionError, match="planted divergence"):
-            run_cli(["verify", str(live)])
+            run_cli(verb.argv(live))
     assert len(owner.snapshot_requests) == 1, "the CLI never asked the owner for a snapshot"
     assert seen == [owner.snapshot_requests[0]], (seen, owner.snapshot_requests)  # the copy, never the live path
     tmps = vr_tmpdirs(spy)
     assert len(tmps) == 1 and not Path(tmps[0]).exists(), tmps
 
 
-# ---- V9: verify_roundtrip itself is untouched -----------------------------------------------------------
+# ---- V9: the direct functions are untouched ------------------------------------------------------------
 
-def test_v9_verify_roundtrip_called_directly_is_path_in_report_out_and_never_contacts_the_owner(home, live, view, monkeypatch):
+def test_v9_the_direct_function_called_directly_is_path_in_result_out_and_never_contacts_the_owner(home, live, view, monkeypatch, verb):
     import inspect
 
-    assert list(inspect.signature(engram_backup.verify_roundtrip).parameters) == ["src_db_path"]
+    fn = getattr(engram_backup, DIRECT_FN[verb.name])
+    want = ["src_db_path"] if verb.name == "verify" else ["src_db_path", "out_sql_path", "dumped_at"]
+    assert list(inspect.signature(fn).parameters) == want
     set_flag(home)  # even with the flag ON: the function has no flag logic
     spy = Spy().install(monkeypatch)
     with ViewOwner(home, view) as owner:
-        rep = engram_backup.verify_roundtrip(str(live))
-    assert rep["nodes"] == N_LIVE and set(rep) >= {"nodes", "fts_hits", "bytes", "statements"}, rep
+        res = fn(str(live)) if verb.name == "verify" else fn(str(live), str(verb.out))
+    assert (res["nodes"] == N_LIVE) if verb.name == "verify" else (res["statements"] > 0), res
     assert_no_owner_contact(owner)
     assert vr_tmpdirs(spy) == []
+
+
+# ---- R1-R5: rebuild-fts refuses this home's store ------------------------------------------------------
+
+def fts_hits(path: Path) -> int:
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        return conn.execute("SELECT count(*) FROM nodes_fts WHERE nodes_fts MATCH 'migration'").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def sha(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+@pytest.fixture
+def stale_live(live):
+    """The live store with its FTS index emptied: a rebuild would change both its bytes and its hits."""
+    conn = sqlite3.connect(str(live))
+    conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('delete-all')")
+    conn.commit()
+    conn.close()
+    assert fts_hits(live) == 0, "the fixture failed to make the index stale"
+    return live
+
+
+def checkpointed_sha(path: Path) -> str:
+    conn = sqlite3.connect(str(path))
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+    return sha(path)
+
+
+def test_r1_control_rebuild_fts_on_a_copy_behaves_as_today(home, stale_live, tmp_path):
+    copy = tmp_path / "copy.db"
+    shutil.copy(stale_live, copy)
+    rc, so, se = run_cli(["rebuild-fts", str(copy)])
+    assert (rc, so, se) == (0, "FTS rebuilt\n", ""), (rc, so, se)
+    assert fts_hits(copy) == N_LIVE, "the control did not rebuild: R2's 'unchanged' would prove nothing"
+
+
+def assert_refused(rc, so, se):
+    assert rc == 2, (rc, so, se)
+    assert so == "", so
+    assert se.endswith("\n") and se.count("\n") == 1 and "copy" in se, f"not ONE stderr line naming 'copy': {se!r}"
+
+
+def test_r2_this_homes_store_is_refused_and_left_unchanged(home, stale_live, monkeypatch):
+    before = (checkpointed_sha(stale_live), fts_hits(stale_live))
+    spy = Spy().install(monkeypatch)
+    rc, so, se = run_cli(["rebuild-fts", str(stale_live)])
+    assert_refused(rc, so, se)
+    assert live_connects(spy, stale_live) == [], spy.connects
+    assert (sha(stale_live), fts_hits(stale_live)) == before
+
+
+@pytest.mark.parametrize("flag", ["absent", False, True])
+def test_r3_the_refusal_does_not_depend_on_the_flag_and_asks_no_owner(home, stale_live, view, flag):
+    if flag != "absent":
+        set_flag(home, flag)
+    before = (checkpointed_sha(stale_live), fts_hits(stale_live))
+    with ViewOwner(home, view) as owner:
+        rc, so, se = run_cli(["rebuild-fts", str(stale_live)])
+    assert_refused(rc, so, se)
+    assert_no_owner_contact(owner)
+    assert (sha(stale_live), fts_hits(stale_live)) == before
+
+
+def test_r4_a_symlink_to_the_store_is_refused(home, stale_live, tmp_path):
+    link = tmp_path / "link.db"
+    link.symlink_to(stale_live)
+    before = (checkpointed_sha(stale_live), fts_hits(stale_live))
+    rc, so, se = run_cli(["rebuild-fts", str(link)])
+    assert_refused(rc, so, se)
+    assert (sha(stale_live), fts_hits(stale_live)) == before
+
+
+def test_r4_a_relative_spelling_of_the_store_is_refused(home, stale_live, tmp_path, monkeypatch):
+    elsewhere = tmp_path / "cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    rel = os.path.relpath(stale_live, elsewhere)
+    assert not os.path.isabs(rel) and rel != str(stale_live)
+    before = (checkpointed_sha(stale_live), fts_hits(stale_live))
+    rc, so, se = run_cli(["rebuild-fts", rel])
+    assert_refused(rc, so, se)
+    assert (sha(stale_live), fts_hits(stale_live)) == before
+
+
+def test_r5_control_a_copy_sharing_the_basename_in_another_directory_is_not_refused(home, stale_live, tmp_path):
+    sub = tmp_path / "elsewhere"
+    sub.mkdir()
+    copy = sub / "knowledge.db"
+    shutil.copy(stale_live, copy)
+    rc, so, se = run_cli(["rebuild-fts", str(copy)])
+    assert (rc, so, se) == (0, "FTS rebuilt\n", ""), (rc, so, se)
+    assert fts_hits(copy) == N_LIVE
