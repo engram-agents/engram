@@ -15,6 +15,10 @@ A text search cannot see a build started through another wrapper or a path assem
 through it, named none of the first three patterns, and sat outside the row until a hand read
 found them. The pattern list is a floor too: a new way to start a build adds its pattern here.
 
+The census looks for tests that START a build. A test that imports `src/build/engine` code and calls
+it in-process without building (an engine step or flow unit test) is not a hit here; whether such a
+test is selected for a `src/build/` change is the import-graph layer's job, not this row's.
+
 This file joins the guard set of PR-MERGE-POLICY "Owner merge" item 4, because a new test file
 elsewhere does not select it.
 
@@ -39,7 +43,7 @@ SELF = "tests/test_build_runner_census_5076.py"
 # Each pattern is one way a test can start a build (or call the build in-process).
 PATTERNS = [
     r"build-plugin\.sh",  # the build wrapper script (tools/build-plugin.sh -> src/build/build-plugin.sh)
-    r"tools\.engine\.cli",  # the engine CLI module, run as `python -m` or imported by dotted path
+    r"tools[./]engine[./]cli\b",  # the engine CLI module: `python -m tools.engine.cli`, dotted import, or tools/engine/cli.py
     r"build_plugin\(",  # the engine's in-process build function (tools.engine.build.build_plugin)
     r"build_installed_layout\(",  # tools/engramd_a6_latency.py: runs build-plugin.sh into a scratch dir
     r"from tools\.engine import [^\n]*\bcli\b",  # in-process engine CLI (cli.main / build_command)
@@ -49,6 +53,8 @@ _COMPILED = [re.compile(p) for p in PATTERNS]
 
 # Hits that are not in the src/build/ row, each with the reason read from the file's matching lines.
 # A key that is no longer a hit, no longer a file, or now in the row fails test_2 below.
+# Line numbers in the reasons are as read when each entry was written. Nothing checks them and they
+# will drift; the reason text is what a reader should re-check.
 EXCLUSIONS = {
     # The census file names every pattern, so it matches itself. Excluded explicitly, not by accident.
     SELF: "this census names the patterns in order to search for them; it starts no build",
@@ -71,7 +77,7 @@ EXCLUSIONS = {
         "test_c8_codex_target_takes_no_snapshot runs a real codex-target build through the installer "
         "(no --skip-build), but asserts only absences (no claude-config line, no install-backups, no cc dir) "
         "and not the exit code, so a src/build/ change cannot redden it; its other installer call uses "
-        "--skip-build and a fake tree"
+        "--skip-build and a fake tree. If it ever asserts on the build itself, move it into the row"
     ),
     "tests/test_launchers_relative_engram_home_3863.py": "probes the installer with --skip-build (line 344)",
     "tests/test_install_sh_4097.py": "writes a stub install-local-marketplace.sh into a sandbox (line 127); the real installer does not run",
@@ -164,6 +170,8 @@ def test_4_every_pattern_matches_a_planted_line(tmp_path):
     for pat, line in zip(_COMPILED, samples):
         assert pat.search(line), f"pattern {pat.pattern!r} misses its own sample"
     assert not any(p.search("tools/uninstall-local-marketplace.sh") for p in _COMPILED)
+    # the CLI pattern also catches the path form of the module
+    assert _COMPILED[1].search("python3 tools/engine/cli.py build")
 
 
 def test_5_dropping_one_row_entry_from_a_copy_of_the_map_is_reported():
