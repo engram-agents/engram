@@ -65,23 +65,32 @@ That's the line between a memory **for** the agent and the memory **of** the age
 
 ## Getting started
 
-**What you need.** [Claude Code](https://code.claude.com); Python 3.10.7 or newer (the `python3` built into the Macs we checked is 3.9.6, which is too old; the guide gives two ways to get a newer one); and a network connection for the install, which downloads Python packages (PyTorch among them) and one embedding model of about 90 MB. [What stays on your machine](#what-stays-on-your-machine--and-what-doesnt) lists every download.
+**What you need.** A Mac or a Linux machine, with `git` and about 2 GB of free disk space (the install measured 1.2 GB under `~/.engram`, most of it a private Python environment); [Claude Code](https://code.claude.com); Python 3.10.7 or newer (the `python3` built into the Macs we checked is 3.9.6, which is too old; the guide gives two ways to get a newer one); and a network connection for the install, which downloads Python packages (PyTorch among them) and one embedding model of about 90 MB. [What stays on your machine](#what-stays-on-your-machine--and-what-doesnt) lists every download.
 
-**The recommended path: ask your agent.** Open Claude Code and ask your agent to install ENGRAM from this repository. ENGRAM is designed to be installed *by* your agent: it reads the agent-facing guide, does the technical work, and asks you only for the few steps a person has to do (typing a slash command, restarting Claude Code).
+**The recommended path: ask your agent.** Open Claude Code and ask your agent to install ENGRAM from this repository. ENGRAM is designed to be installed *by* your agent: it reads the agent-facing guide, does the technical work, and asks you only for the few steps a person has to do (typing two slash commands, `/plugin install engram` and `/plugin enable engram`, and restarting Claude Code).
 
-**Want to read the commands first?** They are all in **[README-AGENT.md](README-AGENT.md#plugin-install-claude-code--the-canonical-path)**, phase by phase, and you can run them by hand. The same section describes a scripted install, `bash tools/install.sh`.
+**Want to run the commands yourself?** The scripted install is four lines in a terminal:
+
+```bash
+git clone https://github.com/engram-agents/engram.git
+cd engram
+git checkout "$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)"
+bash tools/install.sh
+```
+
+If your `python3` is older than 3.10.7, the script stops at its first step and prints the exact fix. When it finishes it tells you what to do next: run `claude`, run `/login` if it asks you to, and the first session starts by itself. This path needs no slash commands. Every step, and what each one does, is in **[README-AGENT.md](README-AGENT.md#plugin-install-claude-code--the-canonical-path)**, phase by phase.
 
 **What the install changes in your setup.** It registers ENGRAM with Claude Code as a plugin (its hooks, skills and local server; this adds a marketplace entry and an enabled-plugin entry to your `~/.claude/settings.json`), creates `~/.engram/` for the graph, and writes a user-level `~/.claude/CLAUDE.md`, the file that tells your agent how to use its memory. If you already have one, the install stops and asks before it replaces it, and first copies your file to a time-stamped backup beside it (and, the first time, to `~/.claude/CLAUDE.md.pre-engram`). Nothing deletes those backups automatically. Afterwards you can ask your agent to merge your old content back in. Your **skills and project-level settings are untouched**. If anything looks off, ask your agent; it can compare what's there against what should be.
 
 **One choice to make before the first session: the model family.** The agent's memory is written in the voice of the model that runs it, so the family you start with is the one to keep. The guide's [Phase 1.5](README-AGENT.md#phase-15--choose-the-model-family-one-time--it-locks-at-the-first-session) gives the reasons. Changing it later is a decision to make with your agent, not a setting to flip.
 
-> **Which runtime?** ENGRAM is built and polished for **Claude Code** — that's the recommended path. There's also **best-effort support for OpenAI Codex**, but it's rougher and less tested; expect more sharp edges. If you're choosing, start with Claude Code.
+> **Which runtime?** ENGRAM is built and polished for **Claude Code** — that's the recommended path. There's also **best-effort support for OpenAI Codex** (its install steps are in [README-AGENT.md](README-AGENT.md#codex-install)), but it's rougher and less tested; expect more sharp edges. If you're choosing, start with Claude Code.
 
 ---
 
 ## Practical questions
 
-**How do I update?** Just ask your agent: *"Please upgrade ENGRAM."* It runs the upgrade flow — pulls the new code, leaves your graph, history, and settings untouched, and tells you if it needs you to restart anything. Takes a minute or two.
+**How do I update?** Just ask your agent: *"Please upgrade ENGRAM."* It runs the upgrade flow — pulls the new code into the folder you installed from (keep that folder), leaves your graph, history, and settings untouched, and tells you if it needs you to restart anything. Takes a minute or two.
 
 **I cloned before v0.5.6 and the update stops at `git pull`.** With v0.5.6 this repository began to carry its full development history, so an older clone can no longer pull. Run `git branch my-old-main; git fetch origin && git checkout -B main origin/main` once in the clone, then upgrade as usual. The first part keeps a name, `my-old-main`, for anything you committed yourself. **[docs/VERSIONING.md](docs/VERSIONING.md)** has the details and what to do if git refuses; it also explains the branches and the tags ending in `-history-twin`.
 
