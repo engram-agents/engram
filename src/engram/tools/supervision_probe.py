@@ -227,16 +227,24 @@ def _home_key(engram_home) -> Optional[str]:
     return key
 
 
+def _label_for_key(key: Optional[str]) -> Optional[str]:
+    """The one place the launchd label is spelled (None for no key)."""
+    return None if key is None else f"com.engram.surface-daemon.{key}"
+
+
+def _unit_for_key(key: Optional[str]) -> Optional[str]:
+    """The one place the systemd unit name is spelled (None for no key)."""
+    return None if key is None else f"engram-surface-daemon-{key}.service"
+
+
 def daemon_launchd_label(engram_home) -> Optional[str]:
     """`com.engram.surface-daemon.<key>` for this home (None if the key cannot be computed)."""
-    key = _home_key(engram_home)
-    return None if key is None else f"com.engram.surface-daemon.{key}"
+    return _label_for_key(_home_key(engram_home))
 
 
 def daemon_systemd_unit(engram_home) -> Optional[str]:
     """`engram-surface-daemon-<key>.service` for this home (None if the key cannot be computed)."""
-    key = _home_key(engram_home)
-    return None if key is None else f"engram-surface-daemon-{key}.service"
+    return _unit_for_key(_home_key(engram_home))
 
 
 # Placeholder: no LaunchAgent template exists for the MCP server yet (only
@@ -724,8 +732,8 @@ def build_checks(engram_home) -> list[ProcessCheck]:
     daemon = ProcessCheck(
         name="daemon",
         pattern=resolve_daemon_script_path(engram_home),
-        systemd_unit=None if key is None else f"engram-surface-daemon-{key}.service",
-        launchd_label=None if key is None else f"com.engram.surface-daemon.{key}",
+        systemd_unit=_unit_for_key(key),
+        launchd_label=_label_for_key(key),
         unit_unresolved="home-key-not-computed" if key is None else None,
     )
     mcp_server = ProcessCheck(

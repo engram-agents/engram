@@ -410,6 +410,10 @@ class TestSupervisorUnknownWhenUnitUnresolved:
         monkeypatch.setattr(sp, "_home_key", lambda home: "0123abcd")
         daemon, mcp = sp.build_checks(tmp_path)
         assert daemon.systemd_unit == "engram-surface-daemon-0123abcd.service"
+        assert daemon.launchd_label == "com.engram.surface-daemon.0123abcd"
+        # the names build_checks looks up are the ones the same-name guards (4305 D6/L6) check
+        assert (daemon.systemd_unit, daemon.launchd_label) == (
+            sp.daemon_systemd_unit(tmp_path), sp.daemon_launchd_label(tmp_path))
         assert daemon.unit_unresolved is None
         assert mcp.unit_unresolved is None
 
