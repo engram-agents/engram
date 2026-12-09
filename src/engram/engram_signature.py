@@ -623,7 +623,8 @@ def classify_fallback(transcript_path, tool_use_id, size_at_expiry, window=CALL_
     * ``out_of_window``: it starts at or before ``size_at_expiry - window`` (window start > 0): the scan
       drops the line holding the window's first byte (r16), so the row was not read.
     * ``missed``: complete and inside the window at expiry, and still not found: read it by hand.
-    * ``absent``: no such row in the file now; ``unreadable``: the file cannot be read.
+    * ``absent``: no such row in the file now (a line still partial NOW fails to parse and reads as absent
+      too); ``unreadable``: the file cannot be read.
 
     Never used by the gate at write time."""
     try:

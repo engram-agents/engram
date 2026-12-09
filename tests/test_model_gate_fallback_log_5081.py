@@ -20,7 +20,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import threading
 import time
 from pathlib import Path
 
@@ -125,10 +124,12 @@ def log_file(home: Path, day=DAY) -> Path:
 
 
 def log_rows(home: Path, day=DAY):
-    """(header, [data rows]) of one day file."""
+    """(header, [data rows]) of one day file.  The header is found by its key, not its position (two sessions
+    creating the day file at once can put a row before it); exactly one header per file."""
     rows = [json.loads(x) for x in log_file(home, day).read_text(encoding="utf-8").splitlines()]
-    assert rows, "the day file is empty"
-    return rows[0], rows[1:]
+    heads = [r for r in rows if "header" in r]
+    assert len(heads) == 1, heads
+    return heads[0], [r for r in rows if "header" not in r]
 
 
 # ------------------------------------------------------------------ S: stats from model_of_call
@@ -141,17 +142,24 @@ def test_s1_fallback_fills_stats_with_polls_and_the_last_size_the_loop_saw(tmp_p
     assert isinstance(st["polls"], int) and st["polls"] >= 2
 
 
-def test_s2_the_size_is_the_last_poll_read_not_a_first_read(tmp_path):
-    """A row that is not the calling row lands mid-budget: the logged size is the size after it.
+def test_s2_the_size_is_the_last_poll_read_not_a_first_read(tmp_path, monkeypatch):
+    """A row that is not the calling row lands after the first poll: the logged size is the size after it.
+    Deterministic: the loop's first sleep appends the row (no timer race on a loaded runner).
     Mutation: record the size of the first read only -> smaller -> red."""
     t = write_jsonl(tmp_path / "t.jsonl", [asst("claude-opus-5-5")])
-    w = threading.Timer(0.05, append_jsonl, (t, user("later")))
-    w.start()
+    first = t.stat().st_size
+    real_sleep, calls = time.sleep, []
+
+    def sleep_then_append(s):
+        if not calls:
+            append_jsonl(t, user("later"))
+        calls.append(s)
+        real_sleep(s)
+    monkeypatch.setattr(sig.time, "sleep", sleep_then_append)
     st = {}
-    try:
-        sig.model_of_call(t, "toolu_never", 0.4, 0.01, stats=st)
-    finally:
-        w.join()
+    sig.model_of_call(t, "toolu_never", 0.1, 0.01, stats=st)
+    assert calls, "the loop never slept"
+    assert t.stat().st_size > first
     assert st["size_at_expiry"] == t.stat().st_size
 
 
@@ -350,6 +358,16 @@ def test_k6_newest_matching_row_is_the_one_classified(tmp_path):
     """Two rows with one id (r17): the scan answers with the newest, so the classifier reads that one."""
     p, s, e = _layout(tmp_path, [call_row("claude-opus-5-5", "toolu_K"), user()], call_row("claude-opus-5-5", "toolu_K"))
     assert sig.classify_fallback(p, "toolu_K", s) == "late"
+
+
+def test_k8_an_id_in_a_non_assistant_row_is_never_the_row_classified(tmp_path):
+    """The tool_result row carries the same id after the calling row.  At expiry the calling row was complete
+    and the result row not yet written: missed.  Mutation: drop the assistant check -> the result row (later,
+    starting past the size) is classified -> late -> red."""
+    p, s, e = _layout(tmp_path, [asst("claude-opus-5-5")], call_row("claude-opus-5-5", "toolu_K"),
+                      [{"type": "user", "message": {"role": "user", "content": [
+                          {"type": "tool_result", "tool_use_id": "toolu_K", "content": "done"}]}}])
+    assert sig.classify_fallback(p, "toolu_K", e) == "missed"
 
 
 def test_k7_default_window_is_the_scans_window():

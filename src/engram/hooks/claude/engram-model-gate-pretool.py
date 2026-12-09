@@ -178,7 +178,8 @@ def _unverified(code):
 _FALLBACK_LOG_HEADER = ("ENGRAM model-family gate fallback log (#5081 step b): one line per write allowed with the "
                         "fallback_newest_row notice, with the transcript size the poll loop last saw. A diagnostics "
                         "side channel, not the record of the write; nothing reads it at write time. Kept "
-                        f"{FALLBACK_LOG_KEEP_DAYS} days.")
+                        f"{FALLBACK_LOG_KEEP_DAYS} days. This line is the one with the key 'header'; when two "
+                        "sessions create the day file at once it may not be the first line.")
 _DAY_FILE_RE = re.compile(r"\Afallbacks-(\d{8})\.jsonl\Z")
 
 
@@ -187,7 +188,9 @@ def _now():
 
 
 def _log_fallback(home, payload, stats, helper):
-    """Append one line to ``<home>/logs/fallbacks-YYYYMMDD.jsonl`` (UTC day).  Never raises: any failure
+    """Append one line to ``<home>/logs/fallbacks-YYYYMMDD.jsonl`` (UTC day).  The writer that creates the
+    day file (O_EXCL) writes the header; a second session racing it can append its row between the create and
+    the header, so readers find the header by its ``header`` key, never by position.  Never raises: any failure
     (no directory, read-only, disk full) skips the line and leaves the gate's result as it is.  The write is
     synchronous, so a hung filesystem would add its latency to the hook (named residual)."""
     try:
