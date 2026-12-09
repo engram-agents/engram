@@ -224,7 +224,7 @@ def _make_store(tmp_path, *, canary=None, name="store"):
         _z(NOW - timedelta(days=40)),
     ]
     for k, ts in enumerate(edit_stamps):
-        _insert(c, "edit_history", timestamp=ts, turn=k, action=("add_node", "supersede")[k % 2],
+        _insert(c, "edit_history", timestamp=ts, turn=k, action=("created", "superseded")[k % 2],
                 node_id=ids[k], node_type=cn, details=json.dumps({"d": cn}))
 
     for k in range(25):
@@ -1127,3 +1127,403 @@ def test_r2_the_docstring_says_exactly_which_timestamps_leave():
     assert "`edit_counts.day` keeps the day" in doc
     assert "the health page displays exactly those" in doc
     assert "`snapshot_meta.built_at` is the build's own time" in doc
+
+
+# =======================================================================================================================================
+# Round 3: nodes.status and edit_history.action are bounded by what the CODE fixes, each with a
+# drift cell that is shown able to fail.
+#
+#   nodes.status   -> STATUS_KEYS = every status literal the readers test; anything else is `other`
+#   edit action    -> EDIT_ACTIONS = every literal the code writes; anything else is `other`
+# =======================================================================================================================================
+
+import ast  # noqa: E402
+
+_SRC = Path(nr.__file__).resolve().parent
+_READER_FILES = sorted((_SRC / "health").glob("*.py")) + [
+    _SRC / "viz" / "data" / "health.py", _SRC / "viz" / "data" / "calibration.py",
+    _SRC / "viz" / "data" / "health_v2.py"]
+
+# nodes.status in SQL: `status = 'x'`, `status != 'x'`, `status [NOT] IN ('x', ...)`; a leading
+# `n.` is the nodes alias, any other qualifier (cm. / m.) is cascade_markers' own column.
+_SQL_STATUS_CMP = re.compile(r"(?<![\w.])(?:n\.)?status\s*(?:!=|<>|=)\s*'([^']*)'", re.I)
+_SQL_STATUS_IN = re.compile(r"(?<![\w.])(?:n\.)?status\s+(?:NOT\s+)?IN\s*\(([^)]*)\)", re.I)
+
+
+def _docstring_ids(tree):
+    ids = set()
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            body = n.body
+            if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                ids.add(id(body[0].value))
+    return ids
+
+
+def _strs(node):
+    """The string constants of a Constant, or of a Tuple / List / Set of them."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return [e.value for e in node.elts
+                if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+    return []
+
+
+def _status_literals(source):
+    """{literal: [line, ...]}: every nodes.status value a reader compares against, found in
+    (a) SQL string literals (docstrings excluded), (b) `x["status"] ==/!=/in/not in <literals>`,
+    (c) the resolved-status tuple of every `_resolution_rate(type, (...))` call."""
+    tree = ast.parse(source)
+    skip = _docstring_ids(tree)
+    found: dict = {}
+
+    def add(value, line):
+        found.setdefault(value, []).append(line)
+
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in skip:
+            for m in _SQL_STATUS_CMP.finditer(n.value):
+                add(m.group(1), n.lineno)
+            for m in _SQL_STATUS_IN.finditer(n.value):
+                for lit in re.findall(r"'([^']*)'", m.group(1)):
+                    add(lit, n.lineno)
+        elif isinstance(n, ast.Compare):
+            left = n.left
+            if (isinstance(left, ast.Subscript) and isinstance(left.slice, ast.Constant)
+                    and left.slice.value == "status"):
+                for comp in n.comparators:
+                    for lit in _strs(comp):
+                        add(lit, n.lineno)
+        elif isinstance(n, ast.Call):
+            f = n.func
+            if isinstance(f, ast.Name) and f.id == "_resolution_rate" and len(n.args) >= 2:
+                for lit in _strs(n.args[1]):
+                    add(lit, n.lineno)
+    return found
+
+
+def _reader_status_literals():
+    out: dict = {}
+    for p in _READER_FILES:
+        for lit, lines in _status_literals(p.read_text()).items():
+            out.setdefault(lit, []).extend((p.name, ln) for ln in lines)
+    return out
+
+
+def test_r3_status_keys_are_exactly_the_status_values_the_readers_test():
+    found = _reader_status_literals()
+    assert found, "the scan found nothing: the scan, not the readers, is broken"
+    assert set(found) <= set(nr.STATUS_KEYS), {k: v for k, v in found.items()
+                                               if k not in nr.STATUS_KEYS}
+    assert set(nr.STATUS_KEYS) <= set(found), set(nr.STATUS_KEYS) - set(found)  # no stale key
+
+
+def test_r3_the_status_scan_can_fail_on_a_planted_reader():
+    base = _status_literals('X = "SELECT 1 FROM nodes WHERE status = \'retracted\'"')
+    assert set(base) == {"retracted"}
+    planted = _status_literals(
+        'A = "SELECT 1 FROM nodes WHERE status = \'zz_new_one\'"\n'
+        'B = "SELECT 1 FROM nodes n WHERE n.status NOT IN (\'open\', \'zz_new_two\')"\n'
+        'C = "SELECT 1 FROM cascade_markers m WHERE m.status = \'pending\'"\n'
+        'def f(rows, conn):\n'
+        '    _ = [r for r in rows if r["status"] in ("zz_new_three", "active")]\n'
+        '    return _resolution_rate("question", ("resolved", "zz_new_four"))\n')
+    assert {"zz_new_one", "zz_new_two", "zz_new_three", "zz_new_four"} <= set(planted)
+    assert "pending" not in planted  # another table's status column is not nodes.status
+    # and the real drift cell turns red when handed such a reader
+    assert not set(planted) <= set(nr.STATUS_KEYS)
+    # a docstring that merely describes a query is not a reader
+    assert not _status_literals('def f():\n    """WHERE status = \'zz_doc\'"""\n')
+
+
+def test_r3_other_is_not_a_status_any_reader_tests():
+    assert nr.OTHER == "other"
+    assert nr.OTHER not in nr.STATUS_KEYS
+    assert nr.OTHER not in _reader_status_literals()
+    # the check can fail: a reader that tests 'other' is reported
+    assert nr.OTHER in _status_literals(
+        'A = "SELECT 1 FROM nodes WHERE status NOT IN (\'open\', \'other\')"')
+
+
+def _plant_unlisted_statuses(c):
+    """Every status the readers test (spelled out here, not taken from the module), the
+    canary and another unlisted value, and NULL, on a node of each type the readers count."""
+    n = 0
+    for t in ("question", "conjecture", "prediction", "contradiction"):
+        for st in (CANARY, "zz_unlisted", None, "active", "partially_resolved", "open",
+                   "resolved", "supported", "refuted", "confirmed", "disconfirmed",
+                   "retracted"):
+            n += 1
+            c.execute("INSERT INTO nodes (id, type, created_at, is_current, status) "
+                      "VALUES (?, ?, ?, 1, ?)", (f"st_{t}_{n}", t, _z(NOW - timedelta(days=2)), st))
+    c.commit()
+
+
+# the readers' own status queries, as they run on the store; every column they use is in the
+# file's `nodes` table too, so the same text runs on both
+_READER_COUNTS = {
+    "retracted": "SELECT COUNT(*) FROM nodes WHERE status = 'retracted'",
+    "not_retracted_current": ("SELECT COUNT(*) FROM nodes WHERE is_current = 1 "
+                              "AND (status IS NULL OR status != 'retracted')"),
+    "q_not_open_active": ("SELECT COUNT(*) FROM nodes WHERE type = 'question' "
+                          "AND status NOT IN ('open', 'active')"),
+    "c_not_open_active": ("SELECT COUNT(*) FROM nodes WHERE type = 'conjecture' "
+                          "AND status NOT IN ('open', 'active')"),
+    "contradiction_open": ("SELECT COUNT(*) FROM nodes WHERE type = 'contradiction' "
+                           "AND is_current = 1 AND status IN ('active', 'partially_resolved')"),
+    "question_resolved": ("SELECT COUNT(*) FROM nodes WHERE type = 'question' "
+                          "AND status IN ('resolved', 'partially_resolved')"),
+    "conjecture_resolved": ("SELECT COUNT(*) FROM nodes WHERE type = 'conjecture' AND status "
+                            "IN ('resolved', 'supported', 'refuted')"),
+    "prediction_resolved": ("SELECT COUNT(*) FROM nodes WHERE type = 'prediction' AND status IN "
+                            "('confirmed', 'disconfirmed', 'resolved', 'partially_resolved')"),
+    "contradiction_resolved": ("SELECT COUNT(*) FROM nodes WHERE type = 'contradiction' "
+                               "AND status IN ('resolved', 'partially_resolved')"),
+}
+
+
+def test_r3_every_reader_count_by_status_agrees_between_store_and_file(canary_store, tmp_path):
+    db, c = canary_store
+    _plant_unlisted_statuses(c)
+    assert c.execute("SELECT COUNT(*) FROM nodes WHERE status = ?", (CANARY,)).fetchone()[0] >= 4
+    out = _build(c, tmp_path)
+    _assert_no_canary(out)
+    f = sqlite3.connect(f"file:{out}?mode=ro", uri=True)
+    try:
+        for name, sql in _READER_COUNTS.items():
+            assert f.execute(sql).fetchone()[0] == c.execute(sql).fetchone()[0], name
+        # the planted rows are really counted by some of them (the agreement is not 0 == 0)
+        assert c.execute(_READER_COUNTS["q_not_open_active"]).fetchone()[0] >= 2
+        # per-status: listed values keep their own count, NULL stays NULL, the rest is `other`
+        store_by = {}
+        for (st,) in c.execute("SELECT status FROM nodes"):
+            key = st if (st is None or st in nr.STATUS_KEYS) else nr.OTHER
+            store_by[key] = store_by.get(key, 0) + 1
+        file_by = {}
+        for (st,) in f.execute("SELECT status FROM nodes"):
+            file_by[st] = file_by.get(st, 0) + 1
+        assert file_by == store_by
+        for lit in ("active", "partially_resolved", "open", "resolved", "supported", "refuted",
+                    "confirmed", "disconfirmed", "retracted"):  # spelled out, not the module's
+            assert file_by.get(lit, 0) == c.execute(
+                "SELECT COUNT(*) FROM nodes WHERE status = ?", (lit,)).fetchone()[0] > 0, lit
+        assert file_by.get(nr.OTHER, 0) >= 8
+        assert "zz_unlisted" not in file_by and CANARY not in file_by
+    finally:
+        f.close()
+
+
+def test_r3_a_status_the_readers_test_is_kept_and_an_unlisted_one_is_other(store, tmp_path):
+    db, c = store
+    c.execute("UPDATE nodes SET status = 'zz_unlisted' WHERE id = 'n003'")
+    c.execute("UPDATE nodes SET status = NULL WHERE id = 'n004'")
+    c.commit()
+    out = _build(c, tmp_path)
+    got = {r["status"] for r in _rows(out, "nodes")}
+    assert nr.OTHER in got and None in got and "zz_unlisted" not in got
+    assert got - {None, nr.OTHER} <= set(nr.STATUS_KEYS)
+    assert {"active", "retracted"} <= got
+
+
+# --- the edit-history action ------------------------------------------------------------------
+
+_INSERT_ACTION = re.compile(
+    r"INTO\s+edit_history\s*\(([^)]*)\)\s*VALUES\s*\(([^)]*)\)", re.I | re.S)
+
+
+def _action_literals(node):
+    """The strings an action argument can be: a string, or a conditional between two strings;
+    None for anything else."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if (isinstance(node, ast.IfExp) and isinstance(node.body, ast.Constant)
+            and isinstance(node.body.value, str) and isinstance(node.orelse, ast.Constant)
+            and isinstance(node.orelse.value, str)):
+        return [node.body.value, node.orelse.value]
+    return None
+
+
+def _enclosing_functions(tree):
+    owner: dict = {}
+
+    def walk(node, fn):
+        for child in ast.iter_child_nodes(node):
+            inner = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else fn
+            owner[id(child)] = inner
+            walk(child, inner)
+    walk(tree, None)
+    return owner
+
+
+def _log_edit_scan(source):
+    """(literals {value: [line]}, bad [line]) over every call of a function named `_log_edit`
+    (by AST: `_log_edit(...)` or `x._log_edit(...)`). The action is the second positional or
+    the `action=` keyword. A string, or a conditional between two strings, is a literal;
+    anything else is `bad`, except a call that forwards `*args` from inside a function that is
+    itself named `_log_edit` (a wrapper; its own callers are scanned)."""
+    tree = ast.parse(source)
+    owner = _enclosing_functions(tree)
+    lits: dict = {}
+    bad: list = []
+    for n in ast.walk(tree):
+        if not isinstance(n, ast.Call):
+            continue
+        f = n.func
+        name = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+        if name != "_log_edit":
+            continue
+        arg = n.args[1] if len(n.args) >= 2 else next(
+            (k.value for k in n.keywords if k.arg == "action"), None)
+        if arg is None:
+            if owner.get(id(n)) == "_log_edit" and any(isinstance(a, ast.Starred) for a in n.args):
+                continue
+            bad.append(n.lineno)
+            continue
+        vals = _action_literals(arg)
+        if vals is None:
+            bad.append(n.lineno)
+            continue
+        for v in vals:
+            lits.setdefault(v, []).append(n.lineno)
+    return lits, bad
+
+
+def _direct_insert_scan(source):
+    """Writers of edit_history that do not go through `_log_edit`, by their SQL text:
+    (literals {value: [line]}, dynamic [(function name, line)]). The action is the entry of
+    VALUES (...) at the position of `action` in the column list: a quoted literal is read; a
+    `?` is dynamic (the value comes from a parameter)."""
+    tree = ast.parse(source)
+    owner = _enclosing_functions(tree)
+    lits: dict = {}
+    dynamic: list = []
+    for n in ast.walk(tree):
+        if not (isinstance(n, ast.Constant) and isinstance(n.value, str)):
+            continue
+        for m in _INSERT_ACTION.finditer(n.value):
+            cols = [c.strip() for c in m.group(1).split(",")]
+            vals = [v.strip() for v in m.group(2).split(",")]
+            if "action" not in cols or len(cols) != len(vals):
+                dynamic.append(("<unparsed>", n.lineno))
+                continue
+            v = vals[cols.index("action")]
+            if len(v) >= 2 and v[0] == v[-1] == "'":
+                lits.setdefault(v[1:-1], []).append(n.lineno)
+            else:
+                dynamic.append((owner.get(id(n)), n.lineno))
+    return lits, dynamic
+
+
+# The only writers of edit_history whose action is a parameter. `_log_edit` (three definitions:
+# the core one, and the mirrors in two operator tools) takes it from the caller, whose literal is
+# scanned; `_update_task_impl` builds `status_<old>_to_<new>` itself, so those actions are not
+# listed and land under `other`.
+_DYNAMIC_ACTION_WRITERS = {"_log_edit", "_update_task_impl"}
+
+
+def _code_written_actions():
+    lits: dict = {}
+    bad: list = []
+    dynamic: list = []
+    for p in sorted(_SRC.rglob("*.py")):
+        rel = str(p.relative_to(_SRC))
+        src = p.read_text()
+        a, b = _log_edit_scan(src)
+        for k, v in a.items():
+            lits.setdefault(k, []).extend((rel, ln) for ln in v)
+        bad += [(rel, ln) for ln in b]
+        a, d = _direct_insert_scan(src)
+        for k, v in a.items():
+            lits.setdefault(k, []).extend((rel, ln) for ln in v)
+        dynamic += [(rel, fn, ln) for fn, ln in d]
+    return lits, bad, dynamic
+
+
+def test_r3_edit_actions_are_exactly_the_literals_the_code_writes():
+    lits, bad, dynamic = _code_written_actions()
+    assert not bad, f"an action that is not a literal: {bad}"
+    assert set(lits) == set(nr.EDIT_ACTIONS), (
+        sorted(set(lits) - set(nr.EDIT_ACTIONS)), sorted(set(nr.EDIT_ACTIONS) - set(lits)))
+    assert len(lits) > 30  # the scan really walked the package
+    assert {fn for _f, fn, _l in dynamic} <= _DYNAMIC_ACTION_WRITERS, dynamic
+    assert nr.OTHER not in nr.EDIT_ACTIONS
+
+
+def test_r3_the_log_edit_scan_can_fail():
+    ok_lits, ok_bad = _log_edit_scan(
+        "def f(conn):\n    core._log_edit(conn, 'a_one', 1, 't')\n"
+        "    _log_edit(conn, 'a_two' if x else 'a_three', 1, 't')\n"
+        "    core._log_edit(\n        conn,\n        action='a_four', node_id=1, node_type='t')\n")
+    assert set(ok_lits) == {"a_one", "a_two", "a_three", "a_four"} and not ok_bad
+    # a non-literal argument is reported by line
+    _, bad = _log_edit_scan("def f(conn, act):\n    core._log_edit(conn, act, 1, 't')\n")
+    assert bad == [2]
+    _, bad = _log_edit_scan("def f(conn):\n    _log_edit(conn, 'a' + 'b', 1, 't')\n"
+                            "    _log_edit(conn, f'x_{1}', 1, 't')\n"
+                            "    _log_edit(conn, 'a' if x else y, 1, 't')\n")
+    assert bad == [2, 3, 4]
+    # a *args forward is exempt only inside a function that is itself `_log_edit`
+    _, bad = _log_edit_scan("def _log_edit(*a, **k):\n    return core._log_edit(*a, **k)\n")
+    assert not bad
+    _, bad = _log_edit_scan("def g(*a):\n    return core._log_edit(*a)\n")
+    assert bad == [2]
+    # a planted new literal is a literal the set does not hold
+    lits, _ = _log_edit_scan("def f(conn):\n    _log_edit(conn, 'zz_new_action', 1, 't')\n")
+    assert set(lits) - set(nr.EDIT_ACTIONS) == {"zz_new_action"}
+
+
+def test_r3_the_direct_insert_scan_can_fail():
+    lits, dyn = _direct_insert_scan(
+        "def a(c):\n    c.execute(\"INSERT INTO edit_history (timestamp, action, node_id) \"\n"
+        "              \"VALUES (?, 'zz_direct', ?)\")\n"
+        "def b(c, act):\n    c.execute('INSERT INTO edit_history (timestamp, action, node_id) "
+        "VALUES (?, ?, ?)', (1, act, 2))\n")
+    assert set(lits) == {"zz_direct"} and [fn for fn, _ in dyn] == ["b"]
+    assert "zz_direct" not in nr.EDIT_ACTIONS
+    assert "b" not in _DYNAMIC_ACTION_WRITERS  # so the real cell would name it
+
+
+def test_r3_the_real_source_has_the_known_dynamic_writers_and_only_those():
+    _lits, _bad, dynamic = _code_written_actions()
+    assert {fn for _f, fn, _l in dynamic} == _DYNAMIC_ACTION_WRITERS, dynamic
+
+
+def _plant_unlisted_actions(c):
+    for k, act in enumerate((CANARY, "zz_unlisted_action", "status_planned_to_done",
+                             "created", "superseded")):
+        _insert(c, "edit_history", timestamp=_z(NOW - timedelta(days=1, hours=k)), turn=k,
+                action=act, node_id="n001", node_type="x", details="{}")
+    c.commit()
+
+
+def test_r3_an_unlisted_edit_action_is_other_and_never_in_the_file(store, tmp_path,
+                                                                    frozen_readers):
+    db, c = store
+    _plant_unlisted_actions(c)
+    out = _build(c, tmp_path)
+    _assert_no_canary(out)
+    got = {}
+    for r in _rows(out, "edit_counts"):
+        got[(r["day"], r["action"])] = r["count"]
+    acts = {a for _d, a in got}
+    assert nr.OTHER in acts and acts - {nr.OTHER} <= set(nr.EDIT_ACTIONS)
+    assert CANARY not in acts and "zz_unlisted_action" not in acts
+    assert "status_planned_to_done" not in acts
+    # the listed actions count exactly as the health page counts them
+    ref = viz_health.get_health_data(db)
+    want = {(day, act): n for day, acts_ in ref["edit_by_day"].items()
+            for act, n in acts_.items() if act in nr.EDIT_ACTIONS}
+    assert {k: v for k, v in got.items() if k[1] != nr.OTHER} == want and want
+    # and nothing is lost: the other bucket holds exactly the unlisted rows
+    unl = sum(n for acts_ in ref["edit_by_day"].values() for a, n in acts_.items()
+              if a not in nr.EDIT_ACTIONS)
+    assert sum(v for k, v in got.items() if k[1] == nr.OTHER) == unl >= 3
+
+
+def test_r3_the_docstring_states_what_now_bounds_status_and_action():
+    doc = " ".join((nr.__doc__ or "").split())
+    assert "open text channel" not in doc
+    assert "STATUS_KEYS" in doc and "EDIT_ACTIONS" in doc
+    assert "drift" in doc and "`other`" in doc

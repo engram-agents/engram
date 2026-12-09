@@ -47,9 +47,19 @@ string in `metadata` into a bucket key, which would make `metadata` a text chann
 file. The same rule bounds the raw `type` and `quote_type` columns copied into `nodes` and
 `edges.relation` (against `engram_core.VALID_RELATIONS`). `cascade_markers.root_op` is copied
 as stored because the store itself bounds it (a CHECK in the table definition; a test pins
-that). `nodes.status` and `edit_counts.action` are ALSO copied as stored, but nothing bounds
-them: no store CHECK and no single constant (each writer validates its own subset), so they
-are an open text channel into the file until an owner-approved list exists.
+that). `nodes.status` and `edit_counts.action` have neither a store CHECK nor one constant,
+so each is bounded by what the code itself fixes, and anything else is written as `other`:
+  * `nodes.status` is kept when it is in `STATUS_KEYS` (or NULL): exactly the status values
+    the readers (health measurements, metrics and engine, and the viz health, calibration and
+    health_v2 data modules) compare against. Folding every unlisted value into one key leaves
+    every `=`, `IN` and `NOT IN` those readers compute unchanged, as long as `other` is not
+    itself a value any reader tests; a test asserts that. A drift test scans those reader
+    files for status literals and fails when one is not in `STATUS_KEYS`.
+  * `edit_counts.action` is kept when it is in `EDIT_ACTIONS`: exactly the string literals the
+    code writes into `edit_history` (every `_log_edit` call site, plus the direct INSERTs that
+    name a literal action). A drift test scans the package by AST and fails when a call site's
+    action is not a literal, or when the literals found differ from `EDIT_ACTIONS`. The task
+    status-change rows (`status_<old>_to_<new>`) are built at run time, so they are `other`.
 `drift_by_type` is not computed: a reader derives it from `corpus` and `this_turn`.
 
 One reference time: `now` is taken ONCE at the start (or passed in) and every cutoff derives
@@ -77,6 +87,34 @@ VIEW = "narrow"
 SCHEMA_VERSION = 1
 UNRECOGNIZED = "unrecognized"
 LEGACY_UNTYPED = "legacy_untyped"
+OTHER = "other"  # the one key every unlisted nodes.status / edit action is written as
+
+# Every nodes.status value a reader tests (equality, IN, NOT IN), read off the readers:
+#   active, partially_resolved   health/measurements.py (m_contradictions_open), health/metrics.py
+#                                (open contradiction rate), viz/data/health.py (resolution rates)
+#   open                         viz/data/health.py (question / conjecture resolution rates)
+#   resolved, supported, refuted, confirmed, disconfirmed
+#                                health/engine.py `_resolution_rate` callers' tuples
+#   retracted                    viz/data/health.py, viz/data/calibration.py
+# `OTHER` is not one of them (a test pins that), so folding every other value into it changes
+# no result a reader computes. A test scans the reader files and fails if they gain a literal.
+STATUS_KEYS: frozenset[str] = frozenset({
+    "active", "partially_resolved", "open", "resolved", "supported", "refuted", "confirmed",
+    "disconfirmed", "retracted"})
+
+# Every literal action the code writes into edit_history: the first literal-or-conditional
+# argument of each `_log_edit` call in the package, and the direct INSERTs that name a literal
+# (`retract_backfill`). A test scans the package by AST and fails on drift in either direction.
+EDIT_ACTIONS: frozenset[str] = frozenset({
+    "about_migrated", "cascade_acknowledged", "cascade_resolved", "created", "edge_added",
+    "edge_removed", "edge_retyped", "focused", "lesson_field_updated", "person_field_updated",
+    "predicted_by_migrated", "prediction_decomposed", "reopened", "requoted",
+    "resolution_recomputed", "resolved", "retract_backfill", "retracted",
+    "self_anchor_transferred", "special_moment_added", "stale_flagged", "superseded",
+    "support_lost", "support_lost_cleared", "supported_by_migrated",
+    "surgical_cascade_recompute", "surgical_edge_add", "surgical_edge_remove",
+    "surgical_field_patch", "surgical_metadata_patch", "surgical_recompute_confidence",
+    "tainted", "trust_tier_set", "unfocused"})
 
 # The output file. One constant: the CREATE statements are built from it.
 NARROW_SCHEMA: dict[str, tuple[tuple[str, str], ...]] = {
@@ -191,6 +229,13 @@ def _percentile(sorted_vals: list, p: float) -> float:
 
 def _enum_key(value, allowed) -> str:
     return value if isinstance(value, str) and value in allowed else UNRECOGNIZED
+
+
+def _bounded(value, listed):
+    """NULL stays NULL; a listed string is kept; everything else is `OTHER`."""
+    if value is None:
+        return None
+    return value if isinstance(value, str) and value in listed else OTHER
 
 
 def _metadata_field(raw, field, default):
@@ -326,7 +371,8 @@ def _extract(conn, now: datetime) -> dict:
     for i, r in enumerate(raw_nodes):
         _id, ntype, status, is_current, confidence, qt, evidence, has_emb, summ, kw = r
         nodes.append((
-            perm[i], _enum_key(ntype, type_ok), status, is_current, confidence,
+            perm[i], _enum_key(ntype, type_ok), _bounded(status, STATUS_KEYS), is_current,
+            confidence,
             None if qt is None else _enum_key(qt, qt_ok),
             1 if evidence else 0, 1 if has_emb else 0,
             _presence_summary(summ), _presence_keywords(kw)))
@@ -377,6 +423,7 @@ def _extract(conn, now: datetime) -> dict:
     try:
         for day, action, count in conn.execute(_SQL_EDITS, (edit_cut,)).fetchall():
             day = day if isinstance(day, str) and _DAY_RE.match(day) else None
+            action = _bounded(action, EDIT_ACTIONS)
             edit_counts[(day, action)] = edit_counts.get((day, action), 0) + count
     except sqlite3.OperationalError as exc:
         if not _no_such_table(exc):
