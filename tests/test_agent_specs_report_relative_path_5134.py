@@ -22,13 +22,20 @@ The contract (stated before the implementation):
       stays quiet on the negated form and on the new rule's own text.
   C5  no agent spec or skill carries a template placeholder that asks for an absolute path (the
       coder's handoff template did: "<absolute path the parent should diff against>").
+  C6  the reviewer's "Tests run" placeholder asks for result lines (counts, failing test ids) without
+      any absolute path, not for raw command output: pytest's default header prints
+      "rootdir: <absolute path of the worktree>" (measured inside a worktree: with -q no path line is
+      printed; a pytest traceback there prints relative paths).
 
 What this does NOT see (the reviewer-fairy's probes on the first version of this test, kept so the
 limit is on the record): a verb that is not in REPORT_VERBS ("tell the parent your tree path"
 has no location word at all); a location word that is not in LOCATION ("worktree path");
 a verb more than 60 characters before the location; and any instruction that is not a sentence or an
-angle-bracket placeholder (a bullet "- Location: the pwd output"). C1 and C2 are tighter than C3
-because they check exact wording in the two fairy specs.
+angle-bracket placeholder (a bullet "- Location: the pwd output"); and an instruction to paste command
+output ("paste the full pytest output", "report the exact tool call and error"): the colleague's probe
+found the detector quiet on both, so that class is pinned by wording only (C1 names pasted command output,
+C6 pins the reviewer's placeholder), not detected. C1, C2 and C6 are tighter than C3 because they check
+exact wording in the two fairy specs.
 """
 
 from __future__ import annotations
@@ -104,6 +111,8 @@ def test_c1_first_act_says_to_report_the_worktree_relative_to_the_repo_root(name
     assert "never an absolute path" in section, section[-600:]
     # the rule must not depend on section order (the reviewer-fairy's finding): it covers the whole report
     assert "every path anywhere in your report" in section, section[-600:]
+    # pasted command output is a path-bearing place too (the colleague's finding: pytest's rootdir line)
+    assert "pasted command output" in section and "rootdir:" in section, section[-700:]
 
 
 @pytest.mark.parametrize("name", sorted(FAIRIES))
@@ -125,6 +134,12 @@ def test_c3_no_agent_spec_or_skill_tells_the_reader_to_report_a_location():
         if found:
             offenders[str(p.relative_to(REPO))] = [s[:160] for s in found]
     assert not offenders, offenders
+
+
+def test_c6_the_reviewer_tests_run_placeholder_asks_for_result_lines_without_paths():
+    text = _norm(FAIRIES["reviewer"].read_text(encoding="utf-8"))
+    assert "<output of any sandbox tests / dry-runs you executed>" not in text
+    assert "result lines of any sandbox tests" in text and "without any absolute path" in text
 
 
 def test_c5_no_template_placeholder_asks_for_an_absolute_path():

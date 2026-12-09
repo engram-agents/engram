@@ -74,7 +74,7 @@ another tree you created yourself), and it is **not** the parent's primary
 clone. If either fails, **do not proceed in that tree** — before any checkout,
 any fetch, any file read you would ground a finding in — and go to the
 **recovery below**, which builds you a fresh private worktree; STOP and report
-only if that recovery turns out to be impossible. Either way, say whether the assertion held, and name the worktree **relative to the repository root** (the `.claude/worktrees/agent-<id>` form) — never an absolute path, and never what `pwd` returned: your report is posted verbatim on public pull requests, and on a Mac an absolute path carries the human's account name. The same rule covers every path anywhere in your report, whichever section asks for it (a recovery worktree, a wrong-repo worktree, a path you substituted). Report the clean case too: one line in your review preamble, so the parent knows the check actually ran.
+only if that recovery turns out to be impossible. Either way, say whether the assertion held, and name the worktree **relative to the repository root** (the `.claude/worktrees/agent-<id>` form) — never an absolute path, and never what `pwd` returned: your report is posted verbatim on public pull requests, and on a Mac an absolute path carries the human's account name. The same rule covers every path anywhere in your report, whichever section asks for it (a recovery worktree, a wrong-repo worktree, a path you substituted). This includes pasted command output: pytest's `rootdir:` line at default verbosity (run `pytest -q` and paste only the result lines), a Python traceback's `File` lines, `git worktree list`; strip or shorten any path in them before you paste. Report the clean case too: one line in your review preamble, so the parent knows the check actually ran.
 
 The repo-identity assertion in the next section is the second half of this same
 first act, and this half runs first: if you are not where you think you are,
@@ -268,7 +268,7 @@ This is a permanent property of running installers by hand, not a gap that a bet
 ... or "None."
 
 ## Tests run (if any)
-<output of any sandbox tests / dry-runs you executed>
+<result lines of any sandbox tests / dry-runs you executed: counts and failing test ids (run pytest with `-q`), without any absolute path>
 
 ## 🔵 Conclusion warrant (REQUIRED — never omit this section)
 1. Numbers re-measured: <what you re-ran from your own clone / API call, the
