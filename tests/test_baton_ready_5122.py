@@ -250,6 +250,82 @@ def test_a1b_later_approved_over_earlier_changes_requested_is_ok(tmp_path):
     assert _row(rows, "approval")[1] == "ok"
 
 
+def test_a1c_approved_then_later_commented_by_same_login_is_still_ok(tmp_path):
+    # GitHub's own rule is narrower than "latest review of any state": ONLY a
+    # later CHANGES_REQUESTED (or a dismissal) withdraws an approval. A routine
+    # follow-up COMMENTED note is not a revocation, so the approval stands.
+    kw = _ok_kwargs(tmp_path)
+    kw["reviews"] = [
+        {
+            "state": "APPROVED",
+            "commit_id": HEAD,
+            "submitted_at": "2026-12-09T05:00:00Z",
+            "user": {"login": "ariadne"},
+        },
+        {
+            "state": "COMMENTED",
+            "commit_id": HEAD,
+            "submitted_at": "2026-12-09T07:00:00Z",
+            "user": {"login": "ariadne"},
+        },
+    ]
+    rows, status = _baton._ready_rows(**kw)
+    assert _row(rows, "approval")[1] == "ok"
+    assert status == 0
+
+
+def test_a1d_approved_then_later_dismissed_by_same_login_is_no(tmp_path):
+    # DISMISSED is decisive: the approval it replaces no longer stands.
+    kw = _ok_kwargs(tmp_path)
+    kw["reviews"] = [
+        {
+            "state": "APPROVED",
+            "commit_id": HEAD,
+            "submitted_at": "2026-12-09T05:00:00Z",
+            "user": {"login": "ariadne"},
+        },
+        {
+            "state": "DISMISSED",
+            "commit_id": HEAD,
+            "submitted_at": "2026-12-09T07:00:00Z",
+            "user": {"login": "ariadne"},
+        },
+    ]
+    rows, status = _baton._ready_rows(**kw)
+    assert _row(rows, "approval")[1] == "NO"
+    assert status == 1
+
+
+def test_a3_comment_only_login_contributes_nothing_but_an_approval_does(tmp_path):
+    # A login whose reviews are only COMMENTED/PENDING has no decisive opinion
+    # and contributes no approval -- and its presence must not suppress a
+    # second login's current APPROVED review.
+    kw = _ok_kwargs(tmp_path)
+    kw["reviews"] = [
+        {
+            "state": "COMMENTED",
+            "commit_id": HEAD,
+            "submitted_at": "2026-12-09T05:00:00Z",
+            "user": {"login": "sol"},
+        },
+        {
+            "state": "PENDING",
+            "commit_id": HEAD,
+            "submitted_at": "2026-12-09T06:00:00Z",
+            "user": {"login": "sol"},
+        },
+        {
+            "state": "APPROVED",
+            "commit_id": HEAD,
+            "submitted_at": "2026-12-09T05:30:00Z",
+            "user": {"login": "ariadne"},
+        },
+    ]
+    rows, status = _baton._ready_rows(**kw)
+    assert _row(rows, "approval")[1] == "ok"
+    assert status == 0
+
+
 def test_a2_one_logins_latest_approval_survives_another_logins_changes_requested(
     tmp_path,
 ):
@@ -487,6 +563,49 @@ def test_c6_guard_set_ran_missing_one_guard_path_is_scope_no_naming_it(tmp_path)
     scope = _row(rows, "scope")
     assert scope[1] == "NO"
     assert "tests/test_b.py" in scope[2]
+    assert status == 1
+
+
+def test_c6b_scope_accepts_verbose_pytest_log_lines(tmp_path):
+    # The declaration file is a test-RUN log, not a list of bare paths: a
+    # verbose pytest run writes `tests/test_x.py::test_name PASSED`. A guard
+    # path counts when it appears ANYWHERE in the text, so this is ok -- the
+    # whole-line equality check refused every realistic log.
+    kw = _ok_kwargs(tmp_path)
+    kw["guard_set"] = (
+        ["tests/test_baton.py", "tests/test_baton_ready_5122.py"],
+        list(_TOOL_CHECKS),
+    )
+    kw["guard_set_ran"] = _ran_file(
+        tmp_path,
+        content=(
+            "tests/test_baton.py::test_a PASSED\n"
+            "tests/test_baton_ready_5122.py::test_b PASSED\n"
+        ),
+    )
+    rows, status = _baton._ready_rows(**kw)
+    scope = _row(rows, "scope")
+    assert scope[1] == "ok", scope
+    assert status == 0
+
+
+def test_c6b_scope_missing_one_path_in_a_verbose_log_names_only_the_missing_one(
+    tmp_path,
+):
+    # The path that DOES appear in the log must not be reported as missing;
+    # only the genuinely absent one is named.
+    kw = _ok_kwargs(tmp_path)
+    kw["guard_set"] = (
+        ["tests/test_baton.py", "tests/test_baton_ready_5122.py"],
+        list(_TOOL_CHECKS),
+    )
+    kw["guard_set_ran"] = _ran_file(
+        tmp_path, content="tests/test_baton.py::test_a PASSED\n"
+    )
+    rows, status = _baton._ready_rows(**kw)
+    scope = _row(rows, "scope")
+    assert scope[1] == "NO"
+    assert "missing declared guard test tests/test_baton_ready_5122.py" in scope[2]
     assert status == 1
 
 

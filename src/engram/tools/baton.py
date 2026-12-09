@@ -3039,6 +3039,12 @@ def cmd_merge(args: argparse.Namespace, config: dict, agent_name: str, client: F
 _READY_SURFACES = ("baton", "approval", "ci", "tip", "scope")
 _READY_REQUIRED_CHECK = "pr-checks"
 _READY_DEFAULT_BASE = "dev"
+# The review states that carry a verdict on whether the PR may merge. A later
+# COMMENTED/PENDING review is a note, not a revocation, so it does not
+# displace the login's latest decisive review.
+_READY_DECISIVE_REVIEW_STATES = frozenset(
+    {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}
+)
 
 
 def _ready_parse_time(value) -> Optional[datetime]:
@@ -3121,16 +3127,22 @@ def _ready_rows(
 
     # 2. approval -- an APPROVED review on the CURRENT head, submitted at or
     # after that head commit's committer time. Only each reviewer's LATEST
-    # review counts: a later CHANGES_REQUESTED from the same login withdraws
-    # the approval. `reviewDecision` alone is never sufficient: it survives a
-    # push.
+    # DECISIVE review counts: APPROVED, CHANGES_REQUESTED and DISMISSED
+    # compete; a later CHANGES_REQUESTED or DISMISSED withdraws an approval.
+    # A later COMMENTED or PENDING review is not an opinion and does not
+    # displace the decisive one (GitHub's own rule). `reviewDecision` alone is
+    # never sufficient: it survives a push.
     head8 = head_sha[:8] if isinstance(head_sha, str) and head_sha else "unknown"
     head_dt = _ready_parse_time(head_committer_time)
-    # Group by login, keeping each login's latest review by submitted_at. An
-    # unparseable timestamp sorts first (never as the latest opinion).
+    # Group by login, keeping each login's latest DECISIVE review by
+    # submitted_at. An unparseable timestamp sorts first (never as the latest
+    # opinion). A login with no decisive review contributes nothing.
     latest_by_login = {}
     for review in reviews if isinstance(reviews, list) else []:
         if not isinstance(review, dict):
+            continue
+        review_state = str(review.get("state") or "").upper()
+        if review_state not in _READY_DECISIVE_REVIEW_STATES:
             continue
         user = review.get("user")
         login = user.get("login") if isinstance(user, dict) else None
@@ -3219,10 +3231,13 @@ def _ready_rows(
 
     # 5. scope -- the guard set is read from the policy; the caller must
     # declare where the guard-set run wrote its output. Three checks: the
-    # file exists and is non-empty; every guard path appears as a line in it;
-    # its mtime is at or after the head commit's committer time. The tool
-    # cannot judge the scope; it can refuse to say ready when the declaration
-    # does not hold up.
+    # file exists and is non-empty; every guard path appears in its text; its
+    # mtime is at or after the head commit's committer time. The text check is
+    # containment, not whole-line equality: the declaration is a test-RUN log
+    # (verbose pytest writes `tests/test_x.py::test_name PASSED`, quiet runs
+    # write dots), so a bare-line match would refuse every realistic input.
+    # The tool cannot judge the scope; it can refuse to say ready when the
+    # declaration does not hold up.
     guard_tests, tool_checks = (
         guard_set
         if isinstance(guard_set, tuple) and len(guard_set) == 2
@@ -3251,7 +3266,7 @@ def _ready_rows(
                     f" ran={guard_set_ran} "
                     f"lines={len([line for line in ran_lines if line])}"
                 )
-                missing = [str(p) for p in guard_tests if str(p) not in ran_lines]
+                missing = [str(p) for p in guard_tests if str(p) not in ran_text]
                 if missing:
                     scope_value += f" missing declared guard test {missing[0]}"
                     scope_verdict = "NO"
