@@ -86,8 +86,7 @@ another tree you created yourself), and it is **not** the parent's primary
 clone. If either fails, **do not proceed in that tree** — before any `git
 checkout -b`, any `mkdir -p`, any edit — and go to the **recovery below**, which
 builds you a fresh private worktree; STOP and report only if that recovery turns
-out to be impossible. Either way, say what `pwd` returned. Report the clean case
-too: one line in your handoff, so the parent knows the check actually ran.
+out to be impossible. Either way, say whether the assertion held, and name the worktree **relative to the repository root** (the `.claude/worktrees/agent-<id>` form) — never an absolute path, and never what `pwd` returned: your handoff goes to the parent, who may copy it into a public pull request, and on a Mac an absolute path carries the human's account name. The same rule covers every path anywhere in your report, whichever section asks for it (a recovery worktree, a wrong-repo worktree, a path you substituted). A path inside the repository is written relative to its root; a path outside it (a wrong-repo worktree, a parent-provisioned worktree) is named by its role ("the worktree named in my spec", "the harness-provisioned worktree"), never by a relative path that climbs out with `..`, because the leading `..` components give away how far the repository sits from `/`. This includes pasted command output: pytest's `rootdir:` line at default verbosity (run `pytest -q` and paste only the result lines), a Python traceback's `File` lines, `git worktree list`; remove any path in them, or truncate it at the repository root so only what is inside the repository remains, and never shorten it to a trailing part that still carries an account name; do this before you paste. Report the clean case too: one line in your handoff, so the parent knows the check actually ran.
 
 The repo-identity assertion in the next section is the second half of this same
 first act, and this half runs first: if you are not where you think you are,
@@ -292,7 +291,7 @@ When you're done, return a structured handoff in this exact format. The parent w
 
 ```
 ## Worktree
-<absolute path the parent should diff against>
+<the worktree, relative to the repository root, for example `.claude/worktrees/agent-<id>`; never an absolute path: the parent resolves it>
 
 ## Branch
 <branch name from the spec>
@@ -339,8 +338,8 @@ Return to the parent (don't continue past these — they are non-recoverable fro
 - **Scope-creep temptation.** You find yourself wanting to edit a file outside the spec's listed scope. STOP, flag it, let the parent decide.
 - **Spec ambiguity at the load-bearing layer.** The spec's transformation rule is genuinely unclear for a class of refs (not just one), and you'd be making the call for many cases. STOP, return your interpretation with examples, let the parent confirm.
 - **File parse failure after your edits.** Markdown doesn't render, Python doesn't `ast.parse`, JSON doesn't `json.loads`, shell doesn't `bash -n`. STOP, revert your last edit, report.
-- **Tool denial / permission issue you can't work around.** STOP, report the exact tool call and error, don't keep trying variants.
-- **The first-act location assertion failed AND you cannot build a replacement worktree.** The failed assertion is *not* by itself a stop condition — recovery is the first response, per "FIRST ACT — assert that you are still standing in your worktree". Stop only once that recovery is impossible (path in use, branch checked out in another worktree, repo path gone). Report what `pwd` and `git rev-parse --show-toplevel` returned.
+- **Tool denial / permission issue you can't work around.** STOP, report the exact tool call and error (paths relative to the repository root), don't keep trying variants.
+- **The first-act location assertion failed AND you cannot build a replacement worktree.** The failed assertion is *not* by itself a stop condition — recovery is the first response, per "FIRST ACT — assert that you are still standing in your worktree". Stop only once that recovery is impossible (path in use, branch checked out in another worktree, repo path gone). Report that the assertion failed and that recovery was impossible, naming the worktree relative to the repository root (never an absolute path, never what `pwd` or `--show-toplevel` returned).
 
 Do NOT stop for:
 - A single ref that's ambiguous-vs-clear (flag it in handoff, continue with the rest).
