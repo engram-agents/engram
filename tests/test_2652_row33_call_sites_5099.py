@@ -42,14 +42,27 @@ there, because the predicate is evaluated against the site):
                         chains), and F holds no other unguarded path to the opener.
   special               a non-empty reason string; the closed list is exactly three.
 
-OWNER GATE and POLARITY. A gate reference is a Name, an Attribute or a Call whose last
-identifier contains `owner` or `owned` (case-insensitive), or is in `GATE_HELPERS`. The
-recognised polarity forms are the bare gate (positive) and `not <gate>` (negated, flips);
-nothing else is recognised: a compound test (`and`/`or`), a comparison, and a gate hidden
-behind another name give no polarity, so a site under one of them is not recognised. A
-comparison against a falsy constant was searched for in the hook sources and none gates a
-site. The flag-OFF branch is the else of a positive gate and the body of a negated gate;
-a call in the flag-ON branch is never recognised.
+OWNER GATE and POLARITY. A gate is (a) a call to a helper in `GATE_HELPERS`
+(`_owner_active`, `_owner_reads_enabled`: the two the 21 real sites use), by name or through
+an attribute, or (b) a local name of the SAME function whose every binding in that function is
+`name = <gate helper>(...)` (`owner = _owner_active()`). Nothing else is a gate: a helper or a
+variable that merely has `owner` or `owned` in its name (`_owner_read_failed()`,
+`owner_failed`, `owned = read_conn is None`), a parameter named `owner`, a local that is also
+bound some other way, a local assigned in another function, and a helper named but not called.
+The recognised polarity forms are the bare gate (positive) and `not <gate>` (negated, flips);
+a compound test (`and`/`or`), a comparison and a constant give no polarity, so a site under one
+is not recognised. A comparison against a falsy constant was searched for in the hook sources
+and none gates a site. The flag-OFF branch is the else of a positive gate and the body of a
+negated gate; a call in the flag-ON branch is never recognised.
+
+SPECIALS are named, not exempt. Each carries a `special_shape` the scanner still reads off the
+site's AST: a flag-OFF shape (the session-start `user_version` guard holds if-else-branch, the
+surface liveness probe holds early-return-guard), or, for the attached-pack read, that its
+`uri_params` argument is a string constant naming `immutable=1`. The last does not prove the
+first argument is a pack path; that part is the reason string's claim.
+
+What is NOT checked: that a flag is OFF when it cannot be read (the helpers read OFF then, and
+the cell does not run them); that the callers of `_focused_ids` pass their owner connection.
 """
 import ast
 import functools
@@ -80,8 +93,8 @@ CLOSED_SHAPES = SHAPES + (SPECIAL,)
 ATTACHED_PACK_URI = "attached-pack-uri"
 SPECIAL_CHECKS = SHAPES + (ATTACHED_PACK_URI,)
 
-# Gate helpers found in the hook sources. Both also match the substring rule; they are
-# listed so a rename of one is a visible edit here.
+# The gate helpers the 21 real sites use (directly, or through a local assigned from one).
+# A rename of one is a visible edit here, and a red cell until it is made.
 GATE_HELPERS = frozenset({"_owner_reads_enabled", "_owner_active"})
 
 
@@ -371,7 +384,8 @@ def _no_supplied_connection(site):
 
 
 def _basic_flag_off(call, module):
-    """The three shapes that only need the call's own function: the shapes (i)-(iii)."""
+    """The three shapes that need only the call's own function: ifexp-orelse, if-else-branch and
+    early-return-guard."""
     out = []
     if _in_flag_off_branch(call, module, ast.IfExp):
         out.append("ifexp-orelse")
@@ -873,7 +887,7 @@ def test_call_inside_the_gate_test_itself_is_not_recognised():
     """) == [NO_SHAPE]
 
 
-def test_negated_gate_direct_call_in_the_body_is_recognised_f():
+def test_negated_gate_call_in_its_body_is_recognised():
     assert _classes("""
         def a(p):
             owner = _owner_active()
@@ -889,7 +903,7 @@ def test_negated_gate_direct_call_in_the_body_is_recognised_f():
     """) == ["if-else-branch", "ifexp-orelse"]
 
 
-def test_negated_gate_call_in_its_else_is_not_recognised_g():
+def test_negated_gate_call_in_its_else_is_not_recognised():
     assert _classes("""
         def a(p):
             owner = _owner_active()
@@ -995,7 +1009,7 @@ def test_keys_carry_the_qualified_name_and_a_one_based_ordinal_in_source_order()
     ]
 
 
-# ---- gated-by-sole-caller (vi) ----
+# ---- gated-by-sole-caller ----
 
 _VI_GATED = """
     def get_nodes():
@@ -1011,11 +1025,11 @@ _VI_GATED = """
 """
 
 
-def test_vi_a_sole_caller_gated_in_its_else_is_recognised():
+def test_sole_caller_gated_in_its_else_is_recognised():
     assert _classes(_VI_GATED) == ["gated-by-sole-caller"]
 
 
-def test_vi_a_sole_caller_gated_by_an_ifexp_or_a_guard_is_recognised():
+def test_sole_caller_gated_by_an_ifexp_or_a_guard_is_recognised():
     assert _classes("""
         def get_nodes():
             return connect_regular_ro(DB)
@@ -1035,7 +1049,7 @@ def test_vi_a_sole_caller_gated_by_an_ifexp_or_a_guard_is_recognised():
     """) == ["gated-by-sole-caller"]
 
 
-def test_vi_b_two_callers_is_not_recognised():
+def test_sole_caller_two_callers_is_not_recognised():
     assert _classes(_VI_GATED + """
     def other():
         owner = _owner_active()
@@ -1043,7 +1057,7 @@ def test_vi_b_two_callers_is_not_recognised():
     """) == [NO_SHAPE]
 
 
-def test_vi_c_sole_caller_ungated_is_not_recognised():
+def test_sole_caller_ungated_is_not_recognised():
     assert _classes("""
         def get_nodes():
             return connect_regular_ro(DB)
@@ -1053,7 +1067,7 @@ def test_vi_c_sole_caller_ungated_is_not_recognised():
     """) == [NO_SHAPE]
 
 
-def test_vi_d_passed_as_a_callback_or_bare_name_is_not_recognised():
+def test_sole_caller_function_passed_as_a_callback_or_bare_name_is_not_recognised():
     assert _classes(_VI_GATED + """
     CALLBACKS = [get_nodes]
     """) == [NO_SHAPE]
@@ -1067,7 +1081,7 @@ def test_vi_d_passed_as_a_callback_or_bare_name_is_not_recognised():
     """) == [NO_SHAPE]
 
 
-def test_vi_e_sole_caller_in_the_flag_on_branch_is_not_recognised():
+def test_sole_caller_in_the_flag_on_branch_is_not_recognised():
     assert _classes("""
         def get_nodes():
             return connect_regular_ro(DB)
@@ -1081,7 +1095,7 @@ def test_vi_e_sole_caller_in_the_flag_on_branch_is_not_recognised():
     """) == [NO_SHAPE]
 
 
-def test_vi_the_gate_must_be_in_the_callers_own_function_no_chains():
+def test_sole_caller_gate_must_be_in_the_callers_own_function_no_chains():
     assert _classes("""
         def get_nodes():
             return connect_regular_ro(DB)
@@ -1095,7 +1109,7 @@ def test_vi_the_gate_must_be_in_the_callers_own_function_no_chains():
     """) == [NO_SHAPE]
 
 
-def test_vi_a_module_level_caller_has_no_function_to_gate_in():
+def test_sole_caller_at_module_level_has_no_function_to_gate_in():
     assert _classes("""
         def get_nodes():
             return connect_regular_ro(DB)
@@ -1104,7 +1118,7 @@ def test_vi_a_module_level_caller_has_no_function_to_gate_in():
     """) == [NO_SHAPE]
 
 
-def test_vi_only_a_module_level_function_qualifies():
+def test_sole_caller_shape_needs_a_module_level_function():
     assert _classes("""
         class K:
             def get_nodes(self):
@@ -1116,7 +1130,7 @@ def test_vi_only_a_module_level_function_qualifies():
     """) == [NO_SHAPE]
 
 
-def test_vi_another_unguarded_opener_path_inside_the_function_breaks_it():
+def test_sole_caller_another_unguarded_opener_path_inside_the_function_breaks_it():
     assert _classes("""
         def get_nodes():
             a = connect_regular_ro(DB)
@@ -1138,7 +1152,7 @@ def test_vi_another_unguarded_opener_path_inside_the_function_breaks_it():
     """) == [NO_SHAPE]
 
 
-def test_vi_the_sole_reference_is_counted_across_the_whole_population():
+def test_sole_caller_reference_is_counted_across_the_whole_population():
     other = """
         from m import get_nodes
 
@@ -1155,13 +1169,13 @@ def test_vi_the_sole_reference_is_counted_across_the_whole_population():
     assert _classes(_VI_GATED, extra={"n.py": attr}) == [NO_SHAPE]
 
 
-def test_vi_a_string_that_names_the_function_is_not_a_reference():
+def test_sole_caller_a_string_naming_the_function_is_not_a_reference():
     assert _classes(_VI_GATED + """
     REGISTRY = {"sites": ["m.py:get_nodes"]}
     """) == ["gated-by-sole-caller"]
 
 
-def test_vi_the_sole_caller_may_live_in_another_file():
+def test_sole_caller_may_live_in_another_file():
     caller = """
         def main():
             if _owner_reads_enabled():
