@@ -70,10 +70,11 @@ export const TOOL_SPEC = {
  * What a passed content check leaves on a step. `digest` is the digest the MOD'S helper computed for the
  * tree this seat loaded; `annotation_digest` is the one in the signed tag annotation. Both ride on the row
  * and on `status` side by side, so a tester can compare them. `state` is the label of the release state the
- * step was taken in (STATE_LABEL); `tester` is the name the tag annotation gave (tagged state only).
+ * step was taken in (STATE_LABEL); `tester` is the name the tag annotation gave (tagged state only); `signer` is the
+ * pinned holder whose key verified the tag, as the helper took it from its pin (never from the annotation).
  */
-type Claim = { ref: string | null; digest: string | null; annotation_digest: string | null; state: string | null; tester: string | null }
-const NO_CLAIM: Claim = { ref: null, digest: null, annotation_digest: null, state: null, tester: null }
+type Claim = { ref: string | null; digest: string | null; annotation_digest: string | null; state: string | null; tester: string | null; signer: string | null }
+const NO_CLAIM: Claim = { ref: null, digest: null, annotation_digest: null, state: null, tester: null, signer: null }
 /** `ready` is false while the call that reserved the slot is still awaiting its check; such a slot is never run. */
 type Pending = Claim & { step: CommandStep; ready: boolean }
 type Last = Claim & { step: CommandStep; outcome: Outcome }
@@ -177,7 +178,7 @@ export const startHook = (io: Io) => async (): Promise<void> => {
 
 // ------------------------------------------------------------------ tool.call
 
-type Gated = { ok: true; ref: string; digest: string; annotation_digest: string; state: string; tester: string | null } | { ok: false; reason: string }
+type Gated = { ok: true; ref: string; digest: string; annotation_digest: string; state: string; tester: string | null; signer: string } | { ok: false; reason: string }
 
 /** A seat name as the helper prints it (the same shape its annotation parser accepts). */
 const SEAT_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/
@@ -185,7 +186,7 @@ const DIGEST64 = /^[0-9a-f]{64}$/
 
 /**
  * update and reload: the content helper, by argument vector. Exit 0 must come with a ref, the digest the
- * helper computed, the digest from the signed annotation, and a state (and a tester in the tagged state).
+ * helper computed, the digest from the signed annotation, a state (and a tester in the tagged state) and the signer.
  * Every value is read from the helper's stdout and validated; a key that is missing, repeated or malformed
  * refuses. Nothing here defaults: a state that is not exactly `tagged` or `green` is no state.
  */
@@ -224,6 +225,9 @@ async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
   if (annotation === undefined) return { ok: false, reason: 'the content check passed without a valid annotation digest' }
   const named = field('state', /^(tagged|green)$/)
   if (named !== 'tagged' && named !== 'green') return { ok: false, reason: 'the content check passed without a valid release state' }
+  // The holder whose key verified the tag: exactly one line, in the shape of a seat name, in both states.
+  const signer = field('signer', SEAT_NAME)
+  if (signer === undefined) return { ok: false, reason: 'the content check passed without a valid signer' }
   let tester: string | null = null
   if (named === 'tagged') {
     const who = field('tester', SEAT_NAME)
@@ -232,7 +236,7 @@ async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
   } else if (lines('tester').length > 0) {
     return { ok: false, reason: 'the content check passed a green release with a tester line' }
   }
-  return { ok: true, ref, digest, annotation_digest: annotation, state: STATE_LABEL[named], tester }
+  return { ok: true, ref, digest, annotation_digest: annotation, state: STATE_LABEL[named], tester, signer }
 }
 
 /** reconnect: the mod's own record must show a gated memory-server stop in THIS session, with no reconnect since. */
@@ -377,6 +381,7 @@ export const completeHook =
       annotation_digest: claim.annotation_digest,
       state: claim.state,
       tester: claim.tester,
+      signer: claim.signer,
     }
     await note(io, state, { step: p.step, command, args, literal: `/${command} ${args}`, ...seen, outcome })
     state.last = [...state.last, { step: p.step, outcome, ...seen }].slice(-LAST_KEPT)

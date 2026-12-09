@@ -271,7 +271,8 @@ test('C17 the mod never stops the server itself: no step but the three literal c
 
 const TAGGED_LABEL = 'tagged (tester-only)'
 const stdoutOf = (lines: string[]) => ({ exitCode: 0, stdout: lines.join('\n') + '\n' })
-const BASE_LINES = [`ref=${REF}`, `digest=${DIGEST}`, `annotation_digest=${ANNOTATION_DIGEST}`]
+const SIGNER_LINE = 'signer=holder-a'
+const BASE_LINES = [`ref=${REF}`, `digest=${DIGEST}`, `annotation_digest=${ANNOTATION_DIGEST}`, SIGNER_LINE]
 
 test('G6 a green step: the row says green and shows BOTH digests side by side', ON, async ($, on) => {
   const { seen } = rig(on, { gate: PASS_GREEN })
@@ -281,6 +282,7 @@ test('G6 a green step: the row says green and shows BOTH digests side by side', 
   const row = rows(seen).at(-1)!
   expect(row.state).toBe('green')
   expect(row.tester).toBeNull()
+  expect(row.signer).toBe('holder-a') // the holder the helper named, carried on the row
   expect(row.digest).toBe(DIGEST) // the digest the mod computed for the tree this seat loaded
   expect(row.annotation_digest).toBe(ANNOTATION_DIGEST) // the digest the signed tag annotation carries
   expect(row.ref).toBe(REF)
@@ -294,6 +296,7 @@ test('G6 a tagged step: the row says tagged (tester-only) and names the tester',
   const row = rows(seen).at(-1)!
   expect(row.state).toBe(TAGGED_LABEL)
   expect(row.tester).toBe('sol')
+  expect(row.signer).toBe('holder-a')
   expect(row.digest).toBe(DIGEST)
   expect(row.annotation_digest).toBe(ANNOTATION_DIGEST)
 })
@@ -312,6 +315,7 @@ test('G6 status exposes both digests, the state and the tester for each step it 
     annotation_digest: ANNOTATION_DIGEST,
     state: TAGGED_LABEL,
     tester: 'sol',
+    signer: 'holder-a',
   })
   expect(seen.touched.process).toBe(2) // the request-time and the run-time check; status itself ran no helper
 })
@@ -343,11 +347,17 @@ const BAD_ANSWERS: [string, ReturnType<typeof stdoutOf>][] = [
   ['tagged with a tester that is not a name', stdoutOf([...BASE_LINES, 'state=tagged', 'tester=sol; rm -rf'])],
   ['tagged with a tester that is too long', stdoutOf([...BASE_LINES, 'state=tagged', `tester=${'s'.repeat(65)}`])],
   ['green with a tester line', stdoutOf([...BASE_LINES, 'state=green', 'tester=sol'])],
-  ['no annotation digest', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, 'state=green'])],
-  ['a short annotation digest', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, `annotation_digest=${'c'.repeat(63)}`, 'state=green'])],
-  ['an upper-case annotation digest', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, `annotation_digest=${'C'.repeat(64)}`, 'state=green'])],
-  ['an annotation digest that is not hex', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, `annotation_digest=${'g'.repeat(64)}`, 'state=green'])],
+  ['no annotation digest', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, SIGNER_LINE, 'state=green'])],
+  ['a short annotation digest', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, `annotation_digest=${'c'.repeat(63)}`, SIGNER_LINE, 'state=green'])],
+  ['an upper-case annotation digest', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, `annotation_digest=${'C'.repeat(64)}`, SIGNER_LINE, 'state=green'])],
+  ['an annotation digest that is not hex', stdoutOf([`ref=${REF}`, `digest=${DIGEST}`, `annotation_digest=${'g'.repeat(64)}`, SIGNER_LINE, 'state=green'])],
   ['two annotation digest lines', stdoutOf([...BASE_LINES, `annotation_digest=${'d'.repeat(64)}`, 'state=green'])],
+  ['no signer line (green)', stdoutOf(BASE_LINES.filter(l => l !== SIGNER_LINE).concat('state=green'))],
+  ['no signer line (tagged)', stdoutOf(BASE_LINES.filter(l => l !== SIGNER_LINE).concat('state=tagged', 'tester=sol'))],
+  ['an empty signer', stdoutOf([...BASE_LINES.filter(l => l !== SIGNER_LINE), 'signer=', 'state=green'])],
+  ['a signer that is not a name', stdoutOf([...BASE_LINES.filter(l => l !== SIGNER_LINE), 'signer=a b; rm', 'state=green'])],
+  ['a signer that is a fingerprint', stdoutOf([...BASE_LINES.filter(l => l !== SIGNER_LINE), `signer=${'A'.repeat(65)}`, 'state=green'])],
+  ['two signer lines', stdoutOf([...BASE_LINES, 'signer=holder-b', 'state=green'])],
 ]
 
 for (const [label, answer] of BAD_ANSWERS) {
@@ -395,7 +405,7 @@ test('G6 reconnect carries no state (it ran no content check)', ON, async ($, on
 // ---------------------------------------------------------------- R3: the gate runs again right before the command
 
 const TREE_CHANGED = { exitCode: 1, stderr: 'selfreload_check: refused: the installed tree differs from the tagged tree' }
-const passWith = (digest: string, extra: string[] = ['state=green']) =>
+const passWith = (digest: string, extra: string[] = ['state=green', SIGNER_LINE]) =>
   stdoutOf([`ref=${REF}`, `digest=${digest}`, `annotation_digest=${ANNOTATION_DIGEST}`, ...extra])
 
 test('R3 a tree that changed after the tool call is refused at run time: nothing runs, a row says so', ON, async ($, on) => {
@@ -489,7 +499,7 @@ const STRICT: [string, string[]][] = [
 ]
 for (const [label, head] of STRICT) {
   test(`R4 ${label} is refused`, ON, async ($, on) => {
-    const { seen } = rig(on, { gate: stdoutOf([...head, `annotation_digest=${ANNOTATION_DIGEST}`, 'state=green']) })
+    const { seen } = rig(on, { gate: stdoutOf([...head, `annotation_digest=${ANNOTATION_DIGEST}`, SIGNER_LINE, 'state=green']) })
     await $.session.start(START)
     expect((await callStep($, 'update')).deny).toBeDefined()
     await $.turn.complete(COMPLETE)
@@ -534,7 +544,7 @@ test('R5 a call whose gate refuses gives the slot back', ON, async ($, on) => {
 for (const length of [40, 64]) {
   test(`R4 a ${length}-character ref (a SHA-1 or a SHA-256 object id) is accepted`, ON, async ($, on) => {
     const ref = 'a'.repeat(length)
-    const { seen } = rig(on, { gate: stdoutOf([`ref=${ref}`, `digest=${DIGEST}`, `annotation_digest=${ANNOTATION_DIGEST}`, 'state=green']) })
+    const { seen } = rig(on, { gate: stdoutOf([`ref=${ref}`, `digest=${DIGEST}`, `annotation_digest=${ANNOTATION_DIGEST}`, SIGNER_LINE, 'state=green']) })
     await $.session.start(START)
     expect((await callStep($, 'update')).deny).toBeUndefined()
     await $.turn.complete(COMPLETE)
@@ -555,7 +565,7 @@ test('V the mod parses the helper fixture for the TAGGED state into exactly thes
   expect((await callStep($, 'update')).deny).toBeUndefined()
   await $.turn.complete(COMPLETE)
   const row = rows(seen).at(-1)!
-  expect([row.ref, row.digest, row.annotation_digest, row.state, row.tester]).toEqual([SAMPLE_REF, SAMPLE_DIGEST, SAMPLE_DIGEST, TAGGED_LABEL, 'sol'])
+  expect([row.ref, row.digest, row.annotation_digest, row.state, row.tester, row.signer]).toEqual([SAMPLE_REF, SAMPLE_DIGEST, SAMPLE_DIGEST, TAGGED_LABEL, 'sol', 'holder-a'])
 })
 
 test('V the mod parses the helper fixture for the GREEN state into exactly these row fields', ON, async ($, on) => {
@@ -564,7 +574,7 @@ test('V the mod parses the helper fixture for the GREEN state into exactly these
   expect((await callStep($, 'reload')).deny).toBeUndefined()
   await $.turn.complete(COMPLETE)
   const row = rows(seen).at(-1)!
-  expect([row.ref, row.digest, row.annotation_digest, row.state, row.tester]).toEqual([SAMPLE_REF, SAMPLE_DIGEST, SAMPLE_DIGEST, 'green', null])
+  expect([row.ref, row.digest, row.annotation_digest, row.state, row.tester, row.signer]).toEqual([SAMPLE_REF, SAMPLE_DIGEST, SAMPLE_DIGEST, 'green', null, 'holder-a'])
 })
 
 // ---------------------------------------------------------------- L: the refusal literal, whole
@@ -587,7 +597,7 @@ test('K a refused base-tag row has exactly these keys', ON, async ($, on) => {
   await $.session.start(START)
   await callStep($, 'update')
   const row = rows(seen)[0]!
-  expect(Object.keys(row)).toEqual(['t', 'session_id', 'trigger', 'step', 'command', 'args', 'literal', 'ref', 'digest', 'annotation_digest', 'state', 'tester', 'outcome', 'reason'])
+  expect(Object.keys(row)).toEqual(['t', 'session_id', 'trigger', 'step', 'command', 'args', 'literal', 'ref', 'digest', 'annotation_digest', 'state', 'tester', 'signer', 'outcome', 'reason'])
   expect(row.step).toBe('update')
   expect(row.outcome).toBe('refused')
 })
@@ -598,7 +608,7 @@ test('K a green row has exactly these keys, and the file is <home>/selfreload/ro
   await callStep($, 'update')
   await $.turn.complete(COMPLETE)
   const row = rows(seen).at(-1)!
-  expect(Object.keys(row)).toEqual(['t', 'session_id', 'trigger', 'step', 'command', 'args', 'literal', 'ref', 'digest', 'annotation_digest', 'state', 'tester', 'outcome'])
+  expect(Object.keys(row)).toEqual(['t', 'session_id', 'trigger', 'step', 'command', 'args', 'literal', 'ref', 'digest', 'annotation_digest', 'state', 'tester', 'signer', 'outcome'])
   const path = [...seen.writes.keys()].find(p => p.startsWith(`${ROWS}/`))!
   expect(path).toMatch(new RegExp(`^${EH}/selfreload/rows/\\d{14}-\\d{5}-update\\.json$`))
 })
@@ -610,7 +620,7 @@ test('K status shows the digest pair, the state and the tester for a tagged step
   await $.turn.complete(COMPLETE)
   void seen
   expect(resultText(await callStep($, 'status'))).toBe(
-    `{"enabled":true,"lost_rows":0,"last":[{"step":"update","outcome":"ok","ref":"${SAMPLE_REF}","digest":"${SAMPLE_DIGEST}","annotation_digest":"${SAMPLE_DIGEST}","state":"tagged (tester-only)","tester":"sol"}]}`,
+    `{"enabled":true,"lost_rows":0,"last":[{"step":"update","outcome":"ok","ref":"${SAMPLE_REF}","digest":"${SAMPLE_DIGEST}","annotation_digest":"${SAMPLE_DIGEST}","state":"tagged (tester-only)","tester":"sol","signer":"holder-a"}]}`,
   )
 })
 
