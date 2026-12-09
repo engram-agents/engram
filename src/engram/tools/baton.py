@@ -3087,7 +3087,16 @@ def _ready_rows(
         colleague = str(baton_fields.get("colleague", "")).strip()
         status = str(baton_fields.get("status", "")).strip()
         value = f"turn={turn} phase={phase} colleague={colleague} status={status}"
-        ok = bool(caller) and bool(turn) and turn.lower() == caller.strip().lower()
+        # A CLOSED baton (merged/cancelled) keeps whatever `turn` it had, so
+        # the turn test alone would call an already-merged PR "ready". The
+        # readiness question is about a baton still in flight, so a closed
+        # status is a NO even when the turn is ours.
+        ok = (
+            bool(caller)
+            and bool(turn)
+            and turn.lower() == caller.strip().lower()
+            and status in ACTIVE_STATUSES
+        )
         rows.append(("baton", ok, value))
 
     # 2. approval -- an APPROVED review on the CURRENT head, submitted at or

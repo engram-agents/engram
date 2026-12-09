@@ -111,6 +111,20 @@ def test_c2_turn_with_caller_is_baton_ok(tmp_path):
     assert status == 0
 
 
+def test_c2b_closed_baton_with_our_turn_is_baton_no(tmp_path):
+    # A closed baton keeps whatever `turn` it had, so the turn test alone would
+    # call an already-merged PR ready -- the exact state a PR is in the moment
+    # after its own press. Both closed statuses must refuse.
+    for closed in ("merged", "cancelled"):
+        kw = _ok_kwargs(tmp_path)
+        kw["baton_fields"] = dict(kw["baton_fields"], status=closed)
+        rows, exit_status = _baton._ready_rows(**kw)
+        baton = _row(rows, "baton")
+        assert baton[1] is False, closed
+        assert f"status={closed}" in baton[2]
+        assert exit_status == 1, closed
+
+
 # ---------------------------------------------------------------------------
 # C3 — approval binding is the head, not merely "approved"
 # ---------------------------------------------------------------------------
