@@ -74,10 +74,25 @@ def test_C1_long_https_quote_is_filed_unverified_with_warning():
     assert _node_counts(server) == (1, 1)
 
 
+def test_C4_http_url_is_treated_like_https():
+    server = fresh_server()
+    r = json.loads(server.engram_add_observation(payload_json=json.dumps({
+        "url": "http://example.com/http-quote-5090",
+        "title": "Plain http source for the 5090 contract",
+        "quoted_text": "A quote that was never fetched from the page.",
+        "interpretation": "interp text",
+        "claim": "claim text for the http quote contract",
+        "quote_type": "attributed_analysis",
+    })))
+    assert r.get("status") == "created", r
+    assert r["quote_verified"] is False, r
+
+
 def test_C2_short_https_quote_is_refused_and_leaves_no_node():
     server = fresh_server()
     r = _add(server, "abcde")
     assert "error" in r and r.get("status") != "created", r
+    assert "Quote too short" in r["error"], r  # the floor, not some unrelated refusal
     assert _node_counts(server) == (0, 0)
 
 
@@ -86,6 +101,9 @@ def test_C3_docstring_states_the_outcomes_C1_and_C2_assert():
     doc = " ".join((server.engram_add_observation.__doc__ or "").split())
     # the overstated sentence is gone
     assert "always refuses" not in doc, doc
+    # a rephrase must not bring it back: the only "always refus*" allowed is the
+    # short-quote sentence asserted below
+    assert doc.count("always refus") == 1, doc
     # what C1 asserts: a web quote is filed unverified, with the warning
     assert "web URL" in doc and "quote_verified false" in doc, doc
     assert "quote_provenance_warning" in doc, doc
