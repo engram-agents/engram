@@ -2187,6 +2187,8 @@ class CliOwnerError(RuntimeError):
 
 
 def _cli_owner_unreadable(exc: BaseException) -> None:
+    # Duplicates `_owner_read._report_flag_failure` (same line, same sanitising) on purpose: the helper module
+    # itself may be what failed to import, so this cannot call it.
     cls = "".join(ch if ch.isprintable() else "?" for ch in type(exc).__name__)[:80]
     sys.stderr.write(f"engramd.{CLI_OWNER_FLAG_KEY}: engramd_owner_flags failed: {cls}\n")
 
@@ -2231,6 +2233,10 @@ def _run_on_owner_snapshot(src_db: str, run) -> int:
     indeterminate or malformed is exit 1 with one stderr line, never a fallback to a direct read (turn the
     flag OFF for that).
 
+    The store is recognised by `flag_applies`' resolver (one definition, resolved paths): a symlink or a
+    relative spelling of it counts, a HARD link to it does not (it has its own realpath). That is accepted
+    for these read verbs; `rebuild-fts`, which writes, needed the stronger `samefile` check.
+
     Known limit: a SIGKILL mid-run skips the `finally` and leaves one full-store copy in the temp dir; these
     commands have no stale-temp sweep (they are run by hand or by the already-flagged repair script)."""
     applies = _cli_owner_applies(src_db)
@@ -2272,20 +2278,25 @@ def _dump_cli(src_db: str, out_sql: str) -> int:
 
 def _rebuild_fts_cli(db: str) -> int:
     """`rebuild-fts` REWRITES the store it is given, so it refuses this home's store always (flag-independent,
-    no owner probe): the live store is rebuilt by the owner, never by an operator command (ledger row 5; its
-    migration is S-2). Same shape and exit code as `tools/s2_clause_sheet.py` `_refuse_live_store` (2, a
-    `refused:` line); the path test is the shared resolver's, by RESOLVED path. If it cannot be made (a
-    relative ENGRAM_HOME, the helper missing), the command refuses too: it cannot tell."""
+    no owner probe): the live store is not rebuilt by this command; the owner's rebuild path is migrated
+    separately (S-2, ledger row 5). Same shape and exit code as `tools/s2_clause_sheet.py`
+    `_refuse_live_store` (2, a `refused:` line); the path test is the shared resolver's, by RESOLVED path,
+    plus `os.path.samefile` (when both paths exist): a hard link has its own realpath but is the store's
+    inode, and this verb rewrites in place. If the test cannot be made (a relative ENGRAM_HOME, the helper
+    missing, a `samefile` OSError), the command refuses too: it cannot tell."""
     try:
         owner_read = _cli_owner_read_module()
         home = owner_read.engram_home()
         is_home = owner_read.is_home_store(home, db)
+        live = home / "knowledge.db"
+        if not is_home and os.path.exists(db) and live.exists():
+            is_home = os.path.samefile(db, live)
     except Exception as exc:
         print(f"refused: cannot tell whether {db} is this home's store ({type(exc).__name__}: {exc}); "
               f"run rebuild-fts on a copy of the store", file=sys.stderr)
         return 2
     if is_home:
-        print(f"refused: {db} is this home's store ({home / 'knowledge.db'}); rebuild-fts rewrites the "
+        print(f"refused: {db} is this home's store, or a link to it ({live}); rebuild-fts rewrites the "
               f"database in place, so run it on a copy (a backup-API copy in a scratch directory)",
               file=sys.stderr)
         return 2
