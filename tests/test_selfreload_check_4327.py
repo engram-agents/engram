@@ -1332,7 +1332,8 @@ def test_pinned_keys_constant_is_empty_in_this_pr():
     found = [n for n in tree.body if isinstance(n, ast.AnnAssign) and getattr(n.target, "id", "") == "PINNED_KEYS"]
     assert len(found) == 1, "PINNED_KEYS must be one plain annotated constant"
     assert ast.literal_eval(found[0].value) == {}
-    assert "PINNED_FINGERPRINT" not in HELPER.read_text().replace("# ", "").split("PINNED_KEYS", 1)[0] or True
+    assert not any(isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "PINNED_FINGERPRINT" for t in n.targets)
+               for n in tree.body), "the single-key PINNED_FINGERPRINT constant must be gone"
 
 
 def test_helper_makes_no_network_calls():
