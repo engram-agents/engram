@@ -329,6 +329,13 @@ def _outgrow_cornerstone_impl(
     predecessor's own edges are left intact (same "add a copy, don't
     delete the old" convention as supported_by/about above).
 
+    And it carries the predecessor's `exemplifies` edges (#5113) — the
+    registry the surface hook reads is keyed by the TRIGGER node and reaches
+    a cornerstone only through that edge, so without the copy the retired
+    frame would leave the hot path entirely instead of being replaced in it.
+    The registry itself is rebuilt after the commit, for the same reason
+    #5111 rebuilds it after a retraction.
+
     Returns:
         JSON with old + new cornerstone IDs and the rolled frame shape.
     """
@@ -387,8 +394,20 @@ def _outgrow_cornerstone_impl(
             "SELECT target_id FROM edges WHERE source_id = ? AND relation = 'about'",
             (old_cornerstone_id,),
         ).fetchall()
+        # #5113: the exemplar edges are the registry's own access path to this
+        # principle (``principle_triggers.json`` is keyed by the TRIGGER node,
+        # with an ``exemplifies`` edge pointing at the principle), so they get
+        # the same copy convention as supported_by / about below -- the
+        # outgrowth is still exemplified by the same experiences. Without the
+        # copy, retiring the predecessor would leave every trigger key with no
+        # cornerstone entry at all and the evolved frame would never surface.
+        inherited_exemplars = conn.execute(
+            "SELECT source_id FROM edges WHERE target_id = ? AND relation = 'exemplifies'",
+            (old_cornerstone_id,),
+        ).fetchall()
         inherited_support_ids = [r["target_id"] for r in inherited_supports]
         inherited_about_ids = [r["target_id"] for r in inherited_about]
+        inherited_exemplar_ids = [r["source_id"] for r in inherited_exemplars]
 
         # Carry the predecessor's `generalizes` edges to the successor
         # (#2753 epic WS1, item 10): the successor occupies the
@@ -455,6 +474,30 @@ def _outgrow_cornerstone_impl(
                     (new_id, pid, now),
                 )
                 linked_abouts.append(pid)
+            except sqlite3.IntegrityError:
+                pass
+
+        linked_exemplars = []
+        non_current_exemplar_ids = []
+        missing_exemplar_ids = []
+        for eid in inherited_exemplar_ids:
+            row = conn.execute(
+                "SELECT id, is_current FROM nodes WHERE id = ?", (eid,)
+            ).fetchone()
+            if not row:
+                missing_exemplar_ids.append(eid)
+                continue
+            if not row["is_current"]:
+                # A retracted exemplar would be a dead trigger key on the
+                # successor's behalf; report it rather than copying it.
+                non_current_exemplar_ids.append(eid)
+                continue
+            try:
+                conn.execute(
+                    "INSERT INTO edges (source_id, target_id, relation, created_at) VALUES (?, ?, 'exemplifies', ?)",
+                    (eid, new_id, now),
+                )
+                linked_exemplars.append(eid)
             except sqlite3.IntegrityError:
                 pass
 
@@ -530,6 +573,14 @@ def _outgrow_cornerstone_impl(
 
         conn.commit()
 
+        # #5113: the registry the surface hook reads is derived from the edges
+        # just changed, so it is rebuilt here -- after the commit, and before
+        # the durability read-back, because the transaction has landed and the
+        # hot path must stop serving the retired frame whichever verdict the
+        # read-back returns. Best-effort: the outgrow has committed.
+        _rebuild_block: dict = {}
+        core.refresh_principle_triggers_best_effort(_rebuild_block)
+
         # Durability dual read-back (alpha#2193; supersedes the single
         # same-connection read of #2074/#1947). Same-conn alone is BLIND to
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
@@ -541,6 +592,7 @@ def _outgrow_cornerstone_impl(
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
+                **_rebuild_block,
                 "status": (
                     "durability_indeterminate" if _indeterminate
                     else "failed_not_durable"
@@ -582,11 +634,15 @@ def _outgrow_cornerstone_impl(
             "supporting_nodes_linked": linked_supports,
             "missing_supporting_ids": missing_supports,
             "preserved_about_edges": linked_abouts,
+            "preserved_exemplifies": linked_exemplars,
             "preserved_generalizes_parents": linked_generalizes_parents,
             "preserved_generalizes_children": linked_generalizes_children,
             **({"non_current_supporting_ids": non_current_supports} if non_current_supports else {}),
             **({"non_current_about_ids": non_current_about_ids} if non_current_about_ids else {}),
             **({"missing_about_ids": missing_about_ids} if missing_about_ids else {}),
+            **({"non_current_exemplar_ids": non_current_exemplar_ids} if non_current_exemplar_ids else {}),
+            **({"missing_exemplar_ids": missing_exemplar_ids} if missing_exemplar_ids else {}),
+            **_rebuild_block,
         }
         _emb_block = core._embedding_response_block(_emb_outcome)  # #345 PR3 B4
         if _emb_block:

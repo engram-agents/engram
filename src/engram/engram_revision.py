@@ -3920,14 +3920,11 @@ def _refresh_principle_triggers_after_revision(result: dict) -> None:
     Best-effort by contract. The revision has already committed, so a rebuild
     failure must never turn a successful retract into an error; the outcome is
     surfaced under ``cache_rebuild`` so a caller can see that the hot path
-    lagged. It reuses ``_register_exemplar_impl``'s ``{"status": "error",
-    "detail": ...}`` wrapper shape — and improves on that precedent, which
-    surfaces the legacy incidents cache while swallowing the unified rebuild.
+    lagged. The body moved to ``core.refresh_principle_triggers_best_effort``
+    when #5113 needed the same rule for cornerstone outgrowth; the name stays
+    so this module reads as revision-local at its two call sites.
     """
-    try:
-        result["cache_rebuild"] = core._rebuild_principle_triggers()
-    except Exception as exc:  # noqa: BLE001 — best-effort by contract
-        result["cache_rebuild"] = {"status": "error", "detail": str(exc)}
+    core.refresh_principle_triggers_best_effort(result)
 
 
 def _retract_impl(
