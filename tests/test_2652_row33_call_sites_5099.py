@@ -57,6 +57,7 @@ import subprocess
 import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -75,6 +76,9 @@ SHAPES = (
 )
 SPECIAL = "special"
 CLOSED_SHAPES = SHAPES + (SPECIAL,)
+# what a special may be checked against: a flag-OFF shape, or the attached-pack opener argument
+ATTACHED_PACK_URI = "attached-pack-uri"
+SPECIAL_CHECKS = SHAPES + (ATTACHED_PACK_URI,)
 
 # Gate helpers found in the hook sources. Both also match the substring rule; they are
 # listed so a rename of one is a visible edit here.
@@ -381,6 +385,10 @@ def classify(site, population=None):
     return holds[0] if holds else NO_SHAPE
 
 
+def attached_pack_uri(site):
+    raise NotImplementedError
+
+
 def tracked_py_files():
     try:
         out = subprocess.run(
@@ -404,48 +412,58 @@ _START = H + "engram-session-start-hook.py"
 _SURF = H + "engram-surface-hook.py"
 _IFX, _IFE, _ERG, _NSC, _SOLE = SHAPES
 
-# key (path, qualname, ordinal) -> (shape, reason). `reason` is required for `special`.
+class Entry(NamedTuple):
+    shape: str
+    reason: str = ""  # required for `special`
+    # for a special: the structural fact the scanner must still read off the site's AST
+    special_shape: str = ""
+
+
+# key (path, qualname, ordinal) -> Entry
 NAMED_SITES = {
     # the caller supplies a connection (the owner shim when its flag is ON); this open is
     # the no-connection branch
-    (H + "_hooklib.py", "_focused_ids", 1): (_NSC, ""),
+    (H + "_hooklib.py", "_focused_ids", 1): Entry(_NSC),
     # lesson-tripwire hook
-    (_TRIP, "load_tripwires", 1): (_IFX, ""),
-    (_TRIP, "render_triggered_principles", 1): (_IFE, ""),
-    (_TRIP, "load_prevention_lessons", 1): (_IFX, ""),
-    (_TRIP, "check_in_turn_recall", 1): (_IFX, ""),
+    (_TRIP, "load_tripwires", 1): Entry(_IFX),
+    (_TRIP, "render_triggered_principles", 1): Entry(_IFE),
+    (_TRIP, "load_prevention_lessons", 1): Entry(_IFX),
+    (_TRIP, "check_in_turn_recall", 1): Entry(_IFX),
     # session-start hook
-    (_START, "_check_backup_staleness", 1): (_IFX, ""),
-    (_START, "_check_embedding_restore_flag", 1): (_IFX, ""),
-    (_START, "focus_block", 1): (_IFX, ""),
-    (_START, "saved_focus_sets_block", 1): (_IFX, ""),
-    (_START, "session_checkpoint_block", 1): (_IFX, ""),
-    (_START, "sleep_status_block", 1): (_IFX, ""),
-    (_START, "sleep_status_block", 2): (_IFX, ""),
-    (_START, "_main_impl", 1): (
+    (_START, "_check_backup_staleness", 1): Entry(_IFX),
+    (_START, "_check_embedding_restore_flag", 1): Entry(_IFX),
+    (_START, "focus_block", 1): Entry(_IFX),
+    (_START, "saved_focus_sets_block", 1): Entry(_IFX),
+    (_START, "session_checkpoint_block", 1): Entry(_IFX),
+    (_START, "sleep_status_block", 1): Entry(_IFX),
+    (_START, "sleep_status_block", 2): Entry(_IFX),
+    (_START, "_main_impl", 1): Entry(
         SPECIAL,
         "the flag-OFF calibration branch opens the store read-only only to test user_version > 0, "
         "so a flag-OFF fire never builds a store (#3741); a deliberate guard, not a data read",
+        _IFE,
     ),
     # stop hook
-    (H + "engram-stop-hook.py", "_maturity_muted", 1): (_ERG, ""),
+    (H + "engram-stop-hook.py", "_maturity_muted", 1): Entry(_ERG),
     # surface hook
-    (_SURF, "_check_db_liveness", 1): (
+    (_SURF, "_check_db_liveness", 1): Entry(
         SPECIAL,
         "the liveness probe runs only after the owner block has returned on every path; "
         "authorizer-governed (the connection reads PRAGMA user_version and nothing else)",
+        _ERG,
     ),
-    (_SURF, "_check_embedding_restore_flag", 1): (_IFX, ""),
-    (_SURF, "_dormant_focus_set_candidates", 1): (_IFX, ""),
-    (_SURF, "_render_triggered_principles_section", 1): (_IFX, ""),
-    (_SURF, "_query_attached_packs", 1): (
+    (_SURF, "_check_embedding_restore_flag", 1): Entry(_IFX),
+    (_SURF, "_dormant_focus_set_candidates", 1): Entry(_IFX),
+    (_SURF, "_render_triggered_principles_section", 1): Entry(_IFX),
+    (_SURF, "_query_attached_packs", 1): Entry(
         SPECIAL,
         "opens an attached pack database (uri_params mode=ro&immutable=1), not the store; "
         "declared out of scope in the ledger registry",
+        ATTACHED_PACK_URI,
     ),
-    (_SURF, "_main_impl", 1): (_IFX, ""),
+    (_SURF, "_main_impl", 1): Entry(_IFX),
     # user-identity hook: the gate is in the function's only caller
-    (H + "engram-user-identity-hook.py", "get_person_nodes", 1): (_SOLE, ""),
+    (H + "engram-user-identity-hook.py", "get_person_nodes", 1): Entry(_SOLE),
 }
 
 
@@ -503,7 +521,7 @@ def test_each_named_shape_actually_holds_for_its_site():
         entry = NAMED_SITES.get(s.key)
         if entry is None:
             continue  # reported by the key-set cell
-        shape, _reason = entry
+        shape = entry.shape
         if shape == SPECIAL:
             continue
         holds = shapes_holding(s, population)
@@ -514,19 +532,42 @@ def test_each_named_shape_actually_holds_for_its_site():
 
 def test_table_uses_only_the_closed_shape_set_and_every_special_has_a_reason():
     assert NAMED_SITES, "the named table is empty"
-    for key, (shape, reason) in NAMED_SITES.items():
+    for key, entry in NAMED_SITES.items():
+        shape, reason = entry.shape, entry.reason
         assert shape in CLOSED_SHAPES, f"{key}: {shape!r} is not in the closed shape set {CLOSED_SHAPES}"
         if shape == SPECIAL:
             assert isinstance(reason, str) and reason.strip(), f"{key}: a special needs a reason string"
+            assert entry.special_shape in SPECIAL_CHECKS, f"{key}: special_shape {entry.special_shape!r} not in {SPECIAL_CHECKS}"
+        else:
+            assert not entry.special_shape, f"{key}: only a special carries a special_shape"
 
 
 def test_exactly_the_three_named_specials():
-    specials = sorted((k[0], k[1]) for k, (shape, _r) in NAMED_SITES.items() if shape == SPECIAL)
+    specials = sorted((k[0], k[1], e.special_shape) for k, e in NAMED_SITES.items() if e.shape == SPECIAL)
     assert specials == [
-        (H + "engram-session-start-hook.py", "_main_impl"),
-        (H + "engram-surface-hook.py", "_check_db_liveness"),
-        (H + "engram-surface-hook.py", "_query_attached_packs"),
+        (H + "engram-session-start-hook.py", "_main_impl", "if-else-branch"),
+        (H + "engram-surface-hook.py", "_check_db_liveness", "early-return-guard"),
+        (H + "engram-surface-hook.py", "_query_attached_packs", ATTACHED_PACK_URI),
     ], specials
+
+
+def test_each_special_still_holds_the_structure_recorded_for_it():
+    """A special is named, but not exempt: its flag-OFF shape (or the attached-pack opener
+    argument) is still read off the site's AST, so a gate edited away turns this red."""
+    population, sites, _ = real_scan()
+    bad = []
+    for s in sites:
+        entry = NAMED_SITES.get(s.key)
+        if entry is None or entry.shape != SPECIAL:
+            continue
+        if entry.special_shape == ATTACHED_PACK_URI:
+            ok, saw = attached_pack_uri(s), "no immutable=1 uri_params argument"
+        else:
+            holds = shapes_holding(s, population)
+            ok, saw = entry.special_shape in holds, holds or NO_SHAPE
+        if not ok:
+            bad.append(f"{_describe(s)}: recorded {entry.special_shape!r}, the AST gives {saw}")
+    assert not bad, f"a special no longer holds its recorded structure: {bad}"
 
 
 def test_the_user_identity_read_is_recognised_through_its_sole_caller():
@@ -569,7 +610,8 @@ def test_ungated_call_is_no_shape():
 def test_the_word_owner_elsewhere_in_the_function_does_not_gate_the_call():
     # a scanner that looks for the substring 'owner' anywhere in the function would pass this
     assert _classes("""
-        def f(p, owner):
+        def f(p):
+            owner = _owner_active()
             note = "owner"
             owner_conn = None
             conn = connect_regular_ro(p)
@@ -591,7 +633,8 @@ def test_a_non_gate_test_is_not_a_gate():
 
 def test_shape_ifexp_orelse():
     assert _classes("""
-        def f(p, owner):
+        def f(p):
+            owner = _owner_active()
             return _owner_conn() if owner else connect_regular_ro(p, timeout=1.0)
     """) == ["ifexp-orelse"]
 
@@ -605,7 +648,8 @@ def test_shape_ifexp_orelse_with_a_gate_helper_call():
 
 def test_shape_if_else_branch():
     assert _classes("""
-        def f(p, owner):
+        def f(p):
+            owner = _owner_active()
             if owner:
                 conn = _owner_conn()
             else:
@@ -616,7 +660,8 @@ def test_shape_if_else_branch():
 
 def test_shape_if_else_branch_when_nested_below_the_else():
     assert _classes("""
-        def f(p, owner):
+        def f(p):
+            owner = _owner_active()
             if owner:
                 conn = _owner_conn()
             else:
@@ -710,7 +755,8 @@ def test_early_return_guard_must_come_before_the_call():
 def test_early_return_guard_on_a_negated_gate_is_the_wrong_polarity():
     # `if not owner: return` leaves only the flag-ON path after it
     assert _classes("""
-        def a(p, owner):
+        def a(p):
+            owner = _owner_active()
             if not owner:
                 return 1
             return connect_regular_ro(p)
@@ -752,10 +798,12 @@ def test_no_supplied_connection_needs_the_name_bound_to_a_parameter_none_test():
 
 def test_call_in_the_flag_on_branch_is_not_recognised():
     assert _classes("""
-        def a(p, owner):
+        def a(p):
+            owner = _owner_active()
             return connect_regular_ro(p) if owner else _owner_conn()
 
-        def b(p, owner):
+        def b(p):
+            owner = _owner_active()
             if owner:
                 return connect_regular_ro(p)
             return None
@@ -764,7 +812,8 @@ def test_call_in_the_flag_on_branch_is_not_recognised():
 
 def test_call_inside_the_gate_test_itself_is_not_recognised():
     assert _classes("""
-        def a(p, owner):
+        def a(p):
+            owner = _owner_active()
             if owner or connect_regular_ro(p):
                 return 1
             return 2
@@ -773,49 +822,56 @@ def test_call_inside_the_gate_test_itself_is_not_recognised():
 
 def test_negated_gate_direct_call_in_the_body_is_recognised_f():
     assert _classes("""
-        def a(p, owner):
+        def a(p):
+            owner = _owner_active()
             if not owner:
                 conn = connect_regular_ro(p)
             else:
                 conn = _owner_conn()
             return conn
 
-        def b(p, owner):
+        def b(p):
+            owner = _owner_active()
             return connect_regular_ro(p) if not owner else _owner_conn()
     """) == ["if-else-branch", "ifexp-orelse"]
 
 
 def test_negated_gate_call_in_its_else_is_not_recognised_g():
     assert _classes("""
-        def a(p, owner):
+        def a(p):
+            owner = _owner_active()
             if not owner:
                 conn = None
             else:
                 conn = connect_regular_ro(p)
             return conn
 
-        def b(p, owner):
+        def b(p):
+            owner = _owner_active()
             return _owner_conn() if not owner else connect_regular_ro(p)
     """) == [NO_SHAPE, NO_SHAPE]
 
 
 def test_double_negation_flips_back_and_compound_tests_are_not_gates():
     assert _classes("""
-        def a(p, owner):
+        def a(p):
+            owner = _owner_active()
             if not not owner:
                 conn = _owner_conn()
             else:
                 conn = connect_regular_ro(p)
             return conn
 
-        def b(p, owner, x):
+        def b(p, x):
+            owner = _owner_active()
             if owner and x:
                 conn = _owner_conn()
             else:
                 conn = connect_regular_ro(p)
             return conn
 
-        def c(p, owner):
+        def c(p):
+            owner = _owner_active()
             if owner is None:
                 conn = _owner_conn()
             else:
@@ -911,7 +967,8 @@ def test_vi_a_sole_caller_gated_by_an_ifexp_or_a_guard_is_recognised():
         def get_nodes():
             return connect_regular_ro(DB)
 
-        def main(owner):
+        def main():
+            owner = _owner_active()
             return via_owner() if owner else get_nodes()
     """) == ["gated-by-sole-caller"]
     assert _classes("""
@@ -927,7 +984,8 @@ def test_vi_a_sole_caller_gated_by_an_ifexp_or_a_guard_is_recognised():
 
 def test_vi_b_two_callers_is_not_recognised():
     assert _classes(_VI_GATED + """
-    def other(owner):
+    def other():
+        owner = _owner_active()
         return via_owner() if owner else get_nodes()
     """) == [NO_SHAPE]
 
@@ -978,7 +1036,8 @@ def test_vi_the_gate_must_be_in_the_callers_own_function_no_chains():
         def helper():
             return get_nodes()
 
-        def main(owner):
+        def main():
+            owner = _owner_active()
             return via_owner() if owner else helper()
     """) == [NO_SHAPE]
 
@@ -998,7 +1057,8 @@ def test_vi_only_a_module_level_function_qualifies():
             def get_nodes(self):
                 return connect_regular_ro(DB)
 
-        def main(owner, k):
+        def main(k):
+            owner = _owner_active()
             return via_owner() if owner else k.get_nodes()
     """) == [NO_SHAPE]
 
@@ -1010,7 +1070,8 @@ def test_vi_another_unguarded_opener_path_inside_the_function_breaks_it():
             b = connect_regular_ro(DB)
             return a, b
 
-        def main(owner):
+        def main():
+            owner = _owner_active()
             return via_owner() if owner else get_nodes()
     """) == [NO_SHAPE, NO_SHAPE]
     assert _classes("""
@@ -1018,7 +1079,8 @@ def test_vi_another_unguarded_opener_path_inside_the_function_breaks_it():
             keep = connect_regular_ro
             return connect_regular_ro(DB)
 
-        def main(owner):
+        def main():
+            owner = _owner_active()
             return via_owner() if owner else get_nodes()
     """) == [NO_SHAPE]
 
@@ -1057,3 +1119,145 @@ def test_vi_the_sole_caller_may_live_in_another_file():
         def get_nodes():
             return connect_regular_ro(DB)
     """, extra={"n.py": caller}) == ["gated-by-sole-caller"]
+
+
+# ---- the owner-gate rule: an explicit helper set, or a local assigned from one ----
+
+
+def test_a_helper_outside_the_explicit_set_is_not_a_gate_even_with_owner_in_its_name():
+    assert _classes("""
+        def f(p):
+            return a() if _owner_read_failed() else connect_regular_ro(p)
+
+        def g(p):
+            if _owner_read_failed():
+                c = a()
+            else:
+                c = connect_regular_ro(p)
+            return c
+    """) == [NO_SHAPE, NO_SHAPE]
+
+
+def test_a_variable_named_for_owner_is_not_a_gate_unless_assigned_from_a_gate_helper():
+    assert _classes("""
+        def a(p):
+            owner_failed = _owner_failed()
+            return x() if owner_failed else connect_regular_ro(p)
+
+        def b(p, owner_failed):
+            return x() if owner_failed else connect_regular_ro(p)
+
+        def c(p):
+            owner = compute()
+            return x() if owner else connect_regular_ro(p)
+
+        def d(p, owner):
+            return x() if owner else connect_regular_ro(p)
+
+        def e(p):
+            owner = _owner_active()
+            owner = compute()
+            return x() if owner else connect_regular_ro(p)
+    """) == [NO_SHAPE] * 5
+
+
+def test_a_local_assigned_from_a_gate_helper_is_a_gate_with_its_polarity():
+    assert _classes("""
+        def a(p):
+            owner = _owner_active()
+            if not owner:
+                c = connect_regular_ro(p)
+            else:
+                c = x()
+            return c
+
+        def b(p):
+            owner = _owner_reads_enabled()
+            return x() if owner else connect_regular_ro(p)
+
+        def c(p):
+            owner = _owner_active()
+            if not owner:
+                c = x()
+            else:
+                c = connect_regular_ro(p)
+            return c
+    """) == ["if-else-branch", "ifexp-orelse", NO_SHAPE]
+
+
+def test_the_local_must_be_assigned_in_the_same_function():
+    assert _classes("""
+        def setup():
+            owner = _owner_active()
+
+        def f(p):
+            return x() if owner else connect_regular_ro(p)
+    """) == [NO_SHAPE]
+
+
+def test_a_gate_helper_named_but_not_called_is_not_a_gate():
+    assert _classes("""
+        def f(p):
+            return x() if _owner_active else connect_regular_ro(p)
+    """) == [NO_SHAPE]
+
+
+def test_a_gate_helper_called_through_an_attribute_is_a_gate():
+    assert _classes("""
+        def f(p):
+            return x() if hooklib._owner_active() else connect_regular_ro(p)
+    """) == ["ifexp-orelse"]
+
+
+def test_a_name_containing_owned_is_not_a_gate():
+    assert _classes("""
+        def ids(read_conn=None):
+            owned = read_conn is None
+            if owned:
+                conn = x()
+            else:
+                conn = connect_regular_ro("p")
+            return conn
+    """) == [NO_SHAPE]
+
+
+def test_sole_caller_whose_gate_is_not_a_gate_helper_is_not_recognised():
+    assert _classes("""
+        def get_nodes():
+            return connect_regular_ro(DB)
+
+        def main():
+            if _owner_read_failed():
+                people = via_owner()
+            else:
+                people = get_nodes()
+            return people
+    """) == [NO_SHAPE]
+
+
+def test_a_constant_false_guard_is_not_a_gate():
+    assert _classes("""
+        def liveness(p):
+            if False:
+                return 1
+            return connect_regular_ro(p)
+    """) == [NO_SHAPE]
+    assert _classes("""
+        def liveness(p):
+            if _owner_active():
+                return 1
+            return connect_regular_ro(p)
+    """) == ["early-return-guard"]
+
+
+def test_attached_pack_uri_reads_the_opener_argument():
+    def one(call):
+        sites, _ = _sites(f"def f(p, uri):\n    return {call}\n")
+        return attached_pack_uri(sites[0])
+
+    assert one('connect_regular_ro(p, uri_params="mode=ro&immutable=1")')
+    assert one('_hooklib.connect_regular_ro(p, "mode=ro&immutable=1")')
+    assert not one("connect_regular_ro(p)")
+    assert not one('connect_regular_ro(p, uri_params="mode=ro")')
+    assert not one("connect_regular_ro(p, uri_params=uri)")
+    assert not one('connect_regular_ro(p, timeout="immutable=1")')
