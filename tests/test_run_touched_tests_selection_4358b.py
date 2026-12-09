@@ -11,7 +11,7 @@ Written BEFORE the implementation (contract-first). The contract, by cell group:
   C3  the guard set is read from the policy document (guard_set(repo_root)):
       anchor missing or no test paths -> exit 4; any named path absent from the
       tree -> every missing path named, exit 3; the real document's guard tests
-      are exactly the 56 pinned here.
+      are exactly the 57 pinned here.
   C4  no changed files -> exit 5, the guard set is not printed as a selection.
   C5  a non-full selection equal to the whole tests/ universe -> exit 6; the
       full-suite triggers stop with exit 7 (E1-E5 at the end of this file).
@@ -47,14 +47,14 @@ _spec = importlib.util.spec_from_file_location("run_touched_tests_4358b", str(RU
 _runner = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_runner)
 
-# The 56 guard tests of PR-MERGE-POLICY "Owner merge" item 4 (21 when this contract was
+# The 57 guard tests of PR-MERGE-POLICY "Owner merge" item 4 (21 when this contract was
 # written; tests/test_hook_injection_bounds.py was added with its own cell in
 # tests/test_policy_guard_list_4487.py, and the 31 whole-tree enumerators of the 2026-11-18 census with a
 # table-driven cell there; tests/test_service_manager_guard_roots_3519.py was added with this
 # PR's policy row, the live-forum guard, #4475; tests/test_retired_multi_agent_axis_4255.py and
-# tests/test_owner_test_stamp_discipline_3753.py were added for #5076 and #5079). A policy edit that drops or adds one
-# goes red in test_c3_real_document_guard_tests_are_exactly_the_56.
-GUARD_56 = {
+# tests/test_owner_test_stamp_discipline_3753.py were added for #5076 and #5079; tests/test_build_runner_census_5076.py for #5076 item 3). A policy edit that drops or adds one
+# goes red in test_c3_real_document_guard_tests_are_exactly_the_57.
+GUARD_57 = {
     "tests/test_syspath_shadow_guard.py",
     "tests/test_tiers_manifest.py",
     "tests/test_run_touched_tests.py",
@@ -111,6 +111,7 @@ GUARD_56 = {
     "tests/test_service_manager_guard_roots_3519.py",
     "tests/test_retired_multi_agent_axis_4255.py",
     "tests/test_owner_test_stamp_discipline_3753.py",
+    "tests/test_build_runner_census_5076.py",
 }
 
 _CONFTEST_A_ROOT = textwrap.dedent(
@@ -272,10 +273,11 @@ def test_c3_the_hand_copied_constant_is_gone():
     assert not hasattr(_runner, "GUARD_SET_TESTS")
 
 
-def test_c3_real_document_guard_tests_are_exactly_the_56():
+# Removed-test: tests/test_run_touched_tests_selection_4358b.py::test_c3_real_document_guard_tests_are_exactly_the_56 — renamed to test_c3_real_document_guard_tests_are_exactly_the_57: the guard set is 57 files now (the build-runner census joined it), and the new cell asserts the same contract at the new size
+def test_c3_real_document_guard_tests_are_exactly_the_57():
     tests, tools = _runner.guard_set(str(REPO_ROOT))
-    assert set(tests) == GUARD_56
-    assert len(tests) == len(set(tests)) == 56
+    assert set(tests) == GUARD_57
+    assert len(tests) == len(set(tests)) == 57
     assert "tools/scan-leaks.py" in tools and "tools/test_id_set_check.py" in tools
     assert all(t.startswith("tools/") for t in tools)
 
