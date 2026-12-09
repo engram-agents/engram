@@ -667,3 +667,23 @@ def test_r8_a_link_to_a_store_that_does_not_exist_yet_is_refused_and_creates_not
     rc, so, se = run_cli(["rebuild-fts", str(link)])
     assert_refused(rc, so, se)
     assert not live.exists(), "the rebuild created the live store through the link"
+
+
+def test_r9_a_nonexistent_path_is_not_refused_as_cannot_tell_while_the_store_exists(home, stale_live, tmp_path):
+    """The samefile guard (both paths must exist) keeps a missing `db` out of the "cannot tell" refusal.
+    Pins existing behaviour (green on the unmodified code, so no red-before-code); asserts only that it is not refused, and says
+    nothing about what the command then does with the missing file."""
+    missing = tmp_path / "does-not-exist.db"
+    assert not missing.exists() and stale_live.exists()
+    before = (checkpointed_sha(stale_live), fts_hits(stale_live))
+    rc, so, se = run_cli(["rebuild-fts", str(missing)])
+    assert rc != 2 and "refused:" not in se, (rc, so, se)
+    assert (sha(stale_live), fts_hits(stale_live)) == before  # and the store was never touched
+
+
+def test_r9_control_the_same_cell_on_a_real_copy_still_behaves_as_r1(home, stale_live, tmp_path):
+    copy = tmp_path / "copy.db"
+    shutil.copy(stale_live, copy)
+    rc, so, se = run_cli(["rebuild-fts", str(copy)])
+    assert (rc, so, se) == (0, "FTS rebuilt\n", ""), (rc, so, se)
+    assert fts_hits(copy) == N_LIVE
