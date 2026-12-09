@@ -780,6 +780,33 @@ def _socket_path_too_long_reason():
         return None
 
 
+# #4943: the socket sits directly in ENGRAM_HOME (no 0700 run/ directory in
+# front of it), so its own mode is the only gate. A plain bind() leaves it at
+# whatever the umask produces: 0755 under 022, but 0775 under 002, where any
+# user in the group can connect and ask for recall over this home's store.
+# Same fix the owner daemon carries for its socket (#3194).
+SOCKET_FILE_MODE = 0o700
+
+
+def _bind_server_socket(path):
+    """Bind an AF_UNIX stream socket at `path` and make the inode owner-only.
+
+    Returns the bound socket, NOT yet listening: the caller calls listen()
+    after this returns, so no client can connect while the inode still has
+    its umask-derived mode. chmod rather than a umask swap, because the
+    daemon's watchdog and indexer threads are already running and writing
+    files; a process-wide umask change would race them.
+    """
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server.bind(path)
+        os.chmod(path, SOCKET_FILE_MODE)
+    except BaseException:
+        server.close()
+        raise
+    return server
+
+
 def main():
     global _client, _bound_socket, _lock_fd
 
@@ -978,8 +1005,7 @@ def main():
     indexer_thread.start()
 
     # Create Unix socket server
-    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(SOCKET_PATH)
+    server = _bind_server_socket(SOCKET_PATH)
     # Ownership flag flips ONLY after bind() returns successfully (#2713)
     # -- cleanup()'s SOCKET_PATH unlink is gated on this, not on pidfile
     # identity. Set immediately after the call that establishes ownership,
