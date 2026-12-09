@@ -283,11 +283,12 @@ def test_v1_a_flag_that_cannot_be_read_is_off_with_the_resolvers_one_stderr_line
 
 # ---- V2: flag ON, this home's store, owner answers -------------------------------------------------------
 
-def check_v2(home, live, view, monkeypatch, verb):
+def check_v2(home, live, view, monkeypatch, verb, src=None):
+    """`src` is the spelling of the store handed to the CLI (default: the live path itself)."""
     set_flag(home)
     spy = Spy().install(monkeypatch)
     with ViewOwner(home, view) as owner:
-        rc, so, se = run_cli(verb.argv(live))
+        rc, so, se = run_cli(verb.argv(live if src is None else src))
     assert rc == 0 and se == "", (rc, so, se)
     assert LINE_RE[verb.name].match(so), so
     got = verb.nodes(so)
@@ -334,6 +335,67 @@ def test_v2_the_real_script_entry_point_does_the_same(home, live, view, verb):
     assert verb.nodes(r.stdout) == N_SNAP
     assert len(owner.snapshot_requests) == 1
     assert not Path(owner.snapshot_requests[0]).parent.exists()
+
+
+# ---- V2b: the store is recognised by its RESOLVED path, not by its spelling ------------------------------
+
+def test_v2b_a_symlink_to_the_store_is_served_from_the_owner_snapshot(home, live, view, monkeypatch, tmp_path, verb):
+    link = tmp_path / "link.db"
+    link.symlink_to(live)
+    check_v2(home, live, view, monkeypatch, verb, src=str(link))
+
+
+def test_v2b_a_relative_spelling_of_the_store_is_served_from_the_owner_snapshot(home, live, view, monkeypatch, tmp_path, verb):
+    elsewhere = tmp_path / "cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    rel = os.path.relpath(live, elsewhere)
+    assert not os.path.isabs(rel) and rel != str(live)
+    check_v2(home, live, view, monkeypatch, verb, src=rel)
+
+
+def test_v2b_control_a_copy_sharing_the_basename_elsewhere_is_not_served_from_the_owner(home, live, view, monkeypatch, tmp_path, verb):
+    set_flag(home)
+    sub = tmp_path / "elsewhere"
+    sub.mkdir()
+    copy = str(shutil.copy(live, sub / "knowledge.db"))
+    spy = Spy().install(monkeypatch)
+    with ViewOwner(home, view) as owner:
+        rc, so, se = run_cli(verb.argv(copy))
+    assert rc == 0 and se == "" and verb.nodes(so) == N_LIVE, (rc, so, se)
+    assert_no_owner_contact(owner)
+    assert vr_tmpdirs(spy) == []
+
+
+# ---- V1b: the flag cannot be read at all (the CLI's own except branch) ----------------------------------
+
+CANNOT_READ_LINE = f"engramd.{FLAG_KEY}: engramd_owner_flags failed: "
+
+
+def test_v1b_a_relative_engram_home_reads_off_with_one_stderr_line_and_the_direct_path(home, live, view, monkeypatch, tmp_path, verb):
+    other = str(shutil.copy(live, tmp_path / "copy.db"))
+    want = verb.direct_line(other, home)
+    monkeypatch.setenv("ENGRAM_HOME", "relative/home")
+    with ViewOwner(home, view) as owner:
+        rc, so, se = run_cli(verb.argv(other))
+    assert rc == 0 and so == want and verb.nodes(so) == N_LIVE, (rc, so, se)
+    assert se == CANNOT_READ_LINE + "ValueError\n", se
+    assert_no_owner_contact(owner)
+
+
+def test_v1b_an_unimportable_owner_read_helper_reads_off_with_one_stderr_line_and_the_direct_path(home, live, view, monkeypatch, tmp_path, verb):
+    import tools
+
+    other = str(shutil.copy(live, tmp_path / "copy.db"))
+    want = verb.direct_line(other, home)
+    set_flag(home)
+    monkeypatch.delattr(tools, "_owner_read", raising=False)
+    monkeypatch.setitem(sys.modules, "tools._owner_read", None)  # `from tools import _owner_read` now raises ImportError
+    with ViewOwner(home, view) as owner:
+        rc, so, se = run_cli(verb.argv(other))
+    assert rc == 0 and so == want and verb.nodes(so) == N_LIVE, (rc, so, se)
+    assert se == CANNOT_READ_LINE + "ModuleNotFoundError\n", se
+    assert_no_owner_contact(owner)
 
 
 # ---- V3: any other file is read directly ---------------------------------------------------------------
@@ -552,6 +614,43 @@ def test_r5_control_a_copy_sharing_the_basename_in_another_directory_is_not_refu
     sub.mkdir()
     copy = sub / "knowledge.db"
     shutil.copy(stale_live, copy)
+    rc, so, se = run_cli(["rebuild-fts", str(copy)])
+    assert (rc, so, se) == (0, "FTS rebuilt\n", ""), (rc, so, se)
+    assert fts_hits(copy) == N_LIVE
+
+
+def test_r6_when_it_cannot_be_told_whether_the_path_is_the_store_it_refuses(home, stale_live, tmp_path, monkeypatch):
+    """A relative ENGRAM_HOME: the home cannot be resolved, so `rebuild-fts` refuses (exit 2, one `refused:`
+    line, nothing changed) rather than guess."""
+    copy = tmp_path / "copy.db"
+    shutil.copy(stale_live, copy)
+    before = (checkpointed_sha(copy), fts_hits(copy))
+    monkeypatch.setenv("ENGRAM_HOME", "relative/home")
+    rc, so, se = run_cli(["rebuild-fts", str(copy)])
+    assert rc == 2 and so == "", (rc, so, se)
+    assert se.startswith("refused:") and se.endswith("\n") and se.count("\n") == 1 and "copy" in se, se
+    assert (sha(copy), fts_hits(copy)) == before
+
+
+def test_r7_a_hard_link_to_the_store_is_refused_and_the_store_left_unchanged(home, stale_live):
+    """A hard link has its own realpath but IS the store's inode: rebuilding it rewrites the live store."""
+    sub = home / "linkdir"
+    sub.mkdir()
+    link = sub / "hard.db"
+    os.link(stale_live, link)
+    assert os.path.realpath(link) != os.path.realpath(stale_live) and os.path.samefile(link, stale_live)
+    before = (checkpointed_sha(stale_live), fts_hits(stale_live))
+    rc, so, se = run_cli(["rebuild-fts", str(link)])
+    assert_refused(rc, so, se)
+    assert (sha(stale_live), fts_hits(stale_live)) == before
+
+
+def test_r7_control_a_real_copy_is_not_refused_as_a_hard_link(home, stale_live):
+    sub = home / "linkdir"
+    sub.mkdir()
+    copy = sub / "copy.db"
+    shutil.copy(stale_live, copy)
+    assert not os.path.samefile(copy, stale_live)
     rc, so, se = run_cli(["rebuild-fts", str(copy)])
     assert (rc, so, se) == (0, "FTS rebuilt\n", ""), (rc, so, se)
     assert fts_hits(copy) == N_LIVE
