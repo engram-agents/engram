@@ -21,13 +21,27 @@ with an `-alpha` suffix during the alpha phase.
   setting off to read it directly); `dump` also leaves `<out.sql>` as it was. A `<store>` that is any other
   file is read directly, as before. With the setting off, both commands are the ones they were before;
   `verify_roundtrip()` and `dump_stripped()` are unchanged. Known limit: a SIGKILL during the run skips the
-  clean-up and leaves one full copy of the store in the temp directory; these commands do not sweep for such
-  leftovers.
+  clean-up and leaves one full copy of the store in the temp directory; the next run sweeps it (see the next
+  entry).
   Coupling to note: with `engram_backup_cli_reads_via_owner` ON and `fix_git_backup_reads_via_owner` OFF, steps 3
   (`dump`) and 4 (`verify`) of `tools/engram-fix-git-backup.sh` pass the live store to a command that now goes
   through the owner, so an owner that is down makes those steps exit 1. That is the only failing combination:
   with `fix_git_backup_reads_via_owner` ON the script passes its own snapshot copy and nothing changes, and with
   the CLI setting OFF both commands behave as before.
+
+- `python3 engram_backup.py verify` and `dump` now sweep stale `.engram-cli-owner-*` directories from the system
+  temp directory at the start of every run (follow-up of #5093, part of #2652, #5105). A killed run (SIGKILL)
+  leaves one full copy of the store there; the sweep removes such a directory when it is a real directory owned
+  by the running user, its name starts with `.engram-cli-owner-`, and it is older than 6 hours (a judgement, not
+  a measurement: one run takes about a minute, so a live run is never touched). It runs also with the setting
+  `engramd.engram_backup_cli_reads_via_owner` off, since a leftover outlives the setting being turned off, and
+  before the owner is contacted. It reports on stderr only (`removed stale CLI owner temp dir: <path> (age Nh)`),
+  so stdout of both commands is as before, and a sweep that fails prints one `warning:` line and never changes
+  the command's result or exit code (a directory that another sweep removes while this one runs is skipped, and the sweep goes on). `rebuild-fts` and the direct functions do not sweep. The loop is now one
+  shared helper, `sweep_stale_tmpdirs` in `tools/_owner_read.py`; `tools/backup_knowledge_db.py` uses it for its
+  own `.engram-bk-owner-*` directories with the same output as before, except in one case: a directory that
+  vanishes between the listing and its removal is now skipped silently and the sweep goes on (the old loop printed
+  `warning: stale owner temp-dir sweep failed: FileNotFoundError: ...` and stopped).
 
 - The build honours `SOURCE_DATE_EPOCH`: set to an integer count of Unix seconds, it replaces the clock in the build version stamp, so two builds of one commit with the same value carry the same version, and the build manifest (`.engram-build-manifest.json`) gains two fields: `build_stamp` (the 14-digit stamp used) and `build_stamp_source` (`SOURCE_DATE_EPOCH` or `clock`), so a digest mismatch can say which epoch each side built with (for the #4327 self-reload gate). A set value that is empty, not a plain base-10 integer, negative or out of range makes the build refuse and name the value (a value of thousands of digits too); it never falls back to the clock. Unset, nothing changes. (part of #5061)
 - A checkpoint can read one engramd owner snapshot instead of opening the live store (unit B-2 of #2652,

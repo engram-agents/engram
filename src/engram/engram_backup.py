@@ -2178,6 +2178,9 @@ def _reclaim_cli(args) -> int:
 CLI_OWNER_FLAG_KEY = "engram_backup_cli_reads_via_owner"
 _CLI_OWNER_TMP_PREFIX = ".engram-cli-owner-"
 _CLI_OWNER_SNAPSHOT_NAME = "knowledge.snap.db"
+# Older than this, a `.engram-cli-owner-*` dir is an orphan of a killed run. A JUDGEMENT, not a measurement: one
+# run takes about a minute, so 6 h cannot catch a live run (the same bound as U15's `.engram-bk-owner-*` sweep).
+_CLI_OWNER_TMP_STALE_SECONDS = 6 * 3600
 
 
 class CliOwnerError(RuntimeError):
@@ -2200,6 +2203,28 @@ def _cli_owner_read_module():
     from tools import _owner_read as owner_read
 
     return owner_read
+
+
+def _sweep_stale_cli_owner_tmpdirs() -> None:
+    """Remove `.engram-cli-owner-*` dirs a killed `verify`/`dump` left in the system temp dir (#5105), through
+    the shared `_owner_read.sweep_stale_tmpdirs` the flag gate already loads. Prints to STDERR only (stdout of
+    the verbs is unchanged) and never fails the command: a failure is one warning line; a helper module that
+    cannot be imported skips the sweep silently (the gate prints its own line for that)."""
+    try:
+        owner_read = _cli_owner_read_module()
+    except Exception:
+        return  # any load failure (ImportError, a RuntimeError or SyntaxError at module top level): the flag gate
+        # around the same load prints its own single line, so the sweep adds none and never fails the command
+    try:
+        res = owner_read.sweep_stale_tmpdirs(tempfile.gettempdir(), _CLI_OWNER_TMP_PREFIX,
+                                             _CLI_OWNER_TMP_STALE_SECONDS)
+    except Exception as exc:
+        print(f"warning: stale CLI owner temp-dir sweep failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return
+    for path, age in res.removed:
+        print(f"removed stale CLI owner temp dir: {path} (age {age / 3600:.0f}h)", file=sys.stderr)
+    if res.error is not None:
+        print(f"warning: stale CLI owner temp-dir sweep failed: {res.error}", file=sys.stderr)
 
 
 def _cli_owner_applies(src_db: str):
@@ -2237,8 +2262,10 @@ def _run_on_owner_snapshot(src_db: str, run) -> int:
     relative spelling of it counts, a HARD link to it does not (it has its own realpath). That is accepted
     for these read verbs; `rebuild-fts`, which writes, needed the stronger `samefile` check.
 
-    Known limit: a SIGKILL mid-run skips the `finally` and leaves one full-store copy in the temp dir; these
-    commands have no stale-temp sweep (they are run by hand or by the already-flagged repair script)."""
+    A SIGKILL mid-run skips the `finally` and leaves one full-store copy in the temp dir, so every run starts
+    by sweeping the stale ones (#5105): `.engram-cli-owner-*`, older than 6 h, on BOTH flag paths (an orphan
+    outlives a flag turned back OFF), before the flag is read and before this run's own `mkdtemp`."""
+    _sweep_stale_cli_owner_tmpdirs()
     applies = _cli_owner_applies(src_db)
     if applies is None:
         return run(src_db)

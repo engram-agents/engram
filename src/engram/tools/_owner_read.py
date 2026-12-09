@@ -27,11 +27,14 @@ from __future__ import annotations
 import errno
 import importlib
 import os
+import shutil
 import sqlite3
 import stat
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 __all__ = [
     "OwnerReadSpec",
@@ -50,6 +53,8 @@ __all__ = [
     "StoreNotAStore",
     "snapshot",
     "write",
+    "SweepResult",
+    "sweep_stale_tmpdirs",
 ]
 
 # A stuck owner is an error and not a hang. A JUDGEMENT, not a measurement (a tool runs once per sleep,
@@ -62,6 +67,67 @@ DEFAULT_SNAPSHOT_SECONDS = 35.0
 # A typed owner write (U16, #3879) waits past the owner's own write-lock budget so the owner's typed answer
 # (busy, readback_mismatch) arrives instead of this side giving up first. A JUDGEMENT, not a measurement.
 DEFAULT_WRITE_SECONDS = 30.0
+
+
+class SweepResult(NamedTuple):
+    """What `sweep_stale_tmpdirs` did: `removed` and `would_remove` are lists of `(path, age_seconds)`; `error`
+    is None, or "<ExceptionTypeName>: <message>" when the sweep stopped on a failure."""
+
+    removed: list
+    would_remove: list
+    error: "str | None"
+
+
+def sweep_stale_tmpdirs(parent, prefix, max_age_seconds, *, dry_run=False, now=None, uid=None) -> SweepResult:
+    """Remove the temp dirs a killed run left in `parent` (#5105; the one loop behind U15's `.engram-bk-owner-*`
+    sweep and the CLI's `.engram-cli-owner-*` sweep).
+
+    An entry is swept only when ALL hold: its name STARTS with `prefix` (a plain string prefix, never a glob or
+    a regex); it is a real directory (`lstat`: a symlink or file is never followed or removed); it is owned by
+    `uid` (default this process's); and its age, `now - st_mtime`, is STRICTLY greater than `max_age_seconds`
+    (a live run's fresh dir is never touched). Only `parent`'s direct entries are looked at; nothing is entered
+    unless it is removed, and nothing outside `parent` is touched.
+
+    Never raises an `Exception`: the first failure (scandir, lstat or rmtree) stops the sweep and comes back as
+    `error`, with whatever was removed before it. One exception is skipped instead: a `FileNotFoundError` for ONE
+    entry (it vanished between the listing and its lstat or removal: another sweep, or its own run, took it) is
+    ignored and the sweep goes on with the next entry; every other error, a PermissionError included, still stops. `KeyboardInterrupt` and friends are not swallowed. With
+    `dry_run`, nothing is removed and each sweepable dir is listed in `would_remove`.
+    """
+    removed: list = []
+    would_remove: list = []
+    try:
+        if not os.path.isdir(parent):
+            return SweepResult(removed, would_remove, None)
+        if now is None:
+            now = time.time()
+        if uid is None:
+            uid = os.getuid()
+        with os.scandir(parent) as it:
+            entries = list(it)
+        for entry in entries:
+            if not entry.name.startswith(prefix):
+                continue
+            path = os.path.join(parent, entry.name)
+            try:
+                st = os.lstat(path)
+                if not stat.S_ISDIR(st.st_mode):
+                    continue
+                if st.st_uid != uid:
+                    continue
+                age = now - st.st_mtime
+                if not age > max_age_seconds:
+                    continue
+                if dry_run:
+                    would_remove.append((path, age))
+                else:
+                    shutil.rmtree(path)
+                    removed.append((path, age))
+            except FileNotFoundError:
+                continue
+    except Exception as exc:
+        return SweepResult(removed, would_remove, f"{type(exc).__name__}: {exc}")
+    return SweepResult(removed, would_remove, None)
 
 
 def engram_home() -> Path:
