@@ -1527,3 +1527,168 @@ def test_r3_the_docstring_states_what_now_bounds_status_and_action():
     assert "open text channel" not in doc
     assert "STATUS_KEYS" in doc and "EDIT_ACTIONS" in doc
     assert "drift" in doc and "`other`" in doc
+
+
+# --- round 4: the two numeric columns of `nodes` are not a channel --------------------------
+# SQLite column affinity lets a TEXT (or BLOB) value sit in an INTEGER / REAL column, in the
+# store and in the output file alike. Every value copied into the file must therefore have the
+# type its column declares, or be NULL.
+
+
+def _plant_off_type_numbers(c, tag="r4"):
+    """Insert current nodes whose numeric columns hold a canary string, a blob, or a number of
+    the wrong kind. Returns the ids inserted. The store accepts all of them (by affinity)."""
+    base = _z(NOW - timedelta(days=3))
+    rows = [
+        # (suffix, type, confidence, is_current, metadata)
+        ("conf_text_der", "derivation", CANARY, 1,
+         json.dumps({"reasoning_type": "inductive_generalization"})),
+        ("conf_text_obs", "observation_factual", CANARY, 1,
+         json.dumps({"source_class": "external"})),
+        ("conf_text_lesson", "lesson", CANARY, 1, None),
+        ("conf_blob", "derivation", sqlite3.Binary(CANARY.encode()), 1,
+         json.dumps({"reasoning_type": "deductive_modus_ponens"})),
+        ("cur_text", "observation_factual", 0.9, CANARY,
+         json.dumps({"source_class": "external"})),
+        ("cur_blob", "observation_factual", 0.9, sqlite3.Binary(CANARY.encode()), None),
+        ("cur_two", "observation_factual", 0.9, 2, None),
+        ("cur_half", "observation_factual", 0.9, 0.5, None),
+        ("both_text", "derivation", CANARY, CANARY, json.dumps({"x": "y"})),
+    ]
+    ids = []
+    for suffix, ntype, conf, cur, meta in rows:
+        nid = f"{tag}_{suffix}"
+        ids.append(nid)
+        _insert(c, "nodes", id=nid, type=ntype, created_at=base, confidence=conf,
+                is_current=cur, status="active",
+                quote_type="hard_data" if ntype == "observation_factual" else None,
+                metadata=meta)
+    c.commit()
+    return ids
+
+
+def test_r4_the_store_accepts_off_type_numbers_by_affinity(store):
+    """Control on the fixture: the planted values really sit in the numeric columns as TEXT /
+    BLOB (so the build, not the store, is what has to bound them)."""
+    db, c = store
+    _plant_off_type_numbers(c)
+    got = {r[0]: (r[1], r[2]) for r in c.execute(
+        "SELECT id, typeof(confidence), typeof(is_current) FROM nodes WHERE id LIKE 'r4_%'")}
+    assert got["r4_conf_text_der"][0] == "text"
+    assert got["r4_conf_blob"][0] == "blob"
+    assert got["r4_cur_text"][1] == "text"
+    assert got["r4_cur_blob"][1] == "blob"
+    assert got["r4_cur_half"][1] == "real"
+    assert got["r4_both_text"] == ("text", "text")
+
+
+def test_r4_a_canary_in_confidence_and_is_current_is_absent_from_the_file(store, tmp_path):
+    db, c = store
+    _plant_off_type_numbers(c)
+    out = _build(c, tmp_path)  # the build must not raise
+    _assert_no_canary(out)
+    _assert_no_sidecars(out)
+    _assert_schema_exact(out)
+    assert len(_rows(out, "nodes")) > 50  # and the build did not simply skip the store
+
+
+def test_r4_a_non_number_confidence_is_null_and_a_non_flag_is_current_is_null(store, tmp_path):
+    db, c = store
+    _plant_off_type_numbers(c)
+    out = _build(c, tmp_path)
+    rows = _rows(out, "nodes")
+    assert {r["is_current"] for r in rows} <= {0, 1, None}
+    fixture_null = c.execute("SELECT COUNT(*) FROM nodes WHERE id NOT LIKE 'r4_%' AND "
+                             "confidence IS NULL").fetchone()[0]
+    # five planted rows hold a text / blob confidence; the other NULLs are the fixture's
+    assert sum(r["confidence"] is None for r in rows) == fixture_null + 5
+    # planted is_current of text, blob, 2, 0.5, text: five rows, all NULL in the file
+    assert sum(r["is_current"] is None for r in rows) == 5
+
+
+def test_r4_is_current_one_and_zero_and_real_confidence_are_copied_as_stored(store, tmp_path):
+    db, c = store
+    out = _build(c, tmp_path)
+    key = lambda r: (r[0], -1 if r[1] is None else r[1])  # noqa: E731
+    want = sorted((tuple(r) for r in c.execute("SELECT is_current, confidence FROM nodes")),
+                  key=key)
+    got = sorted(((r["is_current"], r["confidence"]) for r in _rows(out, "nodes")), key=key)
+    assert want == got
+    assert {r[0] for r in got} == {0, 1}
+
+
+def test_r4_a_text_confidence_is_skipped_by_calibration_exactly_as_a_null_is(store, tmp_path):
+    """The calibration reads confidence through its own SQL; a stray text value must neither
+    raise (sum over a str) nor count (AVG treats text as 0, COUNT(*) counts the row)."""
+    db, c = store
+    _plant_off_type_numbers(c)
+    with_text = _rows(_build(c, tmp_path, "text.db"), "calibration")
+    c.execute("UPDATE nodes SET confidence = NULL WHERE id LIKE 'r4_%' AND "
+              "typeof(confidence) IN ('text', 'blob')")
+    c.commit()
+    as_null = _rows(_build(c, tmp_path, "null.db"), "calibration")
+    assert with_text == as_null and with_text
+
+
+_DECLARED = {"INTEGER": {"integer"}, "REAL": {"real"}, "TEXT": {"text"}}
+
+
+def _assert_every_value_has_its_declared_type(path):
+    x = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        for table, cols in nr.NARROW_SCHEMA.items():
+            for col, ctype in cols:
+                seen = {t for (t,) in x.execute(
+                    f'SELECT DISTINCT typeof("{col}") FROM "{table}"')}
+                assert seen - {"null"} <= _DECLARED[ctype], (table, col, ctype, seen)
+    finally:
+        x.close()
+
+
+def test_r4_every_column_of_the_built_file_holds_only_its_declared_type_or_null(store,
+                                                                              tmp_path):
+    db, c = store
+    _assert_every_value_has_its_declared_type(_build(c, tmp_path, "plain.db"))
+    _plant_off_type_numbers(c)
+    # off-type values in the other columns a stored value reaches
+    c.execute("UPDATE edges SET relation = 5 WHERE rowid = (SELECT MIN(rowid) FROM edges)")
+    c.execute("UPDATE nodes SET type = x'41' WHERE id = 'r4_cur_two'")
+    c.execute("UPDATE nodes SET status = 7 WHERE id = 'r4_cur_half'")
+    c.execute("UPDATE diagnostic_history SET turn = ? WHERE id = (SELECT MAX(id) FROM "
+              "diagnostic_history)", (CANARY,))
+    c.commit()
+    out = _build(c, tmp_path, "planted.db")
+    _assert_every_value_has_its_declared_type(out)
+    _assert_no_canary(out)
+
+
+def test_r4_the_type_check_can_fail(tmp_path):
+    p = Path(tmp_path) / "bad.db"
+    x = sqlite3.connect(str(p))
+    for table, cols in nr.NARROW_SCHEMA.items():
+        x.execute(f'CREATE TABLE "{table}" ({", ".join(f"{n} {t}" for n, t in cols)})')
+    x.execute("INSERT INTO nodes (sid, confidence) VALUES (1, ?)", (CANARY,))
+    x.commit()
+    x.close()
+    with pytest.raises(AssertionError):
+        _assert_every_value_has_its_declared_type(str(p))
+
+
+def test_r4_a_non_ascii_digit_is_not_a_date(store, tmp_path):
+    """\\d matches any Unicode decimal digit; a stored stamp written in another script's
+    digits must not pass as a date (the two date columns are ASCII-only)."""
+    db, c = store
+    arabic = "".join(chr(0x0660 + int(ch)) if ch.isdigit() else ch
+                     for ch in (NOW - timedelta(days=1)).isoformat())
+    _insert(c, "edit_history", timestamp=arabic, turn=900, action="created", node_id="n001",
+            node_type="x", details="{}")
+    _insert(c, "diagnostic_history", timestamp=arabic[:16] + ":00Z", turn=901,
+            checkpoint_mode="nap", metrics=json.dumps({"health_score": 1}))
+    c.commit()
+    out = _build(c, tmp_path)
+    days = [r["day"] for r in _rows(out, "edit_counts")]
+    stamps = [r["timestamp"] for r in _rows(out, "health_trend")]
+    assert days and stamps
+    assert all(d is None or d.isascii() for d in days)
+    assert all(s is None or s.isascii() for s in stamps)
+    assert any(d is None for d in days) and any(s is None for s in stamps)

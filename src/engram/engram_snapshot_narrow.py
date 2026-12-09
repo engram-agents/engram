@@ -60,6 +60,12 @@ so each is bounded by what the code itself fixes, and anything else is written a
     name a literal action). A drift test scans the package by AST and fails when a call site's
     action is not a literal, or when the literals found differ from `EDIT_ACTIONS`. The task
     status-change rows (`status_<old>_to_<new>`) are built at run time, so they are `other`.
+SQLite lets a TEXT or BLOB value sit in an INTEGER or REAL column, so a numeric column is a
+channel unless it is bounded too: `nodes.is_current` is written as 1 or 0 when the store holds
+exactly that integer and NULL otherwise, `nodes.confidence` is written only when it is a
+number (else NULL), and the calibration reads only numeric confidences (a text one is skipped
+as a NULL is). A test checks `typeof()` of every column of the built file against its
+declared type. The two date columns accept ASCII digits only.
 `drift_by_type` is not computed: a reader derives it from `corpus` and `this_turn`.
 
 One reference time: `now` is taken ONCE at the start (or passed in) and every cutoff derives
@@ -151,7 +157,7 @@ INPUT_ALLOWLIST: frozenset[tuple[str, str]] = frozenset(
     (table, col) for table, cols in _READS.items() for col in cols)
 
 # SQL functions the build's own statements call (everything else is denied).
-_ALLOWED_FUNCTIONS = frozenset({"avg", "count", "substr"})
+_ALLOWED_FUNCTIONS = frozenset({"avg", "count", "substr", "typeof"})
 
 # The reader's own fixed by_type key set (viz.data.calibration._conf_dist_for_window keeps it
 # as a function-local tuple, so it cannot be imported; a test compares it to the reader).
@@ -159,8 +165,8 @@ _CONFIDENCE_BEARING_TYPES = ("observation_factual", "derivation", "conjecture", 
                              "axiom", "definition")
 
 _TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
-_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_MINUTE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}$")
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$", re.ASCII)
+_MINUTE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}$", re.ASCII)
 
 _SQL_NODES = "SELECT " + ", ".join(
     "embedding IS NOT NULL" if c == "embedding" else c for c in _NODE_OUT_COLS) + " FROM nodes"
@@ -175,6 +181,10 @@ _SQL_EDITS = ("SELECT SUBSTR(timestamp, 1, 10) AS day, action, COUNT(*) FROM edi
 _SQL_TREND = "SELECT turn, timestamp, metrics FROM diagnostic_history ORDER BY id DESC LIMIT 20"
 
 _BASE_FILTER = " AND is_current = 1 AND (status IS NULL OR status != 'retracted')"
+# A confidence the calibration may use: a number. SQLite lets a TEXT or BLOB value sit in the
+# REAL column; such a row is skipped exactly as a NULL is (it would otherwise raise in sum()
+# or be averaged as 0 by AVG), and `nodes.confidence` is NULL for it in the file.
+_NUMERIC_CONF = " AND typeof(confidence) IN ('integer', 'real')"
 
 
 def _utcnow() -> datetime:
@@ -257,7 +267,7 @@ def _conf_dist_for_window(conn, created_at_filter: str, filter_args: list, enums
     for ntype in _CONFIDENCE_BEARING_TYPES:
         rows = conn.execute(
             "SELECT confidence FROM nodes WHERE type = ?" + _BASE_FILTER + created_at_filter
-            + " AND confidence IS NOT NULL ORDER BY confidence ASC",
+            + _NUMERIC_CONF + " ORDER BY confidence ASC",
             [ntype] + filter_args,
         ).fetchall()
         confidences = [r[0] for r in rows]
@@ -281,7 +291,7 @@ def _conf_dist_for_window(conn, created_at_filter: str, filter_args: list, enums
     for qt, n, mean_conf in conn.execute(
         "SELECT quote_type, COUNT(*), AVG(confidence) FROM nodes "
         "WHERE type = 'observation_factual'" + _BASE_FILTER + created_at_filter
-        + " AND confidence IS NOT NULL AND quote_type IS NOT NULL GROUP BY quote_type",
+        + _NUMERIC_CONF + " AND quote_type IS NOT NULL GROUP BY quote_type",
         filter_args,
     ).fetchall():
         if not qt:
@@ -297,7 +307,7 @@ def _conf_dist_for_window(conn, created_at_filter: str, filter_args: list, enums
     rt_buckets: dict = {}
     for confidence, metadata in conn.execute(
         "SELECT confidence, metadata FROM nodes WHERE type = 'derivation'" + _BASE_FILTER
-        + created_at_filter + " AND confidence IS NOT NULL AND metadata IS NOT NULL",
+        + created_at_filter + _NUMERIC_CONF + " AND metadata IS NOT NULL",
         filter_args,
     ).fetchall():
         rtype = _metadata_field(metadata, "reasoning_type", None)
@@ -310,7 +320,7 @@ def _conf_dist_for_window(conn, created_at_filter: str, filter_args: list, enums
     for confidence, metadata in conn.execute(
         "SELECT confidence, metadata FROM nodes WHERE type = 'observation_factual'"
         + _BASE_FILTER + created_at_filter
-        + " AND confidence IS NOT NULL AND metadata IS NOT NULL",
+        + _NUMERIC_CONF + " AND metadata IS NOT NULL",
         filter_args,
     ).fetchall():
         key = _enum_key(_metadata_field(metadata, "source_class", "external"), sc_ok)
@@ -346,6 +356,13 @@ def _number(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def _flag(value):
+    """The integer 1 or 0 as stored; anything else (NULL, text, blob, another number) is NULL."""
+    if isinstance(value, int) and not isinstance(value, bool) and value in (0, 1):
+        return value
+    return None
+
+
 def _no_such_table(exc: sqlite3.OperationalError) -> bool:
     return "no such table" in str(exc)
 
@@ -371,8 +388,8 @@ def _extract(conn, now: datetime) -> dict:
     for i, r in enumerate(raw_nodes):
         _id, ntype, status, is_current, confidence, qt, evidence, has_emb, summ, kw = r
         nodes.append((
-            perm[i], _enum_key(ntype, type_ok), _bounded(status, STATUS_KEYS), is_current,
-            confidence,
+            perm[i], _enum_key(ntype, type_ok), _bounded(status, STATUS_KEYS),
+            _flag(is_current), _number(confidence),
             None if qt is None else _enum_key(qt, qt_ok),
             1 if evidence else 0, 1 if has_emb else 0,
             _presence_summary(summ), _presence_keywords(kw)))
