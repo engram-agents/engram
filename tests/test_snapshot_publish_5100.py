@@ -41,6 +41,7 @@ import engram_snapshot_publish as sp
 
 MODULE_SRC = Path(sp.__file__)
 MY_GROUP = grp.getgrgid(os.getegid()).gr_name
+CALLER_REASONS = frozenset({"view_not_narrow"})  # refusals made by a caller, not by publish()
 
 
 # --- helpers ------------------------------------------------------------------------------
@@ -1062,5 +1063,7 @@ def test_reasons_cover_every_literal_in_the_module():
             found.add(arg.value)
     assert found, "scan found no reason literals: the scan itself is broken"
     assert found <= sp.REASONS, found - sp.REASONS
-    # non-vacuity: the module really does produce every documented reason
-    assert sp.REASONS <= found, sp.REASONS - found
+    # non-vacuity: the module really does produce every documented reason, except the ones
+    # a caller of publish() refuses with before it gets here (engram_snapshot_narrow's
+    # `view_not_narrow`, whose own test file checks it is produced there)
+    assert sp.REASONS - found <= CALLER_REASONS, sp.REASONS - found
