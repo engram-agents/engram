@@ -41,6 +41,8 @@ Contract:
       a bucket separate from the non-current one. Edges carry no enforcing FK, so
       an orphaned ``exemplifies`` edge is reachable exactly as #1024's
       ``missing_about_ids`` case is.
+  C6  the carry copies the whole live set, not just the first exemplar -- with a
+      single exemplar a ``[:1]`` mutation passes every other cell.
 """
 
 import atexit
@@ -258,7 +260,7 @@ def test_c4_non_current_exemplar_is_not_carried_and_is_reported():
 
     r = _outgrow(server, old)
     assert "error" not in r, r
-    assert dead not in (r.get("preserved_exemplifies") or []), (
+    assert dead not in (r.get("preserved_exemplifies_edges") or []), (
         "a non-current exemplar must not be copied onto the successor"
     )
     assert dead in (r.get("non_current_exemplar_ids") or []), (
@@ -303,3 +305,36 @@ def test_c5_absent_exemplar_node_is_reported_as_missing():
     assert ob not in (r.get("non_current_exemplar_ids") or []), (
         "absent and non-current are separate buckets"
     )
+
+
+# ── C6 — every live exemplar is carried, not just the first ───────────────
+
+
+def test_c6_carries_every_live_exemplar_not_only_the_first():
+    """Outgrow copies the whole exemplar set.
+
+    A cell with a single exemplar cannot tell "copy them all" from "copy the
+    first" -- a `linked_exemplars[:1]` mutation passes every other cell in this
+    file. Two live exemplars make the difference observable, in both the
+    response and the registry.
+    """
+    server = fresh_server()
+    first = _seed_observation(server, claim="First experience of the principle.")
+    second = _seed_observation(server, claim="Second experience of the same principle.")
+    old = _seed_cornerstone(server)
+    _register_exemplar(server, old, first)
+    _register_exemplar(server, old, second)
+
+    r = _outgrow(server, old)
+    assert "error" not in r, r
+    new = r["new_cornerstone_id"]
+    carried = r.get("preserved_exemplifies_edges") or []
+    assert first in carried and second in carried, (
+        f"both exemplars must be carried, got {carried}"
+    )
+
+    reg = _registry()
+    for key in (first, second):
+        assert [e for e in reg.get(key, []) if e.get("principle_id") == new], (
+            f"the trigger key {key} must resolve to the successor"
+        )
