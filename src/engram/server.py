@@ -1827,10 +1827,16 @@ def engram_add_observation(payload_json: str) -> str:
     NOT be combined with either — passing it alongside url or evidence_id is an
     error.
 
-    The quote must be a VERBATIM substring of the source. This is checked
-    server-side on every path, session_id included, and fails loud. A quote
-    under 10 characters (stripped) is refused unless it is the whole source
-    line or the whole message; an unreadable source (https URL) always refuses.
+    The quote must be a VERBATIM substring of the source. For a file:// source
+    (a session transcript, a committed file, an archived snapshot) this is
+    checked server-side on every path, session_id included, and fails loud.
+    A quote cited to a web URL (http or https) is never fetched or checked: it
+    is filed with quote_verified false and a quote_provenance_warning. For a
+    checked web quote, archive the page with engram-snapshot and cite the
+    file:// copy it emits. A quote under 10 characters (stripped) is refused
+    unless it is the whole source line or the whole message; a web URL's
+    whole-line exception cannot be checked, so a short web quote is always
+    refused.
 
     Ephemeral sources (forum threads, web pages, local files not committed to a
     repo) must be archived with engram-snapshot first and cited by the file://
@@ -1867,7 +1873,7 @@ def engram_add_observation(payload_json: str) -> str:
             domain (str, optional): Source domain (auto-extracted from URL if omitted).
             source_date (str, optional): Publication date in ISO format (e.g. '2026-03-20').
             evidence_id (str, optional): ID of an existing evidence node. Use this OR url+title OR session_id, not more than one.
-            session_id (str, optional): The current session's id (as injected at session start). The server resolves it to the session's transcript via the data directory's sessions/<session_id>.json and cites that as the evidence source — mutually exclusive with url and evidence_id (passing session_id alongside either is an error). When session_id is the source, quote_type defaults to 'personal_communication' and source_class defaults to 'user_stated' if omitted. A wrong/stale session_id fails loud via the same server-side verbatim-quote check as every other path — it does not bypass verification.
+            session_id (str, optional): The current session's id (as injected at session start). The server resolves it to the session's transcript via the data directory's sessions/<session_id>.json and cites that as the evidence source — mutually exclusive with url and evidence_id (passing session_id alongside either is an error). When session_id is the source, quote_type defaults to 'personal_communication' and source_class defaults to 'user_stated' if omitted. A wrong/stale session_id fails loud via the same server-side verbatim-quote check as every other file:// source — it does not bypass verification.
             is_predictive (bool, optional): Whether this observation records a forward-looking prediction.
             predicted_event (str, optional): Required if is_predictive. The event being predicted.
             resolution_timeframe (str, optional): Optional timeframe for when the prediction should be resolvable.
