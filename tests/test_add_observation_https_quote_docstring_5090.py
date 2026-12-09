@@ -104,6 +104,8 @@ def test_C3_docstring_states_the_outcomes_C1_and_C2_assert():
     # a rephrase must not bring it back: the only "always refus*" allowed is the
     # short-quote sentence asserted below
     assert doc.count("always refus") == 1, doc
+    # the sibling wording (Borges, review of 8cf15c62): no sentence may say every OTHER path is checked
+    assert "every other path" not in doc, doc
     # what C1 asserts: a web quote is filed unverified, with the warning
     assert "web URL" in doc and "quote_verified false" in doc, doc
     assert "quote_provenance_warning" in doc, doc

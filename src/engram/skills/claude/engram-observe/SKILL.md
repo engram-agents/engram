@@ -93,7 +93,7 @@ verify. (#2765)
 **Citing the current session directly (no snapshot needed for the simple
 case)**: pass your injected `session_id`. A wrong or stale `session_id`
 fails loud via the same server-side verbatim-quote check used by every other
-path — there is no separate bypass for it. For the file-path form instead of
+file:// source — there is no separate bypass for it. For the file-path form instead of
 `session_id` (needed when you want to snapshot a specific span, or the
 target isn't the current session), the transcript lives at
 `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl` — the path is also
