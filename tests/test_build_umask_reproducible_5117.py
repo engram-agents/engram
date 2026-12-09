@@ -175,3 +175,97 @@ def test_normalize_tree_modes_is_idempotent(built_077):
     _normalize_tree_modes(built_077)
     after_second = _digest(built_077)
     assert after_second == after_first
+
+
+# ---- C5/C6: the function's own contract on a synthetic tree ------------------
+#
+# Added after the reviewer-fairy round found that C2 and the symlink guarantee
+# were not discriminating: a normalizer that handled only the four generated
+# files plus directories passed all four cells, and so did one that followed
+# symlinks. Both are reachable only on a tree the build cannot produce — an
+# arbitrary source mode, or a link — so they are pinned here directly.
+
+
+def _normalize(root):
+    from tools.engine.build import _normalize_tree_modes
+
+    _normalize_tree_modes(str(root))
+
+
+def test_normalizes_arbitrary_source_modes(tmp_path):
+    """C5: an arbitrary source mode is rewritten to 0644/0755 by the execute bit alone.
+
+    This is what the narrowed implementation (generated files plus directories
+    only) fails: the .txt is 0666 and the .sh is 0700, and neither is one of the
+    four generated paths.
+    """
+    root = tmp_path / "tree"
+    (root / "sub").mkdir(parents=True)
+    plain = root / "a.txt"
+    plain.write_text("x", encoding="utf-8")
+    os.chmod(plain, 0o666)
+    script = root / "run.sh"
+    script.write_text("#!/bin/sh\n", encoding="utf-8")
+    os.chmod(script, 0o700)
+    nested = root / "sub" / "b.txt"
+    nested.write_text("y", encoding="utf-8")
+    os.chmod(nested, 0o600)
+
+    _normalize(root)
+
+    assert _mode(plain) == 0o644
+    assert _mode(script) == 0o755
+    assert _mode(nested) == 0o644
+    assert _mode(root / "sub") == 0o755
+    assert _mode(root) == 0o755
+
+
+def test_never_chmods_through_a_symlink(tmp_path):
+    """C6: a file symlink, a directory symlink and a FIFO are left alone, and the
+    targets outside the tree keep their modes.
+
+    This is what the guard-removed mutant (chmod every entry, following links)
+    fails: os.chmod follows links, so without the islink check the outside
+    target's mode moves.
+    """
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "secret.txt"
+    target.write_text("z", encoding="utf-8")
+    os.chmod(target, 0o600)
+    outdir = outside / "dir"
+    outdir.mkdir()
+    os.chmod(outdir, 0o700)
+
+    root = tmp_path / "tree"
+    root.mkdir()
+    os.symlink(target, root / "link.txt")
+    os.symlink(outdir, root / "linkdir")
+    fifo = root / "pipe"
+    os.mkfifo(fifo)
+
+    _normalize(root)
+
+    assert _mode(target) == 0o600, "chmod followed a file symlink out of the tree"
+    assert _mode(outdir) == 0o700, "chmod followed a directory symlink out of the tree"
+    assert os.path.islink(root / "link.txt")
+    assert os.path.islink(root / "linkdir")
+    assert os.path.exists(fifo)
+
+
+def test_missing_root_returns_silently(tmp_path):
+    """C6b: a missing root is a no-op, not a raise."""
+    _normalize(tmp_path / "does-not-exist")  # must not raise
+
+
+def test_idempotent_from_arbitrary_input(tmp_path):
+    """C4b: a second call on an arbitrary-mode tree changes nothing."""
+    root = tmp_path / "tree"
+    root.mkdir()
+    f = root / "a.txt"
+    f.write_text("x", encoding="utf-8")
+    os.chmod(f, 0o666)
+    _normalize(root)
+    first = {p: _mode(p) for p in (root, f)}
+    _normalize(root)
+    assert {p: _mode(p) for p in (root, f)} == first
