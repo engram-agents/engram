@@ -12907,6 +12907,30 @@ def _rebuild_principle_triggers() -> dict:
         conn.close()
 
 
+def refresh_principle_triggers_best_effort(result: dict) -> None:
+    """Refresh the derived tripwire registry after a graph change commits.
+
+    The shared best-effort wrapper for the verbs that had no refresh at all:
+    retract / supersede (#5111) and cornerstone outgrowth (#5113). The registry
+    is derived from edges, so flipping ``is_current`` or replacing a principle
+    changes it -- but a verb that never rebuilds leaves the hot path serving a
+    node the graph has retired. Existing callers that rebuild directly
+    (``_add_edge_impl``, ``_register_exemplar_impl``, the lesson and task add
+    paths) are unchanged; a new registry-writing verb should route through
+    this.
+
+    Best-effort by contract. The caller's write has already committed, so a
+    rebuild failure must never turn it into an error; the outcome is surfaced
+    under ``cache_rebuild`` so a caller can see that the hot path lagged. The
+    ``{"status": "error", "detail": ...}`` wrapper shape matches
+    ``_register_exemplar_impl``'s precedent.
+    """
+    try:
+        result["cache_rebuild"] = _rebuild_principle_triggers()
+    except Exception as exc:  # noqa: BLE001 — best-effort by contract
+        result["cache_rebuild"] = {"status": "error", "detail": str(exc)}
+
+
 def _with_state_lock(lock_path, fn):
     """Run fn() (a read-modify-write closure) while holding an exclusive,
     BLOCKING flock on lock_path. Unlike #1709's non-blocking pattern, this

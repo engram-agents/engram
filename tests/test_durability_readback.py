@@ -1086,6 +1086,12 @@ def test_outgrow_cornerstone_fault_injected_not_durable_reports_failed_not_durab
     )
     assert "new_cornerstone_id" in r
     assert "error" in r
+    # #5113: the registry refresh is attempted on the failure path too -- the
+    # transaction committed, so a write that fails its read-back must not be
+    # the one path that silently leaves the retired frame firing.
+    assert "cache_rebuild" in r, (
+        "the outgrow's failure path must still attempt the registry refresh"
+    )
 
 
 def test_outgrow_cornerstone_fault_injected_indeterminate_reports_durability_indeterminate(monkeypatch):
@@ -1106,6 +1112,9 @@ def test_outgrow_cornerstone_fault_injected_indeterminate_reports_durability_ind
     )
     assert "new_cornerstone_id" in r
     assert "error" in r
+    assert "cache_rebuild" in r, (
+        "the outgrow's indeterminate path must still attempt the registry refresh"
+    )
 
 
 # ── 5.13 person (engram_trust._add_person_impl) ─────────────────────────────
