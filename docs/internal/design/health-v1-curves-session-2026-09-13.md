@@ -26,7 +26,7 @@
 ---
 
 Lei thinks aloud; Kepler takes notes. Goal: health v1 curves pinned (v0.5.1 gate) + method insights + next-version metric inspirations.
-Workbench: http://localhost:5021 (carol, dev tip 9645f64c). Current curves.json = two placeholders (badness 1−x, goodness identity; Lei 2026-09-09).
+Workbench: http://localhost:5021 (the operator seat, dev tip 9645f64c). Current curves.json = two placeholders (badness 1−x, goodness identity; Lei 2026-09-09).
 
 ## 1. Curves decided (metric → knots, direction, rationale)
 

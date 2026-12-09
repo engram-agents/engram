@@ -25,8 +25,8 @@ inherited ACL for future files). No marker was ever written for those
 seats, so nothing will ever consume one for them — this tool is the
 retroactive repair. Scoped to ``health-snapshots/`` specifically (narrower
 than the hook's whole-``~/.engram`` grant), matching the issue's own
-one-liner and Lei's "read-only for carol on snapshots, rw only on the config
-file" framing (the config.json half of that framing was later narrowed to
+one-liner and Lei's framing at the time -- read-only on snapshots, rw only on the config
+file (the config.json half of that framing was later narrowed to
 read-only, #341) — this tool does not touch ``config.json`` at all; that grant
 belongs to the (already-existing, in-repo) deferred-marker consumer, which
 handles config.json's own read-only grant separately.
@@ -68,7 +68,7 @@ done; ``apply_seat_plan`` is the side-effecting half that actually shells
 out to the real ``setfacl`` binary. The "what would I change" logic is
 therefore fully unit-testable without invoking ``setfacl`` at all.
 
-No default operator (engram-alpha#2720, Lei's ruling): a hardcoded ``carol``
+No default operator (engram-alpha#2720, Lei's ruling): a hardcoded operator name
 default here was a functional leak of one host's personal setting into
 every other install. There is no built-in operator account; ``--viz-operator``
 resolves in this order and refuses loudly (non-zero exit, before touching

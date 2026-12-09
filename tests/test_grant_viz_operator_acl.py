@@ -464,7 +464,7 @@ class TestFalsificationRealSubprocessIsReachable:
 class TestNoDefaultVizOperator:
     def test_plan_for_seat_requires_viz_operator_explicitly(self, tmp_path, g):
         """No default -- omitting viz_operator is a TypeError, not a silent
-        'carol'. This is the control proving the old default is actually gone
+        default operator. This is the control proving the old default is actually gone
         (not merely unused by every existing call site)."""
         seat = _make_seat(tmp_path, "agent-alice")
         with pytest.raises(TypeError):
@@ -476,7 +476,7 @@ class TestNoDefaultVizOperator:
             g.run(root_glob=str(tmp_path / "agent-*"))  # type: ignore[call-arg]
 
     def test_module_has_no_default_viz_operator_constant(self, g):
-        """The old DEFAULT_VIZ_OPERATOR = 'carol' constant must not survive
+        """The old DEFAULT_VIZ_OPERATOR constant (a hardcoded operator name) must not survive
         anywhere in the module."""
         assert not hasattr(g, "DEFAULT_VIZ_OPERATOR")
 

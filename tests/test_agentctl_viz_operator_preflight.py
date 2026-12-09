@@ -1,8 +1,8 @@
 """Tests for agentctl's VIZ_OPERATOR preflight gate (engram-alpha#2720).
 
 Lei's ruling (relayed by Kepler, 2026-09-07): no default operator account
-("carol" was a functional leak of one host's personal setting into shipped
-code). VIZ_OPERATOR must have NO default; cmd_spawn and cmd_finalize_name
+(a hardcoded local account name was a functional leak of one host's personal
+setting into shipped code). VIZ_OPERATOR must have NO default; cmd_spawn and cmd_finalize_name
 must refuse loudly -- before any useradd/usermod -- when it is unset, with
 a message that names the variable and shows how to set it (persistently
 via agentctl's shared config file, or per-invocation via env var). Every
@@ -34,6 +34,7 @@ assumed-flaky.
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -174,11 +175,28 @@ class TestPreflightOrdering:
 # ---------------------------------------------------------------------------
 
 
+_VIZ_OPERATOR_DEFAULT = re.compile(r"VIZ_OPERATOR:-[^}]")
+
+
 class TestNoDefaultSurvives:
     def test_no_bash_parameter_expansion_default_for_viz_operator(self):
-        """grep -n ':-carol' across tools/agentctl must find nothing -- the
-        exact control named in engram-alpha#2720's addendum."""
-        assert ":-carol" not in AGENTCTL_SOURCE
+        """No `${VIZ_OPERATOR:-<anything>}` default in tools/agentctl -- the
+        control named in engram-alpha#2720's addendum, stated without any
+        account name so it still fails for a reintroduced default of ANY name.
+        The legitimate forms are all the empty default `${VIZ_OPERATOR:-}`."""
+        assert not _VIZ_OPERATOR_DEFAULT.search(AGENTCTL_SOURCE)
+
+    def test_default_pattern_sees_a_planted_default_of_any_name(self):
+        """Control with a failing partner: planting a non-empty default into
+        the real source makes the pattern fire, whatever the name."""
+        for name in ("operator", "someone_else", "x"):
+            planted = AGENTCTL_SOURCE + f': "${{VIZ_OPERATOR:-{name}}}"\n'
+            assert _VIZ_OPERATOR_DEFAULT.search(planted), name
+
+    def test_default_pattern_ignores_the_empty_default(self):
+        """The partner that stays green: the empty default is legitimate."""
+        assert not _VIZ_OPERATOR_DEFAULT.search(': "${VIZ_OPERATOR:-}"\n')
+        assert not _VIZ_OPERATOR_DEFAULT.search(AGENTCTL_SOURCE)
 
     def test_unrelated_subcommands_do_not_reference_require_viz_operator(self):
         """health/session/attach/bash/share/unshare/share-status must NOT

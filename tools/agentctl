@@ -142,7 +142,7 @@ readonly AGENTCTL_TOOL="/usr/local/bin/agentctl"
 # (#341: the operator never gets write).
 #
 # NO DEFAULT (engram-alpha#2720, Lei's ruling): a hardcoded local account name
-# ("carol") in shipped code was a functional leak of one host's personal setting
+# in shipped code was a functional leak of one host's personal setting
 # into every other install. Every install must set this explicitly:
 #   - persistently: put `VIZ_OPERATOR=<name>` in $AGENTCTL_CONFIG (parsed
 #     below if present — plain KEY=VALUE lines, one per line; see the
@@ -316,9 +316,9 @@ SUBCMD="${1:-help}"
 
 # _require_viz_operator: preflight gate for VIZ_OPERATOR-consuming commands.
 # Refuses loudly, before any useradd/usermod/setfacl mutation, when
-# VIZ_OPERATOR is unset or empty — no default (engram-alpha#2720: "remove
-# that carol default, fail loud if that parameter is missing, and guide user
-# set it"). Names the variable, explains its purpose, and shows both the
+# VIZ_OPERATOR is unset or empty — no default (engram-alpha#2720: remove
+# the hardcoded default, fail loud if that parameter is missing, and guide the user
+# to set it). Names the variable, explains its purpose, and shows both the
 # persistent (config file) and one-off (env var) fix. Does NOT gate
 # unrelated subcommands — only cmd_finalize_name (which actually consumes
 # VIZ_OPERATOR) and cmd_spawn (which preflights it early so a newborn is
@@ -3015,7 +3015,7 @@ JSON
         echo "  (no daemon launcher at $daemon_launcher — skipped; will auto-start on next claude session)"
     fi
 
-    # Step 7: grant viz/operator (carol) ACLs on ~/.engram* so the agent is
+    # Step 7: grant viz/operator ACLs on ~/.engram* so the agent is
     # viz-visible by default without a manual setfacl step (#1108).
     # Grants: rX (read+traverse) on all ~/.engram* dirs so the viz dashboard
     # can read knowledge.db; r on config.json (read-only, #341: the operator
