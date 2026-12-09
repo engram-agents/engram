@@ -39,7 +39,9 @@ with an `-alpha` suffix during the alpha phase.
   so stdout of both commands is as before, and a sweep that fails prints one `warning:` line and never changes
   the command's result or exit code (a directory that another sweep removes while this one runs is skipped, and the sweep goes on). `rebuild-fts` and the direct functions do not sweep. The loop is now one
   shared helper, `sweep_stale_tmpdirs` in `tools/_owner_read.py`; `tools/backup_knowledge_db.py` uses it for its
-  own `.engram-bk-owner-*` directories with the same output as before.
+  own `.engram-bk-owner-*` directories with the same output as before, except in one case: a directory that
+  vanishes between the listing and its removal is now skipped silently and the sweep goes on (the old loop printed
+  `warning: stale owner temp-dir sweep failed: FileNotFoundError: ...` and stopped).
 
 - The build honours `SOURCE_DATE_EPOCH`: set to an integer count of Unix seconds, it replaces the clock in the build version stamp, so two builds of one commit with the same value carry the same version, and the build manifest (`.engram-build-manifest.json`) gains two fields: `build_stamp` (the 14-digit stamp used) and `build_stamp_source` (`SOURCE_DATE_EPOCH` or `clock`), so a digest mismatch can say which epoch each side built with (for the #4327 self-reload gate). A set value that is empty, not a plain base-10 integer, negative or out of range makes the build refuse and name the value (a value of thousands of digits too); it never falls back to the clock. Unset, nothing changes. (part of #5061)
 - A checkpoint can read one engramd owner snapshot instead of opening the live store (unit B-2 of #2652,

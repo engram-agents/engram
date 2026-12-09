@@ -40,6 +40,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -192,9 +193,21 @@ def run_script(script, home: Path, eh: Path, args=(), *, instr=None, env_extra=N
         d, log = instr
         env["PYTHONPATH"] = str(d)
         env["FT10_OPENS_LOG"] = str(log)
+    # #5105: the script's verify and dump sweep stale .engram-cli-owner-* dirs in the CHILD's temp dir. A child built
+    # without TMPDIR falls back to the real /tmp, so a test run could delete the developer's own stale dirs and fail
+    # on the extra stderr line. Give every child a private, short temp dir (an AF_UNIX path is <= 104 bytes) unless
+    # the caller names one.
+    child_tmp = None
+    if "TMPDIR" not in (env_extra or {}):
+        child_tmp = tempfile.mkdtemp(prefix="ft10t-", dir="/tmp")
+        env["TMPDIR"] = child_tmp
     env.update(env_extra or {})
-    return subprocess.run(["bash", str(script), *args], env=env, cwd=str(cwd or home), capture_output=True, text=True,
-                          timeout=timeout)
+    try:
+        return subprocess.run(["bash", str(script), *args], env=env, cwd=str(cwd or home), capture_output=True,
+                              text=True, timeout=timeout)
+    finally:
+        if child_tmp is not None:
+            shutil.rmtree(child_tmp, ignore_errors=True)
 
 
 def git(eh: Path, *a) -> str:
@@ -752,3 +765,34 @@ def test_t8_real_owner_flag_on_zero_live_opens_and_the_dump_matches(sandbox, ins
     rows = restore_rows(eh / "knowledge.sql")
     assert len(rows["nodes"]) == N_NODES and rows["edit_history"]
     assert (eh / ".git").is_dir()
+
+
+# ---- #5105 (colleague read of PR 5124): the script's child gets a private temp dir ----------------------
+
+def test_t13_run_script_gives_the_child_a_private_tmpdir_and_cleans_it_up(tmp_path):
+    probe = tmp_path / "probe.sh"
+    probe.write_text('printf "%s" "${TMPDIR-unset}"\n', encoding="utf-8")
+    r = run_script(probe, tmp_path, tmp_path)
+    child = r.stdout
+    assert child not in ("", "unset"), r
+    assert os.path.realpath(child) != os.path.realpath(tempfile.gettempdir()), child
+    assert not os.path.exists(child), child  # removed after the run
+    named = run_script(probe, tmp_path, tmp_path, env_extra={"TMPDIR": str(tmp_path)})
+    assert named.stdout == str(tmp_path)  # a caller-named TMPDIR wins
+
+
+def test_t14_a_stale_cli_owner_dir_in_the_childs_tmpdir_is_swept_and_reported_on_stderr(sandbox):
+    base, home, eh = sandbox
+    make_store(eh)
+    child_tmp = base / "ctmp"
+    child_tmp.mkdir()
+    stale, fresh = child_tmp / ".engram-cli-owner-stale5105", child_tmp / ".engram-cli-owner-fresh5105"
+    stale.mkdir()
+    fresh.mkdir()
+    old = time.time() - 8 * 3600
+    os.utime(stale, (old, old))
+    r = run_script(SCRIPT, home, eh, env_extra={"TMPDIR": str(child_tmp)})
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "removed stale CLI owner temp dir" in r.stderr and ".engram-cli-owner-stale5105" in r.stderr, r.stderr
+    assert not stale.exists()
+    assert fresh.exists()  # a live run's dir is never touched
