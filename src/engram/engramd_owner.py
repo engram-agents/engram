@@ -4831,9 +4831,9 @@ class EngramdOwner:
             self._client_read_conn = None
         self._client_read_gate = None
         # #3882: the maintenance lock goes LAST -- after both connections are closed, so a repair tool that
-        # takes it next never meets an open owner connection. NOT on a displaced substrate: there the two
+        # takes it next never meets an open owner connection. NOT on a displaced substrate or after a stuck publish build: there the two
         # connections are parked still OPEN, so the lock stays held with them and the kernel drops the flock
-        # when main() ends the process with os._exit(EXIT_DISPLACED). (_cleanup() is also called before
+        # when main() ends the process with os._exit (EXIT_DISPLACED if displaced, 0 for a stuck publish build). (_cleanup() is also called before
         # raising, by the pidfile refusal in _write_pidfile and by start()'s failure handler once connections
         # are open; in both, start()'s handler releases the lock only when the owner is NOT displaced.) An embedder or test that calls stop() on a displaced owner and keeps
         # running holds the lock until the process exits, so the next repair tool refuses until then.
@@ -4859,8 +4859,8 @@ class EngramdOwner:
             # connections in the module-level keepalive list: dropping
             # the references would let GC (or interpreter finalization)
             # close them, and the last close checkpoints an orphan WAL
-            # over newer data. main() then ends the process with
-            # os._exit(EXIT_DISPLACED) so finalization cannot run.
+            # over newer data. main() then ends the process with os._exit so finalization cannot run:
+            # EXIT_DISPLACED when displaced, 0 for a stuck publish build alone (main() reads both flags).
             for conn in (self._owner_conn, self._client_read_conn):
                 if conn is not None:
                     _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)
@@ -7465,21 +7465,33 @@ def _main(argv: list[str] | None = None) -> int:
     # (and so _cleanup(), which can set the flag) runs in the signal handler
     # on THIS main thread before wait_forever() returns. If stop() is ever
     # called from another thread, wait for its cleanup to finish before this
-    # read, or finalization could close displaced connections.
-    if owner._displaced:
-        # #3240 item 2: skip interpreter finalization. The displaced
-        # connections are parked in _DISPLACED_CONNECTIONS_KEEPALIVE, but
+    # read, or finalization could close parked connections.
+    if owner._displaced or owner._publish_stuck:
+        # #3240 item 2: skip interpreter finalization. The connections are
+        # parked in _DISPLACED_CONNECTIONS_KEEPALIVE (displaced substrate, or
+        # a snapshot-publish build that did not end, #5100 slice 3), but
         # finalization would still close them (and the last close
-        # checkpoints an orphan WAL over newer data). Socket and pidfile
-        # were already removed by _cleanup().
-        _stderr_line(
-            f"[engramd] exiting WITHOUT closing the store connections: the "
-            f"substrate was displaced (exit {EXIT_DISPLACED}); restart the "
-            f"owner against the current store"
-        )
+        # checkpoints an orphan WAL over newer data, or closes under a build
+        # still running on the connection). Socket and pidfile were already
+        # removed by _cleanup(). The exit status tells the supervisor which
+        # case this is: EXIT_DISPLACED means "restart against the new store",
+        # so a stuck build alone exits 0.
+        if owner._displaced:
+            _stderr_line(
+                f"[engramd] exiting WITHOUT closing the store connections: the "
+                f"substrate was displaced (exit {EXIT_DISPLACED}); restart the "
+                f"owner against the current store"
+            )
+            code = EXIT_DISPLACED
+        else:
+            _stderr_line(
+                "[engramd] exiting WITHOUT closing the store connections: a snapshot publish "
+                "build was still running at shutdown (exit 0)"
+            )
+            code = 0
         sys.stderr.flush()
         sys.stdout.flush()
-        os._exit(EXIT_DISPLACED)
+        os._exit(code)
     return 0
 
 

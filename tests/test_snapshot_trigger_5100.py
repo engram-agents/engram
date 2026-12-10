@@ -755,3 +755,60 @@ def test_p4_a_failing_owner_restore_is_logged_loudly_and_never_falls_back_to_non
                for r in caplog.records)
     assert None not in prox.calls
     assert prox.effective is nr._authorizer  # fail closed: the build authorizer stays
+
+
+# --- main()'s exit after parking ----------------------------------------------------------------
+
+
+class _Exited(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _run_main_tail(monkeypatch, *, displaced, stuck):
+    """Drive `_main` with a fake owner whose start/wait return at once, and `os._exit` replaced by a spy."""
+
+    class FakeOwner:
+        socket_path = "/nonexistent/sock"
+        pid_path = "/nonexistent/pid"
+
+        def __init__(self):
+            self._displaced = displaced
+            self._publish_stuck = stuck
+            self._stop_requested = threading.Event()
+
+        def start(self, install_signal_handlers=True):
+            pass
+
+        def wait_forever(self):
+            pass
+
+    def spy(code):
+        raise _Exited(code)
+
+    monkeypatch.setattr(eo, "EngramdOwner", FakeOwner)
+    monkeypatch.setattr(eo.os, "_exit", spy)
+    try:
+        return ("returned", eo._main([]))
+    except _Exited as exc:
+        return ("exit", exc.code)
+
+
+def test_p12_a_stuck_publish_build_alone_skips_finalization_and_exits_0_naming_the_case(monkeypatch, capsys):
+    assert _run_main_tail(monkeypatch, displaced=False, stuck=True) == ("exit", 0)
+    err = capsys.readouterr().err
+    assert "snapshot publish build was still running" in err and "displaced" not in err
+
+
+def test_p12_a_displaced_owner_still_exits_with_exit_displaced(monkeypatch, capsys):
+    assert _run_main_tail(monkeypatch, displaced=True, stuck=False) == ("exit", eo.EXIT_DISPLACED)
+    assert "substrate was displaced" in capsys.readouterr().err
+
+
+def test_p12_displaced_and_stuck_together_use_exit_displaced(monkeypatch, capsys):
+    assert _run_main_tail(monkeypatch, displaced=True, stuck=True) == ("exit", eo.EXIT_DISPLACED)
+
+
+def test_p12_neither_flag_returns_normally(monkeypatch):
+    assert _run_main_tail(monkeypatch, displaced=False, stuck=False) == ("returned", 0)
