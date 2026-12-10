@@ -38,8 +38,12 @@ What the file does and does not say:
     each table are written in sid order, not store order, for the same reason. It does not
     hide content: a node's type, flags and a distinctive confidence (a derivation carries an
     arbitrary float) can still match one node across two builds, and its status changes can
-    be watched that way. `confidence` is written unrounded (whether to round it is a decision
-    for the security seat, not made here).
+    be watched that way. Rounding `nodes.confidence` to 2 decimals (Python's `round`) reduces
+    cross-build linkage but does not fix it: the rounded value together with type, status,
+    is_current, quote_type and the flags can still be unique to one node. The calibration table
+    is computed from the raw confidences, so a reader must never recompute calibration from
+    `nodes.confidence` (the 2-decimal per-node values and the raw-derived means would disagree).
+    Slice 4 drops the column if no converted reader needs per-node confidence.
   * The health-v2 panel's history (the health-snapshot JSON files in the seat's home) is
     outside the store and outside this file.
 
@@ -75,13 +79,13 @@ so each is bounded by what the code itself fixes, and anything else is written a
 SQLite lets a TEXT or BLOB value sit in an INTEGER or REAL column, so a numeric column is a
 channel unless it is bounded too: `nodes.is_current` is written as 1 or 0 when the store holds
 exactly that integer and NULL otherwise, `nodes.confidence` is written only when it is a
-number (else NULL), and the calibration reads only numeric confidences (a text one is skipped
+number (else NULL; a number is rounded to 2 decimals), and the calibration reads only numeric confidences (a text one is skipped
 as a NULL is). A test checks `typeof()` of every column of the built file against its
 declared type. The two date columns accept ASCII digits only, and only a real date in range.
 `drift_by_type` is not computed: a reader derives it from `corpus` and `this_turn`.
 
-One reference time: `now` is taken ONCE at the start (or passed in) and every cutoff derives
-from it; cutoffs are formatted `%Y-%m-%dT%H:%M:%SZ` and compared as strings, the way the
+One reference time: `now` is taken ONCE at the start (or passed in), converted to UTC once, and
+every cutoff derives from that UTC value; cutoffs are formatted `%Y-%m-%dT%H:%M:%SZ` and compared as strings, the way the
 readers compare them (the edit-history cutoff is the readers' `isoformat()` string).
 
 One read transaction (BEGIN ... COMMIT) covers the whole extraction, so every table describes
@@ -95,6 +99,11 @@ on the connection it is given. While it runs, any other statement on that connec
 or joins the read transaction, so the caller must hold that connection exclusively for the
 whole build (its lock held), or pass a dedicated read connection. When the build ends it calls
 `set_authorizer(None)`, which drops any authorizer the caller had set on that connection.
+Three more notes for slice 3. `health.engine.supersede_edges_since` runs under this module's
+authorizer, so its column set is coupled to INPUT_ALLOWLIST: changing one needs the other.
+Holding the store connection exclusively for the whole build is a security condition, not a
+convenience, and slice 3 owes a cell for it. `health_trend.timestamp` may sit up to the
+5-minute skew AFTER `snapshot_meta.built_at`, so `built_at` is not an upper bound for it.
 """
 
 from __future__ import annotations
@@ -420,6 +429,13 @@ def _number(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def _round_confidence(value):
+    """The per-node column: a bounded number rounded to 2 decimals (NULL stays NULL). Only the
+    `nodes` rows use this; the calibration reads the raw values and must keep doing so."""
+    number = _number(value)
+    return None if number is None else round(number, 2)
+
+
 def _flag(value):
     """The integer 1 or 0 as stored; anything else (NULL, text, blob, another number) is NULL."""
     if isinstance(value, int) and not isinstance(value, bool) and value in (0, 1):
@@ -453,7 +469,7 @@ def _extract(conn, now: datetime) -> dict:
         _id, ntype, status, is_current, confidence, qt, evidence, has_emb, summ, kw = r
         nodes.append((
             perm[i], _enum_key(ntype, type_ok), _bounded(status, STATUS_KEYS),
-            _flag(is_current), _number(confidence),
+            _flag(is_current), _round_confidence(confidence),
             None if qt is None else _enum_key(qt, qt_ok),
             0 if evidence is None else 1, 1 if has_emb else 0,  # IS NOT NULL, as the readers
             _presence_summary(summ), _presence_keywords(kw)))
@@ -583,6 +599,7 @@ def write_narrow(conn, path, *, now=None) -> None:
         now = _utcnow()
     elif now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)  # one zone for every cutoff, the edit-history one too
     conn.set_authorizer(_authorizer)
     try:
         conn.execute("BEGIN")

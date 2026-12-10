@@ -537,8 +537,8 @@ def test_n4_row_order_does_not_replay_the_stores_insertion_order(store, tmp_path
     db, c = store
     out = _build(c, tmp_path)
     got = [(r["type"], r["confidence"], r["status"]) for r in _rows(out, "nodes")]
-    store_order = [(r[0], r[1], r[2]) for r in c.execute(
-        "SELECT type, confidence, status FROM nodes ORDER BY rowid")]
+    store_order = [(r[0], None if r[1] is None else round(r[1], 2), r[2]) for r in c.execute(
+        "SELECT type, confidence, status FROM nodes ORDER BY rowid")]  # confidence: 2 dp
     assert sorted(map(repr, got)) == sorted(map(repr, store_order))
     assert got != store_order
 
@@ -713,6 +713,8 @@ def test_n5_node_rows_carry_the_stores_values(store, tmp_path):
     got = sorted((r["type"], r["status"], r["is_current"], r["confidence"], r["quote_type"])
                  for r in _rows(out, "nodes"))
     key = lambda t: tuple("" if v is None else v for v in t)  # noqa: E731
+    # nodes.confidence is rounded to 2 decimals in the file (round 6); the rest is as stored
+    want = [(t, s, cur, None if cf is None else round(cf, 2), q) for t, s, cur, cf, q in want]
     assert sorted(got, key=key) == sorted(want, key=key)
     assert len(got) == len(want) > 40  # every node, current or not
 
@@ -1616,7 +1618,8 @@ def test_r4_is_current_one_and_zero_and_real_confidence_are_copied_as_stored(sto
     db, c = store
     out = _build(c, tmp_path)
     key = lambda r: (r[0], -1 if r[1] is None else r[1])  # noqa: E731
-    want = sorted((tuple(r) for r in c.execute("SELECT is_current, confidence FROM nodes")),
+    want = sorted(((cur, None if cf is None else round(cf, 2))  # confidence: 2 dp (round 6)
+                   for cur, cf in c.execute("SELECT is_current, confidence FROM nodes")),
                   key=key)
     got = sorted(((r["is_current"], r["confidence"]) for r in _rows(out, "nodes")), key=key)
     assert want == got
@@ -1951,3 +1954,234 @@ def test_r5_the_docstring_hands_slice_3_the_connection_rules():
     doc = " ".join((nr.__doc__ or "").split())
     assert "exclusively" in doc and "dedicated read connection" in doc
     assert "drops any authorizer" in doc
+
+
+# =======================================================================================================================================
+# Round 6: the security seat's ruling on confidence, and one UTC `now`.
+#
+#   nodes.confidence is rounded to 2 decimals in the file; the calibration table is NOT (it is
+#   computed from the raw values), and a cell proves the two do not get mixed
+#   `now` is converted to UTC once, so every cutoff is built from one UTC value
+#   the slice-3 notes the security seat asked for are in the docstring
+# =======================================================================================================================================
+
+import struct  # noqa: E402
+
+
+def _double_bytes(x):
+    """How SQLite stores a REAL on disk: 8 bytes, big-endian IEEE 754."""
+    return struct.pack(">d", x)
+
+
+def _plant_confidences(c, values, *, current, tag="r6"):
+    """One observation_factual node per value. With current=0 the node is excluded from every
+    calibration filter (`is_current = 1`), so the only place its confidence can reach is
+    `nodes.confidence`."""
+    ids = []
+    for k, v in enumerate(values):
+        nid = f"{tag}_{k}"
+        ids.append(nid)
+        _insert(c, "nodes", id=nid, type="observation_factual",
+                created_at=_z(NOW - timedelta(days=2)), confidence=v, is_current=current,
+                status="active", quote_type="hard_data",
+                metadata=json.dumps({"source_class": "external"}))
+    c.commit()
+    return ids
+
+
+def test_r6_the_byte_scan_can_find_a_stored_double(tmp_path):
+    """Instrument check: the scan used below finds a REAL in a SQLite file, and does not find
+    one that is not there."""
+    path = str(tmp_path / "probe.db")
+    x = sqlite3.connect(path)
+    x.execute("CREATE TABLE t (v REAL)")
+    x.execute("INSERT INTO t VALUES (0.392)")
+    x.commit()
+    x.close()
+    data = Path(path).read_bytes()
+    assert _double_bytes(0.392) in data
+    assert _double_bytes(0.39) not in data
+
+
+def test_r6_a_distinctive_confidence_is_two_decimals_and_nothing_finer_is_in_the_file(store,
+                                                                                       tmp_path):
+    db, c = store
+    _plant_confidences(c, [0.392, 0.3920001], current=0)
+    # the finer values really are in the store (so their absence below is the build's doing)
+    assert c.execute("SELECT COUNT(*) FROM nodes WHERE confidence IN (0.392, 0.3920001)"
+                     ).fetchone()[0] == 2
+    out = _build(c, tmp_path)
+    planted = [r["confidence"] for r in _rows(out, "nodes") if r["is_current"] == 0
+               and r["confidence"] is not None and abs(r["confidence"] - 0.39) < 0.005]
+    assert planted == [0.39, 0.39]
+    data = Path(out).read_bytes()
+    for raw in (0.392, 0.3920001):
+        assert _double_bytes(raw) not in data, raw  # the finer value is not in the file bytes
+        assert repr(raw).encode() not in data, raw  # nor as text
+    assert _double_bytes(0.39) in data  # the rounded value is (the scan can see a REAL here)
+
+
+@pytest.mark.parametrize("raw, want", [
+    (0.392, 0.39), (0.3920001, 0.39), (0.395, 0.4), (0.385, 0.39), (0.005, 0.01),
+    (0.994999, 0.99), (0.5, 0.5), (1, 1), (0, 0), (1e-9, 0.0)])
+def test_r6_rounding_is_pythons_round_at_two_decimals(store, tmp_path, raw, want):
+    """The rule is `round(x, 2)` as Python does it (on the exact binary value: 0.395 is stored
+    a hair above half, so it goes to 0.4; 0.385 is a hair above half, so 0.39)."""
+    assert round(raw, 2) == want
+    db, c = store
+    base = sorted(map(repr, (r["confidence"] for r in _rows(_build(c, tmp_path, "base.db"),
+                                                             "nodes"))))
+    _plant_confidences(c, [raw], current=0)
+    got = sorted(map(repr, (r["confidence"] for r in _rows(_build(c, tmp_path, "new.db"),
+                                                            "nodes"))))
+    for v in base:
+        got.remove(v)
+    assert got == [repr(float(want))]  # a REAL column: 1 is stored, and read back, as 1.0
+
+
+def test_r6_a_null_or_non_number_confidence_stays_null(store, tmp_path):
+    db, c = store
+    _plant_off_type_numbers(c)
+    rows = _rows(_build(c, tmp_path), "nodes")
+    assert sum(r["confidence"] is None for r in rows) == c.execute(
+        "SELECT COUNT(*) FROM nodes WHERE confidence IS NULL OR typeof(confidence) IN "
+        "('text', 'blob')").fetchone()[0]
+    assert all(v is None or round(v, 2) == v for v in (r["confidence"] for r in rows))
+
+
+def test_r6_two_builds_of_the_same_store_agree_on_every_node_confidence_to_two_decimals(
+        store, tmp_path):
+    db, c = store
+    _plant_confidences(c, [0.392, 0.3920001, 0.395, 0.385, 0.7777], current=1)
+    a = _build(c, tmp_path, "a.db")
+    b = _build(c, tmp_path, "b.db")
+    ca = sorted(r["confidence"] for r in _rows(a, "nodes") if r["confidence"] is not None)
+    cb = sorted(r["confidence"] for r in _rows(b, "nodes") if r["confidence"] is not None)
+    assert ca == cb and len(ca) > 40
+    assert all(round(v, 2) == v for v in ca)
+    strip = lambda path: sorted(  # noqa: E731
+        repr(tuple((k, v) for k, v in sorted(r.items()) if k != "sid"))
+        for r in _rows(path, "nodes"))
+    assert strip(a) == strip(b)  # and the whole node row, once the sid is dropped
+
+
+def _reader_calibration(db):
+    ref = viz_cal.get_calibration_data(db)
+    assert "error" not in ref
+    want = []
+    for window in ("corpus", "this_turn", "rolling_7"):
+        for dim in ("by_type", "by_quote_type", "by_reasoning_type", "by_source_class"):
+            for key, st in ref[window][dim].items():
+                want.append((window, dim, key, st["n"], st.get("mean"), st.get("p25"),
+                             st.get("p50"), st.get("p75"), st.get("p90"), st.get("p95")))
+    return sorted(want, key=repr)
+
+
+def _plant_finer_than_two_decimals(c):
+    """Current nodes whose raw confidence has more than two decimals (each ends in 49, so
+    rounding to 2 dp moves it down by 0.0049), in every calibration bucket family and in the
+    24 h, 7 d and corpus windows. Enough of them per type that the rounded-input mean differs
+    from the raw-input mean at the 3 dp the table keeps."""
+    soon = _z(NOW - timedelta(hours=1))
+    mid = _z(NOW - timedelta(days=3))
+    spec = [
+        ("observation_factual", 0.3949, soon, "hard_data", {"source_class": "external"}),
+        ("observation_factual", 0.4549, mid, "hard_data", {"source_class": "user_stated"}),
+        ("observation_factual", 0.5149, mid, "editorial", {"source_class": "introspective"}),
+        ("observation_factual", 0.5749, soon, "editorial", {"source_class": "external"}),
+        ("derivation", 0.6249, soon, None, {"reasoning_type": "inductive_generalization"}),
+        ("derivation", 0.7149, mid, None, {"reasoning_type": "deductive_modus_ponens"}),
+        ("derivation", 0.4349, mid, None, {"reasoning_type": "inductive_generalization"}),
+        ("derivation", 0.5349, soon, None, {"reasoning_type": "deductive_modus_ponens"}),
+        ("conjecture", 0.3349, mid, None, {"x": 1}),
+        ("conjecture", 0.4449, soon, None, {"x": 1}),
+        ("conjecture", 0.2549, mid, None, {"x": 1}),
+        ("lesson", 0.4449, soon, None, {"x": 1}),
+        ("lesson", 0.3649, mid, None, {"x": 1}),
+        ("lesson", 0.2849, soon, None, {"x": 1}),
+    ]
+    for k, (ntype, conf, created, qt, meta) in enumerate(spec):
+        _insert(c, "nodes", id=f"r6cal_{k}", type=ntype, created_at=created, confidence=conf,
+                is_current=1, status="active", quote_type=qt, metadata=json.dumps(meta))
+    c.commit()
+
+
+def test_r6_calibration_is_computed_from_raw_confidence_not_the_rounded_column(
+        store, tmp_path, frozen_readers):
+    db, c = store
+    _plant_finer_than_two_decimals(c)
+    out = _build(c, tmp_path)
+    got = sorted(((r["window"], r["dimension"], r["key"], r["n"], r["mean"], r["p25"], r["p50"],
+                   r["p75"], r["p90"], r["p95"]) for r in _rows(out, "calibration")), key=repr)
+    assert got == _reader_calibration(db)  # the reader works on the raw values
+    # the control: had the calibration been fed the rounded values, it would differ
+    for ntype in ("derivation", "conjecture", "lesson", "observation_factual"):
+        raw = [r[0] for r in c.execute(
+            "SELECT confidence FROM nodes WHERE type = ? AND is_current = 1 AND "
+            "(status IS NULL OR status != 'retracted') AND typeof(confidence) IN "
+            "('integer','real')", (ntype,))]
+        row = [r for r in _rows(out, "calibration") if (r["window"], r["dimension"], r["key"])
+               == ("corpus", "by_type", ntype)][0]
+        assert row["mean"] == round(sum(raw) / len(raw), 3)
+        assert row["mean"] != round(sum(round(v, 2) for v in raw) / len(raw), 3), ntype
+
+
+def test_r6_the_per_node_column_and_the_calibration_table_are_not_interchangeable(store,
+                                                                                   tmp_path):
+    """What the docstring tells slice 4: do not recompute calibration from nodes.confidence."""
+    db, c = store
+    _plant_finer_than_two_decimals(c)
+    out = _build(c, tmp_path)
+    conf = [r["confidence"] for r in _rows(out, "nodes") if r["type"] == "derivation"
+            and r["is_current"] == 1 and r["status"] != "retracted"
+            and r["confidence"] is not None]
+    cal = [r for r in _rows(out, "calibration") if (r["window"], r["dimension"], r["key"])
+           == ("corpus", "by_type", "derivation")][0]
+    assert cal["mean"] != round(sum(conf) / len(conf), 3)
+
+
+# --- one UTC `now` --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("hours", [-5, 9, 5.5])
+def test_r6_a_now_in_another_zone_gives_the_same_file_as_the_same_instant_in_utc(
+        store, tmp_path, monkeypatch, hours):
+    db, c = store
+    monkeypatch.setattr(nr, "_new_surrogates", lambda n: list(range(n, 0, -1)))
+    local = NOW.astimezone(timezone(timedelta(hours=hours)))
+    assert local == NOW and local.utcoffset() != timedelta(0)  # the same instant, another zone
+    a = _build(c, tmp_path, "utc.db", now=NOW)
+    b = _build(c, tmp_path, "local.db", now=local)
+    assert Path(a).read_bytes() == Path(b).read_bytes()
+    assert _rows(a, "snapshot_meta")[0]["built_at"] == _z(NOW)
+
+
+# --- the docstring ---------------------------------------------------------------------------
+
+
+def _doc():
+    return " ".join((nr.__doc__ or "").split())
+
+
+def test_r6_the_docstring_says_confidence_is_rounded_and_what_that_does_and_does_not_do():
+    doc = _doc()
+    assert "unrounded" not in doc
+    assert "Rounding `nodes.confidence` to 2 decimals" in doc
+    assert "reduces cross-build linkage but does not fix it" in doc
+    assert "can still be unique" in doc
+    assert "computed from the raw confidences" in doc
+    assert "never recompute calibration from `nodes.confidence`" in doc
+    assert "would disagree" in doc
+    assert "Slice 4 drops the column if no converted reader needs per-node confidence" in doc
+
+
+def test_r6_the_docstring_gives_slice_3_the_three_notes():
+    doc = _doc()
+    assert "health.engine.supersede_edges_since" in doc
+    assert "its column set is coupled to INPUT_ALLOWLIST" in doc
+    assert "changing one needs the other" in doc
+    assert "security condition" in doc and "not a convenience" in doc
+    assert "owes a cell for it" in doc
+    assert "up to the 5-minute skew AFTER `snapshot_meta.built_at`" in doc
+    assert "not an upper bound for it" in doc
+    assert "converted to UTC once" in doc
