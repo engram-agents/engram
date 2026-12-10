@@ -1310,9 +1310,11 @@ def test_moved_tag_name_does_not_change_what_is_exported(tmp_path, shims):
 # ------------------------------------------------------------------ gate (what the mod runs)
 
 
-def test_gate_refuses_every_step_while_the_pinned_fingerprint_is_empty(tmp_path):
+def test_gate_refuses_every_step_with_an_explicitly_empty_pin(tmp_path, shims):
+    # The shipped pin is no longer empty, so C2 is asserted against a scratch copy set back to `{}`.
+    empty = _helper_with_pin(tmp_path, "{}")
     for step in ("update", "reload"):
-        r = run("gate", step)
+        r = _cli(empty, shims, step)
         assert r.returncode != 0
         assert "no pinned release key is set" in r.stderr
         assert r.stdout.strip() == ""
@@ -1324,14 +1326,19 @@ def test_gate_refuses_unknown_and_missing_steps(tmp_path):
         assert r.returncode != 0 and "usage" in r.stderr, args
 
 
-# Removed-test: tests/test_selfreload_check_4327.py::test_pinned_fingerprint_constant_is_empty_in_this_pr — renamed to test_pinned_keys_constant_is_empty_in_this_pr: the pin is now the PINNED_KEYS mapping (#4327, two holders).
-def test_pinned_keys_constant_is_empty_in_this_pr():
+# Removed-test: tests/test_selfreload_check_4327.py::test_pinned_fingerprint_constant_is_empty_in_this_pr — renamed to test_pinned_keys_constant_is_exactly_the_two_published_holders: the pin is the two holder keys, installed by hand on 2026-12-10 (#4327).
+def test_pinned_keys_constant_is_exactly_the_two_published_holders():
     import ast
 
     tree = ast.parse(HELPER.read_text())
     found = [n for n in tree.body if isinstance(n, ast.AnnAssign) and getattr(n.target, "id", "") == "PINNED_KEYS"]
     assert len(found) == 1, "PINNED_KEYS must be one plain annotated constant"
-    assert ast.literal_eval(found[0].value) == {}
+    pin = ast.literal_eval(found[0].value)
+    assert pin == {
+        "5891E4EE631B3BD5225A505BB3A47E03BD43A94A": "zephyr",
+        "9824A06B7C711A242663B2A756C24FF1D0FDAC5F": "ariadne",
+    }
+    assert list(pin) == ["5891E4EE631B3BD5225A505BB3A47E03BD43A94A", "9824A06B7C711A242663B2A756C24FF1D0FDAC5F"], "the pin must keep the published order"
     assert not any(isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "PINNED_FINGERPRINT" for t in n.targets)
                for n in tree.body), "the single-key PINNED_FINGERPRINT constant must be gone"
 
@@ -2383,9 +2390,21 @@ def test_run_gate_step8_a_changed_tree_refuses_with_both_digests_and_no_paths(ma
 CLI_PIN = 'PINNED_KEYS: dict[str, str] = {"' + FPR + '": "holder-a"}'
 
 
+def _rewrite_pin(text: str, literal: str) -> str:
+    """Replace the PINNED_KEYS assignment with `literal`, whatever its current value.
+
+    The shipped pin is no longer `{}`, so a regex anchored on the empty literal matches nothing; anchor on
+    the assignment and consume the whole brace-delimited literal (it is multi-line once a key is pinned),
+    then require exactly one substitution — a silent no-op would pass the cells that depend on the rewrite.
+    """
+    new, count = re.subn(r"^PINNED_KEYS: dict\[str, str\] = \{[^{}]*\}", f"PINNED_KEYS: dict[str, str] = {literal}", text, flags=re.MULTILINE)
+    assert count == 1, f"expected exactly one PINNED_KEYS assignment, rewrote {count}"
+    return new
+
+
 def _pinned_helper(tmp_path: Path) -> Path:
     pinned = tmp_path / "pinned_check.py"
-    pinned.write_text(re.sub(r'^PINNED_KEYS: dict\[str, str\] = \{\}', CLI_PIN, HELPER.read_text(), flags=re.MULTILINE))
+    pinned.write_text(_rewrite_pin(HELPER.read_text(), '{"%s": "holder-a"}' % FPR))
     assert CLI_PIN in pinned.read_text()
     return pinned
 
@@ -2428,9 +2447,10 @@ def test_cli_gate_with_the_pin_set_and_a_good_seat_prints_the_five_lines(make_se
     assert [l.split("=", 1)[0] for l in r.stdout.splitlines()] == ["ref", "digest", "annotation_digest", "state", "tester", "signer"]
 
 
-def test_cli_gate_with_the_shipped_empty_pin_still_refuses_with_a_seat_home(make_seat, shims):
+def test_cli_gate_with_an_explicitly_empty_pin_still_refuses_with_a_seat_home(make_seat, tmp_path, shims):
+    # The shipped pin is the two holder keys now; C2 is asserted against a scratch copy set back to `{}`.
     seat = make_seat()
-    r = run("gate", "update", "--seat-home", seat.home, shims=shims)
+    r = _cli(_helper_with_pin(tmp_path, "{}"), shims, "update", "--seat-home", str(seat.home))
     assert r.returncode == 1 and r.stdout == ""
     assert "no pinned release key is set" in r.stderr
 
@@ -2475,6 +2495,7 @@ def test_two_keys_either_signature_verifies_and_the_output_names_the_holder(tmp_
     assert r.stdout.count("signer=") == 1 and signer not in r.stdout
     only_other = _verify_pin(repo, GREEN_TAG, f"{other}=x-seat", signer=signer, shims=shims)  # control: the signer's key removed
     _refused(only_other)
+    assert "signature is not a good signature by a pinned key" in only_other.stderr
 
 
 def test_two_keys_a_one_entry_pin_works(tmp_path, shims):
@@ -2552,7 +2573,7 @@ def test_two_keys_a_malformed_mapping_refuses_in_process(tmp_path, shims, monkey
 
 def _helper_with_pin(tmp_path: Path, pin_literal: str) -> Path:
     bad = tmp_path / "badpin_check.py"
-    text = re.sub(r"^PINNED_KEYS: dict\[str, str\] = \{\}", f"PINNED_KEYS: dict[str, str] = {pin_literal}", HELPER.read_text(), flags=re.MULTILINE)
+    text = _rewrite_pin(HELPER.read_text(), pin_literal)
     assert pin_literal in text
     bad.write_text(text)
     return bad

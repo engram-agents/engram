@@ -121,8 +121,9 @@ import sys
 import tempfile
 from typing import NamedTuple
 
-# The pinned release keys: primary-key fingerprint -> the holder's seat name. EMPTY on purpose: `gate` refuses
-# everything until a key is pinned.
+# The pinned release keys: primary-key fingerprint -> the holder's seat name. The shipped state is the two
+# holder keys below, installed by hand on 2026-12-10 (the gate cannot install its own pin); an explicitly
+# empty pin is still refused, so a tree edited back to `{}` turns `gate` off rather than opening it.
 #
 # Two holders, each with a key of their OWN (never a copy). EITHER key verifies a release: a git tag carries one
 # signature, so "either" is the shape, not a threshold. Each entry is the PRIMARY key's fingerprint (40 or 64 hex);
@@ -137,7 +138,10 @@ from typing import NamedTuple
 # The gate cannot install or rotate its own pin: the helper runs from the OLD tree and checks the NEW
 # tree against the OLD pin. So the first pins are installed by hand, outside the gate, and every later
 # change needs a manual step or a reviewed release signed by a surviving key.
-PINNED_KEYS: dict[str, str] = {}
+PINNED_KEYS: dict[str, str] = {
+    "5891E4EE631B3BD5225A505BB3A47E03BD43A94A": "zephyr",
+    "9824A06B7C711A242663B2A756C24FF1D0FDAC5F": "ariadne",
+}
 
 # The two accepted tag names. `fullmatch` only: no trailing LF, no trailing space, no suffix.
 BASE_TAG_NAME = re.compile(r"deploy/[0-9]{4}-[0-9]{2}-[0-9]{2}")
