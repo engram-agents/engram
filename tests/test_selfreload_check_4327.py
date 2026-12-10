@@ -1327,7 +1327,6 @@ def test_gate_refuses_unknown_and_missing_steps(tmp_path):
         assert r.returncode != 0 and "usage" in r.stderr, args
 
 
-# Removed-test: tests/test_selfreload_check_4327.py::test_pinned_fingerprint_constant_is_empty_in_this_pr — renamed to test_pinned_keys_constant_is_exactly_the_two_published_holders: the pin is the two holder keys, installed by hand on 2026-12-10 (#4327).
 # Removed-test: tests/test_selfreload_check_4327.py::test_pinned_keys_constant_is_empty_in_this_pr — renamed to test_pinned_keys_constant_is_exactly_the_two_published_holders: the shipped constant now carries the two published fingerprints.
 def test_pinned_keys_constant_is_exactly_the_two_published_holders():
     import ast
