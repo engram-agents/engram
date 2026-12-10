@@ -85,8 +85,8 @@ gate <update|reload> --seat-home <absolute dir>
     command-line way to pass another key (any extra argument is a usage refusal). Exit 0
     prints `format_gate_success` (the lines `ref`, `digest`, `annotation_digest`, `state`, `tester` (tagged only), `signer`); any refusal is a reason on stderr. The first
     failure refuses, in this order:
-      1. an empty pin (`no pinned release key is set: update and reload are refused`; the
-         shipped state, and it stays FIRST), then a malformed or duplicate pin entry;
+      1. an empty pin (`no pinned release key is set: update and reload are refused`; a tree
+         edited back to `{}`, and it stays FIRST), then a malformed or duplicate pin entry;
       2. `seat_home` is absolute and exists (no `--seat-home` refuses here, with a usage reason);
       3. `<seat_home>/.deployed-version` (`key=value` lines) is readable, with `alpha_tag` set and
          not `none`, `alpha_sha` 7 to 40 hex (compared in lower case) and `alpha_dirty` equal to `clean`;
