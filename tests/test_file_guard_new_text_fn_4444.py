@@ -596,9 +596,9 @@ def test_unreadable_codex_config_is_refused_when_the_item_is_built_with_the_earl
 # Contract: the Codex config.toml item bootstrap builds carries, as its first (positional) text, the merge of
 # the file as it is on disk NOW: the user's own stanza is in it and ENGRAM's identity keys appear once. That
 # text is what the check-only pass shows and what the early refusal rests on; `new_text_fn` only replaces it at
-# write time, so a final-bytes cell cannot see the predicted text going wrong (a positional text computed from
-# an empty string left 169 cells green). Blind spot: this reads the item's text, not what the check-only pass
-# prints from it.
+# write time, so a final-bytes cell cannot see the predicted text going wrong (with the positional text computed
+# from an empty string, this file's other 4939 cells stay green apart from the early-refusal cell). Blind spot:
+# this reads the item's text, not what the check-only pass prints from it.
 _CODEX_PREDICTED_PROBE = r"""
 import json, sys
 from pathlib import Path
@@ -637,4 +637,8 @@ def test_codex_config_item_first_text_is_the_merge_of_the_file_on_disk_now_4939(
         "the item's first text lost the user's own stanza that is on disk now (a text computed from an empty "
         f"string would look like this); text head={text[:160]!r}"
     )
-    assert text.count('instructions = """') == 1, "ENGRAM's identity keys must appear exactly once in the predicted text"
+    assert text.count(FOREIGN_STANZA) == 1, f"the user's stanza must appear exactly once in the predicted text: {text!r}"
+    assert text.count('instructions = """') == 1, "ENGRAM's `instructions` key must appear exactly once in the predicted text"
+    assert text.count("experimental_compact_prompt_file") == 1, (
+        "ENGRAM's compact-prompt key must appear exactly once in the predicted text"
+    )
