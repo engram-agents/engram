@@ -607,9 +607,11 @@ import bootstrap
 cfg = Path(sys.argv[2])
 ids = dict(bootstrap._FIXED_SEED_IDS)
 subs = bootstrap._build_substitutions(ids, quiet=True)
+_compact, body = bootstrap._codex_texts(subs)   # the instructions body bootstrap itself builds, not a copy
 items = bootstrap._write_items(ids, subs, "{}", None, bootstrap._predicted_agents_render())
 item = next(it for it in items if it.path == cfg)
-print(json.dumps({"new_text": item.new_text, "unchanged": cfg.read_bytes() == sys.argv[3].encode("utf-8")}))
+print(json.dumps({"new_text": item.new_text, "body": body,
+                  "unchanged": cfg.read_bytes() == sys.argv[3].encode("utf-8")}))
 """
 
 
@@ -636,6 +638,12 @@ def test_codex_config_item_first_text_is_the_merge_of_the_file_on_disk_now_4939(
     assert FOREIGN_STANZA in text, (
         "the item's first text lost the user's own stanza that is on disk now (a text computed from an empty "
         f"string would look like this); text head={text[:160]!r}"
+    )
+    body = result["body"]
+    assert body.strip(), "the probe got an empty instructions body from bootstrap: the cell below would prove nothing"
+    assert body.strip() in text, (
+        "the item's first text does not carry the instructions body bootstrap builds (an empty body would "
+        f"leave the `instructions` key and still count once); text head={text[:160]!r}"
     )
     assert text.count(FOREIGN_STANZA) == 1, f"the user's stanza must appear exactly once in the predicted text: {text!r}"
     assert text.count('instructions = """') == 1, "ENGRAM's `instructions` key must appear exactly once in the predicted text"
