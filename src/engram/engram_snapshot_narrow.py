@@ -94,11 +94,15 @@ ours to commit. A failure anywhere between BEGIN and COMMIT, the COMMIT included
 The output file is written afterwards, with journal_mode=DELETE and closed before returning,
 so no -wal / -shm / -journal sits beside it.
 
-For the caller (slice 3, the trigger): the build installs an authorizer and opens a transaction
-on the connection it is given. While it runs, any other statement on that connection is denied
-or joins the read transaction, so the caller must hold that connection exclusively for the
-whole build (its lock held), or pass a dedicated read connection. When the build ends it calls
-`set_authorizer(None)`, which drops any authorizer the caller had set on that connection.
+For the caller (slice 3, the owner's publish thread): the build installs an authorizer and
+opens a transaction on the connection it is given. While it runs, any other statement on that
+connection is denied or joins the read transaction, so the caller must hold that connection
+exclusively for the whole build (its lock held), or pass a dedicated read connection. When the
+build ends it calls `set_authorizer(restore_authorizer)`; with the default None that drops any
+authorizer the caller had set on that connection, so a caller that has one passes it.
+`snapshot_meta.interval_minutes` (schema_version 2) is the publisher's interval, so a reader
+computes staleness from the file alone; `built_at` is the freshness stamp (there is no separate
+publish time).
 Three more notes for slice 3. `health.engine.supersede_edges_since` runs under this module's
 authorizer, so its column set is coupled to INPUT_ALLOWLIST: changing one needs the other.
 Holding the store connection exclusively for the whole build is a security condition, not a
@@ -112,13 +116,14 @@ import json
 import random
 import re
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 
 import engram_confidence as _conf
 from engram_snapshot_publish import PublishConfig, PublishResult, publish
 
 VIEW = "narrow"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 UNRECOGNIZED = "unrecognized"
 LEGACY_UNTYPED = "legacy_untyped"
 OTHER = "other"  # the one key every unlisted nodes.status / edit action is written as
@@ -166,7 +171,8 @@ NARROW_SCHEMA: dict[str, tuple[tuple[str, str], ...]] = {
     "edit_counts": (("day", "TEXT"), ("action", "TEXT"), ("count", "INTEGER")),
     "health_trend": (("turn", "INTEGER"), ("timestamp", "TEXT"), ("health_score", "REAL"),
                      ("total_current", "INTEGER")),
-    "snapshot_meta": (("view", "TEXT"), ("schema_version", "INTEGER"), ("built_at", "TEXT")),
+    "snapshot_meta": (("view", "TEXT"), ("schema_version", "INTEGER"), ("built_at", "TEXT"),
+                      ("interval_minutes", "INTEGER")),
 }
 
 # What the build may read of the store. The node SELECT below is built from _NODE_OUT_COLS;
@@ -556,7 +562,8 @@ def _extract(conn, now: datetime) -> dict:
         "edit_counts": sorted(((d, a, c) for (d, a), c in edit_counts.items()),
                               key=lambda t: (t[0] or "", str(t[1]))),
         "health_trend": trend,
-        "snapshot_meta": [(VIEW, SCHEMA_VERSION, now.strftime(_TS_FMT))],
+        # the last column is the publisher's interval; write_narrow fills it (NULL for a direct build)
+        "snapshot_meta": [(VIEW, SCHEMA_VERSION, now.strftime(_TS_FMT), None)],
     }
 
 
@@ -586,22 +593,47 @@ def _rollback(conn) -> None:
         pass
 
 
-def write_narrow(conn, path, *, now=None) -> None:
+_PROGRESS_STEPS = 100  # SQLite VM instructions between two looks at the build deadline
+
+
+def write_narrow(conn, path, *, now=None, interval_minutes=None, deadline=None,
+                 restore_authorizer=None) -> None:
     """Build the narrow file at `path` from the owner's open store connection `conn`.
 
     `now` defaults to the current UTC time, read once. Raises if `conn` is already inside a
     transaction, if the build reads anything outside INPUT_ALLOWLIST, or on any store error.
+
+    `interval_minutes` is the publisher's configured interval, written to `snapshot_meta` so a
+    reader can compute staleness from the file alone; the publish path always passes it, and a
+    direct call without it writes NULL. `deadline` is an absolute `time.monotonic()` value: a
+    progress handler armed for the extraction aborts it (the build raises) once it has passed,
+    and is cleared again on every exit. It bounds the extraction only: the later `_write_file`
+    writes a file whose size is already fixed by the rows in memory, to a local path, and cannot
+    be interrupted (nothing bounds it but that fixed size). `restore_authorizer` is what the
+    build puts back on `conn` when the extraction ends, success or failure: the caller's own
+    authorizer (the owner passes its internal one); None, the default, removes any authorizer.
+    If putting it back fails, the build authorizer stays on `conn` (fail closed) and the error
+    propagates.
     """
     if conn.in_transaction:
         raise RuntimeError("the store connection is already in a transaction, expected none "
                            "(the caller's transaction is not ours to commit)")
+    if interval_minutes is not None and (type(interval_minutes) is not int
+                                         or interval_minutes <= 0):
+        raise ValueError(f"interval_minutes is {interval_minutes!r}, expected a positive int "
+                         "or None")
     if now is None:
         now = _utcnow()
     elif now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     now = now.astimezone(timezone.utc)  # one zone for every cutoff, the edit-history one too
     conn.set_authorizer(_authorizer)
+    armed = False
     try:
+        if deadline is not None:
+            conn.set_progress_handler(lambda: 1 if time.monotonic() >= deadline else 0,
+                                      _PROGRESS_STEPS)
+            armed = True
         conn.execute("BEGIN")
         try:
             data = _extract(conn, now)
@@ -610,14 +642,29 @@ def write_narrow(conn, path, *, now=None) -> None:
             _rollback(conn)  # a failing COMMIT leaves the transaction open: end it
             raise
     finally:
-        conn.set_authorizer(None)
+        try:
+            if armed:
+                conn.set_progress_handler(None, 0)
+        finally:
+            conn.set_authorizer(restore_authorizer)
+    data["snapshot_meta"] = [row[:3] + (interval_minutes,) for row in data["snapshot_meta"]]
     _write_file(path, data)
 
 
-def publish_narrow(cfg: PublishConfig, conn, *, now=None) -> PublishResult:
-    """Publish the narrow view through slice 1's publish(); any other view is refused."""
+def publish_narrow(cfg: PublishConfig, conn, *, now=None, deadline=None,
+                   restore_authorizer=None) -> PublishResult:
+    """Publish the narrow view through slice 1's publish(); any other view is refused.
+
+    `cfg.interval_minutes` goes into `snapshot_meta`. `deadline` and `restore_authorizer` are
+    write_narrow's. The writer is handed slice 1's STAGED path (a `.publish-tmp` file in the
+    publish directory), never `latest.db`: staging plus the final `os.replace` is what makes a
+    kill mid-build safe. The old `latest.db` stays whole, and the half-written staged file is
+    left for `sweep_stale_staged`. Nobody may "simplify" the staging away.
+    """
     if cfg.view != VIEW:
         return PublishResult(False, "view_not_narrow",
                              f"snapshot_publish.view is {cfg.view!r}, expected {VIEW!r} "
                              "for the narrow writer", None)
-    return publish(cfg, lambda p: write_narrow(conn, p, now=now))
+    return publish(cfg, lambda p: write_narrow(
+        conn, p, now=now, interval_minutes=cfg.interval_minutes, deadline=deadline,
+        restore_authorizer=restore_authorizer))

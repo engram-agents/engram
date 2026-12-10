@@ -261,6 +261,7 @@ from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from engram_checkpoint_log import last_checkpoint_timestamp as _last_checkpoint_timestamp
 import engram_home_resolver
 import engram_pidfile
 import engram_moment_cursor as emc
@@ -3079,6 +3080,20 @@ LOCKWAIT_WAITED_THRESHOLD_MS = 1.0
 LOCKWAIT_BUCKET_EDGES_MS = (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, math.inf)
 #: Seconds between background flushes of the rollup file.
 LOCKWAIT_FLUSH_INTERVAL_S = 60.0
+
+# #5100 slice 3: the snapshot publish thread. The thread wakes every PUBLISH_TICK_S; a publish caused by a new
+# checkpoint header (or the retry of a failed first publish) waits until PUBLISH_MIN_GAP_S after the last build of
+# any kind (a fixed gap, no config field; the start publish and the interval publish are never delayed by it); the
+# build waits at most PUBLISH_LOCK_BUDGET_S for `_owner_lock` and its extraction is cut off after
+# PUBLISH_BUILD_DEADLINE_S; `stop()` waits at most PUBLISH_JOIN_TIMEOUT_S for the thread. All are read at call time
+# through instance attributes, so a test can shrink them.
+PUBLISH_TICK_S = 60.0
+PUBLISH_MIN_GAP_S = 300.0
+PUBLISH_LOCK_BUDGET_S = 5.0
+PUBLISH_BUILD_DEADLINE_S = 120.0
+PUBLISH_JOIN_TIMEOUT_S = 30.0
+PUBLISH_LOG_WINDOW_S = 60
+PUBLISH_LOG_MAX_KEYS = 32
 LOCKWAIT_SCHEMA = 1
 LOCKWAIT_OTHER_FAMILY = "other"
 #: The fixed site-file -> family table. Any file not listed maps to its stem with `-` replaced by `_`.
@@ -3502,6 +3517,25 @@ class EngramdOwner:
         # #4234: per-day read-lock wait counters; the file I/O happens on a background thread, never here.
         self._lockwait = _LockwaitCounters(self.socket_path.parent)
         self._lockwait_log_failed = False
+        # #5100 slice 3: the publish thread's state. `_publish_stop` is set FIRST by stop(); `_publish_clock` is the
+        # tick's clock (a test drives it); the `_pub_*` fields are touched only by the publish thread (or a test
+        # calling `_publish_tick` directly, with no thread running).
+        self._publish_cfg = None
+        self._publish_thread: "threading.Thread | None" = None
+        self._publish_stop = threading.Event()
+        self._publish_stuck = False
+        self._publish_clock = time.monotonic
+        self._publish_lock_budget_s = PUBLISH_LOCK_BUDGET_S
+        self._publish_build_deadline_s = PUBLISH_BUILD_DEADLINE_S
+        self._publish_join_timeout_s = PUBLISH_JOIN_TIMEOUT_S
+        self._publish_wait_s = PUBLISH_TICK_S
+        self._publish_log_limiter = _KeyedRateLimiter()
+        self._publish_log_path = self.engram_home / "session_log.md"
+        self._pub_last_ok = None  # clock value of the last SUCCESSFUL publish
+        self._pub_last_attempt = None  # clock value of the last build that ran (success or failure)
+        self._pub_log_sig = None  # (size, mtime_ns) of session_log.md when it was last parsed
+        self._pub_ckpt_seen = None  # the latest checkpoint header timestamp seen
+        self._pub_ckpt_published = None  # the header timestamp the last successful publish was built for
         self._shutdown = threading.Event()
         self._bound_socket = False
         # #4068: set as the first thing start() does and never reset: one object, one lifetime.
@@ -3917,6 +3951,7 @@ class EngramdOwner:
         self._report_unblock_state_at_start()  # #4421: loud, never fatal
         self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._accept_thread.start()
+        self._publish_start_if_configured()  # #5100 slice 3: last, so a failure here never undoes a start
 
     def _report_unblock_state_at_start(self) -> None:
         """#4421: an unreadable or malformed unblock-run file is reported at owner start (log + stderr) and refused by name
@@ -3929,6 +3964,215 @@ class EngramdOwner:
             # #5058: the logger line is the one write (the root handler `main()` installs puts it on stderr,
             # with the UTC prefix); a second print() of the same text would now write it twice.
             logging.getLogger("engramd_owner").error(msg)
+
+    # -- snapshot publish (#5100 slice 3) -----------------------------------------------------
+
+    def _publish_log(self, key: tuple, level: int, msg: str, *args) -> None:
+        """One publish log line through the publish limiter (same lazy window as the other owner logs, with the
+        suppressed-count tail). Never raises."""
+        try:
+            carried = self._publish_log_limiter.admit(
+                key, time.monotonic(), PUBLISH_LOG_WINDOW_S, PUBLISH_LOG_MAX_KEYS)
+            if carried is None:
+                return
+            tail = f"; {carried} suppressed in the previous window" if carried else ""
+            logging.getLogger("engramd_owner").log(level, msg + "%s", *args, tail)
+        except Exception:
+            pass
+
+    def _publish_configure(self) -> bool:
+        """Read `<home>/config.json` through slice 1 and decide whether this seat publishes the narrow view. True
+        only for an enabled config with view `narrow` (stored in `_publish_cfg`). A malformed block logs slice 1's
+        reason once and returns False: the owner keeps running and publishes nothing."""
+        try:
+            import engram_snapshot_narrow  # noqa: F401  (a seat whose package lacks it publishes nothing)
+            from engram_snapshot_publish import read_publish_config
+        except Exception as exc:
+            self._publish_log(("import",), logging.WARNING,
+                              "snapshot publish unavailable: %s: %s", type(exc).__name__, exc)
+            return False
+        cfg, refusal = read_publish_config(self.engram_home / "config.json")
+        if cfg is None:
+            self._publish_log(("config", refusal.reason), logging.WARNING,
+                              "snapshot publish disabled by its config block (%s): %s", refusal.reason, refusal.detail)
+            return False
+        if not cfg.enabled or cfg.view != "narrow":
+            return False
+        self._publish_cfg = cfg
+        return True
+
+    def _publish_start_if_configured(self) -> None:
+        """Start the publish thread (a daemon) when `_publish_configure()` says so. Never raises: a seat that cannot
+        publish still serves."""
+        try:
+            if not self._publish_configure():
+                return
+            th = threading.Thread(target=self._publish_loop, name="engramd-publish", daemon=True)
+            self._publish_thread = th
+            th.start()
+        except Exception:
+            self._publish_thread = None
+            logging.getLogger("engramd_owner").error("snapshot publish thread did not start", exc_info=True)
+
+    def _publish_loop(self) -> None:
+        """The thread body: tick, then wait on the stop Event (never `time.sleep`, so stop() is not held up by a
+        tick's wait). Never raises out of the thread."""
+        while not self._publish_stop.is_set():
+            try:
+                self._publish_tick()
+            except Exception:
+                self._publish_log(("tick_error",), logging.ERROR, "snapshot publish tick failed", )
+                logging.getLogger("engramd_owner").debug("snapshot publish tick traceback", exc_info=True)
+            if self._publish_stop.wait(self._publish_wait_s):
+                break
+
+    def _publish_poll_log(self) -> None:
+        """Re-parse `session_log.md` only when its (size, mtime_ns) changed, through the ONE parser the server also
+        uses. A missing, unreadable or header-less log leaves the last seen header as it was."""
+        try:
+            st = os.stat(self._publish_log_path)
+            sig = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            sig = None
+        if sig == self._pub_log_sig:
+            return
+        self._pub_log_sig = sig
+        if sig is None:
+            return
+        ts = _last_checkpoint_timestamp(self._publish_log_path)
+        if ts is not None:
+            self._pub_ckpt_seen = ts
+
+    def _publish_tick(self) -> str:
+        """One wake of the publish thread: decide whether a publish is due and, if so, run it. Returns the outcome
+        word (`idle`, `deferred`, `published`, or the reason a due publish did not happen).
+
+        Due when ANY of: the first tick after start (the start publish); `interval_minutes` since the last
+        SUCCESSFUL publish; a checkpoint header (nap or sleep) different from the one last published for. A retry
+        after a first publish that never succeeded also counts as due. The start publish and the interval publish
+        are NEVER delayed. A trigger-driven publish (a new header, or that retry) waits until PUBLISH_MIN_GAP_S
+        after the last build of any kind: it is DEFERRED to the gap's end, never dropped, and several triggers
+        inside one gap give one publish at its end. The gap is a fixed constant, with no config field.
+
+        Every attempt that reaches the lock logs `snapshot publish: outcome <reason>, duration_ms <n>`, so the
+        95th-percentile build duration can be read from the log after the first day of real publishes. The gap is
+        only a real bound on the lock's hold while builds stay well under it: read that percentile, expect it under
+        about a tenth of the gap (30 s), and raise the gap, not rush the build, if it is not."""
+        if self._publish_stop.is_set():
+            return "stopping"
+        cfg = self._publish_cfg
+        if cfg is None:
+            return "unconfigured"
+        now = self._publish_clock()
+        self._publish_wait_s = PUBLISH_TICK_S
+        self._publish_poll_log()
+        seen = self._pub_ckpt_seen
+        start_due = self._pub_last_attempt is None
+        interval_due = self._pub_last_ok is not None and now - self._pub_last_ok >= cfg.interval_minutes * 60
+        trigger_due = seen is not None and seen != self._pub_ckpt_published
+        retry_due = self._pub_last_ok is None and self._pub_last_attempt is not None
+        if not (start_due or interval_due or trigger_due or retry_due):
+            return "idle"
+        if not (start_due or interval_due):
+            left = self._pub_last_attempt + PUBLISH_MIN_GAP_S - now
+            if left > 0:
+                self._publish_wait_s = min(PUBLISH_TICK_S, max(left, 0.1))
+                return "deferred"
+        started = time.monotonic()
+        outcome, ran, ok = self._publish_build(cfg)
+        took_ms = int((time.monotonic() - started) * 1000)
+        self._publish_log(("attempt", outcome), logging.INFO if ok else logging.WARNING,
+                          "snapshot publish: outcome %s, duration_ms %d", outcome, took_ms)
+        if ran:
+            self._pub_last_attempt = now
+            if ok:
+                self._pub_last_ok = now
+                self._pub_ckpt_published = seen
+        return outcome
+
+    def _publish_build(self, cfg) -> "tuple[str, bool, bool]":
+        """Build and publish under `_owner_lock`, on `_owner_conn`: (outcome, ran, ok). It mirrors `_owner_write`:
+        the lock is taken with a budget (the publish never waits for it unboundedly, and a wait ends as soon as the
+        stop flag is set); UNDER the lock the stop flag, the connection (read from `self`, never captured earlier),
+        displacement and an open transaction are checked before anything touches the connection; the finally, still
+        under the lock, rolls back a leaked transaction and puts `_owner_internal_authorizer` back in its OWN try
+        (a failure to restore is logged and never falls back to `set_authorizer(None)`: the build authorizer that
+        stays is fail-closed)."""
+        waited_until = time.monotonic() + self._publish_lock_budget_s
+        while True:
+            if self._publish_stop.is_set():  # the cheap early exit; the check that counts is the one under the lock
+                return "stopping", False, False
+            left = waited_until - time.monotonic()
+            if left <= 0:
+                return "busy", False, False
+            if self._owner_lock.acquire(timeout=min(0.25, left)):
+                break
+        try:
+            if self._publish_stop.is_set():
+                return "stopping", False, False
+            conn = self._owner_conn
+            if conn is None or self._displaced:
+                return "no_conn", False, False
+            try:
+                engram_walguard.assert_not_displaced(str(self.store_path))
+            except engram_walguard.SubstrateDisplaced as exc:
+                self._displaced = True
+                self._publish_log(("displaced",), logging.WARNING,
+                                  "snapshot publish skipped: substrate displaced: %s", exc)
+                return "displaced", False, False
+            if conn.in_transaction:
+                self._publish_log(("txn_open",), logging.ERROR,
+                                  "snapshot publish skipped: the owner connection has a transaction open "
+                                  "(owner defect: a previous user left it open)")
+                return "txn_open", False, False
+            import engram_snapshot_narrow as nr
+            try:
+                res = nr.publish_narrow(cfg, conn, deadline=time.monotonic() + self._publish_build_deadline_s, restore_authorizer=_owner_internal_authorizer)
+                outcome, ok = res.reason, res.ok
+                if not ok:
+                    self._publish_log(("detail", res.reason), logging.WARNING,
+                                      "snapshot publish refused (%s): %s", res.reason, res.detail)
+            except Exception as exc:
+                outcome, ok = "build_error", False
+                self._publish_log(("build_error", type(exc).__name__), logging.ERROR,
+                                  "snapshot publish raised %s: %s", type(exc).__name__, exc)
+            finally:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except Exception:
+                    self._publish_log(("rollback",), logging.ERROR,
+                                      "snapshot publish final rollback failed", )
+                try:
+                    conn.set_authorizer(_owner_internal_authorizer)
+                except Exception:
+                    self._publish_log(("restore",), logging.ERROR,
+                                      "snapshot publish authorizer restore failed; the build authorizer stays")
+            return outcome, True, ok
+        finally:
+            self._owner_lock.release()
+
+    def _stop_publish_thread(self) -> bool:
+        """Set the stop flag and join the publish thread, waiting at most `_publish_join_timeout_s`. True when it
+        has ended (or never ran). False (and `_publish_stuck`) when it is still alive: the caller then does NOT
+        close the connections under a live build.
+
+        Why the join cannot deadlock, on the signal path included: it runs BEFORE `_cleanup` takes `_owner_lock`,
+        so the stopping thread never waits for that lock while a joined thread waits for it back. The publish
+        thread never blocks without a bound: its lock wait is sliced (it ends within a slice of the flag being set)
+        and a build is cut off by its deadline. And the join itself has a timeout."""
+        th = self._publish_thread
+        self._publish_stop.set()
+        if th is None or th is threading.current_thread():
+            return True
+        th.join(timeout=self._publish_join_timeout_s)
+        if th.is_alive():
+            self._publish_stuck = True
+            logging.getLogger("engramd_owner").error(
+                "snapshot publish thread still running after %.1f s; the store connections are parked, not closed",
+                self._publish_join_timeout_s)
+            return False
+        return True
 
     @staticmethod
     def _kind_of_mode(mode: int) -> str:
@@ -4489,7 +4733,9 @@ class EngramdOwner:
         connections, remove the socket and pidfile (each gated on this
         process actually owning them), close the store connection. After
         this returns, a client's connect() against the now-removed socket
-        path gets Unavailable, not a hang."""
+        path gets Unavailable, not a hang. The publish thread's stop flag (#5100) is set first of all; the
+        join of that thread is in `_cleanup`, before the lock is taken."""
+        self._publish_stop.set()
         self._shutdown.set()
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=self.accept_poll_interval + 2.0)
@@ -4536,6 +4782,10 @@ class EngramdOwner:
                 self.socket_path.unlink()
             except FileNotFoundError:
                 pass
+        # #5100 slice 3: the publish thread ends (or the join times out) BEFORE the lock below is taken, so this
+        # thread never holds the lock while waiting for a thread that waits for it. A thread that did not end
+        # may be mid-build on `_owner_conn`: then the connections are parked, never closed (see below).
+        self._stop_publish_thread()
         # #3152 item 1, folded into this build for BOTH connections:
         # close under the SAME lock _handle_snapshot() holds during
         # .backup() -- acquiring it here BLOCKS until any in-flight
@@ -4553,8 +4803,10 @@ class EngramdOwner:
                 except engram_walguard.SubstrateDisplaced as exc:
                     self._displaced = True
                     _stderr_line(f"[engramd] substrate displaced detected at shutdown: {exc}")
-            if self._displaced:
-                # #3240 item 2: displaced substrate -- NEVER close. Park the
+            if self._displaced or self._publish_stuck:
+                # #5100 slice 3: a publish thread still alive after the join timeout may hold a build on the
+                # connection: park, do not close (the same mechanism, for the same reason as a displaced
+                # substrate). #3240 item 2: displaced substrate -- NEVER close. Park the
                 # connections in the module-level keepalive list: dropping
                 # the references would let GC (or interpreter finalization)
                 # close them, and the last close checkpoints an orphan WAL
@@ -4585,7 +4837,7 @@ class EngramdOwner:
         # raising, by the pidfile refusal in _write_pidfile and by start()'s failure handler once connections
         # are open; in both, start()'s handler releases the lock only when the owner is NOT displaced.) An embedder or test that calls stop() on a displaced owner and keeps
         # running holds the lock until the process exits, so the next repair tool refuses until then.
-        if not self._displaced:
+        if not self._displaced and not self._publish_stuck:
             self._release_maint_lock()
 
     def wait_forever(self) -> None:
