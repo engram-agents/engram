@@ -645,6 +645,7 @@ def test_codex_config_item_first_text_is_the_merge_of_the_file_on_disk_now_4939(
         "the item's first text does not carry the instructions body bootstrap builds (an empty body would "
         f"leave the `instructions` key and still count once); text head={text[:160]!r}"
     )
+    assert text.count(body.strip()) == 1, "the instructions body must appear exactly once in the predicted text"
     assert text.count(FOREIGN_STANZA) == 1, f"the user's stanza must appear exactly once in the predicted text: {text!r}"
     assert text.count('instructions = """') == 1, "ENGRAM's `instructions` key must appear exactly once in the predicted text"
     assert text.count("experimental_compact_prompt_file") == 1, (
