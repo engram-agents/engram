@@ -75,8 +75,8 @@ test('C6 no home at all: the gate refuses with its own reason, the helper is not
   expect(JSON.parse(resultText(await callStep($, 'status'))).lost_rows).toBe(1)
 })
 
-test('C6 the shipped state: update and reload are refused every time, every call', ON, async ($, on) => {
-  const { seen } = rig(on) // the default helper answer is the shipped refusal
+test('C6 the default refusal answer: update and reload are refused every time, every call', ON, async ($, on) => {
+  const { seen } = rig(on) // the default helper answer is the empty-pin refusal
   await $.session.start(START)
   for (let i = 0; i < 4; i++) {
     expect((await callStep($, i % 2 ? 'update' : 'reload')).deny).toContain('refused')

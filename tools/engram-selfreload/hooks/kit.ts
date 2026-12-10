@@ -27,7 +27,9 @@ export type RigOptions = {
   /** env the mod sees; default ENGRAM_HOME=/eh */
   env?: Record<string, string>
   /**
-   * what the helper answers; default: exit 1, refused (the shipped state). An array is one answer per
+   * what the helper answers; default: exit 1, refused as an empty pin — what a tree edited back to `{}` gets. A seat
+   * on the shipped pin with a valid signed deploy tag answers PASS instead, so model that with an explicit `gate`.
+   * An array is one answer per
    * helper call, in order, the last repeating: the first call is the request-time check, the second the run-time one.
    */
   gate?: Gate | Gate[]
