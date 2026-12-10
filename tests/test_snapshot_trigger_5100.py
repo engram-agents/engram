@@ -15,9 +15,10 @@ P6  Displacement appearing under the lock: no build, `_displaced` set.
 P7  Triggers: nap header, sleep header publish; an unchanged log does not; a malformed or missing log does
     not crash and does not publish.
 P8  Interval on a fake clock: none before `interval_minutes`, one at it.
-P9  Floor (trigger-driven publishes only): a header inside the 5-minute gap after any publish waits for the
-    gap's end and then publishes exactly once; 50 headers inside one gap still yield one. The owner-start
-    publish and the interval publish are never delayed by the gap.
+P9  Floor: a header inside the 5-minute gap after the last build waits for the gap's end and then publishes
+    exactly once; 50 headers inside one gap still yield one. The gap runs from the END of the last build. The
+    first attempt of the owner-start publish and of the interval publish is never delayed by it; a retry after
+    any failed attempt waits for it, so a failing build is tried once per gap.
 P10 `snapshot_meta` carries `interval_minutes` and `schema_version` 2; a direct `write_narrow` without it
     writes NULL.
 P11 Disabled, `view: full` or malformed config: no thread, no file, the owner runs.
@@ -235,9 +236,11 @@ class _Proxy:
         self._c = conn
         self.effective = eo._owner_internal_authorizer
         self.progress = []
+        self.calls = []
         self.fail_restore = fail_restore
 
     def set_authorizer(self, cb):
+        self.calls.append(cb)
         if self.fail_restore and cb is eo._owner_internal_authorizer:
             raise sqlite3.OperationalError("restore refused")
         self._c.set_authorizer(cb)
@@ -381,25 +384,67 @@ def test_p9_fifty_headers_inside_one_gap_still_yield_exactly_one_publish(rig):
     assert _tick(rig, 1) == "idle" and len(rig.builds) == 2
 
 
-def test_p9_an_interval_publish_inside_the_gap_after_a_trigger_publish_is_on_time(rig, monkeypatch):
-    assert _tick(rig) == "published"  # t = 1000
-    real = nr._write_file
-    state = {"fail": True}
+def _failing_writes(rig, monkeypatch):
+    """Make every build fail at the file write; returns the list that records each attempt."""
+    attempts = []
 
-    def flaky(path, data):
-        if state["fail"]:
-            raise OSError("disk hiccup")
+    def failing(path, data):
+        attempts.append(rig.t[0])
+        raise OSError("disk hiccup")
+
+    monkeypatch.setattr(nr, "_write_file", failing)
+    return attempts
+
+
+def test_p9_a_failing_interval_build_is_tried_once_then_not_again_until_the_gap_has_passed(rig, monkeypatch):
+    assert _tick(rig) == "published"  # t = 1000
+    attempts = _failing_writes(rig, monkeypatch)
+    assert _tick(rig, 900) not in ("published", "deferred", "idle")  # 1900: the interval is due, the build fails
+    assert attempts == [1900.0]
+    for dt in (60, 60, 60, 60):  # 1960 .. 2140: still inside the 300 s gap
+        assert _tick(rig, dt) == "deferred"
+    assert attempts == [1900.0]
+    assert _tick(rig, 60) not in ("deferred", "idle")  # 2200: the gap has passed, one more try
+    assert attempts == [1900.0, 2200.0]
+
+
+def test_p9_a_failing_start_publish_is_retried_only_after_the_gap(rig, monkeypatch):
+    attempts = _failing_writes(rig, monkeypatch)
+    assert _tick(rig) not in ("deferred", "idle")
+    assert _tick(rig, 60) == "deferred"
+    assert _tick(rig, 239) == "deferred"
+    assert _tick(rig, 1) not in ("deferred", "idle")
+    assert attempts == [1000.0, 1300.0]
+
+
+def test_p9_the_gap_runs_from_the_end_of_the_build_not_its_start(rig, monkeypatch):
+    real = nr._write_file
+
+    def slow(path, data):
+        rig.t[0] += 40  # the build takes 40 s of the fake clock
         return real(path, data)
 
-    monkeypatch.setattr(nr, "_write_file", flaky)
+    monkeypatch.setattr(nr, "_write_file", slow)
+    assert _tick(rig) == "published"  # starts at 1000, ends at 1040
     rig.header("nap")
-    assert _tick(rig, 800) != "published"  # t = 1800: the trigger publish ran and failed
-    state["fail"] = False
-    rig.header("nap")  # another trigger, inside the 300 s gap that began at 1800
-    assert _tick(rig, 50) == "deferred"  # 1850
-    # the interval (900 s after the last SUCCESS at 1000) falls due at 1900, inside the gap
-    assert _tick(rig, 50) == "published"  # 1900, 100 s after the failed attempt
-    assert os.path.lexists(rig.latest)
+    assert _tick(rig, 220) == "deferred"  # 1260: 220 s after the build's end at 1040
+    assert _tick(rig, 79) == "deferred"  # 1339: 299 s after the end
+    assert len(rig.builds) == 1
+    assert _tick(rig, 1) == "published"  # 1340: 300 s after the end at 1040
+    assert len(rig.builds) == 2
+
+
+def test_p9_the_interval_runs_from_the_end_of_the_last_successful_build(rig, monkeypatch):
+    real = nr._write_file
+
+    def slow(path, data):
+        rig.t[0] += 40
+        return real(path, data)
+
+    monkeypatch.setattr(nr, "_write_file", slow)
+    assert _tick(rig) == "published"  # ends at 1040
+    assert _tick(rig, 899 - 40) == "idle"  # 1899: 859 s after the end
+    assert _tick(rig, 41) == "published"  # 1940: 900 s after the end
 
 
 def test_p9_the_owner_start_publish_is_never_delayed_whatever_the_files_age(rig):
@@ -627,3 +672,86 @@ def test_p11_disabled_full_or_malformed_config_means_no_thread_no_file_owner_run
     if cfg == "malformed":
         reasons = [r.getMessage() for r in caplog.records if "config_invalid" in r.getMessage()]
         assert len(reasons) == 1, reasons
+
+
+# --- shutdown after a join timeout ------------------------------------------------------------
+
+
+def _hold_lock_in_a_thread(owner):
+    """A thread that takes `_owner_lock` and keeps it until released: a build that never ends."""
+    taken, release = threading.Event(), threading.Event()
+
+    def hold():
+        with owner._owner_lock:
+            taken.set()
+            release.wait(60)
+
+    th = threading.Thread(target=hold, daemon=True)
+    th.start()
+    assert taken.wait(5)
+    return th, release
+
+
+def test_p12_a_stuck_build_holding_the_lock_does_not_block_shutdown_and_the_connections_are_parked(rig):
+    rig.owner._publish_join_timeout_s = 0.2
+    rig.owner._publish_stuck_lock_wait_s = 0.3
+    stuck = threading.Event()
+    pub = threading.Thread(target=lambda: stuck.wait(60), daemon=True)
+    pub.start()
+    rig.owner._publish_thread = pub
+    holder, release = _hold_lock_in_a_thread(rig.owner)
+    before = len(eo._DISPLACED_CONNECTIONS_KEEPALIVE)
+    done = threading.Event()
+    runner = threading.Thread(target=lambda: (rig.owner._cleanup(), done.set()), daemon=True)
+    try:
+        runner.start()
+        returned = done.wait(10)  # a hang is a failed cell, not a stuck run
+        assert returned, "_cleanup did not return while a stuck build held the lock"
+        assert rig.owner._owner_conn is None
+        assert rig.conn in eo._DISPLACED_CONNECTIONS_KEEPALIVE[before:]
+        assert rig.conn.execute("SELECT 1").fetchone() == (1,)  # parked, not closed
+    finally:
+        release.set()
+        stuck.set()
+        runner.join(10)
+        holder.join(10)
+        del eo._DISPLACED_CONNECTIONS_KEEPALIVE[before:]
+
+
+def test_p12_control_a_normal_stop_still_closes_the_connections(rig):
+    before = len(eo._DISPLACED_CONNECTIONS_KEEPALIVE)
+    rig.owner.stop()
+    assert rig.owner._owner_conn is None
+    assert len(eo._DISPLACED_CONNECTIONS_KEEPALIVE) == before
+    with pytest.raises(sqlite3.ProgrammingError):
+        rig.conn.execute("SELECT 1")
+
+
+# --- the owner's own authorizer restore (independent of write_narrow's) -----------------------
+
+
+def _leaves_the_build_authorizer_installed(monkeypatch):
+    """A publish_narrow that installs the narrow writer's authorizer, leaves it there and reports success."""
+    def fake(cfg, conn, **kw):
+        conn.set_authorizer(nr._authorizer)
+        return sp.PublishResult(True, "published", "", None)
+
+    monkeypatch.setattr(nr, "publish_narrow", fake)
+
+
+def test_p4_the_owners_own_restore_puts_the_internal_authorizer_back(rig, monkeypatch):
+    _leaves_the_build_authorizer_installed(monkeypatch)
+    rig.owner._owner_conn = prox = _Proxy(rig.conn)
+    assert rig.owner._publish_build(rig.owner._publish_cfg) == ("published", True, True)
+    assert prox.effective is eo._owner_internal_authorizer
+
+
+def test_p4_a_failing_owner_restore_is_logged_loudly_and_never_falls_back_to_none(rig, monkeypatch, caplog):
+    _leaves_the_build_authorizer_installed(monkeypatch)
+    rig.owner._owner_conn = prox = _Proxy(rig.conn, fail_restore=True)
+    with caplog.at_level(logging.ERROR, logger="engramd_owner"):
+        rig.owner._publish_build(rig.owner._publish_cfg)
+    assert any("authorizer restore failed" in r.getMessage() and r.levelno >= logging.ERROR
+               for r in caplog.records)
+    assert None not in prox.calls
+    assert prox.effective is nr._authorizer  # fail closed: the build authorizer stays

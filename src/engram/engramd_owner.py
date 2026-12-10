@@ -3085,13 +3085,15 @@ LOCKWAIT_FLUSH_INTERVAL_S = 60.0
 # checkpoint header (or the retry of a failed first publish) waits until PUBLISH_MIN_GAP_S after the last build of
 # any kind (a fixed gap, no config field; the start publish and the interval publish are never delayed by it); the
 # build waits at most PUBLISH_LOCK_BUDGET_S for `_owner_lock` and its extraction is cut off after
-# PUBLISH_BUILD_DEADLINE_S; `stop()` waits at most PUBLISH_JOIN_TIMEOUT_S for the thread. All are read at call time
+# PUBLISH_BUILD_DEADLINE_S; `stop()` waits at most PUBLISH_JOIN_TIMEOUT_S for the thread, and then, only when the
+# thread did not end, at most PUBLISH_STUCK_LOCK_WAIT_S for the lock. All are read at call time
 # through instance attributes, so a test can shrink them.
 PUBLISH_TICK_S = 60.0
 PUBLISH_MIN_GAP_S = 300.0
 PUBLISH_LOCK_BUDGET_S = 5.0
 PUBLISH_BUILD_DEADLINE_S = 120.0
 PUBLISH_JOIN_TIMEOUT_S = 30.0
+PUBLISH_STUCK_LOCK_WAIT_S = 5.0  # after a join timeout, how long _cleanup waits for `_owner_lock` before parking
 PUBLISH_LOG_WINDOW_S = 60
 PUBLISH_LOG_MAX_KEYS = 32
 LOCKWAIT_SCHEMA = 1
@@ -3528,11 +3530,13 @@ class EngramdOwner:
         self._publish_lock_budget_s = PUBLISH_LOCK_BUDGET_S
         self._publish_build_deadline_s = PUBLISH_BUILD_DEADLINE_S
         self._publish_join_timeout_s = PUBLISH_JOIN_TIMEOUT_S
+        self._publish_stuck_lock_wait_s = PUBLISH_STUCK_LOCK_WAIT_S
         self._publish_wait_s = PUBLISH_TICK_S
         self._publish_log_limiter = _KeyedRateLimiter()
         self._publish_log_path = self.engram_home / "session_log.md"
-        self._pub_last_ok = None  # clock value of the last SUCCESSFUL publish
-        self._pub_last_attempt = None  # clock value of the last build that ran (success or failure)
+        self._pub_last_ok = None  # clock value (read AFTER the build) when the last SUCCESSFUL publish ended
+        self._pub_last_attempt = None  # clock value (read AFTER the build) when the last build that ran ended
+        self._pub_last_failed = False  # the last build that ran failed: the next attempt is a retry
         self._pub_log_sig = None  # (size, mtime_ns) of session_log.md when it was last parsed
         self._pub_ckpt_seen = None  # the latest checkpoint header timestamp seen
         self._pub_ckpt_published = None  # the header timestamp the last successful publish was built for
@@ -4047,12 +4051,13 @@ class EngramdOwner:
         """One wake of the publish thread: decide whether a publish is due and, if so, run it. Returns the outcome
         word (`idle`, `deferred`, `published`, or the reason a due publish did not happen).
 
-        Due when ANY of: the first tick after start (the start publish); `interval_minutes` since the last
-        SUCCESSFUL publish; a checkpoint header (nap or sleep) different from the one last published for. A retry
-        after a first publish that never succeeded also counts as due. The start publish and the interval publish
-        are NEVER delayed. A trigger-driven publish (a new header, or that retry) waits until PUBLISH_MIN_GAP_S
-        after the last build of any kind: it is DEFERRED to the gap's end, never dropped, and several triggers
-        inside one gap give one publish at its end. The gap is a fixed constant, with no config field.
+        Due when ANY of: the first tick after start (the start publish); `interval_minutes` since the end of the
+        last SUCCESSFUL publish; a checkpoint header (nap or sleep) different from the one last published for; the
+        retry of a failed attempt. Only the FIRST attempt of a start or interval publish is never delayed. A
+        trigger-driven publish (a new header) and every retry after a failed attempt (start, interval or trigger)
+        wait until PUBLISH_MIN_GAP_S after the END of the last build: they are DEFERRED to the gap's end, never
+        dropped, and several triggers inside one gap give one publish at its end. So a build that keeps failing is
+        tried once per gap, not once per tick. The gap is a fixed constant, with no config field.
 
         Every attempt that reaches the lock logs `snapshot publish: outcome <reason>, duration_ms <n>`, so the
         95th-percentile build duration can be read from the log after the first day of real publishes. The gap is
@@ -4070,10 +4075,12 @@ class EngramdOwner:
         start_due = self._pub_last_attempt is None
         interval_due = self._pub_last_ok is not None and now - self._pub_last_ok >= cfg.interval_minutes * 60
         trigger_due = seen is not None and seen != self._pub_ckpt_published
-        retry_due = self._pub_last_ok is None and self._pub_last_attempt is not None
+        retry_due = self._pub_last_failed
         if not (start_due or interval_due or trigger_due or retry_due):
             return "idle"
-        if not (start_due or interval_due):
+        # Only the FIRST attempt of a start or interval publish skips the gap; any retry after a failed attempt
+        # (start, interval or trigger) is gated like a trigger.
+        if not (start_due or (interval_due and not retry_due)):
             left = self._pub_last_attempt + PUBLISH_MIN_GAP_S - now
             if left > 0:
                 self._publish_wait_s = min(PUBLISH_TICK_S, max(left, 0.1))
@@ -4084,9 +4091,11 @@ class EngramdOwner:
         self._publish_log(("attempt", outcome), logging.INFO if ok else logging.WARNING,
                           "snapshot publish: outcome %s, duration_ms %d", outcome, took_ms)
         if ran:
-            self._pub_last_attempt = now
+            ended = self._publish_clock()  # the gap and the interval run from the END of the build
+            self._pub_last_attempt = ended
+            self._pub_last_failed = not ok
             if ok:
-                self._pub_last_ok = now
+                self._pub_last_ok = ended
                 self._pub_ckpt_published = seen
         return outcome
 
@@ -4160,7 +4169,9 @@ class EngramdOwner:
         Why the join cannot deadlock, on the signal path included: it runs BEFORE `_cleanup` takes `_owner_lock`,
         so the stopping thread never waits for that lock while a joined thread waits for it back. The publish
         thread never blocks without a bound: its lock wait is sliced (it ends within a slice of the flag being set)
-        and a build is cut off by its deadline. And the join itself has a timeout."""
+        and a build is cut off by its deadline. And the join itself has a timeout. If the join times out, `_cleanup`
+        waits at most `_publish_stuck_lock_wait_s` more for the lock, so the whole stop is bounded by the join
+        timeout plus that lock wait, then parks the connections."""
         th = self._publish_thread
         self._publish_stop.set()
         if th is None or th is threading.current_thread():
@@ -4734,7 +4745,10 @@ class EngramdOwner:
         process actually owning them), close the store connection. After
         this returns, a client's connect() against the now-removed socket
         path gets Unavailable, not a hang. The publish thread's stop flag (#5100) is set first of all; the
-        join of that thread is in `_cleanup`, before the lock is taken."""
+        join of that thread is in `_cleanup`, before the lock is taken. Shutdown bound when a publish build does
+        not end: `_publish_join_timeout_s` (30 s) PLUS `_publish_stuck_lock_wait_s` (5 s) for `_owner_lock`, after
+        which the connections are parked, not closed, and the rest of the cleanup runs. When the publish thread
+        ended, the lock wait is unbounded as it always was (an in-flight request holding `_owner_lock`)."""
         self._publish_stop.set()
         self._shutdown.set()
         if self._accept_thread is not None:
@@ -4793,42 +4807,28 @@ class EngramdOwner:
         # triggered or direct) can never close a connection out from
         # under a running backup(); it waits for it, then closes. No
         # in-flight _handle_snapshot() call can race this close.
-        with self._owner_lock:
-            if not self._displaced and self._owner_conn is not None:
-                # #3240 item 3: an owner displaced but never asked for a
-                # store operation must not take the clean-close path just
-                # because no request tripped the guard. Check once here.
-                try:
-                    engram_walguard.assert_not_displaced(str(self.store_path))
-                except engram_walguard.SubstrateDisplaced as exc:
-                    self._displaced = True
-                    _stderr_line(f"[engramd] substrate displaced detected at shutdown: {exc}")
-            if self._displaced or self._publish_stuck:
-                # #5100 slice 3: a publish thread still alive after the join timeout may hold a build on the
-                # connection: park, do not close (the same mechanism, for the same reason as a displaced
-                # substrate). #3240 item 2: displaced substrate -- NEVER close. Park the
-                # connections in the module-level keepalive list: dropping
-                # the references would let GC (or interpreter finalization)
-                # close them, and the last close checkpoints an orphan WAL
-                # over newer data. main() then ends the process with
-                # os._exit(EXIT_DISPLACED) so finalization cannot run.
-                for conn in (self._owner_conn, self._client_read_conn):
-                    if conn is not None:
-                        _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)
-                self._owner_conn = None
-                self._client_read_conn = None
-            if self._owner_conn is not None:
-                try:
-                    self._owner_conn.close()
-                except sqlite3.Error:
-                    pass
-                self._owner_conn = None
-            if self._client_read_conn is not None:
-                try:
-                    self._client_read_conn.close()
-                except sqlite3.Error:
-                    pass
-                self._client_read_conn = None
+        # Normal case (the publish thread ended): the lock is waited for without a bound, exactly as before. If the
+        # join timed out, a build may still hold the lock: wait at most `_publish_stuck_lock_wait_s`, and if it is not
+        # free, park both connections WITHOUT the lock (a stuck build keeps its own reference) and carry on. The real
+        # shutdown bound is then the join timeout plus that lock wait; with a thread that ended, it is, as before,
+        # however long an in-flight request holds `_owner_lock`.
+        if not self._publish_stuck:
+            with self._owner_lock:
+                self._close_store_connections_locked()
+        elif self._owner_lock.acquire(timeout=self._publish_stuck_lock_wait_s):
+            try:
+                self._close_store_connections_locked()
+            finally:
+                self._owner_lock.release()
+        else:
+            logging.getLogger("engramd_owner").error(
+                "snapshot publish build still holds the owner lock after %.1f s; parking the store connections "
+                "instead of closing them", self._publish_stuck_lock_wait_s)
+            for conn in (self._owner_conn, self._client_read_conn):
+                if conn is not None:
+                    _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)
+            self._owner_conn = None
+            self._client_read_conn = None
         self._client_read_gate = None
         # #3882: the maintenance lock goes LAST -- after both connections are closed, so a repair tool that
         # takes it next never meets an open owner connection. NOT on a displaced substrate: there the two
@@ -4839,6 +4839,45 @@ class EngramdOwner:
         # running holds the lock until the process exits, so the next repair tool refuses until then.
         if not self._displaced and not self._publish_stuck:
             self._release_maint_lock()
+
+    def _close_store_connections_locked(self) -> None:
+        """The connection shutdown of `_cleanup`, called with `_owner_lock` HELD: close both connections, or park
+        them (displaced substrate, or a publish thread that did not end) so they are never closed."""
+        if not self._displaced and self._owner_conn is not None:
+            # #3240 item 3: an owner displaced but never asked for a
+            # store operation must not take the clean-close path just
+            # because no request tripped the guard. Check once here.
+            try:
+                engram_walguard.assert_not_displaced(str(self.store_path))
+            except engram_walguard.SubstrateDisplaced as exc:
+                self._displaced = True
+                _stderr_line(f"[engramd] substrate displaced detected at shutdown: {exc}")
+        if self._displaced or self._publish_stuck:
+            # #5100 slice 3: a publish thread still alive after the join timeout may hold a build on the
+            # connection: park, do not close (the same mechanism, for the same reason as a displaced
+            # substrate). #3240 item 2: displaced substrate -- NEVER close. Park the
+            # connections in the module-level keepalive list: dropping
+            # the references would let GC (or interpreter finalization)
+            # close them, and the last close checkpoints an orphan WAL
+            # over newer data. main() then ends the process with
+            # os._exit(EXIT_DISPLACED) so finalization cannot run.
+            for conn in (self._owner_conn, self._client_read_conn):
+                if conn is not None:
+                    _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)
+            self._owner_conn = None
+            self._client_read_conn = None
+        if self._owner_conn is not None:
+            try:
+                self._owner_conn.close()
+            except sqlite3.Error:
+                pass
+            self._owner_conn = None
+        if self._client_read_conn is not None:
+            try:
+                self._client_read_conn.close()
+            except sqlite3.Error:
+                pass
+            self._client_read_conn = None
 
     def wait_forever(self) -> None:
         """Block the calling thread until shutdown (a signal, or .stop()
