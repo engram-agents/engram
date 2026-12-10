@@ -331,7 +331,7 @@ def test_n1_schema_is_the_spec_table():
                         "p95"),
         "edit_counts": ("day", "action", "count"),
         "health_trend": ("turn", "timestamp", "health_score", "total_current"),
-        "snapshot_meta": ("view", "schema_version", "built_at"),
+        "snapshot_meta": ("view", "schema_version", "built_at", "interval_minutes"),
     }
 
 
@@ -1658,6 +1658,10 @@ def test_r4_every_column_of_the_built_file_holds_only_its_declared_type_or_null(
                                                                               tmp_path):
     db, c = store
     _assert_every_value_has_its_declared_type(_build(c, tmp_path, "plain.db"))
+    with_interval = str(Path(tmp_path) / "interval.db")
+    nr.write_narrow(c, with_interval, now=NOW, interval_minutes=30)  # slice 3: the new column
+    _assert_every_value_has_its_declared_type(with_interval)
+    assert _rows(with_interval, "snapshot_meta")[0]["interval_minutes"] == 30
     _plant_off_type_numbers(c)
     # off-type values in the other columns a stored value reaches
     c.execute("UPDATE edges SET relation = 5 WHERE rowid = (SELECT MIN(rowid) FROM edges)")

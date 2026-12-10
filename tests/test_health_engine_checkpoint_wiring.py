@@ -36,6 +36,8 @@ import shutil
 import sys
 import tempfile
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 TEST_DIR = tempfile.mkdtemp(prefix="engram_test_health_engine_checkpoint_wiring_")
@@ -120,6 +122,22 @@ def fresh_server():
     server._ensure_data_dir()
     os.environ["ENGRAM_NO_EMBEDDINGS"] = "1"
     return server
+
+
+@pytest.fixture(autouse=True)
+def _put_the_health_package_back():
+    """fresh_server() evicts `health` and `health.*` and re-imports them, so after a test of this file
+    `sys.modules["health.engine"]` is a NEW module object. A module imported before the run (a test file
+    that did `from health import engine` at import time) then holds the OLD one while a lazy
+    `from health import engine` gets the new one: a monkeypatch on the old object is never seen (#5100
+    slice 3 found it in tests/test_snapshot_narrow_5100.py). Put the pre-test `health*` entries back
+    afterwards. Only `health*`: the snapshot worker and the other `engram_*` modules are left alone,
+    because conftest's worker teardown looks the worker module up in sys.modules."""
+    saved = {k: v for k, v in sys.modules.items() if k == "health" or k.startswith("health.")}
+    yield
+    for key in [k for k in sys.modules if k == "health" or k.startswith("health.")]:
+        del sys.modules[key]
+    sys.modules.update(saved)
 
 
 # ---------------------------------------------------------------------------

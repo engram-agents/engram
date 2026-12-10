@@ -457,6 +457,7 @@ import engram_recall_summaries as _recall_summaries_mod
 # but the alias form is now the uniform wave convention (per PR #912).
 import engram_trust as _trust_mod
 import engram_lifecycle as _lifecycle_mod
+import engram_checkpoint_log as _checkpoint_log
 # ---- end #872 wave-3 family imports ----------------------------------
 
 # ---- #872 wave-3 compat forwarders -----------------------------------
@@ -3410,45 +3411,11 @@ def _nap_impl(message: str, session_id=None) -> str:
     return _lifecycle_mod._nap_impl(message=message, session_id=session_id)
 
 
-# Matches the checkpoint headers _checkpoint_internal (engram_lifecycle.py)
-# appends to session_log.md on EVERY nap AND every sleep/advance_turn --
-# "## Nap (turn N) — <ts>" for a nap, "## Turn N — <ts>" for a sleep. Both
-# are valid "last checkpoint" anchors for the warm-briefing advisory below
-# (#3014): a sleep also legitimately rotates/erases the "From this session"
-# section (engram-sleep skill), so it counts as a checkpoint just as much
-# as a nap does. <ts> is core._now()[:19] -- a naive-looking but always-UTC
-# string (e.g. "2026-09-19T12:16:00", no offset suffix).
-_CHECKPOINT_HEADER_RE = re.compile(
-    r"^## (?:Nap \(turn \d+\)|Turn \d+) — (\S+)", re.MULTILINE
-)
-
-
-def _last_checkpoint_timestamp(log_path: Path) -> str | None:
-    """Returns the timestamp string from the MOST RECENT nap-or-sleep
-    checkpoint header already present in session_log.md (both `_checkpoint_internal`
-    modes write one — "## Nap (turn N) — <ts>" for a nap, "## Turn N — <ts>"
-    for a sleep/advance_turn), or None if the file doesn't exist, can't be
-    read, or contains no such header yet (e.g. a brand-new install).
-
-    NEVER RAISES -- advisory-only, same philosophy as
-    _compute_warm_briefing_advisory itself.
-
-    Callers MUST call this BEFORE triggering a new checkpoint write (i.e.
-    before _nap_impl / _checkpoint_internal runs) -- _checkpoint_internal
-    appends its OWN header to this same file, so calling this helper
-    afterward would return the checkpoint's own timestamp instead of the
-    PREVIOUS one, making every advisory computation compare a nap against
-    itself (always non-stale, defeating the whole fix).
-    """
-    try:
-        with open(log_path, "r", encoding="utf-8") as f:
-            content = f.read()
-        matches = list(_CHECKPOINT_HEADER_RE.finditer(content))
-        if matches:
-            return matches[-1].group(1)
-    except Exception:
-        pass
-    return None
+# The checkpoint-header regex and `_last_checkpoint_timestamp` live in engram_checkpoint_log (#5100 slice 3):
+# the engramd owner's publish trigger reads the same headers, and one function means the two processes cannot
+# disagree. The aliases keep this module's callers and tests unchanged.
+_CHECKPOINT_HEADER_RE = _checkpoint_log.CHECKPOINT_HEADER_RE
+_last_checkpoint_timestamp = _checkpoint_log.last_checkpoint_timestamp
 
 
 # Anchored, line-start-only match for the warm-briefing "From this session"
