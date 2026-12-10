@@ -1310,6 +1310,7 @@ def test_moved_tag_name_does_not_change_what_is_exported(tmp_path, shims):
 # ------------------------------------------------------------------ gate (what the mod runs)
 
 
+# Removed-test: tests/test_selfreload_check_4327.py::test_gate_refuses_every_step_while_the_pinned_fingerprint_is_empty — renamed to test_gate_refuses_every_step_with_an_explicitly_empty_pin: the shipped pin is now the two holder keys, so C2 is asserted against a scratch copy set back to `{}`.
 def test_gate_refuses_every_step_with_an_explicitly_empty_pin(tmp_path, shims):
     # The shipped pin is no longer empty, so C2 is asserted against a scratch copy set back to `{}`.
     empty = _helper_with_pin(tmp_path, "{}")
@@ -1327,6 +1328,7 @@ def test_gate_refuses_unknown_and_missing_steps(tmp_path):
 
 
 # Removed-test: tests/test_selfreload_check_4327.py::test_pinned_fingerprint_constant_is_empty_in_this_pr — renamed to test_pinned_keys_constant_is_exactly_the_two_published_holders: the pin is the two holder keys, installed by hand on 2026-12-10 (#4327).
+# Removed-test: tests/test_selfreload_check_4327.py::test_pinned_keys_constant_is_empty_in_this_pr — renamed to test_pinned_keys_constant_is_exactly_the_two_published_holders: the shipped constant now carries the two published fingerprints.
 def test_pinned_keys_constant_is_exactly_the_two_published_holders():
     import ast
 
@@ -2397,7 +2399,7 @@ def _rewrite_pin(text: str, literal: str) -> str:
     the assignment and consume the whole brace-delimited literal (it is multi-line once a key is pinned),
     then require exactly one substitution — a silent no-op would pass the cells that depend on the rewrite.
     """
-    new, count = re.subn(r"^PINNED_KEYS: dict\[str, str\] = \{[^{}]*\}", f"PINNED_KEYS: dict[str, str] = {literal}", text, flags=re.MULTILINE)
+    new, count = re.subn(r"^PINNED_KEYS: dict\[str, str\] = \{[^{}]*\}", lambda m: f"PINNED_KEYS: dict[str, str] = {literal}", text, flags=re.MULTILINE)
     assert count == 1, f"expected exactly one PINNED_KEYS assignment, rewrote {count}"
     return new
 
@@ -2447,6 +2449,7 @@ def test_cli_gate_with_the_pin_set_and_a_good_seat_prints_the_five_lines(make_se
     assert [l.split("=", 1)[0] for l in r.stdout.splitlines()] == ["ref", "digest", "annotation_digest", "state", "tester", "signer"]
 
 
+# Removed-test: tests/test_selfreload_check_4327.py::test_cli_gate_with_the_shipped_empty_pin_still_refuses_with_a_seat_home — renamed to test_cli_gate_with_an_explicitly_empty_pin_still_refuses_with_a_seat_home: the shipped pin is now the two holder keys, so C2 is asserted against a scratch copy set back to `{}`.
 def test_cli_gate_with_an_explicitly_empty_pin_still_refuses_with_a_seat_home(make_seat, tmp_path, shims):
     # The shipped pin is the two holder keys now; C2 is asserted against a scratch copy set back to `{}`.
     seat = make_seat()
@@ -2574,7 +2577,7 @@ def test_two_keys_a_malformed_mapping_refuses_in_process(tmp_path, shims, monkey
 def _helper_with_pin(tmp_path: Path, pin_literal: str) -> Path:
     bad = tmp_path / "badpin_check.py"
     text = _rewrite_pin(HELPER.read_text(), pin_literal)
-    assert pin_literal in text
+    assert f"PINNED_KEYS: dict[str, str] = {pin_literal}" in text
     bad.write_text(text)
     return bad
 
