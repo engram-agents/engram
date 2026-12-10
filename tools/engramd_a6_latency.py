@@ -187,6 +187,8 @@ RUNTIME_FILES = {
     "engram_confidence.py": "src/engram/engram_confidence.py",
     "engram_config_io.py": "src/engram/engram_config_io.py",
     "engram_pidfile.py": "src/engram/engram_pidfile.py",
+    # #5100 slice 3: the one checkpoint-header parser; server.py and engramd_owner import it at module level.
+    "engram_checkpoint_log.py": "src/engram/engram_checkpoint_log.py",
     "engram_regular_io.py": "src/engram/engram_regular_io.py",
     "engram_home_resolver.py": "src/engram/engram_home_resolver.py",  # #3863 step 2: engram_core, the client and the owner import it
     "engram_restamp.py": "src/engram/engram_restamp.py",
