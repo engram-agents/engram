@@ -589,3 +589,65 @@ def test_unreadable_codex_config_is_refused_when_the_item_is_built_with_the_earl
     assert result["unchanged"] is True, "the unreadable config was modified"
     assert result["siblings"] == [], f"a backup or stamp was written next to the config: {result['siblings']}"
     assert result["home_entries"] == [], f"building the item wrote into the ENGRAM home: {result['home_entries']}"
+
+
+# ---------------------------------------------------------------- the predicted text of the Codex config item (follow-up to 4939)
+
+# Contract: the Codex config.toml item bootstrap builds carries, as its first (positional) text, the merge of
+# the file as it is on disk NOW: the user's own stanza is in it and ENGRAM's identity keys appear once. That
+# text is what the check-only pass shows and what the early refusal rests on; `new_text_fn` only replaces it at
+# write time, so a final-bytes cell cannot see the predicted text going wrong (with the positional text computed
+# from an empty string, this file's other 4939 cells stay green apart from the early-refusal cell). Blind spot:
+# this reads the item's text, not what the check-only pass prints from it.
+_CODEX_PREDICTED_PROBE = r"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import bootstrap
+cfg = Path(sys.argv[2])
+ids = dict(bootstrap._FIXED_SEED_IDS)
+subs = bootstrap._build_substitutions(ids, quiet=True)
+_compact, body = bootstrap._codex_texts(subs)   # the instructions body bootstrap itself builds, not a copy
+items = bootstrap._write_items(ids, subs, "{}", None, bootstrap._predicted_agents_render())
+item = next(it for it in items if it.path == cfg)
+print(json.dumps({"new_text": item.new_text, "body": body,
+                  "unchanged": cfg.read_bytes() == sys.argv[3].encode("utf-8")}))
+"""
+
+
+def test_codex_config_item_first_text_is_the_merge_of_the_file_on_disk_now_4939(tmp_path):
+    engram_home = tmp_path / ".engram"
+    engram_home.mkdir()
+    cfg = tmp_path / ".codex" / "config.toml"
+    cfg.parent.mkdir()
+    cfg.write_text(FOREIGN_STANZA, encoding="utf-8")
+    env = os.environ.copy()
+    env.update({
+        "HOME": str(tmp_path), "ALPHA_DIR": str(REPO_ROOT), "ALPHA_TEMPLATES_DIR": str(SRC / "templates"),
+        "ENGRAM_HOME": str(engram_home), "CLAUDE_HOME": str(tmp_path / ".claude"),
+        "CODEX_HOME": str(tmp_path / ".codex"), "TARGET": "codex", "PYTHON_BIN": sys.executable,
+        "ENGRAM_NO_EMBEDDINGS": "1",
+    })
+    r = subprocess.run([sys.executable, "-c", _CODEX_PREDICTED_PROBE, str(SRC), str(cfg), FOREIGN_STANZA],
+                       env=env, capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:  # a broken probe is not the contract's observable
+        raise RuntimeError("the predicted-text probe itself failed:\n" + r.stdout + r.stderr)
+    result = json.loads(r.stdout.strip().splitlines()[-1])
+    text = result["new_text"]
+    assert result["unchanged"] is True, "building the item modified the config"
+    assert FOREIGN_STANZA in text, (
+        "the item's first text lost the user's own stanza that is on disk now (a text computed from an empty "
+        f"string would look like this); text head={text[:160]!r}"
+    )
+    body = result["body"]
+    assert body.strip(), "the probe got an empty instructions body from bootstrap: the cell below would prove nothing"
+    assert body.strip() in text, (
+        "the item's first text does not carry the instructions body bootstrap builds (an empty body would "
+        f"leave the `instructions` key and still count once); text head={text[:160]!r}"
+    )
+    assert text.count(body.strip()) == 1, "the instructions body must appear exactly once in the predicted text"
+    assert text.count(FOREIGN_STANZA) == 1, f"the user's stanza must appear exactly once in the predicted text: {text!r}"
+    assert text.count('instructions = """') == 1, "ENGRAM's `instructions` key must appear exactly once in the predicted text"
+    assert text.count("experimental_compact_prompt_file") == 1, (
+        "ENGRAM's compact-prompt key must appear exactly once in the predicted text"
+    )
