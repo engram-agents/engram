@@ -589,3 +589,52 @@ def test_unreadable_codex_config_is_refused_when_the_item_is_built_with_the_earl
     assert result["unchanged"] is True, "the unreadable config was modified"
     assert result["siblings"] == [], f"a backup or stamp was written next to the config: {result['siblings']}"
     assert result["home_entries"] == [], f"building the item wrote into the ENGRAM home: {result['home_entries']}"
+
+
+# ---------------------------------------------------------------- the predicted text of the Codex config item (follow-up to 4939)
+
+# Contract: the Codex config.toml item bootstrap builds carries, as its first (positional) text, the merge of
+# the file as it is on disk NOW: the user's own stanza is in it and ENGRAM's identity keys appear once. That
+# text is what the check-only pass shows and what the early refusal rests on; `new_text_fn` only replaces it at
+# write time, so a final-bytes cell cannot see the predicted text going wrong (a positional text computed from
+# an empty string left 169 cells green). Blind spot: this reads the item's text, not what the check-only pass
+# prints from it.
+_CODEX_PREDICTED_PROBE = r"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import bootstrap
+cfg = Path(sys.argv[2])
+ids = dict(bootstrap._FIXED_SEED_IDS)
+subs = bootstrap._build_substitutions(ids, quiet=True)
+items = bootstrap._write_items(ids, subs, "{}", None, bootstrap._predicted_agents_render())
+item = next(it for it in items if it.path == cfg)
+print(json.dumps({"new_text": item.new_text, "unchanged": cfg.read_bytes() == sys.argv[3].encode("utf-8")}))
+"""
+
+
+def test_codex_config_item_first_text_is_the_merge_of_the_file_on_disk_now_4939(tmp_path):
+    engram_home = tmp_path / ".engram"
+    engram_home.mkdir()
+    cfg = tmp_path / ".codex" / "config.toml"
+    cfg.parent.mkdir()
+    cfg.write_text(FOREIGN_STANZA, encoding="utf-8")
+    env = os.environ.copy()
+    env.update({
+        "HOME": str(tmp_path), "ALPHA_DIR": str(REPO_ROOT), "ALPHA_TEMPLATES_DIR": str(SRC / "templates"),
+        "ENGRAM_HOME": str(engram_home), "CLAUDE_HOME": str(tmp_path / ".claude"),
+        "CODEX_HOME": str(tmp_path / ".codex"), "TARGET": "codex", "PYTHON_BIN": sys.executable,
+        "ENGRAM_NO_EMBEDDINGS": "1",
+    })
+    r = subprocess.run([sys.executable, "-c", _CODEX_PREDICTED_PROBE, str(SRC), str(cfg), FOREIGN_STANZA],
+                       env=env, capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:  # a broken probe is not the contract's observable
+        raise RuntimeError("the predicted-text probe itself failed:\n" + r.stdout + r.stderr)
+    result = json.loads(r.stdout.strip().splitlines()[-1])
+    text = result["new_text"]
+    assert result["unchanged"] is True, "building the item modified the config"
+    assert FOREIGN_STANZA in text, (
+        "the item's first text lost the user's own stanza that is on disk now (a text computed from an empty "
+        f"string would look like this); text head={text[:160]!r}"
+    )
+    assert text.count('instructions = """') == 1, "ENGRAM's identity keys must appear exactly once in the predicted text"
