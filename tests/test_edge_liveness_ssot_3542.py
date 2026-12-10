@@ -173,7 +173,7 @@ ALLOW_LIST: dict = {
     ('engram_revision.py', '_supersede_impl'): (2, _P),
     ('engram_stats.py', '_diagnose_impl'): (9, 'diagnose metric counts (orphans, degree, uncited); the DAG audit in this function is check_dag_conformance, routed through dag_edge_set'),
     ('engram_trust.py', '_update_person_impl'): (1, 'one-hop listing of nodes that cite a person (about/cites/derives_from); not a walk'),
-    ('health/engine.py', '_activity_diagnostics'): (1, 'activity count of supersedes edges since a cutoff; not a walk or judge'),
+    ('health/engine.py', 'supersede_edges_since'): (1, 'activity count of supersedes edges since a cutoff; not a walk or judge'),
     ('tools/ack_recompute_sweep.py', 'sweep'): (1, 'one-off maintenance sweep: lists nodes holding an acknowledgement edge; not a cycle judge or a walk'),
     ('tools/cites_step3.py', '_main'): (1, 'migration tool over loose cites edges; not a cycle judge'),
     ('tools/cites_step3.py', 'label_row'): (1, 'migration tool over loose cites edges; not a cycle judge'),

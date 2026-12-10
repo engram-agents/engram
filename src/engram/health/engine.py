@@ -1247,6 +1247,20 @@ def _cascade_marker_age_diagnostics(conn: sqlite3.Connection, current_turn: int)
     }
 
 
+def supersede_edges_since(conn: sqlite3.Connection, cutoff_iso: str) -> int:
+    """Count of ``supersedes`` edges created at or after ``cutoff_iso`` (a
+    ``%Y-%m-%dT%H:%M:%SZ`` string, compared as a string like every other cutoff here).
+
+    A flat activity count, not a DAG walk or judge. It is a module-level function so
+    that one query serves the activity diagnostics and the narrow snapshot writer
+    (``engram_snapshot_narrow``), and the edge-liveness guard's allow-list names it once.
+    """
+    return named_rows(conn,
+        "SELECT COUNT(*) as c FROM edges WHERE relation = 'supersedes' AND created_at >= ?",
+        (cutoff_iso,),
+    ).fetchone()["c"]
+
+
 def _activity_diagnostics(conn: sqlite3.Connection) -> dict:
     """Question/prediction/conjecture/contradiction resolution rates + node
     birth rate + supersede volume (design doc §2's "Activity metrics" —
@@ -1290,10 +1304,7 @@ def _activity_diagnostics(conn: sqlite3.Connection) -> dict:
     nodes_created_last_24h = named_rows(conn,
         "SELECT COUNT(*) as c FROM nodes WHERE created_at >= ?", (cutoff_iso,)
     ).fetchone()["c"]
-    supersede_edges_last_24h = named_rows(conn,
-        "SELECT COUNT(*) as c FROM edges WHERE relation = 'supersedes' AND created_at >= ?",
-        (cutoff_iso,),
-    ).fetchone()["c"]
+    supersede_edges_last_24h = supersede_edges_since(conn, cutoff_iso)
 
     return {
         "question_resolution": _resolution_rate(

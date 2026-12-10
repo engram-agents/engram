@@ -54,6 +54,7 @@ REASONS = frozenset({
     "dir_wrong_mode", "dest_not_regular", "dest_wrong_owner",
     "stage_failed", "writer_failed", "sidecar_present", "staged_not_regular", "staged_replaced", "staged_empty",
     "staged_wrong_group", "staged_wrong_mode", "fsync_failed", "replace_failed", "published", "checked",
+    "view_not_narrow",
 })
 
 DEST_NAME = "latest.db"

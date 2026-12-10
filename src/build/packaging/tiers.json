@@ -285,6 +285,11 @@
       "note": "engram#5100 slice 1: the snapshot publish primitive (config opt-in, destination checks, fsync/fchmod/replace write order) a seat's owner will use to publish a group-readable snapshot for the viz reader. Stdlib-only apart from engram_regular_io (essential). Convenience: nothing imports it yet (no trigger, not wired into the owner), and a seat without it simply publishes nothing."
     },
     {
+      "path": "engram_snapshot_narrow.py",
+      "tier": "convenience",
+      "note": "engram#5100 slice 2: the narrow projection writer (builds the small, text-free SQLite file the owner will publish through engram_snapshot_publish; deny-by-default read audit, one read transaction, per-build surrogate ids). Imports engram_confidence (essential) at module level and engram_core / health.engine lazily at build time. Convenience: nothing imports it yet (no trigger, not wired into the owner), and a seat without it simply publishes nothing."
+    },
+    {
       "path": "engram_file_guard.py",
       "tier": "essential",
       "note": "The one place that decides, backs up and writes a protected file during setup (plan / refusal / apply; stamped backup, exclusive copy, atomic write). Stdlib-only. Essential because bootstrap.py imports it at module level (a hard dependency): without it setup cannot run, and a copy that silently went missing must not fall back to writing without the guard."
