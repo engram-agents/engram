@@ -444,7 +444,18 @@ def test_p9_the_interval_runs_from_the_end_of_the_last_successful_build(rig, mon
     monkeypatch.setattr(nr, "_write_file", slow)
     assert _tick(rig) == "published"  # ends at 1040
     assert _tick(rig, 899 - 40) == "idle"  # 1899: 859 s after the end
-    assert _tick(rig, 41) == "published"  # 1940: 900 s after the end
+    assert _tick(rig, 21) == "idle"  # 1920: 880 s after the end, but 920 s after the build's START
+    assert _tick(rig, 20) == "published"  # 1940: 900 s after the end
+
+
+def test_p9_an_interval_publish_after_a_success_is_never_gated_by_the_gap(rig):
+    """The interval arm of the gate: no failed attempt since, so the gap opened at the start publish (1000, ending
+    at 1300) must not hold back the interval publish that falls due at 1060."""
+    rig.owner._publish_cfg = sp.PublishConfig(enabled=True, dir=rig.pub, reader_group=MY_GROUP,
+                                              view="narrow", interval_minutes=1)
+    assert _tick(rig) == "published"  # t = 1000
+    assert _tick(rig, 60) == "published"  # t = 1060, inside the gap
+    assert len(rig.builds) == 2
 
 
 def test_p9_the_owner_start_publish_is_never_delayed_whatever_the_files_age(rig):
@@ -812,3 +823,38 @@ def test_p12_displaced_and_stuck_together_use_exit_displaced(monkeypatch, capsys
 
 def test_p12_neither_flag_returns_normally(monkeypatch):
     assert _run_main_tail(monkeypatch, displaced=False, stuck=False) == ("returned", 0)
+
+
+def test_p12_a_store_displaced_while_a_build_is_stuck_is_still_marked_displaced(rig, monkeypatch, capsys):
+    """No-lock park branch: the displacement check needs no connection and no lock, so it still runs, and
+    `_main` then exits EXIT_DISPLACED (displaced wins over stuck)."""
+    def displaced(path):
+        raise eo.engram_walguard.SubstrateDisplaced({"reason": "test"}, "n/a")
+
+    monkeypatch.setattr(eo.engram_walguard, "assert_not_displaced", displaced)
+    rig.owner._publish_join_timeout_s = 0.2
+    rig.owner._publish_stuck_lock_wait_s = 0.3
+    stuck = threading.Event()
+    pub = threading.Thread(target=lambda: stuck.wait(60), daemon=True)
+    pub.start()
+    rig.owner._publish_thread = pub
+    holder, release = _hold_lock_in_a_thread(rig.owner)
+    before = len(eo._DISPLACED_CONNECTIONS_KEEPALIVE)
+    done = threading.Event()
+    runner = threading.Thread(target=lambda: (rig.owner._cleanup(), done.set()), daemon=True)
+    try:
+        runner.start()
+        assert done.wait(10), "_cleanup did not return"
+        assert rig.owner._publish_stuck is True
+        assert rig.owner._displaced is True
+        assert "substrate displaced detected at shutdown" in capsys.readouterr().err
+        assert rig.conn in eo._DISPLACED_CONNECTIONS_KEEPALIVE[before:]
+        # the flags the owner now carries make main() take EXIT_DISPLACED, not the stuck-alone 0
+        assert _run_main_tail(monkeypatch, displaced=rig.owner._displaced,
+                              stuck=rig.owner._publish_stuck) == ("exit", eo.EXIT_DISPLACED)
+    finally:
+        release.set()
+        stuck.set()
+        runner.join(10)
+        holder.join(10)
+        del eo._DISPLACED_CONNECTIONS_KEEPALIVE[before:]

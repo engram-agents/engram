@@ -4824,6 +4824,14 @@ class EngramdOwner:
             logging.getLogger("engramd_owner").error(
                 "snapshot publish build still holds the owner lock after %.1f s; parking the store connections "
                 "instead of closing them", self._publish_stuck_lock_wait_s)
+            # The displacement check reads /proc and stats paths: it needs neither a connection nor the lock, so it
+            # still runs here, and a store displaced AND stuck makes main() exit EXIT_DISPLACED, not 0.
+            if not self._displaced:
+                try:
+                    engram_walguard.assert_not_displaced(str(self.store_path))
+                except engram_walguard.SubstrateDisplaced as exc:
+                    self._displaced = True
+                    _stderr_line(f"[engramd] substrate displaced detected at shutdown: {exc}")
             for conn in (self._owner_conn, self._client_read_conn):
                 if conn is not None:
                     _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)
