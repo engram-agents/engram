@@ -1,7 +1,7 @@
 """#3863 PR 5 (ruling R3): the per-seat ENGRAM home registry.
 
-Contract cells for engram_home_registry (writer + reader), viz discover_agents
-and the viz-operator ACL tool.  Every reader refusal falls back (None / glob),
+Contract cells for engram_home_registry (writer + reader) and the viz-operator ACL tool
+(viz discovery left this file with engram#5100 slice 4: see the note at its old place).  Every reader refusal falls back (None / glob),
 never raises.  The uid rule is exercised through the injected stat_fn."""
 
 from __future__ import annotations
@@ -256,79 +256,19 @@ def test_r8_fifo_entry_refused_without_hanging(login):
 
 
 # ---- viz discovery ---------------------------------------------------------
+# The v1-v9 cells pinned viz's discover_agents reading the registry and globbing /home/*/.engram*.
+# Since engram#5100 slice 4 viz discovers only the seat directories of a snapshot root and opens no
+# home, so that behaviour is gone and its cells with it. The one thing worth pinning here is that
+# discovery no longer reads the registry at all.
 
-def _seat(home, name):
+def test_v0_viz_discovery_no_longer_reads_the_home_registry(login, home, tmp_path):
     (home).mkdir(parents=True, exist_ok=True)
-    (home / "knowledge.db").write_text("")
-    (home / "config.json").write_text(json.dumps({"agent_name": name}))
-
-
-def test_v1_viz_finds_agent_whose_home_is_not_a_dot_engram_dir(login, home):
-    _seat(home, "oddseat")
+    (home / "config.json").write_text(json.dumps({"agent_name": "oddseat"}))
     _entry(login, {"schema": 1, "engram_home": str(home)})
-    found = viz_agents.discover_agents(scan_roots=[str(login)])
-    assert found["oddseat"]["db"] == str(home / "knowledge.db")
-
-
-def test_v2_viz_glob_still_finds_default_home_without_entry(login):
-    _seat(login / ".engram", "plainseat")
-    found = viz_agents.discover_agents(scan_roots=[str(login)])
-    assert list(found) == ["plainseat"]
-
-
-def test_v3_registry_does_not_replace_glob(login, home):
-    _seat(home, "oddseat")
-    _seat(login / ".engram", "plainseat")
-    _entry(login, {"schema": 1, "engram_home": str(home)})
-    found = viz_agents.discover_agents(scan_roots=[str(login)])
-    assert sorted(found) == ["oddseat", "plainseat"]
-
-
-def test_v4_home_found_both_ways_counts_once(login):
-    _seat(login / ".engram2", "dup")
-    _entry(login, {"schema": 1, "engram_home": str(login / ".engram2")})
-    found = viz_agents.discover_agents(scan_roots=[str(login)])
-    assert list(found) == ["dup"]
-
-
-@pytest.mark.parametrize("name", ["active-baseline", "current.bak", "baseline"])
-def test_v7_registered_home_is_not_dropped_by_the_backup_name_filter(tmp_path, login, name):
-    home = tmp_path / name
-    _seat(home, "oddseat")
-    _entry(login, {"schema": 1, "engram_home": str(home)})
-    found = viz_agents.discover_agents(scan_roots=[str(login)])
-    assert found["oddseat"]["db"] == str(home / "knowledge.db")
-
-
-@pytest.mark.parametrize("name", ["active-baseline", "current.bak"])
-def test_v8_registered_backup_named_home_beats_a_same_name_default(tmp_path, login, name):
-    home = tmp_path / name
-    _seat(home, "same")
-    _seat(login / ".engram", "same")
-    _entry(login, {"schema": 1, "engram_home": str(home)})
-    found = viz_agents.discover_agents(scan_roots=[str(login)])
-    assert found["same"]["db"] == str(home / "knowledge.db")
-
-
-def test_v9_glob_candidate_with_backup_name_is_still_skipped(login):
-    _seat(login / ".engram-baseline", "bk")
-    _seat(login / ".engram.bak", "bk2")
-    assert viz_agents.discover_agents(scan_roots=[str(login)]) == {}
-
-
-def test_v5_untrusted_entry_falls_back_to_glob(login, home):
-    _seat(home, "oddseat")
-    _seat(login / ".engram", "plainseat")
-    _entry(login, {"schema": 1, "engram_home": "relative"})
-    assert list(viz_agents.discover_agents(scan_roots=[str(login)])) == ["plainseat"]
-
-
-def test_v6_registry_first_wins_a_name_collision(login, home):
-    _seat(home, "same")
-    _seat(login / ".engram", "same")
-    _entry(login, {"schema": 1, "engram_home": str(home)})
-    found = viz_agents.discover_agents(scan_roots=[str(login)])
-    assert found["same"]["db"] == str(home / "knowledge.db")
+    assert viz_agents.discover_agents(snapshot_root=None) == {}
+    assert not hasattr(viz_agents, "scan_roots")
+    import inspect
+    assert "engram_home_registry" not in inspect.getsource(viz_agents)
 
 
 # ---- ACL tool ---------------------------------------------------------------
