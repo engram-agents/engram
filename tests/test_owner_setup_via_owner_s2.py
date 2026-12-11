@@ -211,6 +211,7 @@ def test_2_flag_on_a_failed_rung_is_exit_7_naming_the_rung_and_the_socket_is_nev
     assert not os.path.exists(owner.socket_path)            # never bound
     assert _user_version(db) == fault_at - 1                # the failed rung did not bump
     assert later_ran == []                                  # no later rung ran
+    assert len(_backups(home)) == 1                         # the failed run's backup is KEPT (retry / post-mortem)
 
 
 # --- cell 3: a failed pre-migration backup refuses, names the backup, no rung runs ---------------------
@@ -390,3 +391,115 @@ def test_14_lock_order_maintenance_then_setup_and_setup_never_takes_maintenance(
     assert any(e == "maint:out" for e in events[:first_setup]), events          # maintenance first
     held = events[first_setup:events.index("setup_unlock")]
     assert not any(e.startswith("maint") for e in held), events                 # setup never takes it
+
+
+# --- amendments from the security read (Zephyr 55457) ---------------------------------------------------
+
+# cell 2c: the refusal message is capped and carries no path and no store content
+@requires_linux_owner
+def test_2c_the_refusal_message_is_capped_and_carries_no_path(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest - 1)
+    _write_config(home, flag=True)
+    secret = str(home / "knowledge.db")
+
+    def boom(*a, **k):
+        raise sqlite3.DatabaseError(("x" * 5000) + " " + secret + " SECRET-STORE-CONTENT")
+    monkeypatch.setattr(_core(), "_backfill_pre_machine_retract_markers", boom)
+    exc, _ = _refuses_with_exit_7(home)
+    msg = str(exc)
+    assert len(msg) <= 500, len(msg)
+    assert str(home) not in msg and "SECRET-STORE-CONTENT" not in msg, msg
+
+
+# cell 13b: flag OFF is byte-for-byte today's: the owner runs no setup, takes no setup lock, makes no backup
+@requires_linux_owner
+@pytest.mark.parametrize("flag", [None, False])
+def test_13b_flag_off_the_owner_runs_no_setup_takes_no_setup_lock_and_makes_no_backup(home, monkeypatch, flag):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest)
+    _write_config(home, flag=flag)
+    core = _core()
+    called = []
+    monkeypatch.setattr(core, "_run_db_one_time_setup", lambda *a, **k: called.append("setup"))
+    monkeypatch.setattr(core, "_acquire_db_setup_lock", lambda *a, **k: called.append("lock"))
+    before = _listing(home)
+    assert _start_and_stop(home) == latest
+    assert called == []
+    assert not (home / "db-backup").exists()
+    created = set(_listing(home)) - set(before)
+    assert not any(n.startswith("db-backup") or n.endswith(".setup.lockdir") for n in created), created
+
+
+# cell 17: the backup is a CONSISTENT copy (a committed WAL transaction is in it), never a file copy
+@requires_linux_owner
+def test_17_the_backup_contains_a_commit_that_is_still_only_in_the_wal(home):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    db = _real_store_at(home, latest - 1)
+    _write_config(home, flag=True)
+    reader = sqlite3.connect(str(db))                       # an open read transaction keeps the WAL from checkpointing
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM nodes").fetchone()
+        writer = sqlite3.connect(str(db))
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("INSERT INTO nodes (id, type, claim, created_at, is_current, status) "
+                           "VALUES ('ob_9201', 'observation', 'only in the wal', '2026-12-02T00:00:00Z', 1, 'active')")
+            writer.commit()
+        finally:
+            writer.close()
+        assert (home / "knowledge.db-wal").exists() and (home / "knowledge.db-wal").stat().st_size > 0
+        assert _start_and_stop(home) == latest
+    finally:
+        reader.close()
+    (backup,) = _backups(home)
+    conn = sqlite3.connect(backup.absolute().as_uri() + "?mode=ro", uri=True)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM nodes WHERE id='ob_9201'").fetchone()[0] == 1
+    finally:
+        conn.close()
+    assert (backup.stat().st_mode & 0o077) == 0              # the backup is the owner's alone (0600)
+
+
+# cell 18: the pre-gate identifies an ENGRAM store: a foreign SQLite database is exit 5 and is left untouched
+@requires_linux_owner
+@pytest.mark.parametrize("flag", [True, None])
+def test_18_a_foreign_sqlite_database_is_exit_5_and_no_engram_schema_is_written_into_it(home, flag):
+    _write_config(home, flag=flag)
+    db = home / "knowledge.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE someone_elses (a INTEGER)")
+    conn.execute("PRAGMA user_version = 3")
+    conn.commit()
+    conn.close()
+    before = db.read_bytes()
+    with pytest.raises(eo.OwnerStoreBehindSchema):
+        _start_and_stop(home)
+    assert db.read_bytes() == before                         # not one byte written into someone else's database
+    assert not (home / "db-backup").exists()
+    conn = sqlite3.connect(str(db))
+    try:
+        assert [r[0] for r in conn.execute("SELECT name FROM sqlite_master")] == ["someone_elses"]
+    finally:
+        conn.close()
+
+
+# cell 19: a stuck setup lock is exit 7 within a NAMED budget, and the message says why
+@requires_linux_owner
+def test_19_a_stuck_setup_lock_is_exit_7_within_the_owner_budget_naming_the_lock(home, monkeypatch):
+    import time
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    db = _real_store_at(home, latest - 1)
+    _write_config(home, flag=True)
+    core = _core()
+    monkeypatch.setattr(core, "SETUP_LOCK_OWNER_WAIT_S", 0.3, raising=False)   # the owner's own named budget
+    fd = core._acquire_db_setup_lock(core.SETUP_WAIT_SERVER)                    # someone else holds it
+    try:
+        t0 = time.monotonic()
+        exc, owner = _refuses_with_exit_7(home)
+        assert time.monotonic() - t0 < 15
+    finally:
+        core._release_db_setup_lock(fd)
+    assert "setup lock" in str(exc), str(exc)
+    assert not os.path.exists(owner.socket_path) and _user_version(db) == latest - 1
