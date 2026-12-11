@@ -17,8 +17,8 @@ the two-seat digest match (step 2 below) holds on the commit being signed.
 **The real key signs one thing only: the release tag, in step 3.** Never a test
 tag, never in a scratch clone, tagged or green. A dry run uses a throwaway key
 made for it, and passes that key's fingerprint as the pin to `verify-tag`. The
-reason: a green tag signed by a pinned key is accepted by every seat's gate,
-for that exact tree, permanently. The gate has no freshness check (the README's
+reason: a green tag signed by a pinned key is accepted, for that exact tree and
+permanently, by any seat that selects it and whose installed tree matches. The gate has no freshness check (the README's
 "Selectors": a rollback to an older signed tree is allowed by design). So a
 real-key signature on any tree is a release of that tree from the moment the
 signed object exists, before any push. Deleting the ref does not revoke it:
@@ -134,7 +134,7 @@ python3 tools/engram-selfreload/bin/selfreload_check.py digest <out>
 
 On a host that limits memory per job, wrap the build in that host's limiter
 (on the team host: `memrun --need 4G --`). If HEAD is a `v*` tag that is
-merged into `origin/main`, the build needs no flags; on a detached commit with no
+merged into `origin/main` (the guard also accepts `origin/dev`; the release commit is on `main`), the build needs no flags; on a detached commit with no
 deployable tag, the build's guards refuse without `--allow-branch
 --allow-untagged`. Read the manifest
 (`<out>/.engram-build-manifest.json`) and check it: `tier` must be `dev` and
@@ -225,8 +225,13 @@ the gate pass again:
   `889c3fd765ad945df1e0220be0b206dcbdd0e9b84777d4fa28dd7b5be365d898` on both;
   convenience tier `d002bf86…5ff2` on both. Each seat also matched itself
   across two output folders.
-- Signing and verification in a clone with no remote, with the real helper and
-  the pinned keys: a tagged tag verified for its tester (exit 0, `signer`
-  printed). The same tag was refused for another seat ("tagged, not green"). A
-  tag that names its signer as tester was refused. A green tag verified on any
-  seat. A seat without the signer's public key got ERRSIG.
+- Signing and verification in a clone with no remote, with the real helper.
+  This run used a holder's REAL key, which is the practice the rule above now
+  forbids; the objects were destroyed unpushed. Results: a tagged tag
+  verified for its tester (exit 0, `signer` printed). The same tag was refused
+  for another seat ("tagged, not green"). A tag that names its signer as
+  tester was refused. A green tag verified on any seat. A seat without the
+  signer's public key got ERRSIG.
+- The prescribed shape (fresh clone, step 4's command), re-run with a
+  throwaway key passed as the pin: the clone verified (exit 0), and the same
+  tag in a linked `git worktree` was refused.
