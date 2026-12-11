@@ -80,6 +80,7 @@ import sys
 from dataclasses import dataclass
 from typing import NamedTuple
 
+import engram_regular_io as rio
 import engram_snapshot_narrow as nr
 import engram_snapshot_publish as sp
 
@@ -596,20 +597,27 @@ def _ensure_gitignore(directory):
         st = None
     except OSError as exc:
         return f"cannot stat {p}: {type(exc).__name__}: {exc}"
-    try:
-        if st is None:
-            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        elif stat.S_ISREG(st.st_mode):
-            with open(p, "rb") as fh:
-                if fh.read(4096) == want:
-                    return None
-            fd = os.open(p, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
-        else:
-            return f"{p} is not a regular file (mode {oct(st.st_mode)}), expected a regular file"
+    if st is None:
         try:
-            os.write(fd, want)
-        finally:
-            os.close(fd)
+            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, want)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            return f"cannot write {p}: {type(exc).__name__}: {exc}"
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return f"{p} is not a regular file (mode {oct(st.st_mode)}), expected a regular file"
+    try:
+        with open(p, "rb") as fh:
+            if fh.read(4096) == want:
+                return None
+        # The strict writer: refuses a symlink, a hard link or any non-regular file BEFORE it
+        # truncates, so a link never carries the rewrite to a file outside the directory.
+        rio.write_regular_bytes_synced(p, want)
+    except rio.NotRegularFile as exc:
+        return f"refusing to rewrite {p}: {exc}"
     except OSError as exc:
         return f"cannot write {p}: {type(exc).__name__}: {exc}"
     return None

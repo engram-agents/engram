@@ -465,7 +465,7 @@ def test_v3_linux_mountinfo_parser_takes_the_longest_mount_point(tmp_path):
     text = ("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
             "40 22 0:35 / /mnt/share rw - fuse.sshfs me@host: rw\n"
             "41 22 0:36 / /mnt/with\\040space rw - cifs //srv/x rw\n")
-    assert views._mountinfo_fs_type(text, "/home/u/.engram") == "ext4"
+    assert views._mountinfo_fs_type(text, "/srv/u/.engram") == "ext4"
     assert views._mountinfo_fs_type(text, "/mnt/share/a/b") == "fuse.sshfs"
     assert views._mountinfo_fs_type(text, "/mnt/with space/x") == "cifs"
     assert views._mountinfo_fs_type("", "/x") is None
@@ -683,6 +683,20 @@ def test_v5_a_gitignore_with_other_content_is_rewritten_and_a_non_regular_one_re
     res = _by_view(_run(_own_only_plan(home), c))["own"]
     assert res.ok is False and res.reason == "gitignore_failed", res
     assert (d / "target").read_text() == "x"
+
+
+def test_v5_a_hard_linked_gitignore_refuses_and_the_other_link_is_untouched(tmp_path):
+    home, db, c = _home(tmp_path)
+    d = _own_dir(home)
+    d.mkdir(mode=0o700)
+    os.chmod(d, 0o700)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep me\n")
+    os.link(outside, d / ".gitignore")
+    res = _by_view(_run(_own_only_plan(home), c))["own"]
+    assert res.ok is False and res.reason == "gitignore_failed", res
+    assert "hard link" in res.detail, res
+    assert outside.read_text() == "keep me\n"
 
 
 def test_v5_the_docstring_names_both_consumers_and_the_projection_rule():
