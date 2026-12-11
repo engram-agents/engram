@@ -12,7 +12,9 @@ the same file and the same reasons: the index is WAL mode, and a reader that can
 `-shm` sidecar must not try. It is safe only because (1) the indexer drains the WAL after every
 pass, so committed rows normally sit in the main file, BEST-EFFORT, not a guarantee (under
 contention the checkpoint returns busy without raising and the `-wal` survives): a build landing
-in that window sees a SHORT COUNT, never corruption or an error, and the next publish self-heals;
+in that window usually sees a SHORT COUNT. SQLite documents wrong results or `SQLITE_CORRUPT` for an
+immutable file that changes under the read, so a torn read can also land as the named state `error`
+(see NAMED STATES), never as a failure of the graph views; either way the next publish self-heals;
 and (2) the connection lives for one build, so the promise that the file does not change cannot go
 stale. A connection that was pooled across builds would go silently stale; this one never is.
 
@@ -58,9 +60,16 @@ missing code can never read as "no error".
 
 NAMES. `hook_name`, `tool_name` and `result_status` are bounded to `[a-z0-9_.-]{1,64}` before they
 become a key or a cell in any view; anything else is counted under `other`. That bounds the
-keyspace and keeps control, newline, zero-width and bidi characters out of every file. A NULL name
-in an error count is `other` too (an error is never dropped); in panels 2 and 3 a NULL name is
-left out, as the page does.
+keyspace and keeps control, newline, zero-width and bidi characters out of every file. The bound
+is a CHARSET AND LENGTH FILTER, not a provenance guarantee: a lowercase string of 64 characters or
+fewer passes it wherever it came from, so that no carried column can hold a tool's arguments rests
+on the emitters (which write names and statuses, never arguments) as well as on this filter. It
+bounds the shape of a key, not the NUMBER of distinct keys: `stats_hooks`, `stats_tools` and
+`stats_error_counts` have no cap on distinct names (names come from emitters, a small set).
+A NULL name in an error count is `other` too (an error is never dropped); in panels 2 and 3 a NULL
+name is left out, as the page does. The own view's panel-5 ROWS keep a NULL name as NULL (one row
+per event, both name columns NULL for it), so for a NULL-named error the counts (which say `other`)
+and the own rows grouped by name differ in that one key.
 
 WINDOWS. Every window is measured from the BUILD time passed in (never SQLite's `now`), so a file
 says what was true when it was built, and each file names them in `stats_window`: `build`,

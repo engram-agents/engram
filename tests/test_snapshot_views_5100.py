@@ -985,8 +985,8 @@ def test_v6_reading_an_existing_wal_mode_file_leaves_no_sidecar_beside_latest_db
     latest = Path(pub) / "latest.db"
     w = sqlite3.connect(latest)
     w.execute("PRAGMA journal_mode=WAL")
-    w.execute("CREATE TABLE snapshot_meta(view TEXT)")
-    w.execute("INSERT INTO snapshot_meta VALUES ('full')")
+    w.execute("CREATE TABLE snapshot_meta(view TEXT, schema_version INTEGER)")
+    w.execute("INSERT INTO snapshot_meta VALUES ('full', ?)", (views.FULL_SCHEMA_VERSION,))
     w.commit()
     w.close()
     for suffix in ("-wal", "-shm"):  # only latest.db itself may exist before the publish
@@ -1012,6 +1012,92 @@ def test_v6_the_owner_logs_the_full_line_on_a_narrow_to_full_switch(tmp_path, ca
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "first shared full view" in text and "quoted_text" in text
     conn.close()
+
+
+def _set_published_version(path, version):
+    """Rewrite the schema version a published file names (a file an earlier release wrote)."""
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    os.chmod(path, 0o600)
+    w = sqlite3.connect(path)
+    w.execute("UPDATE snapshot_meta SET schema_version = ?", (version,))
+    w.commit()
+    w.close()
+    os.chmod(path, mode)
+
+
+def test_v6_a_seat_publishing_full_on_an_older_schema_gets_the_first_line_again_on_upgrade(tmp_path):
+    """The upgrade adds tables (the stats ones) under an opt-in given for the older ones: the line
+    is decided on (view, schema version), not on the view alone."""
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    res = _first_flags(home, c, pub, "full")
+    assert res.first is True
+    _set_published_version(res.path, views.FULL_SCHEMA_VERSION - 1)  # an older full file is on disk
+    assert _first_flags(home, c, pub, "full").first is True      # the upgrade publish: line due
+    assert _first_flags(home, c, pub, "full").first is False     # the file now names this version
+    _set_published_version(res.path, views.FULL_SCHEMA_VERSION + 1)  # a newer file: not an upgrade
+    assert _first_flags(home, c, pub, "full").first is False
+
+
+def test_v6_an_existing_file_with_no_readable_schema_version_counts_as_older(tmp_path):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    res = _first_flags(home, c, pub, "full")
+    w = sqlite3.connect(res.path)
+    mode = stat.S_IMODE(os.stat(res.path).st_mode)
+    os.chmod(res.path, 0o600)
+    w = sqlite3.connect(res.path)
+    w.execute("UPDATE snapshot_meta SET schema_version = NULL")
+    w.commit()
+    w.close()
+    os.chmod(res.path, mode)
+    assert _first_flags(home, c, pub, "full").first is True
+
+
+def test_v6_the_owner_logs_the_full_line_on_a_schema_upgrade_and_not_on_a_republish(tmp_path, caplog):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    res = _first_flags(home, c, pub, "full")
+    _set_published_version(res.path, views.FULL_SCHEMA_VERSION - 1)
+    _set_config(home, _shared_block(pub, view="full", own_view=False))
+    owner = eo.EngramdOwner(home)
+    owner._owner_conn = conn = sqlite3.connect(db, check_same_thread=False)
+    conn.set_authorizer(eo._owner_internal_authorizer)
+    owner._publish_clock = lambda: 1000.0
+    assert owner._publish_configure() is True
+    with caplog.at_level(logging.INFO, logger="engramd_owner"):
+        assert owner._publish_tick() == "published"
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "first shared full view" in text, text      # the older file was replaced: the line fires
+    caplog.clear()
+    owner._publish_clock = lambda: 5000.0
+    with caplog.at_level(logging.INFO, logger="engramd_owner"):
+        assert owner._publish_tick() == "published"
+    assert "first shared full view" not in "\n".join(r.getMessage() for r in caplog.records)
+    conn.close()
+
+
+def test_v6_the_own_view_upgrade_is_first_again_and_narrow_has_a_flag_but_no_line(tmp_path):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    narrow = _first_flags(home, c, pub, "narrow")
+    assert narrow.first is True
+    assert views.first_publish_message("narrow", narrow.path, home) is None  # narrow has no disclosure line
+    _set_published_version(narrow.path, nr.SCHEMA_VERSION - 1)
+    assert _first_flags(home, c, pub, "narrow").first is True   # flagged, still nothing to say
+    assert _first_flags(home, c, pub, "narrow").first is False
+    own = _by_view(_run(_own_only_plan(home), c))["own"]
+    assert own.ok and own.first is True
+    _set_published_version(own.path, views.OWN_SCHEMA_VERSION - 1)
+    own2 = _by_view(_run(_own_only_plan(home), c))["own"]
+    assert own2.ok and own2.first is True
+    assert _by_view(_run(_own_only_plan(home), c))["own"].first is False
+
+
+def test_v6_the_full_line_says_what_the_stats_tables_are():
+    line = views.first_publish_message("full", "/p/latest.db", "/h")
+    assert "event-log counts by hook name and tool name" in line, line
+    assert "error counts by name" in line, line
 
 
 # --- V7: the own view -----------------------------------------------------------------------
@@ -1476,8 +1562,8 @@ def test_5155_existing_view_of_a_fifo_returns_a_different_view_without_blocking(
 def _plant(path, view="full", extra_sql=()):
     """A small snapshot file (a `snapshot_meta` row naming `view`), mode 0640."""
     c = sqlite3.connect(path)
-    c.execute("CREATE TABLE snapshot_meta(view TEXT)")
-    c.execute("INSERT INTO snapshot_meta VALUES (?)", (view,))
+    c.execute("CREATE TABLE snapshot_meta(view TEXT, schema_version INTEGER)")
+    c.execute("INSERT INTO snapshot_meta VALUES (?, ?)", (view, views.FULL_SCHEMA_VERSION))
     for sql in extra_sql:
         c.execute(sql)
     c.commit()
@@ -1622,7 +1708,7 @@ def test_5155_a_snapshot_meta_view_over_a_recursive_cte_that_never_ends_is_a_dif
     p = _plant(tmp_path / "a.db", extra_sql=(
         "DROP TABLE snapshot_meta",
         "CREATE VIEW snapshot_meta AS WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 "
-        "FROM r) SELECT 'full' AS view FROM r WHERE x < 0",))
+        "FROM r) SELECT 'full' AS view, 2 AS schema_version FROM r WHERE x < 0",))
     started = time.monotonic()
     assert _existing_view_in_child(p, limit=5) == "''"
     assert time.monotonic() - started < 5

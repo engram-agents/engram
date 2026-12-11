@@ -50,7 +50,7 @@ from test_snapshot_publish_5100 import _mkdir  # noqa: E402
 from test_snapshot_views_5100 import (  # noqa: E402
     LOCAL_FS, _by_view, _home, _plan, _run, _shared_block)
 
-pytestmark = pytest.mark.owner_publish_thread_real  # the owner cells start the publish thread for real
+pytestmark = pytest.mark.owner_publish_thread_real  # opts out of the conftest default: the owner cells construct an owner and drive its publish tick directly (no thread is started)
 
 CANARY = "CNRY-stats-5b7c10-DO-NOT-LEAK"
 HOOK = "engram.hook.fire"
@@ -672,3 +672,160 @@ def test_s11_the_stats_read_is_a_second_connection_after_the_graph_read(tmp_path
     _seed_mixed(ic)
     _all_three(tmp_path, home, c)
     assert [r[1] for r in c.execute("PRAGMA database_list")] == ["main"]
+
+
+# --- round 2: the status bound, the deadline, NULL names, and a canary in the carried columns ----
+
+BAD_STATUSES = ("bad\nstatus", "‮ok", "a" * 65)
+
+
+def test_s2_a_result_status_outside_the_bound_counts_under_other_in_every_view(tmp_path):
+    """`result_status` is the one carried column whose value comes from a tool's output."""
+    home, db, c = _home(tmp_path)
+    path, ic = _index(home)
+    for status in BAD_STATUSES:
+        _tool(ic, 2 * H, "good_tool", status)
+    _tool(ic, 2 * H, "good_tool", "ok")
+    _tool(ic, 2 * H, "err_tool", "error")  # the control: an error status is kept, and in panel 5
+    ic.commit()
+    paths = _all_three(tmp_path, home, c)
+    for view, p in paths.items():
+        tools = {(r["tool_name"], r["result_status"]): r["n"] for r in _rows(p, "stats_tools")}
+        assert tools == {("good_tool", "other"): 3, ("good_tool", "ok"): 1,
+                         ("err_tool", "error"): 1}, (view, tools)
+        raw = Path(p).read_bytes()
+        assert b"bad\nstatus" not in raw and "‮".encode() not in raw, view
+        assert b"a" * 65 not in raw, view
+    # panel 5 admits only the four error statuses at the source, so an unbounded status never
+    # reaches an own row: every row's status is one of them
+    own = _rows(paths["own"], "stats_errors")
+    assert [r["result_status"] for r in own] == ["error"], own
+
+
+def test_s2_a_null_name_in_an_error_count_is_other_and_the_error_is_never_dropped(tmp_path):
+    home, db, c = _home(tmp_path)
+    path, ic = _index(home)
+    _tool(ic, 1 * H, None, "error")
+    _hook(ic, 1 * H, None, 3)
+    _tool(ic, 1 * H, "named_tool", "error")
+    ic.commit()
+    paths = _all_three(tmp_path, home, c)
+    for view in ("narrow", "full"):
+        counts = {(r["kind"], r["name"]): r["count"]
+                  for r in _rows(paths[view], "stats_error_counts")}
+        assert counts == {("tool", "other"): 1, ("hook", "other"): 1,
+                          ("tool", "named_tool"): 1}, (view, counts)
+    # the own rows keep the NULL (one row per event); only the counts say `other`
+    own = _rows(paths["own"], "stats_errors")
+    assert len(own) == 3
+    assert sorted(((r["hook_name"], r["tool_name"]) for r in own), key=repr) == [
+        (None, "named_tool"), (None, None), (None, None)]
+
+
+def _big_index(home, rows=2000):
+    path, ic = _index(home)
+    for i in range(rows):
+        _tool(ic, timedelta(minutes=i % 600 + 1), f"t{i % 7}", "ok")
+    ic.commit()
+    return path, ic
+
+
+def test_s9_a_read_past_its_deadline_is_a_named_error_and_a_deadline_ahead_reads(tmp_path):
+    import time
+    home, db, c = _home(tmp_path)
+    path, ic = _big_index(home)
+    ok = sx.collect(str(path), NOW, deadline=time.monotonic() + 60)  # the control
+    assert ok.state == "ok" and ok.total == 2000
+    late = sx.collect(str(path), NOW, deadline=time.monotonic() - 1)
+    assert late.state == "error" and late.error == "OperationalError"
+    assert late.total == 0 and late.hooks == () and late.tools == ()
+
+
+def test_s9_a_stats_read_past_its_budget_leaves_the_graph_views_published(tmp_path, monkeypatch):
+    import time
+    home, db, c = _home(tmp_path)
+    path, ic = _big_index(home)
+    monkeypatch.setattr(views, "_stats_deadline", lambda deadline: time.monotonic() - 1)
+    started = time.monotonic()
+    pub = _mkdir(tmp_path)
+    plan = _plan(home, _shared_block(pub, view="full"))
+    results = _by_view(_run(plan, c, deadline=time.monotonic() + 60))
+    assert time.monotonic() - started < 30  # within the overall deadline
+    assert results["full"].ok and results["own"].ok, results
+    for r in results.values():
+        assert r.stats_error == "OperationalError"
+        assert _state(r.path) == "error"
+        assert len(_rows(r.path, "nodes")) > 0
+
+
+def test_s9_the_stats_read_gets_a_third_of_what_is_left_of_the_deadline(monkeypatch):
+    monkeypatch.setattr(views.time, "monotonic", lambda: 100.0)
+    assert views._stats_deadline(None) is None
+    assert views._stats_deadline(130.0) == pytest.approx(110.0)
+    assert views._stats_deadline(90.0) == pytest.approx(100.0)  # already past: no time, never negative
+
+
+def test_s9_publish_plan_hands_the_stats_read_that_third_not_the_whole_deadline(tmp_path,
+                                                                               monkeypatch):
+    import time
+    home, db, c = _home(tmp_path)
+    seen = {}
+    real = sx.collect
+
+    def spy(index_path, now, *, deadline=None):
+        seen["deadline"] = deadline
+        return real(index_path, now, deadline=deadline)
+
+    monkeypatch.setattr(sx, "collect", spy)
+    start = time.monotonic()
+    overall = start + 60
+    _plan(home, None)
+    _run(views.plan_from_home(Path(home)), c, deadline=overall)
+    assert start < seen["deadline"] <= start + 25, (seen["deadline"] - start)  # ~20 s, not 60 s
+
+
+CARRIED_CANARY_NAME = "CNRY-Carried-5b7c10"  # uppercase: outside `[a-z0-9_.-]`, so it must bound to `other`
+
+
+def _plant_carried_canary(ic):
+    """The canary in the three columns a view carries (hook_name, tool_name, result_status)."""
+    _hook(ic, 1 * H, CARRIED_CANARY_NAME, 3)
+    _hook(ic, 2 * H, CARRIED_CANARY_NAME, 0)
+    _tool(ic, 1 * H, CARRIED_CANARY_NAME, "error")
+    _tool(ic, 2 * H, "good_tool", CARRIED_CANARY_NAME)
+    _tool(ic, 3 * H, CARRIED_CANARY_NAME, CARRIED_CANARY_NAME)
+    ic.commit()
+
+
+def test_s4_a_canary_in_the_carried_columns_is_absent_from_every_files_bytes(tmp_path):
+    home, db, c = _home(tmp_path)
+    path, ic = _index(home)
+    _plant_carried_canary(ic)
+    paths = _all_three(tmp_path, home, c)
+    # the control: the events were read, and the carried columns hold `other` where the canary was
+    assert {r["hook_name"] for r in _rows(paths["own"], "stats_hooks")} == {"other"}
+    assert ("other", "other") in {(r["tool_name"], r["result_status"])
+                                  for r in _rows(paths["own"], "stats_tools")}
+    assert len(_rows(paths["own"], "stats_errors")) == 2
+    for view, p in paths.items():
+        data = Path(p).read_bytes()
+        assert CARRIED_CANARY_NAME.encode() not in data, view
+        assert b"CNRY" not in data and b"Carried" not in data, view
+
+
+def test_s4_a_canary_in_the_carried_columns_is_absent_from_every_logged_message(tmp_path, caplog):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    path, ic = _index(home)
+    _plant_carried_canary(ic)
+    from test_snapshot_views_5100 import _set_config
+    _set_config(home, _shared_block(pub, view="full"))
+    owner, conn = _owner(home, db)
+    with caplog.at_level(logging.DEBUG):
+        assert owner._publish_tick() == "published"
+    assert caplog.records  # the control: the publish logged
+    logged = "\n".join(r.getMessage() + repr(r.args) for r in caplog.records)
+    assert "CNRY" not in logged and "Carried" not in logged
+    for f in (Path(pub) / "latest.db", Path(home) / "snapshots" / "own.db"):
+        assert b"CNRY" not in f.read_bytes()
+    conn.close()

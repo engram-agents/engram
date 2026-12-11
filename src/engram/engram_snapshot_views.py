@@ -799,9 +799,20 @@ def _path_identity(dest):
 
 
 def _existing_view(dest):
-    """The view recorded in the published file at `dest`: its `snapshot_meta.view`, read through a
+    """The view recorded in the published file at `dest` (see `_existing_meta`): None when there is
+    no file, "" when there is one that is not a readable snapshot, else its `snapshot_meta.view`."""
+    meta = _existing_meta(dest)
+    return None if meta is None else meta[0]
+
+
+_UNREADABLE = ("", None)  # `_existing_meta` of a file that is not a readable snapshot
+
+
+def _existing_meta(dest):
+    """(view, schema_version) recorded in the published file at `dest`: its `snapshot_meta.view` and
+    `snapshot_meta.schema_version` (an int, or None when it is NULL or not an int), read through a
     read-only open that is closed before anything is published. None when there is no file (so
-    nothing to compare), "" when there is one that is not a readable snapshot (a symlink, a
+    nothing to compare), ("", None) when there is one that is not a readable snapshot (a symlink, a
     non-regular file, a file with another link or another owner, not a database, no
     `snapshot_meta`, or a path that names a different inode at either identity check, before
     SQLite's open or after the read): an unreadable file is a different view. What is checked is the
@@ -826,26 +837,29 @@ def _existing_view(dest):
     except FileNotFoundError:
         return None
     except OSError:  # a symlink (ELOOP), no permission, any other refusal
-        return ""
+        return _UNREADABLE
     conn = None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
-            return ""
+            return _UNREADABLE
         ident = (st.st_dev, st.st_ino)
         if _path_identity(dest) != ident:
-            return ""
+            return _UNREADABLE
         uri = Path(os.path.abspath(dest)).as_uri() + "?mode=ro&immutable=1"
         conn = sqlite3.connect(uri, uri=True)
         conn.execute("PRAGMA trusted_schema=OFF")
         conn.execute("PRAGMA query_only=ON")
         conn.set_progress_handler(lambda: 1, _META_READ_STEPS)
-        row = conn.execute("SELECT view FROM snapshot_meta LIMIT 1").fetchone()
+        row = conn.execute("SELECT view, schema_version FROM snapshot_meta LIMIT 1").fetchone()
         if _path_identity(dest) != ident:
-            return ""
-        return row[0] if row and isinstance(row[0], str) else ""
+            return _UNREADABLE
+        if not row or not isinstance(row[0], str):
+            return _UNREADABLE
+        version = row[1] if isinstance(row[1], int) and not isinstance(row[1], bool) else None
+        return (row[0], version)
     except Exception:
-        return ""
+        return _UNREADABLE
     finally:
         if conn is not None:
             try:
@@ -860,7 +874,12 @@ def _existing_view(dest):
 
 def _publish_job(plan, job):
     dest = os.path.join(job.cfg.dir, job.spec.dest_name)
-    before = _existing_view(dest)  # narrow and full both publish as latest.db: the VIEW decides "first"
+    # narrow and full both publish as latest.db, so "first" is decided on (view, schema version): a
+    # different view, or a file written under an older schema (an upgrade adds tables under an opt-in
+    # given for the older ones), is a first publish. A file with no readable version counts as older.
+    # The narrow view has a flag but no disclosure line (`first_publish_message` returns None for it).
+    before = _existing_meta(dest)
+    want = nr.SCHEMA_VERSION if job.kind == "narrow" else VIEW_SPECS[job.kind].schema_version
 
     def writer(path):
         if job.kind == "narrow":
@@ -873,7 +892,8 @@ def _publish_job(plan, job):
     except Exception as exc:
         return _fail(job.view, "build_error", f"{type(exc).__name__}: {exc}")
     return ViewResult(job.view, res.ok, res.reason, res.detail, res.path,
-                      first=bool(res.ok and before != job.kind))
+                      first=bool(res.ok and (before is None or before[0] != job.kind
+                                             or before[1] is None or before[1] < want)))
 
 
 def first_publish_message(view, path, home) -> "str | None":
@@ -893,7 +913,8 @@ def first_publish_message(view, path, home) -> "str | None":
         return (f"snapshot publish: first shared full view published at {path} for the reader "
                 f"group. It carries, {carried}; and the aggregate tables "
                 f"{', '.join(FULL_AGGREGATE_TABLES)} (day-level edit counts, calibration and "
-                "cascade-age aggregates, the health trend). It does not carry quoted_text, "
+                "cascade-age aggregates, the health trend, the event-log counts by hook name and tool name, "
+                "and error counts by name). It does not carry quoted_text, "
                 "interpretation, content_snippet, logical_chain, recall_summary, recall_keywords, "
                 "trust_tier, metadata or any feeling field. "
                 "Turn it off by setting snapshot_publish.view to narrow, or enabled to false")
