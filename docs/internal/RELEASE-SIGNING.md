@@ -14,6 +14,19 @@ that document (Kepler, 2026-12-11).
 **Nothing is signed until both of these hold:** this procedure is merged, and
 the two-seat digest match (step 2 below) holds on the commit being signed.
 
+**The real key signs one thing only: the release tag, in step 3.** Never a test
+tag, never in a scratch clone, tagged or green. A dry run uses a throwaway key
+made for it, and passes that key's fingerprint as the pin to `verify-tag`. The
+reason: a green tag signed by a pinned key is accepted by every seat's gate,
+for that exact tree, permanently. The gate has no freshness check (the README's
+"Selectors": a rollback to an older signed tree is allowed by design). So a
+real-key signature on any tree is a release of that tree from the moment the
+signed object exists, before any push. Deleting the ref does not revoke it:
+the signed object is the credential, and anyone holding its bytes can name it
+again. (Written after dry runs on 2026-12-09, 12-10 and 12-11 signed test
+tags with a real key: on an empty commit, on a small fake tree, and on an
+unreleased dev commit. None was pushed, and each scratch repository is gone.)
+
 ## Who does what
 
 | Role | Who | Does |
@@ -30,12 +43,16 @@ An annotated tag, signed with the holder's OpenPGP key, whose message is
 exactly these lines (format and checks: `tools/engram-selfreload/README.md`):
 
 ```
-tester: <seat name>        # tagged state only; never the signer
+tester: <seat name>
 commit: <40-hex commit id>
 tree: <tree id of that commit>
 digest: <64-hex digest of the built plugin tree>
 tier: dev
 ```
+
+The `tester:` line is for the tagged state only, and never names the signer.
+The helper reads each line as `key: value` exactly, so a comment on a line
+makes it malformed.
 
 Two names, two states:
 
@@ -59,9 +76,14 @@ These are rules, not choices made at signing time:
 2. **The epoch** is that commit's own committer time:
    `SOURCE_DATE_EPOCH=$(git log -1 --format=%ct <commit>)`. It is read from the
    commit, so the seats need no separate agreement.
-   `install-local-marketplace.sh` uses the same rule when it installs a clean
-   deployable tag, so a seat that installs from the signed tag rebuilds to the
-   same digest with no extra flag.
+   `install-local-marketplace.sh` uses the same rule when it installs a
+   deployable tag, but only when all of these hold: the tree is clean, no
+   `--allow-untagged` or `--allow-branch` flag was passed, every deployable tag
+   at HEAD points at HEAD, and the caller did not set `SOURCE_DATE_EPOCH`
+   itself (a value the caller sets wins). The installed tier also comes from
+   the seat's `install_tier` in `config.json`. A seat that meets these
+   conditions and installs at `dev` rebuilds to the signed digest. A seat that
+   does not meets the gate's digest or tier refusal.
 3. **The tier** is `dev`. The self-reload mod is in the developer tier only
    (`src/build/packaging/tiers.json`), and the gate refuses when the installed
    tier differs from the signed `tier:` line. One tag carries one tier, and
@@ -76,7 +98,8 @@ The gate runs the `gpg` on `PATH` with the seat's own keyring. A seat that does
 not hold a holder's public key cannot verify that holder's tag: the helper
 refuses with `signature did not verify (ERRSIG)`. Measured 2026-12-11.
 
-The public keys live in `docs/internal/release-keys/<holder>.asc`. Import each one
+The public keys live in `docs/internal/release-keys/<holder>.asc`, one per
+holder (`ariadne.asc`, `zephyr.asc`). Import each one
 and compare its fingerprint with `PINNED_KEYS`; the two must be equal:
 
 ```bash
@@ -90,24 +113,30 @@ fingerprints.
 
 ## The steps
 
-Run each step from a clean, detached worktree at the commit, with no local
-changes. `<commit>` is the full 40-hex id.
+Run each step in a fresh `git clone` checked out at the commit, with no local
+changes. `<commit>` is the full 40-hex id. **Use a clone, not a `git worktree`:**
+the helper requires the repository's git dir to be inside the folder it is
+given, and a linked worktree's git dir is not, so `verify-tag` refuses there
+(measured 2026-12-11).
 
 ### 1. Build and measure (signer and verifier, each on their own seat)
 
 ```bash
-git fetch origin --tags
-git worktree add --detach <dir> <commit>
+git clone <the engram repository URL> <dir>
 cd <dir>
+git checkout --detach <commit>
 test "$(git rev-parse HEAD)" = "<commit>" && test -z "$(git status --porcelain)"
 umask 0022
 EPOCH=$(git log -1 --format=%ct HEAD)
-SOURCE_DATE_EPOCH=$EPOCH memrun --need 4G -- \
-  python3 -m src.build.engine.cli build --tier dev --output <out>
+SOURCE_DATE_EPOCH=$EPOCH python3 -m tools.engine.cli build --tier dev --output <out>
 python3 tools/engram-selfreload/bin/selfreload_check.py digest <out>
 ```
 
-If HEAD is a `v*` tag the build needs no flags. Read the manifest
+On a host that limits memory per job, wrap the build in that host's limiter
+(on the team host: `memrun --need 4G --`). If HEAD is a `v*` tag that is
+merged into `origin/main`, the build needs no flags; on a detached commit with no
+deployable tag, the build's guards refuse without `--allow-branch
+--allow-untagged`. Read the manifest
 (`<out>/.engram-build-manifest.json`) and check it: `tier` must be `dev` and
 `build_stamp_source` must be `SOURCE_DATE_EPOCH`. A manifest that says `clock`
 means the epoch did not reach the build.
@@ -161,6 +190,23 @@ git ls-remote origin 'refs/tags/deploy/YYYY-MM-DD-green^{}'   # must print <comm
 
 The verifier fetches the tag and runs step 4's command on their own seat, with
 their own keyring and ENGRAM home. Both outputs go in the release record.
+
+## What the gate checks, so the procedure does not repeat it
+
+Measured by mutation on 2026-12-11 (Zephyr's dry run, throwaway key). Each
+change below made the gate refuse with its own reason, and restoring it made
+the gate pass again:
+
+1. One byte added to the installed tree: the installed tree differs from the
+   signed digest (both digests printed).
+2. The installed manifest's tier changed from `dev` to `convenience`: installed
+   tier and signed tier differ.
+3. The deploy record's commit changed: the signed commit differs from the
+   installed record.
+4. The seat's `agent_name` is not the annotation's tester (tagged state): only
+   the named tester may take it.
+5. A second tag name pointed at the same signed object: the signed object's
+   own `tag` header names the other date.
 
 ## What this does not cover
 
