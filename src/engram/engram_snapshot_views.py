@@ -744,26 +744,58 @@ def _read_all(plan, conn, jobs, outcome, now, deadline, restore_authorizer):
                                           f"{type(exc).__name__}: {exc}")
 
 
+_META_READ_STEPS = 20000  # SQLite VM steps between two progress-handler calls: a read past one call is aborted
+
+
+def _path_identity(dest):
+    """(device, inode) of what `dest` names now (following a link), or None."""
+    try:
+        st = os.stat(dest)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
 def _existing_view(dest):
     """The view recorded in the published file at `dest`: its `snapshot_meta.view`, read through a
     read-only open that is closed before anything is published. None when there is no file (so
     nothing to compare), "" when there is one that is not a readable snapshot (a symlink, a
-    non-regular file, not a database, no `snapshot_meta`): an unreadable file is a different view.
-    The open is immutable, so the read never creates `-wal`/`-shm` beside a file other readers
-    check for sidecars."""
+    non-regular file, a file with another link or another owner, not a database, no
+    `snapshot_meta`, or a file swapped while it was read): an unreadable file is a different view.
+
+    The file is opened by descriptor (`O_NOFOLLOW`, `O_NONBLOCK` so a FIFO cannot block the owner's
+    lock) and judged by `fstat` on that descriptor: a regular file, one link, the seat's own uid.
+    SQLite then opens the PATH, not `/dev/fd/<n>` (that works on macOS, but it is a magic link on
+    Linux that SQLite's own path resolution may follow back to the real path, and no Linux host was
+    available to show otherwise). So the path's (device, inode) is compared to the descriptor's
+    immediately before and after the read, and any mismatch is a different view. The open is immutable, so the read never creates
+    `-wal`/`-shm` beside a file other readers check for sidecars. The `snapshot_meta` read is
+    bounded: `trusted_schema` off and `query_only` on before the SELECT, and a progress handler
+    that aborts a read past `_META_READ_STEPS` VM steps (a hostile view over a recursive query),
+    which is an OperationalError and so a different view."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
     try:
-        st = os.lstat(dest)
+        fd = os.open(dest, flags)
     except FileNotFoundError:
         return None
-    except OSError:
-        return ""
-    if not stat.S_ISREG(st.st_mode):
+    except OSError:  # a symlink (ELOOP), no permission, any other refusal
         return ""
     conn = None
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
+            return ""
+        ident = (st.st_dev, st.st_ino)
+        if _path_identity(dest) != ident:
+            return ""
         uri = Path(os.path.abspath(dest)).as_uri() + "?mode=ro&immutable=1"
         conn = sqlite3.connect(uri, uri=True)
+        conn.execute("PRAGMA trusted_schema=OFF")
+        conn.execute("PRAGMA query_only=ON")
+        conn.set_progress_handler(lambda: 1, _META_READ_STEPS)
         row = conn.execute("SELECT view FROM snapshot_meta LIMIT 1").fetchone()
+        if _path_identity(dest) != ident:
+            return ""
         return row[0] if row and isinstance(row[0], str) else ""
     except Exception:
         return ""
@@ -773,6 +805,10 @@ def _existing_view(dest):
                 conn.close()
             except Exception:
                 pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _publish_job(plan, job):

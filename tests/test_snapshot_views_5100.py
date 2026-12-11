@@ -37,6 +37,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -1403,15 +1404,135 @@ def test_5155_existing_view_of_a_symlink_to_a_real_snapshot_is_a_different_view(
     assert views._existing_view(str(Path(pub) / "absent.db")) is None
 
 
+def _existing_view_in_child(path, limit=5):
+    """`views._existing_view(path)` in a child process with a wall-clock limit; -> its repr. A read
+    that does not return within `limit` seconds fails the cell, and `subprocess.run` kills the
+    child, so nothing is left blocked or spinning."""
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import engram_snapshot_views as v; "
+            "print(repr(v._existing_view(sys.argv[2])))")
+    try:
+        out = subprocess.run([sys.executable, "-B", "-c", code,
+                              os.path.dirname(views.__file__), str(path)],
+                             capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"_existing_view did not return within {limit} s")
+    assert out.returncode == 0, out.stderr
+    return out.stdout.strip()
+
+
 def test_5155_existing_view_of_a_fifo_returns_a_different_view_without_blocking(tmp_path):
     fifo = tmp_path / "fifo.db"
     os.mkfifo(fifo)
-    code = ("import sys; sys.path.insert(0, sys.argv[1]); import engram_snapshot_views as v; "
-            "print(repr(v._existing_view(sys.argv[2])))")
-    try:  # subprocess.run kills the child on a timeout: nothing is left blocked on the FIFO
-        out = subprocess.run([sys.executable, "-B", "-c", code,
-                              os.path.dirname(views.__file__), str(fifo)],
-                             capture_output=True, text=True, timeout=5)
-    except subprocess.TimeoutExpired:
-        pytest.fail("_existing_view blocked on a FIFO")
-    assert out.stdout.strip() == "''", (out.stdout, out.stderr)
+    assert _existing_view_in_child(fifo) == "''"
+
+
+# --- #5155 item 4: the read opens by descriptor ------------------------------------------------
+
+
+def _plant(path, view="full", extra_sql=()):
+    """A small snapshot file (a `snapshot_meta` row naming `view`), mode 0640."""
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE snapshot_meta(view TEXT)")
+    c.execute("INSERT INTO snapshot_meta VALUES (?)", (view,))
+    for sql in extra_sql:
+        c.execute(sql)
+    c.commit()
+    c.close()
+    os.chmod(path, 0o640)
+    return str(path)
+
+
+def test_5155_existing_view_reads_a_plain_file_the_control(tmp_path):
+    assert views._existing_view(_plant(tmp_path / "a.db")) == "full"
+
+
+def test_5155_existing_view_of_a_file_with_a_second_link_is_a_different_view(tmp_path):
+    p = _plant(tmp_path / "a.db")
+    os.link(p, tmp_path / "other-name.db")
+    assert views._existing_view(p) == ""
+
+
+def test_5155_existing_view_of_a_file_owned_by_another_uid_is_a_different_view(tmp_path, monkeypatch):
+    p = _plant(tmp_path / "a.db")
+    assert views._existing_view(p) == "full"
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(p).st_uid + 1)
+    assert views._existing_view(p) == ""
+
+
+def _spy_connect(monkeypatch, before=None):
+    """Replace `sqlite3.connect` as `views` sees it: record each call, run `before` first."""
+    calls = []
+    real = sqlite3.connect
+
+    def spy(*a, **k):
+        calls.append(a)
+        if before is not None:
+            before()
+        return real(*a, **k)
+
+    monkeypatch.setattr(views.sqlite3, "connect", spy)
+    return calls
+
+
+def test_5155_a_swap_between_the_fstat_and_the_read_is_a_different_view(tmp_path, monkeypatch):
+    """The file at the path is replaced right after the descriptor is checked: the descriptor's
+    identity no longer matches the path's, so nothing is opened with SQLite at all."""
+    p = _plant(tmp_path / "a.db", "full")
+    other = _plant(tmp_path / "b.db", "full")
+    calls = _spy_connect(monkeypatch)
+    real_fstat = os.fstat
+    state = {"swapped": False}
+
+    def swapping_fstat(fd):
+        st = real_fstat(fd)
+        if not state["swapped"] and stat.S_ISREG(st.st_mode) and st.st_size > 0:
+            state["swapped"] = True
+            os.replace(other, p)
+        return st
+
+    monkeypatch.setattr(os, "fstat", swapping_fstat)
+    assert views._existing_view(p) == ""
+    assert state["swapped"] is True
+    assert calls == []
+
+
+def test_5155_a_swap_during_the_read_is_a_different_view(tmp_path, monkeypatch):
+    """The file is replaced after the first identity check and before SQLite opens the path: the
+    read is thrown away although the new file answers 'full'."""
+    p = _plant(tmp_path / "a.db", "full")
+    other = _plant(tmp_path / "b.db", "full")
+    calls = _spy_connect(monkeypatch, before=lambda: os.replace(other, p))
+    assert views._existing_view(p) == ""
+    assert len(calls) == 1  # the control: SQLite was reached, and the answer was still refused
+
+
+# --- #5155 item 5: the snapshot_meta read is bounded -------------------------------------------
+
+
+def test_5155_a_snapshot_meta_view_over_a_recursive_cte_that_never_ends_is_a_different_view(tmp_path):
+    p = _plant(tmp_path / "a.db", extra_sql=(
+        "DROP TABLE snapshot_meta",
+        "CREATE VIEW snapshot_meta AS WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 "
+        "FROM r) SELECT 'full' AS view FROM r WHERE x < 0",))
+    started = time.monotonic()
+    assert _existing_view_in_child(p, limit=5) == "''"
+    assert time.monotonic() - started < 5
+
+
+def test_5155_the_snapshot_meta_read_sets_trusted_schema_off_and_query_only_before_the_select(
+        tmp_path, monkeypatch):
+    p = _plant(tmp_path / "a.db")
+    seen = []
+    real = sqlite3.connect
+
+    def tracing(*a, **k):
+        conn = real(*a, **k)
+        conn.set_trace_callback(seen.append)
+        return conn
+
+    monkeypatch.setattr(views.sqlite3, "connect", tracing)
+    assert views._existing_view(p) == "full"
+    lowered = [s.lower().replace(" ", "") for s in seen]
+    select = next(i for i, s in enumerate(lowered) if "fromsnapshot_meta" in s)
+    assert any(s == "pragmatrusted_schema=off" for s in lowered[:select]), seen
+    assert any(s == "pragmaquery_only=on" for s in lowered[:select]), seen
