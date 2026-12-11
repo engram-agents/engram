@@ -5191,6 +5191,8 @@ def _take_pre_migration_backup_if_pending(
     conn: sqlite3.Connection,
     current_user_version: int,
     latest_version: int,
+    outcome: "dict | None" = None,
+    via_owner_conn: bool = False,
 ) -> bool:
     """Take a migration-keyed binary backup if `conn` is about to be
     migrated and has data worth protecting; return whether the caller may
@@ -5220,6 +5222,12 @@ def _take_pre_migration_backup_if_pending(
     caller is about to run must not proceed without a restore point. A
     guard placed upstream of an irreversible effect, which the effect can
     proceed past anyway, is not a guard — it is false assurance.
+
+    S-2 (#2652): `outcome`, when a dict, gets `outcome["backup"]` = "ok" (including every
+    skip) or the error text of a failed copy. `via_owner_conn` (the owner running setup on
+    its own connection) takes the copy from `conn.backup()` itself instead of
+    `_write_binary_backup(path)`, which would open a second connection to the store; the file
+    name, directory and rotation are the same. Both default to today's behaviour.
     """
     # Local import (matches this file's established pattern of function-
     # local `import sys` -- see e.g. lines 174/779/833). No top-of-file
@@ -5227,6 +5235,8 @@ def _take_pre_migration_backup_if_pending(
     import sys
 
     backup_ok = True
+    if outcome is not None:
+        outcome["backup"] = "ok"
 
     if current_user_version >= latest_version:
         return backup_ok
@@ -5306,15 +5316,26 @@ def _take_pre_migration_backup_if_pending(
 
     _pre_mig_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     _pre_mig_filename = f"pre-migration-v{current_user_version}-{_pre_mig_ts}.db"
-    _pre_mig_result = _write_binary_backup(
-        _pre_mig_db_path,
-        DATA_DIR / "db-backup",
-        max_keep=3,
-        filename=_pre_mig_filename,
-        glob_pattern="pre-migration-*.db",
-    )
+    if via_owner_conn:
+        _pre_mig_result = _write_binary_backup_from_conn(
+            conn,
+            DATA_DIR / "db-backup",
+            max_keep=3,
+            filename=_pre_mig_filename,
+            glob_pattern="pre-migration-*.db",
+        )
+    else:
+        _pre_mig_result = _write_binary_backup(
+            _pre_mig_db_path,
+            DATA_DIR / "db-backup",
+            max_keep=3,
+            filename=_pre_mig_filename,
+            glob_pattern="pre-migration-*.db",
+        )
     if "error" in _pre_mig_result:
         backup_ok = False
+        if outcome is not None:
+            outcome["backup"] = str(_pre_mig_result["error"])
         print(
             "[_take_pre_migration_backup_if_pending] pre-migration backup FAILED "
             f"({_pre_mig_result['error']!r}) — SKIPPING migration "
@@ -5374,6 +5395,32 @@ def _rung_ready(conn: sqlite3.Connection, target: int, backup_ok: bool) -> bool:
         return False
     live = conn.execute("PRAGMA user_version").fetchone()[0]
     return live == target - 1
+
+
+# S-2 (#2652): what each rung is, in the words a refusal names it by. One entry per rung of the
+# ladder; tests/test_owner_setup_via_owner_s2.py pins that every rung up to LATEST_SCHEMA_VERSION has one.
+_RUNG_WHAT = {
+    1: "retracted rows out of nodes_fts (#781)",
+    2: "nodes_fts covers reported_state and trigger_text (#403)",
+    3: "superseded nodes out of nodes_fts (#195)",
+    4: "recall fields in nodes_fts, claim backfill, full re-embed (#1952, #1817, #1875)",
+    5: "cascade_markers backfill from metadata (#2324)",
+    6: "rewrite-resync version bump (#2742)",
+    7: "nodes.metadata valid JSON or NULL (#3425)",
+    8: "index on nodes(created_at) (#3766)",
+    9: "NUL write guard on nodes.claim and nodes.recall_summary (#3765)",
+    10: "cascade_markers 'resolved' kind (#4075)",
+    11: "retract-marker backfill (#4727)",
+}
+
+
+def _note_rung_failed(outcome: "dict | None", rung: int, exc: BaseException) -> None:
+    """Record the FIRST rung that raised in `outcome` (S-2): a no-op without one. Later rungs do not
+    run once one fails (`_rung_ready`), so the first is the only one."""
+    if outcome is None or outcome.get("failed_rung") is not None:
+        return
+    outcome["failed_rung"] = rung
+    outcome["error"] = f"{type(exc).__name__}: {exc}"
 
 
 # The latest schema version: the highest `PRAGMA user_version = N` a migration rung in
@@ -5581,8 +5628,20 @@ def _rebuild_cascade_markers_for_resolved_kind(conn: sqlite3.Connection, bump_ve
             conn.execute("PRAGMA foreign_keys=ON")
 
 
-def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
+def _run_db_one_time_setup(
+    conn: sqlite3.Connection,
+    outcome: "dict | None" = None,
+    *,
+    via_owner_conn: bool = False,
+) -> bool:
     """Run the one-shot backfill/migration/DAG-check block for `conn`.
+
+    S-2 (#2652): `outcome`, when a dict, is filled as `{"backup": "ok" | "<error text>",
+    "failed_rung": N | None, "error": "<text>"}` (a rung that raises is otherwise only printed
+    to stderr and leaves `user_version` un-bumped). `via_owner_conn=True` is the engramd owner
+    running this ONE function on its own connection: the pre-migration backup and the
+    `nodes_fts` repairs then run on `conn` itself and open no second connection to the store.
+    Both default to what every other caller has always got.
 
     Extracted from _get_db() (#1669) so it can be gated by a once-per-
     process guard keyed on the resolved DB path (_db_setup_done_paths /
@@ -6065,8 +6124,16 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
                 # far this call is independently idempotent (see this function's
                 # own docstring), so an early flush changes nothing about retry
                 # safety on a later failure.
-                conn.commit()
-                engram_backup.rebuild_fts_index(_fts_db_path)
+                if via_owner_conn:
+                    # S-2 (#2652): the owner runs this function on its OWN connection, so the
+                    # repair runs on it too (`rebuild_fts_index_on_conn`, the one body the path
+                    # variant also runs): no second connection, nothing to flush first. Its
+                    # changes sit in this connection's transaction until the commit below.
+                    engram_backup.rebuild_fts_index_on_conn(conn, _fts_db_path)
+                    conn.commit()
+                else:
+                    conn.commit()
+                    engram_backup.rebuild_fts_index(_fts_db_path)
     except Exception as _fts_selfheal_err:
         # engram_backup unavailable, or the repair itself failed — non-fatal
         # (a startup self-heal must never block server startup), but LOUD:
@@ -6359,8 +6426,11 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
     # `and _pre_migration_backup_ok` on every `if current_user_version < N:`
     # rung check below is what makes a failed backup actually block the
     # rungs it guards.
+    if outcome is not None:
+        outcome.update({"backup": "ok", "failed_rung": None, "error": ""})
     _pre_migration_backup_ok = _take_pre_migration_backup_if_pending(
-        conn, current_user_version, LATEST_SCHEMA_VERSION
+        conn, current_user_version, LATEST_SCHEMA_VERSION,
+        outcome=outcome, via_owner_conn=via_owner_conn,
     )
 
     # #5169: rungs 1-3 below do FTS work written for the OLD index shapes (a 'delete' of rows
@@ -6410,6 +6480,7 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
             # except handles both cases with unchanged retry-gate semantics.
             # LOUD (#5169), same form as rung 4: a swallowed failure left the
             # ladder stuck for good with no trace.
+            _note_rung_failed(outcome, 1, _migration1_err)
             print(
                 f"[_run_db_one_time_setup] migration 1 (#274 retracted-row FTS cleanup) "
                 f"FAILED, will retry on next startup: {_migration1_err!r}",
@@ -6521,6 +6592,7 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
                     pass
             conn.execute("PRAGMA user_version = 2")
         except sqlite3.DatabaseError as _migration2_err:
+            _note_rung_failed(outcome, 2, _migration2_err)
             print(
                 f"[_run_db_one_time_setup] migration 2 (#403 nodes_fts 5-column rebuild) "
                 f"FAILED, will retry on next startup: {_migration2_err!r}",
@@ -6578,6 +6650,7 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
                 )
             conn.execute("PRAGMA user_version = 3")
         except sqlite3.DatabaseError as _migration3_err:
+            _note_rung_failed(outcome, 3, _migration3_err)
             print(
                 f"[_run_db_one_time_setup] migration 3 (#195 superseded-row FTS cleanup) "
                 f"FAILED, will retry on next startup: {_migration3_err!r}",
@@ -6708,7 +6781,12 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
             import contextlib
             import io as _io
             with contextlib.redirect_stdout(_io.StringIO()):
-                engram_backup.rebuild_fts_index(_fts4_db_path)
+                if via_owner_conn:
+                    # S-2 (#2652): on the owner's own connection, no second one (the commit
+                    # above already flushed `conn`; the commit after the triggers persists this).
+                    engram_backup.rebuild_fts_index_on_conn(conn, _fts4_db_path)
+                else:
+                    engram_backup.rebuild_fts_index(_fts4_db_path)
 
             _fts4_cols = list(engram_backup.NODES_FTS_COLUMNS)
 
@@ -6750,12 +6828,14 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
             conn.execute("PRAGMA user_version = 4")
             conn.commit()
         except sqlite3.DatabaseError as _migration4_err:
+            _note_rung_failed(outcome, 4, _migration4_err)
             print(
                 f"[_run_db_one_time_setup] migration 4 (#1952 PR2/#1817/#1875) "
                 f"FAILED, will retry on next startup: {_migration4_err!r}",
                 file=sys.stderr,
             )
         except ImportError as _migration4_import_err:
+            _note_rung_failed(outcome, 4, _migration4_import_err)
             print(
                 f"[_run_db_one_time_setup] migration 4 FAILED — could not "
                 f"import engram_backup, will retry on next startup: "
@@ -7042,6 +7122,7 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
                 conn.execute("PRAGMA user_version = 5")
                 conn.commit()
         except sqlite3.DatabaseError as _migration5_err:
+            _note_rung_failed(outcome, 5, _migration5_err)
             print(
                 "[_run_db_one_time_setup] migration 5 (#2324 cascade-marker "
                 "backfill) FAILED, will retry on next startup: "
@@ -7080,6 +7161,7 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
             conn.execute("PRAGMA user_version = 6")
             conn.commit()
         except sqlite3.DatabaseError as _migration6_err:
+            _note_rung_failed(outcome, 6, _migration6_err)
             print(
                 "[_run_db_one_time_setup] migration 6 (#2742 rewrite-resync "
                 "trigger version bump) FAILED, will retry on next startup: "
@@ -7117,6 +7199,7 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
                     file=sys.stderr,
                 )
         except sqlite3.DatabaseError as _migration7_err:
+            _note_rung_failed(outcome, 7, _migration7_err)
             conn.rollback()
             print(
                 "[_run_db_one_time_setup] migration 7 (#3425 metadata JSON "
@@ -7136,6 +7219,7 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
             conn.execute("PRAGMA user_version = 8")
             conn.commit()
         except sqlite3.DatabaseError as _migration8_err:
+            _note_rung_failed(outcome, 8, _migration8_err)
             conn.rollback()
             print(
                 "[_run_db_one_time_setup] migration 8 (#3766 nodes(created_at) "
@@ -7170,6 +7254,7 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
                     file=sys.stderr,
                 )
         except sqlite3.DatabaseError as _migration9_err:
+            _note_rung_failed(outcome, TEXT_NUL_GUARD_RUNG, _migration9_err)
             conn.rollback()
             print(
                 f"[_run_db_one_time_setup] migration {TEXT_NUL_GUARD_RUNG} (#3765 NUL write guard) "
@@ -7190,6 +7275,7 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
                 conn, lambda: conn.execute("PRAGMA user_version = 10")
             )
         except sqlite3.DatabaseError as _migration10_err:
+            _note_rung_failed(outcome, CASCADE_RESOLVED_KIND_RUNG, _migration10_err)
             conn.rollback()
             print(
                 f"[_run_db_one_time_setup] migration {CASCADE_RESOLVED_KIND_RUNG} (#4075 cascade_markers "
@@ -7220,6 +7306,7 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
                 file=sys.stderr,
             )
         except (sqlite3.DatabaseError, RecursionError) as _migration11_err:
+            _note_rung_failed(outcome, RETRACT_BACKFILL_RUNG, _migration11_err)
             conn.rollback()
             print(
                 f"[_run_db_one_time_setup] migration {RETRACT_BACKFILL_RUNG} (#4727 retract-marker "
@@ -10699,27 +10786,68 @@ def _write_binary_backup(
             finally:
                 src_conn.close()
 
-        backup_bytes = dest_path.stat().st_size
-
-        # Prune: keep only the max_keep newest files matching glob_pattern, by mtime.
-        all_backups = sorted(
-            backup_dir.glob(glob_pattern),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        pruned = 0
-        for old_file in all_backups[max_keep:]:
-            try:
-                old_file.unlink()
-                pruned += 1
-            except OSError:
-                pass  # best-effort: skip files we can't remove
-
-        return {"path": str(dest_path), "bytes": backup_bytes, "pruned": pruned}
+        return _finish_binary_backup(dest_path, backup_dir, glob_pattern, max_keep)
 
     except Exception as e:
         # Remove any partial/zero-byte dest_path so a same-day retry isn't
         # blocked by the idempotency check pointing at a corrupt file.
+        if dest_path is not None:
+            try:
+                dest_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {"error": str(e)}
+
+
+def _finish_binary_backup(dest_path: Path, backup_dir: Path, glob_pattern: str, max_keep: int) -> dict:
+    """The tail both binary-backup writers share (S-2): measure the file just written, then prune
+    the copy family to its `max_keep` newest by mtime. ONE body, so the connection variant below and
+    `_write_binary_backup` cannot drift on rotation. Raises on a stat failure; the callers' own
+    `except` turns that into `{"error": ...}`."""
+    backup_bytes = dest_path.stat().st_size
+
+    # Prune: keep only the max_keep newest files matching glob_pattern, by mtime.
+    all_backups = sorted(
+        backup_dir.glob(glob_pattern),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    pruned = 0
+    for old_file in all_backups[max_keep:]:
+        try:
+            old_file.unlink()
+            pruned += 1
+        except OSError:
+            pass  # best-effort: skip files we can't remove
+
+    return {"path": str(dest_path), "bytes": backup_bytes, "pruned": pruned}
+
+
+def _write_binary_backup_from_conn(
+    src_conn: sqlite3.Connection,
+    backup_dir: Path,
+    max_keep: int,
+    filename: str,
+    glob_pattern: str,
+) -> dict:
+    """`_write_binary_backup`'s hot copy taken FROM the caller's own connection (S-2, ledger row 12).
+
+    The pre-migration backup of the store the owner migrates: `src_conn.backup()` runs on the
+    connection that is about to run the rungs, so no second connection to the store is opened (a
+    second one would contend with the first for the WAL write lock). Same file name rule, same
+    rotation and same return shape as `_write_binary_backup` called with `filename=`; never raises.
+    """
+    dest_path: Path | None = None
+    try:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = backup_dir / filename
+        dest_conn = sqlite3.connect(str(dest_path))
+        try:
+            src_conn.backup(dest_conn)
+        finally:
+            dest_conn.close()
+        return _finish_binary_backup(dest_path, backup_dir, glob_pattern, max_keep)
+    except Exception as e:
         if dest_path is not None:
             try:
                 dest_path.unlink(missing_ok=True)
