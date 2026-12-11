@@ -54,12 +54,16 @@ def _insert(c, table, **cols):
 
 
 def make_store(tmp_path, name: str = "home", agent_name: "str | None" = None,
-               nodes: int = 6, config: "dict | None" = None):
+               nodes: int = 6, config: "dict | None" = None, rows: "list | None" = None,
+               edges: "list | None" = None):
     """A real-schema store in a fresh home directory; returns (home Path, owner-style conn).
 
     The nodes are a few typed, confident rows with edges, one pending cascade marker, one edit and
     one diagnostic row, so every narrow table has something to carry. `agent_name` and `config`
-    go into the home's config.json."""
+    go into the home's config.json. With `rows` (a list of column dicts) the store holds exactly
+    those nodes (`claim` defaulted, `is_current` defaulted to 1) and `edges` (a list of
+    (source, target, relation) tuples, default none): the cells that pin a number build the
+    population they need and publish it."""
     home = Path(tmp_path) / name
     home.mkdir()
     orig = core.DATA_DIR
@@ -77,6 +81,17 @@ def make_store(tmp_path, name: str = "home", agent_name: "str | None" = None,
     c = sqlite3.connect(str(home / "knowledge.db"))
     c.row_factory = sqlite3.Row
     now = utcnow()
+    if rows is not None:
+        for r in rows:
+            r = dict(r)
+            r.setdefault("claim", f"claim {r.get('id')}")
+            r.setdefault("is_current", 1)
+            r.setdefault("created_at", _z(now))
+            _insert(c, "nodes", **r)
+        for src, dst, rel in edges or []:
+            _insert(c, "edges", source_id=src, target_id=dst, relation=rel, created_at=_z(now))
+        c.commit()
+        return home, c
     types = ["observation_factual", "derivation", "conjecture", "lesson", "axiom", "definition"]
     for i in range(nodes):
         t = types[i % len(types)]

@@ -1,535 +1,273 @@
 """Tests for viz.server.main() CLI-argument dispatch (engram-alpha#2555 PR A
-retarget -- was viz_server; main() lives in viz.server, but the
-AGENTS/DEFAULT_AGENT registry it populates and the discover_agents/
-_load_config/_merge_config_over_discovered/_pick_default helpers it calls
-all live in viz.agents -- main() reaches them via ``viz_agents.X`` attribute
-access (see viz/server.py's own docstring for why), so mocks in this file
-must patch the SAME module main() actually calls through: HTTPServer on
-viz.server, everything else on viz.agents.
+retarget; rewritten for engram#5100 slice 4).
 
-PR #1109 unit-tested discover_agents() and _merge_config_over_discovered()
-directly. This file covers the three-path agent-registry build wired inside
-main(), which was previously uncovered.
+main() lives in viz.server, but the AGENTS/DEFAULT_AGENT registry it populates and
+the discover_agents/_load_config/_merge_config_over_discovered/_pick_default
+helpers it calls live in viz.agents -- main() reaches them via ``viz_agents.X``
+attribute access, so mocks here patch the SAME module main() calls through:
+ThreadingHTTPServer on viz.server, everything else on viz.agents.
 
-Seven dispatch paths exercised:
+The startup modes are now three (the registry never holds a live store):
 
-1. --db <dir>      → single-agent, directory auto-appended with knowledge.db
-2. --db <file.db>  → single-agent, direct .db path used as-is
-3. --no-autodetect --config <path>  → explicit-config-only (_load_config called)
-4. --no-autodetect (alone)          → single-agent default (DEFAULT_DB)
-5. (default) + discovery returns agents → pure auto-detect (_pick_default used)
-6. (default) + --config             → auto-detect base + config merge
-7. (default) + discovery empty + no config → single-agent fallback (DEFAULT_DB)
+1. (no flag)                      -> own view only (mode ``own_only``)
+2. --snapshot-root DIR            -> discovery of the root's seats (``discover``)
+3. --snapshot-root DIR --config P -> discovery + the config's label/default/exclude
+4. --no-autodetect --config P     -> only the seats the config names (``config``)
 
-Plus:
+Refused at startup, naming the flag and ``--snapshot-root``:
 
-8. --config + --db together         → parser.error (mutual-exclusion guard)
+5. --db <anything>                -> parser.error (a directory, a .db file, a snapshot file)
+6. a config entry with a 'db' key -> parser.error
 
-All tests mock discover_agents, _load_config, _merge_config_over_discovered,
-and HTTPServer so nothing touches the filesystem beyond what the test controls
-and no port is ever bound.
+Plus the old mutual-exclusion guard is gone: --config and --db together is just the
+--db refusal.
 
-AGENTS and DEFAULT_AGENT module globals are saved and restored around each
-test so tests are fully isolated from each other and from the real environment.
+Everything that could bind a port or touch a home is mocked; AGENTS and DEFAULT_AGENT
+are saved and restored around each test.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import MagicMock, patch
 
-# Insert the src/engram path so `import viz` resolves cleanly.
 sys.path.append(str(Path(__file__).resolve().parent.parent / "src" / "engram"))  # #2565: append, not insert(0)
 
 from viz import agents as viz_agents
 from viz import server as viz_server
 from viz.server import main
-from viz.agents import DEFAULT_DB
 
 
-# ---------------------------------------------------------------------------
-# Base class: save/restore module globals + minimal argv scaffolding
-# ---------------------------------------------------------------------------
+def _entry(name, own=False):
+    return {"name": name, "label": name, "snapshot": f"/fake/{name}/latest.db",
+            "unavailable": None, "own": own}
+
 
 class _MainDispatchBase(unittest.TestCase):
-    """Common setUp/tearDown for all main() dispatch tests.
+    """Saves and restores the viz.agents globals main() sets."""
 
-    Saves AGENTS and DEFAULT_AGENT before each test and restores them after,
-    so tests are isolated even when main() sets them as module globals.
-    """
+    _GLOBALS = ("AGENTS", "DEFAULT_AGENT", "SNAPSHOT_ROOT", "_AGENT_STARTUP_MODE",
+                "_AGENT_STARTUP_CONFIG", "_AGENT_CACHE_TS")
 
     def setUp(self):
-        self._saved_agents = dict(viz_agents.AGENTS)
-        self._saved_default_agent = viz_agents.DEFAULT_AGENT
+        self._saved = {k: getattr(viz_agents, k) for k in self._GLOBALS}
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="engram_main_dispatch_"))
+        os.chmod(str(self.tmpdir), 0o755)
+        self.root = self.tmpdir / "snaproot"
+        self.root.mkdir()
+        os.chmod(str(self.root), 0o755)
+        # An empty ENGRAM_HOME config: no own agent name, so only discovery shapes the registry.
+        self.home = self.tmpdir / "home"
+        self.home.mkdir()
 
     def tearDown(self):
-        viz_agents.AGENTS = self._saved_agents
-        viz_agents.DEFAULT_AGENT = self._saved_default_agent
+        for k, v in self._saved.items():
+            setattr(viz_agents, k, v)
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    # ------------------------------------------------------------------
-    # Convenience: run main() with controlled argv + a mocked HTTPServer.
-    # Returns the mock server instance so callers can assert on it if needed.
-    # ------------------------------------------------------------------
-
-    def _run_main(self, argv_tail: list, extra_patches: dict | None = None):
-        """Run main() with sys.argv = ['viz_server'] + argv_tail.
-
-        Always patches HTTPServer so no port is bound and serve_forever does
-        not block. ``extra_patches`` are additional context-managed mocks --
-        applied to the viz.agents module namespace, since that's where
-        main() actually resolves discover_agents/_load_config/
-        _merge_config_over_discovered/_own_agent_name/_pick_default (via
-        ``viz_agents.X`` attribute access, not a bare name in viz.server's
-        own namespace -- see this file's module docstring). HTTPServer is
-        the one exception: it's imported directly into viz.server's own
-        namespace, so it's patched there, not on viz_agents.
-
-        Returns the mock HTTPServer *instance* (the one returned by the
-        patched constructor).
-        """
-        mock_server_instance = MagicMock()
-        mock_server_instance.serve_forever.side_effect = KeyboardInterrupt()
-
-        server_patches = {
-            "ThreadingHTTPServer": MagicMock(return_value=mock_server_instance),
-        }
-        agents_patches = dict(extra_patches) if extra_patches else {}
-
-        with patch.object(sys, "argv", ["viz_server"] + argv_tail):
-            with unittest.mock.patch.multiple(viz_server, **server_patches):
-                if agents_patches:
-                    with unittest.mock.patch.multiple(viz_agents, **agents_patches):
+    def _run_main(self, argv_tail, extra_patches=None):
+        """Run main() with a mocked server so no port is bound; returns the server instance."""
+        server = MagicMock()
+        server.serve_forever.side_effect = KeyboardInterrupt()
+        with patch.object(sys, "argv", ["viz_server"] + list(argv_tail)):
+            with patch.object(viz_server, "ThreadingHTTPServer", MagicMock(return_value=server)):
+                with unittest.mock.patch.dict(os.environ, {"ENGRAM_HOME": str(self.home)}):
+                    with contextlib.ExitStack() as stack:
+                        for attr, val in (extra_patches or {}).items():
+                            stack.enter_context(patch.object(viz_agents, attr, val))
                         try:
                             main()
                         except KeyboardInterrupt:
-                            pass  # serve_forever raises KeyboardInterrupt → normal exit path
-                else:
-                    try:
-                        main()
-                    except KeyboardInterrupt:
-                        pass  # serve_forever raises KeyboardInterrupt → normal exit path
+                            pass
+        return server
 
-        return mock_server_instance
+    def _seat(self, name):
+        (self.root / name).mkdir()
 
 
 # ---------------------------------------------------------------------------
-# 1 & 2. --db PATH: single-agent (directory + direct .db file)
+# 1. No flag: own view only
 # ---------------------------------------------------------------------------
 
-class TestMainDbFlag(unittest.TestCase):
-    """--db flag forces single-agent mode regardless of autodetect."""
+class TestMainOwnOnly(_MainDispatchBase):
 
-    def setUp(self):
-        self._saved_agents = dict(viz_agents.AGENTS)
-        self._saved_default_agent = viz_agents.DEFAULT_AGENT
-        self._tmpdir = Path(tempfile.mkdtemp(prefix="engram_main_db_"))
+    def test_no_flag_registers_only_the_own_seat(self):
+        self._run_main([])
+        self.assertEqual(viz_agents._AGENT_STARTUP_MODE, "own_only")
+        self.assertEqual([n for n, e in viz_agents.AGENTS.items() if not e["own"]], [])
+        self.assertTrue(all(e["own"] for e in viz_agents.AGENTS.values()))
 
-    def tearDown(self):
-        viz_agents.AGENTS = self._saved_agents
-        viz_agents.DEFAULT_AGENT = self._saved_default_agent
-        import shutil
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
+    def test_no_flag_scans_nothing(self):
+        spy = MagicMock(return_value={})
+        self._run_main([], {"discover_agents": spy})
+        # `discover_agents(None)` is the only call, and with no root it returns {} without a scan.
+        for c in spy.call_args_list:
+            self.assertFalse(c.args and c.args[0], f"scanned a root with no --snapshot-root: {c}")
 
-    def _run_main_with_db(self, argv_tail):
-        mock_server_instance = MagicMock()
-        mock_server_instance.serve_forever.side_effect = KeyboardInterrupt()
-
-        with patch.object(sys, "argv", ["viz_server"] + argv_tail):
-            with patch("viz.server.ThreadingHTTPServer", return_value=mock_server_instance):
-                try:
-                    main()
-                except KeyboardInterrupt:
-                    pass
-
-    def test_db_directory_appends_knowledge_db(self):
-        """--db <dir> must resolve to <dir>/knowledge.db in AGENTS."""
-        db_dir = self._tmpdir / "myagent"
-        db_dir.mkdir()
-
-        self._run_main_with_db(["--db", str(db_dir)])
-
-        self.assertIn("default", viz_agents.AGENTS)
-        self.assertEqual(viz_agents.DEFAULT_AGENT, "default")
-        expected_db = str(db_dir / "knowledge.db")
-        self.assertEqual(viz_agents.AGENTS["default"]["db"], expected_db)
-
-    def test_db_direct_file_used_as_is(self):
-        """--db <file.db> (non-directory path) must be used directly."""
-        db_file = self._tmpdir / "custom.db"
-        # Write it so the path resolves cleanly; isdir() returns False for files.
-        db_file.write_bytes(b"")
-
-        self._run_main_with_db(["--db", str(db_file)])
-
-        self.assertIn("default", viz_agents.AGENTS)
-        self.assertEqual(viz_agents.DEFAULT_AGENT, "default")
-        self.assertEqual(viz_agents.AGENTS["default"]["db"], str(db_file))
-
-    def test_db_single_agent_has_correct_shape(self):
-        """AGENTS['default'] must have name, label, and db keys."""
-        db_dir = self._tmpdir / "shaped"
-        db_dir.mkdir()
-
-        self._run_main_with_db(["--db", str(db_dir)])
-
-        entry = viz_agents.AGENTS["default"]
-        self.assertEqual(entry["name"], "default")
-        self.assertEqual(entry["label"], "Default")
-        self.assertIn("db", entry)
-
-    def test_db_only_one_agent_registered(self):
-        """--db must register exactly one agent ('default')."""
-        db_dir = self._tmpdir / "only"
-        db_dir.mkdir()
-
-        self._run_main_with_db(["--db", str(db_dir)])
-
-        self.assertEqual(len(viz_agents.AGENTS), 1)
+    def test_no_autodetect_alone_is_own_only_too(self):
+        self._run_main(["--no-autodetect"])
+        self.assertEqual(viz_agents._AGENT_STARTUP_MODE, "own_only")
 
 
 # ---------------------------------------------------------------------------
-# 3. --no-autodetect --config PATH → _load_config called
+# 2. --snapshot-root: discovery
+# ---------------------------------------------------------------------------
+
+class TestMainDiscover(_MainDispatchBase):
+
+    def test_seats_of_the_root_are_registered(self):
+        self._seat("alpha")
+        self._seat("beta")
+        self._run_main(["--snapshot-root", str(self.root)])
+        self.assertEqual(viz_agents._AGENT_STARTUP_MODE, "discover")
+        self.assertEqual(viz_agents.SNAPSHOT_ROOT, str(self.root))
+        self.assertEqual({"alpha", "beta"} <= set(viz_agents.AGENTS), True)
+
+    def test_default_is_sorted_first_when_own_absent(self):
+        self._seat("beta")
+        self._seat("alpha")
+        self._run_main(["--snapshot-root", str(self.root)],
+                       {"_own_agent_name": MagicMock(return_value="")})
+        self.assertEqual(viz_agents.DEFAULT_AGENT, "alpha")
+
+    def test_default_is_own_when_present(self):
+        self._seat("alpha")
+        self._seat("zed")
+        (self.home / "config.json").write_text(json.dumps({"agent_name": "zed"}))
+        self._run_main(["--snapshot-root", str(self.root)])
+        self.assertEqual(viz_agents.DEFAULT_AGENT, "zed")
+        self.assertTrue(viz_agents.AGENTS["zed"]["own"])
+
+    def test_discover_called_with_the_root_and_merge_not_called_without_config(self):
+        self._seat("alpha")
+        spy_merge = MagicMock()
+        spy_discover = MagicMock(return_value={"alpha": _entry("alpha")})
+        self._run_main(["--snapshot-root", str(self.root)],
+                       {"discover_agents": spy_discover, "_merge_config_over_discovered": spy_merge})
+        spy_discover.assert_called_with(str(self.root))
+        spy_merge.assert_not_called()
+
+    def test_bad_root_is_refused_at_startup_naming_the_flag(self):
+        with self.assertRaises(SystemExit) as cm:
+            self._run_main(["--snapshot-root", str(self.tmpdir / "missing")])
+        self.assertEqual(cm.exception.code, 2)
+
+
+# ---------------------------------------------------------------------------
+# 3. --snapshot-root + --config: merge
+# ---------------------------------------------------------------------------
+
+class TestMainDiscoverWithConfig(_MainDispatchBase):
+
+    def _cfg(self, body):
+        path = self.tmpdir / "agents.json"
+        path.write_text(json.dumps(body))
+        return str(path)
+
+    def test_merge_called_with_discovered_and_config_path(self):
+        self._seat("alpha")
+        cfg = self._cfg({"agents": []})
+        found = {"alpha": _entry("alpha")}
+        spy = MagicMock(return_value=(found, "alpha"))
+        self._run_main(["--snapshot-root", str(self.root), "--config", cfg],
+                       {"discover_agents": MagicMock(return_value=found),
+                        "_merge_config_over_discovered": spy})
+        spy.assert_called_once()
+        self.assertEqual(spy.call_args.args[1], cfg)
+
+    def test_label_and_exclude_from_the_config_apply(self):
+        self._seat("alpha")
+        self._seat("beta")
+        cfg = self._cfg({"agents": [{"name": "alpha", "label": "Alpha!"}], "exclude": ["beta"]})
+        self._run_main(["--snapshot-root", str(self.root), "--config", cfg])
+        self.assertEqual(viz_agents.AGENTS["alpha"]["label"], "Alpha!")
+        self.assertNotIn("beta", viz_agents.AGENTS)
+
+    def test_load_config_not_called_in_discover_mode(self):
+        self._seat("alpha")
+        cfg = self._cfg({"agents": []})
+        spy = MagicMock(return_value=({}, ""))
+        self._run_main(["--snapshot-root", str(self.root), "--config", cfg], {"_load_config": spy})
+        spy.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 4. --no-autodetect --config: only the seats the config names
 # ---------------------------------------------------------------------------
 
 class TestMainNoAutodetectWithConfig(_MainDispatchBase):
-    """--no-autodetect --config: _load_config is the sole source of truth."""
 
-    def test_load_config_called_with_config_path(self):
-        """_load_config must be called with the provided --config path."""
-        fake_agents = {
-            "alice": {"name": "alice", "label": "Alice", "db": "/fake/alice.db"},
-        }
-        fake_default = "alice"
-        load_config_mock = MagicMock(return_value=(fake_agents, fake_default))
-
-        self._run_main(
-            ["--no-autodetect", "--config", "/tmp/agents.json"],
-            extra_patches={"_load_config": load_config_mock},
-        )
-
-        load_config_mock.assert_called_once_with("/tmp/agents.json")
-
-    def test_agents_and_default_from_load_config(self):
-        """AGENTS and DEFAULT_AGENT must reflect _load_config's return values."""
-        fake_agents = {
-            "alice": {"name": "alice", "label": "Alice", "db": "/fake/alice.db"},
-            "bob": {"name": "bob", "label": "Bob", "db": "/fake/bob.db"},
-        }
-        fake_default = "bob"
-        load_config_mock = MagicMock(return_value=(fake_agents, fake_default))
-
-        self._run_main(
-            ["--no-autodetect", "--config", "/tmp/agents.json"],
-            extra_patches={"_load_config": load_config_mock},
-        )
-
-        self.assertEqual(viz_agents.AGENTS, fake_agents)
-        self.assertEqual(viz_agents.DEFAULT_AGENT, fake_default)
-
-    def test_discover_agents_not_called(self):
-        """When --no-autodetect is set, discover_agents must not be called."""
-        fake_agents = {"alice": {"name": "alice", "label": "Alice", "db": "/fake/a.db"}}
-        discover_mock = MagicMock(return_value={})
-        load_config_mock = MagicMock(return_value=(fake_agents, "alice"))
-
-        self._run_main(
-            ["--no-autodetect", "--config", "/tmp/agents.json"],
-            extra_patches={
-                "discover_agents": discover_mock,
-                "_load_config": load_config_mock,
-            },
-        )
-
-        discover_mock.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# 4. --no-autodetect (alone) → single-agent default (DEFAULT_DB)
-# ---------------------------------------------------------------------------
-
-class TestMainNoAutodetectAlone(_MainDispatchBase):
-    """--no-autodetect without --config falls back to single-agent DEFAULT_DB."""
-
-    def test_default_db_used(self):
-        """AGENTS['default']['db'] must equal DEFAULT_DB."""
-        self._run_main(["--no-autodetect"])
-
-        self.assertIn("default", viz_agents.AGENTS)
-        self.assertEqual(viz_agents.AGENTS["default"]["db"], DEFAULT_DB)
-
-    def test_default_agent_is_default(self):
-        """DEFAULT_AGENT must be 'default'."""
-        self._run_main(["--no-autodetect"])
-
-        self.assertEqual(viz_agents.DEFAULT_AGENT, "default")
-
-    def test_only_one_agent_registered(self):
-        """Exactly one agent ('default') must be registered."""
-        self._run_main(["--no-autodetect"])
-
-        self.assertEqual(len(viz_agents.AGENTS), 1)
-
-    def test_discover_agents_not_called(self):
-        """discover_agents must not be called when --no-autodetect is set."""
-        discover_mock = MagicMock(return_value={})
-
-        self._run_main(
-            ["--no-autodetect"],
-            extra_patches={"discover_agents": discover_mock},
-        )
-
-        discover_mock.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# 5. Default (no flags) + discovery returns agents → pure auto-detect
-# ---------------------------------------------------------------------------
-
-class TestMainPureAutodetect(_MainDispatchBase):
-    """Default mode: discover_agents returns agents → AGENTS set from discovery."""
-
-    def _fake_agents(self, *names):
-        return {n: {"name": n, "label": n, "db": f"/fake/{n}.db"} for n in names}
-
-    def test_agents_set_from_discovery(self):
-        """AGENTS must be the dict returned by discover_agents."""
-        fake_discovered = self._fake_agents("ariadne", "borges")
-        discover_mock = MagicMock(return_value=fake_discovered)
-
-        with patch.object(viz_agents, "_own_agent_name", return_value=""):
-            self._run_main(
-                [],
-                extra_patches={"discover_agents": discover_mock},
-            )
-
-        self.assertEqual(viz_agents.AGENTS, fake_discovered)
-
-    def test_default_agent_is_sorted_first_when_own_absent(self):
-        """When _own_agent_name returns '', DEFAULT_AGENT is sorted-first agent."""
-        fake_discovered = self._fake_agents("zara", "alpha", "beta")
-        discover_mock = MagicMock(return_value=fake_discovered)
-
-        with patch.object(viz_agents, "_own_agent_name", return_value=""):
-            self._run_main(
-                [],
-                extra_patches={"discover_agents": discover_mock},
-            )
-
+    def test_only_named_seats_of_the_root_are_registered(self):
+        self._seat("alpha")
+        self._seat("beta")
+        cfg = self.tmpdir / "agents.json"
+        cfg.write_text(json.dumps({"agents": [{"name": "alpha", "label": "A"}], "default": "alpha"}))
+        self._run_main(["--snapshot-root", str(self.root), "--no-autodetect", "--config", str(cfg)])
+        self.assertEqual(viz_agents._AGENT_STARTUP_MODE, "config")
+        self.assertIn("alpha", viz_agents.AGENTS)
+        self.assertNotIn("beta", viz_agents.AGENTS)
         self.assertEqual(viz_agents.DEFAULT_AGENT, "alpha")
 
-    def test_default_agent_is_own_when_present(self):
-        """When _own_agent_name returns a name in discovered, it wins as default."""
-        fake_discovered = self._fake_agents("ariadne", "borges", "kepler")
-        discover_mock = MagicMock(return_value=fake_discovered)
-
-        with patch.object(viz_agents, "_own_agent_name", return_value="kepler"):
-            self._run_main(
-                [],
-                extra_patches={"discover_agents": discover_mock},
-            )
-
-        self.assertEqual(viz_agents.DEFAULT_AGENT, "kepler")
-
-    def test_merge_not_called_when_no_config(self):
-        """_merge_config_over_discovered must not be called when no --config given."""
-        fake_discovered = self._fake_agents("ariadne")
-        discover_mock = MagicMock(return_value=fake_discovered)
-        merge_mock = MagicMock()
-
-        with patch.object(viz_agents, "_own_agent_name", return_value=""):
-            self._run_main(
-                [],
-                extra_patches={
-                    "discover_agents": discover_mock,
-                    "_merge_config_over_discovered": merge_mock,
-                },
-            )
-
-        merge_mock.assert_not_called()
+    def test_discover_agents_still_lists_only_to_find_the_named_seats(self):
+        self._seat("alpha")
+        cfg = self.tmpdir / "agents.json"
+        cfg.write_text(json.dumps({"agents": [{"name": "alpha"}]}))
+        spy = MagicMock(return_value={"alpha": _entry("alpha")})
+        self._run_main(["--snapshot-root", str(self.root), "--no-autodetect", "--config", str(cfg)],
+                       {"discover_agents": spy})
+        spy.assert_called()
 
 
 # ---------------------------------------------------------------------------
-# 6. Default + --config → auto-detect base + config merge
+# 5. --db and a config 'db' entry: refused at startup
 # ---------------------------------------------------------------------------
 
-class TestMainAutodetectWithConfig(_MainDispatchBase):
-    """Default mode + --config: discover_agents is base, merge layered on top."""
+class TestMainDbRefused(_MainDispatchBase):
 
-    def _fake_agents(self, *names):
-        return {n: {"name": n, "label": n, "db": f"/fake/{n}.db"} for n in names}
-
-    def test_discover_agents_called(self):
-        """discover_agents must be called even when --config is given (it is the base)."""
-        fake_discovered = self._fake_agents("ariadne")
-        discover_mock = MagicMock(return_value=fake_discovered)
-        merged_agents = self._fake_agents("ariadne", "extra-agent")
-        merge_mock = MagicMock(return_value=(merged_agents, "ariadne"))
-
-        self._run_main(
-            ["--config", "/tmp/agents.json"],
-            extra_patches={
-                "discover_agents": discover_mock,
-                "_merge_config_over_discovered": merge_mock,
-            },
-        )
-
-        discover_mock.assert_called_once()
-
-    def test_merge_called_with_discovered_and_config_path(self):
-        """_merge_config_over_discovered must be called with (discovered, config_path)."""
-        fake_discovered = self._fake_agents("ariadne")
-        discover_mock = MagicMock(return_value=fake_discovered)
-        merged_agents = self._fake_agents("ariadne")
-        merge_mock = MagicMock(return_value=(merged_agents, "ariadne"))
-
-        self._run_main(
-            ["--config", "/tmp/agents.json"],
-            extra_patches={
-                "discover_agents": discover_mock,
-                "_merge_config_over_discovered": merge_mock,
-            },
-        )
-
-        merge_mock.assert_called_once_with(fake_discovered, "/tmp/agents.json")
-
-    def test_agents_and_default_from_merge(self):
-        """AGENTS and DEFAULT_AGENT must reflect the merge return values."""
-        fake_discovered = self._fake_agents("ariadne")
-        discover_mock = MagicMock(return_value=fake_discovered)
-        merged_agents = self._fake_agents("ariadne", "extra-agent")
-        fake_default = "extra-agent"
-        merge_mock = MagicMock(return_value=(merged_agents, fake_default))
-
-        self._run_main(
-            ["--config", "/tmp/agents.json"],
-            extra_patches={
-                "discover_agents": discover_mock,
-                "_merge_config_over_discovered": merge_mock,
-            },
-        )
-
-        self.assertEqual(viz_agents.AGENTS, merged_agents)
-        self.assertEqual(viz_agents.DEFAULT_AGENT, fake_default)
-
-    def test_load_config_not_called_in_default_mode(self):
-        """_load_config must NOT be called in default (non-no-autodetect) mode."""
-        fake_discovered = self._fake_agents("ariadne")
-        discover_mock = MagicMock(return_value=fake_discovered)
-        merged_agents = self._fake_agents("ariadne")
-        merge_mock = MagicMock(return_value=(merged_agents, "ariadne"))
-        load_config_mock = MagicMock()
-
-        self._run_main(
-            ["--config", "/tmp/agents.json"],
-            extra_patches={
-                "discover_agents": discover_mock,
-                "_merge_config_over_discovered": merge_mock,
-                "_load_config": load_config_mock,
-            },
-        )
-
-        load_config_mock.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# 7. Default + discovery empty + no config → single-agent fallback
-# ---------------------------------------------------------------------------
-
-class TestMainAutodetectFallback(_MainDispatchBase):
-    """Default mode + empty discovery + no --config → DEFAULT_DB single-agent."""
-
-    def test_fallback_to_default_db(self):
-        """AGENTS['default']['db'] must equal DEFAULT_DB when discovery returns nothing."""
-        discover_mock = MagicMock(return_value={})
-
-        self._run_main(
-            [],
-            extra_patches={"discover_agents": discover_mock},
-        )
-
-        self.assertIn("default", viz_agents.AGENTS)
-        self.assertEqual(viz_agents.AGENTS["default"]["db"], DEFAULT_DB)
-
-    def test_default_agent_is_default(self):
-        """DEFAULT_AGENT must be 'default' in the fallback path."""
-        discover_mock = MagicMock(return_value={})
-
-        self._run_main(
-            [],
-            extra_patches={"discover_agents": discover_mock},
-        )
-
-        self.assertEqual(viz_agents.DEFAULT_AGENT, "default")
-
-    def test_only_one_agent_registered(self):
-        """Exactly one agent ('default') must be registered in the fallback path."""
-        discover_mock = MagicMock(return_value={})
-
-        self._run_main(
-            [],
-            extra_patches={"discover_agents": discover_mock},
-        )
-
-        self.assertEqual(len(viz_agents.AGENTS), 1)
-
-    def test_agent_entry_shape(self):
-        """AGENTS['default'] must have the correct name, label, and db keys."""
-        discover_mock = MagicMock(return_value={})
-
-        self._run_main(
-            [],
-            extra_patches={"discover_agents": discover_mock},
-        )
-
-        entry = viz_agents.AGENTS["default"]
-        self.assertEqual(entry["name"], "default")
-        self.assertEqual(entry["label"], "Default")
-        self.assertEqual(entry["db"], DEFAULT_DB)
-
-
-# ---------------------------------------------------------------------------
-# 8. --config + --db together → parser.error (mutual-exclusion guard)
-# ---------------------------------------------------------------------------
-
-class TestMainMutualExclusionGuard(unittest.TestCase):
-    """--config and --db together must call parser.error (they are mutually exclusive)."""
-
-    def setUp(self):
-        self._saved_agents = dict(viz_agents.AGENTS)
-        self._saved_default_agent = viz_agents.DEFAULT_AGENT
-
-    def tearDown(self):
-        viz_agents.AGENTS = self._saved_agents
-        viz_agents.DEFAULT_AGENT = self._saved_default_agent
-
-    def test_parser_error_raised_when_both_config_and_db_given(self):
-        """Providing both --config and --db must trigger parser.error."""
-        # argparse.ArgumentParser.error raises SystemExit (exit code 2) after
-        # printing to stderr. We intercept it via SystemExit so the test does
-        # not abort and so we can assert the exit happened.
-        with patch.object(sys, "argv",
-                          ["viz_server", "--config", "/tmp/a.json", "--db", "/tmp/b.db"]):
-            with self.assertRaises(SystemExit) as cm:
-                main()
-        # argparse.error() exits with code 2 by convention.
+    def _refused(self, argv_tail):
+        with self.assertRaises(SystemExit) as cm:
+            self._run_main(argv_tail)
         self.assertEqual(cm.exception.code, 2)
 
-    def test_agents_not_set_when_mutual_exclusion_fires(self):
-        """AGENTS must remain at its pre-call value when parser.error fires."""
-        original_agents = dict(viz_agents.AGENTS)
-        with patch.object(sys, "argv",
-                          ["viz_server", "--config", "/tmp/a.json", "--db", "/tmp/b.db"]):
-            try:
-                main()
-            except SystemExit:
-                pass
+    def test_db_directory_is_refused(self):
+        self._refused(["--db", str(self.tmpdir)])
 
-        self.assertEqual(viz_agents.AGENTS, original_agents)
+    def test_db_file_is_refused(self):
+        db = self.tmpdir / "knowledge.db"
+        db.write_bytes(b"")
+        self._refused(["--db", str(db)])
+
+    def test_db_naming_a_snapshot_file_is_refused_too(self):
+        snap = self.tmpdir / "latest.db"
+        snap.write_bytes(b"")
+        self._refused(["--db", str(snap)])
+
+    def test_db_and_config_together_is_the_db_refusal(self):
+        cfg = self.tmpdir / "agents.json"
+        cfg.write_text("{}")
+        self._refused(["--db", str(self.tmpdir), "--config", str(cfg)])
+
+    def test_db_refusal_names_the_flag_and_snapshot_root(self):
+        self.assertIn("--db", viz_agents.DB_REFUSAL)
+        self.assertIn("--snapshot-root", viz_agents.DB_REFUSAL)
+
+    def test_registry_untouched_when_db_is_refused(self):
+        before = dict(viz_agents.AGENTS)
+        self._refused(["--db", str(self.tmpdir)])
+        self.assertEqual(viz_agents.AGENTS, before)
+
+    def test_config_with_a_db_entry_is_refused(self):
+        self._seat("alpha")
+        cfg = self.tmpdir / "agents.json"
+        cfg.write_text(json.dumps({"agents": [{"name": "alpha", "db": "/x/knowledge.db"}]}))
+        self._refused(["--snapshot-root", str(self.root), "--config", str(cfg)])
 
 
 if __name__ == "__main__":
