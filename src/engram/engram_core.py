@@ -863,10 +863,15 @@ SETUP_LOCK_SUFFIX = ".setup.lockdir"
 SETUP_LOCK_HOLDER_NAME = "holder"
 SETUP_LOCK_HOOK_WAIT_S = 2
 SETUP_LOCK_SERVER_WAIT_S = 600
+# S-2 (#2652): the engramd owner's own wait for the setup lock. Not the hook's 2 s (the owner is no
+# harness-budgeted hook) and not the server's 600 s (the owner refuses to start and the supervisor retries
+# with back-off, so a stuck holder costs one minute per attempt, not ten). Read at call time (module attribute).
+SETUP_LOCK_OWNER_WAIT_S = 60
 SETUP_LOCK_LOG_INTERVAL_S = 15
 _SETUP_LOCK_POLL_S = 0.05
 SETUP_WAIT_HOOK = "hook"
 SETUP_WAIT_SERVER = "server"
+SETUP_WAIT_OWNER = "owner"
 
 # ── #3882 (U19 of #2652): the store-MAINTENANCE lock ────────────────────────
 # The same primitive under a second name: `<db>.maint.lockdir`. The engramd owner holds it for its whole
@@ -1178,9 +1183,12 @@ def _acquire_db_setup_lock(setup_wait: str) -> int:
         wait_s, is_hook = SETUP_LOCK_HOOK_WAIT_S, True
     elif setup_wait == SETUP_WAIT_SERVER:
         wait_s, is_hook = SETUP_LOCK_SERVER_WAIT_S, False
+    elif setup_wait == SETUP_WAIT_OWNER:
+        wait_s, is_hook = SETUP_LOCK_OWNER_WAIT_S, False
     else:
         raise ValueError(
-            f"setup_wait must be {SETUP_WAIT_HOOK!r} or {SETUP_WAIT_SERVER!r}, got {setup_wait!r}"
+            f"setup_wait must be {SETUP_WAIT_HOOK!r}, {SETUP_WAIT_SERVER!r} or {SETUP_WAIT_OWNER!r}, "
+            f"got {setup_wait!r}"
         )
     lock_path = str(DB_PATH) + SETUP_LOCK_SUFFIX
 
@@ -10841,11 +10849,15 @@ def _write_binary_backup_from_conn(
     try:
         backup_dir.mkdir(parents=True, exist_ok=True)
         dest_path = backup_dir / filename
+        # A copy of the whole store is the owner's alone: create it 0600 BEFORE any data is written
+        # (sqlite would create it with the umask's 0644), and chmod again in case the name pre-existed.
+        os.close(os.open(str(dest_path), os.O_WRONLY | os.O_CREAT, 0o600))
         dest_conn = sqlite3.connect(str(dest_path))
         try:
             src_conn.backup(dest_conn)
         finally:
             dest_conn.close()
+        os.chmod(str(dest_path), 0o600)
         return _finish_binary_backup(dest_path, backup_dir, glob_pattern, max_keep)
     except Exception as e:
         if dest_path is not None:

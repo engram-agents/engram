@@ -898,6 +898,28 @@ class OwnerStorePathNotRegular(RuntimeError):
     restart, because retrying cannot fix a planted path."""
 
 
+# S-2 (#2652): the refusal text is a LOG line and an exit reason, so it is bounded and carries no path and
+# no store content beyond a short sanitized excerpt of the error that caused it.
+_SETUP_FAILED_TAIL = "Nothing was bound; the supervisor retries with back-off."
+SETUP_REASON_EXCERPT_CHARS = 200
+_PATH_TOKEN = re.compile(r"(<home>)?(?:[A-Za-z]:)?(?:[/\\][^\s'\"<>:;,)]+)+")
+
+
+def _capped_reason(text: str, home) -> str:
+    """`text` made safe to put in a refusal: the home directory spelled `<home>`, any other path-shaped token
+    spelled `<path>`, only printable characters, at most SETUP_REASON_EXCERPT_CHARS long (a cut ends in `...`)."""
+    text = str(text)
+    for spelling in {str(home), os.path.realpath(str(home))}:
+        if spelling:
+            text = text.replace(spelling, "<home>")
+    text = _PATH_TOKEN.sub(lambda m: m.group(1) or "<path>", text)
+    text = "".join(ch if ch.isprintable() else " " for ch in text)
+    text = " ".join(text.split())
+    if len(text) > SETUP_REASON_EXCERPT_CHARS:
+        text = text[:SETUP_REASON_EXCERPT_CHARS - 3] + "..."
+    return text
+
+
 def _file_kind(mode: int) -> str:
     for name, test in (("fifo", stat.S_ISFIFO), ("directory", stat.S_ISDIR),
                        ("socket", stat.S_ISSOCK), ("character device", stat.S_ISCHR),
@@ -930,7 +952,69 @@ def _refuse_non_regular_store(store_path) -> None:
         return
 
 
-def _connect_store_ro(store_path) -> "sqlite3.Connection":
+SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
+
+
+def _require_engram_store_for_setup(store_path) -> None:
+    """The PRE-gate of a start with `engramd.setup_via_owner` ON (S-2, #2652): refuse
+    (OwnerStoreBehindSchema, exit 5) anything that is not an existing ENGRAM store, and pass a store that is
+    merely BEHIND, because the owner is about to migrate it (the version comparison runs after setup).
+
+    Keeps what `_require_store_schema_current` refuses, except the comparison: (a) a missing file; (b) a file
+    whose first 16 bytes are not the SQLite header (a plain file read, never sqlite3); (c) a SQLite file with no
+    `nodes` table (an ENGRAM store always has one; `user_version` is NOT used, foreign apps set it too, and a
+    foreign database must never get an ENGRAM schema written into it). A non-regular path is refused first
+    (OwnerStorePathNotRegular), because reading a FIFO would block. Creates and writes nothing.
+
+    The marker probe opens the file `mode=ro&immutable=1`: a plain `mode=ro` open of a database with a WAL may
+    attempt WAL recovery and leave a trace (a -wal/-shm sidecar) beside a FOREIGN file. `immutable=1` is safe HERE
+    only because the owner holds the store-maintenance lock and does not yet serve the store. Its limit, stated:
+    it reads the main file alone, so a store whose first-ever tables are still only in an uncheckpointed WAL
+    reads as "not an ENGRAM store" (exit 5, retried by the supervisor once a checkpoint has landed)."""
+    _refuse_non_regular_store(store_path)
+    try:
+        present = Path(store_path).exists()
+    except OSError as exc:
+        raise OwnerStoreBehindSchema(
+            f"cannot stat the store at {store_path} ({type(exc).__name__}: {exc})"
+        ) from exc
+    if not present:
+        raise OwnerStoreBehindSchema(
+            f"no knowledge.db at {store_path}: the store has not been created yet; run the first-session "
+            f"bootstrap and the supervisor will retry"
+        )
+    try:
+        with open(store_path, "rb") as fh:
+            header = fh.read(len(SQLITE_HEADER_MAGIC))
+    except OSError as exc:
+        raise OwnerStoreBehindSchema(
+            f"cannot open the store at {store_path} to identify it ({type(exc).__name__}: {exc})"
+        ) from exc
+    if header != SQLITE_HEADER_MAGIC:
+        raise OwnerStoreBehindSchema(
+            f"the store at {store_path} is not a valid, intact SQLite database (its header is not an SQLite header)"
+        )
+    conn = None
+    try:
+        conn = _connect_store_ro(store_path, immutable=True)
+        has_nodes = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nodes'"
+        ).fetchone() is not None
+    except sqlite3.Error as exc:
+        raise OwnerStoreBehindSchema(
+            f"the store at {store_path} is not a valid, intact SQLite database ({type(exc).__name__}: {exc})"
+        ) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+    if not has_nodes:
+        raise OwnerStoreBehindSchema(
+            f"the database at {store_path} is not an ENGRAM store (it has no `nodes` table); the owner "
+            f"leaves it untouched and writes no schema into it"
+        )
+
+
+def _connect_store_ro(store_path, *, immutable: bool = False) -> "sqlite3.Connection":
     """A `mode=ro` URI connection to the store: never creates the file, never
     writes. The one place the owner opens the store read-only (the start-time
     schema gate and the read-template classification both go through it).
@@ -941,17 +1025,13 @@ def _connect_store_ro(store_path) -> "sqlite3.Connection":
     open here was read-write, which fails at once on a FIFO). A missing path is left to
     the caller's own 'no knowledge.db' branch (sqlite then fails fast on it)."""
     _refuse_non_regular_store(store_path)
-    return sqlite3.connect(Path(store_path).absolute().as_uri() + "?mode=ro", uri=True)
+    suffix = "?mode=ro&immutable=1" if immutable else "?mode=ro"  # immutable: only the S-2 pre-gate, see there
+    return sqlite3.connect(Path(store_path).absolute().as_uri() + suffix, uri=True)
 
 
-def _require_store_schema_current(store_path, *, check_version: bool = True) -> None:
+def _require_store_schema_current(store_path) -> None:
     """Refuse (OwnerStoreBehindSchema) unless `store_path` exists and its
     `PRAGMA user_version` is >= `engram_core.LATEST_SCHEMA_VERSION` (#3753).
-
-    `check_version=False` (S-2, #2652: the PRE-gate of a start with `engramd.setup_via_owner` ON) keeps
-    every refusal above EXCEPT the version comparison: a missing store, a path that cannot be read as a
-    SQLite file, a locked store and a missing engram_core still refuse; a store that is merely behind
-    passes, because the owner is about to migrate it. The real comparison then runs after setup.
 
     Reads the version on a `mode=ro` URI connection, never a read-write one,
     so a missing file is not created as a side effect (a WAL-mode store may
@@ -1013,7 +1093,7 @@ def _require_store_schema_current(store_path, *, check_version: bool = True) -> 
     finally:
         if conn is not None:
             conn.close()
-    if check_version and found < required:
+    if found < required:
         raise OwnerStoreBehindSchema(
             f"the store at {store_path} is at schema version {found}, but this owner requires "
             f"{required}: it would classify its read templates against the old schema and drop "
@@ -3859,7 +3939,7 @@ class EngramdOwner:
         outcome: dict = {}
         try:
             with core._db_setup_lock:
-                setup_fd = core._acquire_db_setup_lock(core.SETUP_WAIT_SERVER)
+                setup_fd = core._acquire_db_setup_lock(core.SETUP_WAIT_OWNER)
                 try:
                     previous_factory = conn.row_factory
                     conn.row_factory = sqlite3.Row
@@ -3871,13 +3951,13 @@ class EngramdOwner:
                     core._release_db_setup_lock(setup_fd)
         except core.DbSetupLockError as exc:
             raise OwnerSetupFailed(
-                f"could not take the cross-process setup lock, so the store's one-time setup did not run: {exc}; "
-                f"nothing was bound, and the supervisor retries with back-off"
+                f"setup lock not obtained ({type(exc).__name__}), so the one-time setup did not run. "
+                f"{_SETUP_FAILED_TAIL}"
             ) from exc
         except Exception as exc:
             raise OwnerSetupFailed(
-                f"the store's one-time setup raised {type(exc).__name__}: {exc}; "
-                f"nothing was bound, and the supervisor retries with back-off"
+                f"the one-time setup raised {type(exc).__name__}: "
+                f"{_capped_reason(str(exc), self.engram_home)}. {_SETUP_FAILED_TAIL}"
             ) from exc
 
         required = core.LATEST_SCHEMA_VERSION
@@ -3887,16 +3967,16 @@ class EngramdOwner:
         backup = outcome.get("backup", "ok")
         rung = outcome.get("failed_rung")
         if backup != "ok":
-            cause = f"pre-migration backup failed: {backup} (no migration rung ran)"
+            cause = f"pre-migration backup failed: {_capped_reason(backup, self.engram_home)} (no rung ran)"
         elif rung is not None:
             what = core._RUNG_WHAT.get(rung, "no description")
-            cause = f"migration rung {rung} ({what}) raised: {outcome.get('error', '')}"
+            cause = (f"migration rung {rung} ({what}) raised: "
+                     f"{_capped_reason(outcome.get('error', ''), self.engram_home)}")
         else:
             cause = "no rung reported an error"
         raise OwnerSetupFailed(
-            f"the store at {self.store_path} is at schema version {found}, but this owner requires {required}, "
-            f"after the one-time setup the owner ran on it: {cause}. Nothing was bound; the supervisor retries "
-            f"with back-off, and the store keeps the version the last completed rung left"
+            f"setup left the store at schema version {found}, this owner needs {required}: {cause}. "
+            f"{_SETUP_FAILED_TAIL}"
         )
 
     def _start_inner(self, *, install_signal_handlers: bool = True) -> None:
@@ -3983,7 +4063,10 @@ class EngramdOwner:
         # It sits after every pure refusal above (platform, path length, TCC, setlimit,
         # dynamic flag), which touch nothing, and ahead of the live-owner check below:
         # a second launch against a behind store is told about the store, not the seat.
-        _require_store_schema_current(self.store_path, check_version=not setup_via_owner)
+        if setup_via_owner:
+            _require_engram_store_for_setup(self.store_path)
+        else:
+            _require_store_schema_current(self.store_path)
         # The store passed the gate, so it exists: if it did not when the lock was first tried (it was
         # created in between), take the lock now, before anything below opens it.
         self._take_maint_lock()
@@ -7716,6 +7799,13 @@ def _main(argv: list[str] | None = None) -> int:
     try:
         owner.start(install_signal_handlers=True)
     except refusals as exc:
+        if isinstance(exc, OwnerSetupFailed):
+            # S-2 (#2652): ONE line at ERROR level (the service handler adds the UTC time, so each supervisor
+            # retry is a separate, dated line: the attempt is visible without a counter file) carrying the exit
+            # code and the capped, path-free reason. The supervisor logs the exit status itself.
+            logging.getLogger("engramd_owner").error(
+                "engramd owner: exit %d (setup failed): %s", EXIT_SETUP_FAILED, exc)
+            return _refusal_exit_code(exc)
         _stderr_line(f"[engramd] {exc}")
         return _refusal_exit_code(exc)
     if not owner._stop_requested.is_set():  # #4282: start() already ran the pending stop; not listening
