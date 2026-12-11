@@ -803,7 +803,9 @@ def _existing_view(dest):
     read-only open that is closed before anything is published. None when there is no file (so
     nothing to compare), "" when there is one that is not a readable snapshot (a symlink, a
     non-regular file, a file with another link or another owner, not a database, no
-    `snapshot_meta`, or a file swapped while it was read): an unreadable file is a different view.
+    `snapshot_meta`, or a path that names a different inode at either identity check, before
+    SQLite's open or after the read): an unreadable file is a different view. What is checked is the
+    path's inode at those two moments; a swap to another inode and back between them passes both.
 
     The file is opened by descriptor (`O_NOFOLLOW`, `O_NONBLOCK`) and judged by `fstat` on that
     descriptor: a regular file, one link, the seat's own uid. `O_NONBLOCK` protects only that first

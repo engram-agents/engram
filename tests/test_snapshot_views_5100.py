@@ -1410,6 +1410,32 @@ def test_5155_the_stale_staged_sweep_of_each_view_removes_only_its_own_prefix(tm
     assert sorted(n for n in os.listdir(pub) if "publish-tmp" in n) == [names["own"]]
 
 
+def test_5155_each_views_staged_file_is_named_with_its_own_destinations_prefix(
+        tmp_path, monkeypatch):
+    """The sweep cell above pins which files each sweep removes; this one pins that each view STAGES
+    under its own destination's prefix (`.own.db.*` for the own view, `.latest.db.*` for the shared
+    one), observed while the writer runs. An own view staged under the shared prefix would be swept
+    by the neighbour's sweep and its crash leftover would never be swept by its own."""
+    home, db, c = _home(tmp_path)
+    plan, pub = _full_plan(tmp_path, home, own_view=True, view="narrow")
+    seen = []
+    real = nr._write_file
+
+    def spy(path, data, schema=None):
+        seen.append((os.path.dirname(path), os.path.basename(path)))
+        return real(path, data, schema) if schema is not None else real(path, data)
+
+    monkeypatch.setattr(nr, "_write_file", spy)
+    res = _by_view(_run(plan, c))
+    assert res["own"].ok and res["narrow"].ok, res
+    by_dir = {d: n for d, n in seen}
+    assert len(seen) == 2 and set(by_dir) == {str(_own_dir(home)), pub}, seen
+    assert by_dir[str(_own_dir(home))].startswith(".own.db.")
+    assert by_dir[pub].startswith(".latest.db.")
+    for _d, name in seen:
+        assert name.endswith(".publish-tmp"), name
+
+
 def test_5155_existing_view_of_a_symlink_to_a_real_snapshot_is_a_different_view(tmp_path):
     home, db, c = _home(tmp_path)
     pub = _mkdir(tmp_path)
