@@ -46,10 +46,28 @@ import engram_observation
 import engram_revision
 from viz.data import graph as viz_graph_data  # noqa: E402
 from viz.data import health as viz_health_data  # noqa: E402
+import viz_snapshot_fixtures as fx  # noqa: E402
 
 
 TEST_DIR = tempfile.mkdtemp(prefix="engram_test_viz_cascade_markers_")
 atexit.register(lambda: shutil.rmtree(TEST_DIR, ignore_errors=True))
+
+
+
+def _record_checkpoint(core, turn, score, total):
+    """What a nap/sleep checkpoint leaves in the store that the snapshot's health trend reads: a
+    diagnostic_history row carrying the score. (`health_engine.write_snapshot` writes the
+    health-snapshots file, which the viz reader no longer opens: engram#5100 slice 4.)"""
+    conn = core._get_db()
+    try:
+        conn.execute(
+            "INSERT INTO diagnostic_history (timestamp, turn, checkpoint_mode, metrics) "
+            "VALUES (?, ?, 'nap', ?)",
+            ("2026-12-09T11:00:00Z", turn,
+             json.dumps({"health_score": score, "structure": {"total_current": total}})))
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _make_fresh_mods():
@@ -131,7 +149,8 @@ def test_get_graph_attaches_tainted_by_and_stale_by():
     del ob_dep_tainted  # not directly used; dv_id is the tainted node
 
     db_path = str(core.DB_PATH)
-    graph = viz_graph_data.get_graph(db_path)
+    with fx.open_home_own_snapshot(os.path.dirname(db_path)) as snap:
+        graph = viz_graph_data.get_graph(snap)
     assert "error" not in graph, graph
     by_id = {n["id"]: n for n in graph["nodes"]}
 
@@ -171,7 +190,8 @@ def test_get_graph_stale_replacement_reads_roots_own_superseded_by():
     assert sup.get("status") == "superseded", sup
 
     db_path = str(core.DB_PATH)
-    graph = viz_graph_data.get_graph(db_path)
+    with fx.open_home_own_snapshot(os.path.dirname(db_path)) as snap:
+        graph = viz_graph_data.get_graph(snap)
     by_id = {n["id"]: n for n in graph["nodes"]}
 
     assert by_id[dv_id]["stale_by"] == [ob_old]
@@ -202,7 +222,8 @@ def test_get_health_data_tainted_stale_counts_match_pending_markers():
         assert ret.get("status") == "retracted", ret
 
     db_path = str(core.DB_PATH)
-    health = viz_health_data.get_health_data(db_path)
+    with fx.open_home_own_snapshot(os.path.dirname(db_path)) as snap:
+        health = viz_health_data.get_health_data(snap)
     assert "error" not in health, health
     assert health["tainted"] == 2, f"expected 2 tainted nodes, got {health['tainted']}"
     assert health["stale"] == 0, f"expected 0 stale nodes, got {health['stale']}"
@@ -225,8 +246,10 @@ def test_get_health_data_health_score_available_reports_a_number_and_no_error():
         health_engine.write_snapshot(conn, "nap")
     finally:
         conn.close()
+    _record_checkpoint(core, 7, 71.5, 1)
 
-    health = viz_health_data.get_health_data(db_path)
+    with fx.open_home_own_snapshot(os.path.dirname(db_path)) as snap:
+        health = viz_health_data.get_health_data(snap)
     assert "error" not in health, health
     assert health["health_score"] is not None
     assert isinstance(health["health_score"], (int, float))
@@ -248,7 +271,8 @@ def test_get_health_data_health_score_no_snapshot_yet_reports_null_not_zero():
     _seed_ob(obs)  # the DB file/schema is created on first write, not at _ensure_data_dir()
     db_path = str(core.DB_PATH)
 
-    health = viz_health_data.get_health_data(db_path)
+    with fx.open_home_own_snapshot(os.path.dirname(db_path)) as snap:
+        health = viz_health_data.get_health_data(snap)
     assert "error" not in health, health
     assert health["health_score"] is None, (
         f"expected None with no checkpoint written yet, got a fabricated "
@@ -257,33 +281,20 @@ def test_get_health_data_health_score_no_snapshot_yet_reports_null_not_zero():
     assert health["health_score_error"] is not None
 
 
-def test_get_health_data_reads_the_requested_agents_own_checkpoint_not_the_process_default():
-    """engram-alpha#2940 round 2 (reviewer-fairy blocker 2): get_health_data(db_path)
-    is called by viz/server.py for potentially ANY agent's dashboard
-    (multi-tenant viz) -- it must report THAT agent's own health-v2
-    checkpoint, never silently substitute the calling process's own
-    default agent's checkpoint under the requested agent's identity. This
-    is the exact regression reviewer-fairy round 1 reproduced directly:
-    read_latest_composed_summary() with no argument always resolved its
-    own process's DATA_DIR, ignoring db_path entirely.
+def test_get_health_data_reads_the_given_snapshots_own_score_not_the_process_default():
+    """engram-alpha#2940 round 2 (reviewer-fairy blocker 2), retargeted for engram#5100 slice 4:
+    get_health_data(snapshot) is called by viz/server.py for potentially ANY agent's dashboard
+    (multi-tenant viz) -- it must report THAT snapshot's own health score and turn, never silently
+    substitute the calling process's own default agent's checkpoint under the requested agent's
+    identity.
 
-    Sets up two SEPARATE agent trees ("A" and "B", each with their own
-    knowledge.db + health-snapshots dir + distinct checkpoint), makes the
-    calling PROCESS's own default agent B (the live engram_core module
-    state _make_fresh_mods() leaves behind), then calls
-    get_health_data(<agent A's db_path>) and asserts the result reflects
-    A's checkpoint (via snapshot_id, not just a possibly-coincidental
-    score/turn match) -- not B's.
+    Sets up two SEPARATE agent trees ("A" and "B", each with its own knowledge.db and a nap
+    checkpoint at a distinct turn), makes the calling PROCESS's own default agent B (the live
+    engram_core module state _make_fresh_mods() leaves behind), publishes A's own view, then
+    reads A's snapshot and asserts the result carries A's turn (101), not B's (202).
     """
     from health import engine as health_engine
 
-    # ── Agent A: seed, checkpoint, capture its OWN expected summary while
-    # the process still points at A (self-scoped read, the ground truth).
-    # Force A onto a distinct turn number (write_snapshot's own filename is
-    # f"{turn}-{mode}-{timestamp}.json" -- two fresh graphs both checkpoint
-    # at turn 0 by default, and a fast test can collide on the
-    # second-resolution timestamp too, making snapshot_id an unreliable
-    # discriminator unless turn itself is forced to differ). ──
     rev, obs, derive, core = _make_fresh_mods()
     _seed_ob(obs, "Agent A's own observation.")
     core._set_current_turn(101)
@@ -292,21 +303,17 @@ def test_get_health_data_reads_the_requested_agents_own_checkpoint_not_the_proce
         health_engine.write_snapshot(conn_a, "nap")
     finally:
         conn_a.close()
-    a_expected = health_engine.read_latest_composed_summary()
-    assert a_expected["has_snapshot"], a_expected
-    a_db_path = str(core.DB_PATH)
+    _record_checkpoint(core, 101, 61.0, 1)
+    a_dir = os.path.dirname(str(core.DB_PATH))
 
-    # TEST_DIR is a single shared module-level path that _make_fresh_mods()
-    # rmtree's on every call -- copy agent A's tree out before reusing it
-    # for agent B below, or A's own files would be wiped from under us.
+    # TEST_DIR is a single shared module-level path that _make_fresh_mods() rmtree's on every
+    # call: publish A's own view and copy A's tree out before reusing the path for agent B.
+    fx.publish_home_own(a_dir)
     a_dir_copy = tempfile.mkdtemp(prefix="engram_test_viz_cascade_markers_agent_a_")
-    shutil.copytree(os.path.dirname(a_db_path), a_dir_copy, dirs_exist_ok=True)
-    a_db_path_copy = os.path.join(a_dir_copy, os.path.basename(a_db_path))
+    shutil.copytree(a_dir, a_dir_copy, dirs_exist_ok=True)
 
-    # ── Agent B: a completely different tree, seeded differently, its own
-    # checkpoint -- and this call leaves the PROCESS's own engram_core
-    # module state pointed at B, simulating "the viz process's own live
-    # agent is B" while we're about to ask for A's dashboard. ──
+    # Agent B: a completely different tree, seeded differently, its own checkpoint -- and this
+    # call leaves the PROCESS's own engram_core module state pointed at B.
     rev, obs, derive, core = _make_fresh_mods()
     _seed_ob(obs, "Agent B's own, DIFFERENT observation -- must not leak into A's read.")
     core._set_current_turn(202)
@@ -315,26 +322,18 @@ def test_get_health_data_reads_the_requested_agents_own_checkpoint_not_the_proce
         health_engine.write_snapshot(conn_b, "nap")
     finally:
         conn_b.close()
-    b_expected = health_engine.read_latest_composed_summary()
-    assert b_expected["has_snapshot"], b_expected
-
-    assert a_expected["snapshot_id"] != b_expected["snapshot_id"], (
-        "test precondition failed -- agent A's and agent B's checkpoints "
-        "produced the same snapshot_id, so this test cannot discriminate "
-        f"'read A' from 'silently read B instead': {a_expected['snapshot_id']!r}"
-    )
+    _record_checkpoint(core, 202, 88.0, 1)
 
     try:
-        # Process default is now B. Request A's dashboard by db_path.
-        result = viz_health_data.get_health_data(a_db_path_copy)
+        # Process default is now B. Request A's dashboard through A's snapshot.
+        with fx.open_home_own_snapshot(a_dir_copy) as snap_a:
+            result = viz_health_data.get_health_data(snap_a)
         assert "error" not in result, result
-        assert result["health_score_detail"]["snapshot_id"] == a_expected["snapshot_id"], (
-            f"get_health_data(agent A's db_path) must read AGENT A's own "
-            f"checkpoint ({a_expected['snapshot_id']!r}), not the calling "
-            f"process's own default agent B's "
-            f"({result['health_score_detail']['snapshot_id']!r} returned, "
-            f"vs B's actual {b_expected['snapshot_id']!r}) -- multi-tenant "
-            f"wrong-identity-attribution regression"
+        assert result["health_score"] == 61.0, result["health_score"]
+        assert result["current_turn"] == 101, (
+            f"get_health_data(agent A's snapshot) must report AGENT A's own turn (101), not the "
+            f"calling process's own default agent B's (202): got {result['current_turn']!r}"
+            f" -- multi-tenant wrong-identity-attribution regression"
         )
     finally:
         shutil.rmtree(a_dir_copy, ignore_errors=True)
