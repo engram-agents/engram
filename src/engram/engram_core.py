@@ -6436,10 +6436,15 @@ def _run_db_one_time_setup(
     # rungs it guards.
     if outcome is not None:
         outcome.update({"backup": "ok", "failed_rung": None, "error": ""})
-    _pre_migration_backup_ok = _take_pre_migration_backup_if_pending(
-        conn, current_user_version, LATEST_SCHEMA_VERSION,
-        outcome=outcome, via_owner_conn=via_owner_conn,
-    )
+    if outcome is None and not via_owner_conn:
+        _pre_migration_backup_ok = _take_pre_migration_backup_if_pending(
+            conn, current_user_version, LATEST_SCHEMA_VERSION
+        )
+    else:
+        _pre_migration_backup_ok = _take_pre_migration_backup_if_pending(
+            conn, current_user_version, LATEST_SCHEMA_VERSION,
+            outcome=outcome, via_owner_conn=via_owner_conn,
+        )
 
     # #5169: rungs 1-3 below do FTS work written for the OLD index shapes (a 'delete' of rows
     # that are in the index, a column list the index had then). The always-run block above

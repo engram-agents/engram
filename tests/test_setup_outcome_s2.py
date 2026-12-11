@@ -101,3 +101,56 @@ def test_the_capped_reason_has_no_path_no_control_characters_and_is_short(home):
     out = eo._capped_reason(text, home)
     assert str(home) not in out and "/var/other" not in out and "knowledge.db" not in out
     assert out.isprintable() and len(out) <= eo.SETUP_REASON_EXCERPT_CHARS
+
+
+def _guard_path_variant(monkeypatch):
+    """Make the path variant of the FTS rebuild (the one that opens a SECOND connection) raise."""
+    import engram_backup
+    real = engram_backup.rebuild_fts_index
+    seen = []
+
+    def guard(db_path, *, conn=None):
+        if conn is None:
+            seen.append(db_path)
+            raise AssertionError("rebuild_fts_index(path) opened a second connection to the store")
+        return real(db_path, conn=conn)
+    monkeypatch.setattr(engram_backup, "rebuild_fts_index", guard)
+    return seen
+
+
+def _run_on_owner_conn(core, home: Path):
+    conn = sqlite3.connect(str(home / "knowledge.db"))
+    conn.row_factory = sqlite3.Row
+    outcome: dict = {}
+    try:
+        core._run_db_one_time_setup(conn, outcome, via_owner_conn=True)
+        return outcome, [r[1] for r in conn.execute("PRAGMA table_info(nodes_fts)")], conn.execute(
+            "PRAGMA user_version").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def _stale_fts(home: Path):
+    conn = sqlite3.connect(str(home / "knowledge.db"))
+    conn.execute("DROP TABLE nodes_fts")
+    conn.execute("CREATE VIRTUAL TABLE nodes_fts USING fts5(claim, quoted_text, interpretation, "
+                 "content='nodes', content_rowid='rowid')")
+    conn.commit()
+    conn.close()
+
+
+def test_the_startup_fts_self_heal_on_the_owner_connection_opens_no_second_connection(home, monkeypatch):
+    import engram_backup
+    core = _store_at(home, engram_core.LATEST_SCHEMA_VERSION)
+    _stale_fts(home)
+    seen = _guard_path_variant(monkeypatch)
+    _outcome, cols, _v = _run_on_owner_conn(core, home)
+    assert seen == [] and cols == list(engram_backup.NODES_FTS_COLUMNS)
+
+
+def test_rung_4_fts_rebuild_on_the_owner_connection_opens_no_second_connection(home, monkeypatch):
+    core = _store_at(home, 3)
+    seen = _guard_path_variant(monkeypatch)
+    outcome, _cols, version = _run_on_owner_conn(core, home)
+    assert seen == [], seen
+    assert outcome["failed_rung"] is None and version == engram_core.LATEST_SCHEMA_VERSION, outcome
