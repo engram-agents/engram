@@ -33,10 +33,18 @@ Rules:
     makes unlink raise, which is swallowed, and the directory stays (no recursive removal).
   * `sweep_stale_staged` removes only old, own, REGULAR files named
     `.latest.db.*.publish-tmp`; a symlink with such a name is never followed or removed.
+
+One write order, three parameters (engram#5100 slice 5). The seat's own view (`own.db`, see
+engram_snapshot_views) goes through THIS write order, not a second copy of it. A `DestSpec` carries
+the three things that differ: the directory mode (own: exactly 0700, shared: 0750 or 2750), the
+file mode (own: 0600, shared: 0640) and whether the reader group is checked (own: never; a config
+that hands the own spec a group refuses `own_not_isolated`). The destination file name goes with
+the spec (`own.db` or `latest.db`) and so does the staged-file name. Every refusal keeps its name.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import grp
 import json
 import os
@@ -54,7 +62,7 @@ REASONS = frozenset({
     "dir_wrong_mode", "dest_not_regular", "dest_wrong_owner",
     "stage_failed", "writer_failed", "sidecar_present", "staged_not_regular", "staged_replaced", "staged_empty",
     "staged_wrong_group", "staged_wrong_mode", "fsync_failed", "replace_failed", "published", "checked",
-    "view_not_narrow",
+    "view_not_narrow", "own_not_isolated",
 })
 
 DEST_NAME = "latest.db"
@@ -67,12 +75,39 @@ _SIDECARS = ("-wal", "-shm", "-journal")
 
 
 @dataclass(frozen=True)
+class DestSpec:
+    """The three parameters of the one write order, plus the destination's name."""
+    dest_name: str = DEST_NAME
+    dir_modes: tuple = ALLOWED_DIR_MODES
+    file_mode: int = STAGED_MODE
+    check_group: bool = True
+
+
+SHARED_DEST = DestSpec()
+OWN_DEST = DestSpec(dest_name="own.db", dir_modes=(0o700,), file_mode=0o600, check_group=False)
+
+
+def _staged_re(dest_name: str):
+    if dest_name == DEST_NAME:
+        return _STAGED_RE
+    return re.compile(r"^\." + re.escape(dest_name) + r"\..+\.publish-tmp$")
+
+
+@dataclass(frozen=True)
 class PublishConfig:
     enabled: bool
     dir: str | None = None
     reader_group: str | None = None
     view: str = "narrow"
     interval_minutes: int = _INTERVAL_DEFAULT
+    # engram#5100 slice 5: what the block said about the own view (the switch table is decided in
+    # engram_snapshot_views.plan_from_home, from these facts)
+    # (compare=False: they are facts about the block, not parameters of a publish)
+    block_present: bool = dataclasses.field(default=False, compare=False)
+    enabled_explicit: "bool | None" = dataclasses.field(default=None, compare=False)
+    own_view: "bool | None" = dataclasses.field(default=None, compare=False)
+    own_dir: "str | None" = dataclasses.field(default=None, compare=False)
+    own_reader_group: "str | None" = dataclasses.field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -119,15 +154,23 @@ def read_publish_config(config_path):
     if not isinstance(blk, dict):
         return None, _refuse("config_invalid",
                              f"snapshot_publish is a {_type_name(blk)}, expected an object")
+    own_view = blk.get("own_view")
+    if "own_view" in blk and not isinstance(own_view, bool):
+        return None, _refuse("config_invalid",
+                             f"snapshot_publish.own_view is a {_type_name(own_view)}, "
+                             "expected a JSON bool (true or false)")
+    seen = dict(block_present=True, own_view=own_view, own_dir=blk.get("own_dir"),
+                own_reader_group=blk.get("own_reader_group"))
     if "enabled" not in blk:
-        return disabled, None
+        return dataclasses.replace(disabled, **seen), None
     enabled = blk["enabled"]
     if not isinstance(enabled, bool):
         return None, _refuse("config_invalid",
                              f"snapshot_publish.enabled is a {_type_name(enabled)}, "
                              "expected a JSON bool (true or false)")
+    seen["enabled_explicit"] = enabled
     if not enabled:
-        return disabled, None
+        return dataclasses.replace(disabled, **seen), None
 
     d = blk.get("dir")
     if not isinstance(d, str) or not d or not os.path.isabs(d):
@@ -152,7 +195,7 @@ def read_publish_config(config_path):
                              f"snapshot_publish.interval_minutes is {interval!r}, expected an "
                              f"int from {_INTERVAL_MIN} to {_INTERVAL_MAX}")
     return PublishConfig(enabled=True, dir=d, reader_group=group, view=view,
-                         interval_minutes=interval), None
+                         interval_minutes=interval, **seen), None
 
 
 # --- destination --------------------------------------------------------------------------
@@ -165,10 +208,16 @@ def _group_label(gid: int) -> str:
         return f"gid {gid}"
 
 
-def check_destination(cfg: PublishConfig) -> PublishResult:
-    """The nine ordered destination checks; ok with reason "checked" when all pass."""
+def check_destination(cfg: PublishConfig, spec: DestSpec = SHARED_DEST) -> PublishResult:
+    """The nine ordered destination checks; ok with reason "checked" when all pass. With a spec
+    that has no group check (the own view) the two group checks are skipped, and a config that
+    names a reader group for it refuses `own_not_isolated` before anything else."""
     if not cfg.enabled:
         return _refuse("disabled", "snapshot_publish is not enabled")
+    if not spec.check_group and cfg.reader_group:
+        return _refuse("own_not_isolated",
+                       f"{spec.dest_name} never carries a reader group, got "
+                       f"{cfg.reader_group!r}")
     d = cfg.dir
     if not isinstance(d, str) or not d:
         return _refuse("dir_missing", f"no publish directory configured (dir={d!r})")
@@ -188,21 +237,22 @@ def check_destination(cfg: PublishConfig) -> PublishResult:
     if st.st_uid != euid:
         return _refuse("dir_wrong_owner",
                        f"{d} is owned by uid {st.st_uid}, expected uid {euid}")
-    try:
-        want_gid = grp.getgrnam(cfg.reader_group).gr_gid
-    except (KeyError, TypeError, ValueError):
-        return _refuse("group_unknown",
-                       f"reader group {cfg.reader_group!r} does not exist on this host")
-    if st.st_gid != want_gid:
-        return _refuse("dir_wrong_group",
-                       f"{d} has group {_group_label(st.st_gid)}, "
-                       f"expected group {cfg.reader_group}")
+    if spec.check_group:
+        try:
+            want_gid = grp.getgrnam(cfg.reader_group).gr_gid
+        except (KeyError, TypeError, ValueError):
+            return _refuse("group_unknown",
+                           f"reader group {cfg.reader_group!r} does not exist on this host")
+        if st.st_gid != want_gid:
+            return _refuse("dir_wrong_group",
+                           f"{d} has group {_group_label(st.st_gid)}, "
+                           f"expected group {cfg.reader_group}")
     mode = stat.S_IMODE(st.st_mode)
-    if mode not in ALLOWED_DIR_MODES:
+    if mode not in spec.dir_modes:
         return _refuse("dir_wrong_mode",
                        f"{d} has mode {oct(mode)}, expected one of "
-                       f"{[oct(m) for m in ALLOWED_DIR_MODES]}")
-    dest = os.path.join(d, DEST_NAME)
+                       f"{[oct(m) for m in spec.dir_modes]}")
+    dest = os.path.join(d, spec.dest_name)
     try:
         dst = os.lstat(dest)
     except FileNotFoundError:
@@ -238,19 +288,20 @@ def _fail_staged(staged: str, reason: str, detail: str) -> PublishResult:
     return _refuse(reason, detail)
 
 
-def publish(cfg: PublishConfig, writer) -> PublishResult:
+def publish(cfg: PublishConfig, writer, spec: DestSpec = SHARED_DEST) -> PublishResult:
     """Publish one snapshot: see the module docstring for the order."""
     if not callable(writer):
         raise TypeError(f"writer must be callable, got {_type_name(writer)}")
-    checked = check_destination(cfg)
+    checked = check_destination(cfg, spec)
     if not checked.ok:
         return checked
     d = cfg.dir
-    dest = os.path.join(d, DEST_NAME)
-    sweep_stale_staged(d)
+    dest = os.path.join(d, spec.dest_name)
+    sweep_stale_staged(d, dest_name=spec.dest_name)
 
     try:
-        pin, staged = tempfile.mkstemp(dir=d, prefix=".latest.db.", suffix=".publish-tmp")
+        pin, staged = tempfile.mkstemp(dir=d, prefix=f".{spec.dest_name}.",
+                                       suffix=".publish-tmp")
     except OSError as exc:
         return _refuse("stage_failed",
                        f"could not create the staged file in {d}: {_type_name(exc)}: {exc}")
@@ -264,7 +315,7 @@ def publish(cfg: PublishConfig, writer) -> PublishResult:
             _remove_quiet(staged)
             return _refuse("stage_failed",
                            f"could not stat the staged file in {d}: {_type_name(exc)}: {exc}")
-        return _publish_staged(cfg, writer, d, dest, staged, (mk.st_dev, mk.st_ino))
+        return _publish_staged(cfg, writer, d, dest, staged, (mk.st_dev, mk.st_ino), spec)
     finally:
         try:
             os.close(pin)
@@ -272,7 +323,7 @@ def publish(cfg: PublishConfig, writer) -> PublishResult:
             pass
 
 
-def _publish_staged(cfg, writer, d, dest, staged, made) -> PublishResult:
+def _publish_staged(cfg, writer, d, dest, staged, made, spec=SHARED_DEST) -> PublishResult:
     """Everything after staging. The caller holds a descriptor on `made` until this returns."""
     try:
         writer(staged)
@@ -334,32 +385,33 @@ def _publish_staged(cfg, writer, d, dest, staged, made) -> PublishResult:
             return _fail_staged(staged, "fsync_failed",
                                 f"first fsync failed: {_type_name(exc)}: {exc}")
         # the group is checked while the file is still 0600: a wrong group never sees 0640
+        if spec.check_group:
+            try:
+                st = os.fstat(fd)
+            except OSError as exc:
+                return _fail_staged(staged, "staged_wrong_group",
+                                    f"fstat of the staged file failed: {_type_name(exc)}: {exc}")
+            try:
+                want_gid = grp.getgrnam(cfg.reader_group).gr_gid
+            except (KeyError, TypeError, ValueError):
+                want_gid = None  # the group vanished since the check: refuse below
+            if st.st_gid != want_gid:
+                return _fail_staged(staged, "staged_wrong_group",
+                                    f"staged file has group {_group_label(st.st_gid)}, expected "
+                                    f"group {cfg.reader_group} (a directory without setgid gives "
+                                    "the file the process's group)")
         try:
-            st = os.fstat(fd)
-        except OSError as exc:
-            return _fail_staged(staged, "staged_wrong_group",
-                                f"fstat of the staged file failed: {_type_name(exc)}: {exc}")
-        try:
-            want_gid = grp.getgrnam(cfg.reader_group).gr_gid
-        except (KeyError, TypeError, ValueError):
-            want_gid = None  # the group vanished since the check: refuse below
-        if st.st_gid != want_gid:
-            return _fail_staged(staged, "staged_wrong_group",
-                                f"staged file has group {_group_label(st.st_gid)}, expected "
-                                f"group {cfg.reader_group} (a directory without setgid gives "
-                                "the file the process's group)")
-        try:
-            os.fchmod(fd, STAGED_MODE)
+            os.fchmod(fd, spec.file_mode)
             st = os.fstat(fd)
         except OSError as exc:
             return _fail_staged(staged, "staged_wrong_mode",
                                 f"fchmod/fstat of the staged file failed: "
                                 f"{_type_name(exc)}: {exc}")
         got_mode = stat.S_IMODE(st.st_mode)
-        if got_mode != STAGED_MODE:
+        if got_mode != spec.file_mode:
             return _fail_staged(staged, "staged_wrong_mode",
                                 f"staged file has mode {oct(got_mode)}, "
-                                f"expected {oct(STAGED_MODE)}")
+                                f"expected {oct(spec.file_mode)}")
         try:
             os.fsync(fd)
         except OSError as exc:
@@ -392,9 +444,11 @@ def _publish_staged(cfg, writer, d, dest, staged, made) -> PublishResult:
 # --- sweep --------------------------------------------------------------------------------
 
 
-def sweep_stale_staged(dir_path: str, older_than_s: float = 3600) -> list[str]:
+def sweep_stale_staged(dir_path: str, older_than_s: float = 3600,
+                       dest_name: str = DEST_NAME) -> list[str]:
     """Remove old staged files left by a crashed publish; return the names removed."""
     removed: list[str] = []
+    staged_re = _staged_re(dest_name)
     try:
         dst = os.lstat(dir_path)  # never list through a symlinked directory
         if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
@@ -406,7 +460,7 @@ def sweep_stale_staged(dir_path: str, older_than_s: float = 3600) -> list[str]:
         return removed
     for name in names:
         try:
-            if not _STAGED_RE.match(name):
+            if not staged_re.match(name):
                 continue
             p = os.path.join(dir_path, name)
             st = os.lstat(p)

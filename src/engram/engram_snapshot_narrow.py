@@ -103,6 +103,10 @@ authorizer the caller had set on that connection, so a caller that has one passe
 `snapshot_meta.interval_minutes` (schema_version 2) is the publisher's interval, so a reader
 computes staleness from the file alone; `built_at` is the freshness stamp (there is no separate
 publish time).
+Since slice 5 the read transaction is `ReadSession` (this module), of which `write_narrow` is the
+single-view use: the owner builds the narrow, the own and the shared full view from ONE session, each
+under its own authorizer (`make_authorizer`), and `_write_file(path, data, schema)` writes any of them
+(engram_snapshot_views).
 Three more notes for slice 3. `health.engine.supersede_edges_since` runs under this module's
 authorizer, so its column set is coupled to INPUT_ALLOWLIST: changing one needs the other.
 Holding the store connection exclusively for the whole build is a security condition, not a
@@ -237,6 +241,15 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _normalize_now(now):
+    """`now` (default: the one clock read) as an aware UTC datetime."""
+    if now is None:
+        now = _utcnow()
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc)  # one zone for every cutoff, the edit-history one too
+
+
 def _new_surrogates(n: int) -> list[int]:
     """A random permutation of 1..n (the per-build sids, handed out in store order)."""
     perm = list(range(1, n + 1))
@@ -247,11 +260,11 @@ def _new_surrogates(n: int) -> list[int]:
 # --- the read audit -----------------------------------------------------------------------
 
 
-def _authorizer(action, arg1, arg2, dbname, source):
+def _decide(action, arg1, arg2, dbname, allowed):
     """Deny by default. SELECT and the transaction ops are the build's own; a READ passes only
-    for a (table, column) in INPUT_ALLOWLIST; a function only if the build calls it."""
+    for a (table, column) in `allowed`, on `main`; a function only if the build calls it."""
     if action == sqlite3.SQLITE_READ:
-        if dbname == "main" and (arg1, arg2) in INPUT_ALLOWLIST:
+        if dbname == "main" and (arg1, arg2) in allowed:
             return sqlite3.SQLITE_OK
         return sqlite3.SQLITE_DENY
     if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_TRANSACTION):
@@ -260,6 +273,22 @@ def _authorizer(action, arg1, arg2, dbname, source):
         return (sqlite3.SQLITE_OK if str(arg2).lower() in _ALLOWED_FUNCTIONS
                 else sqlite3.SQLITE_DENY)
     return sqlite3.SQLITE_DENY
+
+
+def _authorizer(action, arg1, arg2, dbname, source):
+    """The narrow build's authorizer: reads only INPUT_ALLOWLIST (looked up at call time)."""
+    return _decide(action, arg1, arg2, dbname, INPUT_ALLOWLIST)
+
+
+def make_authorizer(allowlist):
+    """The same discipline over another set of (table, column) pairs: the own and the shared full
+    view build their authorizers from their own lists (engram_snapshot_views)."""
+    allowed = frozenset(allowlist)
+
+    def authorizer(action, arg1, arg2, dbname, source):
+        return _decide(action, arg1, arg2, dbname, allowed)
+
+    return authorizer
 
 
 # --- extraction ---------------------------------------------------------------------------
@@ -453,42 +482,60 @@ def _no_such_table(exc: sqlite3.OperationalError) -> bool:
     return "no such table" in str(exc)
 
 
-def _extract(conn, now: datetime) -> dict:
-    """Every table's rows, read through `conn` inside the caller's transaction."""
-    import engram_core as core  # lazy: the node-type and relation enums live there
+def _enums(core):
+    """(node types, quote types, reasoning types, source classes), each read from where it is
+    defined."""
+    return (set(core.VALID_NODE_TYPES), set(_conf.VALID_QUOTE_TYPES),
+            set(_conf.REASONING_TYPES) | {LEGACY_UNTYPED}, set(_conf.VALID_SOURCE_CLASSES))
+
+
+def _extract_edit_counts(conn, now: datetime) -> list:
+    """The edit-history aggregate: (day, action, count) rows, as `viz.data.health` groups them."""
+    edit_cut = (now - timedelta(days=7)).isoformat()  # the reader's own format
+    edit_counts: dict = {}
+    try:
+        for day, action, count in conn.execute(_SQL_EDITS, (edit_cut,)).fetchall():
+            day = _window_day(day, now)
+            action = _bounded(action, EDIT_ACTIONS)
+            edit_counts[(day, action)] = edit_counts.get((day, action), 0) + count
+    except sqlite3.OperationalError as exc:
+        if not _no_such_table(exc):
+            raise
+    return sorted(((d, a, c) for (d, a), c in edit_counts.items()),
+                  key=lambda t: (t[0] or "", str(t[1])))
+
+
+def _extract_trend(conn, now: datetime) -> list:
+    """The diagnostic-history aggregate: the last 20 checkpoints' bounded numbers."""
+    trend = []
+    try:
+        for turn, ts, metrics in reversed(conn.execute(_SQL_TREND).fetchall()):
+            try:
+                m = json.loads(metrics)
+            except (TypeError, ValueError):
+                m = None
+            m = m if isinstance(m, dict) else None
+            structure = m.get("structure", {}) if m is not None else None
+            trend.append((
+                turn if isinstance(turn, int) and not isinstance(turn, bool) else None,
+                _checkpoint_minute(ts[:16] if isinstance(ts, str) else None, now),
+                _number(m.get("health_score", 0)) if m is not None else None,
+                _number(structure.get("total_current", 0))
+                if isinstance(structure, dict) else None))
+    except sqlite3.OperationalError as exc:
+        if not _no_such_table(exc):
+            raise
+    return trend
+
+
+def _extract_aggregates(conn, now: datetime, enums) -> dict:
+    """The tables computed from the store that carry no node, edge or marker identity:
+    cascade_age_histogram, window_counts, calibration, edit_counts, health_trend. The narrow and
+    the shared full view write these same rows, from this one function."""
     from health import engine as health_engine  # lazy: the engine's own age buckets
 
     cut24 = (now - timedelta(hours=24)).strftime(_TS_FMT)
     cut168 = (now - timedelta(hours=168)).strftime(_TS_FMT)
-    edit_cut = (now - timedelta(days=7)).isoformat()  # the reader's own format
-    enums = (set(core.VALID_NODE_TYPES), set(_conf.VALID_QUOTE_TYPES),
-             set(_conf.REASONING_TYPES) | {LEGACY_UNTYPED}, set(_conf.VALID_SOURCE_CLASSES))
-    type_ok, qt_ok = enums[0], enums[1]
-    relation_ok = set(core.VALID_RELATIONS)
-
-    # nodes (every row, current or not) and the per-build surrogates
-    raw_nodes = conn.execute(_SQL_NODES).fetchall()
-    perm = _new_surrogates(len(raw_nodes))
-    sids = {r[0]: perm[i] for i, r in enumerate(raw_nodes)}
-    nodes = []
-    for i, r in enumerate(raw_nodes):
-        _id, ntype, status, is_current, confidence, qt, evidence, has_emb, summ, kw = r
-        nodes.append((
-            perm[i], _enum_key(ntype, type_ok), _bounded(status, STATUS_KEYS),
-            _flag(is_current), _round_confidence(confidence),
-            None if qt is None else _enum_key(qt, qt_ok),
-            0 if evidence is None else 1, 1 if has_emb else 0,  # IS NOT NULL, as the readers
-            _presence_summary(summ), _presence_keywords(kw)))
-    nodes.sort(key=lambda row: row[0])
-
-    edges = sorted(
-        ((sids.get(s), sids.get(t), _enum_key(rel, relation_ok))
-         for s, t, rel in conn.execute(_SQL_EDGES).fetchall()),
-        key=lambda e: (e[0] or 0, e[1] or 0, str(e[2])))
-    markers = sorted(
-        ((sids.get(n), _enum_key(op, ROOT_OPS))
-         for n, op in conn.execute(_SQL_MARKERS).fetchall()),
-        key=lambda m: (m[0] or 0, str(m[1])))
 
     # the engine's marker-age histogram: its buckets, its population, its age rule
     buckets = health_engine._CASCADE_MARKER_AGE_BUCKETS_TURNS
@@ -523,45 +570,54 @@ def _extract(conn, now: datetime) -> dict:
                                     st.get("p50"), st.get("p75"), st.get("p90"),
                                     st.get("p95")))
 
-    edit_counts: dict = {}
-    try:
-        for day, action, count in conn.execute(_SQL_EDITS, (edit_cut,)).fetchall():
-            day = _window_day(day, now)
-            action = _bounded(action, EDIT_ACTIONS)
-            edit_counts[(day, action)] = edit_counts.get((day, action), 0) + count
-    except sqlite3.OperationalError as exc:
-        if not _no_such_table(exc):
-            raise
+    return {
+        "cascade_age_histogram": list(histogram.items()),
+        "window_counts": window_counts,
+        "calibration": calibration,
+        "edit_counts": _extract_edit_counts(conn, now),
+        "health_trend": _extract_trend(conn, now),
+    }
 
-    trend = []
-    try:
-        for turn, ts, metrics in reversed(conn.execute(_SQL_TREND).fetchall()):
-            try:
-                m = json.loads(metrics)
-            except (TypeError, ValueError):
-                m = None
-            m = m if isinstance(m, dict) else None
-            structure = m.get("structure", {}) if m is not None else None
-            trend.append((
-                turn if isinstance(turn, int) and not isinstance(turn, bool) else None,
-                _checkpoint_minute(ts[:16] if isinstance(ts, str) else None, now),
-                _number(m.get("health_score", 0)) if m is not None else None,
-                _number(structure.get("total_current", 0))
-                if isinstance(structure, dict) else None))
-    except sqlite3.OperationalError as exc:
-        if not _no_such_table(exc):
-            raise
+
+def _extract(conn, now: datetime) -> dict:
+    """Every table's rows, read through `conn` inside the caller's transaction."""
+    import engram_core as core  # lazy: the node-type and relation enums live there
+
+    enums = _enums(core)
+    type_ok, qt_ok = enums[0], enums[1]
+    relation_ok = set(core.VALID_RELATIONS)
+
+    # nodes (every row, current or not) and the per-build surrogates
+    raw_nodes = conn.execute(_SQL_NODES).fetchall()
+    perm = _new_surrogates(len(raw_nodes))
+    sids = {r[0]: perm[i] for i, r in enumerate(raw_nodes)}
+    nodes = []
+    for i, r in enumerate(raw_nodes):
+        _id, ntype, status, is_current, confidence, qt, evidence, has_emb, summ, kw = r
+        nodes.append((
+            perm[i], _enum_key(ntype, type_ok), _bounded(status, STATUS_KEYS),
+            _flag(is_current), _round_confidence(confidence),
+            None if qt is None else _enum_key(qt, qt_ok),
+            0 if evidence is None else 1, 1 if has_emb else 0,  # IS NOT NULL, as the readers
+            _presence_summary(summ), _presence_keywords(kw)))
+    nodes.sort(key=lambda row: row[0])
+
+    edges = sorted(
+        ((sids.get(s), sids.get(t), _enum_key(rel, relation_ok))
+         for s, t, rel in conn.execute(_SQL_EDGES).fetchall()),
+        key=lambda e: (e[0] or 0, e[1] or 0, str(e[2])))
+    markers = sorted(
+        ((sids.get(n), _enum_key(op, ROOT_OPS))
+         for n, op in conn.execute(_SQL_MARKERS).fetchall()),
+        key=lambda m: (m[0] or 0, str(m[1])))
+
+    agg = _extract_aggregates(conn, now, enums)
 
     return {
         "nodes": nodes,
         "edges": edges,
         "cascade_markers": markers,
-        "cascade_age_histogram": list(histogram.items()),
-        "window_counts": window_counts,
-        "calibration": calibration,
-        "edit_counts": sorted(((d, a, c) for (d, a), c in edit_counts.items()),
-                              key=lambda t: (t[0] or "", str(t[1]))),
-        "health_trend": trend,
+        **agg,
         # the last column is the publisher's interval; write_narrow fills it (NULL for a direct build)
         "snapshot_meta": [(VIEW, SCHEMA_VERSION, now.strftime(_TS_FMT), None)],
     }
@@ -570,14 +626,19 @@ def _extract(conn, now: datetime) -> dict:
 # --- the output file ----------------------------------------------------------------------
 
 
-def _write_file(path: str, data: dict) -> None:
+def _write_file(path: str, data: dict, schema: "dict | None" = None) -> None:
+    """The one writer of a view's file: `schema` is {table: ((column, declared type), ...)} (the
+    narrow view's `NARROW_SCHEMA` when None), `data` {table: rows}. The narrow, the own and the
+    shared full view all write through this."""
+    if schema is None:
+        schema = NARROW_SCHEMA
     out = sqlite3.connect(path)
     try:
         out.execute("PRAGMA journal_mode=DELETE")
-        for table, cols in NARROW_SCHEMA.items():
+        for table, cols in schema.items():
             decl = ", ".join(f'"{name}" {ctype}' for name, ctype in cols)
             out.execute(f'CREATE TABLE "{table}" ({decl})')
-        for table, cols in NARROW_SCHEMA.items():
+        for table, cols in schema.items():
             marks = ",".join("?" * len(cols))
             out.executemany(f'INSERT INTO "{table}" VALUES ({marks})', data[table])
         out.commit()
@@ -594,6 +655,70 @@ def _rollback(conn) -> None:
 
 
 _PROGRESS_STEPS = 100  # SQLite VM instructions between two looks at the build deadline
+
+
+class ReadSession:
+    """ONE read transaction on the owner's connection, shared by every view built in one pass.
+
+    `with ReadSession(conn, first_authorizer, deadline=..., restore_authorizer=...) as s:` begins
+    the transaction under `first_authorizer`, and `s.run(authorizer, fn)` runs `fn(conn)` under
+    that view's own authorizer inside it, so a write that lands between two views' reads cannot
+    show in the second. Leaving the block commits (a failing COMMIT rolls back and raises); an
+    exception inside rolls back. On every exit the progress handler is cleared and the caller's
+    `restore_authorizer` is put back (None removes any authorizer; if putting it back fails, the
+    last view's authorizer stays on `conn`, which fails closed, and the error propagates).
+    `write_narrow` is the single-view use of this class: its behaviour is the one it always had."""
+
+    def __init__(self, conn, first_authorizer, *, deadline=None, restore_authorizer=None):
+        self.conn = conn
+        self._first = first_authorizer
+        self._deadline = deadline
+        self._restore = restore_authorizer
+        self._armed = False
+
+    def __enter__(self):
+        conn = self.conn
+        if conn.in_transaction:
+            raise RuntimeError("the store connection is already in a transaction, expected none "
+                               "(the caller's transaction is not ours to commit)")
+        conn.set_authorizer(self._first)
+        try:
+            if self._deadline is not None:
+                deadline = self._deadline
+                conn.set_progress_handler(lambda: 1 if time.monotonic() >= deadline else 0,
+                                          _PROGRESS_STEPS)
+                self._armed = True
+            conn.execute("BEGIN")
+        except BaseException:
+            self._finish()
+            raise
+        return self
+
+    def run(self, authorizer, fn):
+        self.conn.set_authorizer(authorizer)
+        return fn(self.conn)
+
+    def _finish(self):
+        try:
+            if self._armed:
+                self.conn.set_progress_handler(None, 0)
+                self._armed = False
+        finally:
+            self.conn.set_authorizer(self._restore)
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                try:
+                    self.conn.execute("COMMIT")
+                except BaseException:
+                    _rollback(self.conn)  # a failing COMMIT leaves the transaction open: end it
+                    raise
+            else:
+                _rollback(self.conn)
+        finally:
+            self._finish()
+        return False
 
 
 def write_narrow(conn, path, *, now=None, interval_minutes=None, deadline=None,
@@ -622,31 +747,10 @@ def write_narrow(conn, path, *, now=None, interval_minutes=None, deadline=None,
                                          or interval_minutes <= 0):
         raise ValueError(f"interval_minutes is {interval_minutes!r}, expected a positive int "
                          "or None")
-    if now is None:
-        now = _utcnow()
-    elif now.tzinfo is None:
-        now = now.replace(tzinfo=timezone.utc)
-    now = now.astimezone(timezone.utc)  # one zone for every cutoff, the edit-history one too
-    conn.set_authorizer(_authorizer)
-    armed = False
-    try:
-        if deadline is not None:
-            conn.set_progress_handler(lambda: 1 if time.monotonic() >= deadline else 0,
-                                      _PROGRESS_STEPS)
-            armed = True
-        conn.execute("BEGIN")
-        try:
-            data = _extract(conn, now)
-            conn.execute("COMMIT")
-        except BaseException:
-            _rollback(conn)  # a failing COMMIT leaves the transaction open: end it
-            raise
-    finally:
-        try:
-            if armed:
-                conn.set_progress_handler(None, 0)
-        finally:
-            conn.set_authorizer(restore_authorizer)
+    now = _normalize_now(now)
+    with ReadSession(conn, _authorizer, deadline=deadline,
+                     restore_authorizer=restore_authorizer) as session:
+        data = session.run(_authorizer, lambda c: _extract(c, now))
     data["snapshot_meta"] = [row[:3] + (interval_minutes,) for row in data["snapshot_meta"]]
     _write_file(path, data)
 

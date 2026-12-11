@@ -32,6 +32,7 @@ P14 Each attempt logs its outcome and build duration; the tick's docstring says 
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import re
@@ -58,6 +59,9 @@ from test_snapshot_narrow_5100 import _make_store, _rows  # noqa: E402
 from test_snapshot_publish_5100 import MY_GROUP, _mkdir  # noqa: E402
 
 GAP = 300.0
+_REAL_WRITE_FILE = nr._write_file  # captured at import, before any fixture patches it
+
+pytestmark = pytest.mark.owner_publish_thread_real  # these cells start the publish thread for real
 
 
 class _Rig:
@@ -66,8 +70,11 @@ class _Rig:
 
 def _write_config(home, pub, **extra):
     import json
+    # `own_view: false`: these cells are about the narrow publish thread alone; since slice 5 an
+    # enabled block also publishes the seat's own view unless it says otherwise (cells for that:
+    # tests/test_snapshot_views_5100.py)
     blk = {"enabled": True, "dir": pub, "reader_group": MY_GROUP, "view": "narrow",
-           "interval_minutes": 15}
+           "interval_minutes": 15, "own_view": False}
     blk.update(extra)
     (Path(home) / "config.json").write_text(json.dumps({"snapshot_publish": blk}))
 
@@ -468,6 +475,147 @@ def test_p9_the_owner_start_publish_is_never_delayed_whatever_the_files_age(rig)
     assert {r["view"] for r in _rows(rig.latest, "snapshot_meta")} == {"narrow"}
 
 
+# --- P9b: a retry rebuilds only the views that failed -----------------------------------------
+
+
+def _two_views(rig, monkeypatch, fail):
+    """Own view plus the shared narrow view, interval 60 min; every staged write into the `fail`
+    view's directory ("shared" or "own") raises while `state['broken']` is true. Returns the state
+    dict: writes per directory in `writes`, and the flag."""
+    _write_config(rig.home, rig.pub, own_view=True, interval_minutes=60)
+    assert rig.owner._publish_configure() is True
+    own_dir = os.path.realpath(rig.home / "snapshots")
+    shared_dir = os.path.realpath(rig.pub)
+    state = {"broken": True, "writes": {"own": [], "shared": []}}
+    real = _REAL_WRITE_FILE  # not the rig's two-argument counter, which the own view's writer cannot call
+
+    def spy(path, data, *rest):
+        which = "own" if os.path.realpath(os.path.dirname(path)) == own_dir else "shared"
+        state["writes"][which].append(rig.t[0])
+        if which == fail and state["broken"]:
+            raise OSError("disk hiccup")
+        return real(path, data, *rest)
+
+    monkeypatch.setattr(nr, "_write_file", spy)
+    state["own_path"] = os.path.join(own_dir, "own.db")
+    return state
+
+
+def _refusals(caplog, view):
+    return [r for r in caplog.records if f"in the {view} view" in r.getMessage()]
+
+
+def test_p9b_a_persistently_refused_shared_view_does_not_rebuild_own_db_at_each_retry(
+        rig, monkeypatch, caplog):
+    st = _two_views(rig, monkeypatch, fail="shared")
+    with caplog.at_level(logging.INFO, logger="engramd_owner"):
+        assert _tick(rig) not in ("published", "deferred", "idle")  # 1000: own written, shared refused
+        ino = os.stat(st["own_path"])
+        first = (ino.st_ino, ino.st_mtime_ns)
+        for dt in (300, 300, 300):  # three retries at the floor: 1300, 1600, 1900
+            assert _tick(rig, dt) not in ("published", "deferred", "idle")
+        now = os.stat(st["own_path"])
+    assert (now.st_ino, now.st_mtime_ns) == first
+    assert st["writes"]["own"] == [1000.0]
+    assert st["writes"]["shared"] == [1000.0, 1300.0, 1600.0, 1900.0]
+    assert len(_refusals(caplog, "narrow")) == 4  # the failed view is named at every attempt
+    assert _refusals(caplog, "own") == []
+
+
+def test_p9b_a_persistently_refused_own_view_does_not_rebuild_the_shared_file_at_each_retry(
+        rig, monkeypatch, caplog):
+    st = _two_views(rig, monkeypatch, fail="own")
+    with caplog.at_level(logging.INFO, logger="engramd_owner"):
+        assert _tick(rig) not in ("published", "deferred", "idle")
+        ino = os.stat(rig.latest)
+        first = (ino.st_ino, ino.st_mtime_ns)
+        for dt in (300, 300, 300):
+            assert _tick(rig, dt) not in ("published", "deferred", "idle")
+        now = os.stat(rig.latest)
+    assert (now.st_ino, now.st_mtime_ns) == first
+    assert st["writes"]["shared"] == [1000.0]
+    assert st["writes"]["own"] == [1000.0, 1300.0, 1600.0, 1900.0]
+    assert len(_refusals(caplog, "own")) == 4
+    assert _refusals(caplog, "narrow") == []
+
+
+def test_p9b_once_the_failed_view_heals_the_other_waits_for_its_own_interval(rig, monkeypatch):
+    st = _two_views(rig, monkeypatch, fail="shared")
+    assert _tick(rig) not in ("published", "deferred", "idle")  # 1000
+    st["broken"] = False
+    assert _tick(rig, 300) == "published"  # 1300: the retry builds the shared view only
+    assert st["writes"]["own"] == [1000.0] and st["writes"]["shared"] == [1000.0, 1300.0]
+    assert _tick(rig, 600) == "idle"  # nothing is retried any more
+    assert st["writes"]["own"] == [1000.0]
+    assert _tick(rig, 3000) == "published"  # 4900: past the interval, both views are built again
+    assert len(st["writes"]["own"]) == 2 and len(st["writes"]["shared"]) == 3
+
+
+def test_p9b_a_partial_failure_of_an_interval_or_header_publish_still_retries_only_the_failed_view(
+        rig, monkeypatch):
+    """The interval and the header are satisfied for the view that succeeded: they do not stay due and drag
+    it into the retry."""
+    st = _two_views(rig, monkeypatch, fail="shared")
+    st["broken"] = False
+    assert _tick(rig) == "published"  # 1000: both views
+    st["broken"] = True
+    assert _tick(rig, 3600) not in ("published", "deferred", "idle")  # 4600: the interval, shared refused
+    assert _tick(rig, 300) not in ("published", "deferred", "idle")  # 4900: retry
+    rig.header("nap")
+    assert _tick(rig, 300) not in ("published", "deferred", "idle")  # 5200: header AND retry, both builds
+    assert _tick(rig, 300) not in ("published", "deferred", "idle")  # 5500: retry only
+    assert st["writes"]["own"] == [1000.0, 4600.0, 5200.0]
+    assert st["writes"]["shared"] == [1000.0, 4600.0, 4900.0, 5200.0, 5500.0]
+
+
+def test_p9b_when_both_views_fail_the_retry_builds_both(rig, monkeypatch):
+    st = _two_views(rig, monkeypatch, fail="shared")
+    real_spy = nr._write_file
+
+    def both_fail(path, data, *rest):
+        real_spy(path, data, *rest)  # records the write; the shared one raises
+        raise OSError("disk hiccup")
+
+    monkeypatch.setattr(nr, "_write_file", both_fail)
+    assert _tick(rig) not in ("published", "deferred", "idle")
+    assert _tick(rig, 300) not in ("published", "deferred", "idle")
+    assert st["writes"]["own"] == [1000.0, 1300.0] and st["writes"]["shared"] == [1000.0, 1300.0]
+
+
+def test_p9b_a_retry_that_covers_every_planned_view_is_a_full_build_and_moves_the_timers(
+        rig, monkeypatch):
+    """Both views fail at the start, then heal together: the retry names every planned view, so it is a
+    full build. It satisfies the interval, which then fires at the interval after that build."""
+    st = _two_views(rig, monkeypatch, fail="shared")
+    spy = nr._write_file
+
+    def both_fail(path, data, *rest):
+        spy(path, data, *rest)  # records the write; the shared one raises while `broken`
+        if st["broken"]:
+            raise OSError("disk hiccup")
+
+    monkeypatch.setattr(nr, "_write_file", both_fail)
+    assert _tick(rig) not in ("published", "deferred", "idle")  # 1000: both refused
+    st["broken"] = False
+    assert _tick(rig, 300) == "published"  # 1300: the retry of both views
+    assert _tick(rig, 600) == "idle"  # 1900: nothing is due
+    assert _tick(rig, 3000) == "published"  # 4900: 3600 s after the build that healed both
+    assert st["writes"]["own"] == [1000.0, 1300.0, 4900.0]
+    assert st["writes"]["shared"] == [1000.0, 1300.0, 4900.0]
+
+
+def test_p9b_retries_of_a_persistently_refused_view_do_not_slide_the_interval_of_the_other(
+        rig, monkeypatch):
+    """A retry of a subset never moves the interval: own is rebuilt at the interval measured from the last
+    FULL build, however many retries of the refused shared view happen in between."""
+    st = _two_views(rig, monkeypatch, fail="shared")
+    assert _tick(rig) not in ("published", "deferred", "idle")  # 1000: own written, shared refused
+    for _ in range(12):  # retries at 1300 .. 4600; the interval (3600 from 1000) falls due at 4600
+        assert _tick(rig, 300) not in ("published", "deferred", "idle")
+    assert st["writes"]["own"] == [1000.0, 4600.0]
+    assert st["writes"]["shared"] == [1000.0] + [1000.0 + 300.0 * k for k in range(1, 13)]
+
+
 # --- P10 --------------------------------------------------------------------------------------
 
 
@@ -487,8 +635,10 @@ def test_p10_a_direct_write_narrow_without_the_interval_writes_null(rig, tmp_pat
 
 
 def test_p10_publish_narrow_passes_the_configs_interval(rig):
-    rig.owner._publish_cfg = sp.PublishConfig(enabled=True, dir=rig.pub, reader_group=MY_GROUP,
-                                              view="narrow", interval_minutes=45)
+    cfg45 = sp.PublishConfig(enabled=True, dir=rig.pub, reader_group=MY_GROUP, view="narrow",
+                             interval_minutes=45)
+    rig.owner._publish_cfg = cfg45
+    rig.owner._publish_plan = dataclasses.replace(rig.owner._publish_plan, shared=cfg45)
     assert _tick(rig) == "published"
     assert _rows(rig.latest, "snapshot_meta")[0]["interval_minutes"] == 45
 
@@ -661,16 +811,50 @@ def test_p11_an_enabled_narrow_config_starts_one_daemon_thread_that_publishes_at
 
 
 @requires_supported_owner
-@pytest.mark.parametrize("cfg", ["disabled", "full", "malformed", "absent"])
-def test_p11_disabled_full_or_malformed_config_means_no_thread_no_file_owner_runs(
+def test_p11_an_absent_block_starts_the_thread_and_publishes_only_the_own_view_at_start(
+        started_home, tmp_path, monkeypatch):
+    import engram_snapshot_views as views
+    monkeypatch.setattr(views, "_fs_type", lambda p: "apfs" if sys.platform == "darwin" else "ext4")
+    home, owners = started_home
+    o = eo.EngramdOwner(home)
+    owners.append(o)
+    o.start(install_signal_handlers=False)
+    th = o._publish_thread
+    assert th is not None and th.is_alive() and th.daemon
+    own = home / "snapshots" / "own.db"
+    assert _wait_for(lambda: own.exists())
+    assert [p.name for p in (home / "snapshots").iterdir() if p.name != ".gitignore"] == ["own.db"]
+    o.stop()
+    assert not th.is_alive()
+
+
+@requires_supported_owner
+def test_p11_view_full_starts_the_thread_and_publishes_the_full_view(started_home, tmp_path):
+    home, owners = started_home
+    pub = _mkdir(tmp_path)
+    _write_config(home, pub, view="full")
+    o = eo.EngramdOwner(home)
+    owners.append(o)
+    o.start(install_signal_handlers=False)
+    assert o._publish_thread is not None and o._publish_thread.is_alive()
+    latest = os.path.join(pub, "latest.db")
+    assert _wait_for(lambda: os.path.lexists(latest))
+    assert _rows(latest, "snapshot_meta")[0]["view"] == "full"
+    assert not (home / "snapshots").exists()  # own_view: false in this config
+    o.stop()
+
+
+@requires_supported_owner
+@pytest.mark.parametrize("cfg", ["disabled", "malformed"])
+def test_p11_disabled_or_malformed_config_means_no_thread_no_file_owner_runs(
         started_home, tmp_path, cfg, caplog):
+    # slice 5 moved two rows of the old cell: `view: full` now publishes the full view and an absent
+    # block now publishes the seat's own view (cells in tests/test_snapshot_views_5100.py)
     import json
     home, owners = started_home
     pub = _mkdir(tmp_path)
     if cfg == "disabled":
         (home / "config.json").write_text(json.dumps({"snapshot_publish": {"enabled": False}}))
-    elif cfg == "full":
-        _write_config(home, pub, view="full")
     elif cfg == "malformed":
         (home / "config.json").write_text(json.dumps({"snapshot_publish": {"enabled": "yes"}}))
     o = eo.EngramdOwner(home)
