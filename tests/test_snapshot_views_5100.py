@@ -377,9 +377,15 @@ def test_v3_row4_a_present_but_invalid_block_means_own_off_and_shared_off_named(
 
 def test_v3_own_view_alone_in_a_block_without_enabled_decides_the_own_view(tmp_path):
     home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
     assert _plan(home, {"own_view": False}).own is False
     assert _plan(home, {"own_view": True}).own is True
     assert _plan(home, {}).own is True
+    # ...and a block without `enabled` never turns the shared view on, even when it names one
+    named = {"view": "full", "dir": pub, "reader_group": MY_GROUP}
+    for block in ({"own_view": False}, {"own_view": True}, {}, named):
+        assert _plan(home, block).shared is None, block
+    assert _plan(home, named).own is True
 
 
 def test_v3_the_first_own_publish_logs_one_line_naming_the_path_and_the_switch(tmp_path, caplog):
