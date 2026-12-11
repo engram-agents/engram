@@ -773,9 +773,8 @@ def _existing_view(dest):
     bounded: `trusted_schema` off and `query_only` on before the SELECT, and a progress handler
     that aborts a read past `_META_READ_STEPS` VM steps (a hostile view over a recursive query),
     which is an OperationalError and so a different view."""
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(dest, flags)
+        fd = os.open(dest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
         return None
     except OSError:  # a symlink (ELOOP), no permission, any other refusal
