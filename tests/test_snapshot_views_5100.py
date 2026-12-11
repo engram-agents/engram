@@ -540,6 +540,13 @@ def test_v4_a_wrong_directory_mode_refuses_by_name_and_touches_nothing(tmp_path,
     home, db, c = _home(tmp_path)
     plan, pub, own, latest, before = _seed_own_and_latest(tmp_path, home, c)
     os.chmod(_own_dir(home), bad_mode)
+    took = stat.S_IMODE(os.lstat(_own_dir(home)).st_mode)
+    if took != bad_mode:
+        # setgid is silently dropped when the temp root's group is not one of the user's groups:
+        # the directory then reads as 0700 and there is nothing wrong to refuse (#5155 item 2)
+        os.chmod(_own_dir(home), 0o700)
+        pytest.skip(f"chmod {oct(bad_mode)} did not take on this host's temp directory "
+                    f"(the directory reads {oct(took)}): setgid dropped")
     try:
         res = _by_view(_run(_own_only_from(plan), c))["own"]
         assert res.ok is False and res.reason == "dir_wrong_mode", res
