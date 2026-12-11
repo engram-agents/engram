@@ -238,6 +238,44 @@ def test_s11_the_index_connection_is_read_only(tmp_path):
     assert path.read_bytes() == before
 
 
+def test_s11_the_index_is_opened_immutable(tmp_path, monkeypatch):
+    """`open_index` asks the one read-only opener for `immutable=True`; the cell below shows what
+    that buys (no sidecar beside a WAL-mode index)."""
+    import viz.data.sqlite_ro as ro  # the name `open_index` imports first
+    seen = []
+    real = ro.connect_ro
+
+    def spy(path, **kw):
+        seen.append(kw)
+        return real(path, **kw)
+
+    monkeypatch.setattr(ro, "connect_ro", spy)
+    home = tmp_path / "imm"
+    home.mkdir()
+    path, ic = _index(home)
+    ic.close()
+    sx.open_index(str(path)).close()
+    assert seen and all(kw.get("immutable") is True for kw in seen), seen
+
+
+def test_s11_building_the_stats_leaves_no_sidecar_beside_a_wal_mode_index(tmp_path):
+    home = tmp_path / "walhome"
+    home.mkdir()
+    path, ic = _index(home)
+    ic.execute("PRAGMA journal_mode=WAL")
+    _tool(ic, 1 * H, "engram_observe", "error", data={"q": "x"})
+    ic.commit()
+    ic.close()
+    for suffix in ("-wal", "-shm"):
+        Path(str(path) + suffix).unlink(missing_ok=True)
+    before = sorted(os.listdir(path.parent))
+    assert before == ["index.db"]
+    conn = sx.open_index(str(path))
+    conn.execute("SELECT level FROM events").fetchall()
+    conn.close()
+    assert sorted(os.listdir(path.parent)) == before
+
+
 # --- S4: the canary ----------------------------------------------------------------------------
 
 

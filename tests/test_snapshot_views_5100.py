@@ -1043,7 +1043,6 @@ def test_v6_an_existing_file_with_no_readable_schema_version_counts_as_older(tmp
     home, db, c = _home(tmp_path)
     pub = _mkdir(tmp_path)
     res = _first_flags(home, c, pub, "full")
-    w = sqlite3.connect(res.path)
     mode = stat.S_IMODE(os.stat(res.path).st_mode)
     os.chmod(res.path, 0o600)
     w = sqlite3.connect(res.path)
@@ -1051,6 +1050,45 @@ def test_v6_an_existing_file_with_no_readable_schema_version_counts_as_older(tmp
     w.commit()
     w.close()
     os.chmod(res.path, mode)
+    assert _first_flags(home, c, pub, "full").first is True
+
+
+def _plant_untyped_meta(path, view, version):
+    """Replace `snapshot_meta` in a published file with one whose columns carry no type, so the
+    stored value keeps its own storage class (an INTEGER column would turn '2' and 2.0 into 2)."""
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    os.chmod(path, 0o600)
+    w = sqlite3.connect(path)
+    w.execute("DROP TABLE snapshot_meta")
+    w.execute("CREATE TABLE snapshot_meta(view, schema_version)")
+    w.execute("INSERT INTO snapshot_meta VALUES (?, ?)", (view, version))
+    w.commit()
+    w.close()
+    os.chmod(path, mode)
+
+
+@pytest.mark.parametrize("stored", ["2", "abc", 2.0, 1.5, b"2"], ids=repr)
+def test_v6_a_schema_version_that_is_not_an_integer_reads_as_none_and_counts_as_older(
+        tmp_path, stored):
+    """A file may name its version as TEXT, a REAL or a BLOB (SQLite never returns a bool). Such a
+    value reads as no version, so the publish is first and nothing is compared with it."""
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    res = _first_flags(home, c, pub, "full")
+    assert views._existing_meta(res.path) == ("full", views.FULL_SCHEMA_VERSION)  # control
+    _plant_untyped_meta(res.path, "full", stored)
+    assert views._existing_meta(res.path) == ("full", None)
+    assert _first_flags(home, c, pub, "full").first is True  # no TypeError out of the comparison
+    assert _first_flags(home, c, pub, "full").first is False  # the republish names its version
+
+
+@pytest.mark.parametrize("stored", [None, 7, b"full"], ids=repr)
+def test_v6_a_view_name_that_is_not_text_is_an_unreadable_file(tmp_path, stored):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    res = _first_flags(home, c, pub, "full")
+    _plant_untyped_meta(res.path, stored, views.FULL_SCHEMA_VERSION)
+    assert views._existing_meta(res.path) == ("", None)
     assert _first_flags(home, c, pub, "full").first is True
 
 
