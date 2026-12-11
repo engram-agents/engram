@@ -9,12 +9,9 @@ No HTTP, no HTML — unit-testable in isolation.
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 
 from datetime import datetime, timedelta, timezone
-
-from .sqlite_ro import connect_ro
 
 # ---------------------------------------------------------------------------
 # Queries replicated from server.py:_compute_confidence_distribution.
@@ -178,10 +175,34 @@ def _conf_dist_for_window(
     }
 
 
-def get_calibration_data(db_path: str) -> dict:
-    """Compute confidence calibration data across three time windows.
+_WINDOWS = ("corpus", "this_turn", "rolling_7")
+_DIMENSIONS = ("by_type", "by_quote_type", "by_reasoning_type", "by_source_class")
 
-    Windows mirror engram_stats / engram_diagnose conventions:
+
+def _windows_from_table(conn: sqlite3.Connection) -> dict:
+    """The three windows as the narrow and full views carry them: precomputed by the owner into
+    the `calibration` table, with the same shape `_conf_dist_for_window` returns."""
+    out = {w: {d: {} for d in _DIMENSIONS} for w in _WINDOWS}
+    for r in conn.execute("SELECT window, dimension, key, n, mean, p25, p50, p75, p90, p95 "
+                          "FROM calibration"):
+        if r["window"] not in out or r["dimension"] not in out[r["window"]]:
+            continue
+        if r["dimension"] == "by_type":
+            out[r["window"]]["by_type"][r["key"]] = {
+                "n": r["n"], "mean": r["mean"], "p25": r["p25"], "p50": r["p50"],
+                "p75": r["p75"], "p90": r["p90"], "p95": r["p95"]}
+        else:
+            out[r["window"]][r["dimension"]][r["key"]] = {"n": r["n"], "mean": r["mean"]}
+    return out
+
+
+def get_calibration_data(snapshot) -> dict:
+    """Confidence calibration across three time windows, from an open snapshot
+    (`viz.data.snapshot_reader.Snapshot`).
+
+    The own view carries the node rows, so the windows are computed here exactly as before
+    (`_conf_dist_for_window`); the narrow and full views carry the owner's precomputed
+    `calibration` table, read as is. Windows mirror engram_stats / engram_diagnose conventions:
       corpus       — all time (no created_at filter)
       this_turn    — last 24 h (≈ 1-turn window in engram_stats terms)
       rolling_7    — last 168 h (≈ 7-turn window)
@@ -189,49 +210,43 @@ def get_calibration_data(db_path: str) -> dict:
 
     Returns {"error": ...} on failure.  Never raises.
     """
-    if not db_path or not os.path.exists(db_path):
-        return {"error": f"Database not found: {db_path!r}"}
+    conn = snapshot.conn
+    conn.row_factory = sqlite3.Row
     try:
-        conn = connect_ro(db_path)
-        conn.row_factory = sqlite3.Row
+        if snapshot.view == "own":
+            now_utc = datetime.now(timezone.utc)
+            corpus = _conf_dist_for_window(conn, "", [])
+            cutoff_1t = (now_utc - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            this_turn = _conf_dist_for_window(conn, " AND created_at >= ?", [cutoff_1t])
+            cutoff_7t = (now_utc - timedelta(hours=168)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rolling_7 = _conf_dist_for_window(conn, " AND created_at >= ?", [cutoff_7t])
+        else:
+            w = _windows_from_table(conn)
+            corpus, this_turn, rolling_7 = w["corpus"], w["this_turn"], w["rolling_7"]
     except sqlite3.Error as exc:
-        return {"error": f"Could not open DB: {exc}"}
-    try:
-        now_utc = datetime.now(timezone.utc)
+        return {"error": f"Could not read the snapshot: {exc}"}
 
-        # Corpus: all-time, no filter
-        corpus = _conf_dist_for_window(conn, "", [])
-
-        # this_turn: last 24 h (matches engram_stats mode="1-turn")
-        cutoff_1t = (now_utc - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        this_turn = _conf_dist_for_window(conn, " AND created_at >= ?", [cutoff_1t])
-
-        # rolling_7: last 168 h (matches engram_stats mode="7-turn")
-        cutoff_7t = (now_utc - timedelta(hours=168)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        rolling_7 = _conf_dist_for_window(conn, " AND created_at >= ?", [cutoff_7t])
-
-        # Drift: this_turn p50 vs corpus p50, only when this_turn has ≥3 samples
-        # (mirrors engram_diagnose gate: avoids noisy single-node drift reports)
-        drift_by_type: dict = {}
-        for ntype, corpus_stats in corpus["by_type"].items():
-            this_stats = this_turn["by_type"].get(ntype, {})
-            corpus_p50 = corpus_stats.get("p50")
-            this_p50 = this_stats.get("p50")
-            n_this = this_stats.get("n", 0)
-            if corpus_p50 is None or this_p50 is None or n_this < 3:
-                continue
-            drift_by_type[ntype] = {
-                "this_turn_p50": this_p50,
-                "corpus_p50": corpus_p50,
-                "delta": round(this_p50 - corpus_p50, 3),
-                "n_this_turn": n_this,
-            }
-
-        return {
-            "corpus": corpus,
-            "this_turn": this_turn,
-            "rolling_7": rolling_7,
-            "drift_by_type": drift_by_type,
+    # Drift: this_turn p50 vs corpus p50, only when this_turn has ≥3 samples
+    # (mirrors engram_diagnose gate: avoids noisy single-node drift reports)
+    drift_by_type: dict = {}
+    for ntype, corpus_stats in corpus["by_type"].items():
+        this_stats = this_turn["by_type"].get(ntype, {})
+        corpus_p50 = corpus_stats.get("p50")
+        this_p50 = this_stats.get("p50")
+        n_this = this_stats.get("n", 0)
+        if corpus_p50 is None or this_p50 is None or n_this < 3:
+            continue
+        drift_by_type[ntype] = {
+            "this_turn_p50": this_p50,
+            "corpus_p50": corpus_p50,
+            "delta": round(this_p50 - corpus_p50, 3),
+            "n_this_turn": n_this,
         }
-    finally:
-        conn.close()
+
+    return {
+        "corpus": corpus,
+        "this_turn": this_turn,
+        "rolling_7": rolling_7,
+        "drift_by_type": drift_by_type,
+        "snapshot": snapshot.freshness(),
+    }

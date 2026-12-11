@@ -14,7 +14,7 @@ serving ONLY: the editable page itself, the three static JS files it
 needs, and the four read-only APIs it depends on
 (``/api/health/v2``, ``/api/health/v2/series``, ``/api/health/v2/model``,
 ``/api/agents``) -- all against the SAME operator config ``viz.server``
-would use (``--db``/``--config``/``--no-autodetect``, resolved through
+would use (``--snapshot-root``/``--config``/``--no-autodetect``; ``--db`` is refused, resolved through
 the identical ``viz.agents.configure_agents_from_args`` helper both
 entry points call).
 
@@ -59,9 +59,9 @@ constant.
 
 Usage::
 
-    python -m viz.workbench                                   # auto-detect
-    python -m viz.workbench --port 5021 --db /path/to/knowledge.db
-    python -m viz.workbench --config /path/to/agents.json
+    python -m viz.workbench                                   # the own seat only
+    python -m viz.workbench --port 5021 --snapshot-root /srv/engram-snapshots
+    python -m viz.workbench --snapshot-root DIR --config /path/to/agents.json
 
 A systemd user unit ships for this module as of #2894/#2907
 (``engram-workbench-user.service``), installed via
@@ -298,10 +298,10 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
             return
 
         # Endpoints below are agent-scoped.
-        agent_name, db_path = viz_agents._resolve_agent(parsed.query)
+        agent_name, known = viz_agents._resolve_agent(parsed.query)
 
         if path == "/api/health/v2":
-            if not db_path:
+            if not known:
                 self._json({"error": f"Unknown agent: {agent_name!r}",
                             "agent": agent_name}, status=404)
             else:
@@ -309,7 +309,7 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
                 resp["agent"] = agent_name
                 self._json(resp)
         elif path == "/api/health/v2/series":
-            if not db_path:
+            if not known:
                 self._json({"error": f"Unknown agent: {agent_name!r}",
                             "agent": agent_name}, status=404)
             else:
@@ -324,7 +324,7 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
             # slice) -- same recompute-on-every-call contract as the
             # sibling copy of this route in viz.server (see that file's
             # comment for the full rationale).
-            if not db_path:
+            if not known:
                 self._json({"error": f"Unknown agent: {agent_name!r}",
                             "agent": agent_name}, status=404)
             else:
@@ -359,15 +359,17 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
         template in round 2, making that ``.replace()`` call a
         pre-existing no-op even in the OLD code.
         """
-        agent_param, page_db_path = viz_agents._resolve_agent(query)
-        if not page_db_path:
+        agent_param, page_agent = viz_agents._resolve_agent(query)
+        if not page_agent:
             self._json(
                 {"error": f"Unknown agent: {agent_param!r}", "agent": agent_param},
                 status=404,
             )
             return
 
-        data_dir = os.path.dirname(page_db_path) if page_db_path else None
+        data_dir = (str(viz_agents.own_home())
+                    if viz_agents.AGENTS[page_agent].get("own")
+                    and viz_agents.own_home() is not None else None)
         footer_html = footer.render_footer(data_dir)
         with open(_WORKBENCH_TEMPLATE_PATH, encoding="utf-8") as f:
             template = f.read()
@@ -423,18 +425,19 @@ def main():
     )
     parser.add_argument("--port", type=int, default=_DEFAULT_PORT,
                         help=f"Port to listen on (default: {_DEFAULT_PORT})")
+    parser.add_argument("--snapshot-root", default=None,
+                        help="The directory of published snapshots: every immediate "
+                             "subdirectory is a seat (same flag and checks as viz.server).")
     parser.add_argument("--db", default=None,
-                        help="Show one graph: register one anonymous "
-                             "'default' agent at PATH (a knowledge.db file or "
-                             f"a directory containing one). Default: {viz_agents.DEFAULT_DB}")
+                        help="REFUSED (any value): viz opens no live store. Use "
+                             "--snapshot-root.")
     parser.add_argument("--config", default=None,
                         help="Optional config JSON: override labels/default/exclude "
-                             "for auto-detected agents, or add agents with explicit db. "
-                             "Without --no-autodetect, auto-detect is always the base.")
+                             "for the seats of the snapshot root (a 'db' key is refused).")
     parser.add_argument("--bind", default="127.0.0.1",
                         help="Address to bind to (default: 127.0.0.1)")
     parser.add_argument("--no-autodetect", action="store_true",
-                        help="Disable auto-discovery; use only --config or --db.")
+                        help="Do not list the root: use only the seats --config names.")
     parser.add_argument("--access-log", default=None,
                         help="Optional path to an access-log file. When set, appends "
                              "one line per request (ISO-UTC method path status "
@@ -447,8 +450,8 @@ def main():
         global _ACCESS_LOG_PATH
         _ACCESS_LOG_PATH = os.path.expanduser(args.access_log)
 
-    if args.config and args.db:
-        parser.error("--config and --db are mutually exclusive")
+    if args.db:
+        parser.error(viz_agents.DB_REFUSAL)
 
     # engram-alpha#4441: the same configured viz.allowed_origins viz.server reads, from this
     # process's own config, feeding both the Origin and the Host check.
@@ -457,7 +460,10 @@ def main():
     # Resolves AGENTS/DEFAULT_AGENT/etc from the SAME flags viz.server's own
     # main() uses, via the SAME shared helper -- "against the same operator
     # config" per the issue's own text.
-    viz_agents.configure_agents_from_args(args)
+    try:
+        viz_agents.configure_agents_from_args(args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     HTTPServer.allow_reuse_address = True
     bind = args.bind or "127.0.0.1"
@@ -466,8 +472,8 @@ def main():
     print("Agents registered:")
     for name, info in viz_agents.AGENTS.items():
         marker = " (default)" if name == viz_agents.DEFAULT_AGENT else ""
-        exists = "" if os.path.exists(info["db"]) else " [MISSING]"
-        print(f"   - {name}{marker}: {info['db']}{exists}")
+        where = info.get("snapshot") or "own view only"
+        print(f"   - {name}{marker}: {where}")
     print("Press Ctrl-C to stop.\n")
     try:
         server.serve_forever()

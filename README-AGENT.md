@@ -731,7 +731,7 @@ directory (not as a direct script path):
 ```bash
 cd ~/.engram/marketplace/plugins/engram
 python3 -m viz.server                       # default port 5001
-python3 -m viz.server --port 8080 --db /path/to/knowledge.db
+python3 -m viz.server --port 8080 --snapshot-root /path/to/snapshot-root   # the directory of published snapshots; --db is refused
 ```
 
 Open `http://localhost:5001` (graph) or `/health` (dashboard). Leave it running in a

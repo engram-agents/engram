@@ -1,6 +1,15 @@
 """viz.agents — agent discovery, resolution, and config-merge
 (engram-alpha#2555 PR A, pure relocation of viz_server.py's agent-registry
-functions, byte-identical function bodies).
+functions).
+
+engram#5100 slice 4: the registry no longer holds a live store. A seat is a
+directory of the snapshot root (``--snapshot-root``), registered as
+``{"name", "label", "snapshot", "unavailable", "own"}``; ``snapshot`` is the
+``latest.db`` path, and every read goes through ``viz.data.snapshot_reader``
+(``resolve_snapshot`` below), which re-runs every check at every open. The
+seat viz runs as is also registered (``own``): its own view comes from the
+home the home resolver gives, never from a flag. ``--db`` and a config ``db``
+entry are refused at startup.
 
 Owns the package-wide mutable agent registry: ``AGENTS`` and
 ``DEFAULT_AGENT`` are REASSIGNED (not mutated in place) by
@@ -17,16 +26,14 @@ splitting this file.
 
 from __future__ import annotations
 
-import glob
 import json
 import logging
 import os
-import sqlite3
 import time
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from .data.sqlite_ro import connect_ro
+from .data import snapshot_reader as _sr
 
 try:  # flat runtime module: installed plugin / src/engram on sys.path (the sqlite_ro.py pair; #3863 step 3c-i)
     from engram_home_resolver import engram_home, engram_home_or_none
@@ -42,29 +49,41 @@ _disc_log = logging.getLogger("viz.agents.discover")
 # ENGRAM_HOME raises ValueError here, at import, naming the value (no wrapper; not an ImportError, so the fallback
 # import above does not swallow it).
 _ENGRAM_HOME = str(engram_home())
-DEFAULT_DB = str(Path(_ENGRAM_HOME) / "knowledge.db")
 DEFAULT_PORT = 5001
 
-# Agent registry — populated in main() from --config or --db.
-# Maps name -> {"name": str, "label": str, "db": str (resolved abs path)}.
+# Agent registry — populated in main() from --snapshot-root and --config.
+# Maps name -> {"name": str, "label": str, "snapshot": str | None (the checked latest.db path),
+# "unavailable": str | None (the reason discovery already found), "own": bool}.
 AGENTS: dict = {}
 DEFAULT_AGENT: str = ""
 
+# The snapshot root (--snapshot-root), or None. Read at every discovery and every open.
+SNAPSHOT_ROOT: "str | None" = None
+
+DB_REFUSAL = (
+    "--db is no longer accepted: viz does not open a live store (engram#5100). Name the "
+    "snapshot root instead: --snapshot-root <dir> (the directory the host's publish steps fill, "
+    "one subdirectory per seat)."
+)
+CONFIG_DB_REFUSAL = (
+    "a viz --config entry may not carry 'db': viz does not open a live store (engram#5100). "
+    "Remove the 'db' key and launch with --snapshot-root <dir>; a config entry may still set "
+    "'label'."
+)
+
 # ---------------------------------------------------------------------------
-# Live agent registry cache — refreshed on a TTL so newly-born agents appear
-# in the UI without restarting the viz server.  Seeded by main(); refreshed by
-# _refresh_agents_if_stale() at every registry read that drives the UI.
+# Live agent registry cache — refreshed on a TTL so newly-published seats appear
+# in the UI without restarting the viz server.  Seeded by configure_agents_from_args;
+# refreshed by _refresh_agents_if_stale() at every registry read that drives the UI.
 # ---------------------------------------------------------------------------
 
 _AGENT_CACHE_TTL_SECONDS: float = 45.0
 _AGENT_CACHE_TS: float = 0.0  # time.monotonic() of last successful scan; 0 → never
 
-# Startup mode — set in main() so _refresh_agents_if_stale replays the same path.
-# "single_db"         → --db explicit or --no-autodetect without --config; static.
-# "config_only"       → --no-autodetect --config; reload config on TTL (no home-scan).
-# "discover_merge"    → discover + --config; re-scan + merge on TTL.
-# "discover_only"     → discover, no --config, agents found; re-scan on TTL.
-# "discover_fallback" → discover, no --config, nothing found; retry discovery on TTL.
+# Startup mode — set by configure_agents_from_args so _refresh_agents_if_stale replays it.
+# "own_only"  → no snapshot root: the own seat alone; static.
+# "discover"  → root scan (+ --config overrides); re-scan on TTL.
+# "config"    → --no-autodetect --config: only the config-named seats (+ own); re-scan on TTL.
 _AGENT_STARTUP_MODE: str = ""
 _AGENT_STARTUP_CONFIG: str = ""  # --config path for modes that need it
 
@@ -106,12 +125,25 @@ def _pick_default(agents: dict) -> str:
     return sorted(agents.keys())[0]
 
 
-def _load_config(path: str) -> tuple[dict, str]:
-    """Parse a config JSON that lists several agents' graphs. Returns (agents_dict, default_name).
+def own_home():
+    """The home the home resolver gives, or None. The only source of the own seat's home: never a
+    flag, never the snapshot root."""
+    try:
+        return engram_home_or_none()
+    except Exception:
+        return None
 
-    Schema (see active-work/viz-server-multi-agent-2026-05-04.md):
-      {"agents": [{"name": str, "db": str, "label": str (optional)}, ...],
-       "default": str (optional — first agent if omitted)}
+
+def _entry(name, label=None, snapshot=None, unavailable=None, own=False) -> dict:
+    return {"name": name, "label": label or name, "snapshot": snapshot,
+            "unavailable": unavailable, "own": own}
+
+
+def _load_config(path: str) -> tuple[dict, str]:
+    """Parse a config JSON that names agents. Returns (agents_dict, default_name).
+
+    Schema: {"agents": [{"name": str, "label": str (optional)}, ...], "default": str (optional)}.
+    A 'db' key is refused (engram#5100): viz opens no live store.
     """
     with open(path) as f:
         cfg = json.load(f)
@@ -120,200 +152,85 @@ def _load_config(path: str) -> tuple[dict, str]:
         raise ValueError(f"{path}: 'agents' list is empty or missing")
     agents = {}
     for a in raw_agents:
-        if "name" not in a or "db" not in a:
-            raise ValueError(f"{path}: agent missing required keys 'name' or 'db': {a!r}")
+        if "name" not in a:
+            raise ValueError(f"{path}: agent missing required key 'name': {a!r}")
+        if "db" in a:
+            raise ValueError(f"{path}: {CONFIG_DB_REFUSAL}")
         name = a["name"]
-        agents[name] = {
-            "name": name,
-            "label": a.get("label", name),
-            "db": os.path.expanduser(a["db"]),
-        }
+        agents[name] = _entry(name, a.get("label", name))
     default = cfg.get("default") or next(iter(agents))
     if default not in agents:
         raise ValueError(f"{path}: default '{default}' is not in the agents list")
     return agents, default
 
 
-def _registered_homes(root) -> list:
-    """Trusted registry homes for a login-home root (engram_home_registry);
-    [] when the module is unavailable or the entry is absent / untrusted."""
-    try:
-        from engram_home_registry import homes_for
-        return list(homes_for(root))
-    except Exception as e:
-        _disc_log.debug("discover_agents: registry read failed for %s: %s", root, e)
-        return []
+def discover_agents(snapshot_root=None) -> dict:
+    """The seats of the snapshot root: one registry entry per immediate subdirectory.
 
-
-def discover_agents(scan_roots=None) -> dict:
-    """Auto-discover local ENGRAM agents by scanning home directories.
-
-    For each root in scan_roots (default: every /home/* entry plus the running
-    user's own home), glob '<root>/.engram*' (the default $ENGRAM_HOME name), skip backup/baseline dirs, and
-    for each candidate require both knowledge.db and config.json. Read
-    agent_name from config.json (the canonical field). Register the agent under
-    that name with its db path.
-
-    Returns a dict: agent_name -> {"name": str, "label": str, "db": str}.
-    Never raises — a partial result (only readable agents) is correct behavior.
+    Opens nothing: it lists the root (after the root and chain checks, at every call) and
+    registers each directory under its own name, carrying the ``latest.db`` path and, for a
+    directory whose name or type already earns a refusal, the reason. It looks at no home, no
+    ``knowledge.db`` and no config.json. Never raises: an unusable root is an empty result (the
+    reason is shown per seat, at the next open).
     """
-    if scan_roots is None:
-        roots: list = []
-        try:
-            roots = [Path(p) for p in glob.glob("/home/*") if Path(p).is_dir()]
-        except Exception as e:
-            _disc_log.debug("discover_agents: /home/* glob failed: %s", e)
-        try:
-            own_home = Path.home()
-            if own_home not in roots:
-                roots.append(own_home)
-        except Exception as e:
-            _disc_log.debug("discover_agents: Path.home() failed: %s", e)
-    else:
-        roots = [Path(r) for r in scan_roots]
-
-    agents: dict = {}
-
-    for root in roots:
-        try:
-            candidates = sorted(root.glob(".engram*"))
-        except Exception as e:
-            _disc_log.debug("discover_agents: glob failed for root %s: %s", root, e)
-            candidates = []
-
-        # #3863 PR 5 (R3): the seat's registered home goes FIRST; the glob
-        # stays as the fallback.  A registered home need not be a .engram*
-        # directory.  Dedupe by realpath so a home found both ways counts once.
-        registered = [Path(h) for h in _registered_homes(root)]
-        registered_real = {os.path.realpath(str(h)) for h in registered}
-        seen_real: set = set()
-        ordered: list = []
-        for cand in registered + candidates:
-            try:
-                key = os.path.realpath(str(cand))
-            except Exception:
-                key = str(cand)
-            if key in seen_real:
-                continue
-            seen_real.add(key)
-            ordered.append(cand)
-        candidates = ordered
-
-        for candidate in candidates:
-            try:
-                name_part = candidate.name
-                # Skip backup and baseline dirs.  Only a GLOB guess gets this
-                # heuristic: a home the seat registered itself is trusted as
-                # named, whatever its basename (Mira, #3885).
-                if (os.path.realpath(str(candidate)) not in registered_real
-                        and (name_part.endswith(".bak") or "baseline" in name_part)):
-                    continue
-                if not candidate.is_dir():
-                    continue
-
-                db_path = candidate / "knowledge.db"
-                config_path = candidate / "config.json"
-
-                if not db_path.exists() or not config_path.exists():
-                    continue
-
-                try:
-                    with open(config_path) as f:
-                        cfg = json.load(f)
-                except Exception as e:
-                    _disc_log.debug(
-                        "discover_agents: could not read config %s: %s", config_path, e
-                    )
-                    continue
-
-                agent_name = cfg.get("agent_name", "")
-                if not agent_name or not isinstance(agent_name, str):
-                    _disc_log.debug(
-                        "discover_agents: no agent_name in %s, skipping", config_path
-                    )
-                    continue
-
-                if agent_name in agents:
-                    _disc_log.debug(
-                        "discover_agents: collision — '%s' already registered "
-                        "(db=%s), skipping %s",
-                        agent_name, agents[agent_name]["db"], db_path,
-                    )
-                    continue
-
-                agents[agent_name] = {
-                    "name": agent_name,
-                    "label": agent_name,
-                    "db": str(db_path),
-                }
-            except Exception as e:
-                _disc_log.debug(
-                    "discover_agents: error processing candidate %s: %s", candidate, e
-                )
-                continue
-
-    return agents
+    root = snapshot_root if snapshot_root is not None else SNAPSHOT_ROOT
+    if not root:
+        return {}
+    try:
+        seats = _sr.list_seats(root)
+    except _sr.Refused as exc:
+        _disc_log.debug("discover_agents: root %s refused: %s", root, exc)
+        return {}
+    except Exception as exc:
+        _disc_log.debug("discover_agents: listing %s failed: %s", root, exc)
+        return {}
+    out = {}
+    for seat in seats:
+        out[seat.name] = _entry(
+            seat.name, snapshot=os.path.join(seat.path, _sr.SHARED_FILE),
+            unavailable=seat.refusal.reason if seat.refusal else None)
+    return out
 
 
 def _merge_config_over_discovered(discovered: dict, config_path: str) -> tuple[dict, str]:
     """Layer an explicit config file on top of a discovered agent registry.
 
-    Merge semantics (auto-detect is base, config is override layer):
-    1. Start from 'discovered' (auto-detected agents).
+    Merge semantics (discovery is the base, config is the override layer):
+    1. Start from 'discovered'.
     2. Apply 'exclude' list — drop named agents.
-    3. For each entry in config 'agents':
-       - If already discovered: override label (and db if explicitly given).
-         'db' is optional for override entries — label-only override is valid.
-       - If not discovered and has 'db': add the agent (back-compat).
-       - If not discovered and no 'db': warn and skip.
-    4. Default: config 'default' field wins; else `_pick_default` — the
-       own-agent ($ENGRAM_HOME/config.json agent_name) if present among the
-       merged agents, else the first agent by sorted name.
+    3. For each entry in config 'agents': a discovered name gets its label overridden; an
+       undiscovered name is skipped with a warning (there is no live store to add it by). A
+       'db' key is refused outright (engram#5100).
+    4. Default: config 'default' field wins; else `_pick_default`.
 
     Returns (merged_agents_dict, default_name).
     """
     with open(config_path) as f:
         cfg = json.load(f)
 
-    # Deep-copy the inner dicts too: a shallow dict(discovered) would share the
-    # inner {name,label,db} objects, so the label/db overrides below would mutate
-    # the caller's discovered dict. main() doesn't reuse it today, but the
-    # don't-mutate-the-caller invariant must hold for any future caller/test.
     agents = {k: dict(v) for k, v in discovered.items()}
 
-    # Step 2: exclude
+    for a in cfg.get("agents", []):
+        if "db" in a:
+            raise ValueError(f"{config_path}: {CONFIG_DB_REFUSAL}")
+
     for name in cfg.get("exclude", []):
         if name in agents:
             agents.pop(name)
         else:
             _disc_log.debug("_merge_config: exclude '%s' not in registry, ignoring", name)
 
-    # Step 3: layer explicit entries
     for a in cfg.get("agents", []):
         name = a.get("name")
         if not name:
             continue
         if name in agents:
-            # Override fields on an already-discovered entry.
             if "label" in a:
                 agents[name]["label"] = a["label"]
-            if "db" in a:
-                agents[name]["db"] = os.path.expanduser(a["db"])
         else:
-            # Not auto-detected — add if db is provided, skip otherwise.
-            if "db" in a:
-                agents[name] = {
-                    "name": name,
-                    "label": a.get("label", name),
-                    "db": os.path.expanduser(a["db"]),
-                }
-            else:
-                _disc_log.warning(
-                    "_merge_config: agent '%s' not auto-detected and no db given — skipping",
-                    name,
-                )
+            _disc_log.warning(
+                "_merge_config: agent '%s' is not a seat of the snapshot root — skipping", name)
 
-    # Step 4: default
     explicit_default = cfg.get("default")
     if explicit_default:
         if explicit_default not in agents:
@@ -328,16 +245,48 @@ def _merge_config_over_discovered(discovered: dict, config_path: str) -> tuple[d
     return agents, default
 
 
+def _with_own_seat(agents: dict) -> dict:
+    """Mark the seat viz runs as. It is the root directory named like the own agent (exact, or
+    lower-cased: the directory pattern has no capitals); if there is none, the own seat is added
+    by itself so its own view is still shown. No own home (or no own agent name) adds nothing."""
+    home = own_home()
+    if home is None:
+        return agents
+    own_name = _own_agent_name() or "default"
+    for key in (own_name, own_name.lower()):
+        if key in agents:
+            agents[key]["own"] = True
+            return agents
+    agents[own_name] = _entry(own_name, own=True)
+    return agents
+
+
+def _build_registry(config_path: str, autodetect: bool) -> tuple[dict, str]:
+    """The registry as of now: root seats, config overrides, the own seat."""
+    found = discover_agents(SNAPSHOT_ROOT)
+    if config_path:
+        if autodetect:
+            agents, default = _merge_config_over_discovered(found, config_path)
+        else:
+            named, default = _load_config(config_path)
+            agents = {n: {**found[n], "label": named[n]["label"]} for n in named if n in found}
+            default = default if default in agents else ""
+    else:
+        agents, default = found, ""
+    agents = _with_own_seat(agents)
+    if not default or default not in agents:
+        default = _pick_default(agents)
+    return agents, default
+
+
 def _refresh_agents_if_stale(ttl_seconds: float | None = None) -> None:
     """Refresh AGENTS/DEFAULT_AGENT when the cache is older than ttl_seconds.
 
-    Clock: time.monotonic() — patchable in tests via unittest.mock.patch.
-
-    Modes that re-scan home directories: discover_merge, discover_only,
-    discover_fallback.  Static modes (single_db) never re-scan.
-
-    Fail-safe: on any exception, keep the last-good registry and log a warning
-    so the calling request still succeeds.
+    Clock: time.monotonic() — patchable in tests via unittest.mock.patch. Modes that re-scan the
+    snapshot root: discover, config. Fail-safe: on any exception, keep the last-good registry
+    and log a warning so the calling request still succeeds. A scan that finds no seat while the
+    registry holds some is a transient failure (or a refused root, which every open reports per
+    seat): keep last-good.
     """
     global AGENTS, DEFAULT_AGENT, _AGENT_CACHE_TS
 
@@ -346,42 +295,16 @@ def _refresh_agents_if_stale(ttl_seconds: float | None = None) -> None:
     if now - _AGENT_CACHE_TS <= ttl:
         return  # within TTL — cache hit
 
-    if _AGENT_STARTUP_MODE in ("single_db", ""):
-        # Static registry or not yet seeded by main() — nothing to refresh.
+    if _AGENT_STARTUP_MODE in ("own_only", ""):
         return
 
     try:
-        if _AGENT_STARTUP_MODE == "config_only":
-            new_agents, new_default = _load_config(_AGENT_STARTUP_CONFIG)
-        elif _AGENT_STARTUP_MODE == "discover_merge":
-            discovered = discover_agents()
-            if not discovered:
-                # Empty discover in merge-mode is a transient scan failure (homes
-                # briefly unreadable) — startup found agents in this mode, so an
-                # empty result now is a regression, not "all agents gone". Merging
-                # {} would narrow the registry to config-explicit agents and drop
-                # discovered-only ones for one TTL. Keep last-good (symmetric with
-                # the discover_only/fallback guard below).
-                _AGENT_CACHE_TS = now
-                return
-            new_agents, new_default = _merge_config_over_discovered(
-                discovered, _AGENT_STARTUP_CONFIG
-            )
-        elif _AGENT_STARTUP_MODE in ("discover_only", "discover_fallback"):
-            new_agents = discover_agents()
-            if new_agents:
-                new_default = _pick_default(new_agents)
-            else:
-                # Nothing found — keep current registry, bump timestamp to avoid
-                # hammering on a persistently empty scan.
-                _AGENT_CACHE_TS = now
-                return
-        else:
-            _disc_log.debug(
-                "_refresh_agents_if_stale: unknown mode %r, skipping", _AGENT_STARTUP_MODE
-            )
+        new_agents, new_default = _build_registry(
+            _AGENT_STARTUP_CONFIG, _AGENT_STARTUP_MODE == "discover")
+        if not any(not e.get("own") for e in new_agents.values()) and any(
+                not e.get("own") for e in AGENTS.values()):
+            _AGENT_CACHE_TS = now
             return
-
         AGENTS = new_agents
         DEFAULT_AGENT = new_default
         _AGENT_CACHE_TS = now
@@ -397,127 +320,99 @@ def _refresh_agents_if_stale(ttl_seconds: float | None = None) -> None:
 
 
 def _resolve_agent(query_string: str) -> tuple[str, str]:
-    """Pick an agent given the query string. Returns (name, db_path).
+    """Pick an agent given the query string. Returns (name, registered) where `registered` is
+    the name when it is a registered seat and "" when it is not.
 
-    Falls back to DEFAULT_AGENT when ?agent is omitted. Returns
-    (requested_name, "") when ?agent names something unregistered, so the
-    handler can surface a clear error instead of silently swapping in the
-    default.
+    Falls back to DEFAULT_AGENT when ?agent is omitted. Returns (requested_name, "") when ?agent
+    names something unregistered, so the handler can surface a clear error instead of silently
+    swapping in the default.
     """
     _refresh_agents_if_stale()
     qs = parse_qs(query_string or "")
     requested = qs.get("agent", [None])[0]
     name = requested or DEFAULT_AGENT
     if name in AGENTS:
-        return name, AGENTS[name]["db"]
+        return name, name
     return name or "", ""
 
 
 def configure_agents_from_args(args) -> None:
-    """Resolve AGENTS/DEFAULT_AGENT/_AGENT_STARTUP_MODE/_AGENT_STARTUP_CONFIG
-    from parsed CLI args, and seed _AGENT_CACHE_TS so the first live-refresh
-    check is a cache hit (engram-alpha#2754 PR B).
+    """Resolve AGENTS/DEFAULT_AGENT/SNAPSHOT_ROOT/_AGENT_STARTUP_MODE/_AGENT_STARTUP_CONFIG from
+    parsed CLI args, and seed _AGENT_CACHE_TS so the first live-refresh check is a cache hit
+    (engram-alpha#2754 PR B). Shared by ``viz.server`` and ``viz.workbench`` so both resolve the
+    identical set from the same flags.
 
-    Extracted out of ``viz.server.main()`` (where this exact ~50-line block
-    originally lived, byte-identical in behavior) so BOTH ``viz.server``
-    (``:5001``) and ``viz.workbench`` (``:5021``, the new standalone Curve
-    Workbench entry point this same PR adds) resolve the IDENTICAL agent
-    set from the same flags -- the issue's own words: "against the same
-    operator config." A hand-copied second implementation would drift the
-    moment one caller's resolution logic changed and the other's didn't.
-
-    *args* is any object exposing ``.db``, ``.config``, ``.no_autodetect``
-    attributes matching this module's ``--db``/``--config``/
-    ``--no-autodetect`` argparse flags (an ``argparse.Namespace`` from
-    either caller's own parser satisfies this structurally -- no shared
-    parser object is required). Callers remain responsible for their OWN
-    ``--config``/``--db`` mutual-exclusivity validation via their own
-    ``parser.error(...)`` before calling this (that check needs the
-    caller's own parser instance for its usage message, so it isn't
-    extracted here).
-
-    Mutates THIS module's own AGENTS/DEFAULT_AGENT/etc. via ``global``
-    assignment -- never attribute-assignment on some OTHER module object.
-    This is the same hazard this module's own docstring already documents
-    for every reader of AGENTS/DEFAULT_AGENT: a caller reassigns via
-    ``viz_agents.AGENTS = ...`` (attribute access on the live module
-    object); this function, being IN the module, reassigns via ``global``
-    instead -- both forms rebind the SAME module attribute, so every other
-    module's ``viz_agents.AGENTS`` read sees the update either way.
+    *args* exposes ``.snapshot_root``, ``.config``, ``.no_autodetect`` and ``.db``. Raises
+    ``ValueError`` (the callers turn it into ``parser.error``) for ``--db`` of any value, for a
+    config 'db' entry, and for a ``--snapshot-root`` that fails the root checks, each naming the
+    flag. Mutates THIS module's own globals, never attributes of another module.
     """
-    global AGENTS, DEFAULT_AGENT, _AGENT_STARTUP_MODE, _AGENT_STARTUP_CONFIG, _AGENT_CACHE_TS
+    global AGENTS, DEFAULT_AGENT, SNAPSHOT_ROOT, _AGENT_STARTUP_MODE, _AGENT_STARTUP_CONFIG, \
+        _AGENT_CACHE_TS
 
-    if args.db:
-        # Explicit --db always means the one agent at that path (unchanged behavior).
-        db = os.path.expanduser(args.db)
-        if os.path.isdir(db):
-            db = os.path.join(db, "knowledge.db")
-        AGENTS = {"default": {"name": "default", "label": "Default", "db": db}}
-        DEFAULT_AGENT = "default"
-        _AGENT_STARTUP_MODE = "single_db"
-    elif args.no_autodetect:
-        # Opt-out: explicit-config-only path (old behavior).
-        if args.config:
-            AGENTS, DEFAULT_AGENT = _load_config(args.config)
-            _AGENT_STARTUP_MODE = "config_only"
-            _AGENT_STARTUP_CONFIG = args.config
-        else:
-            db = DEFAULT_DB
-            AGENTS = {"default": {"name": "default", "label": "Default", "db": db}}
-            DEFAULT_AGENT = "default"
-            _AGENT_STARTUP_MODE = "single_db"
+    if getattr(args, "db", None):
+        raise ValueError(DB_REFUSAL)
+    root = getattr(args, "snapshot_root", None)
+    if root:
+        root = os.path.abspath(os.path.expanduser(root))
+        try:
+            _sr.check_root(root)
+        except _sr.Refused as exc:
+            raise ValueError(f"--snapshot-root {root}: {exc.reason}: {exc.detail}")
+    SNAPSHOT_ROOT = root or None
+    config = getattr(args, "config", None) or ""
+    autodetect = not getattr(args, "no_autodetect", False)
+
+    if not root and not config:
+        mode = "own_only"
     else:
-        # Default path: auto-detect is the base.
-        discovered = discover_agents()
-        if args.config:
-            # Layer explicit config on top of discovered.
-            AGENTS, DEFAULT_AGENT = _merge_config_over_discovered(discovered, args.config)
-            _AGENT_STARTUP_MODE = "discover_merge"
-            _AGENT_STARTUP_CONFIG = args.config
-        elif discovered:
-            # Pure auto-detect: prefer the launching context's own agent as
-            # default; fall back to alphabetically first for determinism.
-            AGENTS = discovered
-            DEFAULT_AGENT = _pick_default(AGENTS)
-            _AGENT_STARTUP_MODE = "discover_only"
-        else:
-            # Nothing discovered and no config — fall back to the one-agent default.
-            db = DEFAULT_DB
-            AGENTS = {"default": {"name": "default", "label": "Default", "db": db}}
-            DEFAULT_AGENT = "default"
-            _AGENT_STARTUP_MODE = "discover_fallback"
+        mode = "discover" if autodetect else "config"
+    new_agents, new_default = _build_registry(config, autodetect)
+    AGENTS, DEFAULT_AGENT = new_agents, new_default
+    _AGENT_STARTUP_MODE = mode
+    _AGENT_STARTUP_CONFIG = config
 
     # Seed the live-refresh cache timestamp so the first request is a cache hit.
     _AGENT_CACHE_TS = time.monotonic()
 
 
+def resolve_snapshot(name: str, *, now=None):
+    """The open snapshot (or the named reason) a page reads for the registered seat `name`:
+    ``viz.data.snapshot_reader.Resolved``, a context manager. Every check runs at every call."""
+    entry = AGENTS.get(name)
+    if entry is None:
+        return _sr.Resolved(None, "unknown_agent", [])
+    is_own = bool(entry.get("own"))
+    return _sr.resolve_seat(SNAPSHOT_ROOT, name, is_own=is_own,
+                            home=own_home() if is_own else None, now=now)
+
+
+def node_count(snapshot) -> int:
+    """The current-node count of an open snapshot, the same query for every view."""
+    return snapshot.conn.execute("SELECT COUNT(*) FROM nodes WHERE is_current = 1").fetchone()[0]
+
+
 def get_agents_meta() -> list:
-    """Per-agent status snapshot for /api/agents (drives the UI dropdown)."""
+    """Per-agent status for /api/agents (drives the UI dropdown): the file's view, built_at,
+    stale and future flags, the notes a page must show, and the reason when unavailable."""
     _refresh_agents_if_stale()
     out = []
     for name, info in AGENTS.items():
-        entry = {"name": name, "label": info.get("label", name), "db": info["db"]}
-        if not os.path.exists(info["db"]):
-            entry["available"] = False
-            entry["error"] = "Database file not found"
-            entry["current_node_count"] = 0
-        else:
-            try:
-                conn = connect_ro(info['db'])
-                cnt = conn.execute(
-                    "SELECT COUNT(*) FROM nodes WHERE is_current = 1"
-                ).fetchone()[0]
-                conn.close()
-                entry["available"] = True
-                entry["current_node_count"] = cnt
-            except sqlite3.OperationalError as e:
-                entry["available"] = False
-                entry["error"] = str(e)
-                entry["current_node_count"] = 0
-            except Exception as e:
-                entry["available"] = False
-                entry["error"] = str(e)
-                entry["current_node_count"] = 0
+        entry = {"name": name, "label": info.get("label", name), "snapshot": info.get("snapshot"),
+                 "own": bool(info.get("own"))}
+        try:
+            with resolve_snapshot(name) as res:
+                entry["notes"] = list(res.notes)
+                if res.snapshot is None:
+                    entry.update(available=False, error=res.unavailable, detail=res.detail,
+                                 current_node_count=0)
+                else:
+                    snap = res.snapshot
+                    entry.update(snap.freshness())
+                    entry["available"] = True
+                    entry["current_node_count"] = node_count(snap)
+        except Exception as e:
+            entry.update(available=False, error=f"unavailable: {type(e).__name__}: {e}",
+                         current_node_count=0)
         out.append(entry)
     return out
-

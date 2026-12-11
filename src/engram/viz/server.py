@@ -5,26 +5,24 @@ viz.server — ENGRAM Visualization Server entry point
 class + ``main()``, byte-identical served-output contract).
 
 Serves a D3.js force-directed graph of an ENGRAM knowledge graph in the
-browser. Stdlib-only. Three operating modes:
+browser. Stdlib-only. Viz opens no live store (engram#5100, slice 4): it reads only
+the files each seat's owner publishes. Modes:
 
-* Auto-detect (default — no flags): scan accessible /home/* dirs + running
-  user's home for .engram*/ folders ($ENGRAM_HOME's default is one); read agent_name from each config.json.
-  If nothing found, falls back to the one-agent default (``DEFAULT_DB`` in viz/agents.py:
-  knowledge.db under $ENGRAM_HOME, default ~/.engram, resolved once when viz/agents.py is
-  imported, see engram-alpha#3863; agent_name lookup in viz/agents.py reads it too).
-  An optional --config layered on top overrides labels/default/exclude and can
-  add agents that weren't auto-detected (back-compat with explicit-db entries).
-* One agent (--db PATH): register one anonymous 'default' agent at PATH
-  (a knowledge.db file or a directory containing one).
-* Explicit-only (--no-autodetect [--config PATH]): skip auto-discovery; use
-  only the explicit config or the one-agent default.
+* Snapshot root (--snapshot-root DIR): every immediate subdirectory of DIR is a seat;
+  ``DIR/<name>/latest.db`` is what its pages read (the root's checks run at every open).
+  The seat viz runs as also shows its own view (``<ENGRAM_HOME>/snapshots/own.db``, the
+  home from the home resolver). An optional --config layered on top overrides labels /
+  default / exclude (a 'db' key in it is refused).
+* No flags: only the own seat, if it publishes an own view.
+* Explicit-only (--no-autodetect --config PATH): only the config-named seats (+ own).
+* --db is REFUSED, whatever its value: viz does not open a knowledge.db or a snapshot
+  by path. The replacement is --snapshot-root.
 
 Usage (module invocation — see the INVOCATION NOTE below for why this is
 the shape this file expects, not direct script execution):
-    python -m viz.server                                 # auto-detect (new default)
-    python -m viz.server --db /path/to/knowledge.db      # one agent, custom path
-    python -m viz.server --config /path/to/agents.json   # auto-detect + override
-    python -m viz.server --no-autodetect --config agents.json  # explicit-only
+    python -m viz.server --snapshot-root /srv/engram-snapshots
+    python -m viz.server --snapshot-root DIR --config /path/to/agents.json   # overrides
+    python -m viz.server --no-autodetect --snapshot-root DIR --config agents.json
 
 INVOCATION NOTE (engram-alpha#2555 PR A): the original ``viz_server.py`` was
 a single flat file with no relative imports, so it could be run directly
@@ -306,7 +304,7 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
             # or the exact requested name unresolved-and-unmodified if it
             # names an unregistered agent, never silently swapped) -- reuse
             # its result rather than re-deriving a narrower one here.
-            agent_param, page_db_path = viz_agents._resolve_agent(parsed.query)
+            agent_param, page_agent = viz_agents._resolve_agent(parsed.query)
             active_tab = viz_urls.route_name_for_path(path)
             # route_name_for_path's own docstring says a None here would
             # mean routes.PAGE_ROUTES and urls._ROUTE_PATHS have drifted
@@ -322,16 +320,15 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
                 f"{path!r} is a known page route but url_for's registry "
                 f"doesn't know its route name"
             )
-            # Moments tab + page are hidden when the resolved agent has no
-            # moments (engram-alpha#3511). Read-only; a failing read hides
+            # Moments tab + page are hidden unless the resolved agent's snapshot
+            # is an own view with moments (engram-alpha#3511). A failing read hides
             # the tab rather than breaking every page's nav.
             has_moments = False
-            if page_db_path:
+            if page_agent:
                 try:
-                    # Short timeout: a locked DB must not stall every page's
-                    # render for SQLite's default 5 s.
-                    has_moments = viz_moments_data.has_moments(
-                        page_db_path, timeout=0.5)
+                    with viz_agents.resolve_snapshot(page_agent) as res:
+                        if res.snapshot is not None:
+                            has_moments = viz_moments_data.has_moments(res.snapshot)
                 except Exception:
                     logging.getLogger(__name__).warning(
                         "moments read failed for %r", agent_param, exc_info=True)
@@ -347,10 +344,14 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
             nav_html = shell._render_nav(active_tab, agent=agent_param,
                                          show_moments=has_moments)
             # Footer's data-provenance half needs the SELECTED agent's own
-            # data directory (the parent of its knowledge.db), not the
+            # data directory (the own seat's home), not the
             # process's default -- same resolved-agent value the nav just
             # used, per the per-selected-agent ruling on forum #389.
-            data_dir = os.path.dirname(page_db_path) if page_db_path else None
+            # Only the own seat has a data directory this process may name; any other
+            # seat's footer says "unversioned" rather than guess.
+            data_dir = (str(viz_agents.own_home())
+                        if page_agent and viz_agents.AGENTS[page_agent].get("own")
+                        and viz_agents.own_home() is not None else None)
             footer_html = footer.render_footer(data_dir)
             page = (
                 routes.PAGE_ROUTES[path]
@@ -361,10 +362,10 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
             return
 
         # Endpoints below are agent-scoped.
-        agent_name, db_path = viz_agents._resolve_agent(parsed.query)
+        agent_name, known = viz_agents._resolve_agent(parsed.query)
 
         if path == "/api/graph":
-            if not db_path:
+            if not known:
                 self._json({"nodes": [], "edges": [],
                             "error": f"Unknown agent: {agent_name!r}",
                             "agent": agent_name})
@@ -372,29 +373,29 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
                 # engram-alpha#2866 fix 4: serve the INDEX payload here, not
                 # get_graph's full one -- ~7x smaller on the wire. A clicked
                 # node's full data is fetched on demand via /api/node below.
-                resp = viz_graph_data.get_graph_index(db_path)
-                resp["agent"] = agent_name
-                self._json(resp)
+                self._json(self._page(agent_name, viz_graph_data.get_graph_index,
+                                      {"nodes": [], "edges": []}))
         elif path == "/api/node":
             # engram-alpha#2866 fix 4: GET /api/node?id=<id>&agent=<a> --
-            # the full node /api/graph's index no longer carries. Same
-            # tenant (db_path/?agent=) resolution as /api/graph above (both
-            # read agent_name/db_path off the single _resolve_agent() call
-            # made once for every agent-scoped endpoint, a few lines up).
+            # the full node /api/graph's index no longer carries.
             qs = parse_qs(parsed.query or "")
             node_id = (qs.get("id", [None])[0] or "").strip()
             if not node_id:
                 self._json({"error": "id parameter is required",
                             "agent": agent_name}, status=400)
-            elif not db_path:
-                # Mirrors /api/graph's own unknown-agent convention exactly
-                # (fail-honest 200 + error, not a 404) -- deliberately NOT
-                # the same as the unknown-NODE-id case below, which IS a 404.
+            elif not known:
                 self._json({"error": f"Unknown agent: {agent_name!r}",
                             "agent": agent_name})
             else:
-                node = viz_graph_data.get_node(db_path, node_id)
-                if node is None:
+                holder = {}
+
+                def _node(snap):
+                    node = viz_graph_data.get_node(snap, node_id)
+                    holder["found"] = node is not None
+                    return dict(node) if node is not None else {}
+
+                resp = self._page(agent_name, _node, {})
+                if not holder.get("found") and "unavailable" not in resp and "error" not in resp:
                     # Same body-less 404 shape as the catch-all route below
                     # (#2926's lesson): a keep-alive HTTP/1.1 client hangs on
                     # a body-less response with no Content-Length.
@@ -402,8 +403,6 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                 else:
-                    resp = dict(node)
-                    resp["agent"] = agent_name
                     self._json(resp)
         elif path == "/api/schema":
             # Schema is static (no DB required) — return the SSoT dict built
@@ -411,51 +410,39 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
             self._json(viz_schema_data.get_schema_data())
         elif path == "/api/meta":
             meta_resp = {"agent": agent_name,
-                         "db_path": db_path,
+                         "snapshot": viz_agents.AGENTS.get(agent_name, {}).get("snapshot"),
                          "default_agent": viz_agents.DEFAULT_AGENT,
                          "label": viz_agents.AGENTS.get(agent_name, {}).get("label", agent_name)}
-            # Include agent's memory-config (tier sizes, decay base) so the
-            # front-end tier-classification uses the actual config values,
-            # not viz-side hardcoded defaults. Lei flagged 2026-05-17 that
-            # viz was showing nodes as tier 3 because TIER2_MAX=1000 was
-            # hardcoded while config has tier2_max_nodes=4000.
+            # Include the own seat's memory-config (tier sizes, decay base) so the
+            # front-end tier-classification uses the actual config values. For any
+            # other seat the values are defaults and the payload says so.
             meta_resp["memory_config"] = viz_config_data._resolve_agent_config(agent_name)
             self._json(meta_resp)
         elif path == "/api/health":
-            if not db_path:
+            if not known:
                 self._json({"error": f"Unknown agent: {agent_name!r}",
                             "agent": agent_name}, status=404)
             else:
-                resp = viz_health_data.get_health_data(db_path)
-                resp["agent"] = agent_name
-                self._json(resp)
+                self._json(self._page(agent_name, viz_health_data.get_health_data, {}))
         elif path == "/api/moments":
-            # engram-alpha#3511: read-only; same agent resolution and
-            # unknown-agent convention as /api/graph (200 + error body).
-            if not db_path:
+            # engram-alpha#3511: same agent resolution and unknown-agent convention
+            # as /api/graph (200 + error body).
+            if not known:
                 self._json({"groups": [],
                             "error": f"Unknown agent: {agent_name!r}",
                             "agent": agent_name})
             else:
-                self._json({"groups": viz_moments_data.load_moments(db_path),
-                            "agent": agent_name})
+                self._json(self._page(agent_name, viz_moments_data.load_moments, {"groups": []}))
         elif path == "/api/stats":
-            if not db_path:
+            if not known:
                 self._json({"error": f"Unknown agent: {agent_name!r}",
                             "agent": agent_name}, status=404)
             else:
-                index_db_path = viz_stats_data._resolve_logs_index(agent_name)
-                resp = viz_stats_data.get_stats_data(index_db_path)
-                resp["agent"] = agent_name
-                self._json(resp)
+                self._json(self._page(agent_name, viz_stats_data.get_stats_data, {}))
         elif path == "/api/health/v2":
-            # health-v2 SSoT panel (engram-alpha#2518) -- backend loader
-            # only; the detail-view frontend that consumes this endpoint is
-            # a separate, not-yet-landed PR. One agent only (no /fleet
-            # here -- reading OTHER agents' snapshot directories needs a
-            # separate cross-UID permission design, out of scope for this
-            # slice).
-            if not db_path:
+            # health-v2 SSoT panel (engram-alpha#2518). One agent only; only the own
+            # seat has health snapshots this process may read.
+            if not known:
                 self._json({"error": f"Unknown agent: {agent_name!r}",
                             "agent": agent_name}, status=404)
             else:
@@ -463,14 +450,10 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
                 resp["agent"] = agent_name
                 self._json(resp)
         elif path == "/api/health/v2/series":
-            # health-v2 SERIES panel (engram-alpha#2575 PR C1) -- reads
-            # `series.db`'s own `export()` (health.series). Always 200, even
-            # for a fail-honest `{error, reason}` dict -- same convention as
-            # the sibling `/api/health/v2` endpoint above (the error IS the
-            # payload, not an HTTP-level failure); an unknown agent is the
-            # one case that still gets a real 404, matching every other
-            # per-agent endpoint on this handler.
-            if not db_path:
+            # health-v2 SERIES panel (engram-alpha#2575 PR C1). Always 200, even
+            # for a fail-honest `{error, reason}` dict; an unknown agent is the
+            # one case that still gets a real 404.
+            if not known:
                 self._json({"error": f"Unknown agent: {agent_name!r}",
                             "agent": agent_name}, status=404)
             else:
@@ -481,13 +464,9 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
                 resp["agent"] = agent_name
                 self._json(resp)
         elif path == "/api/health/v2/live":
-            # health-v2 LIVE score panel (engram-alpha#2518, live-score
-            # slice) -- recomputes a fresh snapshot on EVERY call, straight
-            # off the requested agent's own knowledge.db; never reads or
-            # writes a stored snapshot file. Lei's direction: "always
-            # recompute on page refresh ... the health dashboard is
-            # basically showing the realtime health score all the time".
-            if not db_path:
+            # health-v2 LIVE score panel (engram-alpha#2518). Viz opens no live
+            # store, so there is nothing to recompute from: the payload says so.
+            if not known:
                 self._json({"error": f"Unknown agent: {agent_name!r}",
                             "agent": agent_name}, status=404)
             else:
@@ -520,18 +499,16 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
                 from .data import health_workbench as viz_health_workbench_data
                 self._json(viz_health_workbench_data.get_workbench_model())
         elif path == "/api/calibration":
-            if not db_path:
+            if not known:
                 self._json({"error": f"Unknown agent: {agent_name!r}",
                             "agent": agent_name}, status=404)
             else:
-                resp = viz_calibration_data.get_calibration_data(db_path)
-                resp["agent"] = agent_name
-                self._json(resp)
+                self._json(self._page(agent_name, viz_calibration_data.get_calibration_data, {}))
         elif path == "/api/config":
             resp = viz_config_data.get_config_data(agent_name)
             self._json(resp)
         elif path == "/api/search":
-            if not db_path:
+            if not known:
                 self._json({"results": [], "error": f"Unknown agent: {agent_name!r}",
                             "agent": agent_name}, status=404)
             else:
@@ -541,9 +518,9 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
                     self._json({"results": [], "error": "q parameter is required",
                                 "agent": agent_name}, status=400)
                 else:
-                    resp = viz_graph_data.search_nodes(db_path, query)
-                    resp["agent"] = agent_name
-                    self._json(resp)
+                    self._json(self._page(
+                        agent_name, lambda snap: viz_graph_data.search_nodes(snap, query),
+                        {"results": []}))
         else:
             self.send_response(404)
             # Reviewer-fairy catch on PR-2926 (2026-09-14): an empty body with
@@ -611,7 +588,7 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
             return
 
         # Resolve agent — same as GET.
-        agent_name, _db_path = viz_agents._resolve_agent(parsed.query)
+        agent_name, _known = viz_agents._resolve_agent(parsed.query)
 
         try:
             result = viz_config_data.write_config_key(agent_name, key, body["value"])
@@ -624,6 +601,23 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
             return
         status = 200 if result.get("ok") else 400
         self._json(result, status=status)
+
+    def _page(self, agent_name: str, reader, unavailable_base: dict) -> dict:
+        """Open `agent_name`'s snapshot (every check, at this open), run `reader(snapshot)` and
+        return its payload with the agent, the file's freshness and the page notes attached; or,
+        when the seat is unavailable, `unavailable_base` plus the named reason: never an error
+        page, never a silent skip."""
+        with viz_agents.resolve_snapshot(agent_name) as res:
+            if res.snapshot is None:
+                resp = dict(unavailable_base)
+                resp.update(error=res.unavailable, unavailable=res.reason, detail=res.detail,
+                            notes=list(res.notes))
+            else:
+                resp = reader(res.snapshot)
+                resp.setdefault("snapshot", res.snapshot.freshness())
+                resp["notes"] = list(res.notes)
+        resp["agent"] = agent_name
+        return resp
 
     def _json(self, data: dict, status: int = 200):
         """Send JSON response. status defaults to 200 (preserves the historical
@@ -691,22 +685,26 @@ def _version_banner_lines(info: dict) -> list[str]:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="ENGRAM visualization server — D3 force-directed graph for knowledge.db"
+        description="ENGRAM visualization server — D3 force-directed graph of published snapshots"
     )
     parser.add_argument("--port", type=int, default=viz_agents.DEFAULT_PORT,
                         help=f"Port to listen on (default: {viz_agents.DEFAULT_PORT})")
+    parser.add_argument("--snapshot-root", default=None,
+                        help="The directory of published snapshots: every immediate "
+                             "subdirectory is a seat, read from <root>/<name>/latest.db. The "
+                             "root must be a real directory owned by root or by the user viz "
+                             "runs as, writable by no one else.")
     parser.add_argument("--db", default=None,
-                        help="Show one graph: register one anonymous "
-                             "'default' agent at PATH (a knowledge.db file or "
-                             f"a directory containing one). Default: {viz_agents.DEFAULT_DB}")
+                        help="REFUSED (any value): viz opens no live store. Use "
+                             "--snapshot-root.")
     parser.add_argument("--config", default=None,
-                        help="Optional config JSON: override labels/default/exclude "
-                             "for auto-detected agents, or add agents with explicit db. "
-                             "Without --no-autodetect, auto-detect is always the base.")
+                        help="Optional config JSON: override labels/default/exclude for the "
+                             "seats of the snapshot root (a 'db' key is refused). Without "
+                             "--no-autodetect, the root's seats are always the base.")
     parser.add_argument("--bind", default="127.0.0.1",
                         help="Address to bind to (default: 127.0.0.1)")
     parser.add_argument("--no-autodetect", action="store_true",
-                        help="Disable auto-discovery; use only --config or --db.")
+                        help="Do not list the root: use only the seats --config names.")
     parser.add_argument("--access-log", default=None,
                         help="Optional path to an access-log file. When set, appends "
                              "one line per request (ISO-UTC method path status "
@@ -718,8 +716,8 @@ def main():
         global _ACCESS_LOG_PATH
         _ACCESS_LOG_PATH = os.path.expanduser(args.access_log)
 
-    if args.config and args.db:
-        parser.error("--config and --db are mutually exclusive")
+    if args.db:
+        parser.error(viz_agents.DB_REFUSAL)
 
     # engram-alpha#4441: the configured viz.allowed_origins, read ONCE from this process's own
     # config (never from an ?agent= agent's), feeding both the Origin and the Host check.
@@ -732,7 +730,10 @@ def main():
     # see that function's own docstring for the full account of why this
     # moved and the hazard it's careful about (module-attribute reassignment,
     # not a local `global`).
-    viz_agents.configure_agents_from_args(args)
+    try:
+        viz_agents.configure_agents_from_args(args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # ThreadingHTTPServer (engram-alpha#2866 fix 2): plain HTTPServer is
     # single-threaded, so one slow client blocks every other request behind
@@ -751,8 +752,8 @@ def main():
     print("Agents registered:")
     for name, info in viz_agents.AGENTS.items():
         marker = " (default)" if name == viz_agents.DEFAULT_AGENT else ""
-        exists = "" if os.path.exists(info["db"]) else " [MISSING]"
-        print(f"   - {name}{marker}: {info['db']}{exists}")
+        where = info.get("snapshot") or "own view only"
+        print(f"   - {name}{marker}: {where}")
     print("Press Ctrl-C to stop.\n")
     try:
         server.serve_forever()

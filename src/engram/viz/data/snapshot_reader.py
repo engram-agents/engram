@@ -494,6 +494,7 @@ class Resolved:
     reason: "str | None" = None
     notes: list = field(default_factory=list)
     own_refusal: "Refused | None" = None
+    detail: str = ""
 
     def __enter__(self):
         return self
@@ -546,9 +547,10 @@ def resolve_seat(root, name, *, is_own=False, home=None, uid=None, now=None,
     else:
         shared_refusal = Refused("no_snapshot_root", "no --snapshot-root was given")
     if own_refusal is not None:
-        reason = f"own view refused: {own_refusal.reason}: {own_refusal.detail}"
+        reason = f"own view refused ({own_refusal.reason})"
+        detail = own_refusal.detail
         if shared_refusal.reason not in ("seat_dir_missing", "no_snapshot_root"):
-            reason += f"; shared file: {shared_refusal.reason}: {shared_refusal.detail}"
+            detail += f"; shared file: {shared_refusal.reason}: {shared_refusal.detail}"
     else:
-        reason = f"{shared_refusal.reason}: {shared_refusal.detail}".rstrip(": ")
-    return Resolved(None, reason, notes, own_refusal)
+        reason, detail = shared_refusal.reason, shared_refusal.detail
+    return Resolved(None, reason, notes, own_refusal, detail)
