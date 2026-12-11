@@ -478,6 +478,14 @@ def test_v3_linux_mountinfo_parser_takes_the_longest_mount_point(tmp_path):
     assert views._mountinfo_fs_type("", "/x") is None
 
 
+def test_v3_stacked_mounts_on_one_mount_point_the_later_line_is_the_visible_one():
+    text = ("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+            "40 22 8:2 / /mnt/data rw - ext4 /dev/sdb1 rw\n"
+            "41 22 0:35 / /mnt/data rw - fuse.sshfs me@host: rw\n")
+    assert views._mountinfo_fs_type(text, "/mnt/data/x") == "fuse.sshfs"
+    assert views.is_local_fs(views._mountinfo_fs_type(text, "/mnt/data/x"), "linux") is False
+
+
 # --- V4: isolation --------------------------------------------------------------------------
 
 

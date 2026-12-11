@@ -334,7 +334,7 @@ def _mountinfo_fs_type(text, path):
         mount = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[4])
         mp = mount.rstrip("/")
         if path == mount or path.startswith(mp + "/") or mount == "/":
-            if len(mount) > best_len:
+            if len(mount) >= best_len:  # on a tie the later line is the visible (stacked) one
                 best, best_len = parts[sep + 1], len(mount)
     return best
 
