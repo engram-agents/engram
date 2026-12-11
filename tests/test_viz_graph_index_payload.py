@@ -578,6 +578,7 @@ class TestApiNodeRoute(_HttpLayerTestBase):
         expected["agent"] = "test_agent"
         # the route also says how fresh the file it read is (engram#5100 slice 4)
         self.assertEqual(data.pop("snapshot")["view"], "own")
+        self.assertEqual(data.pop("notes"), [])
         self.assertEqual(data, expected)
 
     def test_api_node_carries_heavy_fields_unlike_the_index_route(self):
@@ -596,6 +597,7 @@ class TestApiNodeRoute(_HttpLayerTestBase):
         expected["agent"] = "test_agent"
         # the route also says how fresh the file it read is (engram#5100 slice 4)
         self.assertEqual(data.pop("snapshot")["view"], "own")
+        self.assertEqual(data.pop("notes"), [])
         self.assertEqual(data, expected)
 
     def test_api_node_same_tenant_resolution_as_api_graph_unknown_agent(self):
