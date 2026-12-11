@@ -1,0 +1,773 @@
+"""engram#5100 slice 4: the viz snapshot reader (`viz.data.snapshot_reader`), contract cells.
+
+Written BEFORE the reader (contract-first). The contract is the slice 4 contract and its two
+amendments (issue comments 7603357110, 7603385907, 7629568944) and the security read of the
+second (7629607250). The reader, as these cells name it:
+
+    Refused(reason, detail)             a named refusal; `reason` is one short token
+    NotPublished                        no own file at all (not a refusal: the seat has none)
+    accepted_versions()                 {"narrow": {...}, "full": {...}, "own": {...}}, computed
+                                        at call time from the publisher's constants
+    check_root(root, uid=None)          root and the chain above it
+    list_seats(root, uid=None)          -> [SeatEntry(name, path, refusal)], root checked first
+    open_shared(root, name, uid=None, now=None) -> Snapshot   (or raises Refused)
+    open_own(home, uid=None, now=None)          -> Snapshot   (or raises NotPublished / Refused)
+
+The cells that need a file owned by someone else spoof the owner uid (`_spoof_uid`): a test cannot
+chown to another account. Every other cell uses a real file the real writer produced.
+
+R1 root and the chain above it; R2 name and seat directory; R3 latest.db; R4 sidecars;
+R5 the open (connect_ro, immutable, no sidecar created); R6 the view and version check, and its
+order; R7 every SQLite error named; R8 freshness; R9 the own view's isolation; R10 the accepted
+set derives from the publisher's constants; R11 the descriptor checks.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import engram_snapshot_narrow as nr  # noqa: E402
+import engram_snapshot_views as views  # noqa: E402
+import viz_snapshot_fixtures as fx  # noqa: E402
+
+UID = os.geteuid()
+
+
+@pytest.fixture
+def sr():
+    from viz.data import snapshot_reader
+    return snapshot_reader
+
+
+def _refusal(sr, fn, *a, **kw):
+    with pytest.raises(sr.Refused) as ei:
+        fn(*a, **kw)
+    return ei.value
+
+
+def _spoof_uid(monkeypatch, mapping):
+    """Make os.lstat/os.stat/os.fstat report another owner for the given paths."""
+    real = {os.path.realpath(p): uid for p, uid in mapping.items()}
+    by_ino = {}
+    for p, uid in mapping.items():
+        st = os.lstat(p)
+        by_ino[(st.st_dev, st.st_ino)] = uid
+    orig = {n: getattr(os, n) for n in ("lstat", "stat", "fstat")}
+
+    def wrap(name):
+        def inner(*a, **kw):
+            st = orig[name](*a, **kw)
+            uid = by_ino.get((st.st_dev, st.st_ino))
+            if uid is None:
+                return st
+            lst = list(st)
+            lst[4] = uid
+            return os.stat_result(lst)
+        return inner
+
+    for n in orig:
+        monkeypatch.setattr(os, n, wrap(n))
+    return real
+
+
+@pytest.fixture
+def world(tmp_path):
+    root = fx.make_root(tmp_path)
+    seat = fx.seed_seat(tmp_path, root, "sol", view="narrow", own=True)
+    return tmp_path, root, seat
+
+
+# --- R1: the root, and the chain above it ----------------------------------------------------
+
+
+def test_r1_a_good_root_passes(sr, world):
+    _, root, _ = world
+    sr.check_root(root)
+
+
+@pytest.mark.parametrize("bits", [0o775, 0o757, 0o777, 0o722])
+def test_r1_a_root_a_group_or_other_account_can_write_is_refused(sr, tmp_path, bits):
+    root = fx.make_root(tmp_path, mode=0o755)
+    os.chmod(root, bits)
+    r = _refusal(sr, sr.check_root, root)
+    assert r.reason == "root_writable" and root in r.detail
+
+
+def test_r1_a_symlinked_root_is_refused(sr, tmp_path):
+    real = fx.make_root(tmp_path, "real")
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    assert _refusal(sr, sr.check_root, str(link)).reason == "root_symlink"
+
+
+def test_r1_a_missing_root_and_a_file_root_have_their_own_reasons(sr, tmp_path):
+    assert _refusal(sr, sr.check_root, str(tmp_path / "nope")).reason == "root_missing"
+    f = tmp_path / "f"
+    f.write_text("x")
+    assert _refusal(sr, sr.check_root, str(f)).reason == "root_not_directory"
+
+
+def test_r1_a_root_owned_by_a_seat_uid_is_refused_a_root_owned_by_viz_uid_passes(
+        sr, tmp_path):
+    root = fx.make_root(tmp_path)
+    sr.check_root(root, uid=UID)  # owned by the uid viz runs as: accepted
+    r = _refusal(sr, sr.check_root, root, uid=UID + 1)  # owned by someone else, not root
+    assert r.reason == "root_owner" and str(UID) in r.detail
+
+
+@pytest.mark.skipif(sys.platform == "darwin" or not os.path.isdir("/usr"),
+                    reason="needs a root-owned directory chain")
+def test_r1_a_root_owned_by_root_passes_whoever_viz_runs_as(sr):
+    if os.lstat("/usr").st_uid != 0 or os.lstat("/usr").st_mode & 0o022:
+        pytest.skip("/usr is not a plain root-owned directory here")
+    sr.check_root("/usr", uid=UID + 12345)
+
+
+def test_r1_a_writable_ancestor_refuses_naming_the_component(sr, tmp_path):
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    mid = outer / "mid"
+    mid.mkdir()
+    root = fx.make_root(mid)
+    os.chmod(outer, 0o775)  # the root and mid are fine; the account that can write outer can swap mid
+    r = _refusal(sr, sr.check_root, root)
+    assert r.reason == "ancestor_writable"
+    assert str(outer) in r.detail and str(mid) not in r.detail.replace(str(outer), "")
+
+
+def test_r1_the_chain_stops_at_the_first_ancestor_owned_by_another_uid(sr, tmp_path, monkeypatch):
+    """/tmp (or whatever is above the test dir) is owned by someone else, and world-writable with
+    the sticky bit: the walk stops there instead of refusing every install."""
+    root = fx.make_root(tmp_path)
+    sr.check_root(root)  # real /tmp ancestors are not walked past the first foreign owner
+    parent = tmp_path
+    os.chmod(parent, 0o777)  # still ours: walked, refused
+    try:
+        assert _refusal(sr, sr.check_root, root).reason == "ancestor_writable"
+    finally:
+        os.chmod(parent, 0o755)
+    _spoof_uid(monkeypatch, {str(parent): UID + 1})  # now foreign: not walked, so not refused
+    os.chmod(parent, 0o777)
+    sr.check_root(root)
+
+
+def test_r1_the_root_is_checked_at_every_discovery_not_once(sr, tmp_path):
+    root = fx.make_root(tmp_path)
+    fx.seed_seat(tmp_path, root, "sol", view="narrow")
+    assert [e.name for e in sr.list_seats(root)] == ["sol"]
+    # a root replaced after startup: renamed away, a looser directory put in its place
+    os.rename(root, str(tmp_path / "old-root"))
+    os.mkdir(root)
+    os.chmod(root, 0o777)
+    assert _refusal(sr, sr.list_seats, root).reason == "root_writable"
+
+
+def test_r1_a_root_path_with_question_mark_and_hash_renders_and_creates_no_file(sr, tmp_path):
+    root = fx.make_root(tmp_path, "r?x#y")
+    seat = fx.seed_seat(tmp_path, root, "sol", view="narrow")
+
+    def tree():
+        return sorted(str(p) for p in Path(tmp_path).rglob("*"))
+
+    before = tree()
+    with sr.open_shared(root, "sol") as snap:
+        assert snap.view == "narrow"
+        snap.conn.execute("SELECT COUNT(*) FROM nodes").fetchall()
+        during = tree()
+    assert during == before  # no -wal, -shm, stray truncated-path file while open
+    assert tree() == before  # and none after close
+    assert not os.path.exists(str(tmp_path / "snaproot"))  # the truncated path (#3513)
+    assert not os.path.exists(os.path.join(str(tmp_path), "r"))
+
+
+# --- R2: the name and the seat directory -----------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["Sol", "-sol", "_sol", "a" * 65, "so l", "sol.d", "SOL"])
+def test_r2_a_bad_name_is_shown_unavailable_with_the_reason_name(sr, tmp_path, name):
+    root = fx.make_root(tmp_path)
+    os.mkdir(os.path.join(root, name))
+    (entry,) = sr.list_seats(root)
+    assert entry.name == name
+    assert entry.refusal is not None and entry.refusal.reason == "name"
+    assert _refusal(sr, sr.open_shared, root, name).reason == "name"
+
+
+@pytest.mark.parametrize("name", ["sol", "a", "0abc", "a-b_c", "a" * 64])
+def test_r2_a_good_name_passes_the_pattern(sr, tmp_path, name):
+    root = fx.make_root(tmp_path)
+    os.mkdir(os.path.join(root, name))
+    (entry,) = sr.list_seats(root)
+    assert entry.refusal is None
+
+
+def test_r2_a_symlinked_seat_directory_is_refused_and_never_followed(sr, tmp_path):
+    root = fx.make_root(tmp_path)
+    seat = fx.seed_seat(tmp_path, root, "real", view="narrow")
+    os.symlink(os.path.join(root, "real"), os.path.join(root, "link"))
+    by = {e.name: e for e in sr.list_seats(root)}
+    assert by["real"].refusal is None
+    assert by["link"].refusal.reason == "seat_dir_symlink"
+    assert _refusal(sr, sr.open_shared, root, "link").reason == "seat_dir_symlink"
+
+
+def test_r2_a_file_where_a_seat_directory_should_be_is_not_a_seat(sr, tmp_path):
+    root = fx.make_root(tmp_path)
+    Path(root, "afile").write_text("x")
+    assert sr.list_seats(root) == []
+    assert _refusal(sr, sr.open_shared, root, "afile").reason == "seat_dir_not_directory"
+
+
+def test_r2_only_the_roots_immediate_subdirectories_are_listed(sr, tmp_path):
+    root = fx.make_root(tmp_path)
+    fx.seed_seat(tmp_path, root, "sol", view="narrow")
+    os.makedirs(os.path.join(root, "sol", "deeper"))
+    os.makedirs(os.path.join(root, "x", "y"))
+    assert sorted(e.name for e in sr.list_seats(root)) == ["sol", "x"]
+
+
+# --- R3: latest.db --------------------------------------------------------------------------
+
+
+def test_r3_a_good_file_opens(sr, world):
+    _, root, _ = world
+    with sr.open_shared(root, "sol") as snap:
+        assert snap.view == "narrow" and snap.kind == "shared"
+
+
+def test_r3_a_missing_latest_db_is_its_own_reason(sr, tmp_path):
+    root = fx.make_root(tmp_path)
+    os.mkdir(os.path.join(root, "sol"))
+    assert _refusal(sr, sr.open_shared, root, "sol").reason == "latest_missing"
+
+
+def test_r3_a_symlinked_latest_db_is_refused_and_its_target_never_opened(sr, world, monkeypatch):
+    tmp, root, seat = world
+    latest = os.path.join(root, "sol", "latest.db")
+    os.rename(latest, str(tmp / "elsewhere.db"))
+    os.symlink(str(tmp / "elsewhere.db"), latest)
+    opened = []
+    real = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: opened.append(a) or real(*a, **k))
+    assert _refusal(sr, sr.open_shared, root, "sol").reason == "latest_symlink"
+    assert opened == []
+
+
+def test_r3_a_hard_linked_latest_db_is_refused(sr, world):
+    tmp, root, _ = world
+    os.link(os.path.join(root, "sol", "latest.db"), str(tmp / "second-name.db"))
+    assert _refusal(sr, sr.open_shared, root, "sol").reason == "latest_hardlinks"
+
+
+def test_r3_a_directory_or_fifo_named_latest_db_is_not_a_regular_file(sr, tmp_path):
+    root = fx.make_root(tmp_path)
+    os.makedirs(os.path.join(root, "sol", "latest.db"))
+    assert _refusal(sr, sr.open_shared, root, "sol").reason == "latest_not_regular"
+
+
+def test_r3_an_owner_that_differs_from_the_seat_directorys_is_refused(sr, world, monkeypatch):
+    _, root, _ = world
+    _spoof_uid(monkeypatch, {os.path.join(root, "sol", "latest.db"): UID + 7})
+    r = _refusal(sr, sr.open_shared, root, "sol")
+    assert r.reason == "latest_owner" and str(UID + 7) in r.detail
+
+
+def test_r3_the_owner_check_compares_to_the_seat_directory_not_to_the_root_or_viz(
+        sr, world, monkeypatch):
+    """Mutant (b) guard: file and seat dir both owned by another uid (not the root's, not viz's)
+    agree with each other and pass this check."""
+    _, root, _ = world
+    other = UID + 7
+    _spoof_uid(monkeypatch, {os.path.join(root, "sol", "latest.db"): other,
+                             os.path.join(root, "sol"): other})
+    with sr.open_shared(root, "sol") as snap:
+        assert snap.view == "narrow"
+
+
+# --- R4: sidecars by prefix -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal", ".anything", ".bak", "x", "-new"])
+def test_r4_any_sibling_starting_with_latest_db_refuses(sr, world, suffix):
+    _, root, _ = world
+    Path(root, "sol", "latest.db" + suffix).write_text("x")
+    r = _refusal(sr, sr.open_shared, root, "sol")
+    assert r.reason == "sidecar" and ("latest.db" + suffix) in r.detail
+
+
+def test_r4_an_unrelated_sibling_does_not_refuse_and_is_never_opened(sr, world, monkeypatch):
+    _, root, _ = world
+    Path(root, "sol", "notes.txt").write_text("x")
+    opened = []
+    real = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: opened.append(a[0]) or real(*a, **k))
+    with sr.open_shared(root, "sol"):
+        pass
+    assert len(opened) == 1 and "latest.db" in opened[0] and "notes" not in opened[0]
+
+
+# --- R5: the open ---------------------------------------------------------------------------
+
+
+def test_r5_the_open_goes_through_connect_ro_immutable_by_exact_path(sr, world, monkeypatch):
+    _, root, _ = world
+    calls = []
+    real = sr.connect_ro
+
+    def spy(path, **kw):
+        calls.append((str(path), kw))
+        return real(path, **kw)
+
+    monkeypatch.setattr(sr, "connect_ro", spy)
+    with sr.open_shared(root, "sol"):
+        pass
+    assert calls == [(os.path.join(root, "sol", "latest.db"), {"immutable": True})]
+
+
+def test_r5_no_wal_or_shm_appears_open_or_closed(sr, world):
+    _, root, _ = world
+    d = os.path.join(root, "sol")
+    before = sorted(os.listdir(d))
+    with sr.open_shared(root, "sol") as snap:
+        snap.conn.execute("SELECT COUNT(*) FROM nodes").fetchall()
+        snap.conn.execute("SELECT COUNT(*) FROM edges").fetchall()
+        assert sorted(os.listdir(d)) == before
+    assert sorted(os.listdir(d)) == before
+
+
+def test_r5_a_live_store_never_opens_even_renamed_into_place(sr, tmp_path, monkeypatch):
+    """A live knowledge.db copied to latest.db has one link and a matching owner: only the view
+    check refuses it (R6), and it must refuse before any other read."""
+    root = fx.make_root(tmp_path)
+    home, conn = fx.make_store(tmp_path, "live")
+    conn.close()
+    d = fx._mk_seat_dir(root, "sol")
+    import shutil
+    shutil.copyfile(str(home / "knowledge.db"), os.path.join(d, "latest.db"))
+    os.chmod(os.path.join(d, "latest.db"), 0o640)
+    assert _refusal(sr, sr.open_shared, root, "sol").reason == "no_snapshot_meta"
+
+
+# --- R6: the view and version check, and its order ----------------------------------------
+
+
+def _set_meta(path, **cols):
+    c = sqlite3.connect(path)
+    for k, v in cols.items():
+        c.execute(f"UPDATE snapshot_meta SET {k} = ?", (v,))
+    c.commit()
+    c.close()
+
+
+@pytest.mark.parametrize("view,ver", [("narrow", 2), ("full", 1)])
+def test_r6_each_shared_view_is_accepted_with_its_own_version(sr, tmp_path, view, ver):
+    root = fx.make_root(tmp_path)
+    fx.seed_seat(tmp_path, root, "sol", view=view)
+    with sr.open_shared(root, "sol") as snap:
+        assert (snap.view, snap.schema_version) == (view, ver)
+
+
+@pytest.mark.parametrize("view", ["narrow", "full"])
+def test_r6_each_shared_view_is_refused_with_any_other_version(sr, tmp_path, view):
+    root = fx.make_root(tmp_path)
+    fx.seed_seat(tmp_path, root, "sol", view=view)
+    path = os.path.join(root, "sol", "latest.db")
+    ok = sr.accepted_versions()[view]
+    for bad in (max(ok) + 1, max(ok) + 7, 0, min(ok) - 1):
+        _set_meta(path, schema_version=bad)
+        r = _refusal(sr, sr.open_shared, root, "sol")
+        assert r.reason == "schema_version" and str(bad) in r.detail, bad
+
+
+def test_r6_an_unknown_view_is_refused_by_name(sr, world):
+    _, root, _ = world
+    _set_meta(os.path.join(root, "sol", "latest.db"), view="bogus")
+    assert _refusal(sr, sr.open_shared, root, "sol").reason == "view"
+
+
+def test_r6_an_own_file_in_the_shared_root_is_refused_by_name_and_never_shown(sr, tmp_path):
+    root = fx.make_root(tmp_path)
+    seat = fx.seed_seat(tmp_path, root, "sol", view=None, own=True)
+    d = fx._mk_seat_dir(root, "sol")
+    import shutil
+    shutil.copyfile(seat.own, os.path.join(d, "latest.db"))
+    os.chmod(os.path.join(d, "latest.db"), 0o640)
+    r = _refusal(sr, sr.open_shared, root, "sol")
+    assert r.reason == "own_view_in_shared_root"
+
+
+def test_r6_the_own_file_takes_own_with_its_version_only_and_refuses_the_rest(sr, tmp_path):
+    root = fx.make_root(tmp_path)
+    seat = fx.seed_seat(tmp_path, root, "sol", view="narrow", own=True)
+    with sr.open_own(seat.home) as snap:
+        assert (snap.view, snap.schema_version, snap.kind) == ("own", 1, "own")
+    _set_meta(seat.own, schema_version=2)
+    assert _refusal(sr, sr.open_own, seat.home).reason == "schema_version"
+    _set_meta(seat.own, schema_version=1, view="full")
+    assert _refusal(sr, sr.open_own, seat.home).reason == "own_wrong_view"
+    _set_meta(seat.own, view="narrow")
+    assert _refusal(sr, sr.open_own, seat.home).reason == "own_wrong_view"
+
+
+@pytest.mark.parametrize("which", ["shared", "own"])
+def test_r6_snapshot_meta_is_the_first_statement_after_connect(sr, world, monkeypatch, which):
+    """[F] the order, not only the outcome: a wrong-view file often fails later anyway on its
+    tables, so the cell spies on the first statement the connection executes."""
+    _, root, seat = world
+    seen = []
+    real = sr.connect_ro
+
+    def spy(path, **kw):
+        conn = real(path, **kw)
+        conn.set_trace_callback(seen.append)
+        return conn
+
+    monkeypatch.setattr(sr, "connect_ro", spy)
+    if which == "shared":
+        with sr.open_shared(root, "sol") as snap:
+            snap.conn.execute("SELECT COUNT(*) FROM nodes").fetchall()
+    else:
+        with sr.open_own(seat.home) as snap:
+            snap.conn.execute("SELECT COUNT(*) FROM nodes").fetchall()
+    assert seen, "no statement traced"
+    assert "snapshot_meta" in seen[0], seen[:3]
+
+
+# --- R7: every SQLite error on this path is named -----------------------------------------
+
+
+def test_r7_a_file_that_is_not_a_database(sr, tmp_path):
+    root = fx.make_root(tmp_path)
+    d = fx._mk_seat_dir(root, "sol")
+    Path(d, "latest.db").write_bytes(b"this is not a database" * 50)
+    os.chmod(os.path.join(d, "latest.db"), 0o640)
+    assert _refusal(sr, sr.open_shared, root, "sol").reason == "not_a_database"
+
+
+def test_r7_a_database_without_snapshot_meta(sr, tmp_path):
+    root = fx.make_root(tmp_path)
+    d = fx._mk_seat_dir(root, "sol")
+    c = sqlite3.connect(os.path.join(d, "latest.db"))
+    c.execute("CREATE TABLE nodes (id TEXT)")
+    c.commit()
+    c.close()
+    os.chmod(os.path.join(d, "latest.db"), 0o640)
+    assert _refusal(sr, sr.open_shared, root, "sol").reason == "no_snapshot_meta"
+
+
+@pytest.mark.parametrize("message,reason", [
+    ("database disk image is malformed", "corrupt"),
+    ("database is locked", "locked"),
+    ("unable to open database file", "sqlite_error"),
+])
+def test_r7_each_sqlite_error_has_a_named_reason(sr, world, monkeypatch, message, reason):
+    _, root, _ = world
+
+    def boom(path, **kw):
+        raise (sqlite3.DatabaseError if reason == "corrupt" else sqlite3.OperationalError)(message)
+
+    monkeypatch.setattr(sr, "connect_ro", boom)
+    assert _refusal(sr, sr.open_shared, root, "sol").reason == reason
+
+
+def test_r7_an_error_on_the_meta_read_is_named_too(sr, world, monkeypatch):
+    _, root, _ = world
+    real = sr.connect_ro
+
+    class Conn:
+        def __init__(self, c):
+            self._c = c
+
+        def execute(self, *a, **k):
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+        def close(self):
+            self._c.close()
+
+    monkeypatch.setattr(sr, "connect_ro", lambda p, **kw: Conn(real(p, **kw)))
+    assert _refusal(sr, sr.open_shared, root, "sol").reason == "corrupt"
+
+
+# --- R8: freshness --------------------------------------------------------------------------
+
+
+def _aged(tmp_path, ago_s, interval=15):
+    root = fx.make_root(tmp_path)
+    built = fx.utcnow()
+    fx.seed_seat(tmp_path, root, "sol", view="narrow", now=built, interval=interval)
+    return root, built, built + timedelta(seconds=ago_s)
+
+
+def test_r8_built_at_is_shown_and_a_fresh_snapshot_is_not_stale(sr, tmp_path):
+    root, built, now = _aged(tmp_path, 15 * 60)  # one interval ago
+    with sr.open_shared(root, "sol", now=now) as snap:
+        assert snap.built_at == built.strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert snap.interval_minutes == 15
+        assert snap.age_seconds == 15 * 60
+        assert snap.stale is False and snap.future is False
+
+
+def test_r8_three_intervals_ago_is_stale(sr, tmp_path):
+    root, _, now = _aged(tmp_path, 3 * 15 * 60)
+    with sr.open_shared(root, "sol", now=now) as snap:
+        assert snap.stale is True
+
+
+def test_r8_the_boundary_is_twice_the_interval_and_strictly_more_is_stale(sr, tmp_path):
+    root, _, now = _aged(tmp_path, 2 * 15 * 60)
+    with sr.open_shared(root, "sol", now=now) as snap:
+        assert snap.stale is False  # exactly 2 intervals: not stale
+    with sr.open_shared(root, "sol", now=now + timedelta(seconds=1)) as snap:
+        assert snap.stale is True
+
+
+def test_r8_one_and_a_half_intervals_is_not_stale(sr, tmp_path):
+    root, _, now = _aged(tmp_path, int(1.5 * 15 * 60))
+    with sr.open_shared(root, "sol", now=now) as snap:
+        assert snap.stale is False  # a 1x threshold would call this stale
+
+
+def test_r8_staleness_uses_that_snapshots_own_interval(sr, tmp_path):
+    root, _, now = _aged(tmp_path, 3 * 60 * 60, interval=120)  # 3 h with a 2 h interval
+    with sr.open_shared(root, "sol", now=now) as snap:
+        assert snap.interval_minutes == 120 and snap.stale is False
+
+
+def test_r8_a_built_at_in_the_future_is_flagged_not_called_fresh(sr, tmp_path):
+    root, built, _ = _aged(tmp_path, 0)
+    with sr.open_shared(root, "sol", now=built - timedelta(seconds=sr.FUTURE_SKEW_SECONDS + 60)) as snap:
+        assert snap.future is True and snap.stale is False
+        assert snap.age_seconds < 0
+    # inside the skew it is just fresh
+    with sr.open_shared(root, "sol", now=built - timedelta(seconds=sr.FUTURE_SKEW_SECONDS - 30)) as snap:
+        assert snap.future is False
+
+
+# --- R9: the own view's isolation ------------------------------------------------------------
+
+
+def test_r9_a_good_own_file_opens_and_only_for_the_given_home(sr, world):
+    _, root, seat = world
+    with sr.open_own(seat.home) as snap:
+        assert snap.kind == "own" and snap.view == "own"
+        assert snap.conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0] == 6
+
+
+def test_r9_no_own_file_is_not_a_refusal_it_is_not_published(sr, tmp_path):
+    home, conn = fx.make_store(tmp_path, "h")
+    with pytest.raises(sr.NotPublished):
+        sr.open_own(home)
+    (home / "snapshots").mkdir(mode=0o700)
+    with pytest.raises(sr.NotPublished):
+        sr.open_own(home)
+
+
+@pytest.mark.parametrize("mode", [0o644, 0o640, 0o660, 0o400, 0o604])
+def test_r9_a_wrong_file_mode_is_refused_by_name(sr, world, mode):
+    _, _, seat = world
+    os.chmod(seat.own, mode)
+    r = _refusal(sr, sr.open_own, seat.home)
+    assert r.reason == "own_file_mode" and oct(mode) in r.detail
+
+
+@pytest.mark.parametrize("mode", [0o750, 0o755, 0o770, 0o701, 0o500])
+def test_r9_a_wrong_directory_mode_is_refused_by_name(sr, world, mode):
+    _, _, seat = world
+    os.chmod(seat.home / "snapshots", mode)
+    try:
+        r = _refusal(sr, sr.open_own, seat.home)
+        assert r.reason == "own_dir_mode"
+    finally:
+        os.chmod(seat.home / "snapshots", 0o700)
+
+
+def test_r9_a_symlinked_snapshots_directory_is_refused(sr, world):
+    tmp, _, seat = world
+    real = seat.home / "snapshots"
+    os.rename(real, str(tmp / "moved-snapshots"))
+    os.symlink(str(tmp / "moved-snapshots"), str(real))
+    assert _refusal(sr, sr.open_own, seat.home).reason == "own_dir_symlink"
+
+
+def test_r9_a_symlinked_own_file_is_refused(sr, world):
+    tmp, _, seat = world
+    os.rename(seat.own, str(tmp / "elsewhere.db"))
+    os.symlink(str(tmp / "elsewhere.db"), seat.own)
+    assert _refusal(sr, sr.open_own, seat.home).reason == "own_symlink"
+
+
+def test_r9_a_hard_linked_own_file_is_refused(sr, world):
+    tmp, _, seat = world
+    os.link(seat.own, str(tmp / "second.db"))
+    assert _refusal(sr, sr.open_own, seat.home).reason == "own_hardlinks"
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal", ".bak", ".anything"])
+def test_r9_a_sibling_starting_with_own_db_refuses_by_prefix(sr, world, suffix):
+    _, _, seat = world
+    Path(str(seat.own) + suffix).write_text("x")
+    r = _refusal(sr, sr.open_own, seat.home)
+    assert r.reason == "own_sidecar"
+
+
+def test_r9_an_own_file_owned_by_another_uid_is_refused(sr, world, monkeypatch):
+    _, _, seat = world
+    _spoof_uid(monkeypatch, {seat.own: UID + 3})
+    assert _refusal(sr, sr.open_own, seat.home).reason == "own_owner"
+
+
+def test_r9_a_snapshots_directory_owned_by_another_uid_is_refused(sr, world, monkeypatch):
+    _, _, seat = world
+    _spoof_uid(monkeypatch, {str(seat.home / "snapshots"): UID + 3})
+    assert _refusal(sr, sr.open_own, seat.home).reason == "own_dir_owner"
+
+
+def test_r9_the_file_owner_must_equal_the_snapshots_directorys_owner_as_well_as_viz(
+        sr, world, monkeypatch):
+    """[A]: both are checked against viz's uid AND against each other. Viz runs as a uid that
+    differs from the real owner of both: refused, and the file is not the only check."""
+    _, _, seat = world
+    r = _refusal(sr, sr.open_own, seat.home, uid=UID + 9)
+    assert r.reason in ("own_dir_owner", "home_owner")
+
+
+def test_r9_the_chain_from_the_home_down_is_walked_every_component(sr, world):
+    """[A]: home real dir, owned by viz, no group/other write; the first violation is named."""
+    _, _, seat = world
+    os.chmod(seat.home, 0o775)
+    try:
+        r = _refusal(sr, sr.open_own, seat.home)
+        assert r.reason == "home_writable" and str(seat.home) in r.detail
+    finally:
+        os.chmod(seat.home, 0o755)
+
+
+def test_r9_a_home_owned_by_another_uid_is_refused_even_with_every_leaf_owned_by_viz(
+        sr, world, monkeypatch):
+    _, _, seat = world
+    _spoof_uid(monkeypatch, {str(seat.home): UID + 3})
+    assert _refusal(sr, sr.open_own, seat.home).reason == "home_owner"
+
+
+def test_r9_a_symlinked_home_is_refused(sr, world):
+    tmp, _, seat = world
+    link = tmp / "home-link"
+    link.symlink_to(seat.home)
+    assert _refusal(sr, sr.open_own, link).reason == "home_symlink"
+
+
+def test_r9_the_own_open_goes_through_connect_ro_immutable(sr, world, monkeypatch):
+    _, _, seat = world
+    calls = []
+    real = sr.connect_ro
+    monkeypatch.setattr(sr, "connect_ro", lambda p, **kw: calls.append((str(p), kw)) or real(p, **kw))
+    with sr.open_own(seat.home):
+        pass
+    assert calls == [(str(seat.own), {"immutable": True})]
+    assert sorted(os.listdir(seat.home / "snapshots")) == [".gitignore", "own.db"]
+
+
+def test_r9_no_other_seats_own_file_is_ever_looked_for(sr, tmp_path, monkeypatch):
+    root = fx.make_root(tmp_path)
+    a = fx.seed_seat(tmp_path, root, "aaa", view="narrow", own=True)
+    b = fx.seed_seat(tmp_path, root, "bbb", view="narrow", own=True)
+    seen = []
+    real = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *x, **k: seen.append(str(x[0])) or real(*x, **k))
+    with sr.open_shared(root, "bbb"):
+        pass
+    sr.list_seats(root)
+    assert seen and not any("own.db" in s for s in seen)
+
+
+# --- R10: one source for the accepted views ------------------------------------------------
+
+
+def test_r10_the_accepted_set_derives_from_the_publishers_constants(sr):
+    acc = sr.accepted_versions()
+    assert nr.SCHEMA_VERSION in acc["narrow"]
+    assert views.FULL_SCHEMA_VERSION in acc["full"]
+    assert views.OWN_SCHEMA_VERSION in acc["own"]
+    assert acc["narrow"] == {nr.SCHEMA_VERSION - 1, nr.SCHEMA_VERSION} - {0}
+    assert acc["full"] == {views.FULL_SCHEMA_VERSION - 1, views.FULL_SCHEMA_VERSION} - {0}
+    assert acc["own"] == {views.OWN_SCHEMA_VERSION - 1, views.OWN_SCHEMA_VERSION} - {0}
+    assert set(acc) == {"narrow", "full", "own"}
+    assert set(acc) == {nr.VIEW} | set(views.VIEW_SPECS)
+
+
+def test_r10_a_bumped_constant_moves_the_accepted_set(sr, monkeypatch):
+    monkeypatch.setattr(nr, "SCHEMA_VERSION", 9)
+    monkeypatch.setattr(views, "FULL_SCHEMA_VERSION", 6)
+    monkeypatch.setattr(views, "OWN_SCHEMA_VERSION", 4)
+    acc = sr.accepted_versions()
+    assert acc["narrow"] == {8, 9} and acc["full"] == {5, 6} and acc["own"] == {3, 4}
+
+
+def test_r10_the_reader_declares_no_schema_number_of_its_own(sr):
+    import ast
+    src = Path(sr.__file__).read_text()
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for t in targets:
+                if isinstance(t, ast.Name) and "VERSION" in t.id.upper():
+                    assert not isinstance(node.value, ast.Constant), t.id
+    assert "engram_snapshot_narrow" in src and "engram_snapshot_views" in src
+
+
+# --- R11: the descriptor checks ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("which", ["shared", "own"])
+def test_r11_a_mismatch_found_on_the_descriptor_is_its_own_named_reason(
+        sr, world, monkeypatch, which):
+    """[D] lstat said fine, then the opened descriptor says otherwise (a swap between the two):
+    named `changed_after_check`, never a SQLite error."""
+    _, root, seat = world
+    orig = os.fstat
+
+    def bad(fd):
+        st = orig(fd)
+        lst = list(st)
+        lst[3] = 2  # st_nlink
+        return os.stat_result(lst)
+
+    monkeypatch.setattr(os, "fstat", bad)
+    if which == "shared":
+        r = _refusal(sr, sr.open_shared, root, "sol")
+    else:
+        r = _refusal(sr, sr.open_own, seat.home)
+    assert r.reason == "changed_after_check"
+
+
+@pytest.mark.parametrize("which", ["shared", "own"])
+def test_r11_the_file_is_opened_with_o_nofollow(sr, world, monkeypatch, which):
+    _, root, seat = world
+    flags = []
+    real = os.open
+
+    def spy(path, fl, *a, **k):
+        flags.append((str(path), fl))
+        return real(path, fl, *a, **k)
+
+    monkeypatch.setattr(os, "open", spy)
+    if which == "shared":
+        with sr.open_shared(root, "sol"):
+            pass
+        target = os.path.join(root, "sol", "latest.db")
+    else:
+        with sr.open_own(seat.home):
+            pass
+        target = str(seat.own)
+    mine = [fl for p, fl in flags if p == target]
+    assert mine and all(fl & os.O_NOFOLLOW for fl in mine)

@@ -1,0 +1,152 @@
+"""Shared fixtures for the viz tests that need a snapshot (engram#5100 slice 4).
+
+The viz reader opens only files an owner published. So a viz test never builds a live
+`knowledge.db` and points the reader at it: it builds a store, then PUBLISHES it through slice 2's
+and slice 5's real writer (`engram_snapshot_views.publish_plan`) into a real snapshot root, one
+seat directory per seat, or into a home's `snapshots/` for the own view. Nothing here writes a
+snapshot file by hand, so a fixture cannot drift from what the writer produces.
+
+    root = make_root(tmp_path)                       # the snapshot root (a real directory)
+    home, conn = make_store(tmp_path, "sol")         # a real-schema store plus its home
+    publish_shared(root, "sol", conn, view="narrow") # <root>/sol/latest.db
+    publish_own(home, conn)                          # <home>/snapshots/own.db
+    seed_seat(tmp_path, root, "sol", view="full")    # all three steps, returns a Seat
+"""
+
+from __future__ import annotations
+
+import grp
+import json
+import os
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import engram_core as core
+import engram_snapshot_publish as sp
+import engram_snapshot_views as views
+
+MY_GROUP = grp.getgrgid(os.getegid()).gr_name
+_FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def _z(dt: datetime) -> str:
+    return dt.strftime(_FMT)
+
+
+def make_root(tmp_path, name: str = "snaproot", mode: int = 0o755) -> str:
+    """A snapshot root: a real directory the test user owns, no group or other write bit."""
+    d = Path(tmp_path) / name
+    d.mkdir()
+    os.chmod(d, mode)
+    return str(d)
+
+
+def _insert(c, table, **cols):
+    names = ",".join(cols)
+    c.execute(f"INSERT INTO {table} ({names}) VALUES ({','.join('?' * len(cols))})",
+              list(cols.values()))
+
+
+def make_store(tmp_path, name: str = "home", agent_name: "str | None" = None,
+               nodes: int = 6, config: "dict | None" = None):
+    """A real-schema store in a fresh home directory; returns (home Path, owner-style conn).
+
+    The nodes are a few typed, confident rows with edges, one pending cascade marker, one edit and
+    one diagnostic row, so every narrow table has something to carry. `agent_name` and `config`
+    go into the home's config.json."""
+    home = Path(tmp_path) / name
+    home.mkdir()
+    orig = core.DATA_DIR
+    os.environ.setdefault("ENGRAM_NO_EMBEDDINGS", "1")
+    core._configure_paths(str(home))
+    try:
+        core._ensure_data_dir()
+        core._get_db().close()
+    finally:
+        core._configure_paths(orig)
+    cfg = dict(config or {})
+    if agent_name is not None:
+        cfg["agent_name"] = agent_name
+    (home / "config.json").write_text(json.dumps(cfg))
+    c = sqlite3.connect(str(home / "knowledge.db"))
+    c.row_factory = sqlite3.Row
+    now = utcnow()
+    types = ["observation_factual", "derivation", "conjecture", "lesson", "axiom", "definition"]
+    for i in range(nodes):
+        t = types[i % len(types)]
+        meta = {"source_class": "external"} if t == "observation_factual" else (
+            {"reasoning_type": "deductive_modus_ponens"} if t == "derivation" else {"x": "y"})
+        _insert(c, "nodes", id=f"n{i:03d}", type=t, created_at=_z(now - timedelta(hours=i)),
+                confidence=0.5 + 0.05 * i, is_current=1, status="active",
+                claim=f"claim number {i}", quote_type="hard_data" if i % 2 == 0 else None,
+                metadata=json.dumps(meta), source_title=f"title {i}",
+                quoted_text=f"quote {i}", embedding=(b"e" if i % 2 else None))
+    for i in range(nodes - 1):
+        _insert(c, "edges", source_id=f"n{i:03d}", target_id=f"n{i + 1:03d}",
+                relation="supported_by", created_at=_z(now))
+    _insert(c, "cascade_markers", node_id="n000", cascade_event="ev0", root_node="n001",
+            root_op="supersede", status="pending", created_at=_z(now - timedelta(days=2)))
+    _insert(c, "edit_history", timestamp=_z(now - timedelta(days=1)), turn=1, action="created",
+            node_id="n000", node_type="derivation", details="{}")
+    _insert(c, "diagnostic_history", timestamp=_z(now - timedelta(hours=3)), turn=3,
+            checkpoint_mode="nap",
+            metrics=json.dumps({"health_score": 71, "structure": {"total_current": nodes}}))
+    c.commit()
+    return home, c
+
+
+def _mk_seat_dir(root: str, seat: str, mode: int = 0o750) -> str:
+    d = Path(root) / seat
+    if not d.exists():
+        d.mkdir()
+    os.chown(d, -1, os.getegid())
+    os.chmod(d, mode)
+    return str(d)
+
+
+def publish_shared(root: str, seat: str, conn, *, view: str = "narrow", now=None,
+                   interval: int = 15) -> str:
+    """Publish the shared file `<root>/<seat>/latest.db` through the real writer."""
+    d = _mk_seat_dir(root, seat)
+    cfg = sp.PublishConfig(enabled=True, dir=d, reader_group=MY_GROUP, view=view,
+                           interval_minutes=interval)
+    plan = views.PublishPlan(False, cfg, "off_own_view_false", "", None, interval, "")
+    (res,) = views.publish_plan(plan, conn, now=now or utcnow())
+    assert res.ok, res
+    return res.path
+
+
+def publish_own(home, conn, *, now=None, interval: int = 15) -> str:
+    """Publish `<home>/snapshots/own.db` through the real writer."""
+    home = str(home)
+    own_cfg = sp.PublishConfig(enabled=True, dir=os.path.join(home, views.OWN_DIRNAME),
+                               reader_group=None, view=views.OWN_VIEW, interval_minutes=interval)
+    plan = views.PublishPlan(True, None, "explicit_on", "", own_cfg, interval, home)
+    (res,) = views.publish_plan(plan, conn, now=now or utcnow())
+    assert res.ok, res
+    return res.path
+
+
+@dataclass
+class Seat:
+    name: str
+    home: Path
+    conn: sqlite3.Connection
+    shared: "str | None"
+    own: "str | None"
+
+
+def seed_seat(tmp_path, root: str, name: str, *, view: "str | None" = "narrow",
+              own: bool = False, now=None, interval: int = 15, **store_kw) -> Seat:
+    """A store plus whichever files are asked for: a shared file of `view` (None: none) and/or
+    the own file."""
+    home, conn = make_store(tmp_path, name + "-home", agent_name=name, **store_kw)
+    shared = publish_shared(root, name, conn, view=view, now=now, interval=interval) if view else None
+    own_path = publish_own(home, conn, now=now, interval=interval) if own else None
+    return Seat(name, home, conn, shared, own_path)
