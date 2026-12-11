@@ -858,6 +858,63 @@ def test_v6_the_first_shared_full_publish_says_in_words_what_it_carries(tmp_path
     conn.close()
 
 
+def _first_flags(home, c, pub, view):
+    """Publish `view` into `pub` for this seat (config rewritten each time); -> the shared view's result."""
+    _set_config(home, _shared_block(pub, view=view, own_view=False))
+    plan = views.plan_from_home(Path(home))
+    (res,) = _run(plan, c)
+    assert res.ok, res
+    return res
+
+
+def test_v6_a_seat_that_published_narrow_and_switches_to_full_still_gets_the_first_full_line(tmp_path):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    assert _first_flags(home, c, pub, "narrow").first is True  # the file is new
+    assert _first_flags(home, c, pub, "full").first is True    # same file name, different view
+
+
+def test_v6_full_then_full_again_is_not_first_the_second_time(tmp_path):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    assert _first_flags(home, c, pub, "full").first is True
+    assert _first_flags(home, c, pub, "full").first is False
+
+
+def test_v6_full_narrow_full_is_first_again_on_the_second_switch_to_full(tmp_path):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    assert _first_flags(home, c, pub, "full").first is True
+    assert _first_flags(home, c, pub, "narrow").first is True
+    assert _first_flags(home, c, pub, "full").first is True
+
+
+def test_v6_an_existing_file_that_is_not_a_readable_snapshot_counts_as_a_different_view(tmp_path):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    assert _first_flags(home, c, pub, "full").first is True
+    (Path(pub) / "latest.db").write_bytes(b"not a database at all")
+    os.chmod(Path(pub) / "latest.db", 0o640)
+    assert _first_flags(home, c, pub, "full").first is True
+
+
+def test_v6_the_owner_logs_the_full_line_on_a_narrow_to_full_switch(tmp_path, caplog):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    assert _first_flags(home, c, pub, "narrow").ok
+    _set_config(home, _shared_block(pub, view="full", own_view=False))
+    owner = eo.EngramdOwner(home)
+    owner._owner_conn = conn = sqlite3.connect(db, check_same_thread=False)
+    conn.set_authorizer(eo._owner_internal_authorizer)
+    owner._publish_clock = lambda: 1000.0
+    assert owner._publish_configure() is True
+    with caplog.at_level(logging.INFO, logger="engramd_owner"):
+        assert owner._publish_tick() == "published"
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "first shared full view" in text and "quoted_text" in text
+    conn.close()
+
+
 # --- V7: the own view -----------------------------------------------------------------------
 
 

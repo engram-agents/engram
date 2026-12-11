@@ -78,6 +78,7 @@ import sqlite3
 import stat
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import NamedTuple
 
 import engram_regular_io as rio
@@ -743,9 +744,38 @@ def _read_all(plan, conn, jobs, outcome, now, deadline, restore_authorizer):
                                           f"{type(exc).__name__}: {exc}")
 
 
+def _existing_view(dest):
+    """The view recorded in the published file at `dest`: its `snapshot_meta.view`, read through a
+    read-only open that is closed before anything is published. None when there is no file (so
+    nothing to compare), "" when there is one that is not a readable snapshot (a symlink, a
+    non-regular file, not a database, no `snapshot_meta`): an unreadable file is a different view."""
+    try:
+        st = os.lstat(dest)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ""
+    if not stat.S_ISREG(st.st_mode):
+        return ""
+    conn = None
+    try:
+        uri = Path(os.path.abspath(dest)).as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        row = conn.execute("SELECT view FROM snapshot_meta LIMIT 1").fetchone()
+        return row[0] if row and isinstance(row[0], str) else ""
+    except Exception:
+        return ""
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _publish_job(plan, job):
     dest = os.path.join(job.cfg.dir, job.spec.dest_name)
-    existed = os.path.lexists(dest)
+    before = _existing_view(dest)  # narrow and full both publish as latest.db: the VIEW decides "first"
 
     def writer(path):
         if job.kind == "narrow":
@@ -758,7 +788,7 @@ def _publish_job(plan, job):
     except Exception as exc:
         return _fail(job.view, "build_error", f"{type(exc).__name__}: {exc}")
     return ViewResult(job.view, res.ok, res.reason, res.detail, res.path,
-                      first=bool(res.ok and not existed))
+                      first=bool(res.ok and before != job.kind))
 
 
 def first_publish_message(view, path, home) -> "str | None":
