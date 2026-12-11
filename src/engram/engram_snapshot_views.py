@@ -748,7 +748,9 @@ def _existing_view(dest):
     """The view recorded in the published file at `dest`: its `snapshot_meta.view`, read through a
     read-only open that is closed before anything is published. None when there is no file (so
     nothing to compare), "" when there is one that is not a readable snapshot (a symlink, a
-    non-regular file, not a database, no `snapshot_meta`): an unreadable file is a different view."""
+    non-regular file, not a database, no `snapshot_meta`): an unreadable file is a different view.
+    The open is immutable, so the read never creates `-wal`/`-shm` beside a file other readers
+    check for sidecars."""
     try:
         st = os.lstat(dest)
     except FileNotFoundError:
@@ -759,7 +761,7 @@ def _existing_view(dest):
         return ""
     conn = None
     try:
-        uri = Path(os.path.abspath(dest)).as_uri() + "?mode=ro"
+        uri = Path(os.path.abspath(dest)).as_uri() + "?mode=ro&immutable=1"
         conn = sqlite3.connect(uri, uri=True)
         row = conn.execute("SELECT view FROM snapshot_meta LIMIT 1").fetchone()
         return row[0] if row and isinstance(row[0], str) else ""

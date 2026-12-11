@@ -930,6 +930,24 @@ def test_v6_an_existing_file_that_is_not_a_readable_snapshot_counts_as_a_differe
     assert _first_flags(home, c, pub, "full").first is True
 
 
+def test_v6_reading_an_existing_wal_mode_file_leaves_no_sidecar_beside_latest_db(tmp_path):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    latest = Path(pub) / "latest.db"
+    w = sqlite3.connect(latest)
+    w.execute("PRAGMA journal_mode=WAL")
+    w.execute("CREATE TABLE snapshot_meta(view TEXT)")
+    w.execute("INSERT INTO snapshot_meta VALUES ('full')")
+    w.commit()
+    w.close()
+    for suffix in ("-wal", "-shm"):  # only latest.db itself may exist before the publish
+        Path(str(latest) + suffix).unlink(missing_ok=True)
+    os.chmod(latest, 0o640)
+    assert sorted(n for n in os.listdir(pub) if n.startswith("latest.db")) == ["latest.db"]
+    assert _first_flags(home, c, pub, "full").first is False  # the view was read: the same view
+    assert sorted(n for n in os.listdir(pub) if n.startswith("latest.db")) == ["latest.db"]
+
+
 def test_v6_the_owner_logs_the_full_line_on_a_narrow_to_full_switch(tmp_path, caplog):
     home, db, c = _home(tmp_path)
     pub = _mkdir(tmp_path)
