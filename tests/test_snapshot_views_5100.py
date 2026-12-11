@@ -890,6 +890,29 @@ def test_v6_the_first_shared_full_publish_says_in_words_what_it_carries(tmp_path
     conn.close()
 
 
+def test_v6_the_full_disclosure_line_names_every_carried_column_and_table_and_no_forbidden_one():
+    """#5155 item 1: the line is built from the module's own rows, so it cannot drift from the
+    allow-list: every carried (table, column) and every aggregate table is named in what the file
+    carries, and no forbidden column name is named there (only in the 'does not carry' sentence)."""
+    line = views.first_publish_message("full", "/p/latest.db", "/h")
+    carries, sep, rest = line.partition("It does not carry")
+    assert sep, line  # the 'does not carry' sentence stays
+    for table, column in views.SHARED_FULL_ALLOWLIST:
+        assert column in carries, (table, column, line)
+    for table in views.FULL_AGGREGATE_TABLES:
+        assert table in carries, (table, line)
+    for name in FORBIDDEN_IN_SHARED:
+        assert name not in carries, (name, line)
+    for name in ("quoted_text", "interpretation", "trust_tier", "metadata", "feeling field"):
+        assert name in rest, (name, line)  # the 'does not carry' sentence is kept
+
+
+def test_v6_the_full_disclosure_line_follows_the_rows_when_one_is_added(monkeypatch):
+    extra = views.Row("nodes", "zz_new_col", "graph: test")
+    monkeypatch.setattr(views, "_FULL_ROWS", views._FULL_ROWS + (extra,))
+    assert "zz_new_col" in views.first_publish_message("full", "/p/latest.db", "/h")
+
+
 def _first_flags(home, c, pub, view):
     """Publish `view` into `pub` for this seat (config rewritten each time); -> the shared view's result."""
     _set_config(home, _shared_block(pub, view=view, own_view=False))

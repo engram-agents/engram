@@ -801,10 +801,17 @@ def first_publish_message(view, path, home) -> "str | None":
                 f"off with snapshot_publish.own_view = false (JSON), or every view with "
                 f"snapshot_publish.enabled = false, in {os.path.join(str(home), 'config.json')}")
     if view == FULL_VIEW:
+        # built from `_FULL_ROWS` and `FULL_AGGREGATE_TABLES`, so the line cannot drift from the allow-list
+        by_table: dict = {}
+        for row in _FULL_ROWS:
+            by_table.setdefault(row.table, []).append(row.column)
+        parts = {"nodes": "each node", "edges": "each edge", "cascade_markers": "each cascade marker"}
+        carried = "; ".join(f"for {parts.get(t, t)}: {', '.join(cols)}" for t, cols in by_table.items())
         return (f"snapshot publish: first shared full view published at {path} for the reader "
-                "group. It carries each node's id, type, claim, status, confidence, timestamps "
-                "and supersession links, and the edges and cascade markers between nodes. It "
-                "does not carry quoted_text, interpretation, content_snippet, logical_chain, "
-                "recall_summary, recall_keywords, trust_tier, metadata or any feeling field. "
+                f"group. It carries, {carried}; and the aggregate tables "
+                f"{', '.join(FULL_AGGREGATE_TABLES)} (day-level edit counts, calibration and "
+                "cascade-age aggregates, the health trend). It does not carry quoted_text, "
+                "interpretation, content_snippet, logical_chain, recall_summary, recall_keywords, "
+                "trust_tier, metadata or any feeling field. "
                 "Turn it off by setting snapshot_publish.view to narrow, or enabled to false")
     return None
