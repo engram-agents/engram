@@ -1358,3 +1358,60 @@ def test_v11_the_build_releases_the_lock_it_acquired_even_if_the_attribute_is_sw
     assert original.acquire(blocking=False), "the original lock was never released"
     original.release()
     conn.close()
+
+
+# --- #5155 item 3: guards no cell pinned ------------------------------------------------------
+
+
+def _age(path, seconds=7200):
+    old = os.stat(path).st_mtime - seconds
+    os.utime(path, (old, old))
+
+
+def test_5155_the_stale_staged_sweep_of_each_view_removes_only_its_own_prefix(tmp_path):
+    """Each directory holds an old `.own.db.*` and an old `.latest.db.*` staged file. The own
+    view's sweep removes only the first kind and the shared view's only the second: a sweep that
+    used the other view's name would leave a full-size temporary copy behind after a crash (or
+    delete the neighbour's)."""
+    home, db, c = _home(tmp_path)
+    plan, pub = _full_plan(tmp_path, home, own_view=True, view="narrow")
+    own_dir = _own_dir(home)
+    os.mkdir(own_dir, 0o700)
+    os.chmod(own_dir, 0o700)
+    names = {"own": ".own.db.stale1.publish-tmp", "shared": ".latest.db.stale1.publish-tmp"}
+    for d in (own_dir, Path(pub)):
+        for n in names.values():
+            p = d / n
+            p.write_bytes(b"old staged copy")
+            os.chmod(p, 0o600)
+            _age(p)
+    res = _by_view(_run(plan, c))
+    assert res["own"].ok and res["narrow"].ok, res
+    assert sorted(n for n in os.listdir(own_dir) if "publish-tmp" in n) == [names["shared"]]
+    assert sorted(n for n in os.listdir(pub) if "publish-tmp" in n) == [names["own"]]
+
+
+def test_5155_existing_view_of_a_symlink_to_a_real_snapshot_is_a_different_view(tmp_path):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    assert _first_flags(home, c, pub, "full").ok
+    real = Path(pub) / "latest.db"
+    assert views._existing_view(str(real)) == "full"  # control: the real file reads
+    link = Path(pub) / "link.db"
+    os.symlink(real, link)
+    assert views._existing_view(str(link)) == ""
+    assert views._existing_view(str(Path(pub) / "absent.db")) is None
+
+
+def test_5155_existing_view_of_a_fifo_returns_a_different_view_without_blocking(tmp_path):
+    fifo = tmp_path / "fifo.db"
+    os.mkfifo(fifo)
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import engram_snapshot_views as v; "
+            "print(repr(v._existing_view(sys.argv[2])))")
+    try:  # subprocess.run kills the child on a timeout: nothing is left blocked on the FIFO
+        out = subprocess.run([sys.executable, "-B", "-c", code,
+                              os.path.dirname(views.__file__), str(fifo)],
+                             capture_output=True, text=True, timeout=5)
+    except subprocess.TimeoutExpired:
+        pytest.fail("_existing_view blocked on a FIFO")
+    assert out.stdout.strip() == "''", (out.stdout, out.stderr)
