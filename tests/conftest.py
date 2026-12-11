@@ -591,6 +591,28 @@ def _owner_gate_sees_current_store(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _owner_publish_thread_off_by_default(request, monkeypatch):
+    """Default for any in-process `EngramdOwner.start()` (#5100 slice 5): the owner's snapshot publish
+    thread starts on every seat by default (the own view is on when `snapshot_publish` is absent), and it
+    builds on the owner connection under `_owner_lock`. THIS DEFAULT EXISTS BECAUSE SOME TESTS TOUCH
+    `_owner_conn` WITHOUT THE LOCK, NOT BECAUSE PRODUCTION DOES: every `_owner_conn` use in
+    engramd_owner.py is under `_owner_lock`, or runs before the thread starts or after it is joined.
+    A test that pokes the connection directly (`set_trace_callback`, `in_transaction` asserts, a swapped
+    lock) then races the build: one measured outcome is a hang (the test thread holds the GIL inside the
+    sqlite call while the build holds the connection's mutex and needs the GIL for an authorizer
+    callback). The thread is off here; a test that starts it for real carries
+    `@pytest.mark.owner_publish_thread_real` (or a module-level `pytestmark`).
+    Tests that call `_publish_configure()` / `_publish_tick()` / `_publish_build()` directly are unaffected."""
+    if request.node.get_closest_marker("owner_publish_thread_real"):
+        return
+    eo = sys.modules.get("engramd_owner")
+    owner_cls = getattr(eo, "EngramdOwner", None)
+    if owner_cls is None or not hasattr(owner_cls, "_publish_start_if_configured"):
+        return
+    monkeypatch.setattr(owner_cls, "_publish_start_if_configured", lambda self: None)
+
+
+@pytest.fixture(autouse=True)
 def _surface_hook_never_relaunches_for_real(monkeypatch):
     """#4261: the surface hook's daemon-down branch now spawns start-engram-daemon.sh
     (detached: `["bash", <script>]`, stdout=DEVNULL, start_new_session=True). Any test

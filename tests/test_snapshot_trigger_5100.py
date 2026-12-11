@@ -60,6 +60,8 @@ from test_snapshot_publish_5100 import MY_GROUP, _mkdir  # noqa: E402
 
 GAP = 300.0
 
+pytestmark = pytest.mark.owner_publish_thread_real  # these cells start the publish thread for real
+
 
 class _Rig:
     pass

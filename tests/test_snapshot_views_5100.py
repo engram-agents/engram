@@ -52,6 +52,8 @@ import engramd_owner as eo  # noqa: E402
 from test_snapshot_narrow_5100 import NOW, _insert, _make_store, _rows, _schema_of  # noqa: E402
 from test_snapshot_publish_5100 import MY_GROUP, _mkdir  # noqa: E402
 
+pytestmark = pytest.mark.owner_publish_thread_real  # these cells start the publish thread for real
+
 CANARY = "CNRY-views-9d2e41-DO-NOT-LEAK"
 LOCAL_FS = "apfs" if sys.platform == "darwin" else "ext4"
 
