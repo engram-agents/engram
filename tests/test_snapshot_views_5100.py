@@ -29,6 +29,7 @@ V9  A failure in one view leaves the other published and intact.
 from __future__ import annotations
 
 import dataclasses
+from datetime import timedelta
 import json
 import logging
 import os
@@ -538,6 +539,29 @@ def test_v4_a_wrong_directory_mode_refuses_by_name_and_touches_nothing(tmp_path,
     finally:
         os.chmod(_own_dir(home), 0o700)
     assert (own.read_bytes(), latest.read_bytes()) == before
+    assert not [n for n in os.listdir(_own_dir(home)) if "publish-tmp" in n]
+
+
+def test_v4_with_both_views_planned_a_refused_own_view_leaves_own_db_alone_and_the_shared_view_still_publishes(
+        tmp_path):
+    """The other half of 'refuses and touches nothing': one view's failure does not stop the other,
+    so here `latest.db` IS rewritten while `own.db` is not (the own-alone cells cannot show this)."""
+    home, db, c = _home(tmp_path)
+    plan, pub = _full_plan(tmp_path, home, own_view=True, view="full")
+    first = _by_view(_run(plan, c))
+    assert first["own"].ok and first["full"].ok, first
+    own, latest = Path(first["own"].path), Path(pub) / "latest.db"
+    own_before = own.read_bytes()
+    built_before = _rows(str(latest), "snapshot_meta")[0]["built_at"]
+    os.chmod(_own_dir(home), 0o755)
+    try:
+        later = _by_view(_run(plan, c, now=NOW + timedelta(minutes=30)))
+    finally:
+        os.chmod(_own_dir(home), 0o700)
+    assert later["own"].ok is False and later["own"].reason == "dir_wrong_mode", later
+    assert later["full"].ok is True, later
+    assert own.read_bytes() == own_before
+    assert _rows(str(latest), "snapshot_meta")[0]["built_at"] != built_before  # the shared file was rewritten
     assert not [n for n in os.listdir(_own_dir(home)) if "publish-tmp" in n]
 
 
