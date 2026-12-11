@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -21,24 +22,18 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, build_opener, urlopen
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.append(str(Path(__file__).resolve().parent.parent / "src" / "engram"))
+sys.path.append(str(Path(__file__).resolve().parent))
 
 from viz import agents as viz_agents
 from viz import server as viz_server
 from viz import shell as viz_shell
+import viz_snapshot_fixtures as fx
 
 _STATIC = Path(viz_shell.__file__).resolve().parent / "static"
 
 
-def _make_db(path: str) -> sqlite3.Connection:
-    conn = sqlite3.connect(path)
-    conn.execute(
-        """CREATE TABLE nodes (
-            id TEXT PRIMARY KEY, type TEXT, claim TEXT, status TEXT,
-            is_current INTEGER DEFAULT 1, metadata TEXT, trust_tier TEXT,
-            recall_summary TEXT)"""
-    )
-    return conn
+_NOW = "2026-01-01T00:00:00Z"
 
 
 def _person(conn, pid, name, relation=None, moments=None, tier="primary_user",
@@ -50,18 +45,18 @@ def _person(conn, pid, name, relation=None, moments=None, tier="primary_user",
             meta["relation"] = relation
         raw_metadata = json.dumps(meta)
     conn.execute(
-        "INSERT INTO nodes (id,type,claim,status,is_current,metadata,trust_tier)"
-        " VALUES (?,?,?,?,?,?,?)",
+        "INSERT INTO nodes (id,type,claim,status,is_current,metadata,trust_tier,created_at)"
+        " VALUES (?,?,?,?,?,?,?,?)",
         (pid, "person", f"{name} — {relation}" if relation else name, status,
-         is_current, raw_metadata, tier),
+         is_current, raw_metadata, tier, _NOW),
     )
 
 
 def _node(conn, nid, claim, summary=None, is_current=1, status="active"):
     conn.execute(
-        "INSERT INTO nodes (id,type,claim,status,is_current,metadata,recall_summary)"
-        " VALUES (?,?,?,?,?,?,?)",
-        (nid, "observation_factual", claim, status, is_current, "{}", summary),
+        "INSERT INTO nodes (id,type,claim,status,is_current,metadata,recall_summary,created_at)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (nid, "observation_factual", claim, status, is_current, "{}", summary, _NOW),
     )
 
 
@@ -70,22 +65,31 @@ def _mom(desc, node_id="ob_0001", added="2026-01-01T00:00:00Z"):
 
 
 class _DbCase(unittest.TestCase):
+    """A real-schema store; `commit()` publishes its OWN view through the real writer and opens
+    it as `self.snap` (the readers take an open snapshot, engram#5100 slice 4)."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="engram_viz_moments_")
         self.addCleanup(self.tmp.cleanup)
-        self.db = str(Path(self.tmp.name) / "knowledge.db")
-        self.conn = _make_db(self.db)
+        self.home, self.conn = fx.make_store(Path(self.tmp.name), "home", agent_name="full", rows=[])
+        self.db = str(self.home / "knowledge.db")
+        self.snap = None
 
     def commit(self):
+        from viz.data import snapshot_reader as sr
         self.conn.commit()
-        self.conn.close()
+        fx.publish_own(self.home, self.conn)
+        if self.snap is not None:
+            self.snap.close()
+        self.snap = sr.open_own(str(self.home), uid=os.geteuid())
+        self.addCleanup(self.snap.close)
 
 
 class TestLoadMoments(_DbCase):
     def _load(self):
         from viz.data import moments
         self.commit()
-        return moments.load_moments(self.db)
+        return moments.load_moments(self.snap)["groups"]
 
     def test_read_only_and_cursor_untouched(self):
         from viz.data import moments
@@ -93,9 +97,10 @@ class TestLoadMoments(_DbCase):
                 [_mom("Goodnight", "ob_0001")])
         _node(self.conn, "ob_0001", "claim", "summary")
         self.commit()
-        before_meta = sqlite3.connect(self.db).execute(
+        path = str(self.home / "snapshots" / "own.db")
+        before_meta = self.snap.conn.execute(
             "SELECT metadata FROM nodes WHERE id='pn_0001'").fetchone()[0]
-        before_hash = hashlib.sha256(Path(self.db).read_bytes()).hexdigest()
+        before_hash = hashlib.sha256(Path(path).read_bytes()).hexdigest()
         seen = []
         real = sqlite3.connect
 
@@ -104,37 +109,30 @@ class TestLoadMoments(_DbCase):
             return real(*a, **k)
 
         with unittest.mock.patch.object(sqlite3, "connect", spy):
-            moments.load_moments(self.db)
-        after_meta = sqlite3.connect(self.db).execute(
+            moments.load_moments(self.snap)
+            moments.has_moments(self.snap)
+        after_meta = self.snap.conn.execute(
             "SELECT metadata FROM nodes WHERE id='pn_0001'").fetchone()[0]
         self.assertEqual(before_meta, after_meta)
-        self.assertEqual(before_hash,
-                         hashlib.sha256(Path(self.db).read_bytes()).hexdigest())
+        self.assertEqual(before_hash, hashlib.sha256(Path(path).read_bytes()).hexdigest())
         self.assertIn('"special_moment_cursor": 3', after_meta)
-        self.assertTrue(seen, "load_moments must open the DB via sqlite3.connect")
-        for a, k in seen:
-            self.assertIn("mode=ro", str(a[0]))
-            self.assertTrue(k.get("uri"))
-            # The path must be percent-encoded: the URI must equal the
-            # quoted form exactly (an unquoted f-string would not).
-            self.assertEqual(
-                str(a[0]), Path(self.db).absolute().as_uri() + "?mode=ro")
+        # the loader opens nothing: the snapshot is already open, and the store is not touched
+        self.assertEqual(seen, [], "load_moments / has_moments must open no database")
 
     def test_special_char_path_stays_read_only(self):
-        from viz.data import moments
+        from viz.data import moments, snapshot_reader as sr
         with tempfile.TemporaryDirectory() as td:
             for bad in ("q?x", "q#x"):
-                d = Path(td) / bad
-                d.mkdir()
-                db = str(d / "k.db")
-                conn = _make_db(db)
+                home, conn = fx.make_store(Path(td), bad, agent_name="full", rows=[])
                 _person(conn, "pn_0001", "Lei", "c", [_mom("Hi", "ob_0001")])
                 conn.commit()
-                conn.close()
+                fx.publish_own(home, conn)
                 before = {str(p) for p in Path(td).rglob("*")}
-                self.assertEqual(len(moments.load_moments(db)), 1)
-                self.assertTrue(moments.has_moments(db))
+                with sr.open_own(str(home), uid=os.geteuid()) as snap:
+                    self.assertEqual(len(moments.load_moments(snap)["groups"]), 1)
+                    self.assertTrue(moments.has_moments(snap))
                 self.assertEqual({str(p) for p in Path(td).rglob("*")}, before)
+                conn.close()
 
     def test_group_shape_and_person_fields(self):
         _person(self.conn, "pn_0001", "Lei", "collaborator",
@@ -220,7 +218,7 @@ class TestLoadMoments(_DbCase):
                          ["a-new", "a-old"])
 
     def test_malformed_data_never_crashes_and_good_moments_survive(self):
-        _person(self.conn, "pn_0001", "BadJson", None, raw_metadata="{not json")
+        _person(self.conn, "pn_0001", "BadJson", None, raw_metadata='"{not json"'  # the store refuses invalid JSON: a JSON string, not an object)
         _person(self.conn, "pn_0002", "NotList", None,
                 raw_metadata=json.dumps({"name": "NotList", "special_moments": "x"}))
         _person(self.conn, "pn_0003", "NotDict", None,
@@ -251,16 +249,22 @@ class TestLoadMoments(_DbCase):
         _person(self.conn, "pn_0001", "A", None, [])
         self.assertEqual(self._load(), [])
 
-    def test_missing_db_file_is_empty_list(self):
-        from viz.data import moments
-        self.assertEqual(moments.load_moments("/nonexistent/knowledge.db"), [])
-        self.assertFalse(moments.has_moments("/nonexistent/knowledge.db"))
+    def test_a_view_without_moments_says_so_and_reads_nothing(self):
+        from viz.data import moments, snapshot_reader as sr
+        root = fx.make_root(Path(self.tmp.name), "shared")
+        seat = fx.seed_seat(Path(self.tmp.name), root, "zed", view="full")
+        with sr.open_shared(root, "zed") as snap:
+            out = moments.load_moments(snap)
+            self.assertEqual(out["groups"], [])
+            self.assertIn("not available", out["unavailable"])
+            self.assertFalse(moments.has_moments(snap))
+        seat.conn.close()
 
     def _assert_has_agrees(self, expected):
         from viz.data import moments
-        self.conn.commit()
-        self.assertEqual(bool(moments.load_moments(self.db)), expected)
-        self.assertEqual(moments.has_moments(self.db), expected)
+        self.commit()
+        self.assertEqual(bool(moments.load_moments(self.snap)["groups"]), expected)
+        self.assertEqual(moments.has_moments(self.snap), expected)
 
     def test_has_moments_no_moments(self):
         _person(self.conn, "pn_0001", "A", None, [])
@@ -271,7 +275,7 @@ class TestLoadMoments(_DbCase):
         self._assert_has_agrees(True)
 
     def test_has_moments_only_malformed(self):
-        _person(self.conn, "pn_0001", "BadJson", None, raw_metadata="{not json")
+        _person(self.conn, "pn_0001", "BadJson", None, raw_metadata='"{not json"'  # the store refuses invalid JSON: a JSON string, not an object)
         _person(self.conn, "pn_0002", "Mixed", None, [
             {"description": ""}, {"node_id": "ob_0001"}, "s", {"description": 42}])
         self._assert_has_agrees(False)
@@ -285,7 +289,7 @@ class TestLoadMoments(_DbCase):
         from viz.data import moments
         for i in range(3):
             _person(self.conn, f"pn_000{i}", f"P{i}", None, [_mom("x")])
-        self.conn.commit()
+        self.commit()
         calls = []
         real = moments._valid_moments
 
@@ -294,28 +298,36 @@ class TestLoadMoments(_DbCase):
             return real(*a, **k)
 
         with unittest.mock.patch.object(moments, "_valid_moments", spy):
-            self.assertTrue(moments.has_moments(self.db))
+            self.assertTrue(moments.has_moments(self.snap))
         self.assertEqual(len(calls), 1)
 
 
 class _LiveBase(_DbCase):
+    """Two seats: "full" is the seat viz runs as, with moments in its own view; "empty" is a
+    shared full-view seat, whose view cannot carry moments (they are not in a shared view)."""
+
     def setUp(self):
         super().setUp()
-        self._saved_agents = viz_agents.AGENTS
-        self._saved_default = viz_agents.DEFAULT_AGENT
-        self.addCleanup(setattr, viz_agents, "AGENTS", self._saved_agents)
-        self.addCleanup(setattr, viz_agents, "DEFAULT_AGENT", self._saved_default)
-        self.empty_db = str(Path(self.tmp.name) / "empty.db")
-        c = _make_db(self.empty_db)
-        c.commit()
-        c.close()
+        from viz import agents as va
+        self.addCleanup(setattr, viz_agents, "AGENTS", viz_agents.AGENTS)
+        self.addCleanup(setattr, viz_agents, "DEFAULT_AGENT", viz_agents.DEFAULT_AGENT)
+        self.addCleanup(setattr, viz_agents, "SNAPSHOT_ROOT", viz_agents.SNAPSHOT_ROOT)
         _person(self.conn, "pn_0001", "Lei", "collaborator",
                 [_mom("<script>alert(1)</script>", "ob_0001")])
         _node(self.conn, "ob_0001", "c", "s")
         self.commit()
+        root = fx.make_root(Path(self.tmp.name), "shared")
+        self.peer = fx.seed_seat(Path(self.tmp.name), root, "empty", view="full")
+        self.addCleanup(self.peer.conn.close)
+        old_home = os.environ.get("ENGRAM_HOME")
+        os.environ["ENGRAM_HOME"] = str(self.home)
+        self.addCleanup(lambda: os.environ.__setitem__("ENGRAM_HOME", old_home)
+                        if old_home is not None else os.environ.pop("ENGRAM_HOME", None))
+        viz_agents.SNAPSHOT_ROOT = root
         viz_agents.AGENTS = {
-            "full": {"name": "full", "label": "Full", "db": self.db},
-            "empty": {"name": "empty", "label": "Empty", "db": self.empty_db},
+            "full": va._entry("full", label="Full", own=True),
+            "empty": va._entry("empty", label="Empty",
+                               snapshot=str(Path(root) / "empty" / "latest.db")),
         }
         viz_agents.DEFAULT_AGENT = "full"
         self.server = HTTPServer(("127.0.0.1", 0), viz_server.Handler)
@@ -405,22 +417,21 @@ class TestRoutes(_LiveBase):
         for label in ("Graph View", "Health Dashboard", "Stats", "Config"):
             self.assertIn(f">{label}</a>", html)
 
-    def test_nav_check_uses_has_moments_with_short_timeout(self):
+    def test_nav_check_reads_the_open_snapshot_of_the_resolved_agent(self):
         seen = []
         real = viz_server.viz_moments_data.has_moments
 
-        def spy(db, **kw):
-            seen.append(kw)
-            return real(db, **kw)
+        def spy(snapshot, **kw):
+            seen.append(snapshot.view)
+            return real(snapshot, **kw)
 
         with unittest.mock.patch.object(
                 viz_server.viz_moments_data, "has_moments", spy):
             self._get("/?agent=full")
-        self.assertTrue(seen)
-        self.assertEqual(seen[0].get("timeout"), 0.5)
+        self.assertEqual(seen, ["own"])
 
     def test_nav_check_failure_hides_tab_and_logs(self):
-        def boom(db, **kw):
+        def boom(snapshot, **kw):
             raise sqlite3.OperationalError("database is locked")
 
         with unittest.mock.patch.object(
