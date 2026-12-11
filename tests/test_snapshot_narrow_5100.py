@@ -331,6 +331,8 @@ def test_n1_schema_is_the_spec_table():
                         "p95"),
         "edit_counts": ("day", "action", "count"),
         "health_trend": ("turn", "timestamp", "health_score", "total_current"),
+        "stats_state": ("state",),
+        "stats_window": ("name", "window_start", "window_end", "first_turn", "last_turn"),
         "snapshot_meta": ("view", "schema_version", "built_at", "interval_minutes"),
     }
 
@@ -988,7 +990,8 @@ def test_module_is_stdlib_plus_project_only():
             tops.add(n.module.split(".")[0])
     stdlib = set(sys.stdlib_module_names)
     assert tops - stdlib <= {"engram_confidence", "engram_core",
-                             "engram_snapshot_publish", "health"}, tops - stdlib
+                             "engram_snapshot_publish", "engram_snapshot_stats",
+                             "health"}, tops - stdlib
     # no second connection to the store, and no real random in place of SystemRandom
     assert "sqlite3.connect" in src  # the OUTPUT file
     assert "SystemRandom" in src
@@ -1101,7 +1104,7 @@ def test_r2_edges_and_markers_are_written_in_surrogate_order_not_store_order(sto
 _TS_LIKE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
-def test_r2_dates_in_the_file_live_only_in_the_three_documented_columns(store, tmp_path):
+def test_r2_dates_in_the_file_live_only_in_the_documented_columns(store, tmp_path):
     db, c = store
     out = _build(c, tmp_path)
     where = set()
@@ -1116,8 +1119,11 @@ def test_r2_dates_in_the_file_live_only_in_the_three_documented_columns(store, t
         x.close()
     trend = [r["timestamp"] for r in _rows(out, "health_trend") if r["timestamp"]]
     days = [r["day"] for r in _rows(out, "edit_counts") if r["day"]]
+    # slice 5b: `stats_window` names the build time and the two window starts (the build's own clock,
+    # not a record's), the way `snapshot_meta.built_at` does
     assert where == {("health_trend", "timestamp"), ("edit_counts", "day"),
-                     ("snapshot_meta", "built_at")}
+                     ("snapshot_meta", "built_at"), ("stats_window", "window_start"),
+                     ("stats_window", "window_end")}
     assert trend and all(re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", t) for t in trend)
     assert days and all(re.fullmatch(r"\d{4}-\d{2}-\d{2}", d) for d in days)
 

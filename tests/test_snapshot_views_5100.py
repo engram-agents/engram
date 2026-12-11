@@ -50,6 +50,7 @@ if _TESTS_DIR not in sys.path:
 
 import engram_snapshot_narrow as nr  # noqa: E402
 import engram_snapshot_publish as sp  # noqa: E402
+import engram_snapshot_stats as sx  # noqa: E402
 import engram_snapshot_views as views  # noqa: E402
 import engramd_owner as eo  # noqa: E402
 from test_snapshot_narrow_5100 import NOW, _insert, _make_store, _rows, _schema_of  # noqa: E402
@@ -793,7 +794,11 @@ def _assert_full_file_matches_allowlist(path):
     assert extra == []
     names = set(got)
     carried_tables = {t for t, _ in views.SHARED_FULL_ALLOWLIST}
-    assert names == carried_tables | set(views.FULL_AGGREGATE_TABLES) | {"snapshot_meta"}, names
+    # slice 5b: the stats panel tables exist only when the seat's event-log index was readable, so a seat
+    # with none carries the state tables alone (the stats cells pin the panel tables)
+    expected = carried_tables | set(views.FULL_AGGREGATE_TABLES) | {"snapshot_meta"}
+    panels = set(sx.SHARED_DATA_TABLES)
+    assert expected - panels <= names <= expected, names
     for table, cols in got.items():
         colnames = [n for n, _ in cols]
         assert not set(colnames) & FORBIDDEN_IN_SHARED, (table, colnames)
@@ -803,7 +808,8 @@ def _assert_full_file_matches_allowlist(path):
         elif table == "snapshot_meta":
             assert tuple(colnames) == views.FULL_META_COLUMNS
         else:
-            assert tuple(cols) == tuple(nr.NARROW_SCHEMA[table]), table
+            want = nr.NARROW_SCHEMA.get(table) or sx.panel_schema("full")[table]
+            assert tuple(cols) == tuple(want), table
 
 
 def test_v6_canary_planted_in_every_column_the_shared_view_must_not_carry_is_absent(tmp_path):
@@ -865,6 +871,8 @@ def test_v6_the_aggregates_are_the_narrow_views_numbers(tmp_path):
     ref = str(tmp_path / "narrow-ref.db")
     nr.write_narrow(c, ref, now=NOW)
     for table in views.FULL_AGGREGATE_TABLES:
+        if table in sx.SHARED_DATA_TABLES:
+            continue  # panels: no event-log index on this seat, so none (the stats cells pin them)
         assert _rows(res.path, table) == _rows(ref, table), table
     meta = _rows(res.path, "snapshot_meta")
     assert len(meta) == 1 and meta[0]["view"] == "full"
@@ -1048,7 +1056,7 @@ def test_v7_no_embedding_blob_no_fts_no_raw_history_rows(tmp_path):
     got, extra = _schema_of(res.path)
     assert extra == []
     assert set(got) == {"nodes", "edges", "cascade_markers", "edit_counts", "health_trend",
-                        "snapshot_meta"}
+                        "snapshot_meta", "stats_state", "stats_window"}  # no index: the named state only
     assert "embedding" not in [n for n, _ in got["nodes"]]
     data = _bytes(res.path)
     assert b"EMB-BLOB-MARK" not in data and b"HIST-DETAIL-MARK" not in data

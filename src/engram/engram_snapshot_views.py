@@ -65,6 +65,15 @@ staged write through slice 1's write order, parameterised (`engram_snapshot_publ
 the own path differs in three values only (directory mode 0700, file mode 0600, no group check).
 A failure in one view is returned with its view name and does not stop the other.
 
+The stats panels (slice 5b, `engram_snapshot_stats`). Every file also carries the stats page's panels as
+aggregates, read at publish from the seat's own event-log index as a SECOND, read-only connection
+(never the owner's store connection), with every window measured from the build time: panels 1 to 4
+in every view, and panel 5 as rows in the own view only (`stats_errors`) and as per-name counts in the
+shared ones (`stats_error_counts`). `stats_state` names why a file has no panels (`no_index`,
+`no_events_table`, `no_events`, `error`); a stats failure never stops a graph view and is returned as
+every result's `stats_error` (the exception class name). The own and the full file are schema_version 2
+(1 before), the narrow file 3 (2 before); the reader's acceptance rule is in `engram_snapshot_stats`.
+
 Every refusal is named: `VIEW_REASONS` here, and slice 1's `REASONS` for the destination checks.
 """
 
@@ -72,11 +81,13 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import dataclasses
 import os
 import re
 import sqlite3
 import stat
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -84,11 +95,12 @@ from typing import NamedTuple
 import engram_regular_io as rio
 import engram_snapshot_narrow as nr
 import engram_snapshot_publish as sp
+import engram_snapshot_stats as sx
 
 OWN_VIEW = "own"
 FULL_VIEW = "full"
-OWN_SCHEMA_VERSION = 1
-FULL_SCHEMA_VERSION = 1
+OWN_SCHEMA_VERSION = 2
+FULL_SCHEMA_VERSION = 2
 OWN_DIRNAME = "snapshots"
 OWN_FILE = "own.db"
 GITIGNORE_BODY = "*\n!.gitignore\n"
@@ -280,8 +292,10 @@ SHARED_FULL_DERIVED_READS = _pairs(_FULL_DERIVED)
 SHARED_FULL_DERIVED_READERS = _readers(_FULL_DERIVED)
 
 # The tables of the full file that are aggregates (nr.NARROW_SCHEMA's own rows, same computation).
+# Slice 5b added the stats tables (engram_snapshot_stats): the shared file never carries panel 5's rows
+# (`stats_errors` is the own view's alone), so it is not named here.
 FULL_AGGREGATE_TABLES = ("cascade_age_histogram", "window_counts", "calibration", "edit_counts",
-                         "health_trend")
+                         "health_trend") + sx.STATE_TABLES + sx.SHARED_DATA_TABLES
 _OWN_AGGREGATE_TABLES = ("edit_counts", "health_trend")
 META_COLUMNS = ("view", "schema_version", "built_at", "interval_minutes", "note")
 FULL_META_COLUMNS = META_COLUMNS
@@ -533,17 +547,21 @@ def _extract_full(conn, now, cols):
     return data
 
 
-def _file_schema(view, cols):
+def _file_schema(view, cols, stats):
     """{table: ((column, type), ...)} of the file: the carried columns (the own nodes table also
-    holds `has_embedding`) and the aggregate tables, as the narrow schema declares them."""
+    holds `has_embedding`), the aggregate tables as the narrow schema declares them, and the stats
+    tables of this build's `stats` read (the state tables always, the panels only when `ok`)."""
     schema = {t: tuple(c) for t, c in cols.items()}
     if view == OWN_VIEW:
         schema["nodes"] = schema["nodes"] + (("has_embedding", "INTEGER"),)
         names = _OWN_AGGREGATE_TABLES
     else:
-        names = FULL_AGGREGATE_TABLES
+        names = tuple(n for n in FULL_AGGREGATE_TABLES if n in nr.NARROW_SCHEMA
+                      and n not in sx.STATE_TABLES)
     for name in names:
         schema[name] = nr.NARROW_SCHEMA[name]
+    schema.update(sx.STATE_SCHEMA)
+    schema.update(sx.data_schema(view, stats))
     schema["snapshot_meta"] = _META_SCHEMA
     return schema
 
@@ -559,6 +577,7 @@ class ViewResult:
     detail: str
     path: "str | None" = None
     first: bool = False  # the first successful publish of this view's file on this seat
+    stats_error: str = ""  # the exception CLASS NAME when this build's index read failed, else ""
 
 
 def _between_extractions():
@@ -654,11 +673,26 @@ def _prepare_own(plan):
     return None
 
 
-def publish_plan(plan, conn, *, now=None, deadline=None, restore_authorizer=None):
+def _stats_deadline(deadline):
+    """The stats read gets a third of what is left of the build's deadline, so a slow index can end
+    in a named `error` state but never starve the graph views of their time."""
+    if deadline is None:
+        return None
+    start = time.monotonic()
+    return start + max(deadline - start, 0.0) / 3
+
+
+def publish_plan(plan, conn, *, now=None, deadline=None, restore_authorizer=None,
+                 index_path=None):
     """Build and publish every view `plan` asks for, from ONE read snapshot of `conn`. Returns a
     list of ViewResult, the shared view first, then own. Never raises for a failure of one view:
     each failure is that view's result. `deadline`, `restore_authorizer` and the connection rules
-    are `engram_snapshot_narrow.write_narrow`'s (the caller holds `conn` exclusively)."""
+    are `engram_snapshot_narrow.write_narrow`'s (the caller holds `conn` exclusively).
+
+    The stats panels (slice 5b, `engram_snapshot_stats`) are read first, from `index_path` (default
+    `<home>/logs/index.db`) as a SECOND, read-only connection, with every window measured from
+    `now`. That read never raises and never stops a graph view: a failure is the file's
+    `stats_state` `error`, and the exception's class name is every result's `stats_error`."""
     now = nr._normalize_now(now)
     outcome: dict = {}
     order: list = []
@@ -684,13 +718,20 @@ def publish_plan(plan, conn, *, now=None, deadline=None, restore_authorizer=None
             jobs.append(_Job(OWN_VIEW, plan.own_cfg, sp.OWN_DEST, _authorizer_for(OWN_VIEW),
                              OWN_VIEW))
 
+    stats = None
     if jobs:
-        _read_all(plan, conn, jobs, outcome, now, deadline, restore_authorizer)
+        if index_path is None and plan.home:
+            index_path = os.path.join(plan.home, "logs", "index.db")
+        stats = sx.collect(index_path, now, deadline=_stats_deadline(deadline))
+        _read_all(plan, conn, jobs, outcome, now, deadline, restore_authorizer, stats)
     for job in jobs:
         if job.view in outcome:
             continue
         outcome[job.view] = _publish_job(plan, job)
-    return [outcome[v] for v in order]
+    results = [outcome[v] for v in order]
+    if stats is not None and stats.error:
+        results = [dataclasses.replace(r, stats_error=stats.error) for r in results]
+    return results
 
 
 def _authorizer_for(view):
@@ -698,7 +739,7 @@ def _authorizer_for(view):
     return nr.make_authorizer(_pairs(spec.rows) | _pairs(spec.derived))
 
 
-def _read_all(plan, conn, jobs, outcome, now, deadline, restore_authorizer):
+def _read_all(plan, conn, jobs, outcome, now, deadline, restore_authorizer, stats):
     """The one read snapshot: schema check, then each job's extraction under its own authorizer."""
     interval = plan.interval_minutes
     tables = {r.table for j in jobs if j.kind != "narrow"
@@ -714,7 +755,7 @@ def _read_all(plan, conn, jobs, outcome, now, deadline, restore_authorizer):
                 first = False
                 try:
                     if job.kind == "narrow":
-                        data = session.run(job.authorizer, lambda c: nr._extract(c, now))
+                        data = session.run(job.authorizer, lambda c: nr._extract(c, now, stats))
                         data["snapshot_meta"] = [row[:3] + (job.cfg.interval_minutes,)
                                                  for row in data["snapshot_meta"]]
                         job.data, job.schema = data, nr.NARROW_SCHEMA
@@ -733,7 +774,8 @@ def _read_all(plan, conn, jobs, outcome, now, deadline, restore_authorizer):
                     note = OWN_NOTE if job.kind == OWN_VIEW else FULL_NOTE
                     data["snapshot_meta"] = _meta(job.kind, spec.schema_version, now, interval,
                                                   note)
-                    job.data, job.schema = data, _file_schema(job.kind, cols)
+                    data.update(sx.table_rows(job.kind, stats))
+                    job.data, job.schema = data, _file_schema(job.kind, cols, stats)
                 except Exception as exc:
                     outcome[job.view] = _fail(job.view, "build_error",
                                               f"{type(exc).__name__}: {exc}")
@@ -820,7 +862,7 @@ def _publish_job(plan, job):
 
     def writer(path):
         if job.kind == "narrow":
-            nr._write_file(path, job.data)
+            nr._write_file(path, job.data)  # the narrow schema plus whichever stats tables `data` holds
         else:
             nr._write_file(path, job.data, job.schema)
 
