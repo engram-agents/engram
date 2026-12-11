@@ -165,3 +165,57 @@ def seed_seat(tmp_path, root: str, name: str, *, view: "str | None" = "narrow",
     shared = publish_shared(root, name, conn, view=view, now=now, interval=interval) if view else None
     own_path = publish_own(home, conn, now=now, interval=interval) if own else None
     return Seat(name, home, conn, shared, own_path)
+
+
+# --- own-view worlds for the tests that drive the readers or the HTTP handler -------------------
+#
+# These are for the viz test files that used to hand-build a `knowledge.db` and point the reader or
+# `viz.agents.AGENTS` at it. They build the same population through `make_store(rows=...)`, publish
+# it through the real own writer, and either open it (`open_own_snapshot`, for a reader called
+# directly) or wire it as the seat viz runs as (`wire_own`, for the HTTP handler).
+
+
+def open_own_snapshot(tmp_path, rows=None, edges=None, *, name: str = "test_agent", now=None,
+                      **store_kw):
+    """Publish the own view of a store holding exactly `rows` and return the OPEN Snapshot (close
+    it, or use it as a context manager). `rows` is a list of node column dicts."""
+    from viz.data import snapshot_reader as _sr
+    home, conn = make_store(tmp_path, name + "-home", agent_name=name,
+                            rows=[] if rows is None else rows, edges=edges, **store_kw)
+    publish_own(home, conn, now=now)
+    snap = _sr.open_own(str(home), uid=os.geteuid(), now=now or utcnow())
+    snap.home = home
+    snap.store = conn
+    return snap
+
+
+def wire_own(tmp_path, rows=None, edges=None, *, name: str = "test_agent", label: str = "Test",
+             now=None, **store_kw):
+    """Build, publish (own view) and WIRE a seat as the one viz runs as: ENGRAM_HOME is its home,
+    `viz.agents.AGENTS` holds it, nothing else. Returns (Seat, undo); call `undo()` in tearDown."""
+    from viz import agents as _va
+    home, conn = make_store(tmp_path, name + "-home", agent_name=name,
+                            rows=[] if rows is None else rows, edges=edges, **store_kw)
+    path = publish_own(home, conn, now=now)
+    saved_env = os.environ.get("ENGRAM_HOME")
+    saved = (_va.AGENTS, _va.DEFAULT_AGENT, _va.SNAPSHOT_ROOT, _va._AGENT_STARTUP_MODE,
+             _va._AGENT_STARTUP_CONFIG, _va._AGENT_CACHE_TS)
+    os.environ["ENGRAM_HOME"] = str(home)
+    _va.AGENTS = {name: _va._entry(name, label=label, own=True)}
+    _va.DEFAULT_AGENT = name
+    _va.SNAPSHOT_ROOT = None
+    _va._AGENT_STARTUP_MODE = "own_only"
+
+    def undo():
+        (_va.AGENTS, _va.DEFAULT_AGENT, _va.SNAPSHOT_ROOT, _va._AGENT_STARTUP_MODE,
+         _va._AGENT_STARTUP_CONFIG, _va._AGENT_CACHE_TS) = saved
+        if saved_env is None:
+            os.environ.pop("ENGRAM_HOME", None)
+        else:
+            os.environ["ENGRAM_HOME"] = saved_env
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    return Seat(name, home, conn, None, path), undo
