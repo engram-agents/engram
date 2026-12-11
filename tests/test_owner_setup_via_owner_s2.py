@@ -473,10 +473,11 @@ def test_18_a_foreign_sqlite_database_is_exit_5_and_no_engram_schema_is_written_
     conn.execute("PRAGMA user_version = 3")
     conn.commit()
     conn.close()
-    before = db.read_bytes()
+    before, listing = db.read_bytes(), _listing(home)
     with pytest.raises(eo.OwnerStoreBehindSchema):
         _start_and_stop(home)
-    assert db.read_bytes() == before                         # not one byte written into someone else's database
+    assert db.read_bytes() == before                         # (1) the main file is unchanged
+    assert _listing(home) == listing                         # (2) and no new sibling beside it: no -wal, -shm, -journal, no run/, no backup dir
     assert not (home / "db-backup").exists()
     conn = sqlite3.connect(str(db))
     try:
@@ -503,3 +504,20 @@ def test_19_a_stuck_setup_lock_is_exit_7_within_the_owner_budget_naming_the_lock
         core._release_db_setup_lock(fd)
     assert "setup lock" in str(exc), str(exc)
     assert not os.path.exists(owner.socket_path) and _user_version(db) == latest - 1
+
+
+# cell 20: the exit-7 refusal reaches the log through main() as ONE line carrying the code and the capped reason
+@requires_linux_owner
+def test_20_main_logs_exit_7_with_the_code_and_the_capped_reason_in_one_line(home, monkeypatch, capsys):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest - 1)
+    _write_config(home, flag=True)
+    monkeypatch.setenv("ENGRAM_HOME", str(home))
+    monkeypatch.setattr(_core(), "_backfill_pre_machine_retract_markers",
+                        lambda *a, **k: (_ for _ in ()).throw(sqlite3.DatabaseError("injected fault at rung 11")))
+    monkeypatch.setattr(eo.EngramdOwner, "wait_forever",
+                        lambda self: (_ for _ in ()).throw(AssertionError("the owner started serving")))
+    assert eo.main() == 7
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if "setup" in ln.lower() and "7" in ln]
+    assert len(lines) == 1, lines
+    assert "injected fault at rung 11" in lines[0] and len(lines[0]) <= 600 and str(home) not in lines[0]
