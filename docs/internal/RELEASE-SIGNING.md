@@ -1,0 +1,186 @@
+# Release signing: the signed deploy tag
+
+This is the procedure for signing a release for the self-reload mod
+(`tools/engram-selfreload`, #4327). The mod updates a seat only to a tree that
+a pinned release key signed. This document says how that signature is made and
+checked.
+
+**The signed tag is not the release.** A release follows
+[`RELEASING.md`](RELEASING.md) from start to end: release branch, candidate tag,
+soak, gates, the maintainer's go, `main` fast-forwarded, `vX.Y.Z` tagged. The
+signed deploy tag is one extra step on the released commit, after step 8 of
+that document (Kepler, 2026-12-11).
+
+**Nothing is signed until both of these hold:** this procedure is merged, and
+the two-seat digest match (step 2 below) holds on the commit being signed.
+
+## Who does what
+
+| Role | Who | Does |
+|---|---|---|
+| Signer | One of the two key holders named in `PINNED_KEYS` (`tools/engram-selfreload/bin/selfreload_check.py`) | Builds, measures the digest, writes the annotation, signs and pushes the tag. |
+| Verifier | The other holder | Builds the same inputs on their own seat, matches the digest before the signature, and verifies the pushed tag with the real helper after it. |
+| Tester | A seat named in the annotation (tagged state only) | Takes the tagged release first. Never the signer. |
+
+Either holder may sign. The other is the verifier for that release.
+
+## What a signed tag is
+
+An annotated tag, signed with the holder's OpenPGP key, whose message is
+exactly these lines (format and checks: `tools/engram-selfreload/README.md`):
+
+```
+tester: <seat name>        # tagged state only; never the signer
+commit: <40-hex commit id>
+tree: <tree id of that commit>
+digest: <64-hex digest of the built plugin tree>
+tier: dev
+```
+
+Two names, two states:
+
+- `deploy/YYYY-MM-DD`: the **tagged** state. Only the seat named in `tester:`
+  can take it. The helper refuses a tag whose tester is the holder whose key
+  signed it.
+- `deploy/YYYY-MM-DD-green`: the **green** state. Any seat can take it, and it
+  has no `tester:` line.
+
+For a release, sign the green tag on the released commit. A tagged tag before
+green is optional; the release seat decides when it is wanted.
+
+## Fixed inputs
+
+These are rules, not choices made at signing time:
+
+1. **The commit** is the commit the release tag `vX.Y.Z` points at (after step 8
+   of `RELEASING.md`, this is also `main` and the release branch head). A
+   digest measured on any other commit does not count, even an earlier tip
+   with the same content: both seats measure again on this commit.
+2. **The epoch** is that commit's own committer time:
+   `SOURCE_DATE_EPOCH=$(git log -1 --format=%ct <commit>)`. It is read from the
+   commit, so the seats need no separate agreement.
+   `install-local-marketplace.sh` uses the same rule when it installs a clean
+   deployable tag, so a seat that installs from the signed tag rebuilds to the
+   same digest with no extra flag.
+3. **The tier** is `dev`. The self-reload mod is in the developer tier only
+   (`src/build/packaging/tiers.json`), and the gate refuses when the installed
+   tier differs from the signed `tier:` line. One tag carries one tier, and
+   there is one name per date, so a signed tag serves one tier. The `tier:` line
+   must be the tier the digest was built at: a tag that says `dev` with a digest
+   from another tier passes every other check.
+4. **umask 0022.** The digest covers file modes.
+
+## Before the first signature: each seat imports the holders' public keys
+
+The gate runs the `gpg` on `PATH` with the seat's own keyring. A seat that does
+not hold a holder's public key cannot verify that holder's tag: the helper
+refuses with `signature did not verify (ERRSIG)`. Measured 2026-12-11.
+
+The public keys live in `docs/internal/release-keys/<holder>.asc`. Import each one
+and compare its fingerprint with `PINNED_KEYS`; the two must be equal:
+
+```bash
+gpg --import docs/internal/release-keys/<holder>.asc
+gpg --with-colons --fingerprint <fingerprint> | grep '^fpr' | head -1   # must print the pinned fingerprint
+```
+
+The pin, not the file, is the trust anchor. A key file whose fingerprint is not
+in `PINNED_KEYS` verifies nothing, because the helper accepts only pinned
+fingerprints.
+
+## The steps
+
+Run each step from a clean, detached worktree at the commit, with no local
+changes. `<commit>` is the full 40-hex id.
+
+### 1. Build and measure (signer and verifier, each on their own seat)
+
+```bash
+git fetch origin --tags
+git worktree add --detach <dir> <commit>
+cd <dir>
+test "$(git rev-parse HEAD)" = "<commit>" && test -z "$(git status --porcelain)"
+umask 0022
+EPOCH=$(git log -1 --format=%ct HEAD)
+SOURCE_DATE_EPOCH=$EPOCH memrun --need 4G -- \
+  python3 -m src.build.engine.cli build --tier dev --output <out>
+python3 tools/engram-selfreload/bin/selfreload_check.py digest <out>
+```
+
+If HEAD is a `v*` tag the build needs no flags. Read the manifest
+(`<out>/.engram-build-manifest.json`) and check it: `tier` must be `dev` and
+`build_stamp_source` must be `SOURCE_DATE_EPOCH`. A manifest that says `clock`
+means the epoch did not reach the build.
+
+### 2. Match the digest (the two-seat check)
+
+Each seat sends the other its commit, epoch, tier, umask, `build_stamp` and
+digest. Continue only when both digests are equal. If they differ,
+`selfreload_check.py diff <out-a> <out-b>` names the paths that differ; find the
+cause before going on. Never sign either side's number on its own.
+
+### 3. Write the annotation and sign (signer)
+
+```bash
+cat > <annotation> <<EOF
+commit: <commit>
+tree: $(git rev-parse '<commit>^{tree}')
+digest: <the matched digest>
+tier: dev
+EOF
+git ls-remote origin "refs/tags/deploy/YYYY-MM-DD-green"   # must print nothing: the name is free
+git -c gpg.program=gpg -c gpg.format=openpgp -c user.signingkey=<signer fingerprint> \
+  tag -s deploy/YYYY-MM-DD-green -F <annotation> <commit>
+```
+
+For a tagged-state tag, add `tester: <seat>` as the first line, and drop
+`-green` from the name. The tester is never the signer.
+
+If the signing key is kept in its own keyring, put `GNUPGHOME=<that keyring>` in
+front of the `git tag` command.
+
+### 4. Verify locally with the real helper, before pushing (signer)
+
+```bash
+python3 tools/engram-selfreload/bin/selfreload_check.py verify-tag . deploy/YYYY-MM-DD-green \
+  <fingerprint>=<holder>,<fingerprint>=<holder> --seat-home <the signer's ENGRAM home>
+```
+
+Use the two `PINNED_KEYS` entries as the pin argument, copied from the helper
+source. Exit 0 must print `commit=` equal to `<commit>`, `annotation_digest=`
+equal to the matched digest, `state=green` and `signer=` the signer. Any
+refusal: delete the local tag (`git tag -d`), fix the cause, and sign again.
+Nothing has left the seat yet.
+
+### 5. Push, then the verifier verifies (signer, then verifier)
+
+```bash
+git push origin refs/tags/deploy/YYYY-MM-DD-green
+git ls-remote origin 'refs/tags/deploy/YYYY-MM-DD-green^{}'   # must print <commit>
+```
+
+The verifier fetches the tag and runs step 4's command on their own seat, with
+their own keyring and ENGRAM home. Both outputs go in the release record.
+
+## What this does not cover
+
+- **Freshness.** The gate checks that a tree is one the key signed, not that it
+  is the newest release. A seat can point the selectors at an older signed tag.
+  See the README's "Selectors".
+- **Key rotation.** A key is retired by removing its `PINNED_KEYS` entry in a
+  release signed by the remaining key. The first pins were installed by hand.
+- **Other tiers.** A signed tag for the convenience or essential tier is not
+  part of this procedure. The self-reload mod is not shipped in those tiers.
+
+## Measured on 2026-12-11 (dry run, nothing pushed)
+
+- Two-seat digest match on dev commit `0530724c`, epoch 1797020068, umask 0022,
+  two seats on one host: dev tier
+  `889c3fd765ad945df1e0220be0b206dcbdd0e9b84777d4fa28dd7b5be365d898` on both;
+  convenience tier `d002bf86…5ff2` on both. Each seat also matched itself
+  across two output folders.
+- Signing and verification in a clone with no remote, with the real helper and
+  the pinned keys: a tagged tag verified for its tester (exit 0, `signer`
+  printed). The same tag was refused for another seat ("tagged, not green"). A
+  tag that names its signer as tester was refused. A green tag verified on any
+  seat. A seat without the signer's public key got ERRSIG.
