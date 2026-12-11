@@ -604,6 +604,29 @@ def test_p9b_a_retry_that_covers_every_planned_view_is_a_full_build_and_moves_th
     assert st["writes"]["shared"] == [1000.0, 1300.0, 4900.0]
 
 
+def test_5155_a_publish_plan_that_raises_still_fails_every_attempted_view_and_a_retry_follows(
+        rig, monkeypatch):
+    """`publish_plan` is documented never to raise; if it does, the views the build attempted are
+    still recorded as failed, so the retry is scheduled and the start publish is not counted as
+    done (without the record the failed set stays empty and the seat never publishes)."""
+    import engram_snapshot_views as views
+    calls = []
+
+    def boom(plan, conn, **kw):
+        calls.append(rig.t[0])
+        raise RuntimeError("publish_plan blew up")
+
+    with monkeypatch.context() as m:
+        m.setattr(views, "publish_plan", boom)
+        assert _tick(rig) == "build_error"  # 1000: the start publish
+        assert rig.owner._pub_failed_views == {"narrow"}
+        assert _tick(rig, 60) == "deferred"  # inside the gap
+        assert _tick(rig, 240) == "build_error"  # 1300: the retry
+        assert calls == [1000.0, 1300.0]
+    assert _tick(rig, 300) == "published"  # 1600: the real publish_plan is back, the retry heals
+    assert rig.owner._pub_failed_views == set()
+
+
 def test_p9b_retries_of_a_persistently_refused_view_do_not_slide_the_interval_of_the_other(
         rig, monkeypatch):
     """A retry of a subset never moves the interval: own is rebuilt at the interval measured from the last

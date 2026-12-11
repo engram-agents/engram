@@ -744,26 +744,61 @@ def _read_all(plan, conn, jobs, outcome, now, deadline, restore_authorizer):
                                           f"{type(exc).__name__}: {exc}")
 
 
+_META_READ_STEPS = 20000  # SQLite VM steps between two progress-handler calls: a read past one call is aborted
+
+
+def _path_identity(dest):
+    """(device, inode) of what `dest` names now (following a link), or None."""
+    try:
+        st = os.stat(dest)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
 def _existing_view(dest):
     """The view recorded in the published file at `dest`: its `snapshot_meta.view`, read through a
     read-only open that is closed before anything is published. None when there is no file (so
     nothing to compare), "" when there is one that is not a readable snapshot (a symlink, a
-    non-regular file, not a database, no `snapshot_meta`): an unreadable file is a different view.
-    The open is immutable, so the read never creates `-wal`/`-shm` beside a file other readers
-    check for sidecars."""
+    non-regular file, a file with another link or another owner, not a database, no
+    `snapshot_meta`, or a file swapped while it was read): an unreadable file is a different view.
+
+    The file is opened by descriptor (`O_NOFOLLOW`, `O_NONBLOCK`) and judged by `fstat` on that
+    descriptor: a regular file, one link, the seat's own uid. `O_NONBLOCK` protects only that first
+    `os.open`: a FIFO planted at the path returns at once and is refused as not regular. SQLite's
+    own open of the PATH, after the identity check, can still block if the path is swapped to a
+    FIFO in between; that swap needs the seat's own uid, the same boundary as the ledger row on
+    planted files, and neither the identity compare nor the progress handler runs while it blocks.
+    SQLite then opens the PATH, not `/dev/fd/<n>` (that works on macOS, but it is a magic link on
+    Linux that SQLite's own path resolution may follow back to the real path, and no Linux host was
+    available to show otherwise). So the path's (device, inode) is compared to the descriptor's
+    immediately before and after the read, and any mismatch is a different view. The open is
+    immutable, so the read never creates `-wal`/`-shm` beside a file other readers check for sidecars. The `snapshot_meta` read is
+    bounded: `trusted_schema` off and `query_only` on before the SELECT, and a progress handler
+    that aborts a read past `_META_READ_STEPS` VM steps (a hostile view over a recursive query),
+    which is an OperationalError and so a different view."""
     try:
-        st = os.lstat(dest)
+        fd = os.open(dest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
         return None
-    except OSError:
-        return ""
-    if not stat.S_ISREG(st.st_mode):
+    except OSError:  # a symlink (ELOOP), no permission, any other refusal
         return ""
     conn = None
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
+            return ""
+        ident = (st.st_dev, st.st_ino)
+        if _path_identity(dest) != ident:
+            return ""
         uri = Path(os.path.abspath(dest)).as_uri() + "?mode=ro&immutable=1"
         conn = sqlite3.connect(uri, uri=True)
+        conn.execute("PRAGMA trusted_schema=OFF")
+        conn.execute("PRAGMA query_only=ON")
+        conn.set_progress_handler(lambda: 1, _META_READ_STEPS)
         row = conn.execute("SELECT view FROM snapshot_meta LIMIT 1").fetchone()
+        if _path_identity(dest) != ident:
+            return ""
         return row[0] if row and isinstance(row[0], str) else ""
     except Exception:
         return ""
@@ -773,6 +808,10 @@ def _existing_view(dest):
                 conn.close()
             except Exception:
                 pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _publish_job(plan, job):
@@ -801,10 +840,17 @@ def first_publish_message(view, path, home) -> "str | None":
                 f"off with snapshot_publish.own_view = false (JSON), or every view with "
                 f"snapshot_publish.enabled = false, in {os.path.join(str(home), 'config.json')}")
     if view == FULL_VIEW:
+        # built from `_FULL_ROWS` and `FULL_AGGREGATE_TABLES`, so the line cannot drift from the allow-list
+        by_table: dict = {}
+        for row in _FULL_ROWS:
+            by_table.setdefault(row.table, []).append(row.column)
+        parts = {"nodes": "each node", "edges": "each edge", "cascade_markers": "each cascade marker"}
+        carried = "; ".join(f"for {parts.get(t, t)}: {', '.join(cols)}" for t, cols in by_table.items())
         return (f"snapshot publish: first shared full view published at {path} for the reader "
-                "group. It carries each node's id, type, claim, status, confidence, timestamps "
-                "and supersession links, and the edges and cascade markers between nodes. It "
-                "does not carry quoted_text, interpretation, content_snippet, logical_chain, "
-                "recall_summary, recall_keywords, trust_tier, metadata or any feeling field. "
+                f"group. It carries, {carried}; and the aggregate tables "
+                f"{', '.join(FULL_AGGREGATE_TABLES)} (day-level edit counts, calibration and "
+                "cascade-age aggregates, the health trend). It does not carry quoted_text, "
+                "interpretation, content_snippet, logical_chain, recall_summary, recall_keywords, "
+                "trust_tier, metadata or any feeling field. "
                 "Turn it off by setting snapshot_publish.view to narrow, or enabled to false")
     return None

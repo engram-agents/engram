@@ -33,10 +33,12 @@ from datetime import timedelta
 import json
 import logging
 import os
+import re
 import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -540,6 +542,13 @@ def test_v4_a_wrong_directory_mode_refuses_by_name_and_touches_nothing(tmp_path,
     home, db, c = _home(tmp_path)
     plan, pub, own, latest, before = _seed_own_and_latest(tmp_path, home, c)
     os.chmod(_own_dir(home), bad_mode)
+    took = stat.S_IMODE(os.lstat(_own_dir(home)).st_mode)
+    if took != bad_mode:
+        # setgid is silently dropped when the temp root's group is not one of the user's groups:
+        # the directory then reads as 0700 and there is nothing wrong to refuse (#5155 item 2)
+        os.chmod(_own_dir(home), 0o700)
+        pytest.skip(f"chmod {oct(bad_mode)} did not take on this host's temp directory "
+                    f"(the directory reads {oct(took)}): setgid dropped")
     try:
         res = _by_view(_run(_own_only_from(plan), c))["own"]
         assert res.ok is False and res.reason == "dir_wrong_mode", res
@@ -888,6 +897,38 @@ def test_v6_the_first_shared_full_publish_says_in_words_what_it_carries(tmp_path
     assert "claim" in text and "quoted_text" in text and "not" in text
     assert "full" in text and "first" in text.lower()
     conn.close()
+
+
+def test_v6_the_full_disclosure_line_names_every_carried_column_and_table_and_no_forbidden_one():
+    """#5155 item 1: the line is built from the module's own rows, so it cannot drift from the
+    allow-list: every carried (table, column) and every aggregate table is named in what the file
+    carries, and no forbidden column name is named there (only in the 'does not carry' sentence)."""
+    line = views.first_publish_message("full", "/p/latest.db", "/h")
+    carries, sep, rest = line.partition("It does not carry")
+    assert sep, line  # the 'does not carry' sentence stays
+    # per table: the line's "for each X: a, b, c" groups, each listing exactly that table's carried
+    # columns (a substring test would pass a dropped `status` or `id`, or one table's columns
+    # filed under another)
+    labels = {"nodes": "each node", "edges": "each edge", "cascade_markers": "each cascade marker"}
+    expected: dict = {}
+    for row in views._FULL_ROWS:
+        expected.setdefault(labels[row.table], []).append(row.column)
+    groups = re.findall(r"for (each [a-z ]+?): ([^;]*)", carries)
+    assert [(label, cols.split(", ")) for label, cols in groups] == list(expected.items()), line
+    flat = [c for cols in expected.values() for c in cols]
+    assert sorted(flat) == sorted(column for _, column in views.SHARED_FULL_ALLOWLIST)
+    for table in views.FULL_AGGREGATE_TABLES:
+        assert table in carries, (table, line)
+    for name in FORBIDDEN_IN_SHARED:
+        assert name not in carries, (name, line)
+    for name in ("quoted_text", "interpretation", "trust_tier", "metadata", "feeling field"):
+        assert name in rest, (name, line)  # the 'does not carry' sentence is kept
+
+
+def test_v6_the_full_disclosure_line_follows_the_rows_when_one_is_added(monkeypatch):
+    extra = views.Row("nodes", "zz_new_col", "graph: test")
+    monkeypatch.setattr(views, "_FULL_ROWS", views._FULL_ROWS + (extra,))
+    assert "zz_new_col" in views.first_publish_message("full", "/p/latest.db", "/h")
 
 
 def _first_flags(home, c, pub, view):
@@ -1328,3 +1369,245 @@ def test_v11_the_build_releases_the_lock_it_acquired_even_if_the_attribute_is_sw
     assert original.acquire(blocking=False), "the original lock was never released"
     original.release()
     conn.close()
+
+
+# --- #5155 item 3: guards no cell pinned ------------------------------------------------------
+
+
+def _age(path, seconds=7200):
+    old = os.stat(path).st_mtime - seconds
+    os.utime(path, (old, old))
+
+
+def test_5155_the_stale_staged_sweep_of_each_view_removes_only_its_own_prefix(tmp_path):
+    """Each directory holds an old `.own.db.*` and an old `.latest.db.*` staged file. The own
+    view's sweep removes only the first kind and the shared view's only the second: a sweep that
+    used the other view's name would leave a full-size temporary copy behind after a crash (or
+    delete the neighbour's)."""
+    home, db, c = _home(tmp_path)
+    plan, pub = _full_plan(tmp_path, home, own_view=True, view="narrow")
+    own_dir = _own_dir(home)
+    os.mkdir(own_dir, 0o700)
+    os.chmod(own_dir, 0o700)
+    names = {"own": ".own.db.stale1.publish-tmp", "shared": ".latest.db.stale1.publish-tmp"}
+    for d in (own_dir, Path(pub)):
+        for n in names.values():
+            p = d / n
+            p.write_bytes(b"old staged copy")
+            os.chmod(p, 0o600)
+            _age(p)
+    res = _by_view(_run(plan, c))
+    assert res["own"].ok and res["narrow"].ok, res
+    assert sorted(n for n in os.listdir(own_dir) if "publish-tmp" in n) == [names["shared"]]
+    assert sorted(n for n in os.listdir(pub) if "publish-tmp" in n) == [names["own"]]
+
+
+def test_5155_existing_view_of_a_symlink_to_a_real_snapshot_is_a_different_view(tmp_path):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    assert _first_flags(home, c, pub, "full").ok
+    real = Path(pub) / "latest.db"
+    assert views._existing_view(str(real)) == "full"  # control: the real file reads
+    link = Path(pub) / "link.db"
+    os.symlink(real, link)
+    assert views._existing_view(str(link)) == ""
+    assert views._existing_view(str(Path(pub) / "absent.db")) is None
+
+
+def _existing_view_in_child(path, limit=5):
+    """`views._existing_view(path)` in a child process with a wall-clock limit; -> its repr. A read
+    that does not return within `limit` seconds fails the cell, and `subprocess.run` kills the
+    child, so nothing is left blocked or spinning."""
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import engram_snapshot_views as v; "
+            "print(repr(v._existing_view(sys.argv[2])))")
+    try:
+        out = subprocess.run([sys.executable, "-B", "-c", code,
+                              os.path.dirname(views.__file__), str(path)],
+                             capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"_existing_view did not return within {limit} s")
+    assert out.returncode == 0, out.stderr
+    return out.stdout.strip()
+
+
+def test_5155_existing_view_of_a_fifo_returns_a_different_view_without_blocking(tmp_path):
+    fifo = tmp_path / "fifo.db"
+    os.mkfifo(fifo)
+    assert _existing_view_in_child(fifo) == "''"
+
+
+# --- #5155 item 4: the read opens by descriptor ------------------------------------------------
+
+
+def _plant(path, view="full", extra_sql=()):
+    """A small snapshot file (a `snapshot_meta` row naming `view`), mode 0640."""
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE snapshot_meta(view TEXT)")
+    c.execute("INSERT INTO snapshot_meta VALUES (?)", (view,))
+    for sql in extra_sql:
+        c.execute(sql)
+    c.commit()
+    c.close()
+    os.chmod(path, 0o640)
+    return str(path)
+
+
+def test_5155_existing_view_reads_a_plain_file_the_control(tmp_path):
+    assert views._existing_view(_plant(tmp_path / "a.db")) == "full"
+
+
+def test_5155_existing_view_of_a_file_with_a_second_link_is_a_different_view(tmp_path):
+    p = _plant(tmp_path / "a.db")
+    os.link(p, tmp_path / "other-name.db")
+    assert views._existing_view(p) == ""
+
+
+def test_5155_existing_view_of_a_file_owned_by_another_uid_is_a_different_view(tmp_path, monkeypatch):
+    p = _plant(tmp_path / "a.db")
+    assert views._existing_view(p) == "full"
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(p).st_uid + 1)
+    assert views._existing_view(p) == ""
+
+
+def _fd_ledger(monkeypatch):
+    """Record every descriptor `views` opens and closes through `os`; -> (opened, closed) lists."""
+    opened, closed = [], []
+    real_open, real_close = os.open, os.close
+
+    def spy_open(*a, **k):
+        fd = real_open(*a, **k)
+        opened.append(fd)
+        return fd
+
+    def spy_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(views.os, "open", spy_open)
+    monkeypatch.setattr(views.os, "close", spy_close)
+    return opened, closed
+
+
+def _fd_cases(tmp_path):
+    """name -> (path, expected answer) for the success, refusal and SQLite-error paths."""
+    good = _plant(tmp_path / "good.db")
+    real = _plant(tmp_path / "real.db")
+    link = tmp_path / "link.db"
+    os.symlink(real, link)
+    fifo = tmp_path / "fifo.db"
+    os.mkfifo(fifo)
+    two = _plant(tmp_path / "two.db")
+    os.link(two, tmp_path / "two-other.db")
+    junk = tmp_path / "junk.db"
+    junk.write_bytes(b"this is not a database" * 50)
+    return {"success": (good, "full"), "symlink": (str(link), ""), "fifo": (str(fifo), ""),
+            "second link": (two, ""), "not a database": (str(junk), "")}
+
+
+def test_5155_existing_view_closes_the_descriptor_it_opened_on_every_path(tmp_path, monkeypatch):
+    cases = _fd_cases(tmp_path)
+    cases["other uid"] = (_plant(tmp_path / "uid.db"), "")
+    cases["swapped path"] = (_plant(tmp_path / "swap.db"), "")
+    for name, (path, want) in cases.items():
+        with monkeypatch.context() as m:
+            if name == "other uid":
+                m.setattr(os, "geteuid", lambda: os.stat(path).st_uid + 1)
+            if name == "swapped path":
+                m.setattr(views, "_path_identity", lambda dest: None)
+            opened, closed = _fd_ledger(m)
+            assert views._existing_view(path) == want, name
+        if name == "symlink":
+            assert opened == [] and closed == [], name  # O_NOFOLLOW refused: no descriptor to close
+        else:
+            assert len(opened) == 1 and closed == opened, (name, opened, closed)
+
+
+def test_5155_existing_view_in_a_loop_leaves_the_open_descriptor_count_where_it_was(tmp_path):
+    cases = _fd_cases(tmp_path)
+    fd_dir = "/dev/fd" if os.path.isdir("/dev/fd") else "/proc/self/fd"
+    for path, _ in cases.values():
+        views._existing_view(path)  # warm anything the first call opens once
+    before = len(os.listdir(fd_dir))
+    for _ in range(25):
+        for path, _ in cases.values():
+            views._existing_view(path)
+    assert len(os.listdir(fd_dir)) == before
+
+
+def _spy_connect(monkeypatch, before=None):
+    """Replace `sqlite3.connect` as `views` sees it: record each call, run `before` first."""
+    calls = []
+    real = sqlite3.connect
+
+    def spy(*a, **k):
+        calls.append(a)
+        if before is not None:
+            before()
+        return real(*a, **k)
+
+    monkeypatch.setattr(views.sqlite3, "connect", spy)
+    return calls
+
+
+def test_5155_a_swap_between_the_fstat_and_the_read_is_a_different_view(tmp_path, monkeypatch):
+    """The file at the path is replaced right after the descriptor is checked: the descriptor's
+    identity no longer matches the path's, so nothing is opened with SQLite at all."""
+    p = _plant(tmp_path / "a.db", "full")
+    other = _plant(tmp_path / "b.db", "full")
+    calls = _spy_connect(monkeypatch)
+    real_fstat = os.fstat
+    state = {"swapped": False}
+
+    def swapping_fstat(fd):
+        st = real_fstat(fd)
+        if not state["swapped"] and stat.S_ISREG(st.st_mode) and st.st_size > 0:
+            state["swapped"] = True
+            os.replace(other, p)
+        return st
+
+    monkeypatch.setattr(os, "fstat", swapping_fstat)
+    assert views._existing_view(p) == ""
+    assert state["swapped"] is True
+    assert calls == []
+
+
+def test_5155_a_swap_during_the_read_is_a_different_view(tmp_path, monkeypatch):
+    """The file is replaced after the first identity check and before SQLite opens the path: the
+    read is thrown away although the new file answers 'full'."""
+    p = _plant(tmp_path / "a.db", "full")
+    other = _plant(tmp_path / "b.db", "full")
+    calls = _spy_connect(monkeypatch, before=lambda: os.replace(other, p))
+    assert views._existing_view(p) == ""
+    assert len(calls) == 1  # the control: SQLite was reached, and the answer was still refused
+
+
+# --- #5155 item 5: the snapshot_meta read is bounded -------------------------------------------
+
+
+def test_5155_a_snapshot_meta_view_over_a_recursive_cte_that_never_ends_is_a_different_view(tmp_path):
+    p = _plant(tmp_path / "a.db", extra_sql=(
+        "DROP TABLE snapshot_meta",
+        "CREATE VIEW snapshot_meta AS WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 "
+        "FROM r) SELECT 'full' AS view FROM r WHERE x < 0",))
+    started = time.monotonic()
+    assert _existing_view_in_child(p, limit=5) == "''"
+    assert time.monotonic() - started < 5
+
+
+def test_5155_the_snapshot_meta_read_sets_trusted_schema_off_and_query_only_before_the_select(
+        tmp_path, monkeypatch):
+    p = _plant(tmp_path / "a.db")
+    seen = []
+    real = sqlite3.connect
+
+    def tracing(*a, **k):
+        conn = real(*a, **k)
+        conn.set_trace_callback(seen.append)
+        return conn
+
+    monkeypatch.setattr(views.sqlite3, "connect", tracing)
+    assert views._existing_view(p) == "full"
+    lowered = [s.lower().replace(" ", "") for s in seen]
+    select = next(i for i, s in enumerate(lowered) if "fromsnapshot_meta" in s)
+    assert any(s == "pragmatrusted_schema=off" for s in lowered[:select]), seen
+    assert any(s == "pragmaquery_only=on" for s in lowered[:select]), seen
