@@ -49,6 +49,7 @@ _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 from conftest import fresh_module  # noqa: E402 -- must follow sys.path setup
+import viz_snapshot_fixtures as fx  # noqa: E402
 
 import engram_core  # noqa: E402
 import engram_derive  # noqa: E402
@@ -226,9 +227,12 @@ def _build_fixture_graph():
 class TestGetGraphIndexWhitelist(unittest.TestCase):
     def setUp(self):
         self.db_path, self.ids = _build_fixture_graph()
+        # the readers take an open snapshot: publish the fixture store's own view and open it
+        self.snap = fx.open_home_own_snapshot(Path(self.db_path).parent)
+        self.addCleanup(self.snap.close)
 
     def test_every_index_node_keys_are_subset_of_whitelist(self):
-        index = viz_graph_data.get_graph_index(self.db_path)
+        index = viz_graph_data.get_graph_index(self.snap)
         self.assertNotIn("error", index, index)
         for n in index["nodes"]:
             extra = set(n.keys()) - FULL_WHITELIST_KEYS - {"term"}
@@ -244,9 +248,9 @@ class TestGetGraphIndexWhitelist(unittest.TestCase):
         into the index node under the same name -- and 'label' is always
         derived and present (empty string if no claim), on every node
         regardless of type."""
-        full = viz_graph_data.get_graph(self.db_path)
+        full = viz_graph_data.get_graph(self.snap)
         full_by_id = {n["id"]: n for n in full["nodes"]}
-        index = viz_graph_data.get_graph_index(self.db_path)
+        index = viz_graph_data.get_graph_index(self.snap)
         for n in index["nodes"]:
             self.assertIn("label", n, n)
             full_node = full_by_id[n["id"]]
@@ -265,9 +269,9 @@ class TestGetGraphIndexWhitelist(unittest.TestCase):
         genuinely absent on an untouched node (per
         test_viz_server_cascade_markers.py's own omission convention) --
         confirm the index node omits them too rather than inventing []/None."""
-        full = viz_graph_data.get_graph(self.db_path)
+        full = viz_graph_data.get_graph(self.snap)
         full_by_id = {n["id"]: n for n in full["nodes"]}
-        index = viz_graph_data.get_graph_index(self.db_path)
+        index = viz_graph_data.get_graph_index(self.snap)
         index_by_id = {n["id"]: n for n in index["nodes"]}
 
         clean_id = self.ids["extra"][0]
@@ -283,7 +287,7 @@ class TestGetGraphIndexWhitelist(unittest.TestCase):
         )
 
     def test_term_present_iff_type_is_definition(self):
-        index = viz_graph_data.get_graph_index(self.db_path)
+        index = viz_graph_data.get_graph_index(self.snap)
         by_id = {n["id"]: n for n in index["nodes"]}
 
         def_node = by_id[self.ids["definition"]]
@@ -371,9 +375,9 @@ class TestGetGraphIndexWhitelist(unittest.TestCase):
         self.assertIsNone(idx["term"], "'term' must be None (not raise) when metadata is None")
 
     def test_label_is_first_80_chars_of_claim(self):
-        full = viz_graph_data.get_graph(self.db_path)
+        full = viz_graph_data.get_graph(self.snap)
         full_by_id = {n["id"]: n for n in full["nodes"]}
-        index = viz_graph_data.get_graph_index(self.db_path)
+        index = viz_graph_data.get_graph_index(self.snap)
         for n in index["nodes"]:
             full_claim = full_by_id[n["id"]].get("claim") or ""
             self.assertEqual(
@@ -386,14 +390,14 @@ class TestGetGraphIndexWhitelist(unittest.TestCase):
         effect of _add_observation_impl) carries claim=None in the real
         schema -- this exercises get_graph_index's actual no-claim path
         against a real fixture row, not a fabricated dict."""
-        full = viz_graph_data.get_graph(self.db_path)
+        full = viz_graph_data.get_graph(self.snap)
         evidence_nodes = [n for n in full["nodes"] if n["type"] == "evidence"]
         self.assertGreater(len(evidence_nodes), 0,
                             "fixture must contain at least one evidence node")
         for n in evidence_nodes:
             self.assertIsNone(n.get("claim"))
 
-        index = viz_graph_data.get_graph_index(self.db_path)
+        index = viz_graph_data.get_graph_index(self.snap)
         index_by_id = {n["id"]: n for n in index["nodes"]}
         for n in evidence_nodes:
             self.assertEqual(index_by_id[n["id"]]["label"], "")
@@ -406,40 +410,43 @@ class TestGetGraphIndexWhitelist(unittest.TestCase):
 class TestGetNode(unittest.TestCase):
     def setUp(self):
         self.db_path, self.ids = _build_fixture_graph()
+        # the readers take an open snapshot: publish the fixture store's own view and open it
+        self.snap = fx.open_home_own_snapshot(Path(self.db_path).parent)
+        self.addCleanup(self.snap.close)
 
     def test_get_node_matches_get_graph_for_observation(self):
-        full = viz_graph_data.get_graph(self.db_path)
+        full = viz_graph_data.get_graph(self.snap)
         full_by_id = {n["id"]: n for n in full["nodes"]}
-        node = viz_graph_data.get_node(self.db_path, self.ids["ob_new"])
+        node = viz_graph_data.get_node(self.snap, self.ids["ob_new"])
         self.assertEqual(node, full_by_id[self.ids["ob_new"]])
 
     def test_get_node_matches_get_graph_for_derivation(self):
-        full = viz_graph_data.get_graph(self.db_path)
+        full = viz_graph_data.get_graph(self.snap)
         full_by_id = {n["id"]: n for n in full["nodes"]}
-        node = viz_graph_data.get_node(self.db_path, self.ids["dv_tainted"])
+        node = viz_graph_data.get_node(self.snap, self.ids["dv_tainted"])
         self.assertEqual(node, full_by_id[self.ids["dv_tainted"]])
 
     def test_get_node_matches_get_graph_for_definition(self):
-        full = viz_graph_data.get_graph(self.db_path)
+        full = viz_graph_data.get_graph(self.snap)
         full_by_id = {n["id"]: n for n in full["nodes"]}
-        node = viz_graph_data.get_node(self.db_path, self.ids["definition"])
+        node = viz_graph_data.get_node(self.snap, self.ids["definition"])
         self.assertEqual(node, full_by_id[self.ids["definition"]])
 
     def test_get_node_matches_get_graph_for_tainted_and_stale_nodes(self):
-        full = viz_graph_data.get_graph(self.db_path)
+        full = viz_graph_data.get_graph(self.snap)
         full_by_id = {n["id"]: n for n in full["nodes"]}
 
-        tainted = viz_graph_data.get_node(self.db_path, self.ids["dv_tainted"])
+        tainted = viz_graph_data.get_node(self.snap, self.ids["dv_tainted"])
         self.assertEqual(tainted, full_by_id[self.ids["dv_tainted"]])
         self.assertIn("tainted_by", tainted)
 
-        stale = viz_graph_data.get_node(self.db_path, self.ids["dv_stale"])
+        stale = viz_graph_data.get_node(self.snap, self.ids["dv_stale"])
         self.assertEqual(stale, full_by_id[self.ids["dv_stale"]])
         self.assertIn("stale_by", stale)
         self.assertIn("stale_replacement", stale)
 
     def test_get_node_unknown_id_returns_none(self):
-        node = viz_graph_data.get_node(self.db_path, "x_9999999")
+        node = viz_graph_data.get_node(self.snap, "x_9999999")
         self.assertIsNone(node)
 
 
@@ -452,13 +459,9 @@ class _HttpLayerTestBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.db_path, cls.ids = _build_fixture_graph()
-        cls._saved_agents = viz_agents.AGENTS
-        cls._saved_default = viz_agents.DEFAULT_AGENT
-        viz_agents.AGENTS = {
-            "test_agent": {"name": "test_agent", "label": "Test",
-                           "db": cls.db_path},
-        }
-        viz_agents.DEFAULT_AGENT = "test_agent"
+        cls._undo_wire = fx.wire_home_own(Path(cls.db_path).parent)
+        # the readers take an open snapshot: the expected payloads come from the same file
+        cls.snap = fx.open_home_own_snapshot(Path(cls.db_path).parent)
 
         cls.server = HTTPServer(("127.0.0.1", 0), viz_server.Handler)
         cls.port = cls.server.server_address[1]
@@ -470,8 +473,8 @@ class _HttpLayerTestBase(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
-        viz_agents.AGENTS = cls._saved_agents
-        viz_agents.DEFAULT_AGENT = cls._saved_default
+        cls.snap.close()
+        cls._undo_wire()
 
     def _get_json(self, path):
         url = f"http://127.0.0.1:{self.port}{path}"
@@ -498,7 +501,7 @@ class TestApiGraphServesIndexOnly(_HttpLayerTestBase):
             )
 
     def test_api_graph_nodes_match_get_graph_index_exactly(self):
-        expected = viz_graph_data.get_graph_index(self.db_path)
+        expected = viz_graph_data.get_graph_index(self.snap)
         _, data = self._get_json("/api/graph?agent=test_agent")
         expected_by_id = {n["id"]: n for n in expected["nodes"]}
         got_by_id = {n["id"]: n for n in data["nodes"]}
@@ -508,7 +511,7 @@ class TestApiGraphServesIndexOnly(_HttpLayerTestBase):
 
     def test_api_graph_edges_unchanged(self):
         """Scope bound: get_graph's edge payload must not change."""
-        full = viz_graph_data.get_graph(self.db_path)
+        full = viz_graph_data.get_graph(self.snap)
         _, data = self._get_json("/api/graph?agent=test_agent")
         self.assertEqual(data["edges"], full["edges"])
 
@@ -540,7 +543,7 @@ class TestApiGraphSizeRatio(_HttpLayerTestBase):
     just to graph.py's get_graph_index() derivation in isolation."""
 
     def test_api_graph_gzip_response_is_at_most_25_percent_of_full_gzip(self):
-        full = viz_graph_data.get_graph(self.db_path)
+        full = viz_graph_data.get_graph(self.snap)
         full_gzip_len = len(gzip.compress(json.dumps(full, default=str).encode()))
 
         req = Request(f"http://127.0.0.1:{self.port}/api/graph?agent=test_agent",
@@ -566,13 +569,15 @@ class TestApiNodeRoute(_HttpLayerTestBase):
     /api/graph."""
 
     def test_api_node_returns_full_node_matching_get_node(self):
-        full = viz_graph_data.get_graph(self.db_path)
+        full = viz_graph_data.get_graph(self.snap)
         full_by_id = {n["id"]: n for n in full["nodes"]}
         target_id = self.ids["dv_tainted"]
 
         _, data = self._get_json(f"/api/node?id={target_id}&agent=test_agent")
         expected = dict(full_by_id[target_id])
         expected["agent"] = "test_agent"
+        # the route also says how fresh the file it read is (engram#5100 slice 4)
+        self.assertEqual(data.pop("snapshot")["view"], "own")
         self.assertEqual(data, expected)
 
     def test_api_node_carries_heavy_fields_unlike_the_index_route(self):
@@ -582,13 +587,15 @@ class TestApiNodeRoute(_HttpLayerTestBase):
         self.assertEqual(data["logical_chain"], self.ids["dv_tainted_logical_chain"])
 
     def test_api_node_definition_matches_get_node(self):
-        full = viz_graph_data.get_graph(self.db_path)
+        full = viz_graph_data.get_graph(self.snap)
         full_by_id = {n["id"]: n for n in full["nodes"]}
         target_id = self.ids["definition"]
 
         _, data = self._get_json(f"/api/node?id={target_id}&agent=test_agent")
         expected = dict(full_by_id[target_id])
         expected["agent"] = "test_agent"
+        # the route also says how fresh the file it read is (engram#5100 slice 4)
+        self.assertEqual(data.pop("snapshot")["view"], "own")
         self.assertEqual(data, expected)
 
     def test_api_node_same_tenant_resolution_as_api_graph_unknown_agent(self):
@@ -667,10 +674,13 @@ class TestApiNodeErrorContract(_HttpLayerTestBase):
 class TestIndexPayloadSizeRatio(unittest.TestCase):
     def setUp(self):
         self.db_path, self.ids = _build_fixture_graph()
+        # the readers take an open snapshot: publish the fixture store's own view and open it
+        self.snap = fx.open_home_own_snapshot(Path(self.db_path).parent)
+        self.addCleanup(self.snap.close)
 
     def test_gzip_index_is_at_most_25_percent_of_gzip_full(self):
-        full = viz_graph_data.get_graph(self.db_path)
-        index = viz_graph_data.get_graph_index(self.db_path)
+        full = viz_graph_data.get_graph(self.snap)
+        index = viz_graph_data.get_graph_index(self.snap)
 
         full_bytes = json.dumps(full, default=str).encode()
         index_bytes = json.dumps(index, default=str).encode()

@@ -219,3 +219,46 @@ def wire_own(tmp_path, rows=None, edges=None, *, name: str = "test_agent", label
             pass
 
     return Seat(name, home, conn, None, path), undo
+
+
+def publish_home_own(home, *, now=None) -> str:
+    """Publish the own view of a store that ALREADY exists under `home` (a test that builds its
+    fixture through the public API, not through `make_store`). Returns the file's path."""
+    conn = sqlite3.connect(str(Path(home) / "knowledge.db"))
+    conn.row_factory = sqlite3.Row
+    try:
+        return publish_own(home, conn, now=now)
+    finally:
+        conn.close()
+
+
+def open_home_own_snapshot(home, *, now=None):
+    """`publish_home_own`, then the OPEN Snapshot of that file (close it, or use `with`)."""
+    from viz.data import snapshot_reader as _sr
+    publish_home_own(home, now=now)
+    return _sr.open_own(str(home), uid=os.geteuid(), now=now or utcnow())
+
+
+def wire_home_own(home, *, name: str = "test_agent", label: str = "Test", now=None):
+    """Publish the own view of the store under `home` and wire it as the seat viz runs as.
+    Returns `undo`; call it in tearDown."""
+    from viz import agents as _va
+    publish_home_own(home, now=now)
+    saved_env = os.environ.get("ENGRAM_HOME")
+    saved = (_va.AGENTS, _va.DEFAULT_AGENT, _va.SNAPSHOT_ROOT, _va._AGENT_STARTUP_MODE,
+             _va._AGENT_STARTUP_CONFIG, _va._AGENT_CACHE_TS)
+    os.environ["ENGRAM_HOME"] = str(home)
+    _va.AGENTS = {name: _va._entry(name, label=label, own=True)}
+    _va.DEFAULT_AGENT = name
+    _va.SNAPSHOT_ROOT = None
+    _va._AGENT_STARTUP_MODE = "own_only"
+
+    def undo():
+        (_va.AGENTS, _va.DEFAULT_AGENT, _va.SNAPSHOT_ROOT, _va._AGENT_STARTUP_MODE,
+         _va._AGENT_STARTUP_CONFIG, _va._AGENT_CACHE_TS) = saved
+        if saved_env is None:
+            os.environ.pop("ENGRAM_HOME", None)
+        else:
+            os.environ["ENGRAM_HOME"] = saved_env
+
+    return undo
