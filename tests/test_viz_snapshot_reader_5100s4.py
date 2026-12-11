@@ -771,3 +771,12 @@ def test_r11_the_file_is_opened_with_o_nofollow(sr, world, monkeypatch, which):
         target = str(seat.own)
     mine = [fl for p, fl in flags if p == target]
     assert mine and all(fl & os.O_NOFOLLOW for fl in mine)
+
+
+def test_r9_the_home_is_compared_to_viz_uid_not_to_its_parent_directorys_owner(
+        sr, world, monkeypatch):
+    """A home and its parent both owned by a uid that is not viz's: refused. A check that
+    compares the home to its neighbour (or to the root) accepts it."""
+    _, _, seat = world
+    _spoof_uid(monkeypatch, {str(seat.home): UID + 3, str(seat.home.parent): UID + 3})
+    assert _refusal(sr, sr.open_own, seat.home).reason == "home_owner"
