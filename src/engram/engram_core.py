@@ -4386,6 +4386,101 @@ def _config_missing_with(sentence: str) -> "_config_io.ConfigMissingError":
     return err
 
 
+# -- #5098 (part of #2652, ledger row 84): the refusal's classification asks the owner ----------------------
+# Behind `engramd.config_missing_reads_via_owner` (default OFF, so NOT in engramd_owner_flags.DEFAULT_ON; read through
+# the shared flag resolver `tools/_owner_read.flag_applies`). config.json is ABSENT on this path, so by the flag
+# module's own rule only a DEFAULT_ON key can be ON here: the owner path becomes selectable on this refusal when a
+# later flip PR adds the key to DEFAULT_ON, and not before. Flag ON, ONE typed `store_class` owner call (after a ping)
+# gives the two facts the classification needs; the store is not opened here. Three outcomes, never blurred:
+#   owner answered   -> classify from the answer;
+#   owner down       -> nothing is listening (ping Unavailable, reason `down`): the one `mode=ro` connect below runs
+#                       exactly as with the flag OFF;
+#   owner failing    -> a refusal, an indeterminate or timed-out answer, a malformed answer, an owner that predates
+#                       the method: ConfigMissingError saying the classification declined. Never the direct open
+#                       beside an owner that is up, and never "damaged": a false "damaged" gets a good database moved
+#                       aside, a declined classification costs a retry.
+CONFIG_MISSING_FLAG_KEY = "config_missing_reads_via_owner"
+_CLASSIFIED_BY_OWNER = f"The store was classified through the owner (engramd.{CONFIG_MISSING_FLAG_KEY})."
+_CLASSIFIED_DIRECT = "The store was classified by a direct read-only open (no owner is listening)."
+
+
+class _ConfigMissingOwnerError(RuntimeError):
+    """The spec's error class for tools/_owner_read; the refusal never raises it (it reports a decline instead)."""
+
+
+def _config_missing_owner():
+    """``(tools._owner_read, OwnerReadSpec)`` for the refusal; home is the data directory THIS process is configured for."""
+    from tools import _owner_read as owner_read
+    return owner_read, owner_read.OwnerReadSpec(
+        flag_key=CONFIG_MISSING_FLAG_KEY,
+        error_cls=_ConfigMissingOwnerError,
+        home=Path(DATA_DIR),
+        never_empty="The refusal did not read the store directly.",
+    )
+
+
+def _config_missing_flag_on() -> bool:
+    """True iff the owner flag is ON and this process's store is this home's store. A flag that cannot be read is
+    OFF, but not silently when the helper itself cannot be loaded."""
+    try:
+        owner_read, spec = _config_missing_owner()
+        return bool(owner_read.flag_applies(spec, Path(DB_PATH)))
+    except Exception as e:
+        print(
+            f"[engram config-missing] engramd.{CONFIG_MISSING_FLAG_KEY}: owner-read helper unavailable "
+            f"({type(e).__name__}); reading as OFF",
+            file=sys.stderr,
+        )
+        return False
+
+
+def _owner_answer_words(client, answer) -> str:
+    """One short phrase for an owner answer that did not give the classification."""
+    if isinstance(answer, client.Unavailable):
+        return f"owner unavailable: {answer.reason or 'unavailable'}"
+    if isinstance(answer, client.Rejected):
+        if answer.reason == "unknown_operation":
+            return "the owner predates store_class; restart the owner"
+        words = f"owner refused: {answer.reason}"
+        if getattr(answer, "commit", None) == "indeterminate":
+            words += ", indeterminate"
+        return words
+    return f"unusable owner answer: {type(answer).__name__}"
+
+
+def _ask_owner_for_store_class() -> "tuple[str, object]":
+    """Ask the owner to classify the store. Returns ``(route, detail)``:
+
+      ("owner", (nodes_table, axiom_count))  a well-formed answer to ONE `store_class` call
+      ("down", None)                         the ping got no answer, nothing is listening: the direct path is safe
+      ("declined", <why>)                    every other outcome: the caller must NOT open the store and must NOT
+                                             say "damaged"
+
+    Only the ping's Unavailable(`down`) means "nothing is listening"; a `down` from the `store_class` call itself is
+    an owner that went away mid-question, and that is a decline, never a license to open the file."""
+    try:
+        owner_read, spec = _config_missing_owner()
+        client = owner_read.import_runtime("engramd_client")
+        sock = client.socket_path_for_home(spec.home)
+        pinged = client.read("ping", {}, timeout=spec.per_call, socket_path=sock)
+        if isinstance(pinged, client.Unavailable) and pinged.reason == "down":
+            return "down", None
+        if not isinstance(pinged, client.Ok):
+            return "declined", _owner_answer_words(client, pinged)
+        answer = client.read("store_class", {}, timeout=spec.per_call, socket_path=sock)
+        if not isinstance(answer, client.Ok):
+            return "declined", _owner_answer_words(client, answer)
+        facts = answer.result
+        if (isinstance(facts, dict) and sorted(facts) == ["axiom_count", "nodes_table"]
+                and isinstance(facts["nodes_table"], bool)
+                and isinstance(facts["axiom_count"], int) and not isinstance(facts["axiom_count"], bool)
+                and facts["axiom_count"] >= 0):
+            return "owner", (facts["nodes_table"], facts["axiom_count"])
+        return "declined", f"the owner's store_class answer is malformed: {str(facts)[:80]}"
+    except (Exception, SystemExit) as exc:  # client.read does not raise by contract; belt
+        return "declined", f"the owner could not be asked ({type(exc).__name__}: {' '.join(str(exc).split())[:80]})"
+
+
 def _refuse_config_missing() -> None:
     """config.json is absent and the guards are on: classify the existing knowledge.db read-only and
     raise the matching refusal (#4705).  Never returns, never writes.
@@ -4400,33 +4495,67 @@ def _refuse_config_missing() -> None:
     an access failure (read-only, cannot open, permission, auth, I/O, full) and any unknown sqlite3
     error all land on ConfigMissingError with a sentence that says so; an unknown code lands on the
     side that costs a retry.  Every non-damaged message names the SQLite error, so a human or an
-    agent can still act on it when the classification declines to."""
+    agent can still act on it when the classification declines to.
+
+    #5098: with `engramd.config_missing_reads_via_owner` ON (see CONFIG_MISSING_FLAG_KEY), an owner that answers
+    classifies the store and this process opens nothing; an owner that is down leaves the one read-only open below
+    as it is, and the message says which path classified; an owner that is up but failing is a ConfigMissingError
+    saying the classification declined, never the open and never "damaged".  Flag OFF, nothing here changes, and
+    no message carries a path sentence."""
     kind, reason = "seeded", ""
-    try:
-        con = sqlite3.connect(f"{DB_PATH.absolute().as_uri()}?mode=ro", uri=True, timeout=5)
-        try:
-            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if "nodes" not in tables:
+    note = ""  # the path sentence; "" with the flag OFF, so those wordings stay byte-identical
+
+    def noted(sentence: str) -> str:
+        return f"{sentence} {note}" if note else sentence
+
+    via_owner = False
+    if _config_missing_flag_on():
+        route, detail = _ask_owner_for_store_class()
+        if route == "declined":
+            raise _config_missing_with(
+                f"The store could not be classified: the owner was reached but the classification declined "
+                f"({detail}). Nothing about the database itself is known yet, and it was not opened directly "
+                f"beside the owner. Retry once the owner is healthy; if it keeps happening, report this line."
+            )
+        if route == "owner":
+            via_owner = True
+            note = _CLASSIFIED_BY_OWNER
+            nodes_table, axiom_count = detail
+            if not nodes_table:
                 kind, reason = "damaged", "no nodes table"
-            elif con.execute("SELECT COUNT(*) FROM nodes WHERE type='axiom'").fetchone()[0] == 0:
+            elif axiom_count == 0:
                 kind = "seedless"
-        finally:
-            con.close()
-    except sqlite3.Error as exc:
-        named = f"({type(exc).__name__}: {exc})"
-        if _is_busy_or_locked(exc):
-            # A locked/busy database is not a damaged one: the only fact known is that config.json is missing.
-            raise _config_missing_with(_BUSY_SENTENCE)
-        if _is_positive_damage(exc):
-            kind, reason = "damaged", f"{type(exc).__name__}: {exc}"
-        elif _is_access_failure(exc):
-            raise _config_missing_with(f"SQLite said {named}. {_ACCESS_SENTENCE}")
         else:
-            raise _config_missing_with(f"SQLite said {named}. {_GENERIC_SENTENCE}")
+            note = _CLASSIFIED_DIRECT
+    if not via_owner:
+        try:
+            con = sqlite3.connect(f"{DB_PATH.absolute().as_uri()}?mode=ro", uri=True, timeout=5)
+            try:
+                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "nodes" not in tables:
+                    kind, reason = "damaged", "no nodes table"
+                elif con.execute("SELECT COUNT(*) FROM nodes WHERE type='axiom'").fetchone()[0] == 0:
+                    kind = "seedless"
+            finally:
+                con.close()
+        except sqlite3.Error as exc:
+            named = f"({type(exc).__name__}: {exc})"
+            if _is_busy_or_locked(exc):
+                # A locked/busy database is not a damaged one: the only fact known is that config.json is missing.
+                raise _config_missing_with(noted(_BUSY_SENTENCE))
+            if _is_positive_damage(exc):
+                kind, reason = "damaged", f"{type(exc).__name__}: {exc}"
+            elif _is_access_failure(exc):
+                raise _config_missing_with(noted(f"SQLite said {named}. {_ACCESS_SENTENCE}"))
+            else:
+                raise _config_missing_with(noted(f"SQLite said {named}. {_GENERIC_SENTENCE}"))
+    tail = f"\n\n{note}" if note else ""
     if kind == "damaged":
-        raise RuntimeError(_db_damaged_message(reason))
+        raise RuntimeError(_db_damaged_message(reason) + tail)
     if kind == "seedless":
-        raise RuntimeError(_seed_missing_message() + "\n\n" + _PACK_SENTENCE)
+        raise RuntimeError(_seed_missing_message() + "\n\n" + _PACK_SENTENCE + tail)
+    if note:
+        raise _config_missing_with(note)
     raise _config_io.ConfigMissingError(CONFIG_PATH)
 
 
