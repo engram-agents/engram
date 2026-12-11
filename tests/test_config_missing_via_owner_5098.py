@@ -296,6 +296,21 @@ def test_c3_an_owner_that_is_up_but_failing_declines_and_never_opens_nor_says_da
     assert opens.targets == [], "never the direct open beside an owner that is up"
 
 
+@pytest.mark.parametrize("reason", [r for r in ec.UNAVAILABLE_REASONS if r != "down"])
+def test_c3_every_unavailable_ping_reason_but_down_declines_and_never_opens(home, monkeypatch, reason):
+    """Only `down` means nothing is listening. `busy_or_stuck` in particular is an owner that is up and sick (on Darwin
+    a refused connect with a live pidfile). The reasons are read from the client's own constant, never retyped."""
+    no_nodes_table(home)  # a direct open would say "damaged"
+    flag_on(monkeypatch)
+    script = OwnerScript(monkeypatch, {"ping": _unavailable(reason)})
+    opens = Opens(monkeypatch, home / "knowledge.db")
+    exc = refuse()
+    assert isinstance(exc, engram_core._config_io.ConfigMissingError), repr(exc)
+    assert DECLINED in str(exc), str(exc)
+    assert DAMAGED_PHRASE not in str(exc) and DIRECT_NOTE not in str(exc)
+    assert opens.targets == [] and script.names() == ["ping"]
+
+
 def test_c3_the_decline_names_why_for_a_predating_owner(home, monkeypatch):
     seeded(home)
     flag_on(monkeypatch)

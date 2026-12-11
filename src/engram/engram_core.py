@@ -4463,6 +4463,7 @@ def _ask_owner_for_store_class() -> "tuple[str, object]":
         client = owner_read.import_runtime("engramd_client")
         sock = client.socket_path_for_home(spec.home)
         pinged = client.read("ping", {}, timeout=spec.per_call, socket_path=sock)
+        # The client maps a pre-connect OSError (EACCES on the socket included) to `down`, as the sibling readers do, so an owner we cannot connect to for permission reasons reads as "nothing listening".
         if isinstance(pinged, client.Unavailable) and pinged.reason == "down":
             return "down", None
         if not isinstance(pinged, client.Ok):
