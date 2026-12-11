@@ -4147,6 +4147,7 @@ class EngramdOwner:
         under the lock, rolls back a leaked transaction and puts `_owner_internal_authorizer` back in its OWN try
         (a failure to restore is logged and never falls back to `set_authorizer(None)`: the build authorizer that
         stays is fail-closed)."""
+        self._pub_build_failed = set()  # reset per build: an early return can never leave the last build's set to be read
         waited_until = time.monotonic() + self._publish_lock_budget_s
         # the lock object is captured ONCE: what is acquired is what is released, even if a caller swaps the
         # attribute meanwhile (#5100 slice 5: the publish thread now runs on every seat by default, so a test that

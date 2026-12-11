@@ -582,6 +582,40 @@ def test_p9b_when_both_views_fail_the_retry_builds_both(rig, monkeypatch):
     assert st["writes"]["own"] == [1000.0, 1300.0] and st["writes"]["shared"] == [1000.0, 1300.0]
 
 
+def test_p9b_a_retry_that_covers_every_planned_view_is_a_full_build_and_moves_the_timers(
+        rig, monkeypatch):
+    """Both views fail at the start, then heal together: the retry names every planned view, so it is a
+    full build. It satisfies the interval, which then fires at the interval after that build."""
+    st = _two_views(rig, monkeypatch, fail="shared")
+    spy = nr._write_file
+
+    def both_fail(path, data, *rest):
+        spy(path, data, *rest)  # records the write; the shared one raises while `broken`
+        if st["broken"]:
+            raise OSError("disk hiccup")
+
+    monkeypatch.setattr(nr, "_write_file", both_fail)
+    assert _tick(rig) not in ("published", "deferred", "idle")  # 1000: both refused
+    st["broken"] = False
+    assert _tick(rig, 300) == "published"  # 1300: the retry of both views
+    assert _tick(rig, 600) == "idle"  # 1900: nothing is due
+    assert _tick(rig, 3000) == "published"  # 4900: 3600 s after the build that healed both
+    assert st["writes"]["own"] == [1000.0, 1300.0, 4900.0]
+    assert st["writes"]["shared"] == [1000.0, 1300.0, 4900.0]
+
+
+def test_p9b_retries_of_a_persistently_refused_view_do_not_slide_the_interval_of_the_other(
+        rig, monkeypatch):
+    """A retry of a subset never moves the interval: own is rebuilt at the interval measured from the last
+    FULL build, however many retries of the refused shared view happen in between."""
+    st = _two_views(rig, monkeypatch, fail="shared")
+    assert _tick(rig) not in ("published", "deferred", "idle")  # 1000: own written, shared refused
+    for _ in range(12):  # retries at 1300 .. 4600; the interval (3600 from 1000) falls due at 4600
+        assert _tick(rig, 300) not in ("published", "deferred", "idle")
+    assert st["writes"]["own"] == [1000.0, 4600.0]
+    assert st["writes"]["shared"] == [1000.0] + [1000.0 + 300.0 * k for k in range(1, 13)]
+
+
 # --- P10 --------------------------------------------------------------------------------------
 
 
