@@ -85,6 +85,7 @@ class _DbCase(unittest.TestCase):
         self.addCleanup(self.snap.close)
 
 
+# The store refuses invalid JSON in metadata, so "malformed" below is a JSON string, not an object.
 class TestLoadMoments(_DbCase):
     def _load(self):
         from viz.data import moments
@@ -218,7 +219,7 @@ class TestLoadMoments(_DbCase):
                          ["a-new", "a-old"])
 
     def test_malformed_data_never_crashes_and_good_moments_survive(self):
-        _person(self.conn, "pn_0001", "BadJson", None, raw_metadata='"{not json"'  # the store refuses invalid JSON: a JSON string, not an object)
+        _person(self.conn, "pn_0001", "BadJson", None, raw_metadata='"{not json"')
         _person(self.conn, "pn_0002", "NotList", None,
                 raw_metadata=json.dumps({"name": "NotList", "special_moments": "x"}))
         _person(self.conn, "pn_0003", "NotDict", None,
@@ -275,7 +276,7 @@ class TestLoadMoments(_DbCase):
         self._assert_has_agrees(True)
 
     def test_has_moments_only_malformed(self):
-        _person(self.conn, "pn_0001", "BadJson", None, raw_metadata='"{not json"'  # the store refuses invalid JSON: a JSON string, not an object)
+        _person(self.conn, "pn_0001", "BadJson", None, raw_metadata='"{not json"')
         _person(self.conn, "pn_0002", "Mixed", None, [
             {"description": ""}, {"node_id": "ob_0001"}, "s", {"description": 42}])
         self._assert_has_agrees(False)
