@@ -491,6 +491,29 @@ def test_model_cached_fails_when_the_model_is_not_in_the_cache(seat):
     assert "SentenceTransformer" in line  # the remedy
 
 
+def _pinned_default_model():
+    """The real pinned default model name, read from the runtime (never typed here)."""
+    import engram_core
+    assert engram_core.DEFAULT_EMBEDDING_MODEL in engram_core.EMBEDDING_MODEL_PINS
+    return engram_core.DEFAULT_EMBEDDING_MODEL
+
+
+def test_model_cached_remedy_is_the_servers_helper_output_for_the_pinned_default_model(seat):
+    """#4633: a server that provides _embedding_prewarm_command is asked for the remedy, with the
+    model name the snippet resolved; the by-name fallback line is not printed."""
+    model = _pinned_default_model()
+    (seat.plugin / "engram_core.py").write_text(
+        FAKE_CORE_PY.replace('"fake-model"', repr(model)))
+    (seat.plugin / "server.py").write_text(
+        FAKE_SERVER_PY
+        + "def _embedding_prewarm_command(model_name):\n"
+        + "    return 'PINNED-FETCH ' + model_name\n")
+    line = _line_for(seat.run(), "model-cached")
+    assert line.startswith("FAIL model-cached:") and model in line
+    assert "PINNED-FETCH " + model in line.split(" — ")[-1]  # the remedy is the helper's output for the model
+    assert "SentenceTransformer" not in line  # not the by-name fallback
+
+
 def test_model_cached_is_evaluated_under_this_users_home_cache(seat):
     """No HF_HOME: the predicate looks under $HOME/.cache/huggingface; a marker there passes."""
     (seat.hf / "cached-fake-model").unlink()
