@@ -50,6 +50,7 @@ if _TESTS_DIR not in sys.path:
 
 import engram_snapshot_narrow as nr  # noqa: E402
 import engram_snapshot_publish as sp  # noqa: E402
+import engram_snapshot_stats as sx  # noqa: E402
 import engram_snapshot_views as views  # noqa: E402
 import engramd_owner as eo  # noqa: E402
 from test_snapshot_narrow_5100 import NOW, _insert, _make_store, _rows, _schema_of  # noqa: E402
@@ -793,7 +794,11 @@ def _assert_full_file_matches_allowlist(path):
     assert extra == []
     names = set(got)
     carried_tables = {t for t, _ in views.SHARED_FULL_ALLOWLIST}
-    assert names == carried_tables | set(views.FULL_AGGREGATE_TABLES) | {"snapshot_meta"}, names
+    # slice 5b: the stats panel tables exist only when the seat's event-log index was readable, so a seat
+    # with none carries the state tables alone (the stats cells pin the panel tables)
+    expected = carried_tables | set(views.FULL_AGGREGATE_TABLES) | {"snapshot_meta"}
+    panels = set(sx.SHARED_DATA_TABLES)
+    assert expected - panels <= names <= expected, names
     for table, cols in got.items():
         colnames = [n for n, _ in cols]
         assert not set(colnames) & FORBIDDEN_IN_SHARED, (table, colnames)
@@ -803,7 +808,8 @@ def _assert_full_file_matches_allowlist(path):
         elif table == "snapshot_meta":
             assert tuple(colnames) == views.FULL_META_COLUMNS
         else:
-            assert tuple(cols) == tuple(nr.NARROW_SCHEMA[table]), table
+            want = nr.NARROW_SCHEMA.get(table) or sx.panel_schema("full")[table]
+            assert tuple(cols) == tuple(want), table
 
 
 def test_v6_canary_planted_in_every_column_the_shared_view_must_not_carry_is_absent(tmp_path):
@@ -865,6 +871,8 @@ def test_v6_the_aggregates_are_the_narrow_views_numbers(tmp_path):
     ref = str(tmp_path / "narrow-ref.db")
     nr.write_narrow(c, ref, now=NOW)
     for table in views.FULL_AGGREGATE_TABLES:
+        if table in sx.SHARED_DATA_TABLES:
+            continue  # panels: no event-log index on this seat, so none (the stats cells pin them)
         assert _rows(res.path, table) == _rows(ref, table), table
     meta = _rows(res.path, "snapshot_meta")
     assert len(meta) == 1 and meta[0]["view"] == "full"
@@ -977,8 +985,8 @@ def test_v6_reading_an_existing_wal_mode_file_leaves_no_sidecar_beside_latest_db
     latest = Path(pub) / "latest.db"
     w = sqlite3.connect(latest)
     w.execute("PRAGMA journal_mode=WAL")
-    w.execute("CREATE TABLE snapshot_meta(view TEXT)")
-    w.execute("INSERT INTO snapshot_meta VALUES ('full')")
+    w.execute("CREATE TABLE snapshot_meta(view TEXT, schema_version INTEGER)")
+    w.execute("INSERT INTO snapshot_meta VALUES ('full', ?)", (views.FULL_SCHEMA_VERSION,))
     w.commit()
     w.close()
     for suffix in ("-wal", "-shm"):  # only latest.db itself may exist before the publish
@@ -1004,6 +1012,130 @@ def test_v6_the_owner_logs_the_full_line_on_a_narrow_to_full_switch(tmp_path, ca
     text = "\n".join(r.getMessage() for r in caplog.records)
     assert "first shared full view" in text and "quoted_text" in text
     conn.close()
+
+
+def _set_published_version(path, version):
+    """Rewrite the schema version a published file names (a file an earlier release wrote)."""
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    os.chmod(path, 0o600)
+    w = sqlite3.connect(path)
+    w.execute("UPDATE snapshot_meta SET schema_version = ?", (version,))
+    w.commit()
+    w.close()
+    os.chmod(path, mode)
+
+
+def test_v6_a_seat_publishing_full_on_an_older_schema_gets_the_first_line_again_on_upgrade(tmp_path):
+    """The upgrade adds tables (the stats ones) under an opt-in given for the older ones: the line
+    is decided on (view, schema version), not on the view alone."""
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    res = _first_flags(home, c, pub, "full")
+    assert res.first is True
+    _set_published_version(res.path, views.FULL_SCHEMA_VERSION - 1)  # an older full file is on disk
+    assert _first_flags(home, c, pub, "full").first is True      # the upgrade publish: line due
+    assert _first_flags(home, c, pub, "full").first is False     # the file now names this version
+    _set_published_version(res.path, views.FULL_SCHEMA_VERSION + 1)  # a newer file: not an upgrade
+    assert _first_flags(home, c, pub, "full").first is False
+
+
+def test_v6_an_existing_file_with_no_readable_schema_version_counts_as_older(tmp_path):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    res = _first_flags(home, c, pub, "full")
+    mode = stat.S_IMODE(os.stat(res.path).st_mode)
+    os.chmod(res.path, 0o600)
+    w = sqlite3.connect(res.path)
+    w.execute("UPDATE snapshot_meta SET schema_version = NULL")
+    w.commit()
+    w.close()
+    os.chmod(res.path, mode)
+    assert _first_flags(home, c, pub, "full").first is True
+
+
+def _plant_untyped_meta(path, view, version):
+    """Replace `snapshot_meta` in a published file with one whose columns carry no type, so the
+    stored value keeps its own storage class (an INTEGER column would turn '2' and 2.0 into 2)."""
+    mode = stat.S_IMODE(os.stat(path).st_mode)
+    os.chmod(path, 0o600)
+    w = sqlite3.connect(path)
+    w.execute("DROP TABLE snapshot_meta")
+    w.execute("CREATE TABLE snapshot_meta(view, schema_version)")
+    w.execute("INSERT INTO snapshot_meta VALUES (?, ?)", (view, version))
+    w.commit()
+    w.close()
+    os.chmod(path, mode)
+
+
+@pytest.mark.parametrize("stored", ["2", "abc", 2.0, 1.5, b"2"], ids=repr)
+def test_v6_a_schema_version_that_is_not_an_integer_reads_as_none_and_counts_as_older(
+        tmp_path, stored):
+    """A file may name its version as TEXT, a REAL or a BLOB (SQLite never returns a bool). Such a
+    value reads as no version, so the publish is first and nothing is compared with it."""
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    res = _first_flags(home, c, pub, "full")
+    assert views._existing_meta(res.path) == ("full", views.FULL_SCHEMA_VERSION)  # control
+    _plant_untyped_meta(res.path, "full", stored)
+    assert views._existing_meta(res.path) == ("full", None)
+    assert _first_flags(home, c, pub, "full").first is True  # no TypeError out of the comparison
+    assert _first_flags(home, c, pub, "full").first is False  # the republish names its version
+
+
+@pytest.mark.parametrize("stored", [None, 7, b"full"], ids=repr)
+def test_v6_a_view_name_that_is_not_text_is_an_unreadable_file(tmp_path, stored):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    res = _first_flags(home, c, pub, "full")
+    _plant_untyped_meta(res.path, stored, views.FULL_SCHEMA_VERSION)
+    assert views._existing_meta(res.path) == ("", None)
+    assert _first_flags(home, c, pub, "full").first is True
+
+
+def test_v6_the_owner_logs_the_full_line_on_a_schema_upgrade_and_not_on_a_republish(tmp_path, caplog):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    res = _first_flags(home, c, pub, "full")
+    _set_published_version(res.path, views.FULL_SCHEMA_VERSION - 1)
+    _set_config(home, _shared_block(pub, view="full", own_view=False))
+    owner = eo.EngramdOwner(home)
+    owner._owner_conn = conn = sqlite3.connect(db, check_same_thread=False)
+    conn.set_authorizer(eo._owner_internal_authorizer)
+    owner._publish_clock = lambda: 1000.0
+    assert owner._publish_configure() is True
+    with caplog.at_level(logging.INFO, logger="engramd_owner"):
+        assert owner._publish_tick() == "published"
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "first shared full view" in text, text      # the older file was replaced: the line fires
+    caplog.clear()
+    owner._publish_clock = lambda: 5000.0
+    with caplog.at_level(logging.INFO, logger="engramd_owner"):
+        assert owner._publish_tick() == "published"
+    assert "first shared full view" not in "\n".join(r.getMessage() for r in caplog.records)
+    conn.close()
+
+
+def test_v6_the_own_view_upgrade_is_first_again_and_narrow_has_a_flag_but_no_line(tmp_path):
+    home, db, c = _home(tmp_path)
+    pub = _mkdir(tmp_path)
+    narrow = _first_flags(home, c, pub, "narrow")
+    assert narrow.first is True
+    assert views.first_publish_message("narrow", narrow.path, home) is None  # narrow has no disclosure line
+    _set_published_version(narrow.path, nr.SCHEMA_VERSION - 1)
+    assert _first_flags(home, c, pub, "narrow").first is True   # flagged, still nothing to say
+    assert _first_flags(home, c, pub, "narrow").first is False
+    own = _by_view(_run(_own_only_plan(home), c))["own"]
+    assert own.ok and own.first is True
+    _set_published_version(own.path, views.OWN_SCHEMA_VERSION - 1)
+    own2 = _by_view(_run(_own_only_plan(home), c))["own"]
+    assert own2.ok and own2.first is True
+    assert _by_view(_run(_own_only_plan(home), c))["own"].first is False
+
+
+def test_v6_the_full_line_says_what_the_stats_tables_are():
+    line = views.first_publish_message("full", "/p/latest.db", "/h")
+    assert "event-log counts by hook name and tool name" in line, line
+    assert "error counts by name" in line, line
 
 
 # --- V7: the own view -----------------------------------------------------------------------
@@ -1048,7 +1180,7 @@ def test_v7_no_embedding_blob_no_fts_no_raw_history_rows(tmp_path):
     got, extra = _schema_of(res.path)
     assert extra == []
     assert set(got) == {"nodes", "edges", "cascade_markers", "edit_counts", "health_trend",
-                        "snapshot_meta"}
+                        "snapshot_meta", "stats_state", "stats_window"}  # no index: the named state only
     assert "embedding" not in [n for n, _ in got["nodes"]]
     data = _bytes(res.path)
     assert b"EMB-BLOB-MARK" not in data and b"HIST-DETAIL-MARK" not in data
@@ -1402,6 +1534,32 @@ def test_5155_the_stale_staged_sweep_of_each_view_removes_only_its_own_prefix(tm
     assert sorted(n for n in os.listdir(pub) if "publish-tmp" in n) == [names["own"]]
 
 
+def test_5155_each_views_staged_file_is_named_with_its_own_destinations_prefix(
+        tmp_path, monkeypatch):
+    """The sweep cell above pins which files each sweep removes; this one pins that each view STAGES
+    under its own destination's prefix (`.own.db.*` for the own view, `.latest.db.*` for the shared
+    one), observed while the writer runs. An own view staged under the shared prefix would be swept
+    by the neighbour's sweep and its crash leftover would never be swept by its own."""
+    home, db, c = _home(tmp_path)
+    plan, pub = _full_plan(tmp_path, home, own_view=True, view="narrow")
+    seen = []
+    real = nr._write_file
+
+    def spy(path, data, schema=None):
+        seen.append((os.path.dirname(path), os.path.basename(path)))
+        return real(path, data, schema) if schema is not None else real(path, data)
+
+    monkeypatch.setattr(nr, "_write_file", spy)
+    res = _by_view(_run(plan, c))
+    assert res["own"].ok and res["narrow"].ok, res
+    by_dir = {d: n for d, n in seen}
+    assert len(seen) == 2 and set(by_dir) == {str(_own_dir(home)), pub}, seen
+    assert by_dir[str(_own_dir(home))].startswith(".own.db.")
+    assert by_dir[pub].startswith(".latest.db.")
+    for _d, name in seen:
+        assert name.endswith(".publish-tmp"), name
+
+
 def test_5155_existing_view_of_a_symlink_to_a_real_snapshot_is_a_different_view(tmp_path):
     home, db, c = _home(tmp_path)
     pub = _mkdir(tmp_path)
@@ -1442,8 +1600,8 @@ def test_5155_existing_view_of_a_fifo_returns_a_different_view_without_blocking(
 def _plant(path, view="full", extra_sql=()):
     """A small snapshot file (a `snapshot_meta` row naming `view`), mode 0640."""
     c = sqlite3.connect(path)
-    c.execute("CREATE TABLE snapshot_meta(view TEXT)")
-    c.execute("INSERT INTO snapshot_meta VALUES (?)", (view,))
+    c.execute("CREATE TABLE snapshot_meta(view TEXT, schema_version INTEGER)")
+    c.execute("INSERT INTO snapshot_meta VALUES (?, ?)", (view, views.FULL_SCHEMA_VERSION))
     for sql in extra_sql:
         c.execute(sql)
     c.commit()
@@ -1588,7 +1746,7 @@ def test_5155_a_snapshot_meta_view_over_a_recursive_cte_that_never_ends_is_a_dif
     p = _plant(tmp_path / "a.db", extra_sql=(
         "DROP TABLE snapshot_meta",
         "CREATE VIEW snapshot_meta AS WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 "
-        "FROM r) SELECT 'full' AS view FROM r WHERE x < 0",))
+        "FROM r) SELECT 'full' AS view, 2 AS schema_version FROM r WHERE x < 0",))
     started = time.monotonic()
     assert _existing_view_in_child(p, limit=5) == "''"
     assert time.monotonic() - started < 5
