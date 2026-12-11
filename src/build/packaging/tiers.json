@@ -1042,6 +1042,12 @@
       "note": "engram-alpha#4234 (part of #3740): the read-only report on the engramd owner's per-day read-lock wait counters (lockwait-YYYY-MM-DD.json in the run dir) -- per-family reads / waited_reads / p95, and waited/reads for the tripwire family and its joins. ENGRAM-development tooling, real file under repo-root tools/, so 'source' is set explicitly."
     },
     {
+      "path": "tools/tripwire_fire_report.py",
+      "tier": "dev",
+      "source": "tools/tripwire_fire_report.py",
+      "note": "engram-alpha#2652: the read-only report on the lesson-tripwire hook's fire records (engram.hook.start / engram.hook.fire in the emitter's raw JSONL log) -- fires started, ended by outcome, killed (orphan starts older than the max registered timeout), ends without a start, fault count. Counts only; never connects to the owner, never writes. ENGRAM-development tooling, real file under repo-root tools/, so 'source' is set explicitly."
+    },
+    {
       "path": "tools/engramd_batch_a_acceptance.py",
       "tier": "dev",
       "source": "tools/engramd_batch_a_acceptance.py",

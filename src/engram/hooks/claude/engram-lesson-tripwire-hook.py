@@ -84,7 +84,6 @@ plus the write), so a bug in either still leaves a visible row behind
 (`arm == "error"` plus an `error` string) instead of silently dropping
 the fire from the experiment's denominator with zero signal.
 """
-import io
 import json
 import math
 import os
@@ -2499,6 +2498,7 @@ _FIRE_HOOK_NAME = "engram-lesson-tripwire-hook"
 _SAFE_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _FIRE = None  # this fire's record state (None outside main(), or when the emitter is unavailable)
 _FIRE_FLAG = None  # the owner flag as main() resolved it for this fire (None: not resolved yet)
+_FIRE_RAW = None  # this fire's stdin text, read once by _fire_begin (None: _main_impl reads sys.stdin itself)
 
 
 def _fire_note(**kwargs) -> None:
@@ -2507,10 +2507,11 @@ def _fire_note(**kwargs) -> None:
 
 
 def _fire_begin(flag_on: bool):
+    global _FIRE_RAW
     raw = None
     try:
         raw = sys.stdin.read()
-        sys.stdin = io.StringIO(raw)  # _main_impl parses the same payload from here
+        _FIRE_RAW = raw  # sys.stdin itself is left alone: a caller may own it across fires
     except Exception:
         raw = None
     fire = {"emitter": None, "id": uuid.uuid4().hex, "flag_on": flag_on, "t0": time.perf_counter(),
@@ -2569,7 +2570,7 @@ def _fire_end(fire) -> None:
 def main() -> None:
     """One fire. The owner state (#3665) lives for exactly this call: reset on entry and on
     every way out, so the sites called outside main() (the existing suites) stay direct."""
-    global _OWNER_RUN, _OWNER_FLAGS_FAILURE, _FIRE, _FIRE_FLAG
+    global _OWNER_RUN, _OWNER_FLAGS_FAILURE, _FIRE, _FIRE_FLAG, _FIRE_RAW
     _OWNER_RUN = None
     _OWNER_FLAGS_FAILURE = None
     # The flag is read ONCE per fire, here; the start record and _main_impl share this value.
@@ -2583,13 +2584,14 @@ def main() -> None:
         _OWNER_RUN = None
         _FIRE = None
         _FIRE_FLAG = None
+        _FIRE_RAW = None
 
 
 def _main_impl() -> None:
     global _OWNER_RUN
     LOADER_FAILURES.clear()  # #3503: the record is per run
     try:
-        hook_input = json.load(sys.stdin)
+        hook_input = json.loads(_FIRE_RAW) if _FIRE_RAW is not None else json.load(sys.stdin)
     except (json.JSONDecodeError, EOFError, ValueError):
         # #3521 row 9: out of scope -- malformed harness input keeps its
         # silent exit (the outer-handler crash notice below does not cover it).

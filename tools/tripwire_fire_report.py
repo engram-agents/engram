@@ -31,7 +31,14 @@ def _parse_ts(text: str) -> datetime:
 
 
 def _home(home) -> Path:
-    return Path(home) if home else Path(os.environ.get("ENGRAM_HOME") or "~/.engram").expanduser()
+    """--home when given, else the layer's one ENGRAM_HOME resolver (a relative value raises ValueError)."""
+    if home:
+        return Path(home)
+    root = str(Path(__file__).resolve().parent.parent)
+    if root not in sys.path:
+        sys.path.append(root)
+    from tools import _owner_read as owner_read
+    return owner_read.engram_home()
 
 
 def _default_hooks_json(home: Path):
@@ -153,10 +160,15 @@ def format_report(rep: dict) -> str:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--since", required=True, help="ISO-8601 window start (UTC if no offset)")
-    ap.add_argument("--home", help="ENGRAM home (default: $ENGRAM_HOME or ~/.engram)")
+    ap.add_argument("--home", help="ENGRAM home (default: the layer's ENGRAM_HOME resolver)")
     ap.add_argument("--hooks-json", help="the deployed hooks.json (default: plugin root, then the source tree)")
     args = ap.parse_args(argv)
-    print(format_report(build_report(args.home, args.since, hooks_json=args.hooks_json)))
+    try:
+        rep = build_report(args.home, args.since, hooks_json=args.hooks_json)
+    except ValueError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    print(format_report(rep))
     return 0
 
 

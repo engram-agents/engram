@@ -407,3 +407,21 @@ def test_h_named_empty_states_print_no_fault_count(home, tmp_path):
         assert "fault" not in t.lower() and "fires started" not in t.lower() and "killed" not in t.lower()
         assert ": 0" not in t
     assert all("fault" not in r for r in (rep, rep2, rep3))
+
+
+def test_stdin_object_is_left_alone(home, monkeypatch):
+    """A harness that owns sys.stdin across fires (the A6 latency arm swaps a per-thread stand-in)
+    must find the same object after main(). Mutant: main() rebinds sys.stdin -> red."""
+    import io
+    make_store(home)
+    set_config(home, flag=False)
+    mod = load_hook(home, monkeypatch)
+    stdin = io.StringIO(json.dumps({"session_id": "s-stdin", "tool_name": "Bash",
+                                    "tool_input": {"command": NOMATCH_CMD}}))
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    _reset_emitter()
+    with contextlib.suppress(SystemExit):
+        mod.main()
+    _reset_emitter()
+    assert sys.stdin is stdin
