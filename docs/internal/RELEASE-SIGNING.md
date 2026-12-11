@@ -199,7 +199,7 @@ checks instead:
 
 ```bash
 git cat-file tag deploy/YYYY-MM-DD    # `tag` header = deploy/YYYY-MM-DD; the message before the signature block = the annotation
-git verify-tag deploy/YYYY-MM-DD      # "Good signature", and the key it names is the signer's pinned fingerprint
+git verify-tag --raw deploy/YYYY-MM-DD 2>&1 | grep VALIDSIG   # last field = the primary key's fingerprint; must equal the signer's pin
 ```
 
 The annotation's `commit:`, `tree:`, `digest:` and `tier:` lines must equal
@@ -269,5 +269,8 @@ the gate pass again:
   tag in a linked `git worktree` was refused.
 - Step 4's tagged-state commands, with a throwaway key: `git cat-file tag`
   printed the `tag deploy/…` header and the annotation lines ahead of the
-  signature block; `git verify-tag` printed "Good signature" and the key's
-  fingerprint, exit 0.
+  signature block; `git verify-tag` printed "Good signature", exit 0. Its
+  plain output names the key that made the signature, which is a subkey's
+  fingerprint when a subkey signs; the `--raw` `VALIDSIG` line's last field is
+  the primary fingerprint, the value `PINNED_KEYS` holds and the helper
+  compares.
