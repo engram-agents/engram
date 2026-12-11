@@ -262,3 +262,131 @@ def test_4_flag_on_the_backup_is_complete_before_the_first_rung_and_opens_no_sec
         assert conn.execute("PRAGMA user_version").fetchone()[0] == latest - 2  # the PRE-migration version
     finally:
         conn.close()
+
+
+# --- cell 10: the FTS self-heal through the owner equals today's -------------------------------------
+
+def _stale_fts_store(home: Path) -> Path:
+    """A real store at LATEST whose nodes_fts has the OLD three-column shape (the #2077 stale case)."""
+    db = _real_store_at(home, engram_core.LATEST_SCHEMA_VERSION)
+    conn = sqlite3.connect(str(db))
+    try:
+        for i in range(3):
+            conn.execute("INSERT INTO nodes (id, type, claim, created_at, is_current, status) "
+                         "VALUES (?, 'observation', ?, '2026-12-01T00:00:00Z', 1, 'active')",
+                         (f"ob_{9100 + i}", f"zebra claim number {i}"))
+        conn.execute("DROP TABLE nodes_fts")
+        conn.execute("CREATE VIRTUAL TABLE nodes_fts USING fts5(claim, quoted_text, interpretation, "
+                     "content='nodes', content_rowid='rowid')")
+        conn.commit()
+    finally:
+        conn.close()
+    return db
+
+
+def _fts_state(db: Path):
+    conn = sqlite3.connect(str(db))
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(nodes_fts)")]
+        hits = sorted(r[0] for r in conn.execute(
+            "SELECT nodes.id FROM nodes_fts JOIN nodes ON nodes.rowid = nodes_fts.rowid "
+            "WHERE nodes_fts MATCH 'zebra'"))
+        return cols, hits
+    finally:
+        conn.close()
+
+
+@requires_linux_owner
+def test_10_flag_on_the_owner_heals_a_stale_nodes_fts_as_today_does(home):
+    import engram_backup
+    today = Path(tempfile.mkdtemp(prefix="s2t-"))
+    try:
+        _stale_fts_store(today)
+        core = _core()
+        core._configure_paths(str(today))
+        core._db_setup_done_paths.clear()
+        core._get_db().close()                              # today's path: setup in the server's own process
+        want = _fts_state(today / "knowledge.db")
+        assert want[0] == list(engram_backup.NODES_FTS_COLUMNS) and want[1] == ["ob_9100", "ob_9101", "ob_9102"], want
+    finally:
+        shutil.rmtree(today, ignore_errors=True)
+    db = _stale_fts_store(home)
+    _write_config(home, flag=True)
+    assert _fts_state(db)[0] == ["claim", "quoted_text", "interpretation"]  # the fixture is stale
+    _start_and_stop(home)
+    assert _fts_state(db) == want
+
+
+# --- cell 9: owner and server start together on an un-migrated store ----------------------------------
+
+@requires_linux_owner
+def test_9_concurrent_start_each_rung_once_one_backup_both_end_at_latest(home, monkeypatch):
+    import threading
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    db = _real_store_at(home, latest - 2)
+    _write_config(home, flag=True)
+    core = _core()
+    core._configure_paths(str(home))
+    core._db_setup_done_paths.clear()
+    calls = {"rung10": 0, "rung11": 0}
+    r10, r11 = core._rebuild_cascade_markers_for_resolved_kind, core._backfill_pre_machine_retract_markers
+    monkeypatch.setattr(core, "_rebuild_cascade_markers_for_resolved_kind",
+                        lambda *a, **k: (calls.__setitem__("rung10", calls["rung10"] + 1), r10(*a, **k))[1])
+    monkeypatch.setattr(core, "_backfill_pre_machine_retract_markers",
+                        lambda *a, **k: (calls.__setitem__("rung11", calls["rung11"] + 1), r11(*a, **k))[1])
+    errors = []
+    owner = eo.EngramdOwner(home, request_deadline=0.6)
+
+    def start_owner():
+        try:
+            owner.start(install_signal_handlers=False)
+        except BaseException as exc:  # recorded and asserted below, never swallowed
+            errors.append(exc)
+
+    t = threading.Thread(target=start_owner)
+    t.start()
+    try:
+        core._get_db().close()                              # the server's own start, racing the owner
+    finally:
+        t.join(timeout=60)
+        if not errors:
+            owner.stop()
+    assert errors == [], errors                             # the owner started (migrated or found nothing to do)
+    assert calls == {"rung10": 1, "rung11": 1}, calls       # each rung exactly once
+    assert len(_backups(home)) == 1, _backups(home)         # exactly one pre-migration backup
+    assert _user_version(db) == latest
+
+
+# --- cell 14: lock order: maintenance before setup, and setup never takes the maintenance lock -------
+
+@requires_linux_owner
+def test_14_lock_order_maintenance_then_setup_and_setup_never_takes_maintenance(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest - 1)
+    _write_config(home, flag=True)
+    core = _core()
+    events = []
+
+    def spy(name, real):
+        def wrapped(*a, **k):
+            events.append(name + ":in")
+            try:
+                return real(*a, **k)
+            finally:
+                events.append(name + ":out")
+        return wrapped
+    monkeypatch.setattr(core, "acquire_store_maint_lock", spy("maint", core.acquire_store_maint_lock))
+    real_acquire, real_release = core._acquire_db_setup_lock, core._release_db_setup_lock
+    monkeypatch.setattr(core, "_acquire_db_setup_lock",
+                        lambda *a, **k: (events.append("setup_lock"), real_acquire(*a, **k))[1])
+    monkeypatch.setattr(core, "_release_db_setup_lock",
+                        lambda *a, **k: (events.append("setup_unlock"), real_release(*a, **k))[1])
+    real_setup = core._run_db_one_time_setup
+    monkeypatch.setattr(core, "_run_db_one_time_setup",
+                        lambda *a, **k: (events.append("setup_runs"), real_setup(*a, **k))[1])
+    assert _start_and_stop(home) == latest
+    assert "setup_runs" in events, events                   # the owner ran setup at all (red on dev)
+    first_setup = events.index("setup_lock")
+    assert any(e == "maint:out" for e in events[:first_setup]), events          # maintenance first
+    held = events[first_setup:events.index("setup_unlock")]
+    assert not any(e.startswith("maint") for e in held), events                 # setup never takes it
