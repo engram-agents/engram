@@ -32,6 +32,7 @@ P14 Each attempt logs its outcome and build duration; the tick's docstring says 
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import re
@@ -66,8 +67,11 @@ class _Rig:
 
 def _write_config(home, pub, **extra):
     import json
+    # `own_view: false`: these cells are about the narrow publish thread alone; since slice 5 an
+    # enabled block also publishes the seat's own view unless it says otherwise (cells for that:
+    # tests/test_snapshot_views_5100.py)
     blk = {"enabled": True, "dir": pub, "reader_group": MY_GROUP, "view": "narrow",
-           "interval_minutes": 15}
+           "interval_minutes": 15, "own_view": False}
     blk.update(extra)
     (Path(home) / "config.json").write_text(json.dumps({"snapshot_publish": blk}))
 
@@ -487,8 +491,10 @@ def test_p10_a_direct_write_narrow_without_the_interval_writes_null(rig, tmp_pat
 
 
 def test_p10_publish_narrow_passes_the_configs_interval(rig):
-    rig.owner._publish_cfg = sp.PublishConfig(enabled=True, dir=rig.pub, reader_group=MY_GROUP,
-                                              view="narrow", interval_minutes=45)
+    cfg45 = sp.PublishConfig(enabled=True, dir=rig.pub, reader_group=MY_GROUP, view="narrow",
+                             interval_minutes=45)
+    rig.owner._publish_cfg = cfg45
+    rig.owner._publish_plan = dataclasses.replace(rig.owner._publish_plan, shared=cfg45)
     assert _tick(rig) == "published"
     assert _rows(rig.latest, "snapshot_meta")[0]["interval_minutes"] == 45
 
@@ -661,16 +667,50 @@ def test_p11_an_enabled_narrow_config_starts_one_daemon_thread_that_publishes_at
 
 
 @requires_supported_owner
-@pytest.mark.parametrize("cfg", ["disabled", "full", "malformed", "absent"])
-def test_p11_disabled_full_or_malformed_config_means_no_thread_no_file_owner_runs(
+def test_p11_an_absent_block_starts_the_thread_and_publishes_only_the_own_view_at_start(
+        started_home, tmp_path, monkeypatch):
+    import engram_snapshot_views as views
+    monkeypatch.setattr(views, "_fs_type", lambda p: "apfs" if sys.platform == "darwin" else "ext4")
+    home, owners = started_home
+    o = eo.EngramdOwner(home)
+    owners.append(o)
+    o.start(install_signal_handlers=False)
+    th = o._publish_thread
+    assert th is not None and th.is_alive() and th.daemon
+    own = home / "snapshots" / "own.db"
+    assert _wait_for(lambda: own.exists())
+    assert [p.name for p in (home / "snapshots").iterdir() if p.name != ".gitignore"] == ["own.db"]
+    o.stop()
+    assert not th.is_alive()
+
+
+@requires_supported_owner
+def test_p11_view_full_starts_the_thread_and_publishes_the_full_view(started_home, tmp_path):
+    home, owners = started_home
+    pub = _mkdir(tmp_path)
+    _write_config(home, pub, view="full")
+    o = eo.EngramdOwner(home)
+    owners.append(o)
+    o.start(install_signal_handlers=False)
+    assert o._publish_thread is not None and o._publish_thread.is_alive()
+    latest = os.path.join(pub, "latest.db")
+    assert _wait_for(lambda: os.path.lexists(latest))
+    assert _rows(latest, "snapshot_meta")[0]["view"] == "full"
+    assert not (home / "snapshots").exists()  # own_view: false in this config
+    o.stop()
+
+
+@requires_supported_owner
+@pytest.mark.parametrize("cfg", ["disabled", "malformed"])
+def test_p11_disabled_or_malformed_config_means_no_thread_no_file_owner_runs(
         started_home, tmp_path, cfg, caplog):
+    # slice 5 moved two rows of the old cell: `view: full` now publishes the full view and an absent
+    # block now publishes the seat's own view (cells in tests/test_snapshot_views_5100.py)
     import json
     home, owners = started_home
     pub = _mkdir(tmp_path)
     if cfg == "disabled":
         (home / "config.json").write_text(json.dumps({"snapshot_publish": {"enabled": False}}))
-    elif cfg == "full":
-        _write_config(home, pub, view="full")
     elif cfg == "malformed":
         (home / "config.json").write_text(json.dumps({"snapshot_publish": {"enabled": "yes"}}))
     o = eo.EngramdOwner(home)

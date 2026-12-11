@@ -3522,7 +3522,8 @@ class EngramdOwner:
         # #5100 slice 3: the publish thread's state. `_publish_stop` is set FIRST by stop(); `_publish_clock` is the
         # tick's clock (a test drives it); the `_pub_*` fields are touched only by the publish thread (or a test
         # calling `_publish_tick` directly, with no thread running).
-        self._publish_cfg = None
+        self._publish_cfg = None  # the config the thread ticks on (the shared one, else the own view's)
+        self._publish_plan = None  # #5100 slice 5: what the seat publishes (engram_snapshot_views.PublishPlan)
         self._publish_thread: "threading.Thread | None" = None
         self._publish_stop = threading.Event()
         self._publish_stuck = False
@@ -3985,24 +3986,36 @@ class EngramdOwner:
             pass
 
     def _publish_configure(self) -> bool:
-        """Read `<home>/config.json` through slice 1 and decide whether this seat publishes the narrow view. True
-        only for an enabled config with view `narrow` (stored in `_publish_cfg`). A malformed block logs slice 1's
-        reason once and returns False: the owner keeps running and publishes nothing."""
+        """Read `<home>/config.json` and decide what this seat publishes, by the switch table in
+        `engram_snapshot_views` (#5100 slice 5): no block means the own view on and the shared view off;
+        `enabled: false` means everything off; `enabled: true` means the own view on unless `own_view: false`
+        and the shared view (`narrow` or `full`) as configured; a block that is present but invalid means
+        everything off, with slice 1's reason logged by name. True when any view is on (the plan is stored in
+        `_publish_plan`, the config the thread ticks on in `_publish_cfg`). The owner keeps running either
+        way."""
         try:
             import engram_snapshot_narrow  # noqa: F401  (a seat whose package lacks it publishes nothing)
-            from engram_snapshot_publish import read_publish_config
+            import engram_snapshot_views as views
         except Exception as exc:
             self._publish_log(("import",), logging.WARNING,
                               "snapshot publish unavailable: %s: %s", type(exc).__name__, exc)
             return False
-        cfg, refusal = read_publish_config(self.engram_home / "config.json")
-        if cfg is None:
-            self._publish_log(("config", refusal.reason), logging.WARNING,
-                              "snapshot publish disabled by its config block (%s): %s", refusal.reason, refusal.detail)
+        plan = views.plan_from_home(self.engram_home)
+        if plan.own_state == "off_config_invalid":
+            self._publish_log(("config", plan.off_reason.split(":", 1)[0]), logging.WARNING,
+                              "snapshot publish disabled by its config block (%s); the own view is off too",
+                              plan.off_reason)
+        elif plan.off_reason:
+            self._publish_log(("own_off", plan.own_state), logging.WARNING,
+                              "snapshot publish: the own view is off (%s)", plan.off_reason)
+        elif plan.own_state in ("off_enabled_false", "off_own_view_false"):
+            self._publish_log(("own_off", plan.own_state), logging.INFO,
+                              "snapshot publish: the own view is off by this seat's own setting (%s)",
+                              plan.own_state)
+        if not (plan.own or plan.shared is not None):
             return False
-        if not cfg.enabled or cfg.view != "narrow":
-            return False
-        self._publish_cfg = cfg
+        self._publish_plan = plan
+        self._publish_cfg = plan.tick_cfg
         return True
 
     def _publish_start_if_configured(self) -> None:
@@ -4108,13 +4121,17 @@ class EngramdOwner:
         (a failure to restore is logged and never falls back to `set_authorizer(None)`: the build authorizer that
         stays is fail-closed)."""
         waited_until = time.monotonic() + self._publish_lock_budget_s
+        # the lock object is captured ONCE: what is acquired is what is released, even if a caller swaps the
+        # attribute meanwhile (#5100 slice 5: the publish thread now runs on every seat by default, so a test that
+        # swaps `_owner_lock` while it builds must not leave the original lock held forever)
+        lock = self._owner_lock
         while True:
             if self._publish_stop.is_set():  # the cheap early exit; the check that counts is the one under the lock
                 return "stopping", False, False
             left = waited_until - time.monotonic()
             if left <= 0:
                 return "busy", False, False
-            if self._owner_lock.acquire(timeout=min(0.25, left)):
+            if lock.acquire(timeout=min(0.25, left)):
                 break
         try:
             if self._publish_stop.is_set():
@@ -4134,13 +4151,25 @@ class EngramdOwner:
                                   "snapshot publish skipped: the owner connection has a transaction open "
                                   "(owner defect: a previous user left it open)")
                 return "txn_open", False, False
-            import engram_snapshot_narrow as nr
+            import engram_snapshot_views as views
             try:
-                res = nr.publish_narrow(cfg, conn, deadline=time.monotonic() + self._publish_build_deadline_s, restore_authorizer=_owner_internal_authorizer)
-                outcome, ok = res.reason, res.ok
-                if not ok:
-                    self._publish_log(("detail", res.reason), logging.WARNING,
-                                      "snapshot publish refused (%s): %s", res.reason, res.detail)
+                # both views (the shared one and the seat's own) are built from ONE read snapshot of `conn`;
+                # each has its own staged write, and a failure in one is that view's result, not the other's
+                results = views.publish_plan(self._publish_plan, conn,
+                                             deadline=time.monotonic() + self._publish_build_deadline_s,
+                                             restore_authorizer=_owner_internal_authorizer)
+                bad = [r for r in results if not r.ok]
+                for r in bad:
+                    # named, and logged at EVERY publish it stops (not rate-limited away): a stopped publish
+                    # must never read as a quiet seat
+                    logging.getLogger("engramd_owner").warning(
+                        "snapshot publish refused (%s) in the %s view: %s", r.reason, r.view, r.detail)
+                for r in results:
+                    if r.ok and r.first:
+                        line = views.first_publish_message(r.view, r.path, self.engram_home)
+                        if line:
+                            logging.getLogger("engramd_owner").info("%s", line)
+                outcome, ok = (bad[0].reason if bad else "published"), not bad
             except Exception as exc:
                 outcome, ok = "build_error", False
                 self._publish_log(("build_error", type(exc).__name__), logging.ERROR,
@@ -4159,7 +4188,7 @@ class EngramdOwner:
                                       "snapshot publish authorizer restore failed; the build authorizer stays")
             return outcome, True, ok
         finally:
-            self._owner_lock.release()
+            lock.release()
 
     def _stop_publish_thread(self) -> bool:
         """Set the stop flag and join the publish thread, waiting at most `_publish_join_timeout_s`. True when it
