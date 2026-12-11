@@ -33,6 +33,7 @@ from datetime import timedelta
 import json
 import logging
 import os
+import re
 import sqlite3
 import stat
 import subprocess
@@ -905,8 +906,17 @@ def test_v6_the_full_disclosure_line_names_every_carried_column_and_table_and_no
     line = views.first_publish_message("full", "/p/latest.db", "/h")
     carries, sep, rest = line.partition("It does not carry")
     assert sep, line  # the 'does not carry' sentence stays
-    for table, column in views.SHARED_FULL_ALLOWLIST:
-        assert column in carries, (table, column, line)
+    # per table: the line's "for each X: a, b, c" groups, each listing exactly that table's carried
+    # columns (a substring test would pass a dropped `status` or `id`, or one table's columns
+    # filed under another)
+    labels = {"nodes": "each node", "edges": "each edge", "cascade_markers": "each cascade marker"}
+    expected: dict = {}
+    for row in views._FULL_ROWS:
+        expected.setdefault(labels[row.table], []).append(row.column)
+    groups = re.findall(r"for (each [a-z ]+?): ([^;]*)", carries)
+    assert [(label, cols.split(", ")) for label, cols in groups] == list(expected.items()), line
+    flat = [c for cols in expected.values() for c in cols]
+    assert sorted(flat) == sorted(column for _, column in views.SHARED_FULL_ALLOWLIST)
     for table in views.FULL_AGGREGATE_TABLES:
         assert table in carries, (table, line)
     for name in FORBIDDEN_IN_SHARED:
@@ -1457,6 +1467,71 @@ def test_5155_existing_view_of_a_file_owned_by_another_uid_is_a_different_view(t
     assert views._existing_view(p) == "full"
     monkeypatch.setattr(os, "geteuid", lambda: os.stat(p).st_uid + 1)
     assert views._existing_view(p) == ""
+
+
+def _fd_ledger(monkeypatch):
+    """Record every descriptor `views` opens and closes through `os`; -> (opened, closed) lists."""
+    opened, closed = [], []
+    real_open, real_close = os.open, os.close
+
+    def spy_open(*a, **k):
+        fd = real_open(*a, **k)
+        opened.append(fd)
+        return fd
+
+    def spy_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(views.os, "open", spy_open)
+    monkeypatch.setattr(views.os, "close", spy_close)
+    return opened, closed
+
+
+def _fd_cases(tmp_path):
+    """name -> (path, expected answer) for the success, refusal and SQLite-error paths."""
+    good = _plant(tmp_path / "good.db")
+    real = _plant(tmp_path / "real.db")
+    link = tmp_path / "link.db"
+    os.symlink(real, link)
+    fifo = tmp_path / "fifo.db"
+    os.mkfifo(fifo)
+    two = _plant(tmp_path / "two.db")
+    os.link(two, tmp_path / "two-other.db")
+    junk = tmp_path / "junk.db"
+    junk.write_bytes(b"this is not a database" * 50)
+    return {"success": (good, "full"), "symlink": (str(link), ""), "fifo": (str(fifo), ""),
+            "second link": (two, ""), "not a database": (str(junk), "")}
+
+
+def test_5155_existing_view_closes_the_descriptor_it_opened_on_every_path(tmp_path, monkeypatch):
+    cases = _fd_cases(tmp_path)
+    cases["other uid"] = (_plant(tmp_path / "uid.db"), "")
+    cases["swapped path"] = (_plant(tmp_path / "swap.db"), "")
+    for name, (path, want) in cases.items():
+        with monkeypatch.context() as m:
+            if name == "other uid":
+                m.setattr(os, "geteuid", lambda: os.stat(path).st_uid + 1)
+            if name == "swapped path":
+                m.setattr(views, "_path_identity", lambda dest: None)
+            opened, closed = _fd_ledger(m)
+            assert views._existing_view(path) == want, name
+        if name == "symlink":
+            assert opened == [] and closed == [], name  # O_NOFOLLOW refused: no descriptor to close
+        else:
+            assert len(opened) == 1 and closed == opened, (name, opened, closed)
+
+
+def test_5155_existing_view_in_a_loop_leaves_the_open_descriptor_count_where_it_was(tmp_path):
+    cases = _fd_cases(tmp_path)
+    fd_dir = "/dev/fd" if os.path.isdir("/dev/fd") else "/proc/self/fd"
+    for path, _ in cases.values():
+        views._existing_view(path)  # warm anything the first call opens once
+    before = len(os.listdir(fd_dir))
+    for _ in range(25):
+        for path, _ in cases.values():
+            views._existing_view(path)
+    assert len(os.listdir(fd_dir)) == before
 
 
 def _spy_connect(monkeypatch, before=None):

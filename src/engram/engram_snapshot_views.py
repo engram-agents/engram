@@ -763,13 +763,17 @@ def _existing_view(dest):
     non-regular file, a file with another link or another owner, not a database, no
     `snapshot_meta`, or a file swapped while it was read): an unreadable file is a different view.
 
-    The file is opened by descriptor (`O_NOFOLLOW`, `O_NONBLOCK` so a FIFO cannot block the owner's
-    lock) and judged by `fstat` on that descriptor: a regular file, one link, the seat's own uid.
+    The file is opened by descriptor (`O_NOFOLLOW`, `O_NONBLOCK`) and judged by `fstat` on that
+    descriptor: a regular file, one link, the seat's own uid. `O_NONBLOCK` protects only that first
+    `os.open`: a FIFO planted at the path returns at once and is refused as not regular. SQLite's
+    own open of the PATH, after the identity check, can still block if the path is swapped to a
+    FIFO in between; that swap needs the seat's own uid, the same boundary as the ledger row on
+    planted files, and neither the identity compare nor the progress handler runs while it blocks.
     SQLite then opens the PATH, not `/dev/fd/<n>` (that works on macOS, but it is a magic link on
     Linux that SQLite's own path resolution may follow back to the real path, and no Linux host was
     available to show otherwise). So the path's (device, inode) is compared to the descriptor's
-    immediately before and after the read, and any mismatch is a different view. The open is immutable, so the read never creates
-    `-wal`/`-shm` beside a file other readers check for sidecars. The `snapshot_meta` read is
+    immediately before and after the read, and any mismatch is a different view. The open is
+    immutable, so the read never creates `-wal`/`-shm` beside a file other readers check for sidecars. The `snapshot_meta` read is
     bounded: `trusted_schema` off and `query_only` on before the SELECT, and a progress handler
     that aborts a read past `_META_READ_STEPS` VM steps (a hostile view over a recursive query),
     which is an OperationalError and so a different view."""
