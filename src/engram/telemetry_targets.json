@@ -8,6 +8,12 @@
     "deference-detector-stop.hook_fire": [
       "hooks/claude/engram-deference-detector-stop.py:main"
     ],
+    "lesson-tripwire-hook.hook_fire": [
+      "hooks/claude/engram-lesson-tripwire-hook.py:main"
+    ],
+    "lesson-tripwire-hook.hook_start": [
+      "hooks/claude/engram-lesson-tripwire-hook.py:main"
+    ],
     "loop-arm-stop-hook.hook_fire": [
       "hooks/claude/engram-loop-arm-stop-hook.py:main"
     ],

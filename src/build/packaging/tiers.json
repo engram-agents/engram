@@ -1355,7 +1355,11 @@
     {
       "path": "hooks/claude/engram-lesson-tripwire-hook.py",
       "tier": "convenience",
-      "dest": "hooks/engram-lesson-tripwire-hook.py"
+      "dest": "hooks/engram-lesson-tripwire-hook.py",
+      "telemetry": [
+        {"site": "lesson-tripwire-hook.hook_start", "trigger": "PreToolUse hook main(): top of every fire", "note": "engram.hook.start; deliberately NOT projected into logs/index.db (no new indexer projection); tools/tripwire_fire_report.py reads the raw JSONL log"},
+        {"site": "lesson-tripwire-hook.hook_fire", "trigger": "PreToolUse hook main(): every exit path", "note": "engram.hook.fire; hook_name and duration are already projected by the indexer"}
+      ]
     },
     {
       "path": "hooks/claude/_same_batch_shadow.py",
