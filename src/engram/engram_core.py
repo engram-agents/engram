@@ -5406,7 +5406,7 @@ def _rung_ready(conn: sqlite3.Connection, target: int, backup_ok: bool) -> bool:
 
 
 # S-2 (#2652): what each rung is, in the words a refusal names it by. One entry per rung of the
-# ladder; tests/test_owner_setup_via_owner_s2.py pins that every rung up to LATEST_SCHEMA_VERSION has one.
+# ladder; tests/test_setup_outcome_s2.py pins that every rung up to LATEST_SCHEMA_VERSION has one.
 _RUNG_WHAT = {
     1: "retracted rows out of nodes_fts (#781)",
     2: "nodes_fts covers reported_state and trigger_text (#403)",

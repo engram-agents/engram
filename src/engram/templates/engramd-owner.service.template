@@ -41,6 +41,12 @@ Environment=ENGRAM_HOME={{ENGRAM_HOME}}
 #   6  EXIT_STORE_MAINTENANCE (#3882) -> restarted, unbounded as for exit 1: an offline repair tool
 #                               (or another holder) holds the store; the owner starts once it has
 #                               exited. Not in RestartPreventExitStatus=.
+#   7  EXIT_SETUP_FAILED (S-2, #2652) -> restarted, unbounded as for exits 5 and 6, with the same
+#                               back-off: only with engramd.setup_via_owner ON, the owner ran the
+#                               store's one-time setup itself and it failed (the pre-migration backup,
+#                               a migration rung, or the setup lock). The causes include transient
+#                               ones (a full disk, a busy store), so it is retried; nothing was bound.
+#                               Not in RestartPreventExitStatus=.
 Restart=on-failure
 RestartPreventExitStatus=4
 RestartSec=10s

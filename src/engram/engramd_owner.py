@@ -63,6 +63,15 @@ directory) is refused the same way (#3768): `OwnerPidfileNotRegular`, and
 `EXIT_DISPLACED` (3). A store path that is not a regular file is refused with
 the same code (`OwnerStorePathNotRegular`): retrying cannot fix a planted path.
 
+## Exit codes (the full map; `_REFUSAL_EXIT` is the table `main()` reads)
+
+0 clean stop. 1 OwnerAlreadyRunning and the socket/seat refusals. 3 EXIT_DISPLACED. 4 EXIT_PATH_NOT_REGULAR (a
+planted path or an unusable maintenance-lock directory; the only code the supervisor does not retry). 5
+EXIT_STORE_BEHIND_SCHEMA (the store is absent, not an ENGRAM store, unreadable, or behind with the flag OFF). 6
+EXIT_STORE_MAINTENANCE (an offline repair holds the maintenance lock). 7 EXIT_SETUP_FAILED (S-2, #2652: with
+`engramd.setup_via_owner` ON the owner's own one-time setup failed: the pre-migration backup, a migration rung or
+the setup lock). 5, 6 and 7 are retried without bound, with back-off, because their causes can be transient.
+
 ## Socket path resolution -- replicated, not shared; the "never modify
 ## engramd_client.py" note below is U3's OWN historical scope bound, now
 ## superseded for the socket-path constant specifically (#3194)
@@ -336,6 +345,17 @@ EXIT_STORE_MAINTENANCE = 6
 # retry it with back-off, as for 5 and 6: the cause (a full disk, a locked store, a rung's bug fixed by an
 # upgrade) is one a retry or an upgrade can clear, and the store is untouched past the failed step.
 EXIT_SETUP_FAILED = 7
+# The full exit-code map of this service (one line each; `_REFUSAL_EXIT` is the table the code reads):
+#   0  clean stop.
+#   1  OwnerAlreadyRunning, and every refusal of the socket/seat family (path too long, TCC home, ACL, platform).
+#   3  EXIT_DISPLACED: shut down on a displaced substrate without closing the store.
+#   4  EXIT_PATH_NOT_REGULAR: a planted pidfile/store path or an unusable maintenance-lock directory; NOT retried.
+#   5  EXIT_STORE_BEHIND_SCHEMA: the store is absent, not an ENGRAM store, unreadable, or behind (flag OFF).
+#   6  EXIT_STORE_MAINTENANCE: an offline repair (or another holder) holds the maintenance lock.
+#   7  EXIT_SETUP_FAILED: flag ON, the owner's own one-time setup failed (backup, a rung, or the setup lock).
+# 5, 6 and 7 are retried without bound, with back-off, by the supervisor (they are in no restart-prevent list):
+# the causes of 7 include transient ones (a full disk, a busy store), so a bounded retry would turn a passing
+# fault into a permanent stop; only 4 is a permanent stop.
 # The `engramd` config key (JSON `true` only; default OFF, not in DEFAULT_ON) that makes start() run the
 # store's one-time setup on its own connection instead of refusing a store that is behind.
 SETUP_VIA_OWNER_FLAG_KEY = "setup_via_owner"

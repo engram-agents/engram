@@ -582,6 +582,7 @@ else
             4) printf '%s' "a planted non-regular path, or an unusable store-maintenance lock directory (fix the path, then reset-failed)" ;;
             5) printf '%s' "the store is behind this code's schema (the first migration has not run)" ;;
             6) printf '%s' "a store-maintenance tool (or another holder) holds the store; the owner retries once it has exited" ;;
+            7) printf '%s' "the owner's own one-time setup of the store failed (a migration rung or the pre-migration backup); it retries with back-off" ;;
             *) printf '%s' "unrecognized exit status" ;;
         esac
     }

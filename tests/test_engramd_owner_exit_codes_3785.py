@@ -54,6 +54,7 @@ START_CODES = {
     "OwnerStoreBehindSchema": 5,
     "OwnerStoreMaintenance": 6,  # #3882: the store-maintenance lock is held by a repair tool
     "OwnerStoreLockDirUnusable": 4,  # #3882: the lock directory is a planted path; not retried
+    "OwnerSetupFailed": 7,  # S-2 (#2652): the owner's own one-time setup failed; retried with back-off
 }
 # What check_start_refusals() (so --preflight) can raise: read off the method and the two
 # helpers it calls (_check_platform_support, _check_darwin_home_not_tcc_protected).
