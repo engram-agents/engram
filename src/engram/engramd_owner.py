@@ -3957,6 +3957,7 @@ class EngramdOwner:
         core = _engram_core(self.engram_home)
         conn = self._owner_conn
         outcome: dict = {}
+        self._setup_outcome = outcome  # the record of this setup (backup, failed_rung, error, null_embeddings)
         try:
             with core._db_setup_lock:
                 setup_fd = core._acquire_db_setup_lock(core.SETUP_WAIT_OWNER)

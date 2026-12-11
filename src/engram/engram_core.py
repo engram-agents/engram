@@ -6253,7 +6253,15 @@ def _run_db_one_time_setup(
         # being fresh, only on the underlying writes being atomic, which
         # they now are unconditionally. See _set_embedding_restore_flag's
         # own `respect_lease` docstring for the full rationale.
-        if not _fresh_regeneration_lease_held(conn):
+        if via_owner_conn:
+            # S-2 (#2652, design ruling of 2026-12-11): the OWNER runs the count only. It never imports
+            # the embedding model (`_embedder.is_available()` imports sentence_transformers), never
+            # writes the restore flag, and never starts the regeneration thread: those stay the
+            # server's, on its own connection, after both locks are released (PR2 reads the count from
+            # `outcome["null_embeddings"]`). Row 10 stays direct.
+            if outcome is not None:
+                outcome["null_embeddings"] = _count_missing_embeddings(conn)
+        elif not _fresh_regeneration_lease_held(conn):
             _null_emb_before = _count_missing_embeddings(conn)
             if _null_emb_before > 0:
                 # #345 PR2 (A2): the `enabled`-gated branch that used to
@@ -10857,6 +10865,13 @@ def _write_binary_backup_from_conn(
         # A copy of the whole store is the owner's alone: create it 0600 BEFORE any data is written
         # (sqlite would create it with the umask's 0644), and chmod again in case the name pre-existed.
         os.close(os.open(str(dest_path), os.O_WRONLY | os.O_CREAT, 0o600))
+        # Connection.backup() from a connection that holds an OPEN WRITE TRANSACTION never finishes (SQLite
+        # answers BUSY to every step and Python retries forever: measured, a store with NULL embeddings left one
+        # open by the setup's own earlier statements, so the owner would hang at start holding the maintenance
+        # lock). Flush first. Safe here: every statement setup has issued before the backup is independently
+        # idempotent (the same reason the path variant of the FTS repair commits before it opens its own connection).
+        if src_conn.in_transaction:
+            src_conn.commit()
         dest_conn = sqlite3.connect(str(dest_path))
         try:
             src_conn.backup(dest_conn)

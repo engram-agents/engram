@@ -517,7 +517,70 @@ def test_20_main_logs_exit_7_with_the_code_and_the_capped_reason_in_one_line(hom
                         lambda *a, **k: (_ for _ in ()).throw(sqlite3.DatabaseError("injected fault at rung 11")))
     monkeypatch.setattr(eo.EngramdOwner, "wait_forever",
                         lambda self: (_ for _ in ()).throw(AssertionError("the owner started serving")))
+    capsys.readouterr()  # drop the fixture build's own output
     assert eo.main() == 7
-    lines = [ln for ln in capsys.readouterr().err.splitlines() if "setup" in ln.lower() and "7" in ln]
+    # main()'s ONE line is the one that names the exit code; core's own per-rung "FAILED" print is a
+    # different line from a different layer, and is not main()'s to cap
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if "exit 7" in ln]
     assert len(lines) == 1, lines
     assert "injected fault at rung 11" in lines[0] and len(lines[0]) <= 600 and str(home) not in lines[0]
+
+
+# cell 11a (PR1 half of the replaced cell 11, design ruling 7636623152): the OWNER runs the embedding count only
+@requires_linux_owner
+def test_11a_the_owner_counts_null_embeddings_but_never_loads_the_model_or_touches_the_restore_flag(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    db = _real_store_at(home, latest - 1)
+    conn = sqlite3.connect(str(db))
+    try:  # one node with embeddable text and NO embedding: a real gap
+        conn.execute("UPDATE nodes SET embedding = NULL")
+        conn.commit()
+    finally:
+        conn.close()
+    _write_config(home, flag=True)
+    core = _core()
+
+    def forbidden(*a, **k):
+        raise AssertionError("the owner touched the embedding model or the restore flag")
+    monkeypatch.setattr(core._embedder, "is_available", forbidden)
+    monkeypatch.setattr(core, "_set_embedding_restore_flag", forbidden)
+    monkeypatch.setattr(core, "_clear_embedding_restore_flag", forbidden)
+    owner = eo.EngramdOwner(home, request_deadline=0.6)
+    owner.start(install_signal_handlers=False)
+    try:
+        assert owner._setup_outcome["null_embeddings"] == 1, owner._setup_outcome
+    finally:
+        owner.stop()
+
+
+# cell 4b: a setup that has an OPEN write transaction when the backup is taken must still finish (measured hang)
+@requires_linux_owner
+def test_4b_the_backup_does_not_hang_when_setup_has_an_open_write_transaction(home):
+    import threading
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    db = _real_store_at(home, latest - 1)
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute("UPDATE nodes SET embedding = NULL")   # the fixture that left a transaction open in setup
+        conn.commit()
+    finally:
+        conn.close()
+    _write_config(home, flag=True)
+    done = []
+    owner = eo.EngramdOwner(home, request_deadline=0.6)
+
+    def run():
+        try:
+            owner.start(install_signal_handlers=False)
+            done.append("started")
+        except BaseException as exc:
+            done.append(exc)
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(timeout=60)
+    try:
+        assert done == ["started"], done  # a hang leaves `done` empty
+        assert len(_backups(home)) == 1
+    finally:
+        if done == ["started"]:
+            owner.stop()
