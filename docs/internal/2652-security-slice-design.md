@@ -763,7 +763,11 @@ store it reads — that is decided two frames up, and it is where I first got th
 `viz/server.py:388` → `viz/agents.py::_resolve_agent` → `AGENTS[name]["db"]`, and for the **default**
 agent that resolves to `DEFAULT_DB = str(Path.home() / ".engram" / "knowledge.db")` (`agents.py:34`,
 `:409-411`) — **the live store**. Snapshot paths are what the *discovered other-agent* entries hold; the
-seat's own graph is not one of them. So this is a client-issued FTS5 expression, from a separate
+seat's own graph is not one of them. *(As of #5100 slice 4 this no longer
+holds: a registry entry carries `snapshot`, never `db`, and discovery lists only the snapshot root's
+seat directories (`viz/agents.py::discover_agents`); `DEFAULT_DB` is gone, and the seat's own graph is
+read from its own view, `<home>/snapshots/own.db`, through `viz/data/snapshot_reader.py`. The chain
+described here is the chain as it was.)* So this is a client-issued FTS5 expression, from a separate
 process, built out of an HTTP query string, against the live store. Its sanitizer strips non-word characters and
 appends `*` to the last token; it **does not quote** (§7). That is the combination the boundary has to
 answer for: untrusted input, live store, cross-process caller, no quoting. The same statement also
