@@ -60,7 +60,8 @@ Two names, two states:
   can take it. The helper refuses a tag whose tester is the holder whose key
   signed it.
 - `deploy/YYYY-MM-DD-green`: the **green** state. Any seat can take it, and it
-  has no `tester:` line.
+  has no `tester:` line. The helper does not refuse a green tag that carries
+  one (it ignores the line), so never write one.
 
 For a release, sign the green tag on the released commit. A tagged tag before
 green is optional; the release seat decides when it is wanted.
@@ -91,6 +92,9 @@ These are rules, not choices made at signing time:
    must be the tier the digest was built at: a tag that says `dev` with a digest
    from another tier passes every other check.
 4. **umask 0022.** The digest covers file modes.
+5. **The private key** lives in its own `GNUPGHOME` (folder mode 0700, key
+   files 0600), outside any synced or backed-up path, and signs nothing but the
+   release tag in step 3.
 
 ## Before the first signature: each seat imports the holders' public keys
 
@@ -122,6 +126,7 @@ given, and a linked worktree's git dir is not, so `verify-tag` refuses there
 ### 1. Build and measure (signer and verifier, each on their own seat)
 
 ```bash
+set -euo pipefail
 git clone <the engram repository URL> <dir>
 cd <dir>
 git checkout --detach <commit>
@@ -151,6 +156,7 @@ cause before going on. Never sign either side's number on its own.
 ### 3. Write the annotation and sign (signer)
 
 ```bash
+set -euo pipefail
 cat > <annotation> <<EOF
 commit: <commit>
 tree: $(git rev-parse '<commit>^{tree}')
@@ -168,7 +174,11 @@ For a tagged-state tag, add `tester: <seat>` as the first line, and drop
 If the signing key is kept in its own keyring, put `GNUPGHOME=<that keyring>` in
 front of the `git tag` command.
 
-### 4. Verify locally with the real helper, before pushing (signer)
+### 4. Verify locally, before pushing (signer)
+
+What the signer can check depends on the state.
+
+**Green tag: the real helper must pass.**
 
 ```bash
 python3 tools/engram-selfreload/bin/selfreload_check.py verify-tag . deploy/YYYY-MM-DD-green \
@@ -181,6 +191,22 @@ equal to the matched digest, `state=green` and `signer=` the signer. Any
 refusal: delete the local tag (`git tag -d`), fix the cause, and sign again.
 Nothing has left the seat yet.
 
+**Tagged tag: the signer cannot verify it with the helper.** The helper takes a
+tagged tag only on the seat its `tester:` line names, and the tester is never
+the signer, so on the signer's seat it always refuses with `tagged, not green`.
+That refusal is expected and is not a reason to delete the tag. The signer
+checks instead:
+
+```bash
+git cat-file tag deploy/YYYY-MM-DD    # `tag` header = deploy/YYYY-MM-DD; the message before the signature block = the annotation
+git verify-tag deploy/YYYY-MM-DD      # "Good signature", and the key it names is the signer's pinned fingerprint
+```
+
+The annotation's `commit:`, `tree:`, `digest:` and `tier:` lines must equal
+step 3's values, and `tester:` must name a seat that is not the signer. Delete
+and re-sign only when one of these does not match. The helper check for a
+tagged tag is the tester's, on the tester's seat, before the tester takes it.
+
 ### 5. Push, then the verifier verifies (signer, then verifier)
 
 ```bash
@@ -188,8 +214,14 @@ git push origin refs/tags/deploy/YYYY-MM-DD-green
 git ls-remote origin 'refs/tags/deploy/YYYY-MM-DD-green^{}'   # must print <commit>
 ```
 
-The verifier fetches the tag and runs step 4's command on their own seat, with
-their own keyring and ENGRAM home. Both outputs go in the release record.
+The verifier fetches the tag and runs step 4's check for that state on their
+own seat, with their own keyring and ENGRAM home. Both outputs go in the
+release record.
+
+**If a check fails after the push**, the tag is published and stays: a pushed
+tag is not deleted or moved. The release stops there. The tag name is not
+reused, and the next attempt uses a new date, with a new annotation and a new
+two-seat match. A date never carries a second digest.
 
 ## What the gate checks, so the procedure does not repeat it
 
@@ -235,3 +267,7 @@ the gate pass again:
 - The prescribed shape (fresh clone, step 4's command), re-run with a
   throwaway key passed as the pin: the clone verified (exit 0), and the same
   tag in a linked `git worktree` was refused.
+- Step 4's tagged-state commands, with a throwaway key: `git cat-file tag`
+  printed the `tag deploy/…` header and the annotation lines ahead of the
+  signature block; `git verify-tag` printed "Good signature" and the key's
+  fingerprint, exit 0.
