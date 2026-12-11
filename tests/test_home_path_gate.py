@@ -1445,9 +1445,9 @@ def test_real_tree_ratchet_is_green():
 # SHAPE of an entry; only this pin makes a new, unjustified entry visible.
 REAL_ALLOWLIST = {
     "src/engram/tools/grant_viz_operator_acl.py": "foreign-home",
-    "src/engram/viz/agents.py": "foreign-home",
     "src/engram/hooks/claude/engram-loop-arm-stop-hook.py": "self-contained-no-lib",
     # (#3863 step 3a: engram-stale-tree-warn-hook.py left this list; it now carries the pinned engram_home())
+    # (#5100 slice 4: viz/agents.py left this list; it no longer globs other seats' homes)
 }
 
 
