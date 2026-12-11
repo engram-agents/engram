@@ -2786,12 +2786,12 @@ def _prewarm_venv(tmp_path, log_file, *, pip_rc=0):
     return fake_py
 
 
-def _run_prewarm(tmp_path, *, config=None, env_extra=None, pip_rc=0, with_venv=True):
+def _run_prewarm(tmp_path, *, config=None, env_extra=None, pip_rc=0, with_venv=True, server_py=None):
     """Run the installer (--skip-build) against a fake plugin tree that carries the fake
     server/core. Returns (CompletedProcess, load_log Path)."""
     build_root = tmp_path / "build" / "plugin"
     _write_fake_plugin(build_root, platform="claude-code")
-    (build_root / "server.py").write_text(_FAKE_SERVER_PY)
+    (build_root / "server.py").write_text(server_py if server_py is not None else _FAKE_SERVER_PY)
     (build_root / "engram_core.py").write_text(_FAKE_CORE_PY)
     (tmp_path / "config.json").write_text(
         json.dumps(config if config is not None else {"install_tier": "convenience"})
@@ -2908,6 +2908,34 @@ def test_prewarm_fails_when_the_model_loaded_but_the_server_predicate_is_still_f
     assert _remedy_names_model(out, "fake-default-model")  # the remedy, shell-parsed
     assert "loaded but is not where the server looks" in out
     assert "ERROR: venv runtime-requirements provisioning failed" in out  # the _venv_fail trap ran
+
+
+@pytest.mark.parametrize("site_env", ["FAKE_DOWNLOAD_FAIL", "FAKE_LOAD_NOFILL"])
+def test_prewarm_failure_prints_the_servers_helper_output_for_the_pinned_default_model(tmp_path, site_env):
+    """#4633: a server that provides _embedding_prewarm_command is asked for the remedy, with the
+    configured model name, at BOTH failure sites (the loader returned no model; the model loaded but
+    the server predicate is still false). The by-name fallback is not printed."""
+    import engram_core
+    model = engram_core.DEFAULT_EMBEDDING_MODEL  # the real pinned default, never typed here
+    assert model in engram_core.EMBEDDING_MODEL_PINS
+    server_py = (
+        _FAKE_SERVER_PY
+        + "def _embedding_prewarm_command(model_name):\n"
+        + "    return 'PINNED-FETCH ' + model_name\n"
+    )
+    result, _ = _run_prewarm(
+        tmp_path,
+        config={"install_tier": "convenience", "embedding": {"model": model}},
+        env_extra={site_env: "1"},
+        server_py=server_py,
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode != 0, out
+    remedy_lines = [ln for ln in out.splitlines() if ln.rstrip().endswith("PINNED-FETCH " + model)]
+    assert len(remedy_lines) == 1, out  # printed once, as the helper returned it for this model
+    assert "SentenceTransformer(" not in out, out
+    assert not _remedy_names_model(out, model)
 
 
 def test_prewarm_honours_hf_home_and_fills_the_cache_the_server_will_read(tmp_path):

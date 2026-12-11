@@ -97,6 +97,17 @@ def test_a_pinned_download_layout_without_refs_main_counts_as_cached(server):
     assert server._embedding_cache_status("sentence-transformers/" + MODEL) is True
 
 
+def test_a_pinned_snapshot_directory_without_config_json_is_a_miss(server):
+    """#4633: the pinned arm tests config.json presence in the resolved snapshot; a snapshot
+    directory that holds other files but no config.json is not a usable cache."""
+    pin = _pin()
+    _write_snapshot(server._test_cache, pin["repo_id"], pin["revision"], refs_main=False)
+    snap = _repo_dir(server._test_cache, pin["repo_id"]) / "snapshots" / pin["revision"]
+    (snap / "config.json").unlink()
+    assert (snap / "modules.json").is_file()  # the snapshot is there and resolves; only config.json is missing
+    assert server._embedding_cache_status(MODEL) is False
+
+
 def test_a_empty_cache_is_still_a_miss(server):
     assert server._embedding_cache_status(MODEL) is False
 
