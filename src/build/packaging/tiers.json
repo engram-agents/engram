@@ -434,6 +434,11 @@
       "tier": "convenience"
     },
     {
+      "path": "viz/data/snapshot_reader.py",
+      "tier": "convenience",
+      "note": "engram#5100 slice 4: the one place viz opens a published snapshot (root and chain checks, seat directory, file checks, snapshot_meta view and version check, own-view isolation). Same tier as viz/agents.py, which imports it, and as engram_snapshot_narrow.py / engram_snapshot_views.py, whose constants it builds its accepted set from."
+    },
+    {
       "path": "viz/data/sqlite_ro.py",
       "tier": "convenience",
       "note": "engram-alpha#3513: the one read-only SQLite opener every viz data module and viz/agents.py imports (percent-encodes the path so ? and # cannot split the URI) -- same tier as its viz/ siblings, which all import it."
