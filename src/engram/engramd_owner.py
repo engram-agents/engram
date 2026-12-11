@@ -3537,7 +3537,10 @@ class EngramdOwner:
         self._publish_log_path = self.engram_home / "session_log.md"
         self._pub_last_ok = None  # clock value (read AFTER the build) when the last SUCCESSFUL publish ended
         self._pub_last_attempt = None  # clock value (read AFTER the build) when the last build that ran ended
-        self._pub_last_failed = False  # the last build that ran failed: the next attempt is a retry
+        # the views (by name) that failed in the last build that ran: the next attempt is a retry of THESE ONLY; a view
+        # that succeeded is next built at its own trigger (start, interval, checkpoint header), never at the retry
+        self._pub_failed_views: "set[str]" = set()
+        self._pub_build_failed: "set[str]" = set()  # `_publish_build`'s second result: the views it attempted that failed
         self._pub_log_sig = None  # (size, mtime_ns) of session_log.md when it was last parsed
         self._pub_ckpt_seen = None  # the latest checkpoint header timestamp seen
         self._pub_ckpt_published = None  # the header timestamp the last successful publish was built for
@@ -4070,7 +4073,9 @@ class EngramdOwner:
         trigger-driven publish (a new header) and every retry after a failed attempt (start, interval or trigger)
         wait until PUBLISH_MIN_GAP_S after the END of the last build: they are DEFERRED to the gap's end, never
         dropped, and several triggers inside one gap give one publish at its end. So a build that keeps failing is
-        tried once per gap, not once per tick. The gap is a fixed constant, with no config field.
+        tried once per gap, not once per tick. The gap is a fixed constant, with no config field. A retry builds only
+        the views that failed (own, and the shared narrow or full one, are separate views): a view that succeeded is
+        next built at its own start, interval or header, not at its neighbour's retry.
 
         Every attempt that reaches the lock logs `snapshot publish: outcome <reason>, duration_ms <n>`, so the
         95th-percentile build duration can be read from the log after the first day of real publishes. The gap is
@@ -4088,7 +4093,7 @@ class EngramdOwner:
         start_due = self._pub_last_attempt is None
         interval_due = self._pub_last_ok is not None and now - self._pub_last_ok >= cfg.interval_minutes * 60
         trigger_due = seen is not None and seen != self._pub_ckpt_published
-        retry_due = self._pub_last_failed
+        retry_due = bool(self._pub_failed_views)
         if not (start_due or interval_due or trigger_due or retry_due):
             return "idle"
         # Only the FIRST attempt of a start or interval publish skips the gap; any retry after a failed attempt
@@ -4098,22 +4103,44 @@ class EngramdOwner:
             if left > 0:
                 self._publish_wait_s = min(PUBLISH_TICK_S, max(left, 0.1))
                 return "deferred"
+        # A start, an interval or a header builds every planned view. A pure retry (none of those due) builds only the
+        # views that failed, so a view that is fine is not rebuilt and fsynced at every retry of its neighbour.
+        planned = self._planned_publish_views()
+        retry_only = self._pub_failed_views & planned
+        only = None if (start_due or interval_due or trigger_due or not retry_only or retry_only >= planned) \
+            else retry_only
         started = time.monotonic()
-        outcome, ran, ok = self._publish_build(cfg)
+        outcome, ran, ok = self._publish_build(cfg, only)
         took_ms = int((time.monotonic() - started) * 1000)
         self._publish_log(("attempt", outcome), logging.INFO if ok else logging.WARNING,
                           "snapshot publish: outcome %s, duration_ms %d", outcome, took_ms)
         if ran:
             ended = self._publish_clock()  # the gap and the interval run from the END of the build
             self._pub_last_attempt = ended
-            self._pub_last_failed = not ok
-            if ok:
+            failed = set(self._pub_build_failed)
+            self._pub_failed_views = failed
+            # The interval and the header are satisfied by a build of EVERY planned view that left at least one view
+            # published; a failed view is then retried on its own. A retry of a subset never moves them.
+            if only is None and (ok or failed != planned):
                 self._pub_last_ok = ended
                 self._pub_ckpt_published = seen
         return outcome
 
-    def _publish_build(self, cfg) -> "tuple[str, bool, bool]":
-        """Build and publish under `_owner_lock`, on `_owner_conn`: (outcome, ran, ok). It mirrors `_owner_write`:
+    def _planned_publish_views(self) -> "set[str]":
+        """The names of the views the plan publishes: the shared view's own name ("narrow" or "full") and "own"."""
+        plan = self._publish_plan
+        names: "set[str]" = set()
+        if plan is not None:
+            if plan.shared is not None:
+                names.add(plan.shared.view)
+            if plan.own and plan.own_cfg is not None:
+                names.add("own")
+        return names
+
+    def _publish_build(self, cfg, only=None) -> "tuple[str, bool, bool]":
+        """Build and publish under `_owner_lock`, on `_owner_conn`: (outcome, ran, ok). `only`, when given, is the set
+        of view names to build (a retry of the views that failed); the names of the views that failed are left in
+        `_pub_build_failed`. It mirrors `_owner_write`:
         the lock is taken with a budget (the publish never waits for it unboundedly, and a wait ends as soon as the
         stop flag is set); UNDER the lock the stop flag, the connection (read from `self`, never captured earlier),
         displacement and an open transaction are checked before anything touches the connection; the finally, still
@@ -4151,11 +4178,21 @@ class EngramdOwner:
                                   "snapshot publish skipped: the owner connection has a transaction open "
                                   "(owner defect: a previous user left it open)")
                 return "txn_open", False, False
+            import dataclasses
             import engram_snapshot_views as views
             try:
                 # both views (the shared one and the seat's own) are built from ONE read snapshot of `conn`;
                 # each has its own staged write, and a failure in one is that view's result, not the other's
-                results = views.publish_plan(self._publish_plan, conn,
+                plan = self._publish_plan
+                attempted = self._planned_publish_views()
+                if only is not None:
+                    attempted = attempted & set(only)
+                    if plan.shared is not None and plan.shared.view not in attempted:
+                        plan = dataclasses.replace(plan, shared=None)
+                    if "own" not in attempted:
+                        plan = dataclasses.replace(plan, own=False)
+                self._pub_build_failed = set(attempted)  # until the build says otherwise (a raise fails them all)
+                results = views.publish_plan(plan, conn,
                                              deadline=time.monotonic() + self._publish_build_deadline_s,
                                              restore_authorizer=_owner_internal_authorizer)
                 bad = [r for r in results if not r.ok]
@@ -4169,6 +4206,7 @@ class EngramdOwner:
                         line = views.first_publish_message(r.view, r.path, self.engram_home)
                         if line:
                             logging.getLogger("engramd_owner").info("%s", line)
+                self._pub_build_failed = {r.view for r in bad}
                 outcome, ok = (bad[0].reason if bad else "published"), not bad
             except Exception as exc:
                 outcome, ok = "build_error", False

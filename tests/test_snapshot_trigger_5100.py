@@ -59,6 +59,7 @@ from test_snapshot_narrow_5100 import _make_store, _rows  # noqa: E402
 from test_snapshot_publish_5100 import MY_GROUP, _mkdir  # noqa: E402
 
 GAP = 300.0
+_REAL_WRITE_FILE = nr._write_file  # captured at import, before any fixture patches it
 
 pytestmark = pytest.mark.owner_publish_thread_real  # these cells start the publish thread for real
 
@@ -472,6 +473,113 @@ def test_p9_the_owner_start_publish_is_never_delayed_whatever_the_files_age(rig)
     assert _tick(rig) == "published"
     assert len(rig.builds) == 1
     assert {r["view"] for r in _rows(rig.latest, "snapshot_meta")} == {"narrow"}
+
+
+# --- P9b: a retry rebuilds only the views that failed -----------------------------------------
+
+
+def _two_views(rig, monkeypatch, fail):
+    """Own view plus the shared narrow view, interval 60 min; every staged write into the `fail`
+    view's directory ("shared" or "own") raises while `state['broken']` is true. Returns the state
+    dict: writes per directory in `writes`, and the flag."""
+    _write_config(rig.home, rig.pub, own_view=True, interval_minutes=60)
+    assert rig.owner._publish_configure() is True
+    own_dir = os.path.realpath(rig.home / "snapshots")
+    shared_dir = os.path.realpath(rig.pub)
+    state = {"broken": True, "writes": {"own": [], "shared": []}}
+    real = _REAL_WRITE_FILE  # not the rig's two-argument counter, which the own view's writer cannot call
+
+    def spy(path, data, *rest):
+        which = "own" if os.path.realpath(os.path.dirname(path)) == own_dir else "shared"
+        state["writes"][which].append(rig.t[0])
+        if which == fail and state["broken"]:
+            raise OSError("disk hiccup")
+        return real(path, data, *rest)
+
+    monkeypatch.setattr(nr, "_write_file", spy)
+    state["own_path"] = os.path.join(own_dir, "own.db")
+    return state
+
+
+def _refusals(caplog, view):
+    return [r for r in caplog.records if f"in the {view} view" in r.getMessage()]
+
+
+def test_p9b_a_persistently_refused_shared_view_does_not_rebuild_own_db_at_each_retry(
+        rig, monkeypatch, caplog):
+    st = _two_views(rig, monkeypatch, fail="shared")
+    with caplog.at_level(logging.INFO, logger="engramd_owner"):
+        assert _tick(rig) not in ("published", "deferred", "idle")  # 1000: own written, shared refused
+        ino = os.stat(st["own_path"])
+        first = (ino.st_ino, ino.st_mtime_ns)
+        for dt in (300, 300, 300):  # three retries at the floor: 1300, 1600, 1900
+            assert _tick(rig, dt) not in ("published", "deferred", "idle")
+        now = os.stat(st["own_path"])
+    assert (now.st_ino, now.st_mtime_ns) == first
+    assert st["writes"]["own"] == [1000.0]
+    assert st["writes"]["shared"] == [1000.0, 1300.0, 1600.0, 1900.0]
+    assert len(_refusals(caplog, "narrow")) == 4  # the failed view is named at every attempt
+    assert _refusals(caplog, "own") == []
+
+
+def test_p9b_a_persistently_refused_own_view_does_not_rebuild_the_shared_file_at_each_retry(
+        rig, monkeypatch, caplog):
+    st = _two_views(rig, monkeypatch, fail="own")
+    with caplog.at_level(logging.INFO, logger="engramd_owner"):
+        assert _tick(rig) not in ("published", "deferred", "idle")
+        ino = os.stat(rig.latest)
+        first = (ino.st_ino, ino.st_mtime_ns)
+        for dt in (300, 300, 300):
+            assert _tick(rig, dt) not in ("published", "deferred", "idle")
+        now = os.stat(rig.latest)
+    assert (now.st_ino, now.st_mtime_ns) == first
+    assert st["writes"]["shared"] == [1000.0]
+    assert st["writes"]["own"] == [1000.0, 1300.0, 1600.0, 1900.0]
+    assert len(_refusals(caplog, "own")) == 4
+    assert _refusals(caplog, "narrow") == []
+
+
+def test_p9b_once_the_failed_view_heals_the_other_waits_for_its_own_interval(rig, monkeypatch):
+    st = _two_views(rig, monkeypatch, fail="shared")
+    assert _tick(rig) not in ("published", "deferred", "idle")  # 1000
+    st["broken"] = False
+    assert _tick(rig, 300) == "published"  # 1300: the retry builds the shared view only
+    assert st["writes"]["own"] == [1000.0] and st["writes"]["shared"] == [1000.0, 1300.0]
+    assert _tick(rig, 600) == "idle"  # nothing is retried any more
+    assert st["writes"]["own"] == [1000.0]
+    assert _tick(rig, 3000) == "published"  # 4900: past the interval, both views are built again
+    assert len(st["writes"]["own"]) == 2 and len(st["writes"]["shared"]) == 3
+
+
+def test_p9b_a_partial_failure_of_an_interval_or_header_publish_still_retries_only_the_failed_view(
+        rig, monkeypatch):
+    """The interval and the header are satisfied for the view that succeeded: they do not stay due and drag
+    it into the retry."""
+    st = _two_views(rig, monkeypatch, fail="shared")
+    st["broken"] = False
+    assert _tick(rig) == "published"  # 1000: both views
+    st["broken"] = True
+    assert _tick(rig, 3600) not in ("published", "deferred", "idle")  # 4600: the interval, shared refused
+    assert _tick(rig, 300) not in ("published", "deferred", "idle")  # 4900: retry
+    rig.header("nap")
+    assert _tick(rig, 300) not in ("published", "deferred", "idle")  # 5200: header AND retry, both builds
+    assert _tick(rig, 300) not in ("published", "deferred", "idle")  # 5500: retry only
+    assert st["writes"]["own"] == [1000.0, 4600.0, 5200.0]
+    assert st["writes"]["shared"] == [1000.0, 4600.0, 4900.0, 5200.0, 5500.0]
+
+
+def test_p9b_when_both_views_fail_the_retry_builds_both(rig, monkeypatch):
+    st = _two_views(rig, monkeypatch, fail="shared")
+    real_spy = nr._write_file
+
+    def both_fail(path, data, *rest):
+        real_spy(path, data, *rest)  # records the write; the shared one raises
+        raise OSError("disk hiccup")
+
+    monkeypatch.setattr(nr, "_write_file", both_fail)
+    assert _tick(rig) not in ("published", "deferred", "idle")
+    assert _tick(rig, 300) not in ("published", "deferred", "idle")
+    assert st["writes"]["own"] == [1000.0, 1300.0] and st["writes"]["shared"] == [1000.0, 1300.0]
 
 
 # --- P10 --------------------------------------------------------------------------------------
