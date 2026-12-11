@@ -72,6 +72,11 @@ def _real_store_at(home: Path, version: int) -> Path:
     db = home / "knowledge.db"
     conn = sqlite3.connect(str(db))
     try:
+        # one node: an EMPTY graph takes no pre-migration backup (nothing worth protecting), and cells 3 and 4
+        # are about the backup
+        conn.execute("INSERT INTO nodes (id, type, claim, created_at, is_current, status) "
+                     "VALUES ('ob_9001', 'observation', 'a node worth protecting', "
+                     "'2026-12-01T00:00:00Z', 1, 'active')")
         conn.execute(f"PRAGMA user_version = {int(version)}")
         conn.commit()
     finally:
@@ -155,3 +160,105 @@ def test_15_a_path_that_is_not_a_sqlite_file_is_exit_5_and_creates_nothing(home,
     # No run/, no sidecar, nothing new, except the maintenance lock directory: today's owner takes it
     # BEFORE the gate whenever a store file exists, and holds it for its whole life (Ariadne 55449 (b)).
     assert _listing(home) == before
+
+
+# --- helpers for the failure cells ---------------------------------------------------------------------
+
+def _core():
+    """The engram_core the owner will import at call time (fresh_module replaced it in sys.modules)."""
+    return sys.modules["engram_core"]
+
+
+def _backups(home: Path):
+    return sorted((home / "db-backup").glob("pre-migration-*.db")) if (home / "db-backup").is_dir() else []
+
+
+def _refuses_with_exit_7(home: Path):
+    """Start the owner expecting the S-2 refusal. Returns (exception, owner)."""
+    assert hasattr(eo, "OwnerSetupFailed") and eo.EXIT_SETUP_FAILED == 7, "exit code 7 / OwnerSetupFailed missing"
+    owner = eo.EngramdOwner(home, request_deadline=0.6)
+    with pytest.raises(eo.OwnerSetupFailed) as ei:
+        owner.start(install_signal_handlers=False)
+    assert eo._refusal_exit_code(ei.value) == 7
+    return ei.value, owner
+
+
+# --- cell 2: a failed rung refuses to start, names the rung, never binds -------------------------------
+
+@requires_linux_owner
+@pytest.mark.parametrize("rung_name,fault_at", [
+    ("_rebuild_cascade_markers_for_resolved_kind", 10),   # a middle-of-the-ladder rung
+    ("_backfill_pre_machine_retract_markers", 11),        # the last rung
+])
+def test_2_flag_on_a_failed_rung_is_exit_7_naming_the_rung_and_the_socket_is_never_bound(home, monkeypatch, rung_name, fault_at):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    db = _real_store_at(home, fault_at - 1)
+    _write_config(home, flag=True)
+
+    def boom(*a, **k):
+        raise sqlite3.DatabaseError(f"injected fault at rung {fault_at}")
+
+    later_ran = []
+    core = _core()
+    monkeypatch.setattr(core, rung_name, boom)
+    if fault_at < latest:
+        real_later = core._backfill_pre_machine_retract_markers
+        monkeypatch.setattr(core, "_backfill_pre_machine_retract_markers",
+                            lambda *a, **k: (later_ran.append(1), real_later(*a, **k))[1])
+    exc, owner = _refuses_with_exit_7(home)
+    msg = str(exc)
+    assert str(fault_at) in msg and f"injected fault at rung {fault_at}" in msg, msg
+    assert not os.path.exists(owner.socket_path)            # never bound
+    assert _user_version(db) == fault_at - 1                # the failed rung did not bump
+    assert later_ran == []                                  # no later rung ran
+
+
+# --- cell 3: a failed pre-migration backup refuses, names the backup, no rung runs ---------------------
+
+@requires_linux_owner
+def test_3_flag_on_a_failed_backup_is_exit_7_naming_the_backup_and_no_rung_runs(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    db = _real_store_at(home, latest - 1)
+    _write_config(home, flag=True)
+    (home / "db-backup").write_text("a file where the backup directory must be")  # a real fault: the directory cannot be made
+    rung_ran = []
+    core = _core()
+    real = core._backfill_pre_machine_retract_markers
+    monkeypatch.setattr(core, "_backfill_pre_machine_retract_markers",
+                        lambda *a, **k: (rung_ran.append(1), real(*a, **k))[1])
+    exc, owner = _refuses_with_exit_7(home)
+    assert "pre-migration backup failed" in str(exc), str(exc)
+    assert rung_ran == [] and _user_version(db) == latest - 1
+    assert not os.path.exists(owner.socket_path)
+
+
+# --- cell 4: the backup is taken before the first rung, from the owner's own connection ---------------
+
+@requires_linux_owner
+def test_4_flag_on_the_backup_is_complete_before_the_first_rung_and_opens_no_second_connection(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest - 2)
+    _write_config(home, flag=True)
+    core = _core()
+    seen = {}
+
+    def no_second_connection(*a, **k):
+        raise AssertionError("the owner used _write_binary_backup, which opens a second connection to the store")
+    monkeypatch.setattr(core, "_write_binary_backup", no_second_connection)
+
+    real = core._rebuild_cascade_markers_for_resolved_kind  # rung 10: the first rung of this run
+
+    def first_rung(*a, **k):
+        seen["backups_at_first_rung"] = [b.name for b in _backups(home)]
+        return real(*a, **k)
+    monkeypatch.setattr(core, "_rebuild_cascade_markers_for_resolved_kind", first_rung)
+
+    assert _start_and_stop(home) == latest
+    assert len(seen["backups_at_first_rung"]) == 1, seen          # a backup existed BEFORE the first rung ran
+    (backup,) = _backups(home)
+    conn = sqlite3.connect(backup.absolute().as_uri() + "?mode=ro", uri=True)
+    try:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == latest - 2  # the PRE-migration version
+    finally:
+        conn.close()
