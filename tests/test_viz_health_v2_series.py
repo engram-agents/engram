@@ -30,6 +30,7 @@ from viz.data import health_v2 as viz_health_v2_data  # noqa: E402
 
 import test_health_series as ths  # noqa: E402
 from health import series  # noqa: E402
+import viz_snapshot_fixtures as fx  # noqa: E402
 
 
 class _LiveServerBase(unittest.TestCase):
@@ -79,18 +80,12 @@ class TestHealthV2SeriesRoute(_LiveServerBase):
 
         cls._saved_agents = viz_agents.AGENTS
         cls._saved_default = viz_agents.DEFAULT_AGENT
-        viz_agents.AGENTS = {
-            "test_agent": {"name": "test_agent", "label": "Test", "db": str(cls.db_path)},
-            "no_series_agent": {"name": "no_series_agent", "label": "NoSeries", "db": str(cls.db_path) + ".other"},
-        }
+        # test_agent is the seat viz runs as (ENGRAM_HOME = its home); no_series_agent is another
+        # registered seat, read from a snapshot, whose health-snapshots directory viz never opens
+        cls.addClassCleanup(fx.use_own_seat(cls.engram_home, "test_agent"))
+        viz_agents.AGENTS["no_series_agent"] = viz_agents._entry(
+            "no_series_agent", label="NoSeries", snapshot="/x/no_series_agent/latest.db")
         viz_agents.DEFAULT_AGENT = "test_agent"
-
-        # A second agent with a real snapshots dir but NO series.db yet.
-        cls.other_home = cls.tmpdir / "other_agent_dir"
-        cls.other_home.mkdir()
-        (cls.other_home / "knowledge.db").write_bytes(b"")
-        (cls.other_home / "health-snapshots").mkdir()
-        viz_agents.AGENTS["no_series_agent"]["db"] = str(cls.other_home / "knowledge.db")
 
     @classmethod
     def tearDownClass(cls):
@@ -104,10 +99,10 @@ class TestHealthV2SeriesRoute(_LiveServerBase):
         self.assertIn("error", body)
         self.assertEqual(body["agent"], "nope")
 
-    def test_known_agent_no_db_returns_200_reason_no_db(self):
+    def test_another_seat_returns_200_reason_not_from_snapshot(self):
         status, body = self._get("/api/health/v2/series?agent=no_series_agent")
         self.assertEqual(status, 200)
-        self.assertEqual(body["reason"], "no_db")
+        self.assertEqual(body["reason"], "not_from_snapshot")
 
     def test_known_agent_with_series_db_returns_signals(self):
         status, body = self._get("/api/health/v2/series?agent=test_agent")

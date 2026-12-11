@@ -56,7 +56,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import threading
 from datetime import datetime, timezone
 
 from .. import agents as viz_agents
@@ -572,92 +571,11 @@ def get_health_v2_series(agent_name: str, version: "str | None" = None, signal: 
 
 
 # ---------------------------------------------------------------------------
-# /api/health/v2/live (engram-alpha#2518, live-score slice) -- Lei's
-# direction: "always recompute on page refresh and don't even show a
-# 'snapshot now' button at all ... the health dashboard is basically
-# showing the realtime health score all the time, snapshotting and history
-# maintenance is totally a different thing, independent of the scores
-# panels shown on the page". This section builds a health-v2 snapshot
-# FRESH, in-memory, per request, against the requested agent's own
-# knowledge.db -- never a stored file, never persisted -- and hands it to
-# ``_assemble_health_v2_payload`` above.
+# /api/health/v2/live (engram-alpha#2518, live-score slice). It used to build a health-v2
+# snapshot FRESH, in memory, per request, against the requested agent's own knowledge.db.
+# Since engram#5100 slice 4 viz opens no live store, so the route stays and answers the
+# fail-honest "not available" shape (see ``get_health_v2_live_data``).
 # ---------------------------------------------------------------------------
-
-
-class _InFlightLiveBuild:
-    """One in-flight ``get_health_v2_live_data`` build for one agent --
-    the per-agent single-flight unit (contract item 4: N concurrent
-    requests for the SAME agent while a build is running must trigger
-    exactly ONE build and all reuse its result; a request arriving AFTER
-    the previous build finished must always trigger a genuinely NEW one).
-    ``event`` is set once ``result`` is populated; a waiter blocks on
-    ``event.wait()`` rather than polling."""
-
-    __slots__ = ("event", "result")
-
-    def __init__(self) -> None:
-        self.event = threading.Event()
-        self.result: "dict | None" = None
-
-
-# Module-level single-flight state. ``_live_build_state_lock`` guards ONLY
-# the dict itself (a fast in/out check-and-set, never held across an
-# actual build) -- the long-running work (build_snapshot + the assembler)
-# happens OUTSIDE the lock, on the single builder thread, while every other
-# concurrent thread for the SAME agent waits on that builder's own
-# ``_InFlightLiveBuild.event``. Threaded server (viz.server / viz.workbench
-# both run on ``ThreadingHTTPServer`` -- real concurrent requests, not
-# merely interleaved), so this must be genuinely thread-safe, not just
-# async-safe.
-_live_build_state_lock = threading.Lock()
-_live_build_inflight: "dict[str, _InFlightLiveBuild]" = {}
-
-
-def _resolve_effective_embedding_enabled(agent_config: dict) -> "tuple[bool, str]":
-    """(effective_enabled, embedding_gate_source) for the live route's
-    ``embedding_enabled`` override to ``health.engine.build_snapshot``.
-
-    Combines the REQUESTED agent's own config (per-agent, read off disk --
-    exactly the fact the process-global ``core._get_embedding_config()``
-    read used to silently get wrong for any agent other than the viz
-    process's own) with a cheap, no-model-load install check
-    (``core._embedder.is_available()`` -- already guaranteed cheap: it only
-    checks an env var and whether ``sentence_transformers`` is importable,
-    never loads a model; see ``EmbeddingManager.is_available``'s own
-    docstring). This is a PROCESS fact, not a per-agent one -- the viz
-    server cannot introspect a different agent's OWN process env/venv --
-    so it is necessarily shared across every agent this call serves; the
-    per-agent half comes entirely from ``agent_config``.
-
-    JUDGMENT CALL (flagged in the dispatching report): the spec's grounding
-    section names the config key as "embeddings.enabled"; the actual schema
-    (``engram_core._get_embedding_config``) reads ``config["embedding"]``
-    (singular) -- this function reads the REAL key, matching every other
-    reader of this same config file (``engram_core.py``,
-    ``viz/data/health.py``'s own ``current_turn`` read).
-
-    `embedding.enabled` was retired by #345 (embeddings are mandatory),
-    and a RUNNING server/MCP process can never carry `enabled: false`
-    (the startup gate refuses to start first). This function's
-    `config_enabled` read is nonetheless kept deliberately: it feeds
-    `health.engine.build_snapshot`'s `embedding_enabled` override, a
-    health-SCORING path rather than an embed/search gate, and a stale
-    on-disk config (or the config of a different, non-running agent on a
-    shared host) can still carry the retired key -- this function reports
-    that ground truth rather than pretending the key no longer exists.
-    """
-    import engram_core as core  # lazy -- see module docstring
-
-    config_enabled = bool(
-        (agent_config.get("embedding") or {}).get("enabled", True)
-    )
-    installed_available = bool(core._embedder.is_available())
-    effective = config_enabled and installed_available
-    source = (
-        f"agent_config.embedding.enabled={config_enabled} "
-        f"and core._embedder.is_available()={installed_available}"
-    )
-    return effective, source
 
 
 def get_health_v2_live_data(agent_name: str) -> dict:

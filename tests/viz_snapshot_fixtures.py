@@ -262,3 +262,23 @@ def wire_home_own(home, *, name: str = "test_agent", label: str = "Test", now=No
             os.environ["ENGRAM_HOME"] = saved_env
 
     return undo
+
+
+def use_own_seat(home, name: str = "test", label: str = "Test"):
+    """Register `name` as the seat viz runs as and point ENGRAM_HOME at `home`, for the tests of
+    the per-seat files viz still serves for its own seat only (config.json, the health-snapshots
+    directory) and that need no snapshot. Returns `undo`; use `addCleanup(use_own_seat(...))`."""
+    from viz import agents as _va
+    saved_env = os.environ.get("ENGRAM_HOME")
+    saved_agents = _va.AGENTS
+    os.environ["ENGRAM_HOME"] = str(home)
+    _va.AGENTS = {name: _va._entry(name, label=label, own=True)}
+
+    def undo():
+        _va.AGENTS = saved_agents
+        if saved_env is None:
+            os.environ.pop("ENGRAM_HOME", None)
+        else:
+            os.environ["ENGRAM_HOME"] = saved_env
+
+    return undo
