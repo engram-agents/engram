@@ -62,17 +62,42 @@ from datetime import datetime, timedelta, timezone
 
 from .sqlite_ro import connect_ro
 
-try:  # flat runtime modules: installed plugin / src/engram on sys.path
-    import engram_snapshot_narrow as _nr
-    import engram_snapshot_views as _views
-except ImportError:  # source checkout with only `src` on PYTHONPATH
-    from engram import engram_snapshot_narrow as _nr
-    from engram import engram_snapshot_views as _views
+
+
+class _Publisher:
+    """The publisher's own modules (`engram_snapshot_narrow`, `engram_snapshot_views`), imported
+    on first use. They are flat runtime modules: importable where `src/engram` (or the plugin
+    root) is on sys.path, not when only `src` is (`python -m engram.viz.server` from a checkout),
+    where they cannot resolve their own sibling imports. Importing them at module load would make
+    `viz.agents` unimportable there; this way the process starts and every open names the
+    problem (`publisher_unavailable`) instead."""
+
+    def __init__(self, flat: str):
+        self._flat = flat
+        self._mod = None
+
+    def _load(self):
+        if self._mod is None:
+            import importlib
+            try:
+                self._mod = importlib.import_module(self._flat)
+            except ImportError:
+                try:
+                    self._mod = importlib.import_module("engram." + self._flat)
+                except ImportError as exc:
+                    raise Refused("publisher_unavailable",
+                                  f"{self._flat} cannot be imported here ({exc})")
+        return self._mod
+
+    def __getattr__(self, name):
+        return getattr(self._load(), name)
+
+
+_nr = _Publisher("engram_snapshot_narrow")
+_views = _Publisher("engram_snapshot_views")
 
 NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 SHARED_FILE = "latest.db"
-OWN_FILE = _views.OWN_FILE
-OWN_DIR = _views.OWN_DIRNAME
 FUTURE_SKEW_SECONDS = 300  # a built_at this far ahead of the wall clock is shown as the future
 _TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -414,7 +439,7 @@ def _own_dir_checks(home, uid):
     if hst.st_mode & 0o022:
         raise Refused("home_writable", f"{home} has mode {oct(stat.S_IMODE(hst.st_mode))}: a "
                       "group or other account can write it")
-    snaps = os.path.join(home, OWN_DIR)
+    snaps = os.path.join(home, _views.OWN_DIRNAME)
     try:
         sst = os.lstat(snaps)
     except FileNotFoundError:
@@ -441,7 +466,7 @@ def open_own(home, *, uid=None, now=None) -> Snapshot:
     now = now or _utcnow()
     home = os.fspath(home)
     snaps, sst = _own_dir_checks(home, uid)
-    return _open_checked(os.path.join(snaps, OWN_FILE), snaps, sst.st_uid, _OWN_REASONS, "own",
+    return _open_checked(os.path.join(snaps, _views.OWN_FILE), snaps, sst.st_uid, _OWN_REASONS, "own",
                          now=now, want_uid=uid, want_mode=0o600)
 
 

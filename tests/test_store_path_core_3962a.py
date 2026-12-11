@@ -176,57 +176,10 @@ def test_connect_ro_opens_a_real_store_and_a_link_to_one(kind, plant):
 
 
 # ------------------------------------------------- two viz callers, end to end
-
-_HEALTH = r"""
-from viz.data.health import get_health_data
-result = get_health_data(P)
-"""
-
-_MOMENTS = r"""
-from viz.data import moments
-try:
-    result = {"returned": moments.has_moments(P)}
-except sqlite3.OperationalError as e:
-    result = {"raised": "OperationalError", "msg": str(e)}
-"""
-
-
-def test_viz_health_missing_behaves_as_before(plant):
-    p = plant("enoent")
-    result = _child(_HEALTH, p)
-    # The absent-graph response remains byte-for-byte the legacy error, while
-    # the additive diagnostic reports the dashboard interpreter's own backup
-    # capability even when no graph could be opened.
-    assert result["error"] == f"Database not found: {p}"
-    assert set(result) == {"error", "backup_capability"}
-    capability = result["backup_capability"]
-    assert isinstance(capability, dict)
-    assert isinstance(capability.get("available"), bool)
-    if capability["available"]:
-        assert capability.get("error") is None
-    else:
-        assert isinstance(capability.get("error"), str) and capability["error"]
-    assert not Path(p).exists(), "health diagnostics must not create an absent graph"
-
-
-def test_viz_moments_missing_behaves_as_before(plant):
-    assert _child(_MOMENTS, plant("enoent")) == {"returned": False}
-
-
-@pytest.mark.parametrize("kind,word", [("fifo", "FIFO"), ("dir", "directory")])
-def test_viz_health_returns_promptly_with_the_classifier_message(kind, word, plant):
-    p = plant(kind)
-    r = _child(_HEALTH, p)
-    assert r["error"].startswith(_expect(kind, p)[1]), r
-    assert word in r["error"]
-
-
-@pytest.mark.parametrize("kind", ["fifo", "dir"])
-def test_viz_moments_raises_promptly_with_the_classifier_message(kind, plant):
-    p = plant(kind)
-    r = _child(_MOMENTS, p)
-    assert r.get("raised") == "OperationalError", r
-    assert r["msg"].startswith(_expect(kind, p)[1]), r
+# (removed with engram#5100 slice 4: viz's health and moments readers no longer open a store path, so
+# the classifier's message cannot reach them. The snapshot reader refuses a missing, FIFO or
+# directory `latest.db` with a named reason before it opens anything; see
+# tests/test_viz_snapshot_reader_5100s4.py, the R3 file-check cells.)
 
 
 # ---------------------------------------------------------------- series.export
