@@ -7631,7 +7631,11 @@ def _no_setup_beside_failing_owner(why: str) -> None:
     """The owner is up but gave no usable answer: this process does NO setup. `PRAGMA user_version` is read through a
     NEW read-only connection (`mode=ro`, deliberately NOT `immutable`: an immutable open of a file the owner is writing
     can read torn state). At or above LATEST_SCHEMA_VERSION returns (the caller proceeds, and does not mark the path
-    done, so the next call decides again); below it raises, naming the owner's failure."""
+    done, so the next call decides again); below it raises, naming the owner's failure.
+
+    Known bound (reviewer-fairy finding 2, 12-12): after an ask TIMEOUT the owner may still be inside its always-run,
+    non-versioned self-heals with every rung already bumped. `found >= LATEST` then proceeds, as it should (the schema is
+    current and those blocks are idempotent); nothing is marked done, so the next call asks again."""
     try:
         uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
         probe = sqlite3.connect(uri, uri=True)
@@ -7685,9 +7689,10 @@ def _decide_setup_beside_owner(setup_wait: str) -> "tuple[str, dict | None]":
         _no_setup_beside_failing_owner("a malformed answer")
         return "current", None
     if answer["state"] == "failed":
+        _at = ("the setup raised after the version bump" if answer["user_version"] >= LATEST_SCHEMA_VERSION
+               else f"the store is at schema version {answer['user_version']}, this server needs {LATEST_SCHEMA_VERSION}")
         raise _refuse_beside_owner(
-            f"the engramd owner could not set up the store (ensure_setup failed, schema version "
-            f"{answer['user_version']}, this server needs {LATEST_SCHEMA_VERSION}): {answer.get('error') or 'no error text'}. "
+            f"the engramd owner could not set up the store (ensure_setup failed; {_at}): {answer.get('error') or 'no error text'}. "
             f"This server does not migrate the store beside a live owner. Fix the cause, then restart the owner."
         )
     if answer["owner_latest_schema_version"] < LATEST_SCHEMA_VERSION or answer["user_version"] < LATEST_SCHEMA_VERSION:
