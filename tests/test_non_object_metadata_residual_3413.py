@@ -157,27 +157,30 @@ def test_detect_speaker_later_person_still_matches_after_a_bad_row(kind, tmp_pat
 
 
 def _calib(tmp_path, blobs):
+    """The calibration reader on the own view of a real store holding these (type, conf, blob)
+    nodes. The store refuses invalid JSON in `metadata`, so the control that a non-object blob must
+    bucket like is an object blob with no keys, `{}` (engram#5100 slice 4)."""
     from viz.data import calibration
-    db = str(tmp_path / "k.db")
-    if os.path.exists(db):
-        os.remove(db)
-    conn = sqlite3.connect(db)
-    conn.execute(
-        "CREATE TABLE nodes (id TEXT PRIMARY KEY, type TEXT NOT NULL, created_at TEXT NOT NULL,"
-        " confidence REAL, is_current INTEGER DEFAULT 1, status TEXT, quote_type TEXT, metadata TEXT)")
-    for i, (typ, conf, blob) in enumerate(blobs):
-        conn.execute("INSERT INTO nodes VALUES (?,?,?,?,1,NULL,NULL,?)",
-                     (f"n_{i}", typ, "2020-01-01T00:00:00Z", conf, blob))
-    conn.commit()
-    conn.close()
-    return calibration.get_calibration_data(db)
+    sys.path.append(os.path.join(ROOT, "tests"))
+    import viz_snapshot_fixtures as fx
+    sub = tmp_path / f"c{len(list(tmp_path.iterdir()))}"
+    sub.mkdir()
+    rows = [{"id": f"n_{i}", "type": typ, "created_at": "2020-01-01T00:00:00Z",
+             "confidence": conf, "status": "active", "metadata": blob}
+            for i, (typ, conf, blob) in enumerate(blobs)]
+    snap = fx.open_own_snapshot(sub, rows)
+    try:
+        return calibration.get_calibration_data(snap)
+    finally:
+        snap.close()
+        snap.store.close()
 
 
 @pytest.mark.parametrize("blob", ["[1,2]", "5", "null", '"str"'])
 def test_calibration_non_object_blob_buckets_like_invalid_json(blob, tmp_path):
     bad = _calib(tmp_path, [("derivation", 0.5, blob), ("observation_factual", 0.9, blob)])
     assert "error" not in bad, bad
-    inv = _calib(tmp_path, [("derivation", 0.5, "not json"), ("observation_factual", 0.9, "not json")])
+    inv = _calib(tmp_path, [("derivation", 0.5, "{}"), ("observation_factual", 0.9, "{}")])
     assert bad["corpus"]["by_reasoning_type"] == inv["corpus"]["by_reasoning_type"] == \
         {"legacy_untyped": {"n": 1, "mean": 0.5}}
     assert bad["corpus"]["by_source_class"] == inv["corpus"]["by_source_class"] == \

@@ -2,7 +2,7 @@
 
 Ruling: Borges's rulings on #3863 (comment 6384125841, 2026-10-24); the rulings themselves are cited in
 engram_home_resolver's docstring. Viz is a PROCESS ENTRY POINT, so:
-  site 1  viz/agents.py `_ENGRAM_HOME` / `DEFAULT_DB` (import-time constant): `engram_home()`; a RELATIVE value
+  site 1  viz/agents.py `_ENGRAM_HOME` (import-time constant) and `own_home()` (the own seat's home; `DEFAULT_DB` is gone since engram#5100 slice 4): `engram_home()`; a RELATIVE value
           raises ValueError at import of viz.agents (and so of the viz server entry), no wrapper.
   site 2  viz/agents.py `_own_agent_name()` (documented never-raise): `engram_home_or_none()`, None -> ''.
   site 3  viz/version_info.py `read_deployed_version()` (documented never-raise): `engram_home_or_none()`,
@@ -110,7 +110,7 @@ def _plant_home(root, name="alice"):
 
 # ------------------------------------------------------------------------------------------------ site 1
 
-DB_CODE = "import PKG.agents as a; print(a.DEFAULT_DB)"
+DB_CODE = "import PKG.agents as a; print(a.own_home())"
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
@@ -141,7 +141,7 @@ def test_site1_unset(layout, flat_root, world):
     home, cwd = world
     r = _run(DB_CODE, layout, flat_root, home, cwd)
     assert r.returncode == 0, r.stderr
-    assert r.stdout.strip() == str(home / ".engram" / "knowledge.db")
+    assert r.stdout.strip() == str(home / ".engram")
 
 
 @pytest.mark.parametrize("layout", LAYOUTS)
@@ -149,21 +149,21 @@ def test_site1_abs(layout, flat_root, world, tmp_path):
     home, cwd = world
     r = _run(DB_CODE, layout, flat_root, home, cwd, ENGRAM_HOME=str(tmp_path / "h"))
     assert r.returncode == 0, r.stderr
-    assert r.stdout.strip() == str(tmp_path / "h" / "knowledge.db")
+    assert r.stdout.strip() == str(tmp_path / "h")
 
 
 def test_site1_empty_is_default_home(world):
     home, cwd = world
     r = _run(DB_CODE, "srceng", None, home, cwd, ENGRAM_HOME="")
     assert r.returncode == 0, r.stderr
-    assert r.stdout.strip() == str(home / ".engram" / "knowledge.db")
+    assert r.stdout.strip() == str(home / ".engram")
 
 
 def test_site1_tilde_expands(world):
     home, cwd = world
     r = _run(DB_CODE, "srceng", None, home, cwd, ENGRAM_HOME="~/x")
     assert r.returncode == 0, r.stderr
-    assert r.stdout.strip() == str(home / "x" / "knowledge.db")
+    assert r.stdout.strip() == str(home / "x")
 
 
 # ------------------------------------------------------------------------------------------------ site 2

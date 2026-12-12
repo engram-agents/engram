@@ -8,13 +8,14 @@ No HTTP, no HTML — unit-testable in isolation.
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 
-from .sqlite_ro import connect_ro
+from . import snapshot_reader as _sr
+
+NOT_SHARED = "not in a shared view"  # what a record-text field reads in the full view
 
 
-def search_nodes(db_path: str, query: str, limit: int = 20) -> dict:
+def search_nodes(snapshot, query: str, limit: int = 20) -> dict:
     """FTS5-based node search for the /api/search endpoint.
 
     Falls back to a LIKE scan when nodes_fts is unavailable (e.g. schema
@@ -23,12 +24,13 @@ def search_nodes(db_path: str, query: str, limit: int = 20) -> dict:
 
     Result shape per node: {id, type, claim, confidence, status}.
     """
-    if not os.path.exists(db_path):
-        return {"results": [], "error": f"Database not found: {db_path}"}
+    msg = _sr.not_available("search", snapshot.view)
+    if msg:
+        return {"results": [], "unavailable": msg}
     if not query or not query.strip():
         return {"results": [], "error": "query is required"}
     try:
-        conn = connect_ro(db_path)
+        conn = snapshot.conn
         conn.row_factory = sqlite3.Row
 
         # Check whether nodes_fts exists
@@ -77,20 +79,20 @@ def search_nodes(db_path: str, query: str, limit: int = 20) -> dict:
             ).fetchall()
             results = [dict(r) for r in rows]
 
-        conn.close()
         return {"results": results, "query": query}
 
-    except sqlite3.OperationalError as e:
-        return {"results": [], "error": str(e)}
+    except sqlite3.Error as e:
+        return {"results": [], **_sr.unreadable_state(snapshot, "search", e)}
     except Exception as e:
         return {"results": [], "error": str(e)}
 
 
-def get_graph(db_path: str) -> dict:
-    if not os.path.exists(db_path):
-        return {"nodes": [], "edges": [], "error": f"Database not found: {db_path}"}
+def get_graph(snapshot) -> dict:
+    msg = _sr.not_available("graph", snapshot.view)
+    if msg:
+        return {"nodes": [], "edges": [], "unavailable": msg}
     try:
-        conn = connect_ro(db_path)
+        conn = snapshot.conn
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
 
@@ -113,7 +115,13 @@ def get_graph(db_path: str) -> dict:
                       "intensity_hint", "nudge_source",
                       # recall summary + keywords (added for detail panel top display)
                       "recall_summary", "recall_keywords"]
-        select_cols = base_cols + [c for c in extra_cols if c in col_names]
+        shared = snapshot.view == "full"
+        # The full view carries `claim` and structure only: every other record-text column the
+        # own view has is answered "not in a shared view", never left empty (it is added back
+        # below, after the row is built).
+        carried = [c for c in base_cols if c in col_names]
+        absent = [c for c in base_cols + extra_cols if c not in col_names] if shared else []
+        select_cols = carried + [c for c in extra_cols if c in col_names]
         cur.execute(f"SELECT {','.join(select_cols)} FROM nodes ORDER BY id")
         nodes = []
         for row in cur.fetchall():
@@ -126,6 +134,8 @@ def get_graph(db_path: str) -> dict:
                     n["recall_keywords"] = json.loads(n["recall_keywords"])
                 except (json.JSONDecodeError, TypeError):
                     n["recall_keywords"] = []
+            for col in absent:
+                n.setdefault(col, NOT_SHARED)
             nodes.append(n)
 
         # Cascade markers (#2013/#2009 slice 1): tainted_by / stale_by used
@@ -175,7 +185,7 @@ def get_graph(db_path: str) -> dict:
         cur.execute("""
             SELECT source_id, target_id, relation, created_at
             FROM edges
-            ORDER BY id
+            ORDER BY rowid
         """)
         edges = [
             {"source_id": r["source_id"], "target_id": r["target_id"],
@@ -183,14 +193,10 @@ def get_graph(db_path: str) -> dict:
             for r in cur.fetchall()
         ]
 
-        conn.close()
         return {"nodes": nodes, "edges": edges}
 
-    except sqlite3.OperationalError as e:
-        # Table may not exist yet
-        if "no such table" in str(e):
-            return {"nodes": [], "edges": [], "error": "Schema not initialised yet — start the MCP server first."}
-        return {"nodes": [], "edges": [], "error": str(e)}
+    except sqlite3.Error as e:
+        return {"nodes": [], "edges": [], **_sr.unreadable_state(snapshot, "graph", e)}
     except Exception as e:
         return {"nodes": [], "edges": [], "error": str(e)}
 
@@ -247,28 +253,31 @@ def _index_node(full_node: dict) -> dict:
     return idx
 
 
-def get_graph_index(db_path: str) -> dict:
+def get_graph_index(snapshot) -> dict:
     """/api/graph's payload (engram-alpha#2866 fix 4) -- same top-level
     shape as get_graph (nodes/edges, plus an `error` key on failure), but
     each node reduced to the index whitelist via _index_node(). Edges are
     passed through unchanged."""
-    full = get_graph(db_path)
+    full = get_graph(snapshot)
     result = {
         "nodes": [_index_node(n) for n in full.get("nodes", [])],
         "edges": full.get("edges", []),
     }
-    if "error" in full:
-        result["error"] = full["error"]
+    for key in ("error", "unavailable", "detail"):
+        if key in full:
+            result[key] = full[key]
     return result
 
 
-def get_node(db_path: str, node_id: str) -> dict | None:
-    """The FULL node exactly as get_graph(db_path) would return it for
+def get_node(snapshot, node_id: str) -> dict | None:
+    """The FULL node exactly as get_graph(snapshot) would return it for
     `node_id` -- used by GET /api/node so the detail panel can fetch one
     node's complete data on demand instead of shipping every field of
     every node up front. None if the id is absent (or the graph itself
     failed to load, e.g. missing db / uninitialised schema)."""
-    full = get_graph(db_path)
+    full = get_graph(snapshot)
+    if full.get("unavailable"):
+        return {k: full[k] for k in ("error", "unavailable", "detail") if k in full}
     if full.get("error"):
         return None
     for n in full.get("nodes", []):

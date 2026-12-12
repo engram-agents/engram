@@ -64,8 +64,6 @@ ALLOWED = (
      "Lei's 11-17 ruling (relayed by Kepler): the sentence 'a purely local, single-agent setup' in the profile's header field", True),
     ("src/engram/templates/template.CLAUDE.local.md", '> Profile: local. A purely local, single-agent setup: one agent working with one user on one machine, no agent team, no long-running autonomous loop. Not fully tested. Made for the local benchmark effort (https://github.com/engram-agents/engram-benchmarks); see README-AGENT.md.',
      "Lei's 11-17 ruling (relayed by Kepler): the same sentence, the rendered file's first line", True),
-    # -- a real historical artifact --------------------------------------------------------------------
-    ("src/engram/viz/agents.py", "viz-server-multi-agent-2026-05-04.md", "the real filename of a dated design note (active-work/); renaming it in prose would cite a file that does not exist"),
     # -- a fixture of the past -------------------------------------------------------------------------
     ("tools/test_migrate_to_plugin.sh", '{"multi_agent": false}', "fixture of a pre-retirement scatter-era config: the legacy key written on purpose"),
     # -- a test-map row that names a test by its exact filename (#5076) ---------------------------------

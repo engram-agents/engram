@@ -90,21 +90,20 @@ class SelectControlSchemaBase(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix="engram_select_test_")
         self.engram_home = Path(self.tmpdir) / "agent_dir"
         self.engram_home.mkdir()
-        self.db_path = self.engram_home / "knowledge.db"
-        self.db_path.write_bytes(b"")
         self.config_path = self.engram_home / "config.json"
         self.config_path.write_text(json.dumps(_make_config(), indent=2))
 
-        viz_agents.AGENTS = {
-            "test": {
-                "name": "test",
-                "label": "Test",
-                "db": str(self.db_path),
-            }
-        }
+        # The config page serves the seat viz runs as: ENGRAM_HOME is its home (engram#5100 slice 4).
+        self._saved_env_home = os.environ.get("ENGRAM_HOME")
+        os.environ["ENGRAM_HOME"] = str(self.engram_home)
+        viz_agents.AGENTS = {"test": viz_agents._entry("test", label="Test", own=True)}
 
     def tearDown(self):
         viz_agents.AGENTS = self._saved_agents
+        if self._saved_env_home is None:
+            os.environ.pop("ENGRAM_HOME", None)
+        else:
+            os.environ["ENGRAM_HOME"] = self._saved_env_home
         viz_config_data._CONFIG_WRITE_BACKUPS.clear()
         viz_config_data._CONFIG_WRITE_BACKUPS.update(self._saved_backups)
         shutil.rmtree(self.tmpdir, ignore_errors=True)

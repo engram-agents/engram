@@ -173,13 +173,16 @@ def env():
     for name in ("test", "other"):
         d = e.tmp / name
         d.mkdir()
-        (d / "knowledge.db").write_bytes(b"")
         p = d / "config.json"
         p.write_text(json.dumps(_config_doc(name), indent=2))
         e.cfg[name] = p
         e.orig[name] = p.read_bytes()
-        agents[name] = {"name": name, "label": name, "db": str(d / "knowledge.db")}
+        # "test" is the seat viz runs as (ENGRAM_HOME below); "other" is a registered seat read from a
+        # snapshot, whose config.json viz never opens (engram#5100 slice 4)
+        agents[name] = viz_agents._entry(name, own=(name == "test"))
     saved = (viz_agents.AGENTS, viz_agents.DEFAULT_AGENT)
+    saved_home = os.environ.get("ENGRAM_HOME")
+    os.environ["ENGRAM_HOME"] = str(e.tmp / "test")
     viz_agents.AGENTS, viz_agents.DEFAULT_AGENT = agents, "test"
     servers = []
 
@@ -197,6 +200,10 @@ def env():
         s.shutdown()
         s.server_close()
     viz_agents.AGENTS, viz_agents.DEFAULT_AGENT = saved
+    if saved_home is None:
+        os.environ.pop("ENGRAM_HOME", None)
+    else:
+        os.environ["ENGRAM_HOME"] = saved_home
     import shutil
     shutil.rmtree(e.tmp, ignore_errors=True)
 
@@ -775,12 +782,14 @@ class TestPutUnchanged:
         assert d["ok"] is True and d["validated_value"] == VAL and d["restart_required"] is False
         assert json.loads(cfg_bytes(env))["cadence"]["drowsiness_caution_pct"] == VAL
 
-    def test_agent_param_selects_the_agent_written(self, env):
-        before_test = cfg_bytes(env, "test")
+    def test_agent_param_naming_another_seat_is_refused_and_writes_nothing(self, env):
+        """viz writes only its own seat's config.json: another seat is "not available from a
+        snapshot", and neither file changes."""
+        before = {n: cfg_bytes(env, n) for n in ("test", "other")}
         r = put(env.viz, own_put_headers(env.viz.port), agent="other")
-        assert r.status == 200
-        assert json.loads(cfg_bytes(env, "other"))["cadence"]["drowsiness_caution_pct"] == VAL
-        assert cfg_bytes(env, "test") == before_test
+        assert r.status == 400
+        assert r.json()["ok"] is False and "not available from a snapshot" in r.json()["error"]
+        assert {n: cfg_bytes(env, n) for n in ("test", "other")} == before
 
     def test_the_page_style_put_gets_200(self, env):
         """C7 end to end: drive a PUT the way config.html does (own Origin, the header, JSON content type)."""
@@ -951,10 +960,9 @@ class TestMainWiring:
         home = tmp_path / "home"
         home.mkdir()
         (home / "config.json").write_text(json.dumps({"viz": {"allowed_origins": ["https://viz.example.com"]}}))
-        (home / "knowledge.db").write_bytes(b"")
         port = _free_port()
         penv = dict(os.environ, ENGRAM_HOME=str(home), PYTHONPATH=str(SRC_ENGRAM), PYTHONDONTWRITEBYTECODE="1")
-        proc = subprocess.Popen([sys.executable, "-m", module, "--port", str(port), "--db", str(home / "knowledge.db")],
+        proc = subprocess.Popen([sys.executable, "-m", module, "--port", str(port)],
                                 env=penv, cwd=str(tmp_path), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             deadline = time.time() + 30
@@ -1034,7 +1042,8 @@ class TestUnchangedReads:
         r = env.viz.request("GET", f"/api/config?agent={agent}")
         expected = json.loads(json.dumps(viz_config_data.get_config_data(agent), default=str))
         assert r.status == 200 and r.json() == expected
-        assert r.json()["config_path"] == str(env.cfg[agent])
+        # the own seat's page shows its file; another seat's is not available from a snapshot
+        assert r.json()["config_path"] == (str(env.cfg[agent]) if agent == "test" else "")
 
     def test_html_static_and_unknown(self, srv):
         h = srv.request("GET", srv.paths["html"])

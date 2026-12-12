@@ -31,6 +31,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from viz import agents as viz_agents  # noqa: E402
 from viz import server as viz_server  # noqa: E402
 from viz.data import health_v2 as viz_health_v2_data  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parent))
+import viz_snapshot_fixtures as fx  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -166,16 +168,17 @@ class TestResolveHealthSnapshotsDir(unittest.TestCase):
         viz_agents.AGENTS = self._saved_agents
 
     def test_resolves_to_health_snapshots_dir_for_known_agent(self):
-        viz_agents.AGENTS = {
-            "alice": {"name": "alice", "label": "Alice", "db": "/home/alice/.engram/knowledge.db"}
-        }
+        self.addCleanup(fx.use_own_seat("/home/alice/.engram", "alice"))
         result = viz_health_v2_data._resolve_health_snapshots_dir("alice")
         self.assertEqual(result, "/home/alice/.engram/health-snapshots")
 
+    def test_returns_empty_for_a_seat_that_is_not_the_one_viz_runs_as(self):
+        self.addCleanup(fx.use_own_seat("/home/alice/.engram", "alice"))
+        viz_agents.AGENTS["bob"] = viz_agents._entry("bob", snapshot="/x/bob/latest.db")
+        self.assertEqual(viz_health_v2_data._resolve_health_snapshots_dir("bob"), "")
+
     def test_returns_empty_for_unknown_agent(self):
-        viz_agents.AGENTS = {
-            "alice": {"name": "alice", "label": "Alice", "db": "/home/alice/.engram/knowledge.db"}
-        }
+        self.addCleanup(fx.use_own_seat("/home/alice/.engram", "alice"))
         result = viz_health_v2_data._resolve_health_snapshots_dir("bob")
         self.assertEqual(result, "")
 
@@ -187,9 +190,7 @@ class TestGetHealthV2DataEmptyStates(unittest.TestCase):
         self.engram_home = Path(self.tmpdir) / "agent_dir"
         self.engram_home.mkdir()
         (self.engram_home / "knowledge.db").write_bytes(b"")
-        viz_agents.AGENTS = {
-            "test": {"name": "test", "label": "Test", "db": str(self.engram_home / "knowledge.db")}
-        }
+        self.addCleanup(fx.use_own_seat(self.engram_home, "test"))
 
     def tearDown(self):
         viz_agents.AGENTS = self._saved_agents
@@ -314,9 +315,7 @@ class TestGetHealthV2DataPopulated(unittest.TestCase):
         (self.engram_home / "knowledge.db").write_bytes(b"")
         self.snap_dir = self.engram_home / "health-snapshots"
         self.snap_dir.mkdir()
-        viz_agents.AGENTS = {
-            "test": {"name": "test", "label": "Test", "db": str(self.engram_home / "knowledge.db")}
-        }
+        self.addCleanup(fx.use_own_seat(self.engram_home, "test"))
         self.snapshot = _make_fixture_snapshot(turn=5, checkpoint_mode="nap")
         self.filename = "5-nap-20260904T120000Z.json"
         (self.snap_dir / self.filename).write_text(json.dumps(self.snapshot))
@@ -418,9 +417,7 @@ class TestGetHealthV2DataEmptySignalDefsRegression(unittest.TestCase):
         (self.engram_home / "knowledge.db").write_bytes(b"")
         self.snap_dir = self.engram_home / "health-snapshots"
         self.snap_dir.mkdir()
-        viz_agents.AGENTS = {
-            "test": {"name": "test", "label": "Test", "db": str(self.engram_home / "knowledge.db")}
-        }
+        self.addCleanup(fx.use_own_seat(self.engram_home, "test"))
 
     def tearDown(self):
         viz_agents.AGENTS = self._saved_agents
@@ -450,9 +447,7 @@ class TestLatestSnapshotIntegerSort(unittest.TestCase):
         (self.engram_home / "knowledge.db").write_bytes(b"")
         self.snap_dir = self.engram_home / "health-snapshots"
         self.snap_dir.mkdir()
-        viz_agents.AGENTS = {
-            "test": {"name": "test", "label": "Test", "db": str(self.engram_home / "knowledge.db")}
-        }
+        self.addCleanup(fx.use_own_seat(self.engram_home, "test"))
 
     def tearDown(self):
         viz_agents.AGENTS = self._saved_agents
@@ -573,9 +568,7 @@ class TestHealthV2Route(_LiveServerBase):
 
         cls._saved_agents = viz_agents.AGENTS
         cls._saved_default = viz_agents.DEFAULT_AGENT
-        viz_agents.AGENTS = {
-            "test_agent": {"name": "test_agent", "label": "Test", "db": str(cls.db_path)}
-        }
+        cls.addClassCleanup(fx.use_own_seat(cls.engram_home, "test_agent"))
         viz_agents.DEFAULT_AGENT = "test_agent"
 
     @classmethod

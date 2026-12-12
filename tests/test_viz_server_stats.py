@@ -1,68 +1,34 @@
 """Regression tests for viz.data.stats stats-tab plumbing (engram-alpha#2555
 PR A retarget -- was viz_server, now split across viz.agents/viz.data.stats/
-viz.data.config).
+viz.data.config; rewritten for engram#5100 slice 4).
 
-Round-1 PR #185 review caught a real bug: `_resolve_logs_index` used the
-wrong AGENTS dict key (`db_path` instead of `db`), so the stats dashboard
-always returned the empty-state and was non-functional. These tests would
-have caught it.
-
-Per viz/agents.py's module-level comment, AGENTS structure is:
-  {name: {"name": str, "label": str, "db": str (resolved abs path)}}
+The stats page no longer opens a seat's `logs/index.db`: the owner computes the panels at publish
+(slice 5b) and writes them into the snapshot, and this reader says "not available from this
+snapshot" until the file carries them. The log-index reader's cells (empty states, populated
+panels, auto-run, concurrent reader) are gone with the reader; the indexer's own checkpoint
+helper keeps its cells at the end of this file. Tier sizes still come from config.json, for the
+own seat only.
 """
 
 from __future__ import annotations
 
 import contextlib
 import io
-import json
 import os
 import shutil
-import sqlite3
 import sys
 import tempfile
 import unittest
-import uuid as uuid_mod
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.append(str(Path(__file__).resolve().parent.parent / "src" / "engram"))
+sys.path.append(str(Path(__file__).resolve().parent))
 
-from engram_log_indexer import Indexer, _checkpoint_wal
+from engram_log_indexer import _checkpoint_wal
 from viz import agents as viz_agents
 from viz.data import config as viz_config_data
 from viz.data import stats as viz_stats_data
-
-
-class TestResolveLogsIndex(unittest.TestCase):
-    """Verify the AGENTS lookup uses the correct key name."""
-
-    def setUp(self):
-        self._saved_agents = viz_agents.AGENTS
-
-    def tearDown(self):
-        viz_agents.AGENTS = self._saved_agents
-
-    def test_resolves_to_logs_index_db_for_known_agent(self):
-        viz_agents.AGENTS = {
-            "alice": {"name": "alice", "label": "Alice", "db": "/home/alice/.engram/knowledge.db"}
-        }
-        result = viz_stats_data._resolve_logs_index("alice")
-        self.assertEqual(result, "/home/alice/.engram/logs/index.db")
-
-    def test_returns_empty_for_unknown_agent(self):
-        viz_agents.AGENTS = {
-            "alice": {"name": "alice", "label": "Alice", "db": "/home/alice/.engram/knowledge.db"}
-        }
-        result = viz_stats_data._resolve_logs_index("bob")
-        self.assertEqual(result, "")
-
-    def test_handles_engram_gemini_path_correctly(self):
-        viz_agents.AGENTS = {
-            "g": {"name": "g", "label": "Gemini", "db": "/home/g/.engram-gemini/knowledge.db"}
-        }
-        result = viz_stats_data._resolve_logs_index("g")
-        self.assertEqual(result, "/home/g/.engram-gemini/logs/index.db")
+import viz_snapshot_fixtures as fx
 
 
 class TestResolveAgentConfig(unittest.TestCase):
@@ -76,13 +42,21 @@ class TestResolveAgentConfig(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix="engram_viz_cfg_test_")
         self.engram_home = Path(self.tmpdir) / "agent_dir"
         self.engram_home.mkdir()
-        (self.engram_home / "knowledge.db").write_bytes(b"")
+        # Tier sizes come from the config.json of the seat viz runs as (ENGRAM_HOME); no other
+        # seat's config.json is opened (engram#5100 slice 4).
+        self._saved_env_home = os.environ.get("ENGRAM_HOME")
+        os.environ["ENGRAM_HOME"] = str(self.engram_home)
         viz_agents.AGENTS = {
-            "test": {"name": "test", "label": "Test", "db": str(self.engram_home / "knowledge.db")}
+            "test": viz_agents._entry("test", label="Test", own=True),
+            "peer": viz_agents._entry("peer", label="Peer", snapshot="/x/peer/latest.db"),
         }
 
     def tearDown(self):
         viz_agents.AGENTS = self._saved_agents
+        if self._saved_env_home is None:
+            os.environ.pop("ENGRAM_HOME", None)
+        else:
+            os.environ["ENGRAM_HOME"] = self._saved_env_home
         import shutil
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
@@ -126,376 +100,82 @@ class TestResolveAgentConfig(unittest.TestCase):
         self.assertEqual(cfg["tier2_max_nodes"], 4000)  # from config
         self.assertEqual(cfg["decay_base"], 1.014)  # default
 
-
-class TestGetStatsDataEmptyStates(unittest.TestCase):
-    """Verify graceful empty-state responses (the UI relies on the shape)."""
-
-    def test_nonexistent_index_db_returns_empty(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            result = viz_stats_data.get_stats_data(os.path.join(tmpdir, "index.db"))
-        self.assertTrue(result.get("empty"))
-        self.assertIn("reason", result)
-
-    def test_empty_string_path_returns_empty(self):
-        result = viz_stats_data.get_stats_data("")
-        self.assertTrue(result.get("empty"))
-
-    def test_index_db_without_events_table_returns_empty(self):
-        # Create a SQLite DB with no events table
-        import sqlite3
-        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
-            path = tf.name
-        try:
-            conn = sqlite3.connect(path)
-            conn.execute("CREATE TABLE unrelated (x INTEGER)")
-            conn.close()
-            result = viz_stats_data.get_stats_data(path)
-            self.assertTrue(result.get("empty"))
-            self.assertIn("events table", result.get("reason", ""))
-        finally:
-            os.unlink(path)
-
-    def test_query_error_returns_empty_not_dropped_connection(self):
-        """Commit 1 regression (engram-alpha#2571): a query-time sqlite3.Error
-        -- the read-only-write failure the /api/stats endpoint actually hit
-        in production, where mode=ro still needs -shm/-wal access on a WAL
-        db it cannot write to -- must produce {"empty": True, "reason": ...},
-        not propagate uncaught and drop the connection with no response.
-
-        Simulated via a mocked connection (not a live cross-user file) --
-        the real failure needs two OS users and a WAL index.db, which isn't
-        reproducible deterministically in this test environment. What must
-        hold regardless of *which* sqlite3.Error fires is: the query block's
-        except clause catches it and returns the same {"empty", "reason"}
-        shape the open handler already uses.
-        """
-        import sqlite3
-        from unittest import mock
-
-        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
-            path = tf.name
-        try:
-            mock_conn = mock.MagicMock()
-            mock_conn.execute.side_effect = sqlite3.OperationalError(
-                "attempt to write a readonly database"
-            )
-            with mock.patch.object(sqlite3, "connect", return_value=mock_conn):
-                result = viz_stats_data.get_stats_data(path)
-        finally:
-            os.unlink(path)
-
-        self.assertTrue(result.get("empty"), f"Expected empty:True, got {result}")
-        self.assertIn("reason", result)
-        self.assertIn("attempt to write a readonly database", result["reason"])
-        # The finally block must still close the connection -- "not a
-        # dropped connection" means cleanup happens even on a query error.
-        mock_conn.close.assert_called_once()
+    def test_another_seat_gets_defaults_and_never_its_config(self):
+        """A seat read from a snapshot has no config.json viz may open: defaults, and the page
+        says they are defaults."""
+        (self.engram_home / "config.json").write_text('{"memory": {"tier2_max_nodes": 4000}}')
+        cfg = viz_config_data._resolve_agent_config("peer")
+        self.assertEqual(cfg["tier2_max_nodes"], 10000)
+        self.assertEqual(cfg["decay_base"], 1.014)
+        self.assertIn("default", cfg["source"])
+        self.assertEqual(viz_config_data._resolve_agent_config("test")["source"], "config")
 
 
-class TestGetStatsDataPopulated(unittest.TestCase):
-    """Verify stats queries return correctly-shaped payloads against real schema."""
+class TestGetStatsDataFromSnapshot(unittest.TestCase):
+    """The stats page reads only the snapshot (the owner computes the panels, slice 5b). A file
+    without the stats tables says so in words, in every view, and the reader opens no index.db."""
 
     def setUp(self):
-        # Build a synthetic index.db with the DESIGN.md §6 schema + a few events
-        self.tmpdir = tempfile.mkdtemp(prefix="engram_viz_stats_test_")
-        self.db_path = os.path.join(self.tmpdir, "index.db")
-        import sqlite3
-        conn = sqlite3.connect(self.db_path)
-        conn.executescript("""
-            CREATE TABLE events (
-                uuid TEXT PRIMARY KEY,
-                sessionId TEXT NOT NULL,
-                turn INTEGER NOT NULL,
-                ts TEXT NOT NULL,
-                event_type TEXT NOT NULL,
-                tool_use_id TEXT,
-                level INTEGER NOT NULL,
-                daemon_latency_ms INTEGER,
-                fallback_to_fts INTEGER,
-                hook_name TEXT,
-                hook_duration_ms INTEGER,
-                hook_exit_code INTEGER,
-                tool_name TEXT,
-                result_status TEXT,
-                data TEXT NOT NULL
-            );
-        """)
-        # Use a recent timestamp within the 7-day stats window so Panel 1 counts fire.
-        # Hardcoded dates rot as the 7-day window slides; use now()-1day instead.
-        recent = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        # Insert 3 L1 events + 1 L2 event (Stats should ignore L2)
-        conn.executemany(
-            "INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            [
-                ("u1", "s1", 5, recent, "engram.surface.fire", None, 1,
-                 100, 0, None, None, None, None, None, "{}"),
-                ("u2", "s1", 5, recent, "engram.hook.fire", None, 1,
-                 None, None, "engram-stop-hook", 50, 0, None, None, "{}"),
-                ("u3", "s1", 5, recent, "engram.tool.engram_call", None, 1,
-                 None, None, None, None, None, "engram_add_observation", "created", "{}"),
-                ("u4-l2", "s1", 5, recent, "engram.surface.fire.l2", None, 2,
-                 None, None, None, None, None, None, None, '{"prompt_text":"secret"}'),
-            ],
-        )
-        conn.commit()
-        conn.close()
+        self.tmpdir = os.path.realpath(tempfile.mkdtemp(prefix="engram_stats_snap_"))
+        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
 
-    def tearDown(self):
-        import shutil
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
+    def _stats(self, snap):
+        with snap:
+            return viz_stats_data.get_stats_data(snap)
 
-    def test_returns_populated_payload_with_all_panels(self):
-        result = viz_stats_data.get_stats_data(self.db_path)
-        self.assertFalse(result.get("empty"), f"Unexpected empty: {result}")
-        # All 5 panels present
-        self.assertIn("surface", result)
-        self.assertIn("hooks", result)
-        self.assertIn("tools", result)
-        self.assertIn("cohort", result)
-        self.assertIn("errors", result)
-        # total_events counts only L1
-        self.assertEqual(result["total_events"], 3)
-
-    def test_l2_events_excluded_from_all_panels(self):
-        """Privacy invariant: L2 events MUST NOT appear in any of the 5 panels.
-
-        Fixture has 3 L1 events + 1 L2 event. Each panel checks that only
-        the L1 events are counted/visible. Round-2 fairy review pointed out
-        that the original version of this test only inspected Panels 1-3,
-        leaving Panels 4 (cohort) and 5 (errors) un-asserted — a future L2
-        event with a matching event_type could slip through without the test
-        catching the level-filter regression.
-        """
-        result = viz_stats_data.get_stats_data(self.db_path)
-        # total_events excludes L2
-        self.assertEqual(result["total_events"], 3)
-        # Panel 1 (surface): only the 1 L1 surface fire
-        self.assertEqual(result["surface"]["fires_7d"], 1)
-        # Panel 2 (hooks): no L2 hook_name leaked
-        for h in result["hooks"]:
-            self.assertFalse(
-                (h["hook_name"] or "").endswith(".l2"),
-                f"L2 hook leaked into Panel 2: {h}",
-            )
-        # Panel 3 (tools): no L2 tool_name leaked
-        for t in result["tools"]:
-            self.assertFalse(
-                (t["tool_name"] or "").endswith(".l2"),
-                f"L2 tool leaked into Panel 3: {t}",
-            )
-        # Panel 4 (cohort): rolled up by turn. Fixture has 3 L1 events all
-        # at turn=5, plus 1 L2 event also at turn=5. With L1-only filter,
-        # cohort should show 1 turn row with events=3 (NOT 4).
-        self.assertEqual(len(result["cohort"]), 1, f"Cohort panel: expected 1 turn row, got {result['cohort']}")
-        cohort_row = result["cohort"][0]
-        self.assertEqual(cohort_row["turn"], 5)
-        self.assertEqual(cohort_row["events"], 3, f"Cohort events should be 3 (L1 only), got {cohort_row['events']}")
-        # Panel 5 (errors): no fixture event is an error → should be empty.
-        # If the level filter regressed, the L2 fixture event would NOT be
-        # an error either (no failed result_status, no nonzero hook_exit_code),
-        # so this test alone doesn't catch level-filter regression on Panel 5.
-        # Stronger Panel 5 coverage requires a fixture with an L2 error event
-        # — added in test_l2_error_event_excluded_from_errors_panel below.
-        self.assertEqual(result["errors"], [], f"Errors panel should be empty, got {result['errors']}")
-
-    def test_l2_error_event_excluded_from_errors_panel(self):
-        """Privacy invariant for Panel 5: an L2 event with error-shaped fields
-        must not appear in the errors panel. Stronger coverage than the
-        general privacy test — requires fixture with an L2 error event."""
-        import sqlite3
-        conn = sqlite3.connect(self.db_path)
-        # Inject an L2 event that LOOKS like an error (would match the errors
-        # panel's predicate if level filter were missing)
-        conn.execute(
-            "INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                "u5-l2-err", "s1", 5, "2026-05-17T10:01:00Z",
-                "engram.tool.engram_call", None, 2,
-                None, None, None, None, None,
-                "engram_add_observation", "broken_result_status", "{}",
-            ),
-        )
-        conn.commit()
-        conn.close()
-        result = viz_stats_data.get_stats_data(self.db_path)
-        # The L2 error event must NOT appear in the errors panel
-        for e in result["errors"]:
-            self.assertNotEqual(
-                e["tool_name"], "engram_add_observation",
-                f"L2 error event leaked into Panel 5: {e}",
-            )
-
-
-class TestGetStatsDataAutoRun(unittest.TestCase):
-    """Verify get_stats_data auto-runs the indexer when index.db is absent (issue #1048)."""
-
-    def setUp(self):
-        self.tmpdir = tempfile.mkdtemp(prefix="engram_stats_autorun_")
-        self.logs_dir = Path(self.tmpdir)
-        (self.logs_dir / "sessions").mkdir()
-        self.index_db_path = str(self.logs_dir / "index.db")
-
-    def tearDown(self):
-        import shutil
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def test_auto_run_creates_index_db_when_absent(self):
-        """Auto-run creates index.db even when no JSONL events are present."""
-        self.assertFalse(os.path.exists(self.index_db_path))
-        result = viz_stats_data.get_stats_data(self.index_db_path)
-        self.assertTrue(os.path.exists(self.index_db_path))
-        # 0 events → empty state, but index.db was built (not the missing-db error)
+    def test_own_view_from_the_real_writer_with_no_index_says_no_index(self):
+        # the fixture publishes through the real writer; its seats have no logs/index.db
+        result = self._stats(fx.open_own_snapshot(Path(self.tmpdir)))
         self.assertTrue(result.get("empty"))
-        self.assertNotIn("No index.db at expected location", result.get("reason", ""))
+        self.assertTrue(result["reason"].startswith("no_index"), result["reason"])
 
-    def test_auto_run_indexes_existing_jsonl_events(self):
-        """With JSONL events present, auto-run populates index and stats return data."""
-        recent = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        event = {
-            "uuid": "test-uuid-autorun-001",
-            "sessionId": "test-session-autorun",
-            "turn": 1,
-            "ts": recent,
-            "event_type": "engram.surface.call",
-            "data": {},
-        }
-        (self.logs_dir / "sessions" / "test-session-autorun.l1.jsonl").write_text(
-            json.dumps(event) + "\n"
-        )
-        self.assertFalse(os.path.exists(self.index_db_path))
-        result = viz_stats_data.get_stats_data(self.index_db_path)
-        self.assertTrue(os.path.exists(self.index_db_path))
-        self.assertFalse(result.get("empty"), f"Expected stats, got empty: {result}")
-        self.assertIn("total_events", result)
-        self.assertEqual(result["total_events"], 1)
+    def test_shared_views_say_the_same(self):
+        from viz.data import snapshot_reader as sr
+        for k, view in enumerate(("narrow", "full")):
+            tmp = Path(self.tmpdir) / f"v{k}"
+            tmp.mkdir()
+            root = fx.make_root(tmp)
+            seat = fx.seed_seat(tmp, root, "zed", view=view)
+            self.addCleanup(seat.conn.close)
+            result = self._stats(sr.open_shared(root, "zed"))
+            self.assertTrue(result.get("empty"), view)
+            self.assertTrue(result["reason"].startswith("no_index"), (view, result["reason"]))
 
-    def test_error_hint_uses_script_dir_not_tilde_engram(self):
-        """Fallback error hint must reference the script dir, not ~/.engram."""
-        saved = viz_stats_data._INDEXER_AVAILABLE
-        try:
-            viz_stats_data._INDEXER_AVAILABLE = False
-            result = viz_stats_data.get_stats_data(self.index_db_path)
-            reason = result.get("reason", "")
-            self.assertIn("engram_log_indexer.py", reason)
-            self.assertNotIn("~/.engram/engram_log_indexer.py", reason)
-        finally:
-            viz_stats_data._INDEXER_AVAILABLE = saved
+    def _own_copy_with(self, *statements):
+        """A copy of a real own-view file with `statements` run on it, opened as a bare reader."""
+        import sqlite3
+        snap = fx.open_own_snapshot(Path(self.tmpdir))
+        snap.close()
+        copy = Path(self.tmpdir) / "copy.db"
+        shutil.copy(snap.path, copy)
+        c = sqlite3.connect(copy)
+        for st in statements:
+            c.execute(st)
+        c.commit()
+        c.close()
 
+        class _Snap:
+            view = "own"
+            conn = sqlite3.connect(copy)
 
-class TestConcurrentReaderSeesCheckpointedData(unittest.TestCase):
-    """Commits 2+3 regression (engram-alpha#2571) -- the load-bearing test.
+        self.addCleanup(_Snap.conn.close)
+        return _Snap
 
-    A test that only asserts "the endpoint no longer errors" passes on BOTH
-    the fixed and the unfixed code, because SQLite auto-checkpoints a WAL
-    database when the LAST connection to it closes -- and in a naive,
-    single-connection test, the indexer's own conn.close() IS the last
-    close, which accidentally folds the WAL into the main db file even
-    without commit 2's explicit PRAGMA. That accident would mask exactly
-    the bug commit 3's immutable=1 read depends on commit 2 to prevent.
+    def test_an_older_file_without_the_stats_tables_is_not_available(self):
+        # narrow 2 and own/full 1 files, which the reader still accepts, have no stats tables
+        result = viz_stats_data.get_stats_data(self._own_copy_with("DROP TABLE stats_state"))
+        self.assertTrue(result.get("empty"))
+        self.assertIn("not available from this snapshot", result["reason"])
 
-    To force the real race, this test holds a SEPARATE reader connection
-    open to index.db for the entire indexer run -- so when the indexer's
-    own connection closes, it is NOT the last connection, and SQLite's
-    implicit checkpoint-on-close does not fire. Without commit 2's explicit
-    PRAGMA wal_checkpoint(TRUNCATE), the new row would sit only in -wal; an
-    immutable=1 reader (commit 3) ignores -wal entirely and would miss it
-    -- the stale read viz/data/health.py's #184 history warns immutable=1
-    causes without a checkpoint guarantee.
-    """
+    def test_a_named_stats_state_is_said_in_words(self):
+        result = viz_stats_data.get_stats_data(
+            self._own_copy_with("UPDATE stats_state SET state = 'error'"))
+        self.assertTrue(result.get("empty"))
+        self.assertTrue(result["reason"].startswith("error"), result["reason"])
 
-    def setUp(self):
-        self.tmpdir = tempfile.mkdtemp(prefix="engram_viz_concurrent_test_")
-        self.logs_dir = Path(self.tmpdir)
-        self.sessions_dir = self.logs_dir / "sessions"
-        self.sessions_dir.mkdir(parents=True, exist_ok=True)
-        self.db_path = str(self.logs_dir / "index.db")
-
-    def tearDown(self):
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-
-    def _write_event(self, session_id: str) -> None:
-        recent = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime(
-            "%Y-%m-%dT%H:%M:%S.000Z"
-        )
-        event = {
-            "ts": recent,
-            "sessionId": session_id,
-            "turn": 1,
-            "uuid": str(uuid_mod.uuid4()),
-            "parentUuid": None,
-            "event_type": "engram.surface.fire",
-            "tool_use_id": None,
-            "level": 1,
-            "data": {},
-        }
-        path = self.sessions_dir / f"{session_id}.l1.jsonl"
-        path.write_text(json.dumps(event) + "\n")
-
-    def test_concurrent_reader_during_indexer_run_sees_new_event(self):
-        # Baseline pass: create schema + an empty index.db (no events yet).
-        Indexer.run_once(logs_dir=self.logs_dir)
-        baseline = viz_stats_data.get_stats_data(self.db_path)
-        self.assertTrue(baseline.get("empty"), f"Expected empty baseline, got {baseline}")
-
-        # Open a SEPARATE connection and actually touch the db, so it
-        # genuinely holds the WAL machinery attached (not just an idle,
-        # never-queried handle) for the duration of the indexer run below.
-        concurrent_reader = sqlite3.connect(self.db_path)
-        concurrent_reader.execute("SELECT COUNT(*) FROM events").fetchone()
-
-        try:
-            # Write a new event, then run the indexer WHILE concurrent_reader
-            # is still open -- this is the deliberate race the spec requires.
-            self._write_event("concurrent-sess")
-            result = Indexer.run_once(logs_dir=self.logs_dir)
-            self.assertEqual(result["rows_inserted"], 1, f"Indexer summary: {result}")
-
-            # The viz endpoint opens its OWN fresh connection per request
-            # (mode=ro&immutable=1 post-commit-3) -- exactly as production
-            # does. If the indexer hadn't checkpointed to zero (commit 2),
-            # and the concurrent reader suppressed the implicit
-            # checkpoint-on-close, this immutable=1 read would be stale.
-            stats = viz_stats_data.get_stats_data(self.db_path)
-        finally:
-            concurrent_reader.close()
-
-        self.assertFalse(stats.get("empty"), f"Stale read: endpoint still reports empty: {stats}")
-        self.assertEqual(
-            stats.get("total_events"), 1, f"Expected the new event to be visible: {stats}"
-        )
-
-    def test_indexer_checkpoints_wal_to_zero_even_with_concurrent_reader(self):
-        """Narrower unit check on the mechanism itself: after run_once
-        completes, the -wal sidecar is drained to zero bytes even though
-        another connection was open throughout -- proving commit 2's
-        explicit PRAGMA (not the implicit close-time checkpoint, which a
-        concurrent reader suppresses) is what drained it."""
-        Indexer.run_once(logs_dir=self.logs_dir)
-
-        concurrent_reader = sqlite3.connect(self.db_path)
-        concurrent_reader.execute("SELECT COUNT(*) FROM events").fetchone()
-        try:
-            self._write_event("checkpoint-sess")
-            Indexer.run_once(logs_dir=self.logs_dir)
-
-            # Measure -wal size WHILE concurrent_reader is still open. This
-            # must happen before concurrent_reader.close() -- closing it
-            # would itself become the new "last connection" and trigger
-            # SQLite's own implicit checkpoint-on-close, which would drain
-            # the WAL regardless of whether commit 2's explicit PRAGMA ran
-            # and mask exactly the gap this test exists to catch.
-            wal_path = Path(self.db_path + "-wal")
-            wal_size = wal_path.stat().st_size if wal_path.exists() else 0
-        finally:
-            concurrent_reader.close()
-
-        self.assertEqual(
-            wal_size,
-            0,
-            f"-wal not drained to zero (size={wal_size} bytes) while a "
-            "concurrent reader was still attached; an immutable=1 reader "
-            "would miss its content",
-        )
+    def test_no_logs_index_is_read(self):
+        """The old log-index reader and its AGENTS lookup are gone."""
+        self.assertFalse(hasattr(viz_stats_data, "_resolve_logs_index"))
 
 
 class TestCheckpointBusyIsReported(unittest.TestCase):
@@ -568,6 +248,304 @@ class TestCheckpointBusyIsReported(unittest.TestCase):
         _, err, returned = self._run(None)
         self.assertIsNone(returned)
         self.assertEqual(err, "")
+
+
+# =====================================================================================================
+# engram#5100 slice 4, round 2: the five panels from the published 5b tables. Written BEFORE the
+# reader (contract-first). The contract, from the contract author: own view -> panel 5 as ROWS
+# (`stats_errors`), shared views -> panel 5 as COUNTS (`stats_error_counts`); a file without the 5b
+# tables (narrow 2, own/full 1) says "not available from this snapshot"; a non-ok `stats_state` is
+# shown in words and NO panel table is read; each panel table is tested by name and an absent one is
+# `None` for that panel only, never a zero; `logs/index.db` is never opened.
+# =====================================================================================================
+
+import builtins  # noqa: E402
+import io  # noqa: E402
+import re  # noqa: E402
+import sqlite3  # noqa: E402
+
+import pytest  # noqa: E402
+
+_PANEL_TABLES = ("stats_total", "stats_surface", "stats_hooks", "stats_tools", "stats_cohort",
+                 "stats_errors", "stats_error_counts")
+_ALL_STATS_TABLES = _PANEL_TABLES + ("stats_state", "stats_window")
+
+
+class _Stub:
+    """A bare reader over a modified COPY of a published file (what `get_stats_data` needs)."""
+
+    def __init__(self, conn, view, built_at):
+        self.conn, self.view, self.built_at = conn, view, built_at
+
+
+def _open(sr, tmp_path, view, index="events"):
+    """Publish a seat through the real writers (with a real logs/index.db when `index`) and open
+    the file of `view` ('own', 'narrow' or 'full')."""
+    if view == "own":
+        return fx.open_own_snapshot(tmp_path, index=index)
+    root = fx.make_root(tmp_path)
+    seat = fx.seed_seat(tmp_path, root, "zed", view=view, index=index)
+    seat.conn.close()
+    return sr.open_shared(root, "zed")
+
+
+def _raw(snap, table):
+    c = sqlite3.connect(snap.path)
+    c.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in c.execute(f"SELECT * FROM {table}")]
+    finally:
+        c.close()
+
+
+def _modified(snap, tmp_path, *statements, view=None):
+    """`snap`'s file copied, `statements` run on the copy, opened as a bare stub."""
+    copy = Path(tmp_path) / f"copy-{abs(hash(statements))}.db"
+    shutil.copy(snap.path, copy)
+    c = sqlite3.connect(copy)
+    for st in statements:
+        c.execute(st)
+    c.commit()
+    return _Stub(c, view or snap.view, snap.built_at)
+
+
+def _traced(snap):
+    """The SQL the connection executes from now on, as a list."""
+    seen = []
+    snap.conn.set_trace_callback(seen.append)
+    return seen
+
+
+@pytest.fixture
+def sr():
+    from viz.data import snapshot_reader
+    return snapshot_reader
+
+
+VIEWS = ("own", "narrow", "full")
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_r2_ok_every_panel_equals_what_the_writer_put_in_the_tables(sr, tmp_path, view):
+    with _open(sr, tmp_path, view) as snap:
+        d = viz_stats_data.get_stats_data(snap)
+        total = _raw(snap, "stats_total")[0]["events"]
+        s = _raw(snap, "stats_surface")[0]
+        hooks = _raw(snap, "stats_hooks")
+        tools = _raw(snap, "stats_tools")
+        cohort = _raw(snap, "stats_cohort")
+    assert "empty" not in d and "error" not in d, d
+    assert d["total_events"] == total == 11  # the L2 event is not counted
+    assert d["surface"] == {
+        "fires_7d": s["fires"], "latency_min_ms": s["latency_min_ms"],
+        "latency_avg_ms": round(s["latency_avg_ms"], 1), "latency_max_ms": s["latency_max_ms"],
+        "fallback_count_7d": s["fallback_count"],
+        "fallback_pct": 100.0 * s["fallback_count"] / s["fires"]}
+    assert (d["surface"]["fires_7d"], d["surface"]["latency_min_ms"],
+            d["surface"]["latency_max_ms"], d["surface"]["fallback_count_7d"]) == (3, 10, 60, 1)
+    assert d["surface"]["latency_avg_ms"] == 30.0
+    assert d["surface"]["fallback_pct"] == pytest.approx(100.0 / 3)
+    assert d["hooks"] == [
+        {"hook_name": h["hook_name"], "fires_7d": h["fires"],
+         "avg_duration_ms": round(h["avg_duration_ms"], 1), "error_count_7d": h["error_count"]}
+        for h in sorted(hooks, key=lambda h: (-h["fires"], h["hook_name"]))]
+    assert d["hooks"][0] == {"hook_name": "pre_tool", "fires_7d": 2, "avg_duration_ms": 15.0,
+                             "error_count_7d": 1}
+    assert d["tools"] == [{"tool_name": t["tool_name"], "result_status": t["result_status"],
+                           "n": t["n"]}
+                          for t in sorted(tools, key=lambda t: (t["tool_name"], -t["n"],
+                                                                t["result_status"]))]
+    assert {(t["tool_name"], t["result_status"], t["n"]) for t in d["tools"]} == {
+        ("engram_observe", "error", 1), ("engram_observe", "ok", 1), ("engram_query", "ok", 1)}
+    assert d["cohort"] == [{"turn": c["turn"], "events": c["events"],
+                            "surface_fires": c["surface_fires"], "tool_calls": c["tool_calls"],
+                            "hook_fires": c["hook_fires"]}
+                           for c in sorted(cohort, key=lambda c: -c["turn"])]
+
+
+def test_r2_own_view_panel_5_is_rows_in_the_old_errors_shape(sr, tmp_path):
+    with _open(sr, tmp_path, "own") as snap:
+        d = viz_stats_data.get_stats_data(snap)
+        raw = _raw(snap, "stats_errors")
+    assert "error_counts" not in d
+    assert len(d["errors"]) == len(raw) == 3
+    assert [e["ts"] for e in d["errors"]] == sorted((r["ts"] for r in raw), reverse=True)
+    top = d["errors"][0]
+    assert top == {"ts": top["ts"], "event_type": "engram.tool.engram_call",
+                   "tool_name": "engram_observe", "hook_name": None, "detail": "error"}
+    hook_err = d["errors"][1]
+    assert hook_err["event_type"] == "engram.hook.fire" and hook_err["hook_name"] == "pre_tool"
+    assert hook_err["detail"] == "exit_code=2"
+    # the writer keeps a NULL name as NULL in own rows
+    nul = d["errors"][2]
+    assert nul["hook_name"] is None and nul["tool_name"] is None and nul["detail"] == "exit_code=1"
+
+
+@pytest.mark.parametrize("view", ("narrow", "full"))
+def test_r2_shared_views_panel_5_is_counts_and_never_rows(sr, tmp_path, view):
+    with _open(sr, tmp_path, view) as snap:
+        d = viz_stats_data.get_stats_data(snap)
+        raw = _raw(snap, "stats_error_counts")
+    assert "errors" not in d
+    assert d["error_counts"] == [{"kind": r["kind"], "name": r["name"], "count": r["count"]}
+                                 for r in sorted(raw, key=lambda r: (r["kind"], -r["count"],
+                                                                     r["name"]))]
+    # the NULL-named hook error is `other` in counts
+    assert {"kind": "hook", "name": "other", "count": 1} in d["error_counts"]
+    assert sum(r["count"] for r in d["error_counts"]) == 3
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_r2_the_windows_and_as_of_are_carried(sr, tmp_path, view):
+    with _open(sr, tmp_path, view) as snap:
+        d = viz_stats_data.get_stats_data(snap)
+        raw = _raw(snap, "stats_window")
+        built = snap.built_at
+    assert d["as_of"] == built
+    assert {w["name"] for w in d["windows"]} == {"build", "last_7_days", "last_24_hours",
+                                                 "last_10_turns"}
+    assert d["windows"] == [{"name": w["name"], "window_start": w["window_start"],
+                             "window_end": w["window_end"], "first_turn": w["first_turn"],
+                             "last_turn": w["last_turn"]} for w in raw]
+    ten = next(w for w in d["windows"] if w["name"] == "last_10_turns")
+    assert ten["last_turn"] == 3
+    assert ten["first_turn"] == next(w["first_turn"] for w in raw if w["name"] == "last_10_turns")
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_r2_ok_with_one_panel_table_dropped_is_none_for_that_panel_only(sr, tmp_path, view):
+    with _open(sr, tmp_path, view) as snap:
+        full = viz_stats_data.get_stats_data(snap)
+        part = viz_stats_data.get_stats_data(_modified(snap, tmp_path, "DROP TABLE stats_hooks"))
+    assert part["hooks"] is None
+    for key in ("total_events", "surface", "tools", "cohort", "as_of", "windows"):
+        assert part[key] == full[key] and part[key] is not None, key
+    assert part.get("errors") == full.get("errors")
+    assert part.get("error_counts") == full.get("error_counts")
+
+
+@pytest.mark.parametrize("table,key,view", [
+    ("stats_total", "total_events", "own"), ("stats_surface", "surface", "narrow"),
+    ("stats_tools", "tools", "full"), ("stats_cohort", "cohort", "own"),
+    ("stats_errors", "errors", "own"), ("stats_error_counts", "error_counts", "narrow")])
+def test_r2_an_absent_panel_table_is_none_never_a_zero(sr, tmp_path, table, key, view):
+    with _open(sr, tmp_path, view) as snap:
+        d = viz_stats_data.get_stats_data(_modified(snap, tmp_path, f"DROP TABLE {table}"))
+    assert d[key] is None
+    assert not d.get("empty")
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_r3_a_panel_table_recreated_with_the_wrong_columns_is_none_for_that_panel_only(
+        sr, tmp_path, view):
+    """R-sugg-4: the table is there and its name is right, but its columns are not the published
+    ones, so the panel's SELECT raises. That panel is None ("not available"); the others render."""
+    with _open(sr, tmp_path, view) as snap:
+        full = viz_stats_data.get_stats_data(snap)
+        part = viz_stats_data.get_stats_data(_modified(
+            snap, tmp_path, "DROP TABLE stats_hooks",
+            "CREATE TABLE stats_hooks (not_a_published_column TEXT)",
+            "INSERT INTO stats_hooks VALUES ('x')"))
+    assert part["hooks"] is None
+    for key in ("total_events", "surface", "tools", "cohort", "as_of", "windows"):
+        assert part[key] == full[key] and part[key] is not None, key
+    assert not part.get("empty")
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_r2_empty_panel_tables_with_state_ok_are_empty_lists_not_none(sr, tmp_path, view):
+    extra = "stats_errors" if view == "own" else "stats_error_counts"
+    key = "errors" if view == "own" else "error_counts"
+    with _open(sr, tmp_path, view) as snap:
+        d = viz_stats_data.get_stats_data(_modified(
+            snap, tmp_path, "DELETE FROM stats_hooks", "DELETE FROM stats_tools",
+            "DELETE FROM stats_cohort", f"DELETE FROM {extra}"))
+    assert d["hooks"] == [] and d["tools"] == [] and d["cohort"] == [] and d[key] == []
+
+
+def test_r2_an_empty_one_row_table_is_none_never_a_zero_panel(sr, tmp_path):
+    with _open(sr, tmp_path, "narrow") as snap:
+        d = viz_stats_data.get_stats_data(_modified(
+            snap, tmp_path, "DELETE FROM stats_surface", "DELETE FROM stats_total"))
+    assert d["surface"] is None and d["total_events"] is None
+
+
+@pytest.mark.parametrize("fires,fb,pct", [(3, 1, 100.0 / 3), (4, 1, 25.0), (0, 0, 0.0),
+                                          (2, None, 0.0)])
+def test_r2_fallback_pct_is_fallback_count_over_the_seven_day_fires(sr, tmp_path, fires, fb, pct):
+    fbs = "NULL" if fb is None else fb
+    with _open(sr, tmp_path, "narrow") as snap:
+        d = viz_stats_data.get_stats_data(_modified(
+            snap, tmp_path,
+            f"UPDATE stats_surface SET fires = {fires}, fallback_count = {fbs}"))
+    assert d["surface"]["fallback_pct"] == pytest.approx(pct)
+    assert d["surface"]["fires_7d"] == fires
+    assert d["surface"]["fallback_count_7d"] == (fb or 0)
+
+
+@pytest.mark.parametrize("view", ("own", "narrow"))
+@pytest.mark.parametrize("state,mode", [("no_index", None), ("no_events", "no_events"),
+                                        ("no_events_table", "no_events_table"),
+                                        ("error", "garbage")])
+def test_r2_a_non_ok_state_is_words_and_no_panel_table_is_queried(sr, tmp_path, view, state, mode):
+    with _open(sr, tmp_path, view, index=mode) as snap:
+        assert _raw(snap, "stats_state")[0]["state"] == state
+        seen = _traced(snap)
+        d = viz_stats_data.get_stats_data(snap)
+    assert d["empty"] is True and d["reason"].startswith(state), d
+    assert len(d["reason"]) > len(state) + 10  # words, not the bare name
+    panel = re.compile(r"\bstats_(total|surface|hooks|tools|cohort|errors|error_counts)\b")
+    assert not [q for q in seen if panel.search(q)], seen
+
+
+@pytest.mark.parametrize("view,version_note", [("narrow", "narrow 2"), ("own", "own 1"),
+                                               ("full", "full 1")])
+def test_r2_a_file_without_the_5b_tables_says_not_available_from_this_snapshot(
+        sr, tmp_path, view, version_note):
+    with _open(sr, tmp_path, view) as snap:
+        stub = _modified(snap, tmp_path, *[f"DROP TABLE IF EXISTS {t}" for t in _ALL_STATS_TABLES])
+        seen = _traced(stub)
+        d = viz_stats_data.get_stats_data(stub)
+    assert d == {"empty": True, "reason": "not available from this snapshot"}, version_note
+    assert not [q for q in seen if re.search(r"\bstats_(?!state)", q) and "sqlite_master" not in q]
+
+
+def test_r2_own_view_never_reads_the_shared_counts_table_nor_shared_the_rows_table(sr, tmp_path):
+    with _open(sr, tmp_path, "own") as snap:
+        seen = _traced(snap)
+        viz_stats_data.get_stats_data(snap)
+    assert not [q for q in seen if "stats_error_counts" in q], seen
+    assert [q for q in seen if re.search(r"\bstats_errors\b", q)]
+    (tmp_path / "s").mkdir()
+    with _open(sr, tmp_path / "s", "narrow") as snap:
+        seen = _traced(snap)
+        viz_stats_data.get_stats_data(snap)
+    assert not [q for q in seen if re.search(r"\bstats_errors\b", q)], seen
+    assert [q for q in seen if "stats_error_counts" in q]
+
+
+@pytest.mark.parametrize("view", VIEWS)
+def test_r2_no_path_under_logs_is_ever_opened(sr, tmp_path, view, monkeypatch):
+    with _open(sr, tmp_path, view) as snap:
+        if view == "own":
+            assert (snap.home / "logs" / "index.db").exists()
+        opened = []
+        real_connect, real_open, real_io, real_osopen = (sqlite3.connect, builtins.open, io.open,
+                                                         os.open)
+
+        def spy(real):
+            def f(p, *a, **k):
+                opened.append(str(p))
+                return real(p, *a, **k)
+            return f
+
+        monkeypatch.setattr(sqlite3, "connect", spy(real_connect))
+        monkeypatch.setattr(builtins, "open", spy(real_open))
+        monkeypatch.setattr(io, "open", spy(real_io))
+        monkeypatch.setattr(os, "open", spy(real_osopen))
+        d = viz_stats_data.get_stats_data(snap)
+    assert d["total_events"] == 11
+    assert not [p for p in opened if "logs" in p.replace("\\", "/").split("/") or "index.db" in p], opened
 
 
 if __name__ == "__main__":

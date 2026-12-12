@@ -1,21 +1,20 @@
-"""Tests for viz.agents live agent re-discovery (TTL-cached rescan, issue #1526).
+"""Tests for viz.agents live agent re-discovery (TTL-cached rescan, issue #1526;
+retargeted for engram#5100 slice 4: the modes are own_only / discover / config and the
+rescan lists the snapshot root).
 
 Uses fake clock injection (unittest.mock.patch on time.monotonic) and
 discover_agents mocking so no filesystem I/O happens and timing is deterministic.
+`own_home` is patched to None so the own seat never joins the registry here.
 
 Test inventory:
-a. Within TTL → _refresh_agents_if_stale is a no-op; discover_agents not called.
-b. Past TTL → re-scan fires; a newly-appeared agent shows up in AGENTS.
-c. --db single mode (_AGENT_STARTUP_MODE="single_db") → never re-scans regardless
-   of elapsed time.
-d. A refresh that raises → last-good registry retained; no exception propagated.
-
-Additionally:
-e. discover_fallback mode → retry discovery on TTL expiry; newly-appeared agent
-   picked up.
-f. discover_merge mode → discover + merge fires on TTL expiry.
-g. config_only mode → _load_config called on TTL expiry; no discover_agents.
-h. Empty string mode ("", not yet seeded by main) → no-op.
+a. Within TTL -> _refresh_agents_if_stale is a no-op; discover_agents not called.
+b. Past TTL -> re-scan fires; a newly-appeared seat shows up in AGENTS.
+c. own_only mode (no snapshot root) -> never re-scans regardless of elapsed time.
+d. A refresh that raises -> last-good registry retained; no exception propagated.
+e. discover mode with no config -> rescans on TTL expiry; an empty scan keeps last-good.
+f. discover mode with config -> discover + merge fires on TTL expiry.
+g. config mode -> _load_config called on TTL expiry; only config-named seats of the root.
+h. Empty string mode (not yet seeded by main) -> no-op.
 """
 from __future__ import annotations
 
@@ -35,8 +34,8 @@ from viz.agents import _refresh_agents_if_stale
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _agent_entry(name: str, db: str = "/fake/knowledge.db") -> dict:
-    return {"name": name, "label": name, "db": db}
+def _agent_entry(name: str, snapshot: str = "/fake/latest.db") -> dict:
+    return {"name": name, "label": name, "snapshot": snapshot, "unavailable": None, "own": False}
 
 
 def _agents(*names) -> dict:
@@ -52,6 +51,9 @@ class _RefreshBase(unittest.TestCase):
         self._saved_mode = viz_agents._AGENT_STARTUP_MODE
         self._saved_config = viz_agents._AGENT_STARTUP_CONFIG
         self._saved_ts = viz_agents._AGENT_CACHE_TS
+        self._saved_root = viz_agents.SNAPSHOT_ROOT
+        self._no_home = patch.object(viz_agents, "own_home", return_value=None)
+        self._no_home.start()
 
     def tearDown(self):
         viz_agents.AGENTS = self._saved_agents
@@ -59,6 +61,8 @@ class _RefreshBase(unittest.TestCase):
         viz_agents._AGENT_STARTUP_MODE = self._saved_mode
         viz_agents._AGENT_STARTUP_CONFIG = self._saved_config
         viz_agents._AGENT_CACHE_TS = self._saved_ts
+        viz_agents.SNAPSHOT_ROOT = self._saved_root
+        self._no_home.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -69,7 +73,7 @@ class TestCacheHitWithinTTL(_RefreshBase):
     """discover_agents is never called when the cache is still fresh."""
 
     def test_no_rescan_within_ttl(self):
-        viz_agents._AGENT_STARTUP_MODE = "discover_only"
+        viz_agents._AGENT_STARTUP_MODE = "discover"
         # Fake clock: now=1000.0; last scan was at 990.0 → 10s ago → within 45s TTL.
         viz_agents._AGENT_CACHE_TS = 990.0
         viz_agents.AGENTS = _agents("existing-agent")
@@ -84,7 +88,7 @@ class TestCacheHitWithinTTL(_RefreshBase):
 
     def test_exactly_at_ttl_boundary_is_cache_hit(self):
         """now - ts == ttl exactly is within TTL (≤, not <)."""
-        viz_agents._AGENT_STARTUP_MODE = "discover_only"
+        viz_agents._AGENT_STARTUP_MODE = "discover"
         viz_agents._AGENT_CACHE_TS = 955.0  # exactly 45s before now=1000
         viz_agents.AGENTS = _agents("boundary-agent")
         viz_agents.DEFAULT_AGENT = "boundary-agent"
@@ -104,7 +108,7 @@ class TestCacheMissPastTTL(_RefreshBase):
     """Past the TTL, discover_agents is called and the new agent is picked up."""
 
     def test_new_agent_appears_after_ttl(self):
-        viz_agents._AGENT_STARTUP_MODE = "discover_only"
+        viz_agents._AGENT_STARTUP_MODE = "discover"
         # now=1000.0; last scan at 900.0 → 100s ago → past 45s TTL.
         viz_agents._AGENT_CACHE_TS = 900.0
         viz_agents.AGENTS = _agents("old-agent")
@@ -120,7 +124,7 @@ class TestCacheMissPastTTL(_RefreshBase):
         self.assertIn("old-agent", viz_agents.AGENTS)
 
     def test_rescan_called_exactly_once_past_ttl(self):
-        viz_agents._AGENT_STARTUP_MODE = "discover_only"
+        viz_agents._AGENT_STARTUP_MODE = "discover"
         viz_agents._AGENT_CACHE_TS = 0.0
         viz_agents.AGENTS = _agents("alpha")
         viz_agents.DEFAULT_AGENT = "alpha"
@@ -134,7 +138,7 @@ class TestCacheMissPastTTL(_RefreshBase):
         mock_d.assert_called_once()
 
     def test_cache_timestamp_updated_after_rescan(self):
-        viz_agents._AGENT_STARTUP_MODE = "discover_only"
+        viz_agents._AGENT_STARTUP_MODE = "discover"
         viz_agents._AGENT_CACHE_TS = 0.0
         viz_agents.AGENTS = _agents("alpha")
         viz_agents.DEFAULT_AGENT = "alpha"
@@ -150,17 +154,17 @@ class TestCacheMissPastTTL(_RefreshBase):
 
 
 # ---------------------------------------------------------------------------
-# c. single_db mode — never re-scans regardless of elapsed time
+# c. own_only mode — never re-scans regardless of elapsed time
 # ---------------------------------------------------------------------------
 
-class TestSingleDbModeNeverRescans(_RefreshBase):
-    """In single_db mode, _refresh_agents_if_stale never calls discover_agents."""
+class TestOwnOnlyModeNeverRescans(_RefreshBase):
+    """In own_only mode (no snapshot root), _refresh_agents_if_stale never calls discover_agents."""
 
-    def test_single_db_no_rescan_even_stale(self):
-        viz_agents._AGENT_STARTUP_MODE = "single_db"
+    def test_own_only_no_rescan_even_stale(self):
+        viz_agents._AGENT_STARTUP_MODE = "own_only"
         # Timestamp is zero — maximally stale; TTL=0 forces expiry on any other mode.
         viz_agents._AGENT_CACHE_TS = 0.0
-        viz_agents.AGENTS = {"default": _agent_entry("default", "/explicit/knowledge.db")}
+        viz_agents.AGENTS = {"default": _agent_entry("default", "/explicit/latest.db")}
         viz_agents.DEFAULT_AGENT = "default"
 
         with patch.object(viz_agents.time, "monotonic", return_value=9999.0):
@@ -170,12 +174,12 @@ class TestSingleDbModeNeverRescans(_RefreshBase):
         mock_discover.assert_not_called()
         # Registry unchanged.
         self.assertEqual(
-            viz_agents.AGENTS["default"]["db"], "/explicit/knowledge.db"
+            viz_agents.AGENTS["default"]["snapshot"], "/explicit/latest.db"
         )
 
-    def test_single_db_registry_unchanged(self):
-        original = {"default": _agent_entry("default", "/my/db.db")}
-        viz_agents._AGENT_STARTUP_MODE = "single_db"
+    def test_own_only_registry_unchanged(self):
+        original = {"default": _agent_entry("default", "/my/latest.db")}
+        viz_agents._AGENT_STARTUP_MODE = "own_only"
         viz_agents._AGENT_CACHE_TS = 0.0
         viz_agents.AGENTS = original
         viz_agents.DEFAULT_AGENT = "default"
@@ -194,7 +198,7 @@ class TestRefreshFailureSafe(_RefreshBase):
     """When the refresh throws, the last-good registry is preserved."""
 
     def test_exception_keeps_last_good_no_raise(self):
-        viz_agents._AGENT_STARTUP_MODE = "discover_only"
+        viz_agents._AGENT_STARTUP_MODE = "discover"
         viz_agents._AGENT_CACHE_TS = 0.0
         last_good = _agents("last-good-agent")
         viz_agents.AGENTS = last_good
@@ -218,7 +222,7 @@ class TestRefreshFailureSafe(_RefreshBase):
 
     def test_exception_in_merge_keeps_last_good(self):
         """Failure in _merge_config_over_discovered also keeps the last-good registry."""
-        viz_agents._AGENT_STARTUP_MODE = "discover_merge"
+        viz_agents._AGENT_STARTUP_MODE = "discover"
         viz_agents._AGENT_STARTUP_CONFIG = "/fake/agents.json"
         viz_agents._AGENT_CACHE_TS = 0.0
         last_good = _agents("stable-agent")
@@ -240,37 +244,34 @@ class TestRefreshFailureSafe(_RefreshBase):
         self.assertIn("stable-agent", viz_agents.AGENTS)
         self.assertEqual(viz_agents._AGENT_CACHE_TS, 1000.0)
 
-    def test_empty_discover_in_merge_keeps_last_good_no_merge(self):
-        """discover_merge: an empty discover() is a transient scan failure — keep
-        last-good, bump TS, and do NOT call _merge_config_over_discovered (which
-        would narrow the registry to config-only agents and drop discovered ones)."""
-        viz_agents._AGENT_STARTUP_MODE = "discover_merge"
+    def test_empty_discover_in_discover_mode_keeps_last_good(self):
+        """An empty scan while the registry holds seats is a transient failure (or a refused
+        root, which every open reports per seat): keep last-good and bump the timestamp."""
+        viz_agents._AGENT_STARTUP_MODE = "discover"
         viz_agents._AGENT_STARTUP_CONFIG = "/fake/agents.json"
         viz_agents._AGENT_CACHE_TS = 0.0
         viz_agents.AGENTS = _agents("discovered-only-agent")
         viz_agents.DEFAULT_AGENT = "discovered-only-agent"
-
         with patch.object(viz_agents.time, "monotonic", return_value=1000.0):
             with patch.object(viz_agents, "discover_agents", return_value={}):
                 with patch.object(
-                    viz_agents, "_merge_config_over_discovered"
-                ) as mock_merge:
+                    viz_agents, "_merge_config_over_discovered", return_value=({}, "")
+                ):
                     _refresh_agents_if_stale(ttl_seconds=0.0)
-
-        mock_merge.assert_not_called()
         self.assertIn("discovered-only-agent", viz_agents.AGENTS)
+        self.assertEqual(viz_agents.DEFAULT_AGENT, "discovered-only-agent")
         self.assertEqual(viz_agents._AGENT_CACHE_TS, 1000.0)
 
 
 # ---------------------------------------------------------------------------
-# e. discover_fallback mode — retry discovery; new agent picked up
+# e. discover mode, no config — rescans; new seat picked up
 # ---------------------------------------------------------------------------
 
-class TestDiscoverFallbackMode(_RefreshBase):
-    """In discover_fallback mode, discovery is retried on TTL expiry."""
+class TestDiscoverNoConfigMode(_RefreshBase):
+    """In discover mode without a config, the root is rescanned on TTL expiry."""
 
-    def test_fallback_picks_up_new_agent(self):
-        viz_agents._AGENT_STARTUP_MODE = "discover_fallback"
+    def test_rescan_picks_up_new_seat(self):
+        viz_agents._AGENT_STARTUP_MODE = "discover"
         viz_agents._AGENT_CACHE_TS = 0.0
         # Simulates the initial fallback: a "default" sentinel agent.
         viz_agents.AGENTS = {"default": _agent_entry("default")}
@@ -285,9 +286,9 @@ class TestDiscoverFallbackMode(_RefreshBase):
         self.assertIn("ariadne-calvino", viz_agents.AGENTS)
         self.assertEqual(viz_agents.DEFAULT_AGENT, "ariadne-calvino")
 
-    def test_fallback_keeps_registry_when_still_nothing_found(self):
+    def test_registry_kept_when_still_nothing_found(self):
         """If discovery still returns empty, the fallback sentinel is preserved."""
-        viz_agents._AGENT_STARTUP_MODE = "discover_fallback"
+        viz_agents._AGENT_STARTUP_MODE = "discover"
         viz_agents._AGENT_CACHE_TS = 0.0
         sentinel = {"default": _agent_entry("default")}
         viz_agents.AGENTS = sentinel
@@ -302,13 +303,13 @@ class TestDiscoverFallbackMode(_RefreshBase):
 
 
 # ---------------------------------------------------------------------------
-# f. discover_merge mode — both discover + merge fire on TTL expiry
+# f. discover mode with a config — both discover + merge fire on TTL expiry
 # ---------------------------------------------------------------------------
 
 class TestDiscoverMergeMode(_RefreshBase):
 
     def test_discover_and_merge_called_past_ttl(self):
-        viz_agents._AGENT_STARTUP_MODE = "discover_merge"
+        viz_agents._AGENT_STARTUP_MODE = "discover"
         viz_agents._AGENT_STARTUP_CONFIG = "/fake/agents.json"
         viz_agents._AGENT_CACHE_TS = 0.0
         viz_agents.AGENTS = _agents("old")
@@ -327,7 +328,7 @@ class TestDiscoverMergeMode(_RefreshBase):
         self.assertIn("new-merged", viz_agents.AGENTS)
 
     def test_discover_not_called_within_ttl_in_merge_mode(self):
-        viz_agents._AGENT_STARTUP_MODE = "discover_merge"
+        viz_agents._AGENT_STARTUP_MODE = "discover"
         viz_agents._AGENT_STARTUP_CONFIG = "/fake/agents.json"
         # Cache fresh: 10s ago, TTL=45s.
         viz_agents._AGENT_CACHE_TS = 990.0
@@ -342,29 +343,31 @@ class TestDiscoverMergeMode(_RefreshBase):
 
 
 # ---------------------------------------------------------------------------
-# g. config_only mode — _load_config called; discover_agents NOT called
+# g. config mode — _load_config called; discover_agents NOT called
 # ---------------------------------------------------------------------------
 
-class TestConfigOnlyMode(_RefreshBase):
+class TestConfigMode(_RefreshBase):
 
-    def test_config_only_calls_load_config_not_discover(self):
-        viz_agents._AGENT_STARTUP_MODE = "config_only"
+    def test_config_mode_calls_load_config_and_keeps_only_named_seats_of_the_root(self):
+        viz_agents._AGENT_STARTUP_MODE = "config"
         viz_agents._AGENT_STARTUP_CONFIG = "/my/agents.json"
         viz_agents._AGENT_CACHE_TS = 0.0
         viz_agents.AGENTS = _agents("old")
         viz_agents.DEFAULT_AGENT = "old"
 
-        new_reg = _agents("config-reloaded")
+        on_root = _agents("config-reloaded", "unnamed")
+        named = _agents("config-reloaded")
         with patch.object(viz_agents.time, "monotonic", return_value=1000.0):
-            with patch.object(viz_agents, "discover_agents") as mock_d:
+            with patch.object(viz_agents, "discover_agents", return_value=on_root):
                 with patch.object(
-                    viz_agents, "_load_config", return_value=(new_reg, "config-reloaded")
+                    viz_agents, "_load_config", return_value=(named, "config-reloaded")
                 ) as mock_lc:
                     _refresh_agents_if_stale(ttl_seconds=0.0)
 
-        mock_d.assert_not_called()
         mock_lc.assert_called_once_with("/my/agents.json")
         self.assertIn("config-reloaded", viz_agents.AGENTS)
+        self.assertNotIn("unnamed", viz_agents.AGENTS)
+        self.assertEqual(viz_agents.DEFAULT_AGENT, "config-reloaded")
 
 
 # ---------------------------------------------------------------------------

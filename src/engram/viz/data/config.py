@@ -131,28 +131,35 @@ def _schema_index() -> dict:
     return {row["key"]: row for row in _CONFIG_SCHEMA}
 
 
+NOT_FROM_SNAPSHOT = "not available from a snapshot"
+
+
+def _own_config_path(agent_name: str) -> str:
+    """The own seat's config.json (from the home resolver), or "" for any other seat: a snapshot
+    carries no config, and viz never opens another seat's config.json."""
+    agent_meta = viz_agents.AGENTS.get(agent_name)
+    if not agent_meta or not agent_meta.get("own"):
+        return ""
+    home = viz_agents.own_home()
+    if home is None:
+        return ""
+    return os.path.join(str(home), "config.json")
+
+
 def _resolve_agent_config(agent_name: str) -> dict:
-    """Resolve agent's memory config from $ENGRAM_HOME/config.json.
+    """Resolve the viz-tunable memory config fields for /api/meta.
 
-    Returns the relevant viz-tunable fields with their config-or-default values.
-    Defaults match server.py:_get_memory_config (lines 1108-1113). Returns
-    defaults if config.json is missing/malformed — never raises.
-
-    Used by /api/meta so the front-end tier-classification reads CONFIG values
-    (e.g. tier2_max=4000 in production) rather than viz-side hardcoded defaults
-    (tier2=1000 in the original JS, which mis-classified ~3000 nodes as tier 3).
+    The own seat's values come from its own config.json (the home the resolver gives). For any
+    other seat the config is "not available from a snapshot": the values returned are the
+    DEFAULTS, and `source` says so, so the page never presents them as that seat's settings.
+    Never raises.
     """
     defaults = {"tier2_max_nodes": 10000, "decay_base": 1.014}
-    agent_meta = viz_agents.AGENTS.get(agent_name)
-    if not agent_meta:
-        return defaults
-    db_path = agent_meta.get("db", "")
-    if not db_path:
-        return defaults
-    engram_home = os.path.dirname(os.path.abspath(db_path))
-    config_path = os.path.join(engram_home, "config.json")
-    if not os.path.exists(config_path):
-        return defaults
+    default_note = (f"default ({NOT_FROM_SNAPSHOT}; these are viz's defaults, not that seat's "
+                    "settings)")
+    config_path = _own_config_path(agent_name)
+    if not config_path or not os.path.exists(config_path):
+        return {**defaults, "source": default_note}
     try:
         with open(config_path, "r", encoding="utf-8") as f:
             config = json.load(f)
@@ -160,21 +167,15 @@ def _resolve_agent_config(agent_name: str) -> dict:
         return {
             "tier2_max_nodes": int(mem.get("tier2_max_nodes", defaults["tier2_max_nodes"])),
             "decay_base": float(mem.get("decay_base", defaults["decay_base"])),
+            "source": "config",
         }
     except (OSError, ValueError, json.JSONDecodeError, TypeError):
-        return defaults
+        return {**defaults, "source": default_note}
 
 
 def _resolve_config_path(agent_name: str) -> str:
-    """Resolve agent_name to its config.json path. Returns empty string if not found."""
-    agent_meta = viz_agents.AGENTS.get(agent_name)
-    if not agent_meta:
-        return ""
-    db_path = agent_meta.get("db", "")
-    if not db_path:
-        return ""
-    engram_home = os.path.dirname(os.path.abspath(db_path))
-    return os.path.join(engram_home, "config.json")
+    """Resolve agent_name to its config.json path: the own seat's only. "" for any other."""
+    return _own_config_path(agent_name)
 
 
 def get_config_data(agent_name: str) -> dict:
@@ -193,6 +194,11 @@ def get_config_data(agent_name: str) -> dict:
     config_path = _resolve_config_path(agent_name)
     result: dict = {"agent": agent_name, "config_path": config_path}
 
+    if not config_path and agent_name in viz_agents.AGENTS:
+        result["annotated"] = None
+        result["error"] = (f"config {NOT_FROM_SNAPSHOT}: viz reads only its own seat's "
+                           "config.json, never another seat's")
+        return result
     if not config_path or not os.path.exists(config_path):
         result["annotated"] = None
         result["error"] = f"config.json not found at {config_path!r}"
@@ -374,6 +380,10 @@ def write_config_key(agent_name: str, key: str, raw_value) -> dict:
     # Resolve config path using the same function as the GET path.
     config_path = _resolve_config_path(agent_name)
     if not config_path:
+        if agent_name in viz_agents.AGENTS:
+            return {"ok": False,
+                    "error": f"config {NOT_FROM_SNAPSHOT}: viz writes only its own seat's "
+                             "config.json"}
         return {"ok": False, "error": f"Unknown agent: {agent_name!r}"}
     if not os.path.exists(config_path):
         return {"ok": False, "error": f"config.json not found at {config_path!r}"}

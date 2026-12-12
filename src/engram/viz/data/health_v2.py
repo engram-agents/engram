@@ -26,18 +26,25 @@ health/ imports" rule exists to avoid (re-deriving another module's
 contract instead of calling it). Every OTHER function in this file keeps
 the plain-JSON-file contract described above unchanged.
 
-**A second deliberate exception (engram-alpha#2518, live-score slice):
-``get_health_v2_live_data`` imports ``health.engine`` (for
-``build_snapshot``) and ``engram_core`` (for a cheap, no-model-load
-embedder-availability check) lazily.** This is the ``/api/health/v2/live``
-route's own backend: it recomputes a health-v2 snapshot IN-MEMORY, on every
-call, straight from the requested agent's own ``knowledge.db`` -- never
-from a stored JSON file -- and is never persisted (see
-``health.engine.write_snapshot``'s refusal of ``checkpoint_mode="live"``).
-The snapshot-dict -> row/tile/status assembly is shared with
-``get_health_v2_data`` via ``_assemble_health_v2_payload`` below, so both
-callers (load-from-file, build-fresh-live) produce the exact same payload
-shape from whichever snapshot dict they hand it.
+**The live score is no longer an exception (engram#5100 slice 4):** ``get_health_v2_live_data``
+used to import ``health.engine`` and recompute a snapshot in memory from the seat's
+``knowledge.db``. Viz opens no live store now; it answers the latest ``health_trend`` point of the
+seat's open snapshot, labelled ``as_of`` the file's ``built_at`` and ``live`` False, or "not
+available from this snapshot". It imports nothing from ``health/`` or ``engram_core``.
+
+**Two files are outside ``--snapshot-root`` on purpose (engram#5100 slice 4, amendment 2 [B]).**
+The own home's ``health-snapshots/*.json`` and ``health-snapshots/series.db`` are read from the
+home the home resolver gives, not from a published snapshot: they are the own seat's files, owned
+by viz's own uid, and viz reads no other seat's copy (a follow-up issue publishes them into
+``own.db``). Because they are not behind the snapshot reader's checks, this module gives them the
+same discipline here: ``lstat`` first (a symlink, a non-regular file or a link count other than 1
+is refused), the JSON opened with ``O_NOFOLLOW | O_NONBLOCK`` and read to ``MAX_OWN_JSON_BYTES``
+(over it is refused, by name), ``series.db`` opened by ``health.series.export`` strictly
+read-only (``mode=ro``, never ``immutable``: nothing here shows the file is published by atomic
+replace), and every failure to read either is a NAMED state, an ``unavailable`` key holding a
+sentence that names the file kind and the reason, never an omission a reader could take for
+health. Residual, stated: ``series.db`` is opened by SQLite by path, so a link planted between the
+``lstat`` and that open is not closed here.
 
 No HTTP, no HTML -- unit-testable in isolation, same convention as this
 package's sibling loaders (``stats.py``, ``health.py``, ``calibration.py``).
@@ -57,11 +64,11 @@ import json
 import os
 import re
 import sqlite3
-import threading
+import stat
 from datetime import datetime, timezone
 
 from .. import agents as viz_agents
-from .sqlite_ro import connect_ro
+from . import snapshot_reader as _sr
 
 # Matches health.engine.write_snapshot's own filename shape exactly:
 #   filename = f"{turn}-{checkpoint_mode}-{ts}.json"
@@ -76,24 +83,98 @@ from .sqlite_ro import connect_ro
 _SNAPSHOT_FILENAME_RE = re.compile(r"^(\d+)-([^-]+)-(\d{8}T\d{6}Z)\.json$")
 
 
+MAX_OWN_JSON_BYTES = 8 * 1024 * 1024  # a snapshot JSON is a few hundred KB; over this is refused
+
+NOT_FROM_SNAPSHOT = "not available from a snapshot"
+NOT_FROM_THIS_SNAPSHOT = "not available from this snapshot"  # the live-score and stats pages' words
+
+
 def _resolve_health_snapshots_dir(agent_name: str) -> str:
-    """Resolve agent_name to its health-snapshots directory. Returns empty
-    string if the agent is unknown -- same convention as
-    ``stats._resolve_logs_index``."""
+    """Resolve agent_name to its health-snapshots directory: the own seat's, under the home the
+    home resolver gives. "" for an unknown agent AND for any other seat (its health-snapshots
+    directory is not in a snapshot, and viz opens nothing in another seat's home)."""
     agent_meta = viz_agents.AGENTS.get(agent_name)
-    if not agent_meta:
+    if not agent_meta or not agent_meta.get("own"):
         return ""
-    # AGENTS metadata stores the agent's knowledge-db path under key "db"
-    # (see viz/data/stats.py's identical comment for the citation). The
-    # health-snapshots dir lives at $ENGRAM_HOME/health-snapshots, where
-    # $ENGRAM_HOME is the parent of the knowledge.db file -- same layout
-    # convention health/engine.py's own `_snapshot_dir()` uses
-    # (`core.DATA_DIR / "health-snapshots"`).
-    db_path = agent_meta.get("db", "")
-    if not db_path:
+    home = viz_agents.own_home()
+    if home is None:
         return ""
-    engram_home = os.path.dirname(os.path.abspath(db_path))
-    return os.path.join(engram_home, "health-snapshots")
+    return os.path.join(str(home), "health-snapshots")
+
+
+def _other_seat_reason(agent_name: str) -> "str | None":
+    """The reason for a registered seat that is not the own seat; None otherwise."""
+    meta = viz_agents.AGENTS.get(agent_name)
+    if meta and not meta.get("own"):
+        return (f"health-v2 history and the live score are {NOT_FROM_SNAPSHOT}: viz reads only "
+                "its own seat's health-snapshots, and opens no other seat's home")
+    return None
+
+
+def _file_refusal(path: str, kind: str, name: str) -> "str | None":
+    """The sentence naming why the own-home file `name` (of file kind `kind`) may not be opened,
+    or None when it may: `lstat` first; a symlink, a non-regular file and a link count other than
+    1 are each refused, and so is an `lstat` that fails (a missing file is the caller's own state,
+    so it is checked before this is called)."""
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        return f"{kind} {name} cannot be inspected: {type(exc).__name__}: {exc}"
+    if stat.S_ISLNK(st.st_mode):
+        return f"{kind} {name} is a symlink (never followed)"
+    if not stat.S_ISREG(st.st_mode):
+        return f"{kind} {name} is not a regular file (mode {oct(st.st_mode)})"
+    if st.st_nlink != 1:
+        return f"{kind} {name} has {st.st_nlink} links, expected 1"
+    return None
+
+
+def _read_own_json(path: str, name: str) -> "tuple[object, str | None]":
+    """(parsed JSON, None) or (None, the named reason it was not read). The `lstat` checks, then
+    `O_NOFOLLOW | O_NONBLOCK`, the descriptor compared with the `lstat`, and a read of at most
+    ``MAX_OWN_JSON_BYTES`` + 1 bytes: over the bound is refused, however it got there."""
+    kind = "health snapshot file"
+    refusal = _file_refusal(path, kind, name)
+    if refusal:
+        return None, refusal
+    limit = MAX_OWN_JSON_BYTES
+    try:
+        st = os.lstat(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                     | getattr(os, "O_CLOEXEC", 0))
+    except OSError as exc:
+        return None, f"{kind} {name} could not be opened: {type(exc).__name__}: {exc}"
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+            return None, f"{kind} {name} changed while it was opened (not the file that was checked)"
+        if fst.st_size > limit:
+            return None, f"{kind} {name} is {fst.st_size} bytes, above the {limit}-byte bound"
+        chunks, total = [], 0
+        while total <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            return None, f"{kind} {name} is above the {limit}-byte bound"
+    except OSError as exc:
+        return None, f"{kind} {name} could not be read: {type(exc).__name__}: {exc}"
+    finally:
+        os.close(fd)
+    try:
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"{kind} {name} could not be parsed: {exc}"
+    if not isinstance(data, dict):
+        return None, f"{kind} {name} could not be parsed: its top level is not a JSON object"
+    return data, None
+
+
+def _named_state(reason: str) -> dict:
+    """The named state for an own-home file that was present and not read."""
+    return {"has_snapshot": False, "reason": reason, "unavailable": reason}
 
 
 def _latest_snapshot_filename(snapshots_dir: str) -> "str | None":
@@ -470,8 +551,17 @@ def get_health_v2_data(agent_name: str) -> dict:
     case."""
     snapshots_dir = _resolve_health_snapshots_dir(agent_name)
     if not snapshots_dir:
-        return {"has_snapshot": False, "reason": f"Unknown agent: {agent_name!r}"}
+        return {"has_snapshot": False,
+                "reason": _other_seat_reason(agent_name) or f"Unknown agent: {agent_name!r}"}
 
+    try:
+        os.listdir(snapshots_dir)
+    except FileNotFoundError:
+        pass  # the plain "no directory yet" state below
+    except OSError as exc:
+        # a directory that exists and cannot be listed is not an empty one
+        return _named_state(f"the health-snapshots directory cannot be listed: "
+                            f"{type(exc).__name__}: {exc}")
     filename = _latest_snapshot_filename(snapshots_dir)
     if filename is None:
         if not os.path.isdir(snapshots_dir):
@@ -485,14 +575,9 @@ def get_health_v2_data(agent_name: str) -> dict:
         }
 
     snapshot_path = os.path.join(snapshots_dir, filename)
-    try:
-        with open(snapshot_path, "r", encoding="utf-8") as f:
-            snapshot = json.load(f)
-    except (OSError, json.JSONDecodeError) as exc:
-        return {
-            "has_snapshot": False,
-            "reason": f"Failed to read/parse snapshot {filename!r}: {exc}",
-        }
+    snapshot, why = _read_own_json(snapshot_path, filename)
+    if why:
+        return _named_state(why)
 
     # DELIBERATE, not an oversight (#2587): this guard refuses even when a
     # perfectly usable current-format snapshot exists at a LOWER turn number
@@ -540,15 +625,26 @@ def get_health_v2_series(agent_name: str, version: "str | None" = None, signal: 
     ``series_module_unavailable``, for the import failing."""
     snapshots_dir = _resolve_health_snapshots_dir(agent_name)
     if not snapshots_dir:
+        other = _other_seat_reason(agent_name)
+        if other:
+            return {"error": other, "reason": "not_from_snapshot"}
         return {"error": f"Unknown agent: {agent_name!r}", "reason": "no_db"}
 
     db_path = os.path.join(snapshots_dir, "series.db")
-    if not os.path.exists(db_path):
+    try:
+        os.lstat(db_path)  # not exists(): a dangling symlink is a symlink, not a missing file
+    except FileNotFoundError:
         return {
             "error": "no series store for this agent yet",
             "reason": "no_db",
             "db_path": db_path,
         }
+    except OSError:
+        pass  # named just below by _file_refusal
+    refusal = _file_refusal(db_path, "series.db", "series.db")
+    if refusal:
+        return {"error": refusal, "reason": "series_db_refused", "unavailable": refusal,
+                "db_path": db_path}
 
     try:
         # `health` resolves as a top-level package whenever this process's
@@ -565,242 +661,90 @@ def get_health_v2_series(agent_name: str, version: "str | None" = None, signal: 
 
 
 # ---------------------------------------------------------------------------
-# /api/health/v2/live (engram-alpha#2518, live-score slice) -- Lei's
-# direction: "always recompute on page refresh and don't even show a
-# 'snapshot now' button at all ... the health dashboard is basically
-# showing the realtime health score all the time, snapshotting and history
-# maintenance is totally a different thing, independent of the scores
-# panels shown on the page". This section builds a health-v2 snapshot
-# FRESH, in-memory, per request, against the requested agent's own
-# knowledge.db -- never a stored file, never persisted -- and hands it to
-# ``_assemble_health_v2_payload`` above.
+# /api/health/v2/live (engram-alpha#2518, live-score slice). It used to build a health-v2
+# snapshot FRESH, in memory, per request, against the requested agent's own knowledge.db.
+# Since engram#5100 slice 4 viz opens no live store, so the route stays and answers the
+# fail-honest "not available" shape (see ``get_health_v2_live_data``).
 # ---------------------------------------------------------------------------
 
 
-class _InFlightLiveBuild:
-    """One in-flight ``get_health_v2_live_data`` build for one agent --
-    the per-agent single-flight unit (contract item 4: N concurrent
-    requests for the SAME agent while a build is running must trigger
-    exactly ONE build and all reuse its result; a request arriving AFTER
-    the previous build finished must always trigger a genuinely NEW one).
-    ``event`` is set once ``result`` is populated; a waiter blocks on
-    ``event.wait()`` rather than polling."""
-
-    __slots__ = ("event", "result")
-
-    def __init__(self) -> None:
-        self.event = threading.Event()
-        self.result: "dict | None" = None
+def _unavailable(reason: str = NOT_FROM_THIS_SNAPSHOT, **extra) -> dict:
+    """The fail-honest shape: `available` is False and `has_snapshot` is False (the page's own gate
+    for a composed health-v2 score reads that key and shows `reason`)."""
+    out = {"available": False, "has_snapshot": False, "reason": reason}
+    out.update(extra)
+    return out
 
 
-# Module-level single-flight state. ``_live_build_state_lock`` guards ONLY
-# the dict itself (a fast in/out check-and-set, never held across an
-# actual build) -- the long-running work (build_snapshot + the assembler)
-# happens OUTSIDE the lock, on the single builder thread, while every other
-# concurrent thread for the SAME agent waits on that builder's own
-# ``_InFlightLiveBuild.event``. Threaded server (viz.server / viz.workbench
-# both run on ``ThreadingHTTPServer`` -- real concurrent requests, not
-# merely interleaved), so this must be genuinely thread-safe, not just
-# async-safe.
-_live_build_state_lock = threading.Lock()
-_live_build_inflight: "dict[str, _InFlightLiveBuild]" = {}
+def _live_from_snapshot(snapshot) -> dict:
+    """The current health of the seat whose open snapshot this is, from the file's own
+    ``health_trend`` and nothing else.
 
+    "Latest" is the row ``viz.data.health.get_health_data`` already treats as latest: the LAST row
+    of ``SELECT turn, timestamp, health_score FROM health_trend ORDER BY timestamp, turn`` (the
+    oldest-first order; a tie on both keys is left to SQLite). It is not the highest turn and not the
+    last row written. The ORDER BY below is that function's, word for word, and
+    ``tests/test_viz_health_v2_live_snapshot_5100s4r2.py`` pins the two to the same row. It is not
+    called itself because it also probes the dashboard interpreter's SQL-backup capability, which
+    creates and removes temporary files: a page that opens only its snapshot cannot call it. The
+    score and the turn are returned as the file stores them: a NULL score is None, a text score is
+    returned as it is, and nothing here raises on a malformed value.
 
-def _resolve_effective_embedding_enabled(agent_config: dict) -> "tuple[bool, str]":
-    """(effective_enabled, embedding_gate_source) for the live route's
-    ``embedding_enabled`` override to ``health.engine.build_snapshot``.
-
-    Combines the REQUESTED agent's own config (per-agent, read off disk --
-    exactly the fact the process-global ``core._get_embedding_config()``
-    read used to silently get wrong for any agent other than the viz
-    process's own) with a cheap, no-model-load install check
-    (``core._embedder.is_available()`` -- already guaranteed cheap: it only
-    checks an env var and whether ``sentence_transformers`` is importable,
-    never loads a model; see ``EmbeddingManager.is_available``'s own
-    docstring). This is a PROCESS fact, not a per-agent one -- the viz
-    server cannot introspect a different agent's OWN process env/venv --
-    so it is necessarily shared across every agent this call serves; the
-    per-agent half comes entirely from ``agent_config``.
-
-    JUDGMENT CALL (flagged in the dispatching report): the spec's grounding
-    section names the config key as "embeddings.enabled"; the actual schema
-    (``engram_core._get_embedding_config``) reads ``config["embedding"]``
-    (singular) -- this function reads the REAL key, matching every other
-    reader of this same config file (``engram_core.py``,
-    ``viz/data/health.py``'s own ``current_turn`` read).
-
-    `embedding.enabled` was retired by #345 (embeddings are mandatory),
-    and a RUNNING server/MCP process can never carry `enabled: false`
-    (the startup gate refuses to start first). This function's
-    `config_enabled` read is nonetheless kept deliberately: it feeds
-    `health.engine.build_snapshot`'s `embedding_enabled` override, a
-    health-SCORING path rather than an embed/search gate, and a stale
-    on-disk config (or the config of a different, non-running agent on a
-    shared host) can still carry the retired key -- this function reports
-    that ground truth rather than pretending the key no longer exists.
+    The value is labelled with `as_of`, the file's ``snapshot_meta.built_at`` verbatim (never the
+    row's own time), and `live` is always False: this is the last checkpoint of a published file,
+    not a recompute.
     """
-    import engram_core as core  # lazy -- see module docstring
-
-    config_enabled = bool(
-        (agent_config.get("embedding") or {}).get("enabled", True)
-    )
-    installed_available = bool(core._embedder.is_available())
-    effective = config_enabled and installed_available
-    source = (
-        f"agent_config.embedding.enabled={config_enabled} "
-        f"and core._embedder.is_available()={installed_available}"
-    )
-    return effective, source
-
-
-def _build_live_health_v2_payload(agent_name: str, db_path: str) -> dict:
-    """Do the actual work for ONE live build -- called by exactly one
-    thread per in-flight build (see ``get_health_v2_live_data``'s
-    single-flight wrapper below). Never raises -- every failure mode
-    (missing DB, unreadable config, a ``build_snapshot`` exception) is
-    folded into the same fail-honest ``{"has_snapshot": False, "reason":
-    ...}`` shape ``get_health_v2_data`` already uses (contract item 6:
-    never fall back to serving a stale stored snapshot dressed up as
-    live)."""
-    if not os.path.exists(db_path):
-        return {
-            "has_snapshot": False,
-            "reason": f"Database not found: {db_path}",
-        }
-
-    # Per-agent config reads (engram-alpha#2518 contract item 2) -- mirrors
-    # viz/data/health.py's own current_turn read exactly (same key path,
-    # same silent-default-on-missing/unreadable-file posture), applied to
-    # the REQUESTED agent's config.json rather than assuming a single
-    # process-global config.
-    config_path = os.path.join(os.path.dirname(db_path), "config.json")
-    current_turn = 0
-    turn_source = "agent_config_default(no config.json or unreadable)"
-    agent_config: dict = {}
-    if os.path.exists(config_path):
-        try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                agent_config = json.loads(f.read())
-            current_turn = int((agent_config.get("memory") or {}).get("current_turn", 0))
-            turn_source = "agent_config.memory.current_turn"
-        except Exception:
-            pass  # keep the default + default-source label above
-
-    embedding_enabled, embedding_gate_source = _resolve_effective_embedding_enabled(
-        agent_config
-    )
-
     try:
-        # Read-only via mode=ro -- same peer-DB safety pattern
-        # viz/data/health.py's get_health_data already uses (comment there:
-        # "peer-DB safety (several agents' graphs on one host) is enforced by OS file permissions
-        # ... not by this URI flag").
-        conn = connect_ro(db_path)
-        conn.row_factory = sqlite3.Row
-    except sqlite3.OperationalError as exc:
-        return {
-            "has_snapshot": False,
-            "reason": f"Failed to open database read-only: {exc}",
-        }
-
-    try:
-        from health import engine as health_engine  # lazy -- see module docstring
-
-        snapshot = health_engine.build_snapshot(
-            conn,
-            "live",
-            current_turn=current_turn,
-            embedding_enabled=embedding_enabled,
-        )
-    except Exception as exc:
-        return {
-            "has_snapshot": False,
-            "reason": f"Live health build failed: {exc}",
-        }
-    finally:
-        conn.close()
-
-    computed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    payload = _assemble_health_v2_payload(snapshot, None, computed_at)
-    # Top-level, not just provenance.written_at (which this same value also
-    # populates, for internal consistency) -- contract item 4: "the payload
-    # must always carry computed_at", read directly off the response by the
-    # frontend rather than reached for via provenance.
-    payload["computed_at"] = computed_at
-    payload["live_inputs"] = {
-        "turn_source": turn_source,
-        "embedding_gate_source": embedding_gate_source,
+        conn = snapshot.conn
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='health_trend'"
+                        ).fetchone() is None:
+            return _unavailable()
+        rows = conn.execute("SELECT turn, timestamp, health_score FROM health_trend "
+                            "ORDER BY timestamp, turn").fetchall()
+    except sqlite3.Error as exc:
+        state = _sr.unreadable_state(snapshot, "health live score", exc)
+        return _unavailable(state["error"], unavailable=state["unavailable"],
+                            detail=state["detail"], error=state["error"])
+    if not rows:
+        return _unavailable()
+    turn, _stamp, score = rows[-1][0], rows[-1][1], rows[-1][2]
+    as_of = snapshot.built_at
+    return {
+        "available": True,
+        "has_snapshot": False,  # no composed health-v2 score is claimed; see `reason`
+        "health_score": score,
+        "turn": turn,
+        "as_of": as_of,
+        "source": "snapshot",
+        "live": False,
+        "reason": (f"the stored checkpoint score {score!r} as of {as_of}: from the published "
+                   "snapshot, not live"),
+        "snapshot": snapshot.freshness(),
     }
-    return payload
 
 
 def get_health_v2_live_data(agent_name: str) -> dict:
-    """The ``/api/health/v2/live`` payload (engram-alpha#2518, live-score
-    slice) -- recomputes a health-v2 snapshot FRESH on every call, against
-    the requested agent's own ``knowledge.db``, and returns the SAME
-    payload shape ``get_health_v2_data`` does (plus ``computed_at`` and
-    ``live_inputs``, see ``_build_live_health_v2_payload``). Never raises,
-    never persists anything, never falls back to a stale stored snapshot.
+    """The ``/api/health/v2/live`` payload: the registered seat's CURRENT health read from its own
+    open snapshot (engram#5100 slice 4), never from a live store. The own seat and every shared
+    seat are served the same way, each from its own file only: the file is opened once, here, through
+    ``viz.agents.resolve_snapshot`` (every check at this open) and nothing else is opened.
 
-    Per-agent single-flight (contract item 4): N concurrent requests for
-    the SAME agent, arriving while a build is already in flight, all wait
-    on and reuse THAT build's result -- exactly one ``build_snapshot`` call
-    for however many requests overlap. A request arriving after the
-    in-flight build has already finished always starts a genuinely NEW
-    build (the in-flight entry is removed the moment its build completes),
-    so "every refresh is live" stays literally true -- this dedupes
-    concurrent stampedes, it never caches or staleness-windows the result.
+    * the file has a ``health_trend`` row: ``available`` True with the latest point's
+      ``health_score`` and ``turn``, ``as_of`` (``snapshot_meta.built_at``), ``source``
+      ``"snapshot"`` and ``live`` False (see ``_live_from_snapshot`` for which row is latest);
+    * no table, no row, an unavailable seat or a refused file: ``available`` False and
+      ``reason`` "not available from this snapshot" (the refusal's own name rides along).
+
+    ``has_snapshot`` stays False in both: the page's gauge draws only a composed health-v2 score
+    (``has_snapshot`` True with ``composed``), which a published file does not carry; the page
+    shows ``reason`` instead.
     """
-    agent_meta = viz_agents.AGENTS.get(agent_name)
-    if not agent_meta:
-        return {"has_snapshot": False, "reason": f"Unknown agent: {agent_name!r}"}
-    db_path = agent_meta.get("db", "")
-    if not db_path:
-        return {"has_snapshot": False, "reason": f"Unknown agent: {agent_name!r}"}
-
-    with _live_build_state_lock:
-        inflight = _live_build_inflight.get(agent_name)
-        is_builder = inflight is None
-        if is_builder:
-            inflight = _InFlightLiveBuild()
-            _live_build_inflight[agent_name] = inflight
-
-    if not is_builder:
-        inflight.event.wait()
-        return inflight.result
-
-    try:
-        # _build_live_health_v2_payload is documented to never raise (every
-        # failure mode folds into a {"has_snapshot": False, "reason": ...}
-        # return) -- this except is defense-in-depth ONLY, so a genuinely
-        # unexpected exception still sets the event and populates a result
-        # rather than hanging every waiter on inflight.event.wait() forever.
-        try:
-            result = _build_live_health_v2_payload(agent_name, db_path)
-        except Exception as exc:  # noqa: BLE001 -- see comment above
-            result = {
-                "has_snapshot": False,
-                "reason": f"Unexpected error building live health data: {exc}",
-            }
-        inflight.result = result
-    finally:
-        # Defense-in-depth for a BaseException subclass that is NOT an
-        # Exception subclass (SystemExit, KeyboardInterrupt, or a raw
-        # BaseException) escaping the inner except-Exception above:
-        # inflight.result would otherwise stay at its __init__ default of
-        # None, and every OTHER thread waiting on inflight.event.wait()
-        # would wake up and return None instead of a dict. Safe sentinel:
-        # inflight.result is only ever assigned a dict on every real code
-        # path (_build_live_health_v2_payload's own contract is "never
-        # raises, always returns a dict"), so None at this point can only
-        # mean the assignment above never happened.
-        if inflight.result is None:
-            inflight.result = {
-                "has_snapshot": False,
-                "reason": "Unexpected error building live health data (non-Exception failure)",
-            }
-        with _live_build_state_lock:
-            if _live_build_inflight.get(agent_name) is inflight:
-                del _live_build_inflight[agent_name]
-        inflight.event.set()
-    return result
+    if agent_name not in viz_agents.AGENTS:
+        return _unavailable(f"Unknown agent: {agent_name!r}")
+    with viz_agents.resolve_snapshot(agent_name) as res:
+        if res.snapshot is None:
+            return _unavailable(unavailable=res.reason, detail=res.detail,
+                                notes=list(res.notes))
+        out = _live_from_snapshot(res.snapshot)
+        out["notes"] = list(res.notes)
+        return out

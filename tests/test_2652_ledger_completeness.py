@@ -1252,7 +1252,7 @@ def test_i8_real_ledger_direct_count_is_13_and_equals_the_ceiling():
     # `engramd.engram_backup_cli_reads_via_owner`: 8. Row 33 (the shared hook opener, whose callers are all behind
     # their own flags) then moved to `behind-flag` (#5099): 7. Row 84 (`_refuse_config_missing`, the config-missing
     # refusal's classification, now behind `engramd.config_missing_reads_via_owner`) then moved too (#5098): 6. S-2 (#2652) moved rows 5 and 12 behind
-    # `engramd.setup_via_owner`: 4.
+    # `engramd.setup_via_owner`: 4. Slice 4 of #5100 then moved row 76 (the viz opener, which now opens only owner-published snapshot files) out of the direct class: 3.
     # (The name keeps its stable test id.)
     # Population: the Section-2 rows whose state cell is exactly plain `direct`.
     mod = _real_checker()
@@ -1262,8 +1262,8 @@ def test_i8_real_ledger_direct_count_is_13_and_equals_the_ceiling():
     plain_direct = [n for n, v in states if v == "direct"]
     ceiling, problem = mod.section1_ceiling(text)
     assert problem is None, problem
-    assert len(plain_direct) == 4, plain_direct
-    assert ceiling == 4
+    assert len(plain_direct) == 3, plain_direct
+    assert ceiling == 3
 
 
 def test_i9_real_row_87_is_direct_by_design_under_independent_check_and_ro():

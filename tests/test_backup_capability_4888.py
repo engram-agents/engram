@@ -305,7 +305,9 @@ def test_health_attaches_negative_capability_even_when_graph_is_unavailable(monk
     cap = {"available": False, "error": "named capability failure", "python_version": "3.x",
            "backend_sqlite_version": "x", "interpreter": "test", "iterator_kind": None}
     monkeypatch.setattr(health_data, "get_sql_backup_capability", lambda: cap)
-    result = health_data.get_health_data(str(tmp_path / "missing.db"))
+    # the graph is unavailable when the snapshot carries no nodes table (no schema yet)
+    conn = sqlite3.connect(":memory:")
+    result = health_data.get_health_data(types.SimpleNamespace(conn=conn, view="own"))
     assert result["backup_capability"] == cap
     assert "error" in result
 

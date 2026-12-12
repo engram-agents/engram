@@ -1,7 +1,7 @@
 """viz.data.moments — the special moments the agent chose to keep, grouped by
 person, for the human-facing Moments page (engram-alpha#3511).
 
-READ-ONLY by construction: the DB is opened ``mode=ro`` and nothing is ever
+READ-ONLY by construction: an own-view snapshot is opened immutable and nothing is ever
 written. In particular this never touches ``metadata.special_moment_cursor``,
 the rotation cursor ``engram_query`` writes when it renders a moment into
 recall -- showing a moment on this page must not change what recall does.
@@ -19,10 +19,9 @@ still renders.
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 
-from .sqlite_ro import connect_ro
+from . import snapshot_reader as _sr
 
 # Fallback summary length when the pointed node has no recall_summary.
 _CLAIM_TRUNCATE = 160
@@ -120,50 +119,49 @@ def _scan_persons(conn):
             yield person_id, claim, meta, tier, moments
 
 
-def has_moments(db_path: str, *, timeout: float | None = None) -> bool:
-    """True iff ``load_moments(db_path)`` would be non-empty; stops at the
-    first valid moment instead of building every group. ``timeout`` bounds how
-    long a locked DB may stall the caller (the per-request nav check passes a
-    short one). Errors propagate -- the caller decides to log and hide."""
-    if not db_path or not os.path.exists(db_path):
+def has_moments(snapshot) -> bool:
+    """True iff ``load_moments(snapshot)`` would hold a group; stops at the first valid moment
+    instead of building every group. Only an own view can: the narrow and full views do not
+    carry ``metadata`` (False without reading anything). Errors propagate -- the caller decides
+    to log and hide."""
+    if _sr.not_available("moments", snapshot.view):
         return False
-    conn = connect_ro(db_path, timeout=timeout)
-    try:
-        return next(_scan_persons(conn), None) is not None
-    finally:
-        conn.close()
+    return next(_scan_persons(snapshot.conn), None) is not None
 
 
-def load_moments(db_path: str) -> list[dict]:
-    """Return one group per current, non-retracted person node that has at
-    least one valid moment, newest-moment-first.
+def load_moments(snapshot) -> dict:
+    """Return ``{"groups": [...]}``: one group per current, non-retracted person node that has at
+    least one valid moment, newest-moment-first. From a view that cannot carry moments the
+    result is ``{"groups": [], "unavailable": <sentence>}`` and nothing is read.
 
     Group shape: ``{person_id, name, relation, trust_tier, moments}``.
     Moment shape: ``{description, added_at, node_id, node_summary,
     node_exists}``. A moment whose node is missing, superseded or retracted
     is still returned, with ``node_exists=False`` and ``node_summary=None``.
     """
-    if not db_path or not os.path.exists(db_path):
-        return []
-    conn = connect_ro(db_path)
+    msg = _sr.not_available("moments", snapshot.view)
+    if msg:
+        return {"groups": [], "unavailable": msg}
+    conn = snapshot.conn
+    groups = []
     try:
-        groups = []
-        for person_id, claim, meta, tier, moments in _scan_persons(conn):
-            name = _clean_str(meta.get("name"))
-            if name is None and isinstance(claim, str):
-                # claim is "<name> — <relation>" (see _add_person_impl).
-                name = _clean_str(claim.split(" — ", 1)[0])
-            groups.append({
-                "person_id": person_id,
-                "name": name or person_id,
-                # Prefer "relation"; fall back to the deprecated pre-rename
-                # "role" key (same rule as engram_trust.py).
-                "relation": (_clean_str(meta.get("relation"))
-                             or _clean_str(meta.get("role"))),
-                "trust_tier": _clean_str(tier) or _clean_str(meta.get("trust_tier")),
-                "moments": moments,
-            })
-        groups.sort(key=lambda g: g["moments"][0]["added_at"] or "", reverse=True)
-        return groups
-    finally:
-        conn.close()
+        persons = list(_scan_persons(conn))
+    except sqlite3.Error as exc:
+        return {"groups": [], **_sr.unreadable_state(snapshot, "moments", exc)}
+    for person_id, claim, meta, tier, moments in persons:
+        name = _clean_str(meta.get("name"))
+        if name is None and isinstance(claim, str):
+            # claim is "<name> — <relation>" (see _add_person_impl).
+            name = _clean_str(claim.split(" — ", 1)[0])
+        groups.append({
+            "person_id": person_id,
+            "name": name or person_id,
+            # Prefer "relation"; fall back to the deprecated pre-rename
+            # "role" key (same rule as engram_trust.py).
+            "relation": (_clean_str(meta.get("relation"))
+                         or _clean_str(meta.get("role"))),
+            "trust_tier": _clean_str(tier) or _clean_str(meta.get("trust_tier")),
+            "moments": moments,
+        })
+    groups.sort(key=lambda g: g["moments"][0]["added_at"] or "", reverse=True)
+    return {"groups": groups}

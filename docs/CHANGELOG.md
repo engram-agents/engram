@@ -80,6 +80,8 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- The viz server and the Curve Workbench read published snapshots, not live stores (part of #5100, slice 4). Launch them with `--snapshot-root <dir>` (one subdirectory per seat, `<dir>/<seat>/latest.db`; the own seat also shows its own view from `$ENGRAM_HOME/snapshots/own.db`). `--db` is now refused at startup, whatever its value, and so is a `db` key in a `--config` file: remove it and name the snapshot root (the config file may still set `label`, `default` and `exclude`). Every open re-checks the root, the seat directory and the file and shows a seat that fails as "unavailable: <reason>"; the graph page needs a full view or the own view, the moments page the own view, and the stats page shows "not available from this snapshot" until the snapshot carries the stats tables (slice 5b). For a seat other than the one viz runs as, the config page, its health-v2 history and the live health-v2 score are "not available from a snapshot".
+
 - `python3 engram_backup.py rebuild-fts <db>` now refuses this home's store (part of #2652, #5093): it prints one
   line to stderr, asks you to run it on a copy, exits 2 and changes nothing, whatever any setting says. An
   invocation on the live store, which used to rewrite it in place, now fails. The check compares resolved paths,

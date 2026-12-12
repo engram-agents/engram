@@ -54,6 +54,8 @@ from health import measurements as hm  # noqa: E402
 from test_snapshot_publish_5100 import _cfg, _mkdir  # noqa: E402
 from viz.data import calibration as viz_cal  # noqa: E402
 from viz.data import health as viz_health  # noqa: E402
+from viz.data import snapshot_reader  # noqa: E402
+import viz_snapshot_fixtures as fx  # noqa: E402
 
 DENIED = "prohibited|not authorized"  # SQLite's two words for an authorizer refusal
 CANARY = "CNRY-7f3c91ab-DO-NOT-LEAK"
@@ -259,7 +261,6 @@ def canary_store(tmp_path):
 @pytest.fixture
 def frozen_readers(monkeypatch):
     monkeypatch.setattr(viz_cal, "datetime", _FrozenDT)
-    monkeypatch.setattr(viz_health, "datetime", _FrozenDT)
     monkeypatch.setattr(health_engine, "datetime", _FrozenDT)
 
 
@@ -267,6 +268,17 @@ def _build(conn, tmp_path, name="out.db", now=NOW):
     out = str(Path(tmp_path) / name)
     nr.write_narrow(conn, out, now=now)
     return out
+
+
+def _ref(conn, tmp_path):
+    """The reader oracle: the viz readers now take an open snapshot, so the reference for the
+    narrow file is the OWN view of the same store, published by the real own writer and opened
+    through viz's own-view reader (engram#5100 slice 4). The own view carries the full store
+    columns, so calibration is still recomputed from the nodes and the readers' windows still
+    apply; the edit counts and the health trend are the own writer's tables."""
+    home = Path(tmp_path) / "store"
+    fx.publish_own(home, conn, now=NOW)
+    return snapshot_reader.open_own(str(home), uid=os.getuid(), now=NOW)
 
 
 def _rows(path, table):
@@ -613,7 +625,7 @@ def test_n5_flag_rules_per_row(store, tmp_path):
 def test_n5_calibration_rows_equal_the_readers_output(store, tmp_path, frozen_readers):
     db, c = store
     out = _build(c, tmp_path)
-    ref = viz_cal.get_calibration_data(db)
+    ref = viz_cal.get_calibration_data(_ref(c, tmp_path))
     assert "error" not in ref
     want = []
     for window in ("corpus", "this_turn", "rolling_7"):
@@ -631,9 +643,9 @@ def test_n5_calibration_rows_equal_the_readers_output(store, tmp_path, frozen_re
     assert any(r["n"] == 0 and r["mean"] is None for r in _rows(out, "calibration"))
 
 
-def test_n5_by_type_keys_are_the_readers_and_node_types(store, frozen_readers):
+def test_n5_by_type_keys_are_the_readers_and_node_types(store, tmp_path, frozen_readers):
     db, c = store
-    ref = viz_cal.get_calibration_data(db)
+    ref = viz_cal.get_calibration_data(_ref(c, tmp_path))
     assert tuple(ref["corpus"]["by_type"]) == tuple(nr._CONFIDENCE_BEARING_TYPES)
     assert set(nr._CONFIDENCE_BEARING_TYPES) <= set(core.VALID_NODE_TYPES)
 
@@ -682,7 +694,7 @@ def test_n5_boundary_rows_at_each_cutoff(store, tmp_path, frozen_readers):
 def test_n5_edit_counts_and_health_trend_equal_viz_health(store, tmp_path, frozen_readers):
     db, c = store
     out = _build(c, tmp_path)
-    ref = viz_health.get_health_data(db)
+    ref = viz_health.get_health_data(_ref(c, tmp_path))
     assert "error" not in ref, ref
     want = sorted((day, act, n) for day, acts in ref["edit_by_day"].items()
                   for act, n in acts.items())
@@ -765,7 +777,7 @@ def test_n6_off_enum_values_land_under_unrecognized_and_never_in_the_file(store,
 def test_n6_valid_values_keep_their_own_keys_and_counts_add_up(store, tmp_path,
                                                                frozen_readers):
     db, c = store
-    ref = viz_cal.get_calibration_data(db)["corpus"]
+    ref = viz_cal.get_calibration_data(_ref(c, tmp_path))["corpus"]
     _enum_fixture(c)
     out = _build(c, tmp_path)
     cal = {(r["window"], r["dimension"], r["key"]): r for r in _rows(out, "calibration")}
@@ -810,7 +822,7 @@ def test_n6_the_enums_are_read_from_where_they_are_defined(store, tmp_path, monk
 def test_n6_defaults_behave_as_in_calibration_py(store, tmp_path, frozen_readers):
     db, c = store
     out = _build(c, tmp_path)
-    ref = viz_cal.get_calibration_data(db)["corpus"]
+    ref = viz_cal.get_calibration_data(_ref(c, tmp_path))["corpus"]
     assert "legacy_untyped" in ref["by_reasoning_type"] and "external" in ref["by_source_class"]
     cal = {(r["dimension"], r["key"]): r for r in _rows(out, "calibration")
            if r["window"] == "corpus"}
@@ -824,7 +836,7 @@ def test_n6_the_empty_quote_type_is_skipped_like_the_reader(store, tmp_path, fro
     c.execute("UPDATE nodes SET quote_type = '' WHERE id = 'n001'")
     c.commit()
     out = _build(c, tmp_path)
-    ref = viz_cal.get_calibration_data(db)["corpus"]["by_quote_type"]
+    ref = viz_cal.get_calibration_data(_ref(c, tmp_path))["corpus"]["by_quote_type"]
     got = {r["key"]: r["n"] for r in _rows(out, "calibration")
            if r["window"] == "corpus" and r["dimension"] == "by_quote_type"}
     assert got == {k: v["n"] for k, v in ref.items()}
@@ -1526,7 +1538,7 @@ def test_r3_an_unlisted_edit_action_is_other_and_never_in_the_file(store, tmp_pa
     assert CANARY not in acts and "zz_unlisted_action" not in acts
     assert "status_planned_to_done" not in acts
     # the listed actions count exactly as the health page counts them
-    ref = viz_health.get_health_data(db)
+    ref = viz_health.get_health_data(_ref(c, tmp_path))
     want = {(day, act): n for day, acts_ in ref["edit_by_day"].items()
             for act, n in acts_.items() if act in nr.EDIT_ACTIONS}
     assert {k: v for k, v in got.items() if k[1] != nr.OTHER} == want and want
@@ -1861,7 +1873,7 @@ def test_r5_the_dates_of_the_ordinary_fixture_are_unchanged(store, tmp_path, fro
     """The window bound drops nothing the page shows: the file still equals viz.data.health."""
     db, c = store
     out = _build(c, tmp_path)
-    ref = viz_health.get_health_data(db)
+    ref = viz_health.get_health_data(_ref(c, tmp_path))
     want = sorted((day, act, n) for day, acts in ref["edit_by_day"].items()
                   for act, n in acts.items())
     assert sorted((r["day"], r["action"], r["count"]) for r in _rows(out, "edit_counts")) == want
@@ -2075,8 +2087,8 @@ def test_r6_two_builds_of_the_same_store_agree_on_every_node_confidence_to_two_d
     assert strip(a) == strip(b)  # and the whole node row, once the sid is dropped
 
 
-def _reader_calibration(db):
-    ref = viz_cal.get_calibration_data(db)
+def _reader_calibration(c, tmp_path):
+    ref = viz_cal.get_calibration_data(_ref(c, tmp_path))
     assert "error" not in ref
     want = []
     for window in ("corpus", "this_turn", "rolling_7"):
@@ -2123,7 +2135,7 @@ def test_r6_calibration_is_computed_from_raw_confidence_not_the_rounded_column(
     out = _build(c, tmp_path)
     got = sorted(((r["window"], r["dimension"], r["key"], r["n"], r["mean"], r["p25"], r["p50"],
                    r["p75"], r["p90"], r["p95"]) for r in _rows(out, "calibration")), key=repr)
-    assert got == _reader_calibration(db)  # the reader works on the raw values
+    assert got == _reader_calibration(c, tmp_path)  # the reader works on the raw values
     # the control: had the calibration been fed the rounded values, it would differ
     for ntype in ("derivation", "conjecture", "lesson", "observation_factual"):
         raw = [r[0] for r in c.execute(

@@ -16,6 +16,7 @@ Structural / server-side checks that don't require a browser:
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -272,18 +273,13 @@ class TestGetConfigAutoSleep(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix="engram_cfg_ui_test_")
         self.engram_home = Path(self.tmpdir) / "agent_dir"
         self.engram_home.mkdir()
-        self.db_path = self.engram_home / "knowledge.db"
-        self.db_path.write_bytes(b"")
         self.config_path = self.engram_home / "config.json"
         self.config_path.write_text(json.dumps(_make_config(), indent=2))
 
-        viz_agents.AGENTS = {
-            "test": {
-                "name": "test",
-                "label": "Test",
-                "db": str(self.db_path),
-            }
-        }
+        # The config page serves the seat viz runs as: ENGRAM_HOME is its home (engram#5100 slice 4).
+        self._saved_env_home = os.environ.get("ENGRAM_HOME")
+        os.environ["ENGRAM_HOME"] = str(self.engram_home)
+        viz_agents.AGENTS = {"test": viz_agents._entry("test", label="Test", own=True)}
 
         self._server = HTTPServer(("127.0.0.1", 0), viz_server.Handler)
         self._port = self._server.server_address[1]
@@ -293,6 +289,10 @@ class TestGetConfigAutoSleep(unittest.TestCase):
     def tearDown(self):
         self._server.shutdown()
         viz_agents.AGENTS = self._saved_agents
+        if self._saved_env_home is None:
+            os.environ.pop("ENGRAM_HOME", None)
+        else:
+            os.environ["ENGRAM_HOME"] = self._saved_env_home
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _get_config(self, agent: str = "test") -> dict:
