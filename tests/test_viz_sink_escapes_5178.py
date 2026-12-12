@@ -193,7 +193,7 @@ _ESCAPED = [
     (BENCH, "series.version", "escAttr", 1),
     (BENCH, "state.agent", "escAttr", 3),
     (BENCH, "state.editWarnings[signal]", "escAttr", 1),
-    (BENCH, "aspect.points", "numOrDash", 1),
+    (BENCH, "aspect.points", "numOrDash", 2),
     (BENCH, "cd.input_domain[0]", "numOrDash", 1),
     (BENCH, "cd.input_domain[1]", "numOrDash", 1),
     (BENCH, "cd.output_range[0]", "numOrDash", 1),

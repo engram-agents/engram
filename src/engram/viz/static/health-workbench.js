@@ -1021,7 +1021,7 @@
       tile.appendChild(el("span", { class: "big", html: aScore === null ? "--" : aScore.toFixed(3) }));
       tile.appendChild(el("span", {
         class: "pts",
-        html: "&rarr; " + (aScore === null ? "--" : (aScore * aspect.points).toFixed(1)) + " / " + numOrDash(aspect.points) + " pts",
+        html: "&rarr; " + (aScore === null || numOrDash(aspect.points) === "--" ? "--" : (aScore * aspect.points).toFixed(1)) + " / " + numOrDash(aspect.points) + " pts",
       }));
       tile.appendChild(el("span", { class: "how", html: escAttr(state.agent) }));
       head.appendChild(tile);
