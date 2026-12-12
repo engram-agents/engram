@@ -60,6 +60,7 @@ The accepted (view, schema version) set is built from the publisher's own consta
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import sqlite3
@@ -518,6 +519,27 @@ _PAGE_VIEWS = {
     "search": {"own", "full"},
     "moments": {"own"},
 }
+
+
+UNREADABLE = "snapshot_unreadable"
+_LOG = logging.getLogger(__name__)
+
+
+def unreadable_state(snapshot, page: str, exc=None) -> dict:
+    """The ONE state a page carries when a read raises sqlite3.Error on a file that passed every
+    reader check (a table or column gone after publish, a version this viz cannot read): `error`
+    is "unavailable: snapshot of version N cannot be read by this viz" with N the file's own
+    schema version, `unavailable` the token `snapshot_unreadable`, and `detail` names the page and
+    the snapshot's view. The SQLite text is NEVER put in the payload (it can carry names out of the
+    file, and its remedy text was wrong for a snapshot); it goes to the server log."""
+    n = getattr(snapshot, "schema_version", None)
+    view = getattr(snapshot, "view", None)
+    if exc is not None:
+        _LOG.warning("%s page: the %s snapshot (schema version %s) cannot be read: %s: %s",
+                     page, view, n, type(exc).__name__, exc)
+    return {"error": f"unavailable: snapshot of version {n} cannot be read by this viz",
+            "unavailable": UNREADABLE,
+            "detail": f"{page} page, {view} view, schema version {n}"}
 
 
 def not_available(page: str, view: str) -> "str | None":

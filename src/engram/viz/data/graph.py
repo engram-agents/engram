@@ -81,8 +81,8 @@ def search_nodes(snapshot, query: str, limit: int = 20) -> dict:
 
         return {"results": results, "query": query}
 
-    except sqlite3.OperationalError as e:
-        return {"results": [], "error": str(e)}
+    except sqlite3.Error as e:
+        return {"results": [], **_sr.unreadable_state(snapshot, "search", e)}
     except Exception as e:
         return {"results": [], "error": str(e)}
 
@@ -195,11 +195,8 @@ def get_graph(snapshot) -> dict:
 
         return {"nodes": nodes, "edges": edges}
 
-    except sqlite3.OperationalError as e:
-        # Table may not exist yet
-        if "no such table" in str(e):
-            return {"nodes": [], "edges": [], "error": "Schema not initialised yet — start the MCP server first."}
-        return {"nodes": [], "edges": [], "error": str(e)}
+    except sqlite3.Error as e:
+        return {"nodes": [], "edges": [], **_sr.unreadable_state(snapshot, "graph", e)}
     except Exception as e:
         return {"nodes": [], "edges": [], "error": str(e)}
 
@@ -266,7 +263,7 @@ def get_graph_index(snapshot) -> dict:
         "nodes": [_index_node(n) for n in full.get("nodes", [])],
         "edges": full.get("edges", []),
     }
-    for key in ("error", "unavailable"):
+    for key in ("error", "unavailable", "detail"):
         if key in full:
             result[key] = full[key]
     return result
@@ -280,7 +277,7 @@ def get_node(snapshot, node_id: str) -> dict | None:
     failed to load, e.g. missing db / uninitialised schema)."""
     full = get_graph(snapshot)
     if full.get("unavailable"):
-        return {"unavailable": full["unavailable"]}
+        return {k: full[k] for k in ("error", "unavailable", "detail") if k in full}
     if full.get("error"):
         return None
     for n in full.get("nodes", []):

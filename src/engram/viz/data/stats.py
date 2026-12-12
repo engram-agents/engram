@@ -18,6 +18,8 @@ import re
 import sqlite3
 from pathlib import Path
 
+from . import snapshot_reader as _sr
+
 # Inline copy, not an import: viz/data modules import only the viz package; no tree-root module is guaranteed on sys.path (see the guarded engram_log_indexer import).
 # Pinned identical to every other copy by tests/test_bounded_sibling_lookups_3983.py.
 def _bounded_parents(here):
@@ -230,9 +232,9 @@ def get_stats_data(snapshot) -> dict:
         row = conn.execute("SELECT state FROM stats_state").fetchone()
         state = row[0] if row else None
     except sqlite3.Error as exc:
-        # SQLite's message can carry a name out of the file: capped and stripped, never raw.
-        return {"empty": True,
-                "reason": f"{STATS_TABLES_ABSENT} ({_reason_text(exc, _REASON_MAX)})"}
+        # A read that raises on an accepted file is the one named state, never SQLite's text.
+        state = _sr.unreadable_state(snapshot, "stats", exc)
+        return {"empty": True, "reason": state["error"], **state}
     if state != "ok":
         if isinstance(state, str) and state in _STATE_WORDS:
             return {"empty": True, "reason": f"{state}: {_STATE_WORDS[state]}"}

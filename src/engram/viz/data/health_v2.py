@@ -68,6 +68,7 @@ import stat
 from datetime import datetime, timezone
 
 from .. import agents as viz_agents
+from . import snapshot_reader as _sr
 
 # Matches health.engine.write_snapshot's own filename shape exactly:
 #   filename = f"{turn}-{checkpoint_mode}-{ts}.json"
@@ -700,8 +701,10 @@ def _live_from_snapshot(snapshot) -> dict:
             return _unavailable()
         rows = conn.execute("SELECT turn, timestamp, health_score FROM health_trend "
                             "ORDER BY timestamp, turn").fetchall()
-    except sqlite3.Error:
-        return _unavailable()
+    except sqlite3.Error as exc:
+        state = _sr.unreadable_state(snapshot, "health live score", exc)
+        return _unavailable(state["error"], unavailable=state["unavailable"],
+                            detail=state["detail"], error=state["error"])
     if not rows:
         return _unavailable()
     turn, _stamp, score = rows[-1][0], rows[-1][1], rows[-1][2]

@@ -13,6 +13,8 @@ import sqlite3
 
 from datetime import datetime, timedelta, timezone
 
+from . import snapshot_reader as _sr
+
 # ---------------------------------------------------------------------------
 # Queries replicated from server.py:_compute_confidence_distribution.
 # viz_server.py is stdlib-only; importing server.py would pull in the full
@@ -224,7 +226,7 @@ def get_calibration_data(snapshot) -> dict:
             w = _windows_from_table(conn)
             corpus, this_turn, rolling_7 = w["corpus"], w["this_turn"], w["rolling_7"]
     except sqlite3.Error as exc:
-        return {"error": f"Could not read the snapshot: {exc}"}
+        return _sr.unreadable_state(snapshot, "calibration", exc)
 
     # Drift: this_turn p50 vs corpus p50, only when this_turn has ≥3 samples
     # (mirrors engram_diagnose gate: avoids noisy single-node drift reports)

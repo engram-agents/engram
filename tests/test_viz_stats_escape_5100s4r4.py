@@ -12,6 +12,7 @@ through a formatter that returns a number or a dash.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import shutil
@@ -166,10 +167,13 @@ def test_r3_g1_a_sqlite_error_text_is_not_carried_raw_into_the_reason():
         def execute(self, *a, **k):
             raise sqlite3.OperationalError(f"malformed database schema ({PLANT})")
 
-    d = viz_stats_data.get_stats_data(_Stub(_Boom(), "narrow", "2026-01-01T00:00:00Z"))
+    snap = _Stub(_Boom(), "narrow", "2026-01-01T00:00:00Z")
+    snap.schema_version = 3
+    d = viz_stats_data.get_stats_data(snap)
     assert d["empty"] is True
-    assert not any(ch in d["reason"] for ch in "<>&\"'"), d
-    assert len(d["reason"]) <= 120 and viz_stats_data.STATS_TABLES_ABSENT in d["reason"]
+    assert not any(ch in json.dumps(d) for ch in "<>"), d
+    # a read that raises on an accepted file is the one named state (group 3), not SQLite's text
+    assert d["reason"] == "unavailable: snapshot of version 3 cannot be read by this viz"
 
 
 @pytest.mark.parametrize("view", VIEWS)

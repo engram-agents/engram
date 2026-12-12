@@ -144,7 +144,11 @@ def load_moments(snapshot) -> dict:
         return {"groups": [], "unavailable": msg}
     conn = snapshot.conn
     groups = []
-    for person_id, claim, meta, tier, moments in _scan_persons(conn):
+    try:
+        persons = list(_scan_persons(conn))
+    except sqlite3.Error as exc:
+        return {"groups": [], **_sr.unreadable_state(snapshot, "moments", exc)}
+    for person_id, claim, meta, tier, moments in persons:
         name = _clean_str(meta.get("name"))
         if name is None and isinstance(claim, str):
             # claim is "<name> — <relation>" (see _add_person_impl).

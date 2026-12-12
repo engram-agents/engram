@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import sqlite3
 
+from . import snapshot_reader as _sr
+
 
 def get_sql_backup_capability() -> dict:
     """Return the dashboard interpreter's real SQL-backup capability.
@@ -167,9 +169,8 @@ def get_health_data(snapshot) -> dict:
 
         return data
 
-    except sqlite3.OperationalError as e:
-        if "no such table" in str(e):
-            return {"error": "Schema not initialised yet", "backup_capability": backup_capability}
-        return {"error": str(e), "backup_capability": backup_capability}
+    except sqlite3.Error as e:
+        return {**_sr.unreadable_state(snapshot, "health", e),
+                "backup_capability": backup_capability}
     except Exception as e:
         return {"error": str(e), "backup_capability": backup_capability}

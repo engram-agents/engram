@@ -72,6 +72,7 @@ import gzip
 import json
 import logging
 import os
+import sqlite3
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
@@ -93,6 +94,7 @@ from .data import health as viz_health_data
 from .data import health_v2 as viz_health_v2_data
 from .data import moments as viz_moments_data
 from .data import schema as viz_schema_data
+from .data import snapshot_reader as viz_snapshot_reader
 from .data import stats as viz_stats_data
 
 # ---------------------------------------------------------------------------
@@ -613,7 +615,14 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
                 resp.update(error=res.unavailable, unavailable=res.reason, detail=res.detail,
                             notes=list(res.notes))
             else:
-                resp = reader(res.snapshot)
+                try:
+                    resp = reader(res.snapshot)
+                except sqlite3.Error as exc:
+                    # Backstop: a reader that lets a SQLite error out (a read it did not guard)
+                    # still gives the page the ONE named state, never a 500 or SQLite's text.
+                    resp = dict(unavailable_base)
+                    resp.update(viz_snapshot_reader.unreadable_state(
+                        res.snapshot, getattr(reader, "__name__", "page"), exc))
                 resp.setdefault("snapshot", res.snapshot.freshness())
                 resp["notes"] = list(res.notes)
         resp["agent"] = agent_name
