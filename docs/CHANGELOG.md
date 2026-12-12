@@ -44,6 +44,16 @@ with an `-alpha` suffix during the alpha phase.
   `warning: stale owner temp-dir sweep failed: FileNotFoundError: ...` and stopped).
 
 - The build honours `SOURCE_DATE_EPOCH`: set to an integer count of Unix seconds, it replaces the clock in the build version stamp, so two builds of one commit with the same value carry the same version, and the build manifest (`.engram-build-manifest.json`) gains two fields: `build_stamp` (the 14-digit stamp used) and `build_stamp_source` (`SOURCE_DATE_EPOCH` or `clock`), so a digest mismatch can say which epoch each side built with (for the #4327 self-reload gate). A set value that is empty, not a plain base-10 integer, negative or out of range makes the build refuse and name the value (a value of thousands of digits too); it never falls back to the clock. Unset, nothing changes. (part of #5061)
+- The engramd owner can run the store's one-time setup (the migration ladder and its self-heals) itself (unit S-2
+  of #2652, part A). The setting is `engramd.setup_via_owner` in `config.json`; it is off unless the value is the
+  boolean `true`. Off, the owner refuses a store that is behind its schema (exit 5), as before. On, it checks the
+  file is an ENGRAM store (an SQLite header and a `nodes` table; anything else is exit 5 and is left untouched),
+  takes the pre-migration backup from its own connection (a consistent copy, mode 0600, kept if a rung then
+  fails), runs the setup under the setup lock (waits at most 60 s), checks the version, and only then binds. If
+  the backup or a migration rung fails, or the setup lock is not obtained, the owner exits 7 (`EXIT_SETUP_FAILED`),
+  binds nothing, and logs one ERROR line with the code and a short, path-free reason. The supervisor retries 7
+  with back-off, like 5 and 6. Because the setting name ends in `_via_owner`, the SessionStart owner launcher
+  starts an owner for a seat that sets it.
 - A checkpoint can read one engramd owner snapshot instead of opening the live store (unit B-2 of #2652,
   #5063). The setting is `engramd.commit_snapshot_reads_via_owner` in `config.json`; it is off unless the
   value is the boolean `true`. When it is on and this server's store is this home's store, a checkpoint asks

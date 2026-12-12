@@ -30,7 +30,7 @@ the module's own naming rule (the read flags name their caller). Cells, each wri
     O8  a REAL owner answers `_refuse_config_missing` end to end
   Version, ledger:
     V1  CONTRACT_VERSION == "1.5" (an added method is a MINOR change) and a real owner reports it
-    L1  row 84 is `behind-flag`, names the flag and the three paths; the direct ceiling is 5; the checker passes
+    L1  row 84 is `behind-flag`, names the flag and the three paths; the direct ceiling is 3 (6 before S-2 and slice 4 of #5100); the checker passes
 """
 
 from __future__ import annotations
@@ -639,7 +639,8 @@ def _checker():
     return mod
 
 
-def test_l1_row_84_is_behind_flag_names_the_flag_and_the_three_paths_and_the_ceiling_is_five():
+# Removed-test: tests/test_config_missing_via_owner_5098.py::test_l1_row_84_is_behind_flag_names_the_flag_and_the_three_paths_and_the_ceiling_is_four — renamed to ..._is_three; slice 4 of #5100 moves row 76 out of the direct class, so the direct ceiling goes from 4 to 3
+def test_l1_row_84_is_behind_flag_names_the_flag_and_the_three_paths_and_the_ceiling_is_three():
     mod = _checker()
     text = LEDGER.read_text(encoding="utf-8")
     states, problems = mod.row_states(text)
@@ -647,8 +648,8 @@ def test_l1_row_84_is_behind_flag_names_the_flag_and_the_three_paths_and_the_cei
     assert dict(states)["84"] == "behind-flag"
     ceiling, problem = mod.section1_ceiling(text)
     assert problem is None, problem
-    assert ceiling == 5
-    assert len([n for n, v in states if v == "direct"]) == 5
+    assert ceiling == 3
+    assert len([n for n, v in states if v == "direct"]) == 3
     row = next(line for line in text.splitlines() if line.startswith("| 84 |"))
     assert f"engramd.{KEY}" in row
     low = row.lower()

@@ -32,6 +32,11 @@
                                        tool holds the store (or another holder does), or taking the
                                        lock hit a transient resource error (EMFILE, ENFILE, ENOSPC,
                                        ENOLCK, EAGAIN); the owner starts once that has cleared.
+           7  EXIT_SETUP_FAILED     -> restarted, once per ThrottleInterval (S-2, #2652): with
+                                       engramd.setup_via_owner ON, the owner's own one-time setup of
+                                       the store failed (the pre-migration backup, a migration rung or
+                                       the setup lock); often transient (a full disk, a busy store).
+                                       Nothing was bound.
          launchd has NO start limit: a persistent non-zero exit (a refusal the install-time
          preflight cannot see, or an owner already running unsupervised) retries once every
          ThrottleInterval (60 s) indefinitely. The systemd unit no longer reaches a permanent
