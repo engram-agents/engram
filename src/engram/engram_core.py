@@ -5639,9 +5639,13 @@ def _rebuild_cascade_markers_for_resolved_kind(conn: sqlite3.Connection, bump_ve
 # S-2 (#2652): the ONE capping function for every message that goes into an agent's context (the owner's
 # refusal reasons, the owner's `ensure_setup` error, the server's refusal raised from `_get_db`).
 # A path segment may hold spaces when another separator follows it (`<home>/My Docs/secret` is ONE token); the
-# LAST segment ends at whitespace, so a final segment with a space keeps its tail. Over-redaction (two paths and the
-# words between them become one `<path>`) is the safe direction.
-_PATH_TOKEN = re.compile(r"(<home>)?(?:[A-Za-z]:)?(?:[/\\][^/\\'\"<>:;,)\n]*(?=[/\\]))*[/\\][^\s'\"<>:;,)]+")
+# LAST segment ends at whitespace, so a final segment with a space keeps its tail. A middle segment must START with a
+# non-space character and holds words separated by spaces, so a run of `/ ` pairs cannot start a match: the scan is
+# linear (a looser segment class was quadratic on 8000 such pairs, about 1 s, found by Luria's read, 12-12).
+_PATH_WORD = r"[^/\\\s'\"<>:;,)]+"
+_PATH_TOKEN = re.compile(
+    r"(<home>)?(?:[A-Za-z]:)?(?:[/\\]" + _PATH_WORD + r"(?: +" + _PATH_WORD + r")*(?=[/\\]))*[/\\][^\s'\"<>:;,)]+"
+)
 
 
 def capped_for_agent(text, home, limit: int) -> str:
@@ -7637,8 +7641,8 @@ def _no_setup_beside_failing_owner(why: str) -> None:
     done, so the next call decides again); below it raises, naming the owner's failure.
 
     Files (measured 12-12, cells 8f and 8g): beside a live connection the probe changes nothing in the directory; with
-    NO other connection a `mode=ro` open of a WAL store may create empty `-wal` and `-shm` files, as any SQLite reader
-    does, and never touches the store file itself.
+    NO other connection a `mode=ro` open of a WAL store may create a zero-length `-wal` and a fixed-size `-shm` (32768 bytes here), as any SQLite
+    reader does, and never touches the store file itself.
 
     Known bound (reviewer-fairy finding 2, 12-12): after an ask TIMEOUT the owner may still be inside its always-run,
     non-versioned self-heals with every rung already bumped. `found >= LATEST` then proceeds, as it should (the schema is

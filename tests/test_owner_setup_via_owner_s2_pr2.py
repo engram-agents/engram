@@ -862,8 +862,8 @@ def test_8f_with_a_live_connection_on_the_store_the_version_probe_changes_no_fil
 
 
 def test_8g_with_no_other_connection_the_version_probe_leaves_the_store_file_byte_identical(home, monkeypatch):
-    """The bound, measured 12-12: with NO other connection a `mode=ro` open of a WAL database may create empty `-wal` and
-    `-shm` files (any SQLite reader does). The store file itself is never touched and nothing else appears."""
+    """The bound, measured 12-12: with NO other connection a `mode=ro` open of a WAL database may create a zero-length `-wal`
+    and a fixed-size `-shm` (any SQLite reader does). The store file itself is never touched and nothing else appears."""
     import hashlib
     core, _ = _decide_with(home, monkeypatch, classify="failing", answer=_answer())
 
@@ -875,3 +875,171 @@ def test_8g_with_no_other_connection_the_version_probe_leaves_the_store_file_byt
     assert digest() == digest_before
     new = {n for n, _ in _dir_listing(home)} - names_before
     assert new <= {"knowledge.db-wal", "knowledge.db-shm"}, new
+
+
+# --- cells 13e, 26, 26b, 27, 28, 29: Luria's survivors (M5, M23/24/27, M16/26, M20) and the slowness she measured ------
+
+@requires_linux_owner
+def test_13e_flag_off_beside_a_live_owner_the_server_does_todays_setup_and_never_asks(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest)
+    _write_config(home, flag=None)
+    owner = _start_owner(home)          # flag OFF: the owner's start migrates nothing, so the store starts current
+    calls = _count_ensure_setup_calls(owner)
+    try:
+        conn = sqlite3.connect(str(home / "knowledge.db"))
+        try:
+            conn.execute(f"PRAGMA user_version = {latest - 1}")      # behind again, so a direct setup is observable
+            conn.commit()
+        finally:
+            conn.close()
+        core = _server_ready(home, monkeypatch)
+        trace = _Trace(monkeypatch)
+        core._get_db().close()
+        assert calls == []
+        assert trace.setup_statements != []                          # today's setup ran in THIS process
+        assert _user_version(home / "knowledge.db") == latest
+    finally:
+        owner.stop()
+
+
+def _fake_client(ping):
+    import types
+
+    class Ok:
+        pass
+
+    class Unavailable:
+        def __init__(self, reason):
+            self.reason = reason
+    ns = types.SimpleNamespace(Ok=Ok, Unavailable=Unavailable, socket_path_for_home=lambda h: "sock")
+    ns.read = lambda *a, **k: ping(ns)
+    return ns
+
+
+def _raiser(exc):
+    def ping(ns):
+        raise exc
+    return ping
+
+
+@pytest.mark.parametrize("name,ping,expect", [
+    ("ok", lambda ns: ns.Ok(), "live"),
+    ("down", lambda ns: ns.Unavailable("down"), "down"),
+    ("timeout", lambda ns: ns.Unavailable("timeout"), "failing"),
+    ("busy", lambda ns: ns.Unavailable("busy"), "failing"),
+    ("no-reason", lambda ns: ns.Unavailable(None), "failing"),
+    ("some other answer", lambda ns: object(), "failing"),
+    ("the client raises", _raiser(RuntimeError("injected")), "failing"),
+    ("the client exits", _raiser(SystemExit(3)), "failing"),
+])
+def test_26_each_ping_answer_maps_to_exactly_one_owner_state(home, monkeypatch, name, ping, expect):
+    _real_store_at(home, engram_core.LATEST_SCHEMA_VERSION)
+    _write_config(home, flag=True)
+    core = _core()
+    monkeypatch.setattr(_owner_read, "import_runtime", lambda module: _fake_client(ping))
+    assert core._classify_owner_for_setup() == expect
+
+
+def test_26b_a_client_that_cannot_be_loaded_is_a_failing_owner(home, monkeypatch):
+    _real_store_at(home, engram_core.LATEST_SCHEMA_VERSION)
+    core = _core()
+
+    def cannot_load(module):
+        raise ImportError("injected")
+    monkeypatch.setattr(_owner_read, "import_runtime", cannot_load)
+    assert core._classify_owner_for_setup() == "failing"
+
+
+@pytest.mark.parametrize("state,hook,route,asks", [
+    ("live", False, "answered", ["ensure_setup"]),
+    ("live", True, "skip", []),
+    ("down", False, "direct", []),
+    ("down", True, "direct", []),
+    ("failing", False, "current", []),
+    ("failing", True, "current", []),
+])
+def test_26c_the_route_for_each_owner_state_and_caller_class(home, monkeypatch, state, hook, route, asks):
+    core, asked = _decide_with(home, monkeypatch, classify=state, answer=_answer())
+    wait = core.SETUP_WAIT_HOOK if hook else core.SETUP_WAIT_SERVER
+    got, answer = core._decide_setup_beside_owner(wait)
+    assert got == route
+    assert (answer is not None) == (route == "answered")
+    assert asked == asks
+
+
+def _failed_answer(owner, monkeypatch, **run_over):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    run = {"outcome": {}, "required": latest, "before": latest - 1, "found": latest - 1, "lock_error": None,
+           "raised": None}
+    run.update(run_over)
+    monkeypatch.setattr(owner, "_setup_run_on_owner_conn", lambda: dict(run))
+    return _ask(owner)
+
+
+def test_28_the_failed_answers_error_names_what_went_wrong_in_each_branch(home, monkeypatch):
+    owner = _quiet_owner(home)
+    try:
+        core = _core()
+        raised = _failed_answer(owner, monkeypatch, raised=ValueError("boom detail"), found=None)
+        assert raised["state"] == "failed"
+        assert raised["error"] == "the one-time setup raised ValueError: boom detail", raised
+        locked = _failed_answer(owner, monkeypatch, lock_error=core.DbSetupLockError("held"), found=None)
+        assert locked["error"] == "setup lock not obtained (DbSetupLockError), so the one-time setup did not run", locked
+        backup = _failed_answer(owner, monkeypatch, outcome={"backup": "failed: disk full", "failed_rung": None})
+        assert backup["error"].startswith("pre-migration backup failed: ") and backup["error"].endswith("(no rung ran)"), backup
+        assert "disk full" in backup["error"] and backup["backup"].startswith("failed")
+        rung = _failed_answer(owner, monkeypatch, outcome={"failed_rung": 3, "error": "rung three broke", "backup": "ok"})
+        assert rung["error"].startswith("migration rung 3 (") and rung["error"].endswith("raised: rung three broke"), rung
+        assert rung["failed_rung"] == 3
+        neither = _failed_answer(owner, monkeypatch, outcome={"backup": "ok"})
+        assert neither["error"] == "no rung reported an error", neither
+    finally:
+        owner.stop()
+
+
+def test_28b_a_run_that_leaves_no_readable_version_says_so_in_the_error(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    owner = _quiet_owner(home)
+    try:
+        run = {"outcome": {}, "required": latest, "before": latest, "found": None, "lock_error": None, "raised": None}
+        monkeypatch.setattr(owner, "_setup_run_on_owner_conn", lambda: dict(run))
+
+        class _Unreadable:
+            in_transaction = False
+
+            def execute(self, *a, **k):
+                raise sqlite3.OperationalError("injected")
+        real_conn, owner._owner_conn = owner._owner_conn, _Unreadable()
+        try:
+            answer = _ask(owner)
+        finally:
+            owner._owner_conn = real_conn
+        assert answer["error"] == "the store's schema version could not be read after the setup", answer
+    finally:
+        owner.stop()
+
+
+def test_27_the_owners_count_error_class_is_sanitized_before_it_becomes_a_flag_value(home, monkeypatch):
+    db = _real_store_at(home, engram_core.LATEST_SCHEMA_VERSION)
+    core = _core()
+    seen = []
+    monkeypatch.setattr(core, "_record_restore_detection_failed", lambda conn, name: seen.append(name))
+    conn = sqlite3.connect(str(db))
+    try:
+        core._restore_state_from_owner_answer(conn, _answer(null_embeddings=None,
+                                                             null_embeddings_error="Sq lite!\n<x>Error_Y" + "z" * 200))
+    finally:
+        conn.close()
+    assert seen == [("SqlitexError_Y" + "z" * 200)[:80]], seen
+    assert len(seen[0]) == 80 and all(ch.isalnum() or ch == "_" for ch in seen[0])
+
+
+def test_29_capping_a_long_run_of_slash_space_pairs_is_linear(tmp_path):
+    import time
+    text = "/ " * 16000
+    started = time.perf_counter()
+    out = engram_core.capped_for_agent(text, str(tmp_path), 500)
+    elapsed = time.perf_counter() - started
+    assert len(out) <= 500
+    assert elapsed < 0.5, f"{elapsed:.2f} s: the path pattern is not linear (the quadratic one took about 4 s here)"
