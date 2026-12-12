@@ -9,6 +9,36 @@ with an `-alpha` suffix during the alpha phase.
 
 ## [Unreleased]
 
+## [v0.5.8] - 2026-12-12
+
+A patch release. The changes merged on `dev` since v0.5.7 ship with it. Read
+"Upgrading" first: one new setting is on by default. The entries below cover
+the user-facing changes; changes to tests and CI alone are not listed.
+
+### Upgrading
+
+- One new owner setting is on by default: `engramd.store_read_reads_via_owner`
+  (#5053, part of #2652). Unless `$ENGRAM_HOME/config.json` writes it as
+  something other than the boolean `true` (`false`, or the string `"true"`, or
+  any other value, turns it off), `tools/store_read.py` (the four typed store reads used by the
+  agent documents, the installer's node count and the health exam's schema
+  check) asks the engramd owner when one answers, reads the store read-only when
+  no owner is listening, and refuses (exit 3) without opening the store when an
+  owner is there but fails. On a home where the owner cannot start (an NFSv4 run
+  directory), write it as `false`. While it is on, the installer's step 1
+  refuses a home too deep for the owner socket (an `ENGRAM_HOME` longer than 86
+  bytes on macOS or 90 on Linux: shorten it or write the setting as `false`);
+  the refusal comes before anything is written.
+- Every other owner setting added since v0.5.7 is off unless `config.json`
+  writes it as the boolean `true`: `commit_snapshot_reads_via_owner`,
+  `config_missing_reads_via_owner`, `engram_backup_cli_reads_via_owner`,
+  `fts_integrity_reads_via_owner`, `repair_embeddings_via_owner` and
+  `setup_via_owner` (all under `engramd`).
+- A `config.json` that exists but cannot be used turns every owner setting off,
+  the default-on one included.
+- A lost `config.json` is no longer regenerated when `knowledge.db` exists
+  (#4705, below): restore it from a backup.
+
 ### Added
 
 - `python3 engram_backup.py verify <store>` and `dump <store> <out.sql>` can read one owner snapshot instead
@@ -88,6 +118,36 @@ with an `-alpha` suffix during the alpha phase.
 - A daily compressed transcript archive. Sleep now runs `tools/archive_transcripts.py` (Step 4.8) every night, with no option to turn it off. It saves every `.jsonl` Claude Code transcript (subagent transcripts included) under `~/.claude/projects` into `$ENGRAM_HOME/transcript-archive/` as one xz file per run, holding only the bytes added since the last run (a byte offset kept per file, no timestamps). Archives are never overwritten or deleted. `archive_transcripts.py --replay <empty dir>` rebuilds every transcript byte for byte, and a gap, an overlap, or a transcript that shrank is a loud failure (the run exits 2 and names the file), and the other transcripts are still archived. The archive folder is git-ignored and owner-only. What it does not protect: transcripts stay on the machine; files that are not `.jsonl` are not covered; a transcript replaced by a different file of the same size or larger is not detected, because the offsets prove length, not content. (part of #4647)
 
 - A `local` CLAUDE.md profile: a shorter `CLAUDE.md` designed for one agent working with one user on one machine, with no agent team and no long-running autonomous loop. It was created for the team's local benchmark work (https://github.com/engram-agents/engram-benchmarks); the full profile stays the default. It is the same identity template with fewer components, rendered by a second manifest and shipped as `template.CLAUDE.local.md`, whose first line names the profile. **It keeps** the identity opening and the re-orient steps, the authority table with its consent paragraph and the GitHub-is-public rule, the trust-tier pointer and the signature rule for outward messages, the model-identity gate's action (compare the model family at session start, stop and tell the user on a mismatch), its match and unset cases, and its pointer to the `engram-model-switch-read` skill, the session-start reading list, the write and read disciplines, the confidence anchors, the ban on the native deep-research and `Workflow` tools, the notes rule and the ENGRAM reference. It does NOT remove outward-communication safeguards: the authority table, the trust-tier pointer and the signature rule are kept. **It does not carry** "Who I Am" and "My Collaborator", the forum CLI pointer, agent coordination, generative curiosity, the loop-mode policy and its arming rule, plan-by-results, the rest of the model gate's text (its opening paragraph, its rationale paragraph and its alpha-backstop paragraph), the rest of cross-surface persistence, the metric-gate rule, the fairy and delegation sections other than the ban, or the infrastructure locations. **It is not fully tested:** it has not been measured with a real bootstrap on a fresh home, a real upgrade, or the whole test suite, and nothing here says how a model behaves under it. Choose it at install with `bash tools/install.sh --claude-md-profile local` (or `bootstrap.py --claude-md-profile local`); the choice is recorded as `claude_md_profile` in `config.json` (the config writer leaves a `config.json.engram-backup.<stamp>` copy beside it), and a later default install overwrites a stale `local` record with `full`. Bootstrap prints the purpose and the limits when the profile is chosen. The upgrade's `check-claude-md-drift.py` reads that record too (pass `--engram-home`) and diffs the recorded profile's template; an unrecognised value exits 2 with "undetermined" and compares nothing. An upgrade compares your file against the template of the recorded profile only and never switches profiles for you. The default is unchanged: with no option, the full template is rendered and nothing is recorded.
+
+- `tools/fts_integrity_check.py` runs the health exam's FTS check as a tool instead of a pasted snippet that
+  opened the live store (part of #2652, #5018). Behind `engramd.fts_integrity_reads_via_owner`, off by default.
+  Off: one read-only open of the store, as before (it can leave two sidecar files beside a closed WAL store).
+  On, with an owner that answers: the owner writes one snapshot into a private (0700) temp directory, the check
+  runs on that snapshot, and the directory is removed (a SIGKILL can leave it behind). On, with no owner
+  listening, or with an owner that fails: the check prints one `SKIP fts-integrity` line and the store is not
+  opened.
+- The git backup commits the knowledge dump as parts (#5017, PRs 5029, 5031 and 5037). Both commit paths
+  split `knowledge.sql` into `knowledge.sql.d/` (cut only between statements, at most 40 MiB a part, with a
+  `MANIFEST.json` of each part's size and sha256), and the first such commit stops tracking the single
+  `knowledge.sql`, which stays on disk unchanged. Readers of the git history join either layout. A seat whose
+  push was already refused for an oversize file can run `backup_remote_repair.py --squash-unpushed`
+  (`--dry-run` first) to squash its unpushed commits into one; it reads local refs only and is never automatic.
+- `engram_sign` takes the human's name in the signature line from a new optional `config.json` key,
+  `primary_user_display` (#5023, PR 5024). Absent, it uses `primary_user` as before. Present but blank, or not
+  a string, the signature is refused and the key is named.
+- Secrets tools (part of #4842, PR 4856): `secrets_check.py` checks `$ENGRAM_HOME/secrets/` (the folder at
+  0700 and each file at 0600, with no extra ACL entries; on Linux it reads the ACL with `getfacl`), and
+  `secret-env` and `secret-put` pass a stored value to a command or store one without printing it.
+- `tools/repo_watch.py` (#5034, PRs 5036 and 5050): `outside` lists what accounts outside the team wrote in a
+  set of repositories since a saved cursor; `triage` is the former `tools/triage_report.py` (that file is
+  removed); `feedback-draft` turns a saved feedback mail into an issue draft for a hand read, and
+  `feedback-seen` says whether an issue already carries that draft's marker. None of them writes to GitHub;
+  `outside` saves its cursor and `feedback-draft` writes its draft file.
+
+- The refusal for a missing `config.json` can classify the store by asking the owner (`store_class`) instead of
+  opening it (#5098, part of #2652, #5161). Behind `engramd.config_missing_reads_via_owner`, off by default and
+  not on the default-on list. This path runs only when `config.json` is missing, so only a default-on setting
+  can be on there: in this release the owner path cannot be selected.
 
 ### Changed
 
