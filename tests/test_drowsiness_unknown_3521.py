@@ -34,9 +34,11 @@ non-regular file, EIO).
   * A transcript that ``_resolve_jsonl`` resolved but that vanishes before the
     open (``FileNotFoundError``) is UNKNOWN by design: resolved, then
     unreadable.
-  * The healthy dict renders byte-identical to dev for every band, and the
-    callers (engram-surface-hook.py, context_tracker_hook.py) are unchanged:
-    nothing here may raise through them.
+  * The healthy usage dict is byte-identical to dev's for every band, and the
+    banner takes the healthy branch (expected prefix, no "unknown", no stamp,
+    nothing on stderr); the banner wording is pinned in
+    test_drowsiness_display_levels.py. The callers (engram-surface-hook.py,
+    context_tracker_hook.py) are unchanged: nothing here may raise through them.
 
 Cell classes (the dev red/green record is in the PR handoff):
   * healthy / legitimate-None cells -- GREEN on unmodified dev (they pin that
@@ -153,7 +155,7 @@ def _unknown_type(usage) -> str:
 
 
 # --------------------------------------------------------------------------
-# healthy dict: byte-identical to dev for every band
+# healthy dict: usage byte-identical to dev for every band; banner takes the healthy branch
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("tokens,ceiling,literal_prefix", [

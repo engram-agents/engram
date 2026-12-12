@@ -210,9 +210,17 @@ class TestFormatDrowsinessOutput(unittest.TestCase):
         self.assertIn("engram-nap skill", out)
         self.assertIn("engram_checkpoint", out)
         self.assertIn("warm briefing", out)
+        # Pin the order inside the nap instruction itself: in the text after the
+        # first "engram-nap skill", the checkpoint is named before the first
+        # "warm briefing". (Not against the LAST "warm briefing": the non-loop
+        # consequence sentence names the briefing after the checkpoint whatever
+        # the instruction says.)
+        after_skill = out[out.index("engram-nap skill"):]
+        self.assertIn("engram_checkpoint", after_skill)
+        self.assertIn("warm briefing", after_skill)
         self.assertLess(
-            out.index("engram_checkpoint"), out.rindex("warm briefing"),
-            msg="engram_checkpoint must come before the warm-briefing rewrite",
+            after_skill.index("engram_checkpoint"), after_skill.index("warm briefing"),
+            msg="the nap instruction must name engram_checkpoint before the warm-briefing rewrite",
         )
         self.assertIn("refuse", out, msg="the consequence of the wrong order must be stated")
 
