@@ -344,13 +344,16 @@ def test_slice_one_has_rules_for_exactly_the_two_methods(script):
     assert set(script.effect_rules()) == {"use_reward", "advance_moment_cursor"}
 
 
-def test_the_real_owners_other_five_write_methods_are_the_uncovered_ones(script):
-    """The table is checked against the owner's own WRITE_METHODS (read from the tree under test): the five
-    other write methods are the uncovered ones. Red under a hand-typed list (it cannot follow the owner)."""
+# Removed-test: tests/test_engramd_stress_slice1.py::test_the_real_owners_other_five_write_methods_are_the_uncovered_ones — renamed to ..._other_six_...: S-2 PR2 (#2652) adds the owner write op ensure_setup, so the uncovered set is six
+def test_the_real_owners_other_six_write_methods_are_the_uncovered_ones(script):
+    """The table is checked against the owner's own WRITE_METHODS (read from the tree under test): the six
+    other write methods are the uncovered ones (the five before S-2 PR2, plus `ensure_setup`). Red under a
+    hand-typed list (it cannot follow the owner)."""
     wm = script.load_write_methods(SRC_TREE, sys.executable)
     assert {"use_reward", "advance_moment_cursor"} <= set(wm)
     assert script.uncovered_write_methods(wm) == sorted(set(wm) - {"use_reward", "advance_moment_cursor"})
-    assert len(script.uncovered_write_methods(wm)) == 5
+    assert "ensure_setup" in script.uncovered_write_methods(wm)
+    assert len(script.uncovered_write_methods(wm)) == 6
 
 
 def test_an_op_without_a_rule_is_refused_naming_it(script):
