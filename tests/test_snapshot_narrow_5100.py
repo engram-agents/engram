@@ -56,6 +56,7 @@ from viz.data import calibration as viz_cal  # noqa: E402
 from viz.data import health as viz_health  # noqa: E402
 from viz.data import snapshot_reader  # noqa: E402
 import viz_snapshot_fixtures as fx  # noqa: E402
+from snapshot_conn_guard_5176 import snapshot_conn_guard, track  # noqa: E402,F401
 
 DENIED = "prohibited|not authorized"  # SQLite's two words for an authorizer refusal
 CANARY = "CNRY-7f3c91ab-DO-NOT-LEAK"
@@ -104,7 +105,7 @@ def _make_store(tmp_path, *, canary=None, name="store"):
     finally:
         core._configure_paths(orig)
     db = str(d / "knowledge.db")
-    c = sqlite3.connect(db)
+    c = track(sqlite3.connect(db))
     c.row_factory = sqlite3.Row
     cn = canary or "x"
 
@@ -352,13 +353,13 @@ def test_n1_schema_is_the_spec_table():
 def test_n1_the_check_catches_an_extra_table_or_column(store, tmp_path):
     db, c = store
     out = _build(c, tmp_path)
-    x = sqlite3.connect(out)
+    x = track(sqlite3.connect(out))
     x.execute("ALTER TABLE nodes ADD COLUMN claim TEXT")
     x.commit()
     x.close()
     with pytest.raises(AssertionError):
         _assert_schema_exact(out)
-    x = sqlite3.connect(out)
+    x = track(sqlite3.connect(out))
     x.execute("CREATE TABLE extra_t (v TEXT)")
     x.commit()
     x.close()
@@ -372,7 +373,7 @@ def test_n1_the_check_catches_an_extra_table_or_column(store, tmp_path):
 def test_n2_canary_scan_finds_a_planted_canary():
     """Positive control: the byte scan used below can say no."""
     p = Path(tempfile.mkdtemp()) / "c.db"
-    x = sqlite3.connect(p)
+    x = track(sqlite3.connect(p))
     x.execute("CREATE TABLE t (v TEXT)")
     x.execute("INSERT INTO t VALUES (?)", (CANARY,))
     x.commit()
@@ -883,7 +884,7 @@ def test_n7_a_write_by_another_connection_mid_build_is_neither_or_both(store, tm
     def hooked(action, a1, a2, db_name, src):
         if action == sqlite3.SQLITE_READ and a1 == "edges" and fired["n"] == 0:
             fired["n"] = 1
-            other = sqlite3.connect(db, timeout=0)
+            other = track(sqlite3.connect(db, timeout=0))
             other.execute("INSERT INTO nodes (id, type, created_at, is_current, status) "
                           "VALUES ('zz_new', 'lesson', '2026-12-09T11:00:00Z', 1, 'active')")
             other.execute("INSERT INTO edges (source_id, target_id, relation, created_at) "
@@ -927,7 +928,7 @@ def test_the_file_has_no_sidecars_and_is_a_single_closed_file(store, tmp_path):
     db, c = store
     out = _build(c, tmp_path)
     _assert_no_sidecars(out)
-    x = sqlite3.connect(f"file:{out}?mode=ro", uri=True)
+    x = track(sqlite3.connect(f"file:{out}?mode=ro", uri=True))
     assert x.execute("PRAGMA journal_mode").fetchone()[0] in ("delete", "off")
     x.close()
 
@@ -1695,7 +1696,7 @@ def test_r4_every_column_of_the_built_file_holds_only_its_declared_type_or_null(
 
 def test_r4_the_type_check_can_fail(tmp_path):
     p = Path(tmp_path) / "bad.db"
-    x = sqlite3.connect(str(p))
+    x = track(sqlite3.connect(str(p)))
     for table, cols in nr.NARROW_SCHEMA.items():
         x.execute(f'CREATE TABLE "{table}" ({", ".join(f"{n} {t}" for n, t in cols)})')
     x.execute("INSERT INTO nodes (sid, confidence) VALUES (1, ?)", (CANARY,))
@@ -2015,7 +2016,7 @@ def test_r6_the_byte_scan_can_find_a_stored_double(tmp_path):
     """Instrument check: the scan used below finds a REAL in a SQLite file, and does not find
     one that is not there."""
     path = str(tmp_path / "probe.db")
-    x = sqlite3.connect(path)
+    x = track(sqlite3.connect(path))
     x.execute("CREATE TABLE t (v REAL)")
     x.execute("INSERT INTO t VALUES (0.392)")
     x.commit()

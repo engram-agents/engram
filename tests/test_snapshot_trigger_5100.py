@@ -57,6 +57,7 @@ import engramd_owner as eo  # noqa: E402
 from _owner_platform import requires_supported_owner  # noqa: E402
 from test_snapshot_narrow_5100 import _make_store, _rows  # noqa: E402
 from test_snapshot_publish_5100 import MY_GROUP, _mkdir  # noqa: E402
+from snapshot_conn_guard_5176 import snapshot_conn_guard, track  # noqa: E402,F401
 
 GAP = 300.0
 _REAL_WRITE_FILE = nr._write_file  # captured at import, before any fixture patches it
@@ -87,7 +88,7 @@ def rig(tmp_path, monkeypatch):
     r.home = Path(db).parent
     r.pub = _mkdir(tmp_path)
     _write_config(r.home, r.pub)
-    r.conn = sqlite3.connect(db, check_same_thread=False)
+    r.conn = track(sqlite3.connect(db, check_same_thread=False))
     r.conn.set_authorizer(eo._owner_internal_authorizer)
     r.owner = eo.EngramdOwner(r.home)
     r.owner._owner_conn = r.conn
@@ -653,7 +654,7 @@ def test_p10_snapshot_meta_carries_the_interval_and_schema_version_3(rig):
 
 def test_p10_a_direct_write_narrow_without_the_interval_writes_null(rig, tmp_path):
     out = str(tmp_path / "direct.db")
-    nr.write_narrow(sqlite3.connect(str(rig.home / "knowledge.db")), out)
+    nr.write_narrow(track(sqlite3.connect(str(rig.home / "knowledge.db"))), out)
     assert _rows(out, "snapshot_meta")[0]["interval_minutes"] is None
 
 
