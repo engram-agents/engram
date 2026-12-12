@@ -593,6 +593,13 @@
       "note": "engram-alpha#4234: loaded by tests/test_engramd_lockwait_4234.py via importlib (file path), so it is invisible to the layer-1 import graph."
     },
     {
+      "path_prefix_or_glob": "tools/tripwire_fire_report.py",
+      "test_globs": [
+        "tests/test_tripwire_fire_record_2652.py"
+      ],
+      "note": "#2652 (lesson-tripwire fire records): loaded by tests/test_tripwire_fire_record_2652.py via importlib (file path), so it is invisible to the layer-1 import graph."
+    },
+    {
       "path_prefix_or_glob": "tools/metricgate_adapter.py",
       "test_globs": [
         "tests/test_metricgate_adapter.py",
