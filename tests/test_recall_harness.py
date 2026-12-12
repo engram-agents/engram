@@ -462,22 +462,25 @@ class TestRunOneCompositeSignal:
             assert "error" not in r, r
 
         conn = server._get_db()
-        monkeypatch.setattr(runner, "engram_server", server)
+        try:
+            monkeypatch.setattr(runner, "engram_server", server)
 
-        golden = RankingResultUnit(
-            query_id="q_composite", query_text="xylophone", ranked_nodes=[],
-        )
-        test = runner.run_one(conn, golden, top_k=5, use_semantic=False)
-        rows = server._search_nodes(
-            conn, query="xylophone", top_k=5, use_semantic=False,
-        )["results"]
+            golden = RankingResultUnit(
+                query_id="q_composite", query_text="xylophone", ranked_nodes=[],
+            )
+            test = runner.run_one(conn, golden, top_k=5, use_semantic=False)
+            rows = server._search_nodes(
+                conn, query="xylophone", top_k=5, use_semantic=False,
+            )["results"]
 
-        assert len(rows) >= 2
-        by_id = {n.id: n for n in test.ranked_nodes}
-        assert set(by_id) == {row["id"] for row in rows}
-        for row in rows:
-            assert isinstance(row["composite_score"], float)
-            assert by_id[row["id"]].signals["composite"] == row["composite_score"]
+            assert len(rows) >= 2
+            by_id = {n.id: n for n in test.ranked_nodes}
+            assert set(by_id) == {row["id"] for row in rows}
+            for row in rows:
+                assert isinstance(row["composite_score"], float)
+                assert by_id[row["id"]].signals["composite"] == row["composite_score"]
+        finally:
+            conn.close()
 
     def test_row_with_none_composite_score_yields_no_composite_key(
         self, monkeypatch

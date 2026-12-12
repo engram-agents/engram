@@ -763,6 +763,16 @@ class TestCmdInit:
         finally:
             if old_val is not None:
                 os.environ["ENGRAM_NO_DB_GUARDS"] = old_val
+            # #5183: constructing the EngramClient purges and re-imports `server`, and the
+            # fresh module's cached tool-timing connection (tool_timing.db -wal/-shm under
+            # tmp_path) is unreachable from the autouse teardown once the suite's sys.modules
+            # restore swaps the old module back. Close it here, on the module object
+            # that exists right after the call.
+            _tests_dir = os.path.dirname(os.path.abspath(__file__))
+            if _tests_dir not in sys.path:
+                sys.path.insert(0, _tests_dir)
+            from conftest import _close_timing_conn_of
+            _close_timing_conn_of(sys.modules.get("server"), "test_init_fresh_dir_succeeds")
 
         assert (pkg_dir / "knowledge.db").exists(), "knowledge.db not created by init"
         assert (pkg_dir / "knowledge.sql").exists(), "knowledge.sql not created by init"
