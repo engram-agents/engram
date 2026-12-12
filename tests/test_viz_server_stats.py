@@ -123,10 +123,11 @@ class TestGetStatsDataFromSnapshot(unittest.TestCase):
         with snap:
             return viz_stats_data.get_stats_data(snap)
 
-    def test_own_view_without_stats_tables_is_not_available(self):
+    def test_own_view_from_the_real_writer_with_no_index_says_no_index(self):
+        # the fixture publishes through the real writer; its seats have no logs/index.db
         result = self._stats(fx.open_own_snapshot(Path(self.tmpdir)))
         self.assertTrue(result.get("empty"))
-        self.assertIn("not available from this snapshot", result["reason"])
+        self.assertTrue(result["reason"].startswith("no_index"), result["reason"])
 
     def test_shared_views_say_the_same(self):
         from viz.data import snapshot_reader as sr
@@ -138,18 +139,18 @@ class TestGetStatsDataFromSnapshot(unittest.TestCase):
             self.addCleanup(seat.conn.close)
             result = self._stats(sr.open_shared(root, "zed"))
             self.assertTrue(result.get("empty"), view)
-            self.assertIn("not available from this snapshot", result["reason"], view)
+            self.assertTrue(result["reason"].startswith("no_index"), (view, result["reason"]))
 
-    def test_a_named_stats_state_is_said_in_words(self):
-        snap = fx.open_own_snapshot(Path(self.tmpdir))
-        # slice 5b is not merged: the marker table is added to a copy of a real file by hand
-        snap.close()
+    def _own_copy_with(self, *statements):
+        """A copy of a real own-view file with `statements` run on it, opened as a bare reader."""
         import sqlite3
+        snap = fx.open_own_snapshot(Path(self.tmpdir))
+        snap.close()
         copy = Path(self.tmpdir) / "copy.db"
         shutil.copy(snap.path, copy)
         c = sqlite3.connect(copy)
-        c.execute("CREATE TABLE stats_state(state TEXT)")
-        c.execute("INSERT INTO stats_state VALUES ('no_index')")
+        for st in statements:
+            c.execute(st)
         c.commit()
         c.close()
 
@@ -157,9 +158,20 @@ class TestGetStatsDataFromSnapshot(unittest.TestCase):
             view = "own"
             conn = sqlite3.connect(copy)
 
-        result = viz_stats_data.get_stats_data(_Snap)
+        self.addCleanup(_Snap.conn.close)
+        return _Snap
+
+    def test_an_older_file_without_the_stats_tables_is_not_available(self):
+        # narrow 2 and own/full 1 files, which the reader still accepts, have no stats tables
+        result = viz_stats_data.get_stats_data(self._own_copy_with("DROP TABLE stats_state"))
         self.assertTrue(result.get("empty"))
-        self.assertTrue(result["reason"].startswith("no_index"), result["reason"])
+        self.assertIn("not available from this snapshot", result["reason"])
+
+    def test_a_named_stats_state_is_said_in_words(self):
+        result = viz_stats_data.get_stats_data(
+            self._own_copy_with("UPDATE stats_state SET state = 'error'"))
+        self.assertTrue(result.get("empty"))
+        self.assertTrue(result["reason"].startswith("error"), result["reason"])
 
     def test_no_logs_index_is_read(self):
         """The old log-index reader and its AGENTS lookup are gone."""

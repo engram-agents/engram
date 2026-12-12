@@ -90,7 +90,7 @@ def get_stats_data(snapshot) -> dict:
     """The stats page from an open snapshot (`viz.data.snapshot_reader.Snapshot`).
 
     The five panels are counts the OWNER computes at publish from its own log index and writes
-    into the snapshot (slice 5b tables: `stats_state`, `stats_window` and the `stats_*` panel
+    into the snapshot (slice 5b tables, merged: `stats_state`, `stats_window` and the `stats_*` panel
     tables). This reader never opens a seat's `logs/index.db`, the own seat's included, so there
     is no second kind of live read beside the snapshot path. A file without those tables says
     "not available from this snapshot"; a file whose `stats_state` names why it has no panels
@@ -111,8 +111,9 @@ def get_stats_data(snapshot) -> dict:
     if state != "ok":
         words = _STATE_WORDS.get(state, f"the file says its stats state is {state!r}")
         return {"empty": True, "reason": f"{state}: {words}"}
-    # `ok`: the panel tables are present. Rendering them is slice 5b's reader half, which
-    # arrives with the 5b writer (PR 5158); until then say so rather than show nothing.
+    # `ok`: the panel tables are present (the 5b writer has merged). Rendering them is not built
+    # in this slice; say so rather than show nothing. Follow-up, to be scoped with the contract
+    # author.
     return {"empty": True,
             "reason": f"{STATS_TABLES_ABSENT}: the file carries stats panels, but this viz "
                       "version does not read them yet"}

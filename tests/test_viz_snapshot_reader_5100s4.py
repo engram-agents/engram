@@ -368,8 +368,12 @@ def _set_meta(path, **cols):
     c.close()
 
 
-@pytest.mark.parametrize("view,ver", [("narrow", 2), ("full", 1)])
-def test_r6_each_shared_view_is_accepted_with_its_own_version(sr, tmp_path, view, ver):
+@pytest.mark.parametrize("view", ["narrow", "full"])
+def test_r6_each_shared_view_is_accepted_with_its_own_version(sr, tmp_path, view):
+    from engram import engram_snapshot_narrow as _nr, engram_snapshot_views as _views
+
+    # The version the publisher writes today, read from its constant (never copied here).
+    ver = {"narrow": _nr.SCHEMA_VERSION, "full": _views.FULL_SCHEMA_VERSION}[view]
     root = fx.make_root(tmp_path)
     fx.seed_seat(tmp_path, root, "sol", view=view)
     with sr.open_shared(root, "sol") as snap:
@@ -408,11 +412,14 @@ def test_r6_an_own_file_in_the_shared_root_is_refused_by_name_and_never_shown(sr
 def test_r6_the_own_file_takes_own_with_its_version_only_and_refuses_the_rest(sr, tmp_path):
     root = fx.make_root(tmp_path)
     seat = fx.seed_seat(tmp_path, root, "sol", view="narrow", own=True)
+    from engram import engram_snapshot_views as _views
+
+    own_ver = _views.OWN_SCHEMA_VERSION  # what the publisher writes today
     with sr.open_own(seat.home) as snap:
-        assert (snap.view, snap.schema_version, snap.kind) == ("own", 1, "own")
-    _set_meta(seat.own, schema_version=2)
+        assert (snap.view, snap.schema_version, snap.kind) == ("own", own_ver, "own")
+    _set_meta(seat.own, schema_version=own_ver + 1)
     assert _refusal(sr, sr.open_own, seat.home).reason == "schema_version"
-    _set_meta(seat.own, schema_version=1, view="full")
+    _set_meta(seat.own, schema_version=own_ver, view="full")
     assert _refusal(sr, sr.open_own, seat.home).reason == "own_wrong_view"
     _set_meta(seat.own, view="narrow")
     assert _refusal(sr, sr.open_own, seat.home).reason == "own_wrong_view"

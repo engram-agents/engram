@@ -466,25 +466,25 @@ def test_p_the_agents_list_count_comes_from_the_file_for_every_view(sr, tmp_path
 
 def test_s_a_file_without_the_5b_tables_says_not_available_from_this_snapshot(
         sr, tmp_path, monkeypatch):
+    """A narrow 2 file (which the reader still accepts) has no stats tables."""
     from viz.data import stats as S
-    with _snap(sr, tmp_path, monkeypatch, "narrow") as snap:
+    root = fx.make_root(tmp_path)
+    fx.seed_seat(tmp_path, root, "sol", view="narrow")
+    c = sqlite3.connect(os.path.join(root, "sol", "latest.db"))
+    c.execute("DROP TABLE stats_state")
+    c.commit()
+    c.close()
+    with sr.open_shared(root, "sol") as snap:
         d = S.get_stats_data(snap)
     assert d["empty"] is True and d["reason"] == "not available from this snapshot"
 
 
 def test_s_a_stats_state_that_names_no_index_is_shown_in_words(sr, tmp_path, monkeypatch):
-    """No writer for the 5b tables is on dev yet (slice 5b, PR 5158), so this cell adds the one
-    table by hand to a COPY of a real fixture; when 5b merges the fixture helper should publish
-    through its writer instead."""
+    """The fixture publishes through the real writer; a seat with no logs/index.db gets the
+    state `no_index` and the page says why in words."""
     from viz.data import stats as S
     root = fx.make_root(tmp_path)
     fx.seed_seat(tmp_path, root, "sol", view="narrow")
-    path = os.path.join(root, "sol", "latest.db")
-    c = sqlite3.connect(path)
-    c.execute("CREATE TABLE stats_state (state TEXT)")
-    c.execute("INSERT INTO stats_state VALUES ('no_index')")
-    c.commit()
-    c.close()
     with sr.open_shared(root, "sol") as snap:
         d = S.get_stats_data(snap)
     assert d["empty"] is True
