@@ -28,7 +28,7 @@
   "memory": {
     "decay_base": 1.014,
     "current_turn": 0,
-    "tier2_max_nodes": 1000
+    "tier2_max_nodes": 10000
   },
 
   "embedding": {
