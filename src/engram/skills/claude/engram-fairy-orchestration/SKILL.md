@@ -141,10 +141,10 @@ git branch -f <expected-branch> <fairy-commit-sha>
 ### Hygiene gotchas
 
 - **Round-N on the same branch: free the branch and hand over a SHA, never the worktree.** A branch can be checked out in only one worktree, and an isolated fairy may run git only in its own sandbox: a round-2 fairy pointed at round 1's worktree can neither check out the branch nor commit, and reports that it wrote nothing (measured four times on one seat, most recently 2026-12-12; earlier harness versions nested the new worktree inside the old one instead). Before dispatching round N+1:
-  1. Save round N's work: read `git -C <path> status --short` AND `git -C <path> diff`. The status shows untracked files the diff does not, and `worktree remove -f -f` deletes both, so commit anything you want to keep.
+  1. Save round N's work: read `git -C <path> status --short` AND `git -C <path> diff HEAD`. The status shows untracked files, and `diff HEAD` shows staged and unstaged changes alike (plain `diff` misses staged ones); `worktree remove -f -f` deletes all of it, so commit anything you want to keep.
   2. Remove the worktree: `git worktree remove -f -f <path>`.
   3. Put the tip in the brief: `git rev-parse <branch>` gives the SHA the fairy must start from.
-  4. The fairy checks out the EXISTING branch with the no-`-b` form its own spec gives, and asserts `HEAD == <sha>` before committing. Never `-B`: it exits 0 and resets the branch to the start point, discarding unpushed round-N commits.
+  4. The fairy checks out the EXISTING branch in its own sandbox with `git checkout <branch>` (no `-b`; if its sandbox is gone, the no-`-b` `git worktree add <path> <branch>` its own spec gives), and asserts `HEAD == <sha>` before committing. Never `-B`: it exits 0 and resets the branch to the start point, discarding unpushed round-N commits.
 
   Your own test runs on round N belong in a detached worktree (`git worktree add --detach <path> <sha>`), which does not hold the branch. This applies to same-repo dispatch, where the harness provisions the fairy's sandbox. A cross-repo round N follows "Cross-repo dispatch" below instead: remove the previous round's provisioned path, then provision a fresh one on the existing branch (no `-b`), and hand over that path and the SHA.
 - **Branch-name suggestion collisions**: spec's suggested name collides with existing remote branch from unrelated prior work. Fairy creates `-v2`. Anticipate in spec template.
