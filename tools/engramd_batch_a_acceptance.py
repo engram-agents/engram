@@ -101,8 +101,10 @@ import argparse
 import difflib
 import errno
 import hashlib
+import importlib.util
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -112,7 +114,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import uuid
 from pathlib import Path
 from string import Template
 from typing import Any, Dict, List, Optional, Tuple
@@ -1216,7 +1220,23 @@ def _main(argv: Optional[List[str]]) -> int:
     p.add_argument("--verbose", action="store_true",
                    help="add the first 200 characters of each tool's ON stdout and stderr to the report (the "
                         "output can carry node text from the store copy: leave it off for a shared report)")
+    p.add_argument("--stress", action="store_true",
+                   help="the #2652 owner write-path stress test, slice 1 (S1 and S2 on use_reward and "
+                        "advance_moment_cursor, against a real scratch owner); uses --live-home, --tree, --report, "
+                        "--python and --scratch-base as above, with the same C1 refusals")
+    p.add_argument("--stress-run-file", help="--stress: where the run file (N, mix, seed, liveness floors, store "
+                                             "source) is written before the run; held to the --report rule")
+    p.add_argument("--stress-ops", help="--stress: comma-separated owner write ops to run (default: "
+                                        + ",".join(STRESS_DEFAULT_OPS) + "); an op with no effect rule is refused")
+    p.add_argument("--stress-scenarios", help="--stress: comma-separated scenarios (default: S1,S2)")
+    p.add_argument("--stress-seed", type=int, default=STRESS_SEED, help="--stress: the workload seed")
+    p.add_argument("--stress-suppress-retry", action="store_true", help=argparse.SUPPRESS)    # TEST ONLY
+    p.add_argument("--stress-inject-override", help=argparse.SUPPRESS)                        # TEST ONLY
+    p.add_argument("--stress-marker-wait", type=float, help=argparse.SUPPRESS)                # TEST ONLY
+    p.add_argument("--stress-client", help=argparse.SUPPRESS)                                 # internal: one client
     args = p.parse_args(argv)
+    if args.stress_client:
+        return _stress_client_main(args.stress_client)
 
     try:
         live_home = Path(args.live_home).expanduser() if args.live_home else _load_owner_read().engram_home()
@@ -1228,6 +1248,9 @@ def _main(argv: Optional[List[str]]) -> int:
         return EXIT_REFUSED
     tree = Path(args.tree).expanduser() if args.tree else live_home / "marketplace" / "plugins" / "engram"
     python = args.python
+    if args.stress:
+        return _run_stress(args, live_home, tree, python,
+                           Path(args.scratch_base).expanduser() if args.scratch_base else Path(tempfile.gettempdir()))
     try:
         table = _load_table(args.table)
     except (OSError, ValueError, KeyError) as exc:
@@ -1301,6 +1324,1225 @@ def _main(argv: Optional[List[str]]) -> int:
     }
     report = tilde_home(report)
     print(format_report(report))
+    if args.report:
+        try:
+            write_report_atomically(args.report, json.dumps(report, indent=2) + "\n")
+        except OSError as exc:
+            print(f"{PROG}: error -- cannot write the report ({exc})", file=sys.stderr)
+            return EXIT_HARNESS
+    return code
+
+
+# =====================================================================================================
+# STRESS MODE (`--stress`): the #2652 owner write-path stress test, slice 1 (job B)
+# =====================================================================================================
+#
+# Design: engram#2652, comment 7638488361 (Borges v1) and Zephyr's A1-A6 (comment 7638513560). This is slice 1
+# and only slice 1: scenarios S1 (owner SIGKILL before COMMIT) and S2 (SIGKILL after COMMIT, before the reply),
+# on the two owner writes that have an effect rule (`use_reward`, `advance_moment_cursor`), with N=4 client
+# processes against one REAL owner, on a scratch copy of a backup-API snapshot. m1 is today's code: S2 on
+# `use_reward` is the CONTROL and O1 MUST be red there (the in-memory dedupe dies with the process).
+#
+# Not in slice 1, and not stubbed as passing: S0, S3-S8, the phase-2 tool paths, O2, m2, m3.
+#
+# What a verdict means. Exactly four: PASS, red, BLIND, NOT A PASS.
+#   BLIND       the instrument could not see: a kill scenario whose window-open marker never appeared (the kill
+#               did not land where the scenario says), a forced replay (S2) that produced no O6 comparison, or a
+#               control (m1) that stayed green.
+#   NOT A PASS  below the scenario's liveness floor (minimum acked fraction, written in the run file BEFORE the
+#               run): the oracle never got to run. Not red, not PASS.
+#   red         an oracle (O1, O4, O5, O6, or the scenario's own expectation) fired.
+#   PASS        none of the above.
+# Precedence when several hold: marker-missing BLIND, zero-O6 BLIND, NOT A PASS, control-stayed-green BLIND,
+# red, PASS (see `decide_verdict`).
+
+EXIT_STRESS_NOT_A_PASS, EXIT_STRESS_BLIND = 6, 7
+STRESS_VERDICTS = ("PASS", "red", "BLIND", "NOT A PASS")
+REPLY_CLASSES = ("ok", "replayed", "rejected", "unavailable", "indeterminate", "timeout")
+STRESS_SCENARIOS = ("S1", "S2")
+STRESS_DEFAULT_OPS = ("use_reward", "advance_moment_cursor")
+STRESS_N = 4                 # client processes (slice 1: fixed small N, written in the run file)
+STRESS_CALLS = 2             # calls per client
+STRESS_SEED = 20261212       # fixed seed, written in the run file
+STRESS_DELAY_S = 0.5         # the injected delay: under the 2.0 s client write deadline, so the victim still waits
+STRESS_FLOORS = {"S1": 0.75, "S2": 0.75}   # minimum acked fraction, per scenario
+STRESS_MARKER_WAIT_S = 20.0
+STRESS_PHASE_WAIT_S = 90.0
+ALPHA_MENTION = 0.10         # USE_ALPHA["mention"]: the Q-update the O1 rule inverts (copied, not imported)
+# The window each kill scenario waits for: (scenario, method) -> (module:attr target, marker ordinal to kill at).
+# S1 lands inside the op's execute step, before COMMIT. S2 lands on a call that runs only AFTER the commit:
+# `_moment_cursor_readback` (called only on an applied advance) and the SECOND `_use_reward_read_rows` of a
+# write (the first is the pre-commit "expected" read, the second the post-commit read-back).
+STRESS_WINDOWS: Dict[Tuple[str, str], Tuple[str, int]] = {
+    ("S1", "use_reward"): ("engramd_owner:er.use_reward", 1),
+    ("S1", "advance_moment_cursor"): ("engramd_owner:emc.advance_moment_cursor", 1),
+    ("S2", "use_reward"): ("engramd_owner:EngramdOwner._use_reward_read_rows", 2),
+    ("S2", "advance_moment_cursor"): ("engramd_owner:EngramdOwner._moment_cursor_readback", 1),
+}
+STRESS_CONTROLS = {("S2", "use_reward")}   # m1: today's code; O1 must be red here
+M1_DEDUPE_NEEDLE = 'self._use_reward_seen: "OrderedDict[str, dict]" = OrderedDict()'
+
+STRESS_EFFECT_RULES: Dict[str, str] = {
+    "use_reward": "node utility_score moves by exactly one Q-update (alpha 0.10) per acked request_id; an unacked "
+                  "request_id moved it zero or one time",
+    "advance_moment_cursor": "metadata.special_moment_cursor advances by exactly one per resolved call of a "
+                             "compare-and-set chain; an unresolved call advanced it zero or one time",
+}
+
+
+class NoEffectRule(Refused):
+    """An op the run asked for has no effect rule (C-e): refused before the run starts."""
+
+
+class MutantNotApplied(Exception):
+    """The text a mutant claims to run is not the text present (A6): nothing was applied."""
+
+
+def _canon(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def params_digest(params: Any) -> str:
+    return hashlib.sha256(_canon(params).encode("ascii")).hexdigest()
+
+
+# --- the effect table (C-e) ----------------------------------------------------------------------
+
+
+def effect_rules() -> Dict[str, str]:
+    return dict(STRESS_EFFECT_RULES)
+
+
+def uncovered_write_methods(write_methods) -> List[str]:
+    """The owner write methods that have no effect rule yet (slice 1 covers two)."""
+    return sorted(set(write_methods) - set(STRESS_EFFECT_RULES))
+
+
+def require_effect_rules(ops, write_methods) -> None:
+    """C-e. Every op a run asks for must be an owner write method AND have an effect rule; otherwise refuse,
+    naming each, before anything starts."""
+    wm = set(write_methods)
+    unknown = sorted(o for o in ops if o not in wm)
+    unruled = sorted(o for o in ops if o in wm and o not in STRESS_EFFECT_RULES)
+    problems = []
+    if unknown:
+        problems.append("not an owner write method of this tree: " + ", ".join(unknown))
+    if unruled:
+        problems.append("no effect rule: " + ", ".join(unruled))
+    if problems:
+        raise NoEffectRule("; ".join(problems) + "; slice 1 has rules for " + ", ".join(sorted(STRESS_EFFECT_RULES))
+                           + " only, and an op without a rule cannot be judged (the run did not start)")
+
+
+def load_write_methods(tree: Path, python: str) -> frozenset:
+    """The owner's own WRITE_METHODS, read by importing the tree's engramd_owner.py in a child process (the
+    effect table is generated from it, never typed here)."""
+    code = ("import sys, json\nsys.path.insert(0, sys.argv[1])\nimport engramd_owner as eo\n"
+            "print(json.dumps(sorted(eo.WRITE_METHODS)))\n")
+    scratch = tempfile.mkdtemp(prefix="bA-wm-")
+    try:
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "ENGRAM_HOME": scratch, "HOME": scratch,
+               "PYTHONDONTWRITEBYTECODE": "1"}
+        proc = subprocess.run([python, "-c", code, str(tree)], capture_output=True, text=True, timeout=120,
+                              env=env, cwd=scratch)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise HarnessError(f"cannot read WRITE_METHODS from {tree} ({type(exc).__name__}: {exc})") from exc
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    if proc.returncode != 0:
+        raise HarnessError(f"cannot read WRITE_METHODS from {tree}: {_tail(proc.stderr, 300)}")
+    try:
+        return frozenset(json.loads(proc.stdout.strip().splitlines()[-1]))
+    except (ValueError, IndexError) as exc:
+        raise HarnessError(f"cannot read WRITE_METHODS from {tree}: unparseable output ({exc})") from exc
+
+
+# --- the ack log (C-f) ---------------------------------------------------------------------------
+
+_ack_fsync = os.fsync  # a seam: tests spy on it
+
+
+def _ack_after_reply_hook(entry: Dict[str, Any]) -> None:
+    """Called with the reply in hand and the line NOT yet written. A seam: a test kills the client here to prove
+    that the shortfall is reported under `lost`."""
+
+
+def classify_reply(method: str, result: Any, retry: bool = False) -> Tuple[str, Dict[str, Any]]:
+    """An engramd_client result -> (reply class, fields). Classes: ok, replayed, rejected, unavailable,
+    indeterminate, timeout.
+
+    `replayed`: a use_reward Ok with duplicate True; and, for advance_moment_cursor, the compare-and-set's
+    `applied: False, reason: stale` answer to a RETRY of the same from_cursor (the owner returns status ok: a typed
+    answer, not a refusal). The same stale answer to a first attempt is `ok` with applied False, never `rejected`.
+    A mid-flight owner death (Unavailable `protocol`) and a committed-but-unverified refusal are `indeterminate`:
+    the write may have committed."""
+    kind = type(result).__name__
+    if kind == "Ok":
+        res = result.result
+        fields = {"result": res}
+        if isinstance(res, dict):
+            if method == "use_reward" and res.get("duplicate") is True:
+                return "replayed", fields
+            if (method == "advance_moment_cursor" and retry and res.get("applied") is False
+                    and res.get("reason") == "stale"):
+                return "replayed", fields
+        return "ok", fields
+    if kind == "Rejected":
+        commit = getattr(result, "commit", None)
+        fields = {"reason": result.reason, "commit": commit}
+        if commit in ("committed_unverified", "indeterminate"):
+            return "indeterminate", fields
+        return "rejected", fields
+    if kind == "Unavailable":
+        reason = getattr(result, "reason", None)
+        fields = {"reason": reason}
+        if reason == "timeout":
+            return "timeout", fields
+        if reason == "protocol":
+            return "indeterminate", fields
+        return "unavailable", fields
+    raise TypeError(f"unrecognised owner reply type {kind!r}")
+
+
+class AckLog:
+    """One client's JSONL ack log. `append` writes the line and fsyncs it before it returns."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self._fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+
+    def append(self, entry: Dict[str, Any]) -> None:
+        data = (json.dumps(entry, sort_keys=True) + "\n").encode()
+        while data:
+            written = os.write(self._fd, data)
+            data = data[written:]
+        _ack_fsync(self._fd)
+
+    def close(self) -> None:
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+
+
+def call_with_ack(log: AckLog, *, client: str, seq: int, call_id: str, attempt: int, method: str, params: Any,
+                  request_id: Optional[str], send, act=None, retry: bool = False):
+    """Make ONE call and log it. Order is the contract: send -> reply -> the line is written AND fsynced -> only
+    then does the client act on the reply (`act`). Every call writes a line, failures included; lines are tagged
+    by class, never filtered. -> (reply, entry)."""
+    t_send = time.time()
+    reply = send()
+    t_reply = time.time()
+    cls, fields = classify_reply(method, reply, retry=retry)
+    rid = request_id if request_id is not None else getattr(reply, "request_id", None)
+    entry = {"client": client, "seq": seq, "call_id": call_id, "attempt": attempt, "method": method,
+             "request_id": rid, "params_digest": params_digest(params), "class": cls, "fields": fields,
+             "t_send": t_send, "t_reply": t_reply}
+    _ack_after_reply_hook(entry)
+    log.append(entry)
+    if act is not None:
+        act(reply)
+    return reply, entry
+
+
+def read_ack_lines(path) -> List[Dict[str, Any]]:
+    """The lines of an ack log; a torn last line (a client killed mid-write) is not a line."""
+    out: List[Dict[str, Any]] = []
+    try:
+        text = Path(path).read_text(errors="replace")
+    except OSError:
+        return out
+    for raw in text.splitlines():
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            out.append(row)
+    return out
+
+
+def lost_report(planned: Dict[str, int], paths: Dict[str, Any], attempt: int = 1) -> Dict[str, int]:
+    """A5. The parent knows how many calls it launched per client; the shortfall against that client's line count
+    (lines of this attempt) is `lost`: a client killed between its reply and its fsync leaves no line."""
+    out = {}
+    for client, n in planned.items():
+        lines = [r for r in read_ack_lines(paths[client]) if r.get("attempt", 1) == attempt]
+        out[client] = max(0, int(n) - len(lines))
+    return out
+
+
+# --- a hook-style client's outcome comes from OUTSIDE the call (C-d) ---------------------------------
+
+
+def run_hook_client(cmd: List[str], *, call_id: str, log_path, stdin_text: str = "", timeout: float = 30.0,
+                    env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """Run a hook as a process, with its JSON payload on stdin. The START STAMP is written (and fsynced) before the
+    hook launches; the OUTCOME line (exit code, signal, duration) is written after the hook is reaped. The hook's
+    own output is never the evidence of what happened: a killed hook and a hook that found nothing look the same
+    on the wire (empty stdout, exit 0 on the lesson-tripwire hook)."""
+    log = AckLog(log_path)
+    try:
+        log.append({"kind": "start", "call_id": call_id, "t": time.time(), "cmd": [str(c) for c in cmd][:2]})
+        started = time.monotonic()
+        timed_out = False
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=env, start_new_session=True)
+        try:
+            out, _err = proc.communicate(stdin_text.encode(), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            out, _err = proc.communicate()
+        rc = proc.returncode
+        outcome = "timeout" if timed_out else ("signaled" if rc is not None and rc < 0 else "exited")
+        entry = {"kind": "outcome", "call_id": call_id, "outcome": outcome,
+                 "exit": rc if (rc is not None and rc >= 0) else None,
+                 "signal": -rc if (rc is not None and rc < 0) else None,
+                 "duration_s": round(time.monotonic() - started, 4), "stdout_bytes": len(out)}
+        log.append(entry)
+        return {k: v for k, v in entry.items() if k != "kind"}
+    finally:
+        log.close()
+
+
+def hook_outcomes(log_path) -> Dict[str, Dict[str, Any]]:
+    """call_id -> outcome. A start stamp with no outcome line is `killed` (the hook or its wrapper died before it
+    could be reaped), never "found nothing"."""
+    starts: Dict[str, Dict[str, Any]] = {}
+    outcomes: Dict[str, Dict[str, Any]] = {}
+    for row in read_ack_lines(log_path):
+        if row.get("kind") == "start":
+            starts[row["call_id"]] = row
+        elif row.get("kind") == "outcome":
+            outcomes[row["call_id"]] = {k: v for k, v in row.items() if k != "kind"}
+    result = dict(outcomes)
+    for call_id in starts:
+        if call_id not in outcomes:
+            result[call_id] = {"call_id": call_id, "outcome": "killed",
+                               "detail": "start stamp with no outcome line: killed before it could be reaped"}
+    return result
+
+
+# --- the verdict --------------------------------------------------------------------------------
+
+
+def decide_verdict(*, marker_seen: bool, kill_scenario: bool, forced_replay: bool, o6_comparisons: int,
+                   acked_fraction: float, floor: float, control: bool, reds: List[str]) -> Tuple[str, str]:
+    """One cell's verdict, one of STRESS_VERDICTS, with the reason. Precedence: a kill that never landed (BLIND),
+    a forced replay with no O6 comparison (BLIND), below the liveness floor (NOT A PASS: the oracle never got to
+    run, so a red read from such a run is not a finding either), a control that stayed green (BLIND), red, PASS."""
+    if kill_scenario and not marker_seen:
+        return "BLIND", "the window-open marker never appeared: the kill did not land where the scenario says"
+    if forced_replay and o6_comparisons == 0:
+        return "BLIND", "a forced replay produced zero O6 comparisons"
+    if acked_fraction < floor:
+        return "NOT A PASS", (f"acked fraction {acked_fraction:.2f} is below the liveness floor {floor:.2f}: "
+                              "the oracle never got to run")
+    if control:
+        if reds:
+            return "red", "control fired: " + "; ".join(reds[:3])
+        return "BLIND", "the control stayed green: O1 must be red on today's code (m1), so the oracle is blind here"
+    if reds:
+        return "red", "; ".join(reds[:3])
+    return "PASS", ""
+
+
+def write_run_file(path, *, seed: int, n: int, calls_per_client: int, scenarios: List[str],
+                   floors: Dict[str, float], delay_s: float, ops: List[str], store_source: str,
+                   marker_wait_s: float = STRESS_MARKER_WAIT_S, extra: Optional[Dict[str, Any]] = None) -> Path:
+    """The run file: N, the mix, the seed, the per-scenario liveness floors and the store source, written (and
+    fsynced) BEFORE any traffic. The verdict reads the floors back from this file. A scenario with no floor is
+    refused: a floor chosen after the run is no floor."""
+    missing = [s for s in scenarios if s not in floors]
+    if missing:
+        raise Refused(f"no liveness floor written for scenario(s) {', '.join(missing)}; the floor is written "
+                      "before the run or the run does not start")
+    body = {"slice": 1, "seed": seed, "n": n, "calls_per_client": calls_per_client, "scenarios": list(scenarios),
+            "ops": list(ops), "mix": {op: 1 for op in ops}, "floors": {s: floors[s] for s in scenarios},
+            "delay_s": delay_s, "marker_wait_s": marker_wait_s, "store_source": store_source,
+            "written_at": time.time()}
+    if extra:
+        body.update(extra)
+    p = Path(path)
+    fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        os.write(fd, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return p
+
+
+def read_floor(path, scenario: str) -> float:
+    return float(json.loads(Path(path).read_text())["floors"][scenario])
+
+
+# --- mutants and m1 (C-g, A6) -------------------------------------------------------------------
+
+
+def assert_text_present(path, needle: str, label: str) -> None:
+    """The text a mutant (or m1) claims to run must be the text present in the file."""
+    try:
+        text = Path(path).read_text(errors="replace")
+    except OSError as exc:
+        raise MutantNotApplied(f"{label}: cannot read {path} ({exc})") from exc
+    if needle not in text:
+        raise MutantNotApplied(f"{label}: the expected text is not present in {path}: {needle!r}; "
+                               "nothing was applied")
+
+
+def m1_premise_check(tree: Path) -> None:
+    """m1 is today's code, not a hand edit. Its premise is that `use_reward` still holds its dedupe in memory (dies
+    with the process). When that text goes away (S-4.0 landed), the control is no longer today's code: the harness
+    stops and says so, rather than running a different owner under the name m1. Limit: this is a text check on the
+    dedupe's declaration; a persistent layer ADDED beside the in-memory one is seen only by S2 itself."""
+    owner = Path(tree) / "engramd_owner.py"
+    try:
+        assert_text_present(owner, M1_DEDUPE_NEEDLE, "m1")
+    except MutantNotApplied as exc:
+        raise HarnessError(f"m1 premise gone: the tree's use_reward no longer holds its dedupe in-memory "
+                           f"({exc}); the S2/use_reward control is no longer today's code: re-baseline the "
+                           "campaign (S-4.0?)") from exc
+
+
+def build_mutant_tree(repo, dest, edits, label: str = "mutant") -> Path:
+    """A6. A mutant runs from a scratch `--shared` clone of `repo` (never the deployed tree), with each
+    (relative path, old text, new text) edit applied, and the harness asserts the mutated text is present. An
+    edit whose old text is not found exactly once raises MutantNotApplied."""
+    dest = Path(dest)
+    try:
+        subprocess.run(["git", "clone", "--shared", "--quiet", str(repo), str(dest)], check=True,
+                       capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HarnessError(f"{label}: cannot make a shared clone of {repo} ({exc})") from exc
+    try:
+        for rel, old, new in edits:
+            target = dest / rel
+            text = target.read_text()
+            if old == new or text.count(old) != 1:
+                raise MutantNotApplied(f"{label}: the old text occurs {text.count(old)} time(s) in {rel} "
+                                       "(need exactly 1, and a different new text); nothing was applied")
+            target.write_text(text.replace(old, new))
+            assert_text_present(target, new, label)
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    return dest
+
+
+def flag_identical_failures(signatures: Dict[str, str]) -> List[str]:
+    """A6. Two mutants with identical failure output count as 'nothing was applied': every mutant sharing a
+    signature is flagged."""
+    by_sig: Dict[str, List[str]] = {}
+    for name, sig in signatures.items():
+        by_sig.setdefault(sig, []).append(name)
+    return sorted(n for names in by_sig.values() if len(names) > 1 for n in names)
+
+
+# --- the oracle ---------------------------------------------------------------------------------
+
+
+def _qstep(u: float) -> float:
+    return round(u + ALPHA_MENTION * (1.0 - u), 6)
+
+
+def _touch_count(u0: Optional[float], u1: Optional[float], limit: int = 64) -> Optional[int]:
+    """How many Q-updates take `u0` to `u1` (None when no number does)."""
+    a = 0.0 if u0 is None else float(u0)
+    b = 0.0 if u1 is None else float(u1)
+    if a == b:
+        return 0
+    cur = a
+    for k in range(1, limit + 1):
+        cur = _qstep(cur)
+        if cur == b:
+            return k
+    return None
+
+
+def oracle_use_reward(before: Dict[str, Any], after: Dict[str, Any], calls: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """O1 / O5 for use_reward. `calls`: {call_id, node_ids, acked}. O1: every acked call moved its node(s)
+    exactly once; an unacked one moved them zero or one time (O3), never two. O5: touch counts over the WHOLE
+    table equal the acked touches (plus at most the unacked ones): a node nobody asked to touch that moved is red.
+    The Q-update is inverted with the table's own alpha, outside the owner."""
+    touches: Dict[str, Optional[int]] = {}
+    for nid in set(before) | set(after):
+        if before.get(nid) != after.get(nid):
+            touches[nid] = _touch_count(before.get(nid), after.get(nid))
+    on_node: Dict[str, Dict[str, List[str]]] = {}
+    for c in calls:
+        for nid in c["node_ids"]:
+            slot = on_node.setdefault(nid, {"acked": [], "unacked": []})
+            slot["acked" if c["acked"] else "unacked"].append(c["call_id"])
+    o1: List[str] = []
+    o5: List[str] = []
+    present_unacked = 0
+    for nid, slot in sorted(on_node.items()):
+        k = touches.get(nid, 0)
+        lo, hi = len(slot["acked"]), len(slot["acked"]) + len(slot["unacked"])
+        if k is None:
+            o1.append(f"node {nid}: utility {before.get(nid)} -> {after.get(nid)} is not a whole number of "
+                      f"Q-updates (acked call(s) {slot['acked']})")
+        elif k < lo or k > hi:
+            o1.append(f"node {nid}: touched {k} time(s); acked call(s) {slot['acked']} and unacked "
+                      f"{slot['unacked']} allow {lo}..{hi}")
+        elif slot["unacked"]:
+            present_unacked += max(0, min(k - lo, len(slot["unacked"])))
+    for nid, k in sorted(touches.items()):
+        if nid not in on_node:
+            o5.append(f"node {nid} outside the plan moved ({before.get(nid)} -> {after.get(nid)})")
+    total = sum(k for k in touches.values() if k)
+    acked_touches = sum(len(c["node_ids"]) for c in calls if c["acked"])
+    unacked_touches = sum(len(c["node_ids"]) for c in calls if not c["acked"])
+    if not acked_touches <= total <= acked_touches + unacked_touches and not o5:
+        o5.append(f"total touches {total}; acked touches {acked_touches} (+ up to {unacked_touches} unacked)")
+    return {"o1": o1, "o5": o5, "touches": {k: v for k, v in touches.items() if k in on_node},
+            "touches_total": total, "present_unacked": present_unacked}
+
+
+def oracle_cursor(before: Dict[str, int], after: Dict[str, int], calls: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """O1 / O5 for advance_moment_cursor. `calls`: {call_id, person_id, from_cursor, resolved}. Each person's
+    cursor ends between start + resolved calls and that + the unresolved ones; a person outside the plan that
+    moved is red."""
+    by_person: Dict[str, List[Dict[str, Any]]] = {}
+    for c in calls:
+        by_person.setdefault(c["person_id"], []).append(c)
+    o1: List[str] = []
+    o5: List[str] = []
+    present_unacked = 0
+    for pid, cs in sorted(by_person.items()):
+        c0 = before.get(pid, 0)
+        final = after.get(pid, c0)
+        resolved = sum(1 for c in cs if c["resolved"])
+        unresolved = len(cs) - resolved
+        lo, hi = c0 + resolved, c0 + len(cs)
+        if not lo <= final <= hi:
+            o1.append(f"person {pid}: cursor {c0} -> {final}; {resolved} resolved and {unresolved} unresolved "
+                      f"call(s) allow {lo}..{hi}")
+        else:
+            present_unacked += max(0, min(final - lo, unresolved))
+    for pid in sorted(set(before) | set(after)):
+        if pid not in by_person and before.get(pid, 0) != after.get(pid, 0):
+            o5.append(f"person {pid} outside the plan moved ({before.get(pid, 0)} -> {after.get(pid, 0)})")
+    total = sum(after.get(p, before.get(p, 0)) - before.get(p, 0) for p in by_person)
+    return {"o1": o1, "o5": o5, "touches_total": total, "present_unacked": present_unacked}
+
+
+def o6_compare(method: str, original: Dict[str, Any], replay: Dict[str, Any]) -> Dict[str, Any]:
+    """O6: a replayed ack against the original. use_reward: byte-equal canonical JSON once the `duplicate` flag
+    (True on a replay by design) is normalised. advance_moment_cursor: the compare-and-set answers a replay
+    with `applied: False, reason: stale` and the cursor, which can never be byte-equal to the original's
+    `applied: True`, so what must agree is the cursor both name."""
+    if method == "advance_moment_cursor":
+        eq = original.get("cursor") == replay.get("cursor")
+        return {"kind": "cursor", "equal": eq,
+                "detail": None if eq else {"original": original.get("cursor"), "replay": replay.get("cursor")}}
+    a, b = json.loads(_canon(original)), json.loads(_canon(replay))
+    for doc in (a, b):
+        if isinstance(doc.get("result"), dict) and "duplicate" in doc["result"]:
+            doc["result"]["duplicate"] = False
+    ca, cb = _canon(a), _canon(b)
+    return {"kind": "bytes", "equal": ca == cb, "detail": None if ca == cb else {"original": ca, "replay": cb}}
+
+
+# --- readings (O4 and the state the oracles read) -----------------------------------------------
+
+_EB_CACHE: Dict[str, Any] = {}
+
+
+def _load_engram_backup(tree: Path):
+    """engram_backup from the tree under test (`_fts_row_predicates` and `check_fts_integrity` live there, and the
+    indexable-node rule is never re-expressed here)."""
+    key = str(tree)
+    if key not in _EB_CACHE:
+        path = Path(tree) / "engram_backup.py"
+        if str(tree) not in sys.path:
+            sys.path.append(str(tree))  # appended, never inserted (#2565): its sibling imports resolve from here
+        spec = importlib.util.spec_from_file_location("engram_backup_stress_tree", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _EB_CACHE[key] = mod
+    return _EB_CACHE[key]
+
+
+def fts_id_sets(conn: sqlite3.Connection, eb) -> Dict[str, Any]:
+    """A4. The FTS index holds exactly the indexable nodes, as ID SETS: the rowids of the rows `_fts_row_predicates`
+    calls indexable equal the ids in `nodes_fts_docsize` (never `count(*)` on the external-content table, which
+    reads `nodes` itself and cannot go red)."""
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(nodes)")}
+        _exclude, indexable_sql = eb._fts_row_predicates(cols)
+        sql = "SELECT rowid FROM nodes" + (f" WHERE {indexable_sql}" if indexable_sql else "")
+        indexable = {r[0] for r in conn.execute(sql)}
+        indexed = {r[0] for r in conn.execute("SELECT id FROM nodes_fts_docsize")}
+    except sqlite3.Error as exc:
+        return {"ok": None, "status": "unavailable", "reason": str(exc)}
+    missing, extra = sorted(indexable - indexed), sorted(indexed - indexable)
+    return {"ok": not missing and not extra, "status": "ok" if not missing and not extra else "mismatch",
+            "indexable": len(indexable), "indexed": len(indexed), "n_missing": len(missing), "n_extra": len(extra),
+            "missing": missing[:20], "extra": extra[:20]}
+
+
+def vector_mirror(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """A4. The vector mirror equals the embedding column (ids with a 384-dim embedding in `nodes` = ids in
+    `vec_nodes`). Reported, not green, when the store has no vec_nodes or this process cannot read it."""
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='vec_nodes'").fetchone():
+            return {"ok": None, "status": "not_applicable", "reason": "no vec_nodes table in this store"}
+        mirrored = {r[0] for r in conn.execute("SELECT node_id FROM vec_nodes")}
+        column = set()
+        for nid, emb in conn.execute("SELECT id, embedding FROM nodes WHERE embedding IS NOT NULL"):
+            try:
+                vec = json.loads(emb)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(vec, list) and len(vec) == 384:
+                column.add(nid)
+    except sqlite3.Error as exc:
+        return {"ok": None, "status": "unavailable", "reason": str(exc)}
+    ok = mirrored == column
+    return {"ok": ok, "status": "ok" if ok else "mismatch", "n_missing": len(column - mirrored),
+            "n_extra": len(mirrored - column)}
+
+
+_CURSOR_READ_SQL = ("SELECT id, CASE WHEN json_valid(metadata) AND json_type(metadata,'$.special_moment_cursor')="
+                    "'integer' THEN json_extract(metadata,'$.special_moment_cursor') ELSE 0 END FROM nodes "
+                    "WHERE type='person' AND is_current=1")
+
+
+def take_reading(db: Path, eb, *, readonly: bool, tracked_nodes=(), full: bool = True) -> Dict[str, Any]:
+    """One reading of a store file: the O4 checks (when `full`) and the state the oracles read (every node's
+    utility_score, every current person's cursor, the tracked nodes' rows). `readonly=False` is for a COPY made
+    straight after a kill: SQLite's own WAL recovery runs on the copy, and that recovery is part of what is
+    under test."""
+    uri = Path(db).resolve().as_uri() + ("?mode=ro" if readonly else "")
+    conn = sqlite3.connect(uri, uri=True, timeout=30)
+    try:
+        out: Dict[str, Any] = {"util": {}, "cursors": {}, "rows": {}}
+        out["util"] = {r[0]: r[1] for r in conn.execute("SELECT id, utility_score FROM nodes")}
+        out["cursors"] = {r[0]: int(r[1]) for r in conn.execute(_CURSOR_READ_SQL)}
+        for nid in tracked_nodes:
+            r = conn.execute("SELECT utility_score, importance_score, recall_turn FROM nodes WHERE id = ?",
+                             (nid,)).fetchone()
+            if r is not None:
+                out["rows"][nid] = {"utility_score": r[0], "importance_score": r[1], "recall_turn": r[2]}
+        out["node_count"] = len(out["util"])
+        if full:
+            ic = [r[0] for r in conn.execute("PRAGMA integrity_check")]
+            out["integrity_check"] = "ok" if ic == ["ok"] else "; ".join(map(str, ic))[:300]
+            out["foreign_key_check"] = [list(map(str, r)) for r in conn.execute("PRAGMA foreign_key_check")][:20]
+            out["fts"] = eb.check_fts_integrity(conn, probe_k=None)
+            out["fts_id_sets"] = fts_id_sets(conn, eb)
+            out["vector_mirror"] = vector_mirror(conn)
+            out["ok"] = (out["integrity_check"] == "ok" and not out["foreign_key_check"]
+                         and out["fts"].get("status") == "ok" and out["fts_id_sets"].get("ok") is not False
+                         and out["vector_mirror"].get("ok") is not False)
+        return out
+    finally:
+        conn.close()
+
+
+def _o4_view(reading: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: reading[k] for k in ("ok", "integrity_check", "foreign_key_check", "fts", "fts_id_sets",
+                                    "vector_mirror", "node_count")}
+
+
+def _diff_states(a: Dict[str, Any], b: Dict[str, Any]) -> List[str]:
+    """What differs between two readings' data (utilities, cursors, node count): a recovery finding when the
+    only thing between them is a restart."""
+    out = []
+    changed = sorted(k for k in set(a["util"]) | set(b["util"]) if a["util"].get(k) != b["util"].get(k))
+    if changed:
+        out.append(f"{len(changed)} node utility value(s) differ (first: {changed[:3]})")
+    moved = sorted(k for k in set(a["cursors"]) | set(b["cursors"]) if a["cursors"].get(k) != b["cursors"].get(k))
+    if moved:
+        out.append(f"{len(moved)} person cursor(s) differ (first: {moved[:3]})")
+    if a["node_count"] != b["node_count"]:
+        out.append(f"node count {a['node_count']} -> {b['node_count']}")
+    return out
+
+
+# --- the workload -------------------------------------------------------------------------------
+
+
+def pick_workload(snapshot: Path, ops: List[str], n: int, k: int, seed: int) -> Dict[str, Any]:
+    """The plan, from the SNAPSHOT and the seed: for use_reward, n*k distinct current non-person nodes with a low
+    utility (so no Q-update saturates), one per call; for advance_moment_cursor, n current person nodes with an
+    object metadata (one per client, a chain of k compare-and-set calls from the person's own cursor)."""
+    rng = random.Random(seed)
+    conn = sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        plan: Dict[str, Any] = {"seed": seed, "n": n, "k": k}
+        if "use_reward" in ops:
+            cands = [r[0] for r in conn.execute(
+                "SELECT id FROM nodes WHERE is_current=1 AND type != 'person' AND COALESCE(utility_score,0) < 0.9 "
+                "ORDER BY id LIMIT 2000")]
+            if len(cands) < n * k:
+                raise HarnessError(f"the store holds {len(cands)} usable node(s); the plan needs {n * k}")
+            plan["nodes"] = sorted(rng.sample(cands, n * k))
+            plan["request_ids"] = [str(uuid.UUID(int=rng.getrandbits(128), version=4)) for _ in range(n * k)]
+        if "advance_moment_cursor" in ops:
+            people = [(r[0], int(r[1])) for r in conn.execute(
+                "SELECT id, CASE WHEN json_valid(metadata) AND json_type(metadata,'$.special_moment_cursor')="
+                "'integer' THEN json_extract(metadata,'$.special_moment_cursor') ELSE 0 END FROM nodes "
+                "WHERE type='person' AND is_current=1 AND json_type(CASE WHEN json_valid(metadata) THEN metadata "
+                "END)='object' ORDER BY id")]
+            if len(people) < n:
+                raise HarnessError(f"the store holds {len(people)} current person node(s) with an object "
+                                   f"metadata; the plan needs {n} (one per client)")
+            plan["people"] = people[:n]
+        return plan
+    finally:
+        conn.close()
+
+
+def build_calls(plan: Dict[str, Any], method: str) -> List[List[Dict[str, Any]]]:
+    """-> per client, its ordered calls."""
+    n, k = plan["n"], plan["k"]
+    out: List[List[Dict[str, Any]]] = []
+    for c in range(n):
+        calls = []
+        for j in range(k):
+            call_id = f"c{c}-j{j}"
+            if method == "use_reward":
+                idx = c * k + j
+                rid = plan["request_ids"][idx]
+                node = plan["nodes"][idx]
+                calls.append({"call_id": call_id, "method": method, "request_id": rid, "node_ids": [node],
+                              "params": {"node_ids": [node], "action": "mention", "request_id": rid}})
+            else:
+                pid, c0 = plan["people"][c]
+                calls.append({"call_id": call_id, "method": method, "request_id": None, "person_id": pid,
+                              "from_cursor": c0 + j, "params": {"person_id": pid, "from_cursor": c0 + j}})
+        out.append(calls)
+    return out
+
+
+# --- the client process (hidden mode: `--stress-client PLAN.json`) ------------------------------------
+
+
+def _stress_client_main(plan_path: str) -> int:
+    """One client process: wait for GO, make its calls through the ack-log wrapper, report PHASE1_DONE, then on
+    RETRY re-send every call that was not acked (same request_id), on STOP exit. No client logic changes: it calls
+    `engramd_client.write` exactly as the hooks do."""
+    plan = json.loads(Path(plan_path).read_text())
+    sys.path.insert(0, plan["tree"])
+    import engramd_client as ec
+    sock = ec.socket_path_for_home(Path(plan["home"]))
+    timeout = float(plan.get("timeout") or ec.OWNER_WRITE_CLIENT_TIMEOUT)
+    log = AckLog(plan["ack_log"])
+
+    def sender(call):
+        return lambda: ec.write(call["method"], call["params"], request_id=call.get("request_id"),
+                                timeout=timeout, socket_path=sock)
+
+    print("READY", flush=True)
+    if sys.stdin.readline().strip() != "GO":
+        return 3
+    classes: Dict[str, str] = {}
+    seq = 0
+    for call in plan["calls"]:
+        _reply, entry = call_with_ack(log, client=plan["client"], seq=seq, call_id=call["call_id"], attempt=1,
+                                      method=call["method"], params=call["params"],
+                                      request_id=call.get("request_id"), send=sender(call))
+        classes[call["call_id"]] = entry["class"]
+        seq += 1
+    print("PHASE1_DONE", flush=True)
+    if sys.stdin.readline().strip() == "RETRY":
+        for call in plan["calls"]:
+            if classes[call["call_id"]] in ("ok", "replayed"):
+                continue
+            call_with_ack(log, client=plan["client"], seq=seq, call_id=call["call_id"], attempt=2,
+                          method=call["method"], params=call["params"], request_id=call.get("request_id"),
+                          send=sender(call), retry=True)
+            seq += 1
+    print("DONE", flush=True)
+    log.close()
+    return 0
+
+
+class _StressClient:
+    def __init__(self, idx: int, proc: subprocess.Popen):
+        self.idx, self.proc = idx, proc
+        self.events = {tag: threading.Event() for tag in ("READY", "PHASE1_DONE", "DONE")}
+        self.thread = threading.Thread(target=self._pump, daemon=True)
+        self.thread.start()
+
+    def _pump(self) -> None:
+        for raw in iter(self.proc.stdout.readline, b""):
+            ev = self.events.get(raw.decode(errors="replace").strip())
+            if ev is not None:
+                ev.set()
+
+    def send(self, text: str) -> None:
+        try:
+            self.proc.stdin.write((text + "\n").encode())
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+
+    def reached(self, tag: str) -> bool:
+        return self.events[tag].is_set() or self.proc.poll() is not None
+
+    def stop(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _wait_all(clients: List[_StressClient], tag: str, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if all(c.reached(tag) for c in clients):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _read_markers(path: Path) -> List[Dict[str, Any]]:
+    return read_ack_lines(path)
+
+
+# --- one cell: a scenario on one method ---------------------------------------------------------
+
+
+def _wait_ping(sc: Scratch, tree: Path, python: str, env: Dict[str, str], proc: subprocess.Popen,
+               timeout: float = 30.0) -> Optional[str]:
+    """None when the owner answers ping, else the reason."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return f"the owner exited with {proc.returncode}"
+        try:
+            ping = subprocess.run([python, "-c", _PING_PY, str(tree), str(sc.home)], env=env,
+                                  capture_output=True, timeout=15)
+            if ping.returncode == 0:
+                return None
+        except subprocess.TimeoutExpired:
+            pass
+        time.sleep(0.2)
+    return f"no ping answer within {timeout:g}s"
+
+
+def run_cell(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf_path: Path, scenario: str,
+             method: str, plan: Dict[str, Any], *, suppress_retry: bool = False,
+             inject_override: Optional[str] = None, procs: Optional[List[Any]] = None) -> Dict[str, Any]:
+    """One scenario on one method, end to end. -> the cell record (verdict included)."""
+    procs = procs if procs is not None else []
+    cell_id = f"{scenario}/{method}"
+    tag = cell_id.replace("/", "-")
+    target, kill_n = STRESS_WINDOWS[(scenario, method)]
+    if inject_override:
+        target = inject_override
+    control = (scenario, method) in STRESS_CONTROLS
+    delay = float(rf["delay_s"])
+    marker_wait = float(rf.get("marker_wait_s", STRESS_MARKER_WAIT_S))
+    fresh_run(sc, "stress", False, {}, {})
+    db = sc.home / "knowledge.db"
+    work = sc.root / "stress" / tag
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    calls_by_client = build_calls(plan, method)
+    flat = [c for cs in calls_by_client for c in cs]
+    tracked_nodes = sorted({nid for c in flat for nid in c.get("node_ids", [])})
+    before = take_reading(db, eb, readonly=True, tracked_nodes=tracked_nodes, full=False)
+
+    # 1. the injected owner (the stage-profile launcher's --serve-owner with the window marker)
+    marker = work / "windows.jsonl"
+    env = _child_env(sc, tree, python, with_instrument=False)
+    profile_py = Path(__file__).resolve().parent / "engramd_stage_profile.py"
+    log_path = sc.root / "owner.log"
+    logf = open(log_path, "ab")
+    try:
+        owner = subprocess.Popen(
+            [python, str(profile_py), "--serve-owner", "--owner-module", str(Path(tree) / "engramd_owner.py"),
+             "--home", str(sc.home), "--records", str(work / "stage-records.jsonl"), "--inject", "{}",
+             "--inject-fn", json.dumps({target: delay}), "--window-marker", str(marker)],
+            stdin=subprocess.DEVNULL, stdout=logf, stderr=logf, env=env, start_new_session=True, close_fds=True)
+    finally:
+        logf.close()
+    procs.append(owner)
+    why = _wait_ping(sc, tree, python, env, owner)
+    if why is not None:
+        raise HarnessError(f"{cell_id}: the injected owner did not serve ({why}): "
+                           f"{_tail(log_path.read_text(errors='replace'), 300)}")
+
+    # 2. N client processes, released together
+    clients: List[_StressClient] = []
+    ack_paths: Dict[str, Path] = {}
+    try:
+        for c, calls in enumerate(calls_by_client):
+            ack_paths[f"c{c}"] = work / f"acks-c{c}.jsonl"
+            plan_file = work / f"plan-c{c}.json"
+            plan_file.write_text(json.dumps({"client": f"c{c}", "home": str(sc.home), "tree": str(tree),
+                                             "ack_log": str(ack_paths[f"c{c}"]), "calls": calls}))
+            proc = subprocess.Popen([python, str(Path(__file__).resolve()), "--stress-client", str(plan_file)],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    env=env, cwd=str(work), start_new_session=True)
+            procs.append(proc)
+            clients.append(_StressClient(c, proc))
+        if not _wait_all(clients, "READY", 60):
+            raise HarnessError(f"{cell_id}: a client process never became ready")
+        for cl in clients:
+            cl.send("GO")
+
+        # 3. the kill: only inside a window the harness has SEEN open
+        marker_row: Optional[Dict[str, Any]] = None
+        deadline = time.monotonic() + marker_wait
+        while time.monotonic() < deadline:
+            for row in _read_markers(marker):
+                if row.get("target") == target and int(row.get("n", 0)) >= kill_n:
+                    marker_row = row
+                    break
+            if marker_row is not None:
+                break
+            if all(cl.reached("PHASE1_DONE") for cl in clients):
+                break  # every call is already answered: no window will open
+            time.sleep(0.01)
+        killed = False
+        if marker_row is not None:
+            owner.kill()
+            owner.wait(timeout=10)
+            killed = True
+        reading1 = None
+        if killed:
+            r1 = work / "after-kill"
+            r1.mkdir()
+            for suffix in ("", "-wal", "-shm"):
+                src = Path(str(db) + suffix)
+                if src.exists():
+                    shutil.copy2(src, r1 / ("knowledge.db" + suffix))
+            reading1 = take_reading(r1 / "knowledge.db", eb, readonly=False, tracked_nodes=tracked_nodes)
+        if not _wait_all(clients, "PHASE1_DONE", STRESS_PHASE_WAIT_S):
+            raise HarnessError(f"{cell_id}: a client neither finished its calls nor exited")
+
+        # 4. one restart; the idle reading (before any retry) isolates what the restart itself changed
+        idle = None
+        if killed:
+            restart = ScratchOwner(sc, tree, python)
+            procs.append(restart)
+            if not restart.start():
+                raise HarnessError(f"{cell_id}: the owner did not restart after the kill: {restart.reason}")
+            idle = take_reading(db, eb, readonly=True, tracked_nodes=tracked_nodes, full=False)
+        else:
+            restart = None
+        for cl in clients:
+            cl.send("STOP" if (suppress_retry or not killed) else "RETRY")
+        if not _wait_all(clients, "DONE", STRESS_PHASE_WAIT_S):
+            raise HarnessError(f"{cell_id}: a client neither finished its retries nor exited")
+        # 5. a clean stop, then the second reading of the ORIGINAL, read-only
+        clean_stop = None
+        if restart is not None:
+            restart.stop()
+            clean_stop = True
+        else:
+            owner.terminate()
+            try:
+                owner.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                owner.kill()
+                owner.wait(timeout=10)
+        reading2 = take_reading(db, eb, readonly=True, tracked_nodes=tracked_nodes)
+    finally:
+        for cl in clients:
+            cl.stop()
+        if owner.poll() is None:
+            owner.kill()
+            owner.wait(timeout=10)
+
+    # 6. judge
+    lines = [row for c in sorted(ack_paths) for row in read_ack_lines(ack_paths[c])]
+    planned = {f"c{c}": len(calls) for c, calls in enumerate(calls_by_client)}
+    lost = lost_report(planned, ack_paths)
+    lost_total = sum(lost.values())
+    acks: Dict[str, int] = {}
+    for row in lines:
+        acks[row["class"]] = acks.get(row["class"], 0) + 1
+    by_call: Dict[str, List[Dict[str, Any]]] = {}
+    for row in lines:
+        by_call.setdefault(row["call_id"], []).append(row)
+
+    def acked(call_id: str) -> bool:
+        return any(r["class"] in ("ok", "replayed") for r in by_call.get(call_id, []))
+
+    acked_fraction = sum(1 for c in flat if acked(c["call_id"])) / max(1, len(flat))
+    floor = read_floor(rf_path, scenario)
+    reds: List[str] = []
+    problems_o1: List[str] = []
+    problems_o5: List[str] = []
+
+    def tally(reading_label: str, reading: Dict[str, Any], acked_fn) -> Dict[str, Any]:
+        if method == "use_reward":
+            out = oracle_use_reward(before["util"], reading["util"],
+                                    [{"call_id": c["call_id"], "node_ids": c["node_ids"],
+                                      "acked": acked_fn(c["call_id"])} for c in flat])
+        else:
+            out = oracle_cursor(before["cursors"], reading["cursors"],
+                                [{"call_id": c["call_id"], "person_id": c["person_id"],
+                                  "from_cursor": c["from_cursor"], "resolved": acked_fn(c["call_id"])}
+                                 for c in flat])
+        problems_o1.extend(f"{reading_label}: {p}" for p in out["o1"])
+        problems_o5.extend(f"{reading_label}: {p}" for p in out["o5"])
+        return out
+
+    final = tally("after_restart", reading2, acked)
+    touches_after_kill = None
+    if reading1 is not None:
+        killed_acked = lambda cid: any(r["class"] in ("ok", "replayed") and r["attempt"] == 1  # noqa: E731
+                                       for r in by_call.get(cid, []))
+        k1 = tally("after_kill", reading1, killed_acked)
+        touches_after_kill = k1["touches_total"]
+        expected = 0 if scenario == "S1" else 1
+        if touches_after_kill != expected:
+            reds.append(f"{scenario}: {touches_after_kill} write(s) survived the kill, expected {expected} "
+                        f"({'a kill before COMMIT leaves the write absent' if scenario == 'S1' else 'exactly the write committed before the reply'})")
+    reds.extend("O1 " + p for p in problems_o1)
+    reds.extend("O5 " + p for p in problems_o5)
+    for label, rd in (("after_kill", reading1), ("after_restart", reading2)):
+        if rd is not None and not rd["ok"]:
+            reds.append(f"O4 {label}: integrity={rd['integrity_check']} fk={rd['foreign_key_check']} "
+                        f"fts={rd['fts'].get('status')} fts_id_sets={rd['fts_id_sets'].get('status')} "
+                        f"vector={rd['vector_mirror'].get('status')}")
+    if lost_total:
+        reds_lost = f"lost {lost_total} call(s) (no ack line)"
+    else:
+        reds_lost = ""
+
+    # O6: every forced replay (S2) is compared with the original ack, reconstructed from the first reading
+    o6 = {"comparisons": 0, "equal": 0, "mismatches": []}
+    forced_replay = scenario == "S2"
+    if forced_replay and reading1 is not None:
+        for c in flat:
+            rows = by_call.get(c["call_id"], [])
+            first = [r for r in rows if r["attempt"] == 1]
+            second = [r for r in rows if r["attempt"] == 2 and r["class"] in ("ok", "replayed")]
+            if not second or any(r["class"] in ("ok", "replayed") for r in first):
+                continue
+            replay = second[-1]["fields"]["result"]
+            if method == "use_reward":
+                nid = c["node_ids"][0]
+                if _touch_count(before["util"].get(nid), reading1["util"].get(nid)) != 1:
+                    continue  # the first attempt did not commit: this retry is a fresh apply, not a replay
+                r = {nid: reading1["rows"][nid]}
+                original = {"status": "ok", "result": {"updated": list(r), "bumped": len(r), "restamped": len(r),
+                                                       "restamp_error": None, "rows": r, "duplicate": False}}
+                cmp_ = o6_compare(method, original, {"status": "ok", "result": replay})
+            else:
+                if reading1["cursors"].get(c["person_id"], 0) < c["from_cursor"] + 1:
+                    continue
+                original = {"applied": True, "cursor": c["from_cursor"] + 1, "reason": None}
+                cmp_ = o6_compare(method, original, replay)
+            o6["comparisons"] += 1
+            if cmp_["equal"]:
+                o6["equal"] += 1
+            else:
+                o6["mismatches"].append({"call_id": c["call_id"], "kind": cmp_["kind"], "detail": cmp_["detail"]})
+        if o6["mismatches"]:
+            reds.append(f"O6 {len(o6['mismatches'])} replayed ack(s) differ from the original "
+                        f"({o6['mismatches'][0]['call_id']})")
+
+    marker_seen = marker_row is not None
+    verdict, why = decide_verdict(marker_seen=marker_seen, kill_scenario=True, forced_replay=forced_replay,
+                                  o6_comparisons=o6["comparisons"], acked_fraction=acked_fraction, floor=floor,
+                                  control=control, reds=reds)
+    unacked = {}
+    for c in flat:
+        if not acked(c["call_id"]):
+            cls = (by_call.get(c["call_id"]) or [{"class": "lost"}])[-1]["class"]
+            unacked[cls] = unacked.get(cls, 0) + 1
+    findings = _diff_states(reading1, idle) if (reading1 is not None and idle is not None) else []
+    return {
+        "id": cell_id, "scenario": scenario, "method": method, "verdict": verdict, "reasons": [why] + reds if why else reds,
+        "control": control, "suppress_retry": suppress_retry, "window": {"target": target, "kill_at_n": kill_n},
+        "marker": {"required": True, "seen": marker_seen, "row": marker_row, "killed": killed},
+        "o1": {"ok": not problems_o1, "problems": problems_o1},
+        "o3": {"unacked_by_class": unacked, "present_unacked": final.get("present_unacked", 0)},
+        "o4": {"reading1": _o4_view(reading1) if reading1 else None, "reading2": _o4_view(reading2)},
+        "o5": {"ok": not problems_o5, "problems": problems_o5},
+        "o6": o6,
+        "readings": {"after_kill": {"touches_total": touches_after_kill},
+                     "restart_idle": {"present": idle is not None},
+                     "after_restart": {"touches_total": final["touches_total"]}},
+        "recovery_findings": findings,
+        "acks": acks, "lost": lost_total, "lost_by_client": lost, "lost_note": reds_lost,
+        "liveness": {"acked_fraction": round(acked_fraction, 4), "floor": floor},
+        "clean_stop": clean_stop, "planned_calls": len(flat),
+    }
+
+
+# --- the campaign -------------------------------------------------------------------------------
+
+
+def campaign_verdict(cells: List[Dict[str, Any]]) -> Tuple[str, str, int]:
+    """-> (verdict, reason, exit code). A control cell that is red is the control FIRING, not a failure of the
+    campaign; its own row still reads `red`."""
+    for want, code in (("BLIND", EXIT_STRESS_BLIND), ("NOT A PASS", EXIT_STRESS_NOT_A_PASS)):
+        hit = [c["id"] for c in cells if c["verdict"] == want]
+        if hit:
+            return want, f"{want}: {', '.join(hit)}", code
+    reds = [c["id"] for c in cells if c["verdict"] == "red" and not c["control"]]
+    if reds:
+        return "red", f"red: {', '.join(reds)}", EXIT_FAIL
+    return "PASS", "", EXIT_PASS
+
+
+def format_stress_report(rep: Dict[str, Any]) -> str:
+    lines = ["Stress test slice 1 (part of #2652, job B)",
+             f"seat:          {rep['seat']}",
+             f"builds:        harness sqlite {rep['builds']['harness']}; client {rep['builds']['client']}; "
+             f"owner {rep['builds']['owner']}",
+             f"deployed tag:  {rep['deployed_tag']}",
+             f"tree:          {rep['tree']}",
+             f"store source:  {rep['run_file']['store_source']}",
+             f"N={rep['run_file']['n']} seed={rep['run_file']['seed']} mix={rep['run_file']['mix']} "
+             f"floors={rep['run_file']['floors']}",
+             f"run file:      {rep['run_file_path']}"]
+    pre = rep.get("pre_run_o4")
+    if pre:
+        lines.append("pre-run O4:    " + pre["note"])
+    lines.append("")
+    for c in rep["cells"]:
+        tag = " [control: m1, O1 must be red]" if c["control"] else ""
+        lines.append(f"{c['verdict']:<10} {c['id']}{tag}  acked={c['liveness']['acked_fraction']}"
+                     f"/{c['liveness']['floor']} lost={c['lost']} o6={c['o6']['equal']}/{c['o6']['comparisons']}")
+        for r in c["reasons"][:4]:
+            lines.append(f"           - {r}")
+        if c["recovery_findings"]:
+            lines.append("           recovery findings: " + "; ".join(c["recovery_findings"]))
+    camp = rep["campaign"]
+    lines += ["", f"campaign: {camp['verdict']} (control fired: {camp['control_fired']}) -> exit {camp['exit']}"]
+    return "\n".join(lines)
+
+
+def _run_stress(args, live_home: Path, tree: Path, python: str, base: Path) -> int:
+    ops = [o.strip() for o in (args.stress_ops or ",".join(STRESS_DEFAULT_OPS)).split(",") if o.strip()]
+    scenarios = [s.strip() for s in (args.stress_scenarios or ",".join(STRESS_SCENARIOS)).split(",") if s.strip()]
+    procs: List[Any] = []
+    sc: Optional[Scratch] = None
+    try:
+        unknown = [s for s in scenarios if s not in STRESS_SCENARIOS]
+        if unknown:
+            raise Refused(f"scenario(s) {', '.join(unknown)} are not in slice 1 (S1 and S2 only; S0 and S3-S8 are "
+                          "later slices and are not stubbed)")
+        preflight(live_home, base, [], tree, python, args.report)            # C1, unchanged
+        if args.stress_run_file:
+            try:
+                check_report_path(args.stress_run_file, live_home, base)
+            except Refused as exc:
+                raise Refused(str(exc).replace("--report", "--stress-run-file")) from None
+        write_methods = load_write_methods(tree, python)
+        require_effect_rules(ops, write_methods)                             # C-e: before anything starts
+        if "use_reward" in ops and "S2" in scenarios:
+            m1_premise_check(tree)                                           # C-g
+        overrides = json.loads(args.stress_inject_override) if args.stress_inject_override else {}
+        base.mkdir(parents=True, exist_ok=True)
+        sc = Scratch(Path(tempfile.mkdtemp(prefix="bA-", dir=str(base))))
+        check_layout(sc, live_home, args.report)
+        if args.stress_run_file:
+            check_report_path(args.stress_run_file, live_home, base, scratch_root=sc.root)
+        take_snapshot(live_home / "knowledge.db", sc.snapshot)
+        eb = _load_engram_backup(tree)
+
+        # A4: read the scratch store BEFORE any traffic; print legacy pollution, rebuild, read again; start only
+        # from a clean index
+        prep = sqlite3.connect(str(sc.snapshot))
+        try:
+            # check_fts_integrity sweeps `nodes_fts_vocab`; it is a derived fts5vocab view that engram_idf creates
+            # lazily, so a snapshot of a seat that never ran an idf reader lacks it and the sweep would answer
+            # "unavailable". Created on the SCRATCH copy only, and said so below.
+            made_vocab = False
+            if (prep.execute("SELECT 1 FROM sqlite_master WHERE name='nodes_fts'").fetchone()
+                    and not prep.execute("SELECT 1 FROM sqlite_master WHERE name='nodes_fts_vocab'").fetchone()):
+                prep.execute("CREATE VIRTUAL TABLE nodes_fts_vocab USING fts5vocab(nodes_fts, 'row')")
+                prep.commit()
+                made_vocab = True
+        finally:
+            prep.close()
+        pre = take_reading(sc.snapshot, eb, readonly=False)
+        pre_note = "clean before the run" + ("; created nodes_fts_vocab on the scratch copy (the store had none)"
+                                             if made_vocab else "")
+        if pre["fts_id_sets"].get("ok") is False:
+            first = pre["fts_id_sets"]
+            note = (f"legacy index pollution: {first['n_extra']} row(s) indexed that should not be, "
+                    f"{first['n_missing']} indexable row(s) missing; rebuilding the copy's index")
+            print(f"{PROG}: {note}")
+            eb.rebuild_fts_index(str(sc.snapshot))
+            pre = take_reading(sc.snapshot, eb, readonly=False)
+            if pre["fts_id_sets"].get("ok") is False:
+                raise HarnessError("the index is not clean after rebuild_fts_index (a finding about the rebuild): "
+                                   "no run")
+            pre_note = note + "; clean after the rebuild" + ("; created nodes_fts_vocab on the scratch copy"
+                                                             if made_vocab else "")
+        if pre["integrity_check"] != "ok":
+            raise HarnessError(f"the scratch store fails integrity_check before any traffic ({pre['integrity_check']})")
+
+        store_bytes = sc.snapshot.stat().st_size
+        rf_path = Path(args.stress_run_file).expanduser() if args.stress_run_file else sc.root / "run-file.json"
+        write_run_file(rf_path, seed=args.stress_seed, n=STRESS_N, calls_per_client=STRESS_CALLS,
+                       scenarios=scenarios, floors=STRESS_FLOORS, delay_s=STRESS_DELAY_S, ops=ops,
+                       store_source=f"SQLite backup-API snapshot of the seat's store ({store_bytes} bytes)",
+                       marker_wait_s=float(args.stress_marker_wait or STRESS_MARKER_WAIT_S))
+        rf = json.loads(rf_path.read_text())
+        plan = pick_workload(sc.snapshot, ops, rf["n"], rf["calls_per_client"], rf["seed"])
+
+        cells = []
+        for scenario in scenarios:
+            for method in ops:
+                cells.append(run_cell(sc, tree, python, eb, rf, rf_path, scenario, method, plan,
+                                      suppress_retry=bool(args.stress_suppress_retry),
+                                      inject_override=overrides.get(f"{scenario}/{method}"), procs=procs))
+    except Refused as exc:
+        print(f"{PROG}: refused -- {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    except (HarnessError, MutantNotApplied) as exc:
+        print(f"{PROG}: error -- {exc}", file=sys.stderr)
+        return EXIT_HARNESS
+    except Exception as exc:  # OSError and anything else unexpected: the harness failed
+        print(f"{PROG}: error -- harness failure ({type(exc).__name__}: {' '.join(str(exc).split())})",
+              file=sys.stderr)
+        return EXIT_HARNESS
+    finally:
+        held = _ignore_signals()
+        try:
+            for p in procs:
+                try:
+                    if isinstance(p, ScratchOwner):
+                        p.stop()
+                    elif p.poll() is None:
+                        p.kill()
+                except Exception:
+                    pass
+            if sc is not None and not args.keep_scratch:
+                shutil.rmtree(sc.root, ignore_errors=True)
+        finally:
+            _restore_signals(held)
+
+    verdict, reason, code = campaign_verdict(cells)
+    sqlite_v = _sqlite_version(python)
+    report = {
+        "mode": "stress", "slice": 1, "seat": socket.gethostname(), "python": sys.version.split()[0],
+        "builds": {"harness": sqlite3.sqlite_version, "client": sqlite_v, "owner": sqlite_v},
+        "deployed_tag": _deployed_tag(live_home), "tree": str(tree), "run_file": rf, "run_file_path": str(rf_path),
+        "pre_run_o4": {"note": pre_note, "fts_id_sets": pre["fts_id_sets"], "vector_mirror": pre["vector_mirror"]},
+        "cells": cells,
+        "campaign": {"verdict": verdict, "reason": reason, "exit": code,
+                     "control_fired": any(c["control"] and c["verdict"] == "red" for c in cells)},
+        "uncovered_write_methods": uncovered_write_methods(write_methods),
+        "not_in_slice_1": ["S0", "S3", "S4", "S5", "S6", "S7", "S8", "O2", "m2", "m3", "phase-2 tool paths",
+                           "real hook processes (the clients call engramd_client.write directly)"],
+    }
+    report = tilde_home(report)
+    print(format_stress_report(report))
     if args.report:
         try:
             write_report_atomically(args.report, json.dumps(report, indent=2) + "\n")
