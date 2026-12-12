@@ -38,6 +38,7 @@ from pathlib import Path
 import pytest
 
 import engram_snapshot_publish as sp
+from snapshot_conn_guard_5176 import snapshot_conn_guard, track  # noqa: E402,F401
 
 MODULE_SRC = Path(sp.__file__)
 MY_GROUP = grp.getgrgid(os.getegid()).gr_name

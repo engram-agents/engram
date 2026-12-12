@@ -24,6 +24,7 @@ S11 The schema versions and the reader's acceptance rule; the full view's disclo
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -49,6 +50,7 @@ from test_snapshot_narrow_5100 import NOW, _rows, _schema_of  # noqa: E402
 from test_snapshot_publish_5100 import _mkdir  # noqa: E402
 from test_snapshot_views_5100 import (  # noqa: E402
     LOCAL_FS, _by_view, _home, _plan, _run, _shared_block)
+from snapshot_conn_guard_5176 import snapshot_conn_guard, track  # noqa: E402,F401
 
 pytestmark = pytest.mark.owner_publish_thread_real  # opts out of the conftest default: the owner cells construct an owner and drive its publish tick directly (no thread is started)
 
@@ -77,7 +79,7 @@ def _index(home, create_events=True):
     d = Path(home) / "logs"
     d.mkdir(exist_ok=True)
     path = d / "index.db"
-    ic = sqlite3.connect(path)
+    ic = track(sqlite3.connect(path))
     if create_events:
         ic.execute(indexer._CREATE_EVENTS_TABLE)
     ic.commit()
@@ -144,7 +146,7 @@ def _state(path):
 
 def _owner(home, db):
     owner = eo.EngramdOwner(home)
-    owner._owner_conn = conn = sqlite3.connect(db, check_same_thread=False)
+    owner._owner_conn = conn = track(sqlite3.connect(db, check_same_thread=False))
     conn.set_authorizer(eo._owner_internal_authorizer)
     owner._publish_clock = lambda: 1000.0
     assert owner._publish_configure() is True
@@ -176,7 +178,7 @@ def _open(tmp_path):
     _tool(ic, 1 * H, "engram_observe", "error", data={"q": "x"})
     ic.commit()
     ic.close()
-    return sx.open_index(str(path))
+    return track(sx.open_index(str(path)))
 
 
 def test_s1_the_allowlist_is_exactly_the_pages_columns():
@@ -186,7 +188,7 @@ def test_s1_the_allowlist_is_exactly_the_pages_columns():
 def test_s1_every_listed_column_reads_and_every_other_column_of_events_is_refused_by_name(
         tmp_path):
     conn = _open(tmp_path)
-    mem = sqlite3.connect(":memory:")
+    mem = track(sqlite3.connect(":memory:"))
     mem.execute(indexer._CREATE_EVENTS_TABLE)
     cols = [r[1] for r in mem.execute("PRAGMA table_info(events)")]
     assert set(NEVER_READ) <= set(cols)
@@ -232,7 +234,7 @@ def test_s3_the_one_pragma_is_table_info_of_events_and_of_no_other_table(tmp_pat
     ic.execute(indexer._CREATE_FILE_STATE_TABLE)  # a second real table, so an allowed read would answer rows
     ic.commit()
     ic.close()
-    conn = sx.open_index(str(path))
+    conn = track(sx.open_index(str(path)))
     assert conn.execute("PRAGMA table_info(events)").fetchall()  # control: the one allowed pragma
     for sql in ("PRAGMA table_info(file_state)", "PRAGMA table_info(sqlite_master)",
                 "PRAGMA table_xinfo(events)", "PRAGMA index_list(events)"):
@@ -247,7 +249,7 @@ def test_s11_the_index_connection_is_read_only(tmp_path):
     path, ic = _index(home)
     ic.close()
     before = path.read_bytes()
-    conn = sx.open_index(str(path))
+    conn = track(sx.open_index(str(path)))
     with pytest.raises(sqlite3.Error):
         conn.execute("DELETE FROM events")
     conn.close()
@@ -286,7 +288,7 @@ def test_s11_building_the_stats_leaves_no_sidecar_beside_a_wal_mode_index(tmp_pa
         Path(str(path) + suffix).unlink(missing_ok=True)
     before = sorted(os.listdir(path.parent))
     assert before == ["index.db"]
-    conn = sx.open_index(str(path))
+    conn = track(sx.open_index(str(path)))
     conn.execute("SELECT level FROM events").fetchall()
     conn.close()
     assert sorted(os.listdir(path.parent)) == before
@@ -429,8 +431,8 @@ def test_s5_panel_5_rows_are_in_the_own_view_only_and_the_shared_counts_match_th
     paths = _all_three(tmp_path, home, c)
     assert "stats_errors" in _tables(paths["own"])
     assert "stats_error_counts" not in _tables(paths["own"])
-    cols = [r[1] for r in sqlite3.connect(f"file:{paths['own']}?mode=ro", uri=True).execute(
-        "PRAGMA table_info(stats_errors)")]
+    with contextlib.closing(sqlite3.connect(f"file:{paths['own']}?mode=ro", uri=True)) as ro:
+        cols = [r[1] for r in ro.execute("PRAGMA table_info(stats_errors)")]
     assert cols == ["ts", "event_type", "hook_name", "tool_name", "result_status",
                     "hook_exit_code"]
     own = _rows(paths["own"], "stats_errors")
@@ -451,8 +453,9 @@ def test_s5_panel_5_rows_are_in_the_own_view_only_and_the_shared_counts_match_th
                   for r in _rows(paths[view], "stats_error_counts")}
         assert counts == by_name, (view, counts, by_name)
         for table in t:
-            assert "hook_exit_code" not in [r[1] for r in sqlite3.connect(
-                f"file:{paths[view]}?mode=ro", uri=True).execute(f"PRAGMA table_info({table})")]
+            with contextlib.closing(sqlite3.connect(f"file:{paths[view]}?mode=ro", uri=True)) as ro:
+                assert "hook_exit_code" not in [
+                    r[1] for r in ro.execute(f"PRAGMA table_info({table})")]
 
 
 def test_s5_the_own_rows_are_capped_at_25_and_the_counts_are_not(tmp_path):
@@ -550,7 +553,7 @@ def _no_index(home):
 def _no_events_table(home):
     d = Path(home) / "logs"
     d.mkdir()
-    ic = sqlite3.connect(d / "index.db")
+    ic = track(sqlite3.connect(d / "index.db"))
     ic.execute("CREATE TABLE file_state (path TEXT, size INTEGER)")
     ic.commit()
     ic.close()

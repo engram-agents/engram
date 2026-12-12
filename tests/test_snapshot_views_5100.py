@@ -55,6 +55,7 @@ import engram_snapshot_views as views  # noqa: E402
 import engramd_owner as eo  # noqa: E402
 from test_snapshot_narrow_5100 import NOW, _insert, _make_store, _rows, _schema_of  # noqa: E402
 from test_snapshot_publish_5100 import MY_GROUP, _mkdir  # noqa: E402
+from snapshot_conn_guard_5176 import snapshot_conn_guard, track  # noqa: E402,F401
 
 pytestmark = pytest.mark.owner_publish_thread_real  # these cells start the publish thread for real
 
@@ -222,7 +223,7 @@ def test_v1_the_health_engines_real_reads_are_inside_the_own_tables(tmp_path):
             seen.add((a1, a2))
         return sqlite3.SQLITE_OK
 
-    conn = sqlite3.connect(db)
+    conn = track(sqlite3.connect(db))
     conn.set_authorizer(record)
     health_engine.build_snapshot(conn, "live", current_turn=3, embedding_enabled=False)
     conn.set_authorizer(None)
@@ -296,7 +297,7 @@ def test_v2_drift_refusal_is_logged_by_name_at_every_publish_it_stops(tmp_path, 
     home, db, c = _home(tmp_path)
     _with_rows(monkeypatch, "own", [views.Row("nodes", "no_such_column", "test: nothing", False)])
     owner = eo.EngramdOwner(home)
-    owner._owner_conn = conn = sqlite3.connect(db, check_same_thread=False)
+    owner._owner_conn = conn = track(sqlite3.connect(db, check_same_thread=False))
     conn.set_authorizer(eo._owner_internal_authorizer)
     t = [1000.0]
     owner._publish_clock = lambda: t[0]
@@ -396,7 +397,7 @@ def test_v3_the_first_own_publish_logs_one_line_naming_the_path_and_the_switch(t
     home, db, c = _home(tmp_path)
     _set_config(home, None)
     owner = eo.EngramdOwner(home)
-    owner._owner_conn = conn = sqlite3.connect(db, check_same_thread=False)
+    owner._owner_conn = conn = track(sqlite3.connect(db, check_same_thread=False))
     conn.set_authorizer(eo._owner_internal_authorizer)
     t = [1000.0]
     owner._publish_clock = lambda: t[0]
@@ -895,7 +896,7 @@ def test_v6_the_first_shared_full_publish_says_in_words_what_it_carries(tmp_path
     pub = _mkdir(tmp_path)
     _set_config(home, _shared_block(pub, view="full", own_view=False))
     owner = eo.EngramdOwner(home)
-    owner._owner_conn = conn = sqlite3.connect(db, check_same_thread=False)
+    owner._owner_conn = conn = track(sqlite3.connect(db, check_same_thread=False))
     conn.set_authorizer(eo._owner_internal_authorizer)
     owner._publish_clock = lambda: 1000.0
     assert owner._publish_configure() is True
@@ -983,7 +984,7 @@ def test_v6_reading_an_existing_wal_mode_file_leaves_no_sidecar_beside_latest_db
     home, db, c = _home(tmp_path)
     pub = _mkdir(tmp_path)
     latest = Path(pub) / "latest.db"
-    w = sqlite3.connect(latest)
+    w = track(sqlite3.connect(latest))
     w.execute("PRAGMA journal_mode=WAL")
     w.execute("CREATE TABLE snapshot_meta(view TEXT, schema_version INTEGER)")
     w.execute("INSERT INTO snapshot_meta VALUES ('full', ?)", (views.FULL_SCHEMA_VERSION,))
@@ -1003,7 +1004,7 @@ def test_v6_the_owner_logs_the_full_line_on_a_narrow_to_full_switch(tmp_path, ca
     assert _first_flags(home, c, pub, "narrow").ok
     _set_config(home, _shared_block(pub, view="full", own_view=False))
     owner = eo.EngramdOwner(home)
-    owner._owner_conn = conn = sqlite3.connect(db, check_same_thread=False)
+    owner._owner_conn = conn = track(sqlite3.connect(db, check_same_thread=False))
     conn.set_authorizer(eo._owner_internal_authorizer)
     owner._publish_clock = lambda: 1000.0
     assert owner._publish_configure() is True
@@ -1018,7 +1019,7 @@ def _set_published_version(path, version):
     """Rewrite the schema version a published file names (a file an earlier release wrote)."""
     mode = stat.S_IMODE(os.stat(path).st_mode)
     os.chmod(path, 0o600)
-    w = sqlite3.connect(path)
+    w = track(sqlite3.connect(path))
     w.execute("UPDATE snapshot_meta SET schema_version = ?", (version,))
     w.commit()
     w.close()
@@ -1045,7 +1046,7 @@ def test_v6_an_existing_file_with_no_readable_schema_version_counts_as_older(tmp
     res = _first_flags(home, c, pub, "full")
     mode = stat.S_IMODE(os.stat(res.path).st_mode)
     os.chmod(res.path, 0o600)
-    w = sqlite3.connect(res.path)
+    w = track(sqlite3.connect(res.path))
     w.execute("UPDATE snapshot_meta SET schema_version = NULL")
     w.commit()
     w.close()
@@ -1058,7 +1059,7 @@ def _plant_untyped_meta(path, view, version):
     stored value keeps its own storage class (an INTEGER column would turn '2' and 2.0 into 2)."""
     mode = stat.S_IMODE(os.stat(path).st_mode)
     os.chmod(path, 0o600)
-    w = sqlite3.connect(path)
+    w = track(sqlite3.connect(path))
     w.execute("DROP TABLE snapshot_meta")
     w.execute("CREATE TABLE snapshot_meta(view, schema_version)")
     w.execute("INSERT INTO snapshot_meta VALUES (?, ?)", (view, version))
@@ -1099,7 +1100,7 @@ def test_v6_the_owner_logs_the_full_line_on_a_schema_upgrade_and_not_on_a_republ
     _set_published_version(res.path, views.FULL_SCHEMA_VERSION - 1)
     _set_config(home, _shared_block(pub, view="full", own_view=False))
     owner = eo.EngramdOwner(home)
-    owner._owner_conn = conn = sqlite3.connect(db, check_same_thread=False)
+    owner._owner_conn = conn = track(sqlite3.connect(db, check_same_thread=False))
     conn.set_authorizer(eo._owner_internal_authorizer)
     owner._publish_clock = lambda: 1000.0
     assert owner._publish_configure() is True
@@ -1320,7 +1321,7 @@ def test_v9_through_the_owner_one_failed_view_is_logged_with_its_name(tmp_path, 
     _set_config(home, _shared_block(pub, view="full"))
     monkeypatch.setattr(views, "_extract_own", _boom)
     owner = eo.EngramdOwner(home)
-    owner._owner_conn = conn = sqlite3.connect(db, check_same_thread=False)
+    owner._owner_conn = conn = track(sqlite3.connect(db, check_same_thread=False))
     conn.set_authorizer(eo._owner_internal_authorizer)
     owner._publish_clock = lambda: 1000.0
     assert owner._publish_configure() is True
@@ -1485,7 +1486,7 @@ def test_v11_the_build_releases_the_lock_it_acquired_even_if_the_attribute_is_sw
 
     home, db, c = _home(tmp_path)
     owner = eo.EngramdOwner(home)
-    owner._owner_conn = conn = sqlite3.connect(db, check_same_thread=False)
+    owner._owner_conn = conn = track(sqlite3.connect(db, check_same_thread=False))
     original = owner._owner_lock
 
     def swapping(plan, conn_, **kw):
@@ -1599,7 +1600,7 @@ def test_5155_existing_view_of_a_fifo_returns_a_different_view_without_blocking(
 
 def _plant(path, view="full", extra_sql=()):
     """A small snapshot file (a `snapshot_meta` row naming `view`), mode 0640."""
-    c = sqlite3.connect(path)
+    c = track(sqlite3.connect(path))
     c.execute("CREATE TABLE snapshot_meta(view TEXT, schema_version INTEGER)")
     c.execute("INSERT INTO snapshot_meta VALUES (?, ?)", (view, views.FULL_SCHEMA_VERSION))
     for sql in extra_sql:
