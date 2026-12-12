@@ -87,9 +87,8 @@ def _real_store_at(home: Path, version: int, *, null_embeddings: bool = False) -
         conn.execute("INSERT INTO nodes (id, type, claim, created_at, is_current, status) "
                      "VALUES ('ob_9001', 'observation', 'a node worth protecting', "
                      "'2026-12-01T00:00:00Z', 1, 'active')")
-        # seed axiom: a store with none refuses `_get_db` ("bootstrap never ran") outside the test bypass
-        if null_embeddings:
-            conn.execute("UPDATE nodes SET embedding = NULL")
+        # the node must have an embedding for the count to be 0: the plain INSERT above leaves it NULL
+        conn.execute("UPDATE nodes SET embedding = NULL" if null_embeddings else "UPDATE nodes SET embedding = '[0.1]'")
         conn.execute(f"PRAGMA user_version = {int(version)}")
         conn.commit()
     finally:
@@ -366,6 +365,103 @@ def test_8_owner_up_but_failing_runs_no_setup_and_proceeds_only_on_a_current_sto
         assert "ensure_setup" in str(ei.value) or "owner" in str(ei.value), str(ei.value)
         assert trace2.setup_statements == [], trace2.setup_statements
         assert _user_version(home / "knowledge.db") == latest - 1
+    finally:
+        owner.stop()
+
+
+# --- cell 8b: the failing-owner version read is `mode=ro` and NOT `immutable` (security read, Zephyr 55457 (a)) ----
+
+@requires_linux_owner
+def test_8b_the_failing_owner_version_read_is_mode_ro_and_never_immutable(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest)
+    _write_config(home, flag=True)
+    owner = _start_owner(home)
+    try:
+        core = _server_ready(home, monkeypatch)
+        monkeypatch.setattr(_owner_read, "write", _failing_write("timeout", "indeterminate"))
+        uris = []
+        real_connect = sqlite3.connect
+        main = threading.get_ident()
+
+        def connect(target, *a, **k):
+            if threading.get_ident() == main and k.get("uri") and "mode=ro" in str(target):
+                uris.append(str(target))
+            return real_connect(target, *a, **k)
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        core._get_db().close()
+        assert uris, "the failing-owner path read no version through a mode=ro connection"
+        assert all("mode=ro" in u and "immutable" not in u for u in uris), uris
+    finally:
+        owner.stop()
+
+
+# --- cell 8c: the owner dies between the ping and the ask: that is DOWN, today's setup ------------------------
+
+@requires_linux_owner
+def test_8c_an_owner_that_dies_between_the_ping_and_the_ask_is_down_not_failing(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest - 1)
+    _write_config(home, flag=True)
+    owner = _start_owner(home)                                  # migrates at start; the store is current now
+    try:
+        core = _server_ready(home, monkeypatch)
+        conn = sqlite3.connect(str(home / "knowledge.db"))
+        try:
+            conn.execute(f"PRAGMA user_version = {latest - 1}")  # behind again, so a direct setup is observable
+            conn.commit()
+        finally:
+            conn.close()
+        monkeypatch.setattr(_owner_read, "write", _failing_write("down", None))
+        core._get_db().close()
+        assert _user_version(home / "knowledge.db") == latest   # the server's own (direct) setup ran
+    finally:
+        owner.stop()
+
+
+# --- cell 11e: the owner's count failed (no `null_embeddings`): the same detection-failed flag as today ------------
+
+@requires_linux_owner
+def test_11e_a_missing_count_writes_the_detection_failed_flag_and_starts_no_thread(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest, null_embeddings=True)
+    _write_config(home, flag=True)
+    owner = _start_owner(home)
+    real = owner._handle_ensure_setup
+
+    def no_count(params, deadline, *rest):
+        out = dict(real(params, deadline, *rest))
+        out.pop("null_embeddings", None)
+        out["null_embeddings_error"] = "CountBroke"
+        return out
+    owner._handle_ensure_setup = no_count
+    try:
+        core = _server_ready(home, monkeypatch)
+        sets, threads = [], []
+        real_set = core._set_embedding_restore_flag
+        monkeypatch.setattr(core, "_set_embedding_restore_flag",
+                            lambda conn, **k: (sets.append((k.get("cause"), k.get("null_count"))), real_set(conn, **k))[1])
+        monkeypatch.setattr(core, "_run_embedding_restore_regeneration", lambda p: threads.append(p))
+        monkeypatch.setattr(core._embedder, "is_available", lambda: True)
+        core._get_db().close()
+        assert sets == [("detection-failed: CountBroke", -1)], sets
+        assert threads == []
+    finally:
+        owner.stop()
+
+
+# --- cell 21b: the op takes no parameters ---------------------------------------------------------------------
+
+@requires_linux_owner
+def test_21b_ensure_setup_refuses_any_parameter_by_name(home):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest)
+    _write_config(home, flag=True)
+    owner = _start_owner(home)
+    try:
+        with pytest.raises(RuntimeError) as ei:
+            _owner_read.write(_spec(home), "ensure_setup", {"force": True})
+        assert "force" in str(ei.value) and "invalid_params" in str(ei.value), str(ei.value)
     finally:
         owner.stop()
 
