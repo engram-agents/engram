@@ -26,18 +26,11 @@ health/ imports" rule exists to avoid (re-deriving another module's
 contract instead of calling it). Every OTHER function in this file keeps
 the plain-JSON-file contract described above unchanged.
 
-**A second deliberate exception (engram-alpha#2518, live-score slice):
-``get_health_v2_live_data`` imports ``health.engine`` (for
-``build_snapshot``) and ``engram_core`` (for a cheap, no-model-load
-embedder-availability check) lazily.** This is the ``/api/health/v2/live``
-route's own backend: it recomputes a health-v2 snapshot IN-MEMORY, on every
-call, straight from the requested agent's own ``knowledge.db`` -- never
-from a stored JSON file -- and is never persisted (see
-``health.engine.write_snapshot``'s refusal of ``checkpoint_mode="live"``).
-The snapshot-dict -> row/tile/status assembly is shared with
-``get_health_v2_data`` via ``_assemble_health_v2_payload`` below, so both
-callers (load-from-file, build-fresh-live) produce the exact same payload
-shape from whichever snapshot dict they hand it.
+**The live score is no longer an exception (engram#5100 slice 4):** ``get_health_v2_live_data``
+used to import ``health.engine`` and recompute a snapshot in memory from the seat's
+``knowledge.db``. Viz opens no live store now; it answers the latest ``health_trend`` point of the
+seat's open snapshot, labelled ``as_of`` the file's ``built_at`` and ``live`` False, or "not
+available from this snapshot". It imports nothing from ``health/`` or ``engram_core``.
 
 No HTTP, no HTML -- unit-testable in isolation, same convention as this
 package's sibling loaders (``stats.py``, ``health.py``, ``calibration.py``).
@@ -56,6 +49,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 from datetime import datetime, timezone
 
 from .. import agents as viz_agents
@@ -74,6 +68,7 @@ _SNAPSHOT_FILENAME_RE = re.compile(r"^(\d+)-([^-]+)-(\d{8}T\d{6}Z)\.json$")
 
 
 NOT_FROM_SNAPSHOT = "not available from a snapshot"
+NOT_FROM_THIS_SNAPSHOT = "not available from this snapshot"  # the live-score and stats pages' words
 
 
 def _resolve_health_snapshots_dir(agent_name: str) -> str:
@@ -578,16 +573,81 @@ def get_health_v2_series(agent_name: str, version: "str | None" = None, signal: 
 # ---------------------------------------------------------------------------
 
 
-def get_health_v2_live_data(agent_name: str) -> dict:
-    """The ``/api/health/v2/live`` payload: since engram#5100 slice 4 viz opens no live store,
-    so there is nothing to recompute a health-v2 snapshot from. Every seat, the own one
-    included, answers the fail-honest ``has_snapshot: False`` shape with the reason, never a
-    stale stored snapshot dressed up as live (contract item 6)."""
-    if agent_name not in viz_agents.AGENTS:
-        return {"has_snapshot": False, "reason": f"Unknown agent: {agent_name!r}"}
+def _unavailable(reason: str = NOT_FROM_THIS_SNAPSHOT, **extra) -> dict:
+    """The fail-honest shape: `available` is False and `has_snapshot` is False (the page's own gate
+    for a composed health-v2 score reads that key and shows `reason`)."""
+    out = {"available": False, "has_snapshot": False, "reason": reason}
+    out.update(extra)
+    return out
+
+
+def _live_from_snapshot(snapshot) -> dict:
+    """The current health of the seat whose open snapshot this is, from the file's own
+    ``health_trend`` and nothing else.
+
+    "Latest" is the row ``viz.data.health.get_health_data`` already treats as latest: the LAST row
+    of ``SELECT turn, timestamp, health_score FROM health_trend ORDER BY timestamp, turn`` (the
+    oldest-first order; a tie on both keys is left to SQLite). It is not the highest turn and not the
+    last row written. The ORDER BY below is that function's, word for word, and
+    ``tests/test_viz_health_v2_live_snapshot_5100s4r2.py`` pins the two to the same row. It is not
+    called itself because it also probes the dashboard interpreter's SQL-backup capability, which
+    creates and removes temporary files: a page that opens only its snapshot cannot call it. The
+    score and the turn are returned as the file stores them: a NULL score is None, a text score is
+    returned as it is, and nothing here raises on a malformed value.
+
+    The value is labelled with `as_of`, the file's ``snapshot_meta.built_at`` verbatim (never the
+    row's own time), and `live` is always False: this is the last checkpoint of a published file,
+    not a recompute.
+    """
+    try:
+        conn = snapshot.conn
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='health_trend'"
+                        ).fetchone() is None:
+            return _unavailable()
+        rows = conn.execute("SELECT turn, timestamp, health_score FROM health_trend "
+                            "ORDER BY timestamp, turn").fetchall()
+    except sqlite3.Error:
+        return _unavailable()
+    if not rows:
+        return _unavailable()
+    turn, _stamp, score = rows[-1][0], rows[-1][1], rows[-1][2]
+    as_of = snapshot.built_at
     return {
-        "has_snapshot": False,
-        "reason": (f"the live health-v2 score is {NOT_FROM_SNAPSHOT}: it is recomputed from a "
-                   "live store, and viz opens no live store; the stored checkpoint score is on "
-                   "the health page"),
+        "available": True,
+        "has_snapshot": False,  # no composed health-v2 score is claimed; see `reason`
+        "health_score": score,
+        "turn": turn,
+        "as_of": as_of,
+        "source": "snapshot",
+        "live": False,
+        "reason": (f"the stored checkpoint score {score!r} as of {as_of}: from the published "
+                   "snapshot, not live"),
+        "snapshot": snapshot.freshness(),
     }
+
+
+def get_health_v2_live_data(agent_name: str) -> dict:
+    """The ``/api/health/v2/live`` payload: the registered seat's CURRENT health read from its own
+    open snapshot (engram#5100 slice 4), never from a live store. The own seat and every shared
+    seat are served the same way, each from its own file only: the file is opened once, here, through
+    ``viz.agents.resolve_snapshot`` (every check at this open) and nothing else is opened.
+
+    * the file has a ``health_trend`` row: ``available`` True with the latest point's
+      ``health_score`` and ``turn``, ``as_of`` (``snapshot_meta.built_at``), ``source``
+      ``"snapshot"`` and ``live`` False (see ``_live_from_snapshot`` for which row is latest);
+    * no table, no row, an unavailable seat or a refused file: ``available`` False and
+      ``reason`` "not available from this snapshot" (the refusal's own name rides along).
+
+    ``has_snapshot`` stays False in both: the page's gauge draws only a composed health-v2 score
+    (``has_snapshot`` True with ``composed``), which a published file does not carry; the page
+    shows ``reason`` instead.
+    """
+    if agent_name not in viz_agents.AGENTS:
+        return _unavailable(f"Unknown agent: {agent_name!r}")
+    with viz_agents.resolve_snapshot(agent_name) as res:
+        if res.snapshot is None:
+            return _unavailable(unavailable=res.reason, detail=res.detail,
+                                notes=list(res.notes))
+        out = _live_from_snapshot(res.snapshot)
+        out["notes"] = list(res.notes)
+        return out

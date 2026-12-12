@@ -100,12 +100,22 @@
 
   function render(d) {
     let html = '';
+    // The panels are the owner's counts as of the snapshot's build (engram#5100 slice 4): say when,
+    // and which period each covers. A panel the file lacks is null, shown as such, never as zero.
+    const NA = 'not available from this snapshot';
+    const naCard = (title) => '<div class="card"><h3>' + title + '</h3><p class="empty">' + NA + '</p></div>';
+    if (d.as_of) {
+      const win = (d.windows || []).map(w => esc(w.name) + ': ' + esc(w.window_start || '') + ' to ' + esc(w.window_end || '')).join('; ');
+      html += '<div class="card" style="grid-column: 1 / -1"><p class="empty">As of ' + esc(d.as_of)
+           + ' (the snapshot build, not live)' + (win ? '. Windows ' + win : '') + '</p></div>';
+    }
     // Total events
     html += '<div class="card"><h3>Total L1 Events Indexed</h3>'
          + '<div class="metric"><span class="label">All-time</span>'
-         + '<span class="value">' + d.total_events.toLocaleString() + '</span></div></div>';
+         + '<span class="value">' + (d.total_events === null || d.total_events === undefined ? NA : d.total_events.toLocaleString()) + '</span></div></div>';
 
     // Panel 1: auto-surface health
+    if (d.surface === null) html += naCard('Auto-Surface Health');
     if (d.surface) {
       const s = d.surface;
       const fallbackCls = s.fallback_pct > 5 ? 'warn' : 'good';
@@ -117,6 +127,7 @@
     }
 
     // Panel 2: hook fire profile
+    if (d.hooks === null) html += naCard('Hook Fire Profile (7d)');
     if (d.hooks && d.hooks.length) {
       html += '<div class="card" style="grid-column: span 2"><h3>Hook Fire Profile (7d)</h3>'
         + '<table><thead><tr><th>Hook</th><th style="text-align:right">Fires</th><th style="text-align:right">Avg dur</th><th style="text-align:right">Errors</th></tr></thead><tbody>';
@@ -137,6 +148,7 @@
     let rightHtml = '';
 
     // Left column: tool decision context (the tall one)
+    if (d.tools === null) leftHtml += naCard('Tool Decision Context (7d)');
     if (d.tools && d.tools.length) {
       leftHtml += '<div class="card"><h3>Tool Decision Context (7d)</h3>'
         + '<table><thead><tr><th>Tool</th><th>Status</th><th style="text-align:right">N</th></tr></thead><tbody>';
@@ -147,6 +159,7 @@
     }
 
     // Right column (stacked): cohort-aligned (last 10 turns)
+    if (d.cohort === null) rightHtml += naCard('Cohort-Aligned View (last 10 turns)');
     if (d.cohort && d.cohort.length) {
       rightHtml += '<div class="card"><h3>Cohort-Aligned View (last 10 turns)</h3>'
         + '<table><thead><tr><th>Turn</th><th style="text-align:right">Events</th><th style="text-align:right">Surface</th><th style="text-align:right">Tools</th><th style="text-align:right">Hooks</th></tr></thead><tbody>';
@@ -156,7 +169,21 @@
       rightHtml += '</tbody></table></div>';
     }
 
-    // Right column (stacked): recent errors
+    // Right column (stacked): recent errors. The own view carries rows (`errors`); a shared view
+    // carries counts only (`error_counts`: per-event times and names are another seat's activity).
+    if (d.errors === null || d.error_counts === null) rightHtml += naCard('Recent Errors (24h)');
+    if (d.error_counts && !d.errors) {
+      if (d.error_counts.length === 0) {
+        rightHtml += '<div class="card"><h3>Recent Errors (24h)</h3><p class="empty">No errors in the last 24 hours.</p></div>';
+      } else {
+        rightHtml += '<div class="card"><h3>Recent Errors (24h, counts)</h3>'
+          + '<table><thead><tr><th>Kind</th><th>Name</th><th style="text-align:right">Count</th></tr></thead><tbody>';
+        d.error_counts.forEach(e => {
+          rightHtml += '<tr><td>' + esc(e.kind) + '</td><td>' + esc(e.name) + '</td><td style="text-align:right">' + e.count + '</td></tr>';
+        });
+        rightHtml += '</tbody></table></div>';
+      }
+    }
     if (d.errors) {
       if (d.errors.length === 0) {
         rightHtml += '<div class="card"><h3>Recent Errors (24h)</h3><p class="empty">No errors in the last 24 hours.</p></div>';

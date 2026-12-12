@@ -86,23 +86,113 @@ _STATE_WORDS = {
 }
 
 
+_ERROR_DETAIL_EVENT = "engram.tool.engram_call"
+
+
+def _has_table(conn, name: str) -> bool:
+    """True when the file has a table of exactly this name (tested by NAME, never by a query of
+    the table itself, so an absent table cannot raise or read as a zero)."""
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (name,)).fetchone() is not None
+
+
+def _panel(conn, table: str, read):
+    """`read(conn)` over `table` when the file has it, else None ("not available" for that panel
+    only). A table whose columns are not the published ones is the same: None, never a zero."""
+    try:
+        if not _has_table(conn, table):
+            return None
+        return read(conn)
+    except sqlite3.Error:
+        return None
+
+
+def _surface(conn):
+    row = conn.execute("SELECT fires, latency_min_ms, latency_avg_ms, latency_max_ms, "
+                       "fallback_count FROM stats_surface").fetchone()
+    if row is None:
+        return None
+    fires, lo, avg, hi, fallback = row
+    fires, fallback = fires or 0, fallback or 0
+    return {
+        "fires_7d": fires,
+        "latency_min_ms": lo,
+        "latency_avg_ms": round(avg, 1) if isinstance(avg, (int, float)) else avg,
+        "latency_max_ms": hi,
+        "fallback_count_7d": fallback,
+        "fallback_pct": (100.0 * fallback / fires) if fires else 0.0,
+    }
+
+
+def _total(conn):
+    row = conn.execute("SELECT events FROM stats_total").fetchone()
+    return row[0] if row else None
+
+
+def _hooks(conn):
+    return [{"hook_name": r[0], "fires_7d": r[1],
+             "avg_duration_ms": round(r[2], 1) if isinstance(r[2], (int, float)) else r[2],
+             "error_count_7d": r[3]}
+            for r in conn.execute("SELECT hook_name, fires, avg_duration_ms, error_count "
+                                  "FROM stats_hooks ORDER BY fires DESC, hook_name")]
+
+
+def _tools(conn):
+    return [{"tool_name": r[0], "result_status": r[1], "n": r[2]}
+            for r in conn.execute("SELECT tool_name, result_status, n FROM stats_tools "
+                                  "ORDER BY tool_name, n DESC, result_status")]
+
+
+def _cohort(conn):
+    return [{"turn": r[0], "events": r[1], "surface_fires": r[2], "tool_calls": r[3],
+             "hook_fires": r[4]}
+            for r in conn.execute("SELECT turn, events, surface_fires, tool_calls, hook_fires "
+                                  "FROM stats_cohort ORDER BY turn DESC")]
+
+
+def _error_rows(conn):
+    """Panel 5 of the OWN view: the rows, in the old page's shape (`detail` is the tool's status or
+    the hook's exit code)."""
+    return [{"ts": r[0], "event_type": r[1], "tool_name": r[3], "hook_name": r[2],
+             "detail": r[4] if r[1] == _ERROR_DETAIL_EVENT else f"exit_code={r[5]}"}
+            for r in conn.execute("SELECT ts, event_type, hook_name, tool_name, result_status, "
+                                  "hook_exit_code FROM stats_errors ORDER BY ts DESC, rowid")]
+
+
+def _error_counts(conn):
+    """Panel 5 of a SHARED view: counts only (kind, name, count)."""
+    return [{"kind": r[0], "name": r[1], "count": r[2]}
+            for r in conn.execute("SELECT kind, name, count FROM stats_error_counts "
+                                  "ORDER BY kind, count DESC, name")]
+
+
+def _windows(conn):
+    return [{"name": r[0], "window_start": r[1], "window_end": r[2], "first_turn": r[3],
+             "last_turn": r[4]}
+            for r in conn.execute("SELECT name, window_start, window_end, first_turn, last_turn "
+                                  "FROM stats_window ORDER BY rowid")]
+
+
 def get_stats_data(snapshot) -> dict:
     """The stats page from an open snapshot (`viz.data.snapshot_reader.Snapshot`).
 
     The five panels are counts the OWNER computes at publish from its own log index and writes
-    into the snapshot (slice 5b tables, merged: `stats_state`, `stats_window` and the `stats_*` panel
-    tables). This reader never opens a seat's `logs/index.db`, the own seat's included, so there
-    is no second kind of live read beside the snapshot path. A file without those tables says
-    "not available from this snapshot"; a file whose `stats_state` names why it has no panels
-    says so in words. Empty-data states are explicit so the UI renders a placeholder rather than
-    a blank card.
+    into the snapshot (slice 5b tables). This reader never opens a seat's `logs/index.db`, the own
+    seat's included, and never a second connection: it uses `snapshot.conn` only. The reader's rule
+    is the module docstring of `engram_snapshot_stats` ("THE READER'S RULE"), applied in this order:
+
+    1. no `stats_state` table (narrow 2, own/full 1): "not available from this snapshot".
+    2. `stats_state` is not `ok`: the state in words. Such a file publishes NO panel table, so none
+       is read, and an absent one is never turned into zero counts.
+    3. `ok`: each panel table is tested by NAME; an absent (or unreadable) one makes that panel
+       None, never a zero. The keys and value shapes are the pre-slice page's (`total_events`,
+       `surface`, `hooks`, `tools`, `cohort`), plus `as_of` (the file's `snapshot_meta.built_at`)
+       and `windows` (`stats_window`: what period each panel covers). Panel 5 is `errors` (rows,
+       the OWN view only) or `error_counts` (counts, the shared views only), never both.
     """
     conn = snapshot.conn
     try:
-        has_state = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='stats_state'"
-        ).fetchone()
-        if not has_state:
+        if not _has_table(conn, "stats_state"):
             return {"empty": True, "reason": STATS_TABLES_ABSENT}
         row = conn.execute("SELECT state FROM stats_state").fetchone()
         state = row[0] if row else None
@@ -111,9 +201,17 @@ def get_stats_data(snapshot) -> dict:
     if state != "ok":
         words = _STATE_WORDS.get(state, f"the file says its stats state is {state!r}")
         return {"empty": True, "reason": f"{state}: {words}"}
-    # `ok`: the panel tables are present (the 5b writer has merged). Rendering them is not built
-    # in this slice; say so rather than show nothing. Follow-up, to be scoped with the contract
-    # author.
-    return {"empty": True,
-            "reason": f"{STATS_TABLES_ABSENT}: the file carries stats panels, but this viz "
-                      "version does not read them yet"}
+    out: dict = {
+        "as_of": getattr(snapshot, "built_at", None),
+        "windows": _panel(conn, "stats_window", _windows),
+        "total_events": _panel(conn, "stats_total", _total),
+        "surface": _panel(conn, "stats_surface", _surface),
+        "hooks": _panel(conn, "stats_hooks", _hooks),
+        "tools": _panel(conn, "stats_tools", _tools),
+        "cohort": _panel(conn, "stats_cohort", _cohort),
+    }
+    if snapshot.view == "own":
+        out["errors"] = _panel(conn, "stats_errors", _error_rows)
+    else:
+        out["error_counts"] = _panel(conn, "stats_error_counts", _error_counts)
+    return out

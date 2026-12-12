@@ -590,14 +590,16 @@ def test_h_health_v2_for_a_seat_that_is_not_the_own_seat_is_not_available_from_a
     from viz.data import health_v2 as HV
     root, me, peers = _own_world(tmp_path, monkeypatch, own=True)
     agents.configure_agents_from_args(_args(root=root))
-    for fn in (HV.get_health_v2_data, HV.get_health_v2_live_data):
-        d = fn("zed")
-        assert d["has_snapshot"] is False and "not available from a snapshot" in d["reason"]
+    d = HV.get_health_v2_data("zed")
+    assert d["has_snapshot"] is False and "not available from a snapshot" in d["reason"]
+    # the live score is the one health-v2 page a shared seat IS served, from its own file
+    d = HV.get_health_v2_live_data("zed")
+    assert d["available"] is True and d["live"] is False and d["as_of"] and d["source"] == "snapshot"
     d = HV.get_health_v2_series("zed")
     assert "not available from a snapshot" in str(d)
 
 
-def test_h_the_live_recompute_never_opens_a_live_store(agents, sr, tmp_path, monkeypatch):
+def test_h_the_live_score_never_opens_a_live_store(agents, sr, tmp_path, monkeypatch):
     from viz.data import health_v2 as HV
     root, me, peers = _own_world(tmp_path, monkeypatch, own=True)
     agents.configure_agents_from_args(_args(root=root))
@@ -606,7 +608,7 @@ def test_h_the_live_recompute_never_opens_a_live_store(agents, sr, tmp_path, mon
     monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: seen.append(str(a[0])) or real(*a, **k))
     d = HV.get_health_v2_live_data("sol")
     assert not any("knowledge.db" in s for s in seen)
-    assert d["has_snapshot"] is False and "snapshot" in d["reason"]
+    assert d["live"] is False and d["source"] == "snapshot" and "not live" in d["reason"]
 
 
 # --- W: workbench ------------------------------------------------------------------------------

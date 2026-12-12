@@ -53,9 +53,65 @@ def _insert(c, table, **cols):
               list(cols.values()))
 
 
+INDEX_MODES = ("events", "no_events", "no_events_table", "garbage")
+
+
+def make_index(home, mode: str = "events", now: "datetime | None" = None) -> Path:
+    """Give a seat's home a real `logs/index.db` so the 5b writer publishes the stats state `mode`
+    names: `events` (-> `ok`; a fixed, known set of L1 events, below), `no_events` (-> `no_events`),
+    `no_events_table` (-> `no_events_table`) or `garbage` (-> `error`). Events are dated relative to
+    `now` (default: the wall clock, which is what the writer measures its windows from)."""
+    import engram_log_indexer as indexer
+    now = now or datetime.now(timezone.utc)
+    d = Path(home) / "logs"
+    d.mkdir(exist_ok=True)
+    path = d / "index.db"
+    if mode == "garbage":
+        path.write_bytes(b"this is not a database " * 200)
+        return path
+    ic = sqlite3.connect(path)
+    if mode != "no_events_table":
+        ic.execute(indexer._CREATE_EVENTS_TABLE)
+    if mode == "events":
+        n = [0]
+
+        def ev(ago, event_type, *, turn=1, level=1, **cols):
+            n[0] += 1
+            t = now - ago
+            row = {"uuid": f"u{n[0]}", "sessionId": "s", "turn": turn,
+                   "ts": t.strftime("%Y-%m-%dT%H:%M:%S.") + f"{t.microsecond // 1000:03d}Z",
+                   "event_type": event_type, "level": level, "data": "{}"}
+            row.update(cols)
+            ic.execute(f"INSERT INTO events ({','.join(row)}) VALUES ({','.join('?' * len(row))})",
+                       list(row.values()))
+
+        h, day = timedelta(hours=1), timedelta(days=1)
+        surface, hook, tool = "engram.surface.fire", "engram.hook.fire", "engram.tool.engram_call"
+        # panel 1: three fires in the 7 days (10, 20, 60 ms; one FTS fallback), one 8 days old
+        ev(1 * h, surface, turn=3, daemon_latency_ms=10, fallback_to_fts=1)
+        ev(2 * h, surface, turn=3, daemon_latency_ms=20, fallback_to_fts=0)
+        ev(3 * h, surface, turn=2, daemon_latency_ms=60, fallback_to_fts=0)
+        ev(8 * day, surface, turn=1, daemon_latency_ms=999, fallback_to_fts=1)
+        # panel 2: pre_tool fires twice (one exit 2), post_tool once
+        ev(1 * h, hook, turn=3, hook_name="pre_tool", hook_exit_code=0, hook_duration_ms=10)
+        ev(2 * h, hook, turn=3, hook_name="pre_tool", hook_exit_code=2, hook_duration_ms=20)
+        ev(2 * h, hook, turn=2, hook_name="post_tool", hook_exit_code=0, hook_duration_ms=5)
+        # panel 3 and the tool errors of panel 5
+        ev(1 * h, tool, turn=3, tool_name="engram_observe", result_status="error")
+        ev(2 * h, tool, turn=3, tool_name="engram_observe", result_status="ok")
+        ev(2 * h, tool, turn=2, tool_name="engram_query", result_status="ok")
+        # a hook error with no name at all: own rows keep the NULL, counts say `other`
+        ev(4 * h, hook, turn=2, hook_name=None, hook_exit_code=1, hook_duration_ms=1)
+        # an L2 event never counts
+        ev(1 * h, tool, turn=9, level=2, tool_name="secret_tool", result_status="error")
+    ic.commit()
+    ic.close()
+    return path
+
+
 def make_store(tmp_path, name: str = "home", agent_name: "str | None" = None,
                nodes: int = 6, config: "dict | None" = None, rows: "list | None" = None,
-               edges: "list | None" = None):
+               edges: "list | None" = None, index: "str | None" = None):
     """A real-schema store in a fresh home directory; returns (home Path, owner-style conn).
 
     The nodes are a few typed, confident rows with edges, one pending cascade marker, one edit and
@@ -78,6 +134,8 @@ def make_store(tmp_path, name: str = "home", agent_name: "str | None" = None,
     if agent_name is not None:
         cfg["agent_name"] = agent_name
     (home / "config.json").write_text(json.dumps(cfg))
+    if index is not None:
+        make_index(home, index)
     c = sqlite3.connect(str(home / "knowledge.db"))
     c.row_factory = sqlite3.Row
     now = utcnow()
@@ -126,12 +184,15 @@ def _mk_seat_dir(root: str, seat: str, mode: int = 0o750) -> str:
 
 
 def publish_shared(root: str, seat: str, conn, *, view: str = "narrow", now=None,
-                   interval: int = 15) -> str:
-    """Publish the shared file `<root>/<seat>/latest.db` through the real writer."""
+                   interval: int = 15, home=None) -> str:
+    """Publish the shared file `<root>/<seat>/latest.db` through the real writer. With `home` the
+    writer finds that home's `logs/index.db` (the stats panels); without it the plan has no home,
+    as before."""
     d = _mk_seat_dir(root, seat)
     cfg = sp.PublishConfig(enabled=True, dir=d, reader_group=MY_GROUP, view=view,
                            interval_minutes=interval)
-    plan = views.PublishPlan(False, cfg, "off_own_view_false", "", None, interval, "")
+    plan = views.PublishPlan(False, cfg, "off_own_view_false", "", None, interval,
+                             "" if home is None else str(home))
     (res,) = views.publish_plan(plan, conn, now=now or utcnow())
     assert res.ok, res
     return res.path
@@ -162,7 +223,9 @@ def seed_seat(tmp_path, root: str, name: str, *, view: "str | None" = "narrow",
     """A store plus whichever files are asked for: a shared file of `view` (None: none) and/or
     the own file."""
     home, conn = make_store(tmp_path, name + "-home", agent_name=name, **store_kw)
-    shared = publish_shared(root, name, conn, view=view, now=now, interval=interval) if view else None
+    shared = (publish_shared(root, name, conn, view=view, now=now, interval=interval,
+                             home=home if store_kw.get("index") is not None else None)
+              if view else None)
     own_path = publish_own(home, conn, now=now, interval=interval) if own else None
     return Seat(name, home, conn, shared, own_path)
 

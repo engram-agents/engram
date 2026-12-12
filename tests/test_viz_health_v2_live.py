@@ -1,6 +1,10 @@
 """Tests for /api/health/v2/live and viz.data.health_v2.get_health_v2_live_data
 (engram-alpha#2518, live-score slice; rewritten for engram#5100 slice 4).
 
+(Round 2 of slice 4: a seat whose file carries a health_trend row now answers its latest
+checkpoint, labelled as of the file's built_at; the cells for that are in
+test_viz_health_v2_live_snapshot_5100s4r2.py. The cells here keep the unavailable shape.)
+
 The live score used to be recomputed per request from the requested agent's own knowledge.db,
 single-flight per agent. Viz now opens no live store, so there is nothing to recompute from: the
 route stays (the page's script still calls it) and answers the fail-honest shape for EVERY seat,
@@ -50,16 +54,17 @@ class TestGetHealthV2LiveData(unittest.TestCase):
         self.assertFalse(r["has_snapshot"])
         self.assertIn("Unknown agent", r["reason"])
 
-    def test_the_own_seat_is_not_available_either_and_says_why(self):
+    def test_the_own_seat_with_no_published_file_is_not_available_and_says_why(self):
         r = viz_health_v2_data.get_health_v2_live_data("test")
+        self.assertFalse(r["available"])
         self.assertFalse(r["has_snapshot"])
-        self.assertIn("not available from a snapshot", r["reason"])
-        self.assertIn("opens no live store", r["reason"])
+        self.assertEqual(r["reason"], "not available from this snapshot")
 
-    def test_another_seat_is_not_available(self):
+    def test_another_seat_with_no_readable_file_is_not_available(self):
         r = viz_health_v2_data.get_health_v2_live_data("peer")
+        self.assertFalse(r["available"])
         self.assertFalse(r["has_snapshot"])
-        self.assertIn("not available from a snapshot", r["reason"])
+        self.assertEqual(r["reason"], "not available from this snapshot")
 
     def test_it_writes_nothing(self):
         before = sorted(str(p) for p in Path(self.tmpdir).rglob("*"))
@@ -72,6 +77,7 @@ class TestGetHealthV2LiveData(unittest.TestCase):
         (snaps / "5-nap-20260904T120000Z.json").write_text(json.dumps({"turn": 5}))
         r = viz_health_v2_data.get_health_v2_live_data("test")
         self.assertFalse(r["has_snapshot"])
+        self.assertFalse(r["available"])
         self.assertNotIn("provenance", r)
 
     def test_the_live_build_is_gone(self):
@@ -114,17 +120,19 @@ class _RouteTests:
         self.assertEqual(status, 404)
         self.assertIn("error", body)
 
-    def test_the_own_seat_answers_200_with_the_reason(self):
+    def test_the_own_seat_with_no_file_answers_200_with_the_reason(self):
         status, body = self._get("/api/health/v2/live?agent=test_agent")
         self.assertEqual(status, 200)
         self.assertFalse(body["has_snapshot"])
-        self.assertIn("not available from a snapshot", body["reason"])
+        self.assertFalse(body["available"])
+        self.assertEqual(body["reason"], "not available from this snapshot")
         self.assertEqual(body["agent"], "test_agent")
 
     def test_another_seat_answers_200_with_the_reason(self):
         status, body = self._get("/api/health/v2/live?agent=peer")
         self.assertEqual(status, 200)
         self.assertFalse(body["has_snapshot"])
+        self.assertFalse(body["available"])
 
 
 class TestLiveRouteViz(_RouteTests, unittest.TestCase):
