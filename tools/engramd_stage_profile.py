@@ -111,24 +111,46 @@ _PRECALL_INJECT_STAGES = frozenset({"response_send"})
 # No `_inject_into_function` target is a last action: its targets are `module:attr`
 # functions all upstream of the reply, and `sendall` is wrapped on `_TimedConn`,
 # not reachable as a target.
-def _inject_into_function(modules: Dict[str, object], target: str, delay: float) -> None:
+def _write_window_marker(marker: Path, target: str, n: int) -> None:
+    """One JSON line, appended and fsynced: "the window on `target` is open now" (#2652 stress test, job B).
+    `n` is the 1-based count of calls of this target in this process, so a reader can tell a call before a
+    commit from the one after it. The line is durable BEFORE the caller sleeps."""
+    line = json.dumps({"target": target, "n": n, "pid": os.getpid(), "t_ns": time.time_ns()}) + "\n"
+    fd = os.open(str(marker), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, line.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _inject_into_function(modules: Dict[str, object], target: str, delay: float,
+                          marker: Optional[Path] = None) -> None:
     """Patch a delay INTO a real callable named "module:attr[.attr]", underneath
     any stage wrapper (call this before the wrappers go on). It is the
     independent half of the discrimination check: a stage-named injection rides
     the stage's own wrapper, so it cannot catch a wrapper put on the wrong
     function; this one names the function, so a mislabelled wrapper reports the
-    delay under the wrong stage."""
+    delay under the wrong stage.
+
+    `marker` (optional): a file the injected delay appends a line to, and
+    fsyncs, BEFORE it sleeps, so a harness that wants to kill inside the window
+    can see the window open (the kill scenarios' positive control)."""
     mod_name, _, attr_path = target.partition(":")
     obj = modules[mod_name]
     parts = attr_path.split(".")
     for part in parts[:-1]:
         obj = getattr(obj, part)
     real = getattr(obj, parts[-1])
+    calls = [0]
 
     def delayed(*a, **k):
         # #4180: after the call, so a late peer cannot absorb the delay (on an
         # exception no delay is added, for simplicity).
         result = real(*a, **k)
+        if marker is not None:
+            calls[0] += 1
+            _write_window_marker(marker, target, calls[0])
         time.sleep(delay)
         return result
     setattr(obj, parts[-1], delayed)
@@ -222,7 +244,8 @@ class _TimedConn:
 
 
 def serve_owner(home: Path, records_path: Path, inject: Dict[str, float],
-                inject_fn: Optional[Dict[str, float]] = None, owner_module: Path = OWNER_MODULE) -> int:
+                inject_fn: Optional[Dict[str, float]] = None, owner_module: Path = OWNER_MODULE,
+                window_marker: Optional[Path] = None) -> int:
     """Launcher mode: the real owner, with timers wrapped around its callables."""
     os.environ["ENGRAM_HOME"] = str(home)
     runtime_dir = str(Path(owner_module).resolve().parent)
@@ -235,7 +258,8 @@ def serve_owner(home: Path, records_path: Path, inject: Dict[str, float],
 
     for target, delay in (inject_fn or {}).items():
         _inject_into_function({"engramd_owner": eo, "engram_walguard": eo.engram_walguard,
-                               "engramd_read_registry": eo.rr, "engramd_client": eo.ec}, target, delay)
+                               "engramd_read_registry": eo.rr, "engramd_client": eo.ec}, target, delay,
+                              marker=window_marker)
 
     clock = _Clock()
 
@@ -741,6 +765,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--records", type=Path, default=None, help=argparse.SUPPRESS)
     p.add_argument("--inject", default="{}", help=argparse.SUPPRESS)
     p.add_argument("--inject-fn", default="{}", help=argparse.SUPPRESS)
+    p.add_argument("--window-marker", type=Path, default=None, help=argparse.SUPPRESS)
     p.add_argument("--n", type=int, default=N_FLOOR)
     p.add_argument("--nodes", type=int, default=5000)
     p.add_argument("--warmup", type=int, default=50)
@@ -755,7 +780,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if a.layout_child:
         return _layout_child(a.layout_child, a.child_kwargs)
     if a.serve_owner:
-        return serve_owner(a.home, a.records, json.loads(a.inject), json.loads(a.inject_fn), a.owner_module)
+        return serve_owner(a.home, a.records, json.loads(a.inject), json.loads(a.inject_fn), a.owner_module,
+                           a.window_marker)
     if a.n < N_FLOOR:
         print(f"--n must be >= {N_FLOOR} (#3678)", file=sys.stderr)
         return 2

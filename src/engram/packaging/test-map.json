@@ -580,7 +580,8 @@
     {
       "path_prefix_or_glob": "tools/engramd_batch_a_acceptance.py",
       "test_globs": [
-        "tests/test_engramd_batch_a_acceptance.py"
+        "tests/test_engramd_batch_a_acceptance.py",
+        "tests/test_engramd_stress_slice1.py"
       ],
       "note": "engram-alpha#2652 (Batch A acceptance): loaded by tests/test_engramd_batch_a_acceptance.py via importlib (file path), so it is invisible to the layer-1 import graph."
     },
@@ -618,6 +619,7 @@
       "path_prefix_or_glob": "tools/engramd_stage_profile.py",
       "test_globs": [
         "tests/test_engramd_stage_profile_3678.py",
+        "tests/test_engramd_stress_slice1.py",
         "tests/test_store_path_precheck_3962c.py",
         "tests/test_sys_path_hygiene_2923.py"
       ],
