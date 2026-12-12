@@ -710,3 +710,93 @@ def test_6b_a_hook_call_leaves_the_path_undecided_and_the_next_server_call_asks_
         assert len(calls) == 1, calls
     finally:
         owner.stop()
+
+
+# --- cells 24a to 24d: the handler's own guards, each called directly (own mutants, 12-12) -----------------------------
+# `ensure_setup` takes the owner's write lock and re-checks, under it, what every other write re-checks: a stopping owner,
+# a displaced store, an open transaction. A guard dropped must fail a cell that only that guard can satisfy.
+
+def _quiet_owner(home: Path):
+    """A started owner on a current store, to call `_handle_ensure_setup` on directly (no socket)."""
+    _real_store_at(home, engram_core.LATEST_SCHEMA_VERSION)
+    _write_config(home, flag=True)
+    return _start_owner(home)
+
+
+def _ask(owner):
+    import time
+    return owner._handle_ensure_setup({}, time.monotonic() + 5.0)
+
+
+def test_24a_a_stopping_owner_or_a_displaced_flag_answers_a_typed_rejection_and_runs_no_setup(home, monkeypatch):
+    owner = _quiet_owner(home)
+    try:
+        ran = []
+        monkeypatch.setattr(owner, "_setup_run_on_owner_conn", lambda: ran.append(1) or {})
+        owner._displaced = True
+        rej = _ask(owner)
+        assert rej["status"] == "rejected" and rej["reason"] == "ensure_setup_owner_stopping", rej
+        owner._displaced = False
+        real_conn, owner._owner_conn = owner._owner_conn, None
+        try:
+            rej = _ask(owner)
+        finally:
+            owner._owner_conn = real_conn
+        assert rej["status"] == "rejected" and rej["reason"] == "ensure_setup_owner_stopping", rej
+        assert ran == []
+    finally:
+        owner.stop()
+
+
+def test_24b_a_confirmed_displacement_is_refused_before_any_setup_and_marks_the_owner_displaced(home, monkeypatch):
+    owner = _quiet_owner(home)
+    try:
+        ran = []
+        monkeypatch.setattr(owner, "_setup_run_on_owner_conn", lambda: ran.append(1) or {})
+
+        def displaced(path):
+            raise eo.engram_walguard.SubstrateDisplaced({"reason": "shm_displaced"}, "restart the owner")  # the handler's own class: other cells reload the module
+        monkeypatch.setattr(eo.engram_walguard, "assert_not_displaced", displaced)
+        rej = _ask(owner)
+        assert rej["status"] == "rejected" and rej["reason"] == "substrate_displaced", rej
+        assert owner._displaced is True and ran == []
+    finally:
+        owner.stop()
+
+
+def test_24c_an_open_transaction_on_the_owner_connection_is_refused_and_no_setup_runs(home, monkeypatch):
+    owner = _quiet_owner(home)
+    try:
+        ran = []
+        monkeypatch.setattr(owner, "_setup_run_on_owner_conn", lambda: ran.append(1) or {})
+        owner._owner_conn.execute("BEGIN IMMEDIATE")
+        try:
+            rej = _ask(owner)
+        finally:
+            owner._owner_conn.rollback()
+        assert rej["status"] == "rejected" and rej["reason"] == "ensure_setup_txn_open", rej
+        assert ran == []
+    finally:
+        owner.stop()
+
+
+def test_24d_a_run_that_leaves_no_readable_version_answers_failed_with_a_minus_one_version(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    owner = _quiet_owner(home)
+    try:
+        run = {"outcome": {}, "required": latest, "before": latest, "found": None, "lock_error": None, "raised": None}
+        monkeypatch.setattr(owner, "_setup_run_on_owner_conn", lambda: dict(run))
+
+        class _Unreadable:
+            in_transaction = False
+
+            def execute(self, *a, **k):
+                raise sqlite3.OperationalError("injected: the version is not readable")
+        real_conn, owner._owner_conn = owner._owner_conn, _Unreadable()
+        try:
+            answer = _ask(owner)
+        finally:
+            owner._owner_conn = real_conn
+        assert answer["state"] == "failed" and answer["user_version"] == -1, answer
+    finally:
+        owner.stop()
