@@ -1934,9 +1934,12 @@ def vector_mirror(conn: sqlite3.Connection) -> Dict[str, Any]:
             "n_extra": len(mirrored - column)}
 
 
-_CURSOR_READ_SQL = ("SELECT id, CASE WHEN json_valid(metadata) AND json_type(metadata,'$.special_moment_cursor')="
-                    "'integer' THEN json_extract(metadata,'$.special_moment_cursor') ELSE 0 END FROM nodes "
-                    "WHERE type='person' AND is_current=1")
+# Each json_* call spells its guard out in the SAME string piece (a non-JSON metadata blob must not abort the
+# query: tests/test_json_extract_metadata_guard_3485.py scans for exactly this form).
+_CURSOR_READ_SQL = ("SELECT id, CASE WHEN json_type(CASE WHEN json_valid(metadata) THEN metadata END, "
+                    "'$.special_moment_cursor') = 'integer' THEN "
+                    "json_extract(CASE WHEN json_valid(metadata) THEN metadata END, '$.special_moment_cursor') "
+                    "ELSE 0 END FROM nodes WHERE type='person' AND is_current=1")
 
 
 def take_reading(db: Path, eb, *, readonly: bool, tracked_nodes=(), full: bool = True) -> Dict[str, Any]:
@@ -2012,10 +2015,11 @@ def pick_workload(snapshot: Path, ops: List[str], n: int, k: int, seed: int) -> 
             plan["request_ids"] = [str(uuid.UUID(int=rng.getrandbits(128), version=4)) for _ in range(n * k)]
         if "advance_moment_cursor" in ops:
             people = [(r[0], int(r[1])) for r in conn.execute(
-                "SELECT id, CASE WHEN json_valid(metadata) AND json_type(metadata,'$.special_moment_cursor')="
-                "'integer' THEN json_extract(metadata,'$.special_moment_cursor') ELSE 0 END FROM nodes "
-                "WHERE type='person' AND is_current=1 AND json_type(CASE WHEN json_valid(metadata) THEN metadata "
-                "END)='object' ORDER BY id")]
+                "SELECT id, CASE WHEN json_type(CASE WHEN json_valid(metadata) THEN metadata END, "
+                "'$.special_moment_cursor') = 'integer' THEN "
+                "json_extract(CASE WHEN json_valid(metadata) THEN metadata END, '$.special_moment_cursor') "
+                "ELSE 0 END FROM nodes WHERE type='person' AND is_current=1 AND "
+                "json_type(CASE WHEN json_valid(metadata) THEN metadata END) = 'object' ORDER BY id")]
             if len(people) < n:
                 raise HarnessError(f"the store holds {len(people)} current person node(s) with an object "
                                    f"metadata; the plan needs {n} (one per client)")

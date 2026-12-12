@@ -670,6 +670,37 @@ def test_a_control_only_run_exits_seven_with_the_control_still_red_and_the_line_
     assert "only the control" in out
 
 
+def _cursor_db(path):
+    conn = sqlite3.connect(str(path))
+    conn.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, type TEXT, is_current INTEGER, utility_score REAL, "
+                 "metadata TEXT)")
+    rows = [("p_a", '{"special_moment_cursor": 7}'),          # (a) valid JSON, integer cursor
+            ("p_b", '{"name": "x"}'),                         # (b) valid JSON, no key
+            ("p_c", '{"special_moment_cursor": "seven"}'),    # (c) valid JSON, string value
+            ("p_d", "this is not json {{{"),                  # (d) not JSON at all
+            ("p_e", None)]                                    # (e) NULL
+    conn.executemany("INSERT INTO nodes VALUES (?, 'person', 1, 0.0, ?)", rows)
+    conn.commit()
+    return conn
+
+
+# expected by hand: the integer for (a); 0 for every other shape
+_EXPECTED_CURSORS = {"p_a": 7, "p_b": 0, "p_c": 0, "p_d": 0, "p_e": 0}
+
+
+def test_the_cursor_read_gives_the_integer_or_zero_and_never_raises_on_a_non_json_blob(script, tmp_path):
+    """T2. Both cursor queries (the module-level reading query and the workload picker's) return the integer for
+    valid JSON with an integer special_moment_cursor and 0 for a missing key, a string value, a non-JSON blob and
+    NULL; a non-JSON blob must not abort the query. Expected values are written by hand. Red under an ELSE branch
+    that is not 0, or a read that raises on the blob."""
+    conn = _cursor_db(tmp_path / "k.db")
+    assert {r[0]: r[1] for r in conn.execute(script._CURSOR_READ_SQL)} == _EXPECTED_CURSORS
+    conn.close()
+    plan = script.pick_workload(tmp_path / "k.db", ["advance_moment_cursor"], 3, 1, 1)
+    # the picker keeps only person nodes whose metadata is a JSON object, in id order: (a), (b), (c)
+    assert plan["people"] == [("p_a", 7), ("p_b", 0), ("p_c", 0)]
+
+
 def test_the_cli_with_no_ops_does_not_exit_zero(seat_home, tmp_path):
     """B1 end to end: `--stress --stress-ops ,` runs zero cells and must not exit 0 (it is BLIND, exit 7). Red
     under a campaign that is PASS for an empty run."""
