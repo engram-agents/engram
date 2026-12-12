@@ -58,7 +58,7 @@ class _MainDispatchBase(unittest.TestCase):
 
     def setUp(self):
         self._saved = {k: getattr(viz_agents, k) for k in self._GLOBALS}
-        self.tmpdir = Path(tempfile.mkdtemp(prefix="engram_main_dispatch_"))
+        self.tmpdir = Path(os.path.realpath(tempfile.mkdtemp(prefix="engram_main_dispatch_")))
         os.chmod(str(self.tmpdir), 0o755)
         self.root = self.tmpdir / "snaproot"
         self.root.mkdir()

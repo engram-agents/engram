@@ -116,7 +116,7 @@ class TestGetStatsDataFromSnapshot(unittest.TestCase):
     without the stats tables says so in words, in every view, and the reader opens no index.db."""
 
     def setUp(self):
-        self.tmpdir = tempfile.mkdtemp(prefix="engram_stats_snap_")
+        self.tmpdir = os.path.realpath(tempfile.mkdtemp(prefix="engram_stats_snap_"))
         self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
 
     def _stats(self, snap):

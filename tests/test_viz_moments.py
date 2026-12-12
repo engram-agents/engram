@@ -71,7 +71,9 @@ class _DbCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="engram_viz_moments_")
         self.addCleanup(self.tmp.cleanup)
-        self.home, self.conn = fx.make_store(Path(self.tmp.name), "home", agent_name="full", rows=[])
+        # resolved: the reader refuses a root with a symlink in it (a Mac's /var -> /private/var)
+        self.tmproot = Path(os.path.realpath(self.tmp.name))
+        self.home, self.conn = fx.make_store(self.tmproot, "home", agent_name="full", rows=[])
         self.db = str(self.home / "knowledge.db")
         self.snap = None
 
@@ -123,6 +125,7 @@ class TestLoadMoments(_DbCase):
     def test_special_char_path_stays_read_only(self):
         from viz.data import moments, snapshot_reader as sr
         with tempfile.TemporaryDirectory() as td:
+            td = os.path.realpath(td)  # the reader refuses a symlink in a root's path
             for bad in ("q?x", "q#x"):
                 home, conn = fx.make_store(Path(td), bad, agent_name="full", rows=[])
                 _person(conn, "pn_0001", "Lei", "c", [_mom("Hi", "ob_0001")])
@@ -252,8 +255,8 @@ class TestLoadMoments(_DbCase):
 
     def test_a_view_without_moments_says_so_and_reads_nothing(self):
         from viz.data import moments, snapshot_reader as sr
-        root = fx.make_root(Path(self.tmp.name), "shared")
-        seat = fx.seed_seat(Path(self.tmp.name), root, "zed", view="full")
+        root = fx.make_root(self.tmproot, "shared")
+        seat = fx.seed_seat(self.tmproot, root, "zed", view="full")
         with sr.open_shared(root, "zed") as snap:
             out = moments.load_moments(snap)
             self.assertEqual(out["groups"], [])
@@ -317,8 +320,8 @@ class _LiveBase(_DbCase):
                 [_mom("<script>alert(1)</script>", "ob_0001")])
         _node(self.conn, "ob_0001", "c", "s")
         self.commit()
-        root = fx.make_root(Path(self.tmp.name), "shared")
-        self.peer = fx.seed_seat(Path(self.tmp.name), root, "empty", view="full")
+        root = fx.make_root(self.tmproot, "shared")
+        self.peer = fx.seed_seat(self.tmproot, root, "empty", view="full")
         self.addCleanup(self.peer.conn.close)
         old_home = os.environ.get("ENGRAM_HOME")
         os.environ["ENGRAM_HOME"] = str(self.home)

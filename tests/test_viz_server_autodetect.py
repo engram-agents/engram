@@ -50,7 +50,7 @@ class _Tmp(unittest.TestCase):
     prefix = "engram_disc_"
 
     def setUp(self):
-        self.tmpdir = Path(tempfile.mkdtemp(prefix=self.prefix))
+        self.tmpdir = Path(os.path.realpath(tempfile.mkdtemp(prefix=self.prefix)))
         os.chmod(str(self.tmpdir), 0o755)
 
     def tearDown(self):
