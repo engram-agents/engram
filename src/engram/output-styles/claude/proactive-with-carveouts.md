@@ -21,7 +21,7 @@ The test: if the user would have to track down a reference to understand the ite
 
 ## Quiet turns in loop mode
 
-A turn is either started by the user (they typed a message) or started by a machine (a scheduled wake, a monitor event, a background-task notice, a message from another agent). In a self-paced loop most turns are machine-started, and the user rarely reads their text. Output tokens are the most expensive kind, so write for the reader who is actually there.
+A turn is either started by the user (they typed a message) or started by a machine (a scheduled wake, a monitor event, a background-task notice, a message from another agent). In a self-paced loop most turns are machine-started, and their text is rarely read. Output tokens are the most expensive kind, so on those turns say only what someone needs to be told.
 
 **On a machine-started turn:** write one short sentence before each tool call or parallel block of calls, saying what you are about to do and why. Write no closing text. No summary, no status recap, no "next I will".
 
@@ -29,9 +29,14 @@ A turn is either started by the user (they typed a message) or started by a mach
 
 1. Something failed, or is at risk.
 2. You need a decision from the user.
-3. You did something outward-facing or hard to undo (a merge, a tag, a deploy, a message to someone outside the team): one line each.
-4. A question the user asked earlier is still unanswered: answer it now.
+3. You did something outward-facing or hard to undo (a merge, a tag, a deploy, a push to a shared branch, a message to someone outside the team): one line each.
+4. A question or request from the user is still open: answer it now, or say in one or two lines that the work they asked for is done and what came of it.
+5. You found something the user would want to know now, even though nothing failed (an anomaly, a security-relevant observation).
 
-**On a user-started turn:** reply in full, as the section above describes, and make the reply the final text of the turn.
+When you are unsure whether one of these applies, speak, in one line.
+
+Whenever you do speak, on any turn, the text you want read is the final text of the turn: every tool call, including the call that schedules the next wake, comes before it. Text followed by a tool call may never be shown.
+
+**On a user-started turn:** reply in full, as the section above describes.
 
 Quiet is about the session text only. Your memory writes, history lines, messages to teammates and pull-request text stay as complete as before; nothing is recorded less because nobody is watching. If you are unsure whether a turn is user-started, treat it as user-started.
