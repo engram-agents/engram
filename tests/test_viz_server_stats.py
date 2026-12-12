@@ -74,23 +74,23 @@ class TestResolveAgentConfig(unittest.TestCase):
         # No config.json file in the engram_home dir
         cfg = viz_config_data._resolve_agent_config("test")
         self.assertNotIn("tier1_max_nodes", cfg)
-        self.assertEqual(cfg["tier2_max_nodes"], 1000)  # default
+        self.assertEqual(cfg["tier2_max_nodes"], 10000)  # default
         self.assertEqual(cfg["decay_base"], 1.014)
 
     def test_returns_defaults_when_config_malformed(self):
         (self.engram_home / "config.json").write_text("not valid json {{")
         cfg = viz_config_data._resolve_agent_config("test")
         self.assertNotIn("tier1_max_nodes", cfg)
-        self.assertEqual(cfg["tier2_max_nodes"], 1000)  # default
+        self.assertEqual(cfg["tier2_max_nodes"], 10000)  # default
 
     def test_returns_defaults_when_memory_section_absent(self):
         (self.engram_home / "config.json").write_text('{"trust_pool": []}')
         cfg = viz_config_data._resolve_agent_config("test")
-        self.assertEqual(cfg["tier2_max_nodes"], 1000)
+        self.assertEqual(cfg["tier2_max_nodes"], 10000)
 
     def test_returns_defaults_for_unknown_agent(self):
         cfg = viz_config_data._resolve_agent_config("nonexistent")
-        self.assertEqual(cfg["tier2_max_nodes"], 1000)
+        self.assertEqual(cfg["tier2_max_nodes"], 10000)
 
     def test_partial_config_falls_back_per_field(self):
         # Only tier2_max_nodes set; decay_base should default

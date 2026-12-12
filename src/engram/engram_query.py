@@ -961,11 +961,19 @@ def _get_min_queryable_importance(
     Used as the normalization anchor for the importance amplifier in the
     composite formula. Adapts to graph state — when the graph grows past
     tier_2_max_nodes, the tier-2 threshold rises and this helper rises
-    with it, because `_search_nodes` itself filters candidates by
+    with it, because the auto-surface (`_search_nodes` with the default
+    apply_tier_floor=True) filters candidates by
     `importance_score >= tier2_threshold`. The "queryable" subset is
     bounded below by that filter; using the global graph min as the
     normalization anchor would over-amplify cornerstones once the floor
     moves up.
+
+    #3058: engram_query now returns below-floor nodes too, but the anchor is
+    deliberately kept at the floor, so two above-floor nodes keep the same
+    relative order (same anchor, same score) for query and surface. Pool
+    membership can still differ: below-floor FTS rows take FTS-cap slots,
+    and a below-floor node has an importance amplifier smaller than any
+    above-floor node but can outrank one on relevance.
 
     Returns 1.0 (no-op normalization) for an empty or degenerate graph
     rather than dividing by zero. The idx_nodes_importance index makes
@@ -1723,8 +1731,20 @@ def _search_nodes(
     embed_query: str | None = None,
     *,
     return_debug: bool = False,
+    apply_tier_floor: bool = True,
 ) -> dict:
     """Pure FTS5 + semantic search.  No side effects (no refresh, no neighbor expansion).
+
+    apply_tier_floor (#3058): True (default, the auto-surface) drops every
+    candidate whose importance_score is below the tier-2 floor, in both the
+    FTS loop and the semantic call. False (deliberate recall, engram_query)
+    searches every current node; results strictly below the floor then carry
+    ``below_tier_floor=True`` (no key at all when at/above the floor or when
+    the floor is 0). The importance normalisation anchor stays at the floor
+    either way, so the relative order of two above-floor nodes does not
+    depend on this flag. Pool membership does: below-floor FTS rows take
+    FTS-cap slots, and below-floor nodes can outrank above-floor ones on
+    relevance.
 
     Args:
         query: the FTS5 keyword query (also used as semantic query when
@@ -1874,7 +1894,8 @@ def _search_nodes(
             is_cb = core._is_claim_bearing(r["type"])
             if is_cb and r["confidence"] is not None and r["confidence"] < min_confidence:
                 continue
-            if tier2_threshold > 0 and (r["importance_score"] or 0) < tier2_threshold:
+            if (apply_tier_floor and tier2_threshold > 0
+                    and (r["importance_score"] or 0) < tier2_threshold):
                 continue
             fts_results.append(r)
             fts_ids.add(r["id"])
@@ -1915,7 +1936,7 @@ def _search_nodes(
             top_k=max(top_k * core.TIER1_MULTIPLIER, 100),
             min_similarity=core.FTS_SIM_FLOOR,
             type_filter=type_filter,
-            importance_threshold=tier2_threshold,
+            importance_threshold=tier2_threshold if apply_tier_floor else 0.0,
             include_superseded=include_superseded,
         )
         if return_debug:
@@ -2141,6 +2162,13 @@ def _search_nodes(
     for node in special_pool:
         if node["id"] not in generic_ids:
             output.append(node)
+
+    # #3058: deliberate recall reaches below-floor nodes; mark them so the
+    # caller can tell. Absent (not False) at/above the floor or with no floor.
+    if not apply_tier_floor and tier2_threshold > 0:
+        for node in output:
+            if (node.get("importance_score") or 0) < tier2_threshold:
+                node["below_tier_floor"] = True
 
     # keyword_matches counts post-floor (after the sim<FTS_SIM_FLOOR drop)
     # so callers see the actual contributing FTS pool, not the pre-floor
@@ -2537,6 +2565,8 @@ def _build_tiered_results(
             else:
                 entry = {"id": node_id, "confidence": confidence}
         entry.update(person_fields)
+        if node.get("below_tier_floor"):
+            entry["below_tier_floor"] = True  # #3058
         tiered.append(entry)
     return tiered
 
@@ -2877,7 +2907,7 @@ def _surface_impl(
         # --- Tier A/B comparison (ob_NNNN, the keyword-recognition-signal conjecture) ---
         test_config = mem.get("test")
         if test_config and test_config.get("enabled"):
-            test_max = test_config.get("tier2_max_nodes", 1000)
+            test_max = test_config.get("tier2_max_nodes", core.DEFAULT_TIER2_MAX_NODES)
             # Test threshold comes from the SAME function as the real one (with
             # the test cap as a parameter), so the two can never disagree about
             # which population is counted. total_current is the searchable
@@ -2917,7 +2947,7 @@ def _surface_impl(
             reachable_count = sum(1 for e in excluded_details if e["reachable_via"])
             summary["tier_ab"] = {
                 "base": {
-                    "tier2_max_nodes": mem.get("tier2_max_nodes", 2000),
+                    "tier2_max_nodes": mem.get("tier2_max_nodes", core.DEFAULT_TIER2_MAX_NODES),
                     "threshold": round(tier2_threshold_base, 4),
                     "total_searchable": total_current,
                 },
@@ -3102,6 +3132,7 @@ def _query_impl(
             conn, query, types=types, min_confidence=min_confidence,
             include_superseded=include_superseded, top_k=top_k,
             return_debug=return_debug,
+            apply_tier_floor=False,  # #3058: deliberate recall searches every node
         )
 
         # Enrich results with neighbors (needed for both debug + tiered paths:
@@ -3121,7 +3152,8 @@ def _query_impl(
             # popped unconditionally either way (see node.pop("metadata", ...)
             # below). Note return_debug=True result rows DO gain two additive
             # fields, `composite_score` (#3458) and `ranked` (#3551), both set in
-            # _search_nodes;
+            # _search_nodes, plus `below_tier_floor` (#3058, only on results
+            # strictly below the auto-surface floor);
             # `debug.per_result` is unchanged.
             # trust_tier needs no extraction here — it's already a raw
             # column carried through by _node_to_dict unconditionally.

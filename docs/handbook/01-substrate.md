@@ -108,7 +108,7 @@ Embedding stored at creation via `_compute_and_store_embedding()` (called by `_s
 **how** — Core functions:
 - `_compute_importance()` in `engram_core.py:1900`: `base × decay_base^turn`
 - `_importance_base_for_node()` in `engram_core.py:1907`: `confidence × (1 + surprise)`
-- `_get_tier_threshold()` in `engram_core.py:1919`: dynamic percentile-based threshold, targets tier2_max_nodes=1000
+- `_get_tier_threshold()` in `engram_core.py`: dynamic percentile-based threshold, targets tier2_max_nodes (default 10000)
 - `_refresh_recall()` in `engram_query.py:576`: re-stamps recalled nodes with current turn's importance
 - `_stamp_new_node()` in `engram_core.py:1959`: sets importance_base and importance_score on creation
 

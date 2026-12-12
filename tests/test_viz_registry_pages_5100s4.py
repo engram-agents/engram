@@ -598,7 +598,7 @@ def test_c_another_seats_config_json_is_never_opened(agents, sr, tmp_path, monke
     assert not any(p.endswith("config.json") and p != mine for p in opened), opened
     assert cfg["annotated"] is None and "not available from a snapshot" in cfg["error"]
     assert w["ok"] is False and "not available from a snapshot" in w["error"]
-    assert meta["tier2_max_nodes"] == 1000 and meta["decay_base"] == 1.014
+    assert meta["tier2_max_nodes"] == 10000 and meta["decay_base"] == 1.014
     assert "default" in meta["source"] and "not that seat's" in meta["source"]
 
 

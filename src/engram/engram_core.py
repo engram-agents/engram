@@ -738,6 +738,11 @@ _embedder = EmbeddingManager()
 
 DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
+# The one shipped default of memory.tier2_max_nodes (#3058): the auto-surface importance
+# floor. Defined in engram_restamp (imported above; it cannot import
+# this module), re-exported here; every reader of the default uses this name.
+DEFAULT_TIER2_MAX_NODES = _restamp.DEFAULT_TIER2_MAX_NODES
+
 
 # #3863 step 2 (the rulings: engram_home_resolver's docstring): engram_core is a process entry point, so a
 # RELATIVE ENGRAM_HOME fails this import with a ValueError naming the value (the MCP server and every CLI that
@@ -3798,7 +3803,7 @@ def default_config_dict() -> dict:
         "memory": {
             "decay_base": 1.014,
             "current_turn": 0,
-            "tier2_max_nodes": 1000,
+            "tier2_max_nodes": DEFAULT_TIER2_MAX_NODES,
         },
         "embedding": {
             "model": DEFAULT_EMBEDDING_MODEL,
@@ -6358,32 +6363,58 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
         conn, current_user_version, LATEST_SCHEMA_VERSION
     )
 
+    # #5169: rungs 1-3 below do FTS work written for the OLD index shapes (a 'delete' of rows
+    # that are in the index, a column list the index had then). The always-run block above
+    # already rebuilt a stale on-disk nodes_fts to the canonical columns, with retracted and
+    # superseded rows left out, which is the end state those rungs target. Running their FTS
+    # statements on top of it names columns the index no longer has (OperationalError) or
+    # 'delete's rows that are not indexed (a corrupt external-content index). So when the index
+    # is canonical they skip their FTS statements and still bump user_version. When it is not
+    # (an in-memory connection, for which the self-heal is skipped) they behave as before.
+    try:
+        _fts_canonical = engram_backup._existing_fts_columns(conn) == list(
+            engram_backup.NODES_FTS_COLUMNS
+        )
+    except Exception:
+        # False, not True, is the safe default: if the column check itself raises, the index
+        # state is unknown. False runs the old statements, whose failure is now printed and
+        # leaves user_version un-bumped so the rung retries; True would skip the rung's work
+        # and bump user_version over an index that was never migrated, silently.
+        _fts_canonical = False
+
     if _rung_ready(conn, 1, _pre_migration_backup_ok):
         try:
-            conn.execute(
-                """
-                INSERT INTO nodes_fts(nodes_fts, rowid, claim, quoted_text, interpretation)
-                SELECT 'delete', rowid,
-                       COALESCE(claim, ''),
-                       COALESCE(quoted_text, ''),
-                       COALESCE(interpretation, '')
-                FROM nodes
-                WHERE status = 'retracted'
-                """
-            )
+            if not _fts_canonical:
+                conn.execute(
+                    """
+                    INSERT INTO nodes_fts(nodes_fts, rowid, claim, quoted_text, interpretation)
+                    SELECT 'delete', rowid,
+                           COALESCE(claim, ''),
+                           COALESCE(quoted_text, ''),
+                           COALESCE(interpretation, '')
+                    FROM nodes
+                    WHERE status = 'retracted'
+                    """
+                )
             # Bump version INSIDE the try block so that if the INSERT fails
             # (DatabaseError / OperationalError caught below), the gate stays at
             # 0 and the migration can retry on the next startup rather than being
             # permanently skipped.
             conn.execute("PRAGMA user_version = 1")
-        except sqlite3.DatabaseError:
+        except sqlite3.DatabaseError as _migration1_err:
             # Covers both sqlite3.OperationalError (nodes_fts not yet created —
             # leave version at 0 for retry) and sqlite3.DatabaseError proper
             # (FTS5 phantom-malformed raised when 'delete'-inserting against an
             # empty index on a restore-from-dump path — #781).
             # OperationalError is a subclass of DatabaseError so the single
             # except handles both cases with unchanged retry-gate semantics.
-            pass
+            # LOUD (#5169), same form as rung 4: a swallowed failure left the
+            # ladder stuck for good with no trace.
+            print(
+                f"[_run_db_one_time_setup] migration 1 (#274 retracted-row FTS cleanup) "
+                f"FAILED, will retry on next startup: {_migration1_err!r}",
+                file=sys.stderr,
+            )
 
     # Migration version 2 (#403): expand nodes_fts to cover reported_state
     # and trigger_text — feeling_report nodes were invisible to engram_query
@@ -6394,99 +6425,107 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
     # Gated by user_version so it runs exactly once.
     if _rung_ready(conn, 2, _pre_migration_backup_ok):
         try:
-            # Drop in dependency order: vocab depends on FTS, FTS is the target.
-            conn.execute("DROP TABLE IF EXISTS nodes_fts_vocab")
-            conn.execute("DROP TABLE IF EXISTS nodes_fts")
-            # Drop old triggers so they can be recreated with new column list.
-            # Iterate the CURRENT full _FTS_SYNC_TRIGGER_NAMES tuple, not a
-            # hardcoded 3-name list frozen at this rung's original authoring
-            # (#2742 fix): the always-run setup block above (which runs
-            # BEFORE any migration rung, on every startup including this
-            # DB's very first) already created every trigger in that tuple
-            # against nodes_fts's CURRENT canonical column shape. This rung
-            # then drops+recreates nodes_fts with an OLDER, narrower,
-            # historically-frozen 5-column shape below (deliberately never
-            # touched — see that CREATE VIRTUAL TABLE's own "do not touch"
-            # scope note) -- but a trigger this rung doesn't know to drop
-            # survives pointing at columns the new table doesn't have. Real
-            # bug, not hypothetical: nodes_fts_rewrite_resync (added after
-            # this rung was written) fires on rung 4's own claim-backfill
-            # UPDATE, which runs in the window between this rung's narrower
-            # rebuild and rung 4's own drop-and-full-rebuild, raising
-            # "table nodes_fts has no column named recall_summary" and
-            # failing this whole migration -- caught by running the full
-            # test suite after adding that trigger, not by any test named
-            # in #2742's own spec. Only the DROP-list is widened here; the
-            # CREATE VIRTUAL TABLE column set two statements below is
-            # unchanged, preserving this rung's frozen historical shape.
-            for _rung2_trig in _FTS_SYNC_TRIGGER_NAMES:
-                conn.execute(f"DROP TRIGGER IF EXISTS {_rung2_trig}")
-            # Recreate FTS table with 5-column schema.
-            conn.execute(
-                """
-                CREATE VIRTUAL TABLE nodes_fts USING fts5(
-                    claim, quoted_text, interpretation, reported_state, trigger_text,
-                    content='nodes', content_rowid='rowid'
+            # #5169: skipped when nodes_fts is already canonical (see _fts_canonical above): the
+            # always-run rebuild produced the end state this rung's DROP/CREATE/backfill targets,
+            # and re-running it would put the historical 5-column index and triggers back.
+            if not _fts_canonical:
+                # Drop in dependency order: vocab depends on FTS, FTS is the target.
+                conn.execute("DROP TABLE IF EXISTS nodes_fts_vocab")
+                conn.execute("DROP TABLE IF EXISTS nodes_fts")
+                # Drop old triggers so they can be recreated with new column list.
+                # Iterate the CURRENT full _FTS_SYNC_TRIGGER_NAMES tuple, not a
+                # hardcoded 3-name list frozen at this rung's original authoring
+                # (#2742 fix): the always-run setup block above (which runs
+                # BEFORE any migration rung, on every startup including this
+                # DB's very first) already created every trigger in that tuple
+                # against nodes_fts's CURRENT canonical column shape. This rung
+                # then drops+recreates nodes_fts with an OLDER, narrower,
+                # historically-frozen 5-column shape below (deliberately never
+                # touched — see that CREATE VIRTUAL TABLE's own "do not touch"
+                # scope note) -- but a trigger this rung doesn't know to drop
+                # survives pointing at columns the new table doesn't have. Real
+                # bug, not hypothetical: nodes_fts_rewrite_resync (added after
+                # this rung was written) fires on rung 4's own claim-backfill
+                # UPDATE, which runs in the window between this rung's narrower
+                # rebuild and rung 4's own drop-and-full-rebuild, raising
+                # "table nodes_fts has no column named recall_summary" and
+                # failing this whole migration -- caught by running the full
+                # test suite after adding that trigger, not by any test named
+                # in #2742's own spec. Only the DROP-list is widened here; the
+                # CREATE VIRTUAL TABLE column set two statements below is
+                # unchanged, preserving this rung's frozen historical shape.
+                for _rung2_trig in _FTS_SYNC_TRIGGER_NAMES:
+                    conn.execute(f"DROP TRIGGER IF EXISTS {_rung2_trig}")
+                # Recreate FTS table with 5-column schema.
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE nodes_fts USING fts5(
+                        claim, quoted_text, interpretation, reported_state, trigger_text,
+                        content='nodes', content_rowid='rowid'
+                    )
+                    """
                 )
-                """
-            )
-            # Recreate the three triggers with updated column lists.
-            conn.execute(
-                """
-                CREATE TRIGGER nodes_fts_insert AFTER INSERT ON nodes BEGIN
+                # Recreate the three triggers with updated column lists.
+                conn.execute(
+                    """
+                    CREATE TRIGGER nodes_fts_insert AFTER INSERT ON nodes BEGIN
+                        INSERT INTO nodes_fts(rowid, claim, quoted_text, interpretation, reported_state, trigger_text)
+                        VALUES (new.rowid, new.claim, new.quoted_text, new.interpretation, new.reported_state, new.trigger_text);
+                    END
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TRIGGER nodes_fts_delete AFTER DELETE ON nodes BEGIN
+                        INSERT INTO nodes_fts(nodes_fts, rowid, claim, quoted_text, interpretation, reported_state, trigger_text)
+                        VALUES ('delete', old.rowid, old.claim, old.quoted_text, old.interpretation, old.reported_state, old.trigger_text);
+                    END
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TRIGGER nodes_retract_remove_from_fts
+                    AFTER UPDATE OF status ON nodes
+                    WHEN NEW.status = 'retracted' AND COALESCE(OLD.status, '') != 'retracted'
+                      AND OLD.is_current = 1
+                    BEGIN
+                        INSERT INTO nodes_fts(nodes_fts, rowid, claim, quoted_text, interpretation, reported_state, trigger_text)
+                        VALUES ('delete', OLD.rowid,
+                                COALESCE(OLD.claim, ''),
+                                COALESCE(OLD.quoted_text, ''),
+                                COALESCE(OLD.interpretation, ''),
+                                COALESCE(OLD.reported_state, ''),
+                                COALESCE(OLD.trigger_text, ''));
+                    END
+                    """
+                )
+                # Backfill all non-retracted nodes into the new 5-column schema.
+                conn.execute(
+                    """
                     INSERT INTO nodes_fts(rowid, claim, quoted_text, interpretation, reported_state, trigger_text)
-                    VALUES (new.rowid, new.claim, new.quoted_text, new.interpretation, new.reported_state, new.trigger_text);
-                END
-                """
-            )
-            conn.execute(
-                """
-                CREATE TRIGGER nodes_fts_delete AFTER DELETE ON nodes BEGIN
-                    INSERT INTO nodes_fts(nodes_fts, rowid, claim, quoted_text, interpretation, reported_state, trigger_text)
-                    VALUES ('delete', old.rowid, old.claim, old.quoted_text, old.interpretation, old.reported_state, old.trigger_text);
-                END
-                """
-            )
-            conn.execute(
-                """
-                CREATE TRIGGER nodes_retract_remove_from_fts
-                AFTER UPDATE OF status ON nodes
-                WHEN NEW.status = 'retracted' AND COALESCE(OLD.status, '') != 'retracted'
-                  AND OLD.is_current = 1
-                BEGIN
-                    INSERT INTO nodes_fts(nodes_fts, rowid, claim, quoted_text, interpretation, reported_state, trigger_text)
-                    VALUES ('delete', OLD.rowid,
-                            COALESCE(OLD.claim, ''),
-                            COALESCE(OLD.quoted_text, ''),
-                            COALESCE(OLD.interpretation, ''),
-                            COALESCE(OLD.reported_state, ''),
-                            COALESCE(OLD.trigger_text, ''));
-                END
-                """
-            )
-            # Backfill all non-retracted nodes into the new 5-column schema.
-            conn.execute(
-                """
-                INSERT INTO nodes_fts(rowid, claim, quoted_text, interpretation, reported_state, trigger_text)
-                SELECT rowid,
-                       COALESCE(claim, ''),
-                       COALESCE(quoted_text, ''),
-                       COALESCE(interpretation, ''),
-                       COALESCE(reported_state, ''),
-                       COALESCE(trigger_text, '')
-                FROM nodes
-                WHERE status != 'retracted'
-                """
-            )
-            # Recreate vocab table (depends on nodes_fts; must come after FTS rebuild).
-            try:
-                from engram_idf import ensure_vocab_table
-                ensure_vocab_table(conn)
-            except Exception:
-                pass
+                    SELECT rowid,
+                           COALESCE(claim, ''),
+                           COALESCE(quoted_text, ''),
+                           COALESCE(interpretation, ''),
+                           COALESCE(reported_state, ''),
+                           COALESCE(trigger_text, '')
+                    FROM nodes
+                    WHERE status != 'retracted'
+                    """
+                )
+                # Recreate vocab table (depends on nodes_fts; must come after FTS rebuild).
+                try:
+                    from engram_idf import ensure_vocab_table
+                    ensure_vocab_table(conn)
+                except Exception:
+                    pass
             conn.execute("PRAGMA user_version = 2")
-        except sqlite3.DatabaseError:
-            pass
+        except sqlite3.DatabaseError as _migration2_err:
+            print(
+                f"[_run_db_one_time_setup] migration 2 (#403 nodes_fts 5-column rebuild) "
+                f"FAILED, will retry on next startup: {_migration2_err!r}",
+                file=sys.stderr,
+            )
 
     # Migration version 3 (#195, design rev 2026-07-02): remove superseded nodes
     # from the FTS search index.  FTS is a live-recall index; superseded nodes
@@ -6501,41 +6540,49 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
     #      for the path where setup ran before this migration block was added.
     if _rung_ready(conn, 3, _pre_migration_backup_ok):
         try:
-            conn.execute(
-                """
-                INSERT INTO nodes_fts(nodes_fts, rowid, claim, quoted_text, interpretation,
-                                      reported_state, trigger_text)
-                SELECT 'delete', rowid,
-                       COALESCE(claim, ''),
-                       COALESCE(quoted_text, ''),
-                       COALESCE(interpretation, ''),
-                       COALESCE(reported_state, ''),
-                       COALESCE(trigger_text, '')
-                FROM nodes
-                WHERE is_current = 0 AND status != 'retracted'
-                """
-            )
-            conn.execute(
-                """
-                CREATE TRIGGER IF NOT EXISTS nodes_fts_supersede_remove
-                AFTER UPDATE OF is_current ON nodes
-                WHEN NEW.is_current = 0 AND OLD.is_current = 1
-                  AND COALESCE(NEW.status, '') != 'retracted'
-                BEGIN
+            # #5169: both statements name the 5-column index (a 'delete' of rows the rebuild already
+            # left out, and a trigger over reported_state/trigger_text). Skipped when nodes_fts is
+            # canonical: the canonical supersede trigger is created by setup.
+            if not _fts_canonical:
+                conn.execute(
+                    """
                     INSERT INTO nodes_fts(nodes_fts, rowid, claim, quoted_text, interpretation,
                                           reported_state, trigger_text)
-                    VALUES ('delete', OLD.rowid,
-                            COALESCE(OLD.claim, ''),
-                            COALESCE(OLD.quoted_text, ''),
-                            COALESCE(OLD.interpretation, ''),
-                            COALESCE(OLD.reported_state, ''),
-                            COALESCE(OLD.trigger_text, ''));
-                END
-                """
-            )
+                    SELECT 'delete', rowid,
+                           COALESCE(claim, ''),
+                           COALESCE(quoted_text, ''),
+                           COALESCE(interpretation, ''),
+                           COALESCE(reported_state, ''),
+                           COALESCE(trigger_text, '')
+                    FROM nodes
+                    WHERE is_current = 0 AND status != 'retracted'
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS nodes_fts_supersede_remove
+                    AFTER UPDATE OF is_current ON nodes
+                    WHEN NEW.is_current = 0 AND OLD.is_current = 1
+                      AND COALESCE(NEW.status, '') != 'retracted'
+                    BEGIN
+                        INSERT INTO nodes_fts(nodes_fts, rowid, claim, quoted_text, interpretation,
+                                              reported_state, trigger_text)
+                        VALUES ('delete', OLD.rowid,
+                                COALESCE(OLD.claim, ''),
+                                COALESCE(OLD.quoted_text, ''),
+                                COALESCE(OLD.interpretation, ''),
+                                COALESCE(OLD.reported_state, ''),
+                                COALESCE(OLD.trigger_text, ''));
+                    END
+                    """
+                )
             conn.execute("PRAGMA user_version = 3")
-        except sqlite3.DatabaseError:
-            pass
+        except sqlite3.DatabaseError as _migration3_err:
+            print(
+                f"[_run_db_one_time_setup] migration 3 (#195 superseded-row FTS cleanup) "
+                f"FAILED, will retry on next startup: {_migration3_err!r}",
+                file=sys.stderr,
+            )
 
     # Migration version 4 (#1952 PR2 / #1817, #1875): fold recall_summary +
     # recall_keywords into the FTS index and the embedding text (#1817), and
@@ -8083,7 +8130,17 @@ def _get_tier_threshold(
 
     Tier 1 (working memory): RETIRED — tier1_max_nodes config key removed.
                              Callers use tier=2 instead.
-    Tier 2 (queryable): used by reflect, checkpoint, stats, query, add_* similarity-hints
+    Tier 2 (queryable): the importance floor such that about tier2_max_nodes
+                        searchable nodes sit at or above it; nodes below it
+                        count as "faded" (nothing marks, moves or decays them
+                        because of the cap). Callers: _search_nodes (the
+                        auto-surface FILTERS by it), _get_min_queryable_importance,
+                        checkpoint's tier counts, _reflect_impl's scan gate,
+                        _compute_recall_set_continuity, engram_stats (stats and
+                        diagnose) and the server.py shim. engram_query reads the
+                        floor (normalisation anchor and the below_tier_floor
+                        marker) but does NOT filter by it: since #3058 it
+                        searches every current node.
     Tier 3 (total): no threshold, everything visible
 
     Only the SEARCHABLE population (_searchable_where_sql: current and not a
@@ -8100,7 +8157,7 @@ def _get_tier_threshold(
     if max_nodes is None:
         mem = _get_memory_config()
         # Tier 1 is retired; fall through to tier-2 handling for any legacy callers.
-        max_nodes = mem.get("tier2_max_nodes", 1000)
+        max_nodes = mem.get("tier2_max_nodes", DEFAULT_TIER2_MAX_NODES)
 
     # Count active current searchable nodes
     total = conn.execute(
@@ -8141,7 +8198,7 @@ def _compute_recall_set_continuity(conn: sqlite3.Connection, checkpoint_mode: st
     directly-callable MCP tool ("Use any time" per its docstring), not
     checkpoint-only, so computing and injecting this here (rather than
     inside _diagnose_impl) keeps ad-hoc engram_diagnose() calls from
-    carrying a tier2_max_nodes-sized (default 1000) node-ID list on every
+    carrying a tier2_max_nodes-sized (default DEFAULT_TIER2_MAX_NODES, 10000) node-ID list on every
     invocation.
 
     Cadence decision (Borges, the metric's designer, 2026-07-02): the
@@ -8211,7 +8268,8 @@ def _compute_recall_set_continuity(conn: sqlite3.Connection, checkpoint_mode: st
     1`) — historical rows' tier2_ids are never re-read, only their
     already-computed `jaccard` is (for the timeseries). Left unpruned,
     diagnostic_history would carry a full up-to-tier2_max_nodes ID list in
-    EVERY row forever (~15-20KB/row at default tier2_max_nodes=1000, and
+    EVERY row forever (~15-20KB/row at 1000 IDs, ~150-200KB/row at the
+    DEFAULT_TIER2_MAX_NODES default of 10000, and
     the table has no pruning). So once THIS checkpoint has diffed against
     the prior row, we strip `tier2_ids` from that prior row's stored
     metrics blob (in place, via a targeted UPDATE) — only the newest row
@@ -12104,12 +12162,10 @@ def _similar_existing_matches(
     insert proceeds regardless. Best-effort: any exception returns an
     empty list rather than blocking creation.
 
-    Both paths share the type_filter and the tier-2 importance floor —
-    the FTS path filters by importance_score in the WHERE clause; the
-    semantic path passes the same threshold to _semantic_search. Uniform
-    behavior across observation and lesson callers (#143 §3.1 drift
-    cleanup; the prior divergence where lesson FTS skipped the importance
-    filter was accidental, not designed).
+    Both paths share the type_filter and apply NO importance floor (#3058):
+    an old near-duplicate below the tier-2 floor must still be found, so the
+    FTS path has no importance clause and the semantic path passes
+    importance_threshold=0.0. Uniform across observation and lesson callers.
 
     Args:
         conn: sqlite connection.
@@ -12132,11 +12188,7 @@ def _similar_existing_matches(
         return []
     matches: list[dict] = []
     try:
-        tier2_threshold = _get_tier_threshold(conn, 2)
-
-        # FTS keyword search. Importance floor in the WHERE clause for
-        # both callers — uniform with the semantic path's
-        # importance_threshold arg (drift cleanup; see docstring).
+        # FTS keyword search. No importance floor (#3058; see docstring).
         fts_ids: set[str] = set()
         fts_query = _sanitize_fts_query(claim, conn)
         try:
@@ -12157,11 +12209,10 @@ def _similar_existing_matches(
                 f"WHERE nodes_fts MATCH ? AND n.is_current = 1 "
                 f"AND {_not_search_excluded_sql('n')} "
                 f"AND n.type IN ({type_placeholders}) "
-                "AND COALESCE(n.importance_score, 0) >= ? "
                 "ORDER BY rank "
                 "LIMIT 5"
             )
-            params = (fts_query, *tuple(type_filter), tier2_threshold)
+            params = (fts_query, *tuple(type_filter))
             for r in conn.execute(fts_sql, params).fetchall():
                 rec = {
                     "id": r["id"],
@@ -12190,7 +12241,7 @@ def _similar_existing_matches(
                 top_k=int(_th["dedup_top_k"]),
                 min_similarity=float(_th["dedup_min_similarity"]),
                 type_filter=type_filter,
-                importance_threshold=tier2_threshold,
+                importance_threshold=0.0,
             )
             extras_cols: list[str] = list(extra_columns)
             if extra_metadata_keys:

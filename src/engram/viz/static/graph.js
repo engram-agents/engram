@@ -134,7 +134,7 @@ let _whatsNewInitialised = false;
 // tier2_max_nodes=4000). The default below is used only as a fallback
 // until /api/meta resolves. Tier-1 is retired (#1220); two tiers remain:
 // queryable (importance_score >= TIER2_MAX rank) vs faded.
-let TIER2_MAX = 1000;
+let TIER2_MAX = 10000;
 
 // ═══════════════════════════════════════════════════════════════════
 // Legible-default constants (#1169)
