@@ -91,6 +91,7 @@ import re
 import sqlite3
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -2486,24 +2487,126 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
                 pass
 
 
+# ---------------------------------------------------------------------------
+# Fire records (#2652): one `engram.hook.start` at the top of main(), one `engram.hook.fire`
+# from main()'s finally. Counts and a closed outcome only: no lesson, prompt, tool, path or id.
+# The start is written after the flag read and emitter init, so a kill is visible once the emitter
+# has initialised, not from process entry. `nudge_count` is lessons MATCHED (it can exceed what was rendered).
+# Fail-soft: any failure here costs the records and nothing else. The end write is the
+# emitter's own open-append-flush-fsync on THIS thread, so it is on disk before the process exits.
+# ---------------------------------------------------------------------------
+_MAIN_MANIFEST_ID = "hooks/claude/engram-lesson-tripwire-hook.py:main"
+_FIRE_HOOK_NAME = "engram-lesson-tripwire-hook"
+_SAFE_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_FIRE = None  # this fire's record state (None outside main(), or when the emitter is unavailable)
+_FIRE_FLAG = None  # the owner flag as main() resolved it for this fire (None: not resolved yet)
+_FIRE_RAW = None  # this fire's stdin text, read once by _fire_begin (None: _main_impl reads sys.stdin itself)
+
+
+def _fire_note(**kwargs) -> None:
+    if _FIRE is not None:
+        _FIRE.update(kwargs)
+
+
+def _fire_begin(flag_on: bool):
+    global _FIRE_RAW
+    raw = None
+    try:
+        raw = sys.stdin.read()
+        _FIRE_RAW = raw  # sys.stdin itself is left alone: a caller may own it across fires
+    except Exception:
+        raw = None
+    fire = {"emitter": None, "id": uuid.uuid4().hex, "flag_on": flag_on, "t0": time.perf_counter(),
+            "nudges": 0, "error": False}
+    # Each step has its own try: a failure in one costs only that step, never the start record.
+    sid = "unknown"
+    try:
+        value = json.loads(raw).get("session_id") if raw else None  # a non-object payload raises here
+        if isinstance(value, str) and _SAFE_SESSION_ID.match(value):
+            sid = value
+    except Exception:
+        pass
+    try:
+        _tdir = resolve_runtime_dir(ENGRAM_HOME, "engram_telemetry_store.py")
+        if _tdir not in sys.path:
+            sys.path.insert(0, _tdir)
+        from engram_telemetry_store import write_telemetry_record
+        write_telemetry_record(manifest_id=_MAIN_MANIFEST_ID, event_type="engram.telemetry.reached", fields={})
+    except Exception:
+        pass
+    try:
+        runtime_dir = resolve_runtime_dir(ENGRAM_HOME, "engram_log_emitter.py")
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        from engram_log_emitter import Emitter
+        fire["emitter"] = Emitter.init(session_id=sid, transcript_path="")
+        fire["emitter"].emit(
+            event_type="engram.hook.start", level=1,
+            data={"hook_name": _FIRE_HOOK_NAME, "fire_id": fire["id"], "flag_on": fire["flag_on"]},
+            site="lesson-tripwire-hook.hook_start")
+    except Exception:
+        pass
+    return fire
+
+
+def _fire_end(fire) -> None:
+    if fire is None or fire["emitter"] is None:
+        return
+    # Precedence: error > budget_exhausted > failed > nudges > empty. Computed in its own try so a
+    # surprise here still leaves an end record (as `error`).
+    try:
+        failure = (_OWNER_RUN or {}).get("failure")
+        if fire["error"]:
+            outcome = "error"
+        elif failure is not None and failure.get("kind") == "budget_exhausted":
+            outcome = "budget_exhausted"
+        elif failure is not None or LOADER_FAILURES:
+            outcome = "failed"
+        elif fire["nudges"] > 0:
+            outcome = "nudges"
+        else:
+            outcome = "empty"
+    except Exception:
+        outcome = "error"
+    try:
+        fire["emitter"].emit(
+            event_type="engram.hook.fire", level=1,
+            data={"hook_name": _FIRE_HOOK_NAME, "hook_type": "PreToolUse", "fire_id": fire["id"],
+                  "duration_ms": int((time.perf_counter() - fire["t0"]) * 1000), "outcome": outcome,
+                  "nudge_count": fire["nudges"], "flag_on": fire["flag_on"]},
+            site="lesson-tripwire-hook.hook_fire")
+    except Exception:
+        pass
+
+
 def main() -> None:
     """One fire. The owner state (#3665) lives for exactly this call: reset on entry and on
     every way out, so the sites called outside main() (the existing suites) stay direct."""
-    global _OWNER_RUN, _OWNER_FLAGS_FAILURE
+    global _OWNER_RUN, _OWNER_FLAGS_FAILURE, _FIRE, _FIRE_FLAG, _FIRE_RAW
     _OWNER_RUN = None
     _OWNER_FLAGS_FAILURE = None
+    # The flag is read ONCE per fire, here; the start record and _main_impl share this value.
+    _FIRE_FLAG = _owner_reads_enabled()
+    _FIRE = _fire_begin(_FIRE_FLAG is True)
     try:
         _main_impl()
+    except Exception:
+        _fire_note(error=True)  # an escaping crash (e.g. a non-object payload) is an `error` fire
+        raise
     finally:
+        _fire_end(_FIRE)  # before the owner state is cleared: it reads the failure from it
         _write_owner_stderr_lines()  # every run: class/kind only, whichever way the fire ended
         _OWNER_RUN = None
+        _FIRE = None
+        _FIRE_FLAG = None
+        _FIRE_RAW = None
 
 
 def _main_impl() -> None:
     global _OWNER_RUN
     LOADER_FAILURES.clear()  # #3503: the record is per run
     try:
-        hook_input = json.load(sys.stdin)
+        hook_input = json.loads(_FIRE_RAW) if _FIRE_RAW is not None else json.load(sys.stdin)
     except (json.JSONDecodeError, EOFError, ValueError):
         # #3521 row 9: out of scope -- malformed harness input keeps its
         # silent exit (the outer-handler crash notice below does not cover it).
@@ -2526,7 +2629,8 @@ def _main_impl() -> None:
 
     # #3665: the flag, read once per fire. A failed helper reads OFF and is reported (the
     # stderr line is written at the end of the fire, with any owner failure).
-    _OWNER_RUN = {"on": _owner_reads_enabled(), "conn": None, "failure": None}
+    _OWNER_RUN = {"on": _owner_reads_enabled() if _FIRE_FLAG is None else _FIRE_FLAG,
+                  "conn": None, "failure": None}
     owner_notice, owner_notice_key = "", None
 
     # #3521 row 9: set right after a response JSON was printed, so the outer
@@ -2578,6 +2682,7 @@ def _main_impl() -> None:
             deny = None
 
         if deny is not None:
+            _fire_note(nudges=1)
             response = {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
@@ -2682,6 +2787,7 @@ def _main_impl() -> None:
         # ordering nothing downstream depends on.
         shown_hits = []
         if hits:
+            _fire_note(nudges=len(hits))
             hits = sorted(
                 hits,
                 key=lambda h: (
@@ -3221,6 +3327,7 @@ def _main_impl() -> None:
         sys.exit(0)
 
     except Exception as exc:
+        _fire_note(error=True)
         # #3521 row 9: a crash here used to be byte-identical to a healthy
         # "nothing matched" run (exit 0, empty stdout, empty stderr). Now: one
         # stderr line always, and -- only if no response was printed yet and the

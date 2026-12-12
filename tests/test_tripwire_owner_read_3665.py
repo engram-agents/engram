@@ -218,7 +218,11 @@ def run_main(mod, cmd: str = FULL_CMD) -> Run:
             exc = f"SystemExit({e.code})"
         except Exception as e:  # noqa: BLE001 -- a crash is part of the behaviour under test
             exc = f"{type(e).__name__}: {e}"
-    return Run(out.getvalue(), err.getvalue(), exc)
+    # #2652: the fire records and their telemetry-store writer are a deliberate difference from the
+    # unmodified base hook; their stderr noise (in-process module state) is not what these cells compare.
+    stderr = "".join(ln for ln in err.getvalue().splitlines(keepends=True)
+                     if not ln.startswith(("[engram-telemetry]", "[engram-emitter]")))
+    return Run(out.getvalue(), stderr, exc)
 
 
 _KEEP = {"knowledge.db", "config.json"}
@@ -256,8 +260,8 @@ def snapshot(home: Path) -> dict:
     snap = {}
     for p in sorted(home.rglob("*")):
         rel = p.relative_to(home).as_posix()
-        if not p.is_file() or rel.split("/")[0] == "run" or rel in _KEEP or rel.startswith("knowledge.db") \
-                or rel.endswith(".lock"):
+        if not p.is_file() or rel.split("/")[0] in ("run", "logs", "telemetry") or rel in _KEEP \
+                or rel.startswith("knowledge.db") or rel.endswith(".lock"):  # logs/telemetry: #2652 fire records
             continue
         text = p.read_text(errors="replace").replace(str(home), "<HOME>")
         key = re.sub(r"\d+-\d+\.txt$", "N-N.txt", rel)
