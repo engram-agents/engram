@@ -158,13 +158,21 @@ def _nearest_call(masked: str, at: int) -> str:
 
 
 def _occurrences(rel: str, operand: str):
-    """[(line, nearest enclosing call name)] of every whole-word `operand` in a sink expression."""
+    """[(line, nearest enclosing call name)] of every whole-word `operand` that is printed from a
+    sink expression."""
     js = w.script_text(w.VIZ / rel)
     rx = re.compile(r"(?<![\w.$])" + re.escape(operand) + r"(?![\w$])")
     out = []
     for line, _kind, expr in w.sinks(js, _CFG):
         masked = _mask(expr)
         for m in rx.finditer(masked):
+            # a comparison, an operand of arithmetic or an index yields no text of its own: it is
+            # not printed as itself
+            before, after = masked[:m.start()], masked[m.end():]
+            if (re.match(r"\s*[!=]==", after) or re.match(r"\s*[*/]", after)
+                    or re.search(r"[*/]\s*$|[!=]==\s*$", before)
+                    or (before.endswith("[") and after.startswith("]"))):
+                continue
             out.append((line, _nearest_call(masked, m.start())))
     return out
 
