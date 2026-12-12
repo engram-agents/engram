@@ -502,9 +502,9 @@
   }
 
   // `label` and `value` can carry a published file's text (a node type, a relation, a count): both
-  // are escaped here, so every caller is safe whatever it passes. `cls` is only ever a literal.
-  function metric(label, value, cls) {
-    return `<div class="metric"><span class="label">${esc(label)}</span><span class="value ${esc(cls||'')}">${esc(value)}</span></div>`;
+  // are escaped here, so every caller is safe whatever it passes. `tone` is only ever a literal.
+  function metric(label, value, tone) {
+    return `<div class="metric"><span class="label">${esc(label)}</span><span class="value ${esc(tone||'')}">${esc(value)}</span></div>`;
   }
   function pct(a, b) { return b > 0 ? Math.round(a/b*100) + '%' : '0%'; }
   function scoreColor(s) { return s >= 80 ? '#4caf50' : s >= 60 ? '#ff9800' : '#f44336'; }
