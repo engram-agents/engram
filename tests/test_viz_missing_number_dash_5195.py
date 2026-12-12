@@ -182,6 +182,46 @@ def test_workbench_pts_span_arrow_value_is_a_dash_when_the_score_is_null(pts):
     assert out.startswith("&rarr; -- / "), out
 
 
+def _stmt_bench_pip() -> str:
+    """The real `var pip = ...;` statement of the workbench strip, cut out of the source."""
+    src = _text(BENCH)
+    start = src.index("var pip = ")
+    return src[start:src.index('qs("#wb-pip")', start)]
+
+
+def _pip(points: list[str], scored: list[bool] | None = None):
+    scored = scored if scored is not None else [True] * len(points)
+    aspects = "[" + ", ".join(f"{{points: {p}}}" for p in points) + "]"
+    comp = "[" + ", ".join(f"{{score: {1 if s else 'null'}}}" for s in scored) + "]"
+    scope = (f"const state = {{model: {{model_defs: {{aspects: {aspects}}}}}}}; "
+             f"const composed = {{aspects: {comp}}};\n")
+    src = _text(BENCH)
+    helper = _func(src, "numOrDash") if "function numOrDash(" in src else ""
+    return _run(helper + "\n" + scope + _stmt_bench_pip() + "\nconsole.log(JSON.stringify(pip));")
+
+
+@needs_node
+@pytest.mark.parametrize("bad", ["null", "'abc'", "undefined"])
+@pytest.mark.parametrize("pos", [0, 1])
+def test_workbench_pip_is_a_dash_when_any_scored_aspect_has_no_points(bad, pos):
+    pts = ["25", "75"]
+    pts[pos] = bad
+    assert _pip(pts) == "--"
+
+
+@needs_node
+@pytest.mark.parametrize("pts,expect", [(["25", "75"], 100), ([], 0), (["25", "0", "75"], 100),
+                                        (["0"], 0), (["1.5", "2.5"], 4)])
+def test_workbench_pip_is_the_sum_when_every_scored_aspect_has_points(pts, expect):
+    assert _pip(pts) == expect
+
+
+@needs_node
+def test_workbench_pip_ignores_an_aspect_that_is_not_scored():
+    """The strip counts the scored aspects only, so a missing declaration on an unscored one is not in it."""
+    assert _pip(["25", "null", "75"], [True, False, True]) == 100
+
+
 # (which array, index, the text the sub text prints with every other operand a real number)
 _DOMAIN_CELLS = [("input_domain", 0), ("input_domain", 1), ("output_range", 0), ("output_range", 1)]
 _BASE = {"input_domain": [0, 1], "output_range": [0, 1]}
@@ -221,14 +261,15 @@ def test_workbench_sub_text_keeps_its_fallback_sentence_without_a_curve(which):
 
 # ---- the count cell ---------------------------------------------------------------------------------
 
-# (file, operand, how many times it must be wrapped by numOrDash)
+# (file, operand, exactly how many times it is wrapped by numOrDash)
 _WRAPPED = [
     (DETAIL, "aspect.points", 1),
-    (BENCH, "aspect.points", 1),
+    (BENCH, "aspect.points", 2),   # the arrow value guard and the printed points
     (BENCH, "cd.input_domain[0]", 1),
     (BENCH, "cd.input_domain[1]", 1),
     (BENCH, "cd.output_range[0]", 1),
     (BENCH, "cd.output_range[1]", 1),
+    (BENCH, "a.points", 1),   # the pip sum of the strip
 ]
 
 
@@ -247,4 +288,4 @@ def test_no_number_operand_is_left_unwrapped_in_the_four_places():
                          ids=[f"{r.split('/')[-1]}:{o}" for r, o, _ in _WRAPPED])
 def test_each_operand_is_wrapped_by_numOrDash(rel, operand, count):
     got = len(re.findall(r"numOrDash\(\s*" + re.escape(operand) + r"\s*\)", _text(rel)))
-    assert got >= count, f"{rel}: numOrDash({operand}) appears {got} times, expected at least {count}"
+    assert got == count, f"{rel}: numOrDash({operand}) appears {got} times, expected {count}"
