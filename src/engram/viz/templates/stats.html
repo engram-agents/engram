@@ -52,6 +52,7 @@
     <p class="privacy-note">Stats tab queries only L1 (stats-only) events. L2 (content) events are indexed but never surfaced through this dashboard.</p>
   </div>
 
+  <script src="/static/snapshot-banner.js"></script>
   <script>
   function _withAgent(path) {
     const a = new URL(window.location.href).searchParams.get('agent');
@@ -86,6 +87,8 @@
       fetch(_withAgent('/api/stats')).then(r => r.json()),
       fetch(_withAgent('/api/calibration')).then(r => r.json()).catch(() => null),
     ]).then(([data, calData]) => {
+        // The snapshot's build time, stale/future mark and notes, before any error branch below.
+        engramSnapshotBanner.show(data);
         document.getElementById('loading').style.display = 'none';
         document.getElementById('dashboard').style.display = 'block';
         if (data.error || data.empty) {

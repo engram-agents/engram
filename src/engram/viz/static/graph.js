@@ -1579,6 +1579,9 @@ async function fetchGraph() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
 
+    // The snapshot's build time, stale/future mark and notes, before any error branch below.
+    engramSnapshotBanner.show(data);
+
     if (data.error) {
       console.warn('Graph API error:', data.error);
       document.getElementById('empty-msg').textContent = data.error;

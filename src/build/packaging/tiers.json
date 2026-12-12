@@ -454,6 +454,11 @@
       "note": "engram-alpha#3511: read-only loader for the human-facing Moments page (/api/moments) -- same tier as its viz/ siblings."
     },
     {
+      "path": "viz/static/snapshot-banner.js",
+      "tier": "convenience",
+      "note": "engram#5100 slice 4: the one shared snippet every snapshot-reading page (graph, health, stats, moments) loads to show the file's built_at, the stale and future marks and the payload notes; textContent only."
+    },
+    {
       "path": "viz/static/moments.js",
       "tier": "convenience",
       "note": "engram-alpha#3511: Moments page renderer, served via <script src>; all agent text goes through textContent."

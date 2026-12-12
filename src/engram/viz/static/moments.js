@@ -54,6 +54,8 @@
   var agent = new URL(window.location.href).searchParams.get('agent');
   var url = '/api/moments' + (agent ? '?agent=' + encodeURIComponent(agent) : '');
   fetch(url).then(function (r) { return r.json(); }).then(function (data) {
+    // The snapshot's build time, stale/future mark and notes, before any error branch below.
+    engramSnapshotBanner.show(data);
     if (data.error) {
       root.textContent = '';
       root.appendChild(el('div', 'status', data.error));

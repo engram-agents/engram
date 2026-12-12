@@ -213,6 +213,7 @@
     </div>
   </div>
 
+  <script src="/static/snapshot-banner.js"></script>
   <script src="/static/health-detail-math.js"></script>
   <script src="/static/health-workbench-curve.js"></script>
   <script src="/static/health-detail.js"></script>
@@ -242,6 +243,8 @@
       // switches to the live endpoint.
       fetch(_withAgent('/api/health/v2/live')).then(r => r.json()).catch(() => null),
     ]).then(([data, calData, v2]) => {
+        // The snapshot's build time, stale/future mark and notes, before any error branch below.
+        engramSnapshotBanner.show(data);
         document.getElementById('loading').style.display = 'none';
         document.getElementById('dashboard').style.display = 'block';
         if (data.error) {
