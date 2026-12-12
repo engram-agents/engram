@@ -54,6 +54,17 @@ with an `-alpha` suffix during the alpha phase.
   binds nothing, and logs one ERROR line with the code and a short, path-free reason. The supervisor retries 7
   with back-off, like 5 and 6. Because the setting name ends in `_via_owner`, the SessionStart owner launcher
   starts an owner for a seat that sets it.
+- With `engramd.setup_via_owner` on, the server no longer sets up the store beside a live owner (unit S-2 of
+  #2652, part B). The owner gains one write op, `ensure_setup`: it runs the one-time setup again on its own
+  connection (the same function it runs at start) and answers `state` (`current`, `migrated` or `failed`), the
+  schema version, its own latest version, and the count of nodes still missing an embedding; a failure carries a
+  short error with no path in it. The server decides once per store. Owner down: it does the setup itself, as
+  before. Owner live and the caller a hook: it does nothing. Owner live and the caller a server: it asks once and
+  runs no setup statement. A `failed` answer, or an owner older than the server, is a clear error (the second says
+  to restart the owner); the server never migrates the store beside a live owner. If the owner is up but gives no
+  answer, the server runs no setup either: it reads the store's schema version read-only and goes on only if the
+  store is current. The embedding-restore flag and its regeneration thread stay on the server. Off, nothing
+  changes.
 - A checkpoint can read one engramd owner snapshot instead of opening the live store (unit B-2 of #2652,
   #5063). The setting is `engramd.commit_snapshot_reads_via_owner` in `config.json`; it is off unless the
   value is the boolean `true`. When it is on and this server's store is this home's store, a checkpoint asks
