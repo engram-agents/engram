@@ -6371,6 +6371,10 @@ def _run_db_one_time_setup(conn: sqlite3.Connection) -> bool:
             engram_backup.NODES_FTS_COLUMNS
         )
     except Exception:
+        # False, not True, is the safe default: if the column check itself raises, the index
+        # state is unknown. False runs the old statements, whose failure is now printed and
+        # leaves user_version un-bumped so the rung retries; True would skip the rung's work
+        # and bump user_version over an index that was never migrated, silently.
         _fts_canonical = False
 
     if _rung_ready(conn, 1, _pre_migration_backup_ok):
