@@ -118,6 +118,7 @@ def test_the_guard_fixture_errors_a_test_that_leaks_and_passes_one_that_tracks(t
     work.mkdir()
     (work / "test_inner.py").write_text(_INNER)
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent))
+    env.pop("PYTEST_ADDOPTS", None)  # an exported value must not change the child invocation
     out = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", str(work),
          "-c", os.devnull, str(work / "test_inner.py")],
@@ -131,6 +132,7 @@ def _run_child(tmp_path, source, extra_args=()):
     work.mkdir()
     (work / "test_inner.py").write_text(source)
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent))
+    env.pop("PYTEST_ADDOPTS", None)  # an exported value must not change the child invocation
     return subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", str(work),
          "-c", os.devnull, *extra_args, str(work / "test_inner.py")],
@@ -164,6 +166,8 @@ def teardown_module(module):
 
 
 def test_cycle_leak(tmp_path):
+    # Assumes pytest does not call gc.collect() between this body and fixture teardown (true for the
+    # pytest in this venv). A pytest that collects per test would fail this cell with no guard defect.
     gc.disable()
     con = sqlite3.connect(str(tmp_path / "x.db"))
     con.execute("PRAGMA journal_mode=WAL")
@@ -225,6 +229,8 @@ def test_c7_without_an_fd_directory_tests_pass_unskipped_and_the_warning_shows_o
     `-p no:warnings` the warning is not printed, and under `-W error` it becomes a failure;
     both directions are safe, but this cell says nothing about them. (2) The count is once per
     pytest process: under pytest-xdist it would be once per worker, not once per run.
+    The child's environment drops `PYTEST_ADDOPTS`, so an exported value cannot change the
+    invocation this cell measures.
     """
     out = _run_child(tmp_path, _TWO_PASSING)  # no -rs: the default output is what a reader sees
     assert "3 passed" in out.stdout, out.stdout + out.stderr
