@@ -41,7 +41,8 @@ Either holder may sign. The other is the verifier for that release.
 ## What a signed tag is
 
 An annotated tag, signed with the holder's OpenPGP key, whose message starts
-with these five key lines (format and checks: `tools/engram-selfreload/README.md`):
+with these key lines, all five on a tagged tag and four on a green tag, which has no
+`tester:` line (format and checks: `tools/engram-selfreload/README.md`):
 
 ```
 tester: <seat name>
@@ -252,13 +253,16 @@ sha256sum <file>                                                 # the digest to
 ```
 
 The signer also sends what step 4's checks compare the tag against: `<commit>`,
-the matched digest, the tier, and for a tagged tag the tester's seat name. The
-release seat's keyring must hold both holders' public keys ("Before the first
+the matched digest, the tier, and for a tagged tag the tester's seat name. It
+need not send `tree:`: the release seat reads it from `<commit>` in its own clone
+(`git rev-parse '<commit>^{tree}'`). The release seat's keyring must hold both holders' public keys ("Before the first
 signature", above), and its `verify-tag` pin argument is the one step 4 gives.
 
-The release seat, in a clone that already has `<commit>`:
+The release seat, in a clone that already has `<commit>` (`git bundle verify` passes
+without it, so check it first):
 
 ```bash
+git cat-file -e '<commit>^{commit}'                                 # exits 0 only if the clone has the commit
 sha256sum <file>                                                    # must equal what the signer sent
 git fetch <file> refs/tags/deploy/YYYY-MM-DD-green:refs/tags/deploy/YYYY-MM-DD-green
 git rev-parse refs/tags/deploy/YYYY-MM-DD-green                           # must equal the object id the signer sent
