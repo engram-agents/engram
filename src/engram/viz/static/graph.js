@@ -731,10 +731,12 @@ function renderDetailBody(d) {
   } else if (!d.is_current) {
     body.insertAdjacentHTML('beforeend', '<div class="superseded-badge">Superseded</div>');
   }
+  // tainted_by, stale_by and stale_replacement come out of a published file's cascade_markers and
+  // nodes.superseded_by as the owner wrote them: every id is escaped before it is joined (#5100).
   if (isTainted(d)) {
-    const by = d.tainted_by || [];
+    const taintedHtml = (d.tainted_by || []).map(escHtml).join(', ');
     body.insertAdjacentHTML('beforeend',
-      `<div class="tainted-badge">⚠ Tainted by: ${by.join(', ')}</div>`);
+      `<div class="tainted-badge">⚠ Tainted by: ${taintedHtml}</div>`);
   }
   if (isStale(d)) {
     const by = d.stale_by || [];
@@ -742,9 +744,10 @@ function renderDetailBody(d) {
     // server-side per node (#2013/#2009 slice 1) — one entry per pending
     // stale marker's root, not the old per-downstream-node cache.
     const repl = d.stale_replacement || {};
-    const replStr = by.map(r => repl[r] || '?').join(', ') || '?';
+    const staleHtml = by.map(escHtml).join(', ');
+    const replStr = by.map(r => escHtml(repl[r] || '?')).join(', ') || '?';
     body.insertAdjacentHTML('beforeend',
-      `<div class="stale-badge">⚠ Stale — premise ${by.join(', ')} superseded by ${replStr}</div>`);
+      `<div class="stale-badge">⚠ Stale — premise ${staleHtml} superseded by ${replStr}</div>`);
   }
 
   function field(label, value, mono) {
@@ -974,10 +977,10 @@ function renderDetailBody(d) {
           <div style="margin-bottom:3px"><span style="color:${tierColor};font-weight:600">${tierLabel}</span></div>
           ${d.importance_base != null ? `<div>Base: ${d.importance_base.toFixed(4)}</div>` : ''}
           ${d.importance_score != null ? `<div>Score: ${d.importance_score.toFixed(4)}</div>` : ''}
-          ${d.recall_turn != null ? `<div>Last recall: turn ${d.recall_turn}</div>` : ''}
-          ${d.recall_count ? `<div>Recall count: ${d.recall_count}</div>` : ''}
+          ${d.recall_turn != null ? `<div>Last recall: turn ${escHtml(d.recall_turn)}</div>` : ''}
+          ${d.recall_count ? `<div>Recall count: ${escHtml(d.recall_count)}</div>` : ''}
           ${d.utility_score ? `<div>Utility: ${d.utility_score.toFixed(4)}</div>` : ''}
-          ${d.memory_status && d.memory_status !== 'active' ? `<div>Status: ${d.memory_status}</div>` : ''}
+          ${d.memory_status && d.memory_status !== 'active' ? `<div>Status: ${escHtml(d.memory_status)}</div>` : ''}
         </div>
       </div>`
     );
@@ -1643,7 +1646,7 @@ async function fetchGraph() {
       sd.insertAdjacentHTML('beforeend',
         `<div style="margin-top:8px;padding-top:6px;border-top:1px solid #0f3460">` +
         Object.entries(byRelation).map(([rel, cnt]) =>
-          `<div class="stat-row"><span class="k">${rel}</span><span class="v">${cnt}</span></div>`
+          `<div class="stat-row"><span class="k">${escHtml(rel)}</span><span class="v">${cnt}</span></div>`
         ).join('') + `</div>`
       );
     }

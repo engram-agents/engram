@@ -323,6 +323,8 @@ def unsafe_operands(expr, cfg):
         if member == "toFixed" and args is not None:
             return []
         if member == "map" and args is not None:
+            if args.strip() in cfg.safe_calls:  # `.map(escHtml)`: the callback is the escape
+                return []
             return [b for body in _arrow_bodies(args) for b in unsafe_operands(body, cfg)]
         if member == "join" and args is not None:
             return unsafe_operands(recv, cfg)

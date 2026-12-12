@@ -16,7 +16,6 @@ findings is held to a count that can only go down.
 
 from __future__ import annotations
 
-import dataclasses
 import re
 import sys
 from pathlib import Path
@@ -76,7 +75,7 @@ WALKED.update({
 
 _GRAPH_CFG = w.Cfg(
     safe_calls=C({"escHtml"}),
-    safe_vars=C({"lines", "tierColor", "tierLabel", "conf", "byHtml", "replStr"}),
+    safe_vars=C({"lines", "tierColor", "tierLabel", "conf", "taintedHtml", "staleHtml", "replStr"}),
     accepted=(
         ('detail-label">${label}', "label",
          "`field(label, ...)`: every call passes a string literal (pinned below)"),
@@ -96,16 +95,12 @@ _GRAPH_CFG = w.Cfg(
     ),
     min_sinks=30)
 
+WALKED["static/graph.js"] = _GRAPH_CFG
+
 # Walked files whose findings are not all closed: (config, the most findings it may have, why).
 # The number may only go down; a new unescaped sink in any of them turns the cell red.
 _OPEN_CFG = w.Cfg(safe_calls=C({"esc", "escAttr", "fmtPct", "fmtScore"}), indirect_keys=("html",))
 OPEN = {
-    "static/graph.js": (dataclasses.replace(_GRAPH_CFG, safe_vars=_GRAPH_CFG.safe_vars - {"byHtml"}),
-                        7,
-                        "the graph page: the `tainted_by` / `stale_by` badge (2), the `stale_replacement` "
-                        "text (1), the memory-management fields `recall_turn`, `recall_count`, "
-                        "`memory_status` (3) and the stats panel's relation name (1) put a file's "
-                        "text into a template unescaped; they are closed in the next commit"),
     "static/health-detail.js": (_OPEN_CFG, 11,
                                 "the health-v2 Detail view: it was not changed by this slice, and it "
                                 "builds its fragments through an `el(tag, {html: ...})` helper whose "
@@ -203,6 +198,16 @@ _MUTANTS = [
      "<title>Turn ${t.turn}: ${t.health_score}</title>"),
     ("templates/health.html", "esc(v2.as_of)", "v2.as_of"),
     ("templates/health.html", "<td>${esc(qt)}</td>", "<td>${qt}</td>"),
+    # graph.js: the badge's three ids, the memory fields and the stats panel's relation name
+    ("static/graph.js", "(d.tainted_by || []).map(escHtml).join(', ')",
+     "(d.tainted_by || []).join(', ')"),
+    ("static/graph.js", "const staleHtml = by.map(escHtml).join(', ');",
+     "const staleHtml = by.join(', ');"),
+    ("static/graph.js", "escHtml(repl[r] || '?')", "(repl[r] || '?')"),
+    ("static/graph.js", "escHtml(d.memory_status)", "d.memory_status"),
+    ("static/graph.js", "escHtml(d.recall_turn)", "d.recall_turn"),
+    ("static/graph.js", "escHtml(d.recall_count)", "d.recall_count"),
+    ("static/graph.js", "escHtml(rel)", "rel"),
 ]
 
 
