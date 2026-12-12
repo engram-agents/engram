@@ -512,8 +512,8 @@ def _close_server_timing_conn(nodeid, *, lock_wait_s=2.0):
 
     Returns "absent" (the ``server`` module is not imported: nothing is imported here,
     ever), "none" (imported, ``_timing_conn`` is None: nothing touched), "closed" (a
-    cached connection existed: it was closed and BOTH ``_timing_conn`` and
-    ``_timing_conn_path`` are now None) or "lock_busy" (``_timing_conn_lock`` was not
+    cached connection was present under the lock: it was closed and BOTH
+    ``_timing_conn`` and ``_timing_conn_path`` are now None) or "lock_busy" (``_timing_conn_lock`` was not
     acquired within ``lock_wait_s``: another thread is mid-write, the connection is NOT
     closed, loudly).
 
@@ -559,23 +559,27 @@ def _close_timing_conn_of(mod, nodeid, *, lock_wait_s=2.0):
             stacklevel=2,
         )
         return "lock_busy"
+    status = "closed"
     try:
         conn = getattr(mod, "_timing_conn", None)
-        if conn is not None:
+        if conn is None:
+            # Another thread cleared it between the pre-check and the lock.
+            status = "none"
+        else:
             try:
                 conn.close()
             except Exception:
                 pass
-        # Its own try, so the cache is cleared even when close() raised.
-        try:
-            mod._timing_conn = None
-            mod._timing_conn_path = None
-        except Exception:
-            pass
+            # Its own try, so the cache is cleared even when close() raised.
+            try:
+                mod._timing_conn = None
+                mod._timing_conn_path = None
+            except Exception:
+                pass
     finally:
         if lock is not None:
             lock.release()
-    return "closed"
+    return status
 
 
 @pytest.fixture(autouse=True)

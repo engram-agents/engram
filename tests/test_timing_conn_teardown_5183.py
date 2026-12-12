@@ -22,6 +22,16 @@ the helper (written before the implementation; these cells were red on the base)
       `test_c6b_next_test_finds_it_closed` proves the autouse fixture closed it between the tests.
   C7  the busy-lock warning is raised OUTSIDE any try: under warnings-as-errors it propagates
       (UserWarning), with the connection still set and the lock free afterwards
+  C8  "none" never takes the lock: another thread holds it, nothing is cached, the helper returns
+      "none" at once with no warning
+  C9  a module with no `_timing_conn_lock` attribute is handled lock-free (closed, no AttributeError)
+  C10 re-check under the lock: a connection cleared by another thread between the pre-check and the
+      lock yields "none" (not "closed"), and the lock is released exactly once
+
+Every lock this file takes is taken with a timeout and asserted, so a helper that never releases the
+lock turns the cells red instead of hanging the file. C1 also checks, from a DIFFERENT thread, that
+the lock is free after a close (a same-thread check would pass on a lock that was never released if
+it were reentrant).
 
 The fd checks read /proc/self/fd, so they run on Linux only; elsewhere the cells assert the globals
 only (each says so in its docstring).
@@ -30,9 +40,11 @@ only (each says so in its docstring).
 from __future__ import annotations
 
 import os
+import contextlib
 import sys
 import threading
 import time
+import types
 import warnings
 from pathlib import Path
 
@@ -41,7 +53,7 @@ import pytest
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
-from conftest import _close_server_timing_conn  # noqa: E402
+from conftest import _close_server_timing_conn, _close_timing_conn_of  # noqa: E402
 
 _SRC_ENGRAM = str(Path(__file__).resolve().parent.parent / "src" / "engram")
 if _SRC_ENGRAM not in sys.path:
@@ -73,9 +85,52 @@ def home(tmp_path, monkeypatch):
         core._configure_paths(before)
 
 
+@contextlib.contextmanager
+def _locked(srv, timeout=3.0):
+    """Take the server's timing lock with a bound; fail (not hang) when it cannot be taken."""
+    got = srv._timing_conn_lock.acquire(timeout=timeout)
+    assert got, f"server._timing_conn_lock not acquirable within {timeout}s (leaked by the helper?)"
+    try:
+        yield
+    finally:
+        srv._timing_conn_lock.release()
+
+
+def _lock_free_from_other_thread(srv, timeout=1.0) -> bool:
+    """True when a DIFFERENT thread can take (and release) the lock within `timeout`."""
+    res = []
+
+    def _try():
+        ok = srv._timing_conn_lock.acquire(timeout=timeout)
+        res.append(ok)
+        if ok:
+            srv._timing_conn_lock.release()
+
+    th = threading.Thread(target=_try, daemon=True)
+    th.start()
+    th.join(timeout + 3)
+    return bool(res and res[0])
+
+
+def _hold_lock(srv, held, release, holder_exc=None, wait=30):
+    """Holder-thread body: take the lock (bounded), signal `held`, wait for `release`."""
+    got = False
+    try:
+        got = srv._timing_conn_lock.acquire(timeout=5)
+        if got:
+            held.set()
+            release.wait(wait)
+    except BaseException as e:  # pragma: no cover
+        if holder_exc is not None:
+            holder_exc.append(e)
+    finally:
+        if got:
+            srv._timing_conn_lock.release()
+
+
 def _open_and_write(srv):
     """Open the cached timing connection on core.DATA_DIR and write one row (WAL files exist)."""
-    with srv._timing_conn_lock:
+    with _locked(srv):
         conn = srv._get_timing_conn()
         conn.execute(
             "INSERT INTO tool_timing (timestamp, tool_name, duration_ms, status, turn) "
@@ -109,6 +164,7 @@ def test_c1_closed_path_closes_conn_and_clears_both_globals(home):
     assert _close_server_timing_conn("c1") == "closed"
     assert srv._timing_conn is None
     assert srv._timing_conn_path is None
+    assert _lock_free_from_other_thread(srv), "the lock must be released after a close"
     if _HAS_PROC_FD:
         assert _fds_under(home) == []
 
@@ -157,12 +213,7 @@ def test_c4_lock_busy_never_hangs_and_does_not_close(monkeypatch, capsys):
     monkeypatch.setattr(srv, "_timing_conn_path", "/some/path")
     held, release = threading.Event(), threading.Event()
 
-    def _holder():
-        with srv._timing_conn_lock:
-            held.set()
-            release.wait(30)
-
-    t = threading.Thread(target=_holder, daemon=True)
+    t = threading.Thread(target=_hold_lock, args=(srv, held, release), daemon=True)
     t.start()
     assert held.wait(5)
     out = {}
@@ -213,15 +264,8 @@ def test_c7_warning_is_raised_outside_any_try_after_state_handling(monkeypatch):
     held, release = threading.Event(), threading.Event()
     holder_exc = []
 
-    def _holder():
-        try:
-            with srv._timing_conn_lock:
-                held.set()
-                release.wait(5)  # bounds a blocking-acquire regression to ~5 s
-        except BaseException as e:  # pragma: no cover
-            holder_exc.append(e)
-
-    t = threading.Thread(target=_holder, daemon=True)
+    t = threading.Thread(
+        target=_hold_lock, args=(srv, held, release, holder_exc, 5), daemon=True)
     t.start()
     assert held.wait(5)
     try:
@@ -235,15 +279,70 @@ def test_c7_warning_is_raised_outside_any_try_after_state_handling(monkeypatch):
     assert not t.is_alive() and holder_exc == []
     assert srv._timing_conn is fake and srv._timing_conn_path == "/some/path"
     assert _Fake.closed is False
-    assert srv._timing_conn_lock.acquire(timeout=1), "lock must be free after the holder exits"
-    srv._timing_conn_lock.release()
+    assert _lock_free_from_other_thread(srv), "lock must be free after the holder exits"
+
+
+def test_c8_none_does_not_take_the_lock(monkeypatch):
+    srv = _srv()
+    monkeypatch.setattr(srv, "_timing_conn", None)
+    held, release = threading.Event(), threading.Event()
+    t = threading.Thread(target=_hold_lock, args=(srv, held, release, None, 10), daemon=True)
+    t.start()
+    assert held.wait(5)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            t0 = time.monotonic()
+            status = _close_server_timing_conn("c8", lock_wait_s=0.5)
+            elapsed = time.monotonic() - t0
+    finally:
+        release.set()
+        t.join(5)
+    assert status == "none"
+    assert elapsed < 0.25, elapsed
+
+
+def test_c9_module_without_lock_attribute_is_handled_lock_free():
+    calls = []
+
+    class _Conn:
+        def close(self):
+            calls.append("close")
+
+    mod = types.SimpleNamespace(_timing_conn=_Conn(), _timing_conn_path="x")
+    assert not hasattr(mod, "_timing_conn_lock")
+    assert _close_timing_conn_of(mod, "c9") == "closed"
+    assert calls == ["close"]
+    assert mod._timing_conn is None and mod._timing_conn_path is None
+
+
+def test_c10_recheck_under_the_lock_returns_none_when_cleared_meanwhile():
+    events = []
+
+    class _Lock:
+        def acquire(self, timeout=None):
+            mod._timing_conn = None  # another thread clears it just before we get the lock
+            events.append("acquire")
+            return True
+
+        def release(self):
+            events.append("release")
+
+    class _Conn:
+        def close(self):  # pragma: no cover
+            events.append("close")
+
+    mod = types.SimpleNamespace(
+        _timing_conn=_Conn(), _timing_conn_path="x", _timing_conn_lock=_Lock())
+    assert _close_timing_conn_of(mod, "c10") == "none"
+    assert events == ["acquire", "release"]
 
 
 def test_c5_reopen_after_close_works(home):
     srv = _srv()
     _open_and_write(srv)
     assert _close_server_timing_conn("c5") == "closed"
-    with srv._timing_conn_lock:
+    with _locked(srv):
         conn = srv._get_timing_conn()
         conn.execute("SELECT 1").fetchone()
     assert srv._timing_conn is conn
