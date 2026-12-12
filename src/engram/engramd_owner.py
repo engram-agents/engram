@@ -63,6 +63,15 @@ directory) is refused the same way (#3768): `OwnerPidfileNotRegular`, and
 `EXIT_DISPLACED` (3). A store path that is not a regular file is refused with
 the same code (`OwnerStorePathNotRegular`): retrying cannot fix a planted path.
 
+## Exit codes (the full map; `_REFUSAL_EXIT` is the table `main()` reads)
+
+0 clean stop. 1 OwnerAlreadyRunning and the socket/seat refusals. 3 EXIT_DISPLACED. 4 EXIT_PATH_NOT_REGULAR (a
+planted path or an unusable maintenance-lock directory; the only code the supervisor does not retry). 5
+EXIT_STORE_BEHIND_SCHEMA (the store is absent, not an ENGRAM store, unreadable, or behind with the flag OFF). 6
+EXIT_STORE_MAINTENANCE (an offline repair holds the maintenance lock). 7 EXIT_SETUP_FAILED (S-2, #2652: with
+`engramd.setup_via_owner` ON the owner's own one-time setup failed: the pre-migration backup, a migration rung or
+the setup lock). 5, 6 and 7 are retried without bound, with back-off, because their causes can be transient.
+
 ## Socket path resolution -- replicated, not shared; the "never modify
 ## engramd_client.py" note below is U3's OWN historical scope bound, now
 ## superseded for the socket-path constant specifically (#3194)
@@ -329,6 +338,27 @@ EXIT_STORE_BEHIND_SCHEMA = 5
 # the lock but has not written its holder file yet reads as unreadable and gets 6, and the retry then
 # sees the role (the flock stays the only exclusion; the file only chooses the message and the code).
 EXIT_STORE_MAINTENANCE = 6
+# S-2 (#2652): exit status of an owner that ran the store's one-time setup itself
+# (`engramd.setup_via_owner` ON) and left the store behind this code's schema: the pre-migration backup
+# failed (no rung ran) or a migration rung raised. Distinct from 5 (the store was behind and the owner
+# did NOT try to migrate it). Non-zero and not in RestartPreventExitStatus, so Restart=on-failure / launchd
+# retry it with back-off, as for 5 and 6: the cause (a full disk, a locked store, a rung's bug fixed by an
+# upgrade) is one a retry or an upgrade can clear, and the store is untouched past the failed step.
+EXIT_SETUP_FAILED = 7
+# The full exit-code map of this service (one line each; `_REFUSAL_EXIT` is the table the code reads):
+#   0  clean stop.
+#   1  OwnerAlreadyRunning, and every refusal of the socket/seat family (path too long, TCC home, ACL, platform).
+#   3  EXIT_DISPLACED: shut down on a displaced substrate without closing the store.
+#   4  EXIT_PATH_NOT_REGULAR: a planted pidfile/store path or an unusable maintenance-lock directory; NOT retried.
+#   5  EXIT_STORE_BEHIND_SCHEMA: the store is absent, not an ENGRAM store, unreadable, or behind (flag OFF).
+#   6  EXIT_STORE_MAINTENANCE: an offline repair (or another holder) holds the maintenance lock.
+#   7  EXIT_SETUP_FAILED: flag ON, the owner's own one-time setup failed (backup, a rung, or the setup lock).
+# 5, 6 and 7 are retried without bound, with back-off, by the supervisor (they are in no restart-prevent list):
+# the causes of 7 include transient ones (a full disk, a busy store), so a bounded retry would turn a passing
+# fault into a permanent stop; only 4 is a permanent stop.
+# The `engramd` config key (JSON `true` only; default OFF, not in DEFAULT_ON) that makes start() run the
+# store's one-time setup on its own connection instead of refusing a store that is behind.
+SETUP_VIA_OWNER_FLAG_KEY = "setup_via_owner"
 
 # #3240 item 2: methods that never touch the store and so are exempt from the
 # displacement self-check. Every OTHER registered method is guarded by
@@ -860,6 +890,23 @@ class OwnerStoreMaintenance(RuntimeError):
     the store) and from OwnerStoreLockDirUnusable (the lock directory itself cannot be used)."""
 
 
+class OwnerSetupFailed(RuntimeError):
+    """Raised by EngramdOwner.start() with `engramd.setup_via_owner` ON when the one-time setup the owner ran on
+    its own connection left the store below `engram_core.LATEST_SCHEMA_VERSION` (S-2, #2652). The message names the
+    cause: "pre-migration backup failed: <error>" (no rung ran) or "migration rung N (<what it is>) raised:
+    <error>" (the rungs before N landed; N and the later ones did not). Raised before the client-read connection
+    opens and before the socket is bound, so a refusal binds nothing. main() maps it to EXIT_SETUP_FAILED (7),
+    which the supervisor retries with back-off (it is not in any restart-prevent list).
+
+    The message is bounded as a whole (SETUP_FAILED_MESSAGE_CHARS), whatever its parts add up to."""
+
+    def __init__(self, message: str = "") -> None:
+        message = str(message)
+        if len(message) > SETUP_FAILED_MESSAGE_CHARS:
+            message = message[:SETUP_FAILED_MESSAGE_CHARS - 3] + "..."
+        super().__init__(message)
+
+
 class OwnerStoreLockDirUnusable(RuntimeError):
     """Raised by EngramdOwner.start() when the store-maintenance lock directory (`<store>.maint.lockdir`)
     cannot be used for a cause a retry cannot clear: a planted symlink or non-directory at the name, a
@@ -877,6 +924,29 @@ class OwnerStorePathNotRegular(RuntimeError):
     from OwnerStoreBehindSchema (not a subclass, so neither handler can shadow
     the other): main() maps it to EXIT_PATH_NOT_REGULAR, which the unit does not
     restart, because retrying cannot fix a planted path."""
+
+
+# S-2 (#2652): the refusal text is a LOG line and an exit reason, so it is bounded and carries no path and
+# no store content beyond a short sanitized excerpt of the error that caused it.
+_SETUP_FAILED_TAIL = "Nothing was bound; the supervisor retries with back-off."
+SETUP_REASON_EXCERPT_CHARS = 200
+SETUP_FAILED_MESSAGE_CHARS = 500
+_PATH_TOKEN = re.compile(r"(<home>)?(?:[A-Za-z]:)?(?:[/\\][^\s'\"<>:;,)]+)+")
+
+
+def _capped_reason(text: str, home) -> str:
+    """`text` made safe to put in a refusal: the home directory spelled `<home>`, any other path-shaped token
+    spelled `<path>`, only printable characters, at most SETUP_REASON_EXCERPT_CHARS long (a cut ends in `...`)."""
+    text = str(text)
+    for spelling in {str(home), os.path.realpath(str(home))}:
+        if spelling:
+            text = text.replace(spelling, "<home>")
+    text = _PATH_TOKEN.sub(lambda m: m.group(1) or "<path>", text)
+    text = "".join(ch if ch.isprintable() else " " for ch in text)
+    text = " ".join(text.split())
+    if len(text) > SETUP_REASON_EXCERPT_CHARS:
+        text = text[:SETUP_REASON_EXCERPT_CHARS - 3] + "..."
+    return text
 
 
 def _file_kind(mode: int) -> str:
@@ -911,7 +981,87 @@ def _refuse_non_regular_store(store_path) -> None:
         return
 
 
-def _connect_store_ro(store_path) -> "sqlite3.Connection":
+SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
+
+
+# S-2 (#2652): what makes a database an ENGRAM store for the pre-gate. A bare `nodes` table is not enough (graph
+# and tree apps have one; security read 6309047114): the base columns every ENGRAM `nodes` table has had since the
+# first schema, and the `edges` table that references it, with its base columns.
+_ENGRAM_NODES_COLUMNS = frozenset({"id", "type", "claim", "created_at", "source_url", "source_title"})
+_ENGRAM_EDGES_COLUMNS = frozenset({"source_id", "target_id", "relation", "created_at"})
+
+
+def _has_engram_marker_tables(conn) -> bool:
+    """True iff `conn`'s database has the ENGRAM `nodes` table (all of `_ENGRAM_NODES_COLUMNS`) AND the `edges`
+    table (all of `_ENGRAM_EDGES_COLUMNS`). Reads `PRAGMA table_info`, which writes nothing."""
+    for table, needed in (("nodes", _ENGRAM_NODES_COLUMNS), ("edges", _ENGRAM_EDGES_COLUMNS)):
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if not needed <= columns:
+            return False
+    return True
+
+
+def _require_engram_store_for_setup(store_path) -> None:
+    """The PRE-gate of a start with `engramd.setup_via_owner` ON (S-2, #2652): refuse
+    (OwnerStoreBehindSchema, exit 5) anything that is not an existing ENGRAM store, and pass a store that is
+    merely BEHIND, because the owner is about to migrate it (the version comparison runs after setup).
+
+    Keeps what `_require_store_schema_current` refuses, except the comparison: (a) a missing file; (b) a file
+    whose first 16 bytes are not the SQLite header (a plain file read, never sqlite3); (c) a SQLite file that is not
+    an ENGRAM store: no `nodes` table with ENGRAM's base columns, or no `edges` table with ENGRAM's base columns
+    (`_has_engram_marker_tables`; a bare `nodes` table is not enough, graph apps have one; `user_version` is NOT
+    used, foreign apps set it too, and a foreign database must never get an ENGRAM schema written into it).
+    A store AHEAD of this code passes, as it does the flag-OFF gate: only a store BEHIND is migrated; the always-run
+    self-heals of the setup run on an ahead store exactly as the server runs them on every start. A non-regular path is refused first
+    (OwnerStorePathNotRegular), because reading a FIFO would block. Creates and writes nothing.
+
+    The marker probe opens the file `mode=ro&immutable=1`: a plain `mode=ro` open of a database with a WAL may
+    attempt WAL recovery and leave a trace (a -wal/-shm sidecar) beside a FOREIGN file. `immutable=1` is safe HERE
+    only because the owner holds the store-maintenance lock and does not yet serve the store. Its limit, stated:
+    it reads the main file alone, so a store whose first-ever tables are still only in an uncheckpointed WAL
+    reads as "not an ENGRAM store" (exit 5, retried by the supervisor once a checkpoint has landed)."""
+    _refuse_non_regular_store(store_path)
+    try:
+        present = Path(store_path).exists()
+    except OSError as exc:
+        raise OwnerStoreBehindSchema(
+            f"cannot stat the store at {store_path} ({type(exc).__name__}: {exc})"
+        ) from exc
+    if not present:
+        raise OwnerStoreBehindSchema(
+            f"no knowledge.db at {store_path}: the store has not been created yet; run the first-session "
+            f"bootstrap and the supervisor will retry"
+        )
+    try:
+        with open(store_path, "rb") as fh:
+            header = fh.read(len(SQLITE_HEADER_MAGIC))
+    except OSError as exc:
+        raise OwnerStoreBehindSchema(
+            f"cannot open the store at {store_path} to identify it ({type(exc).__name__}: {exc})"
+        ) from exc
+    if header != SQLITE_HEADER_MAGIC:
+        raise OwnerStoreBehindSchema(
+            f"the store at {store_path} is not a valid, intact SQLite database (its header is not an SQLite header)"
+        )
+    conn = None
+    try:
+        conn = _connect_store_ro(store_path, immutable=True)
+        has_nodes = _has_engram_marker_tables(conn)
+    except sqlite3.Error as exc:
+        raise OwnerStoreBehindSchema(
+            f"the store at {store_path} is not a valid, intact SQLite database ({type(exc).__name__}: {exc})"
+        ) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+    if not has_nodes:
+        raise OwnerStoreBehindSchema(
+            f"the database at {store_path} is not an ENGRAM store (no `nodes` and `edges` tables with ENGRAM's columns); the owner "
+            f"leaves it untouched and writes no schema into it"
+        )
+
+
+def _connect_store_ro(store_path, *, immutable: bool = False) -> "sqlite3.Connection":
     """A `mode=ro` URI connection to the store: never creates the file, never
     writes. The one place the owner opens the store read-only (the start-time
     schema gate and the read-template classification both go through it).
@@ -922,7 +1072,8 @@ def _connect_store_ro(store_path) -> "sqlite3.Connection":
     open here was read-write, which fails at once on a FIFO). A missing path is left to
     the caller's own 'no knowledge.db' branch (sqlite then fails fast on it)."""
     _refuse_non_regular_store(store_path)
-    return sqlite3.connect(Path(store_path).absolute().as_uri() + "?mode=ro", uri=True)
+    suffix = "?mode=ro&immutable=1" if immutable else "?mode=ro"  # immutable: only the S-2 pre-gate, see there
+    return sqlite3.connect(Path(store_path).absolute().as_uri() + suffix, uri=True)
 
 
 def _require_store_schema_current(store_path) -> None:
@@ -3808,6 +3959,74 @@ class EngramdOwner:
             except OSError:
                 pass
 
+    def _setup_via_owner_flag_on(self) -> bool:
+        """S-2 (#2652): whether `engramd.setup_via_owner` is the JSON boolean `true` in THIS owner's own
+        config.json, read fresh through `engramd_owner_flags.flag_on` (the one definition of "on"). Every other
+        outcome (no key, another value, an unreadable config, any error from the read) is OFF: the flag fails
+        closed, so an unreadable config is never a way to turn it on. Reads one file; creates nothing."""
+        import engramd_owner_flags as eof
+
+        try:
+            return eof.flag_on(SETUP_VIA_OWNER_FLAG_KEY, self.engram_home / "config.json") is True
+        except Exception:
+            return False
+
+    def _run_one_time_setup_on_owner_conn(self) -> None:
+        """S-2 (#2652): run the store's one-time setup (the migration ladder and its self-heals, the ONE
+        `engram_core._run_db_one_time_setup`) on `_owner_conn`, under the same two locks `_get_db` takes in the
+        same order: the in-process `_db_setup_lock`, then the cross-process setup lock (server-class wait).
+        The maintenance lock was taken first, in start(), and setup never takes it (a lock-order cell pins both).
+
+        Then the real schema gate: `PRAGMA user_version` must be at least `LATEST_SCHEMA_VERSION`, else
+        OwnerSetupFailed naming the cause the setup recorded (exit 7; nothing is bound). `_owner_conn`
+        needs `sqlite3.Row` rows for the ladder (as `_get_db`'s connection has), so it is set for the call and
+        put back."""
+        core = _engram_core(self.engram_home)
+        conn = self._owner_conn
+        outcome: dict = {}
+        self._setup_outcome = outcome  # the record of this setup (backup, failed_rung, error, null_embeddings)
+        try:
+            with core._db_setup_lock:
+                setup_fd = core._acquire_db_setup_lock(core.SETUP_WAIT_OWNER)
+                try:
+                    previous_factory = conn.row_factory
+                    conn.row_factory = sqlite3.Row
+                    try:
+                        core._run_db_one_time_setup(conn, outcome, via_owner_conn=True)
+                    finally:
+                        conn.row_factory = previous_factory
+                finally:
+                    core._release_db_setup_lock(setup_fd)
+        except core.DbSetupLockError as exc:
+            raise OwnerSetupFailed(
+                f"setup lock not obtained ({type(exc).__name__}), so the one-time setup did not run. "
+                f"{_SETUP_FAILED_TAIL}"
+            ) from exc
+        except Exception as exc:
+            raise OwnerSetupFailed(
+                f"the one-time setup raised {type(exc).__name__}: "
+                f"{_capped_reason(str(exc), self.engram_home)}. {_SETUP_FAILED_TAIL}"
+            ) from exc
+
+        required = core.LATEST_SCHEMA_VERSION
+        found = conn.execute("PRAGMA user_version").fetchone()[0]
+        if found >= required:
+            return
+        backup = outcome.get("backup", "ok")
+        rung = outcome.get("failed_rung")
+        if backup != "ok":
+            cause = f"pre-migration backup failed: {_capped_reason(backup, self.engram_home)} (no rung ran)"
+        elif rung is not None:
+            what = core._RUNG_WHAT.get(rung, "no description")
+            cause = (f"migration rung {rung} ({what}) raised: "
+                     f"{_capped_reason(outcome.get('error', ''), self.engram_home)}")
+        else:
+            cause = "no rung reported an error"
+        raise OwnerSetupFailed(
+            f"setup left the store at schema version {found}, this owner needs {required}: {cause}. "
+            f"{_SETUP_FAILED_TAIL}"
+        )
+
     def _start_inner(self, *, install_signal_handlers: bool = True) -> None:
         """The body of start(): bind the socket, open the store, and begin serving in a
         background thread. Returns once the accept loop is running.
@@ -3878,6 +4097,13 @@ class EngramdOwner:
         # connections close; the kernel releases it if this process dies).
         self._take_maint_lock()
 
+        # S-2 (#2652): read ONCE per start, fresh from this owner's own config.json (JSON `true` only).
+        # ON changes three things below and nothing else: the schema gate before the first mkdir becomes a
+        # PRE-gate that leaves the version comparison out, the owner runs the store's one-time setup on its
+        # own connection, and the real comparison then runs after setup, before the client-read connection
+        # opens and before the bind. OFF is the order this method always had.
+        setup_via_owner = self._setup_via_owner_flag_on()
+
         # #3753: refuse a store that is behind this code's schema (or absent) BEFORE the
         # first filesystem mutation (the mkdir below) and so before any connect() to it:
         # a read-only probe, so a refusal creates no knowledge.db and no run/ (a WAL-mode
@@ -3885,7 +4111,10 @@ class EngramdOwner:
         # It sits after every pure refusal above (platform, path length, TCC, setlimit,
         # dynamic flag), which touch nothing, and ahead of the live-owner check below:
         # a second launch against a behind store is told about the store, not the seat.
-        _require_store_schema_current(self.store_path)
+        if setup_via_owner:
+            _require_engram_store_for_setup(self.store_path)
+        else:
+            _require_store_schema_current(self.store_path)
         # The store passed the gate, so it exists: if it did not when the lock was first tried (it was
         # created in between), take the lock now, before anything below opens it.
         self._take_maint_lock()
@@ -3936,6 +4165,14 @@ class EngramdOwner:
         # docstring's "Two connections" section and
         # _owner_internal_authorizer's own docstring for why.
         self._owner_conn.set_authorizer(_owner_internal_authorizer)
+
+        if setup_via_owner:
+            # S-2 (#2652): the one-time setup, on the connection just opened, BEFORE the client-read
+            # connection and its read-template registry (both classify against the schema they find, so
+            # they must find the migrated one) and before the bind. Raises OwnerSetupFailed (exit 7) when
+            # the store is still behind afterwards; start()'s failure path then closes this connection and
+            # releases the maintenance lock, and no socket has been bound.
+            self._run_one_time_setup_on_owner_conn()
 
         # The permanently-restrictive client-read connection -- opened
         # against the SAME store_path, its authorizer set ONCE here and
@@ -7492,7 +7729,7 @@ class EngramdOwner:
 # classes subclasses another (all are direct RuntimeError subclasses), so the order carries no
 # meaning today, but a future subclass must be listed BEFORE its base. `--preflight` only ever
 # raises the classes `check_start_refusals` raises; OwnerAlreadyRunning, OwnerAclNotStripped,
-# OwnerStoreBehindSchema, OwnerStoreMaintenance and OwnerStoreLockDirUnusable are start()-only.
+# OwnerStoreBehindSchema, OwnerStoreMaintenance, OwnerSetupFailed and OwnerStoreLockDirUnusable are start()-only.
 # Owner* classes deliberately absent (OwnerStalePathUnsafe, OwnerPeerCredentialsMalformed,
 # OwnerPythonTooOld) are not mapped and propagate.
 _REFUSAL_EXIT: tuple[tuple[type[RuntimeError], int], ...] = (
@@ -7509,6 +7746,8 @@ _REFUSAL_EXIT: tuple[tuple[type[RuntimeError], int], ...] = (
     (OwnerStoreBehindSchema, EXIT_STORE_BEHIND_SCHEMA),
     # #3882: its own code, retried with back-off while an offline repair holds the store.
     (OwnerStoreMaintenance, EXIT_STORE_MAINTENANCE),
+    # S-2 (#2652): its own code, retried with back-off; only raised with `engramd.setup_via_owner` ON.
+    (OwnerSetupFailed, EXIT_SETUP_FAILED),
     # #3882: an unusable lock directory is a planted path, the class exit 4 already names; not retried.
     (OwnerStoreLockDirUnusable, EXIT_PATH_NOT_REGULAR),
 )
@@ -7608,6 +7847,13 @@ def _main(argv: list[str] | None = None) -> int:
     try:
         owner.start(install_signal_handlers=True)
     except refusals as exc:
+        if isinstance(exc, OwnerSetupFailed):
+            # S-2 (#2652): ONE line at ERROR level (the service handler adds the UTC time, so each supervisor
+            # retry is a separate, dated line: the attempt is visible without a counter file) carrying the exit
+            # code and the capped, path-free reason. The supervisor logs the exit status itself.
+            logging.getLogger("engramd_owner").error(
+                "engramd owner: exit %d (setup failed): %s", EXIT_SETUP_FAILED, exc)
+            return _refusal_exit_code(exc)
         _stderr_line(f"[engramd] {exc}")
         return _refusal_exit_code(exc)
     if not owner._stop_requested.is_set():  # #4282: start() already ran the pending stop; not listening
