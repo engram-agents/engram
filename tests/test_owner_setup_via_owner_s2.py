@@ -586,9 +586,13 @@ def test_11b_a_failing_count_in_the_owner_writes_no_restore_flag_and_is_reported
 
     def broken_count(conn):
         raise CountBroke("database is locked")
+    flag_calls = []   # a recorder, not a raiser: the handler's own `except Exception: pass` would swallow a raise
+
+    def record(*a, **k):
+        flag_calls.append((a, k))
     monkeypatch.setattr(core._embedder, "is_available", forbidden)
-    monkeypatch.setattr(core, "_set_embedding_restore_flag", forbidden)
-    monkeypatch.setattr(core, "_clear_embedding_restore_flag", forbidden)
+    monkeypatch.setattr(core, "_set_embedding_restore_flag", record)
+    monkeypatch.setattr(core, "_clear_embedding_restore_flag", record)
     monkeypatch.setattr(core, "_count_missing_embeddings", broken_count)
     owner = eo.EngramdOwner(home, request_deadline=0.6)
     owner.start(install_signal_handlers=False)       # the count failing is not a setup failure
@@ -597,6 +601,7 @@ def test_11b_a_failing_count_in_the_owner_writes_no_restore_flag_and_is_reported
         assert "null_embeddings" not in out, out
         assert out["null_embeddings_error"] == "CountBroke", out   # the class name only, never the text
         assert "locked" not in repr(out), out
+        assert flag_calls == [], flag_calls                         # no restore-flag write or clear, whatever the cause
     finally:
         owner.stop()
 
