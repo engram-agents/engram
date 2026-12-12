@@ -12,8 +12,9 @@ health.engine lazily, at build time, so importing this module pulls nothing heav
     publish_narrow(cfg, conn, *, now=None)  refuse unless cfg.view is "narrow", then hand
                                             write_narrow to slice 1's publish()
 
-What the file holds is exactly `NARROW_SCHEMA` (nine tables), and what the build may read of
-the store is exactly `INPUT_ALLOWLIST`, enforced by a deny-by-default SQLite authorizer on
+What the file holds is exactly `NARROW_SCHEMA` (eleven tables, plus the stats panel tables of
+`engram_snapshot_stats` when the owner publishes it with a readable event-log index), and what
+the build may read of the store is exactly `INPUT_ALLOWLIST`, enforced by a deny-by-default SQLite authorizer on
 the very connection the build reads through: any other (table, column), including a table
 added to the store later and the full-text index, is refused and the build raises.
 
@@ -46,6 +47,13 @@ What the file does and does not say:
     Slice 4 drops the column if no converted reader needs per-node confidence.
   * The health-v2 panel's history (the health-snapshot JSON files in the seat's home) is
     outside the store and outside this file.
+
+Schema version 3 (slice 5b) added the stats tables. `stats_state` and `stats_window` are always
+present (a direct `write_narrow` has no index and says `no_index`); the panel tables (`stats_total`,
+`stats_surface`, `stats_hooks`, `stats_tools`, `stats_cohort`, `stats_error_counts`) exist only when
+`stats_state` is `ok`. A reader must accept version 2 (none of them: the stats page says "not
+available from this snapshot") and version 3 (read a panel table only when the state is `ok`, test
+each table by name); `engram_snapshot_stats` carries the whole rule.
 
 Calibration is precomputed here, by the owner, for three windows (corpus, this_turn = last
 24 h, rolling_7 = last 168 h) exactly as `viz.data.calibration._conf_dist_for_window` does:
@@ -124,10 +132,11 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import engram_confidence as _conf
+import engram_snapshot_stats as _stats
 from engram_snapshot_publish import PublishConfig, PublishResult, publish
 
 VIEW = "narrow"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 UNRECOGNIZED = "unrecognized"
 LEGACY_UNTYPED = "legacy_untyped"
 OTHER = "other"  # the one key every unlisted nodes.status / edit action is written as
@@ -175,6 +184,7 @@ NARROW_SCHEMA: dict[str, tuple[tuple[str, str], ...]] = {
     "edit_counts": (("day", "TEXT"), ("action", "TEXT"), ("count", "INTEGER")),
     "health_trend": (("turn", "INTEGER"), ("timestamp", "TEXT"), ("health_score", "REAL"),
                      ("total_current", "INTEGER")),
+    **_stats.STATE_SCHEMA,
     "snapshot_meta": (("view", "TEXT"), ("schema_version", "INTEGER"), ("built_at", "TEXT"),
                       ("interval_minutes", "INTEGER")),
 }
@@ -579,8 +589,10 @@ def _extract_aggregates(conn, now: datetime, enums) -> dict:
     }
 
 
-def _extract(conn, now: datetime) -> dict:
-    """Every table's rows, read through `conn` inside the caller's transaction."""
+def _extract(conn, now: datetime, stats=None) -> dict:
+    """Every table's rows, read through `conn` inside the caller's transaction. `stats` is the
+    event-log read of the same build (`engram_snapshot_stats.StatsRead`); without one, the file says
+    `no_index`."""
     import engram_core as core  # lazy: the node-type and relation enums live there
 
     enums = _enums(core)
@@ -618,6 +630,7 @@ def _extract(conn, now: datetime) -> dict:
         "edges": edges,
         "cascade_markers": markers,
         **agg,
+        **_stats.table_rows(VIEW, stats if stats is not None else _stats.no_index(now)),
         # the last column is the publisher's interval; write_narrow fills it (NULL for a direct build)
         "snapshot_meta": [(VIEW, SCHEMA_VERSION, now.strftime(_TS_FMT), None)],
     }
@@ -630,8 +643,9 @@ def _write_file(path: str, data: dict, schema: "dict | None" = None) -> None:
     """The one writer of a view's file: `schema` is {table: ((column, declared type), ...)} (the
     narrow view's `NARROW_SCHEMA` when None), `data` {table: rows}. The narrow, the own and the
     shared full view all write through this."""
-    if schema is None:
-        schema = NARROW_SCHEMA
+    if schema is None:  # the narrow schema, and the stats panel tables the build found (only when `ok`)
+        schema = {**NARROW_SCHEMA, **{t: c for t, c in _stats.panel_schema(VIEW).items()
+                                      if t in data}}
     out = sqlite3.connect(path)
     try:
         out.execute("PRAGMA journal_mode=DELETE")

@@ -19,7 +19,7 @@ P9  Floor: a header inside the 5-minute gap after the last build waits for the g
     exactly once; 50 headers inside one gap still yield one. The gap runs from the END of the last build. The
     first attempt of the owner-start publish and of the interval publish is never delayed by it; a retry after
     any failed attempt waits for it, so a failing build is tried once per gap.
-P10 `snapshot_meta` carries `interval_minutes` and `schema_version` 2; a direct `write_narrow` without it
+P10 `snapshot_meta` carries `interval_minutes` and `schema_version` 3 (2 before slice 5b); a direct `write_narrow` without it
     writes NULL.
 P11 Disabled, `view: full` or malformed config: no thread, no file, the owner runs.
 P12 Stop: after `_publish_stop` is set no build starts and the connection is never touched; the stop
@@ -642,12 +642,12 @@ def test_p9b_retries_of_a_persistently_refused_view_do_not_slide_the_interval_of
 # --- P10 --------------------------------------------------------------------------------------
 
 
-def test_p10_snapshot_meta_carries_the_interval_and_schema_version_2(rig):
+def test_p10_snapshot_meta_carries_the_interval_and_schema_version_3(rig):
     assert _tick(rig) == "published"
     row = _rows(rig.latest, "snapshot_meta")[0]
     assert row["interval_minutes"] == 15
-    assert row["schema_version"] == 2
-    assert nr.SCHEMA_VERSION == 2
+    assert row["schema_version"] == 3  # slice 5b added the stats tables (2 before)
+    assert nr.SCHEMA_VERSION == 3
     assert nr.NARROW_SCHEMA["snapshot_meta"][-1] == ("interval_minutes", "INTEGER")
 
 

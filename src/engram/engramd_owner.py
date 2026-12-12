@@ -4202,6 +4202,12 @@ class EngramdOwner:
                     # must never read as a quiet seat
                     logging.getLogger("engramd_owner").warning(
                         "snapshot publish refused (%s) in the %s view: %s", r.reason, r.view, r.detail)
+                # the stats read (#5100 slice 5b) never stops a graph view; its failure is logged BY NAME (the
+                # exception class, never its text) at every publish it affects, not rate-limited away
+                for name in sorted({r.stats_error for r in results if r.stats_error}):
+                    logging.getLogger("engramd_owner").warning(
+                        "snapshot publish: stats_error %s: the event-log index could not be read, so the views "
+                        "published without stats (stats_state error)", name)
                 for r in results:
                     if r.ok and r.first:
                         line = views.first_publish_message(r.view, r.path, self.engram_home)

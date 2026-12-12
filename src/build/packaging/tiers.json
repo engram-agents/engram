@@ -295,6 +295,11 @@
       "note": "engram#5100 slice 2: the narrow projection writer (builds the small, text-free SQLite file the owner will publish through engram_snapshot_publish; deny-by-default read audit, one read transaction, per-build surrogate ids). Imports engram_confidence (essential) at module level and engram_core / health.engine lazily at build time. Convenience: the owner imports it lazily, when a seat's snapshot_publish block is enabled (#5100 slice 3), and a seat without it simply publishes nothing."
     },
     {
+      "path": "engram_snapshot_stats.py",
+      "tier": "convenience",
+      "note": "engram#5100 slice 5b: the stats panels as aggregates the owner publishes in every snapshot file (reads the seat's event-log index read-only at publish, under a deny-by-default authorizer that admits only the columns the stats page reads; names bounded; windows from the build time; named no-index states). Stdlib only, plus the viz package's read-only opener (viz/data/sqlite_ro.py, convenience) imported lazily at build time. Convenience: engram_snapshot_narrow and engram_snapshot_views import it, and a seat whose package lacks it publishes nothing."
+    },
+    {
       "path": "engram_snapshot_views.py",
       "tier": "convenience",
       "note": "engram#5100 slice 5: the own view (<home>/snapshots/own.db, on by default, 0600 in a 0700 directory) and the shared full view (an allow-list of (table, column) pairs), the switch table that decides which of them a seat publishes, and the one-read-snapshot build of both. Stdlib only, apart from engram_snapshot_narrow and engram_snapshot_publish (both convenience) and engram_core / health.engine, which it imports lazily at build time. Convenience: the owner imports it lazily when it configures the publish thread (#5100 slice 3), and a seat whose package lacks it publishes nothing."

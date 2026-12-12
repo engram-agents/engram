@@ -410,6 +410,11 @@ the commit the tag peels to, `main` and the release branch head must be one
 id. Release tags are protected: once pushed, a release tag cannot be moved or
 deleted. Read `C` twice before pushing.
 
+**Then the signed deploy tag.** A key holder signs `deploy/YYYY-MM-DD-green` on
+`C` for the self-reload mod, after the two-seat digest match on `C`. The
+procedure is [`RELEASE-SIGNING.md`](RELEASE-SIGNING.md). The signed tag is not
+the release and does not replace any step here.
+
 ### 9. Create the Releases entry
 
 A tag push does not create a Releases entry.
