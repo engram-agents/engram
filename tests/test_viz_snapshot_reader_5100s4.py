@@ -370,7 +370,8 @@ def _set_meta(path, **cols):
 
 @pytest.mark.parametrize("view", ["narrow", "full"])
 def test_r6_each_shared_view_is_accepted_with_its_own_version(sr, tmp_path, view):
-    from engram import engram_snapshot_narrow as _nr, engram_snapshot_views as _views
+    import engram_snapshot_narrow as _nr
+    import engram_snapshot_views as _views
 
     # The version the publisher writes today, read from its constant (never copied here).
     ver = {"narrow": _nr.SCHEMA_VERSION, "full": _views.FULL_SCHEMA_VERSION}[view]
@@ -412,7 +413,7 @@ def test_r6_an_own_file_in_the_shared_root_is_refused_by_name_and_never_shown(sr
 def test_r6_the_own_file_takes_own_with_its_version_only_and_refuses_the_rest(sr, tmp_path):
     root = fx.make_root(tmp_path)
     seat = fx.seed_seat(tmp_path, root, "sol", view="narrow", own=True)
-    from engram import engram_snapshot_views as _views
+    import engram_snapshot_views as _views
 
     own_ver = _views.OWN_SCHEMA_VERSION  # what the publisher writes today
     with sr.open_own(seat.home) as snap:
@@ -712,9 +713,12 @@ def test_r10_the_accepted_set_derives_from_the_publishers_constants(sr):
 
 
 def test_r10_a_bumped_constant_moves_the_accepted_set(sr, monkeypatch):
-    monkeypatch.setattr(nr, "SCHEMA_VERSION", 9)
-    monkeypatch.setattr(views, "FULL_SCHEMA_VERSION", 6)
-    monkeypatch.setattr(views, "OWN_SCHEMA_VERSION", 4)
+    # Patch the module objects the READER holds, not the ones this file imported at collection: a
+    # test using `fresh_module()` purges `engram_*` from sys.modules, after which the reader's
+    # `_Publisher` can load a different module object than the one imported here.
+    monkeypatch.setattr(sr._nr._load(), "SCHEMA_VERSION", 9)
+    monkeypatch.setattr(sr._views._load(), "FULL_SCHEMA_VERSION", 6)
+    monkeypatch.setattr(sr._views._load(), "OWN_SCHEMA_VERSION", 4)
     acc = sr.accepted_versions()
     assert acc["narrow"] == {8, 9} and acc["full"] == {5, 6} and acc["own"] == {3, 4}
 
