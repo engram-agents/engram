@@ -60,9 +60,11 @@ never printed.
 Prose may follow the key lines, after a blank line. The prose must be true,
 because only people read it: nothing checks it. No prose line may start with
 `tester:`, `commit:`, `tree:`, `digest:` or `tier:`. The helper reads any line
-that starts with one of those words as a key line, so a wrapped line that
-starts that way is refused as a duplicate key, or as a malformed one when that
-key is not otherwise in the message. (Pinned by
+that starts with one of those words as that key line. If the key is already in
+the message, the line is refused as a duplicate key. If its value does not fit
+the key's format, it is refused as malformed. Otherwise it is taken as the
+key's value: a prose line `tier: dev` in a message with no tier line would
+become the tier. (Pinned by
 `test_g5_a_prose_line_that_starts_with_a_key_word_refuses_as_a_duplicate` in
 `tests/test_selfreload_check_4327.py`.)
 
@@ -221,6 +223,9 @@ tagged tag is the tester's, on the tester's seat, before the tester takes it.
 
 ### 5. Push, then the verifier verifies (signer, then verifier)
 
+When the signer is the release seat, the signer pushes (when it is not, see
+"If the signer is not the release seat" below):
+
 ```bash
 git push origin refs/tags/deploy/YYYY-MM-DD-green
 git ls-remote origin 'refs/tags/deploy/YYYY-MM-DD-green^{}'   # must print <commit>
@@ -246,6 +251,11 @@ git rev-parse refs/tags/deploy/YYYY-MM-DD-green                        # the obj
 sha256sum <file>                                                 # the digest to send
 ```
 
+The signer also sends what step 4's checks compare the tag against: `<commit>`,
+the matched digest, the tier, and for a tagged tag the tester's seat name. The
+release seat's keyring must hold both holders' public keys ("Before the first
+signature", above), and its `verify-tag` pin argument is the one step 4 gives.
+
 The release seat, in a clone that already has `<commit>`:
 
 ```bash
@@ -254,8 +264,8 @@ git fetch <file> refs/tags/deploy/YYYY-MM-DD-green:refs/tags/deploy/YYYY-MM-DD-g
 git rev-parse refs/tags/deploy/YYYY-MM-DD-green                           # must equal the object id the signer sent
 ```
 
-Then the release seat checks the tag **before** pushing, because a failed check
-after a push burns the date (below). For a green tag that is step 4's
+Then the release seat checks the tag against what the signer sent **before**
+pushing, because a failed check after a push burns the date (below). For a green tag that is step 4's
 `verify-tag` command, with the release seat's own `--seat-home`. For a tagged
 tag it is the checks step 4 gives in place of the helper, because the helper
 takes a tagged tag only on the tester's seat. Only then:
@@ -267,8 +277,9 @@ git ls-remote origin 'refs/tags/deploy/YYYY-MM-DD-green^{}'   # must print <comm
 
 For a tagged tag, use the name without `-green` in all of these commands.
 
-The object id survives this round trip: fetching the bundle into a scratch
-clone gave the same id, and `VALIDSIG` was unchanged. The verifier's check
+The object id survives this round trip: on the first live signing (issue
+#5181), fetching the bundle into a scratch clone gave the same id, and
+`VALIDSIG` was unchanged. The verifier's check
 (next paragraph) does not change.
 
 The verifier fetches the tag and runs step 4's check for that state on their
