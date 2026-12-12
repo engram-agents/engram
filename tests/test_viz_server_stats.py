@@ -436,6 +436,23 @@ def test_r2_an_absent_panel_table_is_none_never_a_zero(sr, tmp_path, table, key,
 
 
 @pytest.mark.parametrize("view", VIEWS)
+def test_r3_a_panel_table_recreated_with_the_wrong_columns_is_none_for_that_panel_only(
+        sr, tmp_path, view):
+    """R-sugg-4: the table is there and its name is right, but its columns are not the published
+    ones, so the panel's SELECT raises. That panel is None ("not available"); the others render."""
+    with _open(sr, tmp_path, view) as snap:
+        full = viz_stats_data.get_stats_data(snap)
+        part = viz_stats_data.get_stats_data(_modified(
+            snap, tmp_path, "DROP TABLE stats_hooks",
+            "CREATE TABLE stats_hooks (not_a_published_column TEXT)",
+            "INSERT INTO stats_hooks VALUES ('x')"))
+    assert part["hooks"] is None
+    for key in ("total_events", "surface", "tools", "cohort", "as_of", "windows"):
+        assert part[key] == full[key] and part[key] is not None, key
+    assert not part.get("empty")
+
+
+@pytest.mark.parametrize("view", VIEWS)
 def test_r2_empty_panel_tables_with_state_ok_are_empty_lists_not_none(sr, tmp_path, view):
     extra = "stats_errors" if view == "own" else "stats_error_counts"
     key = "errors" if view == "own" else "error_counts"

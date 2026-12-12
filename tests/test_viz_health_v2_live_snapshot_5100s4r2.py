@@ -11,9 +11,15 @@ no health_trend row, 'not available from this snapshot'. History and series as y
                         "live": False, ...}
     no table / no row -> {"available": False, "reason": "not available from this snapshot", ...}
 
-"Latest" is the row `viz.data.health.get_health_data` already treats as latest: the last of
-`ORDER BY timestamp, turn` over `health_trend`. The cells below make that ordering differ from the
-file's row order and from the highest turn, so a second, different selection goes red.
+"Latest" is meant to be the row `viz.data.health.get_health_data` already treats as latest: the
+last of `ORDER BY timestamp, turn` over `health_trend`. What the cells below prove, and no more:
+  * the newest row by timestamp is not the last row of the file and not the oldest (the
+    `TREND` cells), so a selection by row order, or by the first row, goes red;
+  * on a population whose file order, timestamp order and turn order all differ, this endpoint and
+    `get_health_data` name the same row (`test_the_selection_is_the_health_pages_selection`);
+  * two rows with the SAME timestamp: the higher turn wins, whatever their order in the file (the
+    tie cell), so a selection by timestamp alone goes red.
+They do not prove that no other selection agrees on these inputs: only the shapes above are pinned.
 """
 
 from __future__ import annotations
@@ -246,3 +252,27 @@ def test_the_selection_is_the_health_pages_selection(tmp_path, monkeypatch, agen
     live = HV.get_health_v2_live_data(seat)
     assert (live["turn"], live["health_score"]) == (page["current_turn"], page["health_score"])
     assert (live["turn"], live["health_score"]) == (2, 77.0)
+
+
+@pytest.mark.parametrize("seat", ["sol", "zed"])
+def test_two_rows_with_the_same_timestamp_the_higher_turn_wins_whatever_the_file_order(
+        tmp_path, monkeypatch, agents, HV, seat):
+    """The tie-break of `ORDER BY timestamp, turn`: the file lists turn 9 BEFORE turn 1, both at
+    one timestamp, newer than every other row. `ORDER BY timestamp` alone leaves the tie to file
+    order and picks the LAST row (turn 1); the contract's order picks turn 9. The page's own
+    selection agrees."""
+    from viz.data import health as H
+    w = _world(tmp_path, monkeypatch, agents)
+    stamp = fx._z(fx.utcnow() + timedelta(minutes=1))
+    for path in (w["own"], w["zed"]):
+        _edit(path, f"UPDATE health_trend SET timestamp = '{stamp}' WHERE turn IN (9, 1)")
+        c = sqlite3.connect(path)
+        order = [r[0] for r in c.execute("SELECT turn FROM health_trend ORDER BY rowid")]
+        c.close()
+        assert order.index(9) < order.index(1), order  # the file lists the higher turn first
+    d = HV.get_health_v2_live_data(seat)
+    assert (d["turn"], d["health_score"]) == (9, 88.0), d
+    monkeypatch.setattr(H, "get_sql_backup_capability", lambda: {})
+    with agents.resolve_snapshot(seat) as res:
+        page = H.get_health_data(res.snapshot)
+    assert (d["turn"], d["health_score"]) == (page["current_turn"], page["health_score"])

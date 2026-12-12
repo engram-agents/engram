@@ -928,7 +928,7 @@ def _lnk(tmp_path, name="lnk", target="real"):
 def test_r13_a_clean_path_with_no_symlink_passes(sr, tmp_path):
     root = fx.make_root(tmp_path)
     sr.check_root(root)
-    sr.check_root(root + "/../" + os.path.basename(root))  # given path is made absolute, no symlink
+    sr.check_root(root + "/./")  # a `.` component is the same directory by any reading
 
 
 def test_r13_a_symlink_in_the_last_but_one_component_is_refused_and_named(sr, tmp_path):
@@ -1039,3 +1039,112 @@ def test_r14_a_boundary_ancestor_writable_and_sticky_is_accepted(sr, tmp_path, m
 def test_r14_a_boundary_ancestor_that_is_not_writable_is_accepted(sr, tmp_path, monkeypatch, mode):
     root, _ = _foreign_parent(sr, tmp_path, monkeypatch, mode)
     sr.check_root(root)
+
+
+# --- R15: slice 4 round 3 fold -- the first descriptor check, the plan, the `..` component ------
+
+
+@pytest.mark.parametrize("which", ["shared", "own"])
+def test_r15_a_file_swapped_between_the_lstat_and_the_open_is_refused_before_any_sql(
+        sr, world, monkeypatch, which, tmp_path):
+    """A-4: [D]'s order is the point. The file is replaced after the `lstat` checks and before the
+    `open`; the descriptor's first `fstat` compare refuses it as `changed_after_check` BEFORE SQLite
+    reads a byte. Without that first compare the non-database swapped in reaches SQLite and
+    surfaces as `not_a_database` (a FIFO or other file would surface as a classifier or SQLite
+    reason), after statements have run."""
+    _, root, seat = world
+    target = os.path.join(root, "sol", "latest.db") if which == "shared" else str(seat.own)
+    mode = os.stat(target).st_mode & 0o7777
+    connected, statements = [], []
+    real_connect, real_open = sr.connect_ro, os.open
+
+    def spy_connect(path, **kw):
+        connected.append(path)
+        conn = real_connect(path, **kw)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    swapped = []
+
+    def swap_then_open(path, fl, *a, **k):
+        if str(path) == target and not swapped:
+            swapped.append(True)
+            junk = tmp_path / "swapped-in"
+            junk.write_bytes(b"this is not a database " * 40)
+            os.chmod(junk, mode)
+            os.replace(junk, target)
+        return real_open(path, fl, *a, **k)
+
+    monkeypatch.setattr(sr, "connect_ro", spy_connect)
+    monkeypatch.setattr(os, "open", swap_then_open)
+    r = _refusal(sr, sr.open_shared, root, "sol") if which == "shared" else _refusal(
+        sr, sr.open_own, seat.home)
+    assert swapped, "the swap hook never ran"
+    assert r.reason == "changed_after_check", (r.reason, r.detail)
+    assert connected == [] and statements == [], (connected, statements)
+
+
+def test_r15_a_plan_that_cannot_be_read_says_so_not_not_published_yet(sr, world, monkeypatch):
+    """A-5: `resolve_seat` over a seat whose own file is absent and whose publish plan raises: the
+    note says the plan could not be read; "not published yet" is a claim about the seat that this
+    code does not know."""
+    _, root, seat = world
+    os.unlink(seat.own)
+
+    def boom(home):
+        raise RuntimeError("config.json is unreadable")
+
+    monkeypatch.setattr(sr._views, "plan_from_home", boom)
+    res = sr.resolve_seat(root, "sol", is_own=True, home=seat.home)
+    text = " ".join(res.notes)
+    assert "plan could not be read" in text, res.notes
+    assert "not published yet" not in text, res.notes
+    assert "unreadable" not in text  # the exception's own text is not put on the page
+
+
+def test_r15_a_plan_that_reads_and_says_not_off_is_still_not_published_yet(sr, world):
+    """The sentence stays for the case it is true of: the plan read fine and the seat publishes."""
+    _, root, seat = world
+    os.unlink(seat.own)
+    res = sr.resolve_seat(root, "sol", is_own=True, home=seat.home)
+    assert any("not published yet" in n for n in res.notes), res.notes
+
+
+@pytest.fixture
+def dotdot(tmp_path):
+    """<t>/lnk -> <t>/elsewhere/deep, so `<t>/lnk/../snaproot` is `<t>/snaproot` to a lexical
+    normalization and `<t>/elsewhere/snaproot` to the kernel (the planted tree)."""
+    (tmp_path / "elsewhere" / "deep").mkdir(parents=True)
+    os.symlink(str(tmp_path / "elsewhere" / "deep"), str(tmp_path / "lnk"))
+    good = fx.make_root(tmp_path)  # <t>/snaproot: what the check would normalize to
+    planted = fx.make_root(tmp_path / "elsewhere")  # <t>/elsewhere/snaproot: what the kernel opens
+    return good, planted, str(tmp_path / "lnk" / ".." / "snaproot")
+
+
+@pytest.mark.parametrize("fn", ["check_root", "list_seats", "open_shared"])
+def test_r15_a_root_path_with_a_dotdot_component_is_refused_by_name(sr, dotdot, fn):
+    """R-sugg-3: `check_root` made the path absolute (collapsing `..` lexically, so it checked
+    `<t>/snaproot`) while `scandir` and `open` walked the path as given (the kernel resolves `..`
+    after the symlink: `<t>/elsewhere/snaproot`). Two paths, one check. A `..` component is refused,
+    by name, at every entry point."""
+    good, planted, given = dotdot
+    args = (given,) + (("sol",) if fn == "open_shared" else ())
+    r = _refusal(sr, getattr(sr, fn), *args)
+    assert r.reason == "root_path_dotdot", (r.reason, r.detail)
+    assert ".." in r.detail and "resolve the path" in r.detail
+
+
+def test_r15_the_planted_tree_is_never_listed_through_a_dotdot_path(sr, dotdot, monkeypatch):
+    good, planted, given = dotdot
+    scanned = []
+    real = os.scandir
+    with monkeypatch.context() as m:
+        m.setattr(os, "scandir", lambda p=".": scanned.append(str(p)) or real(p))
+        _refusal(sr, sr.list_seats, given)
+    assert scanned == [], scanned
+
+
+def test_r15_a_path_without_dotdot_is_unchanged(sr, dotdot):
+    good, planted, given = dotdot
+    sr.check_root(good)  # the real root still passes
+    assert [e.name for e in sr.list_seats(good)] == []

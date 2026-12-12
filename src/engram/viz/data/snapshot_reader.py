@@ -13,10 +13,13 @@ Shared file `<root>/<name>/latest.db` (the root comes from `--snapshot-root`):
      stays accepted). Otherwise an account that can write a parent could rename the
      root and put a tree of its own in its place. Read at every discovery and every open, so a
      root replaced after startup is refused.
-     Before any of that, the path is walked exactly as GIVEN (made absolute, never resolved),
-     component by component from `/`, with `lstat`, and the first symlink component is refused
-     by name (`root_path_symlink`: resolve the path and pass the real path); a component that
-     does not exist is `root_missing`. Residual, stated: a symlink planted between this check
+     Before any of that, a path with a `..` component is refused by name (`root_path_dotdot`:
+     pass the resolved path), because making a path absolute collapses `..` lexically while the
+     kernel resolves it after any symlink before it, so the check and the `scandir` and `open`
+     that follow would read two different paths. Then the path is walked as GIVEN (made absolute,
+     never resolved), component by component from `/`, with `lstat`, and the first symlink
+     component is refused by name (`root_path_symlink`: resolve the path and pass the real path);
+     a component that does not exist is `root_missing`. Residual, stated: a symlink planted between this check
      and an open is not closed by any path check; the per-entry `O_NOFOLLOW` covers entries.
   2. `<name>` matches `[a-z0-9][a-z0-9_-]{0,63}` (an uppercase letter is "unavailable: name",
      intended); the seat directory is a real directory, not a symlink.
@@ -171,7 +174,11 @@ def _walk_given_path(root) -> None:
 def check_root(root, *, uid=None) -> None:
     """The root checks and the chain above it; raises Refused with the first failure."""
     uid = viz_uid() if uid is None else uid
-    root = os.path.abspath(os.fspath(root))
+    given = os.fspath(root)
+    if ".." in given.split(os.sep):
+        raise Refused("root_path_dotdot", f"{given} has a '..' component; resolve the path and "
+                      "pass the real path")
+    root = os.path.abspath(given)
     _walk_given_path(root)
     st = _lstat(root, "root_missing")
     if stat.S_ISLNK(st.st_mode):
@@ -606,11 +613,16 @@ def resolve_seat(root, name, *, is_own=False, home=None, uid=None, now=None,
             try:
                 plan = plan or _views.plan_from_home(home)
             except Exception:
-                plan = None
-            if plan is not None and plan.own_state.startswith("off_"):
-                notes.append(own_off_message(plan))
+                # Not "not published yet": that is a claim about the seat, and the plan that
+                # would say whether it publishes could not be read. The exception's text stays
+                # off the page (it can carry text out of the seat's config).
+                notes.append("this seat's own view is not shown: its publish plan could not be "
+                             "read, so whether it publishes an own view is not known")
             else:
-                notes.append("this seat's own view is not published yet")
+                if plan is not None and plan.own_state.startswith("off_"):
+                    notes.append(own_off_message(plan))
+                else:
+                    notes.append("this seat's own view is not published yet")
         except Refused as exc:
             own_refusal = exc
     shared_refusal = None

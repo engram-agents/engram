@@ -123,6 +123,41 @@ def test_the_read_is_bounded_even_when_the_file_grows_after_the_lstat(hv2, monke
     _named(hv.get_health_v2_data("test"), "bound")
 
 
+def test_the_read_loop_itself_stops_at_the_bound_when_the_file_grows_after_the_fstat(
+        hv2, monkeypatch):
+    """R-sugg-1: the cell above grows the file BEFORE the open, so the `fstat` size check catches
+    it and the read loop's own bound is never exercised. Here the file grows AFTER the `fstat`
+    (the size check has already passed): the loop must still read no more than the bound + 1
+    bytes in total, however many bytes the file now holds. The spy records what `os.read` returned."""
+    hv, home, sd = hv2
+    p = _good(sd)
+    limit = os.path.getsize(p) + 10
+    monkeypatch.setattr(hv, "MAX_OWN_JSON_BYTES", limit)
+    real_fstat, real_read = os.fstat, os.read
+    grown, got = [], []
+
+    def fstat_then_grow(fd):
+        st = real_fstat(fd)
+        if not grown and st.st_size == os.path.getsize(p):
+            grown.append(True)
+            with open(p, "a") as f:
+                f.write(" " * 5000)  # far over the bound, after the size check has passed
+        return st
+
+    def read(fd, n):
+        data = real_read(fd, n)
+        if grown:
+            got.append(len(data))
+        return data
+
+    monkeypatch.setattr(os, "fstat", fstat_then_grow)
+    monkeypatch.setattr(os, "read", read)
+    d = hv.get_health_v2_data("test")
+    assert grown, "the growth hook never ran"
+    _named(d, "bound")
+    assert sum(got) <= limit + 1, got  # an unbounded read returns every byte the file holds
+
+
 def test_the_file_is_opened_with_nofollow_and_nonblock(hv2, monkeypatch):
     hv, home, sd = hv2
     p = _good(sd)
