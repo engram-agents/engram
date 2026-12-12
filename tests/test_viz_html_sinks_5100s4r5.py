@@ -104,7 +104,7 @@ WALKED["static/graph.js"] = _GRAPH_CFG
 # `escAttr` returns escaped text; `fmtNum` and `checkpointLabelHTML` escape inside themselves, and
 # tests/test_viz_sink_escapes_5178.py runs both under node to hold that promise. `Number(...)` is a
 # safe call the walker knows. What is left in `accepted` is a variable the walker cannot follow.
-_V2_SAFE = C({"esc", "escAttr", "fmtPct", "fmtScore", "fmtNum", "checkpointLabelHTML"})
+_V2_SAFE = C({"esc", "escAttr", "fmtPct", "fmtScore", "fmtNum", "checkpointLabelHTML", "numOrDash"})
 _ATTRS_WHY = ("the `el()` helper assigns innerHTML only for the key `html`, and every call site's "
               "`html:` value is itself walked as a `property html` sink")
 

@@ -177,7 +177,8 @@ def _occurrences(rel: str, operand: str):
     return out
 
 
-# (file, operand, wrapper, how many sinks hold it): group C, D (escAttr) and E (Number)
+# (file, operand, wrapper, how many sinks hold it): group C, D (escAttr) and E (numOrDash, #5195:
+# a finite number or `--`, tests/test_viz_missing_number_dash_5195.py runs it under node)
 _ESCAPED = [
     (DETAIL, "aspect.reference_metric", "escAttr", 1),
     (BENCH, "snap.reason", "escAttr", 1),
@@ -192,11 +193,11 @@ _ESCAPED = [
     (BENCH, "series.version", "escAttr", 1),
     (BENCH, "state.agent", "escAttr", 3),
     (BENCH, "state.editWarnings[signal]", "escAttr", 1),
-    (BENCH, "aspect.points", "Number", 1),
-    (BENCH, "cd.input_domain[0]", "Number", 1),
-    (BENCH, "cd.input_domain[1]", "Number", 1),
-    (BENCH, "cd.output_range[0]", "Number", 1),
-    (BENCH, "cd.output_range[1]", "Number", 1),
+    (BENCH, "aspect.points", "numOrDash", 1),
+    (BENCH, "cd.input_domain[0]", "numOrDash", 1),
+    (BENCH, "cd.input_domain[1]", "numOrDash", 1),
+    (BENCH, "cd.output_range[0]", "numOrDash", 1),
+    (BENCH, "cd.output_range[1]", "numOrDash", 1),
 ]
 _CELLS = [(rel, op, wrap, n, i) for rel, op, wrap, n in _ESCAPED for i in range(n)]
 
