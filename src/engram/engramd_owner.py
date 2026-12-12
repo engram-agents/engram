@@ -984,15 +984,35 @@ def _refuse_non_regular_store(store_path) -> None:
 SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
 
 
+# S-2 (#2652): what makes a database an ENGRAM store for the pre-gate. A bare `nodes` table is not enough (graph
+# and tree apps have one; security read 6309047114): the base columns every ENGRAM `nodes` table has had since the
+# first schema, and the `edges` table that references it, with its base columns.
+_ENGRAM_NODES_COLUMNS = frozenset({"id", "type", "claim", "created_at", "source_url", "source_title"})
+_ENGRAM_EDGES_COLUMNS = frozenset({"source_id", "target_id", "relation", "created_at"})
+
+
+def _has_engram_marker_tables(conn) -> bool:
+    """True iff `conn`'s database has the ENGRAM `nodes` table (all of `_ENGRAM_NODES_COLUMNS`) AND the `edges`
+    table (all of `_ENGRAM_EDGES_COLUMNS`). Reads `PRAGMA table_info`, which writes nothing."""
+    for table, needed in (("nodes", _ENGRAM_NODES_COLUMNS), ("edges", _ENGRAM_EDGES_COLUMNS)):
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if not needed <= columns:
+            return False
+    return True
+
+
 def _require_engram_store_for_setup(store_path) -> None:
     """The PRE-gate of a start with `engramd.setup_via_owner` ON (S-2, #2652): refuse
     (OwnerStoreBehindSchema, exit 5) anything that is not an existing ENGRAM store, and pass a store that is
     merely BEHIND, because the owner is about to migrate it (the version comparison runs after setup).
 
     Keeps what `_require_store_schema_current` refuses, except the comparison: (a) a missing file; (b) a file
-    whose first 16 bytes are not the SQLite header (a plain file read, never sqlite3); (c) a SQLite file with no
-    `nodes` table (an ENGRAM store always has one; `user_version` is NOT used, foreign apps set it too, and a
-    foreign database must never get an ENGRAM schema written into it). A non-regular path is refused first
+    whose first 16 bytes are not the SQLite header (a plain file read, never sqlite3); (c) a SQLite file that is not
+    an ENGRAM store: no `nodes` table with ENGRAM's base columns, or no `edges` table with ENGRAM's base columns
+    (`_has_engram_marker_tables`; a bare `nodes` table is not enough, graph apps have one; `user_version` is NOT
+    used, foreign apps set it too, and a foreign database must never get an ENGRAM schema written into it).
+    A store AHEAD of this code passes, as it does the flag-OFF gate: only a store BEHIND is migrated; the always-run
+    self-heals of the setup run on an ahead store exactly as the server runs them on every start. A non-regular path is refused first
     (OwnerStorePathNotRegular), because reading a FIFO would block. Creates and writes nothing.
 
     The marker probe opens the file `mode=ro&immutable=1`: a plain `mode=ro` open of a database with a WAL may
@@ -1026,9 +1046,7 @@ def _require_engram_store_for_setup(store_path) -> None:
     conn = None
     try:
         conn = _connect_store_ro(store_path, immutable=True)
-        has_nodes = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nodes'"
-        ).fetchone() is not None
+        has_nodes = _has_engram_marker_tables(conn)
     except sqlite3.Error as exc:
         raise OwnerStoreBehindSchema(
             f"the store at {store_path} is not a valid, intact SQLite database ({type(exc).__name__}: {exc})"
@@ -1038,7 +1056,7 @@ def _require_engram_store_for_setup(store_path) -> None:
             conn.close()
     if not has_nodes:
         raise OwnerStoreBehindSchema(
-            f"the database at {store_path} is not an ENGRAM store (it has no `nodes` table); the owner "
+            f"the database at {store_path} is not an ENGRAM store (no `nodes` and `edges` tables with ENGRAM's columns); the owner "
             f"leaves it untouched and writes no schema into it"
         )
 

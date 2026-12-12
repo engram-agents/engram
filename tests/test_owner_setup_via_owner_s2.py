@@ -162,6 +162,40 @@ def test_15_a_path_that_is_not_a_sqlite_file_is_exit_5_and_creates_nothing(home,
     assert _listing(home) == before
 
 
+# --- cell 15c: a FOREIGN database with a table named `nodes` is refused too, and byte-identical afterwards ----
+# (security read, Zephyr 6309047114: graph and tree apps have a `nodes` table; the marker must be ENGRAM-specific)
+
+def _foreign_db(db: Path, ddl: list) -> bytes:
+    conn = sqlite3.connect(str(db))
+    try:
+        for stmt in ddl:
+            conn.execute(stmt)
+        conn.commit()
+    finally:
+        conn.close()
+    return db.read_bytes()
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("name,ddl", [
+    ("nodes_without_engram_columns", ["CREATE TABLE nodes (a INTEGER, b TEXT)", "CREATE TABLE other (x INTEGER)"]),
+    ("nodes_and_edges_with_foreign_columns", ["CREATE TABLE nodes (a INTEGER, b TEXT)",
+                                              "CREATE TABLE edges (a INTEGER, b INTEGER)"]),
+    ("engram_nodes_but_no_edges_table", ["CREATE TABLE nodes (id TEXT PRIMARY KEY, type TEXT NOT NULL, claim TEXT, "
+                                         "created_at TEXT NOT NULL, source_url TEXT, source_title TEXT)"]),
+])
+def test_15c_a_foreign_database_is_refused_and_not_touched(home, name, ddl):
+    _write_config(home, flag=True)
+    db = home / "knowledge.db"
+    before_bytes = _foreign_db(db, ddl)
+    before = _listing(home)
+    with pytest.raises(eo.OwnerStoreBehindSchema) as ei:
+        _start_and_stop(home)
+    assert "not an ENGRAM store" in str(ei.value), str(ei.value)
+    assert db.read_bytes() == before_bytes            # the file is byte-identical: no schema was written into it
+    assert _listing(home) == before
+
+
 # --- helpers for the failure cells ---------------------------------------------------------------------
 
 def _core():
