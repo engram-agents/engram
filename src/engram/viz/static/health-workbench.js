@@ -80,7 +80,8 @@
   }
   function fmtNum(v) {
     if (v === null || v === undefined) return "--";
-    return typeof v === "number" ? v.toLocaleString("en-US") : String(v);
+    // a non-number is escaped: this text lands in markup through el({html: ...})
+    return typeof v === "number" ? v.toLocaleString("en-US") : escAttr(v);
   }
   // engram-alpha#2748 item 4: this file builds most markup via raw string
   // concatenation (not the el() helper above), so an HTML-attribute value
@@ -114,9 +115,9 @@
     var label = formatCheckpointLabel(provenance, Date.now());
     var m = /^(.*?)( \(\d+ [hd] ago\))$/.exec(label);
     if (m) {
-      return m[1] + '<span class="chkpt-age">' + m[2] + "</span>";
+      return escAttr(m[1]) + '<span class="chkpt-age">' + m[2] + "</span>";
     }
-    return label;
+    return escAttr(label);
   }
 
   function urlAgent(name) {
@@ -959,7 +960,7 @@
 
     qs("#wb-status").innerHTML = snap.has_snapshot
       ? checkpointLabelHTML(snap.provenance)
-      : "no snapshot for this seat yet: " + (snap.reason || "");
+      : "no snapshot for this seat yet: " + escAttr(snap.reason || "");
 
     if (!snap.has_snapshot) {
       qs("#wb-empty").style.display = "";
@@ -991,7 +992,7 @@
       var members = metricsForAspect(aspect.name);
       var aScore = composed.aspects[ai].score;
       var head = el("div", { class: "aspect-head" });
-      head.appendChild(el("h2", { html: aspect.name }));
+      head.appendChild(el("h2", { html: escAttr(aspect.name) }));
       // R5.3: the reference line reads the STAGED value (state.references),
       // not the model's own aspect.reference_metric -- and gets `.changed`
       // when it differs from the stored value, same convention as the
@@ -1002,7 +1003,7 @@
       subWrap.appendChild(el("span", {
         class: "sub" + (refChanged ? " changed" : ""),
         html: members.length + " metric(s) declared &middot; reference: " +
-          (stagedRef || "none"),
+          escAttr(stagedRef || "none"),
       }));
       var resetAspectBtn = el("button", { type: "button", class: "kbtn" });
       resetAspectBtn.textContent = "reset aspect";
@@ -1014,9 +1015,9 @@
       tile.appendChild(el("span", { class: "big", html: aScore === null ? "--" : aScore.toFixed(3) }));
       tile.appendChild(el("span", {
         class: "pts",
-        html: "&rarr; " + (aScore === null ? "--" : (aScore * aspect.points).toFixed(1)) + " / " + aspect.points + " pts",
+        html: "&rarr; " + (aScore === null ? "--" : (aScore * aspect.points).toFixed(1)) + " / " + Number(aspect.points) + " pts",
       }));
-      tile.appendChild(el("span", { class: "how", html: state.agent }));
+      tile.appendChild(el("span", { class: "how", html: escAttr(state.agent) }));
       head.appendChild(tile);
       sec.appendChild(head);
 
@@ -1042,11 +1043,11 @@
     var left = el("div", {});
     left.appendChild(el("div", {
       class: "sig-name",
-      html: signal + ' <span class="pill' + (held ? " held" : "") + '">' +
-        (held ? "measured &middot; not scored" : "aspect: " + metric.aspect) + "</span>",
+      html: escAttr(signal) + ' <span class="pill' + (held ? " held" : "") + '">' +
+        (held ? "measured &middot; not scored" : "aspect: " + escAttr(metric.aspect)) + "</span>",
     }));
     if (row && row.definition) {
-      left.appendChild(el("div", { class: "def", html: row.definition.formula || "" }));
+      left.appendChild(el("div", { class: "def", html: escAttr(row.definition.formula || "") }));
       var num = row.definition.numerator, den = row.definition.denominator;
       var haveCounts = num && den && num.value !== null && num.value !== undefined
         && den.value !== null && den.value !== undefined;
@@ -1106,12 +1107,12 @@
     var focusSnap = state.snapshotByAgent[state.agent];
     focus.appendChild(el("div", {
       class: "who",
-      html: state.agent + " &middot; " + checkpointLabelHTML(focusSnap && focusSnap.provenance),
+      html: escAttr(state.agent) + " &middot; " + checkpointLabelHTML(focusSnap && focusSnap.provenance),
     }));
     focus.appendChild(el("div", {
       class: "raw",
       html: haveFocusCounts
-        ? fmtNum(num.value) + " / " + fmtNum(den.value) + "<small>" + (num.label || "") + " / " + (den.label || "") + "</small>"
+        ? fmtNum(num.value) + " / " + fmtNum(den.value) + "<small>" + escAttr(num.label || "") + " / " + escAttr(den.label || "") + "</small>"
         : "unavailable<small>numerator/denominator not carried by this snapshot</small>",
     }));
     focus.appendChild(el("div", { class: "sc", html: "<small>score</small>" + fmtScore(focusScore) }));
@@ -1119,7 +1120,7 @@
 
     // ---- MIDDLE: history + distribution ----
     var mid = el("div", {});
-    mid.appendChild(el("div", { class: "lbl", html: "History &amp; distribution &middot; " + state.agent }));
+    mid.appendChild(el("div", { class: "lbl", html: "History &amp; distribution &middot; " + escAttr(state.agent) }));
     var seg = el("span", { class: "seg" });
     [["raw", "raw over time"], ["rawhist", "raw histogram"], ["score", "score over time"], ["hist", "score histogram"]].forEach(function (pair) {
       var b = el("button", { type: "button", class: state.histView[signal] === pair[0] ? "on" : "" });
@@ -1135,7 +1136,7 @@
     var series = state.seriesByAgentSignal[seriesKey];
     var points = series && series.signals && series.signals[signal] ? series.signals[signal] : [];
     if (series && series.error) {
-      mid.appendChild(el("div", { class: "sub", html: "History unavailable: " + series.error }));
+      mid.appendChild(el("div", { class: "sub", html: "History unavailable: " + escAttr(series.error) }));
     } else if (!points.length) {
       mid.appendChild(el("div", { class: "sub", html: "No recorded history points for this signal yet." }));
     } else {
@@ -1150,7 +1151,7 @@
       if (series.scores_available === false) {
         mid.appendChild(el("div", {
           class: "sub",
-          html: "no derived rows for " + series.version + " -- run derive -- showing raw values.",
+          html: "no derived rows for " + escAttr(series.version) + " -- run derive -- showing raw values.",
         }));
       }
       var histEl = historySVG(histHost, signal, state.agent, points, state.histView[signal],
@@ -1279,9 +1280,9 @@
     right.appendChild(el("div", {
       class: "sub", style: "font-size:11px;margin-top:4px",
       html: "Between knots: linear. Outside the first/last knot: held constant (clamp-to-endpoint, ported line-for-line from health.curves.piecewise_linear -- see health-workbench-curve.js). x must stay inside "
-        + (cd ? "[" + cd.input_domain[0] + ", " + cd.input_domain[1] + "]" : "the declared input domain")
+        + (cd ? "[" + Number(cd.input_domain[0]) + ", " + Number(cd.input_domain[1]) + "]" : "the declared input domain")
         + ", y inside "
-        + (cd ? "[" + cd.output_range[0] + ", " + cd.output_range[1] + "]" : "the declared output range")
+        + (cd ? "[" + Number(cd.output_range[0]) + ", " + Number(cd.output_range[1]) + "]" : "the declared output range")
         + " -- refused and reverted at entry otherwise.",
     }));
 
@@ -1364,7 +1365,7 @@
     right.appendChild(resetRow);
 
     if (state.editWarnings[signal]) {
-      right.appendChild(el("div", { class: "warn-msg", html: state.editWarnings[signal] }));
+      right.appendChild(el("div", { class: "warn-msg", html: escAttr(state.editWarnings[signal]) }));
     }
 
     right.appendChild(el("div", {
