@@ -1640,7 +1640,7 @@ async function fetchGraph() {
     );
 
     // Edge relation counts
-    const byRelation = {};
+    const byRelation = Object.create(null);
     data.edges.forEach(e => { byRelation[e.relation] = (byRelation[e.relation] || 0) + 1; });
     if (Object.keys(byRelation).length > 0) {
       sd.insertAdjacentHTML('beforeend',

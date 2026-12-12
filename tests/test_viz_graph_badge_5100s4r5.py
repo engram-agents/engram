@@ -172,3 +172,53 @@ def test_r4_gb_the_own_views_cascade_marker_source_is_the_full_views(tmp_path):
     assert cols["own"] == cols["full"] == ["node_id", "root_node", "root_op", "status", "created_at"]
     src = Path(viz_graph.__file__).read_text(encoding="utf-8")
     assert src.count("FROM cascade_markers") == 1
+
+
+# ---- round 5, group C: the relation-count row counts a relation named like an Object member ------
+
+_RELATIONS = ["constructor", "toString", "__proto__", "contains"]
+
+
+def _relation_block(js):
+    """The real `// Edge relation counts` block of the stats panel, cut out of the served graph.js."""
+    start = js.index("// Edge relation counts")
+    return js[start:js.index("const ts = new Date()", start)]
+
+
+def _run_relations(relations, js=None):
+    """The fragments the relation-count block hands to `insertAdjacentHTML` for these edges."""
+    js = GRAPH_JS.read_text(encoding="utf-8") if js is None else js
+    code = "\n".join([
+        "const calls = [];",
+        "const sd = {insertAdjacentHTML(where, html) { calls.push(html); }};",
+        "const data = {edges: JSON.parse(process.env.REL_EDGES).map(r => ({relation: r}))};",
+        _function(js, "escHtml"),
+        _relation_block(js),
+        "console.log(JSON.stringify(calls));",
+    ])
+    out = subprocess.run([NODE, "-e", code], capture_output=True, text=True,
+                         env={**os.environ, "REL_EDGES": json.dumps(relations)})
+    assert out.returncode == 0, out.stderr[-1500:]
+    return json.loads(out.stdout)
+
+
+@needs_node
+def test_r5_gc_a_relation_named_like_an_object_member_counts_as_a_number():
+    import re
+    for rel in _RELATIONS:
+        (html,) = _run_relations([rel, rel])
+        assert re.findall(r'<span class="v">([^<]*)</span>', html) == ["2"], (rel, html)
+        assert f'<span class="k">{rel}</span>' in html
+
+
+@needs_node
+def test_r5_gc_counts_of_several_relations_stay_separate():
+    import re
+    (html,) = _run_relations(["constructor", "contains", "constructor", "toString"])
+    assert re.findall(r'<span class="k">([^<]*)</span><span class="v">([^<]*)</span>', html) == [
+        ("constructor", "2"), ("contains", "1"), ("toString", "1")]
+
+
+def test_r5_gc_the_relation_counts_start_from_an_object_with_no_prototype():
+    js = GRAPH_JS.read_text(encoding="utf-8")
+    assert "const byRelation = Object.create(null);" in _relation_block(js)
