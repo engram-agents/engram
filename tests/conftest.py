@@ -504,6 +504,79 @@ def _stop_snapshot_worker(request):
     _stop_and_reset_snapshot_worker(request.node.nodeid)
 
 
+def _close_server_timing_conn(nodeid, *, lock_wait_s=2.0):
+    """Close the server's cached tool-timing connection; return what happened (#5183).
+
+    Returns "absent" (the ``server`` module is not imported: nothing is imported here,
+    ever), "none" (imported, ``_timing_conn`` is None: nothing touched), "closed" (a
+    cached connection existed: it was closed and BOTH ``_timing_conn`` and
+    ``_timing_conn_path`` are now None) or "lock_busy" (``_timing_conn_lock`` was not
+    acquired within ``lock_wait_s``: another thread is mid-write, the connection is NOT
+    closed, loudly).
+
+    ``server._get_timing_conn()`` caches ONE module-global connection keyed by the
+    resolved ``core.DATA_DIR / "tool_timing.db"`` and closes it only when a later call
+    resolves a different path. Right in production (one home per process); under pytest
+    the connection a test opened on its own tmp_path (and its -wal/-shm descriptors)
+    outlived that test. Same shape as ``_stop_and_reset_snapshot_worker``.
+
+    Tests import the server under the one name ``server`` (src/engram on sys.path), so
+    one ``sys.modules`` lookup covers the module a test can reach; a copy a test purged
+    from sys.modules is unreachable here by design.
+
+    Never hangs (the lock is taken with a timeout). Never raises: a ``close()`` that
+    raises still clears the globals, in their own try. Loud, not fatal, on a busy lock:
+    one stderr line naming the test plus a UserWarning, emitted AFTER all state handling
+    and outside any try (under ``-W error`` it raises, and inside a try it would be
+    swallowed)."""
+    mod = sys.modules.get("server")
+    if mod is None:
+        return "absent"
+    if getattr(mod, "_timing_conn", None) is None:
+        return "none"
+    lock = getattr(mod, "_timing_conn_lock", None)
+    got = lock.acquire(timeout=lock_wait_s) if lock is not None else True
+    if not got:
+        print(
+            f"[conftest] server tool-timing lock still held {lock_wait_s}s after "
+            f"teardown of {nodeid}; the cached connection was left open (#5183)",
+            file=sys.stderr,
+            flush=True,
+        )
+        warnings.warn(
+            f"server tool-timing lock still held {lock_wait_s}s after teardown of "
+            f"{nodeid}; connection left open (#5183)",
+            UserWarning,
+            stacklevel=2,
+        )
+        return "lock_busy"
+    try:
+        conn = getattr(mod, "_timing_conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        # Its own try, so the cache is cleared even when close() raised.
+        try:
+            mod._timing_conn = None
+            mod._timing_conn_path = None
+        except Exception:
+            pass
+    finally:
+        if lock is not None:
+            lock.release()
+    return "closed"
+
+
+@pytest.fixture(autouse=True)
+def _close_server_timing_conn_after_test(request):
+    """Close the server's cached tool-timing connection after each test (#5183). See
+    _close_server_timing_conn. Safe no-op when ``server`` was never imported."""
+    yield
+    _close_server_timing_conn(request.node.nodeid)
+
+
 @pytest.fixture(autouse=True)
 def _restore_context_tracker_in_sys_modules():
     """Restore sys.modules['context_tracker'] to its pre-test state after each test.
