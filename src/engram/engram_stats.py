@@ -1655,7 +1655,7 @@ def _diagnose_impl() -> str:
         ).fetchone()
 
         metrics["config_summary"] = {
-            "tier2_max_nodes": mem.get("tier2_max_nodes", 1000),
+            "tier2_max_nodes": mem.get("tier2_max_nodes", core.DEFAULT_TIER2_MAX_NODES),
             "decay_base": mem.get("decay_base", 1.014),
             "current_turn": mem.get("current_turn", 0),
             "ab_test_enabled": test_config.get("enabled", False),

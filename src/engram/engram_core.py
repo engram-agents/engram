@@ -738,6 +738,11 @@ _embedder = EmbeddingManager()
 
 DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
+# The one shipped default of memory.tier2_max_nodes (#3058): the auto-surface importance
+# floor. Defined in engram_restamp (imported above; it cannot import
+# this module), re-exported here; every reader of the default uses this name.
+DEFAULT_TIER2_MAX_NODES = _restamp.DEFAULT_TIER2_MAX_NODES
+
 
 # #3863 step 2 (the rulings: engram_home_resolver's docstring): engram_core is a process entry point, so a
 # RELATIVE ENGRAM_HOME fails this import with a ValueError naming the value (the MCP server and every CLI that
@@ -3798,7 +3803,7 @@ def default_config_dict() -> dict:
         "memory": {
             "decay_base": 1.014,
             "current_turn": 0,
-            "tier2_max_nodes": 1000,
+            "tier2_max_nodes": DEFAULT_TIER2_MAX_NODES,
         },
         "embedding": {
             "model": DEFAULT_EMBEDDING_MODEL,
@@ -8083,7 +8088,17 @@ def _get_tier_threshold(
 
     Tier 1 (working memory): RETIRED — tier1_max_nodes config key removed.
                              Callers use tier=2 instead.
-    Tier 2 (queryable): used by reflect, checkpoint, stats, query, add_* similarity-hints
+    Tier 2 (queryable): the importance floor such that about tier2_max_nodes
+                        searchable nodes sit at or above it; nodes below it
+                        count as "faded" (nothing marks, moves or decays them
+                        because of the cap). Callers: _search_nodes (the
+                        auto-surface FILTERS by it), _get_min_queryable_importance,
+                        checkpoint's tier counts, _reflect_impl's scan gate,
+                        _compute_recall_set_continuity, engram_stats (stats and
+                        diagnose) and the server.py shim. engram_query reads the
+                        floor (normalisation anchor and the below_tier_floor
+                        marker) but does NOT filter by it: since #3058 it
+                        searches every current node.
     Tier 3 (total): no threshold, everything visible
 
     Only the SEARCHABLE population (_searchable_where_sql: current and not a
@@ -8100,7 +8115,7 @@ def _get_tier_threshold(
     if max_nodes is None:
         mem = _get_memory_config()
         # Tier 1 is retired; fall through to tier-2 handling for any legacy callers.
-        max_nodes = mem.get("tier2_max_nodes", 1000)
+        max_nodes = mem.get("tier2_max_nodes", DEFAULT_TIER2_MAX_NODES)
 
     # Count active current searchable nodes
     total = conn.execute(
@@ -8141,7 +8156,7 @@ def _compute_recall_set_continuity(conn: sqlite3.Connection, checkpoint_mode: st
     directly-callable MCP tool ("Use any time" per its docstring), not
     checkpoint-only, so computing and injecting this here (rather than
     inside _diagnose_impl) keeps ad-hoc engram_diagnose() calls from
-    carrying a tier2_max_nodes-sized (default 1000) node-ID list on every
+    carrying a tier2_max_nodes-sized (default DEFAULT_TIER2_MAX_NODES, 10000) node-ID list on every
     invocation.
 
     Cadence decision (Borges, the metric's designer, 2026-07-02): the
@@ -8211,7 +8226,8 @@ def _compute_recall_set_continuity(conn: sqlite3.Connection, checkpoint_mode: st
     1`) — historical rows' tier2_ids are never re-read, only their
     already-computed `jaccard` is (for the timeseries). Left unpruned,
     diagnostic_history would carry a full up-to-tier2_max_nodes ID list in
-    EVERY row forever (~15-20KB/row at default tier2_max_nodes=1000, and
+    EVERY row forever (~15-20KB/row at 1000 IDs, ~150-200KB/row at the
+    DEFAULT_TIER2_MAX_NODES default of 10000, and
     the table has no pruning). So once THIS checkpoint has diffed against
     the prior row, we strip `tier2_ids` from that prior row's stored
     metrics blob (in place, via a targeted UPDATE) — only the newest row
@@ -12104,12 +12120,10 @@ def _similar_existing_matches(
     insert proceeds regardless. Best-effort: any exception returns an
     empty list rather than blocking creation.
 
-    Both paths share the type_filter and the tier-2 importance floor —
-    the FTS path filters by importance_score in the WHERE clause; the
-    semantic path passes the same threshold to _semantic_search. Uniform
-    behavior across observation and lesson callers (#143 §3.1 drift
-    cleanup; the prior divergence where lesson FTS skipped the importance
-    filter was accidental, not designed).
+    Both paths share the type_filter and apply NO importance floor (#3058):
+    an old near-duplicate below the tier-2 floor must still be found, so the
+    FTS path has no importance clause and the semantic path passes
+    importance_threshold=0.0. Uniform across observation and lesson callers.
 
     Args:
         conn: sqlite connection.
@@ -12132,11 +12146,7 @@ def _similar_existing_matches(
         return []
     matches: list[dict] = []
     try:
-        tier2_threshold = _get_tier_threshold(conn, 2)
-
-        # FTS keyword search. Importance floor in the WHERE clause for
-        # both callers — uniform with the semantic path's
-        # importance_threshold arg (drift cleanup; see docstring).
+        # FTS keyword search. No importance floor (#3058; see docstring).
         fts_ids: set[str] = set()
         fts_query = _sanitize_fts_query(claim, conn)
         try:
@@ -12157,11 +12167,10 @@ def _similar_existing_matches(
                 f"WHERE nodes_fts MATCH ? AND n.is_current = 1 "
                 f"AND {_not_search_excluded_sql('n')} "
                 f"AND n.type IN ({type_placeholders}) "
-                "AND COALESCE(n.importance_score, 0) >= ? "
                 "ORDER BY rank "
                 "LIMIT 5"
             )
-            params = (fts_query, *tuple(type_filter), tier2_threshold)
+            params = (fts_query, *tuple(type_filter))
             for r in conn.execute(fts_sql, params).fetchall():
                 rec = {
                     "id": r["id"],
@@ -12190,7 +12199,7 @@ def _similar_existing_matches(
                 top_k=int(_th["dedup_top_k"]),
                 min_similarity=float(_th["dedup_min_similarity"]),
                 type_filter=type_filter,
-                importance_threshold=tier2_threshold,
+                importance_threshold=0.0,
             )
             extras_cols: list[str] = list(extra_columns)
             if extra_metadata_keys:

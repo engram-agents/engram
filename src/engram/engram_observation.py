@@ -2103,10 +2103,12 @@ def _add_observation_impl(
         )
 
         # Similarity check — run BEFORE insert so the new node doesn't
-        # match itself. Results are advisory (non-blocking). Helper
-        # extracted 2026-05-14 (#143 §3.1) — same shape used by
-        # engram_add_lesson; the importance-floor-in-FTS divergence
-        # between callers was accidental drift and is now uniform.
+        # match itself. Results are advisory (non-blocking). The helper is
+        # shared with engram_add_lesson (extracted 2026-05-14, #143 §3.1,
+        # which then added a tier-2 importance floor; that floor has since
+        # been removed). Since #3058 it applies no importance floor and
+        # reaches every current observation, so an old near-duplicate is
+        # found.
         similar_matches = core._similar_existing_matches(
             conn, claim,
             type_filter={"observation_factual", "observation_predictive"},

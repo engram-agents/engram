@@ -2448,6 +2448,10 @@ def engram_query(payload_json: str) -> str:
     Use this when you want to recall something specifically; use engram_surface
     when you just want ambient relevance hints without refreshing recall.
 
+    Searches every current node (superseded, retracted and evidence nodes stay
+    excluded); a result below the auto-surface importance floor carries
+    below_tier_floor: true.
+
     Args:
         payload_json: JSON object (as a string) with these fields:
             query (str, required): Natural language search query.
