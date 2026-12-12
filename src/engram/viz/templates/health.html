@@ -245,7 +245,7 @@
         document.getElementById('dashboard').style.display = 'block';
         if (data.error) {
           renderBackupCapability(data.backup_capability);
-          document.getElementById('cards').innerHTML = '<div class="card"><p>' + data.error + '</p></div>';
+          document.getElementById('cards').innerHTML = '<div class="card"><p>' + esc(data.error) + '</p></div>';
           return;
         }
         render(data, v2);
@@ -391,7 +391,7 @@
         ${scoreValueHtml}
       </div>
       ${scoreFootHtml}
-      <div style="font-size:0.8em; color:#888">Turn ${d.current_turn}</div>
+      <div style="font-size:0.8em; color:#888">Turn ${fmtNum(d.current_turn)}</div>
       <div style="margin-top:6px;">
         <a href="/health?view=detail" id="score-panel-details-link" onclick="applyView('detail', true); return false;">View details &rarr;</a>
       </div>
@@ -429,7 +429,7 @@
       <div class="bar-chart">
         ${Object.entries(confDist).map(([k,v]) =>
           `<div class="bar" style="height:${Math.max(v/confMax*80,2)}px; background:${confBarColor(k)}">
-            <span class="bar-value">${v}</span><span class="bar-label">${k}</span></div>`
+            <span class="bar-value">${fmtNum(v)}</span><span class="bar-label">${esc(k)}</span></div>`
         ).join('')}
       </div>
     </div>`;
@@ -456,9 +456,9 @@
         <div class="timeline">
           ${days.map(day => {
             const acts = ebd[day];
-            return `<div class="day"><span class="date">${day}</span><div class="counts">
+            return `<div class="day"><span class="date">${esc(day)}</span><div class="counts">
               ${Object.entries(acts).map(([a,c]) =>
-                `<span class="tag-${tagClass(a)}">${a}: ${c}</span>`).join('')}
+                `<span class="tag-${tagClass(a)}">${esc(a)}: ${fmtNum(c)}</span>`).join('')}
             </div></div>`;
           }).join('')}
         </div>
@@ -501,8 +501,10 @@
       (runtime ? ' (' + runtime + ')' : '') + '.';
   }
 
+  // `label` and `value` can carry a published file's text (a node type, a relation, a count): both
+  // are escaped here, so every caller is safe whatever it passes. `cls` is only ever a literal.
   function metric(label, value, cls) {
-    return `<div class="metric"><span class="label">${label}</span><span class="value ${cls||''}">${value}</span></div>`;
+    return `<div class="metric"><span class="label">${esc(label)}</span><span class="value ${esc(cls||'')}">${esc(value)}</span></div>`;
   }
   function pct(a, b) { return b > 0 ? Math.round(a/b*100) + '%' : '0%'; }
   function scoreColor(s) { return s >= 80 ? '#4caf50' : s >= 60 ? '#ff9800' : '#f44336'; }
@@ -556,9 +558,13 @@
     const pts = trend.map((t, i) => `${xScale(i)},${yScale(t.health_score)}`);
     svg.innerHTML = `<path d="M${pts.join(' L')}"/>` +
       trend.map((t, i) =>
-        `<circle cx="${xScale(i)}" cy="${yScale(t.health_score)}" r="3"><title>Turn ${t.turn}: ${t.health_score}</title></circle>`
+        `<circle cx="${xScale(i)}" cy="${yScale(t.health_score)}" r="3"><title>Turn ${fmtNum(t.turn)}: ${fmtNum(t.health_score)}</title></circle>`
       ).join('');
   }
+
+  // A number in, its text out; anything else (a published file's text in a numeric column, NaN, an
+  // infinity) is a dash. A string is never passed through.
+  function fmtNum(v) { return (typeof v === 'number' && isFinite(v)) ? String(v) : '—'; }
 
   // HTML-escape for DB-sourced strings used in innerHTML.
   function esc(s) {
@@ -616,7 +622,7 @@
         const p25 = stats.p25 !== null ? stats.p25.toFixed(2) : '—';
         const p75 = stats.p75 !== null ? stats.p75.toFixed(2) : '—';
         const mean = stats.mean !== null ? stats.mean.toFixed(3) : '—';
-        histHtml += `<div class="cal-type-label">${esc(ntype)} <span style="color:#888;font-weight:normal;">(n=${n})</span></div>
+        histHtml += `<div class="cal-type-label">${esc(ntype)} <span style="color:#888;font-weight:normal;">(n=${fmtNum(n)})</span></div>
           ${metric('p25 / p50 / p75', p25 + ' / ' + p50 + ' / ' + p75)}
           ${metric('mean', mean)}`;
       }
@@ -630,7 +636,7 @@
     } else {
       qtHtml = '<table><thead><tr><th>quote_type</th><th style="text-align:right">n</th><th style="text-align:right">mean</th></tr></thead><tbody>';
       for (const [qt, s] of qtEntries) {
-        qtHtml += `<tr><td>${esc(qt)}</td><td style="text-align:right">${s.n}</td><td style="text-align:right">${s.mean.toFixed(3)}</td></tr>`;
+        qtHtml += `<tr><td>${esc(qt)}</td><td style="text-align:right">${fmtNum(s.n)}</td><td style="text-align:right">${s.mean.toFixed(3)}</td></tr>`;
       }
       qtHtml += '</tbody></table>';
       qtHtml += '<p class="cal-caption">the structural-confidence-determination axiom — structural anchoring — see ob_NNNN for the 2D matrix design.</p>';
@@ -644,7 +650,7 @@
     } else {
       rtHtml = '<table><thead><tr><th>reasoning_type</th><th style="text-align:right">n</th><th style="text-align:right">mean</th></tr></thead><tbody>';
       for (const [rt, s] of rtEntries) {
-        rtHtml += `<tr><td>${esc(rt)}</td><td style="text-align:right">${s.n}</td><td style="text-align:right">${s.mean.toFixed(3)}</td></tr>`;
+        rtHtml += `<tr><td>${esc(rt)}</td><td style="text-align:right">${fmtNum(s.n)}</td><td style="text-align:right">${s.mean.toFixed(3)}</td></tr>`;
       }
       rtHtml += '</tbody></table>';
     }
@@ -660,7 +666,7 @@
         const sign = d.delta >= 0 ? '+' : '';
         driftHtml += `<div class="metric">
           <span class="label">${esc(ntype)}</span>
-          <span class="value ${cls}" title="this_turn p50=${d.this_turn_p50} corpus p50=${d.corpus_p50} n_this_turn=${d.n_this_turn}">
+          <span class="value ${cls}" title="this_turn p50=${fmtNum(d.this_turn_p50)} corpus p50=${fmtNum(d.corpus_p50)} n_this_turn=${fmtNum(d.n_this_turn)}">
             ${d.this_turn_p50.toFixed(2)} vs ${d.corpus_p50.toFixed(2)} · delta ${sign}${d.delta.toFixed(3)}
           </span>
         </div>`;

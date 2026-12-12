@@ -12,9 +12,38 @@ No HTTP, no HTML -- unit-testable in isolation.
 
 from __future__ import annotations
 
+import math
+import re
 import sqlite3
 
 from . import snapshot_reader as _sr
+
+# A label of the file (a node type, a relation, a day, an action) is printable ASCII with none of
+# `<`, `>`, `&`, a quote or `=`: the page escapes it again, but a file's text never reaches the
+# payload as markup (engram#5100 slice 4). Same set as `stats._UNSAFE_REASON_CHARS`.
+_LABEL_MAX = 80
+_UNSAFE_LABEL_CHARS = re.compile(r"[^A-Za-z0-9_ .,:()/-]")
+
+
+def _num(v):
+    """A number the page may show: an int or a finite float, else None. A bool, text, bytes, NaN
+    and an infinity are None, so a published file's text in a numeric column never reaches the
+    payload as text (the page puts numbers into HTML). Same rule as `stats._num`."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    return v
+
+
+def _label(v):
+    """A label out of the file as text safe to carry: printable ASCII, no HTML metacharacter, at
+    most `_LABEL_MAX` characters. A NULL stays the key `null` it was always sent as."""
+    if v is None:
+        return "null"
+    if isinstance(v, bytes):
+        v = v.decode("ascii", "replace")
+    return _UNSAFE_LABEL_CHARS.sub("?", str(v))[:_LABEL_MAX]
 
 
 def get_sql_backup_capability() -> dict:
@@ -64,7 +93,10 @@ def get_health_data(snapshot) -> dict:
         total_nodes = 0
         total_current = 0
         for r in type_rows:
-            type_counts[r["type"]] = {"total": r["total"], "current": r["current_count"]}
+            # two types that read the same once cleaned are one key holding both counts
+            kept = type_counts.setdefault(_label(r["type"]), {"total": 0, "current": 0})
+            kept["total"] += r["total"]
+            kept["current"] += r["current_count"]
             total_nodes += r["total"]
             total_current += r["current_count"]
         data["node_counts"] = type_counts
@@ -74,7 +106,11 @@ def get_health_data(snapshot) -> dict:
         edge_rows = conn.execute(
             "SELECT relation, COUNT(*) as c FROM edges GROUP BY relation"
         ).fetchall()
-        data["edge_counts"] = {r["relation"]: r["c"] for r in edge_rows}
+        edge_counts: dict = {}
+        for r in edge_rows:
+            key = _label(r["relation"])
+            edge_counts[key] = edge_counts.get(key, 0) + r["c"]
+        data["edge_counts"] = edge_counts
         data["total_edges"] = sum(r["c"] for r in edge_rows)
 
         conf_buckets = {"0.0-0.2": 0, "0.2-0.4": 0, "0.4-0.6": 0,
@@ -136,7 +172,10 @@ def get_health_data(snapshot) -> dict:
         for r in conn.execute("SELECT day, action, count FROM edit_counts ORDER BY day"):
             if r["day"] is None:
                 continue
-            edit_by_day.setdefault(r["day"], {})[r["action"]] = r["count"]
+            day, action = _label(r["day"]), _label(r["action"])
+            acts = edit_by_day.setdefault(day, {})
+            n = _num(r["count"])
+            acts[action] = n if acts.get(action) is None else acts[action] + (n or 0)
         data["edit_by_day"] = edit_by_day
 
         trend = []
@@ -144,21 +183,23 @@ def get_health_data(snapshot) -> dict:
             "SELECT turn, timestamp, health_score, total_current FROM health_trend "
             "ORDER BY timestamp, turn").fetchall()
         for s in rows:
-            trend.append({"turn": s["turn"], "timestamp": s["timestamp"],
-                          "health_score": s["health_score"] if s["health_score"] is not None else 0,
-                          "total_nodes": s["total_current"] if s["total_current"] is not None else 0})
+            score, total = _num(s["health_score"]), _num(s["total_current"])
+            trend.append({"turn": _num(s["turn"]), "timestamp": s["timestamp"],
+                          "health_score": score if score is not None else 0,
+                          "total_nodes": total if total is not None else 0})
         data["health_trend"] = trend
-        data["current_turn"] = rows[-1]["turn"] if rows else 0
+        data["current_turn"] = _num(rows[-1]["turn"]) if rows else 0
 
         # The score is the last checkpoint's, as the file's trend carries it: never recomputed.
-        if rows and rows[-1]["health_score"] is not None:
+        # A score that is not a number is no score (the page then says "unavailable").
+        if rows and _num(rows[-1]["health_score"]) is not None:
             last = rows[-1]
-            data["health_score"] = last["health_score"]
+            data["health_score"] = _num(last["health_score"])
             data["health_score_error"] = None
             data["health_score_detail"] = {
                 "points_in_play": None, "unscored_aspects": None, "composed_coverage": None,
                 "snapshot_id": None, "checkpoint_mode": None,
-                "written_at": last["timestamp"], "turn": last["turn"],
+                "written_at": last["timestamp"], "turn": _num(last["turn"]),
                 "source": "the last row of health_trend in the snapshot",
             }
         else:
