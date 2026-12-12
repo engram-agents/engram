@@ -29,6 +29,7 @@ import pytest
 sys.path.append(str(Path(__file__).resolve().parent.parent / "src" / "engram"))
 sys.path.append(str(Path(__file__).resolve().parent))
 
+import viz_health_page_node as health_page  # noqa: E402
 import viz_snapshot_fixtures as fx  # noqa: E402
 
 NODE = shutil.which("node")
@@ -213,6 +214,8 @@ def test_r3_g2_the_page_loads_the_shared_snippet_and_hands_it_its_payload(page):
     own_script = {"graph": "/static/graph.js", "moments": "/static/moments.js"}.get(page)
     first_user = served.index(own_script) if own_script else served.index("_withAgent")
     assert served.index(BANNER_SRC) < first_user, page
+    if page == "health":
+        return  # its inline script is RUN under node, on both branches: the cell below
     src = script_file.read_text()
     calls = [ln for ln in src.splitlines() if "engramSnapshotBanner" in ln and ".show(" in ln]
     assert calls, f"{page}: its script never calls engramSnapshotBanner.show(...)"
@@ -223,6 +226,37 @@ def test_r3_g2_the_page_loads_the_shared_snippet_and_hands_it_its_payload(page):
     at = src.index("engramSnapshotBanner.show(")
     since_parse = src[src.rindex(".json()", 0, at):at]
     assert not re.search(r"\breturn\b", since_parse), page
+
+
+_HEALTH_OK = {"backup_capability": {"available": True}, "current_turn": 3, "node_counts": {},
+              "total_nodes": 0, "total_current": 0, "edge_counts": {}, "total_edges": 0,
+              "confidence_distribution": {}, "tainted": 0, "stale": 0, "retracted": 0, "orphans": 0,
+              "embedding_pct": None, "feeling_reports": 0, "questions_total": 0,
+              "questions_resolved": 0, "conjectures_total": 0, "conjectures_resolved": 0,
+              "edit_by_day": {}, "health_trend": [], "health_score": 71.0,
+              "snapshot": {"built_at": "2026-12-01T10:00:00Z", "stale": True, "future": False},
+              "notes": ["shown in place of the refused own view (own_file_mode: /h/own.db)"]}
+
+
+@needs_node
+@pytest.mark.parametrize("branch", ["success", "error"])
+def test_r4_gc_the_health_page_hands_the_banner_its_payload_on_both_branches(branch, tmp_path):
+    """The health page's inline script, run under node: `engramSnapshotBanner.show(data)` is called
+    with the payload the page fetched whether the payload is a read (success branch) or an error
+    (the branch that returns early), so a seat with no readable snapshot still shows its notes."""
+    data = dict(_HEALTH_OK)
+    if branch == "error":
+        data = {"error": "unavailable: snapshot of version 3 cannot be read by this viz",
+                "notes": ["this seat's own view is not published yet"],
+                "backup_capability": {"available": True}}
+    out = health_page.run_page(data, None, None, tmp_path=tmp_path)
+    assert out["banner_calls"] == 1, (branch, out["banner_calls"])
+    assert out["banner_payloads"][0] == data
+    # the branch really ran: the success branch drew the cards, the error branch the error text
+    if branch == "success":
+        assert "Overview" in out["cards"]
+    else:
+        assert "cannot be read by this viz" in out["cards"] and "Overview" not in out["cards"]
 
 
 def test_r3_g2_the_snippet_is_one_static_file_in_the_flat_static_directory():

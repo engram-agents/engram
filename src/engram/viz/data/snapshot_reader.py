@@ -538,7 +538,13 @@ def unreadable_state(snapshot, page: str, exc=None) -> dict:
     is "unavailable: snapshot of version N cannot be read by this viz" with N the file's own
     schema version, `unavailable` the token `snapshot_unreadable`, and `detail` names the page and
     the snapshot's view. The SQLite text is NEVER put in the payload (it can carry names out of the
-    file, and its remedy text was wrong for a snapshot); it goes to the server log."""
+    file, and its remedy text was wrong for a snapshot); it goes to the server log.
+
+    Two "not available" answers are designed states and never come here: a file with no
+    `stats_state` table (the stats page; the previous accepted schema version of each view has no
+    stats tables) and a file with no `health_trend` table (the live health tile, which answers for
+    one optional number, not for the file). Each table is looked up by name BEFORE any read, so its
+    absence is answered "not available from this snapshot" and the file is not called unreadable."""
     n = getattr(snapshot, "schema_version", None)
     view = getattr(snapshot, "view", None)
     if exc is not None:
