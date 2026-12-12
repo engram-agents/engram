@@ -66,24 +66,13 @@ def _seed_lesson(server, claim: str, scaffolding_nudge: str = "test nudge") -> s
     return lesson_r["lesson_id"]
 
 
-def test_helper_fts_applies_importance_floor_for_lessons():
-    """INVERTED by #3058: the dedup hints no longer apply the tier-2 importance
-    floor, so the below-floor lesson below IS found (an old near-duplicate under
-    the floor must not be invisible). Original text follows, kept for history.
+def test_helper_fts_no_importance_floor_for_lessons():
+    """Since #3058 the similarity helper applies no tier-2 importance floor, so
+    a below-floor lesson that shares keywords IS returned as a match (an old
+    near-duplicate must not be invisible).
 
-    #143 §3.1 drift cleanup regression-lock.
-
-    Pre-cleanup: engram_add_lesson's inline FTS WHERE clause didn't
-    filter by importance_score (only the semantic path did via
-    _semantic_search's importance_threshold). A new lesson sharing
-    keywords with a low-importance existing lesson would surface the
-    existing one as a similar_existing nudge even when other low-
-    importance noise should have been suppressed at tier-2.
-
-    After cleanup: the helper applies the tier-2 importance floor in
-    BOTH the FTS WHERE clause AND the semantic path's importance_threshold,
-    uniformly for {"observation_factual", "observation_predictive"} and
-    {"lesson"} type filters.
+    History: added by #143 section 3.1 to lock in a uniform importance floor;
+    #3058 inverted it when that floor was removed.
     """
     server = fresh_server()
     lesson_id = _seed_lesson(server, "Read error output before hypothesizing root cause.")
