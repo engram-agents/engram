@@ -984,7 +984,7 @@
     qs("#wb-composed").textContent = composed.value === null ? "--" : composed.value.toFixed(1);
     var pip = (state.model.model_defs.aspects || [])
       .filter(function (a, i) { return composed.aspects[i].score !== null; })
-      .reduce(function (acc, a) { return acc + a.points; }, 0);
+      .reduce(function (acc, a) { return acc === "--" || numOrDash(a.points) === "--" ? "--" : acc + a.points; }, 0);
     qs("#wb-pip").textContent = pip;
     qs("#wb-bandmark").style.left = Math.max(0, Math.min(100, composed.value || 0)) + "%";
 
