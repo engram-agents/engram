@@ -2435,6 +2435,13 @@ def campaign_verdict(cells: List[Dict[str, Any]]) -> Tuple[str, str, int]:
     if missing:
         return "BLIND", (f"the control cell(s) {', '.join(missing)} did not run: m1 was not shown red, so the "
                          "oracle was not shown able to fail"), EXIT_STRESS_BLIND
+    if not any(not c["control"] for c in cells):
+        # placed after "missing control" and before "red": the control alone shows the oracle sees m1 and says
+        # nothing about anything else, so exit 0 would claim more than was shown. By here every non-control cell
+        # (if any) is PASS or red, so "a non-control cell ran and passed" is "there is a non-control cell and
+        # none is red".
+        return "BLIND", ("only the control ran: the oracle was shown to see m1 and nothing else was shown "
+                         "(run at least one non-control cell)"), EXIT_STRESS_BLIND
     reds = [c["id"] for c in cells if c["verdict"] == "red" and not c["control"]]
     if reds:
         return "red", f"red: {', '.join(reds)}", EXIT_FAIL
@@ -2464,8 +2471,15 @@ def format_stress_report(rep: Dict[str, Any]) -> str:
             lines.append(f"           - {r}")
         if c["recovery_findings"]:
             lines.append("           recovery findings: " + "; ".join(c["recovery_findings"]))
+    lines += ["", "not covered in slice 1: " + "; ".join(list(rep.get("not_in_slice_1", []))
+                                                       + ["uncovered owner write methods (no effect rule): "
+                                                          + (", ".join(rep.get("uncovered_write_methods", []))
+                                                             or "none")])
+              + "; the vector part of O4 reads not_applicable when the store has no vec_nodes"]
     camp = rep["campaign"]
-    lines += ["", f"campaign: {camp['verdict']} (control fired: {camp['control_fired']}) -> exit {camp['exit']}"]
+    lines += [f"campaign: {camp['verdict']} (control fired: {camp['control_fired']}) -> exit {camp['exit']}"]
+    if camp.get("reason"):
+        lines.append("           " + camp["reason"])
     return "\n".join(lines)
 
 

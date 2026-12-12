@@ -598,6 +598,78 @@ def test_a_campaign_without_the_control_cell_is_blind_naming_it(script):
     assert ok[0] == "PASS" and ok[2] == 0
 
 
+def test_a_campaign_of_only_the_control_is_blind_saying_so(script):
+    """C1. The control red and nothing else: the oracle was shown to see m1 and nothing about anything else, so
+    exit 0 would claim more than was shown. BLIND, exit 7, the reason says only the control ran. Red under a
+    campaign that passes on the control alone."""
+    verdict, why, code = script.campaign_verdict([_cell_row("S2/use_reward", "red", True)])
+    assert verdict == "BLIND" and code == script.EXIT_STRESS_BLIND and "only the control" in why
+
+
+def test_the_control_with_a_clean_cell_passes_and_other_verdicts_are_unchanged(script):
+    """C2 + C3. Control + one clean non-control cell: PASS exit 0. Control + a BLIND cell: BLIND by that cell;
+    + a red cell: red; + a NOT A PASS cell: NOT A PASS (it is not a cell that ran and passed). Red under a rule
+    that makes the new check outrank or replace these."""
+    ctl = _cell_row("S2/use_reward", "red", True)
+    assert script.campaign_verdict([ctl, _cell_row("S1/use_reward", "PASS")])[::2] == ("PASS", 0)
+    v = script.campaign_verdict([ctl, _cell_row("S1/use_reward", "BLIND")])
+    assert v[0] == "BLIND" and "S1/use_reward" in v[1] and "only the control" not in v[1]
+    v = script.campaign_verdict([ctl, _cell_row("S1/use_reward", "red")])
+    assert v[0] == "red" and v[2] == 1
+    v = script.campaign_verdict([ctl, _cell_row("S1/use_reward", "NOT A PASS")])
+    assert v[0] == "NOT A PASS" and v[2] == script.EXIT_STRESS_NOT_A_PASS
+
+
+def test_the_only_the_control_check_sits_after_missing_control_and_before_red(script):
+    """C6. Precedence: BLIND cell, NOT A PASS cell, missing control, ONLY THE CONTROL, red, PASS. Pinned at both
+    seams: a control-only list that ALSO has no control cell cannot exist, so the seam with `missing control` is
+    a list whose only cell is a non-control red (missing control wins over red: BLIND naming S2/use_reward), and
+    the seam with `red` is control + a red non-control (red wins: the control is not alone). Red under the new
+    check placed before the missing-control check or after the red check."""
+    v = script.campaign_verdict([_cell_row("S1/use_reward", "red")])
+    assert v[0] == "BLIND" and "did not run" in v[1] and "only the control" not in v[1]
+    v = script.campaign_verdict([_cell_row("S2/use_reward", "red", True), _cell_row("S1/use_reward", "red")])
+    assert v[0] == "red"
+    v = script.campaign_verdict([_cell_row("S2/use_reward", "BLIND", True)])
+    assert v[0] == "BLIND" and "S2/use_reward" in v[1] and "only the control" not in v[1], "a BLIND cell first"
+
+
+def _rep_for_print(**over):
+    rep = {"seat": "s", "builds": {"harness": "1", "client": "1", "owner": "1"}, "deployed_tag": "t", "tree": "x",
+           "run_file": {"store_source": "src", "n": 4, "seed": 1, "mix": {}, "floors": {}}, "run_file_path": "r",
+           "pre_run_o4": None, "cells": [], "campaign": {"verdict": "BLIND", "control_fired": False, "exit": 7},
+           "not_in_slice_1": ["S0", "O2"], "uncovered_write_methods": ["fill_embeddings", "cascade_unblock_end"]}
+    rep.update(over)
+    return rep
+
+
+def test_the_printed_report_names_what_slice_one_did_not_cover(script):
+    """C5. One printed line starting `not covered in slice 1:` lists the not-in-slice items and the uncovered
+    write methods, and says the vector part of O4 reads not_applicable when the store has no vec_nodes. Red under
+    a printed report without the line (the JSON alone is not what a reader of the summary sees)."""
+    text = script.format_stress_report(_rep_for_print())
+    (line,) = [ln for ln in text.splitlines() if ln.startswith("not covered in slice 1:")]
+    for item in ("S0", "O2", "fill_embeddings", "cascade_unblock_end", "not_applicable", "vec_nodes"):
+        assert item in line, item
+
+
+def test_a_control_only_run_exits_seven_with_the_control_still_red_and_the_line_printed(seat_home, tmp_path, capsys):
+    """C4 (the run Sol did). `--stress --stress-scenarios S2 --stress-ops use_reward` on a real scratch owner:
+    exit 7, the control row still reads `red`, and the printed summary (no --report) carries the not-covered
+    line. Red under a campaign that exits 0 on the control alone."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress_ctl")
+    base = _short_dir()
+    rc = script.main(["--stress", "--live-home", str(seat_home), "--tree", str(SRC_TREE), "--python", sys.executable,
+                      "--scratch-base", str(base), "--stress-run-file", str(tmp_path / "run.json"),
+                      "--stress-scenarios", "S2", "--stress-ops", "use_reward"])
+    shutil.rmtree(base, ignore_errors=True)
+    out = capsys.readouterr().out
+    assert rc == script.EXIT_STRESS_BLIND
+    assert any(ln.startswith("red") and "S2/use_reward" in ln for ln in out.splitlines()), out
+    assert any(ln.startswith("not covered in slice 1:") for ln in out.splitlines())
+    assert "only the control" in out
+
+
 def test_the_cli_with_no_ops_does_not_exit_zero(seat_home, tmp_path):
     """B1 end to end: `--stress --stress-ops ,` runs zero cells and must not exit 0 (it is BLIND, exit 7). Red
     under a campaign that is PASS for an empty run."""
