@@ -466,8 +466,8 @@ class Handler(viz_cors.SameOriginGuard, BaseHTTPRequestHandler):
                 resp["agent"] = agent_name
                 self._json(resp)
         elif path == "/api/health/v2/live":
-            # health-v2 LIVE score panel (engram-alpha#2518). Viz opens no live
-            # store, so there is nothing to recompute from: the payload says so.
+            # health-v2 score tile: the seat's last checkpoint score from its open snapshot,
+            # labelled with the file's build time (viz opens no live store).
             if not known:
                 self._json({"error": f"Unknown agent: {agent_name!r}",
                             "agent": agent_name}, status=404)

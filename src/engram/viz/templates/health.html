@@ -234,13 +234,9 @@
     Promise.all([
       fetch(_withAgent('/api/health')).then(r => r.json()),
       fetch(_withAgent('/api/calibration')).then(r => r.json()).catch(() => null),
-      // Live score panel (engram-alpha#2518, live-score slice): recomputes
-      // on EVERY page load, straight off the requested agent's own
-      // knowledge.db -- never a stored snapshot file. The stored-snapshot
-      // endpoint (/api/health/v2) is still what the Detail view's history/
-      // series panels read (health-detail.js) -- deliberately unchanged,
-      // per this slice's own scope boundary; only THIS score-tile fetch
-      // switches to the live endpoint.
+      // Score tile: the last checkpoint score of the seat's published snapshot, with the
+      // snapshot's build time (viz opens no live store). The Detail view's history and series
+      // panels read /api/health/v2 and /api/health/v2/series (health-detail.js).
       fetch(_withAgent('/api/health/v2/live')).then(r => r.json()).catch(() => null),
     ]).then(([data, calData, v2]) => {
         // The snapshot's build time, stale/future mark and notes, before any error branch below.
@@ -348,14 +344,18 @@
                      v2.composed.value !== null && v2.composed.value !== undefined &&
                      v2.composed.value !== 'UNAVAILABLE')
       ? v2.composed.value : null;
+    // The published file carries the last checkpoint's score, not a composed health-v2 score:
+    // shown as a number, labelled with the file's build time. Text, null and a non-finite number
+    // are not a score.
+    const lastScore = (v2Score === null && v2 && v2.available === true &&
+                       typeof v2.health_score === 'number' && isFinite(v2.health_score))
+      ? v2.health_score : null;
 
     let scoreValueHtml, scoreFootHtml;
-    if (v2Score !== null) {
-      // computed_at (NOT provenance.written_at) -- this is a LIVE
-      // recompute, never a stored checkpoint, so the label must say so
-      // explicitly rather than reading like "as of <time>", which would
-      // read as a stored snapshot's provenance (engram-alpha#2518,
-      // live-score slice).
+    if (v2Score === null && lastScore !== null) {
+      scoreValueHtml = `<div class="score" style="color:${scoreColor(lastScore)}">${esc(lastScore.toFixed(2))}</div>`;
+      scoreFootHtml = `<div class="detail-provenance">last checkpoint, as of ${esc(v2.as_of)}</div>`;
+    } else if (v2Score !== null) {
       const computedAt = v2.computed_at || 'unknown';
       // Round at render time only (#2867) -- the stored composed.value keeps
       // its full precision; scoreColor()'s threshold comparison below still
@@ -475,9 +475,10 @@
 
     cards.innerHTML = html;
 
-    // Draw gauge -- only when a real v2 composed score exists; never draw a
-    // placeholder arc for the unavailable case (#2757 fail-honest).
+    // Draw gauge -- only when a real score exists (composed, or the last checkpoint's); never
+    // draw a placeholder arc for the unavailable case (#2757 fail-honest).
     if (v2Score !== null) drawGauge(v2Score);
+    else if (lastScore !== null) drawGauge(lastScore);
 
     // Draw trend line
     if (trend.length > 1) drawTrend(trend);
