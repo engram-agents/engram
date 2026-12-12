@@ -800,3 +800,26 @@ def test_24d_a_run_that_leaves_no_readable_version_answers_failed_with_a_minus_o
         assert answer["state"] == "failed" and answer["user_version"] == -1, answer
     finally:
         owner.stop()
+
+
+def test_24e_a_setup_that_raises_after_a_write_leaves_the_owner_connection_transaction_free(home, monkeypatch):
+    """Reviewer-fairy finding 1 (12-12): a raise after DML left `in_transaction` True, and every later write (this op
+    included) then answered `*_txn_open` until the owner restarted. `_owner_write` rolls back on any exit; so must this."""
+    owner = _quiet_owner(home)
+    try:
+        core = _core()
+
+        def write_then_raise(conn, outcome=None, via_owner_conn=False):
+            conn.execute("INSERT INTO nodes (id, type, claim, created_at, is_current, status) "
+                         "VALUES ('ob_9002', 'observation', 'half a setup', '2026-12-01T00:00:00Z', 1, 'active')")
+            raise sqlite3.DatabaseError("injected: the setup died after a write")
+        monkeypatch.setattr(core, "_run_db_one_time_setup", write_then_raise)
+        answer = _ask(owner)
+        assert answer["state"] == "failed", answer
+        assert owner._owner_conn.in_transaction is False
+        # the next ask reaches the setup again (not `ensure_setup_txn_open`), and the half write is gone
+        again = _ask(owner)
+        assert again.get("reason") != "ensure_setup_txn_open", again
+        assert owner._owner_conn.execute("SELECT COUNT(*) FROM nodes WHERE id = 'ob_9002'").fetchone()[0] == 0
+    finally:
+        owner.stop()

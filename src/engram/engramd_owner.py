@@ -4104,6 +4104,11 @@ class EngramdOwner:
             try:
                 core = _engram_core(self.engram_home)
                 run = self._setup_run_on_owner_conn()
+                if (run["raised"] is not None or run["lock_error"] is not None) and conn.in_transaction:
+                    # A setup that raised after a write leaves its implicit transaction open. At start() the process
+                    # exits; beside a live owner every later write (this op included) would answer `*_txn_open` until
+                    # a restart. `_owner_write` rolls back on any exit; so does this (reviewer-fairy finding, 12-12).
+                    conn.rollback()
                 if run["found"] is None:  # the lock was not obtained, or the setup raised: say where the store stands
                     try:
                         run["found"] = conn.execute("PRAGMA user_version").fetchone()[0]
