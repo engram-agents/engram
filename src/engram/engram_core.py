@@ -738,8 +738,8 @@ _embedder = EmbeddingManager()
 
 DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
-# The one shipped default of memory.tier2_max_nodes (#3058): the auto-surface floor and
-# background-decay population. Defined in engram_restamp (imported above; it cannot import
+# The one shipped default of memory.tier2_max_nodes (#3058): the auto-surface importance
+# floor. Defined in engram_restamp (imported above; it cannot import
 # this module), re-exported here; every reader of the default uses this name.
 DEFAULT_TIER2_MAX_NODES = _restamp.DEFAULT_TIER2_MAX_NODES
 
@@ -8088,10 +8088,17 @@ def _get_tier_threshold(
 
     Tier 1 (working memory): RETIRED — tier1_max_nodes config key removed.
                              Callers use tier=2 instead.
-    Tier 2 (queryable): the auto-surface floor (engram_surface), reflect,
-                        checkpoint, stats, lifecycle decay. Since #3058 it is
-                        NOT used by engram_query or by the add_* similarity
-                        hints: both search every current node.
+    Tier 2 (queryable): the importance floor such that about tier2_max_nodes
+                        searchable nodes sit at or above it; nodes below it
+                        count as "faded" (nothing marks, moves or decays them
+                        because of the cap). Callers: _search_nodes (the
+                        auto-surface FILTERS by it), _get_min_queryable_importance,
+                        checkpoint's tier counts, _reflect_impl's scan gate,
+                        _compute_recall_set_continuity, engram_stats (stats and
+                        diagnose) and the server.py shim. engram_query reads the
+                        floor (normalisation anchor and the below_tier_floor
+                        marker) but does NOT filter by it: since #3058 it
+                        searches every current node.
     Tier 3 (total): no threshold, everything visible
 
     Only the SEARCHABLE population (_searchable_where_sql: current and not a
