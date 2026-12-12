@@ -196,6 +196,27 @@ def test_15c_a_foreign_database_is_refused_and_not_touched(home, name, ddl):
     assert _listing(home) == before
 
 
+@requires_linux_owner
+def test_15d_a_foreign_wal_mode_database_is_refused_and_the_directory_gains_no_sidecar(home):
+    # Luria 6309120665: a plain `mode=ro` open of a WAL-mode database creates -shm/-wal beside it; the
+    # pre-gate's `immutable=1` probe must leave the directory untouched.
+    _write_config(home, flag=True)
+    db = home / "knowledge.db"
+    conn = sqlite3.connect(str(db))
+    try:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        conn.execute("CREATE TABLE nodes (a INTEGER, b TEXT)")
+        conn.commit()
+    finally:
+        conn.close()
+    before_bytes, before = db.read_bytes(), _listing(home)
+    assert not any(n.endswith(("-wal", "-shm")) for n in before), before   # a clean close left no sidecar
+    with pytest.raises(eo.OwnerStoreBehindSchema):
+        _start_and_stop(home)
+    assert _listing(home) == before
+    assert db.read_bytes() == before_bytes
+
+
 # --- helpers for the failure cells ---------------------------------------------------------------------
 
 def _core():
@@ -453,13 +474,49 @@ def test_2c_the_refusal_message_is_capped_and_carries_no_path(home, monkeypatch)
     _write_config(home, flag=True)
     secret = str(home / "knowledge.db")
 
-    def boom(*a, **k):
-        raise sqlite3.DatabaseError(("x" * 5000) + " " + secret + " SECRET-STORE-CONTENT")
+    def boom(*a, **k):   # the path FIRST, filler after: the whole-message cap must not be what hides the path
+        raise sqlite3.DatabaseError(secret + " boom " + ("x" * 5000))
     monkeypatch.setattr(_core(), "_backfill_pre_machine_retract_markers", boom)
     exc, _ = _refuses_with_exit_7(home)
     msg = str(exc)
     assert len(msg) <= 500, len(msg)
-    assert str(home) not in msg and "SECRET-STORE-CONTENT" not in msg, msg
+    assert str(home) not in msg, msg                    # no path ...
+    assert "<home>" in msg, msg                         # ... because it was SCRUBBED, not cut off
+    assert "x" * 201 not in msg, msg                    # the excerpt is bounded at 200 characters
+
+
+# cell 2c-b: the same payload on the BACKUP-failure branch
+@requires_linux_owner
+def test_2c_b_the_backup_failure_message_is_scrubbed_and_capped_too(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest - 1)
+    _write_config(home, flag=True)
+    secret = str(home / "db-backup" / "pre-migration.db")
+
+    def boom(*a, **k):   # the helper REPORTS a failure as {"error": ...}; it does not raise
+        return {"error": secret + " boom " + ("x" * 5000)}
+    monkeypatch.setattr(_core(), "_write_binary_backup_from_conn", boom)
+    exc, _ = _refuses_with_exit_7(home)
+    msg = str(exc)
+    assert "pre-migration backup failed" in msg, msg
+    assert len(msg) <= 500 and str(home) not in msg and "<home>" in msg and "x" * 201 not in msg, msg
+
+
+# cell 2c-c: the same payload when the WHOLE setup raises (the third message branch)
+@requires_linux_owner
+def test_2c_c_a_setup_that_raises_outright_is_scrubbed_and_capped_too(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest - 1)
+    _write_config(home, flag=True)
+    secret = str(home / "knowledge.db")
+
+    def boom(*a, **k):
+        raise OSError(secret + " boom " + ("x" * 5000))
+    monkeypatch.setattr(_core(), "_run_db_one_time_setup", boom)
+    exc, _ = _refuses_with_exit_7(home)
+    msg = str(exc)
+    assert "the one-time setup raised OSError" in msg, msg
+    assert len(msg) <= 500 and str(home) not in msg and "<home>" in msg and "x" * 201 not in msg, msg
 
 
 # cell 13b: flag OFF is byte-for-byte today's: the owner runs no setup, takes no setup lock, makes no backup
@@ -544,6 +601,8 @@ def test_19_a_stuck_setup_lock_is_exit_7_within_the_owner_budget_naming_the_lock
     db = _real_store_at(home, latest - 1)
     _write_config(home, flag=True)
     core = _core()
+    assert 0 < core.SETUP_LOCK_OWNER_WAIT_S <= 60                               # the shipped value (security amendment)
+    assert core.SETUP_LOCK_OWNER_WAIT_S < core.SETUP_LOCK_SERVER_WAIT_S
     monkeypatch.setattr(core, "SETUP_LOCK_OWNER_WAIT_S", 0.3, raising=False)   # the owner's own named budget
     fd = core._acquire_db_setup_lock(core.SETUP_WAIT_SERVER)                    # someone else holds it
     try:
