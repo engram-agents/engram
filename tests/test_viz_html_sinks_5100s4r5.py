@@ -10,12 +10,13 @@ The contract for a walked file: every operand that flows into a sink is a litera
 call, a number formatter that returns a number or a dash, or a variable the file's config names in
 `safe_vars` AND whose every assignment passes the same check (whether or not it holds a `<`).
 
-A file that is not walked is named below with its reason, and a file that is walked with open
-findings is held to a count that can only go down.
+A file that is not walked is named below with its reason. Every viz page script that builds HTML is
+walked with no open findings (the last two, health-detail.js and health-workbench.js, closed in #5178).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import sys
 from pathlib import Path
@@ -97,20 +98,51 @@ _GRAPH_CFG = w.Cfg(
 
 WALKED["static/graph.js"] = _GRAPH_CFG
 
-# Walked files whose findings are not all closed: (config, the most findings it may have, why).
-# The number may only go down; a new unescaped sink in any of them turns the cell red.
-_OPEN_CFG = w.Cfg(safe_calls=C({"esc", "escAttr", "fmtPct", "fmtScore"}), indirect_keys=("html",))
-OPEN = {
-    "static/health-detail.js": (_OPEN_CFG, 11,
-                                "the health-v2 Detail view: it was not changed by this slice, and it "
-                                "builds its fragments through an `el(tag, {html: ...})` helper whose "
-                                "call sites the walker follows; the 11 open sites are numbers "
-                                "and names the page's own model supplies, not yet audited"),
-    "static/health-workbench.js": (_OPEN_CFG, 30,
-                                   "the Curve Workbench: not changed by this slice, same helper; "
-                                   "its `html:` values carry seat names, aspect names and model "
-                                   "text the server defines; the 30 open sites are not yet audited"),
-}
+# The health-v2 Detail view and the Curve Workbench (#5178). Both build their fragments through an
+# `el(tag, {html: ...})` helper, so the walker follows every `html:` property (`indirect_keys`).
+# `escAttr` returns escaped text; `fmtNum` and `checkpointLabelHTML` escape inside themselves, and
+# tests/test_viz_sink_escapes_5178.py runs both under node to hold that promise. `Number(...)` is a
+# safe call the walker knows. What is left in `accepted` is a variable the walker cannot follow.
+_V2_SAFE = C({"esc", "escAttr", "fmtPct", "fmtScore", "fmtNum", "checkpointLabelHTML"})
+_ATTRS_WHY = ("the `el()` helper assigns innerHTML only for the key `html`, and every call site's "
+              "`html:` value is itself walked as a `property html` sink")
+
+WALKED["static/health-detail.js"] = w.Cfg(
+    safe_calls=_V2_SAFE, indirect_keys=("html",), min_sinks=31,
+    accepted=(
+        ("attrs[k]", "attrs[k]", _ATTRS_WHY),
+        ('thead + "<tbody>"', "thead",
+         "built in renderStripAndDistribution from string literals and the elements of the literal "
+         "array `cols` (nine fixed stat names), assigned once"),
+        ('rowHtml + "</tbody>"', "rowHtml",
+         "built in renderStripAndDistribution from string literals, the elements of the literal "
+         "array `cols`, and `fmtCol(...)`, which is fmtPct or fmtScore"),
+        ("statusClass(row.status)", "statusClass(row.status)",
+         "statusClass returns one of four string literals (good, danger, warn, empty), whatever "
+         "the status text is"),
+        ("+ label +", "label",
+         "renderFlat's only assignment of `label` is `escAttr(a.name)` plus a string literal"),
+        ("+ value +", "value",
+         "renderFlat's only assignment of `value` is fmtScore(...), string literals and fmtPct(...)"),
+    ))
+
+WALKED["static/health-workbench.js"] = w.Cfg(
+    safe_calls=_V2_SAFE, indirect_keys=("html",), min_sinks=29,
+    accepted=(
+        ("attrs[k]", "attrs[k]", _ATTRS_WHY),
+        ("+ seatRows +", "seatRows",
+         "renderSignalRow builds seatRows from \"\" and `+=` of string literals, escAttr(...), "
+         "fmtPct, fmtScore, and noSnapTitle (a literal or a title attribute through escAttr)"),
+        ('thead + "<tbody>"', "thead",
+         "built in renderSignalRow from string literals and the elements of the literal array "
+         "`cols` (nine fixed stat names), assigned once"),
+        ("+ rowRaw +", "rowRaw",
+         "built in renderSignalRow from string literals, the elements of the literal array "
+         "`cols`, and fmtPct(...)"),
+        ("+ rowScore +", "rowScore",
+         "built in renderSignalRow from string literals, the elements of the literal array "
+         "`cols`, and a `.toFixed(3)` number"),
+    ))
 
 # Not walked at all, with the reason.
 EXCEPTIONS = {
@@ -121,7 +153,7 @@ EXCEPTIONS = {
 
 def test_every_file_that_builds_html_is_walked_or_named():
     found = set(w.files_with_sinks())
-    covered = set(WALKED) | set(OPEN) | set(EXCEPTIONS)
+    covered = set(WALKED) | set(EXCEPTIONS)
     assert found <= covered, f"a page script builds HTML and is neither walked nor named: " \
                              f"{sorted(found - covered)}"
     assert not (covered - found), f"listed but it has no HTML sink any more: {sorted(covered - found)}"
@@ -133,14 +165,33 @@ def test_r4_ga2_no_text_reaches_a_sink_unescaped(rel):
     assert w.violations(w.VIZ / rel, cfg) == []
 
 
-@pytest.mark.parametrize("rel", sorted(OPEN))
-def test_r4_ga2_an_open_file_has_no_more_findings_than_it_is_held_to(rel):
-    cfg, ceiling, _why = OPEN[rel]
-    found = w.violations(w.VIZ / rel, cfg)
-    # equal, not "at most": a closed finding lowers the number here in the same commit, so the
-    # ceiling is always the true count and never slack a new unescaped sink could hide in
-    assert len(found) == ceiling, f"{rel}: {len(found)} unescaped sinks, held to {ceiling}: {found}"
-    assert w.sink_count(w.VIZ / rel, cfg) >= 5
+_V2_FILES = ("static/health-detail.js", "static/health-workbench.js")
+
+
+@pytest.mark.parametrize("rel", _V2_FILES)
+def test_5178_every_accepted_entry_hides_exactly_one_finding(rel):
+    """With the same config minus `accepted`, the findings are exactly the accepted entries: an
+    entry matching nothing, or two findings sharing one entry, turns this red."""
+    cfg = WALKED[rel]
+    bare = dataclasses.replace(cfg, accepted=())
+    found = w.violations(w.VIZ / rel, bare)
+    assert len(found) == len(cfg.accepted), (len(found), len(cfg.accepted), found)
+    for frag, operand, _why in cfg.accepted:
+        hits = [f for f in found if f[2] == " ".join(operand.split())[:90]]
+        assert hits, f"{rel}: accepted entry {frag!r} / {operand!r} matches no finding"
+
+
+@pytest.mark.parametrize("rel", _V2_FILES)
+def test_5178_every_accepted_reason_says_something_a_reviewer_can_check(rel):
+    for frag, operand, why in WALKED[rel].accepted:
+        assert isinstance(why, str) and len(why) >= 30, (rel, operand, why)
+
+
+@pytest.mark.parametrize("rel", _V2_FILES)
+def test_5178_the_walker_still_sees_every_sink_of_the_file(rel):
+    """`min_sinks` is the true count, so a config that stopped seeing the sinks goes red."""
+    cfg = WALKED[rel]
+    assert w.sink_count(w.VIZ / rel, cfg) == cfg.min_sinks
 
 
 def test_r4_ga2_every_field_call_in_graph_js_passes_a_literal_label():
