@@ -823,3 +823,55 @@ def test_24e_a_setup_that_raises_after_a_write_leaves_the_owner_connection_trans
         assert owner._owner_conn.execute("SELECT COUNT(*) FROM nodes WHERE id = 'ob_9002'").fetchone()[0] == 0
     finally:
         owner.stop()
+
+
+# --- cells 25 and 8f: the two suggestions of Zephyr's security read (12-12) ---------------------------------------
+
+@pytest.mark.parametrize("text,gone,kept", [
+    ("failed at {home}/My Docs/secret: boom", "Docs", "boom"),
+    ("gone: /var/My Dir/db/x.db (locked)", "Dir", "(locked)"),
+    ("read /a/b because /c ok", "/a", "ok"),
+    ("C:\\Users\\My Docs\\x\\y bad", "Docs", "bad"),
+])
+def test_25_a_path_with_a_space_in_a_middle_segment_leaves_no_tail_in_the_capped_message(text, gone, kept, tmp_path):
+    home = str(tmp_path / "h")
+    out = engram_core.capped_for_agent(text.format(home=home), home, 500)
+    assert gone not in out and "secret" not in out and "/" not in out.replace("<home>", "").replace("<path>", ""), out
+    assert kept in out, out
+
+
+def _dir_listing(home: Path):
+    return sorted((str(p.relative_to(home)), p.stat().st_size) for p in home.rglob("*") if p.is_file())
+
+
+def test_8f_with_a_live_connection_on_the_store_the_version_probe_changes_no_file(home, monkeypatch):
+    """Zephyr's read (12-12): the property that matters beside a LIVE owner. A connection holds the WAL open, as the owner
+    does, so `-wal` and `-shm` exist already; the `mode=ro` probe must leave the directory exactly as it found it."""
+    core, _ = _decide_with(home, monkeypatch, classify="failing", answer=_answer())
+    holder = sqlite3.connect(str(home / "knowledge.db"))
+    try:
+        holder.execute("INSERT INTO nodes (id, type, claim, created_at, is_current, status) "
+                       "VALUES ('ob_9003', 'observation', 'keeps the wal open', '2026-12-01T00:00:00Z', 1, 'active')")
+        holder.commit()
+        before = _dir_listing(home)
+        assert any(name.endswith("-wal") for name, _ in before) and any(name.endswith("-shm") for name, _ in before), before
+        assert core._decide_setup_beside_owner(core.SETUP_WAIT_SERVER) == ("current", None)
+        assert _dir_listing(home) == before
+    finally:
+        holder.close()
+
+
+def test_8g_with_no_other_connection_the_version_probe_leaves_the_store_file_byte_identical(home, monkeypatch):
+    """The bound, measured 12-12: with NO other connection a `mode=ro` open of a WAL database may create empty `-wal` and
+    `-shm` files (any SQLite reader does). The store file itself is never touched and nothing else appears."""
+    import hashlib
+    core, _ = _decide_with(home, monkeypatch, classify="failing", answer=_answer())
+
+    def digest():
+        return hashlib.sha256((home / "knowledge.db").read_bytes()).hexdigest()
+    names_before = {n for n, _ in _dir_listing(home)}
+    digest_before = digest()
+    assert core._decide_setup_beside_owner(core.SETUP_WAIT_SERVER) == ("current", None)
+    assert digest() == digest_before
+    new = {n for n, _ in _dir_listing(home)} - names_before
+    assert new <= {"knowledge.db-wal", "knowledge.db-shm"}, new
