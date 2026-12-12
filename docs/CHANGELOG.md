@@ -12,13 +12,15 @@ with an `-alpha` suffix during the alpha phase.
 ## [v0.5.8] - 2026-12-12
 
 A patch release. The changes merged on `dev` since v0.5.7 ship with it. Read
-"Upgrading" first: one new setting is on by default.
+"Upgrading" first: one new setting is on by default. The entries below cover
+the user-facing changes; changes to tests and CI alone are not listed.
 
 ### Upgrading
 
 - One new owner setting is on by default: `engramd.store_read_reads_via_owner`
-  (#5053, part of #2652). Unless `$ENGRAM_HOME/config.json` writes it as the
-  boolean `false`, `tools/store_read.py` (the four typed store reads used by the
+  (#5053, part of #2652). Unless `$ENGRAM_HOME/config.json` writes it as
+  something other than the boolean `true` (`false`, or the string `"true"`, or
+  any other value, turns it off), `tools/store_read.py` (the four typed store reads used by the
   agent documents, the installer's node count and the health exam's schema
   check) asks the engramd owner when one answers, reads the store read-only when
   no owner is listening, and refuses (exit 3) without opening the store when an
@@ -124,6 +126,24 @@ A patch release. The changes merged on `dev` since v0.5.7 ship with it. Read
   runs on that snapshot, and the directory is removed (a SIGKILL can leave it behind). On, with no owner
   listening, or with an owner that fails: the check prints one `SKIP fts-integrity` line and the store is not
   opened.
+- The git backup commits the knowledge dump as parts (#5017, PRs 5029, 5031 and 5037). Both commit paths
+  split `knowledge.sql` into `knowledge.sql.d/` (cut only between statements, at most 40 MiB a part, with a
+  `MANIFEST.json` of each part's size and sha256), and the first such commit stops tracking the single
+  `knowledge.sql`, which stays on disk unchanged. Readers of the git history join either layout. A seat whose
+  push was already refused for an oversize file can run `backup_remote_repair.py --squash-unpushed`
+  (`--dry-run` first) to squash its unpushed commits into one; it reads local refs only and is never automatic.
+- `engram_sign` takes the human's name in the signature line from a new optional `config.json` key,
+  `primary_user_display` (#5023, PR 5024). Absent, it uses `primary_user` as before. Present but blank, or not
+  a string, the signature is refused and the key is named.
+- Secrets tools (part of #4842, PR 4856): `secrets_check.py` checks `$ENGRAM_HOME/secrets/` (the folder at
+  0700 and each file at 0600, with no extra ACL entries; on Linux it reads the ACL with `getfacl`), and
+  `secret-env` and `secret-put` pass a stored value to a command or store one without printing it.
+- `tools/repo_watch.py` (#5034, PRs 5036 and 5050): `outside` lists what accounts outside the team wrote in a
+  set of repositories since a saved cursor; `triage` is the former `tools/triage_report.py` (that file is
+  removed); `feedback-draft` turns a saved feedback mail into an issue draft for a hand read, and
+  `feedback-seen` says whether an issue already carries that draft's marker. None of them writes to GitHub;
+  `outside` saves its cursor and `feedback-draft` writes its draft file.
+
 - The refusal for a missing `config.json` can classify the store by asking the owner (`store_class`) instead of
   opening it (#5098, part of #2652, #5161). Behind `engramd.config_missing_reads_via_owner`, off by default and
   not on the default-on list. This path runs only when `config.json` is missing, so only a default-on setting
