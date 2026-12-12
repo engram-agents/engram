@@ -639,6 +639,7 @@ def _checker():
     return mod
 
 
+# Removed-test: tests/test_config_missing_via_owner_5098.py::test_l1_row_84_is_behind_flag_names_the_flag_and_the_three_paths_and_the_ceiling_is_six — renamed to ..._is_four; S-2 moves the direct ceiling from 6 to 4
 def test_l1_row_84_is_behind_flag_names_the_flag_and_the_three_paths_and_the_ceiling_is_four():
     mod = _checker()
     text = LEDGER.read_text(encoding="utf-8")
