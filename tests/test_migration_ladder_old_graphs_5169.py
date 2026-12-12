@@ -524,3 +524,46 @@ def test_C7_failed_rung_is_loud_on_every_start(old_graph, monkeypatch, capfd, ve
         assert len(hits) == 1, (start, err)
         assert "not authorized" in hits[0] or "DatabaseError" in hits[0] or "Error" in hits[0], hits[0]
         assert live == rung - 1, (start, live)
+
+
+# ---------------------------------------------------------------- C9: the canonical check raises
+
+
+def test_c9_canonical_check_raises_does_not_skip_rungs(old_graph, monkeypatch, capfd):
+    """When the ladder's canonical-index check itself raises, the index state is unknown, so
+    setup must NOT skip rungs 1-3's old FTS statements. On the version-2 graph (whose index
+    is canonical after the always-run self-heal) rung 3's old statements then fail: the
+    failure is printed exactly once and user_version stays 2, so the rung retries.
+
+    Only the ladder's own read (`_fts_canonical = ...`) may raise; setup calls
+    `_existing_fts_columns` at two other places (self-heal, trigger recreate) and those get
+    the real answer. The wrapper recognises the ladder read by its calling frame: the
+    function is `_run_db_one_time_setup` and the calling source line assigns `_fts_canonical`.
+    A frame check rather than a call count, so it does not silently move if setup gains or
+    loses another call to the helper."""
+    import linecache
+
+    core, *_ = old_graph("2")
+    # setup does `import engram_backup` itself; fresh_module may have swapped the module object
+    # since this file imported it, so patch the one in sys.modules, not the file's own name.
+    backup = sys.modules["engram_backup"]
+    real = backup._existing_fts_columns
+    raised = []
+
+    def flaky(conn):
+        frame = sys._getframe(1)
+        line = linecache.getline(frame.f_code.co_filename, frame.f_lineno)
+        if frame.f_code.co_name == "_run_db_one_time_setup" and "_fts_canonical" in line:
+            raised.append(line.strip())
+            raise sqlite3.OperationalError("simulated canonical-check failure")
+        return real(conn)
+
+    monkeypatch.setattr(backup, "_existing_fts_columns", flaky)
+    capfd.readouterr()
+    live = _migrate(core)
+    err = capfd.readouterr().err
+    assert len(raised) == 1, raised  # the patched check really raised, once: not vacuous
+    pat = re.compile(r"\[_run_db_one_time_setup\] migration 3 \(.*FAILED, will retry on next startup:")
+    hits = [ln for ln in err.splitlines() if pat.search(ln)]
+    assert len(hits) == 1, err
+    assert live == 2, live
