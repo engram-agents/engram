@@ -105,7 +105,7 @@ class TestResolveAgentConfig(unittest.TestCase):
         says they are defaults."""
         (self.engram_home / "config.json").write_text('{"memory": {"tier2_max_nodes": 4000}}')
         cfg = viz_config_data._resolve_agent_config("peer")
-        self.assertEqual(cfg["tier2_max_nodes"], 1000)
+        self.assertEqual(cfg["tier2_max_nodes"], 10000)
         self.assertEqual(cfg["decay_base"], 1.014)
         self.assertIn("default", cfg["source"])
         self.assertEqual(viz_config_data._resolve_agent_config("test")["source"], "config")
