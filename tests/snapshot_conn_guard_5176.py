@@ -10,6 +10,21 @@ Two parts, one module, used by the five `tests/test_snapshot_*_5100.py` files on
   `tmp_path`. A fd still held there is a leaked sqlite connection, and the test errors at
   teardown naming it.
 
+Contract of the guard:
+
+* C-a: a tracked connection is closed at teardown, even if the test failed.
+* C-b: a `close()` that raises fails the test at teardown, on every platform, including one
+  without `/proc/self/fd`.
+* C-c: a -wal/-shm fd still open under the test's `tmp_path` after the closer ran fails the test
+  at teardown.
+* C-d: the scan never reports zero when it cannot look: with no fd directory it raises
+  `FdScanUnavailable`.
+* C-e: when the scan cannot run, the guard warns once per process with the reason (a
+  `pytest.PytestWarning`, shown in pytest's default warnings summary); it never skips and never
+  stays silent.
+* C-f: the guard never calls `gc.collect()` (a collect would close a leaked connection and hide
+  the leak).
+
 Why the scan, and why it reads descriptors rather than connections: `engram_walguard` matches
 held descriptors by path, so a connection a passed test left open (until the garbage collector
 ran) made a later test's `tmp_path` collide with it and the product refuse, correctly, with
@@ -20,7 +35,7 @@ The check never calls `gc.collect()`: collecting would hide the leak it exists t
 from __future__ import annotations
 
 import os
-from pathlib import Path
+import warnings
 
 import pytest
 
@@ -75,6 +90,7 @@ class _Closer:
 
 
 _current = None
+_warned_scan_unavailable = False
 
 
 def track(conn):
@@ -87,18 +103,21 @@ def track(conn):
 @pytest.fixture(autouse=True)
 def snapshot_conn_guard(tmp_path):
     """Close every tracked connection, then fail the test if a -wal/-shm fd under tmp_path is held."""
-    global _current
+    global _current, _warned_scan_unavailable
     closer = _current = _Closer()
     try:
         yield closer
     finally:
         _current = None
         close_errors = closer.close_all()
+    assert not close_errors, f"closing tracked connections raised: {close_errors}"
     try:
         leaked = open_wal_shm_fds(tmp_path)
     except FdScanUnavailable as exc:
-        pytest.skip(f"snapshot connection-leak check not run: {exc}")
-    assert not close_errors, f"closing tracked connections raised: {close_errors}"
+        if not _warned_scan_unavailable:
+            _warned_scan_unavailable = True
+            warnings.warn(f"snapshot connection-leak check not run: {exc}", pytest.PytestWarning)
+        return
     assert not leaked, (
         f"{len(leaked)} sqlite -wal/-shm fd(s) still open under this test's tmp_path after the "
         "closer ran (a leaked connection):\n  " + "\n  ".join(leaked))
