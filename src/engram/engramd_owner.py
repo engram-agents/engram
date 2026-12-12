@@ -1709,6 +1709,27 @@ class _ClientReadGate:
             raise sqlite3.DataError("PRAGMA user_version did not answer one single-column row")
         return rows[0][0]
 
+    def run_store_class(self, *, deadline: float) -> dict:
+        """Entry point for the typed `store_class` method (#5098, ledger row 84): the two facts the config-missing
+        refusal classifies a store by, read on THIS client-read connection with the request deadline armed, and
+        nothing else: whether a `nodes` table exists, and how many `type='axiom'` rows it holds.
+
+        A store with no `nodes` table answers `nodes_table` False and `axiom_count` 0 without raising (that absence
+        is the answer, not an error). Like `run_user_version` it is NOT `execute_typed`: both statements are fixed
+        literals here, the client sends no parameter, and the authorizer floor still applies to what is prepared
+        (`sqlite_master` and `nodes` are plain READs). SQLite errors propagate to the caller's mapping."""
+        _arm_read_deadline(self._conn, deadline)
+        try:
+            tables = self._conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='nodes'").fetchall()
+            if not tables:
+                return {"nodes_table": False, "axiom_count": 0}
+            rows = self._conn.execute("SELECT COUNT(*) FROM nodes WHERE type='axiom'").fetchall()
+        finally:
+            self._conn.set_progress_handler(None, 0)
+        if len(rows) != 1 or len(rows[0]) != 1:
+            raise sqlite3.DataError("COUNT(*) did not answer one single-column row")
+        return {"nodes_table": True, "axiom_count": rows[0][0]}
+
     def _execute_admitted(self, sql: str, params: tuple, *, deadline: float) -> list:
         """The deadline-armed execute path, reached only for a statement the
         registry admitted. Reached from `EngramdOwner._handle_read()` (the
@@ -3582,6 +3603,8 @@ class EngramdOwner:
             "confidence_by_type": lambda params, deadline: self._handle_confidence_by_type(params, deadline),
             # #2652 row 43: the health exam's schema-version check. Guarded like every method not in NO_STORE_METHODS.
             "user_version": lambda params, deadline: self._handle_user_version(params, deadline),
+            # #5098 (ledger row 84): the config-missing refusal's classification. Guarded like every method not in NO_STORE_METHODS.
+            "store_class": lambda params, deadline: self._handle_store_class(params, deadline),
             "use_reward": lambda params, deadline: self._handle_use_reward(params, deadline),
             "advance_moment_cursor": lambda params, deadline: self._handle_advance_moment_cursor(params, deadline),
             # #3879. `fill_embeddings` is in WIRE_REQUEST_ID_METHODS: `_dispatch` passes it the envelope's request_id.
@@ -3599,7 +3622,7 @@ class EngramdOwner:
         # `snapshot` is `read`: it copies the store out and never writes into it.
         self._method_kinds = {
             "ping": "read", "snapshot": "read", "read": "read", "df": "read", "chain": "read",
-            "confidence_by_type": "read", "user_version": "read", "use_reward": "write", "advance_moment_cursor": "write",
+            "confidence_by_type": "read", "user_version": "read", "store_class": "read", "use_reward": "write", "advance_moment_cursor": "write",
             "fill_embeddings": "write", "finish_embedding_regen": "write", PUBLISH_PREPARED_EMBEDDINGS: "write",
             "cascade_unblock_start": "write", "cascade_unblock_end": "write", "cascade_unblock_get": "read",
         }
@@ -6616,8 +6639,8 @@ class EngramdOwner:
                     "lockwait counter failed (%s: %s); reads are unaffected", type(exc).__name__, exc)
 
     def _run_client_read(self, deadline: float, run, family=LOCKWAIT_OTHER_FAMILY) -> "tuple[dict | None, object]":
-        """The lock / deadline / error tail shared by five methods:
-        `read`, `df`, `chain`, `confidence_by_type` and `user_version`.
+        """The lock / deadline / error tail shared by six methods:
+        `read`, `df`, `chain`, `confidence_by_type`, `user_version` and `store_class`.
         -> (failure_reply, outcome): `failure_reply` is a rejection dict (no time
         left, deadline abort, or a SQLite error) and `outcome` is then None;
         otherwise `failure_reply` is None and `outcome` is whatever
@@ -6875,6 +6898,53 @@ class EngramdOwner:
                 "the store is damaged or the owner is defective; see the owner log",
             )
         return {"status": "ok", "result": {"user_version": outcome}}
+
+    def _handle_store_class(self, params: dict, deadline: float) -> dict:
+        """The typed `store_class` method (#5098, ledger row 84): the two facts `engram_core._refuse_config_missing`
+        classifies a store by when config.json is absent. Wire: params = {} (no key at all: any key is refused by
+        name, `invalid_params`); reply `ok` carries `result` = {"nodes_table": <bool>, "axiom_count": <int>}, exactly
+        those two keys.
+
+        Same order and guards as `user_version`: (1) validate -- nothing is read for a refused request; (2) the
+        client-read gate must exist (`owner_stopping`); (3) the shared lock / deadline / error tail, running the two
+        fixed reads on the client-read connection (`_ClientReadGate.run_store_class`). It is not in
+        NO_STORE_METHODS, so the displacement self-check in `_dispatch` guards it. A result that is not exactly
+        {bool, non-negative int (a bool is not an int here)} is an error answer, never coerced."""
+        if not isinstance(params, dict) or params:
+            keys = sorted(map(str, params)) if isinstance(params, dict) else ["<params>"]
+            return _df_rejection(
+                "invalid_params",
+                "store_class takes no parameters; got: " + ", ".join(keys),
+                "send an empty params object",
+            )
+        gate = self._client_read_gate
+        if gate is None:
+            return {
+                "status": "rejected",
+                "reason": "owner_stopping",
+                "detail": "the owner is shutting down; its read path is closed",
+                "remedy": "retry once the owner has restarted",
+            }
+
+        def run(execution_deadline: float):
+            return gate.run_store_class(deadline=execution_deadline)
+
+        failure, outcome = self._run_client_read(deadline, run, family="store_class")
+        if failure is not None:
+            return failure
+        if (not isinstance(outcome, dict) or sorted(outcome) != ["axiom_count", "nodes_table"]
+                or not isinstance(outcome["nodes_table"], bool)
+                or isinstance(outcome["axiom_count"], bool) or not isinstance(outcome["axiom_count"], int)
+                or outcome["axiom_count"] < 0):
+            logging.getLogger("engramd_owner").warning(
+                "store_class: the store answered a malformed classification (%s); refusing, not coercing",
+                type(outcome).__name__)
+            return _df_rejection(
+                "store_class_malformed",
+                f"the store_class read answered {type(outcome).__name__}, not {{nodes_table: bool, axiom_count: int}}",
+                "the store is damaged or the owner is defective; see the owner log",
+            )
+        return {"status": "ok", "result": {"nodes_table": outcome["nodes_table"], "axiom_count": outcome["axiom_count"]}}
 
     @staticmethod
     def _cbt_runtime_unavailable(exc: Exception) -> dict:

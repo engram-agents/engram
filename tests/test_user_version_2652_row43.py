@@ -23,7 +23,7 @@ Contract (each cell written before the change, red first, by assertion):
     S8  `--help` and the module docstring name the fourth read
     S9  a REAL owner answers the tool end to end
   Contract version and docs:
-    V1  CONTRACT_VERSION == "1.4", and an owner reports "1.4" in `ping`
+    V1  CONTRACT_VERSION == "1.5", and an owner reports "1.5" in `ping`
     D1  SKILL.md Step 5 calls `store_read.py user-version` and holds no plain-path open
     D2  the ledger checker passes with row 43 gone (its connect line is gone)
 """
@@ -223,7 +223,7 @@ def _ok(result):
 
 
 def _ping_ok():
-    return _ok({"contract_version": "1.4", "store_path": "/x"})
+    return _ok({"contract_version": "1.5", "store_path": "/x"})
 
 
 def _store_with_version(home: Path, value: int = VERSION) -> Path:
@@ -376,9 +376,9 @@ def test_s9_a_real_owner_answers_the_tool_end_to_end(home, capsys):
 
 @requires_linux_owner
 def test_v1_the_contract_version_is_1_4_and_an_owner_reports_it(owner):
-    assert ec.CONTRACT_VERSION == "1.4"
+    assert ec.CONTRACT_VERSION == "1.5"
     ping = ec.read("ping", {}, timeout=5.0, socket_path=owner.socket_path)
-    assert isinstance(ping, ec.Ok) and ping.result["contract_version"] == "1.4", ping
+    assert isinstance(ping, ec.Ok) and ping.result["contract_version"] == "1.5", ping
 
 
 def _step5(text: str) -> str:
