@@ -79,7 +79,8 @@ _GRAPH_CFG = w.Cfg(
     safe_vars=C({"lines", "tierColor", "tierLabel", "conf", "taintedHtml", "staleHtml", "replStr"}),
     accepted=(
         ('detail-label">${label}', "label",
-         "`field(label, ...)`: every call passes a string literal (pinned below)"),
+         "`field(label, ...)`: every call passes a string literal, or the one template "
+         "`Goal ${i + 1}` over the forEach index (pinned below)"),
         ('<span class="v">${cnt}</span>', "cnt", "a count this page computed itself: a number"),
         ('<span class="k">${label}</span>', "label",
          "a label from NODE_STYLE, which /api/schema serves from the server's own schema, "
