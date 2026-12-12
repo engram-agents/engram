@@ -31,7 +31,8 @@ unreleased dev commit. None was pushed, and each scratch repository is gone.)
 
 | Role | Who | Does |
 |---|---|---|
-| Signer | One of the two key holders named in `PINNED_KEYS` (`tools/engram-selfreload/bin/selfreload_check.py`) | Builds, measures the digest, writes the annotation, signs and pushes the tag. |
+| Signer | One of the two key holders named in `PINNED_KEYS` (`tools/engram-selfreload/bin/selfreload_check.py`) | Builds, measures the digest, writes the annotation and signs the tag. Pushes it only when the signer is also the release seat (step 5). |
+| Release seat | The seat that runs [`RELEASING.md`](RELEASING.md) | Pushes the deploy tag when the signer is not the release seat: the tag ruleset `deployable-tags-release-seat-only` lets only the release seat create `refs/tags/deploy/*` and `refs/tags/v*` (step 5). |
 | Verifier | The other holder | Builds the same inputs on their own seat, matches the digest before the signature, and verifies the pushed tag with the real helper after it. |
 | Tester | A seat named in the annotation (tagged state only) | Takes the tagged release first. Never the signer. |
 
@@ -39,8 +40,8 @@ Either holder may sign. The other is the verifier for that release.
 
 ## What a signed tag is
 
-An annotated tag, signed with the holder's OpenPGP key, whose message is
-exactly these lines (format and checks: `tools/engram-selfreload/README.md`):
+An annotated tag, signed with the holder's OpenPGP key, whose message starts
+with these five key lines (format and checks: `tools/engram-selfreload/README.md`):
 
 ```
 tester: <seat name>
@@ -51,8 +52,21 @@ tier: dev
 ```
 
 The `tester:` line is for the tagged state only, and never names the signer.
-The helper reads each line as `key: value` exactly, so a comment on a line
-makes it malformed.
+The helper takes a line as a key line when it starts with `tester:`, `commit:`,
+`tree:`, `digest:` or `tier:`, and reads each key line as `key: value` exactly,
+so a comment on a key line makes it malformed. Every other line is ignored and
+never printed.
+
+Prose may follow the key lines, after a blank line. The prose must be true,
+because only people read it: nothing checks it. No prose line may start with
+`tester:`, `commit:`, `tree:`, `digest:` or `tier:`. The helper reads any line
+that starts with one of those words as that key line. If the key is already in
+the message, the line is refused as a duplicate key. If its value does not fit
+the key's format, it is refused as malformed. Otherwise it is taken as the
+key's value: a prose line `tier: dev` in a message with no tier line would
+become the tier. (Pinned by
+`test_g5_a_prose_line_that_starts_with_a_key_word_refuses_as_a_duplicate` in
+`tests/test_selfreload_check_4327.py`.)
 
 Two names, two states:
 
@@ -209,10 +223,67 @@ tagged tag is the tester's, on the tester's seat, before the tester takes it.
 
 ### 5. Push, then the verifier verifies (signer, then verifier)
 
+When the signer is the release seat, the signer pushes (when it is not, see
+"If the signer is not the release seat" below):
+
 ```bash
 git push origin refs/tags/deploy/YYYY-MM-DD-green
 git ls-remote origin 'refs/tags/deploy/YYYY-MM-DD-green^{}'   # must print <commit>
 ```
+
+**If the signer is not the release seat, the release seat pushes.** The tag
+ruleset `deployable-tags-release-seat-only` lets only the release seat create
+`refs/tags/deploy/*` and `refs/tags/v*`. A push from any other account is
+refused (measured on the first live signing, `deploy/2026-12-13`, 2026-12-12):
+
+```
+remote: - Cannot create ref due to creations being restricted.
+ ! [remote rejected]   deploy/2026-12-13 -> deploy/2026-12-13 (push declined due to repository rule violations)
+```
+
+The signer hands over the signed tag object as a bundle that holds only that
+object (about 1.8 KB), and names the object id and the bundle's sha256 to the
+release seat:
+
+```bash
+git bundle create <file> refs/tags/deploy/YYYY-MM-DD-green ^<commit>   # only the tag object
+git rev-parse refs/tags/deploy/YYYY-MM-DD-green                        # the object id to send
+sha256sum <file>                                                 # the digest to send
+```
+
+The signer also sends what step 4's checks compare the tag against: `<commit>`,
+the matched digest, the tier, and for a tagged tag the tester's seat name. The
+release seat's keyring must hold both holders' public keys ("Before the first
+signature", above), and its `verify-tag` pin argument is the one step 4 gives.
+
+The release seat, in a clone that already has `<commit>`:
+
+```bash
+sha256sum <file>                                                    # must equal what the signer sent
+git fetch <file> refs/tags/deploy/YYYY-MM-DD-green:refs/tags/deploy/YYYY-MM-DD-green
+git rev-parse refs/tags/deploy/YYYY-MM-DD-green                           # must equal the object id the signer sent
+```
+
+Then the release seat checks the tag against what the signer sent **before**
+pushing, because a failed check after a push burns the date (below). For a green tag that is step 4's
+`verify-tag` command, with the release seat's own `--seat-home`. For a tagged
+tag, when the release seat is the named tester, it runs the same `verify-tag`
+command on its own seat (on the first live signing the release seat was the
+tester, and the helper exited 0 with `state=tagged` before the push). When it
+is not the tester, it uses the checks step 4 gives in place of the helper,
+because the helper takes a tagged tag only on the tester's seat. Only then:
+
+```bash
+git push origin refs/tags/deploy/YYYY-MM-DD-green
+git ls-remote origin 'refs/tags/deploy/YYYY-MM-DD-green^{}'   # must print <commit>
+```
+
+For a tagged tag, use the name without `-green` in all of these commands.
+
+The object id survives this round trip: on the first live signing (issue
+#5181), fetching the bundle into a scratch clone gave the same id, and
+`VALIDSIG` was unchanged. The verifier's check
+(next paragraph) does not change.
 
 The verifier fetches the tag and runs step 4's check for that state on their
 own seat, with their own keyring and ENGRAM home. Both outputs go in the

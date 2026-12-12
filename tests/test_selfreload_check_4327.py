@@ -1085,6 +1085,41 @@ def test_g5_prose_around_the_key_lines_is_ignored(tmp_path, shims):
     assert _verify(repo, shims, GREEN_TAG).returncode == 0
 
 
+@pytest.mark.parametrize("name", BOTH)
+def test_g5_prose_after_the_key_lines_leaves_exactly_the_key_lines_read(tmp_path, shims, name):
+    # #5181: a signed tag's message may carry prose after the five key lines. A line is a key line only when it
+    # STARTS with a key word, so a colon mid-line (or a key word mid-line) is prose: ignored, never printed.
+    repo = make_repo(tmp_path / "r")
+    prose = ("Notes: the first live signing.", "This line says commit: not at the start.")
+    sign_tag(repo, shims, name, message=annotation(repo, tester=_tester_for(name), extra=("", *prose)))
+    r = _verify(repo, shims, name)
+    assert r.returncode == 0, r.stderr
+    assert set(tag_line(r)) == (EXPECTED_BASE_KEYS if name == BASE_TAG else EXPECTED_GREEN_KEYS)
+    for line in prose:
+        assert line not in r.stdout
+
+
+@pytest.mark.parametrize("key", ["tester", "commit", "tree", "digest", "tier"])
+def test_g5_a_prose_line_that_starts_with_a_key_word_refuses_as_a_duplicate(tmp_path, shims, key):
+    # #5181: a prose line that starts with a key word IS a key line; the duplicate check runs before the value
+    # check, so the prose after the colon does not matter. BASE_TAG so that every key already exists.
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG, message=annotation(repo, tester="sol", extra=(f"{key}: wrapped prose that goes on",)))
+    r = _verify(repo, shims, BASE_TAG)
+    _refused(r)
+    assert f"duplicate key {key}" in r.stderr
+    assert r.stdout.strip() == ""
+
+
+def test_g5_a_prose_line_with_a_leading_space_is_not_a_key_line(tmp_path, shims):
+    # #5181: the control for the cell above: the same words, indented one space, pass, so the refusal comes
+    # from the START of the line.
+    repo = make_repo(tmp_path / "r")
+    sign_tag(repo, shims, BASE_TAG, message=annotation(repo, tester="sol", extra=(" commit: indented prose",)))
+    r = _verify(repo, shims, BASE_TAG)
+    assert r.returncode == 0, r.stderr
+
+
 def test_g5_a_non_utf8_annotation_refuses(tmp_path, shims):
     repo = make_repo(tmp_path / "r")
     sign_tag(repo, shims, GREEN_TAG)
