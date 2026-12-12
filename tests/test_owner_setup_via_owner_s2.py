@@ -212,6 +212,22 @@ def test_2_flag_on_a_failed_rung_is_exit_7_naming_the_rung_and_the_socket_is_nev
     assert _user_version(db) == fault_at - 1                # the failed rung did not bump
     assert later_ran == []                                  # no later rung ran
     assert len(_backups(home)) == 1                         # the failed run's backup is KEPT (retry / post-mortem)
+    # the exit-7 cleanup (fairy round 1): nothing stays open or held after the refusal ...
+    assert owner._owner_conn is None and owner._client_read_conn is None
+    # ... so the supervisor's retry, with the fault gone, takes the maintenance lock and finishes the ladder
+    monkeypatch.undo()
+    retry = eo.EngramdOwner(home, request_deadline=0.6)
+    retry.start(install_signal_handlers=False)
+    try:
+        assert _user_version(db) == latest
+    finally:
+        retry.stop()
+
+
+def test_2d_the_whole_exit_7_message_is_bounded_whatever_its_parts_add_up_to():
+    msg = str(eo.OwnerSetupFailed("x" * 2000))
+    assert len(msg) == eo.SETUP_FAILED_MESSAGE_CHARS == 500 and msg.endswith("...")
+    assert str(eo.OwnerSetupFailed("short")) == "short"
 
 
 # --- cell 3: a failed pre-migration backup refuses, names the backup, no rung runs ---------------------
@@ -549,6 +565,38 @@ def test_11a_the_owner_counts_null_embeddings_but_never_loads_the_model_or_touch
     owner.start(install_signal_handlers=False)
     try:
         assert owner._setup_outcome["null_embeddings"] == 1, owner._setup_outcome
+    finally:
+        owner.stop()
+
+
+# cell 11b (fairy round 1, blocker): a FAILING count in the owner must not reach the restore flag either
+# (the shared except handler used to write the `detection-failed` flag from the owner's connection)
+@requires_linux_owner
+def test_11b_a_failing_count_in_the_owner_writes_no_restore_flag_and_is_reported(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest - 1)
+    _write_config(home, flag=True)
+    core = _core()
+
+    def forbidden(*a, **k):
+        raise AssertionError("the owner touched the embedding model or the restore flag")
+
+    class CountBroke(Exception):
+        pass
+
+    def broken_count(conn):
+        raise CountBroke("database is locked")
+    monkeypatch.setattr(core._embedder, "is_available", forbidden)
+    monkeypatch.setattr(core, "_set_embedding_restore_flag", forbidden)
+    monkeypatch.setattr(core, "_clear_embedding_restore_flag", forbidden)
+    monkeypatch.setattr(core, "_count_missing_embeddings", broken_count)
+    owner = eo.EngramdOwner(home, request_deadline=0.6)
+    owner.start(install_signal_handlers=False)       # the count failing is not a setup failure
+    try:
+        out = owner._setup_outcome
+        assert "null_embeddings" not in out, out
+        assert out["null_embeddings_error"] == "CountBroke", out   # the class name only, never the text
+        assert "locked" not in repr(out), out
     finally:
         owner.stop()
 

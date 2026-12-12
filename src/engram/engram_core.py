@@ -6334,14 +6334,21 @@ def _run_db_one_time_setup(
         # whole path exists to survive), the outer try/except still
         # fails safe by skipping the write entirely — same best-effort
         # posture this function has always had.
-        try:
-            _set_embedding_restore_flag(
-                conn, null_count=-1,
-                cause=f"detection-failed: {type(_embed_restore_err).__name__}",
-                respect_lease=True,
-            )
-        except Exception:
-            pass  # best-effort -- must not also break setup itself
+        if via_owner_conn:
+            # S-2 (#2652): the owner never writes the restore flag, not even this one. It reports that the
+            # count failed (and only the exception's class name, never its text); the server, which owns
+            # the flag, treats a missing `null_embeddings` beside this key as "count unknown".
+            if outcome is not None:
+                outcome["null_embeddings_error"] = type(_embed_restore_err).__name__
+        else:
+            try:
+                _set_embedding_restore_flag(
+                    conn, null_count=-1,
+                    cause=f"detection-failed: {type(_embed_restore_err).__name__}",
+                    respect_lease=True,
+                )
+            except Exception:
+                pass  # best-effort -- must not also break setup itself
 
     # Rebuild FTS triggers — safe to run multiple times, and this always-run
     # (non-version-gated) block is why a NEW graph, or an existing graph on

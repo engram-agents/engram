@@ -896,7 +896,15 @@ class OwnerSetupFailed(RuntimeError):
     cause: "pre-migration backup failed: <error>" (no rung ran) or "migration rung N (<what it is>) raised:
     <error>" (the rungs before N landed; N and the later ones did not). Raised before the client-read connection
     opens and before the socket is bound, so a refusal binds nothing. main() maps it to EXIT_SETUP_FAILED (7),
-    which the supervisor retries with back-off (it is not in any restart-prevent list)."""
+    which the supervisor retries with back-off (it is not in any restart-prevent list).
+
+    The message is bounded as a whole (SETUP_FAILED_MESSAGE_CHARS), whatever its parts add up to."""
+
+    def __init__(self, message: str = "") -> None:
+        message = str(message)
+        if len(message) > SETUP_FAILED_MESSAGE_CHARS:
+            message = message[:SETUP_FAILED_MESSAGE_CHARS - 3] + "..."
+        super().__init__(message)
 
 
 class OwnerStoreLockDirUnusable(RuntimeError):
@@ -922,6 +930,7 @@ class OwnerStorePathNotRegular(RuntimeError):
 # no store content beyond a short sanitized excerpt of the error that caused it.
 _SETUP_FAILED_TAIL = "Nothing was bound; the supervisor retries with back-off."
 SETUP_REASON_EXCERPT_CHARS = 200
+SETUP_FAILED_MESSAGE_CHARS = 500
 _PATH_TOKEN = re.compile(r"(<home>)?(?:[A-Za-z]:)?(?:[/\\][^\s'\"<>:;,)]+)+")
 
 
