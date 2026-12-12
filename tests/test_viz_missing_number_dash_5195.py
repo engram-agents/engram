@@ -158,6 +158,30 @@ def test_workbench_pts_span_keeps_the_old_text_for_a_number(pts, score, expect):
     assert out == expect, out
 
 
+@needs_node
+@pytest.mark.parametrize("score", ["0.5", "0"])
+@pytest.mark.parametrize("pts", ["null", "'abc'", "undefined"])
+def test_workbench_pts_span_arrow_value_is_a_dash_when_the_declaration_is_missing(pts, score):
+    """`aScore * aspect.points` is 0 for null points and NaN for a string; neither is a score."""
+    out = _render(BENCH, _expr_bench_pts(), f"const aspect = {{points: {pts}}}; const aScore = {score};")
+    assert out == "&rarr; -- / -- pts", out
+
+
+@needs_node
+@pytest.mark.parametrize("pts,score,expect", [("25", "0.5", "&rarr; 12.5 / 25 pts"),
+                                              ("0", "0.5", "&rarr; 0.0 / 0 pts")])
+def test_workbench_pts_span_arrow_value_is_a_number_for_a_declared_number_even_zero(pts, score, expect):
+    out = _render(BENCH, _expr_bench_pts(), f"const aspect = {{points: {pts}}}; const aScore = {score};")
+    assert out == expect, out
+
+
+@needs_node
+@pytest.mark.parametrize("pts", ["null", "'abc'", "3"])
+def test_workbench_pts_span_arrow_value_is_a_dash_when_the_score_is_null(pts):
+    out = _render(BENCH, _expr_bench_pts(), f"const aspect = {{points: {pts}}}; const aScore = null;")
+    assert out.startswith("&rarr; -- / "), out
+
+
 # (which array, index, the text the sub text prints with every other operand a real number)
 _DOMAIN_CELLS = [("input_domain", 0), ("input_domain", 1), ("output_range", 0), ("output_range", 1)]
 _BASE = {"input_domain": [0, 1], "output_range": [0, 1]}
