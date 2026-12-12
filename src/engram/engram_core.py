@@ -5636,6 +5636,65 @@ def _rebuild_cascade_markers_for_resolved_kind(conn: sqlite3.Connection, bump_ve
             conn.execute("PRAGMA foreign_keys=ON")
 
 
+# S-2 (#2652): the ONE capping function for every message that goes into an agent's context (the owner's
+# refusal reasons, the owner's `ensure_setup` error, the server's refusal raised from `_get_db`).
+_PATH_TOKEN = re.compile(r"(<home>)?(?:[A-Za-z]:)?(?:[/\\][^\s'\"<>:;,)]+)+")
+
+
+def capped_for_agent(text, home, limit: int) -> str:
+    """`text` made safe to put in an agent's context: the home directory spelled `<home>`, any other
+    path-shaped token spelled `<path>`, only printable characters, whitespace collapsed, at most `limit` characters
+    in total (a cut ends in `...`). Pure: reads no file and no flag."""
+    text = str(text)
+    for spelling in {str(home), os.path.realpath(str(home))}:
+        if spelling:
+            text = text.replace(spelling, "<home>")
+    text = _PATH_TOKEN.sub(lambda m: m.group(1) or "<path>", text)
+    text = "".join(ch if ch.isprintable() else " " for ch in text)
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[:limit - 3] + "..."
+    return text
+
+
+def _apply_embedding_restore_state(conn: sqlite3.Connection, null_count: int) -> bool:
+    """The restore-completeness decision for a store with `null_count` embeddings missing (#3075), on `conn`:
+    count > 0 and the embedder available -> flag `regeneration-pending` (the caller starts the regeneration thread,
+    after every lock is released: this returns True); count > 0 and no embedder -> flag `embedder-unavailable`
+    (False); count 0 -> clear any stale flag (False). Every write is lease-respecting. ONE copy: the direct setup
+    (`_run_db_one_time_setup`) and the server beside a live owner (S-2: `_get_db` with the count the owner
+    reported) both call it. May raise; the callers' handlers record `detection-failed`."""
+    if null_count > 0:
+        # #345 PR2 (A2): the `enabled`-gated branch (cause="disabled-by-config") is retired. An UNAVAILABLE
+        # embedder is handled synchronously rather than by scheduling a thread that would provably no-op
+        # (every node outcome would be "skipped", per C2's contract): the identical end state, no thread hop.
+        if not _embedder.is_available():
+            _set_embedding_restore_flag(
+                conn, null_count=null_count, cause="embedder-unavailable", respect_lease=True,
+            )
+            return False
+        _set_embedding_restore_flag(
+            conn, null_count=null_count, cause="regeneration-pending", respect_lease=True,
+        )
+        return True
+    # No NULL embeddings at all -- clear any stale flag left by an earlier crashed/failed attempt (a resolved
+    # problem must not read as permanently broken; see _clear_embedding_restore_flag's own docstring).
+    _clear_embedding_restore_flag(conn, respect_lease=True)
+    return False
+
+
+def _record_restore_detection_failed(conn: sqlite3.Connection, error_class: str) -> None:
+    """Best-effort: the durable `detection-failed: <class>` restore flag (null_count=-1 is a SENTINEL, the real
+    count is unknown, never zero), so the hooks surface "restore state unknown" instead of silence. Never raises
+    (a broken detection path must not also break setup). Shared by the direct setup's handler and the server's."""
+    try:
+        _set_embedding_restore_flag(
+            conn, null_count=-1, cause=f"detection-failed: {error_class}", respect_lease=True,
+        )
+    except Exception:
+        pass
+
+
 def _run_db_one_time_setup(
     conn: sqlite3.Connection,
     outcome: "dict | None" = None,
@@ -6262,41 +6321,9 @@ def _run_db_one_time_setup(
             if outcome is not None:
                 outcome["null_embeddings"] = _count_missing_embeddings(conn)
         elif not _fresh_regeneration_lease_held(conn):
-            _null_emb_before = _count_missing_embeddings(conn)
-            if _null_emb_before > 0:
-                # #345 PR2 (A2): the `enabled`-gated branch that used to
-                # live here (cause="disabled-by-config") is REMOVED -- the
-                # toggle is retired and the startup gate already refuses
-                # to start with `enabled: false`, so that cause is now
-                # unreachable code. See this function's own docstring.
-                if not _embedder.is_available():
-                    # Judgment call (documented in the PR handoff): Borges's
-                    # ruling named `enabled` as the synchronous gate explicitly;
-                    # extending the same synchronous treatment to a verifiably
-                    # UNAVAILABLE embedder (rather than scheduling a thread that
-                    # would provably no-op — every node outcome would be
-                    # "skipped", per C2's contract) is a superset-safe
-                    # extension, not a contradiction: it produces the identical
-                    # end state the async path would eventually reach anyway,
-                    # without the pointless thread hop.
-                    _set_embedding_restore_flag(
-                        conn, null_count=_null_emb_before, cause="embedder-unavailable",
-                        respect_lease=True,
-                    )
-                else:
-                    _set_embedding_restore_flag(
-                        conn, null_count=_null_emb_before, cause="regeneration-pending",
-                        respect_lease=True,
-                    )
-                    _needs_async_embedding_regen = True
-            else:
-                # No NULL embeddings at all -- clear any stale flag left by
-                # an earlier crashed/failed attempt (documented judgment
-                # call, see _clear_embedding_restore_flag's own docstring:
-                # not explicitly named in Borges's ruling, but required so
-                # a resolved problem doesn't read as permanently broken
-                # until the DB happens to pick up a fresh NULL row).
-                _clear_embedding_restore_flag(conn, respect_lease=True)
+            _needs_async_embedding_regen = _apply_embedding_restore_state(
+                conn, _count_missing_embeddings(conn)
+            )
     except Exception as _embed_restore_err:
         print(
             "[_run_db_one_time_setup] embedding restore-completeness check "
@@ -6341,14 +6368,7 @@ def _run_db_one_time_setup(
             if outcome is not None:
                 outcome["null_embeddings_error"] = type(_embed_restore_err).__name__
         else:
-            try:
-                _set_embedding_restore_flag(
-                    conn, null_count=-1,
-                    cause=f"detection-failed: {type(_embed_restore_err).__name__}",
-                    respect_lease=True,
-                )
-            except Exception:
-                pass  # best-effort -- must not also break setup itself
+            _record_restore_detection_failed(conn, type(_embed_restore_err).__name__)
 
     # Rebuild FTS triggers — safe to run multiple times, and this always-run
     # (non-version-gated) block is why a NEW graph, or an existing graph on
@@ -7543,6 +7563,169 @@ def _run_db_one_time_setup(
     return _needs_async_embedding_regen
 
 
+# ── S-2 (#2652): the server's one-time setup beside a live engramd owner ─────────────────────────────────
+# Behind `engramd.setup_via_owner` (default OFF; flag OFF changes nothing here). With the flag ON the OWNER migrates the
+# store (at its own start, and again on an `ensure_setup` call); a server (or hook) never does setup beside a live
+# owner. The decision is made ONCE per process per resolved DB path, BEFORE `_db_setup_lock` or the setup lock
+# directory is taken (so an owner in this very process, as the cells run one, can answer without a deadlock):
+#   owner DOWN (ping Unavailable `down`, or `ensure_setup` -> down)  today's path, unchanged;
+#   owner LIVE, hook-class caller                                    nothing: no setup, no ask;
+#   owner LIVE, server-class                                         ask `ensure_setup` ONCE; no setup statement here;
+#   owner up but FAILING (ping not Ok, or the ask fails any other way)  no setup here; a store at the current schema
+#       proceeds, a store behind raises. A no-answer is never read as "the owner is old" nor as leave to migrate.
+SETUP_VIA_OWNER_FLAG_KEY = "setup_via_owner"
+SETUP_BESIDE_OWNER_MESSAGE_CHARS = 800
+
+
+class OwnerSetupRefused(RuntimeError):
+    """`_get_db` with `engramd.setup_via_owner` ON and a live owner: the owner could not (or did not) bring the store to
+    this server's schema version, and this server never migrates beside a live owner. The message is capped
+    (`capped_for_agent`, at most SETUP_BESIDE_OWNER_MESSAGE_CHARS) and carries no path."""
+
+
+def _setup_via_owner_flag_on() -> bool:
+    """True iff `engramd.setup_via_owner` is the JSON boolean `true` in this home's config AND the store is this
+    home's own. Any failure to read it (a helper that cannot load, an unreadable config) is OFF."""
+    try:
+        # The flag module sits beside this file in every layout (plugin root, src/engram) and is already a
+        # runtime file of the session-start hook; `tools/_owner_read.py` is NOT, so it is imported only once
+        # the flag is ON (flag OFF loads nothing new).
+        import engramd_owner_flags
+        if engramd_owner_flags.flag_on(SETUP_VIA_OWNER_FLAG_KEY, CONFIG_PATH) is not True:
+            return False
+        return os.path.realpath(DB_PATH) == os.path.realpath(Path(DATA_DIR) / "knowledge.db")
+    except (Exception, SystemExit):
+        return False
+
+
+def _setup_owner_spec():
+    from tools import _owner_read as owner_read
+    return owner_read.OwnerReadSpec(
+        flag_key=SETUP_VIA_OWNER_FLAG_KEY, error_cls=OwnerSetupRefused, home=Path(DATA_DIR), never_empty="",
+    )
+
+
+def _classify_owner_for_setup() -> str:
+    """"live" (ping Ok), "down" (ping Unavailable with reason `down`: nothing is listening) or "failing" (anything
+    else, including a client that cannot be loaded or that raises)."""
+    try:
+        from tools import _owner_read as owner_read
+        client = owner_read.import_runtime("engramd_client")
+        pinged = client.read(
+            "ping", {}, timeout=_setup_owner_spec().per_call, socket_path=client.socket_path_for_home(DATA_DIR),
+        )
+        if isinstance(pinged, client.Ok):
+            return "live"
+        if isinstance(pinged, client.Unavailable) and pinged.reason == "down":
+            return "down"
+    except (Exception, SystemExit):
+        pass
+    return "failing"
+
+
+def _refuse_beside_owner(text: str) -> "OwnerSetupRefused":
+    return OwnerSetupRefused(capped_for_agent(text, DATA_DIR, SETUP_BESIDE_OWNER_MESSAGE_CHARS))
+
+
+def _no_setup_beside_failing_owner(why: str) -> None:
+    """The owner is up but gave no usable answer: this process does NO setup. `PRAGMA user_version` is read through a
+    NEW read-only connection (`mode=ro`, deliberately NOT `immutable`: an immutable open of a file the owner is writing
+    can read torn state). At or above LATEST_SCHEMA_VERSION returns (the caller proceeds, and does not mark the path
+    done, so the next call decides again); below it raises, naming the owner's failure."""
+    try:
+        uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
+        probe = sqlite3.connect(uri, uri=True)
+        try:
+            found = probe.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            probe.close()
+    except Exception as exc:
+        raise _refuse_beside_owner(
+            f"the engramd owner is up but did not answer ensure_setup ({why}), and the store's schema version "
+            f"could not be read ({type(exc).__name__}). This server does not set up the store beside a live "
+            f"owner. Check the owner log, then restart the owner."
+        ) from exc
+    if found >= LATEST_SCHEMA_VERSION:
+        return
+    raise _refuse_beside_owner(
+        f"the engramd owner is up but did not answer ensure_setup ({why}), and the store is at schema version "
+        f"{found} while this server needs {LATEST_SCHEMA_VERSION}. This server does not migrate the store beside a "
+        f"live owner. Check the owner log, then restart the owner."
+    )
+
+
+def _decide_setup_beside_owner(setup_wait: str) -> "tuple[str, dict | None]":
+    """The once-per-path decision (flag ON). Returns `(route, answer)`:
+      ("direct", None)    run today's setup (owner down);
+      ("skip", None)      a hook beside a live owner: nothing, and the path is not marked;
+      ("current", None)   the owner gave no answer but the store is at the current schema: proceed, path not marked;
+      ("answered", dict)  the owner's `ensure_setup` answer (state current/migrated, versions at least this server's).
+    Raises OwnerSetupRefused (capped, no path) when the store must not be used."""
+    from tools import _owner_read as owner_read
+
+    state = _classify_owner_for_setup()
+    if state == "down":
+        return "direct", None
+    if state == "live" and setup_wait == SETUP_WAIT_HOOK:
+        return "skip", None
+    if state == "failing":
+        _no_setup_beside_failing_owner("the owner's ping did not succeed")
+        return "current", None
+    try:
+        answer = owner_read.write(_setup_owner_spec(), "ensure_setup", {})
+    except Exception as exc:
+        reason = getattr(exc, "owner_reason", None)
+        if reason == "down":
+            return "direct", None  # it died between the ping and the ask
+        _no_setup_beside_failing_owner(f"reason {reason or 'none'}, commit {getattr(exc, 'owner_commit', None) or 'none'}")
+        return "current", None
+    ints = all(isinstance(answer.get(k), int) and not isinstance(answer.get(k), bool)
+               for k in ("user_version", "owner_latest_schema_version"))
+    if answer.get("state") not in ("current", "migrated", "failed") or not ints:
+        _no_setup_beside_failing_owner("a malformed answer")
+        return "current", None
+    if answer["state"] == "failed":
+        raise _refuse_beside_owner(
+            f"the engramd owner could not set up the store (ensure_setup failed, schema version "
+            f"{answer['user_version']}, this server needs {LATEST_SCHEMA_VERSION}): {answer.get('error') or 'no error text'}. "
+            f"This server does not migrate the store beside a live owner. Fix the cause, then restart the owner."
+        )
+    if answer["owner_latest_schema_version"] < LATEST_SCHEMA_VERSION or answer["user_version"] < LATEST_SCHEMA_VERSION:
+        raise _refuse_beside_owner(
+            f"the engramd owner is older than this server (its code knows schema version "
+            f"{answer['owner_latest_schema_version']}, the store is at {answer['user_version']}, this server needs "
+            f"{LATEST_SCHEMA_VERSION}). This server never migrates the store beside a live owner: restart the owner "
+            f"on the current build."
+        )
+    return "answered", answer
+
+
+def _restore_state_from_owner_answer(conn: sqlite3.Connection, answer: dict) -> bool:
+    """The restore-completeness work for a store the OWNER set up, on THIS server's own connection, after the decision and
+    with no lock held, in today's order: lease check, then `_apply_embedding_restore_state` with the owner's count
+    (returns whether the regeneration thread is needed). The owner reports `null_embeddings` (an int) or, when its
+    count failed, `null_embeddings_error` (a class name) and no count; a missing count is written as the same
+    `detection-failed: <class>` flag the direct handler writes. Never raises, as the direct block."""
+    try:
+        count = answer.get("null_embeddings")
+        if isinstance(count, int) and not isinstance(count, bool):
+            if _fresh_regeneration_lease_held(conn):
+                return False
+            return _apply_embedding_restore_state(conn, count)
+        name = answer.get("null_embeddings_error")
+        name = "".join(ch for ch in str(name) if ch.isalnum() or ch == "_")[:80] if name else "OwnerCountMissing"
+        _record_restore_detection_failed(conn, name or "OwnerCountMissing")
+        return False
+    except Exception as err:
+        print(
+            "[_get_db] embedding restore-completeness check FAILED beside the owner (continuing; DB may still "
+            f"have NULL embeddings: run tools/engram-regenerate-embeddings.py to check/repair): {err!r}",
+            file=sys.stderr,
+        )
+        _record_restore_detection_failed(conn, type(err).__name__)
+        return False
+
+
 def _get_db(setup_wait: str = SETUP_WAIT_SERVER) -> sqlite3.Connection:
     """Get a database connection, creating tables if needed.
 
@@ -7694,26 +7877,43 @@ def _get_db(setup_wait: str = SETUP_WAIT_SERVER) -> sqlite3.Connection:
 
     _needs_async_embedding_regen = False
     if resolved_db_path not in _db_setup_done_paths or not _schema_present():
-        with _db_setup_lock:
-            if resolved_db_path not in _db_setup_done_paths or not _schema_present():
-                # #3767: cross-process lock around the WHOLE setup. State is
-                # (re)read only inside it: _run_db_one_time_setup reads
-                # user_version and every backfill gate after this point. The
-                # async regen thread below still starts after BOTH locks are
-                # released.
+        # S-2 (#2652): flag ON, decide ONCE, before either setup lock is taken, whether this process runs the
+        # setup itself ("direct": the block below, unchanged) or the live owner does (_decide_setup_beside_owner).
+        # Flag OFF: today's code, plus one config read.
+        _route, _owner_answer = "direct", None
+        if _setup_via_owner_flag_on():
+            try:
+                _route, _owner_answer = _decide_setup_beside_owner(setup_wait)
+            except BaseException:
                 try:
-                    _setup_fd = _acquire_db_setup_lock(setup_wait)
-                except DbSetupLockError:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+        if _route == "answered":
+            _db_setup_done_paths.add(resolved_db_path)
+            _needs_async_embedding_regen = _restore_state_from_owner_answer(conn, _owner_answer)
+        elif _route == "direct":
+            with _db_setup_lock:
+                if resolved_db_path not in _db_setup_done_paths or not _schema_present():
+                    # #3767: cross-process lock around the WHOLE setup. State is
+                    # (re)read only inside it: _run_db_one_time_setup reads
+                    # user_version and every backfill gate after this point. The
+                    # async regen thread below still starts after BOTH locks are
+                    # released.
                     try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    raise
-                try:
-                    _needs_async_embedding_regen = _run_db_one_time_setup(conn)
-                finally:
-                    _release_db_setup_lock(_setup_fd)
-                _db_setup_done_paths.add(resolved_db_path)
+                        _setup_fd = _acquire_db_setup_lock(setup_wait)
+                    except DbSetupLockError:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        raise
+                    try:
+                        _needs_async_embedding_regen = _run_db_one_time_setup(conn)
+                    finally:
+                        _release_db_setup_lock(_setup_fd)
+                    _db_setup_done_paths.add(resolved_db_path)
 
     # #3075 C5 round 2 (Borges's design ruling): start the NULL-only
     # embedding regeneration on a daemon thread ONLY AFTER _db_setup_lock
