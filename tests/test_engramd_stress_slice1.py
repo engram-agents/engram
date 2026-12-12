@@ -108,6 +108,27 @@ def test_marker_is_written_and_fsynced_before_the_injected_delay_sleeps(profile,
     assert seen["fsyncs_before_sleep"] >= 1, "the marker must be fsynced before the delay sleeps"
 
 
+def test_the_marker_is_written_after_the_real_call_has_run(profile, tmp_path, monkeypatch):
+    """S2 (suggestion). The window is open only once the real call has done its work (a commit, a read-back): the
+    marker must show that side effect already happened. Red under a marker written BEFORE `real(...)` returns (a
+    kill on it would land before the thing the scenario names)."""
+    marker = tmp_path / "windows.jsonl"
+    effects = []
+    seen = {}
+    real_write = profile._write_window_marker
+
+    def spy(path, target, n):
+        seen["effects_at_marker"] = list(effects)
+        real_write(path, target, n)
+    monkeypatch.setattr(profile, "_write_window_marker", spy)
+    monkeypatch.setattr(profile.time, "sleep", lambda s: None)
+    mod = type(sys)("fake_mod")
+    mod.fn = lambda: effects.append("committed")
+    profile._inject_into_function({"fake_mod": mod}, "fake_mod:fn", 0.1, marker=marker)
+    mod.fn()
+    assert seen["effects_at_marker"] == ["committed"]
+
+
 def test_marker_counts_calls_per_target_and_appends(profile, tmp_path, monkeypatch):
     """Each call of the injected function adds one line, numbered 1, 2, ... per target (the harness tells a
     pre-commit call from a post-commit one by the ordinal). Red under a marker that overwrites the file or
@@ -540,6 +561,51 @@ def test_a_control_that_stays_green_is_blind(script):
     assert _verdict(script, control=True, reds=["O1: n1 touched twice"]) == "red"
 
 
+def test_a_control_red_for_another_reason_is_blind_not_fired(script):
+    """B2. The control fires only if O1 is among its reds. Red by O4, O5, O6 or a survival count alone says the
+    oracle that must see m1 (O1) did not: BLIND, and the reason says so. Red under a decider that counts any red
+    as the control firing."""
+    for other in (["O4 after_kill: integrity=bad"], ["O6 1 replayed ack(s) differ"], ["O5 after_restart: total"],
+                  ["S2: 0 write(s) survived the kill, expected 1"]):
+        verdict, why = script.decide_verdict(**dict(marker_seen=True, kill_scenario=True, forced_replay=True,
+                                                    o6_comparisons=1, acked_fraction=1.0, floor=0.75,
+                                                    control=True, reds=other))
+        assert verdict == "BLIND" and "not by O1" in why, (other, verdict, why)
+    assert _verdict(script, control=True, reds=["O6 x", "O1 after_restart: node n1 touched 2 time(s)"]) == "red"
+
+
+def _cell_row(cid, verdict, control=False):
+    return {"id": cid, "verdict": verdict, "control": control}
+
+
+def test_a_campaign_with_zero_cells_is_blind(script):
+    """B1. Nothing ran, so nothing was shown: BLIND (exit 7), never PASS / exit 0. Red under a campaign verdict
+    that is PASS when no cell is red."""
+    verdict, why, code = script.campaign_verdict([])
+    assert verdict == "BLIND" and code == script.EXIT_STRESS_BLIND and "no cells" in why
+
+
+def test_a_campaign_without_the_control_cell_is_blind_naming_it(script):
+    """B1 / design section 4: a campaign whose mutant is not shown red is BLIND. Every cell clean but no
+    S2/use_reward cell: BLIND naming the missing control. With the control present and red: PASS. Red under a
+    campaign that passes on the cells it happened to run."""
+    verdict, why, code = script.campaign_verdict([_cell_row("S1/use_reward", "PASS")])
+    assert verdict == "BLIND" and "S2/use_reward" in why and code == script.EXIT_STRESS_BLIND
+    verdict, _why, code = script.campaign_verdict([_cell_row("S1/use_reward", "red"),
+                                                    _cell_row("S1/advance_moment_cursor", "PASS")])
+    assert verdict == "BLIND" and code == script.EXIT_STRESS_BLIND, "a red cell does not make up for a missing control"
+    ok = script.campaign_verdict([_cell_row("S1/use_reward", "PASS"), _cell_row("S2/use_reward", "red", True)])
+    assert ok[0] == "PASS" and ok[2] == 0
+
+
+def test_the_cli_with_no_ops_does_not_exit_zero(seat_home, tmp_path):
+    """B1 end to end: `--stress --stress-ops ,` runs zero cells and must not exit 0 (it is BLIND, exit 7). Red
+    under a campaign that is PASS for an empty run."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress_empty")
+    rc, rep, _ = _real_run(script, seat_home, tmp_path, extra=["--stress-ops", ","])
+    assert rc == script.EXIT_STRESS_BLIND and rep["cells"] == [] and rep["campaign"]["verdict"] == "BLIND"
+
+
 def test_a_forced_replay_with_zero_o6_comparisons_is_blind(script):
     """C-c2 / A3. Red under a decider that skips the O6 count."""
     assert _verdict(script, forced_replay=True, o6_comparisons=0) == "BLIND"
@@ -687,6 +753,56 @@ def test_assert_text_present_names_what_is_missing(script, tmp_path):
     with pytest.raises(script.MutantNotApplied) as exc:
         script.assert_text_present(f, "alpha = 2", "m-test")
     assert "m-test" in str(exc.value)
+
+
+def test_loading_engram_backup_leaves_no_bytecode_in_the_tree(script, tmp_path, monkeypatch):
+    """S1 (suggestion). The tree under test (possibly the deployed plugin) is read, never written: importing its
+    engram_backup must not drop a __pycache__ there, and the interpreter's flag is restored afterwards. Red under
+    a loader that imports with bytecode writing on."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    for name in ("engram_backup.py", "engram_regular_io.py"):
+        shutil.copy(SRC_TREE / name, tree / name)
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    monkeypatch.delitem(sys.modules, "engram_regular_io", raising=False)
+    try:
+        script._load_engram_backup(tree)
+        assert sys.dont_write_bytecode is False, "the flag must be put back"
+        assert not list(tree.rglob("*.pyc")) and not (tree / "__pycache__").exists()
+    finally:
+        sys.modules.pop("engram_regular_io", None)
+        sys.path[:] = [p for p in sys.path if p != str(tree)]
+
+
+def test_diff_states_reports_what_differs_between_two_readings(script):
+    """S3 (suggestion). The recovery finding is the diff of two readings: a changed utility, a moved cursor and a
+    changed node count are each reported; identical readings report nothing. Red under a diff that returns []."""
+    a = {"util": {"n1": 0.1, "n2": 0.0}, "cursors": {"p": 1}, "node_count": 2}
+    b = {"util": {"n1": 0.19, "n2": 0.0}, "cursors": {"p": 2}, "node_count": 3}
+    out = script._diff_states(a, b)
+    assert len(out) == 3 and any("utility" in s for s in out) and any("cursor" in s for s in out) \
+        and any("node count 2 -> 3" in s for s in out)
+    assert script._diff_states(a, a) == []
+
+
+def test_the_kill_selects_the_exact_ordinal_and_reports_an_overshoot(script):
+    """S4 (suggestion). The kill lands on marker n == kill_n. A reading that has already moved PAST it (n above,
+    none equal) is an overshoot: no kill and a named reason, never a kill in a later window. Red under `n >= kill_n`."""
+    rows = [{"target": "t", "n": 1}, {"target": "t", "n": 2}, {"target": "other", "n": 2}]
+    assert script.select_kill_marker(rows, "t", 2) == (rows[1], False)
+    assert script.select_kill_marker(rows[:1], "t", 2) == (None, False), "not yet open"
+    assert script.select_kill_marker([{"target": "t", "n": 3}], "t", 2) == (None, True), "overshot"
+    assert script.select_kill_marker([{"target": "other", "n": 9}], "t", 1) == (None, False)
+
+
+def test_the_exit_codes_and_the_liveness_floor_are_documented(script):
+    """S5 (suggestion). Exit codes 6 (NOT A PASS) and 7 (BLIND) and the --stress flags are in the --help epilog,
+    and the module docstring says the floor is computed after the retry (so NOT A PASS needs a restarted owner
+    that fails to answer) and that a hang is HarnessError exit 4. Red under an epilog or docstring without them."""
+    epi = script._EXIT_EPILOG
+    assert "6  " in epi and "NOT A PASS" in epi and "7  " in epi and "BLIND" in epi and "--stress" in epi
+    doc = script.__doc__
+    assert "after the retry" in doc and "exit 4" in doc and "--stress" in doc
 
 
 def _git(*args, cwd):
@@ -892,6 +1008,16 @@ def test_the_campaign_verdict_and_exit(full_run):
     assert camp["verdict"] == "PASS" and full_run["rc"] == 0 and camp["exit"] == 0
 
 
+def test_the_control_fires_by_o1_and_the_campaign_passes_on_it(full_run):
+    """B2, at the verdict level. The S2/use_reward control is red BECAUSE O1 fired (a reason starting `O1 ` is
+    among its reds), and the campaign verdict is PASS on that. Red under the reviewer's mutation in
+    oracle_use_reward (`elif k < lo or k > hi:` -> `elif k < lo:`): O1 goes quiet, the control is red only by O5
+    and O6, the cell reads BLIND and the campaign BLIND (exit 7), not PASS."""
+    c = _cell(full_run, "S2/use_reward")
+    assert c["verdict"] == "red" and any(r.startswith("O1 ") for r in c["reasons"]), c["reasons"]
+    assert full_run["rep"]["campaign"]["verdict"] == "PASS"
+
+
 def test_the_acks_count_by_class_and_the_report_names_each_process_build(full_run):
     """The ack classes are counted per cell and the report names the SQLite build of each process (client and
     owner separately), the store source and N. Red under a report that pools them."""
@@ -997,7 +1123,8 @@ def test_a_scratch_owner_with_a_persistent_dedupe_is_green_on_s2_so_the_control_
 
 @pytest.mark.parametrize("scenario,override,expect,verdict,exit_code", [
     # S1 aimed at a call that runs only AFTER the commit: the write survives a kill the scenario says it cannot
-    ("S1", "engramd_owner:EngramdOwner._moment_cursor_readback", "survived", "red", 1),
+    # (the cell is red; the campaign is BLIND, exit 7, because an S1-only run never showed the control red)
+    ("S1", "engramd_owner:EngramdOwner._moment_cursor_readback", "survived", "red", 7),
     # S2 aimed at a call BEFORE the commit: nothing survives a kill the scenario says lands after it. The retry is
     # then a fresh apply, not a replay, so the forced replay has no comparison and BLIND outranks red; the
     # expectation is still named in the reasons.
@@ -1042,4 +1169,6 @@ def test_legacy_index_pollution_is_printed_rebuilt_and_the_run_starts_from_a_cle
     assert "legacy index pollution" in rep["pre_run_o4"]["note"] and "clean after the rebuild" in rep["pre_run_o4"]["note"]
     (c,) = rep["cells"]
     assert c["verdict"] == "PASS" and c["o4"]["reading1"]["fts_id_sets"]["ok"] and c["o4"]["reading2"]["fts_id_sets"]["ok"]
-    assert rc == 0
+    # the cell is clean, but an S1-only run never showed the m1 control red: the CAMPAIGN is BLIND (exit 7)
+    assert rep["campaign"]["verdict"] == "BLIND" and "S2/use_reward" in rep["campaign"]["reason"]
+    assert rc == script.EXIT_STRESS_BLIND

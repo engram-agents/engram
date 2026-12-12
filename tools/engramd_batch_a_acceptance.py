@@ -94,6 +94,17 @@ other unexpected exception outside a tool run; one line, no traceback; a tool th
 artifacts cannot be read after it ran, is a FAIL, not a 4);
 5 no tool FAILed but at least one is CONTROL-SILENT (not a PASS: check those tools by hand).
 When a FAIL and a CONTROL-SILENT both occur, the exit is 1.
+
+`--stress` (the #2652 owner write-path stress test, slice 1; see the STRESS MODE section at the end of this file)
+runs S1/S2 on use_reward and advance_moment_cursor against a real scratch owner, with the same C1 refusals and
+`--live-home --tree --report --python --scratch-base`, plus `--stress-run-file`, `--stress-ops`, `--stress-scenarios`
+and `--stress-seed`. Its exits: 0 PASS (every non-control cell passed and the m1 control was shown red by O1);
+1 red; 2 refused; 4 the harness failed (a client or owner that never answers inside its wait is a HarnessError,
+exit 4: a hang is never reported as a verdict); 6 NOT A PASS (below the liveness floor); 7 BLIND (a kill whose
+marker never appeared, a forced replay with no O6 comparison, a control not shown red by O1, or a campaign with
+no cells or without the control cell). The liveness floor is computed after the retry (the fraction of planned calls
+acked at any attempt), so NOT A PASS is reachable only when the restarted owner fails to answer the retries
+(or, in a test, with the hidden --stress-suppress-retry); it is not a hang detector.
 """
 from __future__ import annotations
 
@@ -1152,6 +1163,12 @@ _EXIT_EPILOG = """exit codes:
      a tool run: one line, no traceback; a tool that crashes, or whose declared artifacts cannot be read
      after it ran, is a FAIL, not a 4)
   5  no FAIL, but at least one CONTROL-SILENT: not a PASS, check those tools by hand
+  --stress (the #2652 stress test, slice 1) adds:
+  6  NOT A PASS: a cell fell below its liveness floor (computed after the retry, so only a restarted owner
+     that fails to answer the retries gets here); the oracle never ran
+  7  BLIND: a kill whose window marker never appeared, a forced replay with no O6 comparison, a control (m1,
+     S2/use_reward) not shown red by O1, or a campaign with no cells or without the control cell
+  (under --stress 1 is red and 4 includes a client or owner that never answered in time: a hang is exit 4)
   SIGTERM / SIGINT run the cleanup (tool killed, scratch owner stopped, scratch removed), then exit 143 / 130.
 
 stated limits (what a PASS does not cover):
@@ -1643,8 +1660,11 @@ def decide_verdict(*, marker_seen: bool, kill_scenario: bool, forced_replay: boo
         return "NOT A PASS", (f"acked fraction {acked_fraction:.2f} is below the liveness floor {floor:.2f}: "
                               "the oracle never got to run")
     if control:
-        if reds:
+        if any(r.startswith("O1") for r in reds):
             return "red", "control fired: " + "; ".join(reds[:3])
+        if reds:
+            return "BLIND", ("the control was red, but not by O1 (" + "; ".join(reds[:2]) + "): O1 is the oracle "
+                             "that must see m1, so it did not fire")
         return "BLIND", "the control stayed green: O1 must be red on today's code (m1), so the oracle is blind here"
     if reds:
         return "red", "; ".join(reds[:3])
@@ -1864,7 +1884,12 @@ def _load_engram_backup(tree: Path):
             sys.path.append(str(tree))  # appended, never inserted (#2565): its sibling imports resolve from here
         spec = importlib.util.spec_from_file_location("engram_backup_stress_tree", path)
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        saved = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True  # the tree under test (maybe the deployed plugin) is read, never written
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.dont_write_bytecode = saved
         _EB_CACHE[key] = mod
     return _EB_CACHE[key]
 
@@ -2113,6 +2138,17 @@ def _read_markers(path: Path) -> List[Dict[str, Any]]:
     return read_ack_lines(path)
 
 
+def select_kill_marker(rows: List[Dict[str, Any]], target: str, kill_n: int):
+    """-> (the marker row to kill on, overshot). The kill lands on the marker with n == kill_n exactly. If the
+    reading has already moved PAST it (a marker of this target above kill_n and none equal), the window the
+    scenario names has gone by: (None, True), no kill in a later window."""
+    mine = [r for r in rows if r.get("target") == target]
+    for r in mine:
+        if int(r.get("n", 0)) == kill_n:
+            return r, False
+    return None, any(int(r.get("n", 0)) > kill_n for r in mine)
+
+
 # --- one cell: a scenario on one method ---------------------------------------------------------
 
 
@@ -2198,13 +2234,11 @@ def run_cell(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf_pa
 
         # 3. the kill: only inside a window the harness has SEEN open
         marker_row: Optional[Dict[str, Any]] = None
+        overshot = False
         deadline = time.monotonic() + marker_wait
         while time.monotonic() < deadline:
-            for row in _read_markers(marker):
-                if row.get("target") == target and int(row.get("n", 0)) >= kill_n:
-                    marker_row = row
-                    break
-            if marker_row is not None:
+            marker_row, overshot = select_kill_marker(_read_markers(marker), target, kill_n)
+            if marker_row is not None or overshot:
                 break
             if all(cl.reached("PHASE1_DONE") for cl in clients):
                 break  # every call is already answered: no window will open
@@ -2352,6 +2386,9 @@ def run_cell(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf_pa
                         f"({o6['mismatches'][0]['call_id']})")
 
     marker_seen = marker_row is not None
+    if overshot:
+        reds.append(f"the window ordinal {kill_n} on {target} was overshot (a later marker was already open): "
+                    "no kill was made")
     verdict, why = decide_verdict(marker_seen=marker_seen, kill_scenario=True, forced_replay=forced_replay,
                                   o6_comparisons=o6["comparisons"], acked_fraction=acked_fraction, floor=floor,
                                   control=control, reds=reds)
@@ -2385,11 +2422,19 @@ def run_cell(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf_pa
 
 def campaign_verdict(cells: List[Dict[str, Any]]) -> Tuple[str, str, int]:
     """-> (verdict, reason, exit code). A control cell that is red is the control FIRING, not a failure of the
-    campaign; its own row still reads `red`."""
+    campaign; its own row still reads `red`. A campaign that ran no cell, or that lacks any control cell, is BLIND
+    (design section 4: a mutant that is not shown red is blind): nothing here was shown to be able to fail."""
+    if not cells:
+        return "BLIND", "no cells ran: nothing was shown", EXIT_STRESS_BLIND
     for want, code in (("BLIND", EXIT_STRESS_BLIND), ("NOT A PASS", EXIT_STRESS_NOT_A_PASS)):
         hit = [c["id"] for c in cells if c["verdict"] == want]
         if hit:
             return want, f"{want}: {', '.join(hit)}", code
+    missing = sorted(f"{s}/{m}" for s, m in STRESS_CONTROLS
+                     if not any(c["id"] == f"{s}/{m}" and c["control"] for c in cells))
+    if missing:
+        return "BLIND", (f"the control cell(s) {', '.join(missing)} did not run: m1 was not shown red, so the "
+                         "oracle was not shown able to fail"), EXIT_STRESS_BLIND
     reds = [c["id"] for c in cells if c["verdict"] == "red" and not c["control"]]
     if reds:
         return "red", f"red: {', '.join(reds)}", EXIT_FAIL
