@@ -74,7 +74,8 @@ def get_health_data(snapshot) -> dict:
     distribution, tainted / stale / retracted / orphans, resolution rates, the edit counts by
     day and the health trend. Where a view does not carry a number the key is None, never a
     made-up value (the full view carries no embedding presence, so `embedding_pct` is None
-    there). `current_turn` and the health score come from the file's own `health_trend` (the
+    there); the one place a missing number is shown as 0 is the `health_trend` list, whose
+    points carry 0 for a score or a total the file does not hold, as the base page did. `current_turn` and the health score come from the file's own `health_trend` (the
     seat's config.json and health-snapshots directory are not read: they are not in a snapshot).
     """
     backup_capability = get_sql_backup_capability()
@@ -118,7 +119,9 @@ def get_health_data(snapshot) -> dict:
         for cr in conn.execute(
             "SELECT confidence FROM nodes WHERE is_current = 1 AND confidence IS NOT NULL"
         ).fetchall():
-            c = cr["confidence"]
+            c = _num(cr["confidence"])
+            if c is None:  # a text value in the column is no confidence: skipped, not a failure
+                continue
             if c < 0.2: conf_buckets["0.0-0.2"] += 1
             elif c < 0.4: conf_buckets["0.2-0.4"] += 1
             elif c < 0.6: conf_buckets["0.4-0.6"] += 1

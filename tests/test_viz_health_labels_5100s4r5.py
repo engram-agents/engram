@@ -151,3 +151,28 @@ def test_r4_ge2_two_labels_that_differ_only_past_the_cap_are_one_key_holding_the
         d = _health(snap, tmp_path, f"UPDATE edges SET relation = '{'r' * 80}1' WHERE rowid = 1",
                     f"UPDATE edges SET relation = '{'r' * 80}2' WHERE rowid > 1")
     assert d["edge_counts"] == {"r" * 80: n}
+
+
+# --- round 5, group D: a confidence that is text does not blank the page ----------------------------
+
+def _bucket(c):
+    return ("0.0-0.2" if c < 0.2 else "0.2-0.4" if c < 0.4 else "0.4-0.6" if c < 0.6
+            else "0.6-0.8" if c < 0.8 else "0.8-1.0")
+
+
+@pytest.mark.parametrize("text", ["abc", "n/a"])  # not "0.9": a REAL column stores that as a number
+@pytest.mark.parametrize("view", VIEWS)
+def test_r5_gd_a_text_confidence_is_skipped_and_the_numeric_rows_are_still_bucketed(
+        view, text, tmp_path):
+    with _open(tmp_path, view) as snap:
+        control = _health(snap, tmp_path)  # numeric rows alone
+        rowid, conf = snap.conn.execute(
+            "SELECT rowid, confidence FROM nodes WHERE is_current = 1 AND confidence IS NOT NULL "
+            "LIMIT 1").fetchone()
+        d = _health(snap, tmp_path, f"UPDATE nodes SET confidence = '{text}' WHERE rowid = {rowid}")
+    assert "error" not in d and "error" not in control
+    want = dict(control["confidence_distribution"])
+    want[_bucket(conf)] -= 1
+    assert d["confidence_distribution"] == want
+    assert sum(control["confidence_distribution"].values()) >= 1
+    assert d["total_nodes"] == control["total_nodes"]  # the rest of the page is still read
