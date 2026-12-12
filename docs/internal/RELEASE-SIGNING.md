@@ -255,8 +255,9 @@ sha256sum <file>                                                 # the digest to
 The signer also sends what step 4's checks compare the tag against: `<commit>`,
 the matched digest, the tier, and for a tagged tag the tester's seat name. It
 need not send `tree:`: the release seat reads it from `<commit>` in its own clone
-(`git rev-parse '<commit>^{tree}'`). The release seat's keyring must hold both holders' public keys ("Before the first
-signature", above), and its `verify-tag` pin argument is the one step 4 gives.
+(`git rev-parse '<commit>^{tree}'`). The release seat's keyring must hold both
+holders' public keys ("Before the first signature", above), and its `verify-tag`
+pin argument is the one step 4 gives.
 
 The release seat, in a clone that already has `<commit>` (`git bundle verify` passes
 without it, so check it first):
