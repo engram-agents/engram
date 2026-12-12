@@ -67,7 +67,11 @@ def _seed_lesson(server, claim: str, scaffolding_nudge: str = "test nudge") -> s
 
 
 def test_helper_fts_applies_importance_floor_for_lessons():
-    """#143 §3.1 drift cleanup regression-lock.
+    """INVERTED by #3058: the dedup hints no longer apply the tier-2 importance
+    floor, so the below-floor lesson below IS found (an old near-duplicate under
+    the floor must not be invisible). Original text follows, kept for history.
+
+    #143 §3.1 drift cleanup regression-lock.
 
     Pre-cleanup: engram_add_lesson's inline FTS WHERE clause didn't
     filter by importance_score (only the semantic path did via
@@ -104,12 +108,11 @@ def test_helper_fts_applies_importance_floor_for_lessons():
             extra_metadata_keys=("scaffolding_nudge",),
         )
         # Semantic disabled via ENGRAM_NO_EMBEDDINGS, so only the FTS path
-        # contributes. The seeded lesson must be filtered out by the new
-        # importance-floor WHERE clause; otherwise the drift is still present.
-        assert all(m["id"] != lesson_id for m in matches), (
-            f"#143 §3.1 drift regression: lesson {lesson_id} "
-            f"(importance 0.1) should have been filtered out by the "
-            f"FTS importance floor 0.5, but appeared in matches: {matches}"
+        # contributes. #3058: the floor is gone from the FTS WHERE clause, so
+        # the importance-0.1 lesson is found despite the stubbed 0.5 floor.
+        assert any(m["id"] == lesson_id for m in matches), (
+            f"#3058: lesson {lesson_id} (importance 0.1) must be found by the "
+            f"dedup FTS even below the 0.5 tier-2 floor, got: {matches}"
         )
     finally:
         server.core._get_tier_threshold = original_get_tier
@@ -169,16 +172,20 @@ def test_helper_exception_logs_warning_and_returns_empty(caplog):
 
     Guards the fix in server.py: `except Exception as e:
     logging.warning(...)` replacing the bare `except Exception: return []`.
+
+    #3058: the helper no longer calls _get_tier_threshold, so the failure is
+    injected through _sanitize_fts_query (still called first inside the try)
+    to keep exercising the except branch.
     """
     server = fresh_server()
     conn = server._get_db()
 
-    def _boom(conn, tier):
+    def _boom(*args, **kwargs):
         raise RuntimeError("injected failure for test")
 
     # _similar_existing_matches now lives in engram_core — patch core namespace.
-    original = server.core._get_tier_threshold
-    server.core._get_tier_threshold = _boom
+    original = server.core._sanitize_fts_query
+    server.core._sanitize_fts_query = _boom
     try:
         with caplog.at_level(logging.WARNING, logger="root"):
             matches = server._similar_existing_matches(
@@ -186,7 +193,7 @@ def test_helper_exception_logs_warning_and_returns_empty(caplog):
                 type_filter={"observation_factual"},
             )
     finally:
-        server.core._get_tier_threshold = original
+        server.core._sanitize_fts_query = original
 
     assert matches == [], f"Expected [] on failure, got: {matches}"
     assert any(

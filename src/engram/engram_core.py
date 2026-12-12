@@ -8083,7 +8083,10 @@ def _get_tier_threshold(
 
     Tier 1 (working memory): RETIRED — tier1_max_nodes config key removed.
                              Callers use tier=2 instead.
-    Tier 2 (queryable): used by reflect, checkpoint, stats, query, add_* similarity-hints
+    Tier 2 (queryable): the auto-surface floor (engram_surface), reflect,
+                        checkpoint, stats, lifecycle decay. Since #3058 it is
+                        NOT used by engram_query or by the add_* similarity
+                        hints: both search every current node.
     Tier 3 (total): no threshold, everything visible
 
     Only the SEARCHABLE population (_searchable_where_sql: current and not a
@@ -12104,12 +12107,10 @@ def _similar_existing_matches(
     insert proceeds regardless. Best-effort: any exception returns an
     empty list rather than blocking creation.
 
-    Both paths share the type_filter and the tier-2 importance floor —
-    the FTS path filters by importance_score in the WHERE clause; the
-    semantic path passes the same threshold to _semantic_search. Uniform
-    behavior across observation and lesson callers (#143 §3.1 drift
-    cleanup; the prior divergence where lesson FTS skipped the importance
-    filter was accidental, not designed).
+    Both paths share the type_filter and apply NO importance floor (#3058):
+    an old near-duplicate below the tier-2 floor must still be found, so the
+    FTS path has no importance clause and the semantic path passes
+    importance_threshold=0.0. Uniform across observation and lesson callers.
 
     Args:
         conn: sqlite connection.
@@ -12132,11 +12133,7 @@ def _similar_existing_matches(
         return []
     matches: list[dict] = []
     try:
-        tier2_threshold = _get_tier_threshold(conn, 2)
-
-        # FTS keyword search. Importance floor in the WHERE clause for
-        # both callers — uniform with the semantic path's
-        # importance_threshold arg (drift cleanup; see docstring).
+        # FTS keyword search. No importance floor (#3058; see docstring).
         fts_ids: set[str] = set()
         fts_query = _sanitize_fts_query(claim, conn)
         try:
@@ -12157,11 +12154,10 @@ def _similar_existing_matches(
                 f"WHERE nodes_fts MATCH ? AND n.is_current = 1 "
                 f"AND {_not_search_excluded_sql('n')} "
                 f"AND n.type IN ({type_placeholders}) "
-                "AND COALESCE(n.importance_score, 0) >= ? "
                 "ORDER BY rank "
                 "LIMIT 5"
             )
-            params = (fts_query, *tuple(type_filter), tier2_threshold)
+            params = (fts_query, *tuple(type_filter))
             for r in conn.execute(fts_sql, params).fetchall():
                 rec = {
                     "id": r["id"],
@@ -12190,7 +12186,7 @@ def _similar_existing_matches(
                 top_k=int(_th["dedup_top_k"]),
                 min_similarity=float(_th["dedup_min_similarity"]),
                 type_filter=type_filter,
-                importance_threshold=tier2_threshold,
+                importance_threshold=0.0,
             )
             extras_cols: list[str] = list(extra_columns)
             if extra_metadata_keys:
