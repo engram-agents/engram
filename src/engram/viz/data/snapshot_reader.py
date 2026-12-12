@@ -8,9 +8,16 @@ Shared file `<root>/<name>/latest.db` (the root comes from `--snapshot-root`):
   1. the root is a real directory (lstat, never a symlink), owned by root or by the uid viz runs
      as, with no group or other write bit; then every ancestor, from the root's parent up to the
      first one owned by a different uid (or to `/`), has no group or other write bit, and a
-     refusal names the component. Otherwise an account that can write a parent could rename the
+     refusal names the component. That first foreign-owned ancestor, where the walk stops, is
+     itself refused when it is group- or other-writable and not sticky (`/tmp` is sticky and
+     stays accepted). Otherwise an account that can write a parent could rename the
      root and put a tree of its own in its place. Read at every discovery and every open, so a
      root replaced after startup is refused.
+     Before any of that, the path is walked exactly as GIVEN (made absolute, never resolved),
+     component by component from `/`, with `lstat`, and the first symlink component is refused
+     by name (`root_path_symlink`: resolve the path and pass the real path); a component that
+     does not exist is `root_missing`. Residual, stated: a symlink planted between this check
+     and an open is not closed by any path check; the per-entry `O_NOFOLLOW` covers entries.
   2. `<name>` matches `[a-z0-9][a-z0-9_-]{0,63}` (an uppercase letter is "unavailable: name",
      intended); the seat directory is a real directory, not a symlink.
   3. `latest.db` is a regular file (lstat), not a symlink, with one link, and its owner equals the
@@ -145,10 +152,26 @@ def _lstat(path, reason_missing):
         raise Refused(reason_missing, f"cannot stat {path}: {type(exc).__name__}: {exc}")
 
 
+def _walk_given_path(root) -> None:
+    """Refuse the first symlink among the components ABOVE the root, walking the path as given
+    (absolute, never `realpath`) from `/` down, bounded to the path's own components. The root's
+    own last component is left to `check_root`, which keeps its `root_symlink` reason."""
+    parts = [p for p in root.split(os.sep) if p]
+    cur = os.sep
+    for comp in parts[:-1]:
+        cur = os.path.join(cur, comp)
+        st = _lstat(cur, "root_missing")
+        if stat.S_ISLNK(st.st_mode):
+            raise Refused("root_path_symlink",
+                          f"root path component {cur} is a symlink; resolve the path and pass "
+                          "the real path")
+
+
 def check_root(root, *, uid=None) -> None:
     """The root checks and the chain above it; raises Refused with the first failure."""
     uid = viz_uid() if uid is None else uid
-    root = os.fspath(root)
+    root = os.path.abspath(os.fspath(root))
+    _walk_given_path(root)
     st = _lstat(root, "root_missing")
     if stat.S_ISLNK(st.st_mode):
         raise Refused("root_symlink", f"{root} is a symlink, expected a real directory")
@@ -161,11 +184,18 @@ def check_root(root, *, uid=None) -> None:
         raise Refused("root_writable", f"{root} has mode {oct(stat.S_IMODE(st.st_mode))}: a "
                       "group or other account can write it")
     owner = st.st_uid
-    parent = os.path.dirname(os.path.realpath(root))
+    # No component is a symlink (walked above), so the given path is the resolved path.
+    parent = os.path.dirname(root)
     while True:
         pst = _lstat(parent, "root_missing")
         if pst.st_uid != owner:
-            break  # the first ancestor owned by a different uid ends the walk
+            # The first ancestor owned by a different uid ends the walk, but its own mode is
+            # still read: writable and not sticky means that account can swap what is below it.
+            if pst.st_mode & 0o022 and not pst.st_mode & stat.S_ISVTX:
+                raise Refused("ancestor_writable", f"{parent} (above the snapshot root, owned "
+                              f"by another uid) has mode {oct(stat.S_IMODE(pst.st_mode))}: a "
+                              "group or other account can write it and it is not sticky")
+            break
         if pst.st_mode & 0o022:
             raise Refused("ancestor_writable", f"{parent} (above the snapshot root) has mode "
                           f"{oct(stat.S_IMODE(pst.st_mode))}: a group or other account can "
@@ -267,7 +297,7 @@ def _check_file(path, dir_path, dir_uid, rs: _Reasons, *, want_uid=None, want_mo
     return st
 
 
-def _same_file(a, b, want_mode=None):
+def _same_file(a, b):
     return ((a.st_dev, a.st_ino, a.st_nlink, a.st_uid, stat.S_IFMT(a.st_mode),
              stat.S_IMODE(a.st_mode))
             == (b.st_dev, b.st_ino, b.st_nlink, b.st_uid, stat.S_IFMT(b.st_mode),
@@ -336,7 +366,10 @@ def _utcnow():
 def _open_checked(path, dir_path, dir_uid, rs, kind, *, now, want_uid=None, want_mode=None):
     st = _check_file(path, dir_path, dir_uid, rs, want_uid=want_uid, want_mode=want_mode)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        # O_NONBLOCK: a file swapped for a FIFO after the lstat must not block this thread; the
+        # fstat comparison below then refuses it.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                     | getattr(os, "O_CLOEXEC", 0))
     except OSError as exc:
         raise Refused("changed_after_check", f"{path} could not be opened without following a "
                       f"link: {type(exc).__name__}: {exc}")

@@ -155,8 +155,8 @@ def test_r1_the_chain_stops_at_the_first_ancestor_owned_by_another_uid(sr, tmp_p
         assert _refusal(sr, sr.check_root, root).reason == "ancestor_writable"
     finally:
         os.chmod(parent, 0o755)
-    _spoof_uid(monkeypatch, {str(parent): UID + 1})  # now foreign: not walked, so not refused
-    os.chmod(parent, 0o777)
+    _spoof_uid(monkeypatch, {str(parent): UID + 1})  # now foreign: not walked above, so not refused
+    os.chmod(parent, 0o1777)  # sticky, like /tmp: the boundary component itself is checked (F10)
     sr.check_root(root)
 
 
@@ -791,3 +791,251 @@ def test_r9_the_home_is_compared_to_viz_uid_not_to_its_parent_directorys_owner(
     _, _, seat = world
     _spoof_uid(monkeypatch, {str(seat.home): UID + 3, str(seat.home.parent): UID + 3})
     assert _refusal(sr, sr.open_own, seat.home).reason == "home_owner"
+
+
+# --- R12: slice 4 round 3 -- the open's flags, the three checks that survived their mutants ----
+
+
+@pytest.mark.parametrize("which", ["shared", "own"])
+def test_r12_the_file_is_opened_without_blocking_on_a_fifo_swapped_in(sr, world, monkeypatch, which):
+    """F3: a file swapped for a FIFO between the lstat and the open must not block a request
+    thread; the descriptor's fstat check then refuses it. O_NONBLOCK and O_NOFOLLOW, both."""
+    _, root, seat = world
+    flags = []
+    real = os.open
+
+    def spy(path, fl, *a, **k):
+        flags.append((str(path), fl))
+        return real(path, fl, *a, **k)
+
+    monkeypatch.setattr(os, "open", spy)
+    if which == "shared":
+        with sr.open_shared(root, "sol"):
+            pass
+        target = os.path.join(root, "sol", "latest.db")
+    else:
+        with sr.open_own(seat.home):
+            pass
+        target = str(seat.own)
+    mine = [fl for p, fl in flags if p == target]
+    assert mine, flags
+    assert all(fl & os.O_NONBLOCK and fl & os.O_NOFOLLOW for fl in mine), mine
+
+
+def _meta_rows(path, n):
+    """Leave exactly `n` snapshot_meta rows (a copy of the one the writer made)."""
+    c = sqlite3.connect(path)
+    have = c.execute("SELECT COUNT(*) FROM snapshot_meta").fetchone()[0]
+    if n == 0:
+        c.execute("DELETE FROM snapshot_meta")
+    else:
+        for _ in range(n - have):
+            c.execute("INSERT INTO snapshot_meta SELECT * FROM snapshot_meta LIMIT 1")
+    c.commit()
+    assert c.execute("SELECT COUNT(*) FROM snapshot_meta").fetchone()[0] == n
+    c.close()
+
+
+@pytest.mark.parametrize("n", [0, 2, 3])
+def test_r12_a_snapshot_meta_that_does_not_hold_exactly_one_row_is_refused(sr, world, n):
+    """F4 (a): the reason is `snapshot_meta_rows` for zero, two and three rows alike."""
+    _, root, _ = world
+    _meta_rows(os.path.join(root, "sol", "latest.db"), n)
+    r = _refusal(sr, sr.open_shared, root, "sol")
+    assert r.reason == "snapshot_meta_rows" and str(n) in r.detail
+
+
+def _swap_for_another_inode_after_the_meta_read(sr, monkeypatch, path):
+    """After the real meta read, move the file aside (same inode, same link count, so the
+    descriptor's own fstat still agrees) and put a copy -- another inode -- at the name."""
+    import shutil
+    real = sr._read_meta
+
+    def swapping(conn, p, kind, now):
+        snap = real(conn, p, kind, now)
+        os.rename(path, path + ".moved")
+        shutil.copyfile(path + ".moved", path)
+        os.chmod(path, os.lstat(path + ".moved").st_mode & 0o7777)
+        return snap
+
+    monkeypatch.setattr(sr, "_read_meta", swapping)
+
+
+@pytest.mark.parametrize("which", ["shared", "own"])
+def test_r12_a_name_that_points_at_another_inode_after_the_read_is_refused(
+        sr, world, monkeypatch, which):
+    """F4 (b): the post-read lstat comparison is its own check. The descriptor still agrees with
+    the first lstat (it is the moved-aside file), so only comparing the NAME again catches it."""
+    _, root, seat = world
+    if which == "shared":
+        path = os.path.join(root, "sol", "latest.db")
+        _swap_for_another_inode_after_the_meta_read(sr, monkeypatch, path)
+        r = _refusal(sr, sr.open_shared, root, "sol")
+    else:
+        _swap_for_another_inode_after_the_meta_read(sr, monkeypatch, str(seat.own))
+        r = _refusal(sr, sr.open_own, seat.home)
+    assert r.reason == "changed_after_check" and "replaced" in r.detail
+
+
+def test_r12_the_inode_comparison_after_the_read_is_not_a_device_only_comparison(
+        sr, world, monkeypatch):
+    """The swapped-in copy lives on the same device: a device-only comparison would pass it."""
+    _, root, _ = world
+    path = os.path.join(root, "sol", "latest.db")
+    before = os.lstat(path)
+    _swap_for_another_inode_after_the_meta_read(sr, monkeypatch, path)
+    _refusal(sr, sr.open_shared, root, "sol")
+    after = os.lstat(path)
+    assert after.st_dev == before.st_dev and after.st_ino != before.st_ino
+
+
+@pytest.mark.parametrize("name", ["sol\n", "sol ", "so\x00l", "sol\r", "\nsol"])
+def test_r12_a_name_with_a_trailing_newline_space_or_nul_is_refused_at_open_shared(
+        sr, tmp_path, name):
+    """F4 (c): `\\Z`, not `$`: `$` accepts a trailing newline."""
+    root = fx.make_root(tmp_path)
+    if "\x00" not in name:
+        os.mkdir(os.path.join(root, name))  # a real directory, so only the name check stops it
+    assert _refusal(sr, sr.open_shared, root, name).reason == "name"
+
+
+def test_r12_a_directory_named_with_a_trailing_newline_is_refused_in_list_seats(sr, tmp_path):
+    root = fx.make_root(tmp_path)
+    os.mkdir(os.path.join(root, "sol\n"))
+    os.mkdir(os.path.join(root, "sol"))
+    by = {e.name: e for e in sr.list_seats(root)}
+    assert by["sol\n"].refusal is not None and by["sol\n"].refusal.reason == "name"
+    assert by["sol"].refusal is None
+
+
+def test_r12_the_name_pattern_ends_with_end_of_string_not_dollar(sr):
+    assert sr.NAME_RE.pattern.endswith("\\Z")
+    assert sr.NAME_RE.fullmatch("sol") and not sr.NAME_RE.fullmatch("sol\n")
+    assert sr.NAME_RE.match("sol") and not sr.NAME_RE.match("sol\n")
+
+
+# --- R13: a symlinked component anywhere in the given root path (F6) -----------------------
+
+REMEDY = "is a symlink; resolve the path and pass the real path"
+
+
+def _lnk(tmp_path, name="lnk", target="real"):
+    (tmp_path / target).mkdir(exist_ok=True)
+    os.symlink(str(tmp_path / target), str(tmp_path / name))
+    return str(tmp_path / name)
+
+
+def test_r13_a_clean_path_with_no_symlink_passes(sr, tmp_path):
+    root = fx.make_root(tmp_path)
+    sr.check_root(root)
+    sr.check_root(root + "/../" + os.path.basename(root))  # given path is made absolute, no symlink
+
+
+def test_r13_a_symlink_in_the_last_but_one_component_is_refused_and_named(sr, tmp_path):
+    lnk = _lnk(tmp_path)
+    fx.make_root(tmp_path / "real")
+    r = _refusal(sr, sr.check_root, lnk + "/snaproot")
+    assert r.reason == "root_path_symlink"
+    assert f"root path component {lnk} {REMEDY}" in r.detail
+
+
+def test_r13_a_symlink_in_a_middle_component_is_refused_and_named(sr, tmp_path):
+    lnk = _lnk(tmp_path)
+    (tmp_path / "real" / "deeper").mkdir()
+    fx.make_root(tmp_path / "real" / "deeper")
+    r = _refusal(sr, sr.check_root, lnk + "/deeper/snaproot")
+    assert r.reason == "root_path_symlink"
+    assert f"root path component {lnk} {REMEDY}" in r.detail
+
+
+def test_r13_a_symlink_in_the_first_component_is_refused_and_named(sr, tmp_path, monkeypatch):
+    """The first component below `/` cannot be made a symlink in a test, so it is reported as
+    one by an lstat wrapper: the walk must start at `/` and name it."""
+    root = fx.make_root(tmp_path)
+    first = "/" + os.path.abspath(root).split(os.sep)[1]
+    real = os.lstat
+
+    def fake(path, *a, **k):
+        st = real(path, *a, **k)
+        if os.fspath(path) == first:
+            lst = list(st)
+            lst[0] = stat_mod.S_IFLNK | 0o777
+            return os.stat_result(lst)
+        return st
+
+    import stat as stat_mod
+    monkeypatch.setattr(os, "lstat", fake)
+    r = _refusal(sr, sr.check_root, root)
+    assert r.reason == "root_path_symlink" and f"root path component {first} {REMEDY}" in r.detail
+
+
+def test_r13_the_first_symlink_is_the_one_named_not_a_later_one(sr, tmp_path):
+    (tmp_path / "t1").mkdir()
+    (tmp_path / "t2").mkdir()
+    fx.make_root(tmp_path / "t2")
+    os.symlink(str(tmp_path / "t2"), str(tmp_path / "t1" / "second"))
+    os.symlink(str(tmp_path / "t1"), str(tmp_path / "first"))
+    given = str(tmp_path / "first" / "second" / "snaproot")
+    r = _refusal(sr, sr.check_root, given)
+    assert f"component {tmp_path / 'first'} {REMEDY}" in r.detail
+    assert f"component {tmp_path / 'first' / 'second'} " not in r.detail
+
+
+def test_r13_a_symlinked_root_itself_keeps_its_own_reason(sr, tmp_path):
+    real = fx.make_root(tmp_path, "real")
+    os.symlink(real, str(tmp_path / "link"))
+    assert _refusal(sr, sr.check_root, str(tmp_path / "link")).reason == "root_symlink"
+
+
+def test_r13_a_missing_component_is_a_named_refusal_never_a_traceback(sr, tmp_path):
+    r = _refusal(sr, sr.check_root, str(tmp_path / "nope" / "snaproot"))
+    assert r.reason == "root_missing" and str(tmp_path / "nope") in r.detail
+
+
+def test_r13_the_symlink_is_never_followed_by_the_rest_of_the_checks(sr, tmp_path, monkeypatch):
+    lnk = _lnk(tmp_path)
+    fx.make_root(tmp_path / "real")
+    seen = []
+    real = os.lstat
+    monkeypatch.setattr(os, "lstat", lambda p, *a, **k: seen.append(os.fspath(p)) or real(p, *a, **k))
+    _refusal(sr, sr.check_root, lnk + "/snaproot")
+    assert not any(p.startswith(str(tmp_path / "real")) for p in seen), seen
+
+
+@pytest.mark.parametrize("fn", ["list_seats", "open_shared"])
+def test_r13_discovery_and_open_refuse_a_symlinked_root_path_too(sr, tmp_path, fn):
+    lnk = _lnk(tmp_path)
+    fx.make_root(tmp_path / "real")
+    args = (lnk + "/snaproot",) + (("sol",) if fn == "open_shared" else ())
+    assert _refusal(sr, getattr(sr, fn), *args).reason == "root_path_symlink"
+
+
+# --- R14: the boundary ancestor's own mode (F10) -----------------------------------------------
+
+
+def _foreign_parent(sr, tmp_path, monkeypatch, mode):
+    root = fx.make_root(tmp_path)
+    parent = tmp_path
+    _spoof_uid(monkeypatch, {str(parent): UID + 1})  # the first ancestor owned by someone else
+    os.chmod(parent, mode)
+    return root, parent
+
+
+@pytest.mark.parametrize("mode", [0o777, 0o775, 0o757, 0o722])
+def test_r14_a_boundary_ancestor_writable_and_not_sticky_is_refused_and_named(
+        sr, tmp_path, monkeypatch, mode):
+    root, parent = _foreign_parent(sr, tmp_path, monkeypatch, mode)
+    r = _refusal(sr, sr.check_root, root)
+    assert r.reason == "ancestor_writable" and str(parent) in r.detail
+
+
+@pytest.mark.parametrize("mode", [0o1777, 0o1775, 0o1757])
+def test_r14_a_boundary_ancestor_writable_and_sticky_is_accepted(sr, tmp_path, monkeypatch, mode):
+    root, _ = _foreign_parent(sr, tmp_path, monkeypatch, mode)
+    sr.check_root(root)
+
+
+@pytest.mark.parametrize("mode", [0o755, 0o700, 0o750, 0o1755])
+def test_r14_a_boundary_ancestor_that_is_not_writable_is_accepted(sr, tmp_path, monkeypatch, mode):
+    root, _ = _foreign_parent(sr, tmp_path, monkeypatch, mode)
+    sr.check_root(root)
