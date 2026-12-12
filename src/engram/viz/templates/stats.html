@@ -58,8 +58,13 @@
     if (!a) return path;
     return path + (path.includes('?') ? '&' : '?') + 'agent=' + encodeURIComponent(a);
   }
-  function fmtMs(v) { return (v === null || v === undefined) ? '—' : v + 'ms'; }
-  function fmtN(v) { return (v === null || v === undefined) ? '—' : v; }
+  // Number formatters: a number in, a string made from that number out, else a dash. A string is
+  // never passed through (a published file's text in a numeric column reaches the page as a dash).
+  function _isNum(v) { return typeof v === 'number' && isFinite(v); }
+  function fmtMs(v) { return _isNum(v) ? String(v) + 'ms' : '—'; }
+  function fmtN(v) { return _isNum(v) ? v.toLocaleString() : '—'; }
+  function fmtPct(v) { return _isNum(v) ? v.toFixed(1) + '%' : '—'; }
+  function fmtFixed(v, digits) { return _isNum(v) ? v.toFixed(digits) : '—'; }
   // HTML-escape DB-sourced strings before innerHTML concatenation. The
   // indexer accepts arbitrary JSONL from ~/.engram/logs/sessions/ ($ENGRAM_HOME, default ~/.engram); while
   // emitter-produced fields are well-controlled, externally crafted event
@@ -85,7 +90,7 @@
         document.getElementById('dashboard').style.display = 'block';
         if (data.error || data.empty) {
           document.getElementById('cards').innerHTML =
-            '<div class="card"><p class="empty">' + (data.error || data.reason) + '</p></div>';
+            '<div class="card"><p class="empty">' + esc(data.error || data.reason) + '</p></div>';
           return;
         }
         render(data);
@@ -94,7 +99,7 @@
         }
       })
       .catch(err => {
-        document.getElementById('loading').innerHTML = 'Error: ' + err;
+        document.getElementById('loading').innerHTML = 'Error: ' + esc(err);
       });
   }
 
@@ -103,16 +108,17 @@
     // The panels are the owner's counts as of the snapshot's build (engram#5100 slice 4): say when,
     // and which period each covers. A panel the file lacks is null, shown as such, never as zero.
     const NA = 'not available from this snapshot';
-    const naCard = (title) => '<div class="card"><h3>' + title + '</h3><p class="empty">' + NA + '</p></div>';
+    const naCard = (title) => '<div class="card"><h3>' + esc(title) + '</h3><p class="empty">' + NA + '</p></div>';
     if (d.as_of) {
       const win = (d.windows || []).map(w => esc(w.name) + ': ' + esc(w.window_start || '') + ' to ' + esc(w.window_end || '')).join('; ');
+      const winText = win ? '. Windows ' + win : '';
       html += '<div class="card" style="grid-column: 1 / -1"><p class="empty">As of ' + esc(d.as_of)
-           + ' (the snapshot build, not live)' + (win ? '. Windows ' + win : '') + '</p></div>';
+           + ' (the snapshot build, not live)' + winText + '</p></div>';
     }
     // Total events
     html += '<div class="card"><h3>Total L1 Events Indexed</h3>'
          + '<div class="metric"><span class="label">All-time</span>'
-         + '<span class="value">' + (d.total_events === null || d.total_events === undefined ? NA : d.total_events.toLocaleString()) + '</span></div></div>';
+         + '<span class="value">' + (d.total_events === null || d.total_events === undefined ? NA : fmtN(d.total_events)) + '</span></div></div>';
 
     // Panel 1: auto-surface health
     if (d.surface === null) html += naCard('Auto-Surface Health');
@@ -122,7 +128,7 @@
       html += '<div class="card"><h3>Auto-Surface Health</h3>'
         + '<div class="metric"><span class="label">Fires (7d)</span><span class="value">' + fmtN(s.fires_7d) + '</span></div>'
         + '<div class="metric"><span class="label">Latency min / avg / max</span><span class="value">' + fmtMs(s.latency_min_ms) + ' / ' + fmtMs(s.latency_avg_ms) + ' / ' + fmtMs(s.latency_max_ms) + '</span></div>'
-        + '<div class="metric"><span class="label">FTS fallback rate</span><span class="value ' + fallbackCls + '">' + s.fallback_pct.toFixed(1) + '% (' + s.fallback_count_7d + ')</span></div>'
+        + '<div class="metric"><span class="label">FTS fallback rate</span><span class="value ' + fallbackCls + '">' + fmtPct(s.fallback_pct) + ' (' + fmtN(s.fallback_count_7d) + ')</span></div>'
         + '</div>';
     }
 
@@ -133,7 +139,7 @@
         + '<table><thead><tr><th>Hook</th><th style="text-align:right">Fires</th><th style="text-align:right">Avg dur</th><th style="text-align:right">Errors</th></tr></thead><tbody>';
       d.hooks.forEach(h => {
         const errCls = h.error_count_7d > 0 ? 'warn' : '';
-        html += '<tr><td>' + esc(h.hook_name) + '</td><td style="text-align:right">' + h.fires_7d + '</td><td style="text-align:right">' + fmtMs(h.avg_duration_ms) + '</td><td style="text-align:right" class="' + errCls + '">' + h.error_count_7d + '</td></tr>';
+        html += '<tr><td>' + esc(h.hook_name) + '</td><td style="text-align:right">' + fmtN(h.fires_7d) + '</td><td style="text-align:right">' + fmtMs(h.avg_duration_ms) + '</td><td style="text-align:right" class="' + errCls + '">' + fmtN(h.error_count_7d) + '</td></tr>';
       });
       html += '</tbody></table></div>';
     }
@@ -153,7 +159,7 @@
       leftHtml += '<div class="card"><h3>Tool Decision Context (7d)</h3>'
         + '<table><thead><tr><th>Tool</th><th>Status</th><th style="text-align:right">N</th></tr></thead><tbody>';
       d.tools.forEach(t => {
-        leftHtml += '<tr><td>' + esc(t.tool_name) + '</td><td>' + esc(t.result_status) + '</td><td style="text-align:right">' + t.n + '</td></tr>';
+        leftHtml += '<tr><td>' + esc(t.tool_name) + '</td><td>' + esc(t.result_status) + '</td><td style="text-align:right">' + fmtN(t.n) + '</td></tr>';
       });
       leftHtml += '</tbody></table></div>';
     }
@@ -164,7 +170,7 @@
       rightHtml += '<div class="card"><h3>Cohort-Aligned View (last 10 turns)</h3>'
         + '<table><thead><tr><th>Turn</th><th style="text-align:right">Events</th><th style="text-align:right">Surface</th><th style="text-align:right">Tools</th><th style="text-align:right">Hooks</th></tr></thead><tbody>';
       d.cohort.forEach(c => {
-        rightHtml += '<tr><td>' + c.turn + '</td><td style="text-align:right">' + c.events + '</td><td style="text-align:right">' + c.surface_fires + '</td><td style="text-align:right">' + c.tool_calls + '</td><td style="text-align:right">' + c.hook_fires + '</td></tr>';
+        rightHtml += '<tr><td>' + fmtN(c.turn) + '</td><td style="text-align:right">' + fmtN(c.events) + '</td><td style="text-align:right">' + fmtN(c.surface_fires) + '</td><td style="text-align:right">' + fmtN(c.tool_calls) + '</td><td style="text-align:right">' + fmtN(c.hook_fires) + '</td></tr>';
       });
       rightHtml += '</tbody></table></div>';
     }
@@ -179,7 +185,7 @@
         rightHtml += '<div class="card"><h3>Recent Errors (24h, counts)</h3>'
           + '<table><thead><tr><th>Kind</th><th>Name</th><th style="text-align:right">Count</th></tr></thead><tbody>';
         d.error_counts.forEach(e => {
-          rightHtml += '<tr><td>' + esc(e.kind) + '</td><td>' + esc(e.name) + '</td><td style="text-align:right">' + e.count + '</td></tr>';
+          rightHtml += '<tr><td>' + esc(e.kind) + '</td><td>' + esc(e.name) + '</td><td style="text-align:right">' + fmtN(e.count) + '</td></tr>';
         });
         rightHtml += '</tbody></table></div>';
       }
@@ -227,9 +233,10 @@
     ];
 
     // Build header row
+    const heads = windows.map(w => '<th style="text-align:right">' + esc(w.label) + ' p50 (n)</th>').join('');
     let tableHtml = '<table><thead><tr>'
       + '<th>Type</th>'
-      + windows.map(w => '<th style="text-align:right">' + w.label + ' p50 (n)</th>').join('')
+      + heads
       + '</tr></thead><tbody>';
 
     for (const ntype of PRIMARY_TYPES) {
@@ -240,8 +247,8 @@
         if (!stats.n) {
           tableHtml += '<td style="text-align:right;color:#888;">—</td>';
         } else {
-          const p50 = stats.p50 !== null && stats.p50 !== undefined ? stats.p50.toFixed(2) : '—';
-          tableHtml += '<td style="text-align:right">' + p50 + ' <span style="color:#888;font-size:0.85em;">(' + stats.n + ')</span></td>';
+          const p50 = fmtFixed(stats.p50, 2);
+          tableHtml += '<td style="text-align:right">' + p50 + ' <span style="color:#888;font-size:0.85em;">(' + fmtN(stats.n) + ')</span></td>';
         }
       }
       tableHtml += '</tr>';

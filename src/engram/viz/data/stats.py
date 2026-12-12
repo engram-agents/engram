@@ -12,7 +12,9 @@ No HTTP, no HTML -- unit-testable in isolation.
 
 from __future__ import annotations
 
+import math
 import os
+import re
 import sqlite3
 from pathlib import Path
 
@@ -81,12 +83,40 @@ _STATE_WORDS = {
                 "no stats panels",
     "no_events_table": "the seat's log index has no events table yet, so the file carries no "
                        "stats panels",
+    "no_events": "the seat's log index holds no L1 events yet, so the file carries no stats "
+                 "panels",
     "error": "the owner could not read its log index when it published, so the file carries no "
              "stats panels",
 }
 
 
 _ERROR_DETAIL_EVENT = "engram.tool.engram_call"
+
+_REASON_MAX = 80
+_UNSAFE_REASON_CHARS = re.compile(r"[^A-Za-z0-9_ .,:()/-]")
+
+
+def _num(v):
+    """A number the page may show: an int or a finite float, else None. A bool, text, bytes, NaN
+    and an infinity are None: a published file's text in a numeric column never reaches the
+    payload as text (the page puts numbers into HTML, so the payload keeps them numbers)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    return v
+
+
+def _is_text(v) -> bool:
+    return isinstance(v, (str, bytes))
+
+
+def _reason_text(text, limit: int) -> str:
+    """The file's text, made safe to put in a reason: printable ASCII with no HTML
+    metacharacter, at most `limit` characters."""
+    if isinstance(text, bytes):
+        text = text.decode("ascii", "replace")
+    return _UNSAFE_REASON_CHARS.sub("?", str(text))[:limit]
 
 
 def _has_table(conn, name: str) -> bool:
@@ -113,12 +143,15 @@ def _surface(conn):
     if row is None:
         return None
     fires, lo, avg, hi, fallback = row
-    fires, fallback = fires or 0, fallback or 0
+    if _is_text(fires) or _is_text(fallback):
+        return None  # text in a count: this panel is "not available", nothing is computed on it
+    fires, fallback = _num(fires) or 0, _num(fallback) or 0
+    avg = _num(avg)
     return {
         "fires_7d": fires,
-        "latency_min_ms": lo,
-        "latency_avg_ms": round(avg, 1) if isinstance(avg, (int, float)) else avg,
-        "latency_max_ms": hi,
+        "latency_min_ms": _num(lo),
+        "latency_avg_ms": round(avg, 1) if avg is not None else None,
+        "latency_max_ms": _num(hi),
         "fallback_count_7d": fallback,
         "fallback_pct": (100.0 * fallback / fires) if fires else 0.0,
     }
@@ -126,26 +159,26 @@ def _surface(conn):
 
 def _total(conn):
     row = conn.execute("SELECT events FROM stats_total").fetchone()
-    return row[0] if row else None
+    return _num(row[0]) if row else None
 
 
 def _hooks(conn):
-    return [{"hook_name": r[0], "fires_7d": r[1],
-             "avg_duration_ms": round(r[2], 1) if isinstance(r[2], (int, float)) else r[2],
-             "error_count_7d": r[3]}
+    return [{"hook_name": r[0], "fires_7d": _num(r[1]),
+             "avg_duration_ms": None if _num(r[2]) is None else round(_num(r[2]), 1),
+             "error_count_7d": _num(r[3])}
             for r in conn.execute("SELECT hook_name, fires, avg_duration_ms, error_count "
                                   "FROM stats_hooks ORDER BY fires DESC, hook_name")]
 
 
 def _tools(conn):
-    return [{"tool_name": r[0], "result_status": r[1], "n": r[2]}
+    return [{"tool_name": r[0], "result_status": r[1], "n": _num(r[2])}
             for r in conn.execute("SELECT tool_name, result_status, n FROM stats_tools "
                                   "ORDER BY tool_name, n DESC, result_status")]
 
 
 def _cohort(conn):
-    return [{"turn": r[0], "events": r[1], "surface_fires": r[2], "tool_calls": r[3],
-             "hook_fires": r[4]}
+    return [{"turn": _num(r[0]), "events": _num(r[1]), "surface_fires": _num(r[2]),
+             "tool_calls": _num(r[3]), "hook_fires": _num(r[4])}
             for r in conn.execute("SELECT turn, events, surface_fires, tool_calls, hook_fires "
                                   "FROM stats_cohort ORDER BY turn DESC")]
 
@@ -154,21 +187,21 @@ def _error_rows(conn):
     """Panel 5 of the OWN view: the rows, in the old page's shape (`detail` is the tool's status or
     the hook's exit code)."""
     return [{"ts": r[0], "event_type": r[1], "tool_name": r[3], "hook_name": r[2],
-             "detail": r[4] if r[1] == _ERROR_DETAIL_EVENT else f"exit_code={r[5]}"}
+             "detail": r[4] if r[1] == _ERROR_DETAIL_EVENT else f"exit_code={_num(r[5])}"}
             for r in conn.execute("SELECT ts, event_type, hook_name, tool_name, result_status, "
                                   "hook_exit_code FROM stats_errors ORDER BY ts DESC, rowid")]
 
 
 def _error_counts(conn):
     """Panel 5 of a SHARED view: counts only (kind, name, count)."""
-    return [{"kind": r[0], "name": r[1], "count": r[2]}
+    return [{"kind": r[0], "name": r[1], "count": _num(r[2])}
             for r in conn.execute("SELECT kind, name, count FROM stats_error_counts "
                                   "ORDER BY kind, count DESC, name")]
 
 
 def _windows(conn):
-    return [{"name": r[0], "window_start": r[1], "window_end": r[2], "first_turn": r[3],
-             "last_turn": r[4]}
+    return [{"name": r[0], "window_start": r[1], "window_end": r[2], "first_turn": _num(r[3]),
+             "last_turn": _num(r[4])}
             for r in conn.execute("SELECT name, window_start, window_end, first_turn, last_turn "
                                   "FROM stats_window ORDER BY rowid")]
 
@@ -197,10 +230,17 @@ def get_stats_data(snapshot) -> dict:
         row = conn.execute("SELECT state FROM stats_state").fetchone()
         state = row[0] if row else None
     except sqlite3.Error as exc:
-        return {"empty": True, "reason": f"{STATS_TABLES_ABSENT} ({exc})"}
+        # SQLite's message can carry a name out of the file: capped and stripped, never raw.
+        return {"empty": True,
+                "reason": f"{STATS_TABLES_ABSENT} ({_reason_text(exc, _REASON_MAX)})"}
     if state != "ok":
-        words = _STATE_WORDS.get(state, f"the file says its stats state is {state!r}")
-        return {"empty": True, "reason": f"{state}: {words}"}
+        if isinstance(state, str) and state in _STATE_WORDS:
+            return {"empty": True, "reason": f"{state}: {_STATE_WORDS[state]}"}
+        # Not a state this viz knows: say so, with at most a short safe fragment of what the file
+        # said, so the page never shows (or sends) the file's own text unescaped.
+        head = "unknown: this viz does not know the stats state in the file ("
+        room = _REASON_MAX - len(head) - 1
+        return {"empty": True, "reason": head + _reason_text(state, room) + ")"}
     out: dict = {
         "as_of": getattr(snapshot, "built_at", None),
         "windows": _panel(conn, "stats_window", _windows),
