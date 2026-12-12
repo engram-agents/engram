@@ -367,6 +367,7 @@ def test_d_end_without_start_is_its_own_line(home, tmp_path):
     mod = load_report()
     rep = mod.build_report(home, "2000-01-01T00:00:00Z", now=now, hooks_json=_hooks_json(tmp_path / "h.json", [3]))
     assert rep["ends_without_start"] == 1 and rep["killed"] == 0
+    assert rep["ended"]["nudges"] == 0 and sum(rep["ended"].values()) == 1  # the lone end is not in the table
     assert "ends without a start: 1" in mod.format_report(rep)
 
 
@@ -425,3 +426,155 @@ def test_stdin_object_is_left_alone(home, monkeypatch):
         mod.main()
     _reset_emitter()
     assert sys.stdin is stdin
+
+
+def _since(now, seconds):
+    return _ts(now - timedelta(seconds=seconds))
+
+
+def test_path_line_counts_starts_by_flag(home, tmp_path):
+    """`fires by path` over the starts in the window: all-direct, all-owner, mixed, and a flag_on that
+    is neither true nor false on its own line. Mutant: drop the line -> red."""
+    mod = load_report()
+    hj = _hooks_json(tmp_path / "h.json", [3])
+    now = datetime.now(timezone.utc)
+    t = now - timedelta(seconds=30)
+    cases = {"direct": ([False] * 3, 3, 0, 0), "owner": ([True] * 2, 0, 2, 0),
+             "mixed": ([True, False, False, "yes"], 2, 1, 1)}
+    for name, (flags, direct, owner, other) in cases.items():
+        h = home / name
+        _plant(h, [_start(f"{name}{i}", t, f) for i, f in enumerate(flags)])
+        rep = mod.build_report(h, "2000-01-01T00:00:00Z", now=now, hooks_json=hj)
+        assert (rep["direct"], rep["via_owner"], rep["flag_other"]) == (direct, owner, other), name
+        text = mod.format_report(rep)
+        assert f"fires by path: via_owner={owner} direct={direct}" in text
+        assert f"flag_on neither true nor false: {other}" in text
+
+
+def test_error_with_flag_on_is_a_fault_flag_off_is_not(home, tmp_path):
+    """fault = (flag_on AND outcome in {failed, budget_exhausted, error}) + killed. Mutant: leave
+    `error` out of the outcome set -> red."""
+    mod = load_report()
+    hj = _hooks_json(tmp_path / "h.json", [3])
+    now = datetime.now(timezone.utc)
+    t = now - timedelta(seconds=30)
+    _plant(home, [_start("off", t, False), _end("off", t, "error", False), _start("on", t, True)])
+    base = mod.build_report(home, "2000-01-01T00:00:00Z", now=now, hooks_json=hj)
+    assert base["killed"] == 1 and base["fault"] == 1  # the open start is killed; the flag-off error adds nothing
+    _plant(home, [_end("on", t, "error", True)])
+    rep = mod.build_report(home, "2000-01-01T00:00:00Z", now=now, hooks_json=hj)
+    assert rep["killed"] == 0 and rep["fault"] == 1  # the flag-on error is the one fault
+
+
+def test_straddling_fire_is_paired_not_an_end_without_start(home, tmp_path):
+    """A start 1 s before --since with its end inside the window: paired. The 'records before the
+    emitter' state needs no start at or after (since - timeout). Mutant: pair from `since` -> red."""
+    mod = load_report()
+    hj = _hooks_json(tmp_path / "h.json", [3])
+    now = datetime.now(timezone.utc)
+    since = _since(now, 60)
+    _plant(home, [_start("s", now - timedelta(seconds=61)), _end("s", now - timedelta(seconds=59), "empty")])
+    rep = mod.build_report(home, since, now=now, hooks_json=hj)
+    assert rep["state"] == "ok" and rep["ends_without_start"] == 0 and rep["ended"]["empty"] == 1
+    # a start older than (since - timeout): the end is alone, and no start is in reach
+    h2 = home / "far"
+    _plant(h2, [_start("s", now - timedelta(seconds=100)), _end("s", now - timedelta(seconds=59), "empty")])
+    assert mod.build_report(h2, since, now=now, hooks_json=hj)["state"] == "no_starts"
+
+
+MALFORMED = ["[]", "null", '"x"', "{", ""]
+
+
+@pytest.mark.parametrize("raw", MALFORMED)
+def test_malformed_payload_still_leaves_one_start_and_one_end(raw, home, monkeypatch):
+    """A malformed or non-object payload must not skip the emitter: exactly one start and one end.
+    Mutant: the session-id parse back inside the emitter's try -> no records -> red."""
+    import io
+    make_store(home)
+    set_config(home, flag=False)
+    mod = load_hook(home, monkeypatch)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(raw))
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    _reset_emitter()
+    try:
+        mod.main()
+    except BaseException:  # the hook's existing handling of such input is not under test here
+        pass
+    _reset_emitter()
+    starts, ends = records(home)
+    assert len(starts) == 1 and len(ends) == 1
+    assert starts[0]["fire_id"] == ends[0]["fire_id"] and ends[0]["outcome"] in OUTCOMES
+    if raw in ("[]", "null", '"x"'):
+        assert ends[0]["outcome"] == "error"
+
+
+def test_naive_since_is_utc_not_local(monkeypatch):
+    """A --since with no offset is UTC. Under a non-UTC TZ, '2026-01-01T00:00:00' is 00:00Z.
+    Mutant: a naive timestamp read as local time -> red."""
+    if not hasattr(time, "tzset"):
+        pytest.skip("no tzset")
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    try:
+        got = load_report()._parse_ts("2026-01-01T00:00:00")
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert got == datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+class _FakeEmitter:
+    def __init__(self):
+        self.sent = []
+
+    def emit(self, **kw):
+        self.sent.append(kw["data"])
+
+
+def _outcome(monkeypatch, *, error=False, nudges=0, failure=None, loader=False):
+    mod = load_hook_plain(monkeypatch)
+    em = _FakeEmitter()
+    mod._FIRE = {"emitter": em, "id": "x", "flag_on": True, "t0": time.perf_counter(), "nudges": nudges, "error": error}
+    mod._OWNER_RUN = {"failure": failure} if failure is not None else {}
+    monkeypatch.setattr(mod, "LOADER_FAILURES", [{"loader": "l"}] if loader else [])
+    mod._fire_end(mod._FIRE)
+    return em.sent[0]["outcome"]
+
+
+def load_hook_plain(monkeypatch):
+    home = Path(tempfile.mkdtemp(prefix="tfr-p-"))
+    monkeypatch.setenv("ENGRAM_HOME", str(home))
+    spec = importlib.util.spec_from_file_location("tripwire_hook_prec", str(_HOOK_PATH))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_outcome_precedence_error_budget_failed_nudges_empty(monkeypatch):
+    """A fire that is two things reads the higher one: error > budget_exhausted > failed > nudges >
+    empty, one pair per cell. Mutant: nudges ahead of error/failed -> red."""
+    budget = {"kind": "budget_exhausted"}
+    other = {"kind": "unavailable"}
+    assert _outcome(monkeypatch, error=True, failure=budget, nudges=2) == "error"
+    assert _outcome(monkeypatch, failure=budget, loader=True, nudges=2) == "budget_exhausted"
+    assert _outcome(monkeypatch, failure=other, nudges=2) == "failed"
+    assert _outcome(monkeypatch, loader=True, nudges=2) == "failed"
+    assert _outcome(monkeypatch, nudges=2) == "nudges"
+    assert _outcome(monkeypatch) == "empty"
+
+
+def test_deny_counts_as_one_nudge(home, monkeypatch):
+    """A blocking deny surfaced a lesson: outcome nudges, nudge_count 1. Mutant: no count on the
+    deny path -> empty/0 -> red."""
+    _, run = fire(home, monkeypatch, "echo tripwirepat blockpat zebrafoo")
+    assert run.denied
+    _, ends = records(home)
+    assert (ends[0]["outcome"], ends[0]["nudge_count"]) == ("nudges", 1)
+
+
+def test_per_fire_state_is_reset_after_every_fire(home, monkeypatch):
+    """After main() the per-fire module state is cleared. Mutant: leave _FIRE_RAW / _FIRE_FLAG /
+    _FIRE set -> the next fire could see this one's payload or flag -> red."""
+    mod, _ = fire(home, monkeypatch, MATCH_CMD)
+    assert (mod._FIRE, mod._FIRE_FLAG, mod._FIRE_RAW) == (None, None, None)

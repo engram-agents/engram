@@ -2490,6 +2490,8 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
 # ---------------------------------------------------------------------------
 # Fire records (#2652): one `engram.hook.start` at the top of main(), one `engram.hook.fire`
 # from main()'s finally. Counts and a closed outcome only: no lesson, prompt, tool, path or id.
+# The start is written after the flag read and emitter init, so a kill is visible once the emitter
+# has initialised, not from process entry. `nudge_count` is lessons MATCHED (it can exceed what was rendered).
 # Fail-soft: any failure here costs the records and nothing else. The end write is the
 # emitter's own open-append-flush-fsync on THIS thread, so it is on disk before the process exits.
 # ---------------------------------------------------------------------------
@@ -2516,18 +2518,23 @@ def _fire_begin(flag_on: bool):
         raw = None
     fire = {"emitter": None, "id": uuid.uuid4().hex, "flag_on": flag_on, "t0": time.perf_counter(),
             "nudges": 0, "error": False}
+    # Each step has its own try: a failure in one costs only that step, never the start record.
+    sid = "unknown"
     try:
-        try:
-            _tdir = resolve_runtime_dir(ENGRAM_HOME, "engram_telemetry_store.py")
-            if _tdir not in sys.path:
-                sys.path.insert(0, _tdir)
-            from engram_telemetry_store import write_telemetry_record
-        except Exception:
-            write_telemetry_record = None
-        if write_telemetry_record is not None:
-            write_telemetry_record(manifest_id=_MAIN_MANIFEST_ID, event_type="engram.telemetry.reached", fields={})
-        sid = json.loads(raw).get("session_id") if raw else None
-        sid = sid if isinstance(sid, str) and _SAFE_SESSION_ID.match(sid) else "unknown"
+        value = json.loads(raw).get("session_id") if raw else None  # a non-object payload raises here
+        if isinstance(value, str) and _SAFE_SESSION_ID.match(value):
+            sid = value
+    except Exception:
+        pass
+    try:
+        _tdir = resolve_runtime_dir(ENGRAM_HOME, "engram_telemetry_store.py")
+        if _tdir not in sys.path:
+            sys.path.insert(0, _tdir)
+        from engram_telemetry_store import write_telemetry_record
+        write_telemetry_record(manifest_id=_MAIN_MANIFEST_ID, event_type="engram.telemetry.reached", fields={})
+    except Exception:
+        pass
+    try:
         runtime_dir = resolve_runtime_dir(ENGRAM_HOME, "engram_log_emitter.py")
         if runtime_dir not in sys.path:
             sys.path.insert(0, runtime_dir)
@@ -2543,9 +2550,11 @@ def _fire_begin(flag_on: bool):
 
 
 def _fire_end(fire) -> None:
+    if fire is None or fire["emitter"] is None:
+        return
+    # Precedence: error > budget_exhausted > failed > nudges > empty. Computed in its own try so a
+    # surprise here still leaves an end record (as `error`).
     try:
-        if fire is None or fire["emitter"] is None:
-            return
         failure = (_OWNER_RUN or {}).get("failure")
         if fire["error"]:
             outcome = "error"
@@ -2557,6 +2566,9 @@ def _fire_end(fire) -> None:
             outcome = "nudges"
         else:
             outcome = "empty"
+    except Exception:
+        outcome = "error"
+    try:
         fire["emitter"].emit(
             event_type="engram.hook.fire", level=1,
             data={"hook_name": _FIRE_HOOK_NAME, "hook_type": "PreToolUse", "fire_id": fire["id"],
@@ -2578,6 +2590,9 @@ def main() -> None:
     _FIRE = _fire_begin(_FIRE_FLAG is True)
     try:
         _main_impl()
+    except Exception:
+        _fire_note(error=True)  # an escaping crash (e.g. a non-object payload) is an `error` fire
+        raise
     finally:
         _fire_end(_FIRE)  # before the owner state is cleared: it reads the failure from it
         _write_owner_stderr_lines()  # every run: class/kind only, whichever way the fire ended
