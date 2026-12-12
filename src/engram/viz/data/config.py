@@ -142,7 +142,7 @@ def _resolve_agent_config(agent_name: str) -> dict:
     (e.g. tier2_max=4000 in production) rather than viz-side hardcoded defaults
     (tier2=1000 in the original JS, which mis-classified ~3000 nodes as tier 3).
     """
-    defaults = {"tier2_max_nodes": 1000, "decay_base": 1.014}
+    defaults = {"tier2_max_nodes": 10000, "decay_base": 1.014}
     agent_meta = viz_agents.AGENTS.get(agent_name)
     if not agent_meta:
         return defaults

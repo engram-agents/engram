@@ -2902,7 +2902,7 @@ def _surface_impl(
         # --- Tier A/B comparison (ob_NNNN, the keyword-recognition-signal conjecture) ---
         test_config = mem.get("test")
         if test_config and test_config.get("enabled"):
-            test_max = test_config.get("tier2_max_nodes", 1000)
+            test_max = test_config.get("tier2_max_nodes", core.DEFAULT_TIER2_MAX_NODES)
             # Test threshold comes from the SAME function as the real one (with
             # the test cap as a parameter), so the two can never disagree about
             # which population is counted. total_current is the searchable
@@ -2942,7 +2942,7 @@ def _surface_impl(
             reachable_count = sum(1 for e in excluded_details if e["reachable_via"])
             summary["tier_ab"] = {
                 "base": {
-                    "tier2_max_nodes": mem.get("tier2_max_nodes", 2000),
+                    "tier2_max_nodes": mem.get("tier2_max_nodes", core.DEFAULT_TIER2_MAX_NODES),
                     "threshold": round(tier2_threshold_base, 4),
                     "total_searchable": total_current,
                 },

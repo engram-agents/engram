@@ -67,10 +67,15 @@ RESTAMP_ACTIONS = frozenset({
 
 DEFAULT_DECAY_BASE = 1.014
 DEFAULT_IMPORTANCE_BASE = 0.5
+# The one shipped default of memory.tier2_max_nodes (#3058). Defined HERE, not in
+# engram_core, only because engram_core imports this module (a core import here
+# would be circular); engram_core re-exports it as DEFAULT_TIER2_MAX_NODES and
+# every other reader uses that name.
+DEFAULT_TIER2_MAX_NODES = 10000
 
 
 def default_memory_config() -> dict:
-    return {"decay_base": DEFAULT_DECAY_BASE, "current_turn": 0, "tier2_max_nodes": 1000}
+    return {"decay_base": DEFAULT_DECAY_BASE, "current_turn": 0, "tier2_max_nodes": DEFAULT_TIER2_MAX_NODES}
 
 
 def read_memory_config(config_path) -> dict:

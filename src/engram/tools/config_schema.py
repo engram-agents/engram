@@ -197,7 +197,7 @@ SCHEMA: list[dict] = [
     {"key": "memory.tier2_max_nodes", "section": "memory", "tier": TIER_B,
      "type": "integer", "control": "int", "min": 100, "max": 100000,
      "label": "Tier-2 max nodes",
-     "tooltip": "Background-decay cap. Nodes beyond this are subject to forgetting-curve decay. Higher = longer recall horizon, slower decay sweep. Also sets the importance floor of the auto-surface; deliberate query (engram_query) searches every current node regardless.",
+     "tooltip": "Background-decay cap. Nodes beyond this are subject to forgetting-curve decay. Higher = longer recall horizon, slower decay sweep. Also sets the importance floor of the auto-surface; deliberate query (engram_query) searches every current node regardless. The cap does not bound recall latency much, because the semantic search scans every row regardless; it sets which nodes auto-surface and which decay (default 10000).",
      "editable": True, "restart_required": False},
     {"key": "memory.decay_base", "section": "memory", "tier": TIER_B,
      "type": "float", "control": "float", "min": 1.0, "max": 1.5,

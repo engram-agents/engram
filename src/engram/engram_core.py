@@ -738,6 +738,11 @@ _embedder = EmbeddingManager()
 
 DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
+# The one shipped default of memory.tier2_max_nodes (#3058): the auto-surface floor and
+# background-decay population. Defined in engram_restamp (imported above; it cannot import
+# this module), re-exported here; every reader of the default uses this name.
+DEFAULT_TIER2_MAX_NODES = _restamp.DEFAULT_TIER2_MAX_NODES
+
 
 # #3863 step 2 (the rulings: engram_home_resolver's docstring): engram_core is a process entry point, so a
 # RELATIVE ENGRAM_HOME fails this import with a ValueError naming the value (the MCP server and every CLI that
@@ -3798,7 +3803,7 @@ def default_config_dict() -> dict:
         "memory": {
             "decay_base": 1.014,
             "current_turn": 0,
-            "tier2_max_nodes": 1000,
+            "tier2_max_nodes": DEFAULT_TIER2_MAX_NODES,
         },
         "embedding": {
             "model": DEFAULT_EMBEDDING_MODEL,
@@ -8103,7 +8108,7 @@ def _get_tier_threshold(
     if max_nodes is None:
         mem = _get_memory_config()
         # Tier 1 is retired; fall through to tier-2 handling for any legacy callers.
-        max_nodes = mem.get("tier2_max_nodes", 1000)
+        max_nodes = mem.get("tier2_max_nodes", DEFAULT_TIER2_MAX_NODES)
 
     # Count active current searchable nodes
     total = conn.execute(
@@ -8144,7 +8149,7 @@ def _compute_recall_set_continuity(conn: sqlite3.Connection, checkpoint_mode: st
     directly-callable MCP tool ("Use any time" per its docstring), not
     checkpoint-only, so computing and injecting this here (rather than
     inside _diagnose_impl) keeps ad-hoc engram_diagnose() calls from
-    carrying a tier2_max_nodes-sized (default 1000) node-ID list on every
+    carrying a tier2_max_nodes-sized (default DEFAULT_TIER2_MAX_NODES, 10000) node-ID list on every
     invocation.
 
     Cadence decision (Borges, the metric's designer, 2026-07-02): the
@@ -8214,7 +8219,8 @@ def _compute_recall_set_continuity(conn: sqlite3.Connection, checkpoint_mode: st
     1`) — historical rows' tier2_ids are never re-read, only their
     already-computed `jaccard` is (for the timeseries). Left unpruned,
     diagnostic_history would carry a full up-to-tier2_max_nodes ID list in
-    EVERY row forever (~15-20KB/row at default tier2_max_nodes=1000, and
+    EVERY row forever (~15-20KB/row at 1000 IDs, ~150-200KB/row at the
+    DEFAULT_TIER2_MAX_NODES default of 10000, and
     the table has no pruning). So once THIS checkpoint has diffed against
     the prior row, we strip `tier2_ids` from that prior row's stored
     metrics blob (in place, via a targeted UPDATE) — only the newest row

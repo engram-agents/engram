@@ -699,7 +699,7 @@ hand-edit; *(restart)* = takes effect after a Claude Code restart.
 | Field | Type | Description |
 |---|---|---|
 | `memory.tier1_max_nodes` | int | Nodes held in actively-searchable working memory. Higher = better long-session recall, more compute per query. |
-| `memory.tier2_max_nodes` | int | Background-decay cap; nodes beyond it are subject to forgetting-curve decay. |
+| `memory.tier2_max_nodes` | int | Default 10000. Sets the auto-surface floor and the background-decay population: nodes beyond the cap are subject to forgetting-curve decay and do not auto-surface. Deliberate `engram_query` searches every current node regardless. |
 | `memory.decay_base` | float | Forgetting-curve exponential base (default 1.014). 1.0 = no decay; higher = faster. |
 
 **Polarity-dedup (NLI)** — *(advanced; off by default, needs a ~1.5GB GPU model):*
