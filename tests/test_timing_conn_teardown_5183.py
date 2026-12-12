@@ -27,6 +27,12 @@ the helper (written before the implementation; these cells were red on the base)
   C9  a module with no `_timing_conn_lock` attribute is handled lock-free (closed, no AttributeError)
   C10 re-check under the lock: a connection cleared by another thread between the pre-check and the
       lock yields "none" (not "closed"), and the lock is released exactly once
+  C11 the fixture closes AFTER the test body, not before: the fixture's generator is driven by hand
+      (setup half, then teardown half). After the setup half the connection is still set and
+      usable; after the teardown half both globals are None. The C6 pair alone cannot tell "closed
+      after test A" from "closed before test B", so a fixture that calls the helper before its yield
+      survives every other cell; it would still miss a guard that scans at the leaking test's own
+      teardown, and the last test of a run.
 
 Every lock this file takes is taken with a timeout and asserted, so a helper that never releases the
 lock turns the cells red instead of hanging the file. C1 also checks, from a DIFFERENT thread, that
@@ -53,7 +59,11 @@ import pytest
 _TESTS_DIR = str(Path(__file__).resolve().parent)
 if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
-from conftest import _close_server_timing_conn, _close_timing_conn_of  # noqa: E402
+from conftest import (  # noqa: E402
+    _close_server_timing_conn,
+    _close_server_timing_conn_after_test,
+    _close_timing_conn_of,
+)
 
 _SRC_ENGRAM = str(Path(__file__).resolve().parent.parent / "src" / "engram")
 if _SRC_ENGRAM not in sys.path:
@@ -371,3 +381,29 @@ def test_c6b_next_test_finds_it_closed():
     assert _srv()._timing_conn is None
     if _HAS_PROC_FD:
         assert _fds_under(_C6_PATH["p"]) == []
+
+
+def test_c11_fixture_closes_after_the_test_body_not_before(home):
+    """C11. Drive the autouse fixture's generator by hand: nothing is closed by the setup half
+    (the test body would still need the connection); the teardown half closes it."""
+    fn = getattr(_close_server_timing_conn_after_test, "__wrapped__", None)
+    if fn is None:
+        fn = _close_server_timing_conn_after_test.__pytest_wrapped__.obj
+    srv = _srv()
+    _open_and_write(srv)
+    assert srv._timing_conn is not None and srv._timing_conn_path is not None
+    fake_request = types.SimpleNamespace(node=types.SimpleNamespace(nodeid="tests/x.py::c11-node"))
+    gen = fn(fake_request)
+    next(gen)  # the setup half: up to the yield
+    assert srv._timing_conn is not None, "the setup half closed the connection (helper before yield?)"
+    assert srv._timing_conn_path is not None
+    with _locked(srv):
+        assert srv._timing_conn.execute("select 1").fetchone() == (1,)
+    try:
+        next(gen)  # the teardown half
+    except StopIteration:
+        pass
+    else:
+        pytest.fail("the fixture yielded more than once")
+    assert srv._timing_conn is None
+    assert srv._timing_conn_path is None
