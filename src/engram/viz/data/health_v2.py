@@ -32,6 +32,20 @@ used to import ``health.engine`` and recompute a snapshot in memory from the sea
 seat's open snapshot, labelled ``as_of`` the file's ``built_at`` and ``live`` False, or "not
 available from this snapshot". It imports nothing from ``health/`` or ``engram_core``.
 
+**Two files are outside ``--snapshot-root`` on purpose (engram#5100 slice 4, amendment 2 [B]).**
+The own home's ``health-snapshots/*.json`` and ``health-snapshots/series.db`` are read from the
+home the home resolver gives, not from a published snapshot: they are the own seat's files, owned
+by viz's own uid, and viz reads no other seat's copy (a follow-up issue publishes them into
+``own.db``). Because they are not behind the snapshot reader's checks, this module gives them the
+same discipline here: ``lstat`` first (a symlink, a non-regular file or a link count other than 1
+is refused), the JSON opened with ``O_NOFOLLOW | O_NONBLOCK`` and read to ``MAX_OWN_JSON_BYTES``
+(over it is refused, by name), ``series.db`` opened by ``health.series.export`` strictly
+read-only (``mode=ro``, never ``immutable``: nothing here shows the file is published by atomic
+replace), and every failure to read either is a NAMED state, an ``unavailable`` key holding a
+sentence that names the file kind and the reason, never an omission a reader could take for
+health. Residual, stated: ``series.db`` is opened by SQLite by path, so a link planted between the
+``lstat`` and that open is not closed here.
+
 No HTTP, no HTML -- unit-testable in isolation, same convention as this
 package's sibling loaders (``stats.py``, ``health.py``, ``calibration.py``).
 
@@ -50,6 +64,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from datetime import datetime, timezone
 
 from .. import agents as viz_agents
@@ -66,6 +81,8 @@ from .. import agents as viz_agents
 # values contain a literal "-", so the 3-way split is exact today either way.
 _SNAPSHOT_FILENAME_RE = re.compile(r"^(\d+)-([^-]+)-(\d{8}T\d{6}Z)\.json$")
 
+
+MAX_OWN_JSON_BYTES = 8 * 1024 * 1024  # a snapshot JSON is a few hundred KB; over this is refused
 
 NOT_FROM_SNAPSHOT = "not available from a snapshot"
 NOT_FROM_THIS_SNAPSHOT = "not available from this snapshot"  # the live-score and stats pages' words
@@ -91,6 +108,72 @@ def _other_seat_reason(agent_name: str) -> "str | None":
         return (f"health-v2 history and the live score are {NOT_FROM_SNAPSHOT}: viz reads only "
                 "its own seat's health-snapshots, and opens no other seat's home")
     return None
+
+
+def _file_refusal(path: str, kind: str, name: str) -> "str | None":
+    """The sentence naming why the own-home file `name` (of file kind `kind`) may not be opened,
+    or None when it may: `lstat` first; a symlink, a non-regular file and a link count other than
+    1 are each refused, and so is an `lstat` that fails (a missing file is the caller's own state,
+    so it is checked before this is called)."""
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        return f"{kind} {name} cannot be inspected: {type(exc).__name__}: {exc}"
+    if stat.S_ISLNK(st.st_mode):
+        return f"{kind} {name} is a symlink (never followed)"
+    if not stat.S_ISREG(st.st_mode):
+        return f"{kind} {name} is not a regular file (mode {oct(st.st_mode)})"
+    if st.st_nlink != 1:
+        return f"{kind} {name} has {st.st_nlink} links, expected 1"
+    return None
+
+
+def _read_own_json(path: str, name: str) -> "tuple[object, str | None]":
+    """(parsed JSON, None) or (None, the named reason it was not read). The `lstat` checks, then
+    `O_NOFOLLOW | O_NONBLOCK`, the descriptor compared with the `lstat`, and a read of at most
+    ``MAX_OWN_JSON_BYTES`` + 1 bytes: over the bound is refused, however it got there."""
+    kind = "health snapshot file"
+    refusal = _file_refusal(path, kind, name)
+    if refusal:
+        return None, refusal
+    limit = MAX_OWN_JSON_BYTES
+    try:
+        st = os.lstat(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                     | getattr(os, "O_CLOEXEC", 0))
+    except OSError as exc:
+        return None, f"{kind} {name} could not be opened: {type(exc).__name__}: {exc}"
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+            return None, f"{kind} {name} changed while it was opened (not the file that was checked)"
+        if fst.st_size > limit:
+            return None, f"{kind} {name} is {fst.st_size} bytes, above the {limit}-byte bound"
+        chunks, total = [], 0
+        while total <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > limit:
+            return None, f"{kind} {name} is above the {limit}-byte bound"
+    except OSError as exc:
+        return None, f"{kind} {name} could not be read: {type(exc).__name__}: {exc}"
+    finally:
+        os.close(fd)
+    try:
+        data = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"{kind} {name} could not be parsed: {exc}"
+    if not isinstance(data, dict):
+        return None, f"{kind} {name} could not be parsed: its top level is not a JSON object"
+    return data, None
+
+
+def _named_state(reason: str) -> dict:
+    """The named state for an own-home file that was present and not read."""
+    return {"has_snapshot": False, "reason": reason, "unavailable": reason}
 
 
 def _latest_snapshot_filename(snapshots_dir: str) -> "str | None":
@@ -470,6 +553,14 @@ def get_health_v2_data(agent_name: str) -> dict:
         return {"has_snapshot": False,
                 "reason": _other_seat_reason(agent_name) or f"Unknown agent: {agent_name!r}"}
 
+    try:
+        os.listdir(snapshots_dir)
+    except FileNotFoundError:
+        pass  # the plain "no directory yet" state below
+    except OSError as exc:
+        # a directory that exists and cannot be listed is not an empty one
+        return _named_state(f"the health-snapshots directory cannot be listed: "
+                            f"{type(exc).__name__}: {exc}")
     filename = _latest_snapshot_filename(snapshots_dir)
     if filename is None:
         if not os.path.isdir(snapshots_dir):
@@ -483,14 +574,9 @@ def get_health_v2_data(agent_name: str) -> dict:
         }
 
     snapshot_path = os.path.join(snapshots_dir, filename)
-    try:
-        with open(snapshot_path, "r", encoding="utf-8") as f:
-            snapshot = json.load(f)
-    except (OSError, json.JSONDecodeError) as exc:
-        return {
-            "has_snapshot": False,
-            "reason": f"Failed to read/parse snapshot {filename!r}: {exc}",
-        }
+    snapshot, why = _read_own_json(snapshot_path, filename)
+    if why:
+        return _named_state(why)
 
     # DELIBERATE, not an oversight (#2587): this guard refuses even when a
     # perfectly usable current-format snapshot exists at a LOWER turn number
@@ -544,12 +630,20 @@ def get_health_v2_series(agent_name: str, version: "str | None" = None, signal: 
         return {"error": f"Unknown agent: {agent_name!r}", "reason": "no_db"}
 
     db_path = os.path.join(snapshots_dir, "series.db")
-    if not os.path.exists(db_path):
+    try:
+        os.lstat(db_path)  # not exists(): a dangling symlink is a symlink, not a missing file
+    except FileNotFoundError:
         return {
             "error": "no series store for this agent yet",
             "reason": "no_db",
             "db_path": db_path,
         }
+    except OSError:
+        pass  # named just below by _file_refusal
+    refusal = _file_refusal(db_path, "series.db", "series.db")
+    if refusal:
+        return {"error": refusal, "reason": "series_db_refused", "unavailable": refusal,
+                "db_path": db_path}
 
     try:
         # `health` resolves as a top-level package whenever this process's

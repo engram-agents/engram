@@ -142,6 +142,51 @@ def test_g_a_wrong_root_is_refused_at_startup_naming_the_argument(agents, tmp_pa
     assert "--snapshot-root" in str(ei.value)
 
 
+def _symlinked_root_path(tmp_path):
+    """`<tmp>/lnk` is a symlink to a real directory holding `snaproot`: the given root path has a
+    symlink component above the root itself."""
+    real = tmp_path / "real"
+    real.mkdir()
+    fx.make_root(real)
+    lnk = tmp_path / "lnk"
+    os.symlink(str(real), str(lnk))
+    return str(lnk), str(lnk / "snaproot")
+
+
+def test_g_a_symlinked_component_in_the_given_root_path_is_refused_at_startup_naming_it(
+        agents, tmp_path, monkeypatch):
+    lnk, given = _symlinked_root_path(tmp_path)
+    with pytest.raises(ValueError) as ei:
+        agents.configure_agents_from_args(_args(root=given))
+    msg = str(ei.value)
+    assert "--snapshot-root" in msg and "root_path_symlink" in msg
+    assert f"root path component {lnk} is a symlink; resolve the path and pass the real path" in msg
+
+
+@pytest.mark.parametrize("module", ["server", "workbench"])
+def test_g_main_exits_2_on_a_symlinked_root_path_component_and_names_it(
+        agents, tmp_path, capsys, monkeypatch, module):
+    import importlib
+    mod = importlib.import_module(f"viz.{module}")
+    lnk, given = _symlinked_root_path(tmp_path)
+    monkeypatch.setattr(mod, "ThreadingHTTPServer" if module == "server" else "HTTPServer",
+                        _NoServer)
+    monkeypatch.setattr(sys, "argv", ["viz", "--snapshot-root", given])
+    with pytest.raises(SystemExit) as ei:
+        mod.main()
+    assert ei.value.code == 2
+    err = capsys.readouterr().err
+    assert "--snapshot-root" in err and lnk in err and "resolve the path and pass the real path" in err
+
+
+def test_g_a_missing_component_in_the_given_root_path_is_refused_at_startup_not_a_traceback(
+        agents, tmp_path):
+    with pytest.raises(ValueError) as ei:
+        agents.configure_agents_from_args(_args(root=str(tmp_path / "nope" / "snaproot")))
+    assert "--snapshot-root" in str(ei.value) and "root_missing" in str(ei.value)
+    assert str(tmp_path / "nope") in str(ei.value)
+
+
 def test_g_a_live_knowledge_db_in_a_scanned_home_is_never_registered_or_opened(
         agents, tmp_path, monkeypatch):
     root, me, peers = _own_world(tmp_path, monkeypatch)
