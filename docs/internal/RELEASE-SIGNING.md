@@ -267,8 +267,11 @@ git rev-parse refs/tags/deploy/YYYY-MM-DD-green                           # must
 Then the release seat checks the tag against what the signer sent **before**
 pushing, because a failed check after a push burns the date (below). For a green tag that is step 4's
 `verify-tag` command, with the release seat's own `--seat-home`. For a tagged
-tag it is the checks step 4 gives in place of the helper, because the helper
-takes a tagged tag only on the tester's seat. Only then:
+tag, when the release seat is the named tester, it runs the same `verify-tag`
+command on its own seat (on the first live signing the release seat was the
+tester, and the helper exited 0 with `state=tagged` before the push). When it
+is not the tester, it uses the checks step 4 gives in place of the helper,
+because the helper takes a tagged tag only on the tester's seat. Only then:
 
 ```bash
 git push origin refs/tags/deploy/YYYY-MM-DD-green
