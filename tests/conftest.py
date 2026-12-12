@@ -505,7 +505,10 @@ def _stop_snapshot_worker(request):
 
 
 def _close_server_timing_conn(nodeid, *, lock_wait_s=2.0):
-    """Close the server's cached tool-timing connection; return what happened (#5183).
+    """Close the cached tool-timing connection of the ``server`` module found in
+    ``sys.modules``; return what happened (#5183). Thin wrapper over
+    ``_close_timing_conn_of``, which takes the module object (a test that knows of a
+    ``server`` copy no longer in ``sys.modules`` calls that one directly).
 
     Returns "absent" (the ``server`` module is not imported: nothing is imported here,
     ever), "none" (imported, ``_timing_conn`` is None: nothing touched), "closed" (a
@@ -529,7 +532,13 @@ def _close_server_timing_conn(nodeid, *, lock_wait_s=2.0):
     one stderr line naming the test plus a UserWarning, emitted AFTER all state handling
     and outside any try (under ``-W error`` it raises, and inside a try it would be
     swallowed)."""
-    mod = sys.modules.get("server")
+    return _close_timing_conn_of(
+        sys.modules.get("server"), nodeid, lock_wait_s=lock_wait_s)
+
+
+def _close_timing_conn_of(mod, nodeid, *, lock_wait_s=2.0):
+    """The body of ``_close_server_timing_conn`` for a given module object (#5183).
+    ``mod`` None returns "absent"; the statuses and guarantees are the wrapper's."""
     if mod is None:
         return "absent"
     if getattr(mod, "_timing_conn", None) is None:
