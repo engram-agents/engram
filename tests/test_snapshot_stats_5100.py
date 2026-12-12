@@ -225,6 +225,22 @@ def test_s3_nothing_but_the_events_pairs_passes_the_source_authorizer(tmp_path):
     conn.close()
 
 
+def test_s3_the_one_pragma_is_table_info_of_events_and_of_no_other_table(tmp_path):
+    home = tmp_path / "pragma"
+    home.mkdir()
+    path, ic = _index(home)
+    ic.execute(indexer._CREATE_FILE_STATE_TABLE)  # a second real table, so an allowed read would answer rows
+    ic.commit()
+    ic.close()
+    conn = sx.open_index(str(path))
+    assert conn.execute("PRAGMA table_info(events)").fetchall()  # control: the one allowed pragma
+    for sql in ("PRAGMA table_info(file_state)", "PRAGMA table_info(sqlite_master)",
+                "PRAGMA table_xinfo(events)", "PRAGMA index_list(events)"):
+        with pytest.raises(sqlite3.DatabaseError, match=r"not authorized"):
+            conn.execute(sql).fetchall()
+    conn.close()
+
+
 def test_s11_the_index_connection_is_read_only(tmp_path):
     home = tmp_path / "ro"
     home.mkdir()
