@@ -931,22 +931,15 @@ class OwnerStorePathNotRegular(RuntimeError):
 _SETUP_FAILED_TAIL = "Nothing was bound; the supervisor retries with back-off."
 SETUP_REASON_EXCERPT_CHARS = 200
 SETUP_FAILED_MESSAGE_CHARS = 500
-_PATH_TOKEN = re.compile(r"(<home>)?(?:[A-Za-z]:)?(?:[/\\][^\s'\"<>:;,)]+)+")
 
 
 def _capped_reason(text: str, home) -> str:
     """`text` made safe to put in a refusal: the home directory spelled `<home>`, any other path-shaped token
-    spelled `<path>`, only printable characters, at most SETUP_REASON_EXCERPT_CHARS long (a cut ends in `...`)."""
-    text = str(text)
-    for spelling in {str(home), os.path.realpath(str(home))}:
-        if spelling:
-            text = text.replace(spelling, "<home>")
-    text = _PATH_TOKEN.sub(lambda m: m.group(1) or "<path>", text)
-    text = "".join(ch if ch.isprintable() else " " for ch in text)
-    text = " ".join(text.split())
-    if len(text) > SETUP_REASON_EXCERPT_CHARS:
-        text = text[:SETUP_REASON_EXCERPT_CHARS - 3] + "..."
-    return text
+    spelled `<path>`, only printable characters, at most SETUP_REASON_EXCERPT_CHARS long (a cut ends in `...`).
+    A thin call: the ONE capping function is `engram_core.capped_for_agent` (the server's refusal uses it too)."""
+    import engram_core
+
+    return engram_core.capped_for_agent(text, home, SETUP_REASON_EXCERPT_CHARS)
 
 
 def _file_kind(mode: int) -> str:
@@ -2241,8 +2234,9 @@ METHOD_KINDS = frozenset({"read", "write"})
 # the 5th and 6th: #4421 (the unblock run's `cascade_unblock_start` / `cascade_unblock_end`: they write the run FILE, not the store);
 # the 7th: #4651 part A (`publish_prepared_embeddings`: already-encoded vectors through the shared strict primitive)
 PUBLISH_PREPARED_EMBEDDINGS = "publish_prepared_embeddings"
+# the 8th: S-2 PR2 (#2652; `ensure_setup`: the owner re-runs the store's one-time setup on its own connection)
 WRITE_METHODS = frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen",
-                           "cascade_unblock_start", "cascade_unblock_end", PUBLISH_PREPARED_EMBEDDINGS})
+                           "cascade_unblock_start", "cascade_unblock_end", PUBLISH_PREPARED_EMBEDDINGS, "ensure_setup"})
 # Writes whose handler also receives the WIRE envelope's `request_id` (as a third argument): their params are a
 # closed key set that cannot carry one (`fill_embeddings`: exactly {model, items}). use_reward carries its own
 # request_id inside params and is not in this set.
@@ -3105,6 +3099,14 @@ def _finish_embedding_regen_param_refusal(params) -> "dict | None":
     return None
 
 
+def _ensure_setup_wire(response: dict) -> dict:
+    """`_handle_ensure_setup` returns the ANSWER itself (a flat dict: state, user_version, ...) or a typed rejection (a
+    dict carrying `status`). The method table puts the answer in the `ok` envelope; a rejection passes through as is."""
+    if "status" in response:
+        return response
+    return {"status": "ok", "result": response}
+
+
 def _method_kind_refusal(method: str, kind) -> "dict | None":
     """Default-deny dispatch gate (8a / 8a-default). None = the method may run."""
     if not isinstance(kind, str) or kind not in METHOD_KINDS:
@@ -3767,6 +3769,8 @@ class EngramdOwner:
             "cascade_unblock_start": lambda params, deadline, request_id=None: self._handle_cascade_unblock_start(params, deadline, request_id),
             "cascade_unblock_end": lambda params, deadline, request_id=None: self._handle_cascade_unblock_end(params, deadline, request_id),
             "cascade_unblock_get": lambda params, deadline: self._handle_cascade_unblock_get(params, deadline),
+            # S-2 PR2 (#2652): the server's ask when `engramd.setup_via_owner` is ON. Guarded like every method not in NO_STORE_METHODS.
+            "ensure_setup": lambda params, deadline: _ensure_setup_wire(self._handle_ensure_setup(params, deadline)),
         }
         # Every method carries a kind (8a). Kept ALONGSIDE `_methods` (tests replace handlers there). A method in
         # `_methods` with no entry here is default-deny at dispatch (8a-default), never treated as a read.
@@ -3776,6 +3780,7 @@ class EngramdOwner:
             "confidence_by_type": "read", "user_version": "read", "store_class": "read", "use_reward": "write", "advance_moment_cursor": "write",
             "fill_embeddings": "write", "finish_embedding_regen": "write", PUBLISH_PREPARED_EMBEDDINGS: "write",
             "cascade_unblock_start": "write", "cascade_unblock_end": "write", "cascade_unblock_get": "read",
+            "ensure_setup": "write",
         }
         # use_reward's dedupe store: request_id -> {"fp": (ids, action), "response": <first wire dict>}.
         # In-memory and LRU-bounded by USE_REWARD_DEDUPE_CAP; guarded by `_owner_lock`.
@@ -3971,20 +3976,26 @@ class EngramdOwner:
         except Exception:
             return False
 
-    def _run_one_time_setup_on_owner_conn(self) -> None:
-        """S-2 (#2652): run the store's one-time setup (the migration ladder and its self-heals, the ONE
-        `engram_core._run_db_one_time_setup`) on `_owner_conn`, under the same two locks `_get_db` takes in the
-        same order: the in-process `_db_setup_lock`, then the cross-process setup lock (server-class wait).
+    def _setup_run_on_owner_conn(self) -> dict:
+        """S-2 (#2652): the ONE place the store's one-time setup (the migration ladder and its self-heals, the ONE
+        `engram_core._run_db_one_time_setup`) runs on `_owner_conn`, under the same two locks `_get_db` takes in the
+        same order: the in-process `_db_setup_lock`, then the cross-process setup lock (server-class wait). Shared by
+        start() (`_run_one_time_setup_on_owner_conn`, which raises) and the `ensure_setup` op (which answers).
         The maintenance lock was taken first, in start(), and setup never takes it (a lock-order cell pins both).
+        `_owner_conn` needs `sqlite3.Row` rows for the ladder (as `_get_db`'s connection has), so it is set for the
+        call and put back.
 
-        Then the real schema gate: `PRAGMA user_version` must be at least `LATEST_SCHEMA_VERSION`, else
-        OwnerSetupFailed naming the cause the setup recorded (exit 7; nothing is bound). `_owner_conn`
-        needs `sqlite3.Row` rows for the ladder (as `_get_db`'s connection has), so it is set for the call and
-        put back."""
+        Returns the record of the run: `outcome` (backup, failed_rung, error, null_embeddings[_error]), `required`
+        (this build's LATEST_SCHEMA_VERSION), `before` (`user_version` at entry, None if it could not be read),
+        `found` (`user_version` afterwards; None when the lock was not obtained or the setup raised), `lock_error` (a
+        DbSetupLockError, or None) and `raised` (the exception the setup raised, or None). It does not judge the
+        run; the callers do."""
         core = _engram_core(self.engram_home)
         conn = self._owner_conn
         outcome: dict = {}
         self._setup_outcome = outcome  # the record of this setup (backup, failed_rung, error, null_embeddings)
+        run: dict = {"outcome": outcome, "required": core.LATEST_SCHEMA_VERSION, "before": None, "found": None,
+                     "lock_error": None, "raised": None}
         try:
             with core._db_setup_lock:
                 setup_fd = core._acquire_db_setup_lock(core.SETUP_WAIT_OWNER)
@@ -3992,40 +4003,148 @@ class EngramdOwner:
                     previous_factory = conn.row_factory
                     conn.row_factory = sqlite3.Row
                     try:
+                        run["before"] = conn.execute("PRAGMA user_version").fetchone()[0]
                         core._run_db_one_time_setup(conn, outcome, via_owner_conn=True)
                     finally:
                         conn.row_factory = previous_factory
                 finally:
                     core._release_db_setup_lock(setup_fd)
         except core.DbSetupLockError as exc:
-            raise OwnerSetupFailed(
-                f"setup lock not obtained ({type(exc).__name__}), so the one-time setup did not run. "
-                f"{_SETUP_FAILED_TAIL}"
-            ) from exc
+            run["lock_error"] = exc
+            return run
         except Exception as exc:
+            run["raised"] = exc
+            return run
+        run["found"] = conn.execute("PRAGMA user_version").fetchone()[0]
+        return run
+
+    def _setup_left_behind_cause(self, run: dict, core) -> str:
+        """The cause text for a setup that returned but left the store below LATEST_SCHEMA_VERSION: the backup
+        failure (no rung ran), the rung that raised (the rungs before it landed), or neither."""
+        outcome = run["outcome"]
+        backup = outcome.get("backup", "ok")
+        rung = outcome.get("failed_rung")
+        if backup != "ok":
+            return f"pre-migration backup failed: {_capped_reason(backup, self.engram_home)} (no rung ran)"
+        if rung is not None:
+            what = core._RUNG_WHAT.get(rung, "no description")
+            return (f"migration rung {rung} ({what}) raised: "
+                    f"{_capped_reason(outcome.get('error', ''), self.engram_home)}")
+        return "no rung reported an error"
+
+    def _run_one_time_setup_on_owner_conn(self) -> None:
+        """S-2 (#2652): start()'s setup on the owner connection (`_setup_run_on_owner_conn`), then the real schema
+        gate: `PRAGMA user_version` must be at least `LATEST_SCHEMA_VERSION`, else OwnerSetupFailed naming the
+        cause the setup recorded (exit 7; nothing is bound)."""
+        core = _engram_core(self.engram_home)
+        run = self._setup_run_on_owner_conn()
+        if run["lock_error"] is not None:
+            raise OwnerSetupFailed(
+                f"setup lock not obtained ({type(run['lock_error']).__name__}), so the one-time setup did not run. "
+                f"{_SETUP_FAILED_TAIL}"
+            ) from run["lock_error"]
+        if run["raised"] is not None:
+            exc = run["raised"]
             raise OwnerSetupFailed(
                 f"the one-time setup raised {type(exc).__name__}: "
                 f"{_capped_reason(str(exc), self.engram_home)}. {_SETUP_FAILED_TAIL}"
             ) from exc
-
-        required = core.LATEST_SCHEMA_VERSION
-        found = conn.execute("PRAGMA user_version").fetchone()[0]
+        required, found = run["required"], run["found"]
         if found >= required:
             return
-        backup = outcome.get("backup", "ok")
-        rung = outcome.get("failed_rung")
-        if backup != "ok":
-            cause = f"pre-migration backup failed: {_capped_reason(backup, self.engram_home)} (no rung ran)"
-        elif rung is not None:
-            what = core._RUNG_WHAT.get(rung, "no description")
-            cause = (f"migration rung {rung} ({what}) raised: "
-                     f"{_capped_reason(outcome.get('error', ''), self.engram_home)}")
-        else:
-            cause = "no rung reported an error"
+        cause = self._setup_left_behind_cause(run, core)
         raise OwnerSetupFailed(
             f"setup left the store at schema version {found}, this owner needs {required}: {cause}. "
             f"{_SETUP_FAILED_TAIL}"
         )
+
+    def _handle_ensure_setup(self, params: dict, deadline: float) -> dict:
+        """The typed `ensure_setup` op (kind `write`; S-2, #2652): re-run the store's one-time setup on the owner's own
+        connection, the SAME function start() runs (`_setup_run_on_owner_conn`), and say what it found. Wire: params
+        = {} (any key is refused by name). It is the owner's answer to a server (flag `setup_via_owner`) that must not
+        set up the store itself beside a live owner. The same-uid peer check is the one every op gets.
+
+        Like the other writes it takes `_owner_lock` (waiting at most OWNER_WRITE_LOCK_WAIT, `busy` otherwise) and
+        re-checks the displacement and the open-transaction guard under it. It does NOT go through `_owner_write`'s
+        restrictive authorizer: the setup is DDL by design, and runs under the owner's internal authorizer as at start.
+
+        Answer (never a bare ok): `state` -- "current" (`user_version` at entry was already at this build's
+        LATEST_SCHEMA_VERSION and the setup raised nothing), "migrated" (it was below and is now at or above), "failed"
+        (the setup raised, or the store is still below); `user_version` (after); `owner_latest_schema_version` (this
+        owner's own LATEST); `null_embeddings` (int) or, when that count failed, `null_embeddings_error` (a class
+        name); for "failed" also `error` (capped by the one capping function: no path, printable, at most
+        SETUP_FAILED_MESSAGE_CHARS in total), `backup` and `failed_rung`.
+
+        Returns that answer dict itself (flat), or a typed rejection dict (it carries `status`); the method table's
+        entry puts the answer in the `ok` envelope (`_ensure_setup_wire`)."""
+        if not isinstance(params, dict) or params:
+            keys = sorted(map(str, params)) if isinstance(params, dict) else ["<params>"]
+            return _df_rejection(
+                "invalid_params",
+                "ensure_setup takes no parameters; got: " + ", ".join(keys),
+                "send an empty params object",
+            )
+        budget = max(0.0, min(OWNER_WRITE_LOCK_WAIT, deadline - time.monotonic()))
+        if not self._owner_lock.acquire(timeout=budget):
+            return _use_reward_busy("the owner's write lock was not free within the lock-wait budget", None)
+        try:
+            conn = self._owner_conn
+            if conn is None or self._displaced:
+                return _df_rejection("ensure_setup_owner_stopping", "the owner is stopping or its store handle is gone",
+                                     "retry once the owner is running again")
+            try:
+                engram_walguard.assert_not_displaced(str(self.store_path))
+            except engram_walguard.SubstrateDisplaced as exc:
+                self._displaced = True
+                return _displaced_rejection(exc)
+            if conn.in_transaction:
+                return _df_rejection(
+                    "ensure_setup_txn_open", "the owner's store connection already has a transaction open",
+                    "owner defect: a previous user of the connection left a transaction open; see the owner log")
+            try:
+                core = _engram_core(self.engram_home)
+                run = self._setup_run_on_owner_conn()
+                if (run["raised"] is not None or run["lock_error"] is not None) and conn.in_transaction:
+                    # A setup that raised after a write leaves its implicit transaction open. At start() the process
+                    # exits; beside a live owner every later write (this op included) would answer `*_txn_open` until
+                    # a restart. `_owner_write` rolls back on any exit; so does this (reviewer-fairy finding, 12-12).
+                    conn.rollback()
+                if run["found"] is None:  # the lock was not obtained, or the setup raised: say where the store stands
+                    try:
+                        run["found"] = conn.execute("PRAGMA user_version").fetchone()[0]
+                    except Exception:
+                        run["found"] = None
+            except Exception as exc:
+                logging.getLogger("engramd_owner").error("ensure_setup: the setup run could not complete", exc_info=True)
+                return _df_rejection(
+                    "ensure_setup_unavailable", f"the one-time setup could not run ({type(exc).__name__})",
+                    "see the owner log")
+        finally:
+            self._owner_lock.release()
+        outcome, required, before, found = run["outcome"], run["required"], run["before"], run["found"]
+        raised = run["lock_error"] is not None or run["raised"] is not None
+        failed = raised or found is None or found < required
+        answer: dict = {"owner_latest_schema_version": required, "user_version": -1 if found is None else found}
+        if not failed:
+            answer["state"] = "migrated" if (before is not None and before < required) else "current"
+        else:
+            if run["lock_error"] is not None:
+                error = f"setup lock not obtained ({type(run['lock_error']).__name__}), so the one-time setup did not run"
+            elif run["raised"] is not None:
+                error = f"the one-time setup raised {type(run['raised']).__name__}: {run['raised']}"
+            elif found is None:
+                error = "the store's schema version could not be read after the setup"
+            else:
+                error = self._setup_left_behind_cause(run, core)
+            answer["state"] = "failed"
+            answer["error"] = core.capped_for_agent(error, self.engram_home, SETUP_FAILED_MESSAGE_CHARS)
+            answer["backup"] = _capped_reason(outcome.get("backup", "ok"), self.engram_home)
+            answer["failed_rung"] = outcome.get("failed_rung")
+        if "null_embeddings" in outcome:
+            answer["null_embeddings"] = outcome["null_embeddings"]
+        elif "null_embeddings_error" in outcome:
+            answer["null_embeddings_error"] = outcome["null_embeddings_error"]
+        return answer
 
     def _start_inner(self, *, install_signal_handlers: bool = True) -> None:
         """The body of start(): bind the socket, open the store, and begin serving in a
