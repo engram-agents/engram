@@ -241,3 +241,116 @@ def test_r4_ga2_a_template_literal_interpolation_is_walked_not_taken_as_one_lite
                                 cfg), "a nested template's interpolation must be walked"
     assert w.violations_of_text("el.innerHTML = `<b>${a.map(q => `<i>${esc(q)}</i>`).join('')}</b>`;",
                                 cfg) == []
+
+
+# ---- round 5, group A: a safe_vars name bound any way other than `=` / `+=` / `.push(` ----------
+#
+# `sinks()` walks a `safe_vars` name at `name =`, `name +=` and `name.push(`. A name that is bound as a
+# parameter, a loop binding, a destructuring or a catch binding is never walked, so the same name
+# could carry file text into a sink while the walker stays green. `rebinds()` finds those bindings
+# and `violations_of_text` reports each one as `bound <name>`.
+
+_REBIND_CFG = w.Cfg(safe_calls=C({"esc"}), safe_vars=C({"cls"}), html_fns=C({"metric"}))
+
+_REBIND_SHAPES = [
+    ("function parameter", "function f(a, cls) { return 1; }", "function f(a, other) { return 1; }"),
+    ("function parameter", "const g = function (cls) { return 1; };",
+     "const g = function (other) { return 1; };"),
+    ("arrow parameter", "const g = cls => 1;", "const g = other => 1;"),
+    ("arrow parameter", "const g = (a, cls) => 1;", "const g = (a, other) => 1;"),
+    ("for binding", "for (const cls of rows) { use(1); }", "for (const other of rows) { use(1); }"),
+    ("for binding", "for (const [k, cls] of rows) { use(1); }",
+     "for (const [k, other] of rows) { use(1); }"),
+    ("destructuring binding", "const { a, cls } = row;", "const { a, other } = row;"),
+    ("destructuring binding", "const { a: cls } = row;", "const { cls: other } = row;"),
+    ("destructuring binding", "let [a, cls] = row;", "let [a, other] = row;"),
+    ("catch binding", "try { f(); } catch (cls) { g(); }", "try { f(); } catch (other) { g(); }"),
+]
+_SHAPE_IDS = [f"{s}:{t[:24]}" for s, t, _ in _REBIND_SHAPES]
+
+
+@pytest.mark.parametrize("shape,text,control", _REBIND_SHAPES, ids=_SHAPE_IDS)
+def test_r5_ga1_a_safe_var_bound_in_any_other_way_is_one_violation(shape, text, control):
+    assert [(n, s) for _, n, s in w.rebinds(text, _REBIND_CFG)] == [("cls", shape)]
+    got = w.violations_of_text(text, _REBIND_CFG)
+    assert [(k, why.split(" is a safe_vars")[0]) for _, k, why in got] == [("bound cls", "cls")]
+    assert "rename one" in got[0][2] and shape in got[0][2]
+    # control, same table: the binding renamed gives nothing
+    assert w.rebinds(control, _REBIND_CFG) == []
+    assert w.violations_of_text(control, _REBIND_CFG) == []
+
+
+@pytest.mark.parametrize("text", [
+    "const cls = esc(x);\nel.innerHTML = cls;",
+    "let cls = 'a'; cls += 'b';",
+    "// function f(cls) {}\nconst k = 1;",
+    "const s = 1; cls.push(esc(x));",
+    "for (const x of cls) { y(x); }",
+    "const { a } = cls;",
+])
+def test_r5_ga1_an_assignment_a_use_or_a_comment_is_not_a_rebind(text):
+    assert w.rebinds(text, _REBIND_CFG) == []
+
+
+def test_r5_ga1_adding_a_rebind_does_not_change_the_sink_count():
+    base = "const cls = esc(x);\nel.innerHTML = `<i>${cls}</i>`;\n"
+    with_rebind = base + "function f(a, cls) { return a; }\n"
+    assert len(w.sinks(with_rebind, _REBIND_CFG)) == len(w.sinks(base, _REBIND_CFG)) == 2
+    assert w.violations_of_text(base, _REBIND_CFG) == []
+    assert [k for _, k, _ in w.violations_of_text(with_rebind, _REBIND_CFG)] == ["bound cls"]
+
+
+_HEALTH = "templates/health.html"
+
+
+def _health_js(text_edit=lambda t: t):
+    return w.script_of(text_edit((w.VIZ / _HEALTH).read_text(encoding="utf-8")), False)
+
+
+def _edited(*pairs):
+    def edit(t):
+        for old, new in pairs:
+            assert t.count(old) >= 1, f"health.html no longer holds {old!r}"
+            t = t.replace(old, new, 1)
+        return t
+    return edit
+
+
+def test_r5_ga1_the_real_health_page_has_no_safe_var_bound_twice():
+    js = _health_js()
+    assert w.rebinds(js, WALKED[_HEALTH]) == []
+    assert w.violations_of_text(js, WALKED[_HEALTH]) == []
+
+
+def test_r5_ga1_the_pre_fix_shape_of_metric_is_caught_by_the_walker():
+    """`metric`'s third parameter named `cls` while `cls` is a safe var: this discriminates the
+    WALKER change, whatever the page now says."""
+    cfg = WALKED[_HEALTH]
+    assert w.violations_of_text(_health_js(), cfg) == []
+    js = _health_js(_edited(
+        ("function metric(label, value, tone) {", "function metric(label, value, cls) {"),
+        ("${esc(tone||'')}", "${esc(cls||'')}")))
+    assert [k for _, k, _ in w.violations_of_text(js, cfg)] == ["bound cls"]
+
+
+def test_r5_ga1_the_escape_taken_off_the_metric_tone_is_noticed():
+    cfg = WALKED[_HEALTH]
+    assert w.violations_of_text(_health_js(), cfg) == []
+    js = _health_js(_edited(("${esc(tone||'')}", "${tone||''}")))
+    got = w.violations_of_text(js, cfg)
+    assert got and any("tone" in operand for _, _, operand in got), got
+
+
+def test_r5_ga1_both_of_the_reviewers_edits_together_are_noticed():
+    """The escape off the third parameter, and a file text (an edge relation) passed as it."""
+    cfg = WALKED[_HEALTH]
+    assert w.violations_of_text(_health_js(), cfg) == []
+    js = _health_js(_edited(("${esc(tone||'')}", "${tone||''}"),
+                            ("metric(r, c)).join('')", "metric(r, c, r)).join('')")))
+    got = w.violations_of_text(js, cfg)
+    assert got and any("tone" in operand for _, _, operand in got), got
+
+
+def test_r5_ga1_no_walked_file_binds_a_safe_var_another_way():
+    for rel, cfg in sorted(WALKED.items()):
+        assert w.rebinds(w.script_text(w.VIZ / rel), cfg) == [], rel

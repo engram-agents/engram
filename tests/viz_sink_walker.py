@@ -406,6 +406,63 @@ def sinks(js, cfg):
     return found
 
 
+def _pattern_names(pattern):
+    """The identifiers a binding pattern (a parameter list, a destructuring, a loop binding) binds:
+    the default values are dropped, and in `{key: name}` only `name` is bound."""
+    out, depth, cur = [], 0, ""
+    parts = []
+    for ch in pattern:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    for part in parts:
+        part = part.strip().lstrip(".").strip()
+        if not part:
+            continue
+        part = re.split(r"=(?![=>])", part, 1)[0].strip()  # drop a default value
+        if part[:1] in "[{":
+            inner = part[1:part.rfind("]" if part[0] == "[" else "}")]
+            out.extend(_pattern_names(inner))
+        elif ":" in part and not part.startswith("["):
+            out.extend(_pattern_names(part.split(":", 1)[1]))
+        else:
+            out.extend(re.findall(r"[\w$]+", part)[:1])
+    return out
+
+
+_BIND_SHAPES = (
+    ("function parameter", re.compile(r"\bfunction\b\s*[\w$]*\s*\(([^()]*)\)")),
+    ("arrow parameter", re.compile(r"\(([^()]*)\)\s*=>")),
+    ("arrow parameter", re.compile(r"(?<![\w.$)])([\w$]+)\s*=>")),
+    ("for binding", re.compile(r"\bfor\s*(?:await\s*)?\(\s*(?:const|let|var)\s+(.+?)\s+(?:of|in)\b")),
+    ("destructuring binding", re.compile(r"\b(?:const|let|var)\s*(\{[^{}]*\}|\[[^\[\]]*\])\s*=(?!=)")),
+    ("catch binding", re.compile(r"\bcatch\s*\(\s*([\w$]+)\s*\)")),
+)
+
+
+def rebinds(js, cfg):
+    """[(line, name, shape)] for every `cfg.safe_vars` name bound as a function or arrow parameter,
+    a `for ... of/in` binding, a destructuring or a `catch` binding. These are not sinks (so they
+    do not move `sink_count`), but each puts a value the walker never checked under a name it
+    trusts. A plain `name = ...`, `name += ...` or `const name = ...` is a sink, not a rebind."""
+    found = []
+    for shape, rx in _BIND_SHAPES:
+        for m in rx.finditer(js):
+            if _before_literal(js, m.start()):
+                continue
+            for name in _pattern_names(m.group(1)):
+                if name in cfg.safe_vars:
+                    found.append((_line(js, m.start()), name, shape))
+    return sorted(set(found))
+
+
 def _before_literal(js, pos):
     """True when `pos` sits inside a comment or a string (so a match there is not code)."""
     last_nl = js.rfind("\n", 0, pos) + 1
@@ -424,6 +481,9 @@ def violations_of_text(js, cfg):
             if any(frag in expr and bad == operand for frag, operand, _ in cfg.accepted):
                 continue
             out.append((line, kind, " ".join(bad.split())[:90]))
+    for line, name, shape in rebinds(js, cfg):
+        out.append((line, f"bound {name}",
+                    f"{name} is a safe_vars name also bound as a {shape}; rename one"))
     return out
 
 
