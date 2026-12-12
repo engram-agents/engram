@@ -583,3 +583,130 @@ def test_13c_flag_off_the_server_never_calls_ensure_setup(home, monkeypatch):
     core = _server_ready(home, monkeypatch)
     core._get_db().close()
     assert asked == []
+
+
+# --- cells 8d, 8e, 12b, 12c, 11f, 13d, 23b: each branch of the decision varied ALONE (own mutants, 12-12) -------------
+# The cells above reach `_decide_setup_beside_owner` through a real owner, where one neighbouring check often refuses
+# for the same fixture (a failed answer with a low version also trips the older-owner test). These call the decision
+# directly, one condition at a time, so each branch has a cell that only it can satisfy.
+
+def _answer(**over):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    base = {"state": "current", "user_version": latest, "owner_latest_schema_version": latest, "null_embeddings": 0}
+    base.update(over)
+    return base
+
+
+def _decide_with(home, monkeypatch, *, classify, answer=None, version=None):
+    """A real store at `version` (default current), the classifier forced to `classify`, `ensure_setup` answering `answer`."""
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest if version is None else version)
+    _write_config(home, flag=True)
+    core = _core()
+    monkeypatch.setattr(core, "_classify_owner_for_setup", lambda: classify)
+    asked = []
+
+    def write(spec, method, params, request_id=None):
+        asked.append(method)
+        return answer
+    monkeypatch.setattr(_owner_read, "write", write)
+    return core, asked
+
+
+def test_23b_a_failed_answer_is_refused_even_when_both_versions_are_current(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    core, _ = _decide_with(home, monkeypatch, classify="live",
+                           answer=_answer(state="failed", error="a step after the last rung failed"))
+    with pytest.raises(core.OwnerSetupRefused) as ei:
+        core._decide_setup_beside_owner(core.SETUP_WAIT_SERVER)
+    assert "a step after the last rung failed" in str(ei.value) and latest >= 1
+
+
+def test_12b_an_owner_whose_code_is_older_is_refused_even_though_the_store_is_current(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    core, _ = _decide_with(home, monkeypatch, classify="live", answer=_answer(owner_latest_schema_version=latest - 1))
+    with pytest.raises(core.OwnerSetupRefused) as ei:
+        core._decide_setup_beside_owner(core.SETUP_WAIT_SERVER)
+    assert "restart the owner" in str(ei.value)
+
+
+def test_12c_a_store_below_the_servers_version_is_refused_even_when_the_owners_code_is_current(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    core, _ = _decide_with(home, monkeypatch, classify="live", answer=_answer(user_version=latest - 1))
+    with pytest.raises(core.OwnerSetupRefused):
+        core._decide_setup_beside_owner(core.SETUP_WAIT_SERVER)
+
+
+def test_8d_a_ping_that_does_not_succeed_runs_no_setup_and_proceeds_only_on_a_current_store(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    core, asked = _decide_with(home, monkeypatch, classify="failing", answer=_answer())
+    assert core._decide_setup_beside_owner(core.SETUP_WAIT_SERVER) == ("current", None)
+    assert asked == []                       # a failing owner is not asked, and this process does not set up
+    conn = sqlite3.connect(str(home / "knowledge.db"))
+    try:
+        conn.execute(f"PRAGMA user_version = {latest - 1}")
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(core.OwnerSetupRefused):
+        core._decide_setup_beside_owner(core.SETUP_WAIT_SERVER)
+    assert _user_version(home / "knowledge.db") == latest - 1
+
+
+@pytest.mark.parametrize("bad", [
+    {"state": "weird"},
+    {"state": None},
+    {"user_version": True},
+    {"owner_latest_schema_version": True},
+    {"user_version": "7"},
+])
+def test_8e_a_malformed_answer_is_never_taken_as_an_answer(home, monkeypatch, bad):
+    core, _ = _decide_with(home, monkeypatch, classify="live", answer=_answer(**bad))
+    # the store is current, so a malformed answer proceeds as "no usable answer": never ("answered", ...)
+    assert core._decide_setup_beside_owner(core.SETUP_WAIT_SERVER) == ("current", None)
+
+
+def test_11f_a_fresh_regeneration_lease_means_no_second_thread_and_no_restore_write(home, monkeypatch):
+    _real_store_at(home, engram_core.LATEST_SCHEMA_VERSION)
+    core = _core()
+    applied = []
+    monkeypatch.setattr(core, "_fresh_regeneration_lease_held", lambda conn: True)
+    monkeypatch.setattr(core, "_apply_embedding_restore_state", lambda conn, n: applied.append(n) or True)
+    conn = sqlite3.connect(str(home / "knowledge.db"))
+    try:
+        assert core._restore_state_from_owner_answer(conn, _answer(null_embeddings=5)) is False
+    finally:
+        conn.close()
+    assert applied == []
+
+
+def test_13d_flag_on_but_the_store_is_not_this_homes_own_counts_as_off(home, monkeypatch, tmp_path):
+    _real_store_at(home, engram_core.LATEST_SCHEMA_VERSION)
+    _write_config(home, flag=True)
+    core = _core()
+    assert core._setup_via_owner_flag_on() is True                   # control: this home's own store
+    other = tmp_path / "elsewhere.db"
+    other.write_bytes(b"")
+    monkeypatch.setattr(core, "DB_PATH", other)
+    assert core._setup_via_owner_flag_on() is False
+
+
+# --- cell 6b: a hook call beside a live owner does not mark the path done, so a later server call still asks ---------
+
+@requires_linux_owner
+def test_6b_a_hook_call_leaves_the_path_undecided_and_the_next_server_call_asks_once(home, monkeypatch):
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    _real_store_at(home, latest - 1)
+    _write_config(home, flag=True)
+    owner = _start_owner(home)
+    calls = _count_ensure_setup_calls(owner)
+    core = _server_ready(home, monkeypatch)
+    try:
+        core._get_db(setup_wait=core.SETUP_WAIT_HOOK).close()
+        core._get_db(setup_wait=core.SETUP_WAIT_HOOK).close()
+        assert calls == []                      # hooks never ask
+        core._get_db().close()                  # the first server-class call decides
+        core._get_db().close()                  # and it is decided once
+        assert len(calls) == 1, calls
+    finally:
+        owner.stop()
