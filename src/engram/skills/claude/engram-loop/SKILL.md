@@ -22,8 +22,9 @@ user. The load-bearing convention is a single marker file:
 Its presence is the ONLY thing the drowsiness module (invoked via the surface hook)
 checks to switch from the normal nap-nudge to the loop-aware banner
 ("compaction is near and the summary will not carry your work across it —
-capture the LAST burst (history arc + nodes), nap to checkpoint, then keep
-working and ride auto-compaction"). No marker → the hook serves the
+capture the LAST burst (history arc + nodes), run the engram-nap skill
+(checkpoint, then the warm-briefing rewrite, in that order, or the automatic
+compaction refuses), then keep working and ride auto-compaction"). No marker → the hook serves the
 non-loop "stop and nap" path, and the loop wastes a whole session napping
 against compaction it should be riding through (the gap that motivated #483 —
 a `ScheduleWakeup` work-loop that never wrote the marker (the loop-without-marker silent-skip failure mode)).
@@ -709,7 +710,9 @@ cannot be stale.)*
 4. **ENGRAM-write findings as they happen** — the loop crosses compaction
    boundaries; an unwritten finding is lost.
 5. **Drowsiness in loop-mode** (Step 4) — capture the COMPLETED burst
-   (history arc + nodes), nap to checkpoint, then keep working.
+   (history arc + nodes), run the engram-nap skill (checkpoint, then the
+   warm-briefing rewrite, in that order, or the automatic compaction
+   refuses), then keep working.
 6. **Don't manufacture work.** When the queue genuinely drains, hold for the
    user rather than invent tasks; the loop's steady state is a quiet
    heartbeat (idle re-arms, no fake work), not perpetual grinding. The loop
@@ -749,7 +752,8 @@ With the marker present, the hook tells you the right thing; the discipline is:
   since May), so what crosses the boundary is whatever is already plain text
   in a file. **Anything left only in context is lost at the boundary, not
   deferred.**
-- **Then nap to checkpoint it** (`engram_checkpoint`, formerly `engram_nap`) — after the writes, not
+- **Then run the engram-nap skill** (`engram_checkpoint`, formerly `engram_nap`, then the
+  warm-briefing rewrite — in that order, or the automatic compaction refuses) — after the writes, not
   instead of them. A nap checkpoints what is *already* in the graph and
   commits a snapshot; napping with nothing newly written saves nothing.
   Repeated writes are the protection; repeated naps are not.

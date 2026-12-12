@@ -34,9 +34,11 @@ non-regular file, EIO).
   * A transcript that ``_resolve_jsonl`` resolved but that vanishes before the
     open (``FileNotFoundError``) is UNKNOWN by design: resolved, then
     unreadable.
-  * The healthy dict renders byte-identical to dev for every band, and the
-    callers (engram-surface-hook.py, context_tracker_hook.py) are unchanged:
-    nothing here may raise through them.
+  * The healthy usage dict is byte-identical to dev's for every band, and the
+    banner takes the healthy branch (expected prefix, no "unknown", no stamp,
+    nothing on stderr); the banner wording is pinned in
+    test_drowsiness_display_levels.py. The callers (engram-surface-hook.py,
+    context_tracker_hook.py) are unchanged: nothing here may raise through them.
 
 Cell classes (the dev red/green record is in the PR handoff):
   * healthy / legitimate-None cells -- GREEN on unmodified dev (they pin that
@@ -153,7 +155,7 @@ def _unknown_type(usage) -> str:
 
 
 # --------------------------------------------------------------------------
-# healthy dict: byte-identical to dev for every band
+# healthy dict: usage byte-identical to dev for every band; banner takes the healthy branch
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("tokens,ceiling,literal_prefix", [
@@ -165,6 +167,8 @@ def _unknown_type(usage) -> str:
 ])
 def test_healthy_dict_and_banner_identical_to_dev(tmp_path, monkeypatch, capsys,
                                                   tokens, ceiling, literal_prefix):
+    # The usage dict is pinned to dev; the banner's wording is pinned in
+    # test_drowsiness_display_levels.py, so a wording change does not redden this cell.
     home = _home(tmp_path, ceiling)
     t = _transcript(tmp_path, tokens)
     new = _load_ct(_CT_PATH, home, monkeypatch)
@@ -173,21 +177,26 @@ def test_healthy_dict_and_banner_identical_to_dev(tmp_path, monkeypatch, capsys,
     u_dev = dev.estimate_usage(transcript_path=str(t))
     assert u_new == u_dev and "unknown" not in u_new
     out_new = new.format_drowsiness(u_new)
-    assert out_new == dev.format_drowsiness(u_dev)
     assert out_new.startswith(literal_prefix)
+    assert "unknown" not in out_new
     assert not (home / _STAMP).exists(), "healthy path must not touch the probe stamp"
     assert "unknown" not in capsys.readouterr().err
 
 
 def test_healthy_loop_mode_banner_identical_to_dev(tmp_path, monkeypatch):
+    # The usage dict is pinned to dev; the banner's wording is pinned in
+    # test_drowsiness_display_levels.py, so a wording change does not redden this cell.
     home = _home(tmp_path)
     (home / "loop-mode.json").write_text("{}")
     t = _transcript(tmp_path, 950_000)
     new = _load_ct(_CT_PATH, home, monkeypatch)
     dev = _dev_ct(tmp_path, home, monkeypatch)
-    # alpha #3863 (6b): the banner's history path follows ENGRAM_HOME; dev spelled it ~/.engram
-    assert new.format_drowsiness(new.estimate_usage(transcript_path=str(t))) == \
-        dev.format_drowsiness(dev.estimate_usage(transcript_path=str(t))).replace("~/.engram", str(home))
+    u_new = new.estimate_usage(transcript_path=str(t))
+    u_dev = dev.estimate_usage(transcript_path=str(t))
+    assert u_new == u_dev and "unknown" not in u_new
+    out_new = new.format_drowsiness(u_new)
+    assert out_new.startswith("[Drowsiness: 95% — loop mode")
+    assert "unknown" not in out_new
 
 
 # --------------------------------------------------------------------------

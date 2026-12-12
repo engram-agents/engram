@@ -198,6 +198,50 @@ class TestFormatDrowsinessOutput(unittest.TestCase):
         self.assertIn("lost at the boundary, not deferred", out)
         self.assertNotIn("nap ONCE", out, msg="old current-burst-protection wording must be gone")
 
+    def _urgent_banner(self, exists_mock, loop):
+        exists_mock.return_value = loop
+        defaults_1m = ct.DEFAULT_DROWSINESS_THRESHOLDS_BY_MODE["1m"]
+        with patch.object(ct, "_load_drowsiness_thresholds", return_value=defaults_1m):
+            return ct.format_drowsiness(self._usage(0.93, mode="1m"))
+
+    def _assert_nap_order(self, out):
+        """Contract: both urgent banners name the nap order, checkpoint first,
+        then the warm briefing, and state the consequence of the wrong order."""
+        self.assertIn("engram-nap skill", out)
+        self.assertIn("engram_checkpoint", out)
+        self.assertIn("warm briefing", out)
+        # Pin the order inside the nap instruction itself: in the text after the
+        # first "engram-nap skill", the checkpoint is named before the first
+        # "warm briefing". (Not against the LAST "warm briefing": the non-loop
+        # consequence sentence names the briefing after the checkpoint whatever
+        # the instruction says.)
+        after_skill = out[out.index("engram-nap skill"):]
+        self.assertIn("engram_checkpoint", after_skill)
+        self.assertIn("warm briefing", after_skill)
+        self.assertLess(
+            after_skill.index("engram_checkpoint"), after_skill.index("warm briefing"),
+            msg="the nap instruction must name engram_checkpoint before the warm-briefing rewrite",
+        )
+        self.assertIn("refuse", out, msg="the consequence of the wrong order must be stated")
+
+    @patch("context_tracker.os.path.exists")
+    def test_loop_mode_urgent_banner_names_nap_order(self, exists_mock):
+        """Loop urgent banner: checkpoint first, then warm briefing; a briefing
+        written before the checkpoint makes the automatic compaction refuse."""
+        self._assert_nap_order(self._urgent_banner(exists_mock, loop=True))
+
+    @patch("context_tracker.os.path.exists")
+    def test_non_loop_urgent_banner_names_nap_order(self, exists_mock):
+        """Non-loop urgent banner: same order, and no briefing-first step
+        before the nap step."""
+        out = self._urgent_banner(exists_mock, loop=False)
+        self._assert_nap_order(out)
+        self.assertIn("needs a nap", out)
+        self.assertNotIn(
+            "warm briefing", out[: out.index("engram-nap skill")],
+            msg="the old briefing-first step must be gone",
+        )
+
     @patch("context_tracker.os.path.exists")
     def test_loop_mode_below_urgent_is_bare_level_word(self, exists_mock):
         """Below urgent in loop mode, the banner is exactly the bare level
