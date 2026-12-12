@@ -969,9 +969,11 @@ def _get_min_queryable_importance(
     moves up.
 
     #3058: engram_query now returns below-floor nodes too, but the anchor is
-    deliberately kept at the floor so the ordering of above-floor results is
-    identical for query and surface. A below-floor node gets an importance
-    amplifier smaller than any above-floor node and competes on relevance.
+    deliberately kept at the floor, so two above-floor nodes keep the same
+    relative order (same anchor, same score) for query and surface. Pool
+    membership can still differ: below-floor FTS rows take FTS-cap slots,
+    and a below-floor node has an importance amplifier smaller than any
+    above-floor node but can outrank one on relevance.
 
     Returns 1.0 (no-op normalization) for an empty or degenerate graph
     rather than dividing by zero. The idx_nodes_importance index makes
@@ -1739,7 +1741,10 @@ def _search_nodes(
     searches every current node; results strictly below the floor then carry
     ``below_tier_floor=True`` (no key at all when at/above the floor or when
     the floor is 0). The importance normalisation anchor stays at the floor
-    either way, so above-floor ordering does not depend on this flag.
+    either way, so the relative order of two above-floor nodes does not
+    depend on this flag. Pool membership does: below-floor FTS rows take
+    FTS-cap slots, and below-floor nodes can outrank above-floor ones on
+    relevance.
 
     Args:
         query: the FTS5 keyword query (also used as semantic query when

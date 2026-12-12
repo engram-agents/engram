@@ -1227,11 +1227,12 @@ def _add_lesson_impl(
                     )
                 })
 
-        # Similarity check against existing lessons BEFORE insert.
-        # Helper extracted 2026-05-14 (#143 §3.1) — shared with
-        # engram_add_observation; lesson FTS now also filters on the
-        # tier-2 importance floor (drift cleanup, was accidentally
-        # semantic-only before).
+        # Similarity check against existing lessons BEFORE insert; advisory
+        # only. The helper is shared with engram_add_observation (extracted
+        # 2026-05-14, #143 §3.1, which then added a tier-2 importance floor;
+        # that floor has since been removed). Since #3058 it applies no
+        # importance floor and reaches every current lesson, so an old
+        # near-duplicate is found.
         similar_lessons = core._similar_existing_matches(
             conn, claim,
             type_filter={"lesson"},
