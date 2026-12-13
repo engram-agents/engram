@@ -111,7 +111,8 @@ def make_index(home, mode: str = "events", now: "datetime | None" = None) -> Pat
 
 def make_store(tmp_path, name: str = "home", agent_name: "str | None" = None,
                nodes: int = 6, config: "dict | None" = None, rows: "list | None" = None,
-               edges: "list | None" = None, index: "str | None" = None):
+               edges: "list | None" = None, index: "str | None" = None,
+               now: "datetime | None" = None):
     """A real-schema store in a fresh home directory; returns (home Path, owner-style conn).
 
     The nodes are a few typed, confident rows with edges, one pending cascade marker, one edit and
@@ -119,7 +120,8 @@ def make_store(tmp_path, name: str = "home", agent_name: "str | None" = None,
     go into the home's config.json. With `rows` (a list of column dicts) the store holds exactly
     those nodes (`claim` defaulted, `is_current` defaulted to 1) and `edges` (a list of
     (source, target, relation) tuples, default none): the cells that pin a number build the
-    population they need and publish it."""
+    population they need and publish it. `now` (default: the wall clock) is the time the rows are
+    written relative to, so a caller that needs a day-independent store passes one."""
     home = Path(tmp_path) / name
     home.mkdir()
     orig = core.DATA_DIR
@@ -138,7 +140,7 @@ def make_store(tmp_path, name: str = "home", agent_name: "str | None" = None,
         make_index(home, index)
     c = sqlite3.connect(str(home / "knowledge.db"))
     c.row_factory = sqlite3.Row
-    now = utcnow()
+    now = now or utcnow()
     if rows is not None:
         for r in rows:
             r = dict(r)
@@ -222,7 +224,7 @@ def seed_seat(tmp_path, root: str, name: str, *, view: "str | None" = "narrow",
               own: bool = False, now=None, interval: int = 15, **store_kw) -> Seat:
     """A store plus whichever files are asked for: a shared file of `view` (None: none) and/or
     the own file."""
-    home, conn = make_store(tmp_path, name + "-home", agent_name=name, **store_kw)
+    home, conn = make_store(tmp_path, name + "-home", agent_name=name, now=now, **store_kw)
     shared = (publish_shared(root, name, conn, view=view, now=now, interval=interval,
                              home=home if store_kw.get("index") is not None else None)
               if view else None)
