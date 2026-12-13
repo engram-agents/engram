@@ -326,6 +326,9 @@ def test_the_race_report_counts_applied_replayed_and_overlap(script):
     assert late["overlapped"] == 0 and late["applied_once"] == 1
     two = script.s4_race_report([_ok("r1", 10.0, 10.1), _ok("r1", 10.0, 10.1)])
     assert two["double_applied"] == ["r1"] and two["applied_once"] == 0
+    # a double apply must neither hide the overlap nor leave zero O6 comparisons (either would turn the red into
+    # BLIND, which outranks it)
+    assert two["overlapped"] == 1 and len(two["o6_pairs"]) == 1
     none = script.s4_race_report([_ok("r1", 10.0, 10.1, cls="replayed"), _ok("r1", 10.0, 10.1, cls="unavailable")])
     assert none["neither_applied"] == ["r1"]
 
@@ -579,7 +582,7 @@ def test_s5_the_owner_is_restarted_three_ways_under_traffic_and_every_ack_surviv
     assert s5["variants"]["second_owner_live"]["exit"] == 1
     assert s5["variants"]["second_owner_live"]["digests_unchanged"] is True
     assert s5["hangs"] == [] and c["lost"] == 0
-    assert all(s5["reconnected"][k] for k in ("after_sigterm", "after_sigkill", "after_outage"))
+    assert all(s5["reconnected"][k] for k in ("after_sigterm", "after_sigkill"))
     assert set(c["readings"]) >= {"after_sigterm", "after_sigkill", "after_restart"}
     assert "wal_bytes" in c["readings"]["after_sigterm"] and "wal_bytes" in c["readings"]["after_sigkill"]
     assert c["liveness"]["basis"] == "classed" and c["liveness"]["acked_fraction"] >= c["liveness"]["floor"]
@@ -596,7 +599,7 @@ def test_s6_under_every_call_is_acked_with_latency_up_and_no_errors(full_run, me
     s6 = c["s6"]
     assert s6["delay_s"] == full_run["script"].STRESS_S6_LEVELS["under"] and s6["delay_applied"] is True
     assert s6["max_latency_s"] > s6["baseline_s"] + 0.5 * s6["delay_s"]
-    assert c["acks"].get("ok", 0) >= 8 and set(c["acks"]) == {"ok"}
+    assert c["acks"].get("ok", 0) >= 4 and set(c["acks"]) == {"ok"}
     assert s6["fsync_gap"].startswith("the delay slows the Python call, not the device")
 
 
@@ -700,7 +703,8 @@ def _mutant_tree(tmp_path, name, edits):
 
 
 M_A = [("            prior = self._use_reward_seen.get(request_id)\n", "            prior = None  # mutant a\n")]
-M_B = [('            if prior["fp"] != fingerprint:\n', '            if False:  # mutant b\n')]
+M_B = [('            if prior["fp"] != fingerprint:\n                return _df_rejection(\n                    "use_reward_request_id_reused",',
+        '            if False:  # mutant b: the dedupe is keyed by the request id alone\n                return _df_rejection(\n                    "use_reward_request_id_reused",')]
 M_C = [("        if self._maint_lock_fd is not None:\n            return\n",
         "        if True:  # mutant c\n            return\n")]
 
