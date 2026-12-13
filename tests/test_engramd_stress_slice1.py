@@ -669,7 +669,9 @@ def test_a_control_only_run_exits_seven_with_the_control_still_red_and_the_line_
     out = capsys.readouterr().out
     assert rc == script.EXIT_STRESS_BLIND
     assert any(ln.startswith("red") and "S2/use_reward" in ln for ln in out.splitlines()), out
-    assert any(ln.startswith("not covered in slice 1:") for ln in out.splitlines())
+    # slice 2: a real run's report is a slice-2 report, so the printed line says `slice 2` (the synthetic report of
+    # test_the_printed_report_names_what_slice_one_did_not_cover has no slice key and still prints `slice 1`)
+    assert any(ln.startswith("not covered in slice 2:") for ln in out.splitlines())
     assert "only the control" in out
 
 

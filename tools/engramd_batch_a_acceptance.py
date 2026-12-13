@@ -95,8 +95,9 @@ artifacts cannot be read after it ran, is a FAIL, not a 4);
 5 no tool FAILed but at least one is CONTROL-SILENT (not a PASS: check those tools by hand).
 When a FAIL and a CONTROL-SILENT both occur, the exit is 1.
 
-`--stress` (the #2652 owner write-path stress test, slice 1; see the STRESS MODE section at the end of this file)
-runs S1/S2 on use_reward and advance_moment_cursor against a real scratch owner, with the same C1 refusals and
+`--stress` (the #2652 owner write-path stress test, slices 1 and 2; see the STRESS MODE section at the end of this
+file) runs S1..S6 (S6 at two delay levels; S4 on use_reward only) on use_reward and advance_moment_cursor against a
+real scratch owner, with the same C1 refusals and
 `--live-home --tree --report --python --scratch-base`, plus `--stress-run-file`, `--stress-ops`, `--stress-scenarios`
 and `--stress-seed`. Its exits: 0 PASS (every non-control cell passed and the m1 control was shown red by O1);
 1 red; 2 refused; 4 the harness failed (a client or owner that never answers inside its wait is a HarnessError,
@@ -1164,11 +1165,13 @@ _EXIT_EPILOG = """exit codes:
      a tool run: one line, no traceback; a tool that crashes, or whose declared artifacts cannot be read
      after it ran, is a FAIL, not a 4)
   5  no FAIL, but at least one CONTROL-SILENT: not a PASS, check those tools by hand
-  --stress (the #2652 stress test, slice 1) adds:
+  --stress (the #2652 stress test, slices 1 and 2) adds:
   6  NOT A PASS: a cell fell below its liveness floor (computed after the retry, so only a restarted owner
      that fails to answer the retries gets here); the oracle never ran
-  7  BLIND: a kill whose window marker never appeared, a forced replay with no O6 comparison, a control (m1,
-     S2/use_reward) not shown red by O1, or a campaign with no cells or without the control cell
+  7  BLIND: a kill whose window marker never appeared (slice 2: an S6 delay that did not apply, an S4 race whose
+     requests never overlapped, an S5 whose observed preconditions were not seen), a forced replay with no O6
+     comparison, a control (m1, S2/use_reward) not shown red by O1, or a campaign with no cells or without the
+     control cell
   (under --stress 1 is red and 4 includes a client or owner that never answered in time: a hang is exit 4)
   SIGTERM / SIGINT run the cleanup (tool killed, scratch owner stopped, scratch removed), then exit 143 / 130.
 
@@ -1355,13 +1358,16 @@ def _main(argv: Optional[List[str]]) -> int:
 # STRESS MODE (`--stress`): the #2652 owner write-path stress test, slice 1 (job B)
 # =====================================================================================================
 #
-# Design: engram#2652, comment 7638488361 (Borges v1) and Zephyr's A1-A6 (comment 7638513560). This is slice 1
-# and only slice 1: scenarios S1 (owner SIGKILL before COMMIT) and S2 (SIGKILL after COMMIT, before the reply),
-# on the two owner writes that have an effect rule (`use_reward`, `advance_moment_cursor`), with N=4 client
-# processes against one REAL owner, on a scratch copy of a backup-API snapshot. m1 is today's code: S2 on
-# `use_reward` is the CONTROL and O1 MUST be red there (the in-memory dedupe dies with the process).
+# Design: engram#2652, comment 7638488361 (Borges v1) and Zephyr's A1-A6 (comment 7638513560). Slice 1:
+# scenarios S1 (owner SIGKILL before COMMIT) and S2 (SIGKILL after COMMIT, before the reply), on the two owner
+# writes that have an effect rule (`use_reward`, `advance_moment_cursor`), with N=4 client processes against one
+# REAL owner, on a scratch copy of a backup-API snapshot. m1 is today's code: S2 on `use_reward` is the CONTROL and
+# O1 MUST be red there (the in-memory dedupe dies with the process). Slice 2 adds S3 (the reply is lost, the owner
+# is alive), S4 (the same request raced; use_reward only), S5 (restart under traffic) and S6 (slow disk, at two
+# levels): see `run_cell_s3` .. `run_cell_s6`. S5 and S6-over state their liveness floors on the fraction of calls
+# that END in a classed outcome (STRESS_FLOOR_BASIS), because they expect timeouts and refusals.
 #
-# Not in slice 1, and not stubbed as passing: S0, S3-S8, the phase-2 tool paths, O2, m2, m3.
+# Not in slices 1-2, and not stubbed as passing: S0, S7, S8, the phase-2 tool paths, O2, m2, m3.
 #
 # What a verdict means. Exactly four: PASS, red, BLIND, NOT A PASS.
 #   BLIND       the instrument could not see: a kill scenario whose window-open marker never appeared (the kill
