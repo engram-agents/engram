@@ -45,6 +45,8 @@ from unittest.mock import patch
 import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+from _merge_base_ref import merge_base_text_or_skip  # noqa: E402
 HOOK_DIR = PROJECT_ROOT / "src" / "engram" / "hooks" / "claude"
 _SURFACE_PATH = HOOK_DIR / "engram-surface-hook.py"
 _REL = "src/engram/hooks/claude/engram-surface-hook.py"
@@ -120,12 +122,10 @@ class TestHealthyAndAbsent:
         assert u == []
 
     def test_healthy_byte_identical_to_dev(self, tmp_path, monkeypatch):
-        r = subprocess.run(["git", "-C", str(PROJECT_ROOT), "show", f"origin/dev:{_REL}"],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            pytest.skip("origin/dev not available in this checkout")
+        # Dev's hook as dev had it where this branch forked, not the moving tip (#5202).
+        # Not skipped when HEAD is inside origin/dev: the cell also asserts on the tree itself.
         dev_file = tmp_path / "dev-surface-hook.py"
-        dev_file.write_text(r.stdout)
+        dev_file.write_text(merge_base_text_or_skip(PROJECT_ROOT, _REL, skip_if_ancestor=False))
 
         home_new = _home(tmp_path, "new")
         home_dev = _home(tmp_path, "dev")

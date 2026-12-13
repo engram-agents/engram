@@ -44,6 +44,8 @@ from pathlib import Path
 import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+from _merge_base_ref import ReferenceUnavailable, merge_base_text  # noqa: E402
 HOOK_DIR = PROJECT_ROOT / "src" / "engram" / "hooks" / "claude"
 TOOLS_DIR = PROJECT_ROOT / "src" / "engram" / "tools"
 
@@ -59,13 +61,16 @@ TIMEOUT = 60
 # ---------------------------------------------------------------------------
 
 def _dev_hook_text(hook_name: str):
-    """The hook as it is on origin/dev, or None when that ref is unavailable
-    (a shallow checkout); the dev-comparison cells skip in that case."""
-    r = subprocess.run(
-        ["git", "show", f"origin/dev:src/engram/hooks/claude/{hook_name}"],
-        cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=TIMEOUT,
-    )
-    return r.stdout if r.returncode == 0 and r.stdout else None
+    """The hook as dev had it where this branch forked (`git merge-base origin/dev
+    HEAD`), NOT the moving origin/dev tip (#5202); None when there is no such copy
+    (a shallow checkout), and the dev-comparison cells skip in that case. Not skipped
+    when HEAD is inside origin/dev: those cells also assert on the head itself."""
+    try:
+        text = merge_base_text(PROJECT_ROOT, f"src/engram/hooks/claude/{hook_name}",
+                               skip_if_ancestor=False)
+    except ReferenceUnavailable:
+        return None
+    return text or None
 
 
 def _scratch(tmp_path: Path, name: str, lib_mode: str, hook_name: str,

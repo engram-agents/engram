@@ -45,6 +45,8 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+from _merge_base_ref import ReferenceUnavailable, merge_base_text  # noqa: E402
 HOOKS_SRC = REPO_ROOT / "src" / "engram" / "hooks" / "claude"
 HOOK_NAME = "engram-lesson-tripwire-hook.py"
 HOOK_REL = "src/engram/hooks/claude/" + HOOK_NAME
@@ -61,13 +63,16 @@ PLANT_TOP = f'    raise RuntimeError("{RAW_MSG}")\n'
 
 
 def _dev_hook_text(required=True):
+    # Dev's hook as dev had it where this branch forked, NOT the moving tip (#5202);
+    # `dev` is the fallback ref for a checkout with no origin/dev. Not skipped when HEAD
+    # is inside the ref: the C6 cells still run the head's own hook.
     for ref in ("origin/dev", "dev"):
-        r = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "show", f"{ref}:{HOOK_REL}"],
-            capture_output=True, text=True, timeout=60,
-        )
-        if r.returncode == 0 and r.stdout:
-            return r.stdout
+        try:
+            text = merge_base_text(REPO_ROOT, HOOK_REL, ref, skip_if_ancestor=False)
+        except ReferenceUnavailable:
+            continue
+        if text:
+            return text
     if not required:
         return None
     pytest.skip("no origin/dev or dev ref available to compare against")
