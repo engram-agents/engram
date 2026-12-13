@@ -59,6 +59,8 @@ from unittest.mock import patch
 
 import pytest
 
+from _merge_base_ref import merge_base_text_or_skip
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 HOOK_DIR = PROJECT_ROOT / "src" / "engram" / "hooks" / "claude"
 _CT_PATH = HOOK_DIR / "context_tracker.py"
@@ -90,20 +92,18 @@ def _load_ct(path: Path, home: Path, monkeypatch):
     return mod
 
 
-def _dev_ct(tmp_path: Path, home: Path, monkeypatch):
-    """Dev's own context_tracker.py (git show origin/dev) with dev's _hooklib
-    beside it, loaded against the same scratch ENGRAM_HOME."""
+def _dev_ct(tmp_path: Path, home: Path, monkeypatch, repo: Path = PROJECT_ROOT):
+    """Dev's context_tracker.py with dev's _hooklib beside it, as dev had them where this
+    branch forked (`git merge-base origin/dev HEAD`), loaded against the same scratch
+    ENGRAM_HOME. NOT the moving origin/dev tip (#5202): a branch that leaves the files alone
+    must not change verdict when dev advances; a branch that changes them stays red until its
+    author updates these cells. Not skipped when HEAD is inside origin/dev: the cells also
+    assert on the tree itself, and there the comparison is simply HEAD against itself."""
     d = tmp_path / "devct"
     d.mkdir(exist_ok=True)
     for name in ("context_tracker.py", "_hooklib.py"):
-        r = subprocess.run(
-            ["git", "-C", str(PROJECT_ROOT), "show",
-             f"origin/dev:src/engram/hooks/claude/{name}"],
-            capture_output=True, text=True, timeout=30,
-        )
-        if r.returncode != 0:
-            pytest.skip(f"origin/dev not available for the byte-identity cells: {r.stderr[:120]}")
-        (d / name).write_text(r.stdout)
+        (d / name).write_text(merge_base_text_or_skip(
+            repo, f"src/engram/hooks/claude/{name}", skip_if_ancestor=False))
     return _load_ct(d / "context_tracker.py", home, monkeypatch)
 
 

@@ -43,6 +43,8 @@ from pathlib import Path
 import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+from _merge_base_ref import merge_base_text_or_skip  # noqa: E402
 SRC = PROJECT_ROOT / "src" / "engram"
 HOOK_DIR = SRC / "hooks" / "claude"
 _SURFACE_PATH = HOOK_DIR / "engram-surface-hook.py"
@@ -133,25 +135,11 @@ def _core_io():
     return engram_regular_io
 
 
-def _git(*args):
-    return subprocess.run(["git", "-C", str(PROJECT_ROOT), *args],
-                          capture_output=True, text=True)
-
-
 def _merge_base_text(rel: str) -> str:
     """`rel` as it is at `git merge-base origin/dev HEAD` (NOT the moving
-    origin/dev tip). Skips when HEAD is already in dev (nothing to compare)."""
-    if _git("rev-parse", "--verify", "origin/dev").returncode != 0:
-        pytest.skip("origin/dev not available in this checkout")
-    if _git("merge-base", "--is-ancestor", "HEAD", "origin/dev").returncode == 0:
-        pytest.skip("HEAD is already contained in origin/dev: no change to compare")
-    mb = _git("merge-base", "origin/dev", "HEAD")
-    if mb.returncode != 0:
-        pytest.skip("no merge-base with origin/dev")
-    show = _git("show", f"{mb.stdout.strip()}:{rel}")
-    if show.returncode != 0:
-        pytest.skip(f"{rel} not present at merge-base")
-    return show.stdout
+    origin/dev tip). Skips when HEAD is already in dev (nothing to compare).
+    The one shared helper is tests/_merge_base_ref.py (#5202)."""
+    return merge_base_text_or_skip(PROJECT_ROOT, rel)
 
 
 def _marker_lines(text: str):
