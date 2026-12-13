@@ -42,6 +42,8 @@ import pytest
 pytestmark = pytest.mark.usefixtures("isolate_hook_loads")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+from _merge_base_ref import merge_base_text_or_skip  # noqa: E402
 HOOK_DIR = PROJECT_ROOT / "src" / "engram" / "hooks" / "claude"
 _SURFACE_PATH = HOOK_DIR / "engram-surface-hook.py"
 _REL = "src/engram/hooks/claude/engram-surface-hook.py"
@@ -564,23 +566,9 @@ class TestMainRendering:
 # S9 healthy path byte-identical to the merge-base copy
 # ---------------------------------------------------------------------------
 
-def _git(*args):
-    return subprocess.run(["git", "-C", str(PROJECT_ROOT), *args],
-                          capture_output=True, text=True)
-
-
 def _merge_base_hook_text():
-    if _git("rev-parse", "--verify", "origin/dev").returncode != 0:
-        pytest.skip("origin/dev not available in this checkout")
-    if _git("merge-base", "--is-ancestor", "HEAD", "origin/dev").returncode == 0:
-        pytest.skip("HEAD is already contained in origin/dev: no change to compare")
-    mb = _git("merge-base", "origin/dev", "HEAD")
-    if mb.returncode != 0:
-        pytest.skip("no merge-base with origin/dev")
-    show = _git("show", f"{mb.stdout.strip()}:{_REL}")
-    if show.returncode != 0:
-        pytest.skip("hook not present at merge-base")
-    return show.stdout
+    # The one shared helper is tests/_merge_base_ref.py (#5202).
+    return merge_base_text_or_skip(PROJECT_ROOT, _REL)
 
 
 @pytest.mark.parametrize("state", [None, RICH_STATE], ids=["absent", "valid_dict"])

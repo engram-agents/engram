@@ -34,6 +34,8 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
+
+from _merge_base_ref import merge_base_text_or_skip  # noqa: E402
 SRC_ENGRAM = REPO / "src" / "engram"
 HOOK_DIR = SRC_ENGRAM / "hooks" / "claude"
 PRETOOL_FILE = HOOK_DIR / "engram-model-gate-pretool.py"
@@ -1743,11 +1745,9 @@ def test_k5_the_catch_all_row_exists_and_every_specific_hook_row_selects_dev_plu
     catch_all = [r for r in tmap["mappings"] if r.get("path_prefix_or_glob") == "hooks/claude/"]
     assert len(catch_all) == 1, "the hooks/claude/ catch-all row must exist exactly once"
     assert bounds in catch_all[0]["test_globs"], catch_all[0]
-    done = subprocess.run(["git", "show", "origin/dev:src/engram/packaging/test-map.json"], cwd=str(REPO),
-                          capture_output=True, text=True, timeout=60)
-    if done.returncode != 0:
-        pytest.skip("origin/dev is not available in this checkout")
-    dev = json.loads(done.stdout)
+    # The map as dev had it where this branch forked, not the moving tip (#5202): a branch that does not touch
+    # the map must not go red because dev's rows moved. A PR that changes a row still compares against the fork.
+    dev = json.loads(merge_base_text_or_skip(REPO, "src/engram/packaging/test-map.json", skip_if_ancestor=False))
     census = json.loads((REPO / "tests" / "fixtures" / "narrow_enumerators_census_2026-11-18.json")
                         .read_text(encoding="utf-8"))["tests"]
     checked, problems = _k5_rows_problems(rtt, tmap, dev, census, bounds, str(REPO))
