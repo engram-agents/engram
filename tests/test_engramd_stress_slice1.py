@@ -669,7 +669,9 @@ def test_a_control_only_run_exits_seven_with_the_control_still_red_and_the_line_
     out = capsys.readouterr().out
     assert rc == script.EXIT_STRESS_BLIND
     assert any(ln.startswith("red") and "S2/use_reward" in ln for ln in out.splitlines()), out
-    assert any(ln.startswith("not covered in slice 1:") for ln in out.splitlines())
+    # slice 2: a real run's report is a slice-2 report, so the printed line says `slice 2` (the synthetic report of
+    # test_the_printed_report_names_what_slice_one_did_not_cover has no slice key and still prints `slice 1`)
+    assert any(ln.startswith("not covered in slice 2:") for ln in out.splitlines())
     assert "only the control" in out
 
 
@@ -1031,7 +1033,9 @@ def _real_run(script, seat_home, tmp_path, extra=(), tree=SRC_TREE):
 def full_run(seat_home, tmp_path_factory):
     script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress_full")
     tmp = tmp_path_factory.mktemp("full")
-    rc, rep, leftover = _real_run(script, seat_home, tmp)
+    # slice 2 made the default campaign S1..S6 (tests/test_engramd_stress_slice2.py runs that one); this fixture
+    # keeps running slice 1's own campaign, named explicitly
+    rc, rep, leftover = _real_run(script, seat_home, tmp, extra=["--stress-scenarios", "S1,S2"])
     return {"rc": rc, "rep": rep, "leftover": leftover, "tmp": tmp}
 
 
@@ -1040,9 +1044,11 @@ def _cell(run, cell_id):
     return c
 
 
-def test_default_run_has_the_four_cells_and_names_its_run_file(full_run):
-    """The shipped slice-1 campaign is S1 and S2 on each of the two methods, with N=4 and a fixed seed written
-    in the run file before the run. Red under a campaign that drops a cell or a run file that is missing."""
+# Removed-test: tests/test_engramd_stress_slice1.py::test_default_run_has_the_four_cells_and_names_its_run_file — renamed to ..._the_slice_one_campaign_has_the_four_cells_...: slice 2 (#2652) makes the DEFAULT campaign S1..S6, so slice 1's four-cell assertion now runs on the explicit `--stress-scenarios S1,S2`; the default campaign is pinned in tests/test_engramd_stress_slice2.py
+def test_the_slice_one_campaign_has_the_four_cells_and_names_its_run_file(full_run):
+    """The slice-1 campaign (`--stress-scenarios S1,S2`) is S1 and S2 on each of the two methods, with N=4 and a
+    fixed seed written in the run file before the run. Red under a campaign that drops a cell or a run file that is
+    missing."""
     rep = full_run["rep"]
     assert rep is not None, "no report written"
     assert sorted(c["id"] for c in rep["cells"]) == ["S1/advance_moment_cursor", "S1/use_reward",
