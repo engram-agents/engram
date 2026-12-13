@@ -500,7 +500,8 @@ def format_drowsiness(usage: dict) -> str:
     is instructed to capture the COMPLETED burst — the one that just ended,
     not the one about to start — before beginning the next one: append its
     arc to today's history file, write the nodes for anything decided or
-    found, then nap to checkpoint it. Below urgent, loop mode is silent: the
+    found, then run the engram-nap skill (engram_checkpoint first, then the
+    warm-briefing rewrite, in that order). Below urgent, loop mode is silent: the
     banner is identical to non-loop mode (calm level word only).
 
     Past-burst capture, not current-burst protection (engram-alpha#2026 WS4,
@@ -548,7 +549,8 @@ def format_drowsiness(usage: dict) -> str:
     if loop_mode:
         # Loop mode: at urgent, instruct capture of the COMPLETED burst (the
         # one that just ended) — history arc + nodes — then nap to
-        # checkpoint, then keep working. The in-flight burst cannot be
+        # checkpoint (engram-nap skill: engram_checkpoint first, then the
+        # warm-briefing rewrite), then keep working. The in-flight burst cannot be
         # protected either way (compaction can land mid-burst), so firing
         # once per wake and pointing at the past burst is correct, not a
         # gap. Below urgent there's nothing loop-specific to say — render
@@ -560,7 +562,10 @@ def format_drowsiness(usage: dict) -> str:
                 f"will not carry your work across it. BEFORE starting this burst, capture "
                 f"the LAST one: (1) append its arc to today's "
                 f"{ENGRAM_HOME}/history/YYYY-MM-DD.md, (2) write the nodes for anything you "
-                f"decided or found, (3) nap to checkpoint it. Anything left only in "
+                f"decided or found, (3) run the engram-nap skill: engram_checkpoint "
+                f"FIRST, THEN rewrite the warm briefing's \"From this session\" block; a "
+                f"briefing written before the checkpoint makes the automatic compaction "
+                f"refuse. Anything left only in "
                 f"context is lost at the boundary, not deferred. The in-flight burst "
                 f"cannot be saved either way — so capture the completed one and keep "
                 f"working; don't wait for a manual compaction.]"
@@ -573,8 +578,9 @@ def format_drowsiness(usage: dict) -> str:
             f"  (~{est_tokens:,} / {limit:,} tokens)\n"
             "  You're close to compaction. Stop current work and consolidate:\n"
             f"  1. Write key observations and derivations to ENGRAM\n"
-            f"  2. Update your warm briefing ({WARM_BRIEFING_PATH})\n"
-            "  3. Load and run the engram-nap skill\n"
+            "  2. Load and run the engram-nap skill: it calls engram_checkpoint, then "
+            f"rewrites your warm briefing ({WARM_BRIEFING_PATH}). Keep that order: a warm "
+            "briefing older than the checkpoint makes the automatic compaction refuse.\n"
             "  Tell the user: \"I'm very drowsy — let me take a nap to consolidate.\""
         )
     # Dispatch on threshold, not on the level word, so partial-config setups
