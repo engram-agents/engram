@@ -102,7 +102,8 @@
   }
   function fmtNum(v) {
     if (v === null || v === undefined) return "--";
-    return typeof v === "number" ? v.toLocaleString("en-US") : String(v);
+    // a non-number is escaped: this text lands in markup through el({html: ...})
+    return typeof v === "number" ? v.toLocaleString("en-US") : escAttr(v);
   }
   function escAttr(s) {
     return String(s)
@@ -127,9 +128,9 @@
     var label = formatCheckpointLabel(provenance, Date.now());
     var m = /^(.*?)( \(\d+ [hd] ago\))$/.exec(label);
     if (m) {
-      return m[1] + '<span class="detail-chkpt-age">' + m[2] + "</span>";
+      return escAttr(m[1]) + '<span class="detail-chkpt-age">' + m[2] + "</span>";
     }
-    return label;
+    return escAttr(label);
   }
 
   function currentAgentFromUrl() {
@@ -916,7 +917,7 @@
       head.appendChild(el("h2", { html: escAttr(aspect.name) }));
       head.appendChild(el("div", {
         class: "detail-aspect-sub",
-        html: members.length + " metric(s) declared · reference: " + (aspect.reference_metric || "none"),
+        html: members.length + " metric(s) declared · reference: " + escAttr(aspect.reference_metric || "none"),
       }));
       var tile = el("div", { class: "detail-atile" });
       tile.appendChild(el("span", { class: "detail-aspect-score", html: aScore === null ? "--" : Number(aScore).toFixed(3) }));
