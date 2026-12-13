@@ -478,6 +478,120 @@ def test_the_attempt_oracle_is_role_symmetric(script, name, over, reds, findings
     assert j["case"] == case, (name, j)
 
 
+# fold 2 (PR 5199): a refusal must be a REFUSAL (G1-G4). A second start that dies at startup for an unrelated reason
+# exits 1 as well; with no named holder pid it shows the lock refused nothing.
+
+def test_a_lost_exit_1_that_names_no_holder_is_red(script):
+    """G1. An attempt that ended `lost` with exit 1 and no named holder pid is a RED for that S5 attempt, whose text
+    names the point and says the lock did not visibly refuse. Red under a judge that treats any exit 1 as a refusal
+    (the pre-fold-2 judge returned no red and no finding here)."""
+    j = script.judge_second_owner_attempt(_att(named_pid=None, named_pid_alive=None))
+    assert len(j["reds"]) == 1, j
+    assert "after_sigterm" in j["reds"][0] and "exit 1 without a named holder" in j["reds"][0], j
+    assert "the lock did not visibly refuse" in j["reds"][0], j
+    assert j["findings"] == [] and j["case"] is None, j
+
+
+def test_a_lost_exit_1_naming_a_live_pid_is_still_a_clean_loser(script):
+    """G1 / G4. Unchanged: exit 1 naming a live holder pid is no red, no finding, no case. Red under a judge that
+    fires G1 on every exit 1, named or not."""
+    j = script.judge_second_owner_attempt(_att(named_pid=111, named_pid_alive=True))
+    assert j == {"reds": [], "findings": [], "case": None}, j
+
+
+def test_a_lost_exit_1_naming_a_dead_pid_is_still_finding_case_a_not_red(script):
+    """G1 / G4. Unchanged: exit 1 naming a dead pid is the finding of case a, never a red. Red under a judge that
+    fires G1 on every exit 1, or that turns the dead-pid finding into a red."""
+    j = script.judge_second_owner_attempt(_att(named_pid=111, named_pid_alive=False))
+    assert j["reds"] == [] and j["case"] == "a" and len(j["findings"]) == 1 and "dead pid" in j["findings"][0], j
+
+
+def test_exit_6_naming_no_holder_keeps_todays_finding_because_its_refusal_may_print_no_pid(script):
+    """G2. The store-maintenance refusal (exit 6) legitimately prints no pid (`held by another process (its holder
+    file is absent or unreadable)`, or `pid unknown`), so G1 does not apply to it: no red, finding case b. Red under
+    a G1 that reads exit 6 without a pid as an unrelated death."""
+    j = script.judge_second_owner_attempt(_att(exit=6, named_pid=None, named_pid_alive=None))
+    assert j["reds"] == [] and j["case"] == "b" and len(j["findings"]) == 1, j
+
+
+def test_a_named_pid_is_read_only_from_the_owners_two_refusal_forms(script):
+    """G3. The same parser fills the table and decides G1, so it must not take a `pid N` out of any text: an unrelated
+    crash line that mentions a pid is not a named holder. Red under the loose `pid N` anywhere pattern."""
+    assert script.named_pid_in("boom: unrelated startup failure") is None
+    assert script.named_pid_in("boom: worker pid 4242 crashed during startup") is None
+    assert script.named_pid_in("Traceback ...\nRuntimeError: pid 99 is not a number") is None
+    assert script.named_pid_in("refusing to start: another owner holds the store (pid unknown, /x/y.lockdir)") is None
+    assert script.named_pid_in("[engramd] refusing to start: another owner holds the store (pid 4242, /x/y); unaffected") == 4242
+    assert script.named_pid_in("lock /h/y is held by pid 77 (owner)") == 77
+
+
+def test_s5_with_a_second_start_that_dies_unrelated_at_startup_is_red_end_to_end(seat_home, tmp_path):
+    """G4 / Sol's mutant U1. The warm second owner writes `boom: unrelated startup failure` and exits 1 right after the
+    GO marker (the lock is never tried). Today that passed. The S5 cell is red naming the attempt point, the campaign
+    is red (exit 1; S2 runs too, for its control). Red under a judge that reads any exit 1 as a refusal."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_u1")
+    _set(script, "_WARM_OWNER_PY", (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import engramd_owner as eo\n"
+        "print('WARM', flush=True)\n"
+        "sys.stdin.readline()\n"
+        "sys.stderr.write('boom: unrelated startup failure\\n')\n"
+        "sys.exit(1)\n"))
+    rc, rep, _, _ = _run_cells(script, seat_home, tmp_path, "u1", "S2,S5")    # S2 carries the m1 control
+    c = _one(rep, "S5/use_reward")
+    text = _reasons(c)
+    assert c["verdict"] == "red", (c["verdict"], c["reasons"])
+    for p in script.S5_POINTS:
+        assert f"S5 attempt {p}: exit 1 without a named holder" in text, (p, text)
+    assert rc == 1
+
+
+# fold 2, G6: the client stamps t_send / t_reply are compared ACROSS processes (S4's two racers, S6's hang rule, the
+# S5 harness's marks against the clients' rows), and only as differences or orderings, so they come from the
+# system-wide monotonic clock; a wall-clock step (an NTP slew, a manual change) must not change a decision.
+
+def test_the_call_stamps_come_from_the_monotonic_clock_not_the_wall_clock(script, tmp_path, monkeypatch):
+    """G6. With `time.time` jumping BACKWARDS between the send and the reply and `time.monotonic` giving known values,
+    the logged stamps are the monotonic ones. Red under a client that stamps with `time.time()`."""
+    wall, mono = iter([5000.0, 10.0, 4000.0, 20.0]), iter([100.0, 100.5])
+    monkeypatch.setattr(script.time, "time", lambda: next(wall))
+    monkeypatch.setattr(script.time, "monotonic", lambda: next(mono))
+    log = script.AckLog(tmp_path / "g6.jsonl")
+    _reply, entry = script.call_with_ack(log, client="c0", seq=0, call_id="c0-j0", attempt=1, method="use_reward",
+                                         params={}, request_id="r0", send=lambda: _G6Ok())
+    assert (entry["t_send"], entry["t_reply"]) == (100.0, 100.5), entry
+
+
+class _G6Ok:
+    result, request_id = {"duplicate": False}, None
+
+
+_G6Ok.__name__ = "Ok"
+
+
+def test_the_s4_overlap_and_the_s6_hang_decisions_do_not_move_when_the_wall_clock_steps_back(script, tmp_path,
+                                                                                         monkeypatch):
+    """G6. Two racers' calls are stamped by the monotonic clock, so they read as OVERLAPPED (the second was sent before
+    the first's reply) and a 3.0 s call against a 2.0 s deadline is a hang, even though the wall clock steps back by
+    an hour between every reading. Red under stamps from `time.time()` (the overlap reads as none, and the 'hang' as a
+    negative duration)."""
+    wall = iter([10 ** 6 - 3600 * i for i in range(8)])
+    mono = iter([1.0, 4.0, 2.0, 5.0])         # A sent 1.0 / replied 4.0; B sent 2.0 / replied 5.0 (met at the owner)
+    monkeypatch.setattr(script.time, "time", lambda: next(wall))
+    monkeypatch.setattr(script.time, "monotonic", lambda: next(mono))
+    log = script.AckLog(tmp_path / "g6b.jsonl")
+    rows = []
+    for seq in range(2):
+        _r, entry = script.call_with_ack(log, client=f"c{seq}", seq=0, call_id=f"c{seq}-j0", attempt=1,
+                                         method="use_reward", params={}, request_id="same", send=lambda: _G6Ok())
+        rows.append(entry)
+    assert script.s4_race_report(rows)["overlapped"] == 1
+    launches = [{"kind": "launch", "call_id": r["call_id"], "client": r["client"], "t": 0.0} for r in rows]
+    rep = script.call_report(launches + rows, deadline_s=2.0, slack_s=0.5)
+    assert sorted(h["call_id"] for h in rep["hangs"]) == ["c0-j0", "c1-j0"], rep["hangs"]
+
+
 def test_the_cases_observed_in_a_run_are_counted_from_the_attempts(script):
     """F5. `observed_cases` counts a (exit 1 naming a dead pid), b (exit 6 on a restart) and c (the second start won),
     from the attempt records; a clean loser is none of them. Red under a count that lumps the cases together or counts
@@ -1180,7 +1294,7 @@ def test_s5_is_red_when_the_clients_do_not_reconnect_after_a_restart(seat_home, 
 
     def launch(*a, **k):
         if len(since) == 1:                  # the second launch is the restart after the SIGTERM
-            since.append(time.time())
+            since.append(time.monotonic())    # compared with the rows' t_send (monotonic, G6)
         elif not since:
             since.append(None)
         return real_launch(*a, **k)
