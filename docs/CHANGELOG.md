@@ -334,6 +334,9 @@ the user-facing changes; changes to tests and CI alone are not listed.
   green, so a red release run reports every failing step instead of hiding
   the later ones; they stay skipped after a failed setup step or a cancel.
   (#4554)
+- The two urgent drowsiness banners now give the nap steps in the order the automatic compaction accepts: run the engram-nap skill, `engram_checkpoint` first, then the warm-briefing rewrite. The non-loop banner used to put the warm briefing first, and a warm briefing older than the last checkpoint makes the automatic compaction refuse. The engram-loop skill says the same order. (#5191)
+- The viz server's two health-v2 page scripts (`health-detail.js`, `health-workbench.js`) escape the text from model and server fields that they put into markup. (#5178, part of #5100)
+- The viz health pages print `--` for a value that is not a finite number. Where a number was missing they used to print `0.0` (`Number(null)` is `0`) or the bare word `null`; a declared zero is still shown as a number. The workbench's points line and its points total print `--` too when a counted aspect has no finite points. (#5195)
 
 ### Docs
 - The `engram-trust-tier` skill no longer describes a `force=true` override that `engram_set_trust_tier` does not have: it now names the real gate (`justification_obs_id` and `primary_user_approval_obtained`) and says the call fails closed without them (engram#4303). The handbook says config updates are `PUT /api/config/<key>`, not POST (engram#4461).
