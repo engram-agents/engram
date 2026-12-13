@@ -1646,9 +1646,9 @@ def call_with_ack(log: AckLog, *, client: str, seq: int, call_id: str, attempt: 
     """Make ONE call and log it. Order is the contract: send -> reply -> the line is written AND fsynced -> only
     then does the client act on the reply (`act`). Every call writes a line, failures included; lines are tagged
     by class, never filtered. -> (reply, entry)."""
-    t_send = time.time()
+    t_send = time.monotonic()   # G6: compared across processes (S4 overlap, S6 hang, S5 marks); differences/order only
     reply = send()
-    t_reply = time.time()
+    t_reply = time.monotonic()
     cls, fields = classify_reply(method, reply, retry=retry)
     rid = request_id if request_id is not None else getattr(reply, "request_id", None)
     entry = {"client": client, "seq": seq, "call_id": call_id, "attempt": attempt, "method": method,
@@ -1899,8 +1899,9 @@ def quiesced_digests(db: Path, tries: int = 20, interval_s: float = 0.05, reader
 def named_pid_in(text: str) -> Optional[int]:
     """The pid an owner's refusal line names (`... (pid N, ...)` for exit 1, `... held by pid N (role)` for exit 6), or
     None when it names none (`pid unknown`, or a holder file that was absent or unreadable)."""
-    m = re.search(r"\bpid (\d+)\b", text or "")
-    return int(m.group(1)) if m else None
+    # Only the owner's two refusal forms count (G3): a bare `pid N` anywhere (an unrelated crash line) is not a holder.
+    m = re.search(r"\(pid (\d+)[,)]|\bheld by pid (\d+)\b", text or "")
+    return int(m.group(1) or m.group(2)) if m else None
 
 
 def read_holder(db: Path) -> Tuple[Optional[int], Optional[str]]:
@@ -1949,7 +1950,12 @@ def judge_second_owner_attempt(att: Dict[str, Any]) -> Dict[str, Any]:
             reds.append(f"{label}: the loser changed the store's file digest(s): "
                         f"{', '.join(att['digests_changed'])}")
         pid = att.get("named_pid")
-        if code == 1 and pid is not None and pid == att.get("self_pid"):
+        if code == 1 and pid is None:
+            # G1: exit 1 is also what any startup death exits, so an exit 1 whose own text names no holder shows the
+            # lock refused nothing. (Exit 6 is exempt, G2: the store-maintenance refusal can print `held by another
+            # process (its holder file is absent or unreadable)` or `pid unknown`, so it names no pid legitimately.)
+            reds.append(f"{label}: exit 1 without a named holder: the lock did not visibly refuse")
+        elif code == 1 and pid == att.get("self_pid"):
             findings.append(f"{label}: the refusal names the loser's own pid {pid}: its holder line was written before "
                             "it held the lock")
         elif code == 1 and pid is not None and att.get("named_pid_alive") is False:
@@ -2556,7 +2562,7 @@ def _stress_loop_client(plan: Dict[str, Any], sender, log: "AckLog") -> int:
         else:
             call = dict(call, params={"person_id": plan["person_id"], "from_cursor": cursor})
             launch = {"person_id": plan["person_id"], "from_cursor": cursor}
-        log.append({"kind": "launch", "call_id": call["call_id"], "client": plan["client"], "t": time.time(), **launch})
+        log.append({"kind": "launch", "call_id": call["call_id"], "client": plan["client"], "t": time.monotonic(), **launch})
         _reply, entry = call_with_ack(log, client=plan["client"], seq=seq, call_id=call["call_id"], attempt=1,
                                       method=method, params=call["params"], request_id=call.get("request_id"),
                                       send=sender(call))
@@ -3725,7 +3731,7 @@ def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
 
     def stopped_reading(label: str) -> None:
         wal = _copy_store(db, work / label)
-        tc = time.time()
+        tc = time.monotonic()    # compared with the clients' monotonic row stamps (G6)
         rd = take_reading(work / label / "knowledge.db", eb, readonly=False, tracked_nodes=sorted(set(tracked_nodes)))
         stop_reading[label] = {"reading": rd, "wal_bytes": wal, "t": tc}
 
@@ -3756,7 +3762,7 @@ def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
         # (1) SIGTERM; point `after_sigterm`: the second start is released the moment the signal is sent, while the
         # old owner is still cleaning up, and is waited for before the old owner is (it must lose: the old owner
         # still holds the lock when it tries)
-        t_term = time.time()
+        t_term = time.monotonic()
         a.proc.send_signal(signal.SIGTERM)
         sec = secs["after_sigterm"]
         wait_for(lambda: select_kill_marker(_read_markers(marker), cleanup_target, 1)[0] is not None
@@ -3831,10 +3837,10 @@ def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
         why = _wait_ping(sc, tree, python, env, b.proc)
         if why is not None:
             raise HarnessError(f"{cell_id}: the owner did not (re)start: {why}")
-        t_b = time.time()
+        t_b = time.monotonic()
         reconnected["after_sigterm"] = wait_for(lambda: every_client(acks_since(t_b, 2)), phase_wait)
         # (2) SIGKILL, then the outage
-        t_kill = time.time()
+        t_kill = time.monotonic()
         b.proc.kill()
         kill_exit = b.proc.wait(timeout=10)
         stopped_reading("after_sigkill")
@@ -3875,7 +3881,7 @@ def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
         else:
             d = start_owner()
             labelled["restarted_after_kill"] = d.proc
-        t_d = time.time()
+        t_d = time.monotonic()
         reconnected["after_sigkill"] = wait_for(lambda: every_client(acks_since(t_d, 2)), phase_wait)
         # stop the clients; every one must end inside the client deadline plus the slack
         for cl in clients:
