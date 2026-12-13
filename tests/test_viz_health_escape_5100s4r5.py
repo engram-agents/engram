@@ -27,6 +27,7 @@ import math
 import shutil
 import sqlite3
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,10 @@ sys.path.append(str(Path(__file__).resolve().parent))
 from viz.data import health as viz_health  # noqa: E402
 import viz_health_page_node as page  # noqa: E402
 import viz_snapshot_fixtures as fx  # noqa: E402
+
+# The clock the planted stores are built at. Frozen, so no cell below depends on the day it runs:
+# the fixture writes its edit row at NOW - 1 day and its trend row at NOW - 3h (engram#5198).
+NOW = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
 
 PLANT = "<img src=x onerror=alert(1)>"
 needs_node = pytest.mark.skipif(page.NODE is None, reason="node not installed")
@@ -206,12 +211,16 @@ class _Stub:
         return self._fresh
 
 
-def _open(tmp_path, view):
+def _open(tmp_path, view, now=NOW):
     from viz.data import snapshot_reader as sr
     root = fx.make_root(tmp_path)
-    seat = fx.seed_seat(tmp_path, root, "zed", view=view, index="events")
+    seat = fx.seed_seat(tmp_path, root, "zed", view=view, index="events", now=now)
     seat.conn.close()
     return sr.open_shared(root, "zed")
+
+
+def _day(when):
+    return when.strftime("%Y-%m-%d")
 
 
 def _modified(snap, tmp_path, *statements):
@@ -237,7 +246,10 @@ def _strings(obj):
 
 
 _Q = PLANT.replace("'", "''")
-_TREND_ROW = "INSERT INTO health_trend VALUES ({turn}, '2026-12-12T23:00', {score}, 6)"
+# A trend row an hour AFTER the fixture's own (NOW - 3h), so it is the last one the loader reads
+# whatever day the suite runs.
+_TREND_AT = (NOW + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M")
+_TREND_ROW = "INSERT INTO health_trend VALUES ({turn}, '" + _TREND_AT + "', {score}, 6)"
 # source -> (statements that plant it, how the payload carries the value: (getter, must be None))
 _SOURCES = {
     "nodes.type": ([f"UPDATE nodes SET type = '{_Q}'"], None),
@@ -274,7 +286,7 @@ def test_r4_ga1_payload_the_clean_numbers_survive_the_coercion(view, tmp_path):
         d = viz_health.get_health_data(snap)
     assert d["current_turn"] == 3 and d["health_score"] == 71.0
     assert d["health_trend"][0]["turn"] == 3 and d["health_trend"][0]["health_score"] == 71.0
-    assert d["edit_by_day"] == {"2026-12-11": {"created": 1}}
+    assert d["edit_by_day"] == {_day(NOW - timedelta(days=1)): {"created": 1}}
     assert d["health_score_detail"]["turn"] == 3
     assert d["node_counts"] and all(isinstance(c["current"], int) for c in d["node_counts"].values())
 
@@ -290,6 +302,26 @@ def test_r4_ga1_payload_an_infinite_number_is_none(bad, tmp_path):
     assert d["health_trend"][-1]["turn"] is None
     assert all(isinstance(t["health_score"], (int, float)) and math.isfinite(t["health_score"])
                for t in d["health_trend"])
+
+
+@pytest.mark.parametrize("view", ["narrow", "full"])
+@pytest.mark.parametrize("now", [datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc),
+                                 datetime(2027, 6, 1, 12, 0, tzinfo=timezone.utc),
+                                 datetime(2024, 2, 29, 23, 30, tzinfo=timezone.utc)],
+                         ids=["2026-12-12", "2027-06-01", "2024-02-29-leap-late"])
+def test_r4_ga1_payload_the_planted_row_and_the_edit_day_follow_the_store_clock(
+        view, now, tmp_path):
+    """Control for the day-independence of the cells above: the store is built at `now`, one trend
+    row is planted an hour later, and the payload reads the day and the row off THAT clock. A
+    store that ignores `now`, or a planted row that does not sort last, is red here. The leap-day
+    value is the near-midnight case: now + 1h is already 2024-03-01."""
+    with _open(tmp_path, view, now=now) as snap:
+        at = (now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M")
+        row = f"INSERT INTO health_trend VALUES (987, '{at}', 55.0, 6)"
+        d = viz_health.get_health_data(_modified(snap, tmp_path, row))
+    assert "error" not in d, d
+    assert d["edit_by_day"] == {_day(now - timedelta(days=1)): {"created": 1}}
+    assert d["health_trend"][-1]["turn"] == 987
 
 
 def test_r4_ga1_payload_two_labels_that_clean_to_the_same_text_add_up(tmp_path):
