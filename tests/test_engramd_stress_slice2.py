@@ -29,7 +29,9 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
+import signal
 import sqlite3
 import sys
 import tempfile
@@ -417,6 +419,244 @@ def test_the_second_owner_is_judged_on_exit_code_and_on_digests(script):
     assert len(r) == 2
 
 
+# --------------------------------------------------------------------------------------------------
+# fold 1 (PR 5199): S5's second-owner attempts inside the restart gap (F1, F2, F5), the pure judges
+# --------------------------------------------------------------------------------------------------
+
+def _att(**over):
+    base = dict(point="after_sigterm", reached=True, why_not_reached=None, defect=False, outcome="lost", exit=1,
+                named_pid=111, named_pid_alive=True, self_pid=222, serves=["restarted"], opened_store=False,
+                digests_changed=[])
+    base.update(over)
+    return base
+
+
+def test_s5_names_exactly_three_attempt_points_in_the_order_of_the_restart_gap(script):
+    """F1. The three points are the S5 row's "inside the window": right after the SIGTERM is sent, after the old
+    owner exited and before the restart, after the restarted owner took the lock and before it answers. Red under a
+    table with fewer or other points, or in another order."""
+    assert script.S5_POINTS == ("after_sigterm", "after_exit", "after_lock_taken")
+    assert set(script.S5_POINT_TEXT) == set(script.S5_POINTS)
+
+
+@pytest.mark.parametrize("name,over,reds,findings,case", [
+    ("a refusal naming the live holder is the clean loser", {}, [], [], None),
+    ("exit 1 naming a dead pid is a finding, never a red (case a)", dict(named_pid_alive=False), [],
+     ["dead pid"], "a"),
+    ("exit 6 on a restart is a finding, never a red (case b)", dict(exit=6), [], ["exit 6"], "b"),
+    ("the second start winning the lock is a finding, never a red (case c)",
+     dict(outcome="won", exit=None, named_pid=None, named_pid_alive=None, serves=["second:after_exit"]), [],
+     ["won the lock"], "c"),
+    ("a loser that exits another code is red", dict(outcome="exited_other", exit=3), ["exit 3"], [], None),
+    ("a second start that never exits and does not serve is red", dict(outcome="never_exited", exit=None),
+     ["did not exit"], [], None),
+    ("two serving processes are red", dict(serves=["old", "restarted"]), ["two processes serve"], [], None),
+    ("a loser that opened the store is red", dict(opened_store=True), ["opened the store"], [], None),
+    ("a loser that changed a store file is red", dict(digests_changed=["knowledge.db-wal"]),
+     ["knowledge.db-wal"], [], None),
+    ("a refusal that names the loser's OWN pid is a finding (the holder file was written before the flock)",
+     dict(named_pid=222, named_pid_alive=False), [], ["own pid"], None),
+    ("a winner legitimately opens the store: neither opening nor digests are held against it",
+     dict(outcome="won", exit=None, named_pid=None, named_pid_alive=None, serves=["second:after_exit"],
+          opened_store=True, digests_changed=["knowledge.db"]), [], ["won the lock"], "c"),
+    ("a winner beside a live owner is two serving", dict(outcome="won", exit=None, named_pid=None,
+                                                         named_pid_alive=None, serves=["restarted", "second:x"]),
+     ["two processes serve"], ["won the lock"], "c"),
+])
+def test_the_attempt_oracle_is_role_symmetric(script, name, over, reds, findings, case):
+    """F2. After an attempt exactly one process serves; the loser exited 1 or 6 and opened nothing. Red only if two
+    serve, the loser touched the store, the loser exited another code, or it never exited. An exit of 1 naming a dead
+    pid, an exit of 6 on a live-owner restart and the second start winning are FINDINGS (listed, with a case letter),
+    never reds. Red under a judge that wants one fixed code (the pre-fold exit-6-or-red), one that ignores how many
+    processes serve, or one that turns a finding into a red."""
+    j = script.judge_second_owner_attempt(_att(**over))
+    assert len(j["reds"]) == len(reds), (name, j)
+    for frag, text in zip(reds, j["reds"]):
+        assert frag in text, (name, j)
+    assert len(j["findings"]) == len(findings), (name, j)
+    for frag, text in zip(findings, j["findings"]):
+        assert frag in text, (name, j)
+    assert j["case"] == case, (name, j)
+
+
+def test_the_cases_observed_in_a_run_are_counted_from_the_attempts(script):
+    """F5. `observed_cases` counts a (exit 1 naming a dead pid), b (exit 6 on a restart) and c (the second start won),
+    from the attempt records; a clean loser is none of them. Red under a count that lumps the cases together or counts
+    a clean loser."""
+    atts = [_att(point="after_sigterm"), _att(point="after_exit", outcome="won", exit=None, named_pid=None,
+                                               named_pid_alive=None, serves=["second:after_exit"]),
+            _att(point="after_lock_taken", exit=6)]
+    assert script.observed_cases(atts) == {"a": 0, "b": 1, "c": 1}
+    assert script.observed_cases([_att(named_pid_alive=False)]) == {"a": 1, "b": 0, "c": 0}
+    assert script.observed_cases([_att()]) == {"a": 0, "b": 0, "c": 0}
+
+
+def test_the_attempt_table_has_one_row_per_attempt_and_the_cases_line(script):
+    """F5. The table has a header (point, exit, named pid, alive, who serves) and a row per attempt; a point that was
+    not reached says so with its reason; the closing line states a/b/c as counts. Red under a table that omits the
+    pid, the 'alive' column or the serving process, or that hides a not-reached point."""
+    atts = [_att(point="after_sigterm"),
+            _att(point="after_exit", reached=False, why_not_reached="the lock was free", outcome="won", exit=None,
+                 named_pid=None, named_pid_alive=None, serves=["second:after_exit"]),
+            _att(point="after_lock_taken", exit=6, named_pid=333, named_pid_alive=False, serves=[])]
+    lines = script.format_attempt_table(atts)
+    text = "\n".join(lines)
+    assert "who serves" in text and "named pid" in text and "alive" in text
+    for p in script.S5_POINTS:
+        assert p in text
+    assert "111" in text and "333" in text and "second:after_exit" in text
+    assert "NOT REACHED" in text and "the lock was free" in text
+    assert "cases observed in this run" in lines[-1] and "a=0" in lines[-1] and "b=1" in lines[-1] and "c=1" in lines[-1]
+
+
+def test_a_point_that_was_not_reached_is_named_and_makes_s5_blind_never_pass(script):
+    """F1. A campaign where a required point was not reached is BLIND for S5, not PASS, and the reason names the
+    point and why. A point that was never attempted is missing too. A point that is unreachable BECAUSE the owner
+    misbehaved (a defect, e.g. it serves without ever taking the lock) is not a blind spot: it is red. Red under an
+    S5 that reads the two reached points as enough."""
+    ok = [_att(point=p) for p in script.S5_POINTS]
+    assert script.s5_missing_points(ok) == []
+    gone = [ok[0], _att(point="after_exit", reached=False, why_not_reached="the lock was free"), ok[2]]
+    (m,) = script.s5_missing_points(gone)
+    assert "after_exit" in m and "the lock was free" in m
+    (m,) = script.s5_missing_points(ok[:2])
+    assert "after_lock_taken" in m and "never attempted" in m
+    defect = [ok[0], ok[1], _att(point="after_lock_taken", reached=False, why_not_reached="serves without the lock",
+                                 defect=True)]
+    assert script.s5_missing_points(defect) == []
+    base = dict(pre_fail=[], reds=[], acked_fraction=1.0, floor=0.75)
+    assert script.s5_decide(attempts=ok, **base)[0] == "PASS"
+    v, why = script.s5_decide(attempts=gone, **base)
+    assert v == "BLIND" and "after_exit" in why
+    assert script.s5_decide(attempts=gone, **dict(base, reds=["O1 x"]))[0] == "BLIND", "BLIND outranks red"
+    assert script.s5_decide(attempts=ok, **dict(base, reds=["O1 x"]))[0] == "red"
+    assert script.s5_decide(attempts=ok, **dict(base, acked_fraction=0.1))[0] == "NOT A PASS"
+    assert script.s5_decide(attempts=ok, **dict(base, pre_fail=["traffic was never established"]))[0] == "BLIND"
+    assert script.s5_decide(attempts=defect, **dict(base, reds=["S5 the restarted owner serves without the lock"]))[0] == "red"
+
+
+def test_s5_mixed_into_a_campaign_with_and_without_the_new_attempts(script):
+    """The campaign lattice with S5 mixed in, both ways: the control fired, a clean cell, and an S5 cell built from
+    attempts that were all reached is PASS (exit 0); the same S5 with one point not reached is BLIND (exit 7) naming
+    S5/use_reward; the same S5 with all points reached and a red is red (exit 1). Red under a campaign verdict that
+    reads an S5 cell without looking at how it was built, or an S5 verdict that ignores the attempts."""
+    def s5_cell(attempts, reds=()):
+        v, _why = script.s5_decide(pre_fail=[], attempts=attempts, reds=list(reds), acked_fraction=1.0, floor=0.75)
+        return _row("S5/use_reward", v)
+    full = [_att(point=p) for p in script.S5_POINTS]
+    short = [full[0], _att(point="after_exit", reached=False, why_not_reached="x"), full[2]]
+    v, why, code = script.campaign_verdict([CONTROL, _row("S1/use_reward", "PASS"), s5_cell(full)])
+    assert (v, code) == ("PASS", script.EXIT_PASS)
+    v, why, code = script.campaign_verdict([CONTROL, _row("S1/use_reward", "PASS"), s5_cell(short)])
+    assert (v, code) == ("BLIND", script.EXIT_STRESS_BLIND) and "S5/use_reward" in why
+    v, why, code = script.campaign_verdict([CONTROL, _row("S1/use_reward", "PASS"), s5_cell(full, ["O1 x"])])
+    assert (v, code) == ("red", script.EXIT_FAIL) and "S5/use_reward" in why
+
+
+def test_a_live_owner_is_judged_on_what_it_cannot_change_while_idle(script):
+    """R6. Against a LIVE owner the wal-index (-shm) is shared memory its readers may rewrite on any read, so a change
+    there is no witness against a second process; the main file and the -wal change only by a commit. With
+    `skip_files` naming the -shm, an -shm change is not a red and a -wal or db change still is; with no skip list the
+    comparison is the three files as before. Red under a comparison that still counts the -shm against a live owner
+    (the flake the review named), or one that drops the -wal."""
+    d = {"knowledge.db": "aa", "knowledge.db-wal": "bb", "knowledge.db-shm": "cc"}
+    skip = ("knowledge.db-shm",)
+    assert script.second_owner_reds("x", exit_code=1, expected_exit=1, before=d, after={**d, "knowledge.db-shm": "zz"},
+                                    skip_files=skip) == []
+    r = script.second_owner_reds("x", exit_code=1, expected_exit=1, before=d, after={**d, "knowledge.db-wal": "zz"},
+                                 skip_files=skip)
+    assert len(r) == 1 and "knowledge.db-wal" in r[0]
+    r = script.second_owner_reds("x", exit_code=1, expected_exit=1, before=d, after={**d, "knowledge.db": "zz"},
+                                 skip_files=skip)
+    assert len(r) == 1 and "knowledge.db" in r[0]
+    r = script.second_owner_reds("x", exit_code=1, expected_exit=1, before=d, after={**d, "knowledge.db-shm": "zz"})
+    assert len(r) == 1 and "knowledge.db-shm" in r[0]
+
+
+def test_quiesced_digests_are_read_until_two_consecutive_reads_agree(script, tmp_path):
+    """R6. The 'before' snapshot of a live owner's files is taken at a quiesced moment: read until two consecutive
+    readings agree, bounded. A file that keeps changing is reported as not quiesced (never as a stable value). Red
+    under a single read, or under a reader that returns whatever the last read saw as 'stable'."""
+    db = tmp_path / "knowledge.db"
+    db.write_bytes(b"x")
+    d, stable = script.quiesced_digests(db, tries=5, interval_s=0.0)
+    assert stable is True and d == script.file_digests(db)
+    seq = iter([{"a": str(i)} for i in range(100)])
+    d, stable = script.quiesced_digests(db, tries=4, interval_s=0.0, reader=lambda _db: next(seq))
+    assert stable is False
+    reads = [{"a": "1"}, {"a": "2"}, {"a": "2"}]
+    it = iter(reads)
+    d, stable = script.quiesced_digests(db, tries=5, interval_s=0.0, reader=lambda _db: next(it))
+    assert stable is True and d == {"a": "2"}
+
+
+def test_the_holder_file_is_read_as_pid_and_role_and_the_refusal_text_as_a_named_pid(script, tmp_path):
+    """F2. The pid a refusal names is parsed from the owner's own refusal line (exit 1: `another owner holds the
+    store (pid N, ...)`; exit 6: `held by pid N (role)`), and the holder file is read as (pid, role), each None when
+    absent or malformed. Red under a parser that takes the first number it sees (a path component) or that raises on
+    an empty holder file."""
+    assert script.named_pid_in("[engramd] refusing to start: another owner holds the store (pid 4242, /x/knowledge.db.maint.lockdir); it is unaffected") == 4242
+    assert script.named_pid_in("refusing to start: the store is held for maintenance: lock /h/12/knowledge.db.maint.lockdir is held by pid 77 (owner)") == 77
+    assert script.named_pid_in("held by another process (its holder file is absent or unreadable)") is None
+    lock = tmp_path / "knowledge.db.maint.lockdir"
+    lock.mkdir()
+    db = tmp_path / "knowledge.db"
+    assert script.read_holder(db) == (None, None)
+    (lock / "holder").write_text("")
+    assert script.read_holder(db) == (None, None)
+    (lock / "holder").write_text("901 owner\n")
+    assert script.read_holder(db) == (901, "owner")
+    (lock / "holder").write_text("garbage\n")
+    assert script.read_holder(db) == (None, None)
+
+
+# --------------------------------------------------------------------------------------------------
+# fold 1: the help text, the not-covered list and its key (F6, R4, R5)
+# --------------------------------------------------------------------------------------------------
+
+def test_the_stress_help_names_every_scenario_of_the_default_campaign(script, capsys):
+    """F6. The `--stress` help describes the CURRENT default campaign: every scenario id the run accepts is named in
+    it, and it does not call itself slice 1. Red under the slice-1 text (S1 and S2 only) while the default campaign has
+    S1..S6."""
+    with pytest.raises(SystemExit) as ex:
+        script.main(["--help"])
+    assert ex.value.code == 0
+    out = " ".join(capsys.readouterr().out.split())
+    m = re.search(r"--stress (the #2652 .*?) --stress-run-file", out)
+    assert m, out[:400]
+    text = m.group(1)
+    for sid in script.STRESS_SCENARIOS:
+        assert sid in text, (sid, text)
+    assert "slice 1" not in text and "S1 and S2" not in text
+    assert "restart" in text and "slow disk" in text and "reply" in text
+
+
+def test_s6_says_every_delay_sits_after_the_commit_and_the_gap_is_printed(script):
+    """R4. S6's delays all sit AFTER the COMMIT, so a client timeout that fires before a slow commit finishes is not
+    exercised: `commit_slow` is a named entry of S6_NOT_COVERED, and the printed not-covered list carries it. Red under
+    an S6 report that is silent about it."""
+    assert "commit_slow" in script.S6_NOT_COVERED
+    text = script.S6_NOT_COVERED["commit_slow"]
+    assert "AFTER the COMMIT" in text and "timeout" in text and "before" in text
+    nc = script.stress_not_covered()
+    assert any("commit_slow" in item or text in item for item in nc)
+    assert any(item.startswith("S0") or "S7" in item for item in nc)
+
+
+def test_the_report_key_is_not_named_for_slice_one_but_an_old_report_still_prints(script):
+    """R5. The not-covered list lives under the report key `not_covered`; the stale `not_in_slice_1` is gone from new
+    reports, and `format_stress_report` still reads an old-shaped report (backwards-explicit). Red under a printer that
+    reads only the old key, or one that stops printing an old report."""
+    rep = {"seat": "s", "builds": {"harness": "1", "client": "1", "owner": "1"}, "deployed_tag": "t", "tree": "x",
+           "run_file": {"store_source": "src", "n": 4, "seed": 1, "mix": {}, "floors": {}}, "run_file_path": "r",
+           "pre_run_o4": None, "cells": [], "campaign": {"verdict": "BLIND", "control_fired": False, "exit": 7},
+           "slice": 2, "uncovered_write_methods": []}
+    new = script.format_stress_report(dict(rep, not_covered=["S0 thing", "S7 thing"]))
+    assert "S0 thing" in new and "S7 thing" in new
+    old = script.format_stress_report(dict(rep, not_in_slice_1=["S0 old", "S7 old"]))
+    assert "S0 old" in old and "S7 old" in old
+
+
 def test_file_digests_cover_the_three_store_files_and_absence(script, tmp_path):
     """The digests are over the db, -wal and -shm; an absent file is a named absence (so a file CREATED by the second
     owner is a change). Red under a digest of the main file only, or one that skips absent files."""
@@ -563,30 +803,72 @@ def test_s4_the_race_applies_once_replays_once_and_refuses_different_params(full
     assert c["marker"]["required"] is True
 
 
+# Removed-test: tests/test_engramd_stress_slice2.py::test_s5_the_owner_is_restarted_three_ways_under_traffic_and_every_ack_survives -- renamed to test_s5_restarts_under_traffic_keep_every_ack_and_label_the_two_sibling_second_owner_cells: fold 1 (F3) of PR 5199 relabels the two second-owner cells it asserted ("offline repair holds the lock", "settled live owner") as siblings of S5's own second-owner attempts inside the restart gap, pinned by the tests below; the assertions are the same except the variant key `second_owner_in_outage` is now `offline_repair_holds_the_lock`
 @pytest.mark.parametrize("method", ["use_reward", "advance_moment_cursor"])
-def test_s5_the_owner_is_restarted_three_ways_under_traffic_and_every_ack_survives(full_run, method):
-    """S5. N loop clients run while the owner is SIGTERMed and restarted, SIGKILLed and restarted, and a second owner
-    is started in the outage (a non-owner holder of the maintenance lock: exit 6, digests unchanged) and again
-    against the live owner (exit 1: another OWNER holds the store, the code's own mapping for that holder, digests
-    unchanged). No call hangs past the client deadline, none is lost, every client reconnected after each restart,
-    and O1/O4/O5 are clean on the copy taken straight after each stop and on the final reading. The two kinds of stop
-    are told apart by what the copy shows (the -wal left behind). Red under a harness that never restarts, that
-    kills on a timer, or that reads only the end state."""
+def test_s5_restarts_under_traffic_keep_every_ack_and_label_the_two_sibling_second_owner_cells(full_run, method):
+    """S5. N loop clients run while the owner is SIGTERMed and restarted and SIGKILLed and restarted. Two SIBLING
+    cells keep their own labels (F3): while an offline repair (a stand-in holding the lock under a non-owner role)
+    holds the lock a second owner exits 6, and against a settled live owner it exits exactly 1 (the holder's role is
+    `owner`); both leave the store's files unchanged. No call hangs past the client deadline, none is lost, every
+    client reconnected after each restart, and O1/O4/O5 are clean on the copy taken straight after each stop and on
+    the final reading. The two kinds of stop are told apart by what the copy shows (the -wal left behind). Red under
+    a harness that never restarts, that kills on a timer, or that reads only the end state."""
     c = _cell(full_run, f"S5/{method}")
     assert c["verdict"] == "PASS", c["reasons"]
     s5 = c["s5"]
     assert s5["variants"]["sigterm"]["owner_exit"] == 0
     assert s5["variants"]["sigkill"]["owner_exit"] in (-9, 137)
-    assert s5["variants"]["second_owner_in_outage"]["exit"] == 6
-    assert s5["variants"]["second_owner_in_outage"]["digests_unchanged"] is True
-    assert s5["variants"]["second_owner_live"]["exit"] == 1
-    assert s5["variants"]["second_owner_live"]["digests_unchanged"] is True
+    repair = s5["variants"]["offline_repair_holds_the_lock"]
+    assert repair["exit"] == 6 and repair["expected_exit"] == 6 and repair["digests_unchanged"] is True
+    assert "offline repair" in repair["holder"]
+    assert "second_owner_in_outage" not in s5["variants"], "the old key is gone: it was a sibling, not S5's own step"
+    live = s5["variants"]["second_owner_live"]
+    assert live["exit"] == 1 and live["digests_unchanged"] is True
     assert s5["hangs"] == [] and c["lost"] == 0
     assert all(s5["reconnected"][k] for k in ("after_sigterm", "after_sigkill"))
     assert set(c["readings"]) >= {"after_sigterm", "after_sigkill", "after_restart"}
     assert "wal_bytes" in c["readings"]["after_sigterm"] and "wal_bytes" in c["readings"]["after_sigkill"]
     assert c["liveness"]["basis"] == "classed" and c["liveness"]["acked_fraction"] >= c["liveness"]["floor"]
     assert c["o1"]["ok"] and c["o5"]["ok"]
+
+
+@pytest.mark.parametrize("method", ["use_reward", "advance_moment_cursor"])
+def test_s5_has_three_second_owner_attempts_inside_the_restart_gap_and_one_process_serves_after_each(full_run, method):
+    """F1 / F2. S5 records THREE attempts, in order: right after the SIGTERM is sent (the second start LOST, so the
+    old owner still held the lock when it tried), after the old owner exited and before the harness restarted it, and
+    after the restarted owner took the lock and before it answers a ping. Each is reached by an observed state and
+    carries its point, exit code, the pid the refusal names, whether that pid was alive, and who serves afterwards;
+    after each, at most one owner process is alive; a loser exited 1 or 6 and opened nothing. Red under an S5 that
+    only starts a second owner against a settled owner, one that records fewer than three points, or one whose points
+    are not all reached."""
+    c = _cell(full_run, f"S5/{method}")
+    s5 = c["s5"]
+    atts = s5["attempts"]
+    assert [a["point"] for a in atts] == ["after_sigterm", "after_exit", "after_lock_taken"]
+    for a in atts:
+        assert a["reached"] is True, a
+        for key in ("exit", "outcome", "named_pid", "named_pid_alive", "serves", "opened_store", "self_pid"):
+            assert key in a, (a["point"], key)
+        assert len(a["serves"]) <= 1, a
+        if a["outcome"] == "lost":
+            assert a["exit"] in (1, 6) and a["opened_store"] is False, a
+        else:
+            assert a["outcome"] == "won" and a["exit"] is None and a["serves"] == [f"second:{a['point']}"], a
+    first, _second, third = atts
+    assert first["outcome"] == "lost", "the old owner still held the lock when the second start tried"
+    assert third["outcome"] == "lost" and third["exit"] == 1 and third["named_pid_alive"] is True
+    assert set(s5["cases_observed"]) == {"a", "b", "c"} and isinstance(s5["findings"], list)
+    assert c["marker"]["seen"] is True
+
+
+def test_the_printed_report_carries_the_attempt_table_and_the_cases_observed(full_run):
+    """F5. The printed report has one row per second-owner attempt (point, exit code, named pid, alive?, who serves)
+    and says which of the cases a/b/c were observed in this run. Red under a printer that only prints verdicts."""
+    text = full_run["script"].format_stress_report(full_run["rep"])
+    for point in ("after_sigterm", "after_exit", "after_lock_taken"):
+        assert point in text
+    assert "second-owner attempts" in text and "who serves" in text
+    assert "cases observed in this run" in text
 
 
 @pytest.mark.parametrize("method", ["use_reward", "advance_moment_cursor"])
@@ -641,13 +923,15 @@ def test_the_wall_time_of_the_whole_campaign_is_reported(full_run):
 
 @pytest.mark.parametrize("cell,override", [
     ("S3/use_reward", "engramd_owner:emc.advance_moment_cursor"),
+    ("S4/use_reward", "engramd_owner:emc.advance_moment_cursor"),
     ("S6-under/use_reward", "engramd_owner:emc.advance_moment_cursor"),
     ("S6-over/use_reward", "engramd_owner:emc.advance_moment_cursor"),
 ])
 def test_a_window_aimed_at_a_function_the_workload_never_reaches_is_blind(seat_home, tmp_path, cell, override):
     """C2-a / C2-e. The injected delay is aimed at a function use_reward never calls: no marker, every call is fast
     and acked, and the cell is BLIND (exit 7), never PASS. Red under a harness that reads the clean acks as PASS (the
-    S6 delay never applied and nothing said so)."""
+    S6 delay never applied and nothing said so). S4 is in the list since fold 1 (R1): its `window_ok` was the one
+    runner verdict no test reached (a `window_ok = True` mutant survived)."""
     script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_blind")
     scenario = cell.split("/")[0]
     rc, rep, _, _ = _real_run(script, seat_home, tmp_path, tag=scenario, extra=[
@@ -743,9 +1027,9 @@ def test_mutant_b_a_dedupe_keyed_on_the_id_alone_fails_only_the_different_params
 
 
 def test_mutant_c_a_second_owner_that_ignores_the_maintenance_lock_turns_s5_red(seat_home, tmp_path):
-    """Mutant (c): the owner never takes (or honours) the store-maintenance lock. The second owner started in the
-    outage does not exit 6: it serves. S5 is red, by the exit-code check; the digest check is reported
-    independently. Red under an S5 that only restarts."""
+    """Mutant (c): the owner never takes (or honours) the store-maintenance lock. The second owner started while an
+    offline repair holds the lock does not exit 6: it serves. S5 is red, by the exit-code check; the digest check is
+    reported independently. Red under an S5 that only restarts."""
     script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_mc")
     tree = _mutant_tree(tmp_path, "tree-c", M_C)
     rc, rep, _, _ = _real_run(script, seat_home, tmp_path, tree=tree, tag="mc", extra=[
@@ -754,5 +1038,353 @@ def test_mutant_c_a_second_owner_that_ignores_the_maintenance_lock_turns_s5_red(
     s5 = by["S5/use_reward"]
     assert s5["verdict"] == "red", s5["reasons"]
     assert any("second owner" in r and "exit" in r for r in s5["reasons"]), s5["reasons"]
-    assert s5["s5"]["variants"]["second_owner_in_outage"]["exit"] != 6
+    assert s5["s5"]["variants"]["offline_repair_holds_the_lock"]["exit"] != 6
     assert rc == 1
+
+
+def _mutant_tree_files(tmp_path, name, edits_by_file):
+    """Like `_mutant_tree`, for edits in more than one file of the tree: {file name: [(old, new), ...]}."""
+    tree = tmp_path / name
+    shutil.copytree(SRC_TREE, tree, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    for fname, edits in edits_by_file.items():
+        f = tree / fname
+        text = f.read_text()
+        for old, new in edits:
+            assert text.count(old) == 1, (fname, old)
+            assert old != new
+            text = text.replace(old, new)
+        f.write_text(text)
+        for _old, new in edits:
+            assert new in f.read_text()
+    return tree
+
+
+# mutant (c) of the fold's F4 is slice 2's M_C above. Mutant (d) is the new plausible-wrong owner: the holder file is
+# written BEFORE the flock is tried, so a loser overwrites the winner's holder line with its own pid.
+M_D = [("    fd = _open_db_setup_lock_dir(lock_path, policy.unusable)\n    deadline = time.monotonic() + policy.wait_s\n",
+        "    fd = _open_db_setup_lock_dir(lock_path, policy.unusable)\n"
+        "    try:  # mutant d: the holder line is written before the flock is tried\n"
+        "        _regular_io.write_pidfile(os.path.join(lock_path, SETUP_LOCK_HOLDER_NAME), policy.holder_payload)\n"
+        "    except Exception:\n        pass\n"
+        "    deadline = time.monotonic() + policy.wait_s\n")]
+# mutant (g): a replay is answered without the `duplicate` flag (the stored reply, unmarked): the effect still happens
+# once, so no O1 can see it; only the reply CLASS and the pair classification can.
+M_G = [('            replay = copy.deepcopy(prior["response"])\n            if replay.get("status") == "ok":\n'
+        '                replay["result"]["duplicate"] = True\n            return replay\n\n'
+        '        return self._owner_write(\n            "use_reward"',
+        '            replay = copy.deepcopy(prior["response"])\n            if replay.get("status") == "ok":\n'
+        '                replay["result"]["duplicate"] = False  # mutant g\n            return replay\n\n'
+        '        return self._owner_write(\n            "use_reward"')]
+
+
+def test_mutant_c_is_red_in_the_new_attempts_too(seat_home, tmp_path):
+    """F4. With the maintenance lock ignored the new attempts go red BY THEMSELVES, not only the sibling repair cell:
+    the second start that arrives while the old owner is still up opens the store before it is refused (the harness
+    sees it in the open log), and the restarted owner serves without ever having taken the lock (its holder line never
+    appears), which is red rather than a blind spot. Red under an S5 whose attempts are judged on the exit code
+    alone."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_mc2")
+    tree = _mutant_tree(tmp_path, "tree-c2", M_C)
+    rc, rep, _, _ = _real_run(script, seat_home, tmp_path, tree=tree, tag="mc2", extra=[
+        "--stress-scenarios", "S5", "--stress-ops", "use_reward"])
+    (c,) = [c for c in rep["cells"] if c["id"] == "S5/use_reward"]
+    attempt_reds = [r for r in c["reasons"] if "attempt" in r]
+    assert c["verdict"] == "red", c["reasons"]
+    assert any("opened the store" in r for r in attempt_reds), c["reasons"]
+    assert any("without" in r and "lock" in r for r in attempt_reds), c["reasons"]
+
+
+def test_mutant_d_a_holder_written_before_the_flock_is_recorded_by_s5(seat_home, tmp_path):
+    """F4. A plausible-wrong owner writes its holder line BEFORE it tries the flock, so a loser overwrites the
+    winner's line with its own pid. S5's attempts do not turn red on this (the loser still exits 1 and opens nothing),
+    and they must not stay silent either: the loser's refusal names its OWN pid, which S5 records as a finding, and the
+    later refusal against the settled owner names a dead pid. Red under an S5 that records no findings."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_md")
+    tree = _mutant_tree_files(tmp_path, "tree-d", {"engram_core.py": M_D})
+    rc, rep, _, _ = _real_run(script, seat_home, tmp_path, tree=tree, tag="md", extra=[
+        "--stress-scenarios", "S5", "--stress-ops", "use_reward"])
+    (c,) = [c for c in rep["cells"] if c["id"] == "S5/use_reward"]
+    findings = c["s5"]["findings"]
+    assert any("own pid" in f for f in findings), (findings, c["s5"]["attempts"])
+    assert c["verdict"] in ("PASS", "red"), c["reasons"]
+
+
+# --------------------------------------------------------------------------------------------------
+# fold 1: the runner wiring (R1, R2, R3 and the five survivors). Each case forces ONE input of a runner's verdict
+# wiring through the real runner against a real owner: the verdict wiring is what is under test, so the helper's
+# output is the only thing replaced and everything after it is the shipped code.
+# --------------------------------------------------------------------------------------------------
+
+def _run_cells(script, seat_home, tmp_path, tag, scenarios, tree=SRC_TREE):
+    return _real_run(script, seat_home, tmp_path, tree=tree, tag=tag,
+                     extra=["--stress-scenarios", scenarios, "--stress-ops", "use_reward"])
+
+
+def _set(script, name, value):
+    """Set a tool constant a test changes, refusing a name the tool does not have (a typo, or a hook that is not there,
+    must fail the test, not run it against the default)."""
+    assert hasattr(script, name), f"the tool has no {name}"
+    setattr(script, name, value)
+
+
+def _one(rep, cid):
+    (c,) = [c for c in rep["cells"] if c["id"] == cid]
+    return c
+
+
+def _reasons(c):
+    return "\n".join(c["reasons"])
+
+
+def test_s4_markers_present_but_the_two_requests_never_overlapped_is_blind(seat_home, tmp_path):
+    """R1 (second case). The owner's window marker is there, but the two racers never met at the owner (the later one
+    was sent after the earlier one's reply): S4 is BLIND with the marker NOT seen, never PASS. The overlap is forced
+    to zero by replacing `s4_race_report`'s answer. Red under a `window_ok` that is only `bool(marker_rows)` and under
+    one that is always True."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_w2")
+    real = script.s4_race_report
+    script.s4_race_report = lambda rows: dict(real(rows), overlapped=0)
+    rc, rep, _, _ = _run_cells(script, seat_home, tmp_path, "w2", "S4")
+    c = _one(rep, "S4/use_reward")
+    assert c["marker"]["row"] is not None, "the marker file did show the injected function ran"
+    assert c["verdict"] == "BLIND" and c["marker"]["seen"] is False, (c["verdict"], c["reasons"])
+    assert "never met at the owner" in _reasons(c)
+    assert rc == script.EXIT_STRESS_BLIND
+
+
+def test_s5_is_blind_when_the_clients_never_establish_traffic_and_names_each_missing_precondition(seat_home, tmp_path):
+    """R2. S5's BLIND path: with ONE planned call per client no client ever acks twice before the SIGTERM, none sees a
+    failed call in either outage, so the observed preconditions are not met: the cell is BLIND (exit 7), the marker is
+    not seen, and each missing precondition is named. Red under `marker_seen=True` in S5's verdict call, and under a
+    runner that drops any one of the three precondition notes."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_w3")
+    _set(script, "STRESS_S5_CALLS", 1)
+    _set(script, "STRESS_S5_PHASE_WAIT_S", 2.0)
+    rc, rep, _, _ = _run_cells(script, seat_home, tmp_path, "w3", "S5")
+    c = _one(rep, "S5/use_reward")
+    assert c["verdict"] == "BLIND" and c["marker"]["seen"] is False, (c["verdict"], c["reasons"])
+    what = c["marker"]["what"]
+    assert "traffic was never established" in what
+    assert "after the SIGTERM no client saw a failed call" in what
+    assert "after the SIGKILL no client saw a failed call" in what
+    assert rc == script.EXIT_STRESS_BLIND
+
+
+def test_s5_is_red_when_the_clients_do_not_reconnect_after_a_restart(seat_home, tmp_path):
+    """R3 (S5 reconnect). Every ack after the first outage is hidden from the harness's reading of the client logs, so
+    no client is ever seen to ack after either restart: the preconditions were all observed (so not BLIND) and the cell
+    is red naming BOTH restarts. Red under a runner with the reconnect red switched off."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_w4")
+    real = script.read_ack_lines
+
+    def hide_acks_after_the_first_failure(path):
+        rows = real(path)
+        cut = next((r["t_send"] for r in rows if r.get("class") and r["class"] not in ("ok", "replayed")), None)
+        if cut is None:
+            return rows
+        return [r for r in rows if not (r.get("class") in ("ok", "replayed") and r["t_send"] > cut)]
+
+    script.read_ack_lines = hide_acks_after_the_first_failure
+    rc, rep, _, _ = _run_cells(script, seat_home, tmp_path, "w4", "S5")
+    c = _one(rep, "S5/use_reward")
+    assert c["marker"]["seen"] is True, c["marker"]
+    assert c["verdict"] == "red", (c["verdict"], c["reasons"])
+    text = _reasons(c)
+    assert "the clients did not reconnect after the SIGTERM restart" in text
+    assert "the clients did not reconnect after the SIGKILL restart" in text
+    assert c["s5"]["reconnected"] == {"after_sigterm": False, "after_sigkill": False}
+
+
+class _SigProxy:
+    """`signal` with SIGTERM replaced by another signal (SIGCONT: the owner takes no notice of it)."""
+
+    def __init__(self, real, sigterm):
+        self._real, self._sigterm = real, sigterm
+
+    def __getattr__(self, name):
+        return self._sigterm if name == "SIGTERM" else getattr(self._real, name)
+
+
+def test_s5_every_verdict_red_of_the_runner_fires_when_its_input_is_forced(seat_home, tmp_path):
+    """R3 / the class. One S5 run in which each red's INPUT is forced and everything after it is the shipped code:
+    the SIGTERM never reaches the owner (it is still up after the wait), a hang and a lost call are added to the call
+    report, every client reads as not ending after STOP, and O1, O5 and O4 each report a problem at all three
+    readings. Every one is a named red; the cell is red, not BLIND. Red under a runner with any one of those reds
+    switched off."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_w5")
+    script.signal = _SigProxy(signal, signal.SIGCONT)
+    _set(script, "STRESS_S5_TERM_WAIT_S", 2.0)
+    real_report, real_oracle, real_wait = script.call_report, script.oracle_use_reward, script._wait_all
+
+    def report(rows, **kw):
+        out = real_report(rows, **kw)
+        out["hangs"] = [{"call_id": "forced-hang", "duration_s": 9.9}] + out["hangs"]
+        out["lost"] = ["forced-lost"] + out["lost"]
+        return out
+
+    def oracle(before, after, calls):
+        out = real_oracle(before, after, calls)
+        return dict(out, o1=list(out["o1"]) + ["forced o1"], o5=list(out["o5"]) + ["forced o5"])
+
+    def wait_all(clients, tag, timeout):
+        if tag == "DONE" and abs(timeout - (script.STRESS_CLIENT_DEADLINE_S + script.STRESS_HANG_SLACK_S + 10)) < 1e-9:
+            return False
+        return real_wait(clients, tag, timeout)
+
+    script.call_report, script.oracle_use_reward, script._wait_all = report, oracle, wait_all
+    script._o4_red = lambda label, rd: f"O4 {label}: forced"
+    rc, rep, _, _ = _run_cells(script, seat_home, tmp_path, "w5", "S5")
+    c = _one(rep, "S5/use_reward")
+    assert c["verdict"] == "red", (c["verdict"], c["reasons"])
+    text = _reasons(c)
+    assert "S5 the SIGTERMed owner did not exit within" in text
+    assert "S5 hang: call forced-hang took 9.9s" in text
+    assert "S5 lost" in text and "forced-lost" in text
+    assert "S5 hang: client c0 did not end within the deadline plus slack after STOP" in text
+    for label in ("after_sigterm", "after_sigkill", "after_restart"):
+        for kind in ("O1", "O5", "O4"):
+            assert f"{kind} {label}: forced" in text, (kind, label)
+
+
+def test_s6_under_is_red_when_a_first_attempt_call_is_not_ok(seat_home, tmp_path):
+    """R3 (S6-under). An under level of 1.2 s is under the 2.0 s client deadline but over the owner's 1.0 s lock wait,
+    so the writers queued behind the delayed one are refused `busy`: the delay applied, so the cell is not BLIND, and
+    the under level's 'no errors' rule makes it red naming the classes. Red under a runner with the under-errors red
+    switched off."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_w6")
+    script.STRESS_S6_LEVELS["under"] = 1.2
+    rc, rep, _, _ = _run_cells(script, seat_home, tmp_path, "w6", "S6")
+    c = _one(rep, "S6-under/use_reward")
+    assert c["marker"]["seen"] is True and c["s6"]["delay_applied"] is True
+    assert c["verdict"] == "red", (c["verdict"], c["reasons"])
+    assert "S6-under: first-attempt call(s) were not ok" in _reasons(c)
+
+
+def test_s6_over_that_never_exceeds_the_client_deadline_is_blind_for_that_reason(seat_home, tmp_path):
+    """R3 / survivor 5. An over level of 1.5 s is under the 2.0 s client deadline: the delay ran (marker) and the
+    slowest call is above the baseline by the margin, so the latency check alone PASSES the delay as applied; only the
+    'a first attempt timed out' rule says the over level never went over the deadline. The cell is BLIND for that
+    reason. The rule is not dead: without it the verdict is still BLIND (zero O6 comparisons) but names the wrong
+    cause, and the window the cell claims to have seen is read as seen. Red under a runner without the rule."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_w7")
+    script.STRESS_S6_LEVELS["over"] = 1.5
+    rc, rep, _, _ = _run_cells(script, seat_home, tmp_path, "w7", "S6")
+    c = _one(rep, "S6-over/use_reward")
+    assert c["verdict"] == "BLIND" and c["marker"]["seen"] is False, (c["verdict"], c["reasons"])
+    assert "no first-attempt call timed out" in _reasons(c)
+    assert c["s6"]["delay_applied"] is False and "never exceeded the client deadline" in c["s6"]["why_not_applied"]
+
+
+def _lie_once_about_the_owner(script):
+    """The first `poll()` of the injected owner after it started reads as dead (the harness reads it for `owner_alive`
+    right before it stops the owner); every later call is the real one, so the owner is still stopped normally."""
+    real = script._start_injected_owner
+
+    def wrapped(*a, **k):
+        proc = real(*a, **k)
+        real_poll, armed = proc.poll, [True]
+
+        def poll():
+            if armed[0]:
+                armed[0] = False
+                return -9
+            return real_poll()
+
+        proc.poll = poll
+        return proc
+
+    script._start_injected_owner = wrapped
+
+
+def test_s3_s4_s6_every_verdict_red_of_the_runners_fires_when_its_input_is_forced(seat_home, tmp_path):
+    """R3 / the class. One S3, S4, S6 run, each red's input forced: the owner reads as dead at the end of every cell,
+    the S3 victim is killed only after it was answered, every O6 comparison reads as a mismatch, S4 reports a request id
+    nobody applied, and O1, O5 and O4 each report a problem. Each is a named red in each runner that has it; no cell is
+    BLIND. Red under a runner with any one of those reds switched off."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_w8")
+    _lie_once_about_the_owner(script)
+    real_wm, real_oracle, real_race = script._wait_marker, script.oracle_use_reward, script.s4_race_report
+
+    def wait_marker(marker, target, kill_n, marker_wait, early_stop):
+        end = time.monotonic() + 30
+        while not early_stop() and time.monotonic() < end:
+            time.sleep(0.02)
+        return real_wm(marker, target, kill_n, marker_wait, lambda: False)
+
+    def oracle(before, after, calls):
+        out = real_oracle(before, after, calls)
+        return dict(out, o1=list(out["o1"]) + ["forced o1"], o5=list(out["o5"]) + ["forced o5"])
+
+    script._wait_marker, script.oracle_use_reward = wait_marker, oracle
+    script.s4_race_report = lambda rows: dict(real_race(rows), neither_applied=["forced-rid"])
+    script.o6_compare = lambda *a, **k: {"equal": False, "kind": "bytes", "detail": "forced"}
+    script._o4_red = lambda label, rd: f"O4 {label}: forced"
+    rc, rep, _, _ = _run_cells(script, seat_home, tmp_path, "w8", "S3,S4,S6")
+    cells = {c["id"]: c for c in rep["cells"]}
+    assert set(cells) == {"S3/use_reward", "S4/use_reward", "S6-under/use_reward", "S6-over/use_reward"}
+    for cid, c in cells.items():
+        assert c["verdict"] == "red", (cid, c["verdict"], c["reasons"])
+        text = _reasons(c)
+        assert "the owner died during the cell" in text, cid
+        for kind in ("O1", "O5"):
+            assert f"{kind} after_restart: forced" in text, (cid, kind)
+        assert "O4 final: forced" in text, cid
+    assert "S3 the victim had already been answered when it was killed" in _reasons(cells["S3/use_reward"])
+    for cid in ("S3/use_reward", "S4/use_reward", "S6-over/use_reward"):
+        assert "replayed ack(s) differ from the original" in _reasons(cells[cid]), cid
+    assert "S4: no process was acked `ok` for request id(s) forced-rid" in _reasons(cells["S4/use_reward"])
+
+
+def test_mutant_g_a_replay_without_the_duplicate_flag_is_red_in_s3_s4_and_s6_over_by_class_alone(seat_home, tmp_path):
+    """R3 / the class. Mutant (g): the owner answers a replay with the stored reply but without `duplicate: True`. The
+    effect still happens once, so O1 cannot see it. S3 and S6-over are red because the retry was answered `ok`, not
+    `replayed`; S4 is red because BOTH racers were acked `ok`. These are the class reds that mutant (a) never reaches
+    (its second effect turns O1 red first, and S6's own retry check is skipped on a doubled touch count). Red under a
+    runner with any of those three reds switched off."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_mg")
+    tree = _mutant_tree(tmp_path, "tree-g", M_G)
+    rc, rep, _, _ = _run_cells(script, seat_home, tmp_path, "mg", "S3,S4,S6", tree=tree)
+    by = {c["id"]: c for c in rep["cells"]}
+    assert by["S3/use_reward"]["verdict"] == "red" and "expected replayed" in _reasons(by["S3/use_reward"])
+    assert by["S6-over/use_reward"]["verdict"] == "red" and "expected replayed" in _reasons(by["S6-over/use_reward"])
+    assert by["S4/use_reward"]["verdict"] == "red" and "BOTH processes" in _reasons(by["S4/use_reward"])
+    for cid in ("S3/use_reward", "S4/use_reward", "S6-over/use_reward"):
+        assert not any(r.startswith("O1 after_restart") for r in by[cid]["reasons"]), cid
+
+
+def test_a_second_start_that_wins_the_lock_at_the_first_point_is_blind_and_the_run_goes_on(seat_home, tmp_path):
+    """F1 / F2. The second start is held back until the old owner is gone, so at the first point it WINS the lock
+    (finding c) and the old owner's cleanup window was missed: the point is not reached, S5 is BLIND naming it (never
+    PASS), the winner is recorded as the process that serves, and the other two points are still attempted and
+    reached (the runner stopped the winner and restarted, it did not abort). Red under an S5 that reads a win as a
+    pass of the point, or that aborts the cell."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_w10")
+    real_go = script.SecondOwner.go
+
+    def go(self):
+        if self.point == "after_sigterm":
+            end = time.monotonic() + 60
+            while script.socket_accepts(self.socket_path) and time.monotonic() < end:
+                time.sleep(0.02)
+        real_go(self)
+
+    script.SecondOwner.go = go
+    rc, rep, _, _ = _run_cells(script, seat_home, tmp_path, "w10", "S5")
+    c = _one(rep, "S5/use_reward")
+    atts = {a["point"]: a for a in c["s5"]["attempts"]}
+    assert atts["after_sigterm"]["outcome"] == "won" and atts["after_sigterm"]["reached"] is False
+    assert atts["after_sigterm"]["serves"] == ["second:after_sigterm"]
+    assert atts["after_exit"]["reached"] is True and atts["after_lock_taken"]["reached"] is True
+    assert c["verdict"] == "BLIND" and c["marker"]["seen"] is False and "after_sigterm" in _reasons(c)
+    assert c["s5"]["cases_observed"]["c"] >= 1
+    assert rc == script.EXIT_STRESS_BLIND
+
+
+def test_the_report_of_a_real_run_has_the_renamed_key_and_the_commit_slow_gap(full_run):
+    """R4 / R5. The real run's report carries `not_covered` (the stale `not_in_slice_1` is gone), the S6 cell names the
+    `commit_slow` gap and the printed report says so. Red under a report with the old key, or one silent about it."""
+    rep = full_run["rep"]
+    assert "not_covered" in rep and "not_in_slice_1" not in rep
+    assert any("commit_slow" in item for item in rep["not_covered"])
+    assert "commit_slow" in _cell(full_run, "S6-over/use_reward")["s6"]["not_covered"]
+    assert "commit_slow" in full_run["script"].format_stress_report(rep)
