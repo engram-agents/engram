@@ -83,6 +83,12 @@
     // a non-number is escaped: this text lands in markup through el({html: ...})
     return typeof v === "number" ? v.toLocaleString("en-US") : escAttr(v);
   }
+  // numOrDash: a finite number is itself (zero stays 0); anything else -- null, undefined, NaN,
+  // Infinity, a string, a boolean, an object -- is "--". Number(null) is 0 and Number("abc") is NaN,
+  // so a missing declaration must not go through Number(...) to be printed (#5195).
+  function numOrDash(v) {
+    return typeof v === "number" && isFinite(v) ? v : "--";
+  }
   // engram-alpha#2748 item 4: this file builds most markup via raw string
   // concatenation (not the el() helper above), so an HTML-attribute value
   // sourced from server text (e.g. a snapshot's "reason" string) needs its
@@ -978,7 +984,7 @@
     qs("#wb-composed").textContent = composed.value === null ? "--" : composed.value.toFixed(1);
     var pip = (state.model.model_defs.aspects || [])
       .filter(function (a, i) { return composed.aspects[i].score !== null; })
-      .reduce(function (acc, a) { return acc + a.points; }, 0);
+      .reduce(function (acc, a) { return acc === "--" || numOrDash(a.points) === "--" ? "--" : acc + a.points; }, 0);
     qs("#wb-pip").textContent = pip;
     qs("#wb-bandmark").style.left = Math.max(0, Math.min(100, composed.value || 0)) + "%";
 
@@ -1015,7 +1021,7 @@
       tile.appendChild(el("span", { class: "big", html: aScore === null ? "--" : aScore.toFixed(3) }));
       tile.appendChild(el("span", {
         class: "pts",
-        html: "&rarr; " + (aScore === null ? "--" : (aScore * aspect.points).toFixed(1)) + " / " + Number(aspect.points) + " pts",
+        html: "&rarr; " + (aScore === null || numOrDash(aspect.points) === "--" ? "--" : (aScore * aspect.points).toFixed(1)) + " / " + numOrDash(aspect.points) + " pts",
       }));
       tile.appendChild(el("span", { class: "how", html: escAttr(state.agent) }));
       head.appendChild(tile);
@@ -1280,9 +1286,9 @@
     right.appendChild(el("div", {
       class: "sub", style: "font-size:11px;margin-top:4px",
       html: "Between knots: linear. Outside the first/last knot: held constant (clamp-to-endpoint, ported line-for-line from health.curves.piecewise_linear -- see health-workbench-curve.js). x must stay inside "
-        + (cd ? "[" + Number(cd.input_domain[0]) + ", " + Number(cd.input_domain[1]) + "]" : "the declared input domain")
+        + (cd ? "[" + numOrDash(cd.input_domain[0]) + ", " + numOrDash(cd.input_domain[1]) + "]" : "the declared input domain")
         + ", y inside "
-        + (cd ? "[" + Number(cd.output_range[0]) + ", " + Number(cd.output_range[1]) + "]" : "the declared output range")
+        + (cd ? "[" + numOrDash(cd.output_range[0]) + ", " + numOrDash(cd.output_range[1]) + "]" : "the declared output range")
         + " -- refused and reverted at entry otherwise.",
     }));
 

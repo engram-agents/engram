@@ -105,6 +105,12 @@
     // a non-number is escaped: this text lands in markup through el({html: ...})
     return typeof v === "number" ? v.toLocaleString("en-US") : escAttr(v);
   }
+  // numOrDash: a finite number is itself (zero stays 0); anything else -- null, undefined, NaN,
+  // Infinity, a string, a boolean, an object -- is "--". Number(null) is 0 and Number("abc") is NaN,
+  // so a missing declaration must not go through Number(...) to be printed (#5195).
+  function numOrDash(v) {
+    return typeof v === "number" && isFinite(v) ? v : "--";
+  }
   function escAttr(s) {
     return String(s)
       .replace(/&/g, "&amp;")
@@ -922,7 +928,7 @@
       var tile = el("div", { class: "detail-atile" });
       tile.appendChild(el("span", { class: "detail-aspect-score", html: aScore === null ? "--" : Number(aScore).toFixed(3) }));
       tile.appendChild(document.createTextNode(" · "));
-      tile.appendChild(el("span", { class: "detail-atile-pts", html: Number(aspect.points).toFixed(1) + " pts declared" }));
+      tile.appendChild(el("span", { class: "detail-atile-pts", html: (numOrDash(aspect.points) === "--" ? "--" : aspect.points.toFixed(1)) + " pts declared" }));
       head.appendChild(tile);
       section.appendChild(head);
 
