@@ -1242,9 +1242,7 @@ def _main(argv: Optional[List[str]]) -> int:
                    help="add the first 200 characters of each tool's ON stdout and stderr to the report (the "
                         "output can carry node text from the store copy: leave it off for a shared report)")
     p.add_argument("--stress", action="store_true",
-                   help="the #2652 owner write-path stress test, slice 1 (S1 and S2 on use_reward and "
-                        "advance_moment_cursor, against a real scratch owner); uses --live-home, --tree, --report, "
-                        "--python and --scratch-base as above, with the same C1 refusals")
+                   help=STRESS_HELP)
     p.add_argument("--stress-run-file", help="--stress: where the run file (N, mix, seed, liveness floors, store "
                                              "source) is written before the run; held to the --report rule")
     p.add_argument("--stress-ops", help="--stress: comma-separated owner write ops to run (default: "
@@ -1355,7 +1353,7 @@ def _main(argv: Optional[List[str]]) -> int:
 
 
 # =====================================================================================================
-# STRESS MODE (`--stress`): the #2652 owner write-path stress test, slice 1 (job B)
+# STRESS MODE (`--stress`): the #2652 owner write-path stress test, slices 1 and 2 (job B)
 # =====================================================================================================
 #
 # Design: engram#2652, comment 7638488361 (Borges v1) and Zephyr's A1-A6 (comment 7638513560). Slice 1:
@@ -1411,6 +1409,36 @@ STRESS_S5_CALLS = 240            # loop calls per S5 client (the loop ends at ST
 STRESS_S5_NODES_PER_CLIENT = 8   # each S5 client rotates over this many nodes (a node may be touched many times)
 STRESS_S5_PACE_S = 0.05          # client pacing between calls (a client's own rhythm, never a kill trigger)
 STRESS_S5_BACKOFF_S = 0.25       # client pause after a call that did not get an answer
+STRESS_S5_PHASE_WAIT_S = 60.0    # how long S5 waits for an OBSERVED state (clients acking, failing, reconnecting) before it
+                                 # records the precondition as not met; written to the run file, read back by the runner
+STRESS_S5_TERM_WAIT_S = 30.0     # how long the SIGTERMed owner has to exit
+STRESS_S5_ATTEMPT_WAIT_S = 30.0  # how long a second start has to exit, or to be seen serving, before it is a hang
+# The point `after_sigterm` needs the old owner to be observably "in cleanup, lock still held". A plain owner's cleanup is
+# over in tens of milliseconds (measured: a second start released the instant the SIGTERM was sent WON the lock), so the
+# FIRST owner of the cell runs under the stage-profile launcher with a delay on the call that closes its store
+# connections, which `_cleanup` makes just BEFORE it releases the maintenance lock. The launcher writes a window marker
+# when that call returns (the owner's own state, as in S3/S4/S6) and then waits; the second start is released on that
+# marker. The delay is the owner's, not a harness clock: the harness never sleeps to reach the point.
+S5_CLEANUP_TARGET = "engramd_owner:EngramdOwner._close_store_connections_locked"
+STRESS_S5_CLEANUP_DELAY_S = 3.0
+# The point `after_lock_taken` has the same need: on a small store the owner binds its socket within milliseconds of
+# taking the lock. The RESTARTED owner runs under the launcher with a delay on `_check_stale_socket_or_raise`, the call
+# `start()` makes right after the lock and before it opens its connections or binds: the marker means "past the lock
+# step, socket not bound", and the holder file then names the owner (checked, not assumed).
+S5_RESTART_TARGET = "engramd_owner:EngramdOwner._check_stale_socket_or_raise"
+STRESS_S5_RESTART_DELAY_S = 3.0
+# S5's second-owner attempts INSIDE the restart gap (the design's S5 row: "a second owner start inside the window").
+# Each point is entered on an observed state, never on a clock (see run_cell_s5).
+S5_POINTS = ("after_sigterm", "after_exit", "after_lock_taken")
+S5_POINT_TEXT = {
+    "after_sigterm": "right after the SIGTERM is sent: the old owner is still up and cleaning up, so it still holds "
+                     "the store-maintenance lock",
+    "after_exit": "after the old owner has exited and before the harness restarts it: nobody holds the lock",
+    "after_lock_taken": "after the restarted owner has taken the lock (its start-up marker, and the holder file names "
+                        "it) and before its socket is bound",
+}
+STORE_MAINT_LOCKDIR_SUFFIX = ".maint.lockdir"   # engram_core.STORE_MAINT_LOCK_SUFFIX (copied, not imported)
+STORE_MAINT_HOLDER_NAME = "holder"              # engram_core.SETUP_LOCK_HOLDER_NAME (copied, not imported)
 STRESS_EXIT_STORE_MAINTENANCE = 6   # engramd_owner.EXIT_STORE_MAINTENANCE (copied, not imported)
 S4_REFUSAL_CODE = "use_reward_request_id_reused"   # engramd_owner.py, `_handle_use_reward`'s dedupe_check
 STRESS_MARKER_WAIT_S = 20.0
@@ -1450,7 +1478,23 @@ S6_NOT_COVERED = {
                       "engramd_owner.py), and sqlite3.Connection.commit cannot be wrapped on an instance. The nearest "
                       "deterministic point is a call that returns after the commit while the owner holds the writer "
                       "lock (STRESS_EXECUTE_TARGETS)",
+    "commit_slow": "every S6 delay sits AFTER the COMMIT (the injected call runs after it, inside the writer lock): a "
+                   "client timeout that fires before a slow commit has finished is not exercised, because the commit "
+                   "itself cannot be delayed (sqlite3.Connection.commit is a C method)",
 }
+STRESS_HELP = ("the #2652 owner write-path stress test against a real scratch owner, on use_reward and "
+               "advance_moment_cursor: S1 owner SIGKILL before COMMIT, S2 SIGKILL after COMMIT before the reply, "
+               "S3 reply lost with the owner alive, S4 the same request raced, S5 restart under traffic (SIGTERM, "
+               "SIGKILL, second-owner starts inside the restart gap), S6 slow disk at two delay levels; uses "
+               "--live-home, --tree, --report, --python and --scratch-base as above, with the same C1 refusals")
+
+
+def stress_not_covered() -> List[str]:
+    """What the stress campaign does NOT cover, printed in the report (key `not_covered`)."""
+    return ["S0", "S7", "S8", "O2", "m2", "m3", "phase-2 tool paths",
+            "real hook processes (the clients call engramd_client.write directly)",
+            "S6: fsync on a slow device and a delay on the WAL checkpoint (no Python-level point)",
+            "S6 commit_slow: " + S6_NOT_COVERED["commit_slow"]]
 STRESS_CONTROLS = {("S2", "use_reward")}   # m1: today's code; O1 must be red here
 M1_DEDUPE_NEEDLE = 'self._use_reward_seen: "OrderedDict[str, dict]" = OrderedDict()'
 
@@ -1836,17 +1880,156 @@ def file_digests(db: Path) -> Dict[str, str]:
     return out
 
 
+def quiesced_digests(db: Path, tries: int = 20, interval_s: float = 0.05, reader=None) -> Tuple[Dict[str, str], bool]:
+    """R6. The 'before' digests of a LIVE owner's store files, read at a quiesced moment: read until two consecutive
+    readings agree (bounded by `tries`). -> (the digests, whether they were stable). A file that keeps changing is
+    reported as NOT stable, never as a stable value. The wait between reads is a quiescence check, not a trigger."""
+    reader = reader or file_digests
+    prev = reader(db)
+    for _ in range(tries):
+        if interval_s:
+            time.sleep(interval_s)
+        cur = reader(db)
+        if cur == prev:
+            return cur, True
+        prev = cur
+    return prev, False
+
+
+def named_pid_in(text: str) -> Optional[int]:
+    """The pid an owner's refusal line names (`... (pid N, ...)` for exit 1, `... held by pid N (role)` for exit 6), or
+    None when it names none (`pid unknown`, or a holder file that was absent or unreadable)."""
+    m = re.search(r"\bpid (\d+)\b", text or "")
+    return int(m.group(1)) if m else None
+
+
+def read_holder(db: Path) -> Tuple[Optional[int], Optional[str]]:
+    """(pid, role) from the store-maintenance lock's holder file (`<db>.maint.lockdir/holder`, `<pid> <role>`), each
+    None when the file is absent, empty or malformed. Read-only; it takes no lock."""
+    p = Path(str(db) + STORE_MAINT_LOCKDIR_SUFFIX) / STORE_MAINT_HOLDER_NAME
+    try:
+        words = p.read_text().split()
+    except (OSError, UnicodeDecodeError):
+        return (None, None)
+    pid = int(words[0]) if words and words[0].isascii() and words[0].isdigit() else None
+    role = words[1] if len(words) >= 2 and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", words[1]) else None
+    return (pid, role)
+
+
+def judge_second_owner_attempt(att: Dict[str, Any]) -> Dict[str, Any]:
+    """F2. The ROLE-SYMMETRIC oracle for one second-owner attempt inside the restart gap. After the attempt exactly one
+    process serves the store; the other exited 1 or 6 and opened nothing. RED only if: two processes serve, the loser
+    changed or opened the store, the loser exited another code, or it never exited. FINDINGS (listed, never red):
+    exit 1 naming a dead pid (case a), exit 6 on a restart (case b), the second start winning the lock (case c), and a
+    refusal that names the loser's own pid. A winner legitimately opens the store, so neither opening nor digests are
+    held against it. -> {"reds", "findings", "case"}."""
+    label = f"S5 attempt {att['point']}"
+    outcome, code = att["outcome"], att.get("exit")
+    reds: List[str] = []
+    findings: List[str] = []
+    case: Optional[str] = None
+    if outcome == "not_attempted":
+        return {"reds": reds, "findings": findings, "case": case}
+    serves = list(att.get("serves") or [])
+    if len(serves) >= 2:
+        reds.append(f"{label}: two processes serve the store after the attempt ({', '.join(serves)})")
+    if outcome == "never_exited":
+        reds.append(f"{label}: the second start did not exit and does not serve")
+    elif outcome == "exited_other":
+        reds.append(f"{label}: the second start exit {code}, expected exit 1 or 6")
+    elif outcome == "won":
+        findings.append(f"{label}: the second start won the lock (the old owner had released it), so the restart is "
+                        "the one refused")
+        case = "c"
+    elif outcome == "lost":
+        if att.get("opened_store"):
+            reds.append(f"{label}: the loser opened the store (the open log shows a sqlite3 connect to it) before it "
+                        "was refused")
+        if att.get("digests_changed"):
+            reds.append(f"{label}: the loser changed the store's file digest(s): "
+                        f"{', '.join(att['digests_changed'])}")
+        pid = att.get("named_pid")
+        if code == 1 and pid is not None and pid == att.get("self_pid"):
+            findings.append(f"{label}: the refusal names the loser's own pid {pid}: its holder line was written before "
+                            "it held the lock")
+        elif code == 1 and pid is not None and att.get("named_pid_alive") is False:
+            findings.append(f"{label}: exit 1 naming a dead pid {pid} (a stale holder line)")
+            case = "a"
+        elif code == 6:
+            findings.append(f"{label}: exit 6 where an owner is the holder (the holder line was empty or unreadable "
+                            "at the read)")
+            case = "b"
+    return {"reds": reds, "findings": findings, "case": case}
+
+
+def observed_cases(attempts: List[Dict[str, Any]]) -> Dict[str, int]:
+    """F5. How many attempts of this run were case a (exit 1 naming a dead pid), b (exit 6 on a restart), c (the second
+    start won the lock). A clean loser is none of them."""
+    out = {"a": 0, "b": 0, "c": 0}
+    for att in attempts:
+        case = judge_second_owner_attempt(att)["case"]
+        if case:
+            out[case] += 1
+    return out
+
+
+def s5_missing_points(attempts: List[Dict[str, Any]]) -> List[str]:
+    """F1. The required attempt points that the run did not reach, each with its reason. A point that was never
+    attempted is missing; a point that is unreachable BECAUSE the owner misbehaved (`defect`) is a red, not a blind
+    spot, and is not listed here."""
+    by = {a["point"]: a for a in attempts}
+    out = []
+    for p in S5_POINTS:
+        a = by.get(p)
+        if a is None:
+            out.append(f"second-owner attempt point `{p}` was never attempted")
+        elif not a["reached"] and not a.get("defect"):
+            out.append(f"second-owner attempt point `{p}` not reached: {a.get('why_not_reached')}")
+    return out
+
+
+def s5_decide(*, pre_fail: List[str], attempts: List[Dict[str, Any]], reds: List[str], acked_fraction: float,
+              floor: float) -> Tuple[str, str]:
+    """S5's verdict: the observed preconditions AND every required second-owner attempt point must have been
+    reached, else BLIND (never PASS); then the one `decide_verdict` precedence."""
+    reasons = list(pre_fail) + s5_missing_points(attempts)
+    return decide_verdict(
+        marker_seen=not reasons, kill_scenario=True, forced_replay=False, o6_comparisons=0,
+        acked_fraction=acked_fraction, floor=floor, control=False, reds=reds,
+        window_label=("observed preconditions: " + "; ".join(reasons)) if reasons else "observed preconditions")
+
+
+def format_attempt_table(attempts: List[Dict[str, Any]]) -> List[str]:
+    """F5. One row per second-owner attempt (point, exit code, the pid the refusal named, whether it was alive, who
+    serves afterwards) and a closing line with the a/b/c counts."""
+    def cell(v, yes="yes", no="no"):
+        return "-" if v is None else (yes if v else no)
+    lines = [f"{'point':<18}{'exit':<6}{'named pid':<12}{'alive':<7}who serves"]
+    for a in attempts:
+        serves = ", ".join(a.get("serves") or []) or "none"
+        pid = "-" if a.get("named_pid") is None else str(a["named_pid"])
+        lines.append(f"{a['point']:<18}{('-' if a.get('exit') is None else str(a['exit'])):<6}{pid:<12}"
+                     f"{cell(a.get('named_pid_alive')):<7}{serves}   [{a['outcome']}]")
+        if not a["reached"]:
+            lines.append(f"{'':<18}NOT REACHED: {a.get('why_not_reached')}")
+    c = observed_cases(attempts)
+    lines.append(f"cases observed in this run: a={c['a']} (exit 1 naming a dead pid), b={c['b']} (exit 6 on a "
+                 f"restart), c={c['c']} (the second start won the lock)")
+    return lines
+
+
 def second_owner_reds(label: str, *, exit_code: Optional[int], expected_exit: int, before: Dict[str, str],
-                      after: Dict[str, str]) -> List[str]:
+                      after: Dict[str, str], skip_files: Tuple[str, ...] = ()) -> List[str]:
     """C2-d. A second owner started against a held store is judged on TWO independent things: its exit code is the
     expected one, AND it left the store's file digests unchanged (it never opened the store). `exit_code` None = it
-    did not exit."""
+    did not exit. `skip_files` (R6) names files a LIVE owner may rewrite by itself and that are therefore no witness
+    against a second process (the -shm wal-index, which a live connection rewrites on any read)."""
     reds = []
     if exit_code is None:
         reds.append(f"S5 second owner ({label}) did not exit: expected exit {expected_exit} and it kept running")
     elif exit_code != expected_exit:
         reds.append(f"S5 second owner ({label}) exit {exit_code}, expected exit {expected_exit}")
-    changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+    changed = sorted(k for k in set(before) | set(after) if k not in skip_files and before.get(k) != after.get(k))
     if changed:
         reds.append(f"S5 second owner ({label}) changed the store's file digest(s): {', '.join(changed)} "
                     "(it must never open the store)")
@@ -2742,6 +2925,18 @@ def _start_injected_owner(sc: Scratch, tree: Path, python: str, env: Dict[str, s
                           delay: float, marker: Path, procs: List[Any], cell_id: str) -> subprocess.Popen:
     """The stage-profile launcher's --serve-owner with ONE injected delay (and its window marker), pinged before it
     returns. The slice-1 launch, factored for S3, S4 and S6."""
+    owner = _launch_injected_owner(sc, tree, python, env, work, target, delay, marker, procs)
+    why = _wait_ping(sc, tree, python, env, owner)
+    if why is not None:
+        raise HarnessError(f"{cell_id}: the injected owner did not serve ({why}): "
+                           f"{_tail((sc.root / 'owner.log').read_text(errors='replace'), 300)}")
+    return owner
+
+
+def _launch_injected_owner(sc: Scratch, tree: Path, python: str, env: Dict[str, str], work: Path, target: str,
+                           delay: float, marker: Path, procs: List[Any]) -> subprocess.Popen:
+    """Spawn the stage-profile owner with ONE injected delay and its window marker and return AT ONCE (S5 observes
+    the owner's start-up between the spawn and the first ping)."""
     profile_py = Path(__file__).resolve().parent / "engramd_stage_profile.py"
     log_path = sc.root / "owner.log"
     logf = open(log_path, "ab")
@@ -2754,10 +2949,6 @@ def _start_injected_owner(sc: Scratch, tree: Path, python: str, env: Dict[str, s
     finally:
         logf.close()
     procs.append(owner)
-    why = _wait_ping(sc, tree, python, env, owner)
-    if why is not None:
-        raise HarnessError(f"{cell_id}: the injected owner did not serve ({why}): "
-                           f"{_tail(log_path.read_text(errors='replace'), 300)}")
     return owner
 
 
@@ -3205,6 +3396,132 @@ _LOCK_HOLDER_PY = (
 )
 
 
+# A second owner START, pre-warmed: the process has imported the owner module and waits on stdin, so that when the
+# harness's observed state arrives (GO) the start() that follows is a few milliseconds from its lock attempt, not a
+# cold interpreter's second or two. It runs the owner's own `main([])` (the same entry `engramd_owner.py` runs), and
+# its file name carries the owner's argv marker (engramd_owner), which the pidfile liveness check looks for.
+_WARM_OWNER_PY = (
+    "import sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "import engramd_owner as eo\n"
+    "print('WARM', flush=True)\n"
+    "sys.stdin.readline()\n"
+    "sys.exit(eo.main([]))\n"
+)
+
+
+def socket_accepts(path) -> bool:
+    """True when something accepts a connection on the unix socket at `path` (an owner that has bound and listens).
+    A stale socket file left by a SIGKILLed owner refuses, so it reads False. Sends nothing."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        s.connect(str(path))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def pid_alive(pid: int, known: Dict[int, subprocess.Popen]) -> bool:
+    """Whether `pid` is a live process. A child of this harness is asked through its own handle (an exited, unreaped
+    child still answers a bare signal 0)."""
+    p = known.get(pid)
+    if p is not None:
+        return p.poll() is None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class SecondOwner:
+    """One pre-warmed second owner start for an S5 attempt point (see `_WARM_OWNER_PY`). `go()` lets its `start()`
+    run. Its refusal line goes to `err_log`; the instrument logs every sqlite3 connect to the store into `open_log`, so
+    whether it opened the store is read from a file, not inferred from an exit code."""
+
+    def __init__(self, sc: Scratch, tree: Path, python: str, work: Path, point: str, procs: List[Any]):
+        self.point = point
+        self.socket_path = Path(sc.home) / "run" / "engramd.sock"    # engramd_client.socket_path_for_home
+        self.pid_path = Path(sc.home) / "engramd.pid"                 # engramd_client.pid_path_for_home
+        sc.instr.mkdir(parents=True, exist_ok=True)
+        (sc.instr / "sitecustomize.py").write_text(INSTRUMENT_SRC)
+        env = _child_env(sc, tree, python, with_instrument=True)
+        self.open_log = work / f"opens-{point}.log"
+        self.err_log = work / f"second-{point}.log"
+        env["BATCHA_OPEN_LOG"] = str(self.open_log)
+        launcher = work / "warm-engramd_owner.py"
+        launcher.write_text(_WARM_OWNER_PY)
+        errf = open(self.err_log, "wb")
+        try:
+            self.proc = subprocess.Popen([python, str(launcher), str(tree)], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=errf, env=env, start_new_session=True,
+                                         close_fds=True)
+        finally:
+            errf.close()
+        procs.append(self.proc)
+        ready, _w, _x = select.select([self.proc.stdout], [], [], 60)
+        if not ready or self.proc.stdout.readline().strip() != b"WARM":
+            self.proc.kill()
+            raise HarnessError(f"S5 second owner for point {point} could not be pre-warmed")
+
+    def go(self) -> None:
+        try:
+            self.proc.stdin.write(b"\n")
+            self.proc.stdin.flush()
+            self.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    def opened_store(self) -> bool:
+        try:
+            return any(ln.startswith("open ") for ln in self.open_log.read_text().splitlines())
+        except OSError:
+            return False
+
+    def refusal_text(self) -> str:
+        try:
+            return self.err_log.read_text(errors="replace")
+        except OSError:
+            return ""
+
+    def serving(self) -> bool:
+        """It serves when it is alive and the owner's pidfile (written after the socket listens) names it."""
+        if self.proc.poll() is not None:
+            return False
+        try:
+            return int(self.pid_path.read_text().strip()) == self.proc.pid
+        except (OSError, ValueError):
+            return False
+
+
+def resolve_second_owner(sec: SecondOwner, wait_s: float, known: Dict[int, subprocess.Popen]) -> Dict[str, Any]:
+    """Wait for a second start to END: it exits (`lost`: exit 1 or 6; `exited_other` any other code), or it is seen
+    serving (`won`), or `wait_s` passes with neither (`never_exited`, killed). Observed states only. The pid its
+    refusal named, and whether that pid was alive, are read at the moment the exit is seen."""
+    deadline = time.monotonic() + wait_s
+    while True:
+        rc = sec.proc.poll()
+        if rc is not None:
+            text = sec.refusal_text()
+            pid = named_pid_in(text)
+            return {"outcome": "lost" if rc in (1, STRESS_EXIT_STORE_MAINTENANCE) else "exited_other", "exit": rc,
+                    "named_pid": pid, "named_pid_alive": (pid_alive(pid, known) if pid is not None else None),
+                    "text": text}
+        if sec.serving():
+            return {"outcome": "won", "exit": None, "named_pid": None, "named_pid_alive": None, "text": ""}
+        if time.monotonic() > deadline:
+            sec.proc.kill()
+            sec.proc.wait(timeout=10)
+            return {"outcome": "never_exited", "exit": None, "named_pid": None, "named_pid_alive": None,
+                    "text": sec.refusal_text()}
+        time.sleep(0.02)
+
+
 def _hold_maint_lock(python: str, tree: Path, env: Dict[str, str], db: Path, procs: List[Any]) -> subprocess.Popen:
     """A stand-in for an offline repair tool: a child process that takes the store-maintenance lock under a
     NON-owner role and holds it until its stdin closes. -> the child, after it printed LOCKED."""
@@ -3275,13 +3592,24 @@ def _rows_until(rows: List[Dict[str, Any]], t: float) -> List[Dict[str, Any]]:
 
 def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf_path: Path, method: str,
                 plan: Dict[str, Any], *, procs: Optional[List[Any]] = None, **_unused) -> Dict[str, Any]:
-    """S5. N loop clients run against one owner while it is (1) SIGTERMed and restarted, (2) SIGKILLed and
-    restarted, (3) -- during that outage -- approached by a SECOND owner, with a stand-in for an offline repair holding
-    the store-maintenance lock (the one case that is `EXIT_STORE_MAINTENANCE`, 6), and (4) -- with the clients
-    stopped and a live owner -- approached by a second owner again (the lock's holder is an OWNER: exit 1,
-    OwnerAlreadyRunning). Every phase is entered on an OBSERVED state (clients acked; every client saw a failure;
-    every client acked after the restart), never on a clock. The store is copied straight after each stop and read
-    (O4, O1, O5); the final reading follows a clean stop."""
+    """S5. N loop clients run against one owner while it is SIGTERMed and restarted, then SIGKILLed and restarted. The
+    design's S5 row ("a second owner start inside the window") is THREE attempts, each by a pre-warmed second owner
+    start (`SecondOwner`) released on an OBSERVED state, never a clock: (1) `after_sigterm`, once the SIGTERMed owner
+    has written its own cleanup marker (its store connections closed, the maintenance lock still held: the second start
+    must lose; the first owner of the cell runs under the stage-profile launcher with a delay on that cleanup call,
+    S5_CLEANUP_TARGET, because a plain owner's cleanup is over before a second start can reach the lock);
+    (2) `after_exit`, after the SIGKILLed
+    owner has exited and before the harness restarts it (nobody holds the lock, so the second start normally WINS and
+    the harness's restart is refused); (3) `after_lock_taken`, after the restarted owner's holder line names it and
+    before its socket accepts (the second start must lose). Each is judged by the role-symmetric oracle
+    `judge_second_owner_attempt` (exactly one process serves; the loser exits 1 or 6 and opens nothing); a refusal
+    naming a dead pid, an exit 6 on a restart and a win are FINDINGS, recorded, never reds. A required point that was
+    not reached makes the cell BLIND (`s5_decide`). Two SIBLING cells stay, each labelled as its own scenario: an
+    offline repair (a stand-in holding the lock under a non-owner role: exit 6, store files unchanged) and a settled
+    live owner with the clients stopped (exit exactly 1; the -shm is not a witness against a live owner, R6). Every
+    phase is entered on an OBSERVED state (clients acked; every client saw a failure; every client acked after the
+    restart). The store is copied straight after each stop and read (O4, O1, O5); the final reading follows a clean
+    stop."""
     procs = procs if procs is not None else []
     scenario = "S5"
     n, M = int(rf["n"]), int(rf.get("s5_calls", STRESS_S5_CALLS))
@@ -3321,7 +3649,9 @@ def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
     env = _child_env(sc, tree, python, with_instrument=False)
     deadline_s = STRESS_CLIENT_DEADLINE_S
     slack = STRESS_HANG_SLACK_S
-    phase_wait = float(rf.get("s5_phase_wait_s", 60.0))
+    phase_wait = float(rf.get("s5_phase_wait_s", STRESS_S5_PHASE_WAIT_S))
+    term_wait = float(rf.get("s5_term_wait_s", STRESS_S5_TERM_WAIT_S))
+    attempt_wait = float(rf.get("s5_attempt_wait_s", STRESS_S5_ATTEMPT_WAIT_S))
     owner_log = sc.root / "owner.log"
     pre_fail: List[str] = []
     reds: List[str] = []
@@ -3330,6 +3660,35 @@ def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
     clients: List[_StressClient] = []
     ack_paths: Dict[str, Path] = {}
     owners: List[ScratchOwner] = []
+    secs: Dict[str, SecondOwner] = {}
+    attempts: List[Dict[str, Any]] = []
+    labelled: Dict[str, subprocess.Popen] = {}     # every owner process of the cell, by role
+
+    def known_pids() -> Dict[int, subprocess.Popen]:
+        return {p.pid: p for p in list(labelled.values()) + [s.proc for s in secs.values()]}
+
+    def serving_now() -> List[str]:
+        return [lab for lab, p in labelled.items() if p.poll() is None]
+
+    def record_attempt(point: str, sec: SecondOwner, res: Optional[Dict[str, Any]], *, reached: bool,
+                       why: Optional[str] = None, defect: bool = False,
+                       serves: Optional[List[str]] = None) -> Dict[str, Any]:
+        """One attempt's observation, taken NOW (after the attempt resolved, before the harness acts on it). `res` None
+        = the second start was never released (its point was not reached). `serves`: the owner processes that were up
+        when the attempt ended, when the caller sampled them earlier than this call."""
+        if res is not None:
+            labelled[f"second:{point}"] = sec.proc
+        res = res or {"outcome": "not_attempted", "exit": None, "named_pid": None, "named_pid_alive": None, "text": ""}
+        att = {"point": point, "text": S5_POINT_TEXT[point], "reached": reached, "why_not_reached": why,
+               "defect": defect, "outcome": res["outcome"], "exit": res["exit"], "named_pid": res["named_pid"],
+               "named_pid_alive": res["named_pid_alive"], "self_pid": sec.proc.pid,
+               "serves": serves if serves is not None else serving_now(),
+               "opened_store": sec.opened_store(), "digests_changed": [],
+               "digests": "not compared inside the gap: an owner that is up, starting or stopping rewrites the store "
+                          "files by itself; the witness that the loser opened nothing is the open log",
+               "refusal": res["text"][-300:].strip(), "holder_after": read_holder(db)}
+        attempts.append(att)
+        return att
 
     def all_rows() -> List[Dict[str, Any]]:
         return [r for p in ack_paths.values() for r in read_ack_lines(p)]
@@ -3370,8 +3729,20 @@ def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
         rd = take_reading(work / label / "knowledge.db", eb, readonly=False, tracked_nodes=sorted(set(tracked_nodes)))
         stop_reading[label] = {"reading": rd, "wal_bytes": wal, "t": tc}
 
+    marker = work / "windows.jsonl"
+    cleanup_target = str(rf.get("s5_cleanup_target", S5_CLEANUP_TARGET))
+    cleanup_delay = float(rf.get("s5_cleanup_delay_s", STRESS_S5_CLEANUP_DELAY_S))
+    restart_target = str(rf.get("s5_restart_target", S5_RESTART_TARGET))
+    restart_delay = float(rf.get("s5_restart_delay_s", STRESS_S5_RESTART_DELAY_S))
     try:
-        a = start_owner()
+        # the FIRST owner runs under the stage-profile launcher with the cleanup delay (see S5_CLEANUP_TARGET)
+        a = ScratchOwner(sc, tree, python)
+        a.proc = _start_injected_owner(sc, tree, python, env, work, cleanup_target, cleanup_delay, marker, procs,
+                                       cell_id)
+        owners.append(a)
+        labelled["old"] = a.proc
+        for point in S5_POINTS:     # pre-warmed now, released later on an observed state
+            secs[point] = SecondOwner(sc, tree, python, work, point, procs)
         for c in range(n):
             cl, ack_paths[f"c{c}"] = _spawn_client(python, env, work, procs, c, name=f"c{c}", tree=tree, home=sc.home,
                                                    calls=call_lists[c], loop=loops[c])
@@ -3382,20 +3753,84 @@ def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
             cl.send("GO")
         if not wait_for(lambda: every_client(acks_since(0.0, 2)), phase_wait):
             pre_fail.append("traffic was never established (every client acked at least twice)")
-        # (1) SIGTERM, restart
+        # (1) SIGTERM; point `after_sigterm`: the second start is released the moment the signal is sent, while the
+        # old owner is still cleaning up, and is waited for before the old owner is (it must lose: the old owner
+        # still holds the lock when it tries)
         t_term = time.time()
         a.proc.send_signal(signal.SIGTERM)
+        sec = secs["after_sigterm"]
+        wait_for(lambda: select_kill_marker(_read_markers(marker), cleanup_target, 1)[0] is not None
+                 or a.proc.poll() is not None, phase_wait)
+        in_cleanup = select_kill_marker(_read_markers(marker), cleanup_target, 1)[0] is not None
+        res, alive_then = None, []
+        if in_cleanup:      # the old owner closed its connections and still holds the lock (its own marker)
+            sec.go()
+            res = resolve_second_owner(sec, attempt_wait, known_pids())
+            labelled["second:after_sigterm"] = sec.proc
+            alive_then = serving_now()      # who is up at the moment the attempt ended, BEFORE the old owner is waited for
         try:
-            term_exit = a.proc.wait(timeout=30)
+            term_exit = a.proc.wait(timeout=term_wait)
         except subprocess.TimeoutExpired:
             a.proc.kill()
             term_exit = a.proc.wait(timeout=10)
-            reds.append("S5 the SIGTERMed owner did not exit within 30 s")
+            reds.append(f"S5 the SIGTERMed owner did not exit within {term_wait:g} s")
+        if res is None:
+            record_attempt("after_sigterm", sec, None, reached=False,
+                           why="the old owner's cleanup marker (its store connections closed, the lock still held) "
+                               f"never appeared within {phase_wait:g}s of the SIGTERM")
+        elif res["outcome"] == "won" and "old" not in alive_then:
+            # the old owner had already gone when the second start took the lock: its cleanup window was missed
+            record_attempt("after_sigterm", sec, res, reached=False, serves=alive_then,
+                           why="the second start won the lock after the old owner had released it: the old "
+                               "owner's cleanup window was missed")
+        else:
+            # a loser, or a WIN WHILE THE OLD OWNER WAS STILL UP (two owners on one store: red, by `serves`)
+            record_attempt("after_sigterm", sec, res, reached=True, serves=alive_then)
+        if res is not None and res["outcome"] == "won":
+            sec.proc.terminate()                     # the winner serves; the harness stops it and goes on
+            try:
+                sec.proc.wait(timeout=term_wait)
+            except subprocess.TimeoutExpired:
+                sec.proc.kill()
+                sec.proc.wait(timeout=10)
         stopped_reading("after_sigterm")
         if not wait_for(lambda: every_client(fails_since(t_term)), phase_wait):
             pre_fail.append("after the SIGTERM no client saw a failed call (the outage was not observed)")
         variants["sigterm"] = {"owner_exit": term_exit}
-        b = start_owner()
+        # restart; point `after_lock_taken`: released when the holder file names the restarted owner and its socket
+        # does not accept yet (an observed state of the owner's own start-up, no clock)
+        b = ScratchOwner(sc, tree, python)
+        b.proc = _launch_injected_owner(sc, tree, python, env, work, restart_target, restart_delay, marker, procs)
+        owners.append(b)
+        labelled["restarted"] = b.proc
+        sec = secs["after_lock_taken"]
+        sock = sec.socket_path
+
+        def b_past_lock() -> bool:     # the restarted owner's own marker: past its lock step, socket not bound yet
+            return select_kill_marker(_read_markers(marker), restart_target, 1)[0] is not None
+
+        wait_for(lambda: b_past_lock() or b.proc.poll() is not None, phase_wait)
+        if b.proc.poll() is not None:
+            raise HarnessError(f"{cell_id}: the restarted owner exited with {b.proc.returncode} before its start-up "
+                               f"marker: {_tail((sc.root / 'owner.log').read_text(errors='replace'), 300)}")
+        if not b_past_lock():
+            record_attempt("after_lock_taken", sec, None, reached=False,
+                           why=f"the restarted owner's start-up marker never appeared within {phase_wait:g}s")
+        elif read_holder(db)[0] != b.proc.pid:
+            why = (f"the restarted owner (pid {b.proc.pid}) is past its lock step, but the store-maintenance lock's "
+                   f"holder file names {read_holder(db)[0]}, not it: it started without having taken the lock")
+            record_attempt("after_lock_taken", sec, None, reached=False, why=why, defect=True)
+            reds.append(f"S5 attempt after_lock_taken: {why}")
+        elif socket_accepts(sock):
+            record_attempt("after_lock_taken", sec, None, reached=False,
+                           why="the restarted owner's socket already accepted when its marker was observed")
+        else:
+            sec.go()
+            res = resolve_second_owner(sec, attempt_wait, known_pids())
+            record_attempt("after_lock_taken", sec, res, reached=True)
+        why = _wait_ping(sc, tree, python, env, b.proc)
+        if why is not None:
+            raise HarnessError(f"{cell_id}: the owner did not (re)start: {why}")
         t_b = time.time()
         reconnected["after_sigterm"] = wait_for(lambda: every_client(acks_since(t_b, 2)), phase_wait)
         # (2) SIGKILL, then the outage
@@ -3406,34 +3841,65 @@ def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
         if not wait_for(lambda: every_client(fails_since(t_kill)), phase_wait):
             pre_fail.append("after the SIGKILL no client saw a failed call (the outage was not observed)")
         variants["sigkill"] = {"owner_exit": kill_exit}
-        # (3) a second owner inside the outage, a non-owner holding the maintenance lock
+        # SIBLING scenario, not S5's own step: an OFFLINE REPAIR holds the lock (a stand-in under a non-owner role).
+        # The second owner must exit 6 (EXIT_STORE_MAINTENANCE) and leave the store's files alone: nobody else is up,
+        # so all three files are compared.
         holder = _hold_maint_lock(python, tree, env, db, procs)
         dig_before = file_digests(db)
         exit_c = _run_second_owner(python, tree, env, owner_log, procs)
         dig_after = file_digests(db)
         _release_maint_lock(holder)
-        reds.extend(second_owner_reds("in the outage, a non-owner holds the maintenance lock", exit_code=exit_c,
+        reds.extend(second_owner_reds("offline repair holds the lock", exit_code=exit_c,
                                       expected_exit=STRESS_EXIT_STORE_MAINTENANCE, before=dig_before, after=dig_after))
-        variants["second_owner_in_outage"] = {"exit": exit_c, "expected_exit": STRESS_EXIT_STORE_MAINTENANCE,
-                                              "digests_unchanged": dig_before == dig_after,
-                                              "holder": "stand-in offline repair (role stress-repair)"}
-        # restart on the third owner (a second owner that ignored the lock and served was killed by its wait)
-        d = start_owner()
+        variants["offline_repair_holds_the_lock"] = {
+            "exit": exit_c, "expected_exit": STRESS_EXIT_STORE_MAINTENANCE, "digests_unchanged": dig_before == dig_after,
+            "holder": "stand-in offline repair (role stress-repair)",
+            "scenario": "a sibling of S5, not its second-owner step: the one case that is EXIT_STORE_MAINTENANCE"}
+        # point `after_exit`: the SIGKILLed owner has exited, the harness has not restarted it, the lock is free
+        sec = secs["after_exit"]
+        sec.go()
+        res = resolve_second_owner(sec, attempt_wait, known_pids())
+        att = record_attempt("after_exit", sec, res, reached=True)
+        if res["outcome"] == "won":
+            # the second start took the lock and serves: it IS the restarted owner; the harness's own restart is the
+            # process that must be refused (exit 1: its holder is an owner)
+            d = ScratchOwner(sc, tree, python)
+            d.proc = sec.proc
+            owners.append(d)
+            refused = _run_second_owner(python, tree, env, owner_log, procs)
+            att["harness_restart_exit"] = refused
+            if refused not in (1, STRESS_EXIT_STORE_MAINTENANCE):
+                reds.append(f"S5 attempt after_exit: the harness's restart, after the second start won the lock, "
+                            f"exit {refused if refused is not None else 'never (it kept running)'}, expected exit 1 "
+                            "or 6 (refused)")
+        else:
+            d = start_owner()
+            labelled["restarted_after_kill"] = d.proc
         t_d = time.time()
         reconnected["after_sigkill"] = wait_for(lambda: every_client(acks_since(t_d, 2)), phase_wait)
         # stop the clients; every one must end inside the client deadline plus the slack
         for cl in clients:
             cl.send("STOP")
         hung_clients = [f"c{cl.idx}" for cl in clients if not _wait_all([cl], "DONE", deadline_s + slack + 10)]
-        # (4) a second owner against the live owner, store files idle
-        dig_before = file_digests(db)
+        # SIBLING scenario: a second owner against a SETTLED live owner (the clients stopped). The live holder's role
+        # is `owner`, so the code answers exit 1 (OwnerAlreadyRunning), never 6. R6: the 'before' digests are taken at
+        # a quiesced moment, and the -shm (the wal-index a live connection rewrites by itself) is not compared; the
+        # main file and the -wal change only by a commit and no client is running.
+        dig_before, quiesced = quiesced_digests(db)
         exit_e = _run_second_owner(python, tree, env, owner_log, procs)
         dig_after = file_digests(db)
-        reds.extend(second_owner_reds("against a live owner", exit_code=exit_e, expected_exit=1, before=dig_before,
-                                      after=dig_after))
-        variants["second_owner_live"] = {"exit": exit_e, "expected_exit": 1, "digests_unchanged": dig_before == dig_after,
-                                         "why_not_6": "the live holder's role is `owner`: the code maps that to "
-                                                      "OwnerAlreadyRunning (exit 1); exit 6 needs a non-owner holder"}
+        shm = db.name + "-shm"
+        reds.extend(second_owner_reds("settled live owner", exit_code=exit_e, expected_exit=1, before=dig_before,
+                                      after=dig_after, skip_files=(shm,)))
+        variants["second_owner_live"] = {
+            "exit": exit_e, "expected_exit": 1, "scenario": "a sibling of S5: a second owner against a settled live owner",
+            "digests_unchanged": all(dig_before.get(k) == dig_after.get(k) for k in dig_before if k != shm),
+            "compared": sorted(k for k in dig_before if k != shm), "quiesced_before": quiesced,
+            "shm_changed": dig_before.get(shm) != dig_after.get(shm),
+            "why_not_6": "the live holder's role is `owner`: the code maps that to OwnerAlreadyRunning (exit 1); "
+                         "exit 6 needs a non-owner holder",
+            "why_shm_not_compared": "the -shm is shared memory a live connection rewrites on any read: no witness "
+                                    "against a second process while an owner is up"}
         d.stop()
         reading2 = take_reading(db, eb, readonly=True, tracked_nodes=sorted(set(tracked_nodes)))
     finally:
@@ -3444,6 +3910,13 @@ def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
                 o.stop()
             except Exception:
                 pass
+        for s in secs.values():     # a pre-warmed second start that was never released, or one that lost
+            if s.proc.poll() is None and not any(o.proc is s.proc for o in owners):
+                try:
+                    s.proc.kill()
+                    s.proc.wait(timeout=10)
+                except Exception:
+                    pass
 
     rows = all_rows()
     report = call_report(rows, deadline_s=deadline_s, slack_s=slack)
@@ -3456,6 +3929,13 @@ def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
     for k, label in (("after_sigterm", "the SIGTERM restart"), ("after_sigkill", "the SIGKILL restart")):
         if not reconnected.get(k):
             reds.append(f"S5 the clients did not reconnect after {label}")
+    attempts.sort(key=lambda a: S5_POINTS.index(a["point"]))    # the design's order (the run takes them as it goes)
+    findings: List[str] = []
+    for att in attempts:                    # F2: the role-symmetric oracle, per attempt
+        judged = judge_second_owner_attempt(att)
+        reds.extend(judged["reds"])
+        findings.extend(judged["findings"])
+    cases = observed_cases(attempts)
     oracle_for = lambda rs, reading: (  # noqa: E731
         oracle_use_reward(before["util"], reading["util"], s5_oracle_calls(method, rs)) if method == "use_reward"
         else oracle_cursor(before["cursors"], reading["cursors"], s5_oracle_calls(method, rs)))
@@ -3479,17 +3959,17 @@ def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
     readings_out["after_restart"] = {"touches_total": final["touches_total"]}
     floor = read_floor(rf_path, scenario)
     outcome_rows = [r for r in rows if r.get("class")]
-    verdict, why = decide_verdict(
-        marker_seen=not pre_fail, kill_scenario=True, forced_replay=False, o6_comparisons=0,
-        acked_fraction=report["classed_fraction"], floor=floor, control=False, reds=reds,
-        window_label="observed preconditions: " + "; ".join(pre_fail) if pre_fail else "observed preconditions")
+    not_seen = list(pre_fail) + s5_missing_points(attempts)
+    verdict, why = s5_decide(pre_fail=pre_fail, attempts=attempts, reds=reds, acked_fraction=report["classed_fraction"],
+                             floor=floor)
     lost_by_client = {f"c{c}": sum(1 for cid in report["lost"] if cid.startswith(f"c{c}-")) for c in range(n)}
     return _cell_common(
         cell_id, scenario, method, verdict, why, reds,
         window={"target": None, "kill_at_n": None},
-        marker={"required": True, "seen": not pre_fail, "row": None, "killed": True,
+        marker={"required": True, "seen": not not_seen, "row": None, "killed": True,
                 "what": "observed preconditions, no marker: every client acked before the SIGTERM, saw a failed call "
-                        "in each outage, and acked after each restart" + (f" (NOT seen: {'; '.join(pre_fail)})" if pre_fail else "")},
+                        "in each outage, and acked after each restart; and each of the three second-owner attempt "
+                        "points was reached" + (f" (NOT seen: {'; '.join(not_seen)})" if not_seen else "")},
         o3={"unacked_by_class": {k: v for k, v in report["by_class"].items() if k not in ("ok", "replayed")},
             "present_unacked": final.get("present_unacked", 0)},
         o4={"reading1": _o4_view(stop_reading["after_sigkill"]["reading"]), "reading2": _o4_view(reading2)},
@@ -3497,7 +3977,8 @@ def run_cell_s5(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf
         readings=readings_out, acks=_count_classes(outcome_rows), lost=lost_by_client,
         liveness={"acked_fraction": round(report["classed_fraction"], 4), "floor": floor, "basis": "classed"},
         planned=report["launched"], suppress_retry=False,
-        extra={"s5": {"variants": variants, "hangs": report["hangs"], "lost_calls": report["lost"],
+        extra={"s5": {"variants": variants, "attempts": attempts, "cases_observed": cases, "findings": findings,
+                      "points": dict(S5_POINT_TEXT), "hangs": report["hangs"], "lost_calls": report["lost"],
                       "reconnected": reconnected, "calls_by_class": report["by_class"],
                       "client_deadline_s": deadline_s, "hang_slack_s": slack,
                       "sigterm_vs_sigkill": "the copy straight after SIGTERM follows the owner's own cleanup; the "
@@ -3769,9 +4250,17 @@ def format_stress_report(rep: Dict[str, Any]) -> str:
             lines.append(f"           - {r}")
         if c["recovery_findings"]:
             lines.append("           recovery findings: " + "; ".join(c["recovery_findings"]))
+        s5 = c.get("s5") or {}
+        if s5.get("attempts"):
+            lines.append("           second-owner attempts inside the restart gap (S5):")
+            lines += ["             " + ln for ln in format_attempt_table(s5["attempts"])]
+            for f in s5.get("findings", []):
+                lines.append(f"             finding: {f}")
     for na_ in rep.get("not_applicable", []):
         lines.append(f"not applicable: {na_['id']} -- {na_['reason']} (stated here; never a cell, never a pass)")
-    lines += ["", f"not covered in slice {rep.get('slice', 1)}: " + "; ".join(list(rep.get("not_in_slice_1", []))
+    # `not_in_slice_1` is the pre-fold key of the same list: an old-shaped report still prints
+    not_covered = rep.get("not_covered", rep.get("not_in_slice_1", []))
+    lines += ["", f"not covered in slice {rep.get('slice', 1)}: " + "; ".join(list(not_covered)
                                                        + ["uncovered owner write methods (no effect rule): "
                                                           + (", ".join(rep.get("uncovered_write_methods", []))
                                                              or "none")])
@@ -3857,9 +4346,14 @@ def _run_stress(args, live_home: Path, tree: Path, python: str, base: Path) -> i
                               "hang_slack_s": STRESS_HANG_SLACK_S, "s5_calls": STRESS_S5_CALLS,
                               "s5_nodes_per_client": STRESS_S5_NODES_PER_CLIENT,
                               "s5_pace_s": STRESS_S5_PACE_S, "s5_backoff_s": STRESS_S5_BACKOFF_S,
+                              "s5_phase_wait_s": STRESS_S5_PHASE_WAIT_S, "s5_term_wait_s": STRESS_S5_TERM_WAIT_S,
+                              "s5_attempt_wait_s": STRESS_S5_ATTEMPT_WAIT_S, "s5_points": dict(S5_POINT_TEXT),
+                              "s5_cleanup_target": S5_CLEANUP_TARGET, "s5_cleanup_delay_s": STRESS_S5_CLEANUP_DELAY_S,
+                              "s5_restart_target": S5_RESTART_TARGET, "s5_restart_delay_s": STRESS_S5_RESTART_DELAY_S,
                               "windows": {f"{sc_}/{m_}": STRESS_WINDOWS[(sc_, m_)][0] for sc_ in scenarios
                                           for m_ in ops if (sc_, m_) in STRESS_WINDOWS},
-                              "window_needed": {s: ("an observed-precondition check (no marker)" if s == "S5" else
+                              "window_needed": {s: ("observed preconditions and the three second-owner attempt "
+                                                    "points (no marker)" if s == "S5" else
                                                     "the owner's window marker") for s in scenarios}})
         rf = json.loads(rf_path.read_text())
         plan = pick_workload(sc.snapshot, ops, rf["n"], rf["calls_per_client"], rf["seed"])
@@ -3919,9 +4413,7 @@ def _run_stress(args, live_home: Path, tree: Path, python: str, base: Path) -> i
         "campaign": {"verdict": verdict, "reason": reason, "exit": code,
                      "control_fired": any(c["control"] and c["verdict"] == "red" for c in cells)},
         "uncovered_write_methods": uncovered_write_methods(write_methods),
-        "not_in_slice_1": ["S0", "S7", "S8", "O2", "m2", "m3", "phase-2 tool paths",
-                           "real hook processes (the clients call engramd_client.write directly)",
-                           "S6: fsync on a slow device and a delay on the WAL checkpoint (no Python-level point)"],
+        "not_covered": stress_not_covered(),
         "not_applicable": na, "wall_seconds": round(time.monotonic() - t_start, 1),
     }
     report = tilde_home(report)

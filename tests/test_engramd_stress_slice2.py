@@ -31,7 +31,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import sqlite3
 import sys
 import tempfile
@@ -1079,10 +1078,10 @@ M_G = [('            replay = copy.deepcopy(prior["response"])\n            if r
 
 def test_mutant_c_is_red_in_the_new_attempts_too(seat_home, tmp_path):
     """F4. With the maintenance lock ignored the new attempts go red BY THEMSELVES, not only the sibling repair cell:
-    the second start that arrives while the old owner is still up opens the store before it is refused (the harness
-    sees it in the open log), and the restarted owner serves without ever having taken the lock (its holder line never
-    appears), which is red rather than a blind spot. Red under an S5 whose attempts are judged on the exit code
-    alone."""
+    the second start released while the old owner is still up takes the store as well (two owners up: red, by what is
+    alive when the attempt ends, never by its exit code), and the restarted owner is past its lock step with a holder
+    file that never names it (it started without the lock): red rather than a blind spot. Red under an S5 whose
+    attempts are judged on the exit code alone."""
     script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_mc2")
     tree = _mutant_tree(tmp_path, "tree-c2", M_C)
     rc, rep, _, _ = _real_run(script, seat_home, tmp_path, tree=tree, tag="mc2", extra=[
@@ -1090,8 +1089,8 @@ def test_mutant_c_is_red_in_the_new_attempts_too(seat_home, tmp_path):
     (c,) = [c for c in rep["cells"] if c["id"] == "S5/use_reward"]
     attempt_reds = [r for r in c["reasons"] if "attempt" in r]
     assert c["verdict"] == "red", c["reasons"]
-    assert any("opened the store" in r for r in attempt_reds), c["reasons"]
-    assert any("without" in r and "lock" in r for r in attempt_reds), c["reasons"]
+    assert any("after_sigterm" in r and "two processes serve" in r for r in attempt_reds), c["reasons"]
+    assert any("after_lock_taken" in r and "without" in r and "lock" in r for r in attempt_reds), c["reasons"]
 
 
 def test_mutant_d_a_holder_written_before_the_flock_is_recorded_by_s5(seat_home, tmp_path):
@@ -1171,20 +1170,24 @@ def test_s5_is_blind_when_the_clients_never_establish_traffic_and_names_each_mis
 
 
 def test_s5_is_red_when_the_clients_do_not_reconnect_after_a_restart(seat_home, tmp_path):
-    """R3 (S5 reconnect). Every ack after the first outage is hidden from the harness's reading of the client logs, so
-    no client is ever seen to ack after either restart: the preconditions were all observed (so not BLIND) and the cell
-    is red naming BOTH restarts. Red under a runner with the reconnect red switched off."""
+    """R3 (S5 reconnect). From the moment the harness starts the restarted owner on, no ack counts as an ack in the
+    reconnect checks (`_acked_class` reads False), so no client is ever seen to ack after either restart; the calls and
+    their outcome lines are untouched, so the liveness floor and the oracles read what happened. The preconditions were
+    all observed (so not BLIND) and the cell is red naming BOTH restarts. Red under a runner with the reconnect red
+    switched off."""
     script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_w4")
-    real = script.read_ack_lines
+    real_launch, real_acked, since = script._launch_injected_owner, script._acked_class, []
 
-    def hide_acks_after_the_first_failure(path):
-        rows = real(path)
-        cut = next((r["t_send"] for r in rows if r.get("class") and r["class"] not in ("ok", "replayed")), None)
-        if cut is None:
-            return rows
-        return [r for r in rows if not (r.get("class") in ("ok", "replayed") and r["t_send"] > cut)]
+    def launch(*a, **k):
+        if len(since) == 1:                  # the second launch is the restart after the SIGTERM
+            since.append(time.time())
+        elif not since:
+            since.append(None)
+        return real_launch(*a, **k)
 
-    script.read_ack_lines = hide_acks_after_the_first_failure
+    script._launch_injected_owner = launch
+    script._acked_class = lambda row: real_acked(row) and not (len(since) == 2 and row.get("t_send", 0) > since[1])
+    _set(script, "STRESS_S5_PHASE_WAIT_S", 3.0)    # the loop clients must still be calling when the harness gives up
     rc, rep, _, _ = _run_cells(script, seat_home, tmp_path, "w4", "S5")
     c = _one(rep, "S5/use_reward")
     assert c["marker"]["seen"] is True, c["marker"]
@@ -1195,24 +1198,14 @@ def test_s5_is_red_when_the_clients_do_not_reconnect_after_a_restart(seat_home, 
     assert c["s5"]["reconnected"] == {"after_sigterm": False, "after_sigkill": False}
 
 
-class _SigProxy:
-    """`signal` with SIGTERM replaced by another signal (SIGCONT: the owner takes no notice of it)."""
-
-    def __init__(self, real, sigterm):
-        self._real, self._sigterm = real, sigterm
-
-    def __getattr__(self, name):
-        return self._sigterm if name == "SIGTERM" else getattr(self._real, name)
-
-
 def test_s5_every_verdict_red_of_the_runner_fires_when_its_input_is_forced(seat_home, tmp_path):
     """R3 / the class. One S5 run in which each red's INPUT is forced and everything after it is the shipped code:
-    the SIGTERM never reaches the owner (it is still up after the wait), a hang and a lost call are added to the call
-    report, every client reads as not ending after STOP, and O1, O5 and O4 each report a problem at all three
-    readings. Every one is a named red; the cell is red, not BLIND. Red under a runner with any one of those reds
-    switched off."""
+    the old owner's cleanup outlasts the wait for its exit (a 6 s cleanup delay against a 2 s wait), a hang and a lost
+    call are added to the call report, every client reads as not ending after STOP, and O1, O5 and O4 each report a
+    problem at all three readings. Every one is a named red; the cell is red, not BLIND. Red under a runner with any
+    one of those reds switched off."""
     script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_w5")
-    script.signal = _SigProxy(signal, signal.SIGCONT)
+    _set(script, "STRESS_S5_CLEANUP_DELAY_S", 6.0)
     _set(script, "STRESS_S5_TERM_WAIT_S", 2.0)
     real_report, real_oracle, real_wait = script.call_report, script.oracle_use_reward, script._wait_all
 
@@ -1359,16 +1352,21 @@ def test_a_second_start_that_wins_the_lock_at_the_first_point_is_blind_and_the_r
     reached (the runner stopped the winner and restarted, it did not abort). Red under an S5 that reads a win as a
     pass of the point, or that aborts the cell."""
     script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_w10")
-    real_go = script.SecondOwner.go
+    real_go, real_start, first = script.SecondOwner.go, script._start_injected_owner, []
+
+    def start(*a, **k):
+        proc = real_start(*a, **k)
+        first.append(proc)           # the first owner of the cell: the one the SIGTERM goes to
+        return proc
 
     def go(self):
-        if self.point == "after_sigterm":
+        if self.point == "after_sigterm":      # hold the second start back until the old owner process is gone
             end = time.monotonic() + 60
-            while script.socket_accepts(self.socket_path) and time.monotonic() < end:
+            while first[0].poll() is None and time.monotonic() < end:
                 time.sleep(0.02)
         real_go(self)
 
-    script.SecondOwner.go = go
+    script._start_injected_owner, script.SecondOwner.go = start, go
     rc, rep, _, _ = _run_cells(script, seat_home, tmp_path, "w10", "S5")
     c = _one(rep, "S5/use_reward")
     atts = {a["point"]: a for a in c["s5"]["attempts"]}
@@ -1378,6 +1376,36 @@ def test_a_second_start_that_wins_the_lock_at_the_first_point_is_blind_and_the_r
     assert c["verdict"] == "BLIND" and c["marker"]["seen"] is False and "after_sigterm" in _reasons(c)
     assert c["s5"]["cases_observed"]["c"] >= 1
     assert rc == script.EXIT_STRESS_BLIND
+
+
+def test_s5_the_two_sibling_second_owner_cells_and_the_refused_restart_are_each_judged_by_the_runner(seat_home,
+                                                                                                     tmp_path):
+    """F3 / the class. The runner's three uses of a cold second start (the offline-repair sibling, the harness restart
+    that must be refused after a second start won the lock, the settled-live-owner sibling) are each judged: here each
+    returns a wrong exit code after the real process ran (3, 7 and 0), and the store files read as changed between the
+    'before' and 'after' reads of the sibling cells. Each is its own named red, labelled with its own scenario; the
+    digest red names the label. Red under a runner that drops any one of the three judgements, or that passes the same
+    digests as both the 'before' and the 'after'."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_w11")
+    real_second, forced, ticks = script._run_second_owner, iter([3, 7, 0]), iter(range(10 ** 6))
+
+    def second(*a, **k):
+        real_second(*a, **k)
+        return next(forced)
+
+    script._run_second_owner = second
+    script.file_digests = lambda db: {"knowledge.db": str(next(ticks))}
+    rc, rep, _, _ = _run_cells(script, seat_home, tmp_path, "w11", "S5")
+    c = _one(rep, "S5/use_reward")
+    text = _reasons(c)
+    assert c["verdict"] == "red", (c["verdict"], c["reasons"])
+    assert "second owner (offline repair holds the lock) exit 3, expected exit 6" in text
+    assert "the harness's restart, after the second start won the lock, exit 7, expected exit 1 or 6" in text
+    assert "second owner (settled live owner) exit 0, expected exit 1" in text
+    assert "second owner (offline repair holds the lock) changed the store's file digest(s)" in text
+    assert "second owner (settled live owner) changed the store's file digest(s)" in text
+    assert c["s5"]["variants"]["offline_repair_holds_the_lock"]["digests_unchanged"] is False
+    assert c["s5"]["variants"]["second_owner_live"]["digests_unchanged"] is False
 
 
 def test_the_report_of_a_real_run_has_the_renamed_key_and_the_commit_slow_gap(full_run):
