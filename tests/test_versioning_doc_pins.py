@@ -4,8 +4,8 @@ The page tells readers of old clones one remedy command, quotes one git error,
 and carries a table of the 16 releases made before v0.5.6 with their
 ``-history-twin`` tags.  Prose does not execute, so these cells fail when the
 copies of that text drift apart.  Stdlib + pytest only; no network.  Only C7
-calls git, and it skips (never passes unchecked, never fails) when the tags it
-needs are not in the clone.
+calls git; a release tag absent from a FULL clone fails it (a broken pin), and a
+shallow clone skips it (tests/_pinned_ref.py, #4591).
 
 - C1. The remedy command is the same in README.md, README.zh.md, the v0.5.6
   CHANGELOG section and (as two consecutive lines of one code block)

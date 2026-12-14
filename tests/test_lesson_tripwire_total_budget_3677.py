@@ -43,7 +43,7 @@ from pathlib import Path
 
 import pytest
 
-from _pinned_ref import show_at_ref
+from _pinned_ref import GitUnusable, show_at_ref
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 HOOK_SRC_DIR = PROJECT_ROOT / "src" / "engram" / "hooks" / "claude"
@@ -146,7 +146,7 @@ def flat(tmp_path_factory):
     try:
         src = show_at_ref(PROJECT_ROOT, DEV_BASE, f"src/engram/hooks/claude/{HOOK_NAME}",
                           pinned_by="tests/test_lesson_tripwire_total_budget_3677.py::DEV_BASE")
-    except (pytest.skip.Exception, pytest.fail.Exception) as exc:
+    except (pytest.skip.Exception, pytest.fail.Exception, GitUnusable) as exc:
         # _pinned_ref decided (fail in a full clone, skip in a shallow one); the tests that
         # compare against dev re-raise it, so the tests that do not need dev still run (#4591).
         src, dev_error = None, exc

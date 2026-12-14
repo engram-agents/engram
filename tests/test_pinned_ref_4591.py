@@ -14,6 +14,8 @@ no network, no dependence on this repository's refs):
   H7. git cannot be run (empty PATH): the call raises `GitUnusable` (a RuntimeError), naming the pin.
       It is never a skip and never a pass.
   H8. `repo_state` answers "full", "shallow" and "no-git" for the three kinds of directory.
+  H9. A skip in a shallow clone and a failure in a full clone are different exception types:
+      the helper never turns one into the other.
   H10. A `.git` that is not a repository (an empty directory): `GitUnusable`, not a skip, not a fail.
   H11. A full clone where the ref resolves to something that is not a commit (a blob id): the
       same failure as a missing ref. The pin must name a commit.
@@ -24,8 +26,10 @@ no network, no dependence on this repository's refs):
   H14. The file exists at the commit but is empty: FAILS (an empty baseline is never returned).
   H15. The ref does not resolve: `show_at_ref` gives the same outcome as `require_ref` (fail in a
       full clone, skip saying "shallow" in a shallow one).
-  H9. A skip in a shallow clone and a failure in a full clone are different exception types:
-      the helper never turns one into the other.
+  H16. A linked worktree (`.git` is a FILE, not a directory) is a repository like any other: it is
+      "full" and a missing ref FAILS there; it is never "no-git".
+  H17. A ref git cannot evaluate at all (rc 128, e.g. `HEAD@{9999}`): `GitUnusable`, not a fail and
+      not a skip. rc 1 means "does not resolve"; any other rc means git itself is unusable.
 """
 
 import os
@@ -113,6 +117,7 @@ def test_h4_shallow_clone_missing_ref_skips_and_says_shallow(shallow):
     out = _outcome(repo, first)
     assert isinstance(out, pytest.skip.Exception), repr(out)
     assert "shallow" in str(out).lower()
+    assert PIN in str(out) and first in str(out)
 
 
 def test_h5_shallow_clone_present_ref_returns_none(shallow):
@@ -127,6 +132,7 @@ def test_h6_no_dot_git_skips_and_says_no_git_history(tmp_path):
     out = _outcome(d, MISSING_SHA)
     assert isinstance(out, pytest.skip.Exception), repr(out)
     assert "no git history" in str(out).lower()
+    assert PIN in str(out)
 
 
 def test_h7_git_not_runnable_raises_and_is_neither_skip_nor_pass(full, monkeypatch):
@@ -213,3 +219,20 @@ def test_h15_show_at_ref_with_a_missing_ref_matches_require_ref(full, shallow):
     shallow_out = _show(shallow[0], shallow[1], "a.txt")
     assert isinstance(shallow_out, pytest.skip.Exception), repr(shallow_out)
     assert "shallow" in str(shallow_out).lower()
+
+
+def test_h16_a_linked_worktree_is_full_and_a_missing_ref_fails_there(full, tmp_path):
+    repo, _first, _tip = full
+    wt = tmp_path / "linked"
+    _git(repo, "worktree", "add", "-q", "--detach", str(wt))
+    assert (wt / ".git").is_file()
+    assert pr.repo_state(wt) == "full"
+    out = _outcome(wt, MISSING_SHA)
+    assert isinstance(out, pytest.fail.Exception), repr(out)
+
+
+def test_h17_a_ref_git_cannot_evaluate_is_git_unusable_not_a_fail_or_skip(full):
+    repo, _first, _tip = full
+    out = _outcome(repo, "HEAD@{9999}")
+    assert isinstance(out, pr.GitUnusable), repr(out)
+    assert PIN in str(out)
