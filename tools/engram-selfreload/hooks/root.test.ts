@@ -70,6 +70,9 @@ test('R5 a refusal at run time keeps the helper path on its row too', ON, async 
   expect(written.length).toBe(1)
   expect(written[0]!.outcome).toBe('refused')
   expect(written[0]!.helper).toBe(HELPER_AT(EH))
+  const status = JSON.parse((await callStep($, 'status')).result!)
+  expect(status.last[0].outcome).toBe('refused')
+  expect(status.last[0].helper).toBe(HELPER_AT(EH))
 })
 
 const HARNESS_NOTE =
@@ -102,4 +105,16 @@ test('R8 the tool description tells the agent that an update is followed by a re
   expect(seen.tools.length).toBe(1)
   expect(seen.tools[0]!.description).toContain('then reloads plugins by itself')
   expect(TOOL_SPEC.description).toContain('then reloads plugins by itself')
+})
+
+test('R9 a refusal that names two long paths reaches the agent whole (the reason cap is 400 characters)', ON, async ($, on) => {
+  const a = '/very/long/cache/location/' + 'x'.repeat(100) + '/engram-selfreload'
+  const b = '/very/long/seat/home/' + 'y'.repeat(100) + '/marketplace/plugins/engram/tools/engram-selfreload'
+  const text = `the mod runs from ${a}, not from the installed tree (${b})`
+  const { seen } = rig(on, { gate: { exitCode: 1, stderr: `selfreload_check: refused: ${text}` } })
+  await $.session.start(START)
+  const r = await callStep($, 'update')
+  expect(r.deny).toContain(a)
+  expect(r.deny).toContain(b)
+  expect(rows(seen)[0]!.reason).toContain(b)
 })

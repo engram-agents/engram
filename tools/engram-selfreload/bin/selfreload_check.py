@@ -80,14 +80,18 @@ export-and-compare <repo> <tree-id> <installed-root>
     sides with the same exclusions, print `exported=<digest>` and `installed=<digest>`,
     and exit 0 only when they are equal.
 
-gate <update|reload> --seat-home <absolute dir>
-    What the mod runs. `main()` calls `run_gate(step, seat_home, PINNED_KEYS)`; there is NO
+gate <update|reload> --seat-home <absolute dir> --mod-root <absolute dir>
+    What the mod runs, from the installed plugin tree. `main()` calls `run_gate(step, seat_home, PINNED_KEYS)`; there is NO
     command-line way to pass another key (any extra argument is a usage refusal). Exit 0
     prints `format_gate_success` (the lines `ref`, `digest`, `annotation_digest`, `state`, `tester` (tagged only), `signer`); any refusal is a reason on stderr. The first
     failure refuses, in this order:
       1. an empty pin (`no pinned release key is set: update and reload are refused`; a tree
          edited back to `{}`, and it stays FIRST), then a malformed or duplicate pin entry;
       2. `seat_home` is absolute and exists (no `--seat-home` refuses here, with a usage reason);
+      2b. `--mod-root` is given, absolute, and resolves to `<seat_home>/marketplace/plugins/engram/tools/engram-selfreload`
+         (the mod folder inside the installed tree), and this helper file itself resolves to `bin/selfreload_check.py`
+         inside it. Both refusals name both paths. They come after the seat-home checks and before the deploy
+         record; `digest`, `diff` and `export-and-compare` never look at the position;
       3. `<seat_home>/.deployed-version` (`key=value` lines) is readable, with `alpha_tag` set and
          not `none`, `alpha_sha` 7 to 40 hex (compared in lower case) and `alpha_dirty` equal to `clean`;
       4. `selfreload_source_clone` in `<seat_home>/config.json` is an absolute path to a git repository;
@@ -502,7 +506,9 @@ def format_gate_success(rel: Release, installed_digest: str) -> str:
 
 ALPHA_SHA = re.compile(r"[0-9a-f]{7,40}")
 BUILD_MANIFEST = ".engram-build-manifest.json"
-GATE_USAGE = "usage: selfreload_check.py gate <update|reload> --seat-home <absolute dir>"
+GATE_USAGE = "usage: selfreload_check.py gate <update|reload> --seat-home <absolute dir> --mod-root <absolute dir>"
+# The mod folder inside the installed plugin tree, under the seat home: the one place the helper and the mod may run from.
+INSTALLED_MOD = ("marketplace", "plugins", "engram", "tools", "engram-selfreload")
 
 
 def _read_record(path: str) -> dict[str, str]:
@@ -541,6 +547,19 @@ def run_gate(step: str, seat_home: str | None, pin, mod_root: str | None = None)
         raise Refused("the seat home is not an absolute path")
     if not os.path.isdir(seat_home):
         raise Refused("the seat home does not exist")
+    # The helper that judges the tree and the mod that calls it must be the installed (digested) tree's own: a copy
+    # elsewhere (a plugin cache copy) is not covered by the digest, so an edit to it would change nothing the gate sees.
+    if mod_root is None:
+        raise Refused(f"no mod root was given: {GATE_USAGE}")
+    if not os.path.isabs(mod_root):
+        raise Refused("the mod root is not an absolute path")
+    installed_mod = os.path.realpath(os.path.join(seat_home, *INSTALLED_MOD))
+    if os.path.realpath(mod_root) != installed_mod:
+        raise Refused(f"the mod runs from {os.path.realpath(mod_root)}, not from the installed tree ({installed_mod})")
+    own = os.path.realpath(__file__)
+    want = os.path.realpath(os.path.join(installed_mod, "bin", "selfreload_check.py"))
+    if own != want:
+        raise Refused(f"the helper runs from {own}, not from the installed tree ({want})")
     record = _read_record(os.path.join(seat_home, ".deployed-version"))
     alpha_tag = record.get("alpha_tag", "")
     if not alpha_tag:
@@ -662,7 +681,7 @@ def export_and_compare(repo: str, tree_id: str, installed: str) -> tuple[str, st
 def _usage() -> Refused:
     return Refused(
         "usage: selfreload_check.py digest <root> [--lines] | verify-tag <repo> <tag> <fingerprint>=<holder>[,<fingerprint>=<holder>...] [--seat-home <dir>] | "
-        "export-and-compare <repo> <tree-id> <installed-root> | diff <rootA> <rootB> | gate <update|reload> --seat-home <absolute dir>"
+        "export-and-compare <repo> <tree-id> <installed-root> | diff <rootA> <rootB> | gate <update|reload> --seat-home <absolute dir> --mod-root <absolute dir>"
     )
 
 

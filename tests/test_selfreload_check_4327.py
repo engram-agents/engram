@@ -1452,7 +1452,11 @@ def test_no_model_no_network_no_shell_string():
     assert re.search(r"\$\.process\.run\(argv,", reg)
     assert len(re.findall(r"\$\.process\.run\(", reg)) == 1
     logic = _code((HOOKS / "selfreload.ts").read_text(encoding="utf-8"))
-    assert "io.runProcess(['python3', `${io.pluginRoot()}/bin/selfreload_check.py`, 'gate', step, '--seat-home', home]" in logic
+    # (#4327) the helper is the INSTALLED tree's own, found from the seat home, never from the mod's own root
+    assert "io.runProcess(['python3', helper, 'gate', step, '--seat-home', home, '--mod-root', io.pluginRoot()]" in logic
+    assert "const helper = `${home}/${INSTALLED_HELPER}`" in logic
+    assert "const INSTALLED_HELPER = 'marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py'" in logic
+    assert "pluginRoot()}/bin" not in logic and len(re.findall(r"pluginRoot\(\)", logic)) == 1  # the one --mod-root argument (the Io type declares a member, not a call)
     assert len(re.findall(r"runProcess\(", logic)) == 1  # the one call (the Io type is `runProcess:`)
 
 
@@ -2702,6 +2706,22 @@ def test_root_no_mod_root_refuses_as_usage_and_a_relative_one_refuses(make_seat)
     seat = make_seat()
     assert "--mod-root" in _refusal(seat, "no mod root was given", mod_root=None)
     _refusal(seat, "the mod root is not an absolute path", mod_root="relative/dir")
+
+
+def test_root_only_the_installed_mod_folder_itself_is_the_mod_root(make_seat):
+    """Neighbours of the right answer: a name that merely starts with it, a folder inside it, the folder above it."""
+    seat = make_seat()
+    for bad in (str(seat.mod) + "-copy", str(seat.mod / "bin"), str(seat.mod.parent)):
+        _refusal(seat, "the mod runs from", mod_root=bad)
+
+
+def test_root_only_the_helper_file_at_the_installed_position_is_the_helper(make_seat):
+    seat = make_seat()
+    for name in ("selfreload_check.py.bak", "other.py"):
+        seat.ns = _helper_namespace(str(seat.helper.parent / name))
+        _refusal(seat, "the helper runs from")
+    seat.ns = _helper_namespace(str(seat.mod / "selfreload_check.py"))  # right folder tree, wrong level
+    _refusal(seat, "the helper runs from")
 
 
 def test_root_a_symlink_that_resolves_to_the_installed_mod_folder_passes(make_seat, tmp_path):

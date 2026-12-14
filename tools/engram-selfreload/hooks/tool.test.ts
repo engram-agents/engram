@@ -5,7 +5,7 @@
 import { expect, test } from 'claude-code/testing'
 import { register } from './register.ts'
 import { COMMANDS, STEP_NAMES } from './selfreload.ts'
-import { COMPLETE, DIGEST, ON, PASS, REF, START, callStep, resultText, rig, rows, typed } from './kit.ts'
+import { COMPLETE, DIGEST, EH, ON, PASS, REF, START, callStep, resultText, rig, rows, typed } from './kit.ts'
 
 const ENUM_TEXT = 'update | reload | reconnect | status'
 
@@ -260,6 +260,7 @@ test('C11 status after a run names the step, outcome, and the ref and digest pai
     state: 'green',
     tester: null,
     signer: 'holder-a',
+    helper: `${EH}/marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py`,
   })
   expect(seen.touched.read.length).toBe(readsBefore)
   expect(seen.touched.process).toBe(processBefore)
