@@ -53,7 +53,7 @@ export const TOOL_SPEC = {
   description:
     'Queue ONE fixed plugin-upgrade step for this session; it runs when your turn ends, and you are then ' +
     'woken with a one-line outcome. step is a closed enum: update (refresh the plugin marketplace; the harness then reloads plugins by itself), ' +
-    'reload (reload plugins; only after an update that ran ok in this session, and once per update), reconnect (reconnect MCP servers; only after a gated memory-server stop), ' +
+    'reload (reload plugins; only after an update that ran ok in this session, and once per update; whether a reload right after the harness reloads by itself is harmless is not measured), reconnect (reconnect MCP servers; only after a gated memory-server stop), ' +
     'status (what this mod ran this session; runs nothing). One step pending at a time, at most three ' +
     'mod-started turns in a row. update and reload are refused unless the content check passes. ' +
     'Use it only when the person has asked for an upgrade.',
@@ -98,8 +98,10 @@ export type State = {
   last: Last[]
   seq: number
   lost: number
+  /** a reload ran in this process and no update has run ok since: the grant is spent even if its row was lost */
+  reloadSpent: boolean
 }
-export const newState = (): State => ({ pending: undefined, chain: 0, last: [], seq: 0, lost: 0 })
+export const newState = (): State => ({ pending: undefined, chain: 0, last: [], seq: 0, lost: 0, reloadSpent: false })
 
 export type Proc = { exitCode: number; stdout: string; stderr: string }
 export type Timer = { cancel: () => void }
@@ -268,10 +270,12 @@ async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
  * The record gate. reconnect: the mod's own record must show a gated memory-server stop in THIS session, with no
  * reconnect since. reload: it must show an `update` that ran ok in THIS session, with no reload since and no later
  * update that failed (the harness reloads by itself after an update, so a reload is only ever the second half of one).
- * A reload or reconnect that ran (ok, error or timeout) spends the grant; a refused one does not. Checked when the
+ * A reload or reconnect that ran (ok, error or timeout) spends the grant; a refused one does not. A reload also spends
+ * it in memory (`state.reloadSpent`), so a reload row that could not be written does not leave it open. Checked when the
  * tool is called; the one-pending-slot rule means the record cannot change between that call and the run.
  */
-async function recordGranted(io: Io, step: 'reconnect' | 'reload'): Promise<boolean> {
+async function recordGranted(io: Io, state: State, step: 'reconnect' | 'reload'): Promise<boolean> {
+  if (step === 'reload' && state.reloadSpent) return false
   try {
     const home = await io.home()
     if (home === undefined) return false
@@ -335,13 +339,13 @@ export const toolHook =
     }
     try {
       if (step === 'reconnect') {
-        if (!(await recordGranted(io, step))) {
+        if (!(await recordGranted(io, state, step))) {
           return await refuseFree(step, 'refused: reconnect needs a gated memory-server stop recorded in this session with no reconnect since')
         }
       } else {
         const gate = await contentGate(io, step)
         if (!gate.ok) return await refuseFree(step, `refused: ${gate.reason}`, gate.helper)
-        if (step === 'reload' && !(await recordGranted(io, step))) {
+        if (step === 'reload' && !(await recordGranted(io, state, step))) {
           return await refuseFree(step, 'refused: reload needs an update that ran ok in this session with no reload since (the harness reloads by itself after an update; run update first and read the record)', gate.helper)
         }
         // The request-time pair is not kept: the row and `status` record what the run-time check saw.
@@ -410,6 +414,9 @@ export const completeHook =
       claim = again
     }
     const outcome = await runWithTimeout(io, p.step)
+    // Spend in memory too: a reload row that could not be written must not leave the grant open.
+    if (p.step === 'reload') state.reloadSpent = true
+    else if (p.step === 'update' && outcome === 'ok') state.reloadSpent = false
     const { command, args } = COMMANDS[p.step]
     const seen: Claim = {
       ref: claim.ref,

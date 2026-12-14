@@ -26,6 +26,7 @@ test('consume-first: the slot is free while the command runs, so it cannot run t
   await callStep($, 'update')
   await $.turn.complete(COMPLETE)
   expect(nested?.deny).toBeUndefined() // not "already pending": the slot was consumed first
+  expect(seen.commandCalls.length).toBe(1)
   expect(seen.commandCalls).toEqual([{ command: 'plugin', args: 'marketplace update engram-local' }]) // ran once
   // the nested request waits for the NEXT completed turn
   await $.turn.complete(COMPLETE)
