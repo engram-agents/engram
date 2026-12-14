@@ -364,8 +364,11 @@ class EngramClient:
                         the long server-class wait). #5097: a class given here
                         also becomes this process's default caller class for
                         every later `_get_db()` (so a hook process asks the
-                        owner for nothing on its tool calls either); None
-                        leaves the process default alone.
+                        owner for nothing on its tool calls either). With
+                        None, no default is set (construction re-imports
+                        engram_core, so a default an earlier client set does
+                        not survive) and later `_get_db()` calls are the
+                        server class.
         """
         if server_module_path and server_module_path not in sys.path:
             sys.path.insert(0, server_module_path)
