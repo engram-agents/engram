@@ -1515,8 +1515,21 @@ def acquire_store_maint_lock_or_report(db_path, role: str, *, file=None):
         return None
 
 
+def _require_absolute_data_dir(data_dir: str | Path) -> None:
+    """Refuse a data_dir that is not an absolute path (#5233). The one check `_configure_paths` and
+    `engram_sandbox` share, so the condition and its message live in one place."""
+    if not Path(data_dir).is_absolute():
+        raise ValueError("data_dir must be an absolute path, got %r" % (data_dir,))
+
+
 def _configure_paths(data_dir: str | Path) -> None:
     """Reconfigure ALL module-level path globals from a single data_dir.
+
+    `data_dir` must be an ABSOLUTE path; a relative one (or an unexpanded `~`) raises ValueError before any
+    global is touched (#5233). A relative spelling would make every path global depend on the working directory
+    at call time, and the failing-owner negative-cache key in `_decide_setup_beside_owner` would be the only
+    thing keeping two different stores apart. Expanding `~` belongs to the callers
+    (`EngramClient`, `engram_home()`), which also refuse relative input, so this function receives an absolute path.
 
     This is the ONLY safe way to redirect ENGRAM to a different directory.
     Manually patching individual path variables is fragile — if a new path
@@ -1532,6 +1545,7 @@ def _configure_paths(data_dir: str | Path) -> None:
     global FEELING_NUDGE_MARKER, ERROR_INCIDENTS_PATH, CORNERSTONE_ANCHORS_PATH
     global PRINCIPLE_TRIGGERS_PATH
     global _walguard_last_check, _walguard_startup_done, _walguard_disabled_logged
+    _require_absolute_data_dir(data_dir)
     DATA_DIR = Path(data_dir)
     DB_PATH = DATA_DIR / "knowledge.db"
     SNAPSHOT_PATH = DATA_DIR / "graph_snapshot.md"
@@ -1631,6 +1645,7 @@ def engram_sandbox(data_dir: str | Path | None = None, keep: bool = False):
 
         # Create sandbox directory
         if data_dir is not None:
+            _require_absolute_data_dir(data_dir)
             sandbox_path = Path(data_dir)
             sandbox_path.mkdir(parents=True, exist_ok=True)
             created_tmpdir = False
