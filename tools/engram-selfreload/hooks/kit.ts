@@ -185,6 +185,11 @@ export function seedRow(seen: Seen, name: string, row: Record<string, unknown>) 
   seen.writes.set(`${ROWS}/${name}.json`, JSON.stringify(row) + '\n')
 }
 
+/** An `update` that ran ok in this session, as the mod's own record would hold it: what a `reload` now needs. */
+export function seedUpdateOk(seen: Seen) {
+  seedRow(seen, '00000000000000-00000-update', { session_id: SESSION, step: 'update', outcome: 'ok' })
+}
+
 /** A tag object id (40 hex) and a tree digest (64 hex): the only shapes the mod accepts for `ref` and `digest`. */
 export const REF = 'a'.repeat(40)
 export const DIGEST = 'b'.repeat(64)

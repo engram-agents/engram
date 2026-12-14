@@ -3,7 +3,7 @@
 //   C10 fixed text  C18 lost-row counter   C19 no injection   C20 timeout
 import { expect, test } from 'claude-code/testing'
 import { STEP_TIMEOUT_MS } from './selfreload.ts'
-import { COMPLETE, DIGEST, HANG_MS, PASS, REF, ROWS, START, T0, callStep, resultText, rig, rows, typed } from './kit.ts'
+import { COMPLETE, DIGEST, HANG_MS, PASS, REF, ROWS, START, T0, callStep, resultText, rig, rows, seedUpdateOk, typed } from './kit.ts'
 
 const ON = { options: { enabled: true } }
 
@@ -19,17 +19,18 @@ test('consume-first: the slot is free while the command runs, so it cannot run t
   const { seen } = rig(on, {
     gate: PASS,
     duringCommand: async () => {
-      nested = await callStep($, 'reload') // a new request made while the first is still running
+      nested = await callStep($, 'update') // a new request made while the first is still running
     },
   })
   await $.session.start(START)
   await callStep($, 'update')
   await $.turn.complete(COMPLETE)
   expect(nested?.deny).toBeUndefined() // not "already pending": the slot was consumed first
+  expect(seen.commandCalls.length).toBe(1)
   expect(seen.commandCalls).toEqual([{ command: 'plugin', args: 'marketplace update engram-local' }]) // ran once
   // the nested request waits for the NEXT completed turn
   await $.turn.complete(COMPLETE)
-  expect(seen.commandCalls.map(c => c.command)).toEqual(['plugin', 'reload-plugins'])
+  expect(seen.commandCalls.map(c => c.command)).toEqual(['plugin', 'plugin'])
 })
 
 test('one step runs once even when the turn completes again with nothing new', ON, async ($, on) => {
@@ -93,6 +94,7 @@ test('C9 the continuation is submitted after the command ran, never before', ON,
 
 test('C9 a deferred (slow) run: nothing is submitted until it has returned', ON, async ($, on) => {
   const { seen, clock } = rig(on, { gate: PASS, command: { delayMs: 60_000 } })
+  seedUpdateOk(seen)
   await $.session.start(START)
   await callStep($, 'reload')
   const done = $.turn.complete(COMPLETE)
@@ -108,6 +110,7 @@ test('C9 a deferred (slow) run: nothing is submitted until it has returned', ON,
 for (const step of ['update', 'reload']) {
   test(`C10 the ${step} continuation is byte-equal to the fixed template`, ON, async ($, on) => {
     const { seen } = rig(on, { gate: PASS })
+    if (step === 'reload') seedUpdateOk(seen)
     await $.session.start(START)
     await callStep($, step)
     await $.turn.complete(COMPLETE)
@@ -160,6 +163,7 @@ test('C19 helper output with a fake continuation as the ref is refused, never ca
 
 test('C8 a throwing command: row and continuation name the step and error; the session stays usable', ON, async ($, on) => {
   const { seen, ctl } = rig(on, { gate: PASS, command: 'throw' })
+  seedUpdateOk(seen)
   await $.session.start(START)
   await callStep($, 'reload')
   const out = await $.turn.complete(COMPLETE)
@@ -208,7 +212,7 @@ test('C20 after a timeout the slot is free and the session works', ON, async ($,
   const done = $.turn.complete(COMPLETE)
   await clock.advance(STEP_TIMEOUT_MS)
   await done
-  expect((await callStep($, 'reload')).deny).toBeUndefined()
+  expect((await callStep($, 'update')).deny).toBeUndefined() // a timed-out update grants no reload, but the slot is free
 })
 
 test('the timeout is a bounded number of milliseconds below ten minutes', async () => {
