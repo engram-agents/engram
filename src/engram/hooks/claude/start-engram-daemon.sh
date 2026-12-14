@@ -1146,6 +1146,13 @@ sys.exit(0)
         # Per Kepler: "a missing daemon is loud and recoverable, a
         # duplicate was the silent WAL loss" -- when in doubt, do not risk
         # creating a second holder.
+        # The owner hook (start-engramd-owner.sh, its `none | nobus | notfound`
+        # case) reads the same unreachable user bus the other way and launches.
+        # The daemon itself also guards against a second copy (its lifetime
+        # lock, recall-daemon.lockdir, and its socket-holder gate); this refusal
+        # is the earlier guard in front of them. Whether it is still needed
+        # beside that lock is a separate question; until it is answered, keep
+        # the two rules apart and do not "align" either one with the other.
         _log_supervision "unavailable -- could not determine whether a supervisor unit is registered for ${_surface_sup_name}; refusing to launch (a missing daemon is loud and recoverable; a duplicate risks silent WAL loss)"
         ;;
 esac

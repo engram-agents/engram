@@ -747,6 +747,11 @@ else
             _report "ENGRAM owner not launched (systemd state is ambiguous: ${_state#ambiguous:}); a duplicate is worse than a missing owner. ENGRAM_HOME=$ENGRAM_HOME"
             exit 0
             ;;
+        # nobus launches on purpose: a host with no user bus (e.g. WSL) still needs an owner, and a
+        # duplicate owner is stopped by the store lock and the socket bind (the loser exits 1 with
+        # OwnerAlreadyRunning); the post-launch re-check keeps the loser's report accurate. The
+        # surface hook (start-engram-daemon.sh) reads the same failure as `unavailable` and refuses
+        # to launch. Keep the two rules apart; do not "align" either one with the other.
         none | nobus | notfound) ;;
         *)
             _report "ENGRAM owner not launched (systemd state is ambiguous: unrecognized answer). ENGRAM_HOME=$ENGRAM_HOME"
