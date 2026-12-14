@@ -72,3 +72,20 @@ def require_ref(repo: Path, ref: str, *, pinned_by: str) -> None:
     if state == "shallow":
         pytest.skip(f"{pinned_by}: pinned ref {ref} is not in this shallow clone; an absent object proves nothing here")
     pytest.fail(f"{pinned_by}: pinned ref {ref} does not resolve in a full clone, so the pin itself is broken", pytrace=False)
+
+
+def show_at_ref(repo: Path, ref: str, rel: str, *, pinned_by: str) -> str:
+    """Return the text of `rel` at commit `ref` (what `git show <ref>:<rel>` prints).
+
+    The ref is first decided by `require_ref` (fail in a full clone, skip in a shallow clone or
+    with no .git, GitUnusable when git cannot be used). Once the commit is known to be present,
+    a path that is absent at it, or empty, is a broken pin and FAILS: the commit is here, so the
+    absence is not shallowness.
+    """
+    require_ref(repo, ref, pinned_by=pinned_by)
+    r = _git(Path(repo), "show", f"{ref}:{rel}")
+    if r.returncode != 0:
+        pytest.fail(f"{pinned_by}: pinned ref {ref} resolves but has no file {rel}: {r.stderr.strip()[:120]}", pytrace=False)
+    if not r.stdout:
+        pytest.fail(f"{pinned_by}: {rel} is empty at pinned ref {ref}; an empty baseline would compare against nothing", pytrace=False)
+    return r.stdout
