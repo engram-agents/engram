@@ -9,12 +9,6 @@ with an `-alpha` suffix during the alpha phase.
 
 ## [Unreleased]
 
-### Fixed
-
-- The two urgent drowsiness banners now give the nap steps in the order the automatic compaction accepts: run the engram-nap skill, `engram_checkpoint` first, then the warm-briefing rewrite. The non-loop banner used to put the warm briefing first, and a warm briefing older than the last checkpoint makes the automatic compaction refuse. The engram-loop skill says the same order. (#5191)
-- The viz server's two health-v2 page scripts (`health-detail.js`, `health-workbench.js`) escape the text from model and server fields that they put into markup. (#5178, part of #5100)
-- The viz health pages print `--` for an aspect's declared points, and the workbench for its domain and range bounds, when the value is not a finite number. Where such a number was missing they used to print `0.0` (`Number(null)` is `0`) or the bare word `null`; a declared zero is still shown as a number. The workbench's points line and its points total print `--` too when a counted aspect has no finite points. (#5195)
-
 ## [v0.5.8] - 2026-12-12
 
 A patch release. The changes merged on `dev` since v0.5.7 ship with it. Read
