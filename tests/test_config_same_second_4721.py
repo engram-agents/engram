@@ -114,6 +114,7 @@ def test_eight_threads_in_one_second_all_succeed(tmp_path, cio, fg, monkeypatch)
         t.start()
     for t in threads:
         t.join(timeout=60)
+    assert not any(t.is_alive() for t in threads), "a writer hung"
     assert errors == []
     assert json.loads(p.read_text())["v"] in range(1, 9)
     assert 1 <= len(_backups(tmp_path)) <= cio.BACKUP_KEEP
