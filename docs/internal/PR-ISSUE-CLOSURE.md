@@ -304,8 +304,9 @@ measurement on this repository, with its branch rules, at a real release.
 - **The list missed at least ten finished issues.** Three carried a
   hand-added label (#5085, #4592, #4212) and seven carried none (#5076,
   #5155, #4978, #5070, #4967, #5017, #5039): each was finished by a pull
-  request written as "part of" with no trailer, several of them before the
-  trailer rule existed. They were found by a sweep of the open issues the
+  request with no trailer line the collector reads (most wrote "part of",
+  two named the issue only in the title, one wrote the phrase inside a
+  sentence), several of them before the trailer rule existed. They were found by a sweep of the open issues the
   evening before the release, not by the collector, and closed by hand after
   it. One more hand-added label (#4149) was wrong: only part of that issue
   was built.
