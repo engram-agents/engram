@@ -37,13 +37,15 @@ for (const step of ['update', 'reload']) {
     await callStep($, step)
     expect(seen.processCalls.length).toBe(1)
     const argv = seen.processCalls[0]!
-    expect(argv.length).toBe(6)
+    // (#4327) the helper is the installed tree's own and the mod names its own root: root.test.ts pins both
+    expect(argv.length).toBe(8)
     expect(argv[0]).toBe('python3')
-    expect(argv[1]!.endsWith('/bin/selfreload_check.py')).toBe(true)
+    expect(argv[1]).toBe(`${EH}/marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py`)
     expect(argv[2]).toBe('gate')
     expect(argv[3]).toBe(step)
     expect(argv[4]).toBe('--seat-home')
     expect(argv[5]).toBe(EH)
+    expect(argv[6]).toBe('--mod-root')
     // the helper ran before any command, any submit
     expect(seen.events.findIndex(e => e.startsWith('process:'))).toBe(0)
   })
@@ -53,14 +55,14 @@ test('C6 the helper gets the same home the rows go under: ENGRAM_HOME with trail
   const { seen } = rig(on, { gate: REFUSE, env: { ENGRAM_HOME: '/eh-x//' } })
   await $.session.start(START)
   await callStep($, 'update')
-  expect(seen.processCalls[0]!.slice(4)).toEqual(['--seat-home', '/eh-x'])
+  expect(seen.processCalls[0]!.slice(4, 6)).toEqual(['--seat-home', '/eh-x'])
 })
 
 test('C6 the helper gets $HOME/.engram when ENGRAM_HOME is not set', ON, async ($, on) => {
   const { seen } = rig(on, { gate: REFUSE, env: { HOME: '/hm/' } })
   await $.session.start(START)
   await callStep($, 'reload')
-  expect(seen.processCalls[0]!.slice(4)).toEqual(['--seat-home', '/hm/.engram'])
+  expect(seen.processCalls[0]!.slice(4, 6)).toEqual(['--seat-home', '/hm/.engram'])
 })
 
 test('C6 no home at all: the gate refuses with its own reason, the helper is not run, a refusal row is attempted', ON, async ($, on) => {
@@ -316,6 +318,7 @@ test('G6 status exposes both digests, the state and the tester for each step it 
     state: TAGGED_LABEL,
     tester: 'sol',
     signer: 'holder-a',
+    helper: `${EH}/marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py`,
   })
   expect(seen.touched.process).toBe(2) // the request-time and the run-time check; status itself ran no helper
 })
@@ -597,7 +600,7 @@ test('K a refused base-tag row has exactly these keys', ON, async ($, on) => {
   await $.session.start(START)
   await callStep($, 'update')
   const row = rows(seen)[0]!
-  expect(Object.keys(row)).toEqual(['t', 'session_id', 'trigger', 'step', 'command', 'args', 'literal', 'ref', 'digest', 'annotation_digest', 'state', 'tester', 'signer', 'outcome', 'reason'])
+  expect(Object.keys(row)).toEqual(['t', 'session_id', 'trigger', 'step', 'command', 'args', 'literal', 'ref', 'digest', 'annotation_digest', 'state', 'tester', 'signer', 'helper', 'outcome', 'reason'])
   expect(row.step).toBe('update')
   expect(row.outcome).toBe('refused')
 })
@@ -608,7 +611,7 @@ test('K a green row has exactly these keys, and the file is <home>/selfreload/ro
   await callStep($, 'update')
   await $.turn.complete(COMPLETE)
   const row = rows(seen).at(-1)!
-  expect(Object.keys(row)).toEqual(['t', 'session_id', 'trigger', 'step', 'command', 'args', 'literal', 'ref', 'digest', 'annotation_digest', 'state', 'tester', 'signer', 'outcome'])
+  expect(Object.keys(row)).toEqual(['t', 'session_id', 'trigger', 'step', 'command', 'args', 'literal', 'ref', 'digest', 'annotation_digest', 'state', 'tester', 'signer', 'helper', 'note', 'outcome'])
   const path = [...seen.writes.keys()].find(p => p.startsWith(`${ROWS}/`))!
   expect(path).toMatch(new RegExp(`^${EH}/selfreload/rows/\\d{14}-\\d{5}-update\\.json$`))
 })
@@ -620,7 +623,7 @@ test('K status shows the digest pair, the state and the tester for a tagged step
   await $.turn.complete(COMPLETE)
   void seen
   expect(resultText(await callStep($, 'status'))).toBe(
-    `{"enabled":true,"lost_rows":0,"last":[{"step":"update","outcome":"ok","ref":"${SAMPLE_REF}","digest":"${SAMPLE_DIGEST}","annotation_digest":"${SAMPLE_DIGEST}","state":"tagged (tester-only)","tester":"sol","signer":"holder-a"}]}`,
+    `{"enabled":true,"lost_rows":0,"last":[{"step":"update","outcome":"ok","ref":"${SAMPLE_REF}","digest":"${SAMPLE_DIGEST}","annotation_digest":"${SAMPLE_DIGEST}","state":"tagged (tester-only)","tester":"sol","signer":"holder-a","helper":"${EH}/marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py"}]}`,
   )
 })
 

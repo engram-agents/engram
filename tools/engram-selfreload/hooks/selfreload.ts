@@ -35,7 +35,7 @@ export const STEP_TIMEOUT_MS = 120_000
 /** The content check is a local, bounded python run. */
 const GATE_TIMEOUT_MS = 20_000
 const LAST_KEPT = 5
-const REASON_MAX = 200
+const REASON_MAX = 400
 
 /** The one fixed instruction sentence of every continuation. */
 export const CONTINUATION_INSTRUCTION =
@@ -52,7 +52,7 @@ export const TOOL_SPEC = {
   name: TOOL_SHORT_NAME,
   description:
     'Queue ONE fixed plugin-upgrade step for this session; it runs when your turn ends, and you are then ' +
-    'woken with a one-line outcome. step is a closed enum: update (refresh the plugin marketplace), ' +
+    'woken with a one-line outcome. step is a closed enum: update (refresh the plugin marketplace; the harness then reloads plugins by itself), ' +
     'reload (reload plugins), reconnect (reconnect MCP servers; only after a gated memory-server stop), ' +
     'status (what this mod ran this session; runs nothing). One step pending at a time, at most three ' +
     'mod-started turns in a row. update and reload are refused unless the content check passes. ' +
@@ -73,8 +73,17 @@ export const TOOL_SPEC = {
  * step was taken in (STATE_LABEL); `tester` is the name the tag annotation gave (tagged state only); `signer` is the
  * pinned holder whose key verified the tag, as the helper took it from its pin (never from the annotation).
  */
-type Claim = { ref: string | null; digest: string | null; annotation_digest: string | null; state: string | null; tester: string | null; signer: string | null }
-const NO_CLAIM: Claim = { ref: null, digest: null, annotation_digest: null, state: null, tester: null, signer: null }
+type Claim = {
+  ref: string | null
+  digest: string | null
+  annotation_digest: string | null
+  state: string | null
+  tester: string | null
+  signer: string | null
+  /** the helper file the check ran (null when no check ran: reconnect, or no seat home) */
+  helper: string | null
+}
+const NO_CLAIM: Claim = { ref: null, digest: null, annotation_digest: null, state: null, tester: null, signer: null, helper: null }
 /** `ready` is false while the call that reserved the slot is still awaiting its check; such a slot is never run. */
 type Pending = Claim & { step: CommandStep; ready: boolean }
 type Last = Claim & { step: CommandStep; outcome: Outcome }
@@ -156,15 +165,23 @@ async function note(io: Io, state: State, row: Record<string, unknown>): Promise
   }
 }
 
-const refusedRow = (step: CommandStep, reason: string) => ({
+const refusedRow = (step: CommandStep, reason: string, helper: string | null = null) => ({
   step,
   command: null,
   args: null,
   literal: null,
   ...NO_CLAIM,
+  helper,
   outcome: 'refused',
   reason,
 })
+
+/**
+ * What an `update` row says the step does not record: the harness reloads plugins by itself after a marketplace update
+ * (measured by the tester on 2026-12-13, harness 2.1.346), and nothing in this mod runs or gates that reload.
+ */
+export const HARNESS_RELOAD_NOTE =
+  'the harness reloads plugins by itself after a marketplace update; this row records the update only, and no row of this mod covers that reload'
 
 // ------------------------------------------------------------------ start
 
@@ -178,8 +195,12 @@ export const startHook = (io: Io) => async (): Promise<void> => {
 
 // ------------------------------------------------------------------ tool.call
 
-type Gated = { ok: true; ref: string; digest: string; annotation_digest: string; state: string; tester: string | null; signer: string } | { ok: false; reason: string }
+type Gated =
+  | { ok: true; ref: string; digest: string; annotation_digest: string; state: string; tester: string | null; signer: string; helper: string }
+  | { ok: false; reason: string; helper: string | null }
 
+/** Where the helper sits under the seat home: inside the installed (digested) plugin tree. */
+const INSTALLED_HELPER = 'marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py'
 /** A seat name as the helper prints it (the same shape its annotation parser accepts). */
 const SEAT_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/
 const DIGEST64 = /^[0-9a-f]{64}$/
@@ -199,16 +220,20 @@ async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
   } catch {
     home = undefined
   }
-  if (home === undefined) return { ok: false, reason: 'the content check needs the seat home and none could be resolved' }
+  if (home === undefined) return { ok: false, reason: 'the content check needs the seat home and none could be resolved', helper: null }
+  // The helper that judges the tree is the INSTALLED tree's own copy, never the file next to the mod the harness loaded
+  // (a plugin cache copy is outside the digest). The mod tells the helper where the mod itself runs from; the helper
+  // refuses unless that is the installed mod folder, and refuses a helper that is not at the installed position.
+  const helper = `${home}/${INSTALLED_HELPER}`
   let proc: Proc
   try {
-    proc = await io.runProcess(['python3', `${io.pluginRoot()}/bin/selfreload_check.py`, 'gate', step, '--seat-home', home], GATE_TIMEOUT_MS)
+    proc = await io.runProcess(['python3', helper, 'gate', step, '--seat-home', home, '--mod-root', io.pluginRoot()], GATE_TIMEOUT_MS)
   } catch (err) {
-    return { ok: false, reason: `the content check did not run (${oneLine(String(err))})` }
+    return { ok: false, reason: `the content check did not run (${oneLine(String(err))})`, helper }
   }
   if (proc.exitCode !== 0) {
     const why = oneLine(proc.stderr.split('\n').find(l => l.trim() !== '') ?? '') || `exit ${proc.exitCode}`
-    return { ok: false, reason: why }
+    return { ok: false, reason: why, helper }
   }
   const lines = (key: string): string[] => proc.stdout.split('\n').filter(l => l.startsWith(`${key}=`))
   /** the one value of `key`, if it appears exactly once and fits `shape`; else undefined */
@@ -220,23 +245,23 @@ async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
   }
   const ref = field('ref', REF_HEX)
   const digest = field('digest', DIGEST64)
-  if (ref === undefined || digest === undefined) return { ok: false, reason: 'the content check passed without a ref and digest pair' }
+  if (ref === undefined || digest === undefined) return { ok: false, reason: 'the content check passed without a ref and digest pair', helper }
   const annotation = field('annotation_digest', DIGEST64)
-  if (annotation === undefined) return { ok: false, reason: 'the content check passed without a valid annotation digest' }
+  if (annotation === undefined) return { ok: false, reason: 'the content check passed without a valid annotation digest', helper }
   const named = field('state', /^(tagged|green)$/)
-  if (named !== 'tagged' && named !== 'green') return { ok: false, reason: 'the content check passed without a valid release state' }
+  if (named !== 'tagged' && named !== 'green') return { ok: false, reason: 'the content check passed without a valid release state', helper }
   // The holder whose key verified the tag: exactly one line, in the shape of a seat name, in both states.
   const signer = field('signer', SEAT_NAME)
-  if (signer === undefined) return { ok: false, reason: 'the content check passed without a valid signer' }
+  if (signer === undefined) return { ok: false, reason: 'the content check passed without a valid signer', helper }
   let tester: string | null = null
   if (named === 'tagged') {
     const who = field('tester', SEAT_NAME)
-    if (who === undefined) return { ok: false, reason: 'the content check passed a tagged release without a valid tester' }
+    if (who === undefined) return { ok: false, reason: 'the content check passed a tagged release without a valid tester', helper }
     tester = who
   } else if (lines('tester').length > 0) {
-    return { ok: false, reason: 'the content check passed a green release with a tester line' }
+    return { ok: false, reason: 'the content check passed a green release with a tester line', helper }
   }
-  return { ok: true, ref, digest, annotation_digest: annotation, state: STATE_LABEL[named], tester, signer }
+  return { ok: true, ref, digest, annotation_digest: annotation, state: STATE_LABEL[named], tester, signer, helper }
 }
 
 /** reconnect: the mod's own record must show a gated memory-server stop in THIS session, with no reconnect since. */
@@ -265,8 +290,8 @@ async function stopRecorded(io: Io): Promise<boolean> {
 export const toolHook =
   (io: Io, state: State, enabled: boolean) =>
   async (e: Record<string, unknown>, _next: Next<unknown>): Promise<Deny | { result: string }> => {
-    const refuse = async (step: StepName | undefined, reason: string): Promise<Deny> => {
-      if (step !== undefined && isCommandStep(step)) await note(io, state, refusedRow(step, reason))
+    const refuse = async (step: StepName | undefined, reason: string, helper: string | null = null): Promise<Deny> => {
+      if (step !== undefined && isCommandStep(step)) await note(io, state, refusedRow(step, reason, helper))
       return { deny: `selfreload_step: ${reason}` }
     }
     const asked = isStep(e.step) ? e.step : undefined
@@ -296,9 +321,9 @@ export const toolHook =
     // before either finishes its own, so a claim made after the await would let both through.
     const slot: Pending = { step, ...NO_CLAIM, ready: false }
     state.pending = slot
-    const refuseFree = (why: CommandStep, reason: string): Promise<Deny> => {
+    const refuseFree = (why: CommandStep, reason: string, helper: string | null = null): Promise<Deny> => {
       if (state.pending === slot) state.pending = undefined
-      return refuse(why, reason)
+      return refuse(why, reason, helper)
     }
     try {
       if (step === 'reconnect') {
@@ -307,7 +332,7 @@ export const toolHook =
         }
       } else {
         const gate = await contentGate(io, step)
-        if (!gate.ok) return await refuseFree(step, `refused: ${gate.reason}`)
+        if (!gate.ok) return await refuseFree(step, `refused: ${gate.reason}`, gate.helper)
         // The request-time pair is not kept: the row and `status` record what the run-time check saw.
       }
       slot.ready = true
@@ -366,8 +391,8 @@ export const completeHook =
     if (p.step !== 'reconnect') {
       const again = await contentGate(io, p.step)
       if (!again.ok) {
-        await note(io, state, refusedRow(p.step, `refused at run time: ${again.reason}`))
-        state.last = [...state.last, { step: p.step, outcome: 'refused', ...NO_CLAIM }].slice(-LAST_KEPT)
+        await note(io, state, refusedRow(p.step, `refused at run time: ${again.reason}`, again.helper))
+        state.last = [...state.last, { step: p.step, outcome: 'refused', ...NO_CLAIM, helper: again.helper }].slice(-LAST_KEPT)
         wake(io, state, p.step, 'refused')
         return next(e)
       }
@@ -382,8 +407,11 @@ export const completeHook =
       state: claim.state,
       tester: claim.tester,
       signer: claim.signer,
+      helper: claim.helper,
     }
-    await note(io, state, { step: p.step, command, args, literal: `/${command} ${args}`, ...seen, outcome })
+    // An update row says what it does not record: the harness reloads by itself after a marketplace update.
+    const harness = p.step === 'update' ? { note: HARNESS_RELOAD_NOTE } : {}
+    await note(io, state, { step: p.step, command, args, literal: `/${command} ${args}`, ...seen, ...harness, outcome })
     state.last = [...state.last, { step: p.step, outcome, ...seen }].slice(-LAST_KEPT)
     wake(io, state, p.step, outcome)
     return next(e)
