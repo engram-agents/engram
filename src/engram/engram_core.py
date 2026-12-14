@@ -1528,8 +1528,8 @@ def _configure_paths(data_dir: str | Path) -> None:
     `data_dir` must be an ABSOLUTE path; a relative one (or an unexpanded `~`) raises ValueError before any
     global is touched (#5233). A relative spelling would make every path global depend on the working directory
     at call time, and the failing-owner negative-cache key in `_decide_setup_beside_owner` would be the only
-    thing keeping two different stores apart. Expansion of `~` and resolution of relative input belong to the
-    callers (`EngramClient`, `engram_home()`), which hand this function an already-resolved path.
+    thing keeping two different stores apart. Expanding `~` belongs to the callers
+    (`EngramClient`, `engram_home()`), which also refuse relative input, so this function receives an absolute path.
 
     This is the ONLY safe way to redirect ENGRAM to a different directory.
     Manually patching individual path variables is fragile — if a new path
