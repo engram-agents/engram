@@ -351,6 +351,28 @@ def test_r10_read_model_tail_window_rules(tmp_path):
     assert sig.read_model_tail(tmp_path, 100).reason == "transcript_unreadable"
 
 
+def test_r10b_read_model_tail_refusals_on_the_shared_read(tmp_path, monkeypatch):
+    """#4635: read_model_tail now shares its bounded read with the calling-entry scan, so its refusal
+    reasons are pinned here directly: a FIFO (no hang), a path under a regular file, a zero or negative
+    window, and an OSError mid-read (ENOENT -> not found, any other errno -> unreadable)."""
+    import errno
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    assert sig.read_model_tail(fifo, 100).reason == "transcript_unreadable"
+    t = write_jsonl(tmp_path / "t.jsonl", [asst("claude-opus-5-5")])
+    assert sig.read_model_tail(t / "x", 100).reason == "transcript_not_found"
+    assert sig.read_model_tail(t, 0).reason == "window_exceeded"
+    assert sig.read_model_tail(t, -5).reason == "window_exceeded"
+    real_fstat = os.fstat
+    for err, want in ((errno.ENOENT, "transcript_not_found"), (errno.EIO, "transcript_unreadable")):
+        def boom(fd, _err=err):
+            raise OSError(_err, os.strerror(_err))
+        monkeypatch.setattr(os, "fstat", boom)
+        assert sig.read_model_tail(t, 100).reason == want
+        monkeypatch.setattr(os, "fstat", real_fstat)
+    assert sig.read_model_tail(t, t.stat().st_size).model_id == "claude-opus-5-5"  # control: the patch is gone
+
+
 def _first_line_decides(path, total):
     first = json.dumps(asst("claude-opus-5-5")) + "\n"
     pad = total - len(first.encode()) - len(json.dumps(user("")) + "\n")
@@ -384,8 +406,8 @@ def _boundary_transcript(path, calling_plus_newest):
 
 
 def test_r15_the_calling_scan_window_edge_is_exact_through_model_of_call(tmp_path):
-    """The window the CALLING-ROW scan reads (``_read_window``) is a copy of ``read_model_tail``'s, and r11/r12
-    pin only the tail reader.  Here the calling row begins at byte s of the file and the window starts at
+    """The window the CALLING-ROW scan reads (``_read_window``) is the same bounded read ``read_model_tail``
+    uses (``_read_window_sized``, shared since #4635), and r11/r12 pin it only through the tail reader.  Here the calling row begins at byte s of the file and the window starts at
     s - 1 (the newline before it): the row is found whole.  Mutation: a window 100 bytes smaller starts inside
     the row, the row is lost, the fallback answers (opus) -> red."""
     w = sig.CALL_WINDOW_BYTES
