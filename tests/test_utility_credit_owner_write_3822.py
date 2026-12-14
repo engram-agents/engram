@@ -46,6 +46,7 @@ from pathlib import Path
 import pytest
 
 from _owner_platform import requires_linux_owner
+from _pinned_ref import show_at_ref
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ENGRAM = str(REPO_ROOT / "src" / "engram")
@@ -640,14 +641,12 @@ def _base_hook_source() -> str:
 
 def test_h_the_vendored_baseline_is_the_real_unmodified_hook():
     """Provenance only (NOT the safety proof): the fixture equals the hook at BASE_COMMIT and holds no trace of the flag.
-    Skips only when that commit is not in this clone."""
+    Fails in a full clone when that commit is missing; skips in a shallow clone."""
     text = _base_hook_source()
     assert "utility_credit_writes_via_owner" not in text and "_owner_use_reward" not in text
-    r = subprocess.run(["git", "show", f"{BASE_COMMIT}:src/engram/hooks/claude/engram-utility-credit-mention-stop.py"],
-                       cwd=REPO_ROOT, capture_output=True)
-    if r.returncode != 0:
-        pytest.skip(f"commit {BASE_COMMIT} is not available in this clone (shallow checkout): provenance not checked")
-    assert r.stdout.decode("utf-8") == text
+    at_commit = show_at_ref(REPO_ROOT, BASE_COMMIT, "src/engram/hooks/claude/engram-utility-credit-mention-stop.py",
+                            pinned_by="tests/test_utility_credit_owner_write_3822.py::BASE_COMMIT")
+    assert at_commit == text
 
 
 @pytest.mark.parametrize("state", ["absent", "false", "none", "string-true", "one", "no-engramd-config"])

@@ -65,6 +65,8 @@ from pathlib import Path
 
 import pytest
 
+from _pinned_ref import require_ref
+
 REPO = Path(__file__).resolve().parent.parent
 SRC = "src/engram/"
 BASE = "121033153e7b3ced065fe099c7f38b8976ce2001"
@@ -202,6 +204,9 @@ def retire_reason(paths, repo=REPO, base=BASE, sweep=SWEEP):
 
 
 def _base_text(rel, repo=REPO, base=BASE):
+    # The commit itself is decided by _pinned_ref (fail in a full clone, skip in a shallow one, #4591);
+    # the blob skip below stays: a present commit whose blob is not available (a blobless clone) proves nothing.
+    require_ref(repo, base, pinned_by="tests/test_prose_home_sweep_3863.py::BASE")
     r = _git("show", f"{base}:{SRC}{rel}", repo=repo)
     if r.returncode != 0:
         pytest.skip(f"base commit {base[:8]} or its file not available ({r.stderr.strip()[:80]})")
@@ -211,10 +216,19 @@ def _base_text(rel, repo=REPO, base=BASE):
 def _base_baseline(repo=REPO, base=BASE):
     """The baseline entries at the base commit; skips when that blob is not available
     (the commit can be present while its blob is not, in a blobless clone)."""
+    require_ref(repo, base, pinned_by="tests/test_prose_home_sweep_3863.py::BASE")
     r = _git("show", f"{base}:{BASELINE_REL}", repo=repo)
     if r.returncode != 0:
         pytest.skip(f"baseline at base commit {base[:8]} not available ({r.stderr.strip()[:80]})")
     return set(json.loads(r.stdout)["baseline"])
+
+
+def _require_real_pins():
+    """The two pinned commits of THIS repo: a full clone without them is a broken pin (fails),
+    a shallow clone skips (#4591). Called only where the real repo is read; the cells that
+    build scratch repos with a missing sha and expect a skip go through retire_reason directly."""
+    require_ref(REPO, BASE, pinned_by="tests/test_prose_home_sweep_3863.py::BASE")
+    require_ref(REPO, SWEEP, pinned_by="tests/test_prose_home_sweep_3863.py::SWEEP")
 
 
 def _fresh_snapshot(rel, repo=REPO, base=BASE, sweep=SWEEP):
@@ -829,6 +843,7 @@ def assert_c4(rel, base_text, head_text):
 
 @pytest.mark.parametrize("rel", FILES)
 def test_c4_only_the_required_lines_changed(rel):
+    _require_real_pins()
     _fresh_snapshot(rel)
     assert_c4(rel, _base_text(rel), _text(rel))
 
@@ -855,6 +870,7 @@ TWIN_MENTION = "in `~/.engram/config.json` (under `$ENGRAM_HOME`, default `~/.en
 
 
 def test_twin_changed_exactly_one_line_and_it_is_the_component_line():
+    _require_real_pins()
     _fresh_snapshot(TWIN)
     base_lines = _base_text(TWIN).splitlines()
     head_lines = _text(TWIN).splitlines()
@@ -926,6 +942,7 @@ def assert_c5_exact(head_baseline, base_baseline, n_expected=47 - 23):
 
 
 def test_c5_baseline_is_exactly_the_base_minus_the_23_before_pr_3a_lands():
+    _require_real_pins()
     _exact_count_gate()
     assert_c5_exact(_baseline_at_head(), _base_baseline())
 
@@ -992,6 +1009,7 @@ def _skeleton(text):
 
 @pytest.mark.parametrize("rel", HTML_FILES)
 def test_c6_html_tags_attributes_and_scripts_are_unchanged(rel):
+    _require_real_pins()
     _fresh_snapshot(rel)
     assert _skeleton(_base_text(rel)) == _skeleton(_text(rel))
 

@@ -55,6 +55,7 @@ import pytest
 
 from _fake_owner import FakeOwner, registered_sql
 from _owner_platform import requires_linux_owner
+from _pinned_ref import show_at_ref
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ENGRAM = str(REPO_ROOT / "src" / "engram")
@@ -664,17 +665,15 @@ def attributed_to_six(opens) -> list:
 
 
 def _oracle_source():
-    r = subprocess.run(["git", "show", f"{BASE_REF}:src/engram/hooks/claude/engram-session-start-hook.py"],
-                       capture_output=True, text=True, cwd=str(REPO_ROOT))
-    return r.stdout if r.returncode == 0 and r.stdout else None
+    return show_at_ref(REPO_ROOT, BASE_REF, "src/engram/hooks/claude/engram-session-start-hook.py",
+                       pinned_by="tests/test_session_start_owner_read_3735.py::BASE_REF")
 
 
 def oracle_hook(tmp: Path) -> Path:
     """The UNMODIFIED hook (`git show 6a7b1ed9:<path>`) as a sibling of copies of the hook helpers
-    in a throwaway directory, so its imports resolve. Skips when the base object is not in the clone."""
+    in a throwaway directory, so its imports resolve. Fails in a full clone when the pinned commit is
+    missing; skips in a shallow clone (tests/_pinned_ref.py)."""
     src = _oracle_source()
-    if src is None:
-        pytest.skip(f"base commit {BASE_REF} not available in this clone")
     d = tmp / "oracle-hooks"
     d.mkdir(exist_ok=True)
     for p in _HOOKS_SRC.glob("*.py"):

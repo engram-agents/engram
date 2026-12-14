@@ -47,6 +47,7 @@ import pytest
 
 from _owner_platform import requires_linux_owner
 from _fake_owner import FakeOwner, registered_sql, statement_of
+from _pinned_ref import show_at_ref
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ENGRAM = str(REPO_ROOT / "src" / "engram")
@@ -1138,20 +1139,17 @@ def test_c0_every_off_state_is_one_outcome_and_never_touches_the_client(state, c
 
 
 def _base_hook_source():
-    r = subprocess.run(["git", "show", f"{BASE_REF}:src/engram/hooks/claude/engram-lesson-tripwire-hook.py"],
-                       capture_output=True, text=True, cwd=str(REPO_ROOT))
-    return r.stdout if r.returncode == 0 and r.stdout else None
+    return show_at_ref(REPO_ROOT, BASE_REF, "src/engram/hooks/claude/engram-lesson-tripwire-hook.py",
+                       pinned_by="tests/test_tripwire_owner_read_3665.py::BASE_REF")
 
 
 @pytest.mark.parametrize("cmd", [FULL_CMD, BLOCK_CMD, "echo nothing"], ids=["fire", "deny", "silent"])
 def test_c0_flag_off_equals_the_unmodified_hook_byte_for_byte(cmd, home, monkeypatch, tmp_path):
     """The flag-OFF hook against the UNMODIFIED hook (`git show df0f3660:<path>`, loaded
     from a copy in this hook's own directory so its imports resolve): same stdout, stderr,
-    state and ledgers on the same store. Skips when the base object is not in the clone.
-    Mutation: any behavioural change on the OFF path -> red."""
+    state and ledgers on the same store. Fails in a full clone when the base object is missing;
+    skips in a shallow clone. Mutation: any behavioural change on the OFF path -> red."""
     src = _base_hook_source()
-    if src is None:
-        pytest.skip(f"base commit {BASE_REF} not available in this clone")
     make_store(home)
     root = flattened_root(tmp_path)
     base = root / "hooks" / "engram-lesson-tripwire-hook.py"
