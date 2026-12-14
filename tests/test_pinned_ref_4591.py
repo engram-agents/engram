@@ -14,6 +14,9 @@ no network, no dependence on this repository's refs):
   H7. git cannot be run (empty PATH): the call raises `GitUnusable` (a RuntimeError), naming the pin.
       It is never a skip and never a pass.
   H8. `repo_state` answers "full", "shallow" and "no-git" for the three kinds of directory.
+  H10. A `.git` that is not a repository (an empty directory): `GitUnusable`, not a skip, not a fail.
+  H11. A full clone where the ref resolves to something that is not a commit (a blob id): the
+      same failure as a missing ref. The pin must name a commit.
   H9. A skip in a shallow clone and a failure in a full clone are different exception types:
       the helper never turns one into the other.
 """
@@ -38,6 +41,17 @@ def _git(cwd: Path, *args: str) -> str:
                        env={**os.environ, **_ENV})
     assert r.returncode == 0, (args, r.stderr)
     return r.stdout.strip()
+
+
+def _outcome(repo: Path, ref: str):
+    """What `require_ref` did: the exception it raised (pytest's skip and fail derive from
+    BaseException), or None when it returned. Captured as a VALUE so that a mutation which
+    swaps skip for fail turns an assertion red instead of turning the cell into a skip."""
+    try:
+        pr.require_ref(repo, ref, pinned_by=PIN)
+    except BaseException as exc:  # noqa: BLE001 -- see the docstring
+        return exc
+    return None
 
 
 @pytest.fixture
@@ -67,51 +81,51 @@ def shallow(tmp_path, full):
 
 def test_h1_full_clone_resolving_ref_returns_none(full):
     repo, first, tip = full
-    assert pr.require_ref(repo, first, pinned_by=PIN) is None
-    assert pr.require_ref(repo, tip, pinned_by=PIN) is None
+    assert _outcome(repo, first) is None
+    assert _outcome(repo, tip) is None
 
 
 def test_h2_full_clone_missing_commit_fails_and_names_the_pin_and_the_ref(full):
     repo, _first, _tip = full
-    with pytest.raises(pytest.fail.Exception) as e:
-        pr.require_ref(repo, MISSING_SHA, pinned_by=PIN)
-    assert PIN in str(e.value) and MISSING_SHA in str(e.value)
+    out = _outcome(repo, MISSING_SHA)
+    assert isinstance(out, pytest.fail.Exception), repr(out)
+    assert PIN in str(out) and MISSING_SHA in str(out)
 
 
 def test_h3_full_clone_missing_tag_fails(full):
     repo, _first, _tip = full
-    with pytest.raises(pytest.fail.Exception) as e:
-        pr.require_ref(repo, "v9.9.9-no-such-tag", pinned_by=PIN)
-    assert "v9.9.9-no-such-tag" in str(e.value)
+    out = _outcome(repo, "v9.9.9-no-such-tag")
+    assert isinstance(out, pytest.fail.Exception), repr(out)
+    assert "v9.9.9-no-such-tag" in str(out)
 
 
 def test_h4_shallow_clone_missing_ref_skips_and_says_shallow(shallow):
     repo, first, _tip = shallow
-    with pytest.raises(pytest.skip.Exception) as e:
-        pr.require_ref(repo, first, pinned_by=PIN)
-    assert "shallow" in str(e.value).lower()
+    out = _outcome(repo, first)
+    assert isinstance(out, pytest.skip.Exception), repr(out)
+    assert "shallow" in str(out).lower()
 
 
 def test_h5_shallow_clone_present_ref_returns_none(shallow):
     repo, _first, tip = shallow
-    assert pr.require_ref(repo, tip, pinned_by=PIN) is None
+    assert _outcome(repo, tip) is None
 
 
 def test_h6_no_dot_git_skips_and_says_no_git_history(tmp_path):
     d = tmp_path / "plain"
     d.mkdir()
     (d / "x.txt").write_text("x\n")
-    with pytest.raises(pytest.skip.Exception) as e:
-        pr.require_ref(d, MISSING_SHA, pinned_by=PIN)
-    assert "no git history" in str(e.value).lower()
+    out = _outcome(d, MISSING_SHA)
+    assert isinstance(out, pytest.skip.Exception), repr(out)
+    assert "no git history" in str(out).lower()
 
 
 def test_h7_git_not_runnable_raises_and_is_neither_skip_nor_pass(full, monkeypatch):
     repo, first, _tip = full
     monkeypatch.setenv("PATH", "")
-    with pytest.raises(pr.GitUnusable) as e:
-        pr.require_ref(repo, first, pinned_by=PIN)
-    assert PIN in str(e.value), "the message still names the pin"
+    out = _outcome(repo, first)
+    assert isinstance(out, pr.GitUnusable), repr(out)
+    assert PIN in str(out), "the message still names the pin"
 
 
 def test_h8_repo_state_names_the_three_kinds(full, shallow, tmp_path):
@@ -123,10 +137,24 @@ def test_h8_repo_state_names_the_three_kinds(full, shallow, tmp_path):
 
 
 def test_h9_the_two_outcomes_are_different_types(full, shallow):
-    with pytest.raises(BaseException) as in_full:
-        pr.require_ref(full[0], MISSING_SHA, pinned_by=PIN)
-    with pytest.raises(BaseException) as in_shallow:
-        pr.require_ref(shallow[0], shallow[1], pinned_by=PIN)
-    assert type(in_full.value) is not type(in_shallow.value)
-    assert isinstance(in_full.value, pytest.fail.Exception)
-    assert isinstance(in_shallow.value, pytest.skip.Exception)
+    in_full = _outcome(full[0], MISSING_SHA)
+    in_shallow = _outcome(shallow[0], shallow[1])
+    assert type(in_full) is not type(in_shallow)
+    assert isinstance(in_full, pytest.fail.Exception), repr(in_full)
+    assert isinstance(in_shallow, pytest.skip.Exception), repr(in_shallow)
+
+
+def test_h10_dot_git_that_is_not_a_repository_raises_git_unusable(tmp_path):
+    d = tmp_path / "broken"
+    (d / ".git").mkdir(parents=True)
+    out = _outcome(d, MISSING_SHA)
+    assert isinstance(out, pr.GitUnusable), repr(out)
+    assert PIN in str(out)
+
+
+def test_h11_a_blob_id_is_not_a_commit_and_fails(full):
+    repo, _first, _tip = full
+    blob = _git(repo, "rev-parse", "HEAD:a.txt")
+    out = _outcome(repo, blob)
+    assert isinstance(out, pytest.fail.Exception), repr(out)
+    assert blob in str(out)

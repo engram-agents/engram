@@ -12,25 +12,63 @@ git cannot find that ref, the answer depends on WHY it is missing:
   - git itself cannot be run, or its answer is not one of the two we understand: the helper
     RAISES. An instrument failure is never a skip.
 
-This stub carries the signatures only; the behaviour lands in the next commit (contract-first).
+Contract and cells: tests/test_pinned_ref_4591.py.
 """
 
+import subprocess
 from pathlib import Path
+
+import pytest
 
 
 class GitUnusable(RuntimeError):
     """git could not be run, or answered something the helper does not understand."""
 
 
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GitUnusable(f"git could not be run in {repo}: {exc}") from exc
+
+
 def repo_state(repo: Path) -> str:
-    """Return "full", "shallow" or "no-git" for the repository root `repo`."""
-    raise NotImplementedError("#4591: behaviour not written yet")
+    """Return "full", "shallow" or "no-git" for the repository root `repo`.
+
+    "no-git" means no `.git` at `repo` itself (a source tree without history). Anything git
+    answers other than true/false raises GitUnusable.
+    """
+    repo = Path(repo)
+    if not (repo / ".git").exists():
+        return "no-git"
+    r = _git(repo, "rev-parse", "--is-shallow-repository")
+    answer = r.stdout.strip()
+    if r.returncode != 0 or answer not in ("true", "false"):
+        raise GitUnusable(
+            f"git rev-parse --is-shallow-repository in {repo} gave rc={r.returncode} "
+            f"stdout={answer!r} stderr={r.stderr.strip()[:120]!r}")
+    return "shallow" if answer == "true" else "full"
 
 
 def require_ref(repo: Path, ref: str, *, pinned_by: str) -> None:
     """Return None when `ref` resolves to a commit in `repo`.
 
-    When it does not: fail (full clone), skip (shallow clone or no .git), or raise (git unusable).
-    `pinned_by` names the pin, e.g. "tests/test_x.py::BASE_REF", and goes into the message.
+    When it does not: fail (full clone), skip (shallow clone or no .git), or raise GitUnusable
+    (git cannot be used). `pinned_by` names the pin, e.g. "tests/test_x.py::BASE_REF", and goes
+    into every message.
     """
-    raise NotImplementedError("#4591: behaviour not written yet")
+    repo = Path(repo)
+    try:
+        state = repo_state(repo)
+        if state == "no-git":
+            pytest.skip(f"{pinned_by}: no git history at {repo}, so pinned ref {ref} cannot be resolved")
+        r = _git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    except GitUnusable as exc:
+        raise GitUnusable(f"{pinned_by}: {exc}") from exc
+    if r.returncode == 0:
+        return None
+    if r.returncode != 1:
+        raise GitUnusable(f"{pinned_by}: git rev-parse {ref} gave rc={r.returncode} stderr={r.stderr.strip()[:120]!r}")
+    if state == "shallow":
+        pytest.skip(f"{pinned_by}: pinned ref {ref} is not in this shallow clone; an absent object proves nothing here")
+    pytest.fail(f"{pinned_by}: pinned ref {ref} does not resolve in a full clone, so the pin itself is broken", pytrace=False)
