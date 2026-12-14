@@ -286,8 +286,8 @@ in a title and a closing line in a body no longer apply to a PR into `dev`.
 
 ## The first real release under this rule: v0.5.8 (2026-12-14)
 
-What the 2026-12-02 probes measured on a throwaway repository held on this
-repository, with its branch rules, at a real release.
+The 2026-12-02 probes were made on a throwaway repository. This is the same
+measurement on this repository, with its branch rules, at a real release.
 
 - **Before the push:** 46 open issues carried `fixed-in-dev`. The release pull
   request (#5190) listed 40, equal to `tools/release_issues.py collect`'s
@@ -298,15 +298,24 @@ repository, with its branch rules, at a real release.
   UTC) at the next read.
 - **After the push:** exactly the 40 listed issues closed, and no other. Six
   stayed open with the label.
-- **The gate found one wrong close and one miss, with one root.** #5035 was
-  closed although unfinished: its pull request said the design stays open but
-  carried the trailer. It was reopened. #5085 was finished in the release but
-  not listed: its pull request was written as "part of" and carried no
-  trailer. It was closed by hand. So the list is exactly as right as each pull
-  request's choice between "part of" and the trailer, and reading every closed
-  issue after the release is what catches a wrong choice.
-- **The other five still-open issues** were labelled after the candidate was
-  tagged and wait for the next release.
+- **The gate found one wrong close.** #5035 was closed although unfinished:
+  its pull request said the design stays open but carried the trailer. It was
+  reopened.
+- **The list missed at least ten finished issues.** Three carried a
+  hand-added label (#5085, #4592, #4212) and seven carried none (#5076,
+  #5155, #4978, #5070, #4967, #5017, #5039): each was finished by a pull
+  request written as "part of" with no trailer, several of them before the
+  trailer rule existed. They were found by a sweep of the open issues the
+  evening before the release, not by the collector, and closed by hand after
+  it. One more hand-added label (#4149) was wrong: only part of that issue
+  was built.
+- **Two still-open labelled issues** (#4471, #4703) were labelled after the
+  candidate was tagged and wait for the next release.
+
+So the list is exactly as right as each pull request's choice between "part
+of" and the trailer. Reading every closed issue after the release catches a
+wrong trailer. A missing trailer leaves no trace the collector can read, so
+only a sweep of the open issues before the release catches it.
 
 Not measured here: a closing keyword in a commit message reaching `main` and
 closing an issue outside the list, because the range held none naming an open
