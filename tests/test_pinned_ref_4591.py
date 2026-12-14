@@ -17,6 +17,13 @@ no network, no dependence on this repository's refs):
   H10. A `.git` that is not a repository (an empty directory): `GitUnusable`, not a skip, not a fail.
   H11. A full clone where the ref resolves to something that is not a commit (a blob id): the
       same failure as a missing ref. The pin must name a commit.
+  H12. `show_at_ref(repo, ref, rel, pinned_by=...)` on a full clone where the ref resolves and the
+      path exists at it: returns the file's text at THAT commit (not the working tree's).
+  H13. The ref resolves but the path does not exist at it: FAILS naming the pin, the ref and the path
+      (a broken pin, whatever the clone's depth: the commit is present, so absence is not shallowness).
+  H14. The file exists at the commit but is empty: FAILS (an empty baseline is never returned).
+  H15. The ref does not resolve: `show_at_ref` gives the same outcome as `require_ref` (fail in a
+      full clone, skip saying "shallow" in a shallow one).
   H9. A skip in a shallow clone and a failure in a full clone are different exception types:
       the helper never turns one into the other.
 """
@@ -158,3 +165,49 @@ def test_h11_a_blob_id_is_not_a_commit_and_fails(full):
     out = _outcome(repo, blob)
     assert isinstance(out, pytest.fail.Exception), repr(out)
     assert blob in str(out)
+
+
+def _show(repo, ref, rel):
+    try:
+        return pr.show_at_ref(repo, ref, rel, pinned_by=PIN)
+    except BaseException as exc:  # noqa: BLE001 -- see _outcome
+        return exc
+
+
+def test_h12_show_at_ref_returns_the_text_at_that_commit(full):
+    repo, first, tip = full
+    assert _show(repo, first, "a.txt") == "one\n"
+    assert _show(repo, tip, "a.txt") == "two\n"
+
+
+def test_h13_path_absent_at_a_resolving_ref_fails_naming_pin_ref_and_path(full):
+    repo, first, _tip = full
+    out = _show(repo, first, "no/such/file.py")
+    assert isinstance(out, pytest.fail.Exception), repr(out)
+    assert PIN in str(out) and first in str(out) and "no/such/file.py" in str(out)
+
+
+def test_h13b_path_absent_in_a_shallow_clone_whose_commit_is_present_still_fails(shallow):
+    repo, _first, tip = shallow
+    out = _show(repo, tip, "no/such/file.py")
+    assert isinstance(out, pytest.fail.Exception), repr(out)
+
+
+def test_h14_an_empty_file_at_the_commit_fails_and_is_not_returned(tmp_path):
+    repo = tmp_path / "emptyfile"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "e.txt").write_text("")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "empty")
+    sha = _git(repo, "rev-parse", "HEAD")
+    out = _show(repo, sha, "e.txt")
+    assert isinstance(out, pytest.fail.Exception), repr(out)
+
+
+def test_h15_show_at_ref_with_a_missing_ref_matches_require_ref(full, shallow):
+    full_out = _show(full[0], MISSING_SHA, "a.txt")
+    assert isinstance(full_out, pytest.fail.Exception), repr(full_out)
+    shallow_out = _show(shallow[0], shallow[1], "a.txt")
+    assert isinstance(shallow_out, pytest.skip.Exception), repr(shallow_out)
+    assert "shallow" in str(shallow_out).lower()
