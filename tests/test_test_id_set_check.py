@@ -2121,6 +2121,7 @@ def _fake_gh_result(stderr: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_3860_fetch_pr_body_names_a_non_pr_number_as_not_a_pull_request(monkeypatch: pytest.MonkeyPatch):
+    """The stderr strings in these cells were captured from real `gh pr view` on an issue number and on a missing repository (2026-12-14)."""
     _fake_gh_result("GraphQL: Could not resolve to a PullRequest with the number of 3853. (repository.pullRequest)", monkeypatch)
     with pytest.raises(NotAPullRequest):
         _fetch_pr_body("test-owner", "test-repo", 3853)
