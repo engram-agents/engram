@@ -43,6 +43,8 @@ from pathlib import Path
 
 import pytest
 
+from _pinned_ref import show_at_ref
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 HOOK_SRC_DIR = PROJECT_ROOT / "src" / "engram" / "hooks" / "claude"
 HOOK_NAME = "engram-lesson-tripwire-hook.py"
@@ -140,20 +142,21 @@ def flat(tmp_path_factory):
     shutil.copy(PROJECT_ROOT / "src" / "engram" / "engramd_owner_flags.py", root / "engramd_owner_flags.py")
     dev = root / "dev"
     shutil.copytree(new, dev)
+    dev_error = None
     try:
-        src = subprocess.run(
-            ["git", "show", f"{DEV_BASE}:src/engram/hooks/claude/{HOOK_NAME}"],
-            cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=10, check=True,
-        ).stdout
-    except Exception:  # noqa: BLE001
-        src = None
+        src = show_at_ref(PROJECT_ROOT, DEV_BASE, f"src/engram/hooks/claude/{HOOK_NAME}",
+                          pinned_by="tests/test_lesson_tripwire_total_budget_3677.py::DEV_BASE")
+    except (pytest.skip.Exception, pytest.fail.Exception) as exc:
+        # _pinned_ref decided (fail in a full clone, skip in a shallow one); the tests that
+        # compare against dev re-raise it, so the tests that do not need dev still run (#4591).
+        src, dev_error = None, exc
     if src is not None:
         (dev / HOOK_NAME).write_text(src)
     drv = root / "driver"
     drv.mkdir()
     (drv / "driver.py").write_text(DRIVER)
     return {"new": new / HOOK_NAME, "dev": (dev / HOOK_NAME) if src is not None else None,
-            "driver": drv / "driver.py", "root": root}
+            "dev_error": dev_error, "driver": drv / "driver.py", "root": root}
 
 
 def _ids(*nums, prefix="ph"):
@@ -234,7 +237,7 @@ def run(flat, tmp_path, *, which="new", harness="claude-code", nudges=None, chai
     home.mkdir(parents=True, exist_ok=True)
     hook = flat[which]
     if hook is None:
-        pytest.skip("base commit object not available for the differential")
+        raise flat["dev_error"]
     tripwires = [["tripwirepat", n, f"ls_ph{i}"] for i, n in enumerate(nudges or [])]
     scen = {"tripwires": tripwires, "chain": chain, "response": response, "terms": list(terms),
             "harness": harness, "ws4": ws4, "tool_use_id": tool_use_id, "raise_in": raise_in,

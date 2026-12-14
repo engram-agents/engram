@@ -65,6 +65,8 @@ from pathlib import Path
 
 import pytest
 
+from _pinned_ref import require_ref
+
 REPO = Path(__file__).resolve().parent.parent
 SRC = "src/engram/"
 BASE = "121033153e7b3ced065fe099c7f38b8976ce2001"
@@ -202,6 +204,9 @@ def retire_reason(paths, repo=REPO, base=BASE, sweep=SWEEP):
 
 
 def _base_text(rel, repo=REPO, base=BASE):
+    # The commit itself is decided by _pinned_ref (fail in a full clone, skip in a shallow one, #4591);
+    # the blob skip below stays: a present commit whose blob is not available (a blobless clone) proves nothing.
+    require_ref(repo, base, pinned_by="tests/test_prose_home_sweep_3863.py::BASE")
     r = _git("show", f"{base}:{SRC}{rel}", repo=repo)
     if r.returncode != 0:
         pytest.skip(f"base commit {base[:8]} or its file not available ({r.stderr.strip()[:80]})")
@@ -211,6 +216,7 @@ def _base_text(rel, repo=REPO, base=BASE):
 def _base_baseline(repo=REPO, base=BASE):
     """The baseline entries at the base commit; skips when that blob is not available
     (the commit can be present while its blob is not, in a blobless clone)."""
+    require_ref(repo, base, pinned_by="tests/test_prose_home_sweep_3863.py::BASE")
     r = _git("show", f"{base}:{BASELINE_REL}", repo=repo)
     if r.returncode != 0:
         pytest.skip(f"baseline at base commit {base[:8]} not available ({r.stderr.strip()[:80]})")
