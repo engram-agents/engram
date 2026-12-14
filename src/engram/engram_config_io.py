@@ -59,6 +59,10 @@ def _fg():
 
 # Newest backups kept by ``write_engram_config`` (#1989).
 BACKUP_KEEP = 7
+
+# How many backup names ``write_engram_config`` tries when a concurrent writer takes the
+# one it chose (#4721 item 1).
+BACKUP_NAME_ATTEMPTS = 16
 # Lost-key names listed in a ConfigShrinkError message (the rest are counted).
 SHRINK_NAMES_SHOWN = 20
 
@@ -558,7 +562,17 @@ def write_engram_config(path, data, *, allow_key_loss: bool = False):
     tree passes it, and it logs the lost key names to stderr.
 
     A changed file is first copied to ``<name>.engram-backup.<UTC stamp>[-n]``
-    (engram_file_guard's helpers); if that copy raises, nothing is written.  The
+    (engram_file_guard's helpers); if that copy raises, nothing is written.  A
+    name taken by a concurrent writer in the same second is chosen again, up to
+    BACKUP_NAME_ATTEMPTS times (#4721 item 1); the file itself stays
+    last-writer-wins, as before #1989.  There is no lock across a caller's read
+    and this replace: the shrink check re-reads the file here and compares
+    top-level key NAMES only, so a stale caller that drops a top-level key
+    another writer added is refused, but a changed value or anything below the
+    top level can be lost (and a top-level key added in the short window between
+    this call's read and its replace).  That holds for any two interleaved
+    writers, in the same second or not; the earlier state is in the later
+    writer's backup.  The
     backup keeps the source's mode and ACL, deliberately: a less-permissive copy
     is a recovery trap for a group-sharing seat.  (The ACL could be stripped and
     was deliberately not.)  Costs: retention is a confidentiality bound (anything
@@ -593,8 +607,18 @@ def write_engram_config(path, data, *, allow_key_loss: bool = False):
                 return None
         except OSError:
             pass
-        backup = _next_backup(path)
-        _fg().copy_exclusive(path, backup)  # raises -> nothing written
+        # #4721 item 1: another writer in the same second can take the chosen name between
+        # _next_backup and the publish (copy_exclusive never overwrites, it raises
+        # FileExistsError).  Choose again, a bounded number of times; any other error, or
+        # the last collision, raises with nothing written.
+        for attempt in range(BACKUP_NAME_ATTEMPTS):
+            backup = _next_backup(path)
+            try:
+                _fg().copy_exclusive(path, backup)
+                break
+            except FileExistsError:
+                if attempt == BACKUP_NAME_ATTEMPTS - 1:
+                    raise
     write_config_json(path, data)
     if backup is not None:
         _prune_backups(path)
