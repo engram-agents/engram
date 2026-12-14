@@ -118,3 +118,17 @@ def test_eight_threads_in_one_second_all_succeed(tmp_path, cio, fg, monkeypatch)
     assert errors == []
     assert json.loads(p.read_text())["v"] in range(1, 9)
     assert 1 <= len(_backups(tmp_path)) <= cio.BACKUP_KEEP
+
+
+def test_stale_caller_dropping_a_new_top_level_key_is_refused(tmp_path, cio, fg, monkeypatch):
+    """The bound the docstring states: the shrink check re-reads the file inside the
+    call, so a stale view that lacks a top-level key another writer added is refused,
+    and the other writer's file stays as it is."""
+    monkeypatch.setattr(fg, "utc_stamp", lambda: STAMP)
+    p = _cfg(tmp_path, {"v": 0})
+    stale = json.loads(p.read_text())          # writer B reads
+    cio.write_engram_config(p, {"v": 0, "added": 1})  # writer A adds a top-level key
+    stale["v"] = 2
+    with pytest.raises(cio.ConfigShrinkError):
+        cio.write_engram_config(p, stale)        # B writes its stale view
+    assert json.loads(p.read_text()) == {"v": 0, "added": 1}

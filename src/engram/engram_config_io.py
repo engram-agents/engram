@@ -555,11 +555,14 @@ def write_engram_config(path, data, *, allow_key_loss: bool = False):
     (engram_file_guard's helpers); if that copy raises, nothing is written.  A
     name taken by a concurrent writer in the same second is chosen again, up to
     BACKUP_NAME_ATTEMPTS times (#4721 item 1); the file itself stays
-    last-writer-wins, as before #1989.  That includes a lost update: two writers
-    that read the same file can each publish, and the later one drops keys the
-    earlier one added (its shrink check compared against what it read, not what
-    is there now); the dropped state is in the later writer's backup.  There is
-    no lock across read and replace.  The
+    last-writer-wins, as before #1989.  There is no lock across a caller's read
+    and this replace: the shrink check re-reads the file here and compares
+    top-level key NAMES only, so a stale caller that drops a top-level key
+    another writer added is refused, but a changed value or anything below the
+    top level can be lost (and a top-level key added in the short window between
+    this call's read and its replace).  That holds for any two interleaved
+    writers, in the same second or not; the earlier state is in the later
+    writer's backup.  The
     backup keeps the source's mode and ACL, deliberately: a less-permissive copy
     is a recovery trap for a group-sharing seat.  (The ACL could be stripped and
     was deliberately not.)  Costs: retention is a confidentiality bound (anything
