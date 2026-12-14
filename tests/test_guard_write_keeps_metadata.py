@@ -106,6 +106,35 @@ def test_the_two_renderings_of_one_planted_entry_canonicalise_equal():
     assert canon[0] == canon[1] == "user:nobody allow read"
 
 
+def _fake_ls(monkeypatch, entry_lines):
+    """Run `_acl_entries` on its macOS branch with no real `ls`: DARWIN forced on, subprocess.run faked."""
+    listing = "-rw-r--r--+ 1 someone staff 2 Dec 14 18:00 file\n" + "".join(
+        f" {i}: {line}\n" for i, line in enumerate(entry_lines))
+    monkeypatch.setattr(sys.modules[__name__], "DARWIN", True)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: type("R", (), {"stdout": listing})())
+
+
+def test_w1_acl_entries_reads_one_entry_the_same_in_name_and_guid_form(monkeypatch, tmp_path):
+    _fake_ls(monkeypatch, ["user:nobody allow read"])
+    by_name = _acl_entries(tmp_path / "f")
+    _fake_ls(monkeypatch, [f"{_NOBODY_GUID} allow read"])
+    by_guid = _acl_entries(tmp_path / "f")
+    assert by_name == by_guid == ["user:nobody allow read"]
+
+
+def test_w2_acl_entries_names_every_entry_of_a_mixed_form_listing(monkeypatch, tmp_path):
+    _fake_ls(monkeypatch, [f"{_NOBODY_GUID} allow read", "user:daemon allow list,file_inherit"])
+    assert _acl_entries(tmp_path / "f") == ["user:nobody allow read", "user:daemon allow list,file_inherit"]
+    _fake_ls(monkeypatch, ["user:nobody allow read", f"{_DAEMON_GUID} allow list,file_inherit"])
+    assert _acl_entries(tmp_path / "f") == ["user:nobody allow read", "user:daemon allow list,file_inherit"]
+
+
+def test_w3_acl_entries_passes_an_unknown_guid_through_unchanged(monkeypatch, tmp_path):
+    other = "FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000002 allow read"
+    _fake_ls(monkeypatch, [f"{_NOBODY_GUID} allow read", other])
+    assert _acl_entries(tmp_path / "f") == ["user:nobody allow read", other]
+
+
 def _plant_acl(path: Path) -> str:
     """Give `path` a named-user read entry for `nobody`; return the text that names it."""
     if DARWIN:
