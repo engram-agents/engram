@@ -2142,6 +2142,14 @@ def test_3860_fetch_pr_body_a_missing_repository_is_not_a_non_pr_reference(monke
     assert type(info.value) is GhFetchError
 
 
+def test_3860_not_a_pull_request_is_a_gh_fetch_error_for_a_caller_that_knows_nothing_of_it():
+    """The class's contract: an `except GhFetchError` written before #3860 still catches it."""
+    try:
+        raise NotAPullRequest("simulated")
+    except GhFetchError as exc:
+        assert isinstance(exc, NotAPullRequest)
+
+
 def _runner_with_non_pr_101(owner: str, repo: str, pr_number: int) -> str:
     if pr_number == 101:
         raise NotAPullRequest("simulated: Could not resolve to a PullRequest with the number of 101")
