@@ -2161,7 +2161,7 @@ def test_3860_a_non_pr_reference_is_a_note_not_a_warning(tmp_path: Path):
     assert warnings == []
     assert len(notes) == 1 and "#101" in notes[0]
     assert "ABSENT" not in notes[0], "a non-PR reference is skipped, not a fail-safe absence"
-    assert sorted(m.test_id for m in markers) == ["tests/test_mod.py::test_b", "tests/test_mod.py::test_c"]
+    assert sorted(m.id for m in markers) == ["tests/test_mod.py::test_b", "tests/test_mod.py::test_c"]
 
 
 def test_3860_without_a_notes_sink_the_old_warning_stays(tmp_path: Path):
@@ -2189,7 +2189,7 @@ def test_3860_a_real_failure_beside_a_non_pr_reference_still_warns(tmp_path: Pat
     )
     assert len(warnings) == 1 and "#102" in warnings[0]
     assert len(notes) == 1 and "#101" in notes[0]
-    assert [m.test_id for m in markers] == ["tests/test_mod.py::test_c"]
+    assert [m.id for m in markers] == ["tests/test_mod.py::test_c"]
 
 
 def test_3860_a_skipped_reference_never_accounts_for_a_disappearance(tmp_path: Path):

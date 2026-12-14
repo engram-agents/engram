@@ -1120,7 +1120,13 @@ def _fetch_pr_body(owner: str, repo: str, pr_number: int) -> str:
         text=True,
     )
     if result.returncode != 0:
-        raise GhFetchError(f"gh pr view {pr_number} --repo {owner}/{repo} failed: {result.stderr.strip()}")
+        message = f"gh pr view {pr_number} --repo {owner}/{repo} failed: {result.stderr.strip()}"
+        # #3860: only GitHub's "no such PULL REQUEST" answer names an issue number;
+        # "Could not resolve to a Repository" (a wrong repo) and every other
+        # failure stay a plain GhFetchError.
+        if "Could not resolve to a PullRequest" in result.stderr:
+            raise NotAPullRequest(message)
+        raise GhFetchError(message)
     return result.stdout
 
 
@@ -1202,6 +1208,18 @@ def collect_markers_from_merged_range(
     for pr_number in _extract_merged_pr_numbers(repo_root, base, head):
         try:
             body = runner(gh_owner, gh_repo, pr_number)
+        except NotAPullRequest:
+            if notes is None:
+                warnings.append(
+                    f"could not fetch PR #{pr_number}'s body (#{pr_number} is not a pull request) -- its "
+                    f"Removed-test markers, if any, are being treated as ABSENT "
+                    f"(fail-safe: a fetch failure never counts as accounted-for)."
+                )
+            else:
+                # #3860: a branch commit subject ending in `(#<issue>)` names an
+                # issue; there is no body to read, so nothing is lost.
+                notes.append(f"#{pr_number} is not a pull request (a commit subject ends in its number); skipped.")
+            continue
         except GhFetchError as exc:
             warnings.append(
                 f"could not fetch PR #{pr_number}'s body ({exc}) -- its "
@@ -1376,9 +1394,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         gh_owner, gh_repo_name = args.gh_repo.split("/", 1)
 
+    range_notes: list[str] = []
     try:
         range_markers, range_warnings = collect_range_markers_if_needed(
-            preliminary_report, repo_root, args.base, args.head, gh_owner, gh_repo_name
+            preliminary_report, repo_root, args.base, args.head, gh_owner, gh_repo_name, notes=range_notes
         )
     except GitReadError as exc:
         print(f"test_id_set_check: error — {exc}", file=sys.stderr)
@@ -1393,6 +1412,9 @@ def main(argv: list[str] | None = None) -> int:
     range_annotation = "::warning::" if gh_owner is None else "::error::"
     for warning in range_warnings:
         print(f"{range_annotation}test_id_set_check: {warning}", file=sys.stderr)
+
+    for note in range_notes:
+        print(f"::notice::test_id_set_check: {note}", file=sys.stderr)
 
     markers = markers + range_markers
     report = evaluate(base_ids, head_ids, markers, tuple(unparsed_removed_test_lines))
