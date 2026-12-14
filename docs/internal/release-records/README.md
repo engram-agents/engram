@@ -31,3 +31,7 @@ The skip set of the gate seat's G2 whole run on v0.5.7-rc2 (`96085799`, 2026-11-
 ## `vX.Y.Z.md`
 
 The release record (`docs/internal/RELEASING.md` step 10): who held which seat, the candidates, each gate with its run and result, the ids of the release, the soak, and what was not run. `v0.5.7.md` is the first.
+
+## `v0.5.8-skips.json`
+
+The skip set of the gate seat's G2 whole run on v0.5.8-rc3 (`3e08afb1`, 2026-12-13; fresh full clone, five shards, the `tests.yml` knobs including `ENGRAM_NO_EMBEDDINGS=1`, Linux, Python 3.12): 47,404 ids, 46,985 passed, 419 skipped, 0 failed, reasons from a re-run of those ids at the same commit (83 distinct reasons, none missing). The release tag `v0.5.8` is on that same commit, so no carry-over run was needed. Made by the gate seat (Borges). Against v0.5.7: 14 new skips, 71 no longer skipped; 70 of the 71 are cells that compare with `origin/dev` and run only when the commit is not already inside `dev`, which was the case for the first time here because the release branch carried its own copies of soak fixes. A shallow checkout skips them all.

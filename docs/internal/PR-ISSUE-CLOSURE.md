@@ -283,3 +283,33 @@ next release: the open `fixed-in-dev` issues before, and their state after.
 brackets are invisible to the parser), the query-lag timings and the
 umwelt#674/#632 incident stay true. Their instructions to write `[closes #N]`
 in a title and a closing line in a body no longer apply to a PR into `dev`.
+
+## The first real release under this rule: v0.5.8 (2026-12-14)
+
+What the 2026-12-02 probes measured on a throwaway repository held on this
+repository, with its branch rules, at a real release.
+
+- **Before the push:** 46 open issues carried `fixed-in-dev`. The release pull
+  request (#5190) listed 40, equal to `tools/release_issues.py collect`'s
+  output. The collector's second list (closing keywords in commit subjects in
+  the range) named 111 issues, every one already closed.
+- **The push:** `main` was fast-forwarded `47328707..3e08afb1` at 16:09:57 UTC.
+  The release pull request read `OPEN` seconds later and `MERGED` (16:09:58
+  UTC) at the next read.
+- **After the push:** exactly the 40 listed issues closed, and no other. Six
+  stayed open with the label.
+- **The gate found one wrong close and one miss, with one root.** #5035 was
+  closed although unfinished: its pull request said the design stays open but
+  carried the trailer. It was reopened. #5085 was finished in the release but
+  not listed: its pull request was written as "part of" and carried no
+  trailer. It was closed by hand. So the list is exactly as right as each pull
+  request's choice between "part of" and the trailer, and reading every closed
+  issue after the release is what catches a wrong choice.
+- **The other five still-open issues** were labelled after the candidate was
+  tagged and wait for the next release.
+
+Not measured here: a closing keyword in a commit message reaching `main` and
+closing an issue outside the list, because the range held none naming an open
+issue.
+
+The release record is `docs/internal/release-records/v0.5.8.md`.

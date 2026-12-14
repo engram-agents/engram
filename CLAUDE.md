@@ -1091,10 +1091,11 @@ closed. The rule starts with the first PR merged after it. A PR that was already
 open with a `[closes #N]` title tag or a closing line in its body goes red at its
 next push: retitle it, and name each issue it finishes in a trailer line.
 
-**Not yet confirmed on a real release:** that engram's `release/X.Y.Z` → `main`
-fast-forward closes exactly the listed issues. The release seat lists the open
-`fixed-in-dev` issues before and after the next release and records the result
-in `docs/internal/PR-ISSUE-CLOSURE.md`.
+**Confirmed on a real release (v0.5.8, 2026-12-14):** the `release/X.Y.Z` →
+`main` fast-forward closed exactly the listed issues. The gate still found one
+issue closed in error (a trailer on a PR that only contributed) and one
+finished issue the list missed (no trailer on the PR that finished it). Result:
+`docs/internal/PR-ISSUE-CLOSURE.md`, last section.
 
 *Measurements and incidents behind this section (the 2026-12-02 probes, the
 2026-11-11 dev-merge measurements, the backtick and fence tests, umwelt#674/#632):
