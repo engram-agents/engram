@@ -1092,11 +1092,12 @@ open with a `[closes #N]` title tag or a closing line in its body goes red at it
 next push: retitle it, and name each issue it finishes in a trailer line.
 
 **Confirmed on a real release (v0.5.8, 2026-12-14):** the `release/X.Y.Z` →
-`main` fast-forward closed exactly the listed issues. The gate still found one
-issue closed in error (a trailer on a PR that only contributed) and one
-finished issue the list missed (no trailer on the PR that finished it). Not
-measured there: a keyword in a commit message closing an issue outside the
-list (the range held none). Result: `docs/internal/PR-ISSUE-CLOSURE.md`, last
+`main` fast-forward closed exactly the listed issues. The gate found one issue
+closed in error (a trailer on a PR that only contributed); a sweep of the open
+issues before the release found at least ten finished issues the list missed
+(no trailer on the PR that finished them). Not measured there: a keyword in a
+commit message closing an issue outside the list (the range held none naming
+an open issue). Result: `docs/internal/PR-ISSUE-CLOSURE.md`, last
 section.
 
 *Measurements and incidents behind this section (the 2026-12-02 probes, the
