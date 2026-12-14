@@ -10,13 +10,18 @@ Contract (stated first, asserted here):
 - R3: a thread that does not exist yet is still "no thread": ``read_dm_thread``
   returns ``[]`` and ``append_dm`` creates it. Narrowing the handler must not
   turn the normal first-message path into an error.
+- F1: the wake feed over every thread (``build_updates``) skips a thread that
+  cannot be read and still serves the others. Since R1 the store raises there,
+  so the feed must catch it: one unreadable thread must not fail every seat's
+  ``/api/updates``.
 - S1: every ``except OSError`` handler in ``store_file.py`` carries a written
   verdict below, keyed by its enclosing function. A new broad handler, or one
   that moves, reddens the sweep the day it lands; a sweep that finds none fails.
 
-R1 and R2 make the read fail two ways: a real ``chmod 000`` (skipped as root,
-where the mode does not stop the read) and an ``EIO`` injected at the read core,
-so the cells do not depend on the uid running them.
+R1 and R2 make the read fail three ways: a real ``chmod 000`` (skipped as root,
+where the mode does not stop the read), and an ``EACCES`` and an ``EIO`` injected
+at the read core, so the permission case does not depend on the uid running
+them.
 """
 
 import ast
@@ -53,17 +58,22 @@ def _make_unreadable(how, path, monkeypatch):
         os.chmod(path, 0)
         return PermissionError
     real = store_file._read_store_file_text
+    if how == "eacces":
+        # OSError(EACCES, ...) constructs a PermissionError.
+        err, exc_type = OSError(errno.EACCES, "Permission denied", str(path)), PermissionError
+    else:
+        err, exc_type = OSError(errno.EIO, "Input/output error", str(path)), OSError
 
-    def _eio(p, *args, **kwargs):
+    def _fail(p, *args, **kwargs):
         if Path(p) == path:
-            raise OSError(errno.EIO, "Input/output error", str(p))
+            raise err
         return real(p, *args, **kwargs)
 
-    monkeypatch.setattr(store_file, "_read_store_file_text", _eio)
-    return OSError
+    monkeypatch.setattr(store_file, "_read_store_file_text", _fail)
+    return exc_type
 
 
-@pytest.mark.parametrize("how", ["chmod", "eio"])
+@pytest.mark.parametrize("how", ["chmod", "eacces", "eio"])
 def test_r1_unreadable_thread_raises_instead_of_reading_empty(tmp_path, monkeypatch, how):
     store, path = _seeded(tmp_path)
     exc_type = _make_unreadable(how, path, monkeypatch)
@@ -74,7 +84,7 @@ def test_r1_unreadable_thread_raises_instead_of_reading_empty(tmp_path, monkeypa
         os.chmod(path, 0o600)
 
 
-@pytest.mark.parametrize("how", ["chmod", "eio"])
+@pytest.mark.parametrize("how", ["chmod", "eacces", "eio"])
 def test_r2_append_into_unreadable_thread_raises_and_keeps_the_bytes(tmp_path, monkeypatch, how):
     store, path = _seeded(tmp_path)
     before = path.read_bytes()
@@ -87,6 +97,25 @@ def test_r2_append_into_unreadable_thread_raises_and_keeps_the_bytes(tmp_path, m
         monkeypatch.undo()  # the checks below read the file for real
     assert path.read_bytes() == before
     assert [m.body for m in store.read_dm_thread("ariadne", "sol")] == ["first"]
+
+
+@pytest.mark.parametrize("how", ["eacces", "eio"])
+def test_f1_wake_feed_skips_an_unreadable_thread_and_serves_the_rest(tmp_path, monkeypatch, how):
+    from forum.coordination import SeqAllocator
+    from forum.coordination.updates import build_updates
+
+    store = FileStore(tmp_path)
+    store.append_dm("sol", "ariadne", "healthy", seq=5, ts="2026-12-14T00:00:00Z")
+    store.append_dm("borges", "ariadne", "unreadable", seq=6, ts="2026-12-14T00:00:00Z")
+    bad = next(p for p in store.dm_dir.glob("*.md") if "borges" in p.name)
+    _make_unreadable(how, bad, monkeypatch)
+
+    out = build_updates(
+        store, SeqAllocator(recover=lambda: 100), "ariadne",
+        since=0, kinds=("dm",), now_fn=lambda: "2026-12-14T01:00:00Z",
+    )
+    bodies = [u["body"] for u in out["updates"] if u["kind"] == "dm"]
+    assert bodies == ["healthy"]
 
 
 def test_r3_missing_thread_is_still_no_thread(tmp_path):
@@ -132,10 +161,13 @@ def _oserror_handlers():
         if isinstance(node, ast.Tuple):
             return [n for e in node.elts for n in names(e)]
         if isinstance(node, ast.Name):
-            return [node.id]
-        if isinstance(node, ast.Attribute):
-            return [node.attr]
-        return []
+            ident = node.id
+        elif isinstance(node, ast.Attribute):
+            ident = node.attr
+        else:
+            return []
+        # IOError and EnvironmentError are the same class as OSError.
+        return ["OSError" if ident in ("IOError", "EnvironmentError") else ident]
 
     def walk(node, func):
         for child in ast.iter_child_nodes(node):
