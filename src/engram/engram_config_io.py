@@ -178,20 +178,30 @@ class ConfigMissingError(FileNotFoundError):
     def __init__(self, path):
         self.path = Path(path)
         q = shlex.quote(str(self.path))
-        backups = backup_paths(self.path)
-        infix = self.path.name + _fg().STAMPED_BACKUP_INFIX
+        try:
+            infix = self.path.name + _fg().STAMPED_BACKUP_INFIX
+            backups = backup_paths(self.path)
+        except ImportError as exc:
+            # #4721 item 2: a layout without engram_file_guard must still get the recovery
+            # text below, not a ModuleNotFoundError in its place.
+            infix, backups, guard_error = None, None, f"{type(exc).__name__}: {exc}"
         lead = (f"{self.path}: config.json is missing while knowledge.db exists; "
                 if (self.path.parent / "knowledge.db").exists() else f"{self.path}: config.json is missing; ")
         parts = [lead + "refusing to create it from empty (the turn counter would restart and "
                  "self_lineage would be blank)."]
-        if backups:
+        if backups is None:
+            parts.append(f"No backups could be listed (engram_file_guard could not be imported: {guard_error}); "
+                         f"look in {shlex.quote(str(self.path.parent))} for files whose names start "
+                         f"with {shlex.quote(self.path.name)} and a backup stamp, and check the data "
+                         "dir's git history.")
+        elif backups:
             parts.append("Backups beside it, newest first:")
             for b in reversed(backups):
                 label = backup_candidate_label(b)
                 parts.append(f"  {shlex.quote(str(b))}  [{b.name[len(infix):]}]" + (f"  {label}" if label else ""))
         else:
             parts.append(f"No backup was found beside it (they are named "
-                         f"{shlex.quote(self.path.name + _fg().STAMPED_BACKUP_INFIX)}<UTC stamp>); "
+                         f"{shlex.quote(infix)}<UTC stamp>); "
                          "check the data dir's git history.")
         parts.append("The user decides which backup to restore: the newest may itself be a regenerated "
                      "default from before this fix, and restoring it sets whatever self_lineage it holds.")
