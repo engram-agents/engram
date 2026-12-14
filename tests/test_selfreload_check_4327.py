@@ -2737,6 +2737,11 @@ def test_root_the_position_checks_follow_the_seat_home_checks_and_precede_the_de
     _refusal(seat, "the mod runs from", mod_root=str(other))
     seat.ns = _helper_namespace()
     _refusal(seat, "the helper runs from")
+    # a record the gate cannot even read is refused after the position, not before it
+    (seat.home / ".deployed-version").unlink()
+    _refusal(seat, "the helper runs from")
+    seat.ns = _helper_namespace(str(seat.helper))
+    _refusal(seat, "the mod runs from", mod_root=str(other))
     # the seat home is checked first, whatever the roots say
     _refusal(seat, "seat home is not an absolute path", home="relative/dir", mod_root=str(other))
     # and an empty pin is still first of all
