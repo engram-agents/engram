@@ -381,39 +381,11 @@ def read_model_tail(transcript, max_bytes: int) -> TailResult:
     newest entry larger than the bound lands here): never an older row's id, and
     never a guess.  Never raises.  Opens non-blocking and refuses anything that is
     not a regular file, so a FIFO cannot hang a hook."""
-    import errno
-    import stat
-    try:
-        fd = os.open(os.fspath(transcript), os.O_RDONLY | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return TailResult(reason="transcript_not_found")
-    except NotADirectoryError:
-        return TailResult(reason="transcript_not_found")
-    except OSError:
-        return TailResult(reason="transcript_unreadable")
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return TailResult(reason="transcript_unreadable")
-        size = st.st_size
-        start = max(0, size - max(0, int(max_bytes)))
-        os.lseek(fd, start, os.SEEK_SET)
-        chunks, left = [], size - start
-        while left > 0:
-            b = os.read(fd, min(left, 1 << 20))
-            if not b:
-                break
-            chunks.append(b)
-            left -= len(b)
-        data = b"".join(chunks)
-    except OSError as e:
-        return TailResult(reason="transcript_unreadable" if e.errno != errno.ENOENT else "transcript_not_found")
-    finally:
-        os.close(fd)
-    truncated = start > 0
-    if truncated:
-        nl = data.find(b"\n")
-        data = b"" if nl < 0 else data[nl + 1:]
+    # #4635: the one bounded read shared with the calling-entry scan (``_read_window_sized``), so a
+    # hardening fix to the open / regular-file check / chunked read / partial-line drop reaches both.
+    data, truncated, reason, _size = _read_window_sized(transcript, max(0, int(max_bytes)))
+    if reason is not None:
+        return TailResult(reason=reason)
     text = data.decode("utf-8", errors="replace")
     if not text.strip():
         return TailResult(reason="window_exceeded" if truncated else "no_model_row")
