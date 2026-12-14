@@ -17,7 +17,10 @@
 //   R-p an ok update after a failed one grants the reload (only a LATER failure revokes)
 //   R-q a reconnect row does not spend the reload grant
 //   R-r a reload whose row could not be written still spends the grant, and a new ok update opens it again
+//   R-s a reload that ERRORED with its row lost still spends the grant (the spend is for a reload that ran, not only an ok one)
+//   R-t a reload that TIMED OUT with its row lost still spends the grant
 import { expect, test } from 'claude-code/testing'
+import { STEP_TIMEOUT_MS } from './selfreload.ts'
 import { COMPLETE, PASS, ROWS, SESSION, START, callStep, rig, rows, seedRow } from './kit.ts'
 
 const ON = { options: { enabled: true } }
@@ -241,4 +244,32 @@ test('R-r a reload whose row could not be written still spends the grant; a new 
   expect((await callStep($, 'update')).deny).toBeUndefined()
   await $.turn.complete(COMPLETE)
   expect((await callStep($, 'reload')).deny).toBeUndefined()
+})
+
+test('R-s a reload that errored with its row lost still spends the grant; a new ok update opens it again', ON, async ($, on) => {
+  const { seen, ctl } = rig(on, { gate: PASS, command: 'throw' })
+  seedRow(seen, '00000000000001-00001-update', UPDATE_OK)
+  await $.session.start(START)
+  expect((await callStep($, 'reload')).deny).toBeUndefined()
+  ctl.failWrites = 'all'
+  await $.turn.complete(COMPLETE)
+  ctl.failWrites = undefined
+  expect(seen.commandCalls.length).toBe(1) // the command really ran (and threw)
+  expect(rows(seen).filter(r => r.step === 'reload').length).toBe(0) // the row really was lost
+  expect((await callStep($, 'reload')).deny).toBeDefined()
+})
+
+test('R-t a reload that timed out with its row lost still spends the grant', ON, async ($, on) => {
+  const { seen, ctl, clock } = rig(on, { gate: PASS, command: 'hang' })
+  seedRow(seen, '00000000000001-00001-update', UPDATE_OK)
+  await $.session.start(START)
+  expect((await callStep($, 'reload')).deny).toBeUndefined()
+  ctl.failWrites = 'all'
+  const done = $.turn.complete(COMPLETE)
+  await clock.advance(STEP_TIMEOUT_MS)
+  await done
+  ctl.failWrites = undefined
+  expect(seen.commandCalls.length).toBe(1) // the command started and never returned
+  expect(rows(seen).filter(r => r.step === 'reload').length).toBe(0) // the timeout row was lost
+  expect((await callStep($, 'reload')).deny).toBeDefined()
 })
