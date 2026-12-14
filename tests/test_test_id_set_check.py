@@ -69,6 +69,7 @@ read_sources_at_rev = _mod.read_sources_at_rev
 _parse_workflow_scan_roots = _mod._parse_workflow_scan_roots
 TEST_SCAN_ROOTS = _mod.TEST_SCAN_ROOTS
 GhFetchError = _mod.GhFetchError
+NotAPullRequest = _mod.NotAPullRequest
 _fetch_pr_body = _mod._fetch_pr_body
 _extract_merged_pr_numbers = _mod._extract_merged_pr_numbers
 collect_markers_from_merged_range = _mod.collect_markers_from_merged_range

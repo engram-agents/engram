@@ -271,6 +271,14 @@ class GhFetchError(Exception):
     named on stderr — never a silent pass."""
 
 
+class NotAPullRequest(GhFetchError):
+    """#3860: `gh pr view <N>` answered that <N> is not a pull request (the
+    number names an ISSUE, as in a branch commit subject ending in
+    `(#<issue>)`). A subclass of GhFetchError, so a caller that knows nothing
+    about it keeps today's behaviour; only a caller that opts in (by passing
+    `notes`) treats it as a skipped reference rather than a failed fetch."""
+
+
 # ---------------------------------------------------------------------------
 # Test-id collection — pure, AST-based
 # ---------------------------------------------------------------------------
@@ -1149,6 +1157,7 @@ def collect_markers_from_merged_range(
     gh_repo: str,
     *,
     gh_runner: Callable[[str, str, int], str] | None = None,
+    notes: list[str] | None = None,
 ) -> tuple[list[Marker], list[str]]:
     """#3117 -- the THIRD marker source: every already-merged PR's own body
     in the base..head range, identified via `_extract_merged_pr_numbers` and
@@ -1213,6 +1222,7 @@ def collect_range_markers_if_needed(
     gh_repo: str | None,
     *,
     gh_runner: Callable[[str, str, int], str] | None = None,
+    notes: list[str] | None = None,
 ) -> tuple[list[Marker], list[str]]:
     """#3117's "only fetch what's actually needed" gate: `main()` calls this
     with a PRELIMINARY report (evaluated from the body + diff sources only,
@@ -1251,7 +1261,9 @@ def collect_range_markers_if_needed(
             "--gh-repo OWNER/REPO to also check already-merged PRs' own "
             "bodies for Removed-test markers."
         ]
-    return collect_markers_from_merged_range(repo_root, base, head, gh_owner, gh_repo, gh_runner=gh_runner)
+    return collect_markers_from_merged_range(
+        repo_root, base, head, gh_owner, gh_repo, gh_runner=gh_runner, notes=notes
+    )
 
 
 # ---------------------------------------------------------------------------
