@@ -62,7 +62,7 @@ def test_blocked_file_guard_keeps_recovery_text(tmp_path):
     msg = out["msg"]
     assert str(cfg) in msg
     assert "No backups could be listed" in msg
-    assert "engram_file_guard could not be imported" in msg
+    assert "engram_file_guard could not be imported: ModuleNotFoundError" in msg
     assert "cp -p <the backup you chose>" in msg
     assert "write-default-config.py" in msg
 

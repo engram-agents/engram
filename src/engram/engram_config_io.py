@@ -181,16 +181,16 @@ class ConfigMissingError(FileNotFoundError):
         try:
             infix = self.path.name + _fg().STAMPED_BACKUP_INFIX
             backups = backup_paths(self.path)
-        except ImportError:
+        except ImportError as exc:
             # #4721 item 2: a layout without engram_file_guard must still get the recovery
             # text below, not a ModuleNotFoundError in its place.
-            infix, backups = None, None
+            infix, backups, guard_error = None, None, f"{type(exc).__name__}: {exc}"
         lead = (f"{self.path}: config.json is missing while knowledge.db exists; "
                 if (self.path.parent / "knowledge.db").exists() else f"{self.path}: config.json is missing; ")
         parts = [lead + "refusing to create it from empty (the turn counter would restart and "
                  "self_lineage would be blank)."]
         if backups is None:
-            parts.append(f"No backups could be listed (engram_file_guard could not be imported); "
+            parts.append(f"No backups could be listed (engram_file_guard could not be imported: {guard_error}); "
                          f"look in {shlex.quote(str(self.path.parent))} for files whose names start "
                          f"with {shlex.quote(self.path.name)} and a backup stamp, and check the data "
                          "dir's git history.")
