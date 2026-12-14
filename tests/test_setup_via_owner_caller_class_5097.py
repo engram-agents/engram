@@ -218,9 +218,11 @@ def test_b2_the_failing_ping_is_repeated_once_the_window_has_passed(home, monkey
     monkeypatch.setattr(core, "SETUP_OWNER_FAILING_CACHE_S", 0.2)
     pings = _Pings(monkeypatch, lambda ns: ns.Unavailable("timeout"))
     core._get_db().close()
+    core._get_db().close()
+    assert pings.count == 1, pings.timeouts       # inside the window: cached (without this a dropped cache passes)
     time.sleep(0.4)
     core._get_db().close()
-    assert pings.count == 2, pings.timeouts
+    assert pings.count == 2, pings.timeouts       # past it: the owner is asked again
 
 
 def test_b3_inside_the_window_a_store_below_latest_still_raises_every_time(home, monkeypatch):
