@@ -19,8 +19,11 @@ Fixtures are imported from the PR2 file, not copied.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -310,3 +313,43 @@ def test_b7_the_hook_ping_bound_is_below_the_smallest_hook_budget():
         f"SETUP_OWNER_HOOK_PING_S={bound} s is not below the smallest hook timeout in hooks.json ({smallest} s): "
         f"a hook would be killed by the harness before its ping returns"
     )
+
+
+def test_b8_a_failing_entry_for_one_store_does_not_silence_another(home, monkeypatch):
+    """Contract: a failing decision recorded for store A suppresses pings ONLY for store A.
+
+    Inside A's window, a `_get_db()` for a different store B in the same process still pings B's owner
+    (and records B's own entry); A stays suppressed. The cell causes a REAL failing decision on A, then moves
+    the SAME module to B: a constant cache key would make B read A's live entry and skip its ping."""
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    other = Path(tempfile.mkdtemp(prefix="s2b-"))     # short path, like the `home` fixture
+    try:
+        # each _real_store_at builds a fresh engram_core module and the cache dict lives on it, so the
+        # module the cell uses must be the LAST one built: B first, A last
+        _real_store_at(other, latest)
+        _write_config(other, flag=True)
+        _real_store_at(home, latest)
+        _write_config(home, flag=True)
+        core = _server_ready(home, monkeypatch)
+        key_a = str((home / "knowledge.db").resolve())
+        key_b = str((other / "knowledge.db").resolve())
+        assert key_a != key_b
+        pings = _Pings(monkeypatch, lambda ns: ns.Unavailable("timeout"))
+
+        core._get_db().close()
+        assert pings.count == 1, pings.timeouts                  # A failed for real: its entry is recorded
+        assert key_a in core._setup_owner_failing_until
+
+        core._configure_paths(str(other))
+        core._db_setup_done_paths.clear()
+        core._get_db().close()
+        assert pings.count == 2, pings.timeouts                  # B is pinged although A's entry is live
+        assert key_b in core._setup_owner_failing_until
+
+        core._configure_paths(str(home))
+        core._get_db().close()
+        assert pings.count == 2, pings.timeouts                  # A is still inside its own window
+        assert key_a in core._setup_owner_failing_until and key_b in core._setup_owner_failing_until
+    finally:
+        os.chmod(other, 0o700)
+        shutil.rmtree(other, ignore_errors=True)
