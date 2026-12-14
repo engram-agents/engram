@@ -872,6 +872,8 @@ _SETUP_LOCK_POLL_S = 0.05
 SETUP_WAIT_HOOK = "hook"
 SETUP_WAIT_SERVER = "server"
 SETUP_WAIT_OWNER = "owner"
+# #5097: the one place the caller classes are listed, for `_set_process_setup_wait`.
+_SETUP_WAIT_CLASSES = (SETUP_WAIT_HOOK, SETUP_WAIT_SERVER, SETUP_WAIT_OWNER)
 
 # ── #3882 (U19 of #2652): the store-MAINTENANCE lock ────────────────────────
 # The same primitive under a second name: `<db>.maint.lockdir`. The engramd owner holds it for its whole
@@ -7580,7 +7582,28 @@ def _run_db_one_time_setup(
 #   owner LIVE, server-class                                         ask `ensure_setup` ONCE; no setup statement here;
 #   owner up but FAILING (ping not Ok, or the ask fails any other way)  no setup here; a store at the current schema
 #       proceeds, a store behind raises. A no-answer is never read as "the owner is old" nor as leave to migrate.
+# The caller class of `_get_db()` (#5097): an explicit `setup_wait` argument wins, else the process default, else the
+# server class. `EngramClient(setup_wait=...)` makes its class the process default (`_set_process_setup_wait`), so a hook
+# process stays a hook for every later tool call and never asks `ensure_setup` from its first one. A process that never
+# builds a client with a class has no default and is the server class, as before.
+# A "failing" decision (the ping did not succeed, the ask failed other than `down`, a malformed answer) is remembered
+# in-process for SETUP_OWNER_FAILING_CACHE_S per resolved DB path: inside the window nothing is pinged and nothing is
+# asked (a hung owner costs one ping per window, not one per call), but the read-only version probe still runs every
+# time, so a store behind still raises. The hook class pings with SETUP_OWNER_HOOK_PING_S, below every hook's budget.
 SETUP_VIA_OWNER_FLAG_KEY = "setup_via_owner"
+SETUP_OWNER_FAILING_CACHE_S = 30.0
+SETUP_OWNER_HOOK_PING_S = 1.0
+_setup_owner_failing_until: "dict[str, float]" = {}   # resolved DB path -> time.monotonic() expiry
+_PROCESS_SETUP_WAIT: "str | None" = None
+
+
+def _set_process_setup_wait(setup_wait: str) -> None:
+    """Make `setup_wait` this process's default caller class for `_get_db()` (#5097). Raises ValueError, and leaves
+    the default as it was, for anything but a class `_acquire_db_setup_lock` knows."""
+    global _PROCESS_SETUP_WAIT
+    if setup_wait not in _SETUP_WAIT_CLASSES:
+        raise ValueError(f"setup_wait must be one of {_SETUP_WAIT_CLASSES!r}, got {setup_wait!r}")
+    _PROCESS_SETUP_WAIT = setup_wait
 SETUP_BESIDE_OWNER_MESSAGE_CHARS = 800
 
 
@@ -7612,14 +7635,17 @@ def _setup_owner_spec():
     )
 
 
-def _classify_owner_for_setup() -> str:
+def _classify_owner_for_setup(setup_wait: str = SETUP_WAIT_SERVER) -> str:
     """"live" (ping Ok), "down" (ping Unavailable with reason `down`: nothing is listening) or "failing" (anything
-    else, including a client that cannot be loaded or that raises)."""
+    else, including a client that cannot be loaded or that raises). The hook class pings with
+    SETUP_OWNER_HOOK_PING_S (#5097); every other class with the spec's `per_call`."""
     try:
         from tools import _owner_read as owner_read
         client = owner_read.import_runtime("engramd_client")
         pinged = client.read(
-            "ping", {}, timeout=_setup_owner_spec().per_call, socket_path=client.socket_path_for_home(DATA_DIR),
+            "ping", {},
+            timeout=SETUP_OWNER_HOOK_PING_S if setup_wait == SETUP_WAIT_HOOK else _setup_owner_spec().per_call,
+            socket_path=client.socket_path_for_home(DATA_DIR),
         )
         if isinstance(pinged, client.Ok):
             return "live"
@@ -7678,27 +7704,41 @@ def _decide_setup_beside_owner(setup_wait: str) -> "tuple[str, dict | None]":
     Raises OwnerSetupRefused (capped, no path) when the store must not be used."""
     from tools import _owner_read as owner_read
 
-    state = _classify_owner_for_setup()
+    def _failing(why: str) -> "tuple[str, None]":
+        # Remember the failing decision BEFORE the probe, which may raise: a behind store must still be cached as
+        # "do not ping again", while the probe itself runs on every call.
+        _setup_owner_failing_until[_failing_key] = time.monotonic() + SETUP_OWNER_FAILING_CACHE_S
+        _no_setup_beside_failing_owner(why)
+        return "current", None
+
+    _failing_key = str(Path(DB_PATH).resolve())
+    _until = _setup_owner_failing_until.get(_failing_key)
+    if _until is not None:
+        if time.monotonic() < _until:
+            _no_setup_beside_failing_owner(
+                f"the owner did not answer within the last {SETUP_OWNER_FAILING_CACHE_S:g} s"
+            )
+            return "current", None
+        _setup_owner_failing_until.pop(_failing_key, None)
+
+    state = _classify_owner_for_setup(setup_wait)
     if state == "down":
         return "direct", None
     if state == "live" and setup_wait == SETUP_WAIT_HOOK:
         return "skip", None
     if state == "failing":
-        _no_setup_beside_failing_owner("the owner's ping did not succeed")
-        return "current", None
+        return _failing("the owner's ping did not succeed")
     try:
         answer = owner_read.write(_setup_owner_spec(), "ensure_setup", {})
     except Exception as exc:
         reason = getattr(exc, "owner_reason", None)
         if reason == "down":
             return "direct", None  # it died between the ping and the ask
-        _no_setup_beside_failing_owner(f"reason {reason or 'none'}, commit {getattr(exc, 'owner_commit', None) or 'none'}")
-        return "current", None
+        return _failing(f"reason {reason or 'none'}, commit {getattr(exc, 'owner_commit', None) or 'none'}")
     ints = all(isinstance(answer.get(k), int) and not isinstance(answer.get(k), bool)
                for k in ("user_version", "owner_latest_schema_version"))
     if answer.get("state") not in ("current", "migrated", "failed") or not ints:
-        _no_setup_beside_failing_owner("a malformed answer")
-        return "current", None
+        return _failing("a malformed answer")
     if answer["state"] == "failed":
         _at = ("the setup raised after the version bump" if answer["user_version"] >= LATEST_SCHEMA_VERSION
                else f"the store is at schema version {answer['user_version']}, this server needs {LATEST_SCHEMA_VERSION}")
@@ -7742,7 +7782,7 @@ def _restore_state_from_owner_answer(conn: sqlite3.Connection, answer: dict) -> 
         return False
 
 
-def _get_db(setup_wait: str = SETUP_WAIT_SERVER) -> sqlite3.Connection:
+def _get_db(setup_wait: "str | None" = None) -> sqlite3.Connection:
     """Get a database connection, creating tables if needed.
 
     Fails LOUD if the DB file is missing or seed-empty — the plugin packaging
@@ -7769,11 +7809,16 @@ def _get_db(setup_wait: str = SETUP_WAIT_SERVER) -> sqlite3.Connection:
     active for real user flows.
 
     setup_wait (#3767): which caller class waits for the cross-process setup
-    lock. SETUP_WAIT_SERVER (default) waits up to SETUP_LOCK_SERVER_WAIT_S;
+    lock. SETUP_WAIT_SERVER waits up to SETUP_LOCK_SERVER_WAIT_S;
     SETUP_WAIT_HOOK (harness-budgeted hooks MUST pass it) tries for
     SETUP_LOCK_HOOK_WAIT_S then raises DbSetupLockBusy. Only consulted when
-    this process still has to run the one-time setup.
+    this process still has to run the one-time setup. #5097: None (default)
+    resolves to this process's default caller class
+    (`_set_process_setup_wait`, set by `EngramClient(setup_wait=...)`), else
+    SETUP_WAIT_SERVER; an explicit argument wins over the process default.
     """
+    if setup_wait is None:
+        setup_wait = _PROCESS_SETUP_WAIT if _PROCESS_SETUP_WAIT is not None else SETUP_WAIT_SERVER
     bootstrap_mode = _bootstrap_mode()
     if not DB_PATH.exists() and not bootstrap_mode:
         raise RuntimeError(_db_missing_message())

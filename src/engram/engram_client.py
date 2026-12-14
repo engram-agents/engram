@@ -361,7 +361,14 @@ class EngramClient:
                         the short hook wait, and engram_core.DbSetupLockBusy
                         propagates from this constructor if another process
                         holds the lock (so no later tool call can fall into
-                        the long server-class wait).
+                        the long server-class wait). #5097: a class given here
+                        also becomes this process's default caller class for
+                        every later `_get_db()` (so a hook process asks the
+                        owner for nothing on its tool calls either). With
+                        None, no default is set (construction re-imports
+                        engram_core, so a default an earlier client set does
+                        not survive) and later `_get_db()` calls are the
+                        server class.
         """
         if server_module_path and server_module_path not in sys.path:
             sys.path.insert(0, server_module_path)
@@ -433,6 +440,7 @@ class EngramClient:
             # other error is left for the first tool call to raise as it
             # always has, so construction semantics are otherwise unchanged.
             _core = _server.core
+            _core._set_process_setup_wait(setup_wait)
             try:
                 _core._get_db(setup_wait=setup_wait).close()
             except _core.DbSetupLockError:

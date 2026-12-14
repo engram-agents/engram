@@ -603,7 +603,7 @@ def _decide_with(home, monkeypatch, *, classify, answer=None, version=None):
     _real_store_at(home, latest if version is None else version)
     _write_config(home, flag=True)
     core = _core()
-    monkeypatch.setattr(core, "_classify_owner_for_setup", lambda: classify)
+    monkeypatch.setattr(core, "_classify_owner_for_setup", lambda *_a, **_k: classify)
     asked = []
 
     def write(spec, method, params, request_id=None):
