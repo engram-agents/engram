@@ -118,6 +118,44 @@ def test_f1_wake_feed_skips_an_unreadable_thread_and_serves_the_rest(tmp_path, m
     assert bodies == ["healthy"]
 
 
+def test_f2_wake_feed_does_not_swallow_an_error_that_is_not_io(tmp_path, monkeypatch):
+    # The feed skips the availability class only (refused path, bad bytes,
+    # OSError). A programming error from the store must still fail the feed,
+    # so widening the handler to a bare Exception goes red here.
+    from forum.coordination import SeqAllocator
+    from forum.coordination.updates import build_updates
+
+    store = FileStore(tmp_path)
+    store.append_dm("sol", "ariadne", "healthy", seq=5, ts="2026-12-14T00:00:00Z")
+
+    def _bug(p, *args, **kwargs):
+        raise RuntimeError("store bug, not an I/O error")
+
+    monkeypatch.setattr(store_file, "_read_store_file_text", _bug)
+    with pytest.raises(RuntimeError, match="store bug"):
+        build_updates(
+            store, SeqAllocator(recover=lambda: 100), "ariadne",
+            since=0, kinds=("dm",), now_fn=lambda: "2026-12-14T01:00:00Z",
+        )
+
+
+def test_n1_thread_that_is_not_a_regular_file_is_refused_not_empty(tmp_path):
+    # Third state at the DM sites: a directory where the thread file should be
+    # is refused (InvalidDmPath), neither read as no thread nor overwritten.
+    from forum.coordination.store_file import InvalidDmPath
+
+    store = FileStore(tmp_path)
+    store.append_dm("ariadne", "sol", "first", seq=1, ts="2026-12-14T00:00:00Z")
+    path = _thread_file(store)
+    path.unlink()
+    path.mkdir()
+    with pytest.raises(InvalidDmPath):
+        store.read_dm_thread("ariadne", "sol")
+    with pytest.raises(InvalidDmPath):
+        store.append_dm("ariadne", "sol", "second", seq=2, ts="2026-12-14T00:00:00Z")
+    assert path.is_dir()
+
+
 def test_r3_missing_thread_is_still_no_thread(tmp_path):
     store = FileStore(tmp_path)
     assert store.read_dm_thread("ariadne", "sol") == []
@@ -126,28 +164,53 @@ def test_r3_missing_thread_is_still_no_thread(tmp_path):
 
 
 # Every ``except OSError`` in store_file.py, by enclosing function, with its
-# verdict on the three states (absent / unreadable / present but not a regular
-# file). "open" means the site still cannot tell unreadable from absent where it
-# matters; the reason and the reachability are written beside it.
+# verdict on each of the three states: absent, unreadable, and present but not
+# a regular file (a FIFO, a device, a directory). "open" means the site still
+# cannot tell that state from absent where it matters; the reason and the
+# reachability are written beside it.
+_STATES = ("absent", "unreadable", "not_regular")
+
 _VERDICTS = {
-    "_read_store_file_text": (
-        "distinguishes: ELOOP (a symlink under O_NOFOLLOW) returns None as a "
-        "refusal; every other OSError, ENOENT and EACCES included, is re-raised"
-    ),
-    "_scan_text": (
-        "distinguishes: ENOENT returns _VANISHED (not counted); any other "
-        "OSError returns None, a refusal the scan caller counts. Whether a "
-        "caller then treats the two alike is the caller's verdict: "
-        "recover_max_seq skips both, so an unreadable entry under-counts the "
-        "seq high-water mark (open, part of #4512, a startup design choice)"
-    ),
-    "read_project": (
-        "open: an unreadable baton returns None, read as 'no such project', "
-        "and init treats None as free to create, so it could overwrite. Not "
-        "reachable while batons are written 0644 by the server's own uid "
-        "(part of #4512)"
-    ),
+    "_read_store_file_text": {
+        "absent": "FileNotFoundError re-raised: the caller decides",
+        "unreadable": "re-raised (EACCES, EIO and every other OSError but ELOOP)",
+        "not_regular": (
+            "returns None after the open, from fstat on the fd (a symlink: "
+            "ELOOP under O_NOFOLLOW, also None)"
+        ),
+    },
+    "_scan_text": {
+        "absent": "ENOENT returns _VANISHED, skipped and not counted",
+        "unreadable": (
+            "returns None, a refusal the scan caller counts. recover_max_seq "
+            "skips it, so an unreadable entry under-counts the seq high-water "
+            "mark (open, part of #4512, a startup design choice)"
+        ),
+        "not_regular": (
+            "the core's None passes through: counted by scan_projects, "
+            "skipped by recover_max_seq"
+        ),
+    },
+    "read_project": {
+        "absent": "None: no such project",
+        "unreadable": (
+            "open: None, read as 'no such project', and init treats None as "
+            "free to create, so it could overwrite. Not reachable while batons "
+            "are written 0644 by the server's own uid (part of #4512)"
+        ),
+        "not_regular": (
+            "open, same as unreadable: the core's None reads as 'no such "
+            "project'. Reachable only by planting a FIFO or directory under "
+            "projects/ (part of #4512)"
+        ),
+    },
 }
+
+
+def test_s1_every_verdict_covers_the_three_states():
+    for site, verdict in _VERDICTS.items():
+        assert set(verdict) == set(_STATES), (site, sorted(verdict))
+        assert all(isinstance(v, str) and v.strip() for v in verdict.values()), site
 
 
 def _oserror_handlers():
