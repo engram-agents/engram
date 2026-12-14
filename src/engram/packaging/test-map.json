@@ -263,13 +263,6 @@
       ]
     },
     {
-      "path_prefix_or_glob": "hooks/claude/engram-toolcall-repair.py",
-      "test_globs": [
-        "tests/test_toolcall_repair_tombstone_3249.py"
-      ],
-      "note": "#3249 tombstone: no-op hook kept unregistered for one release; delete with the tombstone in the first release after v0.5.2 (only sessions started on v0.5.2-rc4 or later carry no registration)."
-    },
-    {
       "path_prefix_or_glob": "hooks/claude/engram-user-identity-hook.py",
       "test_globs": [
         "tests/test_codex_hook_envelopes.py",
@@ -1427,8 +1420,7 @@
         "tests/test_engramd_a6_session_start_3747.py",
         "tests/test_engramd_stage_profile_3678.py",
         "tests/test_prev_release_hooks_gate.py",
-        "tests/test_retired_multi_agent_axis_4255.py",
-        "tests/test_toolcall_repair_tombstone_3249.py"
+        "tests/test_retired_multi_agent_axis_4255.py"
       ],
       "note": "#5076: tests that run the build (as a subprocess, or by calling it in-process) are invisible to layers 1 and 3 for a change under src/build/: PR #5071 changed src/build/engine/build.py and the #4255 build test, which runs the build, went red on dev. The list is a floor, not a census: a new test that runs the build adds itself here. Tests that build through tools/engramd_a6_latency.py's build_installed_layout count too."
     }

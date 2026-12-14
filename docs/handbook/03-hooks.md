@@ -387,11 +387,11 @@ findings verified against 6,981 real logged invocations spanning three months:
 zero repairs, zero calls that could have matched the stale dict. See #172 for
 the full evidence.
 
-The file `hooks/claude/engram-toolcall-repair.py` still ships in v0.5.2 as an
+The file `hooks/claude/engram-toolcall-repair.py` shipped through v0.5.2 as an
 unregistered no-op tombstone (#3249), not a hook: sessions started before
-v0.5.2-rc4 still register the old PreToolUse entry, and a missing file would
-exit 2 (a block) on every ENGRAM tool call. It is deleted in the first release
-after v0.5.2; do not remove it earlier as dead code.
+v0.5.2-rc4 still registered the old PreToolUse entry, and a missing file would
+have exited 2 (a block) on every ENGRAM tool call. It was deleted in a later
+release, so the file is gone from the tree.
 
 ---
 
