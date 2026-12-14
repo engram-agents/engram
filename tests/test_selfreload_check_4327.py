@@ -2499,7 +2499,7 @@ def test_cli_gate_has_no_way_to_pass_a_fingerprint(make_seat, tmp_path, shims):
 
 def test_cli_gate_with_the_pin_set_and_a_good_seat_prints_the_five_lines(make_seat, tmp_path, shims):
     seat = make_seat()
-    r = _cli(seat.helper, shims, "update", "--seat-home", str(seat.home))
+    r = _cli(seat.helper, shims, "update", "--seat-home", str(seat.home), "--mod-root", str(seat.mod))
     assert r.returncode == 0, r.stderr
     assert [l.split("=", 1)[0] for l in r.stdout.splitlines()] == ["ref", "digest", "annotation_digest", "state", "tester", "signer"]
 
@@ -2508,7 +2508,7 @@ def test_cli_gate_with_the_pin_set_and_a_good_seat_prints_the_five_lines(make_se
 def test_cli_gate_with_an_explicitly_empty_pin_still_refuses_with_a_seat_home(make_seat, tmp_path, shims):
     # The shipped pin is the two holder keys now; C2 is asserted against a scratch copy set back to `{}`.
     seat = make_seat()
-    r = _cli(seat.install_helper(_rewrite_pin(HELPER.read_text(), "{}")), shims, "update", "--seat-home", str(seat.home))
+    r = _cli(seat.install_helper(_rewrite_pin(HELPER.read_text(), "{}")), shims, "update", "--seat-home", str(seat.home), "--mod-root", str(seat.mod))
     assert r.returncode == 1 and r.stdout == ""
     assert "no pinned release key is set" in r.stderr
 
@@ -2645,7 +2645,7 @@ def test_two_keys_a_malformed_module_pin_leaves_digest_green_and_refuses_verify_
     d = subprocess.run([sys.executable, str(bad), "digest", str(tree)], capture_output=True, text=True, env=env, timeout=60)
     assert d.returncode == 0 and HEX64.fullmatch(d.stdout.strip()), d.stderr  # the build path survives a bad pin
     seat = make_seat()
-    g = subprocess.run([sys.executable, str(bad), "gate", "update", "--seat-home", str(seat.home)], capture_output=True, text=True, env=env, timeout=60)
+    g = subprocess.run([sys.executable, str(bad), "gate", "update", "--seat-home", str(seat.home), "--mod-root", str(seat.mod)], capture_output=True, text=True, env=env, timeout=60)
     assert g.returncode == 1 and g.stdout == "" and "hex key fingerprint" in g.stderr
     # verify-tag takes the pin as its argument: the same malformed shape refuses there
     repo = _signed(tmp_path / "v", shims, GREEN_TAG)
@@ -2673,3 +2673,110 @@ def test_two_keys_the_helper_has_no_old_single_pin_left():
     text = HELPER.read_text()
     assert "PINNED_FINGERPRINT" not in text
     assert "pinned fingerprint" not in text
+
+
+# ------------------------------------------------------------------ #4327: the helper and the mod must be the installed tree's own
+# (first live step on the tester seat, 2026-12-13: the harness recorded the mod's root as a cache copy, so the helper
+# that judged the tree was a file outside the digested tree)
+
+
+def _real(path) -> str:
+    return os.path.realpath(str(path))
+
+
+def test_root_a_helper_that_does_not_run_from_the_installed_tree_refuses_and_names_both_paths(make_seat):
+    seat = make_seat()
+    seat.ns = _helper_namespace()  # `__file__` is the repo's copy, not the seat's installed one
+    msg = _refusal(seat, "the helper runs from")
+    assert _real(HELPER) in msg and _real(seat.helper) in msg
+
+
+def test_root_a_mod_root_that_is_not_the_installed_mod_folder_refuses_and_names_both_paths(make_seat, tmp_path):
+    seat = make_seat()
+    cache = make_tree(tmp_path / "cache" / "engram-selfreload", {"bin/selfreload_check.py": "# a copy\n"})
+    msg = _refusal(seat, "the mod runs from", mod_root=str(cache))
+    assert _real(cache) in msg and _real(seat.mod) in msg
+
+
+def test_root_no_mod_root_refuses_as_usage_and_a_relative_one_refuses(make_seat):
+    seat = make_seat()
+    assert "--mod-root" in _refusal(seat, "no mod root was given", mod_root=None)
+    _refusal(seat, "the mod root is not an absolute path", mod_root="relative/dir")
+
+
+def test_root_a_symlink_that_resolves_to_the_installed_mod_folder_passes(make_seat, tmp_path):
+    seat = make_seat()
+    link = tmp_path / "linked-mod"
+    link.symlink_to(seat.mod)
+    assert seat.gate(mod_root=str(link)).startswith("ref=")
+
+
+def test_root_the_position_checks_follow_the_seat_home_checks_and_precede_the_deploy_record(make_seat, tmp_path):
+    seat = make_seat(record={"alpha_tag": None})  # a record the gate would refuse at step 3
+    other = make_tree(tmp_path / "elsewhere", {"x": "x"})
+    _refusal(seat, "the mod runs from", mod_root=str(other))
+    seat.ns = _helper_namespace()
+    _refusal(seat, "the helper runs from")
+    # the seat home is checked first, whatever the roots say
+    _refusal(seat, "seat home is not an absolute path", home="relative/dir", mod_root=str(other))
+    # and an empty pin is still first of all
+    _refusal(seat, "no pinned release key is set", fingerprint={}, mod_root=str(other))
+
+
+def test_root_the_digest_commands_do_not_look_at_the_position(tmp_path):
+    tree = make_tree(tmp_path / "t", {"a": "a"})
+    r = run("digest", tree)  # run from the repo's copy, which is in no seat's installed tree
+    assert r.returncode == 0 and HEX64.fullmatch(r.stdout.strip())
+
+
+def test_cli_gate_takes_a_mod_root_and_a_seat_that_holds_both_passes(make_seat, shims):
+    seat = make_seat()
+    r = _cli(seat.helper, shims, "update", "--seat-home", str(seat.home), "--mod-root", str(seat.mod))
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.splitlines()[0].startswith("ref=")
+
+
+def test_cli_gate_without_a_mod_root_refuses_as_usage(make_seat, shims):
+    seat = make_seat()
+    r = _cli(seat.helper, shims, "update", "--seat-home", str(seat.home))
+    assert r.returncode == 1 and r.stdout == ""
+    assert "no mod root was given" in r.stderr and "--mod-root" in r.stderr
+
+
+def test_cli_gate_the_argument_shape_is_fixed(make_seat, shims):
+    seat = make_seat()
+    home, mod = str(seat.home), str(seat.mod)
+    for args in (
+        ["update", "--mod-root", mod, "--seat-home", home],
+        ["update", "--seat-home", home, "--mod-root"],
+        ["update", "--seat-home", home, "--mod-root", mod, "--mod-root", mod],
+        ["update", "--seat-home", home, "--mod-root", mod, OTHER_FPR],
+        ["update", "--mod-root", mod],
+    ):
+        r = _cli(seat.helper, shims, *args)
+        assert r.returncode == 1 and r.stdout == "", args
+        assert "usage" in r.stderr, (args, r.stderr)
+
+
+def test_cli_gate_from_a_copy_outside_the_installed_tree_refuses_and_names_both_paths(make_seat, tmp_path, shims):
+    seat = make_seat()
+    copy = tmp_path / "cache-copy" / "selfreload_check.py"
+    copy.parent.mkdir()
+    copy.write_text(seat.helper.read_text())
+    r = _cli(copy, shims, "update", "--seat-home", str(seat.home), "--mod-root", str(seat.mod))
+    assert r.returncode == 1 and r.stdout == ""
+    assert "the helper runs from" in r.stderr and _real(copy) in r.stderr and _real(seat.helper) in r.stderr
+
+
+def test_cli_gate_with_the_mod_root_of_a_cache_copy_refuses_and_names_both_paths(make_seat, tmp_path, shims):
+    seat = make_seat()
+    cache = make_tree(tmp_path / "plugins-cache" / "engram-selfreload", {"bin/selfreload_check.py": seat.helper.read_text()})
+    r = _cli(seat.helper, shims, "update", "--seat-home", str(seat.home), "--mod-root", str(cache))
+    assert r.returncode == 1 and r.stdout == ""
+    assert "the mod runs from" in r.stderr and _real(cache) in r.stderr and _real(seat.mod) in r.stderr
+
+
+def test_root_the_readme_states_the_rule_and_the_new_argument():
+    readme = (MOD / "README.md").read_text()
+    assert "--mod-root" in readme
+    assert "installed plugin tree" in readme and "never from the folder the harness loaded the mod from" in readme
