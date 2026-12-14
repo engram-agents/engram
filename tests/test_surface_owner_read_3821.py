@@ -51,6 +51,7 @@ import pytest
 
 from _fake_owner import FakeOwner, registered_sql
 from _owner_platform import requires_linux_owner  # noqa: F401 -- OWNER_KINDS carries it
+from _pinned_ref import show_at_ref
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ENGRAM = str(REPO_ROOT / "src" / "engram")
@@ -381,9 +382,8 @@ def test_site_table_rows_1_to_8_are_where_the_issue_says_and_row_8_is_the_only_r
 # =========================================================================================
 
 def _base_hook_source():
-    r = subprocess.run(["git", "show", f"{BASE_REF}:src/engram/hooks/claude/engram-surface-hook.py"],
-                       capture_output=True, text=True, cwd=str(REPO_ROOT))
-    return r.stdout if r.returncode == 0 and r.stdout else None
+    return show_at_ref(REPO_ROOT, BASE_REF, "src/engram/hooks/claude/engram-surface-hook.py",
+                       pinned_by="tests/test_surface_owner_read_3821.py::BASE_REF")
 
 
 @pytest.mark.parametrize("person", [False, True], ids=["plain", "person-moment"])
@@ -393,11 +393,9 @@ def test_c0_flag_off_equals_the_unmodified_hook_byte_for_byte(state, restore, pe
     """The flag-OFF hook against the UNMODIFIED hook (`git show bf6ee5bd:<path>`, loaded from a
     flattened copy so its imports resolve): same stdout, stderr and state (ledgers, counters,
     shown records) on the same store, with the restore flag set and unset and with a person
-    moment (the RW cursor write is part of the compared state). Skips when the base object is
-    not in the clone. Mutation: any behavioural change on the OFF path -> red."""
+    moment (the RW cursor write is part of the compared state). Fails in a full clone when the
+    base object is missing; skips in a shallow clone. Mutation: any behavioural change on the OFF path -> red."""
     src = _base_hook_source()
-    if src is None:
-        pytest.skip(f"base commit {BASE_REF} not available in this clone")
     make_surface_store(home, restore=restore)
     root = flattened_root(tmp_path)
     base = root / "hooks" / "engram-surface-hook.py"
@@ -437,8 +435,6 @@ def test_c0_flag_off_executes_the_same_store_opens_as_the_unmodified_hook(person
     sequence). Mutation: any new or removed open on the OFF path (e.g. the flag read opening the
     store, or a probe moved) -> the sequences differ."""
     src = _base_hook_source()
-    if src is None:
-        pytest.skip(f"base commit {BASE_REF} not available in this clone")
     make_surface_store(home, restore="set")
     root = flattened_root(tmp_path)
     base = root / "hooks" / "engram-surface-hook.py"
@@ -1367,14 +1363,18 @@ def test_c6_a_healthy_fire_makes_one_call_fewer_than_the_pre_amendment_build(hom
     the branch gone after the squash-merge): the ping-only build sends N = 9 requests for the same
     healthy fire and the derived build K = N - 1. The unconditional cell above carries the equality
     itself; this one only ties the pinned numbers to the measured baseline."""
+    # NOT converted to _pinned_ref (#4591): bc845fac came from a branch that never reached this project's
+    # history, so no clone has it; the named skip is deliberate and listed in INLINE_NOT_SCANNED in
+    # tests/test_full_length_hashes_resolve.py. A helper that fails on a full clone would make this cell red forever.
     r = subprocess.run(["git", "show", "bc845fac:src/engram/hooks/claude/engram-surface-hook.py"],
                        capture_output=True, text=True, cwd=str(REPO_ROOT))
     if r.returncode != 0 or not r.stdout:
         pytest.skip("bc845fac is not available in this clone")
+    old_src = r.stdout
     make_surface_store(home, restore="set")
     root = flattened_root(tmp_path)
     base = root / "hooks" / "engram-surface-hook.py"
-    base.write_text(r.stdout)
+    base.write_text(old_src)
     old = _owner_calls(load_hook(home, monkeypatch, base), home, monkeypatch)
     new = _owner_calls(load_hook(home, monkeypatch), home, monkeypatch)
     print(f"owner requests per healthy flag-ON fire: bc845fac N={len(old)} now K={len(new)}")

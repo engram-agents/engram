@@ -39,7 +39,9 @@ import _pinned_ref as pr
 _ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
         "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
         "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
-MISSING_SHA = "0123456789abcdef0123456789abcdef01234567"
+# Built, not written as a literal: a 40-hex literal that resolves nowhere is exactly what
+# test_full_length_hashes_resolve exists to flag.
+MISSING_SHA = "0123456789abcdef" * 2 + "01234567"
 PIN = "tests/test_example.py::BASE_REF"
 
 
