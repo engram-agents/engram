@@ -752,3 +752,75 @@ def test_calibration_snapshot_graceful_on_stats_error():
         )
     finally:
         server.engram_stats = original_engram_stats
+
+
+# ---------------------------------------------------------------------------
+# 12. Prediction sections list only current (is_current = 1) predictions (#4969)
+# ---------------------------------------------------------------------------
+
+def _add_prediction(server, tag, deadline):
+    """Create a prediction via a predictive observation and set its deadline."""
+    r = json.loads(server.engram_add_observation(payload_json=json.dumps({
+        "url": f"https://example.com/pred-{tag}",
+        "title": "Predictive source",
+        "quoted_text": f"Prediction source {tag}.",
+        "interpretation": "Test.",
+        "claim": f"Source {tag} predicts an event.",
+        "quote_type": "attributed_analysis",
+        "is_predictive": True,
+        "predicted_event": f"Event {tag} occurs.",
+    })))
+    assert r.get("prediction_id"), f"expected prediction_id: {r}"
+    pred_id = r["prediction_id"]
+    conn = server._get_db()
+    try:
+        conn.execute(
+            "UPDATE nodes SET resolution_timeframe = ? WHERE id = ?", (deadline, pred_id)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return pred_id
+
+
+def _supersede(server, old_id, new_id):
+    r = json.loads(server.engram_supersede(payload_json=json.dumps({
+        "old_node_id": old_id, "new_node_id": new_id,
+        "supersede_reason": "Updated prediction.",
+    })))
+    assert "error" not in r, f"supersede failed: {r}"
+
+
+def _prediction_ids(server, key):
+    result = json.loads(server.engram_reflect(payload_json=json.dumps({})))
+    assert "error" not in result, f"unexpected error: {result}"
+    return [p["id"] for p in _get_entries(result, key)]
+
+
+def test_superseded_overdue_prediction_not_listed_as_overdue():
+    server = fresh_server()
+    old_id = _add_prediction(server, "old-past", "2000-01-01")
+    new_id = _add_prediction(server, "new-past", "2000-01-02")
+    _supersede(server, old_id, new_id)
+
+    overdue = _prediction_ids(server, "overdue_predictions")
+    assert old_id not in overdue, f"superseded {old_id} listed as overdue: {overdue}"
+
+
+def test_superseded_open_prediction_not_listed_as_open():
+    server = fresh_server()
+    old_id = _add_prediction(server, "old-future", "2999-01-01")
+    new_id = _add_prediction(server, "new-future", "2999-01-02")
+    _supersede(server, old_id, new_id)
+
+    open_ids = _prediction_ids(server, "open_predictions")
+    assert old_id not in open_ids, f"superseded {old_id} listed as open: {open_ids}"
+
+
+def test_current_predictions_still_listed():
+    server = fresh_server()
+    past_id = _add_prediction(server, "cur-past", "2000-01-01")
+    future_id = _add_prediction(server, "cur-future", "2999-01-01")
+
+    assert past_id in _prediction_ids(server, "overdue_predictions")
+    assert future_id in _prediction_ids(server, "open_predictions")

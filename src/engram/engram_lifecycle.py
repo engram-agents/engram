@@ -820,6 +820,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         overdue = conn.execute(
             """SELECT id, predicted_event, resolution_timeframe, status FROM nodes
                WHERE type = 'prediction' AND status IN ('open', 'partially_resolved')
+               AND is_current = 1
                AND resolution_timeframe IS NOT NULL AND resolution_timeframe < ?""",
             (now_str,),
         ).fetchall()
@@ -832,6 +833,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         open_preds = conn.execute(
             """SELECT id, predicted_event, resolution_timeframe, status FROM nodes
                WHERE type = 'prediction' AND status IN ('open', 'partially_resolved')
+               AND is_current = 1
                AND (resolution_timeframe IS NULL OR resolution_timeframe >= ?)""",
             (now_str,),
         ).fetchall()
