@@ -44,6 +44,7 @@ def test_failed_store_read_is_an_error_without_as_of(tmp_path):
     assert "as_of" not in body
     assert "updates" not in body
     assert body["error"].startswith("coordination store read failed")
+    assert "disk went away" not in body["error"]  # #4703
 
 
 _PLANTED = "/srv/planted-4703/.secret-store/projects/PLANTED-4703"
@@ -69,7 +70,13 @@ def test_503_body_names_the_class_never_the_exception_text(tmp_path, capsys):
     assert _PLANTED not in raw
     assert "Permission denied" not in raw
     assert resp.get_json() == {"error": "coordination store read failed (OSError)"}
-    assert _PLANTED in capsys.readouterr().err
+    # Read the route's own log line: _scan_board also logs the exception text,
+    # so a bare "path is somewhere in stderr" passes even with this line gone.
+    route_lines = [
+        line for line in capsys.readouterr().err.splitlines()
+        if line.startswith("[forum] api_board_updates error:")
+    ]
+    assert route_lines and _PLANTED in route_lines[-1]
 
 
 def test_success_path_is_unchanged(tmp_path):
