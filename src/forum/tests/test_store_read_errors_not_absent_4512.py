@@ -186,7 +186,10 @@ _VERDICTS = {
             "skips it, so an unreadable entry under-counts the seq high-water "
             "mark (open, part of #4512, a startup design choice)"
         ),
-        "not_regular": "the core's None passes through: a counted refusal",
+        "not_regular": (
+            "the core's None passes through: counted by scan_projects, "
+            "skipped by recover_max_seq"
+        ),
     },
     "read_project": {
         "absent": "None: no such project",
