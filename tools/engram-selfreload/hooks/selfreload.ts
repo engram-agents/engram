@@ -199,9 +199,9 @@ type Gated =
   | { ok: true; ref: string; digest: string; annotation_digest: string; state: string; tester: string | null; signer: string; helper: string }
   | { ok: false; reason: string; helper: string | null }
 
-/** A seat name as the helper prints it (the same shape its annotation parser accepts). */
 /** Where the helper sits under the seat home: inside the installed (digested) plugin tree. */
 const INSTALLED_HELPER = 'marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py'
+/** A seat name as the helper prints it (the same shape its annotation parser accepts). */
 const SEAT_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/
 const DIGEST64 = /^[0-9a-f]{64}$/
 
