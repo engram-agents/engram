@@ -81,7 +81,7 @@ export-and-compare <repo> <tree-id> <installed-root>
     and exit 0 only when they are equal.
 
 gate <update|reload> --seat-home <absolute dir> --mod-root <absolute dir>
-    What the mod runs, from the installed plugin tree. `main()` calls `run_gate(step, seat_home, PINNED_KEYS)`; there is NO
+    What the mod runs, from the installed plugin tree. `main()` calls `run_gate(step, seat_home, PINNED_KEYS, mod_root)`; there is NO
     command-line way to pass another key (any extra argument is a usage refusal). Exit 0
     prints `format_gate_success` (the lines `ref`, `digest`, `annotation_digest`, `state`, `tester` (tagged only), `signer`); any refusal is a reason on stderr. The first
     failure refuses, in this order:
@@ -734,7 +734,7 @@ def main(argv: list[str]) -> int:
             if entries:
                 raise Refused(f"the two trees differ in {len(entries)} path(s)")
         elif cmd == "gate":
-            # `gate <step> [--seat-home <dir>]` and nothing else: there is no way to name a key here.
+            # `gate <step> --seat-home <dir> --mod-root <dir>` and nothing else: there is no way to name a key here.
             seat_home = None
             mod_root = None
             if len(args) == 5 and args[1] == "--seat-home" and args[3] == "--mod-root":

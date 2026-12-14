@@ -4,7 +4,7 @@
 import { expect, test } from 'claude-code/testing'
 import { continuationText } from './selfreload.ts'
 import { GATE_GREEN, GATE_TAGGED, REFUSAL_TAGGED_NOT_GREEN } from './fixture.ts'
-import { ANNOTATION_DIGEST, COMPLETE, DIGEST, EH, PASS, PASS_GREEN, PASS_TAGGED, REF, ROWS, SESSION, START, callStep, resultText, rig, rows, seedRow } from './kit.ts'
+import { ANNOTATION_DIGEST, COMPLETE, DIGEST, EH, PASS, PASS_GREEN, PASS_TAGGED, REF, ROWS, SESSION, START, callStep, resultText, rig, rows, seedRow, seedUpdateOk } from './kit.ts'
 
 const ON = { options: { enabled: true } }
 const REFUSE = { exitCode: 1, stderr: 'selfreload_check: refused: no pinned key fingerprint is set: update and reload are refused' }
@@ -292,6 +292,7 @@ test('G6 a green step: the row says green and shows BOTH digests side by side', 
 
 test('G6 a tagged step: the row says tagged (tester-only) and names the tester', ON, async ($, on) => {
   const { seen } = rig(on, { gate: PASS_TAGGED })
+  seedUpdateOk(seen)
   await $.session.start(START)
   expect((await callStep($, 'reload')).deny).toBeUndefined()
   await $.turn.complete(COMPLETE)
@@ -449,6 +450,7 @@ test('R3 a run-time helper that cannot run refuses; it never runs the command by
 
 test('R3 the run-time check runs the helper by the same argument vector, before the command', ON, async ($, on) => {
   const { seen } = rig(on, { gate: PASS_GREEN })
+  seedUpdateOk(seen)
   await $.session.start(START)
   await callStep($, 'reload')
   await $.turn.complete(COMPLETE)
@@ -573,6 +575,7 @@ test('V the mod parses the helper fixture for the TAGGED state into exactly thes
 
 test('V the mod parses the helper fixture for the GREEN state into exactly these row fields', ON, async ($, on) => {
   const { seen } = rig(on, { gate: { exitCode: 0, stdout: GATE_GREEN } })
+  seedUpdateOk(seen)
   await $.session.start(START)
   expect((await callStep($, 'reload')).deny).toBeUndefined()
   await $.turn.complete(COMPLETE)

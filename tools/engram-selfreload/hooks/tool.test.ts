@@ -5,7 +5,7 @@
 import { expect, test } from 'claude-code/testing'
 import { register } from './register.ts'
 import { COMMANDS, STEP_NAMES } from './selfreload.ts'
-import { COMPLETE, DIGEST, EH, ON, PASS, REF, START, callStep, resultText, rig, rows, typed } from './kit.ts'
+import { COMPLETE, DIGEST, EH, ON, PASS, REF, START, callStep, resultText, rig, rows, seedUpdateOk, typed } from './kit.ts'
 
 const ENUM_TEXT = 'update | reload | reconnect | status'
 
@@ -188,6 +188,7 @@ test('C3 after the pending step ran the slot is free again', ON, async ($, on) =
 
 test('a queued step runs nothing inside the tool call itself', ON, async ($, on) => {
   const { seen } = rig(on, { gate: PASS })
+  seedUpdateOk(seen)
   await $.session.start(START)
   const r = await callStep($, 'reload')
   expect(r.deny).toBeUndefined()

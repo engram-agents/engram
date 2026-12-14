@@ -6,7 +6,8 @@
 //   R-e the happy path: one ok update in this session lets exactly one reload through, literally
 //   R-f a refused reload row does not spend the update; a reload that ran and failed does
 //   R-g a later failed update takes the grant away (fail closed)
-//   R-h the content check still runs first for a granted reload (the record is one more door, not a replacement)
+//   R-h the content check still runs for a granted reload (the record is one more door, not a replacement)
+//   R-i the helper's refusal comes first: its reason, not the record's, reaches the agent
 import { expect, test } from 'claude-code/testing'
 import { COMPLETE, PASS, SESSION, START, callStep, rig, rows, seedRow } from './kit.ts'
 
@@ -26,6 +27,7 @@ test('R-a reload with no update row is refused, nothing runs, and a row says so'
   expect(written.length).toBe(1)
   expect(written[0]!.step).toBe('reload')
   expect(written[0]!.outcome).toBe('refused')
+  expect(written[0]!.helper).toContain('/tools/engram-selfreload/bin/selfreload_check.py') // the helper ran first; the row names it
 })
 
 test('R-b reload after a failed update is refused', ON, async ($, on) => {
@@ -100,4 +102,12 @@ test('R-h a granted reload still stops at a refused content check', ON, async ($
   expect((await callStep($, 'reload')).deny).toBeDefined()
   await $.turn.complete(COMPLETE)
   expect(seen.commandCalls.length).toBe(0)
+})
+
+test('R-i the helper refusing wins over the missing record: its reason is the one the agent reads', ON, async ($, on) => {
+  const { seen } = rig(on, { gate: { exitCode: 1, stderr: 'selfreload_check: refused: no pinned key fingerprint is set' } })
+  await $.session.start(START)
+  const r = await callStep($, 'reload')
+  expect(r.deny).toContain('no pinned key fingerprint')
+  expect(seen.processCalls.length).toBe(1)
 })

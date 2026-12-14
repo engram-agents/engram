@@ -53,7 +53,7 @@ export const TOOL_SPEC = {
   description:
     'Queue ONE fixed plugin-upgrade step for this session; it runs when your turn ends, and you are then ' +
     'woken with a one-line outcome. step is a closed enum: update (refresh the plugin marketplace; the harness then reloads plugins by itself), ' +
-    'reload (reload plugins), reconnect (reconnect MCP servers; only after a gated memory-server stop), ' +
+    'reload (reload plugins; only after an update that ran ok in this session, and once per update), reconnect (reconnect MCP servers; only after a gated memory-server stop), ' +
     'status (what this mod ran this session; runs nothing). One step pending at a time, at most three ' +
     'mod-started turns in a row. update and reload are refused unless the content check passes. ' +
     'Use it only when the person has asked for an upgrade.',
@@ -264,8 +264,14 @@ async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
   return { ok: true, ref, digest, annotation_digest: annotation, state: STATE_LABEL[named], tester, signer, helper }
 }
 
-/** reconnect: the mod's own record must show a gated memory-server stop in THIS session, with no reconnect since. */
-async function stopRecorded(io: Io): Promise<boolean> {
+/**
+ * The record gate. reconnect: the mod's own record must show a gated memory-server stop in THIS session, with no
+ * reconnect since. reload: it must show an `update` that ran ok in THIS session, with no reload since and no later
+ * update that failed (the harness reloads by itself after an update, so a reload is only ever the second half of one).
+ * A reload or reconnect that ran (ok, error or timeout) spends the grant; a refused one does not. Checked when the
+ * tool is called; the one-pending-slot rule means the record cannot change between that call and the run.
+ */
+async function recordGranted(io: Io, step: 'reconnect' | 'reload'): Promise<boolean> {
   try {
     const home = await io.home()
     if (home === undefined) return false
@@ -278,8 +284,10 @@ async function stopRecorded(io: Io): Promise<boolean> {
       const row = JSON.parse(await io.read(`${dir}/${name}`))
       if (row === null || typeof row !== 'object') return false
       if (row.session_id !== sid) continue
-      if (row.step === 'server-stop' && row.outcome === 'ok') granted = true
-      else if (row.step === 'reconnect' && ['ok', 'error', 'timeout'].includes(row.outcome)) granted = false
+      const opens = step === 'reconnect' ? 'server-stop' : 'update'
+      if (row.step === opens && row.outcome === 'ok') granted = true
+      else if (row.step === step && ['ok', 'error', 'timeout'].includes(row.outcome)) granted = false
+      else if (step === 'reload' && row.step === 'update' && ['error', 'timeout'].includes(row.outcome)) granted = false
     }
     return granted
   } catch {
@@ -327,12 +335,15 @@ export const toolHook =
     }
     try {
       if (step === 'reconnect') {
-        if (!(await stopRecorded(io))) {
+        if (!(await recordGranted(io, step))) {
           return await refuseFree(step, 'refused: reconnect needs a gated memory-server stop recorded in this session with no reconnect since')
         }
       } else {
         const gate = await contentGate(io, step)
         if (!gate.ok) return await refuseFree(step, `refused: ${gate.reason}`, gate.helper)
+        if (step === 'reload' && !(await recordGranted(io, step))) {
+          return await refuseFree(step, 'refused: reload needs an update that ran ok in this session with no reload since (the harness reloads by itself after an update; run update first and read the record)', gate.helper)
+        }
         // The request-time pair is not kept: the row and `status` record what the run-time check saw.
       }
       slot.ready = true

@@ -5,7 +5,7 @@
 //   carry the helper path that ran. The `update` row names the reload the harness performs by itself.
 import { expect, test } from 'claude-code/testing'
 import { TOOL_SPEC } from './selfreload.ts'
-import { COMPLETE, EH, PASS, PASS_TAGGED, START, callStep, rig, rows } from './kit.ts'
+import { COMPLETE, EH, PASS, PASS_TAGGED, START, callStep, rig, rows, seedUpdateOk } from './kit.ts'
 
 const ON = { options: { enabled: true } }
 const HELPER_AT = (home: string) => `${home}/marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py`
@@ -14,6 +14,7 @@ const REFUSE = { exitCode: 1, stderr: 'selfreload_check: refused: the mod runs f
 for (const step of ['update', 'reload'] as const) {
   test(`R1 ${step} runs the helper at its installed position, with the mod's own root as --mod-root, at the request and again at run time`, ON, async ($, on) => {
     const { seen } = rig(on, { gate: PASS })
+    if (step === 'reload') seedUpdateOk(seen)
     await $.session.start(START)
     await callStep($, step)
     await $.turn.complete(COMPLETE)
@@ -88,14 +89,15 @@ test('R6 the update row says the harness reloads by itself, in words fixed in th
 
 test('R7 no other row carries that note: a reload row, a refused update row', ON, async ($, on) => {
   const { seen } = rig(on, { gate: [PASS, PASS, REFUSE] })
+  seedUpdateOk(seen) // a reload needs an update that ran ok; the seeded row stands for it
   await $.session.start(START)
   await callStep($, 'reload')
   await $.turn.complete(COMPLETE)
   await callStep($, 'update')
   await $.turn.complete(COMPLETE)
   const written = rows(seen)
-  expect(written.map(r => r.step)).toEqual(['reload', 'update'])
-  expect(written.map(r => r.outcome)).toEqual(['ok', 'refused'])
+  expect(written.map(r => r.step)).toEqual(['update', 'reload', 'update'])
+  expect(written.map(r => r.outcome)).toEqual(['ok', 'ok', 'refused'])
   expect(written.every(r => r.note === undefined)).toBe(true)
 })
 
