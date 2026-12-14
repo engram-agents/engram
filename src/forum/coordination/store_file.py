@@ -542,10 +542,12 @@ class FileStore(CoordinationStore):
         path = self._dm_path(a, b)
         try:
             raw = _read_text_nofollow(path)
-        except OSError:
-            # "No thread yet". InvalidDmPath is a ValueError, NOT an OSError, so
-            # a planted-link refusal propagates past this handler on purpose --
-            # do not widen it to Exception.
+        except FileNotFoundError:
+            # "No thread yet" -- and ONLY that (#4512): a thread that exists but
+            # cannot be read (EACCES on an owner-only file, EIO) propagates, so
+            # it never reads as an empty thread. InvalidDmPath is a ValueError,
+            # NOT an OSError, so a planted-link refusal propagates too -- do not
+            # widen this handler.
             return []
         messages = _parse_dm_thread(raw)
         out = [m for m in messages if m.seq > since_seq]
@@ -573,7 +575,10 @@ class FileStore(CoordinationStore):
 
         try:
             existing = _read_text_nofollow(path)
-        except OSError:
+        except FileNotFoundError:
+            # A new thread. Only absence starts one (#4512): any other read error
+            # propagates before the write, so an existing thread that cannot be
+            # read is never replaced by a fresh header plus one message.
             existing = f"<!-- dm thread: {dm_thread_key(sender, recipient)} -->\n"
         # DM threads are read only by the forum server: owner-only (#4501).
         _ensure_private_dm_dir(path.parent)
