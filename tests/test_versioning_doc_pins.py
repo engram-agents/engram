@@ -38,6 +38,8 @@ from pathlib import Path
 
 import pytest
 
+from _pinned_ref import require_ref
+
 # This file sits at tests/, so the repo root is one level up from its folder.
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VERSIONING = REPO_ROOT / "docs" / "VERSIONING.md"
@@ -227,9 +229,10 @@ def test_c7_table_values_match_git():
         pytest.skip(f"{REPO_ROOT} is not a git checkout")
     tag_commit = {}
     for v in RELEASES:
+        # A release tag absent from a full clone is a broken pin and fails; in a shallow clone it
+        # skips and says so (tests/_pinned_ref.py, #4591).
+        require_ref(REPO_ROOT, f"v{v}", pinned_by=f"tests/test_versioning_doc_pins.py::RELEASES (v{v})")
         r = _git("rev-parse", "--verify", "-q", f"v{v}^{{commit}}")
-        if r.returncode != 0:
-            pytest.skip(f"release tag v{v} is not in this clone (shallow or tagless checkout)")
         tag_commit[v] = r.stdout.strip()
     twin_commit = {}
     for row in rows:
