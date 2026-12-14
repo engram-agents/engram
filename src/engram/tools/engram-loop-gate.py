@@ -21,7 +21,10 @@ from pathlib import Path
 # _status_derive is a sibling module (stdlib-only). Insert the script's own
 # directory so the import works whether the script is run as a CLI or
 # imported from outside tools/. Matches the pattern used by forum.py.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Appended, not inserted first: this folder holds forum.py, which would hide
+# the src/forum package from every later import in the process (#4471).
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))
 from _status_derive import loop_gate_decision  # noqa: E402
 
 

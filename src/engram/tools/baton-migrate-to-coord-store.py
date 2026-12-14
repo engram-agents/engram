@@ -50,7 +50,10 @@ from typing import Optional
 # ---------------------------------------------------------------------------
 # Bootstrap: ensure forum_api is importable from tools/
 # ---------------------------------------------------------------------------
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Appended, not inserted first: this folder holds forum.py, which would hide
+# the src/forum package from every later import in the process (#4471).
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))
 from forum_api import ForumClient, ForumHttpError, ForumNetworkError, engram_home, forum_url_from_config
 
 # Mirrors forum.coordination.store_file.CLOSED_STATUSES, the set the server's init

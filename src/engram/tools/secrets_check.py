@@ -248,7 +248,10 @@ def render(res: Result) -> str:
 
 
 def _default_home() -> Path:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    # Appended, not inserted first: this folder holds forum.py, which would hide
+    # the src/forum package from every later import in the process (#4471).
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.append(str(Path(__file__).resolve().parent))
     from _owner_read import engram_home  # the ONE tools resolver
 
     return engram_home()

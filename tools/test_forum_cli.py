@@ -47,9 +47,14 @@ import pytest
 _THIS_DIR = Path(__file__).parent
 _ROOT = _THIS_DIR.parent  # repo root (worktree root)
 
-# Ensure tools/ and forum/ are on the path
+# Ensure tools/ and forum/ are on the path. src/ must be there before the
+# `from forum.db import ...` below: without it `forum` resolves to the CLI
+# file in src/engram/tools/, which then stays cached as `forum` for every
+# later test in the process (#4471).
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
+if str(_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "src"))
 
 import tools.forum as forum_cli  # noqa: E402
 
