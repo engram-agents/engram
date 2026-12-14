@@ -8,8 +8,8 @@ and Claude Code treats a non-zero PreToolUse hook exit as a BLOCK.  engram-alpha
 #3213 did exactly this (engram-toolcall-repair.py) and was caught by a colleague
 reading a CHANGELOG draft — not by any gate.  The remedy already in the tree is
 a TOMBSTONE: an unregistered no-op file left at the path the old registration
-names (engram-toolcall-repair.py was the first one: kept for v0.5.2 and deleted
-in a later release, #3249).
+names (engram-toolcall-repair.py was the first one: kept from v0.5.2 until the
+file was retired, #3249).
 
 This module is the cross-release SIBLING of build.py's check_hooks_consistency:
 the same existence test, but the reference set comes from the PREVIOUS
