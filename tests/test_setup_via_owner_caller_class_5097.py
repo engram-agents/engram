@@ -353,3 +353,41 @@ def test_b8_a_failing_entry_for_one_store_does_not_silence_another(home, monkeyp
     finally:
         os.chmod(other, 0o700)
         shutil.rmtree(other, ignore_errors=True)
+
+
+def test_b9_the_failing_key_is_the_resolved_path_so_a_symlink_to_the_same_store_shares_the_entry(home, monkeypatch):
+    """Contract (#5233): the negative cache is keyed by the RESOLVED db path. The same store reached through a
+    symlink does not ping again inside the window; a different store does (control)."""
+    latest = engram_core.LATEST_SCHEMA_VERSION
+    other = Path(tempfile.mkdtemp(prefix="s2c-"))
+    link_dir = Path(tempfile.mkdtemp(prefix="s2l-"))
+    try:
+        _real_store_at(other, latest)
+        _write_config(other, flag=True)
+        _real_store_at(home, latest)
+        _write_config(home, flag=True)
+        core = _server_ready(home, monkeypatch)
+        link = link_dir / "via-link"
+        link.symlink_to(home, target_is_directory=True)
+        key = str((home / "knowledge.db").resolve())
+        pings = _Pings(monkeypatch, lambda ns: ns.Unavailable("timeout"))
+
+        core._get_db().close()                                   # S through its real absolute path
+        assert pings.count == 1, pings.timeouts
+        assert list(core._setup_owner_failing_until) == [key]
+
+        core._configure_paths(str(link))                         # the SAME store through a symlink
+        core._db_setup_done_paths.clear()
+        core._get_db().close()
+        assert pings.count == 1, pings.timeouts                  # no new ping: same resolved key
+        assert list(core._setup_owner_failing_until) == [key]    # one entry, keyed by the resolved path
+
+        core._configure_paths(str(other))                        # control: a DIFFERENT store does ping
+        core._db_setup_done_paths.clear()
+        core._get_db().close()
+        assert pings.count == 2, pings.timeouts
+        assert len(core._setup_owner_failing_until) == 2
+    finally:
+        os.chmod(other, 0o700)
+        shutil.rmtree(other, ignore_errors=True)
+        shutil.rmtree(link_dir, ignore_errors=True)
