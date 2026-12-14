@@ -19,6 +19,11 @@ extensionless scripts insert the same folder under another name
 appending would change what it imports in-process. S1 is a text check on
 that one spelling, not an analysis of every way to edit `sys.path`
 (tests/test_syspath_shadow_guard.py guards the test files).
+
+B1 runs each module twice: with src/ FIRST on `sys.path` (as
+tests/conftest.py arranges) and with src/ LAST. The second placement is the
+one that tells an append from an insert at any index above 0: with src/
+first, `sys.path.insert(1, ...)` still lands after src/ and passes.
 """
 
 from __future__ import annotations
@@ -48,8 +53,11 @@ _MODULES = [
 # tools/test_forum_cli.py arrange), then reports what `forum` resolves to.
 _PROBE = r"""
 import importlib.machinery, importlib.util, sys
-root, src, path = sys.argv[1], sys.argv[2], sys.argv[3]
-sys.path[:0] = [src, root]
+root, src, path, where = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+if where == "first":
+    sys.path[:0] = [src, root]
+else:
+    sys.path.extend([src, root])
 loader = importlib.machinery.SourceFileLoader("probe_mod", path)
 spec = importlib.util.spec_from_loader("probe_mod", loader)
 mod = importlib.util.module_from_spec(spec)
@@ -64,20 +72,21 @@ print("PACKAGE" if spec.submodule_search_locations else "MODULE " + str(spec.ori
 """
 
 
+@pytest.mark.parametrize("where", ["first", "last"])
 @pytest.mark.parametrize("name", _MODULES)
-def test_b1_forum_stays_the_package_after_import(name, tmp_path):
+def test_b1_forum_stays_the_package_after_import(name, where, tmp_path):
     path = TOOLS_DIR / name
     assert path.is_file(), path
     env = {"HOME": str(tmp_path), "ENGRAM_HOME": str(tmp_path / "eh"),
            "PATH": "/usr/bin:/bin"}
     r = subprocess.run(
         [sys.executable, "-I", "-c", _PROBE, str(REPO_ROOT),
-         str(REPO_ROOT / "src"), str(path)],
+         str(REPO_ROOT / "src"), str(path), where],
         capture_output=True, text=True, timeout=60, cwd=tmp_path, env=env,
     )
     assert r.returncode == 0, r.stderr[-2000:]
     assert r.stdout.strip().splitlines()[-1] == "PACKAGE", (
-        f"after loading {name}, 'forum' resolves to {r.stdout.strip()}"
+        f"after loading {name} (src/ {where}), 'forum' resolves to {r.stdout.strip()}"
     )
 
 
