@@ -3969,8 +3969,11 @@ def create_app(
             # cursor past data it never saw. 503 + {"error"}, the status and shape
             # this route already uses for "coordination store not configured", and
             # no `as_of`.
+            # #4703: the exception's text can carry a filesystem path or other host
+            # detail, so it goes to the server log only; the client gets a fixed
+            # message and the exception's class name.
             print(f"[forum] api_board_updates error: {exc}", file=sys.stderr)
-            return jsonify({"error": f"coordination store read failed: {exc}"}), 503
+            return jsonify({"error": f"coordination store read failed ({type(exc).__name__})"}), 503
 
         # Upper-bound to seq <= as_of so the served set is exactly the
         # (since, as_of] window the response promises (idempotent re-poll).

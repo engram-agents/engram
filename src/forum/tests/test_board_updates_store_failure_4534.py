@@ -43,7 +43,33 @@ def test_failed_store_read_is_an_error_without_as_of(tmp_path):
     body = resp.get_json()
     assert "as_of" not in body
     assert "updates" not in body
-    assert "disk went away" in body["error"]
+    assert body["error"].startswith("coordination store read failed")
+
+
+_PLANTED = "/srv/planted-4703/.secret-store/projects/PLANTED-4703"
+
+
+class _PathLeakingStore(FileStore):
+    """A store whose read raises with host detail in the exception text (#4703)."""
+
+    def scan_projects(self, *a, **kw):
+        raise OSError(f"[Errno 13] Permission denied: '{_PLANTED}'")
+
+    def read_projects(self, *a, **kw):
+        raise OSError(f"[Errno 13] Permission denied: '{_PLANTED}'")
+
+
+def test_503_body_names_the_class_never_the_exception_text(tmp_path, capsys):
+    """#4703: the client gets a fixed message plus the exception's class name; the
+    exception's text (here a planted filesystem path) goes to the server log only."""
+    app = _app(tmp_path, _PathLeakingStore(tmp_path / "coord"))
+    resp = app.test_client().get("/api/board/updates?since=0")
+    assert resp.status_code == 503
+    raw = resp.get_data(as_text=True)
+    assert _PLANTED not in raw
+    assert "Permission denied" not in raw
+    assert resp.get_json() == {"error": "coordination store read failed (OSError)"}
+    assert _PLANTED in capsys.readouterr().err
 
 
 def test_success_path_is_unchanged(tmp_path):
