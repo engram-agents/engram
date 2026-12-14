@@ -51,7 +51,10 @@ from typing import Optional
 # Explicit path insert ensures this import works when baton.py is loaded via
 # importlib (e.g. in direct-import tests) — Python's automatic script-dir
 # addition only fires when baton.py is the __main__ entry point.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Appended, not inserted first: this folder holds forum.py, which would hide
+# the src/forum package from every later import in the process (#4471).
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))
 from forum_api import (
     ForumClient,
     ForumHttpError,

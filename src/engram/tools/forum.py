@@ -42,7 +42,10 @@ from typing import Any, Optional
 # _status_derive is a sibling module (stdlib-only). Insert the script's own
 # directory so the import works whether forum.py is run as a CLI script or
 # imported from outside tools/.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Appended, not inserted first: this folder holds forum.py, which would hide
+# the src/forum package from every later import in the process (#4471).
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))
 from _status_derive import (  # noqa: E402
     derive_own_status,
     _read_loop_mode,

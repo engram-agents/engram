@@ -58,7 +58,10 @@ from typing import Any, Optional
 
 # forum_api.py sits beside this file in the plugin tree and in the shared-bin flat copies; it owns
 # the layer's engram_home() (see its docstring), so a direct import of this module finds it too.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# Appended, not inserted first: this folder holds forum.py, which would hide
+# the src/forum package from every later import in the process (#4471).
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))
 from forum_api import (  # noqa: E402
     ForumRedirectError,
     auth_failure_line,
