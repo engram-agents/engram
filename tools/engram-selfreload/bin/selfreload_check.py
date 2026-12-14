@@ -524,7 +524,7 @@ def _read_record(path: str) -> dict[str, str]:
     return record
 
 
-def run_gate(step: str, seat_home: str | None, pin) -> str:
+def run_gate(step: str, seat_home: str | None, pin, mod_root: str | None = None) -> str:
     """The content gate in front of `update` and `reload`: the success text, or `Refused`.
 
     The pin is a PARAMETER so a test can pass its own; `main()` passes PINNED_KEYS and the command line has no
@@ -717,12 +717,16 @@ def main(argv: list[str]) -> int:
         elif cmd == "gate":
             # `gate <step> [--seat-home <dir>]` and nothing else: there is no way to name a key here.
             seat_home = None
-            if len(args) == 3 and args[1] == "--seat-home":
+            mod_root = None
+            if len(args) == 5 and args[1] == "--seat-home" and args[3] == "--mod-root":
+                seat_home, mod_root = args[2], args[4]
+                args = args[:1]
+            elif len(args) == 3 and args[1] == "--seat-home":
                 seat_home = args[2]
                 args = args[:1]
             if len(args) != 1 or args[0] not in ("update", "reload"):
                 raise _usage()
-            sys.stdout.write(run_gate(args[0], seat_home, PINNED_KEYS))
+            sys.stdout.write(run_gate(args[0], seat_home, PINNED_KEYS, mod_root))
         else:
             raise _usage()
     except Refused as why:
