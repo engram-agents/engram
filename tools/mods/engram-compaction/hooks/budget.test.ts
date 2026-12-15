@@ -204,6 +204,8 @@ test('A1 the submit carries exactly the key text: never asUser', ON, async ($, o
   // `origin` and `wait` are filled in by the engine (measured here), never by the mod's one-key call
   expect(seen.submitKeys[0]!.filter(k => !['text', 'origin', 'wait'].includes(k))).toEqual([])
   expect(seen.submitKeys[0]).toContain('text')
+  // the engine fills `origin`; an `asUser` submit would show as `asUser: true` INSIDE it, not as a top-level key
+  expect(seen.submitOrigins[0]).toEqual({ kind: 'plugin', name: 'engram-compaction' })
 })
 
 test('A5b the table is total over the four outcomes and nothing else is reachable', ON, async () => {

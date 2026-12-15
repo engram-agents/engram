@@ -72,14 +72,20 @@ Decisions, with their reasons:
   - **The counter is a backstop, said plainly.** It is held in memory in the closure of `register`, so a mod restart or a
     plugin reload resets it to 0. It is incremented where the submit is made, never at request time. It bounds
     continuations per external input (a person's prompt resets it), NOT continuations in total, and must not be read as a
-    global bound.
+    global bound. It is an accident backstop for this mod's own request cycle, NOT a control against a hostile plugin,
+    because `$.prompt.submit` is open to any plugin.
   - **The seat shape this protects** is a seat with NO other wake path. A looping seat keeps its own timer and marker
     across a compaction and does not depend on this continuation.
 - The submit passes one object with the key `text` only, never `asUser`: the harness has no permission field on it, so the
   turn cannot carry wider authority than the session's current mode, and the text is never presented as a person's words.
   The outcome comes from the mod's own code (a four-literal union, looked up in a total table), after the request was
   validated; nothing in the text comes from any file's content.
-- The origin is `plugin`; nothing here stamps it as a person. The prefix keeps the prompt-time hooks from reading it as one.
+- The origin is `plugin`, and the engine sets it. Under `claude plugin test` (harness 2.1.347; two seats, one run each,
+  the mutation printed before the run) a caller-supplied `origin` was overwritten, so a mod cannot claim a composer
+  origin to reset its own budget; and a submit with `asUser: true` reached the hook beneath with `asUser` inside the
+  `origin` the engine built. The A1 cell reads that origin and goes red on that mutation. This pins that the flag would
+  be VISIBLE to a hook; whether `asUser: true` is honoured (the turn then runs as a person's turn) was not measured.
+  Nothing here stamps the continuation as a person: the prefix keeps the prompt-time hooks from reading it as one.
   `tests/test_compaction_continuation_prefix_4426.py` reads the prefix out of `hooks/compaction.ts` and checks it against both hooks' lists.
 
 Future step: the nap and sleep skills, `compact-request.py` and the backstop hook still carry the interim wake gate; a
@@ -87,6 +93,9 @@ follow-up change removes it once a seat has run this mod.
 
 ## Bounds
 
+- The prefix protects THIS mod's message only. A second plugin's submit reaches the prompt-time hooks with no
+  `promptSource` and would stamp as a person's activity; this is a harness property, which is why the prefix is a
+  per-mod discipline.
 - The no-`loop-wake` guarantee covers OUR message only (the tool scrubs the context it writes). Under BESIDE the
   engine's own messages are passed through exactly as the engine made them; this mod never edits the engine's summary.
 - A request that was written but not consumed (its turn was aborted, or the mod was off) stays live for up to 30 minutes in the

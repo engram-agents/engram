@@ -55,12 +55,14 @@ export type Seen = {
   submits: string[]
   /** the keys of every `prompt.submit` payload, parallel to `submits` */
   submitKeys: string[][]
+  /** the `origin` every `prompt.submit` carried when it reached the engine's hook, parallel to `submits` */
+  submitOrigins: unknown[]
 }
 
 export function rig(on: On, options: RigOptions = {}) {
   const clock = mock.clock(on, { now: T0 })
   mock.env(on, options.env ?? { ENGRAM_HOME: EH })
-  const seen: Seen = { writes: new Map(), compactCalls: [], logs: [], events: [], submits: [], submitKeys: [] }
+  const seen: Seen = { writes: new Map(), compactCalls: [], logs: [], events: [], submits: [], submitKeys: [], submitOrigins: [] }
 
   on('session.start', async (_$, e) => ({ cwd: e.cwd }))
   on('turn.complete', async (_$, e) => ({ text: e.answer }))
@@ -98,6 +100,7 @@ export function rig(on: On, options: RigOptions = {}) {
     seen.events.push('submit')
     seen.submits.push(e.text)
     seen.submitKeys.push(Object.keys(e))
+    seen.submitOrigins.push((e as { origin?: unknown }).origin)
     if (options.submit === 'throw') throw new Error('submit refused beneath\nsecond line ' + 'x'.repeat(600))
     if (options.submit === 'drop') return { drop: 'x' } as never
     return { text: e.text }
