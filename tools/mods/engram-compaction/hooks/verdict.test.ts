@@ -4,7 +4,7 @@
 // Most cells drive the hooks directly with a fake Io (the engine is not needed to read what a
 // tombstone says); the M-V1 cells go through the harness's `$` once to cover the real wiring.
 import { expect, test } from 'claude-code/testing'
-import { compactHook, completeHook } from './compaction.ts'
+import { compactHook, completeHook, newState } from './compaction.ts'
 import type { Io } from './compaction.ts'
 import { COMPLETE, ENGINE_MSG, INFLIGHT, ON, REQUEST, START, T0, TRANSCRIPT, iso, readJson, rig, seedRequest, sha256, CONTEXT } from './kit.ts'
 
@@ -34,6 +34,7 @@ function fakeIo(files: Map<string, string>, opts: Opts = {}): Io {
     exists: async (p: string) => files.has(p),
     sessionId: async () => 'sess-1',
     compact: opts.compact ?? (async () => ({ messages: [ENGINE_MSG] }) as never),
+    submit: async () => ({ text: 'ok' }),
     log: (line: string) => { opts.logs?.push(line) },
     home: async () => '/eh',
   }
@@ -42,7 +43,7 @@ function fakeIo(files: Map<string, string>, opts: Opts = {}): Io {
 const next = (async () => ({ text: 'done' })) as never
 
 async function run(files: Map<string, string>, opts: Opts = {}) {
-  const hook = completeHook(fakeIo(files, opts))
+  const hook = completeHook(fakeIo(files, opts), newState())
   return hook(COMPLETE as never, next)
 }
 

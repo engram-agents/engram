@@ -23,6 +23,54 @@ compaction carries the assembled context (focus list, history arc, warm-briefing
 - Only a `plugin`-triggered compaction with a fresh (60 s) matching token is answered; `manual` and `auto`
   pass through untouched. Any failed guard is `next(e)`: the engine's own summary applies.
 
+## The continuation (part of #4426)
+
+After a seat's own compaction ends nothing starts a turn, so the seat would idle until something external arrives.
+The mod therefore carries the continuation itself: once the in-flight verdict is written, it makes ONE
+`$.prompt.submit` (origin `plugin`) with a fixed sentence:
+
+    engram-compaction continuation: the compaction you asked for ended (outcome: <OUTCOME>). Read the warm briefing and the newest history file, then resume the work in the focus list.
+
+`<OUTCOME>` is one of four literals and nothing else is interpolated (no skip text, no error text, no id, no path):
+`compacted` (the call answered without a skip), `vetoed` (it answered with a skip), `refused` (it threw), `not attempted`
+(the request was consumed but the in-flight token could not be written). Each text has no `loop-wake` marker, no `<` or `>`,
+and is under 300 characters.
+
+- **When.** Once per consumed request, only AFTER the in-flight tombstone (the verdict) is written, never before.
+- **When NOT.** No submit when the request could not be marked consumed (the request stays live for the next answered
+  turn, exactly as before). No submit for a stale or malformed request: a request older than 30 minutes means the seat has
+  long moved on and kept taking turns, so nothing is waiting for a wake and a prompt injected at an unrelated later turn
+  end would interrupt work; a malformed request cannot be trusted to mean anything. No submit on any other early return
+  (turn not an answer, aborted, a sub-agent's turn, no data directory, no request, already consumed, another session's
+  request), and none when the mod is switched off.
+- **Failure containment.** The submit is fire and handle, as in the self-reload mod. A submit that throws, rejects, or is
+  dropped by a hook above (it resolves with a `drop` field) never changes the turn's result and never throws; it is logged
+  as one line (`engram-compaction: the continuation could not be submitted: ...`, cut to one line by the same cap as a verdict).
+- **The prefix.** The text begins with `engram-compaction continuation:`. The ENGRAM prompt-time hooks decide whether a
+  prompt is a person's by `promptSource` when present, else by a prefix list; a plugin-origin prompt carries neither, so
+  both hooks (`engram-time-bar-hook.py`, `engram-deference-detector-prompt.py`) list this prefix as non-human. Without it the
+  continuation would stamp as human activity and the loop gate would read the seat as engaged.
+
+Decisions, with their reasons:
+
+- The continuation is submitted whatever the loop state. The request records `loop`, but a loop marker can sit with a dead
+  heartbeat (the hang class this exists for); one short extra turn per compaction costs little, and compactions are rare.
+- A turn budget of 3, as in the self-reload mod: at most 3 mod-started continuations in a row. Every nap writes a
+  request as a side effect (through the backstop hook), so a compaction, continuation, nap, request cycle could otherwise
+  close with no person in it. A prompt whose origin kind is `composer` or `bridge` resets the count to 0 (a `prompt.submit`
+  hook, state in memory in the closure of `register`); the mod's own continuation and every other origin do not. At the cap
+  the compaction still runs (it is the nap's own request) but nothing is submitted, and one log line says the budget was
+  reached. A vetoed or refused verdict, and a submit a hook above dropped, each count as a continuation.
+- The submit passes one object with the key `text` only, never `asUser`: the harness has no permission field on it, so the
+  turn cannot carry wider authority than the session's current mode, and the text is never presented as a person's words.
+  The outcome comes from the mod's own code (a four-literal union, looked up in a total table), after the request was
+  validated; nothing in the text comes from any file's content.
+- The origin is `plugin`; nothing here stamps it as a person. The prefix keeps the prompt-time hooks from reading it as one.
+  `tests/test_compaction_continuation_prefix_4426.py` reads the prefix out of `hooks/compaction.ts` and checks it against both hooks' lists.
+
+Future step: the nap and sleep skills, `compact-request.py` and the backstop hook still carry the interim wake gate; a
+follow-up change removes it once a seat has run this mod.
+
 ## Bounds
 
 - The no-`loop-wake` guarantee covers OUR message only (the tool scrubs the context it writes). Under BESIDE the
@@ -30,6 +78,8 @@ compaction carries the assembled context (focus list, history arc, warm-briefing
 - A request that was written but not consumed (its turn was aborted, or the mod was off) stays live for up to 30 minutes in the
   same session. A declined ask-first step runs `compact-request.py --clear`, which removes it when it exits 0 (exit 4 names the file it could not remove); only a nap that never reaches Step 9 leaves it live.
 - There is one request per `ENGRAM_HOME`. Every run of `compact-request.py` removes any older `request.json` first, whatever `--session` says, and `--clear` ignores `--session`. With a shared `ENGRAM_HOME`, one seat's run can remove another seat's pending request. Harmless: the next nap writes it again.
+- The continuation was measured on harness 2.1.328, n=1 per verdict (a compaction that really ran, interactive; a refused
+  compaction, headless). The `vetoed` verdict is covered by a unit cell only. The cells do not exercise the loop gate.
 - Consume-once rests on parse-failure-as-absent plus the write-before-compact ordering, NOT on write atomicity
   (`$.fs.write` gives none): the tombstone is a full overwrite, and no prefix of it is valid JSON.
 

@@ -168,6 +168,9 @@ _PEER_MESSAGE_PREAMBLE = "Another Claude session sent a message:"
 #   - _LOOP_WAKE_MARKER: format_loop_prompt prepends it (tools/loop_prompt.py).
 #   - _PEER_MESSAGE_PREAMBLE: the cross-session peer-message envelope (#4369;
 #     see its comment above, including its English-wording brittleness).
+#   - "engram-compaction continuation:": the engram-compaction mod's own continuation
+#     (part of #4426). A plugin-origin prompt reaches this hook with no promptSource and
+#     the bare submitted text, so without this prefix it would stamp as human activity.
 #
 # Matching is by PREFIX on the raw prompt (after html.unescape + lstrip), so
 # the sentinels widen ("<<autonomous-loop>>junk" matches too -- acceptable: a
@@ -191,6 +194,7 @@ _NON_HUMAN_PREFIXES = (
     "<<autonomous-loop-dynamic>>",
     _LOOP_WAKE_MARKER,
     _PEER_MESSAGE_PREAMBLE,
+    "engram-compaction continuation:",
 )
 
 

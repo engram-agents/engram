@@ -181,6 +181,7 @@ _NON_HUMAN_PREFIXES = (
     "<<autonomous-loop-dynamic>>",
     _LOOP_WAKE_MARKER,
     _PEER_MESSAGE_PREAMBLE,
+    "engram-compaction continuation:",
 )
 
 

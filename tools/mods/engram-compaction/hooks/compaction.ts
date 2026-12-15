@@ -22,6 +22,44 @@ export const COMPACT_INSTRUCTIONS =
 
 const LOG_PREFIX = 'engram-compaction: '
 
+/**
+ * How a consumed request ended. Exactly four literals, so the continuation text is built from a constant and one
+ * of these and nothing else (no skip text, no error text, no id, no path).
+ */
+export type Outcome = 'compacted' | 'vetoed' | 'refused' | 'not attempted'
+
+/**
+ * The continuation's first words. The ENGRAM prompt-time hooks (time-bar and deference detector) list this prefix as
+ * non-human, because a plugin-origin prompt reaches them with no `promptSource`: without it the continuation would
+ * stamp as a person's activity. Change it only together with both hooks' `_NON_HUMAN_PREFIXES`.
+ */
+export const CONTINUATION_PREFIX = 'engram-compaction continuation: '
+
+/** The rest of the sentence; `{outcome}` is replaced by one of the four literals and by nothing else. */
+export const CONTINUATION_BODY =
+  'the compaction you asked for ended (outcome: {outcome}). Read the warm briefing and the newest history file, then resume the work in the focus list.'
+
+/** The ONE fixed sentence per outcome. Total over `Outcome` (a missing key does not compile); nothing in a text comes from a file. */
+const CONTINUATION_TEXTS: Record<Outcome, string> = {
+  compacted: CONTINUATION_PREFIX + CONTINUATION_BODY.replace('{outcome}', 'compacted'),
+  vetoed: CONTINUATION_PREFIX + CONTINUATION_BODY.replace('{outcome}', 'vetoed'),
+  refused: CONTINUATION_PREFIX + CONTINUATION_BODY.replace('{outcome}', 'refused'),
+  'not attempted': CONTINUATION_PREFIX + CONTINUATION_BODY.replace('{outcome}', 'not attempted'),
+}
+
+/** The text for an outcome; a value outside the union (only reachable by a forced cast) throws, so nothing is submitted. */
+export function continuationText(outcome: Outcome): string {
+  if (!Object.prototype.hasOwnProperty.call(CONTINUATION_TEXTS, outcome)) throw new Error('unknown outcome')
+  return CONTINUATION_TEXTS[outcome]
+}
+
+/** At most this many mod-started continuations in a row; a person's own prompt resets the count. */
+export const MAX_CHAIN = 3
+
+/** In-memory state of the mod (held in the closure of `register`, never in a file). */
+export type State = { chain: number }
+export const newState = (): State => ({ chain: 0 })
+
 /** Everything the handlers touch, so a test can stand in for the engine. Built from `$` in register.ts. */
 export type Io = {
   now: () => Promise<number>
@@ -30,6 +68,8 @@ export type Io = {
   exists: (path: string) => Promise<boolean>
   sessionId: () => Promise<string>
   compact: (args: { instructions?: string }) => Promise<SessionCompactResult>
+  /** submit a prompt as this plugin (origin `plugin`); a hook above may DROP it, which resolves with a `drop` field */
+  submit: (text: string) => Promise<unknown>
   log: (text: string) => void
   /** the ENGRAM data directory, or undefined when it cannot be placed */
   home: () => Promise<string | undefined>
@@ -123,11 +163,11 @@ async function tombstone(io: Io, path: string, id: unknown, verdict?: string): P
  * (tombstone first, so a failure can never retry), leave an in-flight token, ask for the
  * compaction. Never throws; the turn's own result is returned untouched.
  */
-export function completeHook(io: Io) {
+export function completeHook(io: Io, state: State) {
   return async (e: TurnCompleteInput, next: (e: TurnCompleteInput) => Promise<TurnCompleteResult>): Promise<TurnCompleteResult> => {
     const base = await next(e)
     try {
-      await consume(io, e)
+      await consume(io, state, e)
     } catch (err) {
       io.log(`${LOG_PREFIX}consume failed; nothing compacted: ${String(err).slice(0, 160)}`)
     }
@@ -135,7 +175,7 @@ export function completeHook(io: Io) {
   }
 }
 
-async function consume(io: Io, e: TurnCompleteInput): Promise<void> {
+async function consume(io: Io, state: State, e: TurnCompleteInput): Promise<void> {
   if (e.reason !== 'answer' || e.isAborted) return
   if (e.agentId !== undefined) return // a subagent's turn is not the main loop's
   const p = await paths(io)
@@ -165,24 +205,72 @@ async function consume(io: Io, e: TurnCompleteInput): Promise<void> {
   } catch {
     io.log(`${LOG_PREFIX}could not write the in-flight token; nothing compacted`)
     await tombstone(io, p.request, id, 'not attempted: could not write the in-flight token') // best effort: already consumed
+    wake(io, state, 'not attempted')
     return
   }
   let verdict: string | undefined
+  let outcome: Outcome = 'compacted'
   try {
     const r = await io.compact({ instructions: COMPACT_INSTRUCTIONS })
     if (r.skip !== undefined) {
       verdict = `vetoed: ${render(r.skip)}`
+      outcome = 'vetoed'
       io.log(`${LOG_PREFIX}compaction ${verdict}`)
     } else {
       verdict = 'compacted'
     }
   } catch (err) {
     verdict = `refused: ${errorText(err).slice(0, 160)}`
+    outcome = 'refused'
     io.log(`${LOG_PREFIX}compaction ${verdict}`)
   } finally {
     await tombstone(io, p.inflight, id, verdict)
   }
+  wake(io, state, outcome) // only after the verdict is on disk, once per consumed request
 }
+
+/**
+ * Submit the fixed continuation so the seat takes a turn after its compaction (nothing else would start one).
+ * The call passes ONE argument with the key `text` only (never `asUser`: the text is not a person's words).
+ * Turn budget: at the cap the compaction has already run, and nothing is submitted (one log line).
+ * Fire and handle: a submit that throws, rejects or is DROPPED by a hook above (it resolves with a `drop` field)
+ * is logged in one line and never reaches the caller.
+ */
+export function wake(io: Io, state: State, outcome: Outcome): void {
+  const fail = (err: unknown) => io.log(`${LOG_PREFIX}the continuation could not be submitted: ${oneLine(render(err))}`)
+  let text: string
+  try {
+    text = continuationText(outcome)
+  } catch {
+    io.log(`${LOG_PREFIX}unknown outcome; no continuation submitted`)
+    return
+  }
+  if (state.chain >= MAX_CHAIN) {
+    io.log(`${LOG_PREFIX}turn budget reached (${MAX_CHAIN} continuations in a row); no continuation submitted`)
+    return
+  }
+  state.chain += 1
+  try {
+    void io.submit(text).then(
+      r => {
+        const dropped = (r as { drop?: unknown } | undefined)?.drop
+        if (dropped !== undefined) fail(dropped)
+      },
+      fail,
+    )
+  } catch (err) {
+    fail(err)
+  }
+}
+
+/** Only a person's own gesture resets the budget; the mod's own continuation and every other origin do not. */
+export const promptHook =
+  (state: State) =>
+  async <R>(e: Record<string, any>, next: (e: any) => Promise<R>): Promise<R> => {
+    const kind = e.origin?.kind
+    if (kind === 'composer' || kind === 'bridge') state.chain = 0
+    return next(e)
+  }
 
 /**
  * session.compact: answer ONLY a plugin-triggered compaction that carries a fresh,
