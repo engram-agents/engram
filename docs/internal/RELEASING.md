@@ -618,14 +618,20 @@ delivered email in a real inbox on 2026-09-05 (the v0.5.0 send).
 1. **Before the send: the signing seat runs the release.** The signature prints
    the version of the seat that generates it, so generate it on a seat installed
    from the release tag. Check on that seat: in `~/.engram/.deployed-version`,
-   `alpha_tag` lists the release tag (`vX.Y.Z`) and `alpha_dirty` is `clean`.
-   If not, upgrade the seat first, then generate the line again. (The v0.5.8
+   `alpha_dirty` is `clean` and `alpha_tag` has the release tag `vX.Y.Z` as one
+   whole entry. The field is a comma-separated list when several tags sit on the
+   commit; `vX.Y.Z-rcN` alone is not the release tag. Then read the generated
+   line itself: after the ENGRAM version, the brackets must hold that same entry,
+   for example `ENGRAM 0.5.8-dev.<stamp>.<sha> (v0.5.8,v0.5.8-rc3)`. The `-dev.`
+   part is normal on a release install. `(none)`, or no brackets at all, means
+   the wrong seat: upgrade it first, then generate the line again. (The v0.5.8
    line was made on a seat with an untagged install of the same commit, and
-   the sent email ended in `(none)`; the tool's side of that is engram#5247.)
+   the sent email showed `(none)` there; the tool's side of that is engram#5247.)
 2. **Before the send: open and click tracking are off.** The person who holds
    the Buttondown account confirms both in the dashboard, for this send
    (Kepler, 2026-12-09). An agent cannot confirm it: the API showed no tracking
-   field when read on 2026-12-14. No confirmation, no send.
+   field when read on 2026-12-14. The draft can be made before this; the send
+   waits for it. No confirmation, no send.
 3. **Before the send: the postal address is set.** The newsletter's `footer` field over the API
    (`GET /v1/newsletters`) is non-empty and still the mailing address. An empty
    field means the address will be missing from the send: stop and tell the
