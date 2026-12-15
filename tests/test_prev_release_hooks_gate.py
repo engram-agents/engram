@@ -17,8 +17,19 @@ release's hooks.json rather than from the current tree's.
 
 Contract — the report status is one of {"pass", "fail", "unknown"}:
 
-1. The ref is the newest ``v*`` tag that is an ANCESTOR of HEAD.  No such tag
-   ⇒ status ``unknown``.
+1. The ref is the PREVIOUS RELEASE: the newest tag (``--sort=-creatordate``)
+   that (a) is a RELEASE tag, its whole name matching
+   ``^v[0-9]+(\\.[0-9]+)*$`` (``-rcN``, ``-history-twin`` and any other suffix
+   are not releases); (b) is reachable from HEAD (``--merged HEAD``); and (c)
+   is a STRICT ancestor, i.e. does not point at HEAD's own commit
+   (``--no-contains HEAD``, which peels annotated tags): the final tag
+   ``vX.Y.Z`` sits on the accepted candidate's commit, so a run there would
+   otherwise resolve the release to itself.  Deliberately NOT a rule: "whose
+   version differs from plugin.json" — between releases dev still holds the
+   last released version, and that release is the one users have (#4697).
+   No such tag ⇒ status ``unknown``.  One helper, ``_ancestor_release_tags``,
+   yields this list; the resolver, ``_release_has_successor`` and the live
+   fixture all read it.
 2. The reference set is every hook-file basename referenced by any ``command``
    in ``git show <ref>:src/engram/hooks/hooks.json``, extracted with the
    build's own ``HOOK_REF_RE`` (imported, never re-copied: a second copy of
@@ -190,17 +201,28 @@ def _decode_utf8_strict(raw: bytes) -> tuple[str | None, str]:
         return None, f"the bytes are not valid UTF-8: {exc}"
 
 
-def _ancestor_release_tags(repo_root: str) -> tuple[list[str] | None, str]:
-    """``v*`` ancestor tags newest-creator-date-first, or ``(None, reason)``.
+_RELEASE_TAG_RE = re.compile(r"v[0-9]+(\.[0-9]+)*")
 
-    ``--merged HEAD`` is the load-bearing half: a tag that is newer but not an
-    ancestor of HEAD must never be selected (contract point 1).  ``None`` — as
-    opposed to an empty list — means the tag list itself could not be READ:
-    ``git tag`` failing, or a tag name git emitted that is not valid UTF-8.
-    Both are ``unknown`` at the gate (contract point 5), never ``pass``.
+
+def _ancestor_release_tags(repo_root: str) -> tuple[list[str] | None, str]:
+    """RELEASE tags that are STRICT ancestors of HEAD, newest-creator-date-first.
+
+    Contract point 1: the whole name matches ``_RELEASE_TAG_RE`` (no ``-rcN`` /
+    ``-history-twin`` suffix), the tag is reachable from HEAD (``--merged HEAD``:
+    a newer tag that is not an ancestor must never be selected) and it does not
+    point at HEAD's own commit (``--no-contains HEAD``, which peels annotated
+    tags to their commit; never compare a bare ``rev-parse <tag>`` with HEAD).
+    "Newest" means newest by CREATOR DATE among the reachable strict-ancestor
+    release tags, not by version and not by ancestry depth: a hotfix tagged later
+    on an older reachable line would win.  On today's tags creator-date order
+    equals version order.
+    ``None`` — as opposed to an empty list — means the tag list itself could not
+    be READ: ``git tag`` failing, or a tag name git emitted that is not valid
+    UTF-8.  Both are ``unknown`` at the gate (contract point 5), never ``pass``.
     """
     proc = _run_git(
-        repo_root, "tag", "--list", "v*", "--merged", "HEAD", "--sort=-creatordate"
+        repo_root, "tag", "--list", "v*", "--merged", "HEAD",
+        "--no-contains", "HEAD", "--sort=-creatordate",
     )
     if proc.returncode != 0:
         return None, (
@@ -209,18 +231,19 @@ def _ancestor_release_tags(repo_root: str) -> tuple[list[str] | None, str]:
     text, decode_err = _decode_utf8_strict(proc.stdout)
     if text is None:
         return None, f"cannot read the v* tag list in {repo_root}: {decode_err}"
-    return [line.strip() for line in text.splitlines() if line.strip()], ""
+    names = [line.strip() for line in text.splitlines() if line.strip()]
+    return [n for n in names if _RELEASE_TAG_RE.fullmatch(n)], ""
 
 
 def _resolve_prev_release_tag(repo_root: str) -> tuple[str | None, str]:
-    """``(tag, "")`` for the newest ancestor release, else ``(None, reason)``."""
+    """``(tag, "")`` for the newest strict-ancestor release, else ``(None, reason)``."""
     tags, err = _ancestor_release_tags(repo_root)
     if tags is None:
         return None, err
     if not tags:
         return None, (
-            f"no v* tag reachable from HEAD in {repo_root} — cannot resolve the "
-            "previous release (shallow clone?)"
+            "no release tag vX.Y.Z that is a strict ancestor of HEAD in "
+            f"{repo_root} — cannot resolve the previous release (shallow clone?)"
         )
     return tags[0], ""
 
@@ -393,10 +416,14 @@ def _current_registered_refs(repo_root: str) -> set[str]:
 def _release_has_successor(repo_root: str, named_tag: str) -> bool:
     """Has a release AFTER ``named_tag`` shipped?
 
-    True iff ``named_tag`` is itself an ancestor of HEAD (so it shipped) AND it
-    is not the newest ancestor release (so a later release exists).  When the
-    named tag is absent — e.g. "v0.5.2" while only ``v0.5.2-rc3`` exists — the
-    release has not shipped and the tombstone's window is still ahead.  An
+    Reads the SAME list as the resolver, ``_ancestor_release_tags`` (release
+    tags only, strict ancestors of HEAD): an ``-rcN`` above ``named_tag`` is a
+    candidate, not a shipped successor, and does not count.
+
+    True iff ``named_tag`` is itself in that list (so it shipped) AND it is not
+    the newest entry (so a later release exists).  When the named tag is absent
+    — e.g. "v0.5.2" while only ``v0.5.2-rc3`` exists — the release has not
+    shipped and the tombstone's window is still ahead.  An
     UNREADABLE tag list (``None``) is also ``False``: this is advisory only and
     can never change the status (contract point 7).
     """
@@ -664,24 +691,30 @@ class TestRefResolution:
     def test_newer_non_ancestor_tag_is_ignored(self, tmp_path):
         """A newer v* tag that is NOT an ancestor of HEAD must not be selected.
 
-        Discriminating case for the ``--merged HEAD`` filter: the candidate tag
-        list is non-empty in both orderings, so a resolver that dropped the
-        ancestry filter (or took the head of the full, unfiltered tag list)
-        would answer ``v2.0`` here — and ``v2.0``'s hooks.json (written before
-        the park) does not reference alpha.py, so the guard would also flip to
-        ``pass`` for the wrong reason.
+        ``v2.0`` is a DESCENDANT of HEAD here, and ``--no-contains HEAD`` excludes
+        a descendant as well, so this cell does NOT discriminate the
+        ``--merged HEAD`` clause: it guards the ancestry filter as a whole (a
+        resolver that took the head of the full, unfiltered tag list would answer
+        ``v2.0``, and ``v2.0``'s hooks.json, written before the park, does not
+        reference alpha.py, so the guard would flip to ``pass`` for the wrong
+        reason).  The ``--merged`` cell is
+        ``TestPreviousReleaseNotNewestTag.test_h_release_tag_on_divergent_branch_is_ignored``.
         """
         repo = _new_repo(tmp_path)
         _write_hooks_json(repo, ["alpha.py"])
         _commit(repo, "release", when="2026-01-01T00:00:00+00:00")
         _git(repo, "tag", "v1.0")
+        # One commit ABOVE the release: HEAD must not sit on v1.0's own commit,
+        # a strict-ancestor rule would (rightly) exclude v1.0 there (#4697).
+        (repo / "README.md").write_text("post-release\n", encoding="utf-8")
+        _commit(repo, "post-release", when="2026-01-15T00:00:00+00:00")
         release_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
 
         _write_hooks_json(repo, [])
         _commit(repo, "newer branch work", when="2027-01-01T00:00:00+00:00")
         _git(repo, "tag", "v2.0")
 
-        # Park HEAD back on the v1.0 commit: v2.0 now EXISTS but is not an ancestor.
+        # Park HEAD back on the post-release commit: v2.0 now EXISTS but is not an ancestor.
         checkout = _git(repo, "checkout", "-q", release_sha)
         assert checkout.returncode == 0, checkout.stderr
 
@@ -1189,27 +1222,223 @@ class TestTombstoneWindowAdvisory:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# (1) the previous RELEASE is not the newest tag (#4697 ask 1)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestPreviousReleaseNotNewestTag:
+    """The resolver picks the newest RELEASE tag that is a STRICT ancestor of HEAD.
+
+    On a release candidate the newest reachable ``v*`` tag is the candidate's own
+    ``-rcN`` tag, so resolving "the previous release" to it compares the build
+    with itself.  Every cell gives each commit a distinct date so the
+    creator-date order is explicit.
+    """
+
+    def test_a_rc_tag_at_head_is_not_the_previous_release(self, tmp_path):
+        """Closing condition (a) of #4697: HEAD carries ``v1.1-rc1``, above ``v1.0``.
+
+        The status discriminates too: v1.0 registers alpha.py, the rc commit
+        registers nothing and the build lacks alpha.py.  Resolving the rc itself
+        would report ``pass`` (it references nothing).
+        """
+        repo = _new_repo(tmp_path)
+        _write_hooks_json(repo, ["alpha.py"])
+        _commit(repo, "release v1.0", when="2026-01-01T00:00:00+00:00")
+        _git(repo, "tag", "v1.0")
+        _write_hooks_json(repo, [])
+        _commit(repo, "candidate", when="2026-02-01T00:00:00+00:00")
+        _git(repo, "tag", "v1.1-rc1")
+        built = _write_built_root(tmp_path, {})
+
+        report = check_prev_release_hooks(str(repo), str(built))
+
+        assert report.tag == "v1.0", report.format()
+        assert report.status == STATUS_FAIL, report.format()
+        assert "hooks/alpha.py" in report.format()
+
+    def test_b_rc_tag_below_head_is_not_the_previous_release(self, tmp_path):
+        """dev moved past the cut: the candidate tag is a strict ancestor, still no release."""
+        repo = _new_repo(tmp_path)
+        _write_hooks_json(repo, ["alpha.py"])
+        _commit(repo, "release v1.0", when="2026-01-01T00:00:00+00:00")
+        _git(repo, "tag", "v1.0")
+        _commit_readme(repo, "candidate", "2026-02-01T00:00:00+00:00")
+        _git(repo, "tag", "v1.1-rc1")
+        _commit_readme(repo, "dev moved on", "2026-03-01T00:00:00+00:00")
+        built = _write_built_root(tmp_path, {"alpha.py": ""})
+
+        report = check_prev_release_hooks(str(repo), str(built))
+
+        assert report.tag == "v1.0", report.format()
+
+    def test_c_release_tag_at_head_is_not_its_own_previous_release(self, tmp_path):
+        """The final tag is placed on the accepted candidate's commit: a STRICT ancestor.
+
+        ANNOTATED tags, as the real releases are (v0.5.8 is a tag object, not a
+        lightweight ref): the strict check must PEEL the tag to its commit.  A
+        bare ``git rev-parse <tag>`` yields the tag object's id, never equal to
+        HEAD, and would let the release resolve to itself.
+        """
+        repo = _new_repo(tmp_path)
+        _write_hooks_json(repo, ["alpha.py"])
+        _commit(repo, "release v1.0", when="2026-01-01T00:00:00+00:00")
+        _annotated_tag(repo, "v1.0", "2026-01-02T00:00:00+00:00")
+        _commit_readme(repo, "candidate", "2026-02-01T00:00:00+00:00")
+        _annotated_tag(repo, "v1.1-rc1", "2026-02-02T00:00:00+00:00")
+        _annotated_tag(repo, "v1.1", "2026-02-03T00:00:00+00:00")
+        built = _write_built_root(tmp_path, {"alpha.py": ""})
+
+        report = check_prev_release_hooks(str(repo), str(built))
+
+        assert report.tag == "v1.0", report.format()
+
+    def test_d_history_twin_tag_is_not_a_release(self, tmp_path):
+        repo = _new_repo(tmp_path)
+        _write_hooks_json(repo, ["alpha.py"])
+        _commit(repo, "release v0.9", when="2026-01-01T00:00:00+00:00")
+        _git(repo, "tag", "v0.9")
+        _commit_readme(repo, "twin", "2026-02-01T00:00:00+00:00")
+        _git(repo, "tag", "v1.0-history-twin")
+        _commit_readme(repo, "head", "2026-03-01T00:00:00+00:00")
+        built = _write_built_root(tmp_path, {"alpha.py": ""})
+
+        report = check_prev_release_hooks(str(repo), str(built))
+
+        assert report.tag == "v0.9", report.format()
+
+    def test_e_dev_between_releases_picks_the_last_release_not_plugin_json(
+        self, tmp_path
+    ):
+        """No "version differs from plugin.json" rule: dev's plugin.json still holds
+        the last released version, and that release is the one users have."""
+        repo = _new_repo(tmp_path)
+        _write_hooks_json(repo, ["alpha.py"])
+        _commit(repo, "release v1.0", when="2026-01-01T00:00:00+00:00")
+        _git(repo, "tag", "v1.0")
+        _commit_readme(repo, "release v1.1", "2026-02-01T00:00:00+00:00")
+        _git(repo, "tag", "v1.1")
+        (repo / "plugin.json").write_text('{"version": "1.1"}\n', encoding="utf-8")
+        _commit(repo, "dev after v1.1", when="2026-03-01T00:00:00+00:00")
+        built = _write_built_root(tmp_path, {"alpha.py": ""})
+
+        report = check_prev_release_hooks(str(repo), str(built))
+
+        assert report.tag == "v1.1", report.format()
+
+    def test_f_candidate_is_not_a_shipped_successor(self, tmp_path):
+        """An ``-rcN`` above the release named by a tombstone is not "a later release"."""
+        repo = _new_repo(tmp_path)
+        _write_hooks_json(repo, ["tomb.py"])
+        _commit(repo, "release v1.0", when="2026-01-01T00:00:00+00:00")
+        _git(repo, "tag", "v1.0")
+        _commit_readme(repo, "candidate", "2026-02-01T00:00:00+00:00")
+        _git(repo, "tag", "v1.1-rc1")
+        _write_hooks_json(repo, [])
+        _commit(repo, "head", when="2026-03-01T00:00:00+00:00")
+        built = _write_built_root(tmp_path, {"tomb.py": _TOMBSTONE_NOTE})
+
+        report = check_prev_release_hooks(str(repo), str(built))
+
+        assert report.status == STATUS_PASS, report.format()
+        assert report.passed_window_tombstones == (), report.format()
+
+    def test_h_release_tag_on_divergent_branch_is_ignored(self, tmp_path):
+        """A newer release tag on a DIVERGENT branch is not the previous release.
+
+        The discriminating cell for the ``--merged HEAD`` clause.  ``v1.1`` sits
+        on a side branch with a LATER creator date than ``v1.0``, and HEAD is on
+        a third line above ``v1.0``: ``v1.1`` is neither an ancestor nor a
+        descendant of HEAD, so ``--no-contains HEAD`` does not exclude it and only
+        ``--merged HEAD`` does.  In the real repo 16 of 19 release tags are not
+        reachable from dev; they are hidden today only because they are older.
+        v1.0 registers alpha.py, the side commit registers nothing, so resolving
+        ``v1.1`` would report ``pass``.
+        """
+        repo = _new_repo(tmp_path)
+        _write_hooks_json(repo, ["alpha.py"])
+        _commit(repo, "release v1.0", when="2026-01-01T00:00:00+00:00")
+        _annotated_tag(repo, "v1.0", "2026-01-02T00:00:00+00:00")
+        base_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        side = _git(repo, "checkout", "-q", "-b", "side")
+        assert side.returncode == 0, side.stderr
+        _write_hooks_json(repo, [])
+        _commit(repo, "side branch release", when="2026-02-01T00:00:00+00:00")
+        _annotated_tag(repo, "v1.1", "2026-02-02T00:00:00+00:00")
+
+        back = _git(repo, "checkout", "-q", base_sha)
+        assert back.returncode == 0, back.stderr
+        _commit_readme(repo, "third line", "2026-03-01T00:00:00+00:00")
+        built = _write_built_root(tmp_path, {})
+
+        report = check_prev_release_hooks(str(repo), str(built))
+
+        assert report.tag == "v1.0", report.format()
+        assert report.status == STATUS_FAIL, report.format()
+        assert "hooks/alpha.py" in report.format()
+
+
+def _annotated_tag(repo, name: str, when: str) -> None:
+    """An annotated tag (a tag OBJECT) with a fixed tagger date."""
+    proc = _git(
+        repo, "tag", "-a", name, "-m", name, env={"GIT_COMMITTER_DATE": when}
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def _commit_readme(repo, message: str, when: str) -> None:
+    """A commit that changes nothing the gate reads (hooks.json stays as it is)."""
+    (repo / "README.md").write_text(message + "\n", encoding="utf-8")
+    _commit(repo, message, when=when)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # live end-to-end acceptance — the one test that reads the real repo state
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+def _independent_prev_release_tag(repo_root: str) -> str | None:
+    """The previous release computed WITHOUT the resolver under test.
+
+    Lists every tag, keeps release-shaped names whose peeled commit is a STRICT
+    ancestor of HEAD (``git merge-base --is-ancestor``, not ``git tag --merged``)
+    and returns the highest VERSION.  This orders by VERSION where the resolver
+    orders by CREATOR DATE: they agree on today's tags, and a hotfix on an older
+    line tagged after a newer release would make the live cell red, which is the
+    intended tripwire.
+    """
+    head = _run_git(repo_root, "rev-parse", "HEAD").stdout.decode().strip()
+    listed = _run_git(repo_root, "tag", "--list").stdout.decode().split()
+    best: tuple[tuple[int, ...], str] | None = None
+    for name in listed:
+        if not _RELEASE_TAG_RE.fullmatch(name):
+            continue
+        peeled = _run_git(repo_root, "rev-parse", f"{name}^{{commit}}")
+        if peeled.returncode != 0:
+            continue
+        sha = peeled.stdout.decode().strip()
+        if sha == head:
+            continue
+        anc = _run_git(repo_root, "merge-base", "--is-ancestor", sha, "HEAD")
+        if anc.returncode != 0:
+            continue
+        version = tuple(int(part) for part in name[1:].split("."))
+        if best is None or version > best[0]:
+            best = (version, name)
+    return best[1] if best else None
 
 
 @pytest.fixture(scope="module")
 def live_prev_tag():
     """The real repo's previous-release tag, or a clean skip in a shallow checkout."""
-    proc = subprocess.run(
-        ["git", "-C", PROJECT_ROOT, "tag", "--list", "v*", "--merged", "HEAD",
-         "--sort=-creatordate"],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    tags = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    if proc.returncode != 0 or not tags:
+    tag, reason = _resolve_prev_release_tag(PROJECT_ROOT)
+    if tag is None:
         pytest.skip(
-            "no v* tag reachable in this checkout (shallow clone / depth-1): the "
-            "cross-release guard cannot resolve a previous release here"
+            f"{reason}: the cross-release guard cannot resolve a previous release "
+            "here (shallow clone / depth-1 / no tags fetched)"
         )
-    return tags[0]
+    return tag
 
 
 @pytest.fixture(scope="module")
@@ -1253,6 +1482,11 @@ class TestLiveRepositoryAcceptance:
         assert report.status == STATUS_PASS, report.format()
         assert report.missing == (), report.format()
         assert report.tag == live_prev_tag
+        assert report.tag == _independent_prev_release_tag(PROJECT_ROOT), (
+            report.tag, _independent_prev_release_tag(PROJECT_ROOT)
+        )
+        # A RELEASE tag, never an -rcN / -history-twin one (#4697 ask 1).
+        assert re.fullmatch(r"v[0-9]+(\.[0-9]+)*", live_prev_tag), live_prev_tag
 
         # NOTE: the #3213 incident's specific reference is deliberately NOT
         # asserted here.  This test runs against whatever tag is NEWEST; a later
