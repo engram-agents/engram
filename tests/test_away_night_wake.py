@@ -394,14 +394,30 @@ BASH = shutil.which("bash")
 
 
 def _runner_fn() -> str:
-    out = subprocess.run(["sed", "-n", "/^_resolve_charge()/,/^}/p", str(RUNNER)],
-                         capture_output=True, check=True).stdout.decode("utf-8")
-    assert out.startswith("_resolve_charge()") and out.rstrip().endswith("}")
+    """The runner's resolver AND the helpers it calls (_mtime_epoch ... _resolve_charge), as one text.
+
+    Extracting `_resolve_charge` alone left `_use_override` undefined (exit 127) once #3446 moved the
+    override rendering into helpers; the helpers are the contiguous block ahead of it.
+    """
+    text = RUNNER.read_text(encoding="utf-8")
+    start = text.index("_mtime_epoch()")
+    m = re.search(r"^_resolve_charge\(\) \{.*?^\}\n", text[start:], re.S | re.M)
+    assert m, "_resolve_charge not found in the runner"
+    out = text[start:start + m.end()]
+    assert "_use_override()" in out and out.rstrip().endswith("}")
     return out
 
 
+SOURCE_HEADER = b"[boot-charge source: "
+
+
 def _runner_bytes(env: Env):
-    """Run the runner's own function; return (rc, charge bytes or None)."""
+    """Run the runner's own function; return (rc, charge bytes or None).
+
+    The runner (#3446) puts one provenance line, `[boot-charge source: ...]`, ahead of the charge it
+    renders. That line is launcher-only and carries a path and a modification time; the away-night
+    wake tool mirrors the charge TEXT, so the header is asserted present and then removed here.
+    """
     script = (f'HOME="$1"; CHARGE_DIR="$2"; _log_warn() {{ :; }}\n{_runner_fn()}\n'
               '_resolve_charge claude 2>/dev/null\n')
     p = subprocess.run([BASH, "-c", script, "bash", str(env.home), str(env.charge_dir)],
@@ -409,7 +425,10 @@ def _runner_bytes(env: Env):
     if p.returncode != 0:
         return p.returncode, None
     path = p.stdout.decode("utf-8").rstrip("\n")
-    return 0, Path(path).read_bytes()
+    data = Path(path).read_bytes()
+    Path(path).unlink()
+    assert data.startswith(SOURCE_HEADER), data[:80]
+    return 0, data.split(b"\n", 1)[1]
 
 
 def _tool_charge(env: Env):

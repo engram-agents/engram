@@ -36,6 +36,8 @@ Charge resolution mirrors ``_resolve_charge`` in
 ``{{HARNESS_BOOT_INSTRUCTIONS}}`` replaced by
 ``<charge-dir>/boot-charge-<profile>-claude.md``.  The charge text is returned
 byte-for-byte (no strip, no added trailing newline).
+The launcher's own provenance line, ``[boot-charge source: ...]`` (#3446), is NOT part of
+the charge text mirrored here: the tests compare against the runner's output without it.
 """
 from __future__ import annotations
 
