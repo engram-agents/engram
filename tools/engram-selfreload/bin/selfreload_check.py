@@ -93,9 +93,10 @@ gate <update|reload> --seat-home <absolute dir> --mod-root <absolute dir>
          inside it. Both refusals name both paths. They come after the seat-home checks and before the deploy
          record; `digest`, `diff` and `export-and-compare` never look at the position;
       3. `<seat_home>/.deployed-version` (`key=value` lines) is readable, with `alpha_tag` set and
-         not `none`, `alpha_sha` 7 to 40 hex (compared in lower case) and `alpha_dirty` equal to `clean`;
+         not `none` (it may be the comma-joined set of deployable tags: `select_deploy_tag` picks the one
+         deploy tag name in it), `alpha_sha` 7 to 40 hex (compared in lower case) and `alpha_dirty` equal to `clean`;
       4. `selfreload_source_clone` in `<seat_home>/config.json` is an absolute path to a git repository;
-      5. `verify_tag(clone, alpha_tag, pin, seat_home)` passes (its refusals pass through; a tag
+      5. `verify_tag(clone, <the selected deploy tag>, pin, seat_home)` passes (its refusals pass through; a tag
          that is not in that clone has its own reason);
       6. the signed `commit:` starts with `alpha_sha`;
       7. the `tier` in `<seat_home>/marketplace/plugins/engram/.engram-build-manifest.json` equals
