@@ -2896,3 +2896,61 @@ def test_5248_t7_the_set_still_runs_the_tag_checks_a_deploy_tag_the_clone_lacks_
     with pytest.raises(seat.ns["Refused"]) as info:
         seat.gate()
     assert "tag name must match" not in str(info.value), str(info.value)  # it got past the name, to the tag lookup
+
+
+# ---- #5248 fold of fairy round 1: anchoring, duplicates, fullmatch, and the total bound of the multi-tag message
+
+
+@pytest.mark.parametrize("part", ["xv1", "release-v1", "my-deploy/x", "deploy-x"])
+def test_5248_r1_a_part_that_only_contains_v_or_deploy_slash_is_not_deployable(make_seat, part):
+    """Rule 2 is anchored at the start: `search` would let these through; `(v|deploy)` without the slash would let
+    `deploy-x` through."""
+    msg = _refusal(make_seat(record={"alpha_tag": f"{SET_GREEN},{part}"}), "not a deployable tag")
+    assert repr(part) in msg, msg
+
+
+@pytest.mark.parametrize("raw", [f"{SET_GREEN},{SET_GREEN}", f"{SET_GREEN},v0.5.8,{SET_GREEN}"])
+def test_5248_r1_the_same_deploy_tag_listed_twice_is_refused_as_more_than_one(make_seat, raw):
+    """INFERRED from the ruling's "two or more": the installer writes a sorted set, so a repeat is not an installer
+    shape; it is refused, not de-duplicated."""
+    msg = _refusal(make_seat(record={"alpha_tag": raw}), "more than one deploy tag")
+    assert repr(SET_GREEN) in msg, msg
+
+
+@pytest.mark.parametrize("bad", [f"{SET_GREEN}X", f"{SET_GREEN}-", "deploy/2026-12-14-greenX", "deploy/2026-12-14-green-"])
+def test_5248_r1_a_deploy_shaped_part_that_is_only_a_prefix_match_is_no_deploy_tag(make_seat, bad):
+    """`found` takes full matches only: a part that merely starts like a deploy tag is zero deploy tags (this
+    gate's message), not a pass to verify_tag's name-shape refusal."""
+    msg = _refusal(make_seat(record={"alpha_tag": f"{bad},v0.5.8"}), "no deploy tag")
+    assert "tag name must match" not in msg, msg
+
+
+def _days(n):
+    return [f"deploy/2026-12-{d:02d}" for d in range(1, n + 1)]
+
+
+def test_5248_r1_three_candidates_are_all_named(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(_days(3))}), "more than one deploy tag")
+    assert all(repr(t) in msg for t in _days(3)) and "more" not in msg.split("tag:", 1)[1], msg
+
+
+def test_5248_r1_five_candidates_are_all_named_and_there_is_no_and_more(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(_days(5))}), "more than one deploy tag")
+    assert all(repr(t) in msg for t in _days(5)) and " and " not in msg, msg
+
+
+def test_5248_r1_eight_candidates_name_five_and_say_and_three_more(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(_days(8))}), "more than one deploy tag")
+    assert all(repr(t) in msg for t in _days(5)) and not any(repr(t) in msg for t in _days(8)[5:]), msg
+    assert msg.endswith(" and 3 more"), msg
+
+
+def test_5248_r1_six_candidates_say_and_one_more(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(_days(6))}), "more than one deploy tag")
+    assert msg.endswith(" and 1 more") and repr(_days(6)[5]) not in msg, msg
+
+
+def test_5248_r1_a_hundred_thousand_repeated_parts_are_refused_with_a_small_message(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join([SET_GREEN] * 100000)}), "more than one deploy tag")
+    assert len(msg) < 1024, len(msg)
+    assert msg.endswith(" and 99995 more"), msg[-40:]
