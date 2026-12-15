@@ -4490,12 +4490,13 @@ def _ask_owner_for_store_class() -> "tuple[str, object]":
     an owner that went away mid-question, and that is a decline, never a license to open the file.
 
     #5164 item 1: the ping already names the store the owner serves, so its `store_path` is checked BEFORE the
-    `store_class` call. An owner that answers for a different store is a decline, never "damaged": a second owner on
+    `store_class` call. An owner that names a different store path is a decline, never "damaged": a second owner on
     the same host must not get this process's good database moved aside. The comparison runs through
     `os.path.realpath` on BOTH sides, because an owner may legitimately spell the same file through a symlink or a
-    `..` path and a raw string compare would refuse an honest owner. A ping with no string `store_path` (an older
-    owner) is also a decline: the owner path is lost and the seat gets the "classification declined" message, the
-    fail-closed direction. `contract_version` is deliberately not gated on: a version check would refuse an owner
+    `..` path and a raw string compare would refuse an honest owner. A ping with no string `store_path` (contract
+    drift, or a peer that is not our owner) is also a decline: the owner path is lost and the seat gets the
+    "classification declined" message, the fail-closed direction. That shape has never shipped — `store_path` has
+    been in `ping`'s result since the first owner build (#3151) — so it is a drift guard, not a compatibility path. `contract_version` is deliberately not gated on: a version check would refuse an owner
     for a reason unrelated to store identity."""
     try:
         owner_read, spec = _config_missing_owner()
@@ -4522,9 +4523,13 @@ def _ask_owner_for_store_class() -> "tuple[str, object]":
                 f"{' '.join(str(exc).split())[:80]})"
             )
         if not same_store:
+            # Path inequality after realpath, NOT proof that the two names are different stores: a bind mount or a
+            # case-variant spelling on a case-insensitive filesystem names one file through two realpath strings.
+            # The message says what was established, and the direction is fail-closed either way (decline, retry).
             return "declined", (
-                "the owner serves a different store "
-                f"(owner: {owner_store[:200]}; this process: {str(DB_PATH)[:200]})"
+                "the owner names a different store path "
+                f"(owner: {owner_store[:200]}{'…' if len(owner_store) > 200 else ''}; "
+                f"this process: {str(DB_PATH)[:200]}{'…' if len(str(DB_PATH)) > 200 else ''})"
             )
         answer = client.read("store_class", {}, timeout=spec.per_call, socket_path=sock)
         if not isinstance(answer, client.Ok):
