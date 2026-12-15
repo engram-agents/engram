@@ -3334,3 +3334,84 @@ def test_a_failing_git_status_reads_as_dirty_and_leaves_the_epoch_unset(tmp_path
     assert "alpha_dirty=dirty" in marker
     assert build_capture.read_text() == _EPOCH_UNSET
     assert "build epoch: none" in result.stdout
+
+
+# ═══ #5213 cell 21: the binding check ═══════════════════════════════════════════════════════
+# install.sh L1 accepts an -rcN whose commit is on the LOCAL origin/release/X.Y.Z and never fetches,
+# so it is looser than this script's step-5 guard by design (and may only ever be looser, never
+# stricter). The reason that is safe: no install path completes with a recorded alpha_tag of
+# vX.Y.Z-rcN unless the step-5 remote-commit comparison (the refresh wrapper) ran and passed. This
+# is the FULL-INSTALL form of that property: the real script runs against a repo where L1's local
+# rule passes (rc tag at HEAD, local origin/release/X.Y.Z holds HEAD) and origin does NOT carry the
+# tag at HEAD's commit; it must refuse and write no deploy record. A control with the tag on origin
+# is accepted and records the rc, so the refusal is the tag check and not a broken fixture.
+
+
+def _rc_scratch_repo(tmp_path, *, origin_tag_at):
+    """A scratch repo on release/0.5.9 whose HEAD carries lightweight v0.5.9-rc1, with a bare origin
+    holding dev, main and release/0.5.9. origin_tag_at: None = origin has no such tag; "head" = origin's
+    tag is on HEAD's commit; "parent" = origin's tag is on HEAD's parent (a different commit)."""
+    repo = _make_scratch_repo(tmp_path)
+
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    bare = tmp_path / "origin-bare.git"
+    git("init", "-q", "-b", "dev", "--bare", str(bare))
+    git("remote", "add", "origin", str(bare))
+    git("push", "-q", "origin", "dev", "dev:refs/heads/main")
+    git("checkout", "-q", "-b", "release/0.5.9")
+    (repo / "release-only.txt").write_text("candidate\n")
+    git("add", "release-only.txt")
+    git("commit", "-q", "-m", "release only")
+    git("tag", "v0.5.9-rc1")
+    git("push", "-q", "origin", "release/0.5.9")
+    if origin_tag_at == "head":
+        git("push", "-q", "origin", "refs/tags/v0.5.9-rc1")
+    elif origin_tag_at == "parent":
+        git("push", "-q", "origin", "HEAD~1:refs/tags/v0.5.9-rc1")
+    git("fetch", "-q", "origin")
+    git("checkout", "-q", "--detach")
+    return repo, git
+
+
+def test_5213_an_rc_that_l1_would_pass_is_refused_by_step_5_when_origin_has_no_such_tag(tmp_path):
+    repo, git = _rc_scratch_repo(tmp_path, origin_tag_at=None)
+    # L1's rule (local, no fetch) passes: the rc is at HEAD and the local origin/release/0.5.9 holds HEAD.
+    from src.build.engine import deploy_tag as dt  # noqa: PLC0415 - the scratch repo's own copy is identical
+    assert dt.rc_candidate_tags_at(str(repo)) == ["v0.5.9-rc1"]
+    assert dt.rc_local_ancestry_ok(str(repo), "v0.5.9-rc1") is True
+    engram_home = tmp_path / "engram-home"
+    build_root = tmp_path / "build" / "plugin"
+    _write_fake_plugin(build_root, platform="claude-code")
+
+    result = _run_scratch_installer(repo, engram_home, build_dir=build_root)
+
+    assert result.returncode != 0, result.stdout
+    assert "Deployable tag(s) at HEAD" not in result.stdout
+    assert not (engram_home / ".deployed-version").exists()
+
+
+def test_5213_step_5_refuses_when_origins_tag_is_on_a_different_commit(tmp_path):
+    repo, git = _rc_scratch_repo(tmp_path, origin_tag_at="parent")
+    engram_home = tmp_path / "engram-home"
+    build_root = tmp_path / "build" / "plugin"
+    _write_fake_plugin(build_root, platform="claude-code")
+
+    result = _run_scratch_installer(repo, engram_home, build_dir=build_root)
+
+    assert result.returncode != 0, result.stdout
+    assert not (engram_home / ".deployed-version").exists()
+
+
+def test_5213_control_the_same_repo_with_the_tag_on_origin_installs_and_records_the_rc(tmp_path):
+    repo, git = _rc_scratch_repo(tmp_path, origin_tag_at="head")
+    engram_home = tmp_path / "engram-home"
+    build_root = tmp_path / "build" / "plugin"
+    _write_fake_plugin(build_root, platform="claude-code")
+
+    result = _run_scratch_installer(repo, engram_home, build_dir=build_root)
+
+    assert result.returncode == 0, result.stderr
+    assert "Deployable tag(s) at HEAD: v0.5.9-rc1" in result.stdout
+    assert "alpha_tag=v0.5.9-rc1\n" in (engram_home / ".deployed-version").read_text()

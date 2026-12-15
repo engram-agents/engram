@@ -137,6 +137,13 @@ named `release/...`, so any writer could create one, and could then neither
 update nor delete it. Cut release branches only from this procedure. The branch is
 never deleted. It stays as the record of what was released.
 
+The install guard does not rest on that branch. It accepts a candidate tag
+`vX.Y.Z-rcN` on a commit that is not in `dev` or `main` only when the tag exists
+on `origin` and points at that same commit, **and** the commit is on
+`origin/release/X.Y.Z` of the same version. The anchor is the tag on `origin`,
+which the tag ruleset above restricts: a branch anyone created, with a tag that
+exists only in someone's own clone, is refused (engram#5213).
+
 ### 4. Gates on the candidate commit
 
 Every gate is read on the commit the candidate tag points at, and its result
@@ -149,7 +156,7 @@ goes into the release record (step 10) with the run's identifier.
 | G3 | The skip-set comparison below shows no unexplained new skip. | Gate seat |
 | G4 | `name-leak-gate` is green on the candidate commit. For the first candidate that is its run on the push to `dev`; for a later candidate, whose commit lives only on the release branch and has no run of its own, it is the run on the soak-fix pull request that produced it, with that pull request's head tree equal to the candidate's tree (the workflow runs on pushes to `dev` and on pull requests, not on pushes to a release branch). `pr-checks` is green on the pull request whose merge produced the candidate, and that pull request's head tree equals the candidate's tree (`pr-checks` runs on pull requests only, so no run exists on the squash commit itself). The secret-scanning alert list has no open alert; this covers code and issue text, and it is a read at one moment: if scanning was enabled or the candidate was pushed within the hour, this part is "not run" until the list has settled. | Release seat |
 | G5 | The security seat reads the net change `vPREV..vCAND`, the diff plus the list of merge commits, and records on the candidate commit, by its full id, either "no objection" or an objection naming the change and the reason. The record states what was read and its bound: files reviewed against files changed. If the security seat could not make the read, the gate is not run; it is not an implied pass. | Security seat |
-| G6 | An install from a plain clone at the candidate tag into an empty home passes `install_selfcheck.py`; and an install over a copy of an existing home leaves every file of that home byte-identical or backed up. | Gate seat |
+| G6 | An install from a plain clone at the candidate tag `vX.Y.Z-rcN` itself into an empty home passes `install_selfcheck.py`; and an install over a copy of an existing home leaves every file of that home byte-identical or backed up. The tag is installed as it is: the guard accepts it because it is on `origin` at the candidate commit and the commit is on `origin/release/X.Y.Z`, so no twin `deploy/*` tag on a `dev` commit and no rewritten `origin/main` in a scratch clone is needed or allowed. A plain clone has `origin/release/X.Y.Z`; if `install.sh` says the clone has not seen the branch, run the `git fetch origin release/X.Y.Z` it names. | Gate seat |
 | G7 | On macOS, the tests that skip on Linux pass on a seat that runs a real Mac, on the candidate commit. The record names the `bash` that ran them: the stock `/bin/bash` (3.2) and a newer one differ (#4620). | A Mac seat |
 
 A gate that cannot be run is not a pass. Write "not run" with the reason, and
@@ -198,6 +205,14 @@ tools/install-local-marketplace.sh
 
 then runs the activation steps of the `engram-upgrade` skill and reports its
 own read-back (version, the stale-process check, the store's counts).
+
+The seat installs **the candidate tag `vX.Y.Z-rcN` itself**, so the version it
+records names the code it runs: `alpha_tag=vX.Y.Z-rcN`. There is no twin
+`deploy/*` tag and no rewritten `origin/main`. **The self-reload check refuses a
+deploy record whose `alpha_tag` is only `vX.Y.Z-rcN`** (it accepts a signed
+`deploy/YYYY-MM-DD` or `-green` name only), so a soak seat reloads by hand. That is
+deliberate, not a gap to close: it keeps a deploy claim from being minted from a
+tree that is not merged into `dev` or `main`.
 
 **A soak finding** is posted at once, marked as such, and comes before other
 work. A seat that checks something and finds it is not caused by the candidate

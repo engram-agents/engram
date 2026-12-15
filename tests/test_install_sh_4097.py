@@ -1439,3 +1439,70 @@ def test_sandbox_run_timeout_is_bounded_when_a_descendant_left_the_group_holding
                 os.kill(int(pidfile.read_text()), signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+# ═══ #5213: L1 also accepts an -rcN whose commit is an ancestor of the LOCAL origin/release/X.Y.Z ═════
+# Contract: L1 never fetches and is the loose half of a one-directional pair: it may accept strictly more
+# than step 5 (install-local-marketplace.sh, via the refresh wrapper, which checks the tag on origin), never
+# less. The fixture Sandbox has no `origin` remote at all, so a pass here is a pass with no network and no
+# fetch. A rc whose local release ref is MISSING is refused with the remedy named; an rc whose release ref
+# exists but does not hold HEAD is the plain refusal.
+def _rc_head(sb, version="0.5.9", ref="contains", tag_name=None):
+    """HEAD on a new commit on release/<version>, tagged v<version>-rc1 (lightweight).
+    ref: "contains" = refs/remotes/origin/release/<version> at HEAD; "behind" = at the base commit
+    (exists, does not hold HEAD); "missing" = no such ref."""
+    base = sb.git("rev-parse", "HEAD")
+    sb.commit_on_branch(f"release/{version}", tag=tag_name or f"v{version}-rc1")
+    if ref == "contains":
+        sb.git("update-ref", f"refs/remotes/origin/release/{version}", "HEAD")
+    elif ref == "behind":
+        sb.git("update-ref", f"refs/remotes/origin/release/{version}", base)
+
+
+def test_5213_l1_accepts_an_rc_whose_commit_is_on_the_local_origin_release_branch(tmp_path):
+    sb2 = Sandbox(tmp_path)
+    _rc_head(sb2, ref="contains")
+    assert sb2.git("remote") == "", "the fixture has no origin: L1 cannot have fetched anything"
+    r = sb2.run("--yes")
+    assert r.returncode == 0, r.all
+    assert "FAIL" not in r.stderr
+    assert sb2.calls_starting("marketplace"), "L1 let the run reach step 5"
+
+
+def test_5213_l1_still_refuses_a_feature_branch_rc_with_the_existing_message(tmp_path):
+    sb2 = Sandbox(tmp_path)
+    _rc_head(sb2, ref="behind")  # release/0.5.9 is known here, and does not hold HEAD
+    r = sb2.run("--yes")
+    assert r.returncode != 0 and "FAIL: [step 1]" in r.stderr, r.all
+    assert "is not a deployable tag merged into origin/dev or origin/main" in r.stderr
+    assert "full clone with stale refs, run git fetch --tags origin first" in r.stderr
+    assert not sb2.calls_starting("marketplace")
+
+
+def test_5213_l1_refuses_an_rc_on_another_versions_release_branch(tmp_path):
+    sb2 = Sandbox(tmp_path)
+    _rc_head(sb2, version="0.5.8", tag_name="v0.5.9-rc1", ref="contains")  # holds HEAD, wrong version
+    # the rc's OWN branch is known to this clone and does not hold HEAD (else the fetch remedy applies)
+    sb2.git("update-ref", "refs/remotes/origin/release/0.5.9", "v0.0.1^{commit}")
+    r = sb2.run("--yes")
+    assert r.returncode != 0 and "FAIL: [step 1]" in r.stderr, r.all
+    assert "is not a deployable tag merged into origin/dev or origin/main" in r.stderr
+
+
+def test_5213_l1_refusal_for_an_rc_with_a_missing_release_ref_names_the_fetch_remedy(tmp_path):
+    sb2 = Sandbox(tmp_path)
+    _rc_head(sb2, version="0.5.9", ref="missing")
+    r = sb2.run("--yes")
+    assert r.returncode != 0 and "FAIL: [step 1]" in r.stderr, r.all
+    assert "git fetch origin release/0.5.9" in r.stderr
+    assert "has not seen" in r.stderr and "origin/release/0.5.9" in r.stderr
+    assert not sb2.calls_starting("marketplace")
+
+
+def test_5213_l1_refusal_for_an_rc_whose_branch_exists_but_lacks_head_does_not_claim_it_is_missing(tmp_path):
+    sb2 = Sandbox(tmp_path)
+    _rc_head(sb2, version="0.5.9", ref="behind")
+    r = sb2.run("--yes")
+    assert r.returncode != 0 and "FAIL: [step 1]" in r.stderr, r.all
+    assert "git fetch origin release/" not in r.stderr
+    assert "has not seen" not in r.stderr

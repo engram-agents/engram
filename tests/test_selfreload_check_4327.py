@@ -3060,3 +3060,24 @@ def test_5256_a_pair_with_trailing_junk_never_counts_as_a_pair_and_green_is_not_
     second name. Green is never chosen for it: the gate asks for D, and a clone holding only the green is refused."""
     seat = _pair_seat(make_seat, shims, f"{PAIR_BASE},{PAIR_GREEN}{junk},v0.5.8", base=False)
     _refusal(seat, f"tag {PAIR_BASE} not found in the repository")
+
+
+# ---- #5213 cell 17: a deploy record that holds only an -rcN tag is refused (an invariant, not a note)
+#
+# `docs/internal/RELEASING.md` says a soak seat that installs the candidate tag `vX.Y.Z-rcN` records
+# alpha_tag=vX.Y.Z-rcN and reloads by hand. That is deliberate: this gate accepts only a signed
+# `deploy/YYYY-MM-DD` or `-green` name, so a deploy claim cannot be minted from an unmerged tree. The
+# check is NOT widened for the release-branch candidate; these cells keep the next person from "fixing" it.
+
+
+@pytest.mark.parametrize("alpha_tag", ["v0.5.9-rc1", "v0.5.9-rc1,v0.5.9-rc2", "v0.5.9-rc1,v0.5.9"])
+def test_run_gate_5213_a_record_holding_only_rc_or_release_tags_is_refused(make_seat, alpha_tag):
+    seat = make_seat(record={"alpha_tag": alpha_tag})
+    msg = _refusal(seat, "the deploy record lists no deploy tag")
+    assert "deploy/YYYY-MM-DD" in msg
+
+
+def test_run_gate_5213_an_rc_tag_beside_a_signed_deploy_tag_is_still_the_deploy_tag_that_is_verified(make_seat):
+    """The refusal above is about the absence of a deploy name; an rc listed beside one changes nothing."""
+    seat = make_seat(record={"alpha_tag": f"v0.5.9-rc1,{BASE_TAG}"})
+    assert seat.gate().startswith("ref=")

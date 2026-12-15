@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -1132,3 +1133,543 @@ class TestCliBuildCommandDeployTagGuard:
         captured = capsys.readouterr()
         assert rc == 1
         assert "allow-untagged" in captured.err
+
+
+# ---------------------------------------------------------------------------
+# Section D (#5213): an -rcN tag is deployable from its own release branch
+# ---------------------------------------------------------------------------
+#
+# Contract-first: every cell below was written before the implementation and run against the
+# unchanged code (new-behaviour cells red, the pinned-invariant cells already green).
+#
+# The rule (issue #5213, comments 7751867072 / 7751897831 / 7751929083 / 7751938466 /
+# 7752334566 / 7752354034): a commit is deployable through the NEW case when ALL hold:
+#   1. a tag at HEAD fullmatches ^v(\d+)\.(\d+)\.(\d+)-rc(\d+)$ (parsed groups);
+#   2. that tag exists on origin AND origin's tag peels to HEAD's commit;
+#   3. HEAD is an ancestor of origin/release/X.Y.Z (X.Y.Z from the tag's own groups).
+# The new case runs only after today's dev/main check said no, fails CLOSED on any failure or
+# timeout, and returns the accepted -rcN tag(s) only. Fixtures are real repos with a bare origin;
+# a PATH-shimmed git appears only where the cell says so (the invocation count, the garbage
+# ls-remote). The wrapper cells use refresh_and_check_deployable_tag_at; the new names are read
+# off the module lazily so a red cell is a failing cell, not an ImportError for the whole file.
+
+RC = "v0.5.9-rc1"
+SHA_A = "a" * 40
+SHA_B = "b" * 40
+
+
+def _dt():
+    from tools.engine import deploy_tag
+
+    return deploy_tag
+
+
+def _rc_commit(work: str, name: str) -> str:
+    with open(os.path.join(work, f"{name}.txt"), "w") as fh:
+        fh.write(name + "\n")
+    _git(["add", "-A"], work)
+    _git(["commit", "-q", "-m", name], work)
+    return _git(["rev-parse", "HEAD"], work).stdout.strip()
+
+
+def _rc_base(tmp_path) -> str:
+    """A repo on dev with a bare origin holding dev and main at the same commit (A)."""
+    work = tmp_path / "rc-work"
+    work.mkdir()
+    w = str(work)
+    _git(["init", "-q", "-b", "dev"], w)
+    _git(["config", "user.email", "test@example.com"], w)
+    _git(["config", "user.name", "Test"], w)
+    _rc_commit(w, "a")
+    bare = tmp_path / "rc-origin.git"
+    _git(["init", "-q", "-b", "dev", "--bare", str(bare)], w)
+    _git(["remote", "add", "origin", str(bare)], w)
+    _git(["push", "-q", "origin", "dev", "dev:refs/heads/main"], w)
+    _git(["fetch", "-q", "origin"], w)
+    return w
+
+
+def _rc_release_commit(work: str, branch: str = "release/0.5.9") -> str:
+    """A commit that lives only on `branch` (pushed to origin), HEAD detached on it."""
+    _git(["checkout", "-q", "-b", branch], work)
+    sha = _rc_commit(work, "release-only")
+    _git(["push", "-q", "origin", branch], work)
+    _git(["checkout", "-q", "--detach"], work)
+    return sha
+
+
+def _rc_push_tag(work: str, tag: str) -> None:
+    _git(["push", "-q", "origin", f"refs/tags/{tag}"], work)
+
+
+def _rc_forget_branch(work: str, branch: str = "release/0.5.9") -> None:
+    """Make the clone look as if it had never seen the branch (no remote-tracking ref)."""
+    _git(["update-ref", "-d", f"refs/remotes/origin/{branch}"], work, check=False)
+
+
+def _rc_refresh(work: str, timeout: float = 15.0):
+    return refresh_and_check_deployable_tag_at(work, timeout=timeout)
+
+
+class TestRcParse:
+    @pytest.mark.parametrize(
+        ("name", "groups"),
+        [
+            ("v0.5.9-rc1", ("0", "5", "9", "1")),
+            ("v10.20.30-rc40", ("10", "20", "30", "40")),
+            ("v0.5.09-rc01", ("0", "5", "09", "01")),
+        ],
+    )
+    def test_parse_rc_tag_returns_the_four_matched_group_strings(self, name, groups):
+        assert _dt().parse_rc_tag(name) == groups
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "v0.5.9-rc1-extra",
+            "v0.5.9-rc1junk",
+            "v0.5.9-RC1",
+            "v0.5.9-rc",
+            "v0.5.9",
+            "v0.5-rc1",
+            "v0.5.9.1-rc1",
+            "xv0.5.9-rc1",
+            " v0.5.9-rc1",
+            "v0.5.9-rc1 ",
+            "v0.5.9-rc1\n",
+            "deploy/2026-12-15",
+            "v0.5.9-rc-1",
+            "v0.5.9-rc١",  # an Arabic-Indic digit is not a \d we accept
+            "",
+        ],
+    )
+    def test_parse_rc_tag_rejects_every_other_shape(self, name):
+        assert _dt().parse_rc_tag(name) is None
+
+    def test_rc_candidate_tags_at_is_shape_only_local_and_sorted(self, tmp_path):
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)
+        for t in ("v0.5.9-rc2", "v0.5.9-rc1", "v0.5.9", "deploy/2026-12-15", "v0.5.9-RC1", "v0.5.9-rc1x"):
+            _git(["tag", t], work)
+        assert _dt().rc_candidate_tags_at(work) == ["v0.5.9-rc1", "v0.5.9-rc2"]
+        assert _dt().rc_candidate_tags_at(work, head="HEAD~1") == []
+
+    def test_rc_local_ancestry_ok_true_false_and_absent_ref_never_raises(self, tmp_path):
+        work = _rc_base(tmp_path)
+        sha = _rc_release_commit(work)
+        _git(["tag", RC], work)
+        assert _dt().rc_local_ancestry_ok(work, RC) is True
+        assert _dt().rc_local_ancestry_ok(work, "v0.5.8-rc1") is False  # no release/0.5.8 ref
+        assert _dt().rc_local_ancestry_ok(work, "v0.5.90-rc1") is False
+        assert _dt().rc_local_ancestry_ok(work, "v0.5.9-rc1x") is False  # not an rc shape
+        _rc_forget_branch(work)
+        assert _dt().rc_local_ancestry_ok(work, RC) is False  # absent ref: False, not an exception
+        assert _dt().rc_local_ancestry_ok(str(tmp_path / "not-a-repo"), RC) is False
+        assert sha  # the commit exists; the helper judged the ref, not the commit
+
+
+class TestPeeledCommitFromLsRemote:
+    """Cell 23, the pure half."""
+
+    def test_annotated_two_lines_returns_the_peeled_sha(self):
+        text = f"{SHA_A}\trefs/tags/{RC}\n{SHA_B}\trefs/tags/{RC}^{{}}\n"
+        assert _dt().peeled_commit_from_ls_remote(text, RC) == SHA_B
+
+    def test_annotated_lines_in_either_order(self):
+        text = f"{SHA_B}\trefs/tags/{RC}^{{}}\n{SHA_A}\trefs/tags/{RC}\n"
+        assert _dt().peeled_commit_from_ls_remote(text, RC) == SHA_B
+
+    def test_lightweight_one_line_returns_that_sha(self):
+        assert _dt().peeled_commit_from_ls_remote(f"{SHA_A}\trefs/tags/{RC}\n", RC) == SHA_A
+
+    @pytest.mark.parametrize("text", ["", "\n", "   \n  \n"])
+    def test_empty_output_is_none(self, text):
+        assert _dt().peeled_commit_from_ls_remote(text, RC) is None
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "this is not an ls-remote line\n",
+            f"{SHA_A} refs/tags/{RC}\n",  # a space where git prints a tab
+            f"zzzz\trefs/tags/{RC}\n",
+            f"{'a' * 39}\trefs/tags/{RC}\n",
+            f"{SHA_A}\trefs/tags/{RC}\ngarbage\n",  # one bad line spoils the lot
+            f"{SHA_A}\trefs/tags/{RC}\n{SHA_B}\trefs/tags/{RC}\n",  # the same ref twice
+            f"{SHA_B}\trefs/tags/{RC}^{{}}\n",  # a peeled line with no plain line
+        ],
+    )
+    def test_a_line_it_cannot_parse_is_none(self, text):
+        assert _dt().peeled_commit_from_ls_remote(text, RC) is None
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            f"{SHA_A}\trefs/tags/v0.5.9-rc2\n",
+            f"{SHA_A}\trefs/heads/{RC}\n",
+            f"{SHA_A}\trefs/tags/{RC}\n{SHA_B}\trefs/heads/x/refs/tags/{RC}\n",  # a stray extra ref
+            f"{SHA_A}\trefs/tags/{RC}x\n",
+        ],
+    )
+    def test_a_ref_name_other_than_the_two_asked_for_is_none(self, text):
+        assert _dt().peeled_commit_from_ls_remote(text, RC) is None
+
+
+class TestRcSecondStep:
+    # -- cells 1-6: the proposal ------------------------------------------------------------
+
+    def test_cell01_rc_on_a_release_only_commit_with_the_tag_on_origin_is_deployable(
+        self, tmp_path, capsys
+    ):
+        work = _rc_base(tmp_path)
+        _git(["checkout", "-q", "-b", "release/0.5.9"], work)
+        _rc_commit(work, "release-only")
+        _git(["tag", "-a", RC, "-m", "candidate"], work)
+        _git(["push", "-q", "origin", "release/0.5.9", f"refs/tags/{RC}"], work)
+        _rc_forget_branch(work)  # a plain clone that has not fetched the branch yet
+        _git(["checkout", "-q", "--detach"], work)
+        # the pure predicate keeps today's answer: not merged into dev/main
+        assert deployable_tag_at(work) is None
+        assert _rc_refresh(work) == RC
+        assert capsys.readouterr().err == ""
+
+    def test_cell02_no_release_branch_on_origin_is_refused(self, tmp_path, capsys):
+        work = _rc_base(tmp_path)
+        _git(["checkout", "-q", "-b", "release/0.5.9"], work)
+        _rc_commit(work, "release-only")
+        _git(["tag", RC], work)
+        _rc_push_tag(work, RC)  # the tag is on origin, the branch is not
+        _git(["checkout", "-q", "--detach"], work)
+        assert _rc_refresh(work) is None
+        err = capsys.readouterr().err
+        assert RC in err and "refused" in err and "branch" in err
+        assert len(err.strip().splitlines()) == 1  # one bounded line
+
+    def test_cell02b_a_stale_local_branch_ref_the_remote_no_longer_has_is_refused(self, tmp_path):
+        """Fail closed: the branch fetch fails, so the cached origin/release/X.Y.Z must not
+        stand in for it (the first fetch falls back to local refs; this one must not)."""
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)
+        _git(["tag", RC], work)
+        _rc_push_tag(work, RC)
+        _git(["push", "-q", "origin", ":release/0.5.9"], work)
+        _git(["update-ref", "refs/remotes/origin/release/0.5.9", "refs/heads/release/0.5.9"], work)
+        assert _dt().rc_local_ancestry_ok(work, RC) is True  # the cached ref alone would pass
+        assert _rc_refresh(work) is None
+
+    def test_cell03_rc_on_a_commit_only_on_release_0_5_8_is_refused(self, tmp_path):
+        work = _rc_base(tmp_path)
+        _git(["branch", "release/0.5.9", "dev"], work)  # exists, does not contain the commit
+        _git(["push", "-q", "origin", "release/0.5.9"], work)
+        _rc_release_commit(work, branch="release/0.5.8")
+        _git(["tag", RC], work)
+        _rc_push_tag(work, RC)
+        assert _rc_refresh(work) is None
+
+    def test_cell04_a_deploy_tag_alone_on_a_release_only_commit_is_refused(self, tmp_path):
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)
+        _git(["tag", "deploy/2026-12-15"], work)
+        _rc_push_tag(work, "deploy/2026-12-15")
+        assert _rc_refresh(work) is None
+
+    def test_cell05_a_final_tag_alone_on_a_release_only_commit_is_refused(self, tmp_path):
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)
+        _git(["tag", "v0.5.9"], work)
+        _rc_push_tag(work, "v0.5.9")
+        assert _rc_refresh(work) is None
+
+    def test_cell06_rc_on_a_feature_branch_commit_is_refused(self, tmp_path):
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work, branch="feature/x")
+        _git(["tag", RC], work)
+        _rc_push_tag(work, RC)
+        assert _rc_refresh(work) is None
+
+    # -- cells 8-10: Kepler ----------------------------------------------------------------
+
+    def test_cell08_the_first_fetch_is_not_poisoned_by_a_missing_release_branch(self, tmp_path):
+        """No release branch on origin. HEAD carries an rc and a final tag and dev/main moved on
+        origin since the last fetch: both refs refresh and the install is accepted through main.
+        (A release branch inside the first fetch makes git refuse the whole command, rc 128, and
+        leaves origin/dev and origin/main stale.)"""
+        work = _rc_base(tmp_path)
+        sha_b = _rc_commit(work, "b")
+        _git(["tag", RC], work)
+        _git(["tag", "v0.5.9"], work)
+        _git(["push", "-q", "origin", "dev", "dev:refs/heads/main"], work)
+        base = _git(["rev-parse", "HEAD~1"], work).stdout.strip()
+        for ref in ("dev", "main"):
+            _git(["update-ref", f"refs/remotes/origin/{ref}", base], work)  # stale since last fetch
+        assert deployable_tag_at(work) is None
+        assert _rc_refresh(work) == "v0.5.9,v0.5.9-rc1"
+        for ref in ("dev", "main"):
+            assert _git(["rev-parse", f"origin/{ref}"], work).stdout.strip() == sha_b
+
+    def test_cell09_one_commit_with_an_rc_and_a_deploy_tag_returns_the_rc_alone(self, tmp_path):
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)
+        _git(["tag", RC], work)
+        _git(["tag", "deploy/2026-12-15"], work)
+        _rc_push_tag(work, RC)
+        _rc_push_tag(work, "deploy/2026-12-15")
+        assert _rc_refresh(work) == RC
+
+    def test_cell10_a_commit_accepted_through_dev_makes_no_second_fetch_or_ls_remote(
+        self, tmp_path, monkeypatch
+    ):
+        work = _rc_base(tmp_path)
+        _rc_commit(work, "b")
+        _git(["tag", RC], work)
+        _git(["tag", "deploy/2026-12-15"], work)
+        _git(["push", "-q", "origin", "dev", "dev:refs/heads/main"], work)
+        _git(["fetch", "-q", "origin"], work)
+        real_git = shutil.which("git")
+        shim_dir = tmp_path / "shim-bin"
+        shim_dir.mkdir()
+        log = tmp_path / "git-argv.log"
+        shim = shim_dir / "git"
+        shim.write_text(f'#!/bin/sh\nprintf \'%s\\n\' "$*" >> "{log}"\nexec "{real_git}" "$@"\n')
+        shim.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ['PATH']}")
+        assert _rc_refresh(work) == "deploy/2026-12-15,v0.5.9-rc1"
+        calls = log.read_text().splitlines()
+        assert [c for c in calls if c.startswith("fetch")] == ["fetch --quiet origin dev main"]
+        assert not [c for c in calls if "ls-remote" in c or "release/" in c]
+
+    # -- cells 11-16: Zephyr -----------------------------------------------------------------
+
+    def test_cell11_a_tag_only_in_the_local_clone_is_refused(self, tmp_path, capsys):
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)
+        _git(["tag", RC], work)  # never pushed
+        assert _rc_refresh(work) is None
+        err = capsys.readouterr().err
+        assert RC in err and "refused" in err and "tag" in err
+
+    def test_cell12_the_tag_on_origin_is_accepted_and_the_rc_is_returned(self, tmp_path):
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)  # the push leaves origin/release/0.5.9 in place locally
+        _git(["tag", RC], work)
+        _rc_push_tag(work, RC)
+        assert _rc_refresh(work) == RC
+
+    @pytest.mark.parametrize("branch", ["release/0.5.90", "release/0.5.9-hotfix", "release/0.5.9.1"])
+    def test_cell13_14_only_the_exact_release_branch_counts(self, tmp_path, branch):
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work, branch=branch)  # contains HEAD; origin/<branch> is cached locally
+        _git(["tag", RC], work)
+        _rc_push_tag(work, RC)
+        assert _rc_refresh(work) is None
+
+    @pytest.mark.parametrize("tag", ["v0.5.9-rc1-extra", "v0.5.9-rc1junk", "v0.5.9-RC1"])
+    def test_cell15_the_tag_shape_is_anchored(self, tmp_path, tag):
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)
+        _git(["tag", tag], work)
+        _rc_push_tag(work, tag)
+        assert _rc_refresh(work) is None
+
+    def _hanging_remote_repo(self, tmp_path):
+        """A repo whose origin is reached through a fake ssh. The fake serves every connection with
+        git itself EXCEPT one whose parent git command line contains $FAKE_SSH_HANG_IF: that one hangs
+        with a descendant (`sleep`) holding the pipes. It keys on the parent command, not on a
+        connection count, because one git fetch can open more than one connection (a count-keyed
+        hang landed in the FIRST fetch and the cell passed by deadline exhaustion alone).
+        Returns (repo, env, child_pid_file, log_file); the log holds one line per connection: the
+        command line of the git process that opened it."""
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)
+        _git(["tag", RC], work)
+        _rc_push_tag(work, RC)
+        bare = str(tmp_path / "rc-origin.git")
+        fake_ssh = tmp_path / "fake-ssh.sh"
+        child_pid_file = tmp_path / "fake-ssh-child.pid"
+        log_file = tmp_path / "fake-ssh.log"
+        fake_ssh.write_text(
+            "#!/usr/bin/env bash\n"
+            'parent=$(ps -o args= -p "$PPID" 2>/dev/null)\n'
+            'printf \'%s\\n\' "$parent" >> "$FAKE_SSH_LOG"\n'
+            'case "$parent" in *"$FAKE_SSH_HANG_IF"*)\n'
+            "  sleep 30 &\n"
+            "  child=$!\n"
+            '  printf \'%s\\n\' "$child" > "$FAKE_SSH_CHILD_PID_FILE"\n'
+            '  wait "$child"\n'
+            "  exit 1 ;;\n"
+            "esac\n"
+            'cmd="${@: -1}"\n'
+            'eval "exec git ${cmd#git-}"\n'
+        )
+        fake_ssh.chmod(0o755)
+        _git(["remote", "set-url", "origin", f"ssh://localhost{bare}"], work)
+        _rc_forget_branch(work)
+        env = {
+            **os.environ,
+            "GIT_SSH_COMMAND": str(fake_ssh),
+            "FAKE_SSH_LOG": str(log_file),
+            "FAKE_SSH_CHILD_PID_FILE": str(child_pid_file),
+        }
+        return work, env, child_pid_file, log_file
+
+    def _run_wrapper_in_subprocess(self, work, env, timeout, child_pid_file):
+        runner = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "from tools.engine.deploy_tag import refresh_and_check_deployable_tag_at; "
+                f"print(refresh_and_check_deployable_tag_at({work!r}, timeout={timeout!r}))",
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            try:
+                stdout, stderr = runner.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                os.killpg(runner.pid, signal.SIGKILL)
+                runner.wait(timeout=2)
+                pytest.fail("wrapper did not return inside its bound")
+            return runner.returncode, stdout.strip(), stderr
+        finally:
+            if child_pid_file.exists():
+                _kill_fixture_process_group(int(child_pid_file.read_text().strip()))
+            try:
+                os.killpg(runner.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+    @pytest.mark.parametrize(
+        ("hang_if", "part"),
+        [("refs/heads/release/", "branch fetch"), ("ls-remote", "remote tag check")],
+        ids=["branch-fetch-hangs", "ls-remote-hangs"],
+    )
+    def test_cell16_a_second_step_that_times_out_is_refused_and_its_group_is_killed(
+        self, tmp_path, hang_if, part
+    ):
+        work, env, child_pid_file, log_file = self._hanging_remote_repo(tmp_path)
+        env["FAKE_SSH_HANG_IF"] = hang_if
+        rc, out, err = self._run_wrapper_in_subprocess(work, env, 3.0, child_pid_file)
+        assert rc == 0, err
+        assert out == "None", (out, err)
+        assert "WARNING" not in err, "the dev/main fetch was served: the hang is in the second step"
+        connections = log_file.read_text().splitlines()
+        assert any(hang_if in c for c in connections), "the hanging step must have been attempted"
+        assert child_pid_file.exists(), "the hanging fake-ssh child did not start"
+        assert not _process_is_running(int(child_pid_file.read_text().strip())), (
+            "timeout returned while its owned fake-ssh child still ran"
+        )
+        assert "refused" in err and "timed out" in err and part in err
+
+    @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+    def test_cell16b_the_second_step_shares_the_one_deadline_and_never_starts_past_it(self, tmp_path):
+        work, env, child_pid_file, log_file = self._hanging_remote_repo(tmp_path)
+        env["FAKE_SSH_HANG_IF"] = "fetch --quiet origin dev main"  # the first fetch uses the whole budget
+        rc, out, err = self._run_wrapper_in_subprocess(work, env, 0.5, child_pid_file)
+        assert rc == 0, err
+        assert out == "None", (out, err)
+        assert "refresh timed out" in err
+        connections = log_file.read_text().splitlines()
+        assert connections and all("dev main" in c for c in connections), connections
+        assert not [c for c in connections if "release/" in c or "ls-remote" in c], (
+            "no second-step connection once the deadline is gone"
+        )
+
+    # -- cell 18: the remote anchor compares the COMMIT, not only the name -------------------
+
+    def test_cell18_a_local_tag_reusing_a_real_candidates_name_at_another_commit_is_refused(
+        self, tmp_path, capsys
+    ):
+        work = _rc_base(tmp_path)
+        _git(["checkout", "-q", "-b", "release/0.5.9"], work)
+        r1 = _rc_commit(work, "r1")
+        r2 = _rc_commit(work, "r2")
+        _git(["push", "-q", "origin", "release/0.5.9"], work)
+        _git(["push", "-q", "origin", f"{r2}:refs/tags/{RC}"], work)  # origin's candidate is r2
+        _git(["tag", RC, r1], work)  # the clone's same-named tag is on an older ancestor
+        _git(["checkout", "-q", "--detach", r1], work)
+        assert _dt().rc_local_ancestry_ok(work, RC) is True  # name exists, ancestry holds
+        assert _rc_refresh(work) is None
+        err = capsys.readouterr().err
+        assert RC in err and "refused" in err
+
+    # -- cell 20: lightweight and mixed annotation ---------------------------------------------
+
+    @pytest.mark.parametrize(
+        ("local_annotated", "remote_annotated"),
+        [(False, False), (True, False), (False, True), (True, True)],
+        ids=["light-light", "annotated-local-light-remote", "light-local-annotated-remote", "annotated-both"],
+    )
+    def test_cell20_the_commit_is_compared_not_the_tag_object(
+        self, tmp_path, local_annotated, remote_annotated
+    ):
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)
+        tag_args = ["-a", "-m", "candidate"]
+        _git(["tag", *(tag_args if remote_annotated else []), RC], work)
+        _rc_push_tag(work, RC)
+        _git(["tag", "-d", RC], work)
+        _git(["tag", *(tag_args if local_annotated else []), RC], work)
+        remote_lines = _git(["ls-remote", "origin", f"refs/tags/{RC}", f"refs/tags/{RC}^{{}}"], work).stdout
+        assert len(remote_lines.strip().splitlines()) == (2 if remote_annotated else 1)
+        assert _rc_refresh(work) == RC
+
+    # -- more than one candidate -------------------------------------------------------------
+
+    def test_two_rc_tags_at_head_only_the_ones_on_origin_are_returned_sorted(self, tmp_path):
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)
+        _git(["tag", "v0.5.9-rc2"], work)
+        _git(["tag", "v0.5.9-rc1"], work)
+        _rc_push_tag(work, "v0.5.9-rc2")
+        assert _rc_refresh(work) == "v0.5.9-rc2"
+        _rc_push_tag(work, "v0.5.9-rc1")
+        assert _rc_refresh(work) == "v0.5.9-rc1,v0.5.9-rc2"
+
+    # -- cell 23: an ls-remote we cannot parse refuses ---------------------------------------
+
+    def test_cell23_an_unparseable_ls_remote_is_a_refusal(self, tmp_path, monkeypatch, capsys):
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)
+        _git(["tag", RC], work)
+        _rc_push_tag(work, RC)
+        assert _rc_refresh(work) == RC  # control: the same repo is accepted with a real ls-remote
+        capsys.readouterr()
+        real_git = shutil.which("git")
+        shim_dir = tmp_path / "garbage-bin"
+        shim_dir.mkdir()
+        shim = shim_dir / "git"
+        shim.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = ls-remote ]; then echo "this is not an ls-remote line"; exit 0; fi\n'
+            f'exec "{real_git}" "$@"\n'
+        )
+        shim.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ['PATH']}")
+        assert _rc_refresh(work) is None
+        err = capsys.readouterr().err
+        assert RC in err and "refused" in err
+
+    def test_an_empty_ls_remote_is_a_refusal_not_an_absence_of_evidence_accept(
+        self, tmp_path, monkeypatch
+    ):
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)
+        _git(["tag", RC], work)
+        _rc_push_tag(work, RC)
+        real_git = shutil.which("git")
+        shim_dir = tmp_path / "empty-bin"
+        shim_dir.mkdir()
+        shim = shim_dir / "git"
+        shim.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = ls-remote ]; then exit 0; fi\n'
+            f'exec "{real_git}" "$@"\n'
+        )
+        shim.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ['PATH']}")
+        assert _rc_refresh(work) is None
