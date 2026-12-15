@@ -435,8 +435,8 @@ jobs:
           python3 tools/release_issues.py check --title="$PR_TITLE" --body-file "$RUNNER_TEMP/body.txt" --commits-file "$RUNNER_TEMP/commits.txt" > "$RUNNER_TEMP/findings.txt" || rc=$?
           cat "$RUNNER_TEMP/findings.txt"
           if [ "$rc" -eq 1 ]; then
-            if [ "$MODE" = "fail" ]; then echo "::error::closing keyword in a PR into dev: name the issue with 'Addresses at release: #N'"; exit 1; fi
-            echo "::warning::closing keyword in a PR into dev: name the issue with 'Addresses at release: #N'"
+            if [ "$MODE" = "fail" ]; then echo "::error::release_issues.py check: this PR names its issues in a way the release will not read; see the lines above (closing keyword, or the Addresses at release line not on its own line). Use 'Addresses at release: #N' on its own line"; exit 1; fi
+            echo "::warning::release_issues.py check: this PR names its issues in a way the release will not read; see the lines above (closing keyword, or the Addresses at release line not on its own line). Use 'Addresses at release: #N' on its own line"
           elif [ "$rc" -ne 0 ]; then
             echo "::error::release_issues.py check could not run (exit $rc)"; exit "$rc"
           fi
