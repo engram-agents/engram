@@ -50,7 +50,7 @@ CONTRACT (cases, prefix RI-; --selftest plants a small git repository with two t
  RI-CHECK     `check` exits 0 on a clean PR and 1, naming where (title, body, commit N), on a dirty one; it also finds a trailer written mid-line (RI-MIDLINE).
  RI-MIDLINE   A body line (outside code spans and fences, CRLF or LF) with `Addresses at release:` and an issue reference where TRAILER does not match is a finding that quotes
               the line and says to put the trailer on its own line, one per line; a trailer on its own line (indent allowed), `Addresses at release: none`, the phrase in a
-              code span or fence, and a title or commit message are not. `- ` and `> ` before the phrase are reported. TRAILER, trailer_issues, collect and label do not change.
+              code span or fence, and a title or commit message are not. `- `, `> ` and a code span before the phrase are reported. TRAILER, trailer_issues, collect and label do not change.
  RI-LABEL     The label step of fixed-in-dev.yml, run with a stub `gh`: labels the named issues of this repository (any letter case of the repository), notices another repository's,
               goes red when one issue cannot be labelled while the others are still tried, passes on no trailer or a fenced example.
  RI-EMPTY     A range with no commit is an error (exit 2), not an empty list; a commit with no `(#N)` is counted and named; a PR number two commits carry is listed once.
@@ -117,7 +117,7 @@ def cut_fences(text):
     return "\n".join(out)
 
 
-def cut_spans(paragraph):
+def cut_spans(paragraph, fill=" "):
     """paragraph with inline code spans cut out: a backtick run is closed by the next run of the same length (CommonMark); a table built from the
     right finds it, so no input makes it backtrack."""
     runs = [(m.start(), m.end()) for m in re.finditer(r"`+", paragraph)]
@@ -131,14 +131,14 @@ def cut_spans(paragraph):
         if j is None:
             i += 1
         else:
-            out.append(paragraph[pos:runs[i][0]]); out.append(" "); pos = runs[j][1]; i = j + 1
+            out.append(paragraph[pos:runs[i][0]]); out.append(fill); pos = runs[j][1]; i = j + 1
     return "".join(out) + paragraph[pos:]
 
 
-def without_code(text):
+def without_code(text, fill=" "):
     """text with fenced blocks and inline code spans cut out. Linear throughout. A span never crosses a blank line (CommonMark: it lives inside
     one paragraph), so a stray backtick cannot hide a keyword in a later paragraph."""
-    return "\n\n".join(cut_spans(par) for par in re.split(r"\n[ \t]*\n", cut_fences(text)))
+    return "\n\n".join(cut_spans(par, fill) for par in re.split(r"\n[ \t]*\n", cut_fences(text)))
 
 
 def without_fences(text):
@@ -248,15 +248,15 @@ def collect(prev, dev, repo=None, bodies=None, cwd=None):
 def midline_trailers(body):
     """The lines of a body (outside code spans and fences) that hold `Addresses at release:` and an issue reference but that TRAILER does not read,
     because the phrase is not at the start of the line (after spaces or tabs): `Part of #5. Addresses at release: #5`, `- Addresses at release: #5`,
-    `> Addresses at release: #5`. Such a line names nothing, so the issue is never labelled or closed. Each is returned stripped and cut at 120 characters."""
+    `> Addresses at release: #5`, `` `x` Addresses at release: #5 `` (a removed code span is marked with NUL so it still counts as text before the phrase). Such a line names nothing, so the issue is never labelled or closed. Each is returned stripped and cut at 120 characters."""
     phrase = re.compile(r"Addresses at release:[ \t]*(.*)$", re.IGNORECASE)
     out = []
-    for line in without_code(body).replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+    for line in without_code(body, "\x00").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         if TRAILER.match(line):
             continue
         m = phrase.search(line)
         if m and ISSUE.search(m.group(1)):
-            line = line.strip()
+            line = line.strip().replace("\x00", "`…`")      # a removed code span was marked with NUL so it still counts as text before the phrase
             out.append(line if len(line) <= 120 else line[:117] + "...")
     return out
 
@@ -524,6 +524,12 @@ def selftest():
     case("RI-MIDLINE two offending lines give two findings, one each", len(mid("a Addresses at release: #1\nb\n- Addresses at release: #2")) == 2, mid("a Addresses at release: #1\nb\n- Addresses at release: #2"))
     case("RI-MIDLINE the match is case-insensitive, like the trailer's own", len(mid("x ADDRESSES AT RELEASE: #5")) == 1, mid("x ADDRESSES AT RELEASE: #5"))
     case("RI-MIDLINE a long offending line is quoted truncated, not in full", len(mid("x " * 200 + "Addresses at release: #5")) == 1 and len(mid("x " * 200 + "Addresses at release: #5")[0]) < 400, [len(f) for f in mid("x " * 200 + "Addresses at release: #5")])
+    case("RI-MIDLINE a code span before the phrase does not make it a trailer: `x` Addresses at release: #5 and see `PR` Addresses at release: #5 are reported (the real parser sees a line that starts with a backtick or a word)", len(mid("`x` Addresses at release: #5")) == 1 and len(mid("see `PR` Addresses at release: #5")) == 1, (mid("`x` Addresses at release: #5"), mid("see `PR` Addresses at release: #5")))
+    case("RI-MIDLINE a line that is only a code span holding the phrase is code, not reported", check("T", "`Addresses at release: #5`", []) == [], check("T", "`Addresses at release: #5`", []))
+    case("RI-MIDLINE a multi-backtick span before the phrase is a span too: ``a ` b`` Addresses at release: #5 is reported", len(mid("``a ` b`` Addresses at release: #5")) == 1, mid("``a ` b`` Addresses at release: #5"))
+    case("RI-MIDLINE a span AFTER a correct own-line trailer on the same line is not reported (the trailer is at the start of the line)", check("T", "Addresses at release: #5 and `code`", []) == [] and check("T", "Addresses at release: #5 see ``a ` b``\n", []) == [], check("T", "Addresses at release: #5 and `code`", []))
+    case("RI-MIDLINE the span fill changes nothing else: without_code still puts a space where a span was", without_code("x`y`z").split() == ["x", "z"] and without_code("`x` a") == "  a", without_code("`x` a"))
+    case("RI-MIDLINE the quoted line never holds the internal span marker: a removed span shows as `…`", "\x00" not in mid("`x` Addresses at release: #5")[0] and "line: `…` Addresses at release: #5)" in mid("`x` Addresses at release: #5")[0], mid("`x` Addresses at release: #5"))
     both = "Addresses at release: #1\nAlso Addresses at release: #2.\n"
     case("RI-MIDLINE a body with a correct own-line trailer for #1 and a mid-line one for #2 is reported for the mid-line one, while the trailer parser still names only #1", trailer_issues(both) == ["#1"] and len(mid(both)) == 1 and "Also Addresses" in mid(both)[0], (trailer_issues(both), mid(both)))
     case("RI-MIDLINE only the body is scanned: a title or a commit message carrying the phrase mid-line is not reported by this rule", check("Part of #5. Addresses at release: #5", "", ["Part of #5. Addresses at release: #5"]) == [])
