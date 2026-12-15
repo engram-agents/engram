@@ -102,10 +102,12 @@ def traced_tools(out: Path):
     return [json.loads(ln)["tool_name"] for ln in out.read_text().splitlines()]
 
 
-def timing_warning(err: str) -> str:
+def timing_warning(err: str, d: Path) -> str:
+    """The one no-rows warning line, with the data-dir path removed so a reason word cannot be matched by
+    the test's own tmp directory name (it carries the test name)."""
     lines = [ln for ln in err.splitlines() if "tool_timing rows" in ln]
     assert len(lines) == 1, err
-    return lines[0]
+    return lines[0].replace(str(d), "<data-dir>")
 
 
 # ---- 1 -------------------------------------------------------------------------------------------------
@@ -137,7 +139,7 @@ def test_2b_old_table_rows_do_not_stand_in_when_the_new_file_is_empty(tmp_path, 
     seq = traced_tools(out)
     assert len(seq) == 40 and set(seq) != {"engram_inspect"}, "the old table must not be the call mix"
     assert len(set(seq)) > 1, "uniform fallback expected"
-    w = timing_warning(capsys.readouterr().err)
+    w = timing_warning(capsys.readouterr().err, d)
     assert "tool_timing.db" in w and "no matching rows" in w, w
 
 
@@ -149,7 +151,7 @@ def test_3_absent_file_is_no_rows_exit_0_and_is_not_created(tmp_path, capsys):
     status, err = run_main(d, out, capsys)
     assert status == 0, err
     assert "Traceback" not in err
-    w = timing_warning(err)
+    w = timing_warning(err, d)
     assert "tool_timing.db" in w and "absent" in w and "knowledge.db" not in w, w
     seq = traced_tools(out)
     assert len(seq) == 8 and seq != ["engram_inspect"] * 8, "no fallback to the old table"
@@ -166,7 +168,7 @@ def test_4_user_version_2_reads_no_rows_and_names_the_version(tmp_path, capsys):
     status, err = run_main(d, out, capsys, n=40)
     assert status == 0, err
     assert "Traceback" not in err
-    w = timing_warning(err)
+    w = timing_warning(err, d)
     assert "tool_timing.db" in w and "user_version 2" in w, w
     seq = traced_tools(out)
     assert len(seq) == 40 and set(seq) != {"engram_surface"}, "rows in a version-2 file must not be traced"
@@ -227,7 +229,7 @@ def test_6a_present_but_unreadable_is_no_rows_with_a_named_reason(tmp_path, caps
     status, err = run_main(d, out, capsys)
     assert status == 0, err
     assert "Traceback" not in err
-    w = timing_warning(err)
+    w = timing_warning(err, d)
     assert "tool_timing.db" in w and "unreadable" in w, w
     assert len(traced_tools(out)) == 8 and traced_tools(out) != ["engram_inspect"] * 8
 
