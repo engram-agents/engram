@@ -99,7 +99,7 @@ per reached function misses a write whose SQL moved behind an import, so:
   ``import m [as n]; n.f()`` and ``from p import m; m.f()``, not for a dotted
   ``import a.b; a.b.f()`` chain; and only functions reachable from the roots are
   scanned.
-  A computed part BEFORE a literal ``?mode=ro`` (for example ``sqlite3.connect(f"file:{path}?mode=ro", uri=True)``,
+  A computed part BEFORE a literal ``?mode=ro`` (for example an f-string whose path comes from a name,
   or a ternary choosing the path) counts as read-only to the scan; with a literal ``file:`` before it, it changes
   the mode only if it carries its own '?' or '#', and keeping that out is the path-quoting rule of #4171, applied
   where the path is built (``connect_regular_ro`` percent-quotes the path). The scan does not check that the scheme
