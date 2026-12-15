@@ -54,8 +54,9 @@ One JSON file per row under `$ENGRAM_HOME/selfreload/rows/` (fallback `$HOME/.en
   2. the seat home is absolute and exists (no `--seat-home` refuses here);
   2b. `--mod-root` is given, absolute, and resolves to the mod folder inside the installed tree (`<home>/marketplace/plugins/engram/tools/engram-selfreload`), and the helper file itself resolves to `bin/selfreload_check.py` inside it (paths compared after symlinks are resolved). The two refusals come after the seat-home checks and before the deploy record; the `digest`, `diff` and `export-and-compare` commands never look at the position;
   3. `<home>/.deployed-version` (`key=value` lines) is readable, `alpha_tag` is set and not `none`, `alpha_sha` is 7 to 40 hex (compared in lower case) and `alpha_dirty` is `clean`;
+     `alpha_tag` may be the comma-joined set the installer writes for a commit that carries several deployable tags (a release commit lists its `v*` tags beside the signed `deploy/*` tag): the gate splits it on commas, trims each part and drops empty ones, refuses any part that is not `v*` or `deploy/*` (the part is echoed bounded and quoted), and requires exactly one part to be a deploy tag name (`deploy/YYYY-MM-DD` or `deploy/YYYY-MM-DD-green`). No such part, or two, is a refusal that names what the record held; order never decides. The one selected name is what step 5 verifies;
   4. `selfreload_source_clone` in `<home>/config.json` is an absolute path to a git repository;
-  5. `verify-tag` passes in that clone for `alpha_tag` (a tag that is not in the clone has its own refusal);
+  5. `verify-tag` passes in that clone for the selected deploy tag (a tag that is not in the clone has its own refusal);
   6. the signed `commit:` starts with `alpha_sha`;
   7. the `tier` in `<home>/marketplace/plugins/engram/.engram-build-manifest.json` equals the signed `tier:`;
   8. the digest of the installed root equals the signed `digest:`. The refusal gives both digests. It cannot name the differing paths, because the signed side is one digest, not a per-file list.
