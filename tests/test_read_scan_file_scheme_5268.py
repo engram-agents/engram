@@ -114,14 +114,26 @@ def test_c10_control_the_head_alone_decides_the_verdict(tool):
     assert _ro(tool, f'sqlite3.connect(f"file:{{p}}{tail}", uri=True)') is True
 
 
-@pytest.mark.parametrize("name", ["x.dbfile:?mode=ro", "a file:b?mode=ro", " file:x.db?mode=ro"])
+@pytest.mark.parametrize("name", [
+    "x.dbfile:?mode=ro", "a file:b?mode=ro", " file:x.db?mode=ro",
+    "file.db?mode=ro", "filesystem.db?mode=ro", "files:x.db?mode=ro", "file?mode=ro",
+])
 def test_c12_file_text_that_is_not_the_start_is_not_read_only(tool, name):
-    """The head must START with ``file:``. A literal that merely contains the text, or has a space
-    or a prefix before it, is a plain name to SQLite and opens read-write. A substring test in
-    place of the prefix test stays green on every other cell; only these rows turn it red."""
+    """The head must START with ``file:``, colon included. A literal that merely contains the text,
+    has a space or a prefix before it, or begins with the letters ``file`` and then anything but the
+    colon, is a plain name to SQLite and opens read-write (measured by the colleague read on SQLite
+    3.49.1: each of the last four wrote a plain file). A substring test, a prefix test with the
+    colon dropped, or a one-letter prefix stays green on every other cell; only these rows turn
+    them red."""
     assert _ro(tool, f"sqlite3.connect({name!r}, uri=True)") is False
     assert _ro(tool, f"sqlite3.connect(f{name!r}, uri=True)") is False
     assert _ro(tool, f"sqlite3.connect({name!r} + '', uri=True)") is False
+
+
+def test_c14_an_empty_fstring_has_no_head_and_is_not_read_only(tool):
+    """``f""`` has no first piece: the head is None and the scan must not raise. Mutation: drop the
+    ``node.values`` guard in ``_literal_head`` -> IndexError."""
+    assert _ro(tool, 'sqlite3.connect(f"", uri=True)') is False
 
 
 def test_c13_a_call_built_head_is_not_read_only_on_purpose(tool):
