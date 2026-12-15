@@ -212,6 +212,10 @@ def _ancestor_release_tags(repo_root: str) -> tuple[list[str] | None, str]:
     a newer tag that is not an ancestor must never be selected) and it does not
     point at HEAD's own commit (``--no-contains HEAD``, which peels annotated
     tags to their commit; never compare a bare ``rev-parse <tag>`` with HEAD).
+    "Newest" means newest by CREATOR DATE among the reachable strict-ancestor
+    release tags, not by version and not by ancestry depth: a hotfix tagged later
+    on an older reachable line would win.  On today's tags creator-date order
+    equals version order.
     ``None`` — as opposed to an empty list — means the tag list itself could not
     be READ: ``git tag`` failing, or a tag name git emitted that is not valid
     UTF-8.  Both are ``unknown`` at the gate (contract point 5), never ``pass``.
@@ -687,12 +691,14 @@ class TestRefResolution:
     def test_newer_non_ancestor_tag_is_ignored(self, tmp_path):
         """A newer v* tag that is NOT an ancestor of HEAD must not be selected.
 
-        Discriminating case for the ``--merged HEAD`` filter: the candidate tag
-        list is non-empty in both orderings, so a resolver that dropped the
-        ancestry filter (or took the head of the full, unfiltered tag list)
-        would answer ``v2.0`` here — and ``v2.0``'s hooks.json (written before
-        the park) does not reference alpha.py, so the guard would also flip to
-        ``pass`` for the wrong reason.
+        ``v2.0`` is a DESCENDANT of HEAD here, and ``--no-contains HEAD`` excludes
+        a descendant as well, so this cell does NOT discriminate the
+        ``--merged HEAD`` clause: it guards the ancestry filter as a whole (a
+        resolver that took the head of the full, unfiltered tag list would answer
+        ``v2.0``, and ``v2.0``'s hooks.json, written before the park, does not
+        reference alpha.py, so the guard would flip to ``pass`` for the wrong
+        reason).  The ``--merged`` cell is
+        ``TestPreviousReleaseNotNewestTag.test_h_release_tag_on_divergent_branch_is_ignored``.
         """
         repo = _new_repo(tmp_path)
         _write_hooks_json(repo, ["alpha.py"])
@@ -1337,6 +1343,41 @@ class TestPreviousReleaseNotNewestTag:
         assert report.status == STATUS_PASS, report.format()
         assert report.passed_window_tombstones == (), report.format()
 
+    def test_h_release_tag_on_divergent_branch_is_ignored(self, tmp_path):
+        """A newer release tag on a DIVERGENT branch is not the previous release.
+
+        The discriminating cell for the ``--merged HEAD`` clause.  ``v1.1`` sits
+        on a side branch with a LATER creator date than ``v1.0``, and HEAD is on
+        a third line above ``v1.0``: ``v1.1`` is neither an ancestor nor a
+        descendant of HEAD, so ``--no-contains HEAD`` does not exclude it and only
+        ``--merged HEAD`` does.  In the real repo 16 of 19 release tags are not
+        reachable from dev; they are hidden today only because they are older.
+        v1.0 registers alpha.py, the side commit registers nothing, so resolving
+        ``v1.1`` would report ``pass``.
+        """
+        repo = _new_repo(tmp_path)
+        _write_hooks_json(repo, ["alpha.py"])
+        _commit(repo, "release v1.0", when="2026-01-01T00:00:00+00:00")
+        _annotated_tag(repo, "v1.0", "2026-01-02T00:00:00+00:00")
+        base_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        side = _git(repo, "checkout", "-q", "-b", "side")
+        assert side.returncode == 0, side.stderr
+        _write_hooks_json(repo, [])
+        _commit(repo, "side branch release", when="2026-02-01T00:00:00+00:00")
+        _annotated_tag(repo, "v1.1", "2026-02-02T00:00:00+00:00")
+
+        back = _git(repo, "checkout", "-q", base_sha)
+        assert back.returncode == 0, back.stderr
+        _commit_readme(repo, "third line", "2026-03-01T00:00:00+00:00")
+        built = _write_built_root(tmp_path, {})
+
+        report = check_prev_release_hooks(str(repo), str(built))
+
+        assert report.tag == "v1.0", report.format()
+        assert report.status == STATUS_FAIL, report.format()
+        assert "hooks/alpha.py" in report.format()
+
 
 def _annotated_tag(repo, name: str, when: str) -> None:
     """An annotated tag (a tag OBJECT) with a fixed tagger date."""
@@ -1355,6 +1396,37 @@ def _commit_readme(repo, message: str, when: str) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 # live end-to-end acceptance — the one test that reads the real repo state
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+def _independent_prev_release_tag(repo_root: str) -> str | None:
+    """The previous release computed WITHOUT the resolver under test.
+
+    Lists every tag, keeps release-shaped names whose peeled commit is a STRICT
+    ancestor of HEAD (``git merge-base --is-ancestor``, not ``git tag --merged``)
+    and returns the highest VERSION.  This orders by VERSION where the resolver
+    orders by CREATOR DATE: they agree on today's tags, and a hotfix on an older
+    line tagged after a newer release would make the live cell red, which is the
+    intended tripwire.
+    """
+    head = _run_git(repo_root, "rev-parse", "HEAD").stdout.decode().strip()
+    listed = _run_git(repo_root, "tag", "--list").stdout.decode().split()
+    best: tuple[tuple[int, ...], str] | None = None
+    for name in listed:
+        if not _RELEASE_TAG_RE.fullmatch(name):
+            continue
+        peeled = _run_git(repo_root, "rev-parse", f"{name}^{{commit}}")
+        if peeled.returncode != 0:
+            continue
+        sha = peeled.stdout.decode().strip()
+        if sha == head:
+            continue
+        anc = _run_git(repo_root, "merge-base", "--is-ancestor", sha, "HEAD")
+        if anc.returncode != 0:
+            continue
+        version = tuple(int(part) for part in name[1:].split("."))
+        if best is None or version > best[0]:
+            best = (version, name)
+    return best[1] if best else None
 
 
 @pytest.fixture(scope="module")
@@ -1410,6 +1482,9 @@ class TestLiveRepositoryAcceptance:
         assert report.status == STATUS_PASS, report.format()
         assert report.missing == (), report.format()
         assert report.tag == live_prev_tag
+        assert report.tag == _independent_prev_release_tag(PROJECT_ROOT), (
+            report.tag, _independent_prev_release_tag(PROJECT_ROOT)
+        )
         # A RELEASE tag, never an -rcN / -history-twin one (#4697 ask 1).
         assert re.fullmatch(r"v[0-9]+(\.[0-9]+)*", live_prev_tag), live_prev_tag
 
