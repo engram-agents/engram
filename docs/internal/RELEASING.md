@@ -266,6 +266,21 @@ be `success`. A green row from a hand-started run does not count, and `main`
 would refuse the push in step 7 if it were the only one. This check is gate
 G1.
 
+**The previous-release hooks gate is read in this run (#4697).**
+`tests/test_prev_release_hooks_gate.py` checks that every hook script the
+previous release registered still exists in the candidate. It needs the release
+tags, and this run is the one that has them on the candidate: `tests.yml` checks
+out with `fetch-depth: 0`, a `dev` pull request does not run the full suite,
+and the nightly tests `dev`, not the candidate. With the run id of the row that
+counts:
+
+```bash
+gh run view <run-id> --repo engram-agents/engram --log | grep 'test_live_repo_passes'
+```
+
+The line must read `PASSED`. `SKIPPED` means the run found no release tag below
+the candidate, so the gate did not run: treat it as red.
+
 **Why the ancestry condition.** The pull request's run tests GitHub's merge
 of the head into `main`. When `main` is an ancestor of the head, that merge
 changes nothing, so the run tested exactly the tree `main` will hold after
