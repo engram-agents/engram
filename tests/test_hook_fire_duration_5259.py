@@ -948,6 +948,31 @@ def test_stop_owner_failure_report_writes_one_pair_and_the_same_stdout(active, h
     assert s["flag_on"] is True
 
 
+def test_stop_a_failing_flag_helper_on_a_fire_that_never_reads_the_flag_adds_no_failure_report(home, monkeypatch):
+    """The gate is disabled (threshold 0), so on this fire the hook itself never asks the flag helper
+    anything, and the helper cannot even be imported. main() reads the flag once for the records; that read
+    sets the helper's failure slot, and main() must put the slot back: left set, the nudge path would print
+    the failure line (stderr, plus the agent-visible block) that this hook never printed on such a fire.
+    Pin: the plain nudge, nothing on stderr, no failure word in stdout, the pair written with flag_on False.
+    Mutant: dropping the slot restore in main() -> red here (the new file and the two neighbouring stop-hook
+    files stayed green without this cell)."""
+    def gate_off_helper_broken(mod, mp):
+        def boom():
+            raise RuntimeError("helper-import-5259")
+        mp.setattr(mod, "_read_node_threshold", lambda: 0)
+        mp.setattr(mod, "_import_owner_flags", boom)
+        mp.setattr(mod, "_should_suppress", lambda tp: False)
+        mp.setattr(mod, "_update_state", lambda tp: None)
+    _, res = stop_fire(home, monkeypatch, current=20, arrange=gate_off_helper_broken)
+    assert ended_ok(res)
+    out = json.loads(res.stdout)
+    assert out["decision"] == "block" and out["reason"].startswith(NUDGE_TEXT_PREFIX), res.stdout
+    assert "owner flag helper failed" not in res.stdout and res.stderr == "", (res.stdout, res.stderr)
+    s, f = stop_pair(home)
+    _stop_closed(s, f)
+    assert s["flag_on"] is False and f["stdout_bytes"] == len(out["reason"].encode("utf-8"))
+
+
 def test_stop_nudge_writes_exactly_one_row_with_the_existing_fields(home, monkeypatch):
     """A nudging fire: ONE fire row (not two), carrying every field it had (stdout_bytes = the nudge
     text's UTF-8 length, stderr_bytes 0, hook_type Stop) plus fire_id and flag_on. Mutants: M18 (the old
