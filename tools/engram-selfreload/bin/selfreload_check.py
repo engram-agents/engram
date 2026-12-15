@@ -423,8 +423,11 @@ DEPLOYABLE_TAG = re.compile(r"(v|deploy/)")  # the installer's deployable predic
 def select_deploy_tag(raw: str) -> str:
     """The deploy record's `alpha_tag` is the comma-joined set of deployable tags at the installed commit, so a release
     commit lists its `v*` tags beside the signed `deploy/*` tag (#5248). Split on commas, trim, drop empty parts; every
-    part must be deployable (`v*` or `deploy/*`); exactly one must be a deploy tag name this gate accepts. Order never
-    decides: two deploy tags, or none, is a refusal. The record is agent-writable, so anything echoed is bounded."""
+    part must be deployable (`v*` or `deploy/*`); exactly one must be a deploy tag name this gate accepts, with ONE exception
+    (#5256): exactly two deploy names that are `deploy/D` and `deploy/D-green` for the same D (the optional tagged state
+    before green names one commit twice) are one deployable state, and the GREEN name is returned, in whatever order the
+    record lists them. Any other two (different dates, two greens, two bases, a repeat), three or more, or none, is a
+    refusal; order never decides. The record is agent-writable, so anything echoed is bounded."""
     parts = [p.strip() for p in raw.split(",")]
     parts = [p for p in parts if p]
     if not parts:
