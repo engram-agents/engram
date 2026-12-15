@@ -994,6 +994,10 @@ The **whole suite** runs in two places only: the scheduled nightly on `dev`
 (`.github/workflows/nightly.yml`), which is the backstop for what per-PR selection misses, and the
 release cut, before a tag. A red the nightly finds goes to the PR that caused it.
 
+Until `tests.yml` fetches full history (tracked in #4697), the merge seat's run in a full
+clone is the check for the pinned-commit and pinned-tag tests on a release candidate, because
+those cells skip in the shallow release-PR checkout (#5243).
+
 *Why* (Lei, in session 2026-11-04, relayed verbatim by Borges): "I think most PRs won't need the full test suite, just the subset picked for touched
 tests should be good enough, and the nightly CI will catch full suite issues". The whole run took
 53–67 minutes per PR on the merge seat's host. Run three times per PR (author, colleague, merge
