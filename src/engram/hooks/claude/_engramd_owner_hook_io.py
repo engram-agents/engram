@@ -225,7 +225,9 @@ def serving(home: str) -> str:
     cannot extend the call. Attempts are repeated until the deadline, because an owner that has just
     been launched may still be binding its socket -- a single immediate connect would misreport that
     transient as "not serving". The loop runs its whole budget (it never gives up one poll early),
-    so the window this report names is the window the probe actually used (#3736 round-2 F2).
+    so the window this report names is the window the probe actually used (#3736 round-2 F2). The one
+    exception is `path_too_long` (#4870, below): that answer is `ambiguous:`, not `notserving:`, so it
+    names no window.
 
     `notserving:` is a BUDGETED claim -- "no healthy ping answer within T" -- and can never be
     "the owner does not serve". `ambiguous:` means the probe itself could not run (no importable
