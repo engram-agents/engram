@@ -11,7 +11,7 @@ a literal (a name, a call, a ternary, an f-string starting with a computed part)
 is NOT read-only. A computed MIDDLE between a literal ``file:`` and a literal ``?mode=ro`` stays
 read-only: that is the documented #4171 path-quoting limit.
 
-Red on the old tool: c1, c4, c5b, c5c, c6, c7a, c8 and the control c10. The rest pin behaviour
+Red on the old tool: c1, c4, c5b, c5c, c6, c7a, c8, c12 and the control c10. The rest pin behaviour
 that must not change.
 """
 from __future__ import annotations
@@ -122,6 +122,14 @@ def test_c12_file_text_that_is_not_the_start_is_not_read_only(tool, name):
     assert _ro(tool, f"sqlite3.connect({name!r}, uri=True)") is False
     assert _ro(tool, f"sqlite3.connect(f{name!r}, uri=True)") is False
     assert _ro(tool, f"sqlite3.connect({name!r} + '', uri=True)") is False
+
+
+def test_c13_a_call_built_head_is_not_read_only_on_purpose(tool):
+    """A head produced by a call (a path object's as_uri) is not provable to the scan, so it is
+    NOT read-only even though the call always yields a ``file:`` URI at run time. Pinned so the
+    choice is deliberate: such a connect needs an ``ro_connect_openers`` entry."""
+    assert _ro(tool, 'sqlite3.connect(p.as_uri() + "?mode=ro", uri=True)') is False
+    assert _ro(tool, 'sqlite3.connect(f"{p.as_uri()}?mode=ro", uri=True)') is False
 
 
 def test_c11_the_real_tree_still_passes_the_drift_check(tool):

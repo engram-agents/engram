@@ -103,6 +103,9 @@ per reached function misses a write whose SQL moved behind an import, so:
   lower-case text ``file:`` (#5268): SQLite applies URI parameters only to a name that starts with ``file:``, and a
   plain name ending in a literal ``?mode=ro`` opens read-write even with ``uri=True``. A head that is not a literal
   (a name, a call, a ternary, an f-string that starts with a computed part) proves nothing and is not read-only.
+  That includes a head built by a call that always yields a ``file:`` URI (a path object's ``as_uri()`` call):
+  the scan cannot see what it returns, so a connect spelled that way is not counted read-only and needs an
+  ``ro_connect_openers`` entry if a scanned function uses it.
   A computed part BETWEEN a literal ``file:`` and a literal ``?mode=ro`` (for example an f-string whose path comes
   from a name) counts as read-only to the scan; it changes the mode only if it carries its own '?' or '#', and
   keeping that out is the path-quoting rule of #4171, applied where the path is built (``connect_regular_ro``
