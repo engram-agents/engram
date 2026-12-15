@@ -415,6 +415,7 @@ def _pinned_keys(raw) -> dict[str, str]:
     return keys
 
 
+MAX_NAMED_TAGS = 5  # the record is agent-writable: a refusal names at most this many candidates, then "and K more"
 DEPLOYABLE_TAG = re.compile(r"(v|deploy/)")  # the installer's deployable predicate (deploy_tag.py)
 
 
@@ -434,7 +435,9 @@ def select_deploy_tag(raw: str) -> str:
     if not found:
         raise Refused(f"the deploy record lists no deploy tag (deploy/YYYY-MM-DD or deploy/YYYY-MM-DD-green): {raw[:200]!r}")
     if len(found) > 1:
-        raise Refused("the deploy record lists more than one deploy tag: " + ", ".join(repr(p[:64]) for p in found))
+        shown = ", ".join(repr(p[:64]) for p in found[:MAX_NAMED_TAGS])
+        more = f" and {len(found) - MAX_NAMED_TAGS} more" if len(found) > MAX_NAMED_TAGS else ""
+        raise Refused(f"the deploy record lists more than one deploy tag: {shown}{more}")
     return found[0]
 
 
