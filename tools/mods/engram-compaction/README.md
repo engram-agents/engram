@@ -80,12 +80,20 @@ Decisions, with their reasons:
     ahead) is denied exactly as above. Below the cap the field changes nothing: one continuation, whatever it says.
     Why: a looping seat has its own timer, and refusing there throws away the context the nap assembled (the project
     lead's own record showed a looping seat compacting itself eight times in under five hours, three of them inside one
-    stretch with no person's prompt). Why the bound: a nap's one-shot wake is minutes ahead and a heartbeat is at most
-    about an hour, so a forged far-future time cannot switch the cap off for good. A loop marker alone is NOT a wake
+    stretch with no person's prompt; a measurement the project lead posted in the ruling comment on issue 4426, read
+    from one session's record, not re-measured here). Why the bound: a nap's one-shot wake is minutes ahead and a heartbeat is at most
+    about an hour, so a stale or far-future value cannot keep the cap off. A loop marker alone is NOT a wake
     (the request's `loop` field is not read for this); the wake must be recorded in `wake_for`.
   - **`wake_for` is a claim in a file the seat can write**, so this exception is an accident backstop, not a control: a
     seat (or anything that can write `request.json`) can state a wake that nothing has armed, and the mod does not check
-    that one exists.
+    that one exists. Under a loop marker the nap skill writes it as a FORECAST (Step 9 runs before the loop's last-action
+    re-arm), so a seat that then skips the arm still leaves a request that claims a wake. The two-hour bound defeats a
+    stale value, not a writer: a writer can state a wake one minute ahead every time. If the turn overruns `wake_for`,
+    the wake is already past when the mod reads it and the cap refuses: the safe direction needs no discipline.
+  - **At the cap, `MAX_CHAIN` bounds continuations, not compactions.** A request with a wake still ahead compacts and
+    leaves the count where it is, so a seat that arms a wake every nap can compact every nap indefinitely with the count
+    pinned at the cap. Each one is individually safe (a wake is armed), but the 3 no longer bounds the whole cycle for
+    those seats.
   - **The counter is a backstop, said plainly.** It is held in memory in the closure of `register`, so a mod restart or a
     plugin reload resets it to 0. It is incremented where the submit is made, never at request time. It bounds
     continuations per external input (a person's prompt resets it), NOT continuations in total, and must not be read as a
