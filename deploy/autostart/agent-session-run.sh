@@ -66,6 +66,12 @@ _fmt_epoch() {
 _use_override() {
     local used="$1" shadowed="$2" base="$3" rendered
     local o_epoch b_epoch o_time b_time msg
+    # The source line below would make an empty override look non-empty and
+    # slip past the launch guard, so refuse it here, before any temp copy.
+    if [[ ! -s "$used" ]]; then
+        echo "ERROR: boot-charge override '$used' is unreadable or empty" >&2
+        return 1
+    fi
     o_epoch="$(_mtime_epoch "$used")"
     b_epoch="$(_mtime_epoch "$base")"
     o_time="unknown"; [[ -n "$o_epoch" ]] && o_time="$(_fmt_epoch "$o_epoch")"

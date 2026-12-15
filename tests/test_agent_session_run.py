@@ -7,6 +7,7 @@ runner supplies. No tmux, systemd, daemon, or live platform process is started.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from datetime import datetime, timezone
@@ -95,8 +96,10 @@ def _run_runner(
         text=True,
         env=env,
     )
-    argv = calls.read_bytes().decode().split("\0")[:-1]
-    return proc, argv, charge_content.read_text(encoding="utf-8"), home, cwd
+    # a refused launch never reaches agentctl: no argv, no charge copy
+    argv = calls.read_bytes().decode().split("\0")[:-1] if calls.exists() else []
+    charge_text = charge_content.read_text(encoding="utf-8") if charge_content.exists() else ""
+    return proc, argv, charge_text, home, cwd
 
 
 def test_runner_preserves_claude_remote_control_alias_and_selects_claude_charge(tmp_path):
@@ -140,6 +143,7 @@ def test_explicit_codex_override_wins_without_rewriting_user_file(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     # the received charge is the override's exact text behind one source line
+    # (the exact text is pinned in test_charge_starts_with_one_source_line_and_override_is_untouched)
     assert charge.endswith(explicit)
     assert (home / ".engram" / "boot-charge-codex.md").read_text(encoding="utf-8") == explicit
 
@@ -150,6 +154,7 @@ def test_claude_retains_legacy_generic_override_compatibility(tmp_path):
         tmp_path, "claude", legacy_override=legacy
     )
     assert proc.returncode == 0, proc.stderr
+    # exact text is pinned in test_charge_starts_with_one_source_line_and_override_is_untouched
     assert charge.endswith(legacy)
 
 
@@ -187,6 +192,12 @@ def _iso(epoch: int) -> str:
     return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _leftovers(home: Path, platform: str) -> list[str]:
+    """Names in ~/.engram other than what the test itself put there (and logs)."""
+    allowed = {"logs", "boot-charge.md", f"boot-charge-{platform}.md", "boot-charge-profile"}
+    return sorted(set(os.listdir(home / ".engram")) - allowed)
+
+
 def _override_lines(home: Path) -> list[str]:
     log = (home / ".engram" / "logs" / "autostart-launch.log").read_text(encoding="utf-8")
     return [ln for ln in log.splitlines() if "boot-charge override in use" in ln]
@@ -205,6 +216,10 @@ def test_override_used_logs_one_warning_with_path_and_both_mtimes(tmp_path):
         )
         assert proc.returncode == 0, proc.stderr
         assert argv[-2] == "--charge-file"  # agentctl was called with a readable charge
+        assert re.fullmatch(
+            re.escape(str(home / ".engram" / f"boot-charge-{platform}.")) + r"[A-Za-z0-9]+\.md",
+            argv[-1],
+        ), argv[-1]
         lines = _override_lines(home)
         assert len(lines) == 1, lines
         path = str(home / ".engram" / name)
@@ -257,6 +272,7 @@ def test_charge_starts_with_one_source_line_and_override_is_untouched(tmp_path):
     assert first.startswith(SOURCE_PREFIX)
     assert "quiet" in first and str(CHARGE_SOURCE / "boot-charge-quiet.md") in first
     assert sum(ln.startswith(SOURCE_PREFIX) for ln in charge.splitlines()) == 1
+    assert _leftovers(home, "claude") == []
 
     ov = tmp_path / "ov"
     ov.mkdir()
@@ -271,6 +287,7 @@ def test_charge_starts_with_one_source_line_and_override_is_untouched(tmp_path):
     assert path.read_bytes() == text.encode()
     assert int(path.stat().st_mtime) == NEW
     assert list((home / ".engram").glob("boot-charge-codex.*.md")) == []
+    assert _leftovers(home, "codex") == []  # any name, not only the trap's glob
 
 
 def test_no_override_means_no_override_warning_but_source_line(tmp_path):
@@ -299,3 +316,21 @@ def test_unreadable_mtime_prints_unknown_and_never_stops_launch(tmp_path):
     assert "older than the shared charge" not in line  # no claim without both times
     assert "unknown" in charge.splitlines()[0]
     assert charge.endswith("body\n")
+
+
+def test_empty_override_is_refused_loudly_for_every_override_name(tmp_path):
+    """Case 7: a zero-byte override must not launch (the source line must not mask it)."""
+    for platform, name, kw in (
+        ("claude", "boot-charge-claude.md", "explicit_override"),
+        ("claude", "boot-charge.md", "legacy_override"),
+        ("codex", "boot-charge-codex.md", "explicit_override"),
+    ):
+        sub = tmp_path / f"{platform}-{name}"
+        sub.mkdir()
+        proc, argv, _charge, home, _cwd = _run_runner(sub, platform, **{kw: ""})
+        path = str(home / ".engram" / name)
+        assert proc.returncode != 0
+        assert "ERROR" in proc.stderr and path in proc.stderr and "empty" in proc.stderr
+        assert argv == []  # agentctl session was never called
+        assert _leftovers(home, platform) == []
+        assert _override_lines(home) == []  # a refused override is not announced as in use
