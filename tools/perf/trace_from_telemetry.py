@@ -99,9 +99,11 @@ _TOOL_TIMING_USER_VERSION = 1  # the only layout this reader knows (same rule as
 def _open_tool_timing_ro(data_dir: Path):
     """Open `<data_dir>/tool_timing.db` strictly read-only; never create it (#5056).
 
-    The same rule as `engram_stats._open_tool_timing_ro` (which reads `core.DATA_DIR` and pulls in the whole
-    server stack, so it is copied here, not imported; tests/test_trace_from_telemetry_tool_timing_5056.py
-    keeps the two in agreement). Returns `(conn, None)` for a usable file, else `(None, marker)` with
+    The same verdicts as `engram_stats._open_tool_timing_ro` on a usable file, an absent file, an unknown
+    `user_version` and an unreadable file (that helper reads `core.DATA_DIR` and pulls in the whole server
+    stack, so the rule is copied here, not imported; tests/test_trace_from_telemetry_tool_timing_5056.py keeps
+    the two in agreement). One deliberate difference: a dangling symlink at the path is refused here (the
+    #3962 store-path check, as for knowledge.db), where `engram_stats` calls it absent. Returns `(conn, None)` for a usable file, else `(None, marker)` with
     `marker["file"]` one of `absent`, `unknown_user_version`, `unreadable` and `marker["reason"]` the text
     the warning prints. A path that exists but is not a usable store (FIFO, directory, loop, unsearchable
     parent) is NOT absent: owner_read.StoreUnusable propagates (#3962).
@@ -267,7 +269,7 @@ def generate_trace(data_dir, out_path, n_calls: int = 300, seed: int | None = No
         print(
             f"[trace_from_telemetry] WARNING: no tool_timing rows found for "
             f"{sorted(READ_TOOLS)} in {data_dir / _TOOL_TIMING_FILE} "
-            f"({mix_reason or 'no matching rows'}) — falling back to a uniform "
+            f"({mix_reason or 'rows only for tools dropped for lack of node ids'}) — falling back to a uniform "
             f"call mix over {usable_tools}.",
             file=sys.stderr,
         )
