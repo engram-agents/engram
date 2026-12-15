@@ -161,6 +161,8 @@ def _owner_reads_enabled() -> bool:
     an upgrade, restart the owner BEFORE turning this on (a running 1.0 owner
     answers a 1.1 client `unknown_operation`)."""
     global _OWNER_FLAGS_IMPORT_ERROR
+    if _FIRE_FLAG is not None:
+        return _FIRE_FLAG  # inside main(): the value main() read once for this fire's records (#5259)
     try:
         engramd_owner_flags = _import_owner_flags()
         return engramd_owner_flags.flag_on("user_identity_reads_via_owner", CONFIG_PATH)
@@ -548,7 +550,7 @@ def _main_impl():
         print(json.dumps({}))
         sys.exit(0)
 
-    if _owner_reads_enabled() if _FIRE_FLAG is None else _FIRE_FLAG:
+    if _owner_reads_enabled():
         people, failure = read_people_via_owner()
         if failure is not None:
             _emit(failure)
