@@ -4487,7 +4487,16 @@ def _ask_owner_for_store_class() -> "tuple[str, object]":
                                              say "damaged"
 
     Only the ping's Unavailable(`down`) means "nothing is listening"; a `down` from the `store_class` call itself is
-    an owner that went away mid-question, and that is a decline, never a license to open the file."""
+    an owner that went away mid-question, and that is a decline, never a license to open the file.
+
+    #5164 item 1: the ping already names the store the owner serves, so its `store_path` is checked BEFORE the
+    `store_class` call. An owner that answers for a different store is a decline, never "damaged": a second owner on
+    the same host must not get this process's good database moved aside. The comparison runs through
+    `os.path.realpath` on BOTH sides, because an owner may legitimately spell the same file through a symlink or a
+    `..` path and a raw string compare would refuse an honest owner. A ping with no string `store_path` (an older
+    owner) is also a decline: the owner path is lost and the seat gets the "classification declined" message, the
+    fail-closed direction. `contract_version` is deliberately not gated on: a version check would refuse an owner
+    for a reason unrelated to store identity."""
     try:
         owner_read, spec = _config_missing_owner()
         client = owner_read.import_runtime("engramd_client")
@@ -4498,6 +4507,25 @@ def _ask_owner_for_store_class() -> "tuple[str, object]":
             return "down", None
         if not isinstance(pinged, client.Ok):
             return "declined", _owner_answer_words(client, pinged)
+        result = pinged.result
+        owner_store = result.get("store_path") if isinstance(result, dict) else None
+        if not isinstance(owner_store, str):
+            return "declined", (
+                "the owner's ping did not name the store it serves (no string `store_path`); "
+                "the classification cannot be tied to this store"
+            )
+        try:
+            same_store = os.path.realpath(owner_store) == os.path.realpath(str(DB_PATH))
+        except OSError as exc:
+            return "declined", (
+                f"the store paths could not be compared ({type(exc).__name__}: "
+                f"{' '.join(str(exc).split())[:80]})"
+            )
+        if not same_store:
+            return "declined", (
+                "the owner serves a different store "
+                f"(owner: {owner_store[:200]}; this process: {str(DB_PATH)[:200]})"
+            )
         answer = client.read("store_class", {}, timeout=spec.per_call, socket_path=sock)
         if not isinstance(answer, client.Ok):
             return "declined", _owner_answer_words(client, answer)
