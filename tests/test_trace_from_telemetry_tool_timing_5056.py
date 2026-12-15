@@ -8,9 +8,11 @@ old `tool_timing` table inside knowledge.db is no longer written. The trace tool
   3  absent tool_timing.db: exit 0, uniform fallback, the warning names tool_timing.db and says it is absent;
      the file is not created by the read
   4  user_version 2: no rows read, exit 0, the warning names the version
-  5  agreement: the tool's open rule gives the same verdict as engram_stats._open_tool_timing_ro
+  5  agreement: the tool's open rule gives the same verdict as engram_stats._open_tool_timing_ro on
+     usable / absent / user_version 2 / unreadable (no table, missing column, garbage bytes)
   6  present but unreadable (no table, garbage bytes): no rows, exit 0, a warning that names the reason, no
-     traceback; a FIFO or directory at the path: exit 1 with the #3962 message and no trace file
+     traceback; a FIFO, directory or dangling symlink at the path: exit 1 with the #3962 message, no trace file
+  7  rows that exist but are all for tools dropped for lack of node ids: the warning says so
 
 Cells 1, 2, 3, 4, 6 are red on the tool as it was before #5056 (it read knowledge.db's old table and said
 "knowledge.db" in its warning). The cells that pin behaviour that must not change are noted on the cell.
@@ -65,7 +67,7 @@ def _insert(conn, tools):
         _rows(tools))
 
 
-def make_data_dir(base: Path, *, old_tools=(), new_tools=None, user_version=1) -> Path:
+def make_data_dir(base: Path, *, old_tools=(), new_tools=None, user_version=1, n_nodes=4) -> Path:
     """A data dir with a small knowledge.db (nodes + the OLD tool_timing table) and, unless new_tools is None,
     a tool_timing.db built with the real schema."""
     d = base / "data"
@@ -73,7 +75,7 @@ def make_data_dir(base: Path, *, old_tools=(), new_tools=None, user_version=1) -
     k = sqlite3.connect(d / "knowledge.db")
     k.execute("CREATE TABLE nodes (id TEXT PRIMARY KEY, type TEXT, claim TEXT)")
     k.executemany("INSERT INTO nodes VALUES (?,?,?)",
-                  [(f"ob_{i}", "observation", "secret claim text") for i in range(4)])
+                  [(f"ob_{i}", "observation", "secret claim text") for i in range(n_nodes)])
     k.execute(TT_DDL)
     _insert(k, old_tools)
     k.commit()
@@ -174,33 +176,6 @@ def test_4_user_version_2_reads_no_rows_and_names_the_version(tmp_path, capsys):
     assert len(seq) == 40 and set(seq) != {"engram_surface"}, "rows in a version-2 file must not be traced"
 
 
-# ---- 5 -------------------------------------------------------------------------------------------------
-
-def _verdict_from_marker(conn, marker):
-    if marker is None:
-        conn.close()
-        return "usable"
-    return marker["file"]
-
-
-@pytest.mark.parametrize("case,expected", [("v1", "usable"), ("absent", "absent"),
-                                            ("v2", "unknown_user_version")])
-def test_5_the_tool_and_engram_stats_agree_on_the_open_verdict(tmp_path, monkeypatch, case, expected):
-    if case == "v1":
-        d = make_data_dir(tmp_path, new_tools=["engram_surface"])
-    elif case == "v2":
-        d = make_data_dir(tmp_path, new_tools=["engram_surface"], user_version=2)
-    else:
-        d = make_data_dir(tmp_path, new_tools=None)
-    monkeypatch.setattr(engram_stats.core, "DATA_DIR", d)
-    stats_verdict = _verdict_from_marker(*engram_stats._open_tool_timing_ro())
-    tool_verdict = _verdict_from_marker(*tool._open_tool_timing_ro(d))
-    assert stats_verdict == expected, stats_verdict
-    assert tool_verdict == stats_verdict
-
-
-# ---- 6 -------------------------------------------------------------------------------------------------
-
 def _plant_no_table(d: Path):
     t = sqlite3.connect(d / "tool_timing.db")
     t.execute("PRAGMA user_version = 1")
@@ -221,6 +196,41 @@ def _plant_garbage(d: Path):
     (d / "tool_timing.db").write_bytes(b"this is not a sqlite database " * 40)
 
 
+# ---- 5 -------------------------------------------------------------------------------------------------
+
+def _verdict_from_marker(conn, marker):
+    if marker is None:
+        conn.close()
+        return "usable"
+    return marker["file"]
+
+
+@pytest.mark.parametrize("case,expected", [("v1", "usable"), ("absent", "absent"),
+                                            ("v2", "unknown_user_version"),
+                                            ("no_table", "unreadable"), ("missing_column", "unreadable"),
+                                            ("garbage", "unreadable")])
+def test_5_the_tool_and_engram_stats_agree_on_the_open_verdict(tmp_path, monkeypatch, case, expected):
+    if case == "v1":
+        d = make_data_dir(tmp_path, new_tools=["engram_surface"])
+    elif case == "v2":
+        d = make_data_dir(tmp_path, new_tools=["engram_surface"], user_version=2)
+    else:
+        d = make_data_dir(tmp_path, new_tools=None)
+        if case == "no_table":
+            _plant_no_table(d)
+        elif case == "missing_column":
+            _plant_missing_column(d)
+        elif case == "garbage":
+            _plant_garbage(d)
+    monkeypatch.setattr(engram_stats.core, "DATA_DIR", d)
+    stats_verdict = _verdict_from_marker(*engram_stats._open_tool_timing_ro())
+    tool_verdict = _verdict_from_marker(*tool._open_tool_timing_ro(d))
+    assert stats_verdict == expected, stats_verdict
+    assert tool_verdict == stats_verdict
+
+
+# ---- 6 -------------------------------------------------------------------------------------------------
+
 @pytest.mark.parametrize("plant", [_plant_no_table, _plant_missing_column, _plant_garbage])
 def test_6a_present_but_unreadable_is_no_rows_with_a_named_reason(tmp_path, capsys, plant):
     d = make_data_dir(tmp_path, old_tools=["engram_inspect"] * 5, new_tools=None)
@@ -234,18 +244,36 @@ def test_6a_present_but_unreadable_is_no_rows_with_a_named_reason(tmp_path, caps
     assert len(traced_tools(out)) == 8 and traced_tools(out) != ["engram_inspect"] * 8
 
 
-@pytest.mark.parametrize("kind", ["fifo", "dir"])
+@pytest.mark.parametrize("kind", ["fifo", "dir", "dangling"])
 def test_6b_a_fifo_or_directory_at_the_path_is_refused_not_absent(tmp_path, capsys, kind):
     d = make_data_dir(tmp_path, new_tools=None)
     slot = d / "tool_timing.db"
     if kind == "fifo":
         os.mkfifo(slot)
-    else:
+    elif kind == "dir":
         slot.mkdir()
+    else:
+        slot.symlink_to(d / "nowhere")  # engram_stats calls this absent; the tool refuses it (#3962)
     out = tmp_path / "t" / "trace.jsonl"
     status, err = run_main(d, out, capsys)
     assert status == 1, err
     assert err.startswith("[trace_from_telemetry] ") and str(slot) in err, err
-    assert ("is a FIFO" if kind == "fifo" else "is a directory") in err, err
+    if kind != "dangling":
+        assert ("is a FIFO" if kind == "fifo" else "is a directory") in err, err
     assert "Traceback" not in err
     assert not out.exists() and not out.parent.exists(), "a refusal must write no trace file"
+
+
+# ---- 7 -------------------------------------------------------------------------------------------------
+
+def test_7_rows_that_are_all_filtered_out_by_the_node_id_drop_are_not_reported_as_no_rows(tmp_path, capsys):
+    """tool_timing.db HAS rows (engram_inspect, a node-id tool) but the graph has no nodes, so the tool drops
+    them: the fallback warning must say that, not 'no matching rows'."""
+    d = make_data_dir(tmp_path, new_tools=["engram_inspect"] * 3, n_nodes=0)
+    out = tmp_path / "t" / "trace.jsonl"
+    status, err = run_main(d, out, capsys)
+    assert status == 0, err
+    assert "Traceback" not in err
+    w = timing_warning(err, d)
+    assert "tool_timing.db" in w and "dropped for lack of node ids" in w and "no matching rows" not in w, w
+    assert len(traced_tools(out)) == 8
