@@ -2810,7 +2810,7 @@ def test_root_the_readme_states_the_rule_and_the_new_argument():
 # ---- #5248: the deploy record's alpha_tag is the comma-joined set the installer writes; the gate reads the set
 
 SET_GREEN = "deploy/2026-12-14-green"
-SET_BASE = "deploy/2026-12-14"
+SET_BASE = "deploy/2026-12-13"  # a base of ANOTHER date than SET_GREEN: the same-date pair is accepted since #5256
 
 
 @pytest.mark.parametrize(
@@ -2954,3 +2954,109 @@ def test_5248_r1_a_hundred_thousand_repeated_parts_are_refused_with_a_small_mess
     msg = _refusal(make_seat(record={"alpha_tag": ",".join([SET_GREEN] * 100000)}), "more than one deploy tag")
     assert len(msg) < 1024, len(msg)
     assert msg.endswith(" and 99995 more"), msg[-40:]
+
+
+# ---- #5256: a same-date pair {deploy/D, deploy/D-green} on one commit is one deployable state; the gate verifies green
+
+PD = "2026-12-20"
+PAIR_BASE = f"deploy/{PD}"
+PAIR_GREEN = f"deploy/{PD}-green"
+
+
+def _pair_seat(make_seat, shims, record, *, base=True, green=True):
+    """A seat whose clone holds the tags asked for on one commit, each correctly signed over the installed tree, so
+    that EITHER name would verify on this seat: the gate's `ref` then says which one it chose."""
+    seat = make_seat(tag=PAIR_GREEN if green else PAIR_BASE, record={"alpha_tag": record})
+    if green and base:
+        sign_tag(seat.repo, shims, PAIR_BASE, message=annotation(seat.repo, tester="sol", digest=seat.digest, tier="dev"))
+    return seat
+
+
+def _ref_of(seat, name):
+    return _git(seat.repo, "rev-parse", f"refs/tags/{name}")
+
+
+@pytest.mark.parametrize("order", [f"{PAIR_BASE},{PAIR_GREEN}", f"{PAIR_GREEN},{PAIR_BASE}"])
+def test_5256_a_same_date_pair_passes_and_the_gate_verified_the_green_tag(make_seat, shims, order):
+    seat = _pair_seat(make_seat, shims, order)
+    assert _ref_of(seat, PAIR_BASE) != _ref_of(seat, PAIR_GREEN)
+    got = dict(l.split("=", 1) for l in seat.gate().splitlines())
+    assert got["ref"] == _ref_of(seat, PAIR_GREEN), "the green tag object, not the base"
+    assert got["state"] == "green" and "tester" not in got
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        f"{PAIR_BASE},{PAIR_GREEN},v0.5.8,v0.5.8-rc3",
+        f"{PAIR_GREEN},v0.5.8,{PAIR_BASE},v0.5.8-rc3",
+        f"v0.5.8,{PAIR_GREEN},v0.5.8-rc3,{PAIR_BASE}",
+        f"{PAIR_BASE}, {PAIR_GREEN}, v0.5.8",
+        f"{PAIR_GREEN} , {PAIR_BASE} ,, v0.5.8",
+    ],
+)
+def test_5256_the_real_record_shape_pair_beside_release_tags_selects_green(make_seat, shims, raw):
+    seat = _pair_seat(make_seat, shims, raw)
+    got = dict(l.split("=", 1) for l in seat.gate().splitlines())
+    assert got["ref"] == _ref_of(seat, PAIR_GREEN) and got["state"] == "green"
+
+
+@pytest.mark.parametrize("raw", [f"{PAIR_BASE},{PAIR_GREEN}", f"{PAIR_GREEN},v0.5.8,{PAIR_BASE}", f"v1,{PAIR_BASE}, {PAIR_GREEN}"])
+def test_5256_select_deploy_tag_returns_the_green_name_of_a_pair(make_seat, raw):
+    assert make_seat().ns["select_deploy_tag"](raw) == PAIR_GREEN
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        (PAIR_BASE, "deploy/2026-12-21-green"),  # same month, other day: the whole date must match
+        ("deploy/2026-12-20", "deploy/2027-12-20-green"),  # other year
+        ("deploy/2026-11-20", "deploy/2026-12-20-green"),  # other month
+        ("deploy/2026-12-21", PAIR_GREEN),
+    ],
+)
+def test_5256_a_pair_of_different_dates_is_refused_in_both_orders_naming_both(make_seat, a, b):
+    for raw in (f"{a},{b}", f"{b},{a}"):
+        msg = _refusal(make_seat(record={"alpha_tag": raw}), "more than one deploy tag")
+        assert repr(a) in msg and repr(b) in msg, msg
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        (PAIR_GREEN, "deploy/2026-12-21-green"),  # two greens
+        (PAIR_GREEN, PAIR_GREEN),  # the same green twice
+        (PAIR_BASE, "deploy/2026-12-21"),  # two bases of different dates
+        (PAIR_BASE, PAIR_BASE),  # the same base twice
+    ],
+)
+def test_5256_two_greens_or_two_bases_are_refused_in_both_orders(make_seat, a, b):
+    for raw in (f"{a},{b}", f"{b},{a},v0.5.8"):
+        msg = _refusal(make_seat(record={"alpha_tag": raw}), "more than one deploy tag")
+        assert repr(a) in msg and repr(b) in msg, msg
+
+
+@pytest.mark.parametrize("extra", ["deploy/2026-12-21", "deploy/2026-12-21-green", PAIR_BASE, PAIR_GREEN])
+def test_5256_three_deploy_names_are_refused_even_when_two_of_them_are_a_pair(make_seat, extra):
+    msg = _refusal(make_seat(record={"alpha_tag": f"{PAIR_BASE},{extra},{PAIR_GREEN}"}), "more than one deploy tag")
+    assert repr(PAIR_BASE) in msg and repr(PAIR_GREEN) in msg and repr(extra) in msg, msg
+
+
+def test_5256_a_refused_pair_message_is_bounded_like_the_rest(make_seat):
+    days = [f"deploy/2026-12-{d:02d}" for d in range(1, 9)]
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(days + [PAIR_BASE, PAIR_GREEN])}), "more than one deploy tag")
+    assert msg.endswith(" and 5 more") and len(msg) < 400, msg
+
+
+def test_5256_a_pair_whose_green_is_not_in_the_clone_is_refused_for_the_green_name_not_a_base_fallback(make_seat, shims):
+    seat = _pair_seat(make_seat, shims, f"{PAIR_BASE},{PAIR_GREEN},v0.5.8", green=False)  # only the base is in the clone, and verifies
+    msg = _refusal(seat, f"tag {PAIR_GREEN} not found in the repository")
+    assert PAIR_BASE not in msg.replace(PAIR_GREEN, ""), msg
+
+
+@pytest.mark.parametrize("junk", ["-greenX", "-green-", "X", "-Green"])
+def test_5256_a_pair_with_trailing_junk_never_counts_as_a_pair_and_green_is_not_chosen_by_prefix(make_seat, shims, junk):
+    """`D,D-greenX` has ONE deploy name (D); the junk part is deploy-shaped, so rule 2 lets it by, and it is not a
+    second name. Green is never chosen for it: the gate asks for D, and a clone holding only the green is refused."""
+    seat = _pair_seat(make_seat, shims, f"{PAIR_BASE},{PAIR_GREEN}{junk},v0.5.8", base=False)
+    _refusal(seat, f"tag {PAIR_BASE} not found in the repository")
