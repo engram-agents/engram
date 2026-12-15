@@ -747,7 +747,8 @@
       "path_prefix_or_glob": "tools/perf/*.py",
       "test_globs": [
         "tests/test_replay_bench.py",
-        "tests/test_store_path_precheck_3962c.py"
+        "tests/test_store_path_precheck_3962c.py",
+        "tests/test_trace_from_telemetry_tool_timing_5056.py"
       ],
       "note": "tools/perf/ is the first subdirectory under tools/ \u2014 _discover_repo_modules() only globs tools/*.py non-recursively, so modules here aren't registered as repo module stems and the test file's bare `import replay_bench`/`import trace_from_telemetry` (via manual sys.path insertion, not `from tools.perf.X import`) never lands in the import graph either. Without this entry, an edit to either file gets a fast-CI subset that silently omits its own test, with no fail-open backstop (found by the reviewer-fairy on PR #1676)."
     },
