@@ -8,9 +8,11 @@ files under ``$ENGRAM_HOME/compact/``:
 
     context.md       the text the compaction will carry
     context.sha256   its sha256 (hex)
-    request.json     {requested_at, session_id, loop, context_sha256}; written LAST,
+    request.json     {requested_at, session_id, loop, context_sha256[, wake_for]}; written LAST,
                      because its presence is what the mod (tools/mods/engram-compaction)
-                     acts on. A kill before that rename leaves no request.
+                     acts on. A kill before that rename leaves no request. ``wake_for`` (a full
+                     UTC timestamp, date derived from the clock) is present only when BOTH wake
+                     flags parse; otherwise it is absent and one stderr line says so.
 
 Usage:
     compact-request.py --clear [--session <id>]     (a declined nap: remove any pending request; exit 0, or 4 if a file could not be removed; --session is ignored)
@@ -54,7 +56,7 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # The ENGRAM home has ONE definition: tools/_owner_read.engram_home() (#3863). `tools` is found one directory above
@@ -92,8 +94,36 @@ class CouldNotAssemble(Exception):
     """Nothing could be built or written (exit 4)."""
 
 
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return _now_utc().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_CLOCK_RE = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])Z")
+NOT_UNDERSTOOD = "the wake time was not understood (need both flags as HH:MMZ, 24-hour UTC); the request carries none"
+
+
+def wake_for_timestamp(armed_at: str | None, wake_for: str | None, now: datetime) -> str | None:
+    """The full UTC timestamp ``YYYY-MM-DDTHH:MM:00Z`` of the wake, or None when the pair does not parse.
+
+    The date is derived, never typed: ``armed`` is the occurrence of the ``--wake-armed-at`` clock time nearest to
+    ``now`` (yesterday, today or tomorrow in UTC); the wake is the first occurrence of the ``--wake-for`` clock time
+    after ``armed``, so an earlier clock time is the next day. Equal clock times are a delay of zero.
+    """
+    if armed_at is None or wake_for is None:
+        return None
+    a, w = _CLOCK_RE.fullmatch(armed_at), _CLOCK_RE.fullmatch(wake_for)
+    if a is None or w is None:
+        return None
+    now = now.astimezone(timezone.utc)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    candidates = [midnight + timedelta(days=d, hours=int(a.group(1)), minutes=int(a.group(2))) for d in (-1, 0, 1)]
+    armed = min(candidates, key=lambda c: abs(c - now))
+    delay = (int(w.group(1)) * 60 + int(w.group(2)) - int(a.group(1)) * 60 - int(a.group(2))) % 1440
+    return (armed + timedelta(minutes=delay)).strftime("%Y-%m-%dT%H:%M:00Z")
 
 
 def find_hook(tool_dir: Path) -> Path | None:
@@ -340,6 +370,11 @@ def main(argv: list[str] | None = None) -> int:
             "loop": in_loop,
             "context_sha256": digest,
         }
+        wake_ts = wake_for_timestamp(args.wake_armed_at, args.wake_for, _now_utc())
+        if wake_ts is not None:
+            request["wake_for"] = wake_ts
+        elif args.wake_armed_at is not None or args.wake_for is not None:
+            print(f"compact-request: {NOT_UNDERSTOOD}", file=sys.stderr)
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             _atomic_write(out_dir / "context.md", context, tmps)

@@ -58,6 +58,12 @@ export const MAX_CHAIN = 3
 /** The in-flight verdict of a request denied at the cap (the compaction was not run). */
 export const DENIED_VERDICT = 'not attempted: continuation budget reached'
 
+/**
+ * A request's recorded wake counts as armed only when it is at most this far ahead: a nap's one-shot wake is minutes
+ * ahead and a heartbeat at most about an hour, so a forged far-future time cannot switch the cap off for good.
+ */
+export const MAX_WAKE_AHEAD_MS = 2 * 60 * 60 * 1000
+
 /** In-memory state of the mod (held in the closure of `register`, never in a file). */
 export type State = { chain: number }
 export const newState = (): State => ({ chain: 0 })
@@ -212,10 +218,16 @@ async function consume(io: Io, state: State, e: TurnCompleteInput): Promise<void
   }
   // At the cap the request is DENIED, not run: a compaction with no continuation, on a seat with no other wake path,
   // leaves an emptied context and nothing to start a turn. The harness compacts by itself at its own ceiling.
-  if (state.chain >= MAX_CHAIN) {
-    io.log(`${LOG_PREFIX}continuation budget reached (${MAX_CHAIN} in a row); the compaction was not run, nothing submitted`)
-    await tombstone(io, p.inflight, id, DENIED_VERDICT)
-    return
+  // The one exception: a request that records a wake still ahead. That seat has its own timer, so the compaction
+  // runs, nothing is submitted (the count does not move) and the seat's own wake starts the next turn.
+  const atCap = state.chain >= MAX_CHAIN
+  if (atCap) {
+    if (!wakeArmed(req, now)) {
+      io.log(`${LOG_PREFIX}continuation budget reached (${MAX_CHAIN} in a row); the compaction was not run, nothing submitted`)
+      await tombstone(io, p.inflight, id, DENIED_VERDICT)
+      return
+    }
+    io.log(`${LOG_PREFIX}continuation budget reached (${MAX_CHAIN} in a row); the recorded wake lets the compaction run with no continuation`)
   }
   let verdict: string | undefined
   let outcome: Outcome = 'compacted'
@@ -235,14 +247,28 @@ async function consume(io: Io, state: State, e: TurnCompleteInput): Promise<void
   } finally {
     await tombstone(io, p.inflight, id, verdict)
   }
+  if (atCap) return // the seat's own recorded wake starts the next turn: nothing submitted, the count unchanged
   wake(io, state, outcome) // only after the verdict is on disk, once per consumed request
+}
+
+/**
+ * True when the request records a wake that is strictly after `now` and at most MAX_WAKE_AHEAD_MS ahead. Only a string
+ * counts: a number, null or a missing field is no wake, and a loop marker alone (`loop: true`) is not one either.
+ * The field is a claim in a file the seat can write, so this is an accident backstop, not a control.
+ */
+function wakeArmed(req: Record<string, unknown>, now: number): boolean {
+  const wakeFor = req.wake_for
+  if (typeof wakeFor !== 'string') return false
+  const at = Date.parse(wakeFor)
+  return Number.isFinite(at) && now < at && at <= now + MAX_WAKE_AHEAD_MS
 }
 
 /**
  * Submit the fixed continuation so the seat takes a turn after its compaction (nothing else would start one).
  * The call passes ONE argument with the key `text` only (never `asUser`: the text is not a person's words).
- * Turn budget: `consume` denies a request at the cap before compacting, so this check only covers the
- * `not attempted` path of a failed in-flight write (nothing is submitted, one log line).
+ * Turn budget: `consume` denies a request at the cap before compacting (or compacts it with no submit when the
+ * request records a wake still ahead), so this check only covers the `not attempted` path of a failed in-flight
+ * write (nothing is submitted, one log line).
  * Fire and handle: a submit that throws, rejects or is DROPPED by a hook above (it resolves with a `drop` field)
  * is logged in one line and never reaches the caller.
  */
