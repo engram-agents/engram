@@ -7,7 +7,9 @@ runner supplies. No tmux, systemd, daemon, or live platform process is started.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -23,6 +25,9 @@ def _run_runner(
     legacy_override: str | None = None,
     explicit_override: str | None = None,
     profile: str | None = None,
+    override_mtime: int | None = None,
+    base_mtime: int | None = None,
+    fail_stat: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], list[str], str, Path, Path]:
     """Run the real runner and return its argv plus the consumed charge text."""
     bin_dir = tmp_path / "bin"
@@ -41,8 +46,24 @@ def _run_runner(
         )
     if profile is not None:
         (engram_home / "boot-charge-profile").write_text(profile, encoding="utf-8")
+    if override_mtime is not None:
+        for name in ("boot-charge.md", f"boot-charge-{platform}.md"):
+            if (engram_home / name).exists():
+                os.utime(engram_home / name, (override_mtime, override_mtime))
+    charge_dir = CHARGE_SOURCE
+    if base_mtime is not None:
+        # the repo's own template files must not have their mtime touched
+        charge_dir = tmp_path / "charges"
+        charge_dir.mkdir()
+        for template in CHARGE_SOURCE.glob("boot-charge-*.md"):
+            shutil.copy(template, charge_dir / template.name)
+            os.utime(charge_dir / template.name, (base_mtime, base_mtime))
     cwd = tmp_path / "project"
     cwd.mkdir()
+    if fail_stat:
+        fake_stat = bin_dir / "stat"
+        fake_stat.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+        fake_stat.chmod(0o755)
 
     agentctl = bin_dir / "agentctl"
     agentctl.write_text(
@@ -69,7 +90,7 @@ def _run_runner(
         "FAKE_CHARGE_CONTENT": str(charge_content),
     }
     proc = subprocess.run(
-        ["bash", str(RUNNER), "mira", str(CHARGE_SOURCE), str(cwd)],
+        ["bash", str(RUNNER), "mira", str(charge_dir), str(cwd)],
         capture_output=True,
         text=True,
         env=env,
@@ -118,7 +139,8 @@ def test_explicit_codex_override_wins_without_rewriting_user_file(tmp_path):
         tmp_path, "codex", explicit_override=explicit
     )
     assert proc.returncode == 0, proc.stderr
-    assert charge == explicit
+    # the received charge is the override's exact text behind one source line
+    assert charge.endswith(explicit)
     assert (home / ".engram" / "boot-charge-codex.md").read_text(encoding="utf-8") == explicit
 
 
@@ -128,7 +150,7 @@ def test_claude_retains_legacy_generic_override_compatibility(tmp_path):
         tmp_path, "claude", legacy_override=legacy
     )
     assert proc.returncode == 0, proc.stderr
-    assert charge == legacy
+    assert charge.endswith(legacy)
 
 
 def test_quiet_profile_composes_claude_safe_harness_instructions(tmp_path):
@@ -153,3 +175,127 @@ def test_quiet_profile_composes_codex_safe_harness_instructions(tmp_path):
         assert required in charge
     for forbidden in ("Monitor tool", "ScheduleWakeup", "CronList", 'pacer: "scheduleWakeup"'):
         assert forbidden not in charge
+
+
+# --- #3446 asks 1 and 2: an override warns and names its source -------------
+
+SOURCE_PREFIX = "[boot-charge source: "
+OLD, NEW = 1_600_000_000, 1_700_000_000  # 2020-09-13 and 2023-11-14
+
+
+def _iso(epoch: int) -> str:
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _override_lines(home: Path) -> list[str]:
+    log = (home / ".engram" / "logs" / "autostart-launch.log").read_text(encoding="utf-8")
+    return [ln for ln in log.splitlines() if "boot-charge override in use" in ln]
+
+
+def test_override_used_logs_one_warning_with_path_and_both_mtimes(tmp_path):
+    """Case 1 (both override names) and the stdout-is-only-the-path constraint."""
+    for platform, name, kw in (
+        ("codex", "boot-charge-codex.md", "explicit_override"),
+        ("claude", "boot-charge.md", "legacy_override"),
+    ):
+        sub = tmp_path / platform
+        sub.mkdir()
+        proc, argv, charge, home, _cwd = _run_runner(
+            sub, platform, override_mtime=NEW, base_mtime=OLD, **{kw: "Mine.\n"}
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert argv[-2] == "--charge-file"  # agentctl was called with a readable charge
+        lines = _override_lines(home)
+        assert len(lines) == 1, lines
+        path = str(home / ".engram" / name)
+        assert path in lines[0]
+        assert _iso(NEW) in lines[0] and _iso(OLD) in lines[0]
+        assert "boot-charge override in use" in proc.stderr
+
+
+def test_older_override_says_so_newer_does_not(tmp_path):
+    """Case 2."""
+    older = tmp_path / "older"
+    older.mkdir()
+    proc, _a, _c, home, _cwd = _run_runner(
+        older, "codex", explicit_override="x\n", override_mtime=OLD, base_mtime=NEW
+    )
+    assert proc.returncode == 0, proc.stderr
+    (line,) = _override_lines(home)
+    assert "older than the shared charge" in line
+    newer = tmp_path / "newer"
+    newer.mkdir()
+    proc, _a, _c, home, _cwd = _run_runner(
+        newer, "codex", explicit_override="x\n", override_mtime=NEW, base_mtime=OLD
+    )
+    (line,) = _override_lines(home)
+    assert "older than the shared charge" not in line
+
+
+def test_both_claude_override_names_line_names_used_and_shadowed(tmp_path):
+    """Case 3."""
+    proc, _a, charge, home, _cwd = _run_runner(
+        tmp_path, "claude", explicit_override="explicit\n", legacy_override="legacy\n"
+    )
+    assert proc.returncode == 0, proc.stderr
+    (line,) = _override_lines(home)
+    explicit = str(home / ".engram" / "boot-charge-claude.md")
+    legacy = str(home / ".engram" / "boot-charge.md")
+    assert explicit in line and legacy in line
+    assert line.index(explicit) < line.index(legacy)
+    assert "shadowed" in line
+    assert charge.endswith("explicit\n")  # precedence unchanged
+
+
+def test_charge_starts_with_one_source_line_and_override_is_untouched(tmp_path):
+    """Case 4: shared profile and override sources; cleanup; user file intact."""
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    proc, _a, charge, home, _cwd = _run_runner(shared, "claude", profile="quiet\n")
+    assert proc.returncode == 0, proc.stderr
+    first = charge.splitlines()[0]
+    assert first.startswith(SOURCE_PREFIX)
+    assert "quiet" in first and str(CHARGE_SOURCE / "boot-charge-quiet.md") in first
+    assert sum(ln.startswith(SOURCE_PREFIX) for ln in charge.splitlines()) == 1
+
+    ov = tmp_path / "ov"
+    ov.mkdir()
+    text = "Override body.\nSecond line.\n"
+    proc, _a, charge, home, _cwd = _run_runner(
+        ov, "codex", explicit_override=text, override_mtime=NEW
+    )
+    first, _, rest = charge.partition("\n")
+    path = home / ".engram" / "boot-charge-codex.md"
+    assert first.startswith(SOURCE_PREFIX) and str(path) in first and _iso(NEW) in first
+    assert rest == text
+    assert path.read_bytes() == text.encode()
+    assert int(path.stat().st_mtime) == NEW
+    assert list((home / ".engram").glob("boot-charge-codex.*.md")) == []
+
+
+def test_no_override_means_no_override_warning_but_source_line(tmp_path):
+    """Case 5 (Codex with only the legacy file is ignored, not an override)."""
+    proc, _a, charge, home, _cwd = _run_runner(tmp_path, "claude")
+    assert proc.returncode == 0, proc.stderr
+    assert "override" not in proc.stderr
+    assert not (home / ".engram" / "logs" / "autostart-launch.log").read_text().count("override in use")
+    assert charge.startswith(SOURCE_PREFIX)
+    sub = tmp_path / "codex"
+    sub.mkdir()
+    proc, _a, charge, home, _cwd = _run_runner(sub, "codex", legacy_override="L\n")
+    assert _override_lines(home) == []
+    assert charge.startswith(SOURCE_PREFIX)
+
+
+def test_unreadable_mtime_prints_unknown_and_never_stops_launch(tmp_path):
+    """Case 6: stat always fails."""
+    proc, argv, charge, home, _cwd = _run_runner(
+        tmp_path, "codex", explicit_override="body\n", fail_stat=True
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert argv[-2] == "--charge-file"
+    (line,) = _override_lines(home)
+    assert "unknown" in line
+    assert "older than the shared charge" not in line  # no claim without both times
+    assert "unknown" in charge.splitlines()[0]
+    assert charge.endswith("body\n")
