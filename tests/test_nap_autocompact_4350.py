@@ -122,14 +122,22 @@ def stub_plugin() -> Path:
 # N1 / N2  the loop marker no longer gates; the switch still does
 # ---------------------------------------------------------------------------
 
-def test_n1_no_loop_marker_a_passing_nap_writes_a_request(tmp_path):
+def test_n1_no_loop_marker_the_backstop_still_runs_but_the_tool_refuses_without_a_wake(tmp_path):
+    """part of #4426 (interim): the hook runs in every session (#4350), but the backstop cannot arm a wake, so on a
+    seat with no loop marker the real tool refuses and no request is written; with a marker the nap writes one."""
     home = t4012.make_home(tmp_path, loop=False)
     assert not (home / "loop-mode.json").exists()
     done = t4012.real_stop(home)
     assert done.returncode == 0, done.stderr
-    req = t4012.request(home)
+    assert t4012.request(home) is None
+    rec = t4012.backstop_last(home)
+    assert rec["outcome"] == "refused" and rec["exit_code"] == 3 and "no wake declared" in rec["reason"]
+    (tmp_path / "marked").mkdir()
+    marked = t4012.make_home(tmp_path / "marked", loop=True)
+    assert t4012.real_stop(marked).returncode == 0
+    req = t4012.request(marked)
     assert req is not None and req["session_id"] == t4012.SESSION
-    assert t4012.backstop_last(home)["outcome"] == "written"
+    assert t4012.backstop_last(marked)["outcome"] == "written"
 
 
 @pytest.mark.parametrize("loop", [False, True], ids=["no_loop", "loop"])
@@ -175,7 +183,7 @@ def test_n3b_the_reason_is_the_tools_first_non_empty_stderr_line_and_capped(tmp_
 
 
 def test_n3c_a_success_records_no_reason(tmp_path):
-    home = t4012.make_home(tmp_path, loop=False)
+    home = t4012.make_home(tmp_path, loop=True)
     t4012.real_stop(home)
     assert t4012.backstop_last(home)["outcome"] == "written"
     assert "reason" not in t4012.backstop_last(home)
@@ -209,7 +217,7 @@ def test_n4_a_refusal_surfaces_exactly_once_and_a_new_refused_attempt_surfaces_a
 
 
 def test_n5_a_success_surfaces_nothing(tmp_path):
-    home = t4012.make_home(tmp_path, loop=False)
+    home = t4012.make_home(tmp_path, loop=True)
     t4012.real_stop(home)
     assert t4012.backstop_last(home)["outcome"] == "written"
     assert marker_lines(surface_context(home)) == []

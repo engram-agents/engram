@@ -281,6 +281,18 @@ def test_b2b_success_path_writes_nothing_to_stdout_and_one_stderr_line(tmp_path)
     assert done.stderr.splitlines() == ["nap backstop: compaction requested"]
 
 
+def test_b2c_real_tool_with_no_loop_marker_records_a_refusal_for_the_missing_wake(tmp_path):
+    """part of #4426: the backstop cannot arm a wake, so on a seat with no loop marker the real tool refuses
+    (exit 3) and the hook records it; no compaction request is written."""
+    home = make_home(tmp_path, loop=False)
+    done = real_stop(home)
+    assert done.returncode == 0, done.stderr
+    assert request(home) is None
+    rec = backstop_last(home)
+    assert rec["outcome"] == "refused" and rec["exit_code"] == 3
+    assert rec["reason"].startswith("compact-request: refused: no wake declared"), rec["reason"]
+
+
 # ---------------------------------------------------------------------------
 # B3  refusal recorded, not retried; new briefing write re-arms
 # ---------------------------------------------------------------------------

@@ -33,6 +33,8 @@ Contract pinned (one cell or more each):
   P9  the hook file is found in both the deployed (hooks/) and the source
       (hooks/claude/) layouts
   P10 tools/compact-request.py is a working entry point (symlink, CLI exit codes)
+  W1-W9 (the wake gate, part of #4426) a request with no loop marker is refused unless BOTH wake flags
+      declare a one-shot wake; --clear never evaluates it; the order is backup, warm briefing, wake
   P11 --clear: removes every pending file, exit 0; exit 4 when a removal fails, and only a failed
       removal of request.json leaves the request live; --session is ignored, and every run removes
       any older request whatever its session
@@ -131,9 +133,19 @@ def _make_home(
     return home
 
 
-def _run(tool, monkeypatch, home: Path, *extra: str, backup: str = "true", session: str = SESSION) -> int:
+WAKE_FLAGS = ("--wake-armed-at", "09:41Z", "--wake-for", "09:46Z")
+
+
+def _run(
+    tool, monkeypatch, home: Path, *extra: str, backup: str = "true", session: str = SESSION, wake: bool = True
+) -> int:
+    """Run the tool in-process. A home with no loop marker needs a declared wake (W1), so by default the call
+    carries both wake flags there; ``wake=False`` (or any wake flag in ``extra``) leaves the call exactly as given."""
     monkeypatch.setenv("ENGRAM_HOME", str(home))
-    return tool.main(["--session", session, "--backup-ok", backup, *extra])
+    flags: tuple[str, ...] = ()
+    if wake and not (home / "loop-mode.json").exists() and not any(a.startswith("--wake-") for a in extra):
+        flags = WAKE_FLAGS
+    return tool.main(["--session", session, "--backup-ok", backup, *flags, *extra])
 
 
 def _compact_dir(home: Path) -> Path:
@@ -503,7 +515,7 @@ def test_p10_symlink_entry_point_and_exit_codes(tmp_path):
     home = _make_home(tmp_path)
     env = {**os.environ, "ENGRAM_HOME": str(home)}
     ok = subprocess.run(
-        [sys.executable, str(LINK_PATH), "--session", SESSION, "--backup-ok", "true"],
+        [sys.executable, str(LINK_PATH), "--session", SESSION, "--backup-ok", "true", *WAKE_FLAGS],
         capture_output=True, text=True, env=env, timeout=60,
     )
     assert ok.returncode == 0, ok.stderr
@@ -651,3 +663,122 @@ def test_p11_any_run_exit_4_when_the_old_request_cannot_be_removed(tool, monkeyp
     assert _run(tool, monkeypatch, home) == 4
     assert "cannot remove the old request" in capsys.readouterr().err
     assert (d / "request.json").read_text(encoding="utf-8") == "x"  # the old request, untouched
+
+
+# --------------------------------------------------------------------------- W1-W9 the wake gate (part of #4426)
+
+FIRST_LINE_MAX = 250
+
+
+def _run_cli(home: Path, *args: str) -> subprocess.CompletedProcess:
+    env = {**os.environ, "ENGRAM_HOME": str(home)}
+    return subprocess.run(
+        [sys.executable, str(TOOL_PATH), "--session", SESSION, "--backup-ok", "true", *args],
+        capture_output=True, text=True, env=env, timeout=60,
+    )
+
+
+def test_w1_no_marker_and_no_flags_is_refused_with_a_self_explanatory_first_line(tmp_path):
+    home = _make_home(tmp_path)
+    done = _run_cli(home)
+    assert done.returncode == 3, done.stderr
+    first = done.stderr.splitlines()[0]
+    assert len(done.stderr.splitlines()) == 1
+    assert first.startswith("compact-request: refused: ")
+    assert len(first) <= FIRST_LINE_MAX, len(first)
+    low = first.lower()
+    assert "no wake declared" in low                       # names the check
+    assert "idle" in low                                   # says why it matters
+    assert "--wake-armed-at HH:MMZ" in first and "--wake-for HH:MMZ" in first   # names the remedy
+    assert "one-shot" in low
+
+
+def test_w1_nothing_is_written_and_the_old_request_is_gone(tool, monkeypatch, tmp_path, capsys):
+    home = _make_home(tmp_path)
+    d = _compact_dir(home)
+    d.mkdir()
+    (d / "request.json").write_text(json.dumps({"session_id": "old"}), encoding="utf-8")
+    assert _run(tool, monkeypatch, home, wake=False) == 3
+    assert "no wake declared" in capsys.readouterr().err
+    assert not (d / "request.json").exists()
+    assert _nothing_written(home)
+
+
+@pytest.mark.parametrize("flags", [("--wake-armed-at", "09:41Z"), ("--wake-for", "09:46Z")], ids=["armed-at-only", "for-only"])
+def test_w2_one_flag_only_is_refused_like_w1(tool, monkeypatch, tmp_path, capsys, flags):
+    home = _make_home(tmp_path)
+    assert _run(tool, monkeypatch, home, *flags) == 3
+    err = capsys.readouterr().err
+    assert "no wake declared" in err and err.startswith("compact-request: refused: ")
+    assert _nothing_written(home)
+
+
+@pytest.mark.parametrize("flags", [("--wake-armed-at", "", "--wake-for", "09:46Z"), ("--wake-armed-at", "09:41Z", "--wake-for", "")],
+                         ids=["empty-armed-at", "empty-for"])
+def test_w2_an_empty_flag_does_not_count_as_given(tool, monkeypatch, tmp_path, capsys, flags):
+    home = _make_home(tmp_path)
+    assert _run(tool, monkeypatch, home, *flags) == 3
+    assert "no wake declared" in capsys.readouterr().err
+    assert _nothing_written(home)
+
+
+def test_w3_both_flags_without_a_marker_write_the_one_shot_line(tool, monkeypatch, tmp_path):
+    home = _make_home(tmp_path)
+    assert _run(tool, monkeypatch, home, "--wake-armed-at", "09:41Z", "--wake-for", "09:46Z") == 0
+    d = _compact_dir(home)
+    ctx = (d / "context.md").read_text(encoding="utf-8")
+    loop_section = ctx.split("## Loop\n\n", 1)[1].splitlines()
+    assert loop_section[0] == "loop marker: none (not in loop mode)"
+    assert loop_section[1] == "a one-shot wake was armed at 09:41Z for 09:46Z"
+    assert len([ln for ln in loop_section if ln.strip()]) == 2
+    assert json.loads((d / "request.json").read_text())["loop"] is False
+    assert "loop-wake" not in ctx.lower() and "loop_wake" not in ctx.lower()
+
+
+@pytest.mark.parametrize("unreadable", [False, True], ids=["readable", "unreadable"])
+def test_w4_a_marker_needs_no_flags(tool, monkeypatch, tmp_path, unreadable):
+    home = _make_home(tmp_path, loop=None if unreadable else LOOP)
+    if unreadable:
+        (home / "loop-mode.json").write_text("{not json", encoding="utf-8")
+    assert _run(tool, monkeypatch, home, wake=False) == 0
+    d = _compact_dir(home)
+    ctx = (d / "context.md").read_text(encoding="utf-8")
+    assert "one-shot wake" not in ctx
+    assert ("loop marker: unreadable" if unreadable else "ScheduleWakeup arm time: not reported by the caller") in ctx
+    assert json.loads((d / "request.json").read_text())["loop"] is True
+
+
+def test_w4_marker_text_is_unchanged_when_flags_are_given_too(tool, monkeypatch, tmp_path):
+    home = _make_home(tmp_path, loop=LOOP)
+    assert _run(tool, monkeypatch, home, "--wake-armed-at", "09:41Z", "--wake-for", "10:11Z") == 0
+    ctx = (_compact_dir(home) / "context.md").read_text(encoding="utf-8")
+    assert "a ScheduleWakeup was armed at 09:41Z for 10:11Z" in ctx
+    assert "one-shot wake" not in ctx
+
+
+def test_w5_clear_never_evaluates_the_wake_check(tool, monkeypatch, tmp_path):
+    home = _make_home(tmp_path)
+    d = _seed_compact_dir(home)
+    monkeypatch.setenv("ENGRAM_HOME", str(home))
+    assert tool.main(["--clear"]) == 0
+    assert sorted(p.name for p in d.iterdir()) == []
+    assert _run_cli_clear(home).returncode == 0
+
+
+def _run_cli_clear(home: Path) -> subprocess.CompletedProcess:
+    env = {**os.environ, "ENGRAM_HOME": str(home)}
+    return subprocess.run([sys.executable, str(TOOL_PATH), "--clear"], capture_output=True, text=True, env=env, timeout=60)
+
+
+def test_w6_backup_refusal_comes_before_the_wake_check(tool, monkeypatch, tmp_path, capsys):
+    home = _make_home(tmp_path)
+    assert _run(tool, monkeypatch, home, backup="false", wake=False) == 3
+    err = capsys.readouterr().err
+    assert "backup is not ok" in err and "no wake declared" not in err
+
+
+def test_w6_warm_briefing_refusal_comes_before_the_wake_check(tool, monkeypatch, tmp_path, capsys):
+    home = _make_home(tmp_path, anchors=0)
+    assert _run(tool, monkeypatch, home, wake=False) == 3
+    err = capsys.readouterr().err
+    assert "anchor count" in err and "no wake declared" not in err
