@@ -199,7 +199,8 @@ def _leftovers(home: Path, platform: str) -> list[str]:
 
 
 def _override_lines(home: Path) -> list[str]:
-    log = (home / ".engram" / "logs" / "autostart-launch.log").read_text(encoding="utf-8")
+    path = home / ".engram" / "logs" / "autostart-launch.log"
+    log = path.read_text(encoding="utf-8") if path.exists() else ""
     return [ln for ln in log.splitlines() if "boot-charge override in use" in ln]
 
 
