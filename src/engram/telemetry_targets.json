@@ -56,6 +56,15 @@
     "stop-hook.hook_fire": [
       "hooks/claude/engram-stop-hook.py:main"
     ],
+    "stop-hook.hook_start": [
+      "hooks/claude/engram-stop-hook.py:main"
+    ],
+    "surface-hook.hook_fire": [
+      "hooks/claude/engram-surface-hook.py:main"
+    ],
+    "surface-hook.hook_start": [
+      "hooks/claude/engram-surface-hook.py:main"
+    ],
     "surface-hook.render_size": [
       "hooks/claude/engram-surface-hook.py:main"
     ],
@@ -64,6 +73,12 @@
     ],
     "surface-hook.trigger_fire": [
       "hooks/claude/engram-surface-hook.py:main"
+    ],
+    "user-identity-hook.hook_fire": [
+      "hooks/claude/engram-user-identity-hook.py:main"
+    ],
+    "user-identity-hook.hook_start": [
+      "hooks/claude/engram-user-identity-hook.py:main"
     ],
     "utility-credit-mention-stop.enactment": [
       "hooks/claude/engram-utility-credit-mention-stop.py:main"
