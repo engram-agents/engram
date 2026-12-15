@@ -55,6 +55,8 @@ export function continuationText(outcome: Outcome): string {
 
 /** At most this many mod-started continuations in a row; a person's own prompt resets the count. */
 export const MAX_CHAIN = 3
+/** The in-flight verdict of a request denied at the cap (the compaction was not run). */
+export const DENIED_VERDICT = 'not attempted: continuation budget reached'
 
 /** In-memory state of the mod (held in the closure of `register`, never in a file). */
 export type State = { chain: number }
@@ -208,6 +210,13 @@ async function consume(io: Io, state: State, e: TurnCompleteInput): Promise<void
     wake(io, state, 'not attempted')
     return
   }
+  // At the cap the request is DENIED, not run: a compaction with no continuation, on a seat with no other wake path,
+  // leaves an emptied context and nothing to start a turn. The harness compacts by itself at its own ceiling.
+  if (state.chain >= MAX_CHAIN) {
+    io.log(`${LOG_PREFIX}continuation budget reached (${MAX_CHAIN} in a row); the compaction was not run, nothing submitted`)
+    await tombstone(io, p.inflight, id, DENIED_VERDICT)
+    return
+  }
   let verdict: string | undefined
   let outcome: Outcome = 'compacted'
   try {
@@ -232,7 +241,8 @@ async function consume(io: Io, state: State, e: TurnCompleteInput): Promise<void
 /**
  * Submit the fixed continuation so the seat takes a turn after its compaction (nothing else would start one).
  * The call passes ONE argument with the key `text` only (never `asUser`: the text is not a person's words).
- * Turn budget: at the cap the compaction has already run, and nothing is submitted (one log line).
+ * Turn budget: `consume` denies a request at the cap before compacting, so this check only covers the
+ * `not attempted` path of a failed in-flight write (nothing is submitted, one log line).
  * Fire and handle: a submit that throws, rejects or is DROPPED by a hook above (it resolves with a `drop` field)
  * is logged in one line and never reaches the caller.
  */

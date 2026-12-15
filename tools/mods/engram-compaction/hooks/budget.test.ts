@@ -1,7 +1,7 @@
 // Cells for the turn budget, the one-argument submit and the outcome table (part of #4426, amendment).
 import { expect, test } from 'claude-code/testing'
 import { MAX_CHAIN, continuationText, newState, wake } from './compaction.ts'
-import { COMPLETE, INFLIGHT, ON, START, readJson, rig, seedRequest } from './kit.ts'
+import { COMPLETE, INFLIGHT, ON, REQUEST, START, readJson, rig, seedRequest } from './kit.ts'
 
 const PREFIX = 'engram-compaction continuation: '
 const mine = (seen: { submits: string[] }) => seen.submits.filter(t => t.startsWith(PREFIX))
@@ -16,19 +16,45 @@ async function round($: any, seen: any, clock: any) {
 /** A prompt as the engine would hand it to a hook above the mod, with the given origin. */
 const prompt = ($: any, origin: unknown) => $.prompt.submit({ text: 'something else', origin } as never)
 
-test('A3 continuations 1, 2 and 3 submit; the 4th does not, but the compaction still ran', ON, async ($, on) => {
+const DENIED = 'not attempted: continuation budget reached'
+
+test('R1 continuations 1, 2 and 3 submit and compact; the 4th request is DENIED: no compaction, no submit', ON, async ($, on) => {
   const { seen, clock } = rig(on)
   await $.session.start(START)
   for (let i = 1; i <= 3; i++) {
     await round($, seen, clock)
     expect(mine(seen).length).toBe(i)
+    expect(seen.compactCalls.length).toBe(i)
   }
   await round($, seen, clock)
+  expect(seen.compactCalls.length).toBe(3)
   expect(mine(seen).length).toBe(3)
-  expect(seen.compactCalls.length).toBe(4)
-  expect(readJson(seen, INFLIGHT).verdict).toBe('compacted')
-  expect(seen.logs.filter(l => l.includes('turn budget reached')).length).toBe(1)
+  expect(readJson(seen, INFLIGHT).verdict).toBe(DENIED)
+  expect(readJson(seen, INFLIGHT).consumed).toBe(true)
+  expect(readJson(seen, REQUEST).consumed).toBe(true)
+  expect(seen.logs.filter(l => l.includes('budget reached') && l.includes('not run')).length).toBe(1)
   expect(MAX_CHAIN).toBe(3)
+})
+
+test('R1 a denied request: request tombstone, in-flight token, then its verdict, and nothing after (no compact, no submit)', ON, async ($, on) => {
+  const { seen, clock } = rig(on)
+  await $.session.start(START)
+  for (let i = 0; i < 4; i++) await round($, seen, clock)
+  const at = seen.events.lastIndexOf('write:request.json:consumed')
+  expect(at).toBeGreaterThan(-1)
+  expect(seen.events.slice(at)).toEqual(['write:request.json:consumed', 'write:inflight', 'write:inflight:consumed'])
+})
+
+test('R1 repeated denied requests do not change the counter and are not continuations', ON, async ($, on) => {
+  const { seen, clock } = rig(on)
+  await $.session.start(START)
+  for (let i = 0; i < 6; i++) await round($, seen, clock)
+  expect(mine(seen).length).toBe(3)
+  expect(seen.compactCalls.length).toBe(3)
+  await prompt($, { kind: 'composer' })
+  for (let i = 0; i < 4; i++) await round($, seen, clock)
+  expect(mine(seen).length).toBe(6)
+  expect(seen.compactCalls.length).toBe(6)
 })
 
 for (const kind of ['composer', 'bridge']) {
@@ -37,9 +63,11 @@ for (const kind of ['composer', 'bridge']) {
     await $.session.start(START)
     for (let i = 0; i < 4; i++) await round($, seen, clock)
     expect(mine(seen).length).toBe(3)
+    expect(seen.compactCalls.length).toBe(3)
     await prompt($, { kind })
     await round($, seen, clock)
     expect(mine(seen).length).toBe(4)
+    expect(seen.compactCalls.length).toBe(4)
   })
 }
 
@@ -59,7 +87,7 @@ for (const origin of [
     await prompt($, origin)
     await round($, seen, clock)
     expect(mine(seen).length).toBe(3)
-    expect(seen.compactCalls.length).toBe(4)
+    expect(seen.compactCalls.length).toBe(3)
   })
 }
 

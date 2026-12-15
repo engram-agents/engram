@@ -58,9 +58,21 @@ Decisions, with their reasons:
 - A turn budget of 3, as in the self-reload mod: at most 3 mod-started continuations in a row. Every nap writes a
   request as a side effect (through the backstop hook), so a compaction, continuation, nap, request cycle could otherwise
   close with no person in it. A prompt whose origin kind is `composer` or `bridge` resets the count to 0 (a `prompt.submit`
-  hook, state in memory in the closure of `register`); the mod's own continuation and every other origin do not. At the cap
-  the compaction still runs (it is the nap's own request) but nothing is submitted, and one log line says the budget was
-  reached. A vetoed or refused verdict, and a submit a hook above dropped, each count as a continuation.
+  hook); the mod's own continuation and every other origin do not. A vetoed or refused verdict, and a submit a hook
+  above dropped, each count as a continuation.
+  - **At the cap the request is DENIED and not run.** The request is consumed, the in-flight token is written, and then
+    the mod does NOT call compact: the in-flight verdict reads `not attempted: continuation budget reached`, one log line
+    says the budget was reached and the compaction was not run, nothing is submitted, and the counter does not change (a
+    denied request is not a continuation). Why: a compaction with no continuation, on a seat with no other wake path,
+    leaves an emptied context and nothing to start a turn, which is worse than not compacting. The harness compacts by
+    itself at its own ceiling, so a denied request strands nobody. The next request after a person's prompt compacts and
+    submits again.
+  - **The counter is a backstop, said plainly.** It is held in memory in the closure of `register`, so a mod restart or a
+    plugin reload resets it to 0. It is incremented where the submit is made, never at request time. It bounds
+    continuations per external input (a person's prompt resets it), NOT continuations in total, and must not be read as a
+    global bound.
+  - **The seat shape this protects** is a seat with NO other wake path. A looping seat keeps its own timer and marker
+    across a compaction and does not depend on this continuation.
 - The submit passes one object with the key `text` only, never `asUser`: the harness has no permission field on it, so the
   turn cannot carry wider authority than the session's current mode, and the text is never presented as a person's words.
   The outcome comes from the mod's own code (a four-literal union, looked up in a total table), after the request was
@@ -80,6 +92,9 @@ follow-up change removes it once a seat has run this mod.
 - There is one request per `ENGRAM_HOME`. Every run of `compact-request.py` removes any older `request.json` first, whatever `--session` says, and `--clear` ignores `--session`. With a shared `ENGRAM_HOME`, one seat's run can remove another seat's pending request. Harmless: the next nap writes it again.
 - The continuation was measured on harness 2.1.328, n=1 per verdict (a compaction that really ran, interactive; a refused
   compaction, headless). The `vetoed` verdict is covered by a unit cell only. The cells do not exercise the loop gate.
+- The permission mode of the turn the submit starts is not measured. The harness type file shows the submit args carry no
+  permission field, so the turn should run in the session's current mode; one run from a seat in a restrictive mode
+  would settle it.
 - Consume-once rests on parse-failure-as-absent plus the write-before-compact ordering, NOT on write atomicity
   (`$.fs.write` gives none): the tombstone is a full overwrite, and no prefix of it is valid JSON.
 
