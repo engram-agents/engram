@@ -105,9 +105,13 @@ jobs:
       # take about 25; 60 is a hang bound, not a target.
       NIGHTLY_SHARD_TIMEOUT_MIN: "60"
     steps:
+      # Full history (#5243): the pinned-commit and pinned-tag tests skip in a
+      # shallow clone, so a depth-1 nightly never ran them. Cost: a few seconds
+      # on a 145-162 minute job. tests.yml stays shallow until #4697.
       - uses: actions/checkout@v4
         with:
           ref: dev
+          fetch-depth: 0
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5

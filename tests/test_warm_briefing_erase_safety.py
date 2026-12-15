@@ -32,9 +32,10 @@ TEMPLATE_PATH = REPO_ROOT / "src" / "engram" / "templates" / "template.warm-brie
 # pinning to the exact pre-fix commit SHA instead of a branch ref -- an
 # improvement, but still a LIVE git read, and it silently `pytest.skip()`s
 # under this repo's actual nightly/release-gate CI checkout shape
-# (`actions/checkout@v4`'s default `fetch-depth: 1`, used by both
-# `nightly.yml` and `tests.yml` -- the only two workflows that run this
-# file -- with no override): a shallow clone's object database simply does
+# (`actions/checkout@v4`'s default `fetch-depth: 1`, which `tests.yml` -- the
+# release gate -- still uses with no override; `nightly.yml` has fetched full
+# history since #5243, but the release run stays shallow): a shallow clone's
+# object database simply does
 # not contain a commit two hunks back, so `git show <SHA>:<path>` fails and
 # the control never runs at all -- an invisible always-green no-op, worse
 # than the original loud failure. Caught by review before merging (round-2
