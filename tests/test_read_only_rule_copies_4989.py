@@ -63,6 +63,9 @@ SPELLINGS = [
     "mode==ro", "mode=ro=x",
     " mode=ro", "mode=ro ", "mode=ro\n", "mode=ro;x",
     "immutable=1", "a=b&mode=ro&c=d",
+    # One real `mode=ro` plus a second key that ONLY the character allow-list refuses: without the
+    # allow-list the mode parse alone accepts both, so each copy's allow-list is pinned by these two.
+    "mode=ro&mod%65=rw", "mode=ro&x=%41",
 ]
 
 # Written by hand, not computed from the rule: one `mode` key equal to `ro`, only [A-Za-z0-9_=&].
