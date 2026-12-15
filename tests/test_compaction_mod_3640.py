@@ -40,7 +40,7 @@ def test_m9_every_registration_has_a_catch_replaying_next():
     text = (HOOKS / "register.ts").read_text(encoding="utf-8")
     registrations = re.findall(r"^\s*on\(", text, flags=re.MULTILINE)
     catches = re.findall(r"\.catch\(\(\$, e, next\) => next\(e\)\)", text)
-    assert len(registrations) == 2
+    assert len(registrations) == 3  # turn.complete, session.compact, and prompt.submit (the budget reset, part of #4426)
     assert len(catches) == len(registrations)
 
 
