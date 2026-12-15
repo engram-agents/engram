@@ -106,8 +106,9 @@ jobs:
       NIGHTLY_SHARD_TIMEOUT_MIN: "60"
     steps:
       # Full history (#5243): the pinned-commit and pinned-tag tests skip in a
-      # shallow clone, so a depth-1 nightly never ran them. Cost: a few seconds
-      # on a 145-162 minute job. tests.yml stays shallow until #4697.
+      # shallow clone, so a depth-1 nightly never ran them. Checkout cost: a few
+      # seconds on a 145-162 minute job; the time the unskipped cells add is not
+      # measured. tests.yml stays shallow until #4697.
       - uses: actions/checkout@v4
         with:
           ref: dev
