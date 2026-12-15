@@ -39,7 +39,10 @@ Subcommands (the shell switches on what they print; they never raise, and exit 0
       PROBE_TOTAL_BOUND_SECONDS (a named constant; the helper owns the bound because stock
       macOS has no GNU `timeout`), and `notserving:` is the budgeted claim "no healthy ping
       answer within T" -- never "the owner does not serve". A bundle without an importable
-      engramd_client is `ambiguous:`, which claims nothing about the owner. Launches nothing.
+      engramd_client is `ambiguous:`, which claims nothing about the owner. So is a ping the
+      client answers `path_too_long` (#4870): the socket path for this ENGRAM_HOME spelling is
+      over the AF_UNIX limit, so nothing was asked of any owner; it returns at once, since a
+      too-long path stays too long. Launches nothing.
   report <home> <message>      -> one JSON object on stdout
       Appends `[ts] [start-engramd-owner] <message>` (the FULL message) to
       `<home>/engramd-owner.log` when that is a regular file (silently skipped
@@ -226,7 +229,15 @@ def serving(home: str) -> str:
 
     `notserving:` is a BUDGETED claim -- "no healthy ping answer within T" -- and can never be
     "the owner does not serve". `ambiguous:` means the probe itself could not run (no importable
-    client): nothing is claimed about the owner, and the caller must not read it as not-serving.
+    client), or could not address the socket: nothing is claimed about the owner, and the caller
+    must not read it as not-serving.
+
+    #4870: a ping the client answers `path_too_long` (the owner socket path for this ENGRAM_HOME
+    spelling is over the AF_UNIX limit; nothing was sent) returns `ambiguous:` AT ONCE, without
+    polling -- a too-long path stays too long, and it says nothing about an owner started under a
+    shorter spelling of the same home, which may be live and serving. Only that exact reason: every
+    other one (`down`, `timeout`, `protocol`, `busy`, `rejected-*` including a Rejected whose reason
+    is path_too_long, ...) keeps the full budget and the `(last: <why>)` text.
     """
     try:
         ec = _import_client()
@@ -257,6 +268,13 @@ def serving(home: str) -> str:
         if isinstance(result, ec.Ok):
             return "serving"
         why = _probe_why(ec, result)
+        # #4870: the client's `path_too_long` means the socket path for THIS ENGRAM_HOME spelling is
+        # over the AF_UNIX limit and nothing was sent, so it says nothing about whether an owner runs
+        # (one started under a shorter spelling of the same home may be live and serving). Equality,
+        # not containment: `rejected-path_too_long` is an owner that answered, and keeps the budget.
+        # A too-long path stays too long, so there is nothing to wait for: return at once.
+        if why == "path_too_long":
+            return "ambiguous:owner socket path too long for this ENGRAM_HOME spelling"
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
