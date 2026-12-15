@@ -222,8 +222,8 @@ _RENDER_SIZE_SITE = "surface-hook.render_size"
 # window under `surface-owner-flag`).
 
 # The hook is registered with a 10 s timeout (hooks/hooks.json). Owner time for the whole fire is
-# bounded at 3.0 s, each read at 1.0 s (the liveness store read rides the fire's connection and
-# budget); the liveness ping is bounded at 1.0 s on top.
+# bounded at 3.0 s (counted in owner round-trip time only, #5193), each read at 1.0 s (the liveness
+# store read rides the fire's connection and budget); the liveness ping is bounded at 1.0 s on top.
 OWNER_FIRE_BUDGET_S = 3.0
 OWNER_READ_TIMEOUT_S = 1.0
 
@@ -233,6 +233,12 @@ OWNER_READ_TIMEOUT_S = 1.0
 # engramd_client.OWNER_WRITE_CLIENT_TIMEOUT); under OWNER_WRITE_MIN_TIMEOUT_S left, the owner is not called.
 # Worst case with the owner slow: reads <= OWNER_FIRE_BUDGET_S (3.0) + the liveness ping (1.0), then ONE write
 # <= 2.0, so owner time <= 6.0 of 10 s; after the first owner failure no further write is attempted.
+# That is the OWNER's share only. The semantic daemon query (query_daemon, a 10 s socket timeout of its own) is
+# NOT owner time: the fire's connection does not charge it to OWNER_FIRE_BUDGET_S (#5193), and it can use most
+# of the 10 s by itself. What keeps the whole fire inside the registered 10 s is the HOOK DEADLINE: the
+# connection is built with hook_deadline = _HOOK_STARTED + HOOK_TIMEOUT_S - OWNER_WRITE_TAIL_RESERVE_S (8.5 s into
+# the fire), every owner read's timeout is capped at the time left until it, and a read asked for at or after it
+# is refused with its own kind `hook_deadline` (nothing sent).
 HOOK_TIMEOUT_S = 10.0
 OWNER_WRITE_TAIL_RESERVE_S = 1.5
 OWNER_WRITE_MIN_TIMEOUT_S = 0.25
@@ -472,8 +478,13 @@ def _owner_conn():
     if run["conn"] is None:
         ec = _owner_client()
         run["t0"] = time.monotonic()  # #4271: the fire's owner budget starts where its connection does
+        # #5193: the budget counts OWNER time (the daemon's time is not the owner's), and the hook
+        # deadline (the registered hook timeout minus the write tail reserve, counted from process
+        # start) keeps the whole fire inside the registered timeout with its own named refusal.
         run["conn"] = ec.OwnerReadConnection(
-            total_budget=OWNER_FIRE_BUDGET_S, per_call_timeout=OWNER_READ_TIMEOUT_S)
+            total_budget=OWNER_FIRE_BUDGET_S, per_call_timeout=OWNER_READ_TIMEOUT_S,
+            owner_time_only=True,
+            hook_deadline=_HOOK_STARTED + HOOK_TIMEOUT_S - OWNER_WRITE_TAIL_RESERVE_S)
     return run["conn"]
 
 
@@ -523,8 +534,17 @@ def _record_owner_failure(site: str, exc: BaseException) -> bool:
                 elapsed_ms = int(round((time.monotonic() - run["t0"]) * 1000))
         except Exception:
             elapsed_ms = None
+        # #5193: both clocks at the moment of the first failure: the owner time the connection used,
+        # and the wall time since this process started (None when either cannot be read).
+        owner_ms = wall_ms = None
+        try:
+            conn = run.get("conn")
+            owner_ms = 0 if conn is None else int(round(conn.owner_time * 1000))
+            wall_ms = int(round((time.monotonic() - _HOOK_STARTED) * 1000))
+        except Exception:
+            owner_ms = wall_ms = None
         run["failure"] = {"site": site, "kind": kind, "result": result, "cause": cause,
-                          "elapsed_ms": elapsed_ms}
+                          "elapsed_ms": elapsed_ms, "owner_ms": owner_ms, "wall_ms": wall_ms}
     return True
 
 
@@ -554,9 +574,18 @@ def _owner_failure_text(run: dict) -> str:
     elif f["kind"] == "client_import" and f.get("cause"):
         detail = f", cause: {_sanitize_owner_text(f['cause'], 40)}"
     blocks = ", ".join(_OWNER_BLOCK_NAMES.get(s, s) for s in run["degraded"])
+    # #5193: the clause that tells "owner slow" from "fire slow": owner time used and wall time since the
+    # hook started, in ms (kind `hook_deadline` also names the hook deadline, HOOK_TIMEOUT_S); empty when
+    # either number is unknown.
+    clocks = ""
+    owner_ms, wall_ms = f.get("owner_ms"), f.get("wall_ms")
+    if all(isinstance(v, int) and not isinstance(v, bool) for v in (owner_ms, wall_ms)):
+        clocks = f"; owner time used {owner_ms} ms, wall {wall_ms} ms since hook start"
+        if f["kind"] == "hook_deadline":
+            clocks = f"; hook deadline {int(HOOK_TIMEOUT_S * 1000)} ms reached: owner time used {owner_ms} ms, wall {wall_ms} ms since hook start"
     line = (
         f"⚠️  ENGRAM UNAVAILABLE: the engramd owner read failed at "
-        f"{_sanitize_owner_text(f['site'], 60)} ({_sanitize_owner_text(f['kind'], 40)}{detail}{_owner_bound_elapsed_text(f)}). "
+        f"{_sanitize_owner_text(f['site'], 60)} ({_sanitize_owner_text(f['kind'], 40)}{detail}{_owner_bound_elapsed_text(f)}{clocks}). "
         f"This prompt's {blocks} could NOT be read (the read failed; it is NOT empty). "
         f"Do not open knowledge.db directly to work around this. "
         f"To read the store directly meanwhile, set engramd.surface_reads_via_owner to false "
@@ -690,8 +719,8 @@ def _check_db_liveness(db_path: str) -> tuple[bool, str]:
           with its own reason per refusal: `unregistered_template` (version skew: the owner's build
           does not know the template), any other `refused_at_load` (schema skew), otherwise 'the
           store is unreadable: <kind>' (the only text that carries the disk-health advice).
-      read `budget_exhausted`                  -> nothing was learned about the store: owner side,
-        (False, 'engramd owner did not answer the liveness read: budget_exhausted'), no ping.
+      read `budget_exhausted` / `hook_deadline` -> nothing was learned about the store: owner side,
+        (False, 'engramd owner did not answer the liveness read: <kind>'), no ping.
     Every failure is recorded (typed, one loud owner line) and the stage is kept on _OWNER_RUN for
     main(). A read that answers with something unusable (not a list, a row that is not a row, a row
     too short) is a failed read, never healthy. This path never inherits the
@@ -717,7 +746,7 @@ def _check_db_liveness(db_path: str) -> tuple[bool, str]:
             except _ClientImportFailure as cie:
                 exc = cie
         kind = getattr(exc, "kind", "client_import" if isinstance(exc, _ClientImportFailure) else "failure")
-        if kind == "budget_exhausted":
+        if kind in ("budget_exhausted", "hook_deadline"):   # #5193: same shape: the owner was never asked
             _record_owner_failure("_check_db_liveness", exc)
             _OWNER_RUN["liveness_stage"] = _LIVENESS_OWNER_DOWN
             return False, f"engramd owner did not answer the liveness read: {kind}"
