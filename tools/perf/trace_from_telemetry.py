@@ -6,10 +6,14 @@ umbrella #1668). Produces a JSONL trace of `{"tool_name": ..., "params": {...},
 "ts": ...}` calls that `replay_bench.py` replays against a sandboxed copy of the
 same graph.
 
-Call-mix source: the `tool_timing` SQLite table (schema: id, timestamp, tool_name,
-duration_ms, status, turn — src/engram/engram_core.py ~line 1770). This table has
-NO stored call parameters — it is used ONLY to derive a realistic call-mix /
-frequency / rough-ordering distribution across tools.
+Call-mix source: the `tool_timing` table of `<data-dir>/tool_timing.db` (schema: id,
+timestamp, tool_name, duration_ms, status, turn; `PRAGMA user_version` 1; written by the
+server since #2652 unit S-1). This table has NO stored call parameters — it is used ONLY
+to derive a realistic call-mix / frequency / rough-ordering distribution across tools.
+The old `tool_timing` table inside knowledge.db is never read, not even as a fallback: its rows stop at the
+S-1 deploy, so mixing them in would weight the call mix toward pre-S-1 usage (point the tool at an old
+snapshot for that history). No rows (file absent, user_version not 1, no matching rows) is not an error:
+a warning names the reason and the call mix falls back to uniform.
 
 Param synthesis is a SEPARATE step from tool_timing (since tool_timing carries no
 params): real node IDs are sampled from the `nodes` table (id, type columns only)
@@ -88,32 +92,70 @@ def _connect_ro(db_path: Path) -> sqlite3.Connection:
     return sqlite3.connect(Path(db_path).absolute().as_uri() + "?mode=ro", uri=True)
 
 
-def _load_call_mix(db_path: Path, tools=READ_TOOLS) -> list[str]:
-    """Return tool_name values from tool_timing, restricted to `tools`, ordered
-    by (timestamp, id) to approximate the real call sequence.
+_TOOL_TIMING_FILE = "tool_timing.db"
+_TOOL_TIMING_USER_VERSION = 1  # the only layout this reader knows (same rule as engram_stats)
 
-    Returns [] if knowledge.db, the tool_timing table, or any matching rows
-    are missing — the caller falls back to a uniform distribution.  A store
-    that exists but is unusable (FIFO, directory, loop, unsearchable parent)
-    is NOT missing: owner_read.StoreUnusable propagates (#3962).
+
+def _open_tool_timing_ro(data_dir: Path):
+    """Open `<data_dir>/tool_timing.db` strictly read-only; never create it (#5056).
+
+    The same rule as `engram_stats._open_tool_timing_ro` (which reads `core.DATA_DIR` and pulls in the whole
+    server stack, so it is copied here, not imported; tests/test_trace_from_telemetry_tool_timing_5056.py
+    keeps the two in agreement). Returns `(conn, None)` for a usable file, else `(None, marker)` with
+    `marker["file"]` one of `absent`, `unknown_user_version`, `unreadable` and `marker["reason"]` the text
+    the warning prints. A path that exists but is not a usable store (FIFO, directory, loop, unsearchable
+    parent) is NOT absent: owner_read.StoreUnusable propagates (#3962).
     """
+    path = Path(data_dir) / _TOOL_TIMING_FILE
     try:
-        owner_read.check_store_path(db_path)
+        owner_read.check_store_path(path)
     except FileNotFoundError:
-        return []
-    conn = _connect_ro(db_path)
+        return None, {"file": "absent", "reason": f"{_TOOL_TIMING_FILE} is absent"}
+    conn = None
     try:
-        if not _table_exists(conn, "tool_timing"):
-            return []
+        conn = _connect_ro(path)
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version == _TOOL_TIMING_USER_VERSION:
+            # a version-1 file the writer could not have produced may lack the table or the columns read below
+            conn.execute("SELECT timestamp, tool_name FROM tool_timing LIMIT 0")
+    except sqlite3.Error as exc:
+        if conn is not None:
+            conn.close()
+        return None, {"file": "unreadable", "reason": f"{_TOOL_TIMING_FILE} is unreadable: {exc}"}
+    if version != _TOOL_TIMING_USER_VERSION:
+        conn.close()
+        return None, {"file": "unknown_user_version",
+                      "reason": f"{_TOOL_TIMING_FILE} user_version {version} is not "
+                                f"{_TOOL_TIMING_USER_VERSION}"}
+    return conn, None
+
+
+def _load_call_mix(data_dir: Path, tools=READ_TOOLS) -> tuple[list[str], str | None]:
+    """Return `(tool_names, reason)`: tool_name values from `<data_dir>/tool_timing.db`, restricted to
+    `tools`, ordered by (timestamp, id) to approximate the real call sequence.
+
+    No rows is not an error: an absent file, a `user_version` other than 1, an unreadable file or no
+    matching rows gives `([], reason)` and the caller falls back to a uniform distribution. A path that
+    exists but is unusable (FIFO, directory, loop, unsearchable parent) is NOT absent:
+    owner_read.StoreUnusable propagates (#3962). The old `tool_timing` table in knowledge.db is never read.
+    """
+    conn, marker = _open_tool_timing_ro(data_dir)
+    if conn is None:
+        return [], marker["reason"]
+    try:
         placeholders = ",".join("?" * len(tools))
-        cur = conn.execute(
-            f"SELECT tool_name FROM tool_timing WHERE tool_name IN ({placeholders}) "
-            f"ORDER BY timestamp, id",
-            list(tools),
-        )
-        return [row[0] for row in cur.fetchall()]
+        try:
+            rows = conn.execute(
+                f"SELECT tool_name FROM tool_timing WHERE tool_name IN ({placeholders}) "
+                f"ORDER BY timestamp, id",
+                list(tools),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            return [], f"{_TOOL_TIMING_FILE} is unreadable: {exc}"
     finally:
         conn.close()
+    mix = [row[0] for row in rows]
+    return mix, (None if mix else "no matching rows")
 
 
 def _sample_node_ids(db_path: Path, limit: int = 2000) -> tuple[list[str], list[str]]:
@@ -175,7 +217,7 @@ def generate_trace(data_dir, out_path, n_calls: int = 300, seed: int | None = No
     """Generate a replay trace JSONL at out_path, sampled from data_dir's graph.
 
     Args:
-        data_dir: path to an ENGRAM data dir (contains knowledge.db).
+        data_dir: path to an ENGRAM data dir (knowledge.db for node ids, tool_timing.db for the call mix).
         out_path: destination JSONL path (parent dirs created if needed).
         n_calls: number of calls to write.
         seed: optional RNG seed for reproducible synthesis.
@@ -196,7 +238,7 @@ def generate_trace(data_dir, out_path, n_calls: int = 300, seed: int | None = No
     rng = random.Random(seed)
 
     node_ids, node_types = _sample_node_ids(db_path)
-    call_mix = _load_call_mix(db_path)
+    call_mix, mix_reason = _load_call_mix(data_dir)
 
     usable_tools = list(READ_TOOLS)
     if not node_ids:
@@ -224,7 +266,8 @@ def generate_trace(data_dir, out_path, n_calls: int = 300, seed: int | None = No
     else:
         print(
             f"[trace_from_telemetry] WARNING: no tool_timing rows found for "
-            f"{sorted(READ_TOOLS)} in {db_path} — falling back to a uniform "
+            f"{sorted(READ_TOOLS)} in {data_dir / _TOOL_TIMING_FILE} "
+            f"({mix_reason or 'no matching rows'}) — falling back to a uniform "
             f"call mix over {usable_tools}.",
             file=sys.stderr,
         )
@@ -244,7 +287,8 @@ def main(argv=None) -> None:
         description="Generate a synthetic replay trace from an ENGRAM graph's telemetry."
     )
     parser.add_argument("--data-dir", required=True,
-                         help="Path to an ENGRAM data dir to sample from (contains knowledge.db).")
+                         help="Path to an ENGRAM data dir to sample from: node ids come from its "
+                              "knowledge.db, the call mix from its tool_timing.db.")
     parser.add_argument("--out", required=True, help="Output trace.jsonl path.")
     parser.add_argument("--n-calls", type=int, default=300,
                          help="Number of calls to synthesize (default 300).")
