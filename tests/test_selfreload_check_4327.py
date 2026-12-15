@@ -2810,7 +2810,7 @@ def test_root_the_readme_states_the_rule_and_the_new_argument():
 # ---- #5248: the deploy record's alpha_tag is the comma-joined set the installer writes; the gate reads the set
 
 SET_GREEN = "deploy/2026-12-14-green"
-SET_BASE = "deploy/2026-12-14"
+SET_BASE = "deploy/2026-12-13"  # a base of ANOTHER date than SET_GREEN: the same-date pair is accepted since #5256
 
 
 @pytest.mark.parametrize(

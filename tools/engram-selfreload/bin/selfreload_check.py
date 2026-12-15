@@ -435,6 +435,13 @@ def select_deploy_tag(raw: str) -> str:
     found = [p for p in parts if BASE_TAG_NAME.fullmatch(p) or GREEN_TAG_NAME.fullmatch(p)]
     if not found:
         raise Refused(f"the deploy record lists no deploy tag (deploy/YYYY-MM-DD or deploy/YYYY-MM-DD-green): {raw[:200]!r}")
+    if len(found) == 2:
+        bases = [p for p in found if BASE_TAG_NAME.fullmatch(p)]
+        greens = [p for p in found if GREEN_TAG_NAME.fullmatch(p)]
+        # One deployable state with two names: deploy/D and deploy/D-green for the SAME D (#5256). Green is the state
+        # that is deployed, whatever order the record lists them in.
+        if len(bases) == 1 and len(greens) == 1 and greens[0] == bases[0] + "-green":
+            return greens[0]
     if len(found) > 1:
         shown = ", ".join(repr(p[:64]) for p in found[:MAX_NAMED_TAGS])
         more = f" and {len(found) - MAX_NAMED_TAGS} more" if len(found) > MAX_NAMED_TAGS else ""
