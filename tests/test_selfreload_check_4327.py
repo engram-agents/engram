@@ -2805,3 +2805,94 @@ def test_root_the_readme_states_the_rule_and_the_new_argument():
     readme = (MOD / "README.md").read_text()
     assert "--mod-root" in readme
     assert "installed plugin tree" in readme and "never from the folder the harness loaded the mod from" in readme
+
+
+# ---- #5248: the deploy record's alpha_tag is the comma-joined set the installer writes; the gate reads the set
+
+SET_GREEN = "deploy/2026-12-14-green"
+SET_BASE = "deploy/2026-12-14"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        f"{SET_GREEN},v0.5.8,v0.5.8-rc3",  # deploy tag first
+        f"v0.5.8,{SET_GREEN},v0.5.8-rc3",  # in the middle
+        f"v0.5.8,v0.5.8-rc3,{SET_GREEN}",  # last
+        f"{SET_GREEN}, v0.5.8",  # a space after the comma (T5)
+        f" {SET_GREEN} ,, v0.5.8 ,",  # whitespace and empty parts are dropped
+    ],
+)
+def test_5248_t1_t5_the_one_deploy_tag_in_the_set_is_selected_whatever_its_place(make_seat, raw):
+    assert make_seat().ns["select_deploy_tag"](raw) == SET_GREEN
+
+
+@pytest.mark.parametrize("name", [BASE_TAG, GREEN_TAG])
+def test_5248_a_single_deploy_tag_is_selected_unchanged(make_seat, name):
+    assert make_seat().ns["select_deploy_tag"](name) == name
+
+
+def test_5248_a_single_release_tag_alone_is_refused_as_no_deploy_tag(make_seat):
+    _refusal(make_seat(record={"alpha_tag": "v0.5.8"}), "no deploy tag")
+
+
+def test_5248_t2_two_deploy_tags_are_refused_and_both_are_named(make_seat):
+    for raw in (f"{SET_BASE},{SET_GREEN}", f"{SET_GREEN},v0.5.8,{SET_BASE}"):
+        msg = _refusal(make_seat(record={"alpha_tag": raw}), "more than one deploy tag")
+        assert repr(SET_BASE) in msg and repr(SET_GREEN) in msg, msg
+
+
+def test_5248_t2_the_same_two_in_the_other_order_is_refused_too_ordering_never_decides(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": f"{SET_GREEN},{SET_BASE}"}), "more than one deploy tag")
+    assert repr(SET_BASE) in msg and repr(SET_GREEN) in msg, msg
+
+
+def test_5248_t3_a_set_with_no_deploy_tag_is_refused_and_the_record_is_named(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": "v0.5.8,v0.5.8-rc3"}), "no deploy tag")
+    assert "'v0.5.8,v0.5.8-rc3'" in msg, msg
+
+
+def test_5248_a_deploy_shaped_part_that_is_not_the_gates_pattern_counts_as_no_deploy_tag(make_seat):
+    _refusal(make_seat(record={"alpha_tag": "deploy/garbage,v0.5.8"}), "no deploy tag")
+
+
+def test_5248_t4_a_part_that_is_not_deployable_is_refused_and_quoted(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": f"{SET_GREEN},junk"}), "not a deployable tag")
+    assert "'junk'" in msg, msg
+    _refusal(make_seat(record={"alpha_tag": f"none,{SET_GREEN}"}), "not a deployable tag")
+
+
+def test_5248_t6_a_long_junk_part_is_echoed_bounded(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": f"{SET_GREEN},{'j' * 500}"}), "not a deployable tag")
+    assert "j" * 64 in msg and "j" * 65 not in msg, msg
+
+
+def test_5248_t6_the_zero_deploy_tag_refusal_bounds_the_record_it_echoes(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(["v0.5.8"] * 200)}), "no deploy tag")
+    assert len(msg) < 400, len(msg)
+
+
+@pytest.mark.parametrize("raw", [",", " , ,", ",,,"])
+def test_5248_a_record_of_only_empty_parts_is_the_missing_tag_refusal(make_seat, raw):
+    _refusal(make_seat(record={"alpha_tag": raw}), "alpha_tag is missing")
+
+
+def test_5248_the_none_and_empty_refusals_are_as_before(make_seat):
+    _refusal(make_seat(record={"alpha_tag": "none"}), "alpha_tag is none")
+    _refusal(make_seat(record={"alpha_tag": None}), "alpha_tag is missing")
+
+
+@pytest.mark.parametrize("tail", ["v0.5.8,v0.5.8-rc3", "v0.5.8", None])
+def test_5248_t7_a_gate_run_with_the_set_passes_with_no_hand_edit_and_verifies_the_selected_tag(make_seat, tail):
+    raw = SET_GREEN if tail is None else f"{SET_GREEN},{tail}"
+    seat = make_seat(tag=SET_GREEN, record={"alpha_tag": raw})
+    got = dict(l.split("=", 1) for l in seat.gate().splitlines())
+    assert got["ref"] == _git(seat.repo, "rev-parse", f"refs/tags/{SET_GREEN}")  # the selected tag's object
+    assert got["state"] == "green"
+
+
+def test_5248_t7_the_set_still_runs_the_tag_checks_a_deploy_tag_the_clone_lacks_is_refused(make_seat):
+    seat = make_seat(tag=SET_GREEN, record={"alpha_tag": "deploy/2026-12-15-green,v0.5.8"})
+    with pytest.raises(seat.ns["Refused"]) as info:
+        seat.gate()
+    assert "tag name must match" not in str(info.value), str(info.value)  # it got past the name, to the tag lookup
