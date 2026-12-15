@@ -114,6 +114,16 @@ def test_c10_control_the_head_alone_decides_the_verdict(tool):
     assert _ro(tool, f'sqlite3.connect(f"file:{{p}}{tail}", uri=True)') is True
 
 
+@pytest.mark.parametrize("name", ["x.dbfile:?mode=ro", "a file:b?mode=ro", " file:x.db?mode=ro"])
+def test_c12_file_text_that_is_not_the_start_is_not_read_only(tool, name):
+    """The head must START with ``file:``. A literal that merely contains the text, or has a space
+    or a prefix before it, is a plain name to SQLite and opens read-write. A substring test in
+    place of the prefix test stays green on every other cell; only these rows turn it red."""
+    assert _ro(tool, f"sqlite3.connect({name!r}, uri=True)") is False
+    assert _ro(tool, f"sqlite3.connect(f{name!r}, uri=True)") is False
+    assert _ro(tool, f"sqlite3.connect({name!r} + '', uri=True)") is False
+
+
 def test_c11_the_real_tree_still_passes_the_drift_check(tool):
     """The r12-style invariant on the real tree: committed templates equal a fresh scan."""
     cfg = REPO_ROOT / "tools" / "engramd_read_scan.config.json"
