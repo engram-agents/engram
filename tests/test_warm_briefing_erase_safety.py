@@ -33,8 +33,8 @@ TEMPLATE_PATH = REPO_ROOT / "src" / "engram" / "templates" / "template.warm-brie
 # improvement, but still a LIVE git read, and it silently `pytest.skip()`s
 # under this repo's actual nightly/release-gate CI checkout shape
 # (`actions/checkout@v4`'s default `fetch-depth: 1`, which `tests.yml` -- the
-# release gate -- still uses with no override; `nightly.yml` has fetched full
-# history since #5243, but the release run stays shallow): a shallow clone's
+# release gate -- used with no override until #4697; `nightly.yml` has fetched
+# full history since #5243): a shallow clone's
 # object database simply does
 # not contain a commit two hunks back, so `git show <SHA>:<path>` fails and
 # the control never runs at all -- an invisible always-green no-op, worse
