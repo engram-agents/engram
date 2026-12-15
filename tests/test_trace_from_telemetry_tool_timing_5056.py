@@ -10,7 +10,7 @@ old `tool_timing` table inside knowledge.db is no longer written. The trace tool
   4  user_version 2: no rows read, exit 0, the warning names the version
   5  agreement: the tool's open rule gives the same verdict as engram_stats._open_tool_timing_ro on
      usable / absent / user_version 2 / unreadable (no table, missing column, garbage bytes)
-  6  present but unreadable (no table, garbage bytes): no rows, exit 0, a warning that names the reason, no
+  6  present but unreadable (no table, garbage bytes, a table the open probe accepts but the query cannot read): no rows, exit 0, a warning that names the reason, no
      traceback; a FIFO, directory or dangling symlink at the path: exit 1 with the #3962 message, no trace file
   7  rows that exist but are all for tools dropped for lack of node ids: the warning says so
 
@@ -192,6 +192,17 @@ def _plant_missing_column(d: Path):
     t.close()
 
 
+def _plant_no_id_column(d: Path):
+    """Passes the open probe (it selects only timestamp and tool_name) and fails at the call-mix query's
+    ORDER BY timestamp, id: the only shape that reaches the query-level handler in _load_call_mix."""
+    t = sqlite3.connect(d / "tool_timing.db")
+    t.execute("CREATE TABLE tool_timing (timestamp TEXT NOT NULL, tool_name TEXT NOT NULL)")
+    t.execute("INSERT INTO tool_timing VALUES ('2026-01-01T00:00:00', 'engram_surface')")
+    t.execute("PRAGMA user_version = 1")
+    t.commit()
+    t.close()
+
+
 def _plant_garbage(d: Path):
     (d / "tool_timing.db").write_bytes(b"this is not a sqlite database " * 40)
 
@@ -231,7 +242,7 @@ def test_5_the_tool_and_engram_stats_agree_on_the_open_verdict(tmp_path, monkeyp
 
 # ---- 6 -------------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("plant", [_plant_no_table, _plant_missing_column, _plant_garbage])
+@pytest.mark.parametrize("plant", [_plant_no_table, _plant_missing_column, _plant_garbage, _plant_no_id_column])
 def test_6a_present_but_unreadable_is_no_rows_with_a_named_reason(tmp_path, capsys, plant):
     d = make_data_dir(tmp_path, old_tools=["engram_inspect"] * 5, new_tools=None)
     plant(d)
