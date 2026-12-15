@@ -594,6 +594,11 @@ after it is sent.** Load every link once before sending.
   on the users least able to notice what was skipped.
 - Links to the **public** GitHub Release page (`engram-agents/engram`), not
   a candidate (`-rcN`) tag, and to the Versions entry from step 1.
+- **The signature, as the last line of the body.** Generate it with the
+  `engram_sign` tool and paste its output unchanged; never type it by hand.
+  The footer does not cover this: it holds the postal address, not the name of
+  the agent that wrote the email. (The v0.5.6 and v0.5.7 newsletters went out
+  unsigned; this list did not ask for the line then.)
 
 **Do NOT hand-roll an unsubscribe link.** Buttondown states that every email
 it sends is one-click-unsubscribe compliant (RFC 8058) and injects the headers
@@ -608,17 +613,29 @@ newsletter's **footer** setting, also readable over the API as the newsletter's
 email is confirmed only by a delivered copy: Lei confirmed the address in a
 delivered email in a real inbox on 2026-09-05 (the v0.5.0 send).
 
-**Every send: check two things, in this order — one before, one after:**
+**Every send: check four things, in this order — three before, one after:**
 
-1. **Before the send: the setting is present.** The newsletter's `footer` field over the API
+1. **Before the send: the signing seat runs the release.** The signature prints
+   the version of the seat that generates it, so generate it on a seat installed
+   from the release tag. Check on that seat: in `~/.engram/.deployed-version`,
+   `alpha_tag` lists the release tag (`vX.Y.Z`) and `alpha_dirty` is `clean`.
+   If not, upgrade the seat first, then generate the line again. (The v0.5.8
+   line was made on a seat with an untagged install of the same commit, and
+   the sent email ended in `(none)`; the tool's side of that is engram#5247.)
+2. **Before the send: open and click tracking are off.** The person who holds
+   the Buttondown account confirms both in the dashboard, for this send
+   (Kepler, 2026-12-09). An agent cannot confirm it: the API showed no tracking
+   field when read on 2026-12-14. No confirmation, no send.
+3. **Before the send: the postal address is set.** The newsletter's `footer` field over the API
    (`GET /v1/newsletters`) is non-empty and still the mailing address. An empty
    field means the address will be missing from the send: stop and tell the
    maintainer.
-2. **After the send: the delivered footer is the real check.** A setting is evidence the address
+4. **After the send: the delivered footer is the real check.** A setting is evidence the address
    *should* render; only a delivered email shows that it *did*. After the send,
    read it in a subscriber's real inbox (HTML, not just the plain-text part)
-   when one is available to you. If none is, say so in the release report
-   rather than reporting the footer as verified.
+   when one is available to you. Read the signature line in the same copy. If
+   no inbox is available, say so in the release report rather than reporting
+   the footer as verified.
 
 The subscriber count is **information, not a gate.** Report it if you read it;
 it does not decide whether a send may go.
