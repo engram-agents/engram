@@ -40,6 +40,8 @@ import os
 import re
 import sqlite3
 import sys
+import time
+import uuid
 
 _this_dir = os.path.dirname(os.path.abspath(__file__))
 if _this_dir not in sys.path:
@@ -422,9 +424,121 @@ def _assemble_response(head: str, body_blocks: list) -> dict:
     }
 
 
-def main():
+# ---------------------------------------------------------------------------
+# Fire records (#5259, part of #2652): one `engram.hook.start` when main() begins and exactly one
+# `engram.hook.fire` from main()'s finally, so every exit the process itself reaches is timed (a kill
+# leaves a start with no fire). Counts and flags only: no prompt, person or node content.
+# Fail-soft: any failure here costs the records and nothing else. The stdin text is read ONCE, by
+# _fire_begin, and handed to _main_impl; sys.stdin itself is left alone.
+# ---------------------------------------------------------------------------
+_MAIN_MANIFEST_ID = "hooks/claude/engram-user-identity-hook.py:main"
+_FIRE_HOOK_NAME = "engram-user-identity-hook"
+_SAFE_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_FIRE = None  # this fire's record state (None outside main(), or when the emitter is unavailable)
+_FIRE_FLAG = None  # the reads flag as main() resolved it for this fire (None: not resolved yet)
+_FIRE_RAW = None  # this fire's stdin text, read once by _fire_begin (None: _main_impl reads sys.stdin itself)
+
+
+def _fire_note(**kwargs) -> None:
+    if _FIRE is not None:
+        _FIRE.update(kwargs)
+
+
+def _exit_code_of(exc: SystemExit) -> int:
+    """The process exit status a SystemExit means: None is 0, an int is itself, anything else is 1."""
+    code = exc.code
+    if code is None:
+        return 0
+    if isinstance(code, int):
+        return int(code)
+    return 1
+
+
+def _fire_begin(flag, t0):
+    global _FIRE_RAW
+    raw = None
     try:
-        hook_input = json.load(sys.stdin)
+        raw = sys.stdin.read()
+        _FIRE_RAW = raw  # sys.stdin itself is left alone: a caller may own it across fires
+    except Exception:
+        raw = None
+    fire = {"emitter": None, "id": uuid.uuid4().hex, "flag_on": flag is True, "t0": t0, "code": 1}
+    # Each step has its own try: a failure in one costs only that step, never the start record.
+    sid = "unknown"
+    try:
+        value = json.loads(raw).get("session_id") if raw else None  # a non-object payload raises here
+        if isinstance(value, str) and _SAFE_SESSION_ID.match(value):
+            sid = value
+    except Exception:
+        pass
+    try:
+        from _hooklib import resolve_runtime_dir
+
+        _tdir = resolve_runtime_dir(ENGRAM_HOME, "engram_telemetry_store.py")
+        if _tdir not in sys.path:
+            sys.path.insert(0, _tdir)
+        from engram_telemetry_store import write_telemetry_record
+        write_telemetry_record(manifest_id=_MAIN_MANIFEST_ID, event_type="engram.telemetry.reached", fields={})
+    except Exception:
+        pass
+    try:
+        from _hooklib import resolve_runtime_dir
+
+        runtime_dir = resolve_runtime_dir(ENGRAM_HOME, "engram_log_emitter.py")
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        from engram_log_emitter import Emitter
+        fire["emitter"] = Emitter.init(session_id=sid, transcript_path="")
+        fire["emitter"].emit(
+            event_type="engram.hook.start", level=1,
+            data={"hook_name": _FIRE_HOOK_NAME, "fire_id": fire["id"], "flag_on": fire["flag_on"]},
+            site="user-identity-hook.hook_start")
+    except Exception:
+        pass
+    return fire
+
+
+def _fire_end(fire) -> None:
+    if fire is None or fire["emitter"] is None:
+        return
+    try:
+        fire["emitter"].emit(
+            event_type="engram.hook.fire", level=1,
+            data={"hook_name": _FIRE_HOOK_NAME, "hook_type": "UserPromptSubmit", "fire_id": fire["id"],
+                  "duration_ms": int((time.perf_counter() - fire["t0"]) * 1000), "exit_code": fire["code"],
+                  "flag_on": fire["flag_on"]},
+            site="user-identity-hook.hook_fire")
+    except Exception:
+        pass
+
+
+def main():
+    """One fire. The flag is read ONCE per fire, here; the start record and _main_impl share it. The
+    fire record is written from the finally, so it also covers sys.exit(n) and an escaping exception."""
+    global _FIRE, _FIRE_FLAG, _FIRE_RAW
+    _t0 = time.perf_counter()
+    try:
+        _FIRE_FLAG = _owner_reads_enabled()
+    except Exception:
+        _FIRE_FLAG = None  # _main_impl then reads it itself, exactly as it always did
+    _FIRE = _fire_begin(_FIRE_FLAG, _t0)
+    try:
+        _main_impl()
+    except SystemExit as exc:
+        _fire_note(code=_exit_code_of(exc))
+        raise
+    else:
+        _fire_note(code=0)
+    finally:
+        _fire_end(_FIRE)
+        _FIRE = None
+        _FIRE_FLAG = None
+        _FIRE_RAW = None
+
+
+def _main_impl():
+    try:
+        hook_input = json.loads(_FIRE_RAW) if _FIRE_RAW is not None else json.load(sys.stdin)
     except (json.JSONDecodeError, EOFError):
         print(json.dumps({}))
         sys.exit(0)
@@ -434,7 +548,7 @@ def main():
         print(json.dumps({}))
         sys.exit(0)
 
-    if _owner_reads_enabled():
+    if _owner_reads_enabled() if _FIRE_FLAG is None else _FIRE_FLAG:
         people, failure = read_people_via_owner()
         if failure is not None:
             _emit(failure)

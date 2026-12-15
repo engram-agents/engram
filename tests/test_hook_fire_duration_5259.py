@@ -158,10 +158,14 @@ def run_hook(mod, raw: str) -> Res:
     return Res(out.getvalue(), err.getvalue(), exc)
 
 
-def outcome(res: Res):
-    """What a caller can observe of an exit: the printed bytes and how it ended."""
+def outcome(res: Res, *homes: Path):
+    """What a caller can observe of an exit: the printed bytes (a home path in them reads as <H>) and how
+    it ended."""
     e = res.exc
-    return (res.stdout, None if e is None else (type(e).__name__, e.code if isinstance(e, SystemExit) else str(e)))
+    out = res.stdout
+    for h in homes:
+        out = out.replace(str(h), "<H>")
+    return (out, None if e is None else (type(e).__name__, e.code if isinstance(e, SystemExit) else str(e)))
 
 
 # --- the two hooks, behind one adapter --------------------------------------------------------
@@ -438,7 +442,7 @@ def test_refusal_with_the_flag_on_writes_the_pair_and_leaves_stdout_unchanged(A,
     base_home = _fresh(home, "base")
     monkeypatch.setattr(el.Emitter, "init", classmethod(lambda cls, *a, **k: None))
     _, base = fire(A, base_home, monkeypatch, reads=True)
-    assert outcome(res) == outcome(base)
+    assert outcome(res, on_home) == outcome(base, base_home)
 
 
 @BOTH
@@ -708,7 +712,7 @@ def test_stdout_is_byte_identical_with_the_emitter_enabled_and_disabled(A, mode,
     _, on = fire(A, _fresh(home, "on"), monkeypatch, reads=reads, prompt=A.normal_prompt)
     monkeypatch.setattr(el.Emitter, "init", classmethod(lambda cls, *a, **k: None))
     _, off = fire(A, _fresh(home, "off"), monkeypatch, reads=reads, prompt=A.normal_prompt)
-    assert on.stdout and outcome(on) == outcome(off)
+    assert on.stdout and outcome(on, home / "on") == outcome(off, home / "off")
     assert records(home / "on", A.hook_name)[1], "the enabled run must have written its record"
     assert records(home / "off", A.hook_name) == ([], [])
 
@@ -737,16 +741,14 @@ def test_stdin_is_read_once_per_fire(A, home, monkeypatch):
     mod = A.prepare(home, monkeypatch)
     _reset_emitter()
     out = io.StringIO()
+    code = 0
     with patch("sys.stdin", _ReadOnce(A.raw(A.normal_prompt))), patch("sys.stdout", out):
-        with contextlib.suppress(SystemExit) as _:
-            try:
-                mod.main()
-            except SystemExit as e:
-                code = e.code
-            else:
-                code = None
+        try:
+            mod.main()
+        except SystemExit as e:
+            code = e.code
     _reset_emitter()
-    assert code == 0, code
+    assert code in (0, None), code
     if A is ADAPTERS[0]:
         assert "pn_0001" in out.getvalue() or "Alice" in out.getvalue(), out.getvalue()
     s, f = one_pair(A, home)
@@ -1027,7 +1029,8 @@ def test_stop_stdout_is_byte_identical_with_the_emitter_enabled_and_disabled(mod
     _, on = stop_fire(_fresh(home, "on"), monkeypatch, current=current, flag=flag, raw=raw)
     monkeypatch.setattr(el.Emitter, "init", classmethod(lambda cls, *a, **k: None))
     _, off = stop_fire(_fresh(home, "off"), monkeypatch, current=current, flag=flag, raw=raw)
-    assert outcome(on) == outcome(off) and on.stderr == off.stderr
+    assert outcome(on, home / "on") == outcome(off, home / "off")
+    assert on.stderr.replace(str(home / "on"), "<H>") == off.stderr.replace(str(home / "off"), "<H>")
     assert len(records(home / "on", STOP)[1]) == 1 and records(home / "off", STOP) == ([], [])
     if mode == "active-failure":
         assert on.stdout == ""

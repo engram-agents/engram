@@ -18,6 +18,7 @@ import socket
 import sqlite3
 import sys
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -340,9 +341,13 @@ def _owner_writes_enabled() -> bool:
 
 
 def _new_owner_run() -> dict:
-    """The owner state of ONE fire: both flags read once, each only through flag_on."""
-    reads = _owner_reads_enabled()      # resets the shared flag-failure slot
-    writes = _owner_writes_enabled()
+    """The owner state of ONE fire: both flags read once, each only through flag_on. Inside main() the
+    pair is the one main() already read for the fire records (#5259), so the records and the fire agree."""
+    if _FIRE_FLAGS is not None:
+        reads, writes = _FIRE_FLAGS
+    else:
+        reads = _owner_reads_enabled()      # resets the shared flag-failure slot
+        writes = _owner_writes_enabled()
     return {"on": reads, "writes_on": writes, "conn": None, "failure": None, "write_failure": None, "degraded": []}
 
 
@@ -4357,18 +4362,111 @@ def _assemble_response(head_blocks: list, body_blocks: list, kept_out=None) -> d
     }
 
 
+# ---------------------------------------------------------------------------
+# Fire records (#5259, part of #2652): one `engram.hook.start` when main() begins and exactly one
+# `engram.hook.fire` from main()'s finally, so every exit the process itself reaches is timed (a kill
+# leaves a start with no fire). Counts and flags only: no prompt, node or person content.
+# Fail-soft: any failure here costs the records and nothing else. The stdin text is read ONCE, by
+# _fire_begin, and handed to _main_impl; sys.stdin itself is left alone.
+# ---------------------------------------------------------------------------
+_FIRE_HOOK_NAME = "engram-surface-hook"
+_SAFE_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_FIRE = None  # this fire's record state (None outside main(), or when the emitter is unavailable)
+_FIRE_FLAGS = None  # (reads, writes) as main() resolved them for this fire (None: not resolved yet)
+_FIRE_RAW = None  # this fire's stdin text, read once by _fire_begin (None: _main_impl reads sys.stdin itself)
+
+
+def _fire_note(**kwargs) -> None:
+    if _FIRE is not None:
+        _FIRE.update(kwargs)
+
+
+def _exit_code_of(exc: SystemExit) -> int:
+    """The process exit status a SystemExit means: None is 0, an int is itself, anything else is 1."""
+    code = exc.code
+    if code is None:
+        return 0
+    if isinstance(code, int):
+        return int(code)
+    return 1
+
+
+def _fire_begin(flags, t0):
+    global _FIRE_RAW
+    raw = None
+    try:
+        raw = sys.stdin.read()
+        _FIRE_RAW = raw  # sys.stdin itself is left alone: a caller may own it across fires
+    except Exception:
+        raw = None
+    reads, writes = flags if flags is not None else (False, False)
+    fire = {"emitter": None, "id": uuid.uuid4().hex, "flag_on": reads is True,
+            "write_flag_on": writes is True, "t0": t0, "code": 1}
+    # Each step has its own try: a failure in one costs only that step, never the start record.
+    sid = "unknown"
+    try:
+        value = json.loads(raw).get("session_id") if raw else None  # a non-object payload raises here
+        if isinstance(value, str) and _SAFE_SESSION_ID.match(value):
+            sid = value
+    except Exception:
+        pass
+    try:
+        from engram_log_emitter import Emitter
+        fire["emitter"] = Emitter.init(session_id=sid, transcript_path="")
+        fire["emitter"].emit(
+            event_type="engram.hook.start", level=1,
+            data={"hook_name": _FIRE_HOOK_NAME, "fire_id": fire["id"], "flag_on": fire["flag_on"],
+                  "write_flag_on": fire["write_flag_on"]},
+            site="surface-hook.hook_start")
+    except Exception:
+        pass
+    return fire
+
+
+def _fire_end(fire) -> None:
+    if fire is None or fire["emitter"] is None:
+        return
+    try:
+        fire["emitter"].emit(
+            event_type="engram.hook.fire", level=1,
+            data={"hook_name": _FIRE_HOOK_NAME, "hook_type": "UserPromptSubmit", "fire_id": fire["id"],
+                  "duration_ms": int((time.perf_counter() - fire["t0"]) * 1000), "exit_code": fire["code"],
+                  "flag_on": fire["flag_on"], "write_flag_on": fire["write_flag_on"]},
+            site="surface-hook.hook_fire")
+    except Exception:
+        pass
+
+
 def main():
     """One fire. The owner state (#3821) lives for exactly this call: set by `_main_impl` and
     reset here on every way out, so a later standalone caller of a site is never left reading
-    through a stale shim."""
+    through a stale shim. The two owner flags are read ONCE per fire, here (#5259); the start record
+    and _main_impl share them. The fire record is written from the finally, so it also covers
+    sys.exit(n) and an escaping exception."""
     global _OWNER_RUN
     global _MOMENT_CURSOR_UNAVAILABLE_SEEN
+    global _FIRE, _FIRE_FLAGS, _FIRE_RAW
+    _t0 = time.perf_counter()
     _MOMENT_CURSOR_UNAVAILABLE_SEEN = False
     try:
+        _FIRE_FLAGS = (_owner_reads_enabled(), _owner_writes_enabled())
+    except Exception:
+        _FIRE_FLAGS = None  # _new_owner_run then reads them itself, exactly as it always did
+    _FIRE = _fire_begin(_FIRE_FLAGS, _t0)
+    try:
         _main_impl()
+    except SystemExit as exc:
+        _fire_note(code=_exit_code_of(exc))
+        raise
+    else:
+        _fire_note(code=0)
     finally:
+        _fire_end(_FIRE)
         _OWNER_RUN = None
         _MOMENT_CURSOR_UNAVAILABLE_SEEN = False
+        _FIRE = None
+        _FIRE_FLAGS = None
+        _FIRE_RAW = None
 
 
 def _main_impl():
@@ -4378,7 +4476,7 @@ def _main_impl():
     write_telemetry_record(manifest_id=_MAIN_MANIFEST_ID, event_type="engram.telemetry.reached", fields={})
 
     try:
-        hook_input = json.load(sys.stdin)
+        hook_input = json.loads(_FIRE_RAW) if _FIRE_RAW is not None else json.load(sys.stdin)
     except (json.JSONDecodeError, EOFError):
         sys.exit(1)
 

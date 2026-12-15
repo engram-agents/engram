@@ -1183,6 +1183,8 @@
       "tier": "essential",
       "dest": "hooks/engram-surface-hook.py",
       "telemetry": [
+        {"site": "surface-hook.hook_start", "trigger": "UserPromptSubmit hook main(): top of every fire", "note": "engram.hook.start (#5259); a start with no matching fire is a killed fire"},
+        {"site": "surface-hook.hook_fire", "trigger": "UserPromptSubmit hook main(): every exit path", "note": "engram.hook.fire (#5259); duration_ms, exit_code, flag_on and write_flag_on; no content"},
         {"site": "surface-hook.surface_fire", "trigger": "UserPromptSubmit hook main()"},
         {"site": "surface-hook.trigger_fire", "trigger": "UserPromptSubmit hook main()"},
         {"site": "surface-hook.render_size", "trigger": "UserPromptSubmit hook main()"}
@@ -1222,14 +1224,19 @@
     {
       "path": "hooks/claude/engram-user-identity-hook.py",
       "tier": "essential",
-      "dest": "hooks/engram-user-identity-hook.py"
+      "dest": "hooks/engram-user-identity-hook.py",
+      "telemetry": [
+        {"site": "user-identity-hook.hook_start", "trigger": "UserPromptSubmit hook main(): top of every fire", "note": "engram.hook.start (#5259); a start with no matching fire is a killed fire"},
+        {"site": "user-identity-hook.hook_fire", "trigger": "UserPromptSubmit hook main(): every exit path", "note": "engram.hook.fire (#5259); duration_ms, exit_code and flag_on; no content"}
+      ]
     },
     {
       "path": "hooks/claude/engram-stop-hook.py",
       "tier": "essential",
       "dest": "hooks/engram-stop-hook.py",
       "telemetry": [
-        {"site": "stop-hook.hook_fire", "trigger": "Stop hook main()"}
+        {"site": "stop-hook.hook_start", "trigger": "Stop hook main(): once the payload is parsed, before the maturity read", "note": "engram.hook.start (#5259); a start with no matching fire is a killed fire"},
+        {"site": "stop-hook.hook_fire", "trigger": "Stop hook main(): every exit path", "note": "engram.hook.fire; fire_id and flag_on added by #5259, written from the finally so muted, suppressed and owner-failure fires are timed"}
       ]
     },
     {
