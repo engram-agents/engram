@@ -93,9 +93,10 @@ gate <update|reload> --seat-home <absolute dir> --mod-root <absolute dir>
          inside it. Both refusals name both paths. They come after the seat-home checks and before the deploy
          record; `digest`, `diff` and `export-and-compare` never look at the position;
       3. `<seat_home>/.deployed-version` (`key=value` lines) is readable, with `alpha_tag` set and
-         not `none`, `alpha_sha` 7 to 40 hex (compared in lower case) and `alpha_dirty` equal to `clean`;
+         not `none` (it may be the comma-joined set of deployable tags: `select_deploy_tag` picks the one
+         deploy tag name in it), `alpha_sha` 7 to 40 hex (compared in lower case) and `alpha_dirty` equal to `clean`;
       4. `selfreload_source_clone` in `<seat_home>/config.json` is an absolute path to a git repository;
-      5. `verify_tag(clone, alpha_tag, pin, seat_home)` passes (its refusals pass through; a tag
+      5. `verify_tag(clone, <the selected deploy tag>, pin, seat_home)` passes (its refusals pass through; a tag
          that is not in that clone has its own reason);
       6. the signed `commit:` starts with `alpha_sha`;
       7. the `tier` in `<seat_home>/marketplace/plugins/engram/.engram-build-manifest.json` equals
@@ -415,6 +416,32 @@ def _pinned_keys(raw) -> dict[str, str]:
     return keys
 
 
+MAX_NAMED_TAGS = 5  # the record is agent-writable: a refusal names at most this many candidates, then "and K more"
+DEPLOYABLE_TAG = re.compile(r"(v|deploy/)")  # the installer's deployable predicate (deploy_tag.py)
+
+
+def select_deploy_tag(raw: str) -> str:
+    """The deploy record's `alpha_tag` is the comma-joined set of deployable tags at the installed commit, so a release
+    commit lists its `v*` tags beside the signed `deploy/*` tag (#5248). Split on commas, trim, drop empty parts; every
+    part must be deployable (`v*` or `deploy/*`); exactly one must be a deploy tag name this gate accepts. Order never
+    decides: two deploy tags, or none, is a refusal. The record is agent-writable, so anything echoed is bounded."""
+    parts = [p.strip() for p in raw.split(",")]
+    parts = [p for p in parts if p]
+    if not parts:
+        raise Refused("the deploy record has no tag: alpha_tag is missing")
+    for part in parts:
+        if not DEPLOYABLE_TAG.match(part):
+            raise Refused(f"the deploy record lists a part that is not a deployable tag (v* or deploy/*): {part[:64]!r}")
+    found = [p for p in parts if BASE_TAG_NAME.fullmatch(p) or GREEN_TAG_NAME.fullmatch(p)]
+    if not found:
+        raise Refused(f"the deploy record lists no deploy tag (deploy/YYYY-MM-DD or deploy/YYYY-MM-DD-green): {raw[:200]!r}")
+    if len(found) > 1:
+        shown = ", ".join(repr(p[:64]) for p in found[:MAX_NAMED_TAGS])
+        more = f" and {len(found) - MAX_NAMED_TAGS} more" if len(found) > MAX_NAMED_TAGS else ""
+        raise Refused(f"the deploy record lists more than one deploy tag: {shown}{more}")
+    return found[0]
+
+
 def verify_tag(repo: str, name: str, pin, seat_home: str | None = None) -> Release:
     """`pin`: fingerprint -> holder (see PINNED_KEYS). EITHER pinned key verifies; the matched holder rides on the
     Release as `signer`. In the tagged state, after the signature verifies and the annotation parses, and BEFORE
@@ -594,7 +621,7 @@ def run_gate(step: str, seat_home: str | None, pin, mod_root: str | None = None)
         _need_repo(clone)
     except Refused as why:
         raise Refused(f"selfreload_source_clone is not a git repository ({why})") from why
-    rel = verify_tag(clone, alpha_tag, pin, seat_home)
+    rel = verify_tag(clone, select_deploy_tag(alpha_tag), pin, seat_home)
     if not rel.commit.lower().startswith(alpha_sha):
         raise Refused("the signed commit differs from the installed record (alpha_sha)")
     root = os.path.join(seat_home, "marketplace", "plugins", "engram")

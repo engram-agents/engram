@@ -2805,3 +2805,152 @@ def test_root_the_readme_states_the_rule_and_the_new_argument():
     readme = (MOD / "README.md").read_text()
     assert "--mod-root" in readme
     assert "installed plugin tree" in readme and "never from the folder the harness loaded the mod from" in readme
+
+
+# ---- #5248: the deploy record's alpha_tag is the comma-joined set the installer writes; the gate reads the set
+
+SET_GREEN = "deploy/2026-12-14-green"
+SET_BASE = "deploy/2026-12-14"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        f"{SET_GREEN},v0.5.8,v0.5.8-rc3",  # deploy tag first
+        f"v0.5.8,{SET_GREEN},v0.5.8-rc3",  # in the middle
+        f"v0.5.8,v0.5.8-rc3,{SET_GREEN}",  # last
+        f"{SET_GREEN}, v0.5.8",  # a space after the comma (T5)
+        f" {SET_GREEN} ,, v0.5.8 ,",  # whitespace and empty parts are dropped
+    ],
+)
+def test_5248_t1_t5_the_one_deploy_tag_in_the_set_is_selected_whatever_its_place(make_seat, raw):
+    assert make_seat().ns["select_deploy_tag"](raw) == SET_GREEN
+
+
+@pytest.mark.parametrize("name", [BASE_TAG, GREEN_TAG])
+def test_5248_a_single_deploy_tag_is_selected_unchanged(make_seat, name):
+    assert make_seat().ns["select_deploy_tag"](name) == name
+
+
+def test_5248_a_single_release_tag_alone_is_refused_as_no_deploy_tag(make_seat):
+    _refusal(make_seat(record={"alpha_tag": "v0.5.8"}), "no deploy tag")
+
+
+def test_5248_t2_two_deploy_tags_are_refused_and_both_are_named(make_seat):
+    for raw in (f"{SET_BASE},{SET_GREEN}", f"{SET_GREEN},v0.5.8,{SET_BASE}"):
+        msg = _refusal(make_seat(record={"alpha_tag": raw}), "more than one deploy tag")
+        assert repr(SET_BASE) in msg and repr(SET_GREEN) in msg, msg
+
+
+def test_5248_t2_the_same_two_in_the_other_order_is_refused_too_ordering_never_decides(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": f"{SET_GREEN},{SET_BASE}"}), "more than one deploy tag")
+    assert repr(SET_BASE) in msg and repr(SET_GREEN) in msg, msg
+
+
+def test_5248_t3_a_set_with_no_deploy_tag_is_refused_and_the_record_is_named(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": "v0.5.8,v0.5.8-rc3"}), "no deploy tag")
+    assert "'v0.5.8,v0.5.8-rc3'" in msg, msg
+
+
+def test_5248_a_deploy_shaped_part_that_is_not_the_gates_pattern_counts_as_no_deploy_tag(make_seat):
+    _refusal(make_seat(record={"alpha_tag": "deploy/garbage,v0.5.8"}), "no deploy tag")
+
+
+def test_5248_t4_a_part_that_is_not_deployable_is_refused_and_quoted(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": f"{SET_GREEN},junk"}), "not a deployable tag")
+    assert "'junk'" in msg, msg
+    _refusal(make_seat(record={"alpha_tag": f"none,{SET_GREEN}"}), "not a deployable tag")
+
+
+def test_5248_t6_a_long_junk_part_is_echoed_bounded(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": f"{SET_GREEN},{'j' * 500}"}), "not a deployable tag")
+    assert "j" * 64 in msg and "j" * 65 not in msg, msg
+
+
+def test_5248_t6_the_zero_deploy_tag_refusal_bounds_the_record_it_echoes(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(["v0.5.8"] * 200)}), "no deploy tag")
+    assert len(msg) < 400, len(msg)
+
+
+@pytest.mark.parametrize("raw", [",", " , ,", ",,,"])
+def test_5248_a_record_of_only_empty_parts_is_the_missing_tag_refusal(make_seat, raw):
+    _refusal(make_seat(record={"alpha_tag": raw}), "alpha_tag is missing")
+
+
+def test_5248_the_none_and_empty_refusals_are_as_before(make_seat):
+    _refusal(make_seat(record={"alpha_tag": "none"}), "alpha_tag is none")
+    _refusal(make_seat(record={"alpha_tag": None}), "alpha_tag is missing")
+
+
+@pytest.mark.parametrize("tail", ["v0.5.8,v0.5.8-rc3", "v0.5.8", None])
+def test_5248_t7_a_gate_run_with_the_set_passes_with_no_hand_edit_and_verifies_the_selected_tag(make_seat, tail):
+    raw = SET_GREEN if tail is None else f"{SET_GREEN},{tail}"
+    seat = make_seat(tag=SET_GREEN, record={"alpha_tag": raw})
+    got = dict(l.split("=", 1) for l in seat.gate().splitlines())
+    assert got["ref"] == _git(seat.repo, "rev-parse", f"refs/tags/{SET_GREEN}")  # the selected tag's object
+    assert got["state"] == "green"
+
+
+def test_5248_t7_the_set_still_runs_the_tag_checks_a_deploy_tag_the_clone_lacks_is_refused(make_seat):
+    seat = make_seat(tag=SET_GREEN, record={"alpha_tag": "deploy/2026-12-15-green,v0.5.8"})
+    with pytest.raises(seat.ns["Refused"]) as info:
+        seat.gate()
+    assert "tag name must match" not in str(info.value), str(info.value)  # it got past the name, to the tag lookup
+
+
+# ---- #5248 fold of fairy round 1: anchoring, duplicates, fullmatch, and the total bound of the multi-tag message
+
+
+@pytest.mark.parametrize("part", ["xv1", "release-v1", "my-deploy/x", "deploy-x"])
+def test_5248_r1_a_part_that_only_contains_v_or_deploy_slash_is_not_deployable(make_seat, part):
+    """Rule 2 is anchored at the start: `search` would let these through; `(v|deploy)` without the slash would let
+    `deploy-x` through."""
+    msg = _refusal(make_seat(record={"alpha_tag": f"{SET_GREEN},{part}"}), "not a deployable tag")
+    assert repr(part) in msg, msg
+
+
+@pytest.mark.parametrize("raw", [f"{SET_GREEN},{SET_GREEN}", f"{SET_GREEN},v0.5.8,{SET_GREEN}"])
+def test_5248_r1_the_same_deploy_tag_listed_twice_is_refused_as_more_than_one(make_seat, raw):
+    """INFERRED from the ruling's "two or more": the installer writes a sorted set, so a repeat is not an installer
+    shape; it is refused, not de-duplicated."""
+    msg = _refusal(make_seat(record={"alpha_tag": raw}), "more than one deploy tag")
+    assert repr(SET_GREEN) in msg, msg
+
+
+@pytest.mark.parametrize("bad", [f"{SET_GREEN}X", f"{SET_GREEN}-", "deploy/2026-12-14-greenX", "deploy/2026-12-14-green-"])
+def test_5248_r1_a_deploy_shaped_part_that_is_only_a_prefix_match_is_no_deploy_tag(make_seat, bad):
+    """`found` takes full matches only: a part that merely starts like a deploy tag is zero deploy tags (this
+    gate's message), not a pass to verify_tag's name-shape refusal."""
+    msg = _refusal(make_seat(record={"alpha_tag": f"{bad},v0.5.8"}), "no deploy tag")
+    assert "tag name must match" not in msg, msg
+
+
+def _days(n):
+    return [f"deploy/2026-12-{d:02d}" for d in range(1, n + 1)]
+
+
+def test_5248_r1_three_candidates_are_all_named(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(_days(3))}), "more than one deploy tag")
+    assert all(repr(t) in msg for t in _days(3)) and "more" not in msg.split("tag:", 1)[1], msg
+
+
+def test_5248_r1_five_candidates_are_all_named_and_there_is_no_and_more(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(_days(5))}), "more than one deploy tag")
+    assert all(repr(t) in msg for t in _days(5)) and " and " not in msg, msg
+
+
+def test_5248_r1_eight_candidates_name_five_and_say_and_three_more(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(_days(8))}), "more than one deploy tag")
+    assert all(repr(t) in msg for t in _days(5)) and not any(repr(t) in msg for t in _days(8)[5:]), msg
+    assert msg.endswith(" and 3 more"), msg
+
+
+def test_5248_r1_six_candidates_say_and_one_more(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join(_days(6))}), "more than one deploy tag")
+    assert msg.endswith(" and 1 more") and repr(_days(6)[5]) not in msg, msg
+
+
+def test_5248_r1_a_hundred_thousand_repeated_parts_are_refused_with_a_small_message(make_seat):
+    msg = _refusal(make_seat(record={"alpha_tag": ",".join([SET_GREEN] * 100000)}), "more than one deploy tag")
+    assert len(msg) < 1024, len(msg)
+    assert msg.endswith(" and 99995 more"), msg[-40:]
