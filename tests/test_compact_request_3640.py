@@ -190,6 +190,7 @@ def test_p1_happy_path(tool, monkeypatch, tmp_path, capsys):
     assert "work" in ctx and "scheduleWakeup" in ctx and "1800" in ctx and "2026-10-11T13:05:27Z" in ctx
     # request.json: exactly the contract keys, matching digest, matching session
     req = json.loads((d / "request.json").read_text(encoding="utf-8"))
+    # the four keys; `wake_for` only when BOTH wake flags parse (C1), and this call passes none
     assert set(req) == {"requested_at", "session_id", "loop", "context_sha256"}
     assert req["session_id"] == SESSION
     assert req["loop"] is True
@@ -782,3 +783,136 @@ def test_w6_warm_briefing_refusal_comes_before_the_wake_check(tool, monkeypatch,
     assert _run(tool, monkeypatch, home, wake=False) == 3
     err = capsys.readouterr().err
     assert "anchor count" in err and "no wake declared" not in err
+
+
+# --------------------------------------------------------------------------- C1-C5 request.json carries the wake time (part of #4426)
+
+NOW_NOON = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _stamp(tool, now: datetime, armed: str | None, wake: str | None):
+    return tool.wake_for_timestamp(armed, wake, now)
+
+
+@pytest.mark.parametrize(
+    "now, armed, wake, expected",
+    [
+        # ordinary same-day: armed 11:58, wake 12:03, now 12:00
+        (NOW_NOON, "11:58Z", "12:03Z", "2026-12-15T12:03:00Z"),
+        # armed in the earlier hours, wake later the same day
+        (NOW_NOON, "09:41Z", "09:46Z", "2026-12-15T09:46:00Z"),
+        # the midnight crossing, now BEFORE midnight: armed 23:58 today, wake 00:03 is the NEXT date
+        (datetime(2026, 12, 15, 23, 59, 30, tzinfo=timezone.utc), "23:58Z", "00:03Z", "2026-12-16T00:03:00Z"),
+        # the midnight crossing, now AFTER midnight: armed 23:58 was YESTERDAY, wake 00:03 is today
+        (datetime(2026, 12, 16, 0, 0, 30, tzinfo=timezone.utc), "23:58Z", "00:03Z", "2026-12-16T00:03:00Z"),
+        # equal clock times: a delay of zero, the stamp is the armed moment itself (not ahead of anything)
+        (NOW_NOON, "12:00Z", "12:00Z", "2026-12-15T12:00:00Z"),
+        # a wake clock time earlier than the armed one is the next day
+        (NOW_NOON, "12:05Z", "12:00Z", "2026-12-16T12:00:00Z"),
+        (NOW_NOON, "00:00Z", "23:59Z", "2026-12-15T23:59:00Z"),
+    ],
+    ids=["same-day", "earlier-armed", "midnight-now-before", "midnight-now-after", "equal", "wrap-next-day", "from-midnight"],
+)
+def test_c2_the_date_is_derived_not_typed(tool, now, armed, wake, expected):
+    assert _stamp(tool, now, armed, wake) == expected
+
+
+@pytest.mark.parametrize(
+    "armed, wake",
+    [
+        ("9:41Z", "09:46Z"),     # one-digit hour
+        ("09:41", "09:46Z"),     # no Z
+        ("09:41Z", "09:46z"),    # lower-case z
+        ("24:00Z", "09:46Z"),    # hour 24
+        ("09:41Z", "10:60Z"),    # minute 60
+        ("09:41Z", "09:46Z\n"),  # trailing newline
+        ("09:41Z", "٠٩:٤٦Z"),  # non-ASCII digits
+        ("09:41Z", ""),
+        ("", "09:46Z"),
+        (None, "09:46Z"),
+        ("09:41Z", None),
+        (None, None),
+    ],
+)
+def test_c3_a_pair_that_does_not_parse_has_no_stamp(tool, armed, wake):
+    assert _stamp(tool, NOW_NOON, armed, wake) is None
+
+
+def _frozen(tool, monkeypatch, now: datetime = NOW_NOON):
+    monkeypatch.setattr(tool, "_now_utc", lambda: now)
+
+
+def _request(home: Path) -> dict:
+    return json.loads((_compact_dir(home) / "request.json").read_text(encoding="utf-8"))
+
+
+def test_c1_the_pair_adds_exactly_one_key(tool, monkeypatch, tmp_path):
+    _frozen(tool, monkeypatch)
+    home = _make_home(tmp_path)
+    assert _run(tool, monkeypatch, home, "--wake-armed-at", "11:58Z", "--wake-for", "12:03Z") == 0
+    req = _request(home)
+    assert set(req) == {"requested_at", "session_id", "loop", "context_sha256", "wake_for"}
+    assert req["wake_for"] == "2026-12-15T12:03:00Z"
+    assert req["loop"] is False and req["session_id"] == SESSION
+
+
+def test_c1_under_a_loop_marker_the_pair_also_adds_the_key(tool, monkeypatch, tmp_path):
+    _frozen(tool, monkeypatch)
+    home = _make_home(tmp_path, loop=LOOP)
+    assert _run(tool, monkeypatch, home, "--wake-armed-at", "11:58Z", "--wake-for", "12:28Z") == 0
+    req = _request(home)
+    assert req["wake_for"] == "2026-12-15T12:28:00Z" and req["loop"] is True
+
+
+def test_c1_a_loop_marker_with_no_flags_has_no_key_and_no_stderr(tool, monkeypatch, tmp_path, capsys):
+    home = _make_home(tmp_path, loop=LOOP)
+    assert _run(tool, monkeypatch, home) == 0
+    req = _request(home)
+    assert "wake_for" not in req  # absent, never null, never empty
+    assert set(req) == {"requested_at", "session_id", "loop", "context_sha256"}
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ("--wake-armed-at", "9:41Z", "--wake-for", "09:46Z"),
+        ("--wake-armed-at", "09:41Z", "--wake-for", "10:60Z"),
+        ("--wake-armed-at", "24:00Z", "--wake-for", "09:46Z"),
+        ("--wake-armed-at", "09:41Z"),
+        ("--wake-for", "09:46Z"),
+    ],
+    ids=["shape", "minute-60", "hour-24", "armed-only", "for-only"],
+)
+def test_c3_loop_marker_with_a_bad_pair_warns_once_and_writes_no_key(tool, monkeypatch, tmp_path, capsys, flags):
+    home = _make_home(tmp_path, loop=LOOP)
+    assert _run(tool, monkeypatch, home, *flags) == 0
+    assert "wake_for" not in _request(home)
+    lines = capsys.readouterr().err.strip().splitlines()
+    warn = [ln for ln in lines if "not understood" in ln]
+    assert len(warn) == 1 and "carries none" in warn[0], lines
+
+
+def test_c3_a_non_empty_malformed_pair_still_declares_the_wake_and_exits_0(tool, monkeypatch, tmp_path, capsys):
+    home = _make_home(tmp_path)  # no loop marker
+    assert _run(tool, monkeypatch, home, "--wake-armed-at", "9:41Z", "--wake-for", "later") == 0
+    assert "wake_for" not in _request(home)
+    err = capsys.readouterr().err
+    assert len([ln for ln in err.splitlines() if "not understood" in ln]) == 1
+
+
+def test_c3_no_wake_declared_still_refuses_with_the_old_line(tool, monkeypatch, tmp_path, capsys):
+    home = _make_home(tmp_path)
+    assert _run(tool, monkeypatch, home, wake=False) == 3
+    err = capsys.readouterr().err
+    assert "no wake declared" in err and "not understood" not in err
+    assert _nothing_written(home)
+
+
+def test_c4_the_loop_section_text_is_unchanged_by_the_stamp(tool, monkeypatch, tmp_path):
+    _frozen(tool, monkeypatch)
+    home = _make_home(tmp_path, loop=LOOP)
+    assert _run(tool, monkeypatch, home, "--wake-armed-at", "11:58Z", "--wake-for", "12:28Z") == 0
+    ctx = (_compact_dir(home) / "context.md").read_text(encoding="utf-8")
+    assert "a ScheduleWakeup was armed at 11:58Z for 12:28Z" in ctx
+    assert "2026-12-15" not in ctx.split("## Loop", 1)[1]

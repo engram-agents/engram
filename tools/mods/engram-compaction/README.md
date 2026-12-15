@@ -70,6 +70,22 @@ Decisions, with their reasons:
     leaves an emptied context and nothing to start a turn, which is worse than not compacting. The harness's documented
     behaviour is to compact by itself at its own ceiling (not exercised here), so a denied request is not expected to strand anybody. The next request after a person's prompt compacts and
     submits again.
+  - **Exception: a recorded wake still ahead lets the compaction run at the cap, with no continuation.** `compact-request.py`
+    writes one more key into `request.json`, `wake_for`, a full UTC timestamp (`YYYY-MM-DDTHH:MM:00Z`) derived from the
+    two wake flags (its date comes from the clock, not from the caller). At the cap, a request whose `wake_for` is a
+    string, parses, is strictly after now and at most `MAX_WAKE_AHEAD_MS` (2 hours) ahead is COMPACTED as usual with ONE
+    difference: nothing is submitted, so the counter does not move; the seat's own wake starts the next turn. One log line
+    says the budget was reached and the recorded wake lets the compaction run with no continuation. Any other request at the
+    cap (no wake, a wake already past or equal to now, a malformed string, a number, `null`, or one more than 2 hours
+    ahead) is denied exactly as above. Below the cap the field changes nothing: one continuation, whatever it says.
+    Why: a looping seat has its own timer, and refusing there throws away the context the nap assembled (the project
+    lead's own record showed a looping seat compacting itself eight times in under five hours, three of them inside one
+    stretch with no person's prompt). Why the bound: a nap's one-shot wake is minutes ahead and a heartbeat is at most
+    about an hour, so a forged far-future time cannot switch the cap off for good. A loop marker alone is NOT a wake
+    (the request's `loop` field is not read for this); the wake must be recorded in `wake_for`.
+  - **`wake_for` is a claim in a file the seat can write**, so this exception is an accident backstop, not a control: a
+    seat (or anything that can write `request.json`) can state a wake that nothing has armed, and the mod does not check
+    that one exists.
   - **The counter is a backstop, said plainly.** It is held in memory in the closure of `register`, so a mod restart or a
     plugin reload resets it to 0. It is incremented where the submit is made, never at request time. It bounds
     continuations per external input (a person's prompt resets it), NOT continuations in total, and must not be read as a
@@ -107,6 +123,7 @@ follow-up change removes it once a seat has run this mod.
 - The permission mode of the turn the submit starts is not measured. The harness type file shows the submit args carry no
   permission field, so the turn should run in the session's current mode; one run from a seat in a restrictive mode
   would settle it.
+- A one-shot session cron that came due while the compaction was running was held, not lost: its prompt reached the model 17 ms after the compact_boundary, before the mod's own continuation (one run; interactive harness 2.1.347; a probe copy of the mod that held the compaction about 45 seconds on purpose, so the window was far longer than a real compaction; a one-shot cron, not a ScheduleWakeup heartbeat, which was not measured).
 - Consume-once rests on parse-failure-as-absent plus the write-before-compact ordering, NOT on write atomicity
   (`$.fs.write` gives none): the tombstone is a full overwrite, and no prefix of it is valid JSON.
 
