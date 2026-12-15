@@ -29,6 +29,8 @@ TIERS = REPO / "src" / "build" / "packaging" / "tiers.json"
 PREFIX = "AWAY-NIGHT MORNING WAKE: the host was not rebooted; run this boot charge now.\n"
 CHARGE = "Boot charge line one — café\r\nsecond line, no trailing newline"
 PLACEHOLDER = "{{HARNESS_BOOT_INSTRUCTIONS}}"
+FIXED_EPOCH = 1700000000  # 2023-11-14T22:13:20Z: both sides read this mtime
+FIXED_ISO = "2023-11-14T22:13:20Z"
 IS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
 
 
@@ -56,10 +58,14 @@ class Env:
         return self.flag(d)
 
     def override(self, text=CHARGE):
-        (self.eng / "boot-charge-claude.md").write_bytes(text.encode("utf-8"))
+        p = self.eng / "boot-charge-claude.md"
+        p.write_bytes(text.encode("utf-8"))
+        os.utime(p, (FIXED_EPOCH, FIXED_EPOCH))
 
     def legacy(self, text):
-        (self.eng / "boot-charge.md").write_bytes(text.encode("utf-8"))
+        p = self.eng / "boot-charge.md"
+        p.write_bytes(text.encode("utf-8"))
+        os.utime(p, (FIXED_EPOCH, FIXED_EPOCH))
 
     def profile(self, text):
         (self.eng / "boot-charge-profile").write_text(text)
@@ -128,7 +134,7 @@ def test_arm_evening(env):
     assert rc == 0 and d["status"] == "arm"
     assert d["fire_at"] == "2026-11-07T08:15"
     assert d["cron"] == "15 8 7 11 *"
-    assert d["prompt"] == PREFIX + CHARGE  # byte-for-byte, no strip, no added newline
+    assert d["prompt"] == PREFIX + _header_override(env.eng / "boot-charge-claude.md") + CHARGE  # byte-for-byte, no strip, no added newline
     assert d["final_line"] == "Away-night wake: one-shot at 2026-11-07T08:15 local (set_by commander)."
 
 
@@ -157,7 +163,7 @@ def test_default_home_follows_engram_home_env(env):
     env.override()
     rc, d = _run_env_home(env, str(env.eng))
     assert rc == 0 and d["status"] == "arm"
-    assert d["prompt"] == PREFIX + CHARGE
+    assert d["prompt"] == PREFIX + _header_override(env.eng / "boot-charge-claude.md") + CHARGE
 
 
 def test_relative_engram_home_is_refused_loudly(env):
@@ -335,21 +341,21 @@ def test_override_wins_over_legacy(env):
     env.good_flag()
     env.override("OVERRIDE")
     env.legacy("LEGACY")
-    assert env.run()[1]["prompt"] == PREFIX + "OVERRIDE"
+    assert env.run()[1]["prompt"].endswith("\nOVERRIDE")
 
 
 def test_legacy_used_when_no_override(env):
     env.good_flag()
     env.legacy("LEGACY\n")
-    assert env.run()[1]["prompt"] == PREFIX + "LEGACY\n"
+    assert env.run()[1]["prompt"].endswith("\nLEGACY\n")
 
 
 def test_trailing_newline_preserved_and_not_added(env):
     env.good_flag()
     env.override("with newline\n")
-    assert env.run()[1]["prompt"] == PREFIX + "with newline\n"
+    assert env.run()[1]["prompt"] == PREFIX + _header_override(env.eng / "boot-charge-claude.md") + "with newline\n"
     env.override("without")
-    assert env.run()[1]["prompt"] == PREFIX + "without"
+    assert env.run()[1]["prompt"] == PREFIX + _header_override(env.eng / "boot-charge-claude.md") + "without"
 
 
 def test_no_charge_anywhere_is_error(env):
@@ -394,14 +400,26 @@ BASH = shutil.which("bash")
 
 
 def _runner_fn() -> str:
-    out = subprocess.run(["sed", "-n", "/^_resolve_charge()/,/^}/p", str(RUNNER)],
-                         capture_output=True, check=True).stdout.decode("utf-8")
-    assert out.startswith("_resolve_charge()") and out.rstrip().endswith("}")
+    """The runner's resolver AND the helpers it calls (_mtime_epoch ... _resolve_charge), as one text.
+
+    Extracting `_resolve_charge` alone left `_use_override` undefined (exit 127) once #3446 moved the
+    override rendering into helpers; the helpers are the contiguous block ahead of it.
+    """
+    text = RUNNER.read_text(encoding="utf-8")
+    start = text.index("_mtime_epoch()")
+    m = re.search(r"^_resolve_charge\(\) \{.*?^\}\n", text[start:], re.S | re.M)
+    assert m, "_resolve_charge not found in the runner"
+    out = text[start:start + m.end()]
+    assert "_use_override()" in out and out.rstrip().endswith("}")
     return out
 
 
 def _runner_bytes(env: Env):
-    """Run the runner's own function; return (rc, charge bytes or None)."""
+    """Run the runner's own function; return (rc, its WHOLE rendered bytes or None).
+
+    The runner (#3446) puts one provenance line, `[boot-charge source: ...]`, ahead of the charge it
+    renders; the away-night wake tool mirrors that line too, so nothing is stripped here.
+    """
     script = (f'HOME="$1"; CHARGE_DIR="$2"; _log_warn() {{ :; }}\n{_runner_fn()}\n'
               '_resolve_charge claude 2>/dev/null\n')
     p = subprocess.run([BASH, "-c", script, "bash", str(env.home), str(env.charge_dir)],
@@ -409,7 +427,9 @@ def _runner_bytes(env: Env):
     if p.returncode != 0:
         return p.returncode, None
     path = p.stdout.decode("utf-8").rstrip("\n")
-    return 0, Path(path).read_bytes()
+    data = Path(path).read_bytes()
+    Path(path).unlink()
+    return 0, data
 
 
 def _tool_charge(env: Env):
@@ -491,8 +511,50 @@ def test_unreadable_override_falls_through_like_runner(env):
         t_rc, t_bytes = _tool_charge(env)
     finally:
         ov.chmod(0o644)
-    assert r_bytes == b"LEGACY"
+    assert r_bytes == _header_override(env.eng / "boot-charge.md").encode() + b"LEGACY"
     assert t_bytes == r_bytes
+
+
+def _header_override(path):
+    return "[boot-charge source: override %s (modified %s)]\n" % (path, FIXED_ISO)
+
+
+def test_prompt_override_carries_source_line(env):
+    env.good_flag()
+    env.override("OVERRIDE")
+    prompt = env.run()[1]["prompt"]
+    assert prompt == PREFIX + _header_override(env.eng / "boot-charge-claude.md") + "OVERRIDE"
+
+
+def test_prompt_legacy_carries_source_line_with_legacy_path(env):
+    env.good_flag()
+    env.legacy("LEGACY")
+    prompt = env.run()[1]["prompt"]
+    assert prompt == PREFIX + _header_override(env.eng / "boot-charge.md") + "LEGACY"
+
+
+def test_prompt_shared_template_carries_source_line(env):
+    env.good_flag()
+    env.template("default")
+    env.template("quiet")
+    env.profile("quiet\n")
+    prompt = env.run()[1]["prompt"]
+    first = "[boot-charge source: shared profile quiet from %s]\n" % (env.charge_dir / "boot-charge-quiet.md")
+    assert prompt.startswith(PREFIX + first + "head\n")
+
+
+@pytest.mark.skipif(IS_ROOT, reason="needs non-root")
+def test_prompt_unreadable_override_header_names_legacy_path(env):
+    env.good_flag()
+    env.override("OVERRIDE")
+    env.legacy("LEGACY")
+    ov = env.eng / "boot-charge-claude.md"
+    ov.chmod(0)
+    try:
+        prompt = env.run()[1]["prompt"]
+    finally:
+        ov.chmod(0o644)
+    assert prompt == PREFIX + _header_override(env.eng / "boot-charge.md") + "LEGACY"
 
 
 # ---- defaults / robustness -------------------------------------------------

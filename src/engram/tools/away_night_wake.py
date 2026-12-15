@@ -35,7 +35,9 @@ Charge resolution mirrors ``_resolve_charge`` in
 ``<charge-dir>/boot-charge-<profile>.md`` with the line
 ``{{HARNESS_BOOT_INSTRUCTIONS}}`` replaced by
 ``<charge-dir>/boot-charge-<profile>-claude.md``.  The charge text is returned
-byte-for-byte (no strip, no added trailing newline).
+byte-for-byte (no strip, no added trailing newline), and so is its first line: the
+launcher's provenance line ``[boot-charge source: ...]`` (#3446) is mirrored here too,
+so the wake prompt names which charge it carries.
 """
 from __future__ import annotations
 
@@ -45,6 +47,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 # The ONE ENGRAM_HOME resolution lives beside this file (#3863); resolve the package root through the symlink
@@ -177,7 +180,16 @@ def _render_template(charge_dir, profile):
             out.append(line + b"\n")  # printf '%s\n': always newline-terminated
     if not inserted:
         raise WakeError("boot-charge template %s is missing the harness instruction placeholder" % base_p)
-    return b"".join(out)
+    header = "[boot-charge source: shared profile %s from %s]\n" % (profile, base_p)
+    return header.encode("utf-8") + b"".join(out)
+
+
+def _fmt_mtime(path):
+    """UTC ISO time of the file's mtime, or ``unknown`` (mirrors the runner's helpers)."""
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(os.stat(path).st_mtime)))
+    except (OSError, OverflowError, ValueError):
+        return "unknown"
 
 
 def _resolve_charge(engram_home, charge_dir):
@@ -187,7 +199,8 @@ def _resolve_charge(engram_home, charge_dir):
             data = _read_bytes(path)
             if not data:
                 raise WakeError("boot charge %s is unreadable or empty" % path)
-            return data
+            header = "[boot-charge source: override %s (modified %s)]\n" % (path, _fmt_mtime(path))
+            return header.encode("utf-8") + data
     return _render_template(charge_dir, _profile(engram_home))
 
 
