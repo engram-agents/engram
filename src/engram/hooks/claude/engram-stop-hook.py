@@ -1029,7 +1029,7 @@ def _fire_begin(session_id: str, transcript_path: str, flag, t0: float):
     import uuid
 
     fire = {"emitter": None, "id": uuid.uuid4().hex, "flag_on": flag is True, "t0": t0, "code": 1,
-            "stdout_bytes": 0, "stderr_bytes": 0}
+            "stdout_bytes": 0, "stderr_bytes": 0, "nudged": False, "init_failed": False}
     try:
         from engram_log_emitter import Emitter
         fire["emitter"] = Emitter.init(
@@ -1037,11 +1037,7 @@ def _fire_begin(session_id: str, transcript_path: str, flag, t0: float):
             transcript_path=transcript_path,
         )
     except Exception:
-        write_telemetry_record(
-            manifest_id=_HOOK_FIRE_SITE,
-            event_type="engram.hook.fire",
-            fields={"outcome": "init_failed"},
-        )
+        fire["init_failed"] = True  # recorded in the participation store by _fire_end, on a nudging fire only
         return fire
     try:
         fire["emitter"].emit(
@@ -1056,8 +1052,15 @@ def _fire_begin(session_id: str, transcript_path: str, flag, t0: float):
 def _fire_end(fire) -> None:
     """The fire row, from main()'s finally: once per fire on every exit the process reaches. Every
     field the row had at the end of main() is kept (stdout_bytes is the nudge text's length, 0 where the
-    hook printed no nudge); fire_id and flag_on are added. Failure here costs the row only."""
+    hook printed no nudge); fire_id and flag_on are added. Failure here costs the row only. The
+    participation-store outcome record (delivered / dropped / init_failed) stays the nudge fire's alone."""
     if fire is None or fire["emitter"] is None:
+        if fire is not None and fire["init_failed"] and fire["nudged"]:
+            write_telemetry_record(
+                manifest_id=_HOOK_FIRE_SITE,
+                event_type="engram.hook.fire",
+                fields={"outcome": "init_failed"},
+            )
         return
     try:
         _uid = fire["emitter"].emit(
@@ -1075,11 +1078,14 @@ def _fire_end(fire) -> None:
             },
             site="stop-hook.hook_fire",
         )
-        write_telemetry_record(
-            manifest_id=_HOOK_FIRE_SITE,
-            event_type="engram.hook.fire",
-            fields={"outcome": "delivered" if _uid is not None else "dropped"},
-        )
+        if fire["nudged"]:
+            # The participation record is the nudge fire's alone, as it always was: a muted, suppressed or
+            # failure-report fire leaves the `reached` record and nothing else in that store.
+            write_telemetry_record(
+                manifest_id=_HOOK_FIRE_SITE,
+                event_type="engram.hook.fire",
+                fields={"outcome": "delivered" if _uid is not None else "dropped"},
+            )
     except Exception:
         pass
 
@@ -1185,7 +1191,7 @@ def _main_impl(transcript_path: str, stop_hook_active: bool) -> None:
         "a text-only acknowledgment wastes a turn.]"
     )
     _emit({"decision": "block", "reason": output})
-    _fire_note(stdout_bytes=len(output.encode("utf-8")))  # the value the fire row has always carried
+    _fire_note(stdout_bytes=len(output.encode("utf-8")), nudged=True)  # the value the fire row has always carried
 
     # Update state after a real emit so the next fire scans only new bytes.
     _update_state(transcript_path)
