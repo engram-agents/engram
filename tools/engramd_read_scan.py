@@ -92,13 +92,22 @@ per reached function misses a write whose SQL moved behind an import, so:
   the URI is built read-only elsewhere (``{"site", "reason", "connects"}``); an entry
   whose ``connects`` differs from the function's ``sqlite3.connect`` count (so also one
   naming no function, or a function with none) is a config error (exit 2).
-  A connect counts as read-only only when a URI literal in its arguments passes the
+  A connect counts as read-only only when the database argument ends in literal text that passes the
   same rule ``_hooklib.connect_regular_ro`` enforces (``_query_is_read_only``).
   Limits: a read-write connection opened inside a helper and returned to the
   function is not seen; holder calls are resolved for ``from m import f [as g]``,
   ``import m [as n]; n.f()`` and ``from p import m; m.f()``, not for a dotted
   ``import a.b; a.b.f()`` chain; and only functions reachable from the roots are
   scanned.
+  A computed part BEFORE a literal ``?mode=ro`` (for example an f-string whose path comes from a name,
+  or a ternary choosing the path) counts as read-only to the scan; with a literal ``file:`` before it, it changes
+  the mode only if it carries its own '?' or '#', and keeping that out is the path-quoting rule of #4171, applied
+  where the path is built (``connect_regular_ro`` percent-quotes the path). The scan does not check that the scheme
+  is present either (it never requires ``file:``), so a computed part that supplies no ``file:`` leaves the literal
+  ``?mode=ro`` inert while the scan counts the connect read-only. The scan cannot
+  see run-time values, so this stays a
+  documented limit, and requiring the path part to be a single name would only move the computed text into a
+  variable, which the scan reads the same way.
 
 Site identity in the committed file (#3342)
 ===========================================
