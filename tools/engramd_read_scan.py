@@ -100,9 +100,11 @@ per reached function misses a write whose SQL moved behind an import, so:
   ``import a.b; a.b.f()`` chain; and only functions reachable from the roots are
   scanned.
   A computed part BEFORE a literal ``?mode=ro`` (for example ``sqlite3.connect(f"file:{path}?mode=ro", uri=True)``,
-  or a ternary choosing the path) counts as read-only to the scan; it changes the mode only if it carries its
-  own '?' or '#', and keeping that out is the path-quoting rule of #4171, applied where the path is built
-  (``connect_regular_ro`` percent-quotes the path). The scan cannot see run-time values, so this stays a
+  or a ternary choosing the path) counts as read-only to the scan; with a literal ``file:`` before it, it changes
+  the mode only if it carries its own '?' or '#', and keeping that out is the path-quoting rule of #4171, applied
+  where the path is built (``connect_regular_ro`` percent-quotes the path). The scan does not check the scheme
+  either, so a computed part that supplies the ``file:`` scheme itself is a further way past it. The scan cannot
+  see run-time values, so this stays a
   documented limit, and requiring the path part to be a single name would only move the computed text into a
   variable, which the scan reads the same way.
 
