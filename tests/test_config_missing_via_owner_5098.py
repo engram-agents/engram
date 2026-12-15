@@ -19,6 +19,14 @@ the module's own naming rule (the read flags name their caller). Cells, each wri
         current one (compared with the module's own builders, not retyped)
     C4b the key is not in DEFAULT_ON and a missing config reads it OFF
     C4c `_get_db` (guards on) reaches the same classification and writes nothing
+  Store identity (#5164 item 1: the ping must name THIS process's store before `store_class` is trusted):
+    I1  same store, same spelling: the verdict is used (damaged still produces damaged)
+    I2  the same store through a symlink or a `..` path: still the verdict (realpath, not string equality)
+    I3  a different store: declined, the reason names BOTH paths, and `store_class` was never called
+    I4  a ping result that is not a dict or has no `store_path`: declined, never down, never damaged
+    I5  `store_path` present but not a string: declined
+    I6  a ping Unavailable(down): ("down", None), unchanged
+    I7  a matching owner answering seeded: the normal seeded path, unchanged
   The owner (`store_class`, kind `read`):
     O1  answers exactly {"nodes_table": bool, "axiom_count": int} for the store's own contents
     O2  takes no parameters: any key is refused by name and nothing is read
@@ -137,8 +145,13 @@ def _ok(result):
     return lambda c: c.Ok(result=result)
 
 
-def _ping_ok():
-    return _ok({"contract_version": "1.5", "store_path": "/x"})
+def _ping_ok(store_path=None):
+    """A ping Ok whose `store_path` is this process's DB_PATH unless the cell names another spelling of it (or
+    another store). Read at answer time, not at collection time, so the `home` fixture's DB_PATH is in view."""
+    def answer(c):
+        path = str(engram_core.DB_PATH) if store_path is None else str(store_path)
+        return c.Ok(result={"contract_version": "1.5", "store_path": path})
+    return answer
 
 
 def _rejected(reason, detail="d", remedy="r", commit=None):
@@ -330,6 +343,120 @@ def test_c3_a_client_that_raises_is_a_decline_not_a_crash_and_not_a_direct_open(
     opens = Opens(monkeypatch, home / "knowledge.db")
     exc = refuse()
     assert isinstance(exc, engram_core._config_io.ConfigMissingError) and DECLINED in str(exc)
+    assert opens.targets == []
+
+
+# ------------------------------------------------------------------------------------------ store identity (#5164 item 1)
+
+def test_i1_same_store_same_spelling_uses_the_store_class_verdict(home, monkeypatch):
+    seeded(home)  # the file says seeded: only the owner's verdict can say damaged
+    flag_on(monkeypatch)
+    script = OwnerScript(monkeypatch, {"ping": _ping_ok(), "store_class": classify(nodes_table=False, axiom_count=0)})
+    opens = Opens(monkeypatch, home / "knowledge.db")
+    exc = refuse()
+    assert type(exc) is RuntimeError, repr(exc)
+    assert DAMAGED_PHRASE in str(exc) and "no nodes table" in str(exc), str(exc)
+    assert script.names().count("store_class") == 1
+    assert opens.targets == []
+
+
+@pytest.mark.parametrize("spelling", ["symlink", "dotdot"])
+def test_i2_the_same_store_through_another_spelling_still_uses_the_store_class_verdict(
+        home, monkeypatch, spelling):
+    """The cell that proves realpath rather than string equality: an honest owner may spell this store through a
+    symlink or a `..` path, and refusing it would cost the seat its owner path. Seeded on disk, damaged from the
+    owner, so using the verdict is visible as the outcome."""
+    seeded(home)
+    if spelling == "symlink":
+        (home / "alias.db").symlink_to(home / "knowledge.db")
+        owner_db = home / "alias.db"
+    else:
+        (home / "sub").mkdir()
+        owner_db = home / "sub" / ".." / "knowledge.db"
+    assert str(owner_db) != str(engram_core.DB_PATH)
+    assert os.path.realpath(owner_db) == os.path.realpath(engram_core.DB_PATH)
+    flag_on(monkeypatch)
+    script = OwnerScript(monkeypatch, {"ping": _ping_ok(owner_db),
+                                       "store_class": classify(nodes_table=False, axiom_count=0)})
+    opens = Opens(monkeypatch, home / "knowledge.db")
+    exc = refuse()
+    assert type(exc) is RuntimeError, repr(exc)
+    assert DAMAGED_PHRASE in str(exc) and "no nodes table" in str(exc), str(exc)
+    assert script.names().count("store_class") == 1
+    assert opens.targets == []
+
+
+def test_i3_a_different_store_declines_names_both_paths_and_never_calls_store_class(home, monkeypatch):
+    seeded(home)
+    owner_db = home / "elsewhere" / "knowledge.db"
+    flag_on(monkeypatch)
+    script = OwnerScript(monkeypatch, {"ping": _ping_ok(owner_db),
+                                       "store_class": classify(nodes_table=False, axiom_count=0)})
+    opens = Opens(monkeypatch, home / "knowledge.db")
+    exc = refuse()
+    assert isinstance(exc, engram_core._config_io.ConfigMissingError), repr(exc)
+    text = str(exc)
+    assert DECLINED in text, text
+    assert str(owner_db) in text and str(engram_core.DB_PATH) in text, text
+    assert DAMAGED_PHRASE not in text and SEED_PHRASE not in text, text
+    # checked BEFORE trusting it: the verdict must never be fetched for a store the owner does not serve
+    assert script.names().count("store_class") == 0, script.calls
+    assert opens.targets == []
+
+
+@pytest.mark.parametrize("ping_result", [
+    pytest.param({"contract_version": "1.5"}, id="no-store-path"),
+    pytest.param(None, id="result-none"),
+    pytest.param(["/x"], id="result-list"),
+    pytest.param("store_path", id="result-str"),
+])
+def test_i4_a_ping_that_does_not_name_a_store_path_declines_and_is_never_down_or_damaged(
+        home, monkeypatch, ping_result):
+    seeded(home)
+    flag_on(monkeypatch)
+    script = OwnerScript(monkeypatch, {"ping": _ok(ping_result),
+                                       "store_class": classify(nodes_table=False, axiom_count=0)})
+    opens = Opens(monkeypatch, home / "knowledge.db")
+    exc = refuse()
+    assert isinstance(exc, engram_core._config_io.ConfigMissingError), repr(exc)
+    assert DECLINED in str(exc), str(exc)
+    assert DAMAGED_PHRASE not in str(exc) and DIRECT_NOTE not in str(exc)
+    assert script.names() == ["ping"]
+    assert opens.targets == []
+
+
+@pytest.mark.parametrize("value", [123, None, ["/x"], {"path": "/x"}, True])
+def test_i5_a_non_string_store_path_declines(home, monkeypatch, value):
+    seeded(home)
+    flag_on(monkeypatch)
+    script = OwnerScript(monkeypatch, {"ping": _ok({"contract_version": "1.5", "store_path": value}),
+                                       "store_class": classify(nodes_table=False, axiom_count=0)})
+    opens = Opens(monkeypatch, home / "knowledge.db")
+    exc = refuse()
+    assert isinstance(exc, engram_core._config_io.ConfigMissingError), repr(exc)
+    assert DECLINED in str(exc), str(exc)
+    assert DAMAGED_PHRASE not in str(exc) and DIRECT_NOTE not in str(exc)
+    assert script.names() == ["ping"]
+    assert opens.targets == []
+
+
+def test_i6_owner_down_is_still_the_down_route(home, monkeypatch):
+    seeded(home)
+    flag_on(monkeypatch)
+    script = OwnerScript(monkeypatch, {"ping": _unavailable("down")})
+    assert engram_core._ask_owner_for_store_class() == ("down", None)
+    assert script.names() == ["ping"]
+
+
+def test_i7_matching_owner_with_a_seeded_answer_keeps_the_seeded_path(home, monkeypatch):
+    seedless(home)  # the file says seedless: only the owner's seeded answer can produce this path
+    flag_on(monkeypatch)
+    script = OwnerScript(monkeypatch, {"ping": _ping_ok(), "store_class": classify(nodes_table=True, axiom_count=3)})
+    opens = Opens(monkeypatch, home / "knowledge.db")
+    exc = refuse()
+    assert isinstance(exc, engram_core._config_io.ConfigMissingError), repr(exc)
+    assert OWNER_NOTE in str(exc) and DIRECT_NOTE not in str(exc)
+    assert script.names().count("store_class") == 1
     assert opens.targets == []
 
 
