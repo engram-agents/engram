@@ -51,18 +51,31 @@ def check_full_history(text: str) -> None:
     assert found, "nightly.yml has no checkout step; the suite has no source to test"
 
 
-def _base_text() -> str:
-    """The real file with any fetch-depth line removed from the checkout."""
-    text = WORKFLOW.read_text(encoding="utf-8")
-    lines = [ln for ln in text.splitlines(keepends=True) if ln.strip() != "fetch-depth: 0"]
-    base = "".join(lines)
-    assert base.count(_CHECKOUT_REF) == 1, "anchor `ref: dev` is not unique; fix the test"
-    assert base.count(_SETUP_PY) == 1, "anchor setup-python step is not unique; fix the test"
+_DEPTH_LINE = "          fetch-depth: 0\n"
+
+
+def _base_text(src: str | None = None) -> str:
+    """`src` (default: the real file) with the depth line that follows the FIRST
+    `ref: dev` checkout removed, and nothing else touched. Stripping every depth
+    line would also strip a second job's correct checkout, and the accept cells
+    would then fail on that job (the trap a colleague measured)."""
+    text = WORKFLOW.read_text(encoding="utf-8") if src is None else src
+    base = text.replace(_CHECKOUT_REF + _DEPTH_LINE, _CHECKOUT_REF, 1)
+    assert base != text, "no `fetch-depth: 0` line right after the first `ref: dev`; fix the test"
+    assert _SETUP_PY in base, "setup-python anchor is missing; fix the test"
     return base
 
 
-def _after_ref(extra: str) -> str:
-    return _base_text().replace(_CHECKOUT_REF, _CHECKOUT_REF + extra)
+def _after_ref(extra: str, src: str | None = None) -> str:
+    return _base_text(src).replace(_CHECKOUT_REF, _CHECKOUT_REF + extra, 1)
+
+
+def _second_job(depth_line: str) -> str:
+    """A second job with its own checkout, appended to the real file's text."""
+    return (
+        "\n  extra:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - uses: actions/checkout@v4\n        with:\n          ref: dev\n" + depth_line
+    )
 
 
 MUTANTS = {
@@ -76,12 +89,14 @@ MUTANTS = {
     "under-env": lambda: _base_text().replace(
         "      - uses: actions/checkout@v4\n        with:\n",
         "      - uses: actions/checkout@v4\n        env:\n          fetch-depth: 0\n        with:\n",
+        1,
     ),
     "step-level": lambda: _base_text().replace(
         "      - uses: actions/checkout@v4\n        with:\n",
         "      - uses: actions/checkout@v4\n        fetch-depth: 0\n        with:\n",
+        1,
     ),
-    "on-other-step": lambda: _base_text().replace(_SETUP_PY, _SETUP_PY + "          fetch-depth: 0\n"),
+    "on-other-step": lambda: _base_text().replace(_SETUP_PY, _SETUP_PY + _DEPTH_LINE, 1),
 }
 
 # Spellings that must be accepted (the ruling: int 0 or string "0").
@@ -100,6 +115,22 @@ def test_real_nightly_checkout_has_full_history():
 @pytest.mark.parametrize("name", sorted(GOOD))
 def test_accepts_the_two_zero_spellings(name):
     check_full_history(_after_ref(GOOD[name]))
+
+
+@pytest.mark.parametrize("name", sorted(GOOD))
+def test_a_second_job_with_its_own_correct_depth_does_not_redden_the_accept_cells(name):
+    """A job added later, with a correct checkout of its own, must not make the
+    first job's accepted spellings fail (the trap a colleague measured)."""
+    real = WORKFLOW.read_text(encoding="utf-8")
+    with_second = real + _second_job(_DEPTH_LINE)
+    check_full_history(_after_ref(GOOD[name], src=with_second))
+
+
+def test_a_second_job_without_depth_is_rejected_and_named():
+    real = WORKFLOW.read_text(encoding="utf-8")
+    with pytest.raises(AssertionError) as exc:
+        check_full_history(real + _second_job(""))
+    assert "job 'extra'" in str(exc.value) and "got <absent>" in str(exc.value)
 
 
 @pytest.mark.parametrize("name", sorted(MUTANTS))
