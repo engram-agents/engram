@@ -18,7 +18,10 @@ collect   Lists the PRs merged into dev between the two (read from the `(#N)` su
           the release PR merges: each entry is either in the first list or removed. PR bodies come from `gh api` (needs --repo and a
           signed-in gh) or, with --bodies, from a JSON file {"<number>": {"title": "...", "body": "..."}}; a PR number missing from that
           file is an error, never skipped.
-check     Exit 1, one line per finding, when the title, the body or a commit message carries a closing keyword followed by an issue number.
+check     Exit 1, one line per finding, when the title, the body or a commit message carries a closing keyword followed by an issue number,
+          or when the body (outside code spans and fences) holds `Addresses at release:` and an issue reference on a line where it is not the start
+          of the line (`Part of #5. Addresses at release: #5`, `- Addresses at release: #5`): the trailer is read only at line start, so that line
+          names nothing. The finding quotes the line and says to put the trailer on its own line. Only the body is scanned for this.
           The body is read without its code spans and fenced blocks: GitHub fires nothing there. The title and every commit message are read
           as written: they become commit messages (a squash takes the title; a merge commit carries it), and GitHub fires on a keyword
           inside backticks in a commit message. (Measured 2026-12-02 on a private throwaway repository, one merge commit: a body span and a
@@ -44,7 +47,10 @@ CONTRACT (cases, prefix RI-; --selftest plants a small git repository with two t
               `#N`, `OWNER/REPO#N` or an issue URL, is found; `disclose #5`, `closes the loop`, `Addresses at release: #5` are not.
  RI-CODE      A keyword inside an inline code span or a fenced block of a body is not read; in a title or a commit message it is, backticks or not. Stripping is linear, fences and spans (65,000 characters of backticks, or of fence-opener lines, take no time); a span never crosses a blank line.
  RI-MISSING   A PR number absent from --bodies is an error (exit 2) that names it.
- RI-CHECK     `check` exits 0 on a clean PR and 1, naming where (title, body, commit N), on a dirty one.
+ RI-CHECK     `check` exits 0 on a clean PR and 1, naming where (title, body, commit N), on a dirty one; it also finds a trailer written mid-line (RI-MIDLINE).
+ RI-MIDLINE   A body line (outside code spans and fences, CRLF or LF) with `Addresses at release:` and an issue reference where TRAILER does not match is a finding that quotes
+              the line and says to put the trailer on its own line, one per line; a trailer on its own line (indent allowed), `Addresses at release: none`, the phrase in a
+              code span or fence, and a title or commit message are not. `- ` and `> ` before the phrase are reported. TRAILER, trailer_issues, collect and label do not change.
  RI-LABEL     The label step of fixed-in-dev.yml, run with a stub `gh`: labels the named issues of this repository (any letter case of the repository), notices another repository's,
               goes red when one issue cannot be labelled while the others are still tried, passes on no trailer or a fenced example.
  RI-EMPTY     A range with no commit is an error (exit 2), not an empty list; a commit with no `(#N)` is counted and named; a PR number two commits carry is listed once.
@@ -239,11 +245,29 @@ def collect(prev, dev, repo=None, bodies=None, cwd=None):
     return "\n".join(lines) + "\n"
 
 
+def midline_trailers(body):
+    """The lines of a body (outside code spans and fences) that hold `Addresses at release:` and an issue reference but that TRAILER does not read,
+    because the phrase is not at the start of the line (after spaces or tabs): `Part of #5. Addresses at release: #5`, `- Addresses at release: #5`,
+    `> Addresses at release: #5`. Such a line names nothing, so the issue is never labelled or closed. Each is returned stripped and cut at 120 characters."""
+    phrase = re.compile(r"Addresses at release:[ \t]*(.*)$", re.IGNORECASE)
+    out = []
+    for line in without_code(body).replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if TRAILER.match(line):
+            continue
+        m = phrase.search(line)
+        if m and ISSUE.search(m.group(1)):
+            line = line.strip()
+            out.append(line if len(line) <= 120 else line[:117] + "...")
+    return out
+
+
 def check(title, body, commits):
     findings = []
     for where, text, code_ok in [("title", title, False), ("body", body, True)] + [("commit %d" % (i + 1), c, False) for i, c in enumerate(commits)]:
         for kw in keywords(without_code(text) if code_ok else text):
             findings.append("%s: closing keyword `%s`: a PR into dev names its issue with `Addresses at release: #N`" % (where, kw))
+    for line in midline_trailers(body):
+        findings.append("body: `Addresses at release: #N` is not at the start of a line, so it names nothing: put it on its own line (line: %s)" % line)
     return findings
 
 
@@ -488,6 +512,28 @@ def selftest():
         case("RI-CHECK from the command line: exit 1 and one line each for the body and commit 2 of a dirty PR", bad.returncode == 1 and [l.split(":")[0] for l in bad.stdout.splitlines()] == ["body", "commit 2"], (bad.returncode, bad.stdout))
         case("RI-TRAILER from the command line: the issue, one per line", tr.returncode == 0 and tr.stdout == "#4\n", (tr.returncode, tr.stdout))
         case("RI-CHECK a file that cannot be read is exit 2 with one line, not a pass", none.returncode == 2 and none.stdout == "" and "cannot read" in none.stderr, (none.returncode, none.stderr))
+    mid = lambda body: [f for f in check("T", body, []) if "not at the start of a line" in f]
+    case("RI-MIDLINE a trailer written mid-line after other text is reported, the line is quoted and the author is told to put it on its own line",
+         len(mid("Part of #5214. Addresses at release: #5214.")) == 1 and "line: Part of #5214. Addresses at release: #5214." in mid("Part of #5214. Addresses at release: #5214.")[0]
+         and "put it on its own line" in mid("Part of #5214. Addresses at release: #5214.")[0] and mid("Part of #5214. Addresses at release: #5214.")[0].startswith("body: "), check("T", "Part of #5214. Addresses at release: #5214.", []))
+    case("RI-MIDLINE a trailer on its own line is not reported: no indent, spaces, a tab, other lines around it", all(check("T", b, []) == [] for b in ("Addresses at release: #5", "   Addresses at release: #5", "\tAddresses at release: #5", "Part of #5.\n\nAddresses at release: #5\nmore text\n")), [check("T", b, []) for b in ("Addresses at release: #5", "   Addresses at release: #5", "\tAddresses at release: #5")])
+    case("RI-MIDLINE the phrase inside an inline code span, a backtick fence or a tilde fence is not reported", all(check("T", b, []) == [] for b in ("write `see Addresses at release: #5` like this", "```\nsee Addresses at release: #5\n```\n", "~~~\nsee Addresses at release: #5\n~~~\n")), [check("T", b, []) for b in ("write `see Addresses at release: #5` like this", "```\nsee Addresses at release: #5\n```\n", "~~~\nsee Addresses at release: #5\n~~~\n")])
+    case("RI-MIDLINE `Addresses at release: none` mid-line is not reported (no issue follows), and neither is the phrase with no reference", check("T", "Part of #5. Addresses at release: none", []) == [] and check("T", "so Addresses at release: soon", []) == [])
+    case("RI-MIDLINE a list marker or a quote marker before the phrase defeats the anchor, so `- Addresses at release: #5` and `> Addresses at release: #5` are reported", len(mid("- Addresses at release: #5")) == 1 and len(mid("> Addresses at release: #5")) == 1 and len(mid("* a\n  - Addresses at release: o/r#5")) == 1, [mid("- Addresses at release: #5"), mid("> Addresses at release: #5")])
+    case("RI-MIDLINE a CRLF body: the phrase mid-line is reported, the trailer on its own line is not", len(mid("Part of #5. Addresses at release: #5\r\nmore\r\n")) == 1 and "\r" not in mid("Part of #5. Addresses at release: #5\r\nmore\r\n")[0] and check("T", "text\r\n\r\nAddresses at release: #5\r\n", []) == [], check("T", "text\r\n\r\nAddresses at release: #5\r\n", []))
+    case("RI-MIDLINE two offending lines give two findings, one each", len(mid("a Addresses at release: #1\nb\n- Addresses at release: #2")) == 2, mid("a Addresses at release: #1\nb\n- Addresses at release: #2"))
+    case("RI-MIDLINE the match is case-insensitive, like the trailer's own", len(mid("x ADDRESSES AT RELEASE: #5")) == 1, mid("x ADDRESSES AT RELEASE: #5"))
+    case("RI-MIDLINE a long offending line is quoted truncated, not in full", len(mid("x " * 200 + "Addresses at release: #5")) == 1 and len(mid("x " * 200 + "Addresses at release: #5")[0]) < 400, [len(f) for f in mid("x " * 200 + "Addresses at release: #5")])
+    both = "Addresses at release: #1\nAlso Addresses at release: #2.\n"
+    case("RI-MIDLINE a body with a correct own-line trailer for #1 and a mid-line one for #2 is reported for the mid-line one, while the trailer parser still names only #1", trailer_issues(both) == ["#1"] and len(mid(both)) == 1 and "Also Addresses" in mid(both)[0], (trailer_issues(both), mid(both)))
+    case("RI-MIDLINE only the body is scanned: a title or a commit message carrying the phrase mid-line is not reported by this rule", check("Part of #5. Addresses at release: #5", "", ["Part of #5. Addresses at release: #5"]) == [])
+    case("RI-MIDLINE a clean PR (own-line trailer, ordinary prose) still finds nothing", check("A title", "Part of the work.\n\nAddresses at release: #4, o/r#9\n", ["a message"]) == [])
+    with tempfile.TemporaryDirectory(prefix="release-issues-mid-") as d:
+        me = [sys.executable, "-I", str(Path(__file__).resolve())]
+        Path(d, "mid.txt").write_text("Part of #5214. Addresses at release: #5214.\n"); Path(d, "own.txt").write_text("Part of #5214.\n\nAddresses at release: #5214.\n")
+        bad = subprocess.run([*me, "check", "--body-file", str(Path(d, "mid.txt"))], capture_output=True, text=True)
+        ok = subprocess.run([*me, "check", "--body-file", str(Path(d, "own.txt"))], capture_output=True, text=True)
+        case("RI-MIDLINE from the command line: a mid-line body prints the finding on stdout and exits 1; an own-line body exits 0 with no output", bad.returncode == 1 and bad.stdout.startswith("body: ") and "Addresses at release: #5214." in bad.stdout and ok.returncode == 0 and ok.stdout == "", (bad.returncode, bad.stdout, ok.returncode, ok.stdout))
     here = Path(__file__).resolve().parent.parent / ".github" / "workflows"
     # The cells below name only what every repository that copies this file has: fixed-in-dev.yml (itself copied unchanged), and whichever
     # workflow runs `release_issues.py check` (each repository writes its own; here pr-checks.yml, in engram a step of its own pr-checks.yml).
