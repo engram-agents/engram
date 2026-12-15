@@ -259,12 +259,13 @@ Last, after Step 5b and the focus rotation (Step 7): the context the tool assemb
 
 - If `compaction.nap_backstop` is `false` in `~/.engram/config.json` (under `$ENGRAM_HOME`, default `~/.engram`; absent or any other value means on), skip this step and say in that turn's reply that compaction after a nap is switched off.
 - Otherwise run the tool, with no question, in every session (loop or not). The Stop-hook backstop reads the same switch, so one setting governs both paths.
+- **Arm a wake first when there is no loop marker** (`$ENGRAM_HOME/loop-mode.json` absent). Nothing starts a turn after a compaction ends, so a seat with no heartbeat can sit idle. Arm ONE non-recurring `CronCreate` about 5 minutes out (local time, pinned minute, hour, day and month, `recurring: false`) whose prompt is a plain resume line, for example `Post-compaction resume. Read warm-briefing and the newest history, then continue the work in the focus list.` The prompt must never carry a `<loop-wake>` token. Run `CronList` and confirm the job is listed. Then pass its times to the tool, both as HH:MMZ in UTC: `--wake-armed-at` is now, `--wake-for` is the cron's time. Under a loop marker the heartbeat is the wake and the two flags stay optional.
 
 ```bash
 "$HOME/.engram/venv/bin/python3" tools/compact-request.py --session <your session id> --backup-ok <true|false>
 ```
 
-`--backup-ok` is the Step 3 verdict (`true` only on `✓ backup ok`); it is optional, and when you omit it the tool reads the verdict the checkpoint recorded. Under a loop marker you may add `--wake-armed-at HH:MMZ --wake-for HH:MMZ` (the armed ScheduleWakeup's times) so the post-compaction context names them. The tool refuses (exit 3) when the backup failed or the warm briefing is not in order (one anchor, a non-empty arc, written since the checkpoint), and says which check on stderr; say so once and move on. Exit 4 means nothing was written; say that too. Never retry in a loop.
+`--backup-ok` is the Step 3 verdict (`true` only on `✓ backup ok`); it is optional, and when you omit it the tool reads the verdict the checkpoint recorded. With no loop marker, add `--wake-armed-at HH:MMZ --wake-for HH:MMZ` (both, from the cron you just armed); under a loop marker you may add them (the armed ScheduleWakeup's times) so the post-compaction context names them. The tool refuses (exit 3) when the backup failed, the warm briefing is not in order (one anchor, a non-empty arc, written since the checkpoint), or no wake is declared (no loop marker and not both flags), and says which check on stderr. On exit 3 for "no wake declared", arm the cron as above and run the tool again ONCE; that is not a retry loop. For any other refusal, say so once and move on. Exit 4 means nothing was written; say that too. Never retry in a loop.
 
 ---
 

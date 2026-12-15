@@ -17,6 +17,12 @@ Usage:
     compact-request.py --session <id> [--backup-ok true|false]
                        [--checkpoint-at <ISO>] [--wake-armed-at HH:MMZ] [--wake-for HH:MMZ]
 
+A wake is DECLARED when ``$ENGRAM_HOME/loop-mode.json`` exists (readable or not: under a loop marker the
+heartbeat is the wake and the two flags stay optional), or when BOTH ``--wake-armed-at`` and ``--wake-for``
+are given and non-empty (a one-shot wake the caller armed; no shape check beyond non-empty). Without a
+declared wake the tool refuses: a compaction that nothing wakes afterwards can leave the seat idle (part
+of #4426, interim until the compaction mod submits its own continuation).
+
 --backup-ok is optional (#4012): the checkpoint records its own verdict in
 ``$ENGRAM_HOME/compact/last-checkpoint.json``, and omitting the flag reads it. A record counts only
 when its ``checkpoint_at`` is the same instant as the latest session_log.md nap header.
@@ -27,6 +33,7 @@ Refusals (exit 3, one stderr line naming the check, nothing written):
     * --backup-ok given and disagreeing with a record for the latest checkpoint
     * the warm briefing fails any of: exactly one ``^## From this session`` anchor,
       a non-empty arc below it, a file mtime at or after the last checkpoint
+    * no wake declared: no loop marker, and not both wake flags (checked after the two above)
 Exit codes: 0 written (or cleared, with --clear), 2 usage, 3 refused, 4 could not remove a file
 (any run: the old request; with --clear: also inflight/context.md/context.sha256; stderr names it) or
 could not assemble or write (nothing written).
@@ -67,6 +74,14 @@ _ANCHOR_RE = re.compile(r"^## From this session", re.MULTILINE)
 _CHECKPOINT_HEADER_RE = re.compile(r"^## (?:Nap \(turn \d+\)|Turn \d+) — (\S+)", re.MULTILINE)
 _LOOP_WAKE_RE = re.compile(r"loop[-_]?wake", re.IGNORECASE)
 _LOOP_FIELDS = ("kind", "pacer", "cadence_seconds", "activated")
+
+
+# The first stderr line is all a seat may ever see of this refusal (the nap backstop hook surfaces it once), so it
+# carries the check, why it matters and the remedy by itself (at most 250 characters with the prefix).
+NO_WAKE_REASON = (
+    "no wake declared, so a compaction now could leave the seat idle: arm a one-shot wake and pass "
+    "both --wake-armed-at HH:MMZ --wake-for HH:MMZ"
+)
 
 
 class Refused(Exception):
@@ -198,10 +213,18 @@ def check_warm_briefing(home: Path, checkpoint_override: str | None) -> str:
     return arc
 
 
+def _wake_declared(home: Path, armed_at: str | None, armed_for: str | None) -> bool:
+    """True when a loop marker exists (readable or not) or BOTH wake flags are non-empty."""
+    return (home / "loop-mode.json").exists() or bool(armed_at and armed_for)
+
+
 def _loop_section(home: Path, armed_at: str | None, armed_for: str | None) -> tuple[str, bool]:
     path = home / "loop-mode.json"
     if not path.exists():
-        return "loop marker: none (not in loop mode)", False
+        text = "loop marker: none (not in loop mode)"
+        if armed_at and armed_for:
+            text += f"\na one-shot wake was armed at {armed_at} for {armed_for}"
+        return text, False
     try:
         marker = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(marker, dict):
@@ -293,8 +316,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--session", required=True)
     ap.add_argument("--backup-ok", default=None, choices=["true", "false"])
     ap.add_argument("--checkpoint-at", default=None)
-    ap.add_argument("--wake-armed-at", default=None)
-    ap.add_argument("--wake-for", default=None)
+    ap.add_argument("--wake-armed-at", default=None, metavar="HH:MMZ",
+                    help="when a wake was armed; with --wake-for it declares a one-shot wake (needed with no loop marker)")
+    ap.add_argument("--wake-for", default=None, metavar="HH:MMZ",
+                    help="when that wake fires; give both or neither (a loop marker makes both optional)")
     args = ap.parse_args(argv)
 
     tmps: list[Path] = []
@@ -302,6 +327,8 @@ def main(argv: list[str] | None = None) -> int:
         if not _backup_verdict(home, args.backup_ok, args.checkpoint_at):
             raise Refused("the checkpoint's backup is not ok")
         arc = check_warm_briefing(home, args.checkpoint_at)
+        if not _wake_declared(home, args.wake_armed_at, args.wake_for):
+            raise Refused(NO_WAKE_REASON)
         context, in_loop = assemble(home, arc, args.session, args.wake_armed_at, args.wake_for)
         raw = context.encode("utf-8")
         if len(raw) > MAX_CONTEXT_BYTES:
