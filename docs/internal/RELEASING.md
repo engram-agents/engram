@@ -617,13 +617,14 @@ delivered email in a real inbox on 2026-09-05 (the v0.5.0 send).
 
 1. **Before the send: the signing seat runs the release.** The signature prints
    the version of the seat that generates it, so generate it on a seat installed
-   from the release tag. Check on that seat: in `~/.engram/.deployed-version`,
-   `alpha_dirty` is `clean` and `alpha_tag` has the release tag `vX.Y.Z` as one
+   from the release tag. Check on that seat: in `.deployed-version` in its data
+   directory (`$ENGRAM_HOME`, default `~/.engram`), `alpha_dirty` is `clean` and `alpha_tag` has the release tag `vX.Y.Z` as one
    whole entry. The field is a comma-separated list when several tags sit on the
    commit; `vX.Y.Z-rcN` alone is not the release tag. Then read the generated
    line itself: after the ENGRAM version, the brackets must hold that same entry,
-   for example `ENGRAM 0.5.8-dev.<stamp>.<sha> (v0.5.8,v0.5.8-rc3)`. The `-dev.`
-   part is normal on a release install. `(none)`, or no brackets at all, means
+   for example `ENGRAM 0.5.8-dev.<stamp>.<sha> (v0.5.8,v0.5.8-rc3)`. A
+   `deploy/...` entry may stand there too, and the `-dev.` part is normal on a
+   release install. `(none)`, or no brackets at all, means
    the wrong seat: upgrade it first, then generate the line again. (The v0.5.8
    line was made on a seat with an untagged install of the same commit, and
    the sent email showed `(none)` there; the tool's side of that is engram#5247.)
