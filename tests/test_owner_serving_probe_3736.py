@@ -928,3 +928,133 @@ def test_the_report_carries_the_helpers_own_budgeted_verdict(probe_seat):
         p.wait()
     assert rc == 0, err[-300:]
     assert phrase in out, (phrase, out)
+
+
+# ---------------------------------------------------------------------------
+# #4870: a `path_too_long` ping says nothing about whether an owner runs -> `ambiguous:`
+# ---------------------------------------------------------------------------
+#
+# Contract (#4870, after #4869): inside serving()'s poll loop, a result whose `_probe_why` is EXACTLY
+# `path_too_long` returns at once `ambiguous:owner socket path too long for this ENGRAM_HOME
+# spelling` -- no further polling (a too-long path stays too long). Every other reason, including a
+# Rejected result whose reason is path_too_long (rendered `rejected-path_too_long`), keeps today's
+# budgeted `notserving:` text. C1-C4 drive serving() with a scripted client; C5 drives the shipped
+# launcher against a real too-long ENGRAM_HOME.
+
+AMBIGUOUS_TOO_LONG = "ambiguous:owner socket path too long for this ENGRAM_HOME spelling"
+
+
+class _FakeUnavailable:
+    def __init__(self, reason):
+        self.reason = reason
+
+
+class _FakeRejected:
+    def __init__(self, reason):
+        self.reason = reason
+
+
+class _FakeOk:
+    pass
+
+
+def _run_serving_with_script(monkeypatch, script):
+    """serving() against a scripted client: `script` is a list of results handed out one per `read`
+    call, the last one repeating. Returns (verdict, call_count, elapsed_seconds)."""
+    import importlib.util
+    import types
+
+    monkeypatch.syspath_prepend(str(HOOK_IO.parent))
+    spec = importlib.util.spec_from_file_location("_engramd_owner_hook_io_4870", HOOK_IO)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    calls: list[tuple] = []
+
+    def _read(method, params, timeout=None, socket_path=None):
+        calls.append((method, timeout))
+        return script[min(len(calls) - 1, len(script) - 1)]
+
+    fake = types.SimpleNamespace(
+        Ok=_FakeOk, Unavailable=_FakeUnavailable, Rejected=_FakeRejected,
+        socket_path_for_home=lambda home: "/nonexistent/sock", read=_read)
+    monkeypatch.setattr(mod, "_import_client", lambda: fake)
+    t0 = time.monotonic()
+    verdict = mod.serving("/some/home")
+    return verdict, len(calls), time.monotonic() - t0
+
+
+def test_c1_path_too_long_on_the_first_try_is_ambiguous_after_one_call(monkeypatch):
+    verdict, ncalls, elapsed = _run_serving_with_script(
+        monkeypatch, [_FakeUnavailable("path_too_long")])
+    assert verdict.startswith("ambiguous:"), verdict
+    assert not verdict.startswith("notserving"), verdict
+    assert verdict == AMBIGUOUS_TOO_LONG, verdict
+    assert ncalls == 1, f"a too-long path stays too long: no further polling, got {ncalls} calls"
+    assert elapsed < _probe_budget() / 2, f"returned after {elapsed:.2f}s: it kept polling"
+
+
+@pytest.mark.parametrize("reason", ["down", "timeout"])
+def test_c2_other_reasons_keep_the_budgeted_notserving_text(monkeypatch, reason):
+    verdict, ncalls, elapsed = _run_serving_with_script(monkeypatch, [_FakeUnavailable(reason)])
+    assert verdict == (
+        f"notserving:no healthy ping answer within {_probe_budget():g}s (last: {reason})"), verdict
+    assert ncalls > 1, "the full budget is still polled"
+    _assert_used_the_whole_window(elapsed)
+
+
+def test_c3_a_rejected_path_too_long_stays_budgeted_notserving(monkeypatch):
+    verdict, ncalls, elapsed = _run_serving_with_script(
+        monkeypatch, [_FakeRejected("path_too_long")])
+    assert verdict.startswith("notserving:"), verdict
+    assert verdict.endswith("(last: rejected-path_too_long)"), verdict
+    assert ncalls > 1
+    _assert_used_the_whole_window(elapsed)
+
+
+def test_c4_path_too_long_on_a_later_poll_returns_ambiguous_at_that_poll(monkeypatch):
+    verdict, ncalls, elapsed = _run_serving_with_script(
+        monkeypatch, [_FakeUnavailable("down"), _FakeUnavailable("path_too_long")])
+    assert verdict == AMBIGUOUS_TOO_LONG, verdict
+    assert ncalls == 2, f"the ambiguous answer comes at the poll that saw it, got {ncalls} calls"
+    assert elapsed < _probe_budget() / 2, f"returned after {elapsed:.2f}s: it kept polling"
+
+
+class LongHomeSeat(ProbeSeat):
+    """A ProbeSeat whose ENGRAM_HOME is genuinely too long for an AF_UNIX socket path, so the REAL
+    client answers `path_too_long` end to end (no fake). The live owner this stands for would have
+    been started under a shorter spelling of the same home."""
+
+    def __init__(self, tmp_path: Path, **kw):
+        super().__init__(tmp_path, **kw)
+        long_home = self._short / ("a" * 60) / ("b" * 60) / "eh"
+        long_home.mkdir(parents=True)
+        self.eh = long_home
+        assert len(os.fsencode(self.eh / "run" / "engramd.sock")) > 150
+
+
+@needs_proc
+def test_c5_launcher_stays_silent_for_a_live_pid_when_the_path_is_too_long(tmp_path):
+    """Deployed-layout cell: the shipped launcher, a live marker-carrying pid for this home, and a
+    home spelling whose socket path is over the AF_UNIX limit. The helper must answer `ambiguous:`
+    and the launcher must say nothing and launch nothing (it never claimed anything about an owner
+    it could not ask). Before #4870 this printed `alive but NOT SERVING` for a live, serving owner."""
+    seat = LongHomeSeat(tmp_path)
+    try:
+        seat.config(FLAG_ON)
+        seat.systemctl("nobus")
+        verdict = _raw_probe(seat)
+        assert verdict == AMBIGUOUS_TOO_LONG, verdict
+        p = _fake_live_owner(seat)
+        try:
+            rc, out, err, elapsed = seat.run_timed(limit=15)
+        finally:
+            p.kill()
+            p.wait()
+        assert rc == 0, err[-300:]
+        assert _probe_was_asked(seat), "the live-pid path must have probed"
+        assert NOT_SERVING not in out + err, (out, err)
+        assert (out, err) == ("", ""), (out, err)
+        assert seat.launched() == []
+        assert _hook_log_lines(seat) == [], seat.log_lines()
+    finally:
+        seat.close()
