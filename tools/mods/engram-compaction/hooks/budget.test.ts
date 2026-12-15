@@ -1,7 +1,8 @@
 // Cells for the turn budget, the one-argument submit and the outcome table (part of #4426, amendment).
 import { expect, test } from 'claude-code/testing'
-import { MAX_CHAIN, continuationText, newState, wake } from './compaction.ts'
-import { COMPLETE, INFLIGHT, ON, REQUEST, START, readJson, rig, seedRequest } from './kit.ts'
+import { MAX_CHAIN, completeHook, continuationText, newState, wake } from './compaction.ts'
+import type { Io } from './compaction.ts'
+import { COMPLETE, EH, INFLIGHT, ON, REQUEST, SESSION, START, T0, readJson, rig, seedRequest } from './kit.ts'
 
 const PREFIX = 'engram-compaction continuation: '
 const mine = (seen: { submits: string[] }) => seen.submits.filter(t => t.startsWith(PREFIX))
@@ -45,16 +46,103 @@ test('R1 a denied request: request tombstone, in-flight token, then its verdict,
   expect(seen.events.slice(at)).toEqual(['write:request.json:consumed', 'write:inflight', 'write:inflight:consumed'])
 })
 
-test('R1 repeated denied requests do not change the counter and are not continuations', ON, async ($, on) => {
+test('R1 a denial neither spends nor resets the count: after a person prompt exactly three continuations submit, then the next requests are denied again', ON, async ($, on) => {
   const { seen, clock } = rig(on)
   await $.session.start(START)
   for (let i = 0; i < 6; i++) await round($, seen, clock)
   expect(mine(seen).length).toBe(3)
   expect(seen.compactCalls.length).toBe(3)
   await prompt($, { kind: 'composer' })
-  for (let i = 0; i < 4; i++) await round($, seen, clock)
+  for (let i = 4; i <= 6; i++) {
+    await round($, seen, clock)
+    expect(mine(seen).length).toBe(i)
+    expect(seen.compactCalls.length).toBe(i)
+  }
+  // the next two are denied: a denial that reset the count would let the second of them through
+  await round($, seen, clock)
+  await round($, seen, clock)
   expect(mine(seen).length).toBe(6)
   expect(seen.compactCalls.length).toBe(6)
+  expect(readJson(seen, INFLIGHT).verdict).toBe(DENIED)
+})
+
+/** The mod's handlers over an in-memory file map, so a cell can control `submit` and read the counter itself. */
+function bareIo(opts: { failWriteTo?: string; submit?: (t: string) => Promise<unknown> } = {}) {
+  const seen = { writes: new Map<string, string>() } as any
+  const logs: string[] = []
+  const submits: string[] = []
+  const compacts: unknown[] = []
+  const io = {
+    now: async () => T0,
+    read: async (p: string) => {
+      const t = seen.writes.get(p)
+      if (t === undefined) throw new Error(`ENOENT: ${p}`)
+      return t
+    },
+    write: async (p: string, t: string) => {
+      if (opts.failWriteTo !== undefined && p.endsWith(opts.failWriteTo)) throw new Error('disk full')
+      seen.writes.set(p, t)
+    },
+    exists: async (p: string) => seen.writes.has(p),
+    sessionId: async () => SESSION,
+    compact: async (a: unknown) => {
+      compacts.push(a)
+      return { messages: [] }
+    },
+    submit: opts.submit ?? (async (t: string) => { submits.push(t); return {} }),
+    log: (l: string) => logs.push(l),
+    home: async () => EH,
+  } as unknown as Io
+  return { io, seen, logs, submits, compacts }
+}
+
+const answer = async () => ({ text: 'the turn result' }) as never
+
+test('R1 a denial leaves the counter exactly at the cap (not above it, not reset)', ON, async () => {
+  const { io, seen, logs, compacts, submits } = bareIo()
+  const state = newState()
+  state.chain = MAX_CHAIN
+  for (let i = 0; i < 3; i++) {
+    await seedRequest(seen)
+    await completeHook(io, state)(COMPLETE as never, answer)
+    expect(state.chain).toBe(MAX_CHAIN)
+  }
+  expect(compacts).toEqual([])
+  expect(submits).toEqual([])
+  expect(logs.filter(l => l.includes('budget reached')).length).toBe(3)
+})
+
+test('A5 io.submit THROWING SYNCHRONOUSLY: the turn result is untouched, the verdict is written, one log line, and the attempt still counts', ON, async () => {
+  const { io, seen, logs, compacts } = bareIo({
+    submit: ((_t: string) => {
+      throw new Error('sync boom\nsecond line')
+    }) as never,
+  })
+  const state = newState()
+  await seedRequest(seen)
+  const result = await completeHook(io, state)(COMPLETE as never, answer)
+  expect(result).toEqual({ text: 'the turn result' })
+  expect(compacts.length).toBe(1)
+  expect(readJson(seen, INFLIGHT).verdict).toBe('compacted')
+  expect(readJson(seen, INFLIGHT).consumed).toBe(true)
+  expect(logs.length).toBe(1)
+  expect(logs[0]).toContain('the continuation could not be submitted')
+  expect(logs[0]).not.toContain('\n')
+  expect(state.chain).toBe(1)
+})
+
+test('A5 at the cap, a request whose in-flight token write FAILS: nothing compacted, nothing submitted, one `turn budget reached` line', ON, async () => {
+  const { io, seen, logs, compacts, submits } = bareIo({ failWriteTo: 'inflight' })
+  const state = newState()
+  state.chain = MAX_CHAIN
+  await seedRequest(seen)
+  const result = await completeHook(io, state)(COMPLETE as never, answer)
+  expect(result).toEqual({ text: 'the turn result' })
+  expect(compacts).toEqual([])
+  expect(submits).toEqual([])
+  expect(logs.filter(l => l.includes('turn budget reached')).length).toBe(1)
+  expect(logs.length).toBe(2) // the failed token write, then the budget line
+  expect(state.chain).toBe(MAX_CHAIN)
 })
 
 for (const kind of ['composer', 'bridge']) {

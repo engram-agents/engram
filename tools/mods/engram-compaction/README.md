@@ -48,24 +48,26 @@ and is under 300 characters.
   as one line (`engram-compaction: the continuation could not be submitted: ...`, cut to one line by the same cap as a verdict).
 - **The prefix.** The text begins with `engram-compaction continuation:`. The ENGRAM prompt-time hooks decide whether a
   prompt is a person's by `promptSource` when present, else by a prefix list; a plugin-origin prompt carries neither, so
-  both hooks (`engram-time-bar-hook.py`, `engram-deference-detector-prompt.py`) list this prefix as non-human. Without it the
-  continuation would stamp as human activity and the loop gate would read the seat as engaged.
+  both hooks (`engram-time-bar-hook.py`, `engram-deference-detector-prompt.py`) list this prefix as non-human. The need for
+  the prefix was measured once (one run, harness 2.1.328, the real time-bar hook, a loop marker): the stamp moved 7 seconds
+  after the typed prompt with the older hook list, and stayed with the new list.
 
 Decisions, with their reasons:
 
 - The continuation is submitted whatever the loop state. The request records `loop`, but a loop marker can sit with a dead
   heartbeat (the hang class this exists for); one short extra turn per compaction costs little, and compactions are rare.
-- A turn budget of 3, as in the self-reload mod: at most 3 mod-started continuations in a row. Every nap writes a
-  request as a side effect (through the backstop hook), so a compaction, continuation, nap, request cycle could otherwise
-  close with no person in it. A prompt whose origin kind is `composer` or `bridge` resets the count to 0 (a `prompt.submit`
+- A turn budget of 3, as in the self-reload mod: at most 3 mod-started continuations in a row. The nap skill's last
+  step (`src/engram/skills/claude/engram-nap/SKILL.md`, Step 9) runs the request tool, and a Stop-hook backstop
+  (`src/engram/hooks/claude/engram-nap-compact-backstop-stop.py`) runs it when that step was skipped, so a compaction,
+  continuation, nap, request cycle could otherwise close with no person in it. A prompt whose origin kind is `composer` or `bridge` resets the count to 0 (a `prompt.submit`
   hook); the mod's own continuation and every other origin do not. A vetoed or refused verdict, and a submit a hook
   above dropped, each count as a continuation.
   - **At the cap the request is DENIED and not run.** The request is consumed, the in-flight token is written, and then
     the mod does NOT call compact: the in-flight verdict reads `not attempted: continuation budget reached`, one log line
     says the budget was reached and the compaction was not run, nothing is submitted, and the counter does not change (a
     denied request is not a continuation). Why: a compaction with no continuation, on a seat with no other wake path,
-    leaves an emptied context and nothing to start a turn, which is worse than not compacting. The harness compacts by
-    itself at its own ceiling, so a denied request strands nobody. The next request after a person's prompt compacts and
+    leaves an emptied context and nothing to start a turn, which is worse than not compacting. The harness's documented
+    behaviour is to compact by itself at its own ceiling (not exercised here), so a denied request is not expected to strand anybody. The next request after a person's prompt compacts and
     submits again.
   - **The counter is a backstop, said plainly.** It is held in memory in the closure of `register`, so a mod restart or a
     plugin reload resets it to 0. It is incremented where the submit is made, never at request time. It bounds
