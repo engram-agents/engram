@@ -6,6 +6,7 @@ The last step of the nap skill runs `tools/compact-request.py`, which leaves thr
 `$ENGRAM_HOME/compact/` (`context.md`, `context.sha256`, and `request.json` last). With this mod
 switched on, the end of the next answered turn consumes the request once and compacts, and the
 compaction carries the assembled context (focus list, history arc, warm-briefing arc, loop marker fields).
+Nothing starts a turn after a compaction ends, so the tool refuses a request when no wake is declared (a loop marker, or both `--wake-armed-at` and `--wake-for`); the nap skill arms a one-shot wake first. This interim stays until the mod submits its own continuation (part of #4426).
 
 - `userConfig.enabled` (default true): false registers nothing.
 - The mods API has no file delete, so a consumed request (and the in-flight token) is overwritten with
