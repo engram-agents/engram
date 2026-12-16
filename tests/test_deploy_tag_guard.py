@@ -269,6 +269,9 @@ class TestDeployableTagAtPurePredicate:
 # ---------------------------------------------------------------------------
 
 
+_HANG_TIMEOUT = 2.0  # seconds; see the #4049 note on the hanging-fetch cell
+
+
 class TestRefreshAndCheckWrapper:
     def test_successful_fetch_then_check_is_quiet(self, tmp_path, capsys):
         repo, commits = _make_ancestry_repo(tmp_path)
@@ -499,6 +502,10 @@ class TestRefreshAndCheckWrapper:
         assert stderr.count("WARNING") == 1
         assert "timed out" in stderr
 
+    # #4049: the timeout must outlast git's start-up of the fake SSH helper. At 0.2 s a slow
+    # start (a loaded Mac) let the kill fire before the helper wrote its pid file, and the cell
+    # failed with "fake SSH child did not start" although the wrapper behaved correctly. A helper
+    # delayed by 0.5 s failed 15/15 at 0.2 s and passed 15/15 at 2.0 s. The bounds below follow it.
     @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
     def test_hanging_fetch_kills_owned_ssh_child_and_falls_through(self, tmp_path):
         """Timeout kills this call's private fetch group, not only git.
@@ -529,7 +536,7 @@ class TestRefreshAndCheckWrapper:
                 (
                     "from tools.engine.deploy_tag import "
                     "refresh_and_check_deployable_tag_at; "
-                    f"print(refresh_and_check_deployable_tag_at({repo!r}, timeout=0.2))"
+                    f"print(refresh_and_check_deployable_tag_at({repo!r}, timeout={_HANG_TIMEOUT}))"
                 ),
             ],
             cwd=REPO_ROOT,
@@ -546,16 +553,16 @@ class TestRefreshAndCheckWrapper:
         start = time.monotonic()
         try:
             try:
-                stdout, stderr = runner.communicate(timeout=5)
+                stdout, stderr = runner.communicate(timeout=_HANG_TIMEOUT + 8)
             except subprocess.TimeoutExpired:
                 # A broken implementation must not leave this test's outer
                 # runner or fake-SSH process group alive.
                 os.killpg(runner.pid, signal.SIGKILL)
                 runner.wait(timeout=2)
-                pytest.fail("wrapper did not return after its 0.2s timeout")
+                pytest.fail(f"wrapper did not return after its {_HANG_TIMEOUT}s timeout")
             elapsed = time.monotonic() - start
             assert runner.returncode == 0, stderr
-            assert elapsed < 3, f"took {elapsed:.1f}s -- fetch was not bounded"
+            assert elapsed < _HANG_TIMEOUT + 3, f"took {elapsed:.1f}s -- fetch was not bounded"
             assert stdout.strip() == "v1.0.0-a"
             assert stderr.count("WARNING") == 1
             assert "LOCAL cached refs" in stderr
