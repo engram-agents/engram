@@ -1745,3 +1745,74 @@ class TestRcSecondStep:
             assert _rc_refresh(work) is None
             err = capsys.readouterr().err
             assert RC in err and "refused" in err and "remote tag check failed" in err, err
+
+
+# ---------------------------------------------------------------------------
+# Section E (#5213 round 2): the engine refusal texts name the release-candidate path
+# ---------------------------------------------------------------------------
+# A refused -rcN candidate is told, on stderr, `deploy-tag: rc candidate <tag> refused: <reason>.`;
+# the refusal text that follows must not leave the reader with only the dev/main remedy. Contract:
+# each text names (1) that a release-candidate tag vX.Y.Z-rcN is also deployable, (2) when origin has
+# that tag on this commit and HEAD is on origin/release/X.Y.Z, (3) that the refused line printed above
+# names the failed check. The wrapper is forced to return None so only the text is under test.
+
+_RC_PATH_PARTS = (
+    "release-candidate tag vX.Y.Z-rcN is also deployable",
+    "origin/release/X.Y.Z",
+    "rc candidate ... refused",
+)
+
+
+def _assert_names_the_rc_path(text: str) -> None:
+    for part in _RC_PATH_PARTS:
+        assert part in text, f"{part!r} missing from: {text}"
+
+
+class TestRefusalTextsNameTheRcPath:
+    def test_cli_branch_guard_error_names_the_rc_path(self, monkeypatch, tmp_path, capsys):
+        repo = _make_cli_repo(
+            tmp_path, tag_head="v0.5.9-rc1", checkout_ref="v0.5.9-rc1", configure_origin=False
+        )
+        monkeypatch.chdir(repo)
+        monkeypatch.setattr(_dt(), "refresh_and_check_deployable_tag_at", lambda *a, **k: None)
+        assert build_command([]) == 1
+        err = capsys.readouterr().err
+        assert "#794" in err
+        _assert_names_the_rc_path(err)
+        assert "merged into origin/dev or origin/main" in err  # the dev/main remedy is kept
+
+    def test_cli_untagged_guard_error_names_the_rc_path(self, monkeypatch, tmp_path, capsys):
+        repo = _make_cli_repo(tmp_path, tag_head="v0.5.9-rc1", configure_origin=False)
+        monkeypatch.chdir(repo)
+        monkeypatch.setattr(_dt(), "refresh_and_check_deployable_tag_at", lambda *a, **k: None)
+        assert build_command([]) == 1
+        err = capsys.readouterr().err
+        assert "not a tagged commit" in err and "#794" not in err
+        _assert_names_the_rc_path(err)
+        assert "--allow-untagged" in err
+
+    def test_flows_branch_guard_error_names_the_rc_path(self, monkeypatch, tmp_path):
+        import tools.engine.flows as flows_mod
+
+        _, _, ctx = _make_flows_ctx(
+            str(tmp_path), tag_head="v0.5.9-rc1", checkout_ref="v0.5.9-rc1", configure_origin=False
+        )
+        monkeypatch.setattr(flows_mod, "refresh_and_check_deployable_tag_at", lambda *a, **k: None)
+        with pytest.raises(RuntimeError) as excinfo:
+            _apply_marketplace_rebuilt(ctx)
+        msg = str(excinfo.value)
+        assert "#794" in msg
+        _assert_names_the_rc_path(msg)
+        assert "merged into origin/dev or origin/main" in msg
+
+    def test_flows_untagged_guard_error_names_the_rc_path(self, monkeypatch, tmp_path):
+        import tools.engine.flows as flows_mod
+
+        _, _, ctx = _make_flows_ctx(str(tmp_path), tag_head="v0.5.9-rc1", configure_origin=False)
+        monkeypatch.setattr(flows_mod, "refresh_and_check_deployable_tag_at", lambda *a, **k: None)
+        with pytest.raises(RuntimeError) as excinfo:
+            _apply_marketplace_rebuilt(ctx)
+        msg = str(excinfo.value)
+        assert "not a tagged commit" in msg and "#794" not in msg
+        _assert_names_the_rc_path(msg)
+        assert "allow_untagged" in msg

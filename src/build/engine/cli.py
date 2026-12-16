@@ -203,11 +203,17 @@ def build_command(args: list[str]) -> int:
     # existing deferred-import convention for engine modules).
     from .deploy_tag import refresh_and_check_deployable_tag_at
 
+    # #5213: the refusal texts below must name the release-candidate path too (text only; the
+    # accepting logic lives in refresh_and_check_deployable_tag_at, shared with the other callers).
+    _RC_PATH_NOTE = (
+        "A release-candidate tag vX.Y.Z-rcN is also deployable, when origin has that tag on this commit and HEAD is on origin/release/X.Y.Z (the tag's own version); if a candidate was refused, the 'deploy-tag: rc candidate ... refused' line printed above names the check that failed."
+    )
+
     import subprocess as _sp
     deployable_tag = refresh_and_check_deployable_tag_at(repo_root)
 
     # #794 branch guard: refuse builds from PR/feature branches unless --allow-branch is set,
-    # OR HEAD is at a deployable tag that is merged history (the #2586/#2711/#3092 exception —
+    # OR HEAD is at a deployable tag that is merged history, or an accepted -rcN (#5213) (the #2586/#2711/#3092 exception —
     # mirrors install-local-marketplace.sh's own DEPLOYABLE_ANCESTOR exception).
     # Valid production branches: 'dev' (private dev source) and 'main' (public release branch).
     # git branch --show-current returns "" in detached HEAD — treat as a block (fail safe).
@@ -224,6 +230,7 @@ def build_command(args: list[str]) -> int:
                 "Pass --allow-branch to override (e.g. for metric-eval checkouts), or check out a "
                 "deployable tag (v*/deploy/*) that is merged into origin/dev or origin/main — no flag "
                 "needed for that. "
+                f"{_RC_PATH_NOTE} "
                 "Guard per #794.",
                 file=sys.stderr,
             )
@@ -243,7 +250,9 @@ def build_command(args: list[str]) -> int:
             f"nearest by ancestry: {_nearest}). The health-snapshot versioning gate (engram-alpha#2563) "
             "treats tags as the deployable set; snapshots written from untagged code are invisible to it "
             "and can orphan your health history. Rebuild from a tag (fetch --tags origin first if your "
-            "tags are stale), or pass --allow-untagged to proceed anyway. Guard per #2586/#3092.",
+            "tags are stale), or pass --allow-untagged to proceed anyway. "
+            f"{_RC_PATH_NOTE} "
+            "Guard per #2586/#3092.",
             file=sys.stderr,
         )
         return 1

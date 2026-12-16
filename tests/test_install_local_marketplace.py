@@ -3415,3 +3415,45 @@ def test_5213_control_the_same_repo_with_the_tag_on_origin_installs_and_records_
     assert result.returncode == 0, result.stderr
     assert "Deployable tag(s) at HEAD: v0.5.9-rc1" in result.stdout
     assert "alpha_tag=v0.5.9-rc1\n" in (engram_home / ".deployed-version").read_text()
+
+
+# ═══ #5213 round 2: the refusal texts of this script name the release-candidate path ═══════════════════
+# A refused -rcN candidate prints `deploy-tag: rc candidate <tag> refused: <reason>.` on stderr; the
+# refusal that follows must also say that a release-candidate tag vX.Y.Z-rcN is deployable, when origin
+# has that tag on this commit and HEAD is on origin/release/X.Y.Z, and that the refused line above
+# names the failed check. The dev/main remedy stays.
+_RC_PATH_PARTS = (
+    "release-candidate tag vX.Y.Z-rcN is also deployable",
+    "origin/release/X.Y.Z",
+    "rc candidate ... refused",
+)
+
+
+def _refused_rc_run(tmp_path, extra_args=()):
+    repo, _git_in = _rc_scratch_repo(tmp_path, origin_tag_at=None)
+    engram_home = tmp_path / "engram-home"
+    build_root = tmp_path / "build" / "plugin"
+    _write_fake_plugin(build_root, platform="claude-code")
+    result = _run_scratch_installer(repo, engram_home, build_dir=build_root, extra_args=extra_args)
+    assert result.returncode != 0, result.stdout
+    return result
+
+
+def test_5213_the_794_refusal_for_a_refused_rc_names_the_rc_path_and_the_refused_line(tmp_path):
+    result = _refused_rc_run(tmp_path)
+    err = result.stderr
+    assert "deploy-tag: rc candidate v0.5.9-rc1 refused" in err, err
+    assert "#794" in err, err
+    for part in _RC_PATH_PARTS:
+        assert part in err, f"{part!r} missing from: {err}"
+    assert "merged into origin/dev or origin/main" in err  # the dev/main remedy is kept
+
+
+def test_5213_the_deployable_looking_tag_refusal_for_a_refused_rc_names_the_rc_path(tmp_path):
+    result = _refused_rc_run(tmp_path, extra_args=("--allow-branch",))
+    err = result.stderr
+    assert "deploy-tag: rc candidate v0.5.9-rc1 refused" in err, err
+    assert "carries a deployable-looking tag (v0.5.9-rc1)" in err, err
+    for part in _RC_PATH_PARTS:
+        assert part in err, f"{part!r} missing from: {err}"
+    assert "Push/merge this commit into origin/dev or origin/main" in err

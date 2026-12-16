@@ -65,6 +65,12 @@ from typing import Any
 from .deploy_tag import refresh_and_check_deployable_tag_at
 from .steps import Step
 
+# #5213: the refusal texts of _apply_marketplace_rebuilt must name the release-candidate path too
+# (text only; the accepting logic lives in refresh_and_check_deployable_tag_at, shared by all callers).
+_RC_PATH_NOTE = (
+    "A release-candidate tag vX.Y.Z-rcN is also deployable, when origin has that tag on this commit and HEAD is on origin/release/X.Y.Z (the tag's own version); if a candidate was refused, the 'deploy-tag: rc candidate ... refused' line printed above names the check that failed."
+)
+
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
@@ -613,8 +619,8 @@ def _apply_marketplace_rebuilt(ctx: dict[str, Any]) -> None:
     """Call Phase-1 build_plugin() to rebuild the marketplace.
 
     PRECONDITION 1: branch == 'dev' or 'main', UNLESS ctx.allow_branch, OR
-    HEAD is at a deployable tag that is merged history (see PRECONDITION 2
-    below) — the same tag/ancestor exception
+    HEAD is at a deployable tag that is merged history, or an accepted -rcN
+    (#5213; see PRECONDITION 2 below) — the same tag/ancestor exception
     install-local-marketplace.sh's own #794 guard has carried since
     #2586/#2711. This guard implements #794's requirement: the build step
     refuses to run on a PR/feature branch unless the caller explicitly
@@ -625,7 +631,9 @@ def _apply_marketplace_rebuilt(ctx: dict[str, Any]) -> None:
     release).
 
     PRECONDITION 2 (#3092): HEAD must be at a deployable tag (v*/deploy/*,
-    merged into origin/dev or origin/main) UNLESS ctx.allow_untagged. This
+    merged into origin/dev or origin/main, or a release-candidate tag
+    vX.Y.Z-rcN that origin has on this commit while HEAD is on
+    origin/release/X.Y.Z, #5213) UNLESS ctx.allow_untagged. This
     is the engine-side counterpart to install-local-marketplace.sh's own
     #2586 tag guard — before #3092 the engine enforced no such thing, so an
     untagged commit could upgrade fine through the engine while the shell
@@ -644,7 +652,7 @@ def _apply_marketplace_rebuilt(ctx: dict[str, Any]) -> None:
     deployable_tag = refresh_and_check_deployable_tag_at(source_dir)
 
     # #794 branch guard: refuse PR/feature branches unless allow_branch is
-    # set, OR HEAD is at a deployable tag that is merged history (the
+    # set, OR HEAD is at a deployable tag that is merged history or an accepted -rcN (#5213) (the
     # #2586/#2711/#3092 exception — mirrors the shell script's
     # DEPLOYABLE_ANCESTOR exception, extended to the engine path here for
     # the first time).
@@ -659,6 +667,7 @@ def _apply_marketplace_rebuilt(ctx: dict[str, Any]) -> None:
             f"marketplace-rebuilt: source tree is on branch {current!r}, not 'dev' (private dev) or 'main' (public release). "
             "Pass allow_branch=True in ctx to override this guard, or check out a deployable "
             "tag (v*/deploy/*) that is merged into origin/dev or origin/main — no flag needed for that. "
+            f"{_RC_PATH_NOTE} "
             "(Guard per #794: shipping a PR/feature branch is almost always a mistake.)"
         )
 
@@ -683,7 +692,9 @@ def _apply_marketplace_rebuilt(ctx: dict[str, Any]) -> None:
             f"nearest by ancestry: {nearest}). The health-snapshot versioning gate (engram-alpha#2563) "
             "treats tags as the deployable set; snapshots written from untagged code are invisible to it "
             "and can orphan your health history. Rebuild from a tag (fetch --tags origin first if your "
-            "tags are stale), or pass allow_untagged=True in ctx to override this guard. (Guard per #2586/#3092.)"
+            "tags are stale), or pass allow_untagged=True in ctx to override this guard. "
+            f"{_RC_PATH_NOTE} "
+            "(Guard per #2586/#3092.)"
         )
 
     # Determine plugin output path

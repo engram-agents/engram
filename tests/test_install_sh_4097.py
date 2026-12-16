@@ -1506,3 +1506,15 @@ def test_5213_l1_refusal_for_an_rc_whose_branch_exists_but_lacks_head_does_not_c
     assert r.returncode != 0 and "FAIL: [step 1]" in r.stderr, r.all
     assert "git fetch origin release/" not in r.stderr
     assert "has not seen" not in r.stderr
+
+
+def test_5213_l1_fallthrough_refusal_names_the_rc_path(tmp_path):
+    """The generic fallthrough must also tell the reader that an -rcN is deployable and how."""
+    sb2 = Sandbox(tmp_path)
+    _rc_head(sb2, version="0.5.9", ref="behind")
+    r = sb2.run("--yes")
+    assert r.returncode != 0 and "FAIL: [step 1]" in r.stderr, r.all
+    assert "release-candidate tag vX.Y.Z-rcN is also deployable" in r.stderr, r.stderr
+    assert "origin/release/X.Y.Z" in r.stderr, r.stderr
+    assert "rc candidate ... refused" in r.stderr, r.stderr
+    assert "git fetch --tags origin" in r.stderr  # the existing remedy is kept
