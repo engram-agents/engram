@@ -185,31 +185,64 @@ def rc_local_branch_present(repo_path: str, tag: str) -> bool:
         return False
 
 
-def peeled_commit_from_ls_remote(text: str, tag: str) -> "str | None":
-    """The commit a remote tag peels to, read off ``git ls-remote origin refs/tags/<tag>
-    refs/tags/<tag>^{}``: the ``^{}`` line's id when present (annotated), else the plain
-    line's id (lightweight; git prints no ``^{}`` line for it).
+_REF_PRINT_LIMIT = 120
 
-    ``None`` for anything else: empty output, a line that is not ``<id>\\t<ref>``, a ref
-    name other than the two asked for, a repeated ref, or a peeled line with no plain line.
-    ``None`` is a REFUSAL at the caller: it is not an absence of evidence about the tag.
+
+def _printable_ref(name: str) -> str:
+    """A ref name for a log line. Names listed by the remote are untrusted: every character
+    outside printable ASCII (0x21-0x7e) is written as a ``\\xNN`` / ``\\uNNNN`` escape, and the
+    result is cut to ``_REF_PRINT_LIMIT`` characters plus ``...`` when it was longer."""
+    out = []
+    for ch in name:
+        code = ord(ch)
+        if 0x21 <= code <= 0x7E:
+            out.append(ch)
+        elif code <= 0xFF:
+            out.append(f"\\x{code:02x}")
+        else:
+            out.append(f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}")
+    text = "".join(out)
+    return text if len(text) <= _REF_PRINT_LIMIT else text[:_REF_PRINT_LIMIT] + "..."
+
+
+def _read_ls_remote(text: str, tag: str) -> "tuple[str | None, str | None]":
+    """Parse ``git ls-remote origin refs/tags/<tag> refs/tags/<tag>^{}`` strictly.
+
+    Returns ``(commit, None)`` on accept or ``(None, reason)`` on refusal; exactly one is
+    ``None``. The commit is the ``^{}`` line's id when present (annotated), else the plain
+    line's id (lightweight; git prints no ``^{}`` line for it). Refusal: empty output, a line
+    that is not ``<id>\\t<ref>``, a ref name other than the two asked for, a repeated ref, or a
+    peeled line with no plain line. The reason never carries a malformed line's content, and
+    prints every ref name through ``_printable_ref``.
     """
     plain = f"refs/tags/{tag}"
     peeled = f"{plain}^{{}}"
     found: "dict[str, str]" = {}
+    number = 0
     for line in text.splitlines():
         if not line.strip():
             continue
+        number += 1
         match = _LS_REMOTE_LINE.fullmatch(line)
         if match is None:
-            return None
+            return None, f"origin's listing line {number} is not \"<id><TAB><ref>\""
         oid, ref = match.groups()
-        if ref not in (plain, peeled) or ref in found:
-            return None
+        if ref not in (plain, peeled):
+            return None, f"origin listed a ref that was not asked for: {_printable_ref(ref)}"
+        if ref in found:
+            return None, f"origin listed {_printable_ref(ref)} twice"
         found[ref] = oid
+    if not found:
+        return None, "tag not found on origin"
     if plain not in found:
-        return None
-    return found.get(peeled, found[plain])
+        return None, f"origin listed {_printable_ref(peeled)} without {_printable_ref(plain)}"
+    return found.get(peeled, found[plain]), None
+
+
+def peeled_commit_from_ls_remote(text: str, tag: str) -> "str | None":
+    """The commit a remote tag peels to (see ``_read_ls_remote``), or ``None`` for any refusal.
+    ``None`` is a REFUSAL at the caller: it is not an absence of evidence about the tag."""
+    return _read_ls_remote(text, tag)[0]
 
 
 class _BoundedResult(NamedTuple):
@@ -459,9 +492,9 @@ def _rc_candidate_refusal(repo_path: str, tag: str, head: str, deadline: float) 
         return "remote tag check timed out"
     if listed.returncode != 0:
         return "remote tag check failed"
-    remote_commit = peeled_commit_from_ls_remote(listed.stdout, tag)
+    remote_commit, why = _read_ls_remote(listed.stdout, tag)
     if remote_commit is None:
-        return "tag not found on origin, or its listing could not be read"
+        return why or "tag not found on origin"
     try:
         local = _run_git(["rev-parse", "--verify", "--quiet", f"{head}^{{commit}}"], repo_path)
     except OSError:

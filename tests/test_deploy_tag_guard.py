@@ -1314,6 +1314,88 @@ class TestPeeledCommitFromLsRemote:
         assert _dt().peeled_commit_from_ls_remote(text, RC) is None
 
 
+class TestReadLsRemoteReasons:
+    """#5213 fold r4: the strict parse names what it refused. One reader, one parse; the
+    wrapper `peeled_commit_from_ls_remote` keeps its (commit or None) contract."""
+
+    PLAIN = f"refs/tags/{RC}"
+    PEELED = f"refs/tags/{RC}^{{}}"
+
+    def _read(self, text):
+        return _dt()._read_ls_remote(text, RC)
+
+    @pytest.mark.parametrize("text", ["", "\n", "   \n  \n"])
+    def test_reason1_empty_output(self, text):
+        assert self._read(text) == (None, "tag not found on origin")
+
+    def test_reason2_names_the_line_number_not_its_content(self):
+        text = f"{SHA_A}\t{self.PLAIN}\n\nsecret garbage payload\n"
+        commit, reason = self._read(text)
+        assert commit is None
+        assert reason == "origin's listing line 2 is not \"<id><TAB><ref>\""
+        assert "garbage" not in reason
+
+    def test_reason2_never_echoes_the_malformed_lines_content(self):
+        marker = "PLANTED-LINE-CONTENT"
+        text = f"{SHA_A}\t{self.PLAIN}\n{marker} \x1b[31m not a listing line\n"
+        commit, reason = self._read(text)
+        assert commit is None
+        assert reason == "origin's listing line 2 is not \"<id><TAB><ref>\""
+        assert marker not in reason
+        assert "\x1b" not in reason
+
+    def test_reason3_foreign_ref_names_the_planted_ref(self):
+        planted = f"refs/heads/x/refs/tags/{RC}"
+        commit, reason = self._read(f"{SHA_A}\t{self.PLAIN}\n{SHA_B}\t{planted}\n")
+        assert commit is None
+        assert reason == f"origin listed a ref that was not asked for: {planted}"
+
+    def test_reason4_a_ref_listed_twice(self):
+        commit, reason = self._read(f"{SHA_A}\t{self.PLAIN}\n{SHA_B}\t{self.PLAIN}\n")
+        assert commit is None
+        assert reason == f"origin listed {self.PLAIN} twice"
+
+    def test_reason5_peeled_without_plain(self):
+        commit, reason = self._read(f"{SHA_B}\t{self.PEELED}\n")
+        assert commit is None
+        assert reason == f"origin listed {self.PEELED} without {self.PLAIN}"
+
+    def test_exactly_one_of_the_two_is_none_on_accept(self):
+        assert self._read(f"{SHA_A}\t{self.PLAIN}\n{SHA_B}\t{self.PEELED}\n") == (SHA_B, None)
+        assert self._read(f"{SHA_A}\t{self.PLAIN}\n") == (SHA_A, None)
+
+    def test_an_escape_sequence_in_a_foreign_ref_is_printed_escaped(self):
+        name = "refs/heads/\x1b[31mred"
+        _, reason = self._read(f"{SHA_A}\t{self.PLAIN}\n{SHA_B}\t{name}\n")
+        assert "\x1b" not in reason
+        assert "\\x1b[31m" in reason
+
+    def test_a_non_ascii_foreign_ref_is_printed_escaped(self):
+        name = "refs/heads/caf\u00e9\u202e"
+        _, reason = self._read(f"{SHA_A}\t{self.PLAIN}\n{SHA_B}\t{name}\n")
+        assert all(0x20 <= ord(c) <= 0x7E for c in reason)
+        assert "\\xe9" in reason and "\\u202e" in reason
+
+    def test_a_long_foreign_ref_is_cut_to_120_characters_with_an_ellipsis(self):
+        prefix = "origin listed a ref that was not asked for: "
+        name = "refs/heads/" + "a" * 500
+        _, reason = self._read(f"{SHA_A}\t{self.PLAIN}\n{SHA_B}\t{name}\n")
+        assert len(reason) <= len(prefix) + 120 + 3
+        assert reason == prefix + name[:120] + "..."
+        assert reason.endswith("...")
+
+    def test_a_foreign_ref_of_exactly_120_characters_is_not_cut(self):
+        prefix = "origin listed a ref that was not asked for: "
+        name = "refs/heads/" + "a" * (120 - len("refs/heads/"))
+        assert len(name) == 120
+        _, reason = self._read(f"{SHA_A}\t{self.PLAIN}\n{SHA_B}\t{name}\n")
+        assert reason == prefix + name
+
+    def test_the_wrapper_still_returns_only_the_commit(self):
+        assert _dt().peeled_commit_from_ls_remote(f"{SHA_A}\t{self.PLAIN}\n", RC) == SHA_A
+        assert _dt().peeled_commit_from_ls_remote("", RC) is None
+
+
 class TestRcSecondStep:
     # -- cells 1-6: the proposal ------------------------------------------------------------
 
@@ -1695,6 +1777,19 @@ class TestRcSecondStep:
         assert _rc_refresh(work) is None
         err = capsys.readouterr().err
         assert RC in err and "refused" in err
+
+    def test_5213_r4_the_printed_refusal_names_a_planted_foreign_branch(self, tmp_path, capsys):
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)
+        _git(["tag", RC], work)
+        _rc_push_tag(work, RC)
+        planted = f"x/refs/tags/{RC}"
+        _git(["push", "-q", "origin", f"HEAD:refs/heads/{planted}"], work)
+        capsys.readouterr()
+        assert _rc_refresh(work) is None
+        err = capsys.readouterr().err
+        assert f"origin listed a ref that was not asked for: refs/heads/{planted}" in err
+        assert "listing could not be read" not in err
 
     def test_an_empty_ls_remote_is_a_refusal_not_an_absence_of_evidence_accept(
         self, tmp_path, monkeypatch
