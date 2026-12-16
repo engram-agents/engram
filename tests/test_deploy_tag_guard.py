@@ -1579,6 +1579,48 @@ class TestRcSecondStep:
             "no second-step connection once the deadline is gone"
         )
 
+    @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+    def test_cell16c_ls_remote_step_uses_the_shared_deadline(self, tmp_path):
+        """The branch fetch is served but takes most of the one deadline; ls-remote then hangs.
+        The whole call must return inside the shared deadline plus slack. A fixed 5 s budget at the
+        ls-remote step would run to about 7 s and miss the bound (cell 16b pins the shared deadline
+        only at the branch-fetch step)."""
+        work, env, child_pid_file, log_file = self._hanging_remote_repo(tmp_path)
+        fake_ssh = tmp_path / "fake-ssh.sh"
+        fake_ssh.write_text(
+            "#!/usr/bin/env bash\n"
+            'parent=$(ps -o args= -p "$PPID" 2>/dev/null)\n'
+            'printf \'%s\\n\' "$parent" >> "$FAKE_SSH_LOG"\n'
+            # served, but slow, and only on the first such connection (a fetch may open several)
+            'case "$parent" in *refs/heads/release/*)\n'
+            '  if [ ! -e "$FAKE_SSH_LOG.slow" ]; then : > "$FAKE_SSH_LOG.slow"; sleep 2; fi ;;\n'
+            "esac\n"
+            'case "$parent" in *ls-remote*)\n'
+            "  sleep 30 &\n"
+            "  child=$!\n"
+            '  printf \'%s\\n\' "$child" > "$FAKE_SSH_CHILD_PID_FILE"\n'
+            '  wait "$child"\n'
+            "  exit 1 ;;\n"
+            "esac\n"
+            'cmd="${@: -1}"\n'
+            'eval "exec git ${cmd#git-}"\n'
+        )
+        fake_ssh.chmod(0o755)
+        env["FAKE_SSH_HANG_IF"] = "unused"
+        deadline, slack = 3.0, 1.0
+        started = time.monotonic()
+        rc, out, err = self._run_wrapper_in_subprocess(work, env, deadline, child_pid_file)
+        elapsed = time.monotonic() - started
+        assert rc == 0, err
+        assert out == "None", (out, err)
+        assert "branch fetch" not in err, f"the branch fetch must be served inside the deadline: {err}"
+        connections = log_file.read_text().splitlines()
+        assert any("ls-remote" in c for c in connections), "the ls-remote step must have been attempted"
+        assert "refused" in err and "remote tag check timed out" in err, err
+        assert elapsed < deadline + slack, (
+            f"the call took {elapsed:.1f}s: the ls-remote step ran past the shared {deadline}s deadline"
+        )
+
     # -- cell 18: the remote anchor compares the COMMIT, not only the name -------------------
 
     def test_cell18_a_local_tag_reusing_a_real_candidates_name_at_another_commit_is_refused(
@@ -1673,3 +1715,33 @@ class TestRcSecondStep:
         shim.chmod(0o755)
         monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ['PATH']}")
         assert _rc_refresh(work) is None
+
+    # -- cell 24: a nonzero ls-remote exit refuses even when its output would parse -------------
+
+    @pytest.mark.parametrize(("exit_code", "accepted"), [(0, True), (1, False)], ids=["exit-0", "exit-1"])
+    def test_cell24_ls_remote_nonzero_exit_refuses_even_with_parseable_output(
+        self, tmp_path, monkeypatch, capsys, exit_code, accepted
+    ):
+        """The shim prints the REAL, well-formed ls-remote listing (the accept shape) and only
+        varies the exit status; branch fetch and ancestry succeed. Exit 0 is the control."""
+        work = _rc_base(tmp_path)
+        _rc_release_commit(work)
+        _git(["tag", RC], work)
+        _rc_push_tag(work, RC)
+        real_git = shutil.which("git")
+        shim_dir = tmp_path / "rc-exit-bin"
+        shim_dir.mkdir()
+        shim = shim_dir / "git"
+        shim.write_text(
+            "#!/bin/sh\n"
+            f'if [ "$1" = ls-remote ]; then "{real_git}" "$@"; exit {exit_code}; fi\n'
+            f'exec "{real_git}" "$@"\n'
+        )
+        shim.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{shim_dir}{os.pathsep}{os.environ['PATH']}")
+        if accepted:
+            assert _rc_refresh(work) == RC
+        else:
+            assert _rc_refresh(work) is None
+            err = capsys.readouterr().err
+            assert RC in err and "refused" in err and "remote tag check failed" in err, err
