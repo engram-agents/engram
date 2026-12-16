@@ -490,6 +490,56 @@ def test_c4_an_ordinary_slow_owner_failure_shows_both_clocks_too(home, monkeypat
     assert "hook deadline" not in line
 
 
+def test_wall_counts_from_process_start_not_from_the_connection(home, monkeypatch):
+    """c4 (site, colleague round 1): the wall clock in the line runs from the HOOK's start, not from
+    the connection. 2 s pass before the connection exists (imports, a busy machine), 10 ms of owner
+    time, 7 s of daemon: wall is 9010 ms, not 7010 ms. Mutation: `wall_ms` from the connection's
+    `t0` instead of `_HOOK_STARTED` -> red (every other cell builds the connection at the start
+    instant, so the two clocks never differed)."""
+    mod, clock, stub = _hook(home, monkeypatch)
+    clock.advance(2.0)               # 2 s pass before the connection exists
+    conn = mod._owner_conn()
+    conn.execute(SQL_COUNT)          # 10 ms of owner time
+    clock.advance(7.0)               # the daemon
+    mod._check_db_liveness(str(home / "knowledge.db"))
+    line = _owner_time_text(mod)
+    assert "owner time used 10 ms, wall 9010 ms since hook start" in line, line
+
+
+def test_a_failure_before_any_connection_says_owner_time_zero_and_still_gives_the_wall(home, monkeypatch):
+    """c4 (site, colleague round 1): no connection yet when the first failure is recorded (the client
+    cannot be imported): the line says `owner time used 0 ms` (true: the owner was never asked) and
+    the wall time since hook start. Mutation: None for the owner time when there is no connection
+    -> the clause disappears -> red."""
+    mod, clock, stub = _hook(home, monkeypatch)
+    clock.advance(2.0)
+    assert mod._OWNER_RUN["conn"] is None
+    assert mod._record_owner_failure("focused_ids", mod._ClientImportFailure("ImportError"))
+    line = _owner_time_text(mod)
+    assert "(client_import" in line, line
+    assert "owner time used 0 ms, wall 2000 ms since hook start" in line, line
+
+
+def test_c4_the_hook_deadline_line_carries_no_fire_budget_clause(home, monkeypatch):
+    """c4 (site, colleague round 1): for `hook_deadline` the older `; failed E ms into the 3000 ms fire
+    budget` text is NOT printed (E would be a wall figure beside an owner-time budget): 2 s slow
+    start, 7 s daemon, 10 ms of owner time gives the deadline wording and both clocks and no three-number
+    line; the stderr helper prints nothing for it either. The budget kind keeps its clause (the
+    4271 cells). Mutation: print `elapsed_ms` for this kind again -> red."""
+    mod, clock, stub = _hook(home, monkeypatch)
+    clock.advance(2.0)
+    conn = mod._owner_conn()
+    conn.execute(SQL_COUNT)
+    clock.advance(7.0)
+    mod._check_db_liveness(str(home / "knowledge.db"))
+    line = _owner_time_text(mod)
+    assert "(hook_deadline" in line, line
+    assert "fire budget" not in line and "failed 7010 ms" not in line, line
+    assert "hook deadline reached at 8500 ms of the 10000 ms hook timeout" in line, line
+    assert "owner time used 10 ms, wall 9010 ms since hook start" in line, line
+    assert mod._owner_bound_elapsed_text(mod._OWNER_RUN["failure"]) == ""
+
+
 def test_c4_the_shared_formatter_output_is_untouched_and_still_in_the_line(home, monkeypatch):
     """The shared `_hooklib.owner_bound_elapsed_text` is NOT changed (three hooks use it; other
     tests pin it); the surface line still carries its `; failed E ms into the B ms fire budget`

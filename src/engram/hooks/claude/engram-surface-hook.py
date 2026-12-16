@@ -558,8 +558,12 @@ def _sanitize_owner_text(text, limit: int) -> str:
 
 
 def _owner_bound_elapsed_text(f: dict) -> str:
-    """#4271: thin call into the one shared formatter, with this hook's own fire budget."""
-    return owner_bound_elapsed_text(f.get("result"), f.get("elapsed_ms"), OWNER_FIRE_BUDGET_S)
+    """#4271: thin call into the one shared formatter, with this hook's own fire budget. #5193: for the
+    kind `hook_deadline` the fire budget is not what ended the read (the hook's own deadline did, named
+    with both clocks in the clause `_owner_failure_text` adds), so no `failed E ms into the B ms fire
+    budget` text is printed for it: that wall figure beside an owner-time budget would be false."""
+    elapsed = None if f.get("kind") == "hook_deadline" else f.get("elapsed_ms")
+    return owner_bound_elapsed_text(f.get("result"), elapsed, OWNER_FIRE_BUDGET_S)
 
 
 def _owner_failure_text(run: dict) -> str:
