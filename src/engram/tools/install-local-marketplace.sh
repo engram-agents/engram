@@ -308,13 +308,13 @@ print(refresh_and_check_deployable_tag_at(sys.argv[1], timeout=float(sys.argv[2]
 fi
 
 # #794 branch guard: refuse builds from PR/feature branches unless --allow-branch is set,
-# OR HEAD is at a deployable tag that is merged history (the #2586/#2711 exception above).
+# OR HEAD is at a deployable tag that is merged history, or an accepted -rcN (#5213), (the #2586/#2711 exception above).
 # Valid production branches: 'dev' (private dev source) and 'main' (public release branch).
 # Every other branch — PR branches, feature branches, etc. — requires --allow-branch to override
 # (or a deploy-tag checkout, which needs no flag at all).
 CURRENT_BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
 if [[ "$CURRENT_BRANCH" != "dev" && "$CURRENT_BRANCH" != "main" && -z "$DEPLOYABLE_TAG" && $ALLOW_BRANCH -eq 0 ]]; then
-  die "Source repo is on branch '$CURRENT_BRANCH', not 'dev' (private dev) or 'main' (public release). Building from a PR/feature branch can deploy unmerged code. Pass --allow-branch to override (e.g. for metric-eval checkouts), or check out a deployable tag (v*/deploy/*) that is merged into origin/dev or origin/main — no flag needed for that. Guard per #794 (tag exception per #2586/#2711)."
+  die "Source repo is on branch '$CURRENT_BRANCH', not 'dev' (private dev) or 'main' (public release). Building from a PR/feature branch can deploy unmerged code. Pass --allow-branch to override (e.g. for metric-eval checkouts), or check out a deployable tag (v*/deploy/*) that is merged into origin/dev or origin/main — no flag needed for that. A release-candidate tag vX.Y.Z-rcN is also deployable, when origin has that tag on this commit and HEAD is on origin/release/X.Y.Z (the tag's own version); if a candidate was refused, the 'deploy-tag: rc candidate ... refused' line printed above names the check that failed. Guard per #794 (tag exception per #2586/#2711, release-candidate tag per #5213)."
 fi
 
 # #2586/#3103 tag guard: refuse builds unless the shared wrapper confirms
@@ -355,7 +355,7 @@ if [[ -z "$DEPLOYABLE_TAG" ]]; then
   if [[ -z "$DEPLOY_TAGS" ]]; then
     TAG_GUARD_MSG="HEAD ($SHORT_SHA) is not a tagged commit (deployable tags = v* and deploy/*; nearest by ancestry: $NEAREST_TAG). The health-snapshot versioning gate (engram-alpha#2563) treats tags as the deployable set; snapshots written from untagged code are invisible to it and can orphan your health history. Rebuild from a tag (git fetch --tags origin first if your tags are stale), or pass --allow-untagged to proceed anyway — the deploy log repeats this warning and .deployed-version records alpha_tag=none. Guard per #2586."
   else
-    TAG_GUARD_MSG="HEAD ($SHORT_SHA) carries a deployable-looking tag ($DEPLOY_TAGS) but that tag is NOT confirmed to be merged into locally available origin/dev or origin/main (nearest by ancestry: $NEAREST_TAG) — treating HEAD as unconfirmed merged history, same as the #794 guard above. This can mean the tag is on genuinely unmerged/unpushed work, or that local tracked refs are absent or do not contain it. The health-snapshot versioning gate (engram-alpha#2563) treats CONFIRMED-merged tags as the deployable set; snapshots written from unconfirmed code are invisible to it and can orphan your health history. Push/merge this commit into origin/dev or origin/main and re-fetch, or pass --allow-untagged to proceed anyway — the deploy log repeats this warning and .deployed-version records alpha_tag=none. Guard per #2586/#3103."
+    TAG_GUARD_MSG="HEAD ($SHORT_SHA) carries a deployable-looking tag ($DEPLOY_TAGS) but that tag is NOT confirmed to be merged into locally available origin/dev or origin/main (nearest by ancestry: $NEAREST_TAG) — treating HEAD as unconfirmed merged history, same as the #794 guard above. This can mean the tag is on genuinely unmerged/unpushed work, or that local tracked refs are absent or do not contain it. The health-snapshot versioning gate (engram-alpha#2563) treats CONFIRMED-merged tags as the deployable set; snapshots written from unconfirmed code are invisible to it and can orphan your health history. Push/merge this commit into origin/dev or origin/main and re-fetch (A release-candidate tag vX.Y.Z-rcN is also deployable, when origin has that tag on this commit and HEAD is on origin/release/X.Y.Z (the tag's own version); if a candidate was refused, the 'deploy-tag: rc candidate ... refused' line printed above names the check that failed.), or pass --allow-untagged to proceed anyway — the deploy log repeats this warning and .deployed-version records alpha_tag=none. Guard per #2586/#3103."
   fi
   if [[ $ALLOW_UNTAGGED -eq 0 ]]; then
     die "$TAG_GUARD_MSG"
