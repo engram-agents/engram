@@ -558,6 +558,102 @@ def test_c4_the_shared_formatter_output_is_untouched_and_still_in_the_line(home,
     assert "To read the store directly meanwhile" in line
 
 
+# ---- the figure beside the fire budget is OWNER time (the budget counts owner time) ----------
+
+class _OwnerTime:
+    """A connection stand-in: `_record_owner_failure` reads only `owner_time`, in seconds."""
+
+    def __init__(self, seconds):
+        self.owner_time = seconds
+
+
+def _fail_with(home, monkeypatch, kind, owner_s, wall_s):
+    """The surface hook records its first failure of `kind` when the connection has used `owner_s`
+    of owner time and `wall_s` of wall time have passed since the hook started (and since the
+    connection was made, so the wall-clock `elapsed_ms` is `wall_s` too: a hook that printed it
+    would show the wall figure). Returns the module."""
+    mod, clock, stub = _hook(home, monkeypatch)
+    mod._OWNER_RUN["t0"] = clock()
+    mod._OWNER_RUN["conn"] = _OwnerTime(owner_s)
+    clock.advance(wall_s)
+    results = {"unavailable": ec.Unavailable(socket_path="/x/sock", bound=0.37, agent_steps=["a"],
+                                             human_steps=["h"], reason="timeout"),
+               "rejected": ec.Rejected(reason="unknown_operation", detail="d", remedy="r")}
+    assert mod._record_owner_failure("calibration", ec.OwnerReadError(kind, results.get(kind)))
+    return mod
+
+
+def _figure_beside_the_budget(text):
+    m = re.search(r"failed (\d+) ms into the 3000 ms fire budget", text)
+    assert m, text
+    return int(m.group(1))
+
+
+@pytest.mark.parametrize("kind", ["unavailable", "budget_exhausted", "rejected", "unusable_answer"])
+def test_n1_a_slow_daemon_and_a_fast_owner_print_the_owner_time_beside_the_budget(kind, home, monkeypatch):
+    """N1 (the issue's own case): the owner used 12 ms, 9010 ms of wall time passed. The figure
+    beside the 3000 ms budget is 12, never a number over the budget it counts against; both clocks
+    stay in their own clause. RED on the base code (`failed 9010 ms`). Mutations: pass `elapsed_ms`
+    or `wall_ms` to the formatter -> red."""
+    mod = _fail_with(home, monkeypatch, kind, owner_s=0.012, wall_s=9.010)
+    line = _owner_time_text(mod)
+    assert "failed 12 ms into the 3000 ms fire budget" in line, line
+    assert "owner time used 12 ms, wall 9010 ms since hook start" in line, line
+    assert _figure_beside_the_budget(line) <= 3000, line
+
+
+def test_n2_an_unknown_owner_time_prints_no_fire_budget_text_and_no_none(home, monkeypatch):
+    """N2: `owner_ms` is None (the connection's owner time cannot be read) while the wall time is
+    known: no `fire budget` clause, no `None`. Mutation: fall back to the wall figure -> red."""
+    mod, clock, stub = _hook(home, monkeypatch)
+    mod._OWNER_RUN["t0"] = clock()
+    mod._OWNER_RUN["conn"] = object()          # no owner_time attribute -> owner_ms None
+    clock.advance(9.0)
+    assert mod._record_owner_failure("calibration", ec.OwnerReadError("budget_exhausted", None))
+    f = mod._OWNER_RUN["failure"]
+    assert f["owner_ms"] is None
+    line = _owner_time_text(mod)
+    assert "fire budget" not in line and "None" not in line, line
+    mod._OWNER_RUN["failure"]["wall_ms"] = 9000   # the wall time is set, the owner time is still unknown
+    line = _owner_time_text(mod)
+    assert "fire budget" not in line and "None" not in line, line
+
+
+def test_n3_no_connection_prints_zero_owner_ms_beside_the_budget(home, monkeypatch):
+    """N3: a failure before any connection (the client cannot be imported): owner time is 0, which
+    is true. Mutation: treat 0 as unknown (falsy check) -> the clause disappears -> red."""
+    mod, clock, stub = _hook(home, monkeypatch)
+    clock.advance(2.0)
+    assert mod._OWNER_RUN["conn"] is None
+    assert mod._record_owner_failure("focused_ids", mod._ClientImportFailure("ImportError"))
+    assert mod._OWNER_RUN["failure"]["owner_ms"] == 0
+    mod._OWNER_RUN["failure"]["elapsed_ms"] = 2000   # a wall figure that must not be the one printed
+    line = _owner_time_text(mod)
+    assert "failed 0 ms into the 3000 ms fire budget" in line, line
+
+
+# N4: a `hook_deadline` failure prints no fire-budget clause -- already pinned by
+# test_c4_the_hook_deadline_line_carries_no_fire_budget_clause above (it also pins the helper's
+# empty return); not duplicated here.
+
+
+@pytest.mark.parametrize("kind", ["unavailable", "budget_exhausted"])
+def test_n5_the_stderr_line_carries_the_owner_figure_under_its_cut(kind, home, monkeypatch, capsys):
+    """N5: the stderr line prints the same owner figure as the loud line and stays within 300
+    characters, also with a long site. Mutation: the stderr line uses the wall figure -> red."""
+    mod = _fail_with(home, monkeypatch, kind, owner_s=0.012, wall_s=9.010)
+    mod._write_owner_stderr_lines()
+    err = capsys.readouterr().err
+    assert f"engram-surface-hook: owner read failed: {kind} at calibration" in err, err
+    assert "failed 12 ms into the 3000 ms fire budget" in err, err
+    assert "9010 ms into" not in err
+    assert all(len(ln) <= 300 for ln in err.splitlines()), err
+    mod._OWNER_RUN["failure"]["site"] = "s" * 400
+    mod._write_owner_stderr_lines()
+    err = capsys.readouterr().err
+    assert err.strip() and all(len(ln) <= 300 for ln in err.splitlines()), err
+
+
 # ---- main(): the whole fire, the real owner (the in-process fake), the fake clock -------------
 
 def _main_fire(home, monkeypatch, daemon_s: float):
