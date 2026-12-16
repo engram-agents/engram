@@ -235,10 +235,11 @@ OWNER_READ_TIMEOUT_S = 1.0
 # <= 2.0, so owner time <= 6.0 of 10 s; after the first owner failure no further write is attempted.
 # That is the OWNER's share only. The semantic daemon query (query_daemon, a 10 s socket timeout of its own) is
 # NOT owner time: the fire's connection does not charge it to OWNER_FIRE_BUDGET_S (#5193), and it can use most
-# of the 10 s by itself. What keeps the whole fire inside the registered 10 s is the HOOK DEADLINE: the
+# of the 10 s by itself. What the HOOK DEADLINE guarantees is narrower: the owner adds no READ time past it. The
 # connection is built with hook_deadline = _HOOK_STARTED + HOOK_TIMEOUT_S - OWNER_WRITE_TAIL_RESERVE_S (8.5 s into
 # the fire), every owner read's timeout is capped at the time left until it, and a read asked for at or after it
-# is refused with its own kind `hook_deadline` (nothing sent).
+# is refused with its own kind `hook_deadline` (nothing sent). It does not bound the daemon's own socket timeout,
+# and the liveness ping (up to 1.0 s, after a read that failed for another reason) is not capped by it.
 HOOK_TIMEOUT_S = 10.0
 OWNER_WRITE_TAIL_RESERVE_S = 1.5
 OWNER_WRITE_MIN_TIMEOUT_S = 0.25
@@ -582,7 +583,8 @@ def _owner_failure_text(run: dict) -> str:
     if all(isinstance(v, int) and not isinstance(v, bool) for v in (owner_ms, wall_ms)):
         clocks = f"; owner time used {owner_ms} ms, wall {wall_ms} ms since hook start"
         if f["kind"] == "hook_deadline":
-            clocks = f"; hook deadline {int(HOOK_TIMEOUT_S * 1000)} ms reached: owner time used {owner_ms} ms, wall {wall_ms} ms since hook start"
+            clocks = (f"; hook deadline reached at {int((HOOK_TIMEOUT_S - OWNER_WRITE_TAIL_RESERVE_S) * 1000)} ms of the "
+                      f"{int(HOOK_TIMEOUT_S * 1000)} ms hook timeout: owner time used {owner_ms} ms, wall {wall_ms} ms since hook start")
     line = (
         f"⚠️  ENGRAM UNAVAILABLE: the engramd owner read failed at "
         f"{_sanitize_owner_text(f['site'], 60)} ({_sanitize_owner_text(f['kind'], 40)}{detail}{_owner_bound_elapsed_text(f)}{clocks}). "

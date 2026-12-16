@@ -457,7 +457,7 @@ def test_c3_the_deadline_counts_from_the_hook_start_not_the_connection(home, mon
 
 
 def test_c4_the_line_names_the_hook_deadline_and_both_clocks(home, monkeypatch):
-    """c4 (site): after c3's case the loud line names the hook deadline (10000 ms) and both
+    """c4 (site): after c3's case the loud line names the hook deadline (reached at 8500 ms of the 10000 ms hook timeout) and both
     numbers, owner time used (10 ms: one earlier read) and wall since hook start (9010 ms). RED on
     the old code. Mutations: M8 (drop the owner-time number) -> red; drop the wall number -> red;
     drop the deadline figure -> red."""
@@ -468,7 +468,7 @@ def test_c4_the_line_names_the_hook_deadline_and_both_clocks(home, monkeypatch):
     mod._check_db_liveness(str(home / "knowledge.db"))
     line = _owner_time_text(mod)
     assert "(hook_deadline" in line
-    assert "hook deadline 10000 ms" in line, line
+    assert "hook deadline reached at 8500 ms of the 10000 ms hook timeout" in line, line
     assert "owner time used 10 ms" in line and "wall 9010 ms since hook start" in line, line
     assert "{" not in line and "}" not in line
 
@@ -563,6 +563,6 @@ def test_c3_main_a_9s_daemon_refuses_every_later_owner_read_by_name_and_c4_the_l
     ctx = run.ctx
     m = re.search(r"owner read failed at \w+ \(hook_deadline[^)]*\)", ctx)
     assert m, ctx
-    assert "hook deadline 10000 ms" in m.group(0), m.group(0)
+    assert "hook deadline reached at 8500 ms of the 10000 ms hook timeout" in m.group(0), m.group(0)
     assert re.search(r"owner time used \d+ ms, wall 9\d{3} ms since hook start", m.group(0)), m.group(0)
     assert "To read the store directly meanwhile" in ctx
