@@ -165,6 +165,9 @@ def outcome(res: Res, *homes: Path):
     out = res.stdout
     for h in homes:
         out = out.replace(str(h), "<H>")
+    # #5193: the surface hook's loud line carries two real elapsed figures (owner time used, wall time since
+    # the hook started); they differ between two real fires, so they read as <clocks> here.
+    out = re.sub(r"owner time used \d+ ms, wall \d+ ms since hook start", "<clocks>", out)
     return (out, None if e is None else (type(e).__name__, e.code if isinstance(e, SystemExit) else str(e)))
 
 

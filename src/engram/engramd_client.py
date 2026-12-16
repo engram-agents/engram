@@ -1118,8 +1118,9 @@ _monotonic = time.monotonic  # module-level so tests can drive the budget clock
 class OwnerReadError(Exception):
     """An owner read did not produce rows. `.kind` is one of
     unavailable / rejected / unusable_answer / budget_exhausted /
-    client_failure; `.result` is the exact Unavailable/Rejected object (else
-    None). str() is one short line and never carries SQL text or row data."""
+    hook_deadline / client_failure; `.result` is the exact Unavailable/Rejected
+    object (else None). `hook_deadline` (#5193): the connection was given the
+    calling hook's own deadline and it had been reached; nothing was sent. str() is one short line and never carries SQL text or row data."""
 
     def __init__(self, kind, result=None):
         self.kind = kind
@@ -1206,17 +1207,75 @@ class OwnerReadConnection:
 
     `total_budget` is the whole-fire seconds for ALL reads together; each
     execute() uses min(per_call_timeout or total_budget, remaining). `.calls`
-    counts owner round trips attempted (a budget refusal is not one)."""
+    counts owner round trips attempted (a budget refusal is not one).
 
-    __slots__ = ("_total", "_per_call", "_socket_path", "_start", "_closed", "calls")
+    Two optional keyword-only arguments (#5193; the defaults are today's behaviour exactly):
+    `owner_time_only=True` charges `total_budget` with the time spent INSIDE this
+    connection's own owner round trips (also when one raises; see `.owner_time`) instead of
+    the wall time since the connection was made, so time the caller spends elsewhere (a
+    semantic-daemon query) is never charged to the owner. `hook_deadline` is an absolute
+    instant on this module's `_monotonic` clock: at or past it a read is refused
+    `OwnerReadError("hook_deadline")` before anything is sent (checked BEFORE the budget, so
+    the named result is the deadline when both hold), and every read's timeout is also capped
+    at the time left until it."""
 
-    def __init__(self, total_budget, per_call_timeout=None, *, socket_path=None):
+    __slots__ = ("_total", "_per_call", "_socket_path", "_start", "_closed", "calls",
+                 "_owner_only", "_hook_deadline", "_owner_time")
+
+    def __init__(self, total_budget, per_call_timeout=None, *, socket_path=None,
+                 owner_time_only=False, hook_deadline=None):
         self._total = total_budget
         self._per_call = per_call_timeout
         self._socket_path = socket_path
+        self._owner_only = owner_time_only
+        self._hook_deadline = hook_deadline
+        self._owner_time = 0.0
         self._start = _monotonic()
         self._closed = False
         self.calls = 0
+
+    @property
+    def owner_time(self):
+        """Seconds spent inside this connection's own owner round trips so far (#5193)."""
+        return self._owner_time
+
+    def _gate(self):
+        """The prologue of every budgeted read -> the call timeout, or raise OwnerReadError:
+        `hook_deadline` first (the named result when both hold), then `budget_exhausted`.
+        Sends nothing and counts nothing."""
+        now = _monotonic()
+        deadline_left = None
+        if self._hook_deadline is not None:
+            deadline_left = self._hook_deadline - now
+            if deadline_left <= 0:
+                raise OwnerReadError("hook_deadline")
+        if self._owner_only:
+            remaining = self._total - self._owner_time
+        else:
+            remaining = self._total - (now - self._start)
+        if remaining <= 0:
+            raise OwnerReadError("budget_exhausted")
+        timeout = min(self._per_call or self._total, remaining)
+        if deadline_left is not None:
+            timeout = min(timeout, deadline_left)
+        return timeout
+
+    def _round_trip(self, method, payload, timeout):
+        """ONE counted owner round trip: `.calls` up, the elapsed time added to the owner sum
+        even when `read` raises (a raise maps to client_failure)."""
+        self.calls += 1
+        began = _monotonic()
+        try:
+            return read(
+                method,
+                payload,
+                timeout=timeout,
+                socket_path=self._socket_path,
+            )
+        except (Exception, SystemExit) as exc:
+            raise OwnerReadError("client_failure") from exc
+        finally:
+            self._owner_time += max(0.0, _monotonic() - began)
 
     def execute(self, sql, params=()):
         if self._closed:
@@ -1225,9 +1284,7 @@ class OwnerReadConnection:
             raise TypeError("sql must be a str")
         if not isinstance(params, (tuple, list)):
             raise TypeError("params must be a tuple or list")
-        remaining = self._total - (_monotonic() - self._start)
-        if remaining <= 0:
-            raise OwnerReadError("budget_exhausted")
+        timeout = self._gate()
         method, payload = "read", {"sql": sql, "args": list(params)}
         df_terms = _idf_df_terms(sql, params)
         if df_terms is not None and len(df_terms) <= _DF_TERMS_MAX:
@@ -1240,17 +1297,7 @@ class OwnerReadConnection:
             if not df_terms:
                 return _OwnerCursor([])  # nothing can score: no round trip, no `.calls`
             method, payload = "df", {"terms": df_terms}
-        timeout = min(self._per_call or self._total, remaining)
-        self.calls += 1
-        try:
-            result = read(
-                method,
-                payload,
-                timeout=timeout,
-                socket_path=self._socket_path,
-            )
-        except (Exception, SystemExit) as exc:
-            raise OwnerReadError("client_failure") from exc
+        result = self._round_trip(method, payload, timeout)
         if isinstance(result, Ok):
             rows = result.result
             if not isinstance(rows, list) or not all(_cells_ok(r) for r in rows):
@@ -1281,20 +1328,8 @@ class OwnerReadConnection:
         CHAIN_MAX_DEPTH_CAP and of the function's own default (a cell pins both)."""
         if self._closed:
             raise RuntimeError("closed")
-        remaining = self._total - (_monotonic() - self._start)
-        if remaining <= 0:
-            raise OwnerReadError("budget_exhausted")
-        timeout = min(self._per_call or self._total, remaining)
-        self.calls += 1
-        try:
-            result = read(
-                "chain",
-                {"node_id": node_id, "max_depth": max_depth},
-                timeout=timeout,
-                socket_path=self._socket_path,
-            )
-        except (Exception, SystemExit) as exc:
-            raise OwnerReadError("client_failure") from exc
+        timeout = self._gate()
+        result = self._round_trip("chain", {"node_id": node_id, "max_depth": max_depth}, timeout)
         if isinstance(result, Ok):
             if not isinstance(result.result, dict):
                 raise OwnerReadError("unusable_answer")
@@ -1316,20 +1351,8 @@ class OwnerReadConnection:
         nothing is validated here, the owner refuses a bad `modes` by name."""
         if self._closed:
             raise RuntimeError("closed")
-        remaining = self._total - (_monotonic() - self._start)
-        if remaining <= 0:
-            raise OwnerReadError("budget_exhausted")
-        timeout = min(self._per_call or self._total, remaining)
-        self.calls += 1
-        try:
-            result = read(
-                "confidence_by_type",
-                {"modes": modes},
-                timeout=timeout,
-                socket_path=self._socket_path,
-            )
-        except (Exception, SystemExit) as exc:
-            raise OwnerReadError("client_failure") from exc
+        timeout = self._gate()
+        result = self._round_trip("confidence_by_type", {"modes": modes}, timeout)
         if isinstance(result, Ok):
             if not isinstance(result.result, dict):
                 raise OwnerReadError("unusable_answer")
