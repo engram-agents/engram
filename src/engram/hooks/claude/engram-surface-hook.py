@@ -558,12 +558,17 @@ def _sanitize_owner_text(text, limit: int) -> str:
 
 
 def _owner_bound_elapsed_text(f: dict) -> str:
-    """#4271: thin call into the one shared formatter, with this hook's own fire budget. #5193: for the
-    kind `hook_deadline` the fire budget is not what ended the read (the hook's own deadline did, named
+    """#4271: thin call into the one shared formatter, with this hook's own fire budget. #5193: this
+    hook's fire budget counts OWNER time (the time its connection spent inside owner round trips),
+    so the figure printed beside it is the owner time, never the wall time since the fire started
+    (a slow daemon would otherwise read as a 3000 ms budget overrun by 9 s when the owner used 10 ms).
+    The wall time has its own clause in `_owner_failure_text`. `owner_ms` None (unknown) prints no
+    `failed ... fire budget` text; 0 (no connection yet) prints `failed 0 ms`. For the kind
+    `hook_deadline` the fire budget is not what ended the read (the hook's own deadline did, named
     with both clocks in the clause `_owner_failure_text` adds), so no `failed E ms into the B ms fire
-    budget` text is printed for it: that wall figure beside an owner-time budget would be false."""
-    elapsed = None if f.get("kind") == "hook_deadline" else f.get("elapsed_ms")
-    return owner_bound_elapsed_text(f.get("result"), elapsed, OWNER_FIRE_BUDGET_S)
+    budget` text is printed for it."""
+    owner_ms = None if f.get("kind") == "hook_deadline" else f.get("owner_ms")
+    return owner_bound_elapsed_text(f.get("result"), owner_ms, OWNER_FIRE_BUDGET_S)
 
 
 def _owner_failure_text(run: dict) -> str:
