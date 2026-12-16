@@ -1499,6 +1499,9 @@ def test_5213_l1_refusal_for_an_rc_with_a_missing_release_ref_names_the_fetch_re
     assert r.returncode != 0 and "FAIL: [step 1]" in r.stderr, r.all
     assert "git fetch origin release/0.5.9" in r.stderr
     assert "has not seen" in r.stderr and "origin/release/0.5.9" in r.stderr
+    # #5213 r5: step 5 fetches the branch itself, so the message must not claim it would refuse
+    assert "step 5 would refuse" not in r.stderr
+    assert "step 5 would fetch that branch itself" in r.stderr
     assert not sb2.calls_starting("marketplace")
 
 
@@ -1534,6 +1537,9 @@ def test_5213_r4_l1_behind_names_the_branch_and_says_the_copy_may_be_older(tmp_p
     assert "git fetch origin release/0.5.9 and re-run" in r.stderr
     assert "not deployable as that candidate" in r.stderr
     assert "is not a deployable tag merged into origin/dev" not in r.stderr  # not the generic text
+    # #5213 r5: step 5 fetches the branch itself, so the message must not claim it would refuse
+    assert "step 5 would refuse" not in r.stderr
+    assert "step 5 would fetch that branch itself" in r.stderr
     assert not sb2.calls_starting("marketplace")
 
 

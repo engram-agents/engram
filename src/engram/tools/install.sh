@@ -505,7 +505,7 @@ print(tag or "")' "$REPO_ROOT" 2>/dev/null)" || _rc=$?
       _fetch_refs="$_fetch_refs release/$_v"
       _seen_refs="$_seen_refs origin/release/$_v"
     done
-    fail "HEAD $_head_short (branch $_branch) carries a release-candidate tag, but this clone has not seen${_seen_refs} (step 1 never fetches), so it cannot tell whether HEAD is on it; step 5 would refuse it" "run: git fetch origin${_fetch_refs} and re-run"
+    fail "HEAD $_head_short (branch $_branch) carries a release-candidate tag, but this clone has not seen${_seen_refs} (step 1 never fetches), so it cannot tell whether HEAD is on it; this step refuses rather than guess (step 5 would fetch that branch itself, but it runs only after this step passes)" "run: git fetch origin${_fetch_refs} and re-run"
   fi
   if [ "$_rc" -eq 0 ] && [ "${_deploy_tag#BEHIND }" != "$_deploy_tag" ]; then
     # An -rcN at HEAD whose release branch is present here but whose local copy does not contain
@@ -517,7 +517,7 @@ print(tag or "")' "$REPO_ROOT" 2>/dev/null)" || _rc=$?
       _fetch_refs="$_fetch_refs release/$_v"
       _behind_refs="$_behind_refs origin/release/$_v"
     done
-    fail "HEAD $_head_short (branch $_branch) carries a release-candidate tag, but this clone's copy of${_behind_refs} does not contain HEAD; that copy may be older than origin's, because step 1 never fetches; step 5 would refuse it as it stands" "run: git fetch origin${_fetch_refs} and re-run; if HEAD is still not on it, this commit is not deployable as that candidate"
+    fail "HEAD $_head_short (branch $_branch) carries a release-candidate tag, but this clone's copy of${_behind_refs} does not contain HEAD; that copy may be older than origin's, because step 1 never fetches; this step refuses rather than guess (step 5 would fetch that branch itself, but it runs only after this step passes)" "run: git fetch origin${_fetch_refs} and re-run; if HEAD is still not on it, this commit is not deployable as that candidate"
   fi
   if [ "$_rc" -ne 0 ] || [ -z "$_deploy_tag" ]; then
     fail "HEAD $_head_short (branch $_branch) is not a deployable tag merged into origin/dev or origin/main; step 5 would refuse it" "check out a deployable tag (v* or deploy/*) and re-run (--sandbox-untagged is for a test rig only, not a release). A release-candidate tag vX.Y.Z-rcN is also deployable, when origin has that tag on this commit and HEAD is on origin/release/X.Y.Z (the tag's own version); if a candidate was refused, the 'deploy-tag: rc candidate ... refused' line printed above names the check that failed. If this is a full clone with stale refs, run git fetch --tags origin first. If this is a shallow single-branch clone (git clone --depth), git fetch --tags origin does not help: clone again without --depth, or keep the clone, run this, then re-run: git remote set-branches origin '*' && git fetch --unshallow"
