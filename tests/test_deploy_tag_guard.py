@@ -1249,7 +1249,7 @@ class TestRcParse:
     def test_rc_candidate_tags_at_is_shape_only_local_and_sorted(self, tmp_path):
         work = _rc_base(tmp_path)
         _rc_release_commit(work)
-        for t in ("v0.5.9-rc2", "v0.5.9-rc1", "v0.5.9", "deploy/2026-12-15", "v0.5.9-RC1", "v0.5.9-rc1x"):
+        for t in ("v0.5.9-rc2", "v0.5.9-rc1", "v0.5.9", "deploy/2026-12-15", "v0.5.9-RC3", "v0.5.9-rc1x"):
             _git(["tag", t], work)
         assert _dt().rc_candidate_tags_at(work) == ["v0.5.9-rc1", "v0.5.9-rc2"]
         assert _dt().rc_candidate_tags_at(work, head="HEAD~1") == []
