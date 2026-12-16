@@ -99,15 +99,19 @@ per reached function misses a write whose SQL moved behind an import, so:
   ``import m [as n]; n.f()`` and ``from p import m; m.f()``, not for a dotted
   ``import a.b; a.b.f()`` chain; and only functions reachable from the roots are
   scanned.
-  A computed part BEFORE a literal ``?mode=ro`` (for example an f-string whose path comes from a name,
-  or a ternary choosing the path) counts as read-only to the scan; with a literal ``file:`` before it, it changes
-  the mode only if it carries its own '?' or '#', and keeping that out is the path-quoting rule of #4171, applied
-  where the path is built (``connect_regular_ro`` percent-quotes the path). The scan does not check that the scheme
-  is present either (it never requires ``file:``), so a computed part that supplies no ``file:`` leaves the literal
-  ``?mode=ro`` inert while the scan counts the connect read-only. The scan cannot
-  see run-time values, so this stays a
-  documented limit, and requiring the path part to be a single name would only move the computed text into a
-  variable, which the scan reads the same way.
+  A connect counts as read-only only if the LEFTMOST literal text of the database argument starts with the exact
+  lower-case text ``file:`` (#5268): SQLite applies URI parameters only to a name that starts with ``file:``, and a
+  plain name ending in a literal ``?mode=ro`` opens read-write even with ``uri=True``. A head that is not a literal
+  (a name, a call, a ternary, an f-string that starts with a computed part) proves nothing and is not read-only.
+  That includes a head built by a call that always yields a ``file:`` URI (a path object's ``as_uri()`` call):
+  the scan cannot see what it returns, so a connect spelled that way is not counted read-only and needs an
+  ``ro_connect_openers`` entry if a scanned function uses it.
+  A computed part BETWEEN a literal ``file:`` and a literal ``?mode=ro`` (for example an f-string whose path comes
+  from a name) counts as read-only to the scan; it changes the mode only if it carries its own '?' or '#', and
+  keeping that out is the path-quoting rule of #4171, applied where the path is built (``connect_regular_ro``
+  percent-quotes the path). The scan cannot see run-time values, so this stays a documented limit, and requiring
+  the path part to be a single name would only move the computed text into a variable, which the scan reads the
+  same way.
 
 Site identity in the committed file (#3342)
 ===========================================
@@ -371,20 +375,42 @@ def _literal_tail(node: Optional[ast.AST]) -> Optional[str]:
     return None
 
 
+def _literal_head(node: Optional[ast.AST]) -> Optional[str]:
+    """The literal text that STARTS the connect's database expression, or None when anything
+    computed comes first. A whole string constant; the first piece of an f-string when it is a
+    constant; for a ``+`` the head of its left operand (so a chain of additions reads its
+    leftmost piece). A ternary, a call or a name is None: nothing about it is provable."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr) and node.values and isinstance(node.values[0], ast.Constant):
+        return node.values[0].value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _literal_head(node.left)
+    return None
+
+
 def _is_read_only_arg(call: ast.Call) -> bool:
-    """True only when this connect is PROVABLY read-only: ``uri=True`` is passed as a literal, and
-    the database argument ends in literal text whose query passes ``_query_is_read_only``.
+    """True only when this connect is PROVABLY read-only: ``uri=True`` is passed as a literal, the
+    database argument STARTS with the exact lower-case literal text ``file:``, and it ends in literal
+    text whose query passes ``_query_is_read_only``. The head rule (#5268): SQLite applies URI
+    parameters only to a name that starts with ``file:``; any other name, even with ``uri=True``, is
+    a plain file name and opens read-write (measured on SQLite 3.45.1: a plain name ending in a
+    literal read-only query created and wrote a file literally named so; so did an upper-case
+    ``FILE:`` scheme). A head that is not a literal is not provable, so it is not read-only.
     ``uri=True`` is required because without it the reading is build-dependent: whether SQLite
     takes a ``file:`` string as a URI depends on how it was compiled (measured: python.org 3.12
     with SQLite 3.49.1 treats it as a file NAME and creates a new writable file; Apple's 3.51.0
     build and a 3.45.1 build apply the query). Universal, not existential: a ``mode=ro`` anywhere
     else in the arguments proves nothing (a ternary, an f-string or a ``+`` with a computed tail
-    can be read-write). Limit: a computed value BEFORE the literal query (a path formatted into an
-    f-string ahead of a literal ``?mode=ro``) is assumed not to hold its own '?' or '#'; that is
-    the path-quoting rule (#4171), not checkable here."""
+    can be read-write). Limit: a computed value BETWEEN the literal head and the literal query (a path
+    formatted into an f-string after a literal ``file:`` and ahead of a literal ``?mode=ro``) is assumed
+    not to hold its own '?' or '#'; that is the path-quoting rule (#4171), not checkable here."""
     db = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "database"), None)
     uri_flag = next((k.value for k in call.keywords if k.arg == "uri"), None)
     if not (isinstance(uri_flag, ast.Constant) and uri_flag.value is True):
+        return False
+    head = _literal_head(db)
+    if head is None or not head.startswith("file:"):
         return False
     tail = _literal_tail(db)
     return tail is not None and _query_is_read_only(tail)
