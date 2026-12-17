@@ -10,7 +10,8 @@ Contract (the cells below pin it):
     "not next to an ASCII letter, digit or underscore" (CJK-safe). The
     observation Stage-1 person-mention scan calls it (no second copy).
   * `named_persons` beside `special_nodes`: current person nodes named by
-    `name` (any length) or `aliases` (>= 3 chars, not in
+    `name` (any length) or `aliases` for which
+    `core.person_alias_counts` is true (3+ chars, or 2 CJK chars; never one in
     `core.COMMON_WORD_ALIASES`); self-anchor excluded; `trust_tier` is never
     read. Items `{id, name, pronouns, relation}` in order of each person's
     earliest match; cap `core.MAX_NAMED_PERSON_CARDS` (4) with
@@ -241,6 +242,50 @@ def test_common_word_aliases_constant_contents():
               "assistant", "bot"):
         assert w in core.COMMON_WORD_ALIASES, w
     assert core.MAX_NAMED_PERSON_CARDS == 4
+
+
+@pytest.mark.parametrize("alias,text", [
+    ("小明", "小明 said so"),
+    ("小明", "我昨天和小明讨论了设计"),
+    ("さく", "今日はさくに会った"),
+    ("ユキ", "ユキさんが来た"),
+    ("민준", "어제 민준을 만났다"),
+], ids=["han-alone", "han-glued", "hiragana", "katakana", "hangul"])
+def test_c6_two_character_cjk_alias_gives_a_card(alias, text):
+    srv = fresh_server()
+    pid = _person(srv, "Placeholder", aliases=[alias])
+    assert pid in _named_ids(srv, text)
+
+
+@pytest.mark.parametrize("alias,text", [
+    ("明", "我和明讨论了"),
+    ("明A", "明A said so"),
+    ("Ян", "Ян said so"),
+    ("Zé", "Zé said so"),
+    ("Ke", "Ke said hi"),
+], ids=["one-cjk", "mixed", "cyrillic", "accented-latin", "ascii"])
+def test_c6_other_short_aliases_give_no_card(alias, text):
+    srv = fresh_server()
+    pid = _person(srv, "Placeholder", aliases=[alias])
+    assert pid not in _named_ids(srv, text)
+    assert pid in _named_ids(srv, "Placeholder replied"), "control: the name still works"
+
+
+def test_c6_alias_predicate():
+    import engram_core as core
+    f = core.person_alias_counts
+    # two CJK characters: Han (basic, extension A, extension B, compatibility,
+    # the iteration mark), kana (full, small-extension, halfwidth), Hangul
+    for alias in ("小明", "\u3400\u4dbf", "\U00020000\U00030000", "\uf900明", "佐々",
+                  "さく", "ユー", "\u31f0ク", "\uff95\uff77", "민준"):
+        assert f(alias) is True, repr(alias)
+    # one character never counts; neither does a non-CJK or mixed pair, CJK
+    # punctuation, a combining kana mark, or Hangul jamo
+    for alias in ("", "明", "a", "Ke", "明A", "A明", "Ян", "Zé", "。。", "、明", "・ア",
+                  "か\u3099", "\u1100\u1161"):
+        assert f(alias) is False, repr(alias)
+    assert f("Kep") is True and f("Яна") is True
+    assert f("Bot") is False and f("SELF") is False
 
 
 # ---------------------------------------------------------------------------
