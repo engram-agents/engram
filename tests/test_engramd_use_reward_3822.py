@@ -1415,6 +1415,95 @@ def test_the_dedupe_entry_stores_a_32_byte_digest_not_the_ids(owner):
 # ===================================================================================================
 
 
+# --- (4) Zephyr: trigger-column disjointness, parsed from the schema --------------------------------
+
+_TRIGGER_UPDATE = re.compile(r"\bUPDATE\b(?:\s+OF\s+(?P<cols>[\w\s,]+?))?\s+ON\s+\"?nodes\"?\b", re.I)
+
+
+def trigger_fired_columns(db: Path) -> set:
+    """Columns any trigger on `nodes` fires on, from sqlite_master.sql. A plain `UPDATE ON nodes` (no OF list)
+    fires on EVERY column update: it is returned as {"*"}."""
+    conn = sqlite3.connect(str(db))
+    try:
+        rows = conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name='nodes'").fetchall()
+    finally:
+        conn.close()
+    fired: set = set()
+    for _name, sql in rows:
+        head = " ".join(sql.split()).split(" BEGIN ", 1)[0]  # the trigger header, not its body
+        m = _TRIGGER_UPDATE.search(head)
+        if m is None:
+            continue
+        cols = m.group("cols")
+        fired |= {c.strip().lower() for c in cols.split(",")} if cols else {"*"}
+    return fired
+
+
+def _violates(fired: set) -> bool:
+    written = set(eo.USE_REWARD_UPDATE_COLUMNS)
+    return "*" in fired or bool(fired & written)
+
+
+def test_disjointness_use_reward_writes_no_column_any_trigger_on_nodes_fires_on(home):
+    """The property, not the current membership: {columns use_reward writes} and {columns any trigger on `nodes`
+    fires on} are disjoint in the real schema (the by-name pin cannot catch a migration that couples them)."""
+    db = make_store(home)
+    fired = trigger_fired_columns(db)
+    assert {"claim", "is_current", "status", "metadata"} <= fired  # the parser really sees the OF lists
+    assert not _violates(fired), fired & set(eo.USE_REWARD_UPDATE_COLUMNS)
+
+
+@pytest.mark.parametrize("ddl", [
+    "CREATE TRIGGER scratch AFTER UPDATE OF utility_score ON nodes BEGIN SELECT 1; END",
+    "CREATE TRIGGER scratch AFTER UPDATE OF claim, recall_turn ON nodes BEGIN SELECT 1; END",
+    "CREATE TRIGGER scratch AFTER UPDATE ON nodes BEGIN SELECT 1; END",
+])
+def test_disjointness_goes_red_on_a_scratch_trigger_that_couples_them(home, ddl):
+    db = make_store(home)
+    conn = sqlite3.connect(str(db))
+    conn.execute(ddl)
+    conn.commit()
+    conn.close()
+    assert _violates(trigger_fired_columns(db))
+
+
+# --- (5) the second displacement check -------------------------------------------------------------
+
+
+@requires_linux_owner
+def test_displacement_detected_only_after_the_lock_wait_is_rejected_and_nothing_is_written(owner, monkeypatch):
+    import engram_walguard
+    calls = []
+
+    def second_call_displaced(path):
+        calls.append(path)
+        if len(calls) >= 2:  # the dispatch check passed; the in-lock re-check finds it
+            raise engram_walguard.SubstrateDisplaced({"reason": "test"}, "n/a")
+
+    monkeypatch.setattr(engram_walguard, "assert_not_displaced", second_call_displaced)
+    before = all_rows(owner.store_path)
+    res = call(owner, ["n_mid"])
+    assert isinstance(res, ec.Rejected) and res.reason == "substrate_displaced", res
+    assert len(calls) == 2
+    assert owner._displaced is True
+    assert all_rows(owner.store_path) == before
+
+
+# --- (4)(c) the ledger states the limits and the authorizer supersede -------------------------------
+
+
+def test_ledger_section_6_states_the_readback_limits_and_the_authorizer_supersede():
+    text = (Path(__file__).resolve().parent.parent / "docs" / "internal" / "2652-migration-ledger.md").read_text(encoding="utf-8")
+    sec = text[text.index("## 6. Owner writes"):]
+    for needle in ("CANNOT detect", "CAN detect", "supersedes", "no-swapping", "fails closed", "backup()", "write did not land"):
+        assert needle in sec, needle
+
+
+# ===================================================================================================
+# Fold 3 (reviewer-fairy round 2): set-up exception safety, any failure after COMMIT, doc ties.
+# ===================================================================================================
+
+
 class _ProxyConn:
     """Delegates to the real connection; `set_authorizer(<the permissive placeholder>)` raises (the finally's
     restore fails). Everything else, including the op's own authorizer, passes through."""

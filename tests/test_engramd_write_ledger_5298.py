@@ -797,6 +797,95 @@ def test_1_a_pending_replay_says_no_verdict_was_recorded_and_logs_it(case, monke
     assert len(said) == 1 and case.op in said[0] and "v6" not in said[0], [r.getMessage() for r in caplog.records]
 
 
+# --- the reply's commit field, the busy retries and the failed run-file write ------------------------
+
+
+@pytest.mark.parametrize("stored,commit,verdict", [
+    ("pending", "committed_unverified", "indeterminate"),
+    ("not_durable", "committed_unverified", "not_durable"),
+    ("indeterminate", "committed_unverified", "indeterminate"),
+    ("durable", "committed", "durable"),
+])
+def test_f_replayed_unreproducible_says_whether_the_commit_was_verified(case, stored, commit, verdict):
+    assert case.call(case.owner, "n1")["status"] == "ok"
+    db_exec(case.home, f"UPDATE {TABLE} SET reply = NULL, verdict = ? WHERE method = ? AND request_id = ?",
+            (stored, case.op, b"n1"))
+    replay = case.call(case.owner, "n1")
+    assert replay["status"] == "rejected" and replay["reason"] == "replayed_unreproducible", replay
+    assert (replay["commit"], replay["verdict"]) == (commit, verdict), replay
+
+
+class BusyOnce:
+    """The owner connection, answering `database is locked` to the FIRST statement that `matches`."""
+
+    def __init__(self, real, matches) -> None:
+        self._real, self._matches = real, matches
+        self.seen = 0
+
+    def execute(self, sql, *args):
+        if self._matches(sql, *args):
+            self.seen += 1
+            if self.seen == 1:
+                raise sqlite3.OperationalError("database is locked")
+        return self._real.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def test_a_busy_ledger_lookup_is_retried_and_gives_the_good_answer(case):
+    assert case.call(case.owner, "q1")["status"] == "ok"
+    after = case.effect()
+    proxy = BusyOnce(case.owner._owner_conn, lambda sql, *a: sql == lg.LOOKUP_SQL)
+    case.owner._owner_conn = proxy
+    try:
+        replay = case.call(case.owner, "q1")
+    finally:
+        without_fault(case.owner)
+    assert proxy.seen == 2, proxy.seen
+    assert replay["status"] == "ok" and replay["result"]["duplicate"] is True, replay
+    assert case.effect() == after
+
+
+def test_1_a_busy_verdict_update_is_retried_and_stored(case):
+    # the unblock ops also run SETTLE_SQL inside their own transaction, with the verdict still pending
+    proxy = BusyOnce(case.owner._owner_conn, lambda sql, *a: sql == lg.SETTLE_SQL and a[0][1] != lg.PENDING)
+    case.owner._owner_conn = proxy
+    try:
+        assert case.call(case.owner, "q2")["status"] == "ok"
+    finally:
+        without_fault(case.owner)
+    assert proxy.seen == 2, proxy.seen
+    (row,) = row_of(case, "q2")
+    assert row["verdict"] == "durable", row
+
+
+@pytest.mark.parametrize("case", FILE_OPS, indirect=True)
+def test_b_a_failed_run_file_write_rolls_the_ledger_transaction_back_itself(case, monkeypatch):
+    """The op rolls back before it returns. The scaffold's `finally` would also roll a leftover back, so only the
+    connection's state at the op's return shows whether the op did."""
+    def broken(self, state, now):
+        raise OSError("disk full")
+
+    real, open_at_return = case.owner._unblock_execute, []
+
+    def watched(conn, *args):
+        reply = real(conn, *args)
+        open_at_return.append(conn.in_transaction)
+        return reply
+
+    before = case.effect()
+    monkeypatch.setattr(case.owner, "_unblock_execute", watched)
+    with monkeypatch.context() as m:
+        m.setattr(eo.UnblockRunStore, "save", broken)
+        first = case.call(case.owner, "w1")
+    assert first["status"] == "rejected" and first["reason"] == f"{case.op}_write_failed", first
+    assert open_at_return == [False]
+    assert case.effect() == before and not row_of(case, "w1")
+    second = case.call(case.owner, "w2")
+    assert second["status"] == "ok", second
+
+
 # --- cell 2: one transaction ------------------------------------------------------------------------
 
 

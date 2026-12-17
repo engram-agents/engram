@@ -1194,6 +1194,44 @@ M_G = [('            reply["result"]["duplicate"] = True\n',
         '            reply["result"]["duplicate"] = False  # mutant g\n')]
 
 
+def test_mutant_c_is_red_in_the_new_attempts_too(seat_home, tmp_path):
+    """F4. With the maintenance lock ignored the new attempts go red BY THEMSELVES, not only the sibling repair cell:
+    the second start released while the old owner is still up takes the store as well (two owners up: red, by what is
+    alive when the attempt ends, never by its exit code), and the restarted owner is past its lock step with a holder
+    file that never names it (it started without the lock): red rather than a blind spot. Red under an S5 whose
+    attempts are judged on the exit code alone."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_mc2")
+    tree = _mutant_tree(tmp_path, "tree-c2", M_C)
+    rc, rep, _, _ = _real_run(script, seat_home, tmp_path, tree=tree, tag="mc2", extra=[
+        "--stress-scenarios", "S5", "--stress-ops", "use_reward"])
+    (c,) = [c for c in rep["cells"] if c["id"] == "S5/use_reward"]
+    attempt_reds = [r for r in c["reasons"] if "attempt" in r]
+    assert c["verdict"] == "red", c["reasons"]
+    assert any("after_sigterm" in r and "two processes serve" in r for r in attempt_reds), c["reasons"]
+    assert any("after_lock_taken" in r and "without" in r and "lock" in r for r in attempt_reds), c["reasons"]
+
+
+def test_mutant_d_a_holder_written_before_the_flock_is_recorded_by_s5(seat_home, tmp_path):
+    """F4. A plausible-wrong owner writes its holder line BEFORE it tries the flock, so a loser overwrites the
+    winner's line with its own pid. S5's attempts do not turn red on this (the loser still exits 1 and opens nothing),
+    and they must not stay silent either: the loser's refusal names its OWN pid, which S5 records as a finding, and the
+    later refusal against the settled owner names a dead pid. Red under an S5 that records no findings."""
+    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_md")
+    tree = _mutant_tree_files(tmp_path, "tree-d", {"engram_core.py": M_D})
+    rc, rep, _, _ = _real_run(script, seat_home, tmp_path, tree=tree, tag="md", extra=[
+        "--stress-scenarios", "S5", "--stress-ops", "use_reward"])
+    (c,) = [c for c in rep["cells"] if c["id"] == "S5/use_reward"]
+    findings = c["s5"]["findings"]
+    assert any("own pid" in f for f in findings), (findings, c["s5"]["attempts"])
+    assert c["verdict"] in ("PASS", "red"), c["reasons"]
+
+
+# --------------------------------------------------------------------------------------------------
+# fold 1: the runner wiring (R1, R2, R3 and the five survivors). Each case forces ONE input of a runner's verdict
+# wiring through the real runner against a real owner: the verdict wiring is what is under test, so the helper's
+# output is the only thing replaced and everything after it is the shipped code.
+# --------------------------------------------------------------------------------------------------
+
 def _run_cells(script, seat_home, tmp_path, tag, scenarios, tree=SRC_TREE):
     return _real_run(script, seat_home, tmp_path, tree=tree, tag=tag,
                      extra=["--stress-scenarios", scenarios, "--stress-ops", "use_reward"])
