@@ -10056,8 +10056,23 @@ def _get_embedding_restore_flag(conn: sqlite3.Connection) -> dict:
     "cause": str | None, "updated_at": str | None} — all-clear defaults
     when the table/row doesn't exist yet (a DB that predates this feature,
     or one that has never had a NULL embedding).
+
+    Pure read (part of #2652): runs on ANY connection, including one with
+    `PRAGMA query_only=ON` or a wrapper that refuses write verbs, and issues
+    only SELECT statements. It never creates the table: when the table is
+    absent it returns the all-clear defaults (the same values as "table
+    present, no row"). The writers (`_set_embedding_restore_flag`,
+    `_clear_embedding_restore_flag`, and the owner's setup) keep their own
+    `_ensure_embedding_restore_state_table` call, so the table still comes
+    into existence on the first write. No error is swallowed here: the
+    absent-table case is detected with a SELECT on sqlite_master, not by
+    catching `sqlite3.OperationalError`.
     """
-    _ensure_embedding_restore_state_table(conn)
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'embedding_restore_state' COLLATE NOCASE"
+    ).fetchone() is None:
+        return {"not_fully_restored": False, "null_count": 0, "cause": None, "updated_at": None}
     row = conn.execute(
         "SELECT not_fully_restored, null_count, cause, updated_at "
         "FROM embedding_restore_state WHERE singleton_key = 1"
