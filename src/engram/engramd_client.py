@@ -817,9 +817,12 @@ def _call(
       sock.settimeout / connect: socket.timeout         -> Unavailable(timeout)
         EAGAIN/EWOULDBLOCK on connect                   -> Unavailable(busy)
         ECONNREFUSED on Darwin + live pidfile           -> Unavailable(busy_or_stuck)
+        PermissionError before connect returned         -> Unavailable(permission) (#5164: EACCES / EPERM on
+          the socket file or a directory on its path; nothing was sent)
         any other OSError before connect returned       -> Unavailable(down)
       sendall / recv: socket.timeout                    -> Unavailable(timeout)
         any other OSError after connect returned        -> Unavailable(protocol)
+          (a PermissionError after connect returned is this row too: `protocol`, not `permission`)
       response over MAX_RESPONSE_BYTES, no newline,
         or closed with no data                          -> Unavailable(protocol)
       json.loads: ValueError (JSONDecodeError, and an

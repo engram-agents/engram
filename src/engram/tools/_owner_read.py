@@ -261,7 +261,7 @@ PERMISSION_REMEDY = ("Fix the owner socket file's mode and the search permission
 
 
 def failure(spec: OwnerReadSpec, client, failed) -> Exception:
-    """The spec's error for an owner that did not give rows. Four refusals, four messages, because
+    """The spec's error for an owner that did not give rows. Five refusals, five messages, because
     their remedies differ: down -> start it; path_too_long -> shorten ENGRAM_HOME (no owner can listen
     there, so starting one cannot help); permission -> fix the socket's permissions (#5164: this caller cannot
     reach it, an owner may be live, and restarting it cannot help); unregistered_template -> the running owner is OLDER than this

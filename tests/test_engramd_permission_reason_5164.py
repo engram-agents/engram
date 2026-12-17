@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import importlib.util
 import os
 import shutil
 import socket
@@ -499,6 +500,54 @@ def test_b6_the_cached_decision_after_a_permission_failure_does_not_say_the_owne
         assert "the engramd owner is up" not in msg and "permission" in msg, msg
 
 
+class _Clock:
+    """A drivable stand-in for `time.monotonic` as `_decide_setup_beside_owner` reads it."""
+
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def _kind_flip(setup_home, monkeypatch, first, second):
+    """Decide with `first` cached, expire the cache entry by time, decide with `second`, then decide once more inside
+    the new window (the cache-hit branch, which words itself from the cached kind); return the three messages."""
+    _store_at(setup_home, engram_core.LATEST_SCHEMA_VERSION - 1)
+    state = {"v": first}
+    monkeypatch.setattr(engram_core, "_classify_owner_for_setup", lambda *_a, **_k: state["v"])
+    monkeypatch.setattr(owner_read, "write", lambda *a, **k: pytest.fail("ensure_setup must not be asked"))
+    clock = _Clock()
+    monkeypatch.setattr(engram_core.time, "monotonic", clock)
+    msgs = []
+    for step, kind in enumerate((first, second, second)):
+        state["v"] = kind
+        if step == 1:
+            clock.now += engram_core.SETUP_OWNER_FAILING_CACHE_S + 1.0  # the entry has expired
+        elif step == 2:
+            clock.now += 1.0  # inside the new window: nothing is classified, the cached kind words the message
+        with pytest.raises(engram_core.OwnerSetupRefused) as ei:
+            engram_core._decide_setup_beside_owner(engram_core.SETUP_WAIT_SERVER)
+        msgs.append(str(ei.value))
+    return msgs
+
+
+def test_b6_a_permission_decision_that_expires_is_followed_by_a_plain_failing_decision(setup_home, monkeypatch):
+    first, second, cached = _kind_flip(setup_home, monkeypatch, "permission", "failing")
+    assert "permission" in first and "the engramd owner is up" not in first, first
+    assert "the engramd owner is up" in second, second
+    assert NOT_HELP not in second and "cannot reach" not in second, second
+    assert "the engramd owner is up" in cached and NOT_HELP not in cached, cached  # the cached kind flipped too
+
+
+def test_b6_a_failing_decision_that_expires_is_followed_by_a_permission_decision(setup_home, monkeypatch):
+    first, second, cached = _kind_flip(setup_home, monkeypatch, "failing", "permission")
+    assert "the engramd owner is up" in first, first
+    assert "permission" in second and "cannot reach" in second and NOT_HELP in second, second
+    assert "the engramd owner is up" not in second, second
+    assert "permission" in cached and NOT_HELP in cached and "the engramd owner is up" not in cached, cached
+
+
 def test_b7_a_permission_failure_on_the_ensure_setup_write_takes_the_safe_route_never_direct(setup_home, monkeypatch):
     _store_at(setup_home, engram_core.LATEST_SCHEMA_VERSION)
     monkeypatch.setattr(engram_core, "_classify_owner_for_setup", lambda *_a, **_k: "live")
@@ -540,3 +589,20 @@ def test_b8_control_down_still_polls_and_says_notserving_with_last_down(monkeypa
     verdict, ncalls, elapsed = _run_serving_with_script(monkeypatch, [_FakeUnavailable("down")])
     assert verdict == "notserving:no healthy ping answer within %gs (last: down)" % _probe_budget(), verdict
     assert ncalls > 1 and elapsed >= _probe_budget() / 2
+
+
+# ------------------------------------------------------------------------------------------ the embedding repair route
+
+def test_k1c_the_repair_route_keeps_a_permission_write_error_as_permission_with_no_commit(monkeypatch):
+    spec = importlib.util.spec_from_file_location("embedding_repair_route_5164", str(SRC / "tools" / "_embedding_repair_route.py"))
+    route = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, route)  # its dataclasses look their module up
+    spec.loader.exec_module(route)
+    exc = Exception("the owner socket is not reachable (permission)")
+    exc.owner_reason = "permission"
+    exc.owner_commit = None
+    typed = route._from_owner(exc, "r")
+    assert isinstance(typed, route.OwnerUnavailable), typed
+    assert typed.reason == "permission", typed.reason
+    assert typed.commit is None, typed.commit
+    assert typed.request_id == "r"

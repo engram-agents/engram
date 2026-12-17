@@ -7632,11 +7632,15 @@ def _run_db_one_time_setup(
 #   owner LIVE, server-class                                         ask `ensure_setup` ONCE; no setup statement here;
 #   owner up but FAILING (ping not Ok, or the ask fails any other way)  no setup here; a store at the current schema
 #       proceeds, a store behind raises. A no-answer is never read as "the owner is old" nor as leave to migrate.
+#   owner socket UNREACHABLE for this user (ping or `ensure_setup` -> Unavailable `permission`, #5164)  the same safe
+#       route as FAILING (no setup, no ask; current proceeds, behind raises), never `direct`: nothing is known about
+#       the owner, which may be live. Only the wording differs (permission words; restarting the owner cannot help).
 # The caller class of `_get_db()` (#5097): an explicit `setup_wait` argument wins, else the process default, else the
 # server class. `EngramClient(setup_wait=...)` makes its class the process default (`_set_process_setup_wait`), so a hook
 # process stays a hook for every later tool call and never asks `ensure_setup` from its first one. A process that never
 # builds a client with a class has no default and is the server class, as before.
-# A "failing" decision (the ping did not succeed, the ask failed other than `down`, a malformed answer) is remembered
+# A "failing" decision (the ping did not succeed, the ask failed other than `down`, a malformed answer; a `permission`
+# failure too, with its kind remembered for the wording) is remembered
 # in-process for SETUP_OWNER_FAILING_CACHE_S per resolved DB path: inside the window nothing is pinged and nothing is
 # asked (a hung owner costs one ping per window, not one per call), but the read-only version probe still runs every
 # time, so a store behind still raises. The hook class pings with SETUP_OWNER_HOOK_PING_S, below every hook's budget.
