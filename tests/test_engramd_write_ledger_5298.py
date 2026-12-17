@@ -776,6 +776,27 @@ def test_1_a_verdict_that_never_reached_the_row_replays_as_unverified(case, monk
     assert case.effect() == after
 
 
+NO_VERDICT = ("no read-back verdict was recorded for this write (the owner stopped, or could not store it, before "
+              "recording one)")
+
+
+def test_1_a_pending_replay_says_no_verdict_was_recorded_and_logs_it(case, monkeypatch, caplog):
+    """A row still `pending` never had a verdict. The reply and a server log line say that, and neither reads as a
+    read-back that ran and disagreed, or claims why none was recorded."""
+    monkeypatch.setattr(case.owner, "_ledger_settle", lambda *a, **k: None)
+    assert case.call(case.owner, "v6")["status"] == "ok"
+    restart(case)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="engramd_owner"):
+        replay = case.call(case.owner, "v6")
+    assert_unverified(replay, "indeterminate")
+    assert NO_VERDICT in replay["detail"], replay
+    for wrong in ("differs", "does not confirm", "could not both", "before its read-back"):
+        assert wrong not in replay["detail"], replay
+    said = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and NO_VERDICT in r.getMessage()]
+    assert len(said) == 1 and case.op in said[0] and "v6" not in said[0], [r.getMessage() for r in caplog.records]
+
+
 # --- cell 2: one transaction ------------------------------------------------------------------------
 
 
