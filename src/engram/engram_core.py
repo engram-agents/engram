@@ -8203,7 +8203,7 @@ MAX_NAMED_PERSON_CARDS = 4
 
 
 def person_term_position(term, text_lower):
-    """Offset of the first place `term` (a person's name or alias) stands in
+    r"""Offset of the first place `term` (a person's name or alias) stands in
     `text_lower`, or None. `text_lower` is already lower-cased; an empty term
     matches nothing.
 

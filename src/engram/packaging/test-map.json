@@ -271,8 +271,7 @@
         "tests/test_recall_injection_budget.py",
         "tests/test_principle_triggers_registry.py",
         "tests/test_surface_hook_injection_bounds.py",
-        "tests/test_probe_unknown_state_3521.py",
-        "tests/test_named_person_cards_5287.py"
+        "tests/test_probe_unknown_state_3521.py"
       ],
       "note": "test_principle_triggers_registry.py added #1731 -- its own docstring (Coverage §5) already documented covering this hook's unified check_principle_triggers consumer, but it was missing from this glob (found while fixing #1731, same completeness-gap class as this morning's tools/perf/*.py <-> test_in_turn_recall.py gap). engram-alpha#2863 WS2 review round 1: test_surface_hook_injection_bounds.py added -- reviewer-fairy found it exercises this hook's main() end-to-end but was invisible to run_touched_tests.py's selection (dynamic importlib load, same reasoning as the other entries here)."
     },

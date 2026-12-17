@@ -2697,8 +2697,9 @@ def _surface_impl(
                 "query": query,
                 "match_count": 0,
                 "message": "No matching nodes found in the knowledge graph.",
-                "named_persons": named_persons,
             }
+            if named_persons:
+                no_match["named_persons"] = named_persons
             if named_overflow:
                 no_match["named_persons_overflow"] = named_overflow
             if _surface_elapsed_ms > 500:
@@ -2936,7 +2937,6 @@ def _surface_impl(
             "match_count": len(results),
             "type_counts": type_counts,
             "special_nodes": special,
-            "named_persons": named_persons,
             "top_claims": top_claims,
             "age": {
                 "current_turn": current_turn,
@@ -2960,6 +2960,8 @@ def _surface_impl(
             },
             "hint": "Use engram_inspect(node_id) for full detail on a specific node, or engram_get_subgraph(node_id) for full evidence chain.",
         }
+        if named_persons:
+            summary["named_persons"] = named_persons
         if named_overflow:
             summary["named_persons_overflow"] = named_overflow
         if stale_count:

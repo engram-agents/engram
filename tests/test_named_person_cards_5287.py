@@ -317,6 +317,16 @@ def test_c10_named_person_leaves_special_nodes_and_another_special_takes_the_slo
 # C11 not current
 # ---------------------------------------------------------------------------
 
+def test_nobody_named_adds_no_key():
+    """The response shape is unchanged when the query names nobody."""
+    srv = fresh_server()
+    _person(srv, "Quillon")
+    for query in ("colleague", "nothing in the graph says this"):
+        out = _surface(srv, query)
+        assert "named_persons" not in out, query
+        assert "named_persons_overflow" not in out, query
+
+
 def test_c11_non_current_person_is_never_named():
     srv = fresh_server()
     gone = _person(srv, "Quillon", current=False)
