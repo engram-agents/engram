@@ -548,6 +548,27 @@ cp -a "$PLUGIN_SRC/." "$MARKETPLACE_ROOT/plugins/engram/"
 
 PLUGIN_VERSION="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('version','0.1.0'))" "$PLUGIN_SRC/plugin.json")"
 
+# #5182: list the self-reload mod (a Claude Code mod nested in the built tree) as a second
+# plugin, switched off. The installer writes no enabled value, pluginConfigs or enabledPlugins
+# entry for it: a person installs it and sets Enabled. SELFRELOAD_ENTRY is empty (and the
+# manifest bytes unchanged) when the folder is absent or the target is not claude-code.
+SELFRELOAD_ENTRY=""
+SELFRELOAD_MANIFEST="$MARKETPLACE_ROOT/plugins/engram/tools/engram-selfreload/.claude-plugin/plugin.json"
+if [[ "$TARGET" == "claude-code" && -f "$SELFRELOAD_MANIFEST" ]]; then
+  SELFRELOAD_VERSION="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('version','0.1.0'))" "$SELFRELOAD_MANIFEST")"
+  SELFRELOAD_ENTRY=",
+    {
+      \"name\": \"engram-selfreload\",
+      \"description\": \"ENGRAM self-reload mod (#4327): agent-run upgrade steps. Off until a person switches it on.\",
+      \"source\": \"./plugins/engram/tools/engram-selfreload\",
+      \"version\": \"$SELFRELOAD_VERSION\",
+      \"category\": \"development\",
+      \"author\": {
+        \"name\": \"engram-agents\"
+      }
+    }"
+fi
+
 log "Writing $MARKETPLACE_ROOT/.claude-plugin/marketplace.json (engram@${PLUGIN_VERSION})"
 cat > "$MARKETPLACE_ROOT/.claude-plugin/marketplace.json" <<EOF
 {
@@ -570,7 +591,7 @@ cat > "$MARKETPLACE_ROOT/.claude-plugin/marketplace.json" <<EOF
       },
       "homepage": "https://github.com/engram-agents/engram",
       "tags": ["memory", "knowledge-graph", "mcp", "agent", "epistemics"]
-    }
+    }$SELFRELOAD_ENTRY
   ]
 }
 EOF

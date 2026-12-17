@@ -84,7 +84,9 @@ claude plugin test tools/engram-selfreload
 python3 -m pytest tests/test_selfreload_check_4327.py
 ```
 
-Install, once the plugin is published from a marketplace: `/plugin install engram-selfreload --marketplace <owner>/<repo>`.
+Install: the installer lists this mod in the seat's local marketplace, switched off. A person installs it with `/plugin install engram-selfreload@engram-local`, then sets Enabled.
+
+The switch is a plugin option in your user settings file. It is the one part of this mod that is not automatic: switching it on is a decision only you make. Nothing technical prevents an agent from flipping it — the agent's account can write that file — so this is a rule, not a barrier. Two things carry it: the rule is written here and in the mod's docs, and the switch is visible in your settings, so a change you did not make can be found. If you find this switch on and you did not turn it on, treat it as an incident.
 
 Save the runner output to a file first and read the `(fail)` lines, not only the counts.
 
