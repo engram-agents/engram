@@ -2613,9 +2613,9 @@ def _named_persons(conn, query: str) -> "tuple[list[dict], int]":
     Returns (cards, overflow): at most core.MAX_NAMED_PERSON_CARDS dicts
     {id, name, pronouns, relation}, ordered by each person's earliest match in
     the query, and the count of the named persons beyond that cap. The
-    self-anchor is excluded. Aliases count only at 3+ characters and outside
-    core.COMMON_WORD_ALIASES; the name counts at any length. trust_tier is
-    never read. Fail-open: a failure gives ([], 0), never a broken recall.
+    self-anchor is excluded. An alias counts only if core.person_alias_counts
+    says so; the name counts at any length. trust_tier is never read.
+    Fail-open: a failure gives ([], 0), never a broken recall.
     """
     try:
         rows = conn.execute(
@@ -2637,8 +2637,7 @@ def _named_persons(conn, query: str) -> "tuple[list[dict], int]":
                     if not isinstance(alias, str):
                         continue
                     alias = alias.strip()
-                    if (len(alias) >= 3
-                            and alias.lower() not in core.COMMON_WORD_ALIASES):
+                    if core.person_alias_counts(alias):
                         vocab.append(alias)
             positions = [core.person_term_position(t, text_lower) for t in vocab]
             positions = [p for p in positions if p is not None]

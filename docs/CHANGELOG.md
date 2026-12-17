@@ -11,7 +11,7 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
-- A person named in a prompt (by name, or by an alias of 3 or more characters that is not an everyday word) now gets
+- A person named in a prompt (by name, or by an alias of 3 or more characters, or of 2 Chinese, Japanese or Korean characters, that is not an everyday word) now gets
   a one-line card in auto-recall with their pronouns and relation, whether or not the search matched their node
   (#5287). Matching ignores case, so a name that is also a word ("sol") is matched too. At most 4 cards per prompt. A person with a card is no longer also
   listed among the specials, unless they have special moments: then the entry stays, so the moment still shows.

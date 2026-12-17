@@ -8198,6 +8198,28 @@ COMMON_WORD_ALIASES = frozenset({
     "assistant", "bot",
 })
 
+# The CJK characters two of which make an alias long enough to count: Han
+# (URO, extension A, compatibility, the two Han-script marks used in names, and
+# planes 2-3, where the later extensions live), Hiragana, Katakana (with the
+# small and halfwidth forms; not the punctuation marks) and Hangul syllables.
+_CJK_ALIAS_CHAR = (
+    "[\u3005\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff"
+    "\u3041-\u3096\u309d-\u309f"
+    "\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff\uff66-\uff9f\U0001b000-\U0001b16f"
+    "\uac00-\ud7a3]"
+)
+_TWO_CJK_RE = re.compile(_CJK_ALIAS_CHAR + "{2}")
+
+
+def person_alias_counts(alias) -> bool:
+    """True when an alias may select a person in auto-recall: not a common
+    word, and at least 3 characters, or exactly 2 that are both CJK. A single
+    character never counts. The `name` field is not filtered by this."""
+    if alias.lower() in COMMON_WORD_ALIASES:
+        return False
+    return len(alias) >= 3 or _TWO_CJK_RE.fullmatch(alias) is not None
+
+
 # Most name-matched person cards one recall block carries (#5287).
 MAX_NAMED_PERSON_CARDS = 4
 
