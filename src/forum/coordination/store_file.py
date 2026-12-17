@@ -39,10 +39,18 @@ from .names import InvalidDmPath, InvalidProjectId
 from .store import (
     CoordinationStore,
     DmMessage,
+    ProjectNotReadable,
     ProjectRecord,
     ProjectScan,
+    SeqRecovery,
+    SeqRecoveryIncomplete,
     dm_thread_key,
 )
+
+# Attribute set (to True) on an OSError that ``FileStore.read_project`` lets
+# propagate (#4512), so a caller can tell "the store's read path failed" from an
+# unrelated OSError raised elsewhere on the same request.
+STORE_READ_ERROR_ATTR = "forum_store_read_error"
 
 # Statuses a closed project carries — excluded from ``read_projects(active_only=True)``.
 # Mirrors baton.py CLOSED_STATUSES (the on-disk contract is shared).
@@ -201,7 +209,7 @@ def _read_store_file_text(path: Path, *, errors: str = "strict") -> Optional[str
 
     - **``"replace"`` for display and integrity reads** -- the board
       (``read_projects``), a single project (``read_project``), and the seq
-      high-water-mark (``recover_max_seq``). For a high-water mark,
+      high-water-mark (``recover_seq``). For a high-water mark,
       UNDER-counting is dangerous (a fresh allocator reissues sequence numbers
       over a live baton) while over-counting is safe (gaps are harmless); for a
       display read, lossy rendering beats the entry vanishing. The seq lives in
@@ -263,22 +271,44 @@ class _Vanished:
 _VANISHED = _Vanished()
 
 
-def _scan_text(path: Path) -> str | _Vanished | None:
+class _Unreadable:
+    """Sentinel: a scan entry is a regular file that exists and could not be read (#4512).
+
+    Distinct from ``None`` (a symlink or a non-regular file, which the store
+    never writes a seq into) and from ``_VANISHED`` (gone). A display scan
+    counts it as a refusal, like ``None``; a seq-recovery scan must treat it as
+    INCOMPLETE recovery, because the file may carry the highest seq on disk.
+    """
+
+    __slots__ = ()
+
+
+_UNREADABLE = _Unreadable()
+
+
+def _scan_text(path: Path) -> str | _Vanished | _Unreadable | None:
     """Read one directory-scan entry.
 
-    Returns the text, or one of two non-text outcomes:
+    Returns the text, or one of THREE non-text outcomes (#4512):
 
     - ``_VANISHED`` when the entry no longer exists (``ENOENT``): a routine
-      archive/unlink race. The caller skips it WITHOUT counting a refusal.
-    - ``None`` for a genuine refusal: a symlink, a non-regular file (FIFO,
-      device, directory), an unreadable entry (permission denied), or any other
-      ``OSError``. The caller skips it and COUNTS a refusal.
+      archive/unlink race. The caller skips it WITHOUT counting anything.
+    - ``None`` when the entry is not a regular file: a symlink (``ELOOP`` under
+      ``O_NOFOLLOW``), a FIFO/device/directory seen on the opened fd, or an
+      open that FAILED on an entry ``os.lstat`` shows to be non-regular (a
+      mode-0 FIFO or directory: ``EACCES``, but there is nothing to read in it).
+      A display scan counts it as refused; a seq-recovery scan skips it (the
+      store never writes a seq into one).
+    - ``_UNREADABLE`` when ``os.lstat`` says the entry IS a regular file (or
+      cannot be statted at all) and the read still failed: ``PermissionError``,
+      ``EIO``, any other ``OSError``. A display scan counts it as refused; a
+      seq-recovery scan must report INCOMPLETE recovery, since the unread file
+      may hold a seq above everything that was read.
 
     A scan over many files must never raise (and must never block) because one
     entry is unusable: a planted FIFO opens instantly under ``O_NONBLOCK`` and
     is refused by the fd kind check, a symlink is refused, and any ``OSError``
-    (a permission denial, a file deleted mid-open by something other than the
-    archive path) folds into a skip. The caller continues the scan.
+    folds into one of the outcomes above. The caller continues the scan.
 
     Decoding is ``errors="replace"`` (see :func:`_read_store_file_text`), so a
     malformed byte cannot raise here at all. That is deliberate: the old
@@ -294,7 +324,28 @@ def _scan_text(path: Path) -> str | _Vanished | None:
         if exc.errno == errno.ENOENT:
             # The routine archive race: gone, not bad. Not a refusal.
             return _VANISHED
-        return None
+        return _classify_failed_read(path)
+
+
+def _classify_failed_read(path: Path) -> _Vanished | _Unreadable | None:
+    """Name what a scan entry is AFTER its read failed with something other than ENOENT.
+
+    ``os.lstat`` (no follow) names the kind. This classifies a failure that has
+    already happened; it gates no content access. ``_VANISHED`` when the entry
+    is gone by now; ``_UNREADABLE`` when it is a regular file (or cannot be
+    statted at all: it cannot then be shown NOT to be a regular file, and the
+    conservative reading is "hold", never "skip"); ``None`` for a symlink or a
+    non-regular kind (a mode-0 FIFO or directory whose open failed ``EACCES``).
+    """
+    try:
+        kind = os.lstat(path).st_mode
+    except FileNotFoundError:
+        return _VANISHED
+    except OSError:
+        return _UNREADABLE
+    if stat.S_ISREG(kind):
+        return _UNREADABLE
+    return None
 
 
 def _read_text_nofollow(path: Path) -> str:
@@ -411,7 +462,10 @@ class FileStore(CoordinationStore):
                 # Raced a routine archive/unlink: gone, not refused. Counting it
                 # would make the board cry wolf on every archive during a poll.
                 continue
-            if raw is None:
+            if raw is None or raw is _UNREADABLE:
+                # None (a non-regular file) and _UNREADABLE (a regular file that
+                # could not be read, #4512) are both refusals for a DISPLAY scan:
+                # one bad entry never breaks the listing, and it is counted.
                 refused += 1
                 continue
             # A file whose frontmatter block does not PARSE is not a readable
@@ -470,17 +524,47 @@ class FileStore(CoordinationStore):
         return self.scan_projects(active_only=active_only).records
 
     def read_project(self, project_id: str) -> Optional[str]:
+        """Raw markdown of a project, ``None`` ONLY when it is absent (#4512).
+
+        ``FileNotFoundError`` -> ``None``. Every other read error PROPAGATES
+        (``PermissionError``, ``EIO``, ...): an unreadable baton must never read
+        as "no such project", because ``init`` treats ``None`` as free to create
+        and would overwrite it. A name that exists but is not a regular file
+        (the core returns ``None`` for it; so does an open that failed on a
+        mode-0 FIFO or directory, told apart by ``lstat``) raises
+        :class:`~forum.coordination.store.ProjectNotReadable`.
+        """
         path = self._project_file(project_id)
         try:
             # A single-project read blocks on a FIFO exactly like a scan read
             # does. The core returns None for a non-regular kind (and for a
-            # link, which _project_file already refused above) and re-raises a
-            # real OSError for the handler below. Decoding is lossy on purpose
-            # (display/integrity policy): a bad body byte must not make a live
-            # project vanish, and its ASCII frontmatter stays readable.
-            return _read_store_file_text(path, errors="replace")
-        except OSError:
+            # link, which _project_file already refused above). Decoding is
+            # lossy on purpose (display/integrity policy): a bad body byte must
+            # not make a live project vanish, and its ASCII frontmatter stays
+            # readable.
+            text = _read_store_file_text(path, errors="replace")
+        except FileNotFoundError:
             return None
+        except OSError as exc:
+            if isinstance(exc, PermissionError):
+                # EACCES on the open: a mode-0 FIFO or directory fails HERE,
+                # before the fd kind check can say "not a regular file". lstat
+                # tells that apart from a regular file that cannot be read.
+                # (The same classifier the scans use after a failed read.)
+                verdict = _classify_failed_read(path)
+                if verdict is _VANISHED:
+                    return None
+                if verdict is None:
+                    raise ProjectNotReadable(project_id, "not a regular file") from None
+            # Propagates (never None). Tagged so the server can map exactly the
+            # errors that came from THIS read path to its fixed 503 -- and not
+            # an unrelated OSError (a full disk on a write) that happens to pass
+            # through the same route.
+            setattr(exc, STORE_READ_ERROR_ATTR, True)
+            raise
+        if text is None:
+            raise ProjectNotReadable(project_id, "not a regular file")
+        return text
 
     def write_project(self, project_id: str, content: str, *, seq: int) -> None:
         path = self._project_file(project_id)
@@ -624,8 +708,22 @@ class FileStore(CoordinationStore):
         return pairs
 
     # --- cursor recovery ---------------------------------------------------
-    def recover_max_seq(self) -> int:
+    def recover_seq(self) -> SeqRecovery:
+        """The seq high-water of every readable entry, plus what could not be read (#4512).
+
+        Per scan entry there are THREE outcomes, not two:
+
+        1. vanished (``ENOENT``, the archive race): skipped, never counts;
+        2. not a regular file, or a symlink: skipped, never counts (the store
+           never writes a seq into one);
+        3. a regular file that exists and could not be read: listed in
+           ``unreadable`` (store-root-relative, e.g. ``projects/x.md``), and the
+           recovery is INCOMPLETE: ``hi`` may be below a seq on disk.
+
+        :meth:`recover_max_seq` is the ``-> int`` form that raises on (3).
+        """
         hi = 0
+        unreadable: list[str] = []
         # Each scan ROOT is resolved through the contained-dir helpers: a
         # directory that resolves outside the store is refused, not scanned.
         projects_dir = self._contained_dir("projects")
@@ -636,6 +734,9 @@ class FileStore(CoordinationStore):
                 if os.path.islink(md):
                     continue
                 raw = _scan_text(md)
+                if raw is _UNREADABLE:
+                    unreadable.append(f"projects/{md.name}")
+                    continue
                 if raw is None or raw is _VANISHED:
                     continue
                 fields, _ = _parse_frontmatter(raw)
@@ -647,6 +748,9 @@ class FileStore(CoordinationStore):
                 if os.path.islink(md):
                     continue
                 raw = _scan_text(md)
+                if raw is _UNREADABLE:
+                    unreadable.append(f"archive/{md.name}")
+                    continue
                 if raw is None or raw is _VANISHED:
                     continue
                 fields, _ = _parse_frontmatter(raw)
@@ -658,6 +762,9 @@ class FileStore(CoordinationStore):
                 if os.path.islink(md):
                     continue
                 raw = _scan_text(md)
+                if raw is _UNREADABLE:
+                    unreadable.append(f"dm/{md.name}")
+                    continue
                 if raw is None or raw is _VANISHED:
                     continue
                 # Parse STRUCTURALLY (length-prefixed), not by line-scanning for
@@ -667,7 +774,19 @@ class FileStore(CoordinationStore):
                 # seq on attacker-/typo-controlled content.
                 for msg in _parse_dm_thread(raw):
                     hi = max(hi, msg.seq)
-        return hi
+        return SeqRecovery(hi=hi, unreadable=tuple(sorted(unreadable)))
+
+    def recover_max_seq(self) -> int:
+        """``max(seq)`` across the store, or RAISE when that cannot be vouched for (#4512).
+
+        Returns ``hi`` only when :meth:`recover_seq` found nothing unreadable;
+        otherwise raises :class:`~forum.coordination.store.SeqRecoveryIncomplete`.
+        It never returns an under-count as a plain number.
+        """
+        rec = self.recover_seq()
+        if rec.unreadable:
+            raise SeqRecoveryIncomplete(rec.hi, rec.unreadable)
+        return rec.hi
 
 
 def _parse_dm_thread(raw: str) -> list[DmMessage]:

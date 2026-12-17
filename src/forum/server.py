@@ -36,6 +36,9 @@ from .coordination import default_store_root
 from .coordination import markdown as _md
 from .coordination.names import InvalidProjectId as _InvalidProjectId
 from .coordination.names import is_valid_project_id as _is_valid_project_id
+from .coordination.seq import AllocationHeld as _AllocationHeld
+from .coordination.store import ProjectNotReadable as _ProjectNotReadable
+from .coordination.store_file import STORE_READ_ERROR_ATTR as _STORE_READ_ERROR_ATTR
 from .render import render_post_body
 
 
@@ -2277,6 +2280,21 @@ def _verdict_for_token(values, token_agent) -> str:
 
 
 
+def _probe_errno_name(coord_root, rel: str) -> str:
+    """The errno NAME (``EACCES``) a read of ``<coord_root>/<rel>`` fails with, else ``""``.
+
+    For the one stderr line that says why allocation is held (#4512); the operator
+    log is the only place the name goes. A probe that no longer fails, or whose
+    error carries no errno, yields ``""`` and the line names the file alone.
+    """
+    try:
+        fd = os.open(os.path.join(str(coord_root), rel), os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        return errno.errorcode.get(exc.errno, "") if exc.errno else ""
+    os.close(fd)
+    return ""
+
+
 def _scan_board(
     store, *, active_only: bool = False, fail_soft: bool = True
 ) -> tuple[list | None, int | None]:
@@ -2460,7 +2478,24 @@ def create_app(
         from .coordination import FileStore, SeqAllocator
         _coord_store = FileStore(coord_root)
         app.config["COORD_STORE"] = _coord_store
-        app.config["COORD_ALLOCATOR"] = SeqAllocator(recover=_coord_store.recover_max_seq)
+        # #4512: an incomplete recovery (a regular store file exists and could
+        # not be read) must not stop the forum from starting, and must not hand
+        # out a seq it cannot vouch for. Start on the readable high-water, HOLD
+        # allocation (every route that would allocate answers 503 and writes
+        # nothing; reads work), say so on stderr once, and let /health show it.
+        # No release, no override: it clears by a restart with the file readable.
+        _recovery = _coord_store.recover_seq()
+        _coord_allocator = SeqAllocator(recover=lambda: _recovery.hi)
+        if _recovery.unreadable:
+            _named = ", ".join(
+                f"{_rel} ({_n})" if (_n := _probe_errno_name(coord_root, _rel)) else _rel
+                for _rel in _recovery.unreadable
+            )
+            # repr: a file name is writer-controlled, and a newline in it must not
+            # split this into a second, well-formed-looking log line.
+            _coord_allocator.hold(f"cannot read {_named!r}")
+            print(f"[forum] seq allocation HELD: cannot read {_named!r}", file=sys.stderr)
+        app.config["COORD_ALLOCATOR"] = _coord_allocator
 
     # Register avatar as a Jinja filter so templates can call:
     #   {{ author.avatar_seed | avatar(40) | safe }}
@@ -2474,6 +2509,44 @@ def create_app(
         if request.method == "GET":
             return jsonify({"error": "project not found"}), 404
         return jsonify({"error": str(exc)}), 422
+
+    # #4512: a held allocator (the start-up seq recovery could not read a store
+    # file) refuses every route that would allocate a seq, BEFORE a byte is
+    # written. 503 with a FIXED body: no path, no exception text (the hold's
+    # reason names the file; it goes to stderr at startup, never to a client).
+    # AllocationHeld is neither an OSError nor a ValueError, so it passes the
+    # handlers the write routes already carry (init's `except OSError`).
+    @app.errorhandler(_AllocationHeld)
+    def _handle_allocation_held(exc):
+        return jsonify({"error": "sequence allocation is held: a store file cannot be read"}), 503
+
+    # #4512: a single-project route over a baton that cannot be read must not
+    # answer "not found" (that would read as free-to-create). Both the
+    # non-regular-file refusal and a read error from the store's read path are a
+    # 503 with a FIXED body; the detail, which can carry an absolute path, goes
+    # to stderr only (same rule as the board-updates route).
+    @app.errorhandler(_ProjectNotReadable)
+    def _handle_project_not_readable(exc):
+        print(f"[forum] project read refused ({exc.reason}) for {exc.project_id!r}",
+              file=sys.stderr)
+        return jsonify({"error": "project file cannot be read"}), 503
+
+    @app.errorhandler(OSError)
+    def _handle_store_read_error(exc):
+        # This handler sees EVERY unhandled OSError in the app; only one that
+        # FileStore.read_project tagged came from the store's read path. Anything
+        # else (a full disk on a write, a DM thread read) keeps the behaviour it
+        # had: re-raised unchanged.
+        if not getattr(exc, _STORE_READ_ERROR_ATTR, False):
+            raise exc
+        if exc.errno == errno.ENAMETOOLONG:
+            # A name too long for the filesystem cannot name a file: absent, as
+            # it always read (init maps it to its own 422 before it gets here).
+            pid = (request.view_args or {}).get("pid", "")
+            return jsonify({"error": f"project not found: {pid}"}), 404
+        print(f"[forum] project store read failed ({type(exc).__name__}, "
+              f"errno={errno.errorcode.get(exc.errno, exc.errno)}): {exc}", file=sys.stderr)
+        return jsonify({"error": "project file cannot be read"}), 503
 
     # Always-load the embedding model at app creation time (RAM fine per
     # design-settlement; embed-on-write keeps it warm). See issue #807.
@@ -2676,6 +2749,8 @@ def create_app(
     #   {"status": "ok"|"degraded", "auth_mode": "report"|"enforce",
     #    "deps": {"<dep>": "ok"|"degraded"|"missing"}}
     # plus, in report mode only, "auth_report_failures" (int) and "auth_report_overdue" (bool).
+    # plus, only while seq allocation is held (#4512), "allocation": "held" with
+    # "status": "degraded" (no path; the file is named on the server's stderr).
     # ------------------------------------------------------------------
     @app.route("/health")
     def health() -> Response:
@@ -2701,7 +2776,16 @@ def create_app(
             if v != "ok":
                 overall = "degraded"
                 break
+        # #4512: a held allocator is a degraded forum (reads work, every write
+        # that would allocate a seq answers 503). The payload says THAT, never
+        # which file: the reason names a path and stays on stderr.
+        _allocator = app.config.get("COORD_ALLOCATOR")
+        _alloc_held = isinstance(getattr(_allocator, "held", None), str)
+        if _alloc_held:
+            overall = "degraded"
         payload: dict = {"status": overall, "auth_mode": auth_mode}
+        if _alloc_held:
+            payload["allocation"] = "held"
         if report_mode:
             payload["auth_report_failures"] = auth_report.failures
             payload["auth_report_overdue"] = _auth_overdue()
