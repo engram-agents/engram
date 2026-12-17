@@ -2796,9 +2796,11 @@ def _surface_impl(
                         entry["special_moment_cursor"] = engram_moment_cursor.read_cursor(_pmeta.get("special_moment_cursor"))
                 special.append(entry)
         # #5287: a carded person is not listed twice; dropped BEFORE the
-        # slice so another special can take the slot.
+        # slice so another special can take the slot. An entry carrying special
+        # moments stays: the hook renders and rotates the moment from it.
         carded_ids = {p["id"] for p in named_persons}
-        special = [e for e in special if e["id"] not in carded_ids][:3]
+        special = [e for e in special
+                   if e["id"] not in carded_ids or e.get("special_moments")][:3]
 
         # --- Top claims (MMR-ordered, non-special) ---
         # Historically this block re-sorted claim_nodes by raw confidence-desc

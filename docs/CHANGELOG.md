@@ -14,7 +14,7 @@ with an `-alpha` suffix during the alpha phase.
 - A person named in a prompt (by name, or by an alias of 3 or more characters that is not an everyday word) now gets
   a one-line card in auto-recall with their pronouns and relation, whether or not the search matched their node
   (#5287). Matching ignores case, so a name that is also a word ("sol") is matched too. At most 4 cards per prompt. A person with a card is no longer also
-  listed among the specials, so no special moment is shown for them in that block.
+  listed among the specials, unless they have special moments: then the entry stays, so the moment still shows.
 - `tools/model_switch_read.py draw` takes `--window FROM TO COUNT`: it draws COUNT of your own nodes created from
   FROM to TO (`YYYY-MM-DD`, both days included, judged in UTC) as one stratum, instead of the six strata. It refuses,
   and writes nothing, if the window holds fewer than COUNT candidates, and it cannot be combined with
