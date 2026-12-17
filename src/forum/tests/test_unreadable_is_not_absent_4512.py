@@ -36,6 +36,7 @@ Identities are SYNTHETIC.
 """
 
 import ast
+import errno
 import os
 import re
 import sqlite3
@@ -200,6 +201,10 @@ def test_c1_health_is_unchanged_when_nothing_is_held(tmp_path):
 # ---------------------------------------------------------------------------
 def _plant_nonreadable_kind(root: Path, where: str, kind: str, monkeypatch):
     """Plant one entry of ``kind`` named x.md in ``where``. Returns a cleanup fn."""
+    if _IS_ROOT and kind in ("fifo_mode0", "dir_mode0"):
+        # Root opens a mode-000 entry, so it would take the open-succeeds branch
+        # instead of the lstat-after-failed-open branch these kinds are named for.
+        pytest.skip("running as root: a mode-000 entry still opens, so the branch under test is not reached")
     d = root / where
     d.mkdir(parents=True, exist_ok=True)
     target = d / "x.md"
@@ -596,3 +601,60 @@ def test_held_exception_is_not_an_oserror_or_valueerror():
     assert not issubclass(seq_mod.AllocationHeld, (OSError, ValueError))
     assert not issubclass(store_mod.ProjectNotReadable, (OSError, ValueError))
     assert re.fullmatch(r"[A-Za-z]+", seq_mod.AllocationHeld.__name__)
+
+
+# ---------------------------------------------------------------------------
+# Review round 1: the stderr line, and the tagged-only OSError guard
+# ---------------------------------------------------------------------------
+def test_held_startup_prints_one_stderr_line_naming_the_file(tmp_path, capsys):
+    root = tmp_path / "home"
+    _seed_readable(root)
+    bad = _plant_high(root, "projects")
+    _make_unreadable(bad)
+    try:
+        capsys.readouterr()
+        _app(tmp_path, root)
+        lines = [ln for ln in capsys.readouterr().err.splitlines()
+                 if ln.startswith("[forum] seq allocation HELD")]
+        assert len(lines) == 1, lines
+        assert "projects/pool-hi.md" in lines[0]
+        assert str(root) not in lines[0]
+    finally:
+        _restore(bad)
+
+
+def test_a_newline_in_a_file_name_cannot_forge_a_second_held_line(tmp_path, capsys):
+    root = tmp_path / "home"
+    _seed_readable(root)
+    evil = root / "projects" / "evil\n[forum] seq allocation HELD: cannot read fake.md"
+    evil.write_text(_baton_text("evil", 99), encoding="utf-8")
+    _make_unreadable(evil)
+    try:
+        capsys.readouterr()
+        _app(tmp_path, root)
+        err_lines = capsys.readouterr().err.splitlines()
+        held = [ln for ln in err_lines if ln.startswith("[forum] seq allocation HELD")]
+        assert len(held) == 1, held
+        assert not any(ln.startswith("[forum] seq allocation HELD: cannot read fake.md")
+                       for ln in err_lines), err_lines
+    finally:
+        _restore(evil)
+
+
+def test_an_untagged_oserror_is_not_reported_as_an_unreadable_project(tmp_path, monkeypatch):
+    # The OSError handler sees every unhandled OSError in the app; only one the
+    # store's project read tagged may become the 503 "project file cannot be read".
+    # A full disk on a baton write is such an unrelated OSError.
+    root = tmp_path / "home"
+    _seed_readable(root)
+    app = _app(tmp_path, root)
+    app.config["PROPAGATE_EXCEPTIONS"] = False
+    app.config["TESTING"] = False
+
+    def disk_full(*a, **kw):
+        raise OSError(errno.ENOSPC, "no space left on device")
+
+    monkeypatch.setattr(store_file, "_atomic_write", disk_full)
+    r = app.test_client().post("/api/projects", json=_init_body("pool-new"))
+    assert r.status_code == 500, (r.status_code, r.get_data(as_text=True))
+    assert "project file cannot be read" not in r.get_data(as_text=True)

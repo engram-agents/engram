@@ -2491,8 +2491,10 @@ def create_app(
                 f"{_rel} ({_n})" if (_n := _probe_errno_name(coord_root, _rel)) else _rel
                 for _rel in _recovery.unreadable
             )
-            _coord_allocator.hold(f"cannot read {_named}")
-            print(f"[forum] seq allocation HELD: cannot read {_named}", file=sys.stderr)
+            # repr: a file name is writer-controlled, and a newline in it must not
+            # split this into a second, well-formed-looking log line.
+            _coord_allocator.hold(f"cannot read {_named!r}")
+            print(f"[forum] seq allocation HELD: cannot read {_named!r}", file=sys.stderr)
         app.config["COORD_ALLOCATOR"] = _coord_allocator
 
     # Register avatar as a Jinja filter so templates can call:
