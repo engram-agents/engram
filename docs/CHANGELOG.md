@@ -16,6 +16,13 @@ with an `-alpha` suffix during the alpha phase.
   and writes nothing, if the window holds fewer than COUNT candidates, and it cannot be combined with
   `--allow-short`. Without the option the draw is unchanged.
 
+### Fixed
+
+- `tools/model_switch_read.py draw` no longer orders the cards by the key that selects them, which could put one
+  source's cards together in a block (#5286). The order now uses its own key, in both the default and the `--window`
+  draw, and `key.json` records `"order": "order-key-v1"`. A draw with a given seed therefore gives the same items as
+  before in a different order.
+
 ## [v0.5.8] - 2026-12-12
 
 A patch release. The changes merged on `dev` since v0.5.7 ship with it. Read

@@ -1388,10 +1388,10 @@ def test_window_count_of_nine_digits_is_the_largest_accepted_shape(wworld):
 # -- no option: the draw is exactly what it was ----------------------------------------------------------
 
 # Re-frozen for engram#5286 (the packet order key: item order and the key's "order" field changed by contract; the
-# own selection is pinned separately by literal ids in test_model_switch_read_order_5286.py).  First computed from
-# the tool at origin/dev d23eb9b9 (the commit this option branched from), on make_fixture
-# and make_decoys here, and frozen.  Frozen hashes were chosen over loading the old module from git history
-# because a shallow CI checkout has no d23eb9b9 to `git show`, and because the old module needs the tool tree
+# own selection is pinned separately by literal ids in test_model_switch_read_order_5286.py).  Computed from
+# the tool with the order key (this PR), on make_fixture and make_decoys here, and frozen.  Frozen hashes were
+# chosen over loading an old module from git history because a shallow CI checkout has no old commit to
+# `git show`, and because the old module needs the tool tree
 # beside it to import.  sha256 of (cards.md bytes, key.json bytes).
 FROZEN_DEFAULT_DRAWS = {
     "freeze-1": ("7975a57b140cf66c5091aba4bc4bbf694afcd682525e170b74e03325271a3997",
@@ -1409,7 +1409,7 @@ def _sha(p: Path) -> str:
 
 
 @pytest.mark.parametrize("seed", sorted(FROZEN_DEFAULT_DRAWS))
-def test_no_window_option_leaves_cards_and_key_byte_identical_to_dev_d23eb9b9(world, seed):
+def test_no_window_option_leaves_cards_and_key_byte_identical_to_frozen_draw(world, seed):
     r = draw(world["db"], world["out"], world["decoys"], seed)
     assert r.returncode == 0, r.stderr
     cards, key = FROZEN_DEFAULT_DRAWS[seed]
@@ -1418,7 +1418,7 @@ def test_no_window_option_leaves_cards_and_key_byte_identical_to_dev_d23eb9b9(wo
     assert "window" not in json.loads((world["out"] / "key.json").read_text())
 
 
-def test_no_window_option_allow_short_draw_is_byte_identical_to_dev_d23eb9b9(tmp_path):
+def test_no_window_option_allow_short_draw_is_byte_identical_to_frozen_draw(tmp_path):
     db, decoys, out = _short_world(tmp_path)
     seed, cards, key = FROZEN_SHORT_DRAW
     r = draw(db, out, decoys, seed, "--allow-short")
