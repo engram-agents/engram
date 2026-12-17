@@ -295,8 +295,12 @@ def parse_window(raw, allow_short: bool):
             days.append(date.fromisoformat(text))
         except ValueError:
             raise Refusal(f"--window {label} is not a real date: {text!r}") from None
-    if not re.fullmatch(r"[0-9]+", count_s) or int(count_s) < 1:
-        raise Refusal(f"--window COUNT must be a positive whole number, got {count_s!r}")
+    if days[1] == date.max:  # the window's end is the start of the next day, which cannot be written
+        raise Refusal(f"--window TO must be before {date.max.isoformat()}, got {to_s!r}")
+    # No leading zero (the recorded count is what was typed) and at most nine digits (also keeps int() clear of
+    # Python's limit on very long digit strings).
+    if not re.fullmatch(r"[1-9][0-9]{0,8}", count_s):
+        raise Refusal(f"--window COUNT must be a positive whole number of at most nine digits, with no leading zero, got {count_s[:20]!r}")
     if days[0] > days[1]:
         raise Refusal(f"--window FROM {frm_s} is after TO {to_s}")
     return frm_s, to_s, int(count_s)
