@@ -886,6 +886,78 @@ def test_b_a_failed_run_file_write_rolls_the_ledger_transaction_back_itself(case
     assert second["status"] == "ok", second
 
 
+# --- a real lock holder: the ledger reads stay inside the client deadline -----------------------------
+
+
+def rollback_journal_store(home: Path) -> None:
+    """In WAL (what setup sets) a writer never blocks a reader; in rollback-journal mode an EXCLUSIVE holder does."""
+    ur.make_store(home)
+    conn = sqlite3.connect(str(home / "knowledge.db"))
+    try:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    finally:
+        conn.close()
+
+
+def exclusive_holder(home: Path) -> sqlite3.Connection:
+    holder = sqlite3.connect(str(home / "knowledge.db"), isolation_level=None, timeout=0, check_same_thread=False)
+    holder.execute("BEGIN EXCLUSIVE")
+    return holder
+
+
+BUMP = {"node_ids": ["n_mid"], "action": "mention"}
+LOOKUP_BUSY_REMEDY = "retry with the SAME request_id"
+
+
+def timed_send(owner, rid: str) -> tuple:
+    began = time.monotonic()
+    reply = send(owner, "use_reward", dict(BUMP, request_id=rid), rid)
+    return time.monotonic() - began, reply
+
+
+def test_a_lookup_behind_an_exclusive_holder_answers_busy_inside_the_client_deadline(home):
+    rollback_journal_store(home)
+    owner = _start(home)
+    try:
+        assert timed_send(owner, "h1")[1]["status"] == "ok"
+        holder = exclusive_holder(home)
+        try:
+            elapsed, reply = timed_send(owner, "h1")
+        finally:
+            holder.close()
+        assert elapsed < ec.OWNER_WRITE_CLIENT_TIMEOUT, elapsed
+        assert reply["status"] == "rejected" and reply["reason"] == "busy", reply
+        assert "this request wrote nothing" in reply["detail"], reply
+        assert LOOKUP_BUSY_REMEDY in reply["remedy"] and "either replays" in reply["remedy"], reply
+        assert "nothing was written, so" not in reply["remedy"], reply
+        assert timed_send(owner, "h1")[1]["result"]["duplicate"] is True
+    finally:
+        owner.stop()
+
+
+def test_the_read_back_connection_does_not_outwait_the_client_deadline(home, monkeypatch):
+    rollback_journal_store(home)
+    owner = _start(home)
+    holders = []
+    try:
+        real = owner._ledger_fresh_connection
+
+        def held():
+            holders.append(exclusive_holder(home))
+            return real()
+
+        monkeypatch.setattr(owner, "_ledger_fresh_connection", held)
+        elapsed, reply = timed_send(owner, "h2")
+        for holder in holders:
+            holder.close()
+        assert holders and elapsed < ec.OWNER_WRITE_CLIENT_TIMEOUT, elapsed
+        assert_unverified(reply, "indeterminate")
+    finally:
+        for holder in holders:
+            holder.close()
+        owner.stop()
+
+
 # --- cell 2: one transaction ------------------------------------------------------------------------
 
 
