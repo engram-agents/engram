@@ -2800,6 +2800,90 @@ def _apply_in_context_exclusion(result: dict, resolver) -> tuple:
         return result, set()
 
 
+# Name-matched person cards (#5287): field clips, so a card line is bounded.
+_CARD_NAME_CHARS = 40
+_CARD_PRONOUNS_CHARS = 30
+_CARD_RELATION_CHARS = 40
+_CARD_NO_PRONOUNS = "pronouns not recorded: use the name"
+
+
+def _card_field(value, limit: int) -> str:
+    """One card field on one line: whitespace collapsed; non-printable
+    characters (controls, bidi overrides) and the recall fence brackets dropped,
+    zero-width (non-)joiners kept; then clipped to `limit` characters plus an
+    ellipsis. "" for anything that is not a string."""
+    if not isinstance(value, str):
+        return ""
+    # Whitespace first: a newline or an ideographic space is not "printable".
+    text = "".join(
+        c for c in " ".join(value.split())
+        if c in "\u200c\u200d" or (c.isprintable() and c not in "⟦⟧")
+    )
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _named_person_card_lines(result: dict) -> tuple:
+    """(lines, ids): the one-line cards for `result["named_persons"]` plus one
+    overflow line, and the ids of the people a card was rendered for.
+
+    The daemon selects the people; this only renders. Cards are outside the
+    specials slots and the per-node ledger: nothing is read from or written to
+    it. A missing or malformed key (an older daemon) renders nothing.
+    """
+    persons = result.get("named_persons")
+    if not isinstance(persons, list):
+        return [], set()
+    lines = []
+    ids = set()
+    for person in persons:
+        if not isinstance(person, dict):
+            continue
+        name = _card_field(person.get("name"), _CARD_NAME_CHARS)
+        if not name:
+            continue
+        pronouns = _card_field(person.get("pronouns"), _CARD_PRONOUNS_CHARS)
+        line = f"  👤 {name} — {pronouns or _CARD_NO_PRONOUNS}"
+        relation = _card_field(person.get("relation"), _CARD_RELATION_CHARS)
+        if relation:
+            line += f" · {relation}"
+        lines.append(line)
+        if isinstance(person.get("id"), str):
+            ids.add(person["id"])
+    overflow = result.get("named_persons_overflow")
+    if lines and isinstance(overflow, int) and overflow > 0:
+        lines.append(f"  👤 (+{overflow} more people named)")
+    return lines, ids
+
+
+def _attached_library_lines(pack_results: list | None) -> list:
+    """The attached-library section of a recall block ([] without pack hits)."""
+    if not pack_results:
+        return []
+    lines = ["  From attached libraries (read-only — cite, never import):"]
+    for pr in pack_results:
+        pack_id = pr.get("pack_id", "?")
+        node_id = pr.get("id", "?")
+        namespaced_entry = dict(pr)
+        namespaced_entry["id"] = f"{pack_id}:{node_id}"
+        line = render_one_node_line(namespaced_entry, conf_prefix=True, type_tag=True)
+        lines.append(f"    {line}")
+    lines.append("    (pack nodes: deep-read via engram-pkg --pkg <path> inspect <id> — engram_inspect reads own-graph only)")
+    return lines
+
+
+def _cards_only_block(total: int, card_lines: list, pack_results: list | None) -> str:
+    """The recall block when there are person cards and nothing else to show
+    ("" without cards)."""
+    if not card_lines:
+        return ""
+    return "\n".join(
+        [f"[ENGRAM Recall: {total} nodes match your query]"]
+        + card_lines
+        + _attached_library_lines(pack_results)
+    )
+
+
 def format_nudge(
     result: dict,
     pack_results: list[dict] | None = None,
@@ -2813,6 +2897,7 @@ def format_nudge(
     Layout (2026-05-19 redesign; suppression tiers added 2026-07-07, #1689;
     injection budget added 2026-07-07, #1692):
       1. Header
+      1b. Name-matched person cards (#5287; outside slots, ledger and budget)
       2. Suppressed-count line (when this render suppressed ≥1 node)
       3. Noteworthy: <type counts> (when specials present)
       4. Specials section (rendered with full content, BEFORE top_claims)
@@ -2922,8 +3007,11 @@ def format_nudge(
         })
 
     total = result.get("match_count", 0)
+    # #5287: built from the daemon's own list, before anything below trims the
+    # result; a named person is shown even when the search matched no node.
+    card_lines, carded_ids = _named_person_card_lines(result)
     if total == 0:
-        return ""
+        return _cards_only_block(total, card_lines, pack_results)
 
     # --- Live in-context exclusion (#3613): drop candidates already in the
     # model's context BEFORE any cap below, so the next candidates backfill.
@@ -2940,7 +3028,8 @@ def format_nudge(
                 + (result.get("matched_meta") or []) + (result.get("matched_ids") or [])
             )
             if not _left:
-                return ""  # everything was in context: no recall block (C8)
+                # everything was in context: no recall block (C8), cards aside
+                return _cards_only_block(total, card_lines, pack_results)
 
     # --- Suppression setup ---------------------------------------------
     suppression_active = session_id is not None
@@ -3025,6 +3114,7 @@ def format_nudge(
 
     lines = []
     lines.append(f"[ENGRAM Recall: {total} nodes match your query]")
+    lines.extend(card_lines)
 
     rendered_ids_this_prompt: set = set()
     # route ledger (#3458 A): render-order record of own-graph ids, and the
@@ -3046,6 +3136,9 @@ def format_nudge(
 
     # Special nodes — rendered BEFORE top_claims
     special = result.get("special_nodes", [])
+    # #5287: a person shown only as a card is not listed again further down. One
+    # with a special_nodes entry (they have moments) renders as that entry.
+    card_only_ids = carded_ids - {s.get("id") for s in special or []}
     special_rendered_count = 0
     if special:
         from collections import Counter
@@ -3219,6 +3312,7 @@ def format_nudge(
                     rendered_ids_this_prompt | suppressed_ids
                     | {d.get("id") for d in demoted_candidates}
                     | suppressed_echo_ids
+                    | card_only_ids
                 )
                 for nid in not_recalled_ids:
                     if len(reserved_lines) >= reserve_n:
@@ -3310,6 +3404,7 @@ def format_nudge(
         | {d.get("id") for d in demoted_candidates}
         | budget_cut_ids
         | suppressed_echo_ids
+        | card_only_ids
     )
     others_candidates: list[dict] = []
     for m in matched_meta:
@@ -3392,7 +3487,7 @@ def format_nudge(
         # excluded_from_others was already snapshotted. Reusing the stale
         # snapshot here would silently readmit exactly the single-match
         # case this fix targets.
-        _fallback_excluded = suppressed_ids | suppressed_echo_ids
+        _fallback_excluded = suppressed_ids | suppressed_echo_ids | card_only_ids
         matched_ids = [
             mid for mid in result.get("matched_ids", [])
             if mid not in _fallback_excluded
@@ -3452,16 +3547,7 @@ def format_nudge(
     # Only rendered when pack results exist; zero packs → section omitted
     # entirely, preserving byte-identical output to current behavior. Pack
     # content is out of scope for suppression (#1689) — separate provenance.
-    if pack_results:
-        lines.append("  From attached libraries (read-only — cite, never import):")
-        for pr in pack_results:
-            pack_id = pr.get("pack_id", "?")
-            node_id = pr.get("id", "?")
-            namespaced_entry = dict(pr)
-            namespaced_entry["id"] = f"{pack_id}:{node_id}"
-            line = render_one_node_line(namespaced_entry, conf_prefix=True, type_tag=True)
-            lines.append(f"    {line}")
-        lines.append("    (pack nodes: deep-read via engram-pkg --pkg <path> inspect <id> — engram_inspect reads own-graph only)")
+    lines.extend(_attached_library_lines(pack_results))
 
     lines.append("  Use engram_inspect(node_id) for details, engram_get_subgraph for full chains.")
 

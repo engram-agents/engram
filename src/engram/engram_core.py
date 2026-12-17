@@ -8189,6 +8189,69 @@ def person_relation(meta) -> str:
     return ""
 
 
+# --- Person name matching (#5287) -------------------------------------------
+# Aliases that are ordinary words never select a person in auto-recall; the
+# `name` field is not filtered. All lower case.
+COMMON_WORD_ALIASES = frozenset({
+    "me", "myself", "self", "i", "you", "we", "us", "it", "he", "she", "they",
+    "them", "him", "her", "my", "user", "human", "agent", "owner", "boss",
+    "assistant", "bot",
+})
+
+# The CJK characters two of which make an alias long enough to count: Han
+# (URO, extension A, compatibility, the two Han-script marks used in names, and
+# planes 2-3, where the later extensions live), Hiragana, Katakana (with the
+# small and halfwidth forms; not the punctuation marks) and Hangul syllables.
+_CJK_ALIAS_CHAR = (
+    "[\u3005\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff"
+    "\u3041-\u3096\u309d-\u309f"
+    "\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff\uff66-\uff9f\U0001b000-\U0001b16f"
+    "\uac00-\ud7a3]"
+)
+_TWO_CJK_RE = re.compile(_CJK_ALIAS_CHAR + "{2}")
+
+
+def person_alias_counts(alias) -> bool:
+    """True when an alias may select a person in auto-recall: not a common
+    word, and at least 3 characters, or exactly 2 that are both CJK. A single
+    character never counts. The `name` field is not filtered by this."""
+    if alias.lower() in COMMON_WORD_ALIASES:
+        return False
+    return len(alias) >= 3 or _TWO_CJK_RE.fullmatch(alias) is not None
+
+
+# Most name-matched person cards one recall block carries (#5287).
+MAX_NAMED_PERSON_CARDS = 4
+
+
+def person_term_position(term, text_lower):
+    r"""Offset of the first place `term` (a person's name or alias) stands in
+    `text_lower`, or None. `text_lower` is already lower-cased; an empty term
+    matches nothing.
+
+    Plain \b is Unicode-aware and treats CJK characters as \w, so it forms no
+    boundary between a CJK char and an adjacent ASCII term — it silently misses
+    "Lei" in "我见到了Wei昨天" just as much as it misses "王伟" in
+    "我和王伟讨论了" (verified empirically: branching only on term.isascii()
+    still fails the ASCII-glued-to-CJK case, since \b itself is the thing that
+    can't see a CJK-vs-ASCII transition as a boundary). Fix: define "boundary"
+    in ASCII-word terms only — not preceded/followed by an ASCII
+    letter/digit/underscore. This still blocks the "Al" ⊂ "Alex" false positive
+    (both ASCII) while treating any CJK-adjacent position as a valid boundary.
+    """
+    if not term or term.lower() not in text_lower:
+        return None  # no substring, no match: skip building the regex
+    pattern = (r'(?<![A-Za-z0-9_])' + re.escape(term.lower())
+               + r'(?![A-Za-z0-9_])')
+    match = re.search(pattern, text_lower)
+    return None if match is None else match.start()
+
+
+def person_term_matches(term, text_lower) -> bool:
+    """True when `term` stands in `text_lower` (see person_term_position)."""
+    return person_term_position(term, text_lower) is not None
+
+
 def _metadata_dict_for_write(raw, node_id, tool) -> "tuple[dict, Optional[str]]":
     """Write-side twin of `_metadata_dict` (#3413): returns (dict, warning).
 
