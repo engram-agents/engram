@@ -18,9 +18,12 @@ with an `-alpha` suffix during the alpha phase.
 ### Changed
 
 - The engramd owner remembers committed writes in the store instead of in memory (#5298, part of #2652), so a retry
-  with the same request_id after an owner restart replays the first reply and writes nothing. It covers
-  `use_reward`, `fill_embeddings`, `publish_prepared_embeddings` and the two unblock-run writes. Records are kept at
-  least 7 days and there is no longer a count limit. Each of these replies now carries the read-back verdict, and a
+  with the same request_id after an owner restart replays the first reply and writes nothing. The exception: a reply
+  over 16 KiB is not stored (`use_reward` crosses that at roughly 170 ids), and its replay is answered
+  `replayed_unreproducible`, still writing nothing. It covers
+  `use_reward`, `fill_embeddings`, `publish_prepared_embeddings` and the two unblock-run writes. Records are kept for
+  7 days of wall-clock time and there is no longer a count limit. The pruning refuses only a forward clock jump larger
+  than that window; a smaller jump counts as real age, so it can remove a record that much early. Each of these replies now carries the read-back verdict, and a
   write that a fresh connection cannot confirm is answered `readback_mismatch`, not `ok`. A store without the table
   refuses these writes as `ledger_unavailable`. The two unblock-run writes can now also answer `busy`.
 

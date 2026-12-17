@@ -21,8 +21,16 @@ creates a duplicate in the store.
 A reply over LEDGER_REPLY_CAP_BYTES is not stored: the row keeps the digest and a replay answers
 `replayed_unreproducible`, never a truncated reply.
 
-RETENTION is by age only (LEDGER_RETENTION_SECONDS); there is no count cap. A row can hold node ids from a
-reply for the whole window, also for a node retracted since. The snapshot views exclude the table.
+RETENTION is by age only (LEDGER_RETENTION_SECONDS), on the wall clock; there is no count cap. The prune
+refuses only a forward clock jump LARGER than the window; a smaller jump counts as real age, so a row can go
+that much early. A row can hold node ids from a reply for the whole window, also for a node retracted since.
+The snapshot views exclude the table. The text dump the backup commits to git (`engram_backup.dump_stripped`)
+does not: it includes the table's rows, and git keeps their history, so the window bounds the live table only.
+Keeping them is deliberate, so a restored store replays consistently.
+
+LOCKS: the unblock ops hold the store's write lock (their open transaction) and the owner's `_owner_lock`
+across the run file's read, write and fsyncs, so other writers wait for that. Lock order: `_unblock_lock`,
+then `_owner_lock`.
 """
 
 from __future__ import annotations
@@ -72,7 +80,9 @@ _GUARDED_UPDATE_COLUMNS = frozenset({"reply", "verdict"})
 
 def admits(action_code, arg1, arg2, db_name, trigger_or_view) -> bool:
     """The authorizer shapes a RECORDING op's guard adds to its own allowlist: INSERT into the ledger, UPDATE of
-    `reply` / `verdict`, and the reads of the two key columns. Nothing else, and nothing from a trigger."""
+    `reply` / `verdict`, and the reads of the two key columns. Nothing else, and nothing from a trigger.
+    The authorizer sees actions, tables and columns, not statement shapes (it admits an UPDATE with no WHERE);
+    the trace tests pin the statements."""
     if trigger_or_view is not None or db_name != "main" or arg1 != LEDGER_TABLE:
         return False
     if action_code == sqlite3.SQLITE_INSERT:
@@ -134,7 +144,8 @@ def prune(conn: sqlite3.Connection, now: float) -> "tuple[str, int, int]":
     the owner lock and no transaction is open. Outcomes: `empty` (nothing to do, nothing written), `pruned`,
     `refused` (the clock moved forward by more than the window since the last run: nothing is deleted), `held`
     (still inside the window that follows a refusal). After a refusal a whole window must pass before anything
-    is deleted, so no row is lost for having been stamped by the old clock."""
+    is deleted, so no row is lost for having been stamped by the old clock. A jump of at most the window is not
+    detected and counts as age."""
     count, newest = conn.execute(
         f"SELECT COUNT(*), MAX(committed_at) FROM {LEDGER_TABLE} WHERE method <> ''").fetchone()
     if not count:

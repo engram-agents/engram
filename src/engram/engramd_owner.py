@@ -1055,7 +1055,7 @@ def _require_engram_store_for_setup(store_path) -> None:
         )
 
 
-def _connect_store_ro(store_path, *, immutable: bool = False) -> "sqlite3.Connection":
+def _connect_store_ro(store_path, *, immutable: bool = False, busy_seconds: float = 5.0) -> "sqlite3.Connection":
     """A `mode=ro` URI connection to the store: never creates the file, never
     writes. The one place the owner opens the store read-only (the start-time
     schema gate and the read-template classification both go through it).
@@ -1067,7 +1067,7 @@ def _connect_store_ro(store_path, *, immutable: bool = False) -> "sqlite3.Connec
     the caller's own 'no knowledge.db' branch (sqlite then fails fast on it)."""
     _refuse_non_regular_store(store_path)
     suffix = "?mode=ro&immutable=1" if immutable else "?mode=ro"  # immutable: only the S-2 pre-gate, see there
-    return sqlite3.connect(Path(store_path).absolute().as_uri() + suffix, uri=True)
+    return sqlite3.connect(Path(store_path).absolute().as_uri() + suffix, uri=True, timeout=busy_seconds)
 
 
 def _require_store_schema_current(store_path) -> None:
@@ -3135,6 +3135,15 @@ LEDGER_DURABLE = "durable"  # engram_core.DURABILITY_DURABLE (a test pins the tw
 # A row still `pending`: either the owner stopped, or storing the verdict failed. Say neither one happened for certain.
 _NO_VERDICT_RECORDED = ("no read-back verdict was recorded for this write (the owner stopped, or could not store it, "
                         "before recording one)")
+
+
+# How long one statement of the post-commit read-back on a fresh connection waits for a lock. sqlite's default (5 s)
+# outwaits the client deadline; on a timeout the verdict is indeterminate.
+LEDGER_READBACK_BUSY_SECONDS = 0.25
+
+# A `busy` answered before a recording op's ledger row could be looked up: an earlier attempt may have committed.
+_LEDGER_BUSY_REMEDY = ("retry with the SAME request_id: it is safe either way, and either replays the first outcome "
+                       "or runs the op")
 
 
 def _ledger_unavailable() -> dict:
@@ -5943,9 +5952,13 @@ class EngramdOwner:
         try:
             row = conn.execute(lg.LOOKUP_SQL, entry.key).fetchone()
         except sqlite3.Error as exc:
-            return _write_sqlite_error(
-                exc, entry.method, None,
+            refusal = _write_sqlite_error(
+                exc, entry.method, _LEDGER_BUSY_REMEDY,
                 "retry with the SAME request_id; if it persists check the store's disk and permissions")
+            if refusal.get("_busy"):
+                refusal["detail"] = ("the store stayed locked by another writer for the whole lock-wait budget, so the "
+                                     "write ledger could not be read; this request wrote nothing")
+            return refusal
         return None if row is None else self._ledger_replay(entry, row, reused)
 
     def _ledger_replay(self, entry, row, reused) -> dict:
@@ -5986,7 +5999,7 @@ class EngramdOwner:
 
     def _ledger_fresh_connection(self) -> sqlite3.Connection:
         """A connection that has never seen the write (opened per call, never pooled)."""
-        return _connect_store_ro(self.store_path)
+        return _connect_store_ro(self.store_path, busy_seconds=LEDGER_READBACK_BUSY_SECONDS)
 
     def _ledger_verdict(self, conn: sqlite3.Connection, entry, same_ok: bool, fresh_ok) -> str:
         """The read-back verdict of a committed write. `same_ok` is the op's check on the writing connection;
@@ -6149,19 +6162,27 @@ class EngramdOwner:
         wait_started = time.monotonic()
         budget = max(0.0, min(OWNER_WRITE_LOCK_WAIT, deadline - wait_started))
         if not self._owner_lock.acquire(timeout=budget):
-            return _use_reward_busy("the owner's write lock was not free within the lock-wait budget", busy_remedy)
+            return _use_reward_busy("the owner's write lock was not free within the lock-wait budget",
+                                    busy_remedy if intercept is None else _LEDGER_BUSY_REMEDY)
         try:
             conn = self._owner_conn
             if conn is None or self._displaced:
                 return _df_rejection(f"{op}_owner_stopping", "the owner is stopping or its store handle is gone",
                                      "retry once the owner is running again")
-            if intercept is not None:
-                answered = intercept()
-                while answered is not None and answered.pop("_busy", False):
-                    if time.monotonic() >= wait_started + budget:
-                        break
-                    time.sleep(USE_REWARD_BUSY_RETRY_SLEEP)
+            # (a leaked transaction: the lookup reads nothing, and nothing at all is executed here)
+            if intercept is not None and not conn.in_transaction:
+                # SQLite's own busy wait is off for the lookup too: the loop below waits against the one budget
+                lookup_busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+                try:
+                    conn.execute("PRAGMA busy_timeout = 0")
                     answered = intercept()
+                    while answered is not None and answered.pop("_busy", False):
+                        if time.monotonic() >= wait_started + budget:
+                            break
+                        time.sleep(USE_REWARD_BUSY_RETRY_SLEEP)
+                        answered = intercept()
+                finally:
+                    conn.execute(f"PRAGMA busy_timeout = {int(lookup_busy_ms)}")
                 if answered is not None:
                     return answered
 

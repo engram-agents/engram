@@ -74,6 +74,22 @@ def reason_of(res) -> str:
     return f"owner answered unexpectedly: {type(res).__name__}"
 
 
+_WRITTEN = {
+    "committed_unverified": "was written but not verified",
+    "committed": "was written, but the owner cannot reproduce its reply",
+}
+
+
+def _not_ok(res, what: str, check: str) -> dict:
+    """The failure dict of a run write. A refusal that came AFTER the write (`commit` says so) is marked `written`
+    and says how to check, never that the write did not happen."""
+    said = _WRITTEN.get(getattr(res, "commit", None))
+    if said is None:
+        return {"ok": False, "error": reason_of(res)}
+    return {"ok": False, "written": True,
+            "error": f"{what} {said} (owner: {res.reason}); {check} (owner method cascade_unblock_get)"}
+
+
 def fetch(data_dir, session, *, touch: bool = True) -> dict:
     """The session's run, read from the owner: {"run": {...} | None, "expired": {...} | None, "unavailable": str | None}.
     `session` None (no id resolved) is "no run" with nothing unavailable: no session can hold one. `touch` slides the
@@ -105,13 +121,14 @@ def _write(method: str, params: dict, data_dir):
 
 
 def start(data_dir, session: str, targets: list, started_by: str) -> dict:
-    """-> {"ok": True, "run": {...}, "replaced": {...} | None} or {"ok": False, "error": str}."""
+    """-> {"ok": True, "run": {...}, "replaced": {...} | None} or {"ok": False, "error": str}, plus "written": True
+    when the owner wrote the run file and then refused (see `_not_ok`)."""
     try:
         res = _write(START, {"session_key": session, "targets": list(targets), "started_by": started_by}, data_dir)
     except Exception as exc:
         return {"ok": False, "error": f"owner call failed ({type(exc).__name__}: {exc})"}
     if res is None or not isinstance(res, _ec.Ok):
-        return {"ok": False, "error": reason_of(res)}
+        return _not_ok(res, "the unblock run", "engram_cascade_frontier() shows the active run")
     return {"ok": True, "run": res.result["run"], "replaced": res.result["replaced"],
             "expired": res.result.get("expired")}
 
@@ -124,5 +141,5 @@ def end(data_dir, session: str) -> dict:
     except Exception as exc:
         return {"ok": False, "error": f"owner call failed ({type(exc).__name__}: {exc})"}
     if res is None or not isinstance(res, _ec.Ok):
-        return {"ok": False, "error": reason_of(res)}
+        return _not_ok(res, "the end of the unblock run", "engram_cascade_frontier() shows whether a run is still active")
     return {"ok": True, "ended": res.result["ended"], "expired": res.result.get("expired")}

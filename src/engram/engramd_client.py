@@ -1147,9 +1147,10 @@ def write(
     committed before the reply was lost, so it is never "failed". The one remedy is ONE retry with the
     SAME request_id (an owner-side dedupe store answers it with the stored outcome, `duplicate=True`, without a
     second bump); the id is echoed on every result type for exactly this. A `Rejected` is determinate only up to the COMMIT:
-    before it nothing was committed; `readback_mismatch` (reason, `commit == "committed_unverified"`) is the one
-    refusal that comes AFTER it (any failure while verifying a committed write lands there too), and a retry with
-    the SAME request_id replays it without a second bump.
+    before it nothing was committed. Two reasons come AFTER it: `readback_mismatch` (`commit ==
+    "committed_unverified"`; any failure while verifying a committed write lands there too), and
+    `replayed_unreproducible` (a replay whose stored reply was too large to keep; `commit` is "committed" or
+    "committed_unverified"). A retry with the SAME request_id replays the outcome without a second write.
 
     Always ensures a request_id exists before constructing the wire
     message -- caller-supplied (for an explicit retry of a specific prior

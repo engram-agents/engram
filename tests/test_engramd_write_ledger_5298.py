@@ -623,6 +623,8 @@ def test_h_every_recording_ops_guard_admits_the_ledger_and_writes_one_row(case):
 
 
 def test_h_the_off_ledger_guards_deny_the_ledger_and_the_recording_guard_admits_only_the_exact_shapes():
+    """"Shapes" here are actions, tables and columns. The authorizer cannot enforce statement shapes (it admits an
+    UPDATE with no WHERE); the trace tests pin the statements."""
     insert = (sqlite3.SQLITE_INSERT, TABLE, None, "main", None)
     for allows in (eo._moment_cursor_allows, eo._finish_embedding_regen_allows):
         assert not allows(*insert)
