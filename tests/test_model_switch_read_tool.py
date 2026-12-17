@@ -1365,6 +1365,13 @@ def test_window_bad_count_is_a_usage_refusal_not_the_too_few_one(wworld, count):
     assert "--window COUNT" in r.stderr, r.stderr[:200]
 
 
+def test_window_huge_count_refusal_does_not_echo_the_whole_argument(wworld):
+    r = wdraw(wworld, "w1", (WFROM, WTO, "7" * 5000))
+    _assert_refusal(r)
+    assert len(r.stderr) < 300, len(r.stderr)
+    assert "7" * 21 not in r.stderr
+
+
 def test_window_count_of_nine_digits_is_the_largest_accepted_shape(wworld):
     # Past the pool size, so the refusal is the too-few one, not a usage one.
     r = wdraw(wworld, "w1", (WFROM, WTO, 999999999))
