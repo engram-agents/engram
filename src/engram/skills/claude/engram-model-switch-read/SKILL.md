@@ -70,7 +70,7 @@ The tool reads your graph only through the engramd owner. If it stops because th
 
 ### A date-window draw, for a study
 
-The six-strata draw above is the default and is unchanged. A study that needs own nodes from one stretch of time can add `--window FROM TO COUNT`, for example `--window 2026-10-27 2026-10-29 12`. The dates are `YYYY-MM-DD`; COUNT is a positive whole number.
+The six-strata draw above is the default and is unchanged. A study that needs own nodes from one stretch of time can add `--window FROM TO COUNT`, for example `--window 2026-10-27 2026-10-29 12`. The dates are `YYYY-MM-DD`; COUNT is a positive whole number of at most nine digits, written without a leading zero. TO may not be 9999-12-31.
 
 - The tool draws COUNT nodes from that window only, as one stratum named `window FROM..TO`, in the same seeded order and from the same candidates as the six strata (no evidence, person, superseded or seed nodes).
 - The window includes both end days, in UTC: a node counts if FROM 00:00:00Z <= its created time < the start of the day after TO. A time written with an offset is judged by its UTC instant.
