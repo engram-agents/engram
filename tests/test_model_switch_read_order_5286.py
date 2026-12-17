@@ -6,7 +6,7 @@ packet by `order_key(seed, token)`, a separate salt, and leaves selection on `sh
 
 The bands below were written before any run and are deterministic facts: 400 FIXED seeds, no randomness.
 Widening a band is a stop and a question, never an edit.  Own-first pair share must lie in [0.45, 0.55];
-the share of packets that are one clean own-first block must be under 0.05.
+the share of packets that are one clean block (own-first or decoy-first) must be under 0.05.
 """
 
 from __future__ import annotations
@@ -113,7 +113,11 @@ def _own_first_pair_share(packets):
 
 
 def _clean_block_share(packets):
-    return sum(1 for src in packets if src == sorted(src, key=lambda s: s != "own")) / len(packets)
+    """Share of packets that are one clean block in EITHER direction: all own before all decoys, or all decoys
+    before all own.  Either direction, so a reversed selection key (own last) is caught as well."""
+    def clean(src):
+        return src == sorted(src, key=lambda s: s != "own") or src == sorted(src, key=lambda s: s == "own")
+    return sum(1 for src in packets if clean(src)) / len(packets)
 
 
 @pytest.mark.parametrize("draw_name", ["default", "window"])
@@ -123,9 +127,9 @@ def test_band1_own_first_pair_share_is_about_half(packets, draw_name):
 
 
 @pytest.mark.parametrize("draw_name", ["default", "window"])
-def test_band2_clean_own_first_block_is_rare(packets, draw_name):
+def test_band2_clean_one_block_is_rare(packets, draw_name):
     share = _clean_block_share(packets[draw_name])
-    assert share < 0.05, f"{draw_name}: clean own-first block share {share:.4f} is not under 0.05"
+    assert share < 0.05, f"{draw_name}: clean one-block share (either direction) {share:.4f} is not under 0.05"
 
 
 def test_packet_shapes_are_what_the_bands_assume(packets):
