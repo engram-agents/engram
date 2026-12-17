@@ -254,10 +254,17 @@ def flag_applies(spec: OwnerReadSpec, db_path: Path) -> bool:
     return is_home_store(spec.home, db_path)
 
 
+# #5164: the remedy sentence every permission failure names. Restarting the owner cannot help: the failure is on THIS
+# caller's side of the socket (its file mode, or the search permission of a directory on its path).
+PERMISSION_REMEDY = ("Fix the owner socket file's mode and the search permission of its directories for this user "
+                     "(restarting the owner will not help)")
+
+
 def failure(spec: OwnerReadSpec, client, failed) -> Exception:
     """The spec's error for an owner that did not give rows. Four refusals, four messages, because
     their remedies differ: down -> start it; path_too_long -> shorten ENGRAM_HOME (no owner can listen
-    there, so starting one cannot help); unregistered_template -> the running owner is OLDER than this
+    there, so starting one cannot help); permission -> fix the socket's permissions (#5164: this caller cannot
+    reach it, an owner may be live, and restarting it cannot help); unregistered_template -> the running owner is OLDER than this
     tool, restart it on the new build; refused_at_load -> the STORE failed classification, a restart will
     not fix it. `failed` is an OwnerReadError, an Unavailable or a Rejected."""
     err, key, home = spec.error_cls, spec.flag_key, spec.home
@@ -273,6 +280,14 @@ def failure(spec: OwnerReadSpec, client, failed) -> Exception:
             return err(
                 f"the engramd owner socket path is too long (owner unavailable: path_too_long): Shorten "
                 f"ENGRAM_HOME and retry, or set engramd.{key} to false in {home / 'config.json'} to read the "
+                f"store directly.{never_empty}"
+            )
+        if why == "permission":
+            # #5164: this caller cannot reach the socket (EACCES / EPERM), so nothing is known about the owner and
+            # "start the owner" cannot help. The same remedy as the snapshot and write paths below.
+            return err(
+                f"the engramd owner socket cannot be reached by this process (owner unavailable: permission): "
+                f"{PERMISSION_REMEDY}, or set engramd.{key} to false in {home / 'config.json'} to read the "
                 f"store directly.{never_empty}"
             )
         return err(
@@ -454,7 +469,8 @@ def snapshot(spec: OwnerReadSpec, dest_path: Path) -> Path:
 
     Every error raised carries `owner_reason` and `owner_commit` (B-2, #5063: see `_tagged`), so a caller that
     must tell "no owner is listening" from every other failure reads the tag and never matches the message.
-    `owner_reason` is "down" for a down owner, the owner's own reason for a Rejected or an Unavailable, and
+    `owner_reason` is "down" for a down owner, "permission" for a socket this caller cannot reach (#5164: nothing was
+    sent, `owner_commit` None, and the `owner_down` tag is NOT set), the owner's own reason for a Rejected or an Unavailable, and
     one of "invalid_params" / "client_unavailable" / "client_failed" / "unusable_answer" / "malformed" /
     "no_file" for the failures the owner did not name. `owner_commit` is "indeterminate" where the message
     says the outcome is INDETERMINATE, the Rejected `commit` otherwise, else None. The messages are unchanged."""
@@ -500,6 +516,15 @@ def snapshot(spec: OwnerReadSpec, dest_path: Path) -> Path:
                 "was sent and nothing was archived. Not reading the store directly. "
                 f"Shorten ENGRAM_HOME and retry, or set engramd.{key} to false."
             ), "path_too_long", None)
+        if result.reason == "permission":
+            # #5164: this caller cannot reach the socket, so no request was sent: nothing reached the owner, as for
+            # "down", but nothing is known about whether an owner runs, so the remedy is not "start it" and the
+            # `owner_down` tag (licence to open the store directly) is deliberately NOT set.
+            raise _tagged(err(
+                "the engramd owner socket cannot be reached by this process (owner unavailable: permission); no "
+                "snapshot request was sent and nothing was archived. Not reading the store directly. "
+                f"{PERMISSION_REMEDY}, then retry, or set engramd.{key} to false."
+            ), "permission", None)
         raise _tagged(err(
             f"the engramd owner snapshot outcome is INDETERMINATE (owner unavailable: {result.reason or 'unavailable'}); "
             f"nothing was archived and the snapshot file was not trusted. Not reading the store directly. "
@@ -592,6 +617,13 @@ def write(spec: OwnerReadSpec, method: str, params: dict, request_id: str | None
                 f"was not sent and nothing was written. Not writing the store directly. Shorten ENGRAM_HOME and "
                 f"retry, or set engramd.{key} to false."
             ), "path_too_long", None)
+        if result.reason == "permission":
+            # #5164: nothing was sent, so nothing was written (not indeterminate); tagged with its own reason.
+            raise _tagged(err(
+                f"the engramd owner socket cannot be reached by this process (owner unavailable: permission); the "
+                f"{method} request was not sent and nothing was written. Not writing the store directly. "
+                f"{PERMISSION_REMEDY}, then retry, or set engramd.{key} to false."
+            ), "permission", None)
         raise _tagged(err(
             f"the engramd owner {method} outcome is INDETERMINATE (owner unavailable: "
             f"{result.reason or 'unavailable'}); the write may or may not have committed. Not writing the "

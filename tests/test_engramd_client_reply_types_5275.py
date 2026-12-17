@@ -248,3 +248,16 @@ def test_10_round_trips_stay_equal_and_frozen(
             setattr(clone, n, "x")
     with pytest.raises(AttributeError):
         clone.brand_new_attribute = 1
+
+
+def test_11_pidfile_warn_logs_on_the_logger_named_engram_pidfile(caplog):
+    # `_warn` imports logging lazily (#5275) but its logger name must stay `engram_pidfile`, so a capture on
+    # logger="engram_pidfile" still sees the records (the contract its own comment states).
+    import logging
+
+    import engram_pidfile
+
+    with caplog.at_level(logging.WARNING, logger="engram_pidfile"):
+        engram_pidfile._warn("pidfile cell %s", "x")
+    records = [r for r in caplog.records if r.name == "engram_pidfile" and r.levelno == logging.WARNING]
+    assert [r.getMessage() for r in records] == ["pidfile cell x"], caplog.records

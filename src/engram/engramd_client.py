@@ -263,8 +263,14 @@ class Unavailable(_Reply):
 
     # `reason`: why the owner was unavailable, as a code a caller can act on without
     # parsing prose (#3707), by MEANING:
-    #   "down"          no owner listening (ENOENT/ENOTSOCK/refused, no live owner);
-    #                   restart it.
+    #   "down"          no live owner was reached and nothing answered (ENOENT /
+    #                   ENOTSOCK / refused); restart it.
+    #   "permission"    this caller cannot reach the socket: EACCES / EPERM from
+    #                   connect() on the socket file or a parent directory (#5164).
+    #                   No request was sent and NOTHING is known about the owner: one
+    #                   may be live and serving. Never read this as "no owner"; fix the
+    #                   socket's mode or its directories' search permission for this
+    #                   user. Restarting the owner will not help.
     #   "path_too_long" the socket path is over the AF_UNIX limit, so nothing was sent
     #                   and NOTHING is known about the owner (#4868): one started under a
     #                   shorter spelling of the same ENGRAM_HOME may be live. Never read
@@ -498,6 +504,10 @@ def socket_path_too_long_reason(
 #   path_too_long  the socket path cannot be addressed (#4868). No request was sent;
 #             nothing is known about the owner, and restarting it cannot help, so
 #             the remedy is a shorter ENGRAM_HOME, never a restart.
+#   permission  this caller cannot reach the socket (#5164). No request was sent;
+#             nothing is known about the owner, and restarting it cannot help, so
+#             the remedy is the socket's mode and its directories' search
+#             permission for this user, never a restart.
 # `busy` and `busy_or_stuck` keep their own builders (the latter has pid
 # variants); `_BUILDER_REASONS` names them so the reason set stays complete.
 _REMEDY_STEPS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
@@ -563,6 +573,20 @@ _REMEDY_STEPS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             "spelling the running owner uses; restarting the owner will not help.",
         ),
     ),
+    "permission": (
+        (
+            "This process cannot reach the owner socket {socket_path} (the detail gives "
+            "the errno: EACCES or EPERM), so no request was sent and nothing is known "
+            "about the owner; it may be running. Check the socket file's mode and the "
+            "search permission of every directory on its path for this user. Do not "
+            "restart the owner for this: restarting the owner will not help.",
+        ),
+        (
+            "Fix the permissions on the owner socket file and its directories so this "
+            "user can reach it (the owner may be running; restarting the owner will not "
+            "help).",
+        ),
+    ),
     # #3717: the last-resort guard in _call(). A CLIENT defect: an exception no
     # mapped clause expected. It says nothing about the owner and carries no
     # restart step; it is a signal to report, not a state to recover from.
@@ -593,7 +617,7 @@ def _unavailable(
     SS5.5: guidance travels in the payload, not a log line, and the two kinds
     -- agent-actionable vs. human-only -- are distinguishable without parsing
     prose). `reason` is REQUIRED (no default): it is set by what the site
-    MEANS -- "down", "path_too_long", "timeout", "protocol", "local" or "internal" (see
+    MEANS -- "down", "permission", "path_too_long", "timeout", "protocol", "local" or "internal" (see
     Unavailable.reason) -- so a new call site cannot silently inherit the wrong
     code (#3707).
 
@@ -762,7 +786,7 @@ def _call(
 ) -> EngramdResult:
     """The one place that touches the socket. NEVER RAISES (#3717): it returns Ok,
     Unavailable or Rejected on every path, by construction. Every transport
-    failure maps to Unavailable (eight reason codes: down, path_too_long, timeout,
+    failure maps to Unavailable (nine reason codes: down, permission, path_too_long, timeout,
     protocol, busy, busy_or_stuck, local, internal); a request that cannot be serialized,
     or a `timeout` that is not a finite number, maps to Rejected
     (request_not_serializable / invalid_timeout) before any socket exists; every
@@ -1027,6 +1051,22 @@ def _call_mapped(
             detail="owner did not respond within the bound",
             request_id=request_id,
             reason="timeout",
+        )
+    except PermissionError as exc:
+        # #5164: EACCES / EPERM. PermissionError is an OSError subclass, so this
+        # clause MUST come after the timeout clause above and BEFORE the generic
+        # OSError clause below -- an OSError-first ordering would fold it into
+        # `down`, which callers read as "nothing is listening, safe to open the
+        # store directly". Before connect() returned this caller cannot reach the
+        # socket and nothing is known about the owner: `permission`. After it, the
+        # owner WAS reached and the exchange failed: `protocol`, as for any other
+        # post-connect OSError.
+        return _unavailable(
+            socket_path=sp,
+            bound=timeout,
+            detail=str(exc),
+            request_id=request_id,
+            reason="protocol" if connected else "permission",
         )
     except (ConnectionRefusedError, FileNotFoundError, OSError) as exc:
         # socket.timeout (== TimeoutError as of Python 3.10) is itself an

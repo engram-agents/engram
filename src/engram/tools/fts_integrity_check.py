@@ -22,6 +22,10 @@ Which route a run takes (decided once, named on ONE stderr line `fts_integrity_c
         -> `SKIP fts-integrity: owner down; a direct read waits on the maintainer's owner-down slot`.
            (The design is a direct `mode=ro` read when the owner is down, but the slot is the maintainer's call;
            this branch changes when he names it.)
+  flag ON and the ping is Unavailable with reason `permission` (#5164: this process cannot reach the owner's socket)
+        -> `SKIP fts-integrity: owner socket not reachable (permission); ...` with the permission remedy, the same
+           exit code as `down` (nothing reached the owner, the store was not read). It is NOT `down`: an owner may
+           be live, so nothing here says a direct read is safe, and it is not `inconclusive`: nothing was sent.
   flag ON and anything else (a rejected or malformed ping, any other Unavailable reason, a snapshot that is
   indeterminate, refused or malformed)
         -> `SKIP fts-integrity: owner state inconclusive (<reason>)`. The store is never opened.
@@ -64,6 +68,8 @@ STORE_UNUSABLE_EXIT = 6
 SIDECAR_NOTE = ("note: a read-only open of a closed WAL store may create a 0-byte -wal and a 32 KiB -shm beside it "
                 "(measured on SQLite 3.49.1; other builds may differ); they carry no data and need no cleanup")
 SKIP_DOWN = "SKIP fts-integrity: owner down; a direct read waits on the maintainer's owner-down slot"
+SKIP_PERMISSION = ("SKIP fts-integrity: owner socket not reachable by this process (permission); %s"
+                   % owner_read.PERMISSION_REMEDY)
 
 
 class FtsOwnerError(Exception):
@@ -102,8 +108,9 @@ def _open_snapshot(snapshot_path):
 
 
 def _ping(spec):
-    """("ok", None) | ("down", None) | ("inconclusive", reason). The ping is the only thing asked of the owner
-    before a snapshot; any answer but Ok or Unavailable(down) is inconclusive."""
+    """("ok", None) | ("down", None) | ("permission", None) | ("inconclusive", reason). The ping is the only thing
+    asked of the owner before a snapshot; any answer but Ok, Unavailable(down) or Unavailable(permission, #5164:
+    this process cannot reach the socket, nothing was sent) is inconclusive."""
     try:
         client = owner_read.import_runtime("engramd_client")
         result = client.read("ping", {}, timeout=spec.per_call, socket_path=client.socket_path_for_home(spec.home))
@@ -114,6 +121,8 @@ def _ping(spec):
     if isinstance(result, client.Unavailable):
         if result.reason == "down":
             return "down", None
+        if result.reason == "permission":
+            return "permission", None
         return "inconclusive", result.reason or "unavailable"
     return "inconclusive", getattr(result, "reason", None) or type(result).__name__
 
@@ -192,6 +201,9 @@ def _main(args) -> int:
     state, reason = _ping(spec)
     if state == "down":
         print(SKIP_DOWN)
+        return SKIP_EXIT
+    if state == "permission":
+        print(SKIP_PERMISSION)
         return SKIP_EXIT
     if state != "ok":
         return _skip_inconclusive(reason)
