@@ -65,7 +65,6 @@ import platform
 import socket
 import time
 import uuid
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -175,28 +174,74 @@ MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB -- generous for a JSON control-p
 #
 # Deliberately NOT implemented on Unavailable/Rejected: __len__, __iter__,
 # __eq__ against None/empty containers, or any __bool__ override. Plain
-# dataclass instances are truthy by default with no code needed here; adding
+# plain-class instances are truthy by default with no code needed here; adding
 # any of the above risks accidentally making an error result look like
 # "empty-but-present" data to a caller who does `if result:` instead of an
 # isinstance() check -- exactly the manufactured-null failure mode
 # docs/internal/2652-engrammanager-design.md SS5.1 forbids. Leave this section alone.
 
 
-@dataclass(frozen=True)
-class Ok:
+class _Reply:
+    """Shared value-object behaviour for the three reply types below.
+
+    Plain classes with __slots__, not dataclasses (#5275): importing
+    `dataclasses` pulls in `inspect`, `ast` and `dis`, which every hook process
+    that imports this module would pay for. Behaviour matches the former
+    `@dataclass(frozen=True)`: positional/keyword construction in `_FIELDS`
+    order, equality on same class and same field values, a hash over the field
+    values (so an instance holding a list is unhashable, as before), a repr that
+    shows every field, and immutability after construction. Deliberately no
+    __bool__ / __len__ (see the comment block above)."""
+
+    __slots__ = ()
+    _FIELDS: tuple = ()
+
+    def _set(self, *values: Any) -> None:
+        for name, value in zip(self._FIELDS, values):
+            object.__setattr__(self, name, value)
+
+    def _values(self) -> tuple:
+        return tuple(getattr(self, name) for name in self._FIELDS)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"cannot assign to field {name!r}: {type(self).__name__} is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"cannot delete field {name!r}: {type(self).__name__} is immutable")
+
+    def __eq__(self, other: object) -> bool:
+        if other.__class__ is self.__class__:
+            return self._values() == other._values()  # type: ignore[attr-defined]
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self._values())
+
+    def __repr__(self) -> str:
+        body = ", ".join(f"{n}={getattr(self, n)!r}" for n in self._FIELDS)
+        return f"{type(self).__name__}({body})"
+
+    def __reduce__(self) -> tuple:
+        return (type(self), self._values())
+
+
+class Ok(_Reply):
     """The operation completed and the owner read the committed row back
     (for writes) or answered (for reads)."""
 
-    result: Any
-    request_id: str | None = None  # non-None for writes, None for reads
+    __slots__ = ("result", "request_id")
+    _FIELDS = __slots__
+
+    def __init__(self, result: Any, request_id: str | None = None) -> None:
+        # request_id: non-None for writes, None for reads
+        self._set(result, request_id)
 
     @property
     def value(self) -> Any:
         return self.result
 
 
-@dataclass(frozen=True)
-class Unavailable:
+class Unavailable(_Reply):
     """The owner could not be reached, or did not answer within the bound.
 
     This is purely the CLIENT's own conclusion from a transport failure or
@@ -205,13 +250,18 @@ class Unavailable:
     unavailable).
     """
 
-    socket_path: str
-    bound: float  # the timeout, in seconds, that was exceeded
-    agent_steps: list[str]  # non-empty: what the agent can try itself
-    human_steps: list[str]  # non-empty: what only the user can do
-    detail: str = ""
-    request_id: str | None = None
-    # Why the owner was unavailable, as a code a caller can act on without
+    # Fields, in positional order: socket_path: str; bound: float (the timeout,
+    # in seconds, that was exceeded); agent_steps: list[str] (non-empty: what
+    # the agent can try itself); human_steps: list[str] (non-empty: what only
+    # the user can do); detail: str = ""; request_id: str | None = None; then
+    # reason and owner_pid, documented below.
+    __slots__ = (
+        "socket_path", "bound", "agent_steps", "human_steps",
+        "detail", "request_id", "reason", "owner_pid",
+    )
+    _FIELDS = __slots__
+
+    # `reason`: why the owner was unavailable, as a code a caller can act on without
     # parsing prose (#3707), by MEANING:
     #   "down"          no owner listening (ENOENT/ENOTSOCK/refused, no live owner);
     #                   restart it.
@@ -233,10 +283,23 @@ class Unavailable:
     #                   then stop it and restart.
     # Added LAST, defaulted, so positional construction and equality
     # of existing callers are unchanged (the Rejected.commit pattern).
-    reason: str | None = None
-    # The live owner's pid when reason == "busy_or_stuck" and the pidfile was
-    # found; None on every other path.
-    owner_pid: int | None = None
+    # `owner_pid`: the live owner's pid when reason == "busy_or_stuck" and the
+    # pidfile was found; None on every other path.
+    def __init__(
+        self,
+        socket_path: str,
+        bound: float,
+        agent_steps: list[str],
+        human_steps: list[str],
+        detail: str = "",
+        request_id: str | None = None,
+        reason: str | None = None,
+        owner_pid: int | None = None,
+    ) -> None:
+        self._set(
+            socket_path, bound, agent_steps, human_steps,
+            detail, request_id, reason, owner_pid,
+        )
 
     @property
     def value(self) -> Any:
@@ -246,22 +309,28 @@ class Unavailable:
         )
 
 
-@dataclass(frozen=True)
-class Rejected:
+class Rejected(_Reply):
     """The owner was reached and refused the request (schema, contract
     version, validation, ...)."""
 
-    reason: str
-    detail: str
-    remedy: str
-    request_id: str | None = None
-    # The owner's optional top-level `commit` key, verbatim. Today only
+    __slots__ = ("reason", "detail", "remedy", "request_id", "commit")
+    _FIELDS = __slots__
+
+    # `commit`: the owner's optional top-level `commit` key, verbatim. Today only
     # snapshot()'s timeout response sets it, to "indeterminate" (a commit was
     # reserved before the deadline; dest is atomically old or new). None on
     # every other rejection -- for a `deadline_exceeded` rejection that means
     # the destination was not touched. Added LAST, defaulted, so positional
     # construction and equality of existing callers are unchanged.
-    commit: str | None = None
+    def __init__(
+        self,
+        reason: str,
+        detail: str,
+        remedy: str,
+        request_id: str | None = None,
+        commit: str | None = None,
+    ) -> None:
+        self._set(reason, detail, remedy, request_id, commit)
 
     @property
     def value(self) -> Any:

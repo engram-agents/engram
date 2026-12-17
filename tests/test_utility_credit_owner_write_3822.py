@@ -463,12 +463,12 @@ def _current(obj):
     dataclass instance whose class is named Ok / Rejected / Unavailable but is not the current `ec.<Name>` is rebuilt
     from its fields with the current class (every field kept: commit, request_id, steps, ...); anything else
     (strings, None, already-current objects) is returned unchanged."""
-    import dataclasses
     name = type(obj).__name__
-    if name in ("Ok", "Rejected", "Unavailable") and dataclasses.is_dataclass(obj):
+    fields = getattr(obj, "_FIELDS", None)  # the reply types are plain classes, not dataclasses (#5275)
+    if name in ("Ok", "Rejected", "Unavailable") and fields is not None:
         cls = getattr(ec, name)
         if not isinstance(obj, cls):
-            return cls(**{f.name: getattr(obj, f.name) for f in dataclasses.fields(obj)})
+            return cls(**{n: getattr(obj, n) for n in fields})
     return obj
 
 

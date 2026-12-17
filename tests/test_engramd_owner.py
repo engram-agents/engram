@@ -684,11 +684,11 @@ def test_socket_file_mode_is_not_bind_default(owner_running):
 # separate process (own uid under sudo), so it imports engramd_client the same
 # way any client would.
 _CROSSUID_HELPER = """\
-import dataclasses, json, sys
+import json, sys
 from pathlib import Path
 import engramd_client as ec
 r = ec.read("ping", {}, timeout=5.0, socket_path=Path(sys.argv[1]))
-print(json.dumps({"type": type(r).__name__, **dataclasses.asdict(r)}))
+print(json.dumps({"type": type(r).__name__, **{n: getattr(r, n) for n in type(r)._FIELDS}}))
 """
 
 
