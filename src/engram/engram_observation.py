@@ -2492,24 +2492,8 @@ def _add_observation_impl(
                 pname = pmeta.get("name", "")
                 paliases = pmeta.get("aliases", [])
                 vocab = [pname] + (paliases if isinstance(paliases, list) else [])
-                def _term_matches(term: str) -> bool:
-                    t = term.lower()
-                    # Plain \b is Unicode-aware and treats CJK characters as
-                    # \w, so it forms no boundary between a CJK char and an
-                    # adjacent ASCII term — it silently misses "Lei" in
-                    # "我见到了Wei昨天" just as much as it misses "王伟" in
-                    # "我和王伟讨论了" (verified empirically: branching only on
-                    # term.isascii() still fails the ASCII-glued-to-CJK case,
-                    # since \b itself is the thing that can't see a CJK-vs-
-                    # ASCII transition as a boundary). Fix: define "boundary"
-                    # in ASCII-word terms only — not preceded/followed by an
-                    # ASCII letter/digit/underscore. This still blocks the
-                    # "Al" ⊂ "Alex" false positive (both ASCII) while treating
-                    # any CJK-adjacent position as a valid boundary.
-                    pattern = r'(?<![A-Za-z0-9_])' + re.escape(t) + r'(?![A-Za-z0-9_])'
-                    return re.search(pattern, claim_lower) is not None
-
-                if any(_term_matches(term) for term in vocab if term):
+                if any(core.person_term_matches(term, claim_lower)
+                       for term in vocab if term):
                     person_mentions.append({
                         "person_id": prow["id"],
                         "person_name": pname,

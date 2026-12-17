@@ -8189,6 +8189,47 @@ def person_relation(meta) -> str:
     return ""
 
 
+# --- Person name matching (#5287) -------------------------------------------
+# Aliases that are ordinary words never select a person in auto-recall; the
+# `name` field is not filtered. All lower case.
+COMMON_WORD_ALIASES = frozenset({
+    "me", "myself", "self", "i", "you", "we", "us", "it", "he", "she", "they",
+    "them", "him", "her", "my", "user", "human", "agent", "owner", "boss",
+    "assistant", "bot",
+})
+
+# Most name-matched person cards one recall block carries (#5287).
+MAX_NAMED_PERSON_CARDS = 4
+
+
+def person_term_position(term, text_lower):
+    """Offset of the first place `term` (a person's name or alias) stands in
+    `text_lower`, or None. `text_lower` is already lower-cased; an empty term
+    matches nothing.
+
+    Plain \b is Unicode-aware and treats CJK characters as \w, so it forms no
+    boundary between a CJK char and an adjacent ASCII term — it silently misses
+    "Lei" in "我见到了Wei昨天" just as much as it misses "王伟" in
+    "我和王伟讨论了" (verified empirically: branching only on term.isascii()
+    still fails the ASCII-glued-to-CJK case, since \b itself is the thing that
+    can't see a CJK-vs-ASCII transition as a boundary). Fix: define "boundary"
+    in ASCII-word terms only — not preceded/followed by an ASCII
+    letter/digit/underscore. This still blocks the "Al" ⊂ "Alex" false positive
+    (both ASCII) while treating any CJK-adjacent position as a valid boundary.
+    """
+    if not term:
+        return None
+    pattern = (r'(?<![A-Za-z0-9_])' + re.escape(term.lower())
+               + r'(?![A-Za-z0-9_])')
+    match = re.search(pattern, text_lower)
+    return None if match is None else match.start()
+
+
+def person_term_matches(term, text_lower) -> bool:
+    """True when `term` stands in `text_lower` (see person_term_position)."""
+    return person_term_position(term, text_lower) is not None
+
+
 def _metadata_dict_for_write(raw, node_id, tool) -> "tuple[dict, Optional[str]]":
     """Write-side twin of `_metadata_dict` (#3413): returns (dict, warning).
 
