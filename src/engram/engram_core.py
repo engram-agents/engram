@@ -10069,7 +10069,8 @@ def _get_embedding_restore_flag(conn: sqlite3.Connection) -> dict:
     catching `sqlite3.OperationalError`.
     """
     if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'embedding_restore_state'"
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'embedding_restore_state' COLLATE NOCASE"
     ).fetchone() is None:
         return {"not_fully_restored": False, "null_count": 0, "cause": None, "updated_at": None}
     row = conn.execute(

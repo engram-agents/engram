@@ -288,3 +288,49 @@ def test_c5_diagnose_on_read_only_conn(store, table):
     assert "error" not in out, out
     _assert_clear(out["memory"]["embedding_restore"], table)
     assert _table_exists(db_path) is table
+
+
+# ---------------------------------------------------------------------------
+# Review round 1: the absent-table probe's exact matching, and a fresh dict per call
+# ---------------------------------------------------------------------------
+def test_c7_absent_path_returns_a_fresh_dict_each_call(tmp_dir):
+    db = tmp_dir / "k.db"
+    _make_db(db, table=False)
+    conn = _open(db, query_only=True)
+    first = engram_core._get_embedding_restore_flag(conn)
+    first["not_fully_restored"] = True  # a caller scribbling on its result
+    first["cause"] = "scribble"
+    assert engram_core._get_embedding_restore_flag(conn) == ALL_CLEAR
+    conn.close()
+
+
+def test_c8_a_case_variant_table_name_is_the_same_table(tmp_dir):
+    # SQLite table names are case-insensitive: a table created as Embedding_Restore_State is THE table,
+    # and the helper must read it (an exact-case probe would call it absent and report all-clear).
+    db = tmp_dir / "k.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "CREATE TABLE Embedding_Restore_State (singleton_key INTEGER PRIMARY KEY, not_fully_restored INTEGER, "
+        "null_count INTEGER, cause TEXT, updated_at TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO Embedding_Restore_State VALUES (1, 1, 7, 'per-node-failures', '2026-12-17T00:00:00Z')"
+    )
+    conn.commit()
+    conn.close()
+    conn = _open(db, query_only=True)
+    flag = engram_core._get_embedding_restore_flag(conn)
+    assert flag["not_fully_restored"] is True and flag["null_count"] == 7
+    conn.close()
+
+
+def test_c9_a_lookalike_name_is_not_the_table(tmp_dir):
+    # The probe must match the name exactly (no LIKE wildcards: '_' matches any one character).
+    db = tmp_dir / "k.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE embeddingXrestoreXstate (singleton_key INTEGER, x TEXT)")
+    conn.commit()
+    conn.close()
+    conn = _open(db, query_only=True)
+    assert engram_core._get_embedding_restore_flag(conn) == ALL_CLEAR
+    conn.close()
