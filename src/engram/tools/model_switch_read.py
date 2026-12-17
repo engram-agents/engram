@@ -559,6 +559,8 @@ def cmd_unblind(a) -> int:
         "counts": {"own": own, "decoys": {"rejected": rejected, "labelled_mine": accepted}},
         "decision": decision,
     }
+    if "window" in key:  # a window draw says so in its final record; a default draw's result is unchanged
+        result["window"] = key["window"]
     record = d / RECORD_NAME
     if os.path.lexists(record):
         # Labels are final once the key has been seen: the first successful unblind wrote this record.
