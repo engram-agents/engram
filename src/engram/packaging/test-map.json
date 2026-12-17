@@ -3,6 +3,27 @@
   "description": "Convention map for non-imported surfaces \u2014 hooks, shells, skills, templates, packaging. Layer 2 of tools/run_touched_tests.py selection. All test_globs verified to exist at seeding time (2026-06-06). Aspirational or non-existent test targets must use full_suite_fallback=true rather than invented paths. A changed file selects the UNION of the test_globs of every matching row (row order does not matter); a matching row with full_suite_fallback requests the full suite wherever it sits.",
   "mappings": [
     {
+      "path_prefix_or_glob": "engram_core.py",
+      "test_globs": [
+        "tests/test_named_person_cards_5287.py"
+      ],
+      "note": "person-name matcher and named_persons cards (#5287)"
+    },
+    {
+      "path_prefix_or_glob": "engram_observation.py",
+      "test_globs": [
+        "tests/test_named_person_cards_5287.py"
+      ],
+      "note": "person-name matcher and named_persons cards (#5287)"
+    },
+    {
+      "path_prefix_or_glob": "engram_query.py",
+      "test_globs": [
+        "tests/test_named_person_cards_5287.py"
+      ],
+      "note": "person-name matcher and named_persons cards (#5287)"
+    },
+    {
       "path_prefix_or_glob": "hooks/claude/context_tracker.py",
       "test_globs": [
         "tests/test_drowsiness_display_levels.py",
@@ -250,7 +271,8 @@
         "tests/test_recall_injection_budget.py",
         "tests/test_principle_triggers_registry.py",
         "tests/test_surface_hook_injection_bounds.py",
-        "tests/test_probe_unknown_state_3521.py"
+        "tests/test_probe_unknown_state_3521.py",
+        "tests/test_named_person_cards_5287.py"
       ],
       "note": "test_principle_triggers_registry.py added #1731 -- its own docstring (Coverage §5) already documented covering this hook's unified check_principle_triggers consumer, but it was missing from this glob (found while fixing #1731, same completeness-gap class as this morning's tools/perf/*.py <-> test_in_turn_recall.py gap). engram-alpha#2863 WS2 review round 1: test_surface_hook_injection_bounds.py added -- reviewer-fairy found it exercises this hook's main() end-to-end but was invisible to run_touched_tests.py's selection (dynamic importlib load, same reasoning as the other entries here)."
     },
