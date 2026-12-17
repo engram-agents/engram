@@ -66,6 +66,8 @@ The tool reads your graph read-only and draws about 20 of your own nodes. It exc
 
 It prints only counts and the two paths. If a stratum comes up short, the tool refuses. On a young graph, `--allow-short` takes what is there, and the key records it.
 
+Packets drawn with a build before this fix were ordered by the same seeded hash that selected the own cards, so own cards tended to come first. Counts from such a read are not evidence of recognition. A recorded `instrument_failed` stays what it is. A `key.json` from the fixed build carries `"order": "order-key-v1"`.
+
 The tool reads your graph only through the engramd owner. If it stops because the owner is not running, or because the owner "does not know this read" (`unregistered_template`), the owner was started on a build older than this tool. Restart the owner after upgrading the plugin, then run `draw` again. The tool never falls back to reading the store directly.
 
 ### A date-window draw, for a study
