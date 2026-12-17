@@ -15,7 +15,9 @@ Contract (the cells below pin it):
     read. Items `{id, name, pronouns, relation}` in order of each person's
     earliest match; cap `core.MAX_NAMED_PERSON_CARDS` (4) with
     `named_persons_overflow` (present only when > 0).
-  * A carded person is removed from `special_nodes` BEFORE the [:3] slice.
+  * A carded person WITHOUT special moments is removed from `special_nodes`
+    BEFORE the [:3] slice. One with moments stays (that entry renders and
+    rotates the moment). A person cut by the card cap is never removed.
   * Hook: the recall block renders `  👤 name — pronouns ·
     relation`, a fixed "pronouns not recorded: use the name" slot when
     pronouns are empty, an overflow line, and touches no ledger.
@@ -311,6 +313,51 @@ def test_c10_named_person_leaves_special_nodes_and_another_special_takes_the_slo
     assert [p["id"] for p in named["named_persons"]] == [pid]
     assert pid not in ids
     assert len(ids) == 3
+
+
+def _add_moment(srv, pid, text):
+    anchor = json.loads(srv.engram_add_observation(payload_json=json.dumps({
+        "claim": "anchor claim", "quoted_text": "anchor claim", "interpretation": "interp",
+        "quote_type": "hard_data", "url": "https://example.com/anchor", "title": "anchor"})))
+    assert "error" not in anchor, anchor
+    r = json.loads(srv.engram_add_special_moment(payload_json=json.dumps(
+        {"person_id": pid, "description": text, "node_id": anchor["observation_id"]})))
+    assert "error" not in r, r
+
+
+def test_c10_named_person_with_moments_is_carded_and_stays_in_special_nodes():
+    """The special moment is rendered and rotated from the special_nodes entry."""
+    srv = fresh_server()
+    pid = _person(srv, "Quillon", relation="zebrafish researcher")
+    _add_moment(srv, pid, "The night the tank light stayed on.")
+    for i in range(4):
+        _axiom(srv, f"zebrafish axiom number {i} about striped fish seen by Quillon")
+    out = _surface(srv, "zebrafish Quillon")
+    assert [p["id"] for p in out["named_persons"]] == [pid]
+    entry = next((e for e in out["special_nodes"] if e["id"] == pid), None)
+    assert entry is not None, [e["id"] for e in out["special_nodes"]]
+    assert entry["special_moment_cursor"] == 0
+    assert len(out["special_nodes"]) == 3
+    hook = _load_hook_module()
+    hook.ENGRAM_HOME = TEST_DIR
+    hook.CONFIG_PATH = os.path.join(TEST_DIR, "config.json")
+    hook.KNOWLEDGE_DB_PATH = os.path.join(TEST_DIR, "knowledge.db")
+    text = hook.format_nudge(out, session_id="sess-moment")
+    assert len(_card_lines(text)) == 1
+    assert "The night the tank light stayed on." in text
+
+
+def test_c10_person_cut_by_the_card_cap_is_not_removed_from_special_nodes():
+    """A named person with no card (overflow) keeps their special_nodes entry."""
+    srv = fresh_server()
+    names = ["Aldous", "Bertram", "Cosima", "Delphine", "Evander"]
+    pid = {n: _person(srv, n) for n in names[:4]}
+    # The keyword search needs every term, so the fifth person's claim carries all five.
+    pid["Evander"] = _person(srv, "Evander", relation="liaison to Aldous Bertram Cosima Delphine")
+    out = _surface(srv, "Aldous Bertram Cosima Delphine Evander")
+    assert [p["id"] for p in out["named_persons"]] == [pid[n] for n in names[:4]]
+    assert out["named_persons_overflow"] == 1
+    assert [e["id"] for e in out["special_nodes"]] == [pid["Evander"]]
 
 
 # ---------------------------------------------------------------------------

@@ -549,8 +549,7 @@ server._ensure_data_dir()
 obs = json.loads(server.engram_add_observation(payload_json=json.dumps({
     "claim": "anchor claim", "quoted_text": "anchor claim", "interpretation": "interp",
     "quote_type": "hard_data", "url": "https://example.com/anchor", "title": "anchor"})))
-pid = json.loads(server.engram_add_person(payload_json=json.dumps(
-    {"name": "Nebulaperson", "relation": "zebrafish keeper"})))["person_id"]
+pid = json.loads(server.engram_add_person(payload_json=json.dumps({"name": "Nebulaperson"})))["person_id"]
 for i in range(2):
     r = json.loads(server.engram_add_special_moment(payload_json=json.dumps(
         {"person_id": pid, "description": "moment %d" % i, "node_id": obs["observation_id"]})))
@@ -568,8 +567,7 @@ if sys.argv[2] == "true":
 conn.execute("UPDATE nodes SET metadata=? WHERE id=?", (raw, pid))
 conn.commit()
 conn.close()
-# The query matches the person without NAMING them: a named person gets a card instead (#5287).
-out = json.loads(server.engram_surface(payload_json=json.dumps({"query": "zebrafish", "top_k": 10, "semantic": False})))
+out = json.loads(server.engram_surface(payload_json=json.dumps({"query": "Nebulaperson", "top_k": 10, "semantic": False})))
 entry = next(e for e in out["special_nodes"] if e["id"] == pid)
 print(json.dumps({"cursor": entry.get("special_moment_cursor"), "has": "special_moment_cursor" in entry}))
 """
