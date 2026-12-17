@@ -56,7 +56,6 @@ Bounds, stated rather than hidden:
 from __future__ import annotations
 
 import errno
-import logging
 import os
 import platform
 import stat
@@ -151,7 +150,15 @@ def _read_process_cmdline(pid: int) -> str | None:
 # the only readers on Linux; _read_process_start_time / _read_process_cmdline
 # dispatch to the Darwin readers below with an early platform check.
 
-_log = logging.getLogger(__name__)
+def _warn(msg: str, *args: object) -> None:
+    # `logging` is imported on the first warning, not at module import (#5275):
+    # hook processes that import this module almost never warn, and the import
+    # is not free. The logger name stays __name__, so a capture on
+    # logger="engram_pidfile" still sees these records.
+    import logging
+
+    logging.getLogger(__name__).warning(msg, *args)
+
 
 _PROC_PIDTBSDINFO = 3
 _PROC_BSDINFO_SIZE = 136  # sizeof(struct proc_bsdinfo), measured macOS 26.6.2
@@ -240,7 +247,7 @@ def _read_process_start_time_darwin(pid: int) -> float | None:
         # other than ESRCH (plain EPERM, ...) is just "unreadable": no warning.
         if not _size_warned:
             _size_warned = True
-            _log.warning(
+            _warn(
                 "proc_pidinfo(PROC_PIDTBSDINFO) returned %s bytes (errno %s), expected %s; "
                 "not parsing, treating the start time as unreadable",
                 n, err, _PROC_BSDINFO_SIZE,
@@ -422,7 +429,7 @@ def recorded_live_pid(
             exc.errno in (errno.EINVAL, errno.EISDIR)
             and "not a regular file" in str(exc)
         ):
-            _log.warning(
+            _warn(
                 "pidfile %s is not a regular file; treating as no live pid",
                 pid_path,
             )
