@@ -3497,7 +3497,7 @@ def create_app(
                 # _load_engram_pkg_cli's message.
                 msg = str(exc)
                 print(
-                    f"[forum] POST /api/packs: engram-pkg CLI missing: {msg}",
+                    f"[forum] POST /api/packs: engram-pkg CLI missing: {msg!r}",
                     file=sys.stderr,
                 )
                 return jsonify({

@@ -741,7 +741,7 @@ class TestMissingValidatorReturns503:
         )
         err = capsys.readouterr().err
         route_lines = [
-            ln for ln in err.splitlines() if ln.startswith("[forum] POST /api/packs")
+            ln for ln in err.splitlines() if ln.startswith("[forum] POST /api/packs: ")
         ]
         assert any(str(planted) in ln for ln in route_lines), (
             f"no route-tagged line carries the path; stderr was: {err!r}"
@@ -762,7 +762,7 @@ class TestMissingValidatorReturns503:
         assert "expected_path" not in body
         err = capsys.readouterr().err
         assert any(
-            ln.startswith("[forum] POST /api/packs") and message in ln
+            ln.startswith("[forum] POST /api/packs: ") and message in ln
             for ln in err.splitlines()
         ), f"no route-tagged line carries the message; stderr was: {err!r}"
 
