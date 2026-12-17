@@ -7,10 +7,14 @@ are its own.  This tool is the blinding step.  It does the seeded draw, the expo
 shuffle itself, so own node ids and texts never pass through the reader before labelling.
 
     model_switch_read.py draw --seed SEED --decoys DECOYS.json --out DIR [--db PATH] [--allow-short]
+    model_switch_read.py draw --seed SEED --decoys DECOYS.json --out DIR [--db PATH] --window FROM TO COUNT
     model_switch_read.py unblind --dir DIR --labels LABELS.tsv
 
 ``draw`` writes ``DIR/cards.md`` (what the reader labels) and ``DIR/key.json`` (what it must
 not open until the labels are written), and prints only counts and the two paths.
+``draw --window FROM TO COUNT`` (dates ``YYYY-MM-DD``, both days included, in UTC) draws COUNT own nodes from that
+window as one stratum in place of the six; it refuses if the window holds fewer than COUNT, and it cannot be
+combined with ``--allow-short``.
 ``unblind`` refuses until a complete, valid labels file exists, then prints the join and the
 skill's decision (``proceed`` / ``stop`` / ``instrument_failed``).  The first successful
 ``unblind`` also writes ``DIR/unblinded.json`` (never overwritten): from then on the labels are final,

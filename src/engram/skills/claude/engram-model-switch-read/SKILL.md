@@ -68,6 +68,15 @@ It prints only counts and the two paths. If a stratum comes up short, the tool r
 
 The tool reads your graph only through the engramd owner. If it stops because the owner is not running, or because the owner "does not know this read" (`unregistered_template`), the owner was started on a build older than this tool. Restart the owner after upgrading the plugin, then run `draw` again. The tool never falls back to reading the store directly.
 
+### A date-window draw, for a study
+
+The six-strata draw above is the default and is unchanged. A study that needs own nodes from one stretch of time can add `--window FROM TO COUNT`, for example `--window 2026-10-27 2026-10-29 12`. The dates are `YYYY-MM-DD`; COUNT is a positive whole number.
+
+- The tool draws COUNT nodes from that window only, as one stratum named `window FROM..TO`, in the same seeded order and from the same candidates as the six strata (no evidence, person, superseded or seed nodes).
+- The window includes both end days, in UTC: a node counts if FROM 00:00:00Z <= its created time < the start of the day after TO. A time written with an offset is judged by its UTC instant.
+- If the window holds fewer than COUNT candidates, the tool refuses and writes nothing. It never draws fewer. `--allow-short` cannot be combined with `--window`, and that is refused before anything is read.
+- `key.json` records the window (from, to, count) and the one stratum. The printout is still counts and paths only.
+
 ## 4. Label, one card at a time
 
 Read `cards.md` and nothing else. For each card, write one line to a labels file:
