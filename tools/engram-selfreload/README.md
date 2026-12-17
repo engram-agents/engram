@@ -84,7 +84,7 @@ claude plugin test tools/engram-selfreload
 python3 -m pytest tests/test_selfreload_check_4327.py
 ```
 
-Install, once the plugin is published from a marketplace: `/plugin install engram-selfreload --marketplace <owner>/<repo>`.
+Install: the installer lists this mod in the seat's local marketplace, switched off. A person installs it with `/plugin install engram-selfreload@engram-local`, then sets Enabled.
 
 Save the runner output to a file first and read the `(fail)` lines, not only the counts.
 
