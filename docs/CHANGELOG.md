@@ -9,6 +9,21 @@ with an `-alpha` suffix during the alpha phase.
 
 ## [Unreleased]
 
+### Upgrading
+
+- The store's schema goes to version 12 (one new table, `owner_write_ledger`). The usual one-time setup adds it,
+  after the usual pre-migration backup. An engramd owner of this version does not start on an older store unless
+  `engramd.setup_via_owner` is on, in which case it runs that setup itself.
+
+### Changed
+
+- The engramd owner remembers committed writes in the store instead of in memory (#5298, part of #2652), so a retry
+  with the same request_id after an owner restart replays the first reply and writes nothing. It covers
+  `use_reward`, `fill_embeddings`, `publish_prepared_embeddings` and the two unblock-run writes. Records are kept at
+  least 7 days and there is no longer a count limit. Each of these replies now carries the read-back verdict, and a
+  write that a fresh connection cannot confirm is answered `readback_mismatch`, not `ok`. A store without the table
+  refuses these writes as `ledger_unavailable`. The two unblock-run writes can now also answer `busy`.
+
 ### Added
 
 - `tools/model_switch_read.py draw` takes `--window FROM TO COUNT`: it draws COUNT of your own nodes created from

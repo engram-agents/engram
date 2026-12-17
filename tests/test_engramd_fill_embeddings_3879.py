@@ -50,6 +50,7 @@ if _SRC_ENGRAM not in sys.path:
 import engram_backup  # noqa: E402
 import engram_core  # noqa: E402
 import engramd_client as ec  # noqa: E402
+import engramd_ledger as lg
 import engramd_owner as eo  # noqa: E402
 
 MODEL = "all-MiniLM-L6-v2"
@@ -370,7 +371,7 @@ def test_importing_the_owner_does_not_import_core_or_backup_and_works_in_the_fla
     src = Path(_SRC_ENGRAM)
     for name in ["engramd_owner.py", "engramd_client.py", "engramd_read_registry.py", "engram_pidfile.py", "engram_walguard.py",
                  "engram_regular_io.py", "engram_restamp.py", "engram_config_io.py", "engram_moment_cursor.py",
-                 "engram_home_resolver.py", "engram_checkpoint_log.py"]:
+                 "engram_home_resolver.py", "engram_checkpoint_log.py", "engramd_ledger.py"]:
         shutil.copy2(src / name, flat / name)
     other = tmp_path / "elsewhere"
     other.mkdir()
@@ -1017,6 +1018,11 @@ FILL_STATEMENTS = {
     "COMMIT",
     "PRAGMA busy_timeout",
     "PRAGMA busy_timeout = ?",
+    # the write ledger (#5298): the lookup, the row in the op's transaction, the read-back, the verdict commit
+    "SELECT params_digest, reply, verdict FROM owner_write_ledger WHERE method = ? AND request_id = x?",
+    "INSERT INTO owner_write_ledger (method, request_id, params_digest, reply, verdict, committed_at) VALUES (?, x?, ?, ?, ?, ?)",
+    "SELECT ? FROM owner_write_ledger WHERE method = ? AND request_id = x?",
+    "UPDATE owner_write_ledger SET reply = ?, verdict = ? WHERE method = ? AND request_id = x?",
 }
 
 
@@ -1040,6 +1046,12 @@ FILL_MEASURED_TUPLES = {
     (sqlite3.SQLITE_READ, "nodes", "embedding", "main", None),
     (sqlite3.SQLITE_SELECT, None, None, None, None),
     (sqlite3.SQLITE_TRANSACTION, "COMMIT", None, None, None),
+    # the write ledger row and its verdict update (#5298)
+    (sqlite3.SQLITE_INSERT, "owner_write_ledger", None, "main", None),
+    (sqlite3.SQLITE_UPDATE, "owner_write_ledger", "reply", "main", None),
+    (sqlite3.SQLITE_UPDATE, "owner_write_ledger", "verdict", "main", None),
+    (sqlite3.SQLITE_READ, "owner_write_ledger", "method", "main", None),
+    (sqlite3.SQLITE_READ, "owner_write_ledger", "request_id", "main", None),
 }
 
 
@@ -1069,13 +1081,13 @@ def test_authorizer_measurement_one_real_fill_touches_exactly_the_measured_tuple
     assert set(calls) == FILL_MEASURED_TUPLES, set(calls) ^ FILL_MEASURED_TUPLES
     assert not [c for c in calls if c[4] is not None]  # no trigger or view fired: the admitted set is empty
     for c in calls:
-        assert eo._fill_embeddings_allows(*c) is True, c
+        assert eo._fill_embeddings_allows(*c) is True or lg.admits(*c), c
 
 
 def test_fill_allowlist_admits_exactly_what_it_needs_and_nothing_else():
     A = eo._fill_embeddings_allows
     for t in FILL_MEASURED_TUPLES:
-        assert A(*t) is True, t
+        assert A(*t) is True or lg.admits(*t), t
     sp = eo.FILL_EMBEDDINGS_VEC_SAVEPOINT
     assert sp == "engram_fill_vec"
     ok = [

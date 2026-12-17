@@ -277,6 +277,7 @@ import engram_moment_cursor as emc
 import engram_restamp as er
 import engram_walguard
 import engramd_client as ec
+import engramd_ledger as lg
 import engramd_read_registry as rr
 from engram_regular_io import (
     NotRegularFile,
@@ -2248,10 +2249,6 @@ USE_REWARD_ACTIONS = frozenset({"mention"})
 USE_REWARD_MAX_IDS = 500  # per call; enforced before any SQL (an over-cap call opens no transaction)
 USE_REWARD_NODE_ID_MAX_BYTES = 256
 USE_REWARD_REQUEST_ID_MAX_BYTES = 128  # a uuid4 string is 36
-# In-memory, bounded (LRU) dedupe store. KNOWN BOUND: it dies with the process, so an owner restart between
-# COMMIT and ack followed by a client retry of the same request_id bumps a second time (a small monotone
-# over-credit, not corruption); and past this cap the oldest request_id is forgotten. Read at call time.
-USE_REWARD_DEDUPE_CAP = 1024
 # The TOTAL time one use_reward may spend WAITING (seconds): the `_owner_lock` acquire PLUS SQLite's busy wait
 # for a competing direct writer share this one budget (the busy timeout for the op is the REMAINING budget).
 # When it runs out the op answers the typed, DETERMINATE `busy` with nothing committed. It is pinned by a test to
@@ -2306,7 +2303,9 @@ class _UseRewardGuard:
     """Per-op state for the authorizer: the denials seen, and the two phases in which a transaction COMMIT /
     ROLLBACK is the handler's own (a COMMIT issued from inside the shared function would be a partial commit)."""
 
-    def __init__(self, allows=None, vec_allows=None) -> None:
+    def __init__(self, allows=None, vec_allows=None, *, records: bool = False) -> None:
+        # `records`: a RECORDING op (engramd_ledger.RECORDING_OPS) may also run the ledger's own statement shapes.
+        self._records = records
         # `vec_allows`: an optional extra pure predicate consulted ONLY while `vec_phase` is open (the fill op's vec
         # mirror, #3879): the admissions that are legitimate inside the mirror and nowhere else.
         self._vec_allows = vec_allows
@@ -2333,6 +2332,8 @@ class _UseRewardGuard:
         ):
             self.denials.append((action_code, arg1, arg2, db_name, trigger_or_view))
             return sqlite3.SQLITE_DENY
+        if self._records and lg.admits(action_code, arg1, arg2, db_name, trigger_or_view):
+            return sqlite3.SQLITE_OK
         if self._allows(action_code, arg1, arg2, db_name, trigger_or_view):
             return sqlite3.SQLITE_OK
         if self.vec_phase and self._vec_allows is not None and self._vec_allows(
@@ -2976,14 +2977,6 @@ def _publish_prepared_param_refusal(params, dimension: int) -> "tuple[dict | Non
     return None, dict(epoch), out
 
 
-def _publish_prepared_fingerprint(epoch: dict, items) -> bytes:
-    """SHA-256 over (the epoch, then per item in order: node_id, text_sha256, sha256 of the vector's canonical text): the
-    idempotency payload identity. The dedupe store keeps this 32-byte digest per request_id, never the vectors."""
-    body = [[epoch["model"], epoch["dimension"], epoch["normalisation"]],
-            [[nid, sha, hashlib.sha256(json.dumps(vector).encode("utf-8")).hexdigest()] for nid, vector, sha in items]]
-    return hashlib.sha256(json.dumps(body, separators=(",", ":"), ensure_ascii=True).encode("ascii")).digest()
-
-
 def _fill_rejection(token: str, detail: str, remedy: str, reason: str = "invalid_params") -> dict:
     """A typed refusal. `reason` is the closed class (`invalid_params` | `bad_dimension` | `non_finite` |
     `model_mismatch`); the detail BEGINS with a stable machine token naming the exact violation, so every violation is
@@ -3070,13 +3063,6 @@ def _fill_request_id_refusal(request_id) -> "dict | None":
     return None
 
 
-def _fill_embeddings_fingerprint(model: str, ids_and_texts) -> bytes:
-    """SHA-256 over (model, ids in order, sha256 of each vector's stored text): the idempotency payload identity.
-    The dedupe store keeps this 32-byte digest per request_id, never the vectors."""
-    body = [model, [[nid, hashlib.sha256(text.encode("utf-8")).hexdigest()] for nid, text in ids_and_texts]]
-    return hashlib.sha256(json.dumps(body, separators=(",", ":"), ensure_ascii=True).encode("ascii")).digest()
-
-
 def _finish_embedding_regen_param_refusal(params) -> "dict | None":
     """Validate a `finish_embedding_regen` request: exactly {processed, embedded, skipped, failed, embedder_available},
     the four counts non-negative ints (not bools) and `embedder_available` a real bool (not an int). None = valid.
@@ -3124,12 +3110,6 @@ def _method_kind_refusal(method: str, kind) -> "dict | None":
     return None
 
 
-def _use_reward_fingerprint(node_ids, action: str) -> bytes:
-    """SHA-256 of a canonical encoding of the payload (ids in order, action). The dedupe store keeps this 32-byte
-    digest per request_id, never the ids themselves (500 ids x 256 bytes would be ~128 KB per entry)."""
-    return hashlib.sha256(json.dumps([list(node_ids), action], separators=(",", ":"), ensure_ascii=True).encode("ascii")).digest()
-
-
 def _displaced_rejection(exc) -> dict:
     """The one wire form of a confirmed substrate displacement (used by `_dispatch` and by the in-lock re-check)."""
     return {
@@ -3147,6 +3127,26 @@ def _use_reward_busy(detail: str, remedy: "str | None" = None) -> dict:
     return _df_rejection(
         "busy", f"{detail}; nothing was committed",
         remedy or "retry once with the SAME request_id (nothing was written, so the retry runs fresh)")
+
+
+LEDGER_DURABLE = "durable"  # engram_core.DURABILITY_DURABLE (a test pins the two): the owner does not import it at start
+
+
+def _ledger_unavailable() -> dict:
+    """The determinate refusal for a store without the ledger table. Never a fall-back to memory."""
+    return _df_rejection(
+        "ledger_unavailable", f"the store has no {lg.LEDGER_TABLE} table; nothing was written",
+        "the store was most likely swapped or restored under a running owner: restart the owner (its start-up runs "
+        "setup when engramd.setup_via_owner is on; with it off, restart the server, which runs setup, then the owner)")
+
+
+def _ledger_only_allows(action_code, arg1, arg2, db_name, trigger_or_view) -> bool:
+    """The base allowlist of a recording op that writes nothing in the store but its ledger row (the unblock run)."""
+    if trigger_or_view is not None:
+        return False
+    if action_code == sqlite3.SQLITE_SELECT:
+        return True
+    return action_code == sqlite3.SQLITE_TRANSACTION and arg1 in ("BEGIN", "COMMIT", "ROLLBACK")
 
 
 def _write_abort(conn: sqlite3.Connection, guard: "_UseRewardGuard", op: str) -> None:
@@ -3169,7 +3169,10 @@ def _write_denied(guard: "_UseRewardGuard", shared: str) -> dict:
 
 def _write_sqlite_error(exc: sqlite3.Error, op: str, busy_remedy: "str | None", failed_remedy: str) -> dict:
     """A sqlite3.Error BEFORE the commit: a locked/busy store is the typed determinate `busy` (carrying `_busy` so the
-    handler's retry loop retries it); anything else is `<op>_write_failed`. Both are rolled back already."""
+    handler's retry loop retries it); a missing ledger table is `ledger_unavailable`; anything else is
+    `<op>_write_failed`. All are rolled back already."""
+    if lg.is_table_missing(exc):
+        return _ledger_unavailable()
     text = str(exc).lower()
     if "locked" in text or "busy" in text:
         return {**_use_reward_busy("the store stayed locked by another writer for the whole lock-wait budget", busy_remedy),
@@ -3782,21 +3785,12 @@ class EngramdOwner:
             "cascade_unblock_start": "write", "cascade_unblock_end": "write", "cascade_unblock_get": "read",
             "ensure_setup": "write",
         }
-        # use_reward's dedupe store: request_id -> {"fp": (ids, action), "response": <first wire dict>}.
-        # In-memory and LRU-bounded by USE_REWARD_DEDUPE_CAP; guarded by `_owner_lock`.
-        self._use_reward_seen: "OrderedDict[str, dict]" = OrderedDict()
-        # fill_embeddings' own dedupe store (a separate namespace: the same request_id string may appear on two
-        # different ops): request_id -> {"fp": sha256 digest, "response": <first wire dict>}. Same bound and the same
-        # KNOWN LIMIT as use_reward's (dies with the process; the oldest entry is forgotten past the cap).
-        self._fill_embeddings_seen: "OrderedDict[str, dict]" = OrderedDict()
-        # publish_prepared_embeddings' own dedupe store (its own namespace; same bound and the same KNOWN LIMIT).
-        self._publish_prepared_seen: "OrderedDict[str, dict]" = OrderedDict()
-        # #4421: the unblock run. `_unblock_lock` serialises every read-modify-write of the run file; `_unblock_seen` is the
-        # start/end dedupe store, keyed (op, request_id) -> {"fp", "response"}: in-memory and LRU-bounded like use_reward's
-        # (KNOWN BOUND, the same: it dies with the process, so a retry after an owner restart recomputes). `_unblock_now` is
-        # an instance attribute so a test drives the clock.
+        # #4421: the unblock run. `_unblock_lock` serialises every read-modify-write of the run file (taken BEFORE
+        # `_owner_lock` by the two writes, never after it). `_unblock_now` is an instance attribute so a test drives
+        # the clock.
         self._unblock_lock = threading.Lock()
-        self._unblock_seen: "OrderedDict[tuple, dict]" = OrderedDict()
+        # #5298: when the ledger's age prune is next due (time.monotonic()).
+        self._ledger_prune_due = 0.0
         self._unblock_now = lambda: datetime.now(timezone.utc)
         # The vec mirror's capability, probed ONCE per owner connection on the first fill: None = not tried yet,
         # False = this process cannot load vec0 (so every fill acks `vec_mirrored: false`), else the serializer.
@@ -4336,6 +4330,8 @@ class EngramdOwner:
         self._lockwait.set_family_map(_load_lockwait_family_map())  # #4234: before the first read can arrive
         self._lockwait.start(LOCKWAIT_FLUSH_INTERVAL_S)
         self._report_unblock_state_at_start()  # #4421: loud, never fatal
+        with self._owner_lock:
+            self._ledger_prune_locked()  # #5298: loud, never fatal
         self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._accept_thread.start()
         self._publish_start_if_configured()  # #5100 slice 3: last, so a failure here never undoes a start
@@ -5933,18 +5929,130 @@ class EngramdOwner:
 
     _ledger_now = staticmethod(time.time)
 
-    def _ledger_lookup(self, method: str, request_id: str, digest: bytes, reused) -> "dict | None":
-        return None
+    def _ledger_lookup(self, entry, reused) -> "dict | None":
+        """The replay check, run under `_owner_lock` before anything is executed: None = no row, run the op; else the
+        answer (a replay, `reused()`, or a typed refusal). Reads only."""
+        conn = self._owner_conn
+        if conn.in_transaction:  # never replay an uncommitted row; `_owner_write` refuses the leaked transaction
+            return None
+        try:
+            row = conn.execute(lg.LOOKUP_SQL, entry.key).fetchone()
+        except sqlite3.Error as exc:
+            return _write_sqlite_error(
+                exc, entry.method, None,
+                "retry with the SAME request_id; if it persists check the store's disk and permissions")
+        return None if row is None else self._ledger_replay(entry, row, reused)
+
+    def _ledger_replay(self, entry, row, reused) -> dict:
+        """The answer a stored row gives to the same (method, request_id)."""
+        digest, text, verdict = row[0], row[1], row[2]
+        if digest != entry.digest:
+            return reused()
+        unverified = verdict != LEDGER_DURABLE
+        if verdict == lg.PENDING:
+            verdict = "indeterminate"
+        if text is None:
+            return {**_df_rejection(
+                "replayed_unreproducible",
+                "this request_id already committed, and its reply was too large to store",
+                "do not retry with a new request_id (it would write again); read the current state instead"),
+                "params_digest": digest, "commit": "committed_unverified" if unverified else "committed",
+                "verdict": verdict}
+        if row[2] == lg.PENDING:
+            return {**_df_rejection(
+                "readback_mismatch",
+                "COMMITTED but UNVERIFIED: the write committed but no read-back verdict was recorded for it",
+                "do not retry with a new request_id; retry with the SAME request_id to replay this outcome, and "
+                "inspect what it wrote"),
+                "commit": "committed_unverified", "verdict": verdict}
+        reply = json.loads(text)
+        if reply.get("status") == "ok":
+            reply["result"]["duplicate"] = True
+        reply["verdict"] = verdict
+        return reply
+
+    def _ledger_insert(self, conn: sqlite3.Connection, entry, response: "dict | None") -> None:
+        """The row, inside the op's own open transaction, with the verdict still `pending`."""
+        conn.execute(lg.INSERT_SQL, (*entry.key, entry.digest, lg.encode_reply(entry.method, response), lg.PENDING,
+                                     self._ledger_now()))
 
     def _ledger_fresh_connection(self) -> sqlite3.Connection:
         """A connection that has never seen the write (opened per call, never pooled)."""
-        return sqlite3.connect(str(self.store_path))
+        return sqlite3.connect(self.store_path.resolve().as_uri() + "?mode=ro", uri=True)
+
+    def _ledger_verdict(self, conn: sqlite3.Connection, entry, same_ok: bool, fresh_ok) -> str:
+        """The read-back verdict of a committed write. `same_ok` is the op's check on the writing connection;
+        `fresh_ok(connection)` is the same check on a fresh one. Each side also needs the ledger row to be there.
+        durable = both confirm; not_durable = both deny; anything else (a failed read included) indeterminate."""
+        try:
+            same = same_ok and conn.execute(lg.PRESENT_SQL, entry.key).fetchone() is not None
+            fresh_conn = self._ledger_fresh_connection()
+            try:
+                fresh = (bool(fresh_ok(fresh_conn))
+                         and fresh_conn.execute(lg.PRESENT_SQL, entry.key).fetchone() is not None)
+            finally:
+                fresh_conn.close()
+        except Exception as exc:
+            logging.getLogger("engramd_owner").warning("%s read-back could not be done (%s)", entry.method,
+                                                       type(exc).__name__)
+            return "indeterminate"
+        if same and fresh:
+            return LEDGER_DURABLE
+        if not same and not fresh:
+            return "not_durable"
+        return "indeterminate"
 
     def _ledger_settle(self, conn, guard, entry, response: dict, verdict: str) -> None:
-        return None
+        """Write the read-back verdict (and the reply it gave) to the committed row, in its own commit. On any
+        failure the row stays `pending`, which replays as unverified."""
+        give_up_at = time.monotonic() + lg.LEDGER_SETTLE_WAIT_SECONDS
+        while True:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(lg.SETTLE_SQL, (lg.encode_reply(entry.method, response), verdict, *entry.key))
+                guard.allow_commit = True
+                conn.commit()
+                guard.allow_commit = False
+                return
+            except Exception as exc:
+                guard.allow_commit = False
+                if conn.in_transaction:
+                    _write_abort(conn, guard, entry.method)
+                text = str(exc).lower()
+                if ("locked" in text or "busy" in text) and time.monotonic() < give_up_at:
+                    time.sleep(USE_REWARD_BUSY_RETRY_SLEEP)
+                    continue
+                logging.getLogger("engramd_owner").error(
+                    "%s: the read-back verdict was not recorded (%s); a replay will answer unverified",
+                    entry.method, type(exc).__name__)
+                return
 
     def _ledger_prune_locked(self) -> str:
-        return ""
+        """The age prune (engramd_ledger.prune). The caller holds `_owner_lock` and no transaction is open. A
+        failure is logged and never reaches the op that triggered it. Disk growth is logged, never evicted."""
+        log = logging.getLogger("engramd_owner")
+        self._ledger_prune_due = time.monotonic() + lg.LEDGER_PRUNE_INTERVAL_SECONDS
+        conn = self._owner_conn
+        if conn is None or self._displaced or conn.in_transaction:
+            return "skipped"
+        try:
+            busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            conn.execute("PRAGMA busy_timeout = 0")
+            try:
+                outcome, count, size = lg.prune(conn, self._ledger_now())
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()
+                conn.execute(f"PRAGMA busy_timeout = {int(busy_ms)}")
+        except Exception as exc:
+            log.warning("write ledger: prune did not run (%s)", type(exc).__name__)
+            return "failed"
+        if outcome == "refused":
+            log.warning("write ledger: prune refused, the clock moved forward more than the retention window since "
+                        "the last run; %d rows are kept for one more window", count)
+        level = logging.WARNING if count > lg.LEDGER_ROWS_WARN else logging.DEBUG
+        log.log(level, "write ledger: %d rows, %d reply bytes", count, size)
+        return outcome
 
     # -- the owner's first write (#3822) ---------------------------------------
 
@@ -5995,43 +6103,28 @@ class EngramdOwner:
         `use_reward_write_failed` (any other sqlite3.Error, rolled back); `readback_mismatch` (COMMITTED but unverified:
         the commit cannot be undone at that point, so it is reported loudly, naming the id(s), and recorded so a
         replay re-reports instead of re-bumping). A bump committed with a failed restamp is an `ok` ack with
-        `restamp_error` set, never a silent success. Rejections before the commit are not recorded in the dedupe
-        store, so a retry of the same request_id runs."""
+        `restamp_error` set, never a silent success. The committed outcome is recorded in the write ledger
+        (engramd_ledger), in the op's own transaction, so a replay survives an owner restart; a rejection before the
+        commit records nothing, so a retry of the same request_id runs."""
         refusal = _use_reward_param_refusal(params)
         if refusal is not None:
             return refusal
         node_ids: list = list(params["node_ids"])
         action: str = params["action"]
         request_id: str = params["request_id"]
-        fingerprint = _use_reward_fingerprint(node_ids, action)
+        entry = lg.Entry("use_reward", request_id, lg.params_digest({"node_ids": node_ids, "action": action}))
 
-        def record(resp: dict) -> None:
-            """Remember a COMMITTED outcome (ok or committed_unverified) so a same-id retry replays it."""
-            self._use_reward_seen[request_id] = {"fp": fingerprint, "response": copy.deepcopy(resp)}
-            self._use_reward_seen.move_to_end(request_id)
-            while len(self._use_reward_seen) > USE_REWARD_DEDUPE_CAP:
-                self._use_reward_seen.popitem(last=False)
-
-        def dedupe_check() -> "dict | None":
-            prior = self._use_reward_seen.get(request_id)
-            if prior is None:
-                return None
-            self._use_reward_seen.move_to_end(request_id)
-            if prior["fp"] != fingerprint:
-                return _df_rejection(
-                    "use_reward_request_id_reused", "this request_id was already used for a different payload",
-                    "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
-            replay = copy.deepcopy(prior["response"])
-            if replay.get("status") == "ok":
-                replay["result"]["duplicate"] = True
-            return replay
+        def reused() -> dict:
+            return _df_rejection(
+                "use_reward_request_id_reused", "this request_id was already used for a different payload",
+                "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
 
         return self._owner_write(
-            "use_reward", deadline, _UseRewardGuard,
-            lambda conn, guard: self._use_reward_execute(conn, guard, node_ids, action, record),
-            intercept=dedupe_check, after=record)
+            "use_reward", deadline, lambda: _UseRewardGuard(records=True),
+            lambda conn, guard: self._use_reward_execute(conn, guard, node_ids, action, entry),
+            intercept=lambda: self._ledger_lookup(entry, reused))
 
-    def _owner_write(self, op: str, deadline: float, make_guard, attempt, *, intercept=None, after=None,
+    def _owner_write(self, op: str, deadline: float, make_guard, attempt, *, intercept=None,
                      busy_remedy: "str | None" = None) -> dict:
         """The shared scaffold of every owner write (`WRITE_METHODS`); `_handle_use_reward` and
         `_handle_advance_moment_cursor` both run through it (one definition of the wait budget, the lock, the
@@ -6039,13 +6132,12 @@ class EngramdOwner:
         restore). `op` names the op in the typed refusals (`<op>_owner_stopping`, `<op>_txn_open`).
 
         Order: take `_owner_lock`, waiting at most OWNER_WRITE_LOCK_WAIT (`busy` otherwise; the SQLite busy wait is
-        the REMAINING part of that one budget); UNDER THAT LOCK, the optional `intercept()` (use_reward's dedupe
-        check: a non-None answer is returned as is), the in-lock displacement re-check, the open-transaction
+        the REMAINING part of that one budget); UNDER THAT LOCK, the optional `intercept()` (a recording op's ledger
+        lookup: a non-None answer is returned as is), the in-lock displacement re-check, the open-transaction
         refusal; then install the op-scoped restrictive authorizer (`make_guard()`) BEFORE the transaction opens
         and `attempt(conn, guard)` it, retrying a `_busy` attempt every USE_REWARD_BUSY_RETRY_SLEEP until the
-        budget is spent; authorizer and busy_timeout are restored in a `finally` on every exit path. A response
-        carrying `_committed: True` is one whose COMMIT happened: the marker is stripped and `after(response)`
-        runs under the lock (use_reward records it for dedupe)."""
+        budget is spent; authorizer and busy_timeout are restored in a `finally` on every exit path. A recording op
+        (one with an `intercept`) then runs the ledger's age prune when it is due, outside any transaction."""
         wait_started = time.monotonic()
         budget = max(0.0, min(OWNER_WRITE_LOCK_WAIT, deadline - wait_started))
         if not self._owner_lock.acquire(timeout=budget):
@@ -6057,6 +6149,11 @@ class EngramdOwner:
                                      "retry once the owner is running again")
             if intercept is not None:
                 answered = intercept()
+                while answered is not None and answered.pop("_busy", False):
+                    if time.monotonic() >= wait_started + budget:
+                        break
+                    time.sleep(USE_REWARD_BUSY_RETRY_SLEEP)
+                    answered = intercept()
                 if answered is not None:
                     return answered
 
@@ -6120,16 +6217,15 @@ class EngramdOwner:
                     conn.execute(f"PRAGMA busy_timeout = {int(prev_busy_ms)}")
                 except Exception:
                     logging.getLogger("engramd_owner").error("%s busy_timeout restore failed", op, exc_info=True)
-            if response.pop("_committed", False) and after is not None:
-                after(response)
+            if intercept is not None and time.monotonic() >= self._ledger_prune_due:
+                self._ledger_prune_locked()
             return response
         finally:
             self._owner_lock.release()
 
-    def _use_reward_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", node_ids: list, action: str, record) -> dict:
-        """The transaction body of `_handle_use_reward`; runs with the op allowlist installed and `_owner_lock` held.
-        A response carrying `_committed: True` is one whose COMMIT happened (the caller records it for dedupe and
-        strips the marker)."""
+    def _use_reward_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", node_ids: list, action: str,
+                            entry) -> dict:
+        """The transaction body of `_handle_use_reward`; runs with the op allowlist installed and `_owner_lock` held."""
         def abort() -> None:
             _write_abort(conn, guard, "use_reward")
 
@@ -6149,6 +6245,24 @@ class EngramdOwner:
                 abort()
                 return denied()
             expected = self._use_reward_read_rows(conn, unique_ids)
+
+            def ok_reply(rows: dict) -> dict:
+                return {
+                    "status": "ok",
+                    "result": {
+                        "updated": list(expected),
+                        "bumped": result.bumped,
+                        "restamped": result.restamped,
+                        "restamp_error": result.restamp_error,
+                        "rows": rows,
+                        "duplicate": False,
+                    },
+                }
+
+            self._ledger_insert(conn, entry, ok_reply(expected))
+            if guard.denials:
+                abort()
+                return denied()
             guard.allow_commit = True
             conn.commit()
             guard.allow_commit = False
@@ -6166,40 +6280,39 @@ class EngramdOwner:
             raise
         # COMMITTED. From here the write cannot be undone.
         try:
-            actual = self._use_reward_read_rows(conn, unique_ids)
-            bad = [nid for nid in dict.fromkeys([*expected, *actual]) if expected.get(nid) != actual.get(nid)]
-            # The independent monotone invariant: a shared function that CLAIMS an update (bumped > 0) must have moved
-            # every id whose pre-op utility was below 0.99 strictly upward. (>= 0.99 is exempt: 6-dp rounding near 1.0
-            # may legitimately leave the value unchanged; the parity cells own that region.)
-            stalled = []
-            if result.bumped > 0:
-                stalled = [
-                    nid for nid, row in actual.items()
-                    if pre.get(nid, 0.0) < USE_REWARD_MONOTONE_FLOOR and (row["utility_score"] or 0.0) <= pre.get(nid, 0.0)
-                ]
-            if bad or stalled:
+            def problems(rows: dict) -> list:
                 parts = []
+                bad = [nid for nid in dict.fromkeys([*expected, *rows]) if expected.get(nid) != rows.get(nid)]
                 if bad:
                     parts.append(f"the committed row differs from the in-transaction one for id(s) {bad}")
-                if stalled:
-                    parts.append(f"write did not land for id(s) {stalled} (utility_score did not move up from its pre-op value)")
-                return {**_df_rejection(
+                # The independent monotone invariant: a shared function that CLAIMS an update (bumped > 0) must have
+                # moved every id whose pre-op utility was below 0.99 strictly upward. (>= 0.99 is exempt: 6-dp
+                # rounding near 1.0 may legitimately leave the value unchanged; the parity cells own that region.)
+                if result.bumped > 0:
+                    stalled = [
+                        nid for nid, row in rows.items()
+                        if pre.get(nid, 0.0) < USE_REWARD_MONOTONE_FLOOR and (row["utility_score"] or 0.0) <= pre.get(nid, 0.0)
+                    ]
+                    if stalled:
+                        parts.append(f"write did not land for id(s) {stalled} (utility_score did not move up from its pre-op value)")
+                return parts
+
+            actual = self._use_reward_read_rows(conn, unique_ids)
+            found = problems(actual)
+            verdict = self._ledger_verdict(
+                conn, entry, not found, lambda fresh: not problems(self._use_reward_read_rows(fresh, unique_ids)))
+            if verdict == LEDGER_DURABLE:
+                response = ok_reply(actual)
+            else:
+                said = "; ".join(found) or "a fresh connection does not confirm the write"
+                response = {**_df_rejection(
                     "readback_mismatch",
-                    "COMMITTED but UNVERIFIED: " + "; ".join(parts) + "; the commit cannot be undone",
-                    "do not retry with a new request_id (it would bump again); inspect the named nodes"),
-                    "commit": "committed_unverified", "_committed": True}
-            return {
-                "status": "ok",
-                "result": {
-                    "updated": list(expected),
-                    "bumped": result.bumped,
-                    "restamped": result.restamped,
-                    "restamp_error": result.restamp_error,
-                    "rows": actual,
-                    "duplicate": False,
-                },
-                "_committed": True,
-            }
+                    f"COMMITTED but UNVERIFIED: {said}; the commit cannot be undone",
+                    "do not retry with a new request_id (it would bump again); retry with the SAME request_id to "
+                    "replay this outcome, and inspect the named nodes"),
+                    "commit": "committed_unverified"}
+            self._ledger_settle(conn, guard, entry, response, verdict)
+            return {**response, "verdict": verdict}
         except BaseException as exc:
             # ANY failure after the commit (a verification bug, MemoryError, a sqlite error on the re-read, SystemExit):
             # the commit stands, so the outcome is committed-but-UNVERIFIED, never a bare internal error and never a
@@ -6210,10 +6323,10 @@ class EngramdOwner:
                 f"COMMITTED but UNVERIFIED: the post-commit verification failed ({type(exc).__name__}); the commit stands and cannot be undone",
                 "do not retry with a new request_id (it would bump again); retry with the SAME request_id to replay this outcome, and inspect the nodes"),
                 "commit": "committed_unverified"}
-            record(unverified)
+            self._ledger_settle(conn, guard, entry, unverified, "indeterminate")
             if not isinstance(exc, Exception):
                 raise
-            return {**unverified, "_committed": True}
+            return {**unverified, "verdict": "indeterminate"}
 
     # -- the owner's second write (#3856) --------------------------------------
 
@@ -6310,40 +6423,94 @@ class EngramdOwner:
     def _unblock_store(self) -> UnblockRunStore:
         return UnblockRunStore(self.engram_home / UNBLOCK_RUNS_FILENAME)
 
-    def _unblock_write_op(self, op: str, params: dict, request_id, store_call) -> dict:
-        """Shared body of the two unblock WRITES. Order: the request_id; then UNDER `_unblock_lock` a dedupe check (a
-        replay answers the ORIGINAL stored reply with `duplicate: True`, never a recomputed one; the same id with a
-        different payload is refused), the file operation, and the record. A bad state file or a failed write is refused
-        and NOT recorded (nothing changed, a retry runs fresh)."""
+    def _unblock_write_op(self, op: str, params: dict, request_id, deadline: float, store_call) -> dict:
+        """Shared body of the two unblock WRITES. Order: the request_id; then UNDER `_unblock_lock` the shared
+        `_owner_write` scaffold (which takes `_owner_lock`: that order, never the reverse): the ledger lookup (a replay
+        answers the ORIGINAL stored reply with `duplicate: True`, never a recomputed one; the same id with a different
+        payload is refused), then `_unblock_execute`."""
         refusal = _fill_request_id_refusal(request_id)
         if refusal is not None:
             return refusal
-        fingerprint = hashlib.sha256(json.dumps(params, sort_keys=True, separators=(",", ":"),
-                                                ensure_ascii=True).encode("ascii")).digest()
-        key = (op, request_id)
+        entry = lg.Entry(op, request_id, lg.params_digest(params))
+
+        def reused() -> dict:
+            return _df_rejection(
+                "request_id_reused", "this request_id was already used for a different payload",
+                "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
+
         with self._unblock_lock:
-            prior = self._unblock_seen.get(key)
-            if prior is not None:
-                self._unblock_seen.move_to_end(key)
-                if prior["fp"] != fingerprint:
-                    return _df_rejection(
-                        "request_id_reused", "this request_id was already used for a different payload",
-                        "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
-                replay = copy.deepcopy(prior["response"])
-                replay["result"]["duplicate"] = True
-                return replay
+            return self._owner_write(
+                op, deadline, lambda: _UseRewardGuard(allows=_ledger_only_allows, records=True),
+                lambda conn, guard: self._unblock_execute(conn, guard, entry, params["session_key"], store_call),
+                intercept=lambda: self._ledger_lookup(entry, reused),
+                busy_remedy="retry once with the SAME request_id (nothing was written, so the retry runs fresh)")
+
+    def _unblock_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", entry, session: str,
+                         store_call) -> dict:
+        """The ledger row is inserted BEFORE the file write, in a transaction that stays open, and committed right after
+        it. A bad state file or a failed write is refused and rolled back, so nothing is recorded and a retry runs."""
+        op = entry.method
+        written = False
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._ledger_insert(conn, entry, None)  # before the file: a store that cannot record it changes nothing
+            if guard.denials:
+                _write_abort(conn, guard, op)
+                return _write_denied(guard, "unblock run")
             try:
                 result = store_call(self._unblock_store(), self._unblock_now())
             except UnblockStateError as exc:
+                _write_abort(conn, guard, op)
                 return _unblock_state_rejection(exc)
             except OSError as exc:
+                _write_abort(conn, guard, op)
                 return _df_rejection(f"{op}_write_failed", f"the unblock-run file could not be written ({type(exc).__name__})",
                                      "retry with the SAME request_id; if it persists check the disk and permissions of ENGRAM_HOME")
+            written = True
             response = {"status": "ok", "result": result}
-            self._unblock_seen[key] = {"fp": fingerprint, "response": copy.deepcopy(response)}
-            while len(self._unblock_seen) > USE_REWARD_DEDUPE_CAP:
-                self._unblock_seen.popitem(last=False)
-            return response
+            conn.execute(lg.SETTLE_SQL, (lg.encode_reply(op, response), lg.PENDING, *entry.key))
+            guard.allow_commit = True
+            conn.commit()
+            guard.allow_commit = False
+        except BaseException as exc:
+            guard.allow_commit = False
+            _write_abort(conn, guard, op)
+            if not isinstance(exc, Exception):
+                raise
+            if written:
+                return {**_df_rejection(
+                    "readback_mismatch",
+                    "COMMITTED but UNVERIFIED: the unblock-run file was written but its ledger row was not committed "
+                    f"({type(exc).__name__})",
+                    "retry with the SAME request_id; no record was stored, so the retry re-runs the op (a start "
+                    "replaces its own run and names it in `replaced`; an end answers ended: null)"),
+                    "commit": "committed_unverified", "verdict": "indeterminate"}
+            if guard.denials:
+                return _write_denied(guard, "unblock run")
+            if isinstance(exc, sqlite3.Error):
+                return _write_sqlite_error(
+                    exc, op, "retry once with the SAME request_id (nothing was written, so the retry runs fresh)",
+                    "retry with the SAME request_id; if it persists check the store's disk and permissions")
+            raise
+
+        def file_holds_it(_connection=None) -> bool:
+            run = self._unblock_store().load()["runs"].get(session)
+            return run == result["run"] if op == "cascade_unblock_start" else run is None
+
+        try:
+            same = file_holds_it()
+        except Exception:
+            same = False
+        verdict = self._ledger_verdict(conn, entry, same, file_holds_it)
+        if verdict != LEDGER_DURABLE:
+            response = {**_df_rejection(
+                "readback_mismatch",
+                "COMMITTED but UNVERIFIED: the unblock run and its ledger row could not both be read back",
+                "do not retry with a new request_id; retry with the SAME request_id to replay this outcome, and read "
+                "the run with cascade_unblock_get"),
+                "commit": "committed_unverified"}
+        self._ledger_settle(conn, guard, entry, response, verdict)
+        return {**response, "verdict": verdict}
 
     def _handle_cascade_unblock_start(self, params: dict, deadline: float, request_id=None) -> dict:
         """`cascade_unblock_start` (kind `write`): params exactly {session_key, targets, started_by}. ALWAYS replaces the
@@ -6352,7 +6519,7 @@ class EngramdOwner:
         if refusal is not None:
             return refusal
         return self._unblock_write_op(
-            "cascade_unblock_start", params, request_id,
+            "cascade_unblock_start", params, request_id, deadline,
             lambda store, now: store.start(params["session_key"], params["targets"], params["started_by"], now))
 
     def _handle_cascade_unblock_end(self, params: dict, deadline: float, request_id=None) -> dict:
@@ -6361,7 +6528,7 @@ class EngramdOwner:
         if refusal is not None:
             return refusal
         return self._unblock_write_op(
-            "cascade_unblock_end", params, request_id, lambda store, now: store.end(params["session_key"], now))
+            "cascade_unblock_end", params, request_id, deadline, lambda store, now: store.end(params["session_key"], now))
 
     def _handle_cascade_unblock_get(self, params: dict, deadline: float) -> dict:
         """`cascade_unblock_get` (kind `read`: it never touches the store): params exactly {session_key, touch}. With
@@ -6422,33 +6589,19 @@ class EngramdOwner:
                 reason="model_mismatch")
         texts = [json.dumps(vector) for _nid, vector in items]
         work = [(nid, text, vector) for (nid, vector), text in zip(items, texts)]
-        fingerprint = _fill_embeddings_fingerprint(model, [(nid, text) for nid, text, _v in work])
+        entry = lg.Entry("fill_embeddings", request_id, lg.params_digest(
+            {"model": model, "items": [{"node_id": nid, "vector": vector} for nid, vector in items]}))
 
-        def record(resp: dict) -> None:
-            """Remember a COMMITTED outcome (ok or committed_unverified) so a same-id retry replays it."""
-            self._fill_embeddings_seen[request_id] = {"fp": fingerprint, "response": copy.deepcopy(resp)}
-            self._fill_embeddings_seen.move_to_end(request_id)
-            while len(self._fill_embeddings_seen) > USE_REWARD_DEDUPE_CAP:
-                self._fill_embeddings_seen.popitem(last=False)
-
-        def dedupe_check() -> "dict | None":
-            prior = self._fill_embeddings_seen.get(request_id)
-            if prior is None:
-                return None
-            self._fill_embeddings_seen.move_to_end(request_id)
-            if prior["fp"] != fingerprint:
-                return _fill_rejection(
-                    "request_id_reused", "this request_id was already used for a different payload",
-                    "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
-            replay = copy.deepcopy(prior["response"])
-            if replay.get("status") == "ok":
-                replay["result"]["duplicate"] = True
-            return replay
+        def reused() -> dict:
+            return _fill_rejection(
+                "request_id_reused", "this request_id was already used for a different payload",
+                "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
 
         return self._owner_write(
-            "fill_embeddings", deadline, lambda: _UseRewardGuard(allows=_fill_embeddings_allows, vec_allows=_fill_vec_phase_allows),
-            lambda conn, guard: self._fill_embeddings_execute(conn, guard, work, record),
-            intercept=dedupe_check, after=record)
+            "fill_embeddings", deadline,
+            lambda: _UseRewardGuard(allows=_fill_embeddings_allows, vec_allows=_fill_vec_phase_allows, records=True),
+            lambda conn, guard: self._fill_embeddings_execute(conn, guard, work, entry),
+            intercept=lambda: self._ledger_lookup(entry, reused))
 
     def _fill_vec_ready(self, conn: sqlite3.Connection):
         """The vec mirror's serializer (`sqlite_vec.serialize_float32`, what the direct path uses) if THIS connection
@@ -6507,10 +6660,9 @@ class EngramdOwner:
         finally:
             guard.vec_phase = False
 
-    def _fill_embeddings_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", work: list, record) -> dict:
+    def _fill_embeddings_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", work: list, entry) -> dict:
         """The transaction body of `_handle_fill_embeddings`; runs with the op allowlist installed and `_owner_lock`
-        held. `work` is [(node_id, stored text, vector)]. A response carrying `_committed: True` is one whose COMMIT
-        happened (the scaffold records it for dedupe and strips the marker)."""
+        held. `work` is [(node_id, stored text, vector)]."""
         op = "fill_embeddings"
         changed: list = []
         not_null = missing = 0
@@ -6533,6 +6685,16 @@ class EngramdOwner:
             mirrored = serialize is not None
             if serialize is not None and changed:
                 mirrored = self._fill_vec_mirror(conn, guard, changed, serialize)
+            response = {
+                "status": "ok",
+                "result": {
+                    "filled": len(changed),
+                    "skipped_not_null": not_null,
+                    "skipped_not_current_or_missing": missing,
+                    "vec_mirrored": bool(mirrored),
+                },
+            }
+            self._ledger_insert(conn, entry, response)
             if guard.denials:
                 _write_abort(conn, guard, op)
                 return _write_denied(guard, op)
@@ -6554,35 +6716,32 @@ class EngramdOwner:
         # COMMITTED. From here the write cannot be undone: every failure below is committed-but-UNVERIFIED.
         try:
             ids = [nid for nid, _t, _v in changed]
-            actual = self._fill_embeddings_readback(conn, ids) if ids else {}
-            bad = [nid for nid, text, _v in changed if actual.get(nid) != text]
-            if bad:
-                resp = {**_df_rejection(
-                    "readback_mismatch",
-                    f"COMMITTED but UNVERIFIED: the committed embedding differs from the one written for id(s) {bad}; the commit cannot be undone",
+
+            def differing(connection) -> list:
+                actual = self._fill_embeddings_readback(connection, ids) if ids else {}
+                return [nid for nid, text, _v in changed if actual.get(nid) != text]
+
+            bad = differing(conn)
+            verdict = self._ledger_verdict(conn, entry, not bad, lambda fresh: not differing(fresh))
+            if verdict != LEDGER_DURABLE:
+                said = (f"the committed embedding differs from the one written for id(s) {bad}" if bad
+                        else "a fresh connection does not confirm the write")
+                response = {**_df_rejection(
+                    "readback_mismatch", f"COMMITTED but UNVERIFIED: {said}; the commit cannot be undone",
                     "do not retry with a new request_id; retry with the SAME request_id to replay this outcome, and inspect the named nodes"),
-                    "commit": "committed_unverified", "_committed": True}
-                return resp
-            return {
-                "status": "ok",
-                "result": {
-                    "filled": len(changed),
-                    "skipped_not_null": not_null,
-                    "skipped_not_current_or_missing": missing,
-                    "vec_mirrored": bool(mirrored),
-                },
-                "_committed": True,
-            }
+                    "commit": "committed_unverified"}
+            self._ledger_settle(conn, guard, entry, response, verdict)
+            return {**response, "verdict": verdict}
         except BaseException as exc:
             unverified = {**_df_rejection(
                 "readback_mismatch",
                 f"COMMITTED but UNVERIFIED: the post-commit verification failed ({type(exc).__name__}); the commit stands and cannot be undone",
                 "do not retry with a new request_id; retry with the SAME request_id to replay this outcome, and inspect the nodes"),
                 "commit": "committed_unverified"}
-            record(unverified)
+            self._ledger_settle(conn, guard, entry, unverified, "indeterminate")
             if not isinstance(exc, Exception):
                 raise
-            return {**unverified, "_committed": True}
+            return {**unverified, "verdict": "indeterminate"}
 
     # -- the owner's seventh write (#4651 part A, slice A2) -----------------------------------------------------------
 
@@ -6681,35 +6840,19 @@ class EngramdOwner:
         refusal = _fill_request_id_refusal(request_id)
         if refusal is not None:
             return refusal
-        fingerprint = _publish_prepared_fingerprint(epoch, items)
+        entry = lg.Entry("publish_prepared_embeddings", request_id, lg.params_digest(params))
         prepared_epoch = pub.EmbeddingEpoch(
             model=epoch["model"], dimension=epoch["dimension"], normalisation=epoch["normalisation"])
 
-        def record(resp: dict) -> None:
-            """Remember a COMMITTED outcome (ok or committed_unverified) so a same-id retry replays it."""
-            self._publish_prepared_seen[request_id] = {"fp": fingerprint, "response": copy.deepcopy(resp)}
-            self._publish_prepared_seen.move_to_end(request_id)
-            while len(self._publish_prepared_seen) > USE_REWARD_DEDUPE_CAP:
-                self._publish_prepared_seen.popitem(last=False)
-
-        def dedupe_check() -> "dict | None":
-            prior = self._publish_prepared_seen.get(request_id)
-            if prior is None:
-                return None
-            self._publish_prepared_seen.move_to_end(request_id)
-            if prior["fp"] != fingerprint:
-                return _fill_rejection(
-                    "request_id_reused", "this request_id was already used for a different payload",
-                    "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
-            replay = copy.deepcopy(prior["response"])
-            if replay.get("status") == "ok":
-                replay["result"]["duplicate"] = True
-            return replay
+        def reused() -> dict:
+            return _fill_rejection(
+                "request_id_reused", "this request_id was already used for a different payload",
+                "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
 
         return self._owner_write(
-            "publish", deadline, lambda: _UseRewardGuard(allows=_publish_prepared_embeddings_allows),
-            lambda conn, guard: self._publish_prepared_execute(conn, guard, pub, prepared_epoch, items, record),
-            intercept=dedupe_check, after=record)
+            "publish", deadline, lambda: _UseRewardGuard(allows=_publish_prepared_embeddings_allows, records=True),
+            lambda conn, guard: self._publish_prepared_execute(conn, guard, pub, prepared_epoch, items, entry),
+            intercept=lambda: self._ledger_lookup(entry, reused))
 
     def _publish_prepared_readback(self, conn: sqlite3.Connection, ids, has_vec: bool) -> dict:
         """{id: (stored `nodes.embedding` text, stored `vec_nodes` bytes)} for each of `ids`, read from the committed
@@ -6725,10 +6868,10 @@ class EngramdOwner:
             out[nid] = (None if row is None else row[0], vbytes)
         return out
 
-    def _publish_prepared_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", pub, epoch, items: list, record) -> dict:
+    def _publish_prepared_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", pub, epoch, items: list,
+                                  entry) -> dict:
         """The transaction body of `_handle_publish_prepared_embeddings`; runs with the op allowlist installed and
-        `_owner_lock` held. `items` is [(node_id, vector, text_sha256)]. A response carrying `_committed: True` is one
-        whose COMMIT happened (the scaffold records it for dedupe and strips the marker)."""
+        `_owner_lock` held. `items` is [(node_id, vector, text_sha256)]."""
         op = "publish"
         results: list = []
         serialize = None
@@ -6754,6 +6897,23 @@ class EngramdOwner:
                     conn, nid, prepared=pub.PreparedVector(vector=vector, text_sha256=sha, epoch=epoch), epoch=epoch_now))
                 if guard.denials:
                     break
+            counts = {"refreshed": 0, "pending": 0, "deferred": 0}
+            for r in results:
+                counts[r.status] += 1
+            response = {
+                "status": "ok",
+                "result": {
+                    "items": [
+                        {"node_id": r.node_id, "status": r.status, "reason": r.reason,
+                         "vector_changed": r.vector_changed, "mirror_changed": r.mirror_changed,
+                         "debt_cleared": r.debt_cleared}
+                        for r in results
+                    ],
+                    "counts": counts,
+                },
+            }
+            if not guard.denials:
+                self._ledger_insert(conn, entry, response)
             if guard.denials:
                 _write_abort(conn, guard, op)
                 return _write_denied(guard, op)
@@ -6776,43 +6936,43 @@ class EngramdOwner:
         try:
             vectors = {nid: vector for nid, vector, _sha in items}
             ids = [r.node_id for r in results if r.status == "refreshed"]
-            actual = self._publish_prepared_readback(conn, ids, serialize is not None) if ids else {}
-            bad = [
-                nid for nid in ids
-                if actual.get(nid) != (json.dumps(vectors[nid]), serialize(vectors[nid]) if serialize is not None else None)
-            ]
-            if bad:
-                return {**_df_rejection(
-                    "readback_mismatch",
-                    f"COMMITTED but UNVERIFIED: the committed embedding or its vec mirror differs from the one written for id(s) {bad}; the commit cannot be undone",
+
+            def differing(connection) -> list:
+                actual = self._publish_prepared_readback(connection, ids, serialize is not None) if ids else {}
+                return [
+                    nid for nid in ids
+                    if actual.get(nid) != (json.dumps(vectors[nid]), serialize(vectors[nid]) if serialize is not None else None)
+                ]
+
+            def fresh_ok(connection) -> bool:
+                if serialize is not None:  # the fresh connection needs vec0 to read the mirror
+                    import sqlite_vec
+                    connection.enable_load_extension(True)
+                    sqlite_vec.load(connection)
+                    connection.enable_load_extension(False)
+                return not differing(connection)
+
+            bad = differing(conn)
+            verdict = self._ledger_verdict(conn, entry, not bad, fresh_ok)
+            if verdict != LEDGER_DURABLE:
+                said = (f"the committed embedding or its vec mirror differs from the one written for id(s) {bad}" if bad
+                        else "a fresh connection does not confirm the write")
+                response = {**_df_rejection(
+                    "readback_mismatch", f"COMMITTED but UNVERIFIED: {said}; the commit cannot be undone",
                     "do not retry with a new request_id; retry with the SAME request_id to replay this outcome, and inspect the named nodes"),
-                    "commit": "committed_unverified", "_committed": True}
-            counts = {"refreshed": 0, "pending": 0, "deferred": 0}
-            for r in results:
-                counts[r.status] += 1
-            return {
-                "status": "ok",
-                "result": {
-                    "items": [
-                        {"node_id": r.node_id, "status": r.status, "reason": r.reason,
-                         "vector_changed": r.vector_changed, "mirror_changed": r.mirror_changed,
-                         "debt_cleared": r.debt_cleared}
-                        for r in results
-                    ],
-                    "counts": counts,
-                },
-                "_committed": True,
-            }
+                    "commit": "committed_unverified"}
+            self._ledger_settle(conn, guard, entry, response, verdict)
+            return {**response, "verdict": verdict}
         except BaseException as exc:
             unverified = {**_df_rejection(
                 "readback_mismatch",
                 f"COMMITTED but UNVERIFIED: the post-commit verification failed ({type(exc).__name__}); the commit stands and cannot be undone",
                 "do not retry with a new request_id; retry with the SAME request_id to replay this outcome, and inspect the nodes"),
                 "commit": "committed_unverified"}
-            record(unverified)
+            self._ledger_settle(conn, guard, entry, unverified, "indeterminate")
             if not isinstance(exc, Exception):
                 raise
-            return {**unverified, "_committed": True}
+            return {**unverified, "verdict": "indeterminate"}
 
     def _handle_finish_embedding_regen(self, params: dict, deadline: float) -> dict:
         """The typed `finish_embedding_regen` write (kind `write`). Wire: params exactly {processed, embedded, skipped,

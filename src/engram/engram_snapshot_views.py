@@ -268,6 +268,10 @@ _FULL_DERIVED = (
         "numbers read out of it)", True),
 )
 
+# Tables no view carries or reads, named so that a later row for one of them is a visible change. The write
+# ledger (#5298) holds reply fields that can outlive a retraction.
+EXCLUDED_TABLES = frozenset({"owner_write_ledger"})
+
 VIEW_SPECS: dict = {
     OWN_VIEW: ViewSpec(OWN_VIEW, OWN_SCHEMA_VERSION, _OWN_ROWS, _OWN_DERIVED, sp.OWN_DEST),
     FULL_VIEW: ViewSpec(FULL_VIEW, FULL_SCHEMA_VERSION, _FULL_ROWS, _FULL_DERIVED, sp.SHARED_DEST),

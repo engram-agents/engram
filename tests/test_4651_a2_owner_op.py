@@ -1433,20 +1433,6 @@ def test_k3_a_keyboard_interrupt_from_the_readback_still_records_the_committed_o
 
 # ---- K4: the dedupe store is bounded ---------------------------------------------------------------------------------
 
-@requires_linux_owner
-def test_k4_past_the_cap_the_oldest_request_id_is_forgotten_and_a_recent_one_replays(owner, home, monkeypatch):
-    """Mutant: no eviction (the oldest id still replays)."""
-    monkeypatch.setattr(eo, "USE_REWARD_DEDUPE_CAP", 2)
-    for rid, nid in (("rid-k4-a", "p0"), ("rid-k4-b", "p1"), ("rid-k4-c", "p2")):
-        ok(call(owner, make_params(home, [nid]), rid=rid))
-    assert len(owner._publish_prepared_seen) == 2
-    recent = ok(call(owner, make_params(home, ["p2"]), rid="rid-k4-c"))
-    assert recent["duplicate"] is True  # a recent id replays
-    oldest = ok(call(owner, make_params(home, ["p0"]), rid="rid-k4-a"))
-    assert "duplicate" not in oldest  # the oldest was forgotten: it re-ran
-    assert statuses(oldest) == [("p0", "refreshed", None)]
-
-
 # ---- K5: validation edges ---------------------------------------------------------------------------------------------
 
 @requires_linux_owner
@@ -1678,24 +1664,6 @@ def test_l3a_the_fingerprint_covers_node_id_identical_text_and_vector_other_node
     refused(call(owner, make_params(home, ["p1"], {"p1": shared}), rid="rid-l3a"), "invalid_params", "request_id_reused")
     assert all_state(home, ["p0", "p1", "p2"]) == after_first  # nothing written for p1
     assert state(home, "p1")[0] == json.dumps(OLD)
-
-
-@requires_linux_owner
-def test_l3b_the_dedupe_is_lru_a_replayed_id_survives_and_the_oldest_unreplayed_one_is_forgotten(owner, home, monkeypatch):
-    """Cap 2. A and B are recorded; A is REPLAYED (a hit refreshes it); C is recorded and pushes past the cap. The one
-    forgotten is B (the oldest not hit), and A still replays. Mutant: no `move_to_end` on a hit (FIFO: A is forgotten)."""
-    monkeypatch.setattr(eo, "USE_REWARD_DEDUPE_CAP", 2)
-    ok(call(owner, make_params(home, ["p0"]), rid="rid-l3b-a"))
-    ok(call(owner, make_params(home, ["p1"]), rid="rid-l3b-b"))
-    hit = ok(call(owner, make_params(home, ["p0"]), rid="rid-l3b-a"))
-    assert hit["duplicate"] is True
-    ok(call(owner, make_params(home, ["p2"]), rid="rid-l3b-c"))
-    assert list(owner._publish_prepared_seen) == ["rid-l3b-a", "rid-l3b-c"]
-    still = ok(call(owner, make_params(home, ["p0"]), rid="rid-l3b-a"))
-    assert still["duplicate"] is True  # A survived because the replay refreshed it
-    forgotten = ok(call(owner, make_params(home, ["p1"]), rid="rid-l3b-b"))
-    assert "duplicate" not in forgotten  # B, the oldest non-hit entry, was forgotten: it re-ran
-    assert statuses(forgotten) == [("p1", "refreshed", None)]
 
 
 @requires_linux_owner

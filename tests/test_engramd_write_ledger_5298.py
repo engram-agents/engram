@@ -189,8 +189,13 @@ def keys_at_any_depth(value) -> set:
     return set()
 
 
-def reuse_code(op: str) -> str:
-    return "use_reward_request_id_reused" if op == "use_reward" else "request_id_reused"
+def assert_reused(reply: dict, op: str) -> None:
+    """Each op keeps the wire code it had: fill and publish carry the token in the detail, under `invalid_params`."""
+    assert reply["status"] == "rejected", reply
+    if op in ("fill_embeddings", "publish_prepared_embeddings"):
+        assert reply["reason"] == "invalid_params" and reply["detail"].startswith("request_id_reused:"), reply
+    else:
+        assert reply["reason"] == ("use_reward_request_id_reused" if op == "use_reward" else "request_id_reused"), reply
 
 
 class FaultConn:
@@ -259,6 +264,10 @@ def test_schema_rung_creates_one_table_keyed_method_and_request_id_and_setup_res
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (TABLE,)).fetchone()
     finally:
         conn.close()
+
+
+def test_the_owners_durable_verdict_is_engram_cores():
+    assert eo.LEDGER_DURABLE == engram_core.DURABILITY_DURABLE
 
 
 def test_snapshot_views_name_the_ledger_table_as_excluded():
@@ -429,7 +438,7 @@ def test_d_the_same_id_with_other_params_is_refused_with_the_ops_own_code(case):
     after = case.effect()
     restart(case)
     reply = case.call(case.owner, "d1", variant=True)
-    assert reply["status"] == "rejected" and reply["reason"] == reuse_code(case.op), reply
+    assert_reused(reply, case.op)
     assert case.effect() == after
 
 

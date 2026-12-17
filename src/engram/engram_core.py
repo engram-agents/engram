@@ -5469,6 +5469,7 @@ _RUNG_WHAT = {
     9: "NUL write guard on nodes.claim and nodes.recall_summary (#3765)",
     10: "cascade_markers 'resolved' kind (#4075)",
     11: "retract-marker backfill (#4727)",
+    12: "the engramd owner's write ledger table (#5298)",
 }
 
 
@@ -5486,7 +5487,7 @@ def _note_rung_failed(outcome: "dict | None", rung: int, exc: BaseException) -> 
 # pre-migration backup, and engramd_owner's start() gate refuses a store whose
 # user_version is below it (read through this module attribute at call time, never
 # copied). Adding a rung means bumping this single line.
-LATEST_SCHEMA_VERSION = 11
+LATEST_SCHEMA_VERSION = 12
 
 
 # Migration rung of #4075 (the fourth cascade resolution kind). A renumber edits THREE places, as for
@@ -5498,6 +5499,23 @@ CASCADE_RESOLVED_KIND_RUNG = 10
 # Migration rung of #4727 (retract markers for retractions older than the cascade machine). Same
 # three places as above; tests/test_retract_backfill_4727.py ties them together.
 RETRACT_BACKFILL_RUNG = 11
+
+
+# Migration rung of #5298 (the engramd owner's write ledger, engramd_ledger). Same three places as above;
+# tests/test_engramd_write_ledger_5298.py ties them together. The one DDL statement is shared by the rung and
+# the every-start self-heal. No FTS and no index beyond the primary key.
+WRITE_LEDGER_RUNG = 12
+_WRITE_LEDGER_SQL = """
+    CREATE TABLE IF NOT EXISTS owner_write_ledger (
+        method        TEXT NOT NULL,
+        request_id    BLOB NOT NULL,
+        params_digest TEXT NOT NULL,
+        reply         TEXT,
+        verdict       TEXT NOT NULL,
+        committed_at  REAL NOT NULL,
+        PRIMARY KEY (method, request_id)
+    )
+"""
 
 
 def _backfill_pre_machine_retract_markers(conn: sqlite3.Connection) -> "tuple[int, int, int]":
@@ -7423,6 +7441,22 @@ def _run_db_one_time_setup(
                 file=sys.stderr,
             )
 
+    # Migration version 12 (#5298; the number is WRITE_LEDGER_RUNG): the engramd owner's write ledger table.
+    # CREATE ... IF NOT EXISTS, so a crash between it and the version bump re-runs harmlessly.
+    if _rung_ready(conn, WRITE_LEDGER_RUNG, _pre_migration_backup_ok):
+        try:
+            conn.execute(_WRITE_LEDGER_SQL)
+            conn.execute("PRAGMA user_version = 12")
+            conn.commit()
+        except sqlite3.DatabaseError as _migration12_err:
+            _note_rung_failed(outcome, WRITE_LEDGER_RUNG, _migration12_err)
+            conn.rollback()
+            print(
+                f"[_run_db_one_time_setup] migration {WRITE_LEDGER_RUNG} (#5298 owner write ledger) FAILED, will "
+                f"retry on next startup: {_migration12_err!r}",
+                file=sys.stderr,
+            )
+
     # #2732 (A): a rung that landed leaves its new index (or any DDL) with no
     # planner statistics, and the next plain `PRAGMA optimize` -- which every
     # checkpoint runs -- then re-analyzes that WHOLE table under SQLite's
@@ -7488,6 +7522,19 @@ def _run_db_one_time_setup(
             print(
                 "[_run_db_one_time_setup] NUL guard self-heal (#3765) "
                 f"FAILED: {_nul_err!r}",
+                file=sys.stderr,
+            )
+
+    # Self-heal (#5298): at user_version >= the ledger rung the table must exist (the owner refuses every
+    # recording write without it). Re-created every startup, so a dropped table heals.
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= WRITE_LEDGER_RUNG:
+        try:
+            conn.execute(_WRITE_LEDGER_SQL)
+            conn.commit()
+        except sqlite3.DatabaseError as _ledger_err:
+            print(
+                "[_run_db_one_time_setup] write ledger self-heal (#5298) "
+                f"FAILED: {_ledger_err!r}",
                 file=sys.stderr,
             )
 
