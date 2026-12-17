@@ -1417,3 +1417,56 @@ def test_no_window_option_allow_short_draw_is_byte_identical_to_dev_d23eb9b9(tmp
     assert r.returncode == 0, r.stderr
     assert _sha(out / "cards.md") == cards
     assert _sha(out / "key.json") == key
+
+
+# ---------------------------------------------------------------------------
+# unblind carries the window, so the final record says which draw it was
+# ---------------------------------------------------------------------------
+
+
+def _window_unblind(wworld, count=4):
+    r = wdraw(wworld, "w1", (WFROM, WTO, count))
+    assert r.returncode == 0, r.stderr
+    key = json.loads((wworld["out"] / "key.json").read_text())
+    labels = write_labels(
+        wworld["tmp"] / "wl.tsv", key, lambda i, k: "mine" if k["source"] == "own" else "not-recognised"
+    )
+    first = run("unblind", "--dir", wworld["out"], "--labels", labels)
+    assert first.returncode == 0, first.stderr
+    return key, labels, first
+
+
+def test_window_unblind_result_and_record_carry_the_window(wworld):
+    key, _, first = _window_unblind(wworld)
+    expected = {"from": WFROM, "to": WTO, "count": 4}
+    assert key["window"] == expected
+    assert json.loads(first.stdout)["window"] == expected
+    rec = json.loads((wworld["out"] / "unblinded.json").read_text())
+    assert rec["result"]["window"] == expected
+    assert rec["result"] == json.loads(first.stdout)
+
+
+def test_window_unblind_rerun_with_the_same_labels_prints_the_window_again(wworld):
+    _, labels, first = _window_unblind(wworld)
+    f = wworld["out"] / "unblinded.json"
+    before = f.read_bytes()
+    again = run("unblind", "--dir", wworld["out"], "--labels", labels)
+    assert again.returncode == 0, again.stderr
+    assert again.stdout == first.stdout
+    assert json.loads(again.stdout)["window"] == {"from": WFROM, "to": WTO, "count": 4}
+    assert f.read_bytes() == before
+
+
+def test_default_draw_unblind_has_no_window_key_and_is_byte_identical_to_today(world):
+    # Frozen from the unblind code before the window was carried: stdout and unblinded.json bytes.
+    assert draw(world["db"], world["out"], world["decoys"], "freeze-1").returncode == 0
+    key = json.loads((world["out"] / "key.json").read_text())
+    labels = write_labels(
+        world["tmp"] / "l.tsv", key, lambda i, k: "mine" if k["source"] == "own" else "not-recognised"
+    )
+    r = run("unblind", "--dir", world["out"], "--labels", labels)
+    assert r.returncode == 0, r.stderr
+    assert "window" not in json.loads(r.stdout)
+    assert "window" not in json.loads((world["out"] / "unblinded.json").read_text())["result"]
+    assert hashlib.sha256(r.stdout.encode()).hexdigest() == "914ec8f20e87fd857d5750437b7f90c788ef3d53341df5ccd6dcba83474a4298"
+    assert _sha(world["out"] / "unblinded.json") == "68ede9322f106803cc509b47d979c3c35a98e015cc9174562ba41f86f14b37fd"
