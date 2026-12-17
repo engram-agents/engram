@@ -1378,28 +1378,39 @@ def _refuse_existing_id(store: CoordinationStore, project_id: str) -> None:
     existing ids -- including any case-variant pairs already present -- are
     never touched, and every other verb keeps exact-id lookup.
 
-    DOCUMENTED EXEMPTION (#4527): this is the ONE reader of the project store
-    that deliberately does NOT report a refused entry. The check compares
-    ENUMERATED ids; a refused entry (a symlink, a non-regular file, an
-    unreadable file, a file whose frontmatter does not parse) contributes no
-    record, so its id cannot participate in the comparison and this check can
-    allow a duplicate id hidden behind a refusal. That fail-open is DELIBERATE:
-    raising here would let one planted file block EVERY ``init``, which is the
-    availability class #4518 exists to prevent. The trade is accepted -- a
-    duplicate hidden by a refusal is a filesystem-audit finding, not a refusal
-    to create work. This function gets no ``refused`` count and no sentinel; the
-    display surfaces (``GET /api/projects``, ``GET /api/board/updates``,
-    ``build_updates``) are where a refusal is made visible.
+    DOCUMENTED EXEMPTION (#4527, narrowed by #4512): this is the ONE reader of
+    the project store that deliberately does NOT report a refused entry in the
+    CASE-VARIANT comparison. That comparison is over ENUMERATED ids; a refused
+    entry (a symlink, a non-regular file, an unreadable file, a file whose
+    frontmatter does not parse) contributes no record, so its id cannot
+    participate in it and this check can allow a CASE VARIANT of an id hidden
+    behind a refusal. THAT is still deliberately fail-open: raising there would
+    let one planted file block EVERY ``init``, which is the availability class
+    #4518 exists to prevent, and a variant hidden by a refusal is a
+    filesystem-audit finding, not a refusal to create work. This function gets
+    no ``refused`` count and no sentinel; the display surfaces
+    (``GET /api/projects``, ``GET /api/board/updates``, ``build_updates``) are
+    where a refusal is made visible.
+
+    What is NO LONGER fail-open (#4512) is the EXACT-id file. ``init`` of an id
+    whose own file exists but is unreadable, or is not a regular file, REFUSES:
+    ``read_project`` below propagates the read error (``PermissionError`` ...)
+    or raises ``ProjectNotReadable``, and neither is mapped to
+    ``ProjectAlreadyExists`` -- the answer is "cannot read", not "already
+    exists". Nothing is written, so the file's bytes stay as they were. The
+    old reading (an unreadable baton read as ``None``, i.e. free to create)
+    would have let ``init`` overwrite it.
 
     The fourth class above is the only one this function must gate EXPLICITLY,
-    and the code below is that gate: a symlink, a non-regular file or an
-    unreadable file leaves ``read_project`` returning nothing, but an
-    unparseable frontmatter is a READABLE file that ``read_project`` returns,
-    so the filename-based exact check would reserve its id and resurrect the
-    refusal. An id whose file exists but whose frontmatter does NOT parse is
+    and the code below is that gate: an unparseable frontmatter is a READABLE
+    file that ``read_project`` returns, so the filename-based exact check would
+    reserve its id and resurrect the refusal. An id whose file exists, is
+    readable, but whose frontmatter does NOT parse is
     therefore no longer reserved (#4528): the store's scan already refuses such
     a file, so it never appears in the enumeration above, and the filename check
-    below is gated on the same parse predicate so it cannot resurrect it.
+    below is gated on the same parse predicate so it cannot resurrect it. This
+    repair path is unchanged by #4512: it applies to a READABLE regular file
+    only.
     ``init`` of that id therefore SUCCEEDS and replaces the unparseable file
     with a well-formed baton -- the repair path, since the file was already
     unparseable and the board was already hiding it. Without the gate the
@@ -1526,6 +1537,11 @@ def init(
 
     Raises:
         ProjectAlreadyExists: if ``project_id`` already has a baton file.
+        ProjectNotReadable: the exact-id name exists but is not a regular file
+            (#4512); nothing is written.
+        OSError (``PermissionError`` ...): the exact-id file exists and cannot
+            be read (#4512); nothing is written and the bytes are untouched.
+        AllocationHeld: the allocator is held; nothing is written, no seq burned.
     """
     # Fast-path refusal (no lock); re-checked under the allocator lock below.
     _refuse_existing_id(store, project_id)

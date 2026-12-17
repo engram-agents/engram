@@ -182,26 +182,34 @@ _VERDICTS = {
     "_scan_text": {
         "absent": "ENOENT returns _VANISHED, skipped and not counted",
         "unreadable": (
-            "returns None, a refusal the scan caller counts. recover_max_seq "
-            "skips it, so an unreadable entry under-counts the seq high-water "
-            "mark (open, part of #4512, a startup design choice)"
+            "returns _UNREADABLE (lstat says a regular file): scan_projects "
+            "counts it as refused, recover_seq lists it and recovery is "
+            "INCOMPLETE (closed, #4512)"
         ),
         "not_regular": (
-            "the core's None passes through: counted by scan_projects, "
-            "skipped by recover_max_seq"
+            "the core's None passes through, or None after a failed open on a "
+            "non-regular kind (via _classify_failed_read): counted by "
+            "scan_projects, skipped by recover_seq"
         ),
     },
-    "read_project": {
-        "absent": "None: no such project",
+    "_classify_failed_read": {
+        "absent": "FileNotFoundError at lstat: _VANISHED, skipped and not counted",
         "unreadable": (
-            "open: None, read as 'no such project', and init treats None as "
-            "free to create, so it could overwrite. Not reachable while batons "
-            "are written 0644 by the server's own uid (part of #4512)"
+            "a regular file, or one lstat cannot stat: _UNREADABLE (the "
+            "conservative direction: hold, never skip)"
+        ),
+        "not_regular": "None: a symlink or a non-regular kind whose open failed",
+    },
+    "read_project": {
+        "absent": "FileNotFoundError only: None, no such project",
+        "unreadable": (
+            "propagates (tagged for the server's fixed 503); never None, so "
+            "init cannot read it as free to create (closed, #4512)"
         ),
         "not_regular": (
-            "open, same as unreadable: the core's None reads as 'no such "
-            "project'. Reachable only by planting a FIFO or directory under "
-            "projects/ (part of #4512)"
+            "raises ProjectNotReadable (the core's None, or EACCES on a "
+            "mode-0 FIFO or directory told apart by lstat); never None "
+            "(closed, #4512)"
         ),
     },
 }

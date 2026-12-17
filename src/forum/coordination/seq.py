@@ -38,12 +38,33 @@ from contextlib import contextmanager
 from typing import Callable, Iterator, Optional
 
 
+class AllocationHeld(Exception):
+    """Raised when a seq is requested from an allocator that is HELD (#4512).
+
+    The forum starts on an incomplete seq recovery (a store file could not be
+    read) and holds allocation: every route that would allocate refuses, and
+    nothing is written. Deliberately NOT an ``OSError`` or ``ValueError``: the
+    write routes already carry handlers for both, and a hold must pass through
+    them to its own 503. The text carries no path; the route answers with a
+    fixed body.
+    """
+
+
 class SeqAllocator:
     """A thread-safe, monotonically increasing sequence source.
 
     One instance per forum process. Recovers its high-water-mark at startup so
     the timeline resumes correctly across restarts (the persisted store is the
     source of truth; the in-memory counter is the live allocator).
+
+    **Hold (#4512).** When the start-up recovery could not vouch for the
+    high-water-mark (a regular store file existed and could not be read), the
+    owner calls :meth:`hold`. A held allocator refuses to hand out a seq:
+    :meth:`allocate` and the ``claim()`` of :meth:`locked` raise
+    :class:`AllocationHeld` BEFORE bumping ``_seq``; a ``locked()`` body that
+    never claims (an idempotent no-op) is unaffected, and :meth:`current` still
+    serves the readable high-water. There is no release method and no override
+    flag: the hold clears only by a restart with the file readable.
     """
 
     def __init__(self, recover: Optional[Callable[[], int]] = None) -> None:
@@ -86,6 +107,22 @@ class SeqAllocator:
         # recovered seq is already committed on disk, so they begin equal.
         self._seq = start
         self._committed = start
+        self._held: Optional[str] = None
+
+    def hold(self, reason: str) -> None:
+        """Refuse every future seq from this allocator (#4512). One way, no release.
+
+        ``reason`` is for the operator's log, never for a response body. A
+        second call keeps the FIRST reason: the first unreadable file is the
+        one the stderr line already named.
+        """
+        if self._held is None:
+            self._held = str(reason) or "held"
+
+    @property
+    def held(self) -> Optional[str]:
+        """The reason allocation is held, or ``None`` when it is not. Read-only."""
+        return self._held
 
     def current(self) -> int:
         """Return the published high-water-mark — the latest **committed** seq.
@@ -154,6 +191,9 @@ class SeqAllocator:
             The newly assigned sequence number (``current() + 1`` at entry).
         """
         with self._lock:
+            if self._held is not None:
+                # Before the bump: a refused allocation burns no seq (#4512).
+                raise AllocationHeld(self._held)
             self._seq += 1
             seq = self._seq
             yield seq
@@ -191,6 +231,9 @@ class SeqAllocator:
             def claim() -> int:
                 if claimed:
                     raise RuntimeError("SeqAllocator.locked(): claim() may be called once")
+                if self._held is not None:
+                    # Before the bump (#4512); a body that never claims never gets here.
+                    raise AllocationHeld(self._held)
                 self._seq += 1
                 claimed.append(self._seq)
                 return claimed[0]
