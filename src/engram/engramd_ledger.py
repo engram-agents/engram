@@ -25,8 +25,9 @@ RETENTION is by age only (LEDGER_RETENTION_SECONDS), on the wall clock; there is
 refuses (deletes nothing) whenever more than the window has passed since its last run, a forward clock jump or an
 idle gap alike; a smaller jump counts as real age, so a row can go that much early. A row can hold node ids from a reply for the whole window, also for a node retracted since.
 The snapshot views exclude the table. The text dump the backup commits to git (`engram_backup.dump_stripped`)
-does not: it includes the table's rows, and git keeps their history, so the window bounds the live table only.
-Keeping them is deliberate, so a restored store replays consistently.
+keeps its CREATE TABLE and none of its rows, so git history holds no ledger row. A store restored from that dump
+has an empty ledger: a request_id sent before the restore is not replayed, so a retry of it runs again. A binary
+copy of the store keeps the rows.
 
 LOCKS: the unblock ops hold the store's write lock (their open transaction) and the owner's `_owner_lock`
 across the run file's read, write and fsyncs, so other writers wait for that. Lock order: `_unblock_lock`,

@@ -29,6 +29,7 @@ _SRC = Path(__file__).resolve().parent.parent / "src" / "engram"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
+import engram_backup  # noqa: E402
 import engram_core  # noqa: E402
 import engram_snapshot_views  # noqa: E402
 import engramd_client as ec  # noqa: E402
@@ -89,6 +90,17 @@ def send(owner_or_home, method, params, rid, timeout=8.0) -> dict:
     return json.loads(data.decode("utf-8"))
 
 
+def _publish_store(home: Path) -> None:
+    """`pp.make_store` builds a real vec0 store, which needs sqlite extension loading (absent on some Mac Pythons)."""
+    probe = sqlite3.connect(":memory:")
+    try:
+        if not hasattr(probe, "enable_load_extension"):
+            pytest.skip("this Python's sqlite3 has no enable_load_extension, so no vec0 store can be built")
+    finally:
+        probe.close()
+    pp.make_store(home)
+
+
 class Case:
     """One recording op: its store, its call, a different-payload call and its observable effect."""
 
@@ -100,7 +112,7 @@ class Case:
         elif op == "fill_embeddings":
             fe.make_store(home)
         elif op == "publish_prepared_embeddings":
-            pp.make_store(home)
+            _publish_store(home)
         else:
             ur.make_store(home)
 
@@ -1083,3 +1095,83 @@ def test_l12_the_in_memory_stores_are_gone(home):
     for name in ("_use_reward_seen", "_fill_embeddings_seen", "_publish_prepared_seen", "_unblock_seen"):
         assert not hasattr(owner, name), name
     assert not hasattr(eo, "USE_REWARD_DEDUPE_CAP")
+
+
+# --- the text dump carries the table, never its rows ---------------------------------------------------
+
+_DECOY_ROWS_TABLE = TABLE + "_neighbour"
+_DECOY_TEXT = f'INSERT INTO "{TABLE}" VALUES(\'a row of another table\');'
+_LEDGER_RID = "rid-that-must-not-reach-the-dump"
+
+
+def _store_with_a_ledger_row(home: Path) -> Path:
+    ur.make_store(home)
+    db = home / "knowledge.db"
+    db_exec(home, lg.INSERT_SQL, ("use_reward", _LEDGER_RID, "d" * 64, '{"status":"ok"}', "durable", time.time()))
+    db_exec(home, f"CREATE TABLE {_DECOY_ROWS_TABLE} (v TEXT)")
+    db_exec(home, f"INSERT INTO {_DECOY_ROWS_TABLE} VALUES ('neighbour-row')")
+    db_exec(home, "UPDATE nodes SET claim = ? WHERE id = 'n_mid'", (_DECOY_TEXT,))
+    return db
+
+
+def _table_rows(db: Path) -> dict:
+    conn = sqlite3.connect(str(db))
+    try:
+        names = [r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'nodes_fts%'"
+            " AND name NOT LIKE 'vec_nodes%' AND name NOT LIKE 'sqlite_%'")]
+        return {n: conn.execute(f"SELECT COUNT(*) FROM {n}").fetchone()[0] for n in names}
+    finally:
+        conn.close()
+
+
+@pytest.fixture(params=["native", "stdlib-helper"])
+def iterator_kind(request, monkeypatch):
+    if request.param == "stdlib-helper":
+        helper = engram_backup._load_stdlib_iterdump()
+        monkeypatch.setattr(engram_backup, "_select_dump_iterator",
+                            lambda conn: ((lambda: helper(conn)), "stdlib-helper"))
+    elif not hasattr(sqlite3.Connection, "iterdump"):
+        pytest.skip("this sqlite3 has no Connection.iterdump")
+    return request.param
+
+
+def test_the_text_dump_has_the_ledger_table_and_none_of_its_rows(home, tmp_path, iterator_kind):
+    db = _store_with_a_ledger_row(home)
+    before = _table_rows(db)
+    assert before[TABLE] == 1
+    out = tmp_path / "knowledge.sql"
+    assert engram_backup.dump_stripped(str(db), str(out))["iterator_kind"] == iterator_kind
+    text = out.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    assert any(ln.lstrip().startswith("CREATE TABLE") and f"{TABLE} (" in ln for ln in lines), "no CREATE TABLE"
+    assert not [ln for ln in lines if ln.startswith((f'INSERT INTO "{TABLE}" ', f"INSERT INTO {TABLE} "))]
+    assert _LEDGER_RID not in text
+    assert _table_rows(db) == before, "the source store must be untouched"
+    restored = tmp_path / "restored.db"
+    conn = sqlite3.connect(str(restored))
+    try:
+        conn.executescript(text)
+        assert conn.execute("SELECT claim FROM nodes WHERE id = 'n_mid'").fetchone()[0] == _DECOY_TEXT
+        assert conn.execute(f"SELECT v FROM {_DECOY_ROWS_TABLE}").fetchall() == [("neighbour-row",)]
+    finally:
+        conn.close()
+    assert _table_rows(restored) == {**before, TABLE: 0}
+
+
+def test_verify_roundtrip_passes_on_a_store_with_ledger_rows(home):
+    db = _store_with_a_ledger_row(home)
+    engram_backup.verify_roundtrip(str(db))
+    assert _table_rows(db)[TABLE] == 1
+
+
+def test_the_dump_names_the_ledgers_own_table(home):
+    assert engram_backup.ROWS_NOT_DUMPED_TABLES == (lg.LEDGER_TABLE,)
+
+
+def test_a_store_without_the_ledger_table_still_dumps(home, tmp_path):
+    ur.make_store(home)
+    db_exec(home, f"DROP TABLE {TABLE}")
+    out = tmp_path / "knowledge.sql"
+    engram_backup.dump_stripped(str(home / "knowledge.db"), str(out))
+    assert TABLE not in out.read_text(encoding="utf-8")

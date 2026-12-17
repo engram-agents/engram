@@ -80,10 +80,14 @@ _WRITTEN = {
 }
 
 
-def _not_ok(res, what: str, check: str) -> dict:
+def _not_ok(res, what: str, check: str, retried: bool = False) -> dict:
     """The failure dict of a run write. A refusal that came AFTER the write (`commit` says so) is marked `written`
-    and says how to check, never that the write did not happen."""
-    said = _WRITTEN.get(getattr(res, "commit", None))
+    and says how to check, never that the write did not happen. So is a RETRIED answer with no `commit`: it speaks for
+    the second attempt only, and the first one's outcome is unknown."""
+    commit = getattr(res, "commit", None)
+    said = _WRITTEN.get(commit)
+    if said is None and retried and commit is None:
+        said = _WRITTEN["committed_unverified"]
     if said is None:
         return {"ok": False, "error": reason_of(res)}
     return {"ok": False, "written": True,
@@ -109,26 +113,29 @@ def fetch(data_dir, session, *, touch: bool = True) -> dict:
 
 
 def _write(method: str, params: dict, data_dir):
-    """One write, and on an INDETERMINATE answer (Unavailable timeout/protocol) exactly ONE retry with the SAME request id:
-    the owner's dedupe store answers it with the original reply, so a lost reply never changes what the call reports."""
+    """One write, and on an INDETERMINATE answer (Unavailable timeout/protocol) exactly ONE retry with the SAME request id.
+    If the first attempt's row is in the owner's write ledger, the retry replays its outcome without a second write; with
+    no row (the attempt failed, or stopped between the run file and the ledger commit) the retry runs the op, and may be
+    refused (`busy`, say). -> (answer, retried); (None, False) when there is no client."""
     if _ec is None:
-        return None
+        return None, False
     rid = str(uuid.uuid4())
     res = _ec.write(method, params, request_id=rid, socket_path=_socket(data_dir))
-    if isinstance(res, _ec.Unavailable) and res.reason in ("timeout", "protocol"):
+    retried = isinstance(res, _ec.Unavailable) and res.reason in ("timeout", "protocol")
+    if retried:
         res = _ec.write(method, params, request_id=rid, socket_path=_socket(data_dir))
-    return res
+    return res, retried
 
 
 def start(data_dir, session: str, targets: list, started_by: str) -> dict:
     """-> {"ok": True, "run": {...}, "replaced": {...} | None} or {"ok": False, "error": str}, plus "written": True
-    when the owner wrote the run file and then refused (see `_not_ok`)."""
+    when the run file was, or may have been, written although the call failed (see `_not_ok`)."""
     try:
-        res = _write(START, {"session_key": session, "targets": list(targets), "started_by": started_by}, data_dir)
+        res, retried = _write(START, {"session_key": session, "targets": list(targets), "started_by": started_by}, data_dir)
     except Exception as exc:
         return {"ok": False, "error": f"owner call failed ({type(exc).__name__}: {exc})"}
     if res is None or not isinstance(res, _ec.Ok):
-        return _not_ok(res, "the unblock run", "engram_cascade_frontier() shows the active run")
+        return _not_ok(res, "the unblock run", "engram_cascade_frontier() shows the active run", retried)
     return {"ok": True, "run": res.result["run"], "replaced": res.result["replaced"],
             "expired": res.result.get("expired")}
 
@@ -137,9 +144,10 @@ def end(data_dir, session: str) -> dict:
     """-> {"ok": True, "ended": {...} | None, "expired": {...} | None} or {"ok": False, "error": str}. `expired` is the
     notice for a run that had already expired when this end removed it (the last reply that carries it)."""
     try:
-        res = _write(END, {"session_key": session}, data_dir)
+        res, retried = _write(END, {"session_key": session}, data_dir)
     except Exception as exc:
         return {"ok": False, "error": f"owner call failed ({type(exc).__name__}: {exc})"}
     if res is None or not isinstance(res, _ec.Ok):
-        return _not_ok(res, "the end of the unblock run", "engram_cascade_frontier() shows whether a run is still active")
+        return _not_ok(res, "the end of the unblock run", "engram_cascade_frontier() shows whether a run is still active",
+                       retried)
     return {"ok": True, "ended": res.result["ended"], "expired": res.result.get("expired")}
