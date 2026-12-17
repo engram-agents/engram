@@ -3,27 +3,6 @@
   "description": "Convention map for non-imported surfaces \u2014 hooks, shells, skills, templates, packaging. Layer 2 of tools/run_touched_tests.py selection. All test_globs verified to exist at seeding time (2026-06-06). Aspirational or non-existent test targets must use full_suite_fallback=true rather than invented paths. A changed file selects the UNION of the test_globs of every matching row (row order does not matter); a matching row with full_suite_fallback requests the full suite wherever it sits.",
   "mappings": [
     {
-      "path_prefix_or_glob": "engram_core.py",
-      "test_globs": [
-        "tests/test_named_person_cards_5287.py"
-      ],
-      "note": "person-name matcher and named_persons cards (#5287)"
-    },
-    {
-      "path_prefix_or_glob": "engram_observation.py",
-      "test_globs": [
-        "tests/test_named_person_cards_5287.py"
-      ],
-      "note": "person-name matcher and named_persons cards (#5287)"
-    },
-    {
-      "path_prefix_or_glob": "engram_query.py",
-      "test_globs": [
-        "tests/test_named_person_cards_5287.py"
-      ],
-      "note": "person-name matcher and named_persons cards (#5287)"
-    },
-    {
       "path_prefix_or_glob": "hooks/claude/context_tracker.py",
       "test_globs": [
         "tests/test_drowsiness_display_levels.py",

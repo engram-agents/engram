@@ -8217,8 +8217,8 @@ def person_term_position(term, text_lower):
     letter/digit/underscore. This still blocks the "Al" ⊂ "Alex" false positive
     (both ASCII) while treating any CJK-adjacent position as a valid boundary.
     """
-    if not term:
-        return None
+    if not term or term.lower() not in text_lower:
+        return None  # no substring, no match: skip building the regex
     pattern = (r'(?<![A-Za-z0-9_])' + re.escape(term.lower())
                + r'(?![A-Za-z0-9_])')
     match = re.search(pattern, text_lower)

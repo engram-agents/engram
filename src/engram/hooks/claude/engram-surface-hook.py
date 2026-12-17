@@ -2808,16 +2808,24 @@ _CARD_NO_PRONOUNS = "pronouns not recorded: use the name"
 
 
 def _card_field(value, limit: int) -> str:
-    """One card field on one line: whitespace collapsed, clipped to `limit`
-    characters plus an ellipsis; "" for anything that is not a string."""
+    """One card field on one line: whitespace collapsed; non-printable
+    characters (controls, bidi overrides) and the recall fence brackets dropped,
+    zero-width (non-)joiners kept; then clipped to `limit` characters plus an
+    ellipsis. "" for anything that is not a string."""
     if not isinstance(value, str):
         return ""
-    text = " ".join(value.split())
+    # Whitespace first: a newline or an ideographic space is not "printable".
+    text = "".join(
+        c for c in " ".join(value.split())
+        if c in "\u200c\u200d" or (c.isprintable() and c not in "⟦⟧")
+    )
+    text = " ".join(text.split())
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def _named_person_card_lines(result: dict) -> list:
-    """The one-line cards for `result["named_persons"]`, plus one overflow line.
+def _named_person_card_lines(result: dict) -> tuple:
+    """(lines, ids): the one-line cards for `result["named_persons"]` plus one
+    overflow line, and the ids of the people a card was rendered for.
 
     The daemon selects the people; this only renders. Cards are outside the
     specials slots and the per-node ledger: nothing is read from or written to
@@ -2825,8 +2833,9 @@ def _named_person_card_lines(result: dict) -> list:
     """
     persons = result.get("named_persons")
     if not isinstance(persons, list):
-        return []
+        return [], set()
     lines = []
+    ids = set()
     for person in persons:
         if not isinstance(person, dict):
             continue
@@ -2839,10 +2848,12 @@ def _named_person_card_lines(result: dict) -> list:
         if relation:
             line += f" · {relation}"
         lines.append(line)
+        if isinstance(person.get("id"), str):
+            ids.add(person["id"])
     overflow = result.get("named_persons_overflow")
     if lines and isinstance(overflow, int) and overflow > 0:
         lines.append(f"  👤 (+{overflow} more people named)")
-    return lines
+    return lines, ids
 
 
 def _attached_library_lines(pack_results: list | None) -> list:
@@ -2998,7 +3009,7 @@ def format_nudge(
     total = result.get("match_count", 0)
     # #5287: built from the daemon's own list, before anything below trims the
     # result; a named person is shown even when the search matched no node.
-    card_lines = _named_person_card_lines(result)
+    card_lines, carded_ids = _named_person_card_lines(result)
     if total == 0:
         return _cards_only_block(total, card_lines, pack_results)
 
@@ -3125,6 +3136,9 @@ def format_nudge(
 
     # Special nodes — rendered BEFORE top_claims
     special = result.get("special_nodes", [])
+    # #5287: a person shown only as a card is not listed again further down. One
+    # with a special_nodes entry (they have moments) renders as that entry.
+    card_only_ids = carded_ids - {s.get("id") for s in special or []}
     special_rendered_count = 0
     if special:
         from collections import Counter
@@ -3298,6 +3312,7 @@ def format_nudge(
                     rendered_ids_this_prompt | suppressed_ids
                     | {d.get("id") for d in demoted_candidates}
                     | suppressed_echo_ids
+                    | card_only_ids
                 )
                 for nid in not_recalled_ids:
                     if len(reserved_lines) >= reserve_n:
@@ -3389,6 +3404,7 @@ def format_nudge(
         | {d.get("id") for d in demoted_candidates}
         | budget_cut_ids
         | suppressed_echo_ids
+        | card_only_ids
     )
     others_candidates: list[dict] = []
     for m in matched_meta:
@@ -3471,7 +3487,7 @@ def format_nudge(
         # excluded_from_others was already snapshotted. Reusing the stale
         # snapshot here would silently readmit exactly the single-match
         # case this fix targets.
-        _fallback_excluded = suppressed_ids | suppressed_echo_ids
+        _fallback_excluded = suppressed_ids | suppressed_echo_ids | card_only_ids
         matched_ids = [
             mid for mid in result.get("matched_ids", [])
             if mid not in _fallback_excluded
