@@ -5929,6 +5929,23 @@ class EngramdOwner:
             },
         }
 
+    # -- the write ledger (#5298) ------------------------------------------------
+
+    _ledger_now = staticmethod(time.time)
+
+    def _ledger_lookup(self, method: str, request_id: str, digest: bytes, reused) -> "dict | None":
+        return None
+
+    def _ledger_fresh_connection(self) -> sqlite3.Connection:
+        """A connection that has never seen the write (opened per call, never pooled)."""
+        return sqlite3.connect(str(self.store_path))
+
+    def _ledger_settle(self, conn, guard, entry, response: dict, verdict: str) -> None:
+        return None
+
+    def _ledger_prune_locked(self) -> str:
+        return ""
+
     # -- the owner's first write (#3822) ---------------------------------------
 
     def _use_reward_memory_config(self) -> dict:

@@ -206,6 +206,11 @@
       "tier": "essential"
     },
     {
+      "path": "engramd_ledger.py",
+      "tier": "essential",
+      "note": "engram#5298 (S-4.0, part of #2652): the owner's durable write ledger (statements, digest, replay forms, age prune). Imported by engramd_owner.py (essential), so same tier."
+    },
+    {
       "path": "engramd_owner.py",
       "tier": "essential"
     },
