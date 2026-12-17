@@ -70,7 +70,7 @@ from test_owner_path_too_long_4868 import (  # noqa: E402
     _sr_store, _WATCH,
 )
 from test_owner_serving_probe_3736 import (  # noqa: E402
-    _FakeUnavailable, _probe_budget, _run_serving_with_script,
+    _FakeRejected, _FakeUnavailable, _probe_budget, _run_serving_with_script,
 )
 from test_store_read_2652_unit02 import _unavailable  # noqa: E402
 
@@ -202,6 +202,14 @@ def test_k1b_permission_is_a_reason_with_its_own_remedy_row():
     agent, human = ec._REMEDY_STEPS["permission"]
     assert agent and human
     assert NOT_HELP in " ".join(agent + human).lower()
+    # the agent steps and the human steps each carry the message on their own (a joined check passes if one half does)
+    for who, steps in (("agent", agent), ("human", human)):
+        text = " ".join(steps).lower()
+        assert NOT_HELP in text, (who, steps)
+        # drop the two negated phrasings, then no step may tell the reader to restart / start / (re)start the owner
+        residue = text.replace(NOT_HELP, "").replace("do not restart the owner", "")
+        for verb in ("restart", "(re)start", "start "):
+            assert verb not in residue, (who, verb, steps)
 
 
 # ------------------------------------------------------------------------------------------ A1: store_read
@@ -583,6 +591,17 @@ def test_b8_a_permission_ping_is_ambiguous_at_once_and_never_notserving(monkeypa
     assert "\n" not in verdict, verdict
     assert ncalls == 1, "this caller cannot address the socket, and that stays true: no further polling, got %d" % ncalls
     assert elapsed < _probe_budget() / 2, "returned after %.2fs: it kept polling" % elapsed
+
+
+def test_b8_a_rejected_permission_is_an_owner_that_answered_so_it_stays_budgeted_notserving(monkeypatch):
+    """`serving()` matches `permission` by equality: a Rejected whose reason is `permission` (rendered
+    `rejected-permission`) is an owner that ANSWERED, so it keeps the full polling budget -- never `ambiguous:`."""
+    verdict, ncalls, elapsed = _run_serving_with_script(monkeypatch, [_FakeRejected("permission")])
+    assert verdict.startswith("notserving:"), verdict
+    assert not verdict.startswith("ambiguous"), verdict
+    assert verdict.endswith("(last: rejected-permission)"), verdict
+    assert ncalls > 1, "the full budget is still polled"
+    assert elapsed >= _probe_budget() / 2, "returned after %.2fs: it did not use the window" % elapsed
 
 
 def test_b8_control_down_still_polls_and_says_notserving_with_last_down(monkeypatch):
