@@ -426,35 +426,14 @@ PURE_READ_TOOLS = [
     ("engram_embedding_cluster", {"node_ids": "@ids"}, True),
 ]
 
-# FINDINGS (#5297 phase 0 runtime trace): these two tools are not pure read at the statement level.
-# Both reach `_get_embedding_restore_flag`, which runs `CREATE TABLE IF NOT EXISTS
-# embedding_restore_state` on every call. The table exists after setup, so the statement is a no-op
-# that `PRAGMA query_only=ON` lets through, but the verb check (layer three) refuses it, as it must
-# (and the authorizer, layer two, would deny the CREATE_TABLE action too): a read lender cannot tell
-# a no-op CREATE from a real one. Until that call is moved out of the read
-# path, these two bodies cannot run on a read lender. strict=True: when the call is fixed, the
-# cell turns XPASS and fails, forcing this table to be updated.
-_NOT_PURE_AT_STATEMENT_LEVEL = {
-    "engram_stats": "stats reaches _get_embedding_restore_flag -> CREATE TABLE IF NOT EXISTS",
-    "engram_diagnose": "diagnose reaches _get_embedding_restore_flag -> CREATE TABLE IF NOT EXISTS",
-}
-
-
-class _ExpectedRefusal(Exception):
-    """Raised by cell 11 ONLY when a known-impure body hits the lender's own write refusal. The
-    strict xfail below is pinned to this type, so any other error (a different RuntimeError, a
-    DB-missing error) is a real failure, not an expected one."""
+# FINDING (#5297 phase 0 runtime trace), now closed: engram_stats and engram_diagnose reached
+# `_get_embedding_restore_flag`, which ran a `CREATE TABLE IF NOT EXISTS` on every call and so could
+# not run on a read lender. That helper is a pure read now, so all eleven tools run here as plain
+# cells: a body that issues a write on a read lender fails its cell.
 
 
 def _params():
-    out = []
-    for name, payload, opens in PURE_READ_TOOLS:
-        marks = []
-        if name in _NOT_PURE_AT_STATEMENT_LEVEL:
-            marks.append(pytest.mark.xfail(strict=True, raises=_ExpectedRefusal,
-                                           reason=_NOT_PURE_AT_STATEMENT_LEVEL[name]))
-        out.append(pytest.param(name, payload, opens, marks=marks, id=name))
-    return out
+    return [pytest.param(name, payload, opens, id=name) for name, payload, opens in PURE_READ_TOOLS]
 
 
 @pytest.mark.parametrize("name,payload,opens", _params())
@@ -473,12 +452,7 @@ def test_11_pure_read_tool_only_reads_through_get_db(srv, name, payload, opens):
     fn = getattr(srv, name)
     try:
         with core.lend_connection(provider):
-            try:
-                out = fn() if payload is None else fn(payload_json=json.dumps(payload))
-            except core.LentConnectionWriteRefused as refusal:
-                if name in _NOT_PURE_AT_STATEMENT_LEVEL:
-                    raise _ExpectedRefusal(str(refusal)) from refusal
-                raise
+            out = fn() if payload is None else fn(payload_json=json.dumps(payload))
     finally:
         real.close()
     assert isinstance(out, str)
@@ -573,14 +547,8 @@ def test_10g_s3a_bodies_run_green_with_the_authorizer_on(srv, name, payload):
         if payload is not None and payload.get("node_ids") == "@ids":
             payload = dict(payload, node_ids=list(srv._seam_test_ids))
         fn = getattr(srv, name)
-        try:
-            with core.lend_connection(lambda: lent):
-                out = fn() if payload is None else fn(payload_json=json.dumps(payload))
-        except core.LentConnectionWriteRefused as refusal:
-            if name in _NOT_PURE_AT_STATEMENT_LEVEL:
-                pytest.xfail(f"known (cell 11): {refusal}")
-            raise
-        assert name not in _NOT_PURE_AT_STATEMENT_LEVEL, f"{name} turned pure: update the table above"
+        with core.lend_connection(lambda: lent):
+            out = fn() if payload is None else fn(payload_json=json.dumps(payload))
         json.loads(out)
         assert lent.refused_writes == []
         _assert_still_guarded(real)
