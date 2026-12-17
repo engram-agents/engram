@@ -135,6 +135,11 @@ def _h(seed: str, token: str) -> str:
     return hashlib.sha256((seed + ":" + token).encode("utf-8")).hexdigest()
 
 
+def _order_h(seed: str, token: str) -> str:
+    """Presentation order key (engram#5286), written here from the contract, never imported from the tool."""
+    return hashlib.sha256((seed + ":order:" + token).encode("utf-8")).hexdigest()
+
+
 def oracle_draw(db: Path, seed: str):
     con = sqlite3.connect(db)
     rows = con.execute(f"select {COLUMNS} from nodes").fetchall()
@@ -496,9 +501,10 @@ def test_5_key_contents(drawn):
     assert sorted(i["index"] for i in items.values() if i["source"] == "decoy") == [1, 2, 3, 4]
 
 
-def test_5_item_numbers_follow_the_final_hash_order(drawn):
+def test_5_item_numbers_follow_the_final_order_key_order(drawn):
+    # engram#5286: item numbers follow the presentation key (":order:" salt), not the selection key.
     tokens = [v["id"] if v["source"] == "own" else f"decoy-{v['index']}" for v in drawn["key"]["items"].values()]
-    assert tokens == sorted(tokens, key=lambda t: _h("seed-A", t))
+    assert tokens == sorted(tokens, key=lambda t: _order_h("seed-A", t))
 
 
 def _unblind(d, labels):
