@@ -1385,7 +1385,7 @@ def test_window_count_of_nine_digits_is_the_largest_accepted_shape(wworld):
     assert "999999999" in r.stderr and "holds" in r.stderr
 
 
-# -- no option: the draw is exactly what it was ----------------------------------------------------------
+# -- no option: the draw matches its frozen hashes ----------------------------------------------------------
 
 # Re-frozen for engram#5286 (the packet order key: item order and the key's "order" field changed by contract; the
 # own selection is pinned separately by literal ids in test_model_switch_read_order_5286.py).  Computed from
