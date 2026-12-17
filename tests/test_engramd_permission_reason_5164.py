@@ -25,6 +25,8 @@ Contract (each cell written before the change, and run on the base commit):
   B5  engram_core._classify_owner_for_setup: not `down`, its own state `permission`
   B6  engram_core._decide_setup_beside_owner: permission takes the SAFE route (never `direct`), and says this
       process cannot reach the owner's socket, never "the engramd owner is up"
+  B8  the owner serving probe (hooks/claude/_engramd_owner_hook_io.serving): a `permission` ping is `ambiguous:` AT
+      ONCE (no polling), like `path_too_long`; `down` still polls and says `notserving:` with `(last: down)`
   B7  the write-path check after `ensure_setup` (owner_reason == "permission") takes the same safe route
 """
 
@@ -65,6 +67,9 @@ from test_config_missing_via_owner_5098 import (  # noqa: E402
 from test_owner_path_too_long_4868 import (  # noqa: E402
     ISC_FLAG, SEED_NODES, SR_FLAG, STORE_READ, SELFCHECK, _isc_store, _load, _OPENS, _set_flag, _sr_lines,
     _sr_store, _WATCH,
+)
+from test_owner_serving_probe_3736 import (  # noqa: E402
+    _FakeUnavailable, _probe_budget, _run_serving_with_script,
 )
 from test_store_read_2652_unit02 import _unavailable  # noqa: E402
 
@@ -517,3 +522,21 @@ def test_b7_control_a_down_failure_on_the_write_is_still_direct(setup_home, monk
     monkeypatch.setattr(engram_core, "_classify_owner_for_setup", lambda *_a, **_k: "live")
     monkeypatch.setattr(ec, "write", lambda *a, **k: _un("down"))
     assert engram_core._decide_setup_beside_owner(engram_core.SETUP_WAIT_SERVER) == ("direct", None)
+
+
+# ------------------------------------------------------------------------------------------ B8: the serving probe
+
+def test_b8_a_permission_ping_is_ambiguous_at_once_and_never_notserving(monkeypatch):
+    verdict, ncalls, elapsed = _run_serving_with_script(monkeypatch, [_FakeUnavailable("permission")])
+    assert verdict.startswith("ambiguous:"), verdict
+    assert not verdict.startswith("notserving"), verdict
+    assert "permission" in verdict and NOT_HELP in verdict, verdict
+    assert "\n" not in verdict, verdict
+    assert ncalls == 1, "this caller cannot address the socket, and that stays true: no further polling, got %d" % ncalls
+    assert elapsed < _probe_budget() / 2, "returned after %.2fs: it kept polling" % elapsed
+
+
+def test_b8_control_down_still_polls_and_says_notserving_with_last_down(monkeypatch):
+    verdict, ncalls, elapsed = _run_serving_with_script(monkeypatch, [_FakeUnavailable("down")])
+    assert verdict == "notserving:no healthy ping answer within %gs (last: down)" % _probe_budget(), verdict
+    assert ncalls > 1 and elapsed >= _probe_budget() / 2

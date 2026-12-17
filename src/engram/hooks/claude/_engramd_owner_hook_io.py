@@ -42,7 +42,9 @@ Subcommands (the shell switches on what they print; they never raise, and exit 0
       engramd_client is `ambiguous:`, which claims nothing about the owner. So is a ping the
       client answers `path_too_long` (#4870): the socket path for this ENGRAM_HOME spelling is
       over the AF_UNIX limit, so nothing was asked of any owner; it returns at once, since a
-      too-long path stays too long. Launches nothing.
+      too-long path stays too long. So is a ping answered `permission` (#5164): this process
+      cannot reach the socket, nothing was asked of any owner, and it returns at once with the
+      permission remedy. Launches nothing.
   report <home> <message>      -> one JSON object on stdout
       Appends `[ts] [start-engramd-owner] <message>` (the FULL message) to
       `<home>/engramd-owner.log` when that is a regular file (silently skipped
@@ -200,7 +202,7 @@ def maintlock(home: str) -> str:
 
 def _probe_why(ec, result) -> str:
     """One short ASCII token for a ping that did not come back healthy: the client's own
-    Unavailable reason code (`down`, `path_too_long`, `timeout`, `protocol`, `busy`,
+    Unavailable reason code (`down`, `permission`, `path_too_long`, `timeout`, `protocol`, `busy`,
     `busy_or_stuck`, `local`, `internal`), or `rejected-<reason>` when the owner answered and refused the ping. Sanitised:
     this token lands in a one-line report, and a hostile or broken owner must not be able to
     break the line."""
@@ -225,9 +227,9 @@ def serving(home: str) -> str:
     cannot extend the call. Attempts are repeated until the deadline, because an owner that has just
     been launched may still be binding its socket -- a single immediate connect would misreport that
     transient as "not serving". The loop runs its whole budget (it never gives up one poll early),
-    so the window this report names is the window the probe actually used (#3736 round-2 F2). The one
-    exception is `path_too_long` (#4870, below): that answer is `ambiguous:`, not `notserving:`, so it
-    names no window.
+    so the window this report names is the window the probe actually used (#3736 round-2 F2). The only
+    exceptions are `path_too_long` (#4870) and `permission` (#5164), below: those answers are `ambiguous:`, not
+    `notserving:`, so they name no window.
 
     `notserving:` is a BUDGETED claim -- "no healthy ping answer within T" -- and can never be
     "the owner does not serve". `ambiguous:` means the probe itself could not run (no importable
@@ -237,9 +239,14 @@ def serving(home: str) -> str:
     #4870: a ping the client answers `path_too_long` (the owner socket path for this ENGRAM_HOME
     spelling is over the AF_UNIX limit; nothing was sent) returns `ambiguous:` AT ONCE, without
     polling -- a too-long path stays too long, and it says nothing about an owner started under a
-    shorter spelling of the same home, which may be live and serving. Only that exact reason: every
+    shorter spelling of the same home, which may be live and serving. Only that exact reason (and `permission`, below): every
     other one (`down`, `timeout`, `protocol`, `busy`, `rejected-*` including a Rejected whose reason
     is path_too_long, ...) keeps the full budget and the `(last: <why>)` text.
+
+    #5164: a ping the client answers `permission` (this caller cannot reach the socket: EACCES / EPERM on the socket
+    file or a directory on its path; nothing was sent) returns `ambiguous:` AT ONCE too, naming the permission and its
+    remedy: nothing is claimed about the owner, and the failure does not change by polling. `down` (and the rest) is
+    unchanged.
     """
     try:
         ec = _import_client()
@@ -277,6 +284,14 @@ def serving(home: str) -> str:
         # A too-long path stays too long, so there is nothing to wait for: return at once.
         if why == "path_too_long":
             return "ambiguous:owner socket path too long for this ENGRAM_HOME spelling"
+        # #5164: the client's `permission` means THIS caller cannot reach the socket (EACCES / EPERM on the file or a
+        # directory on its path) and nothing was sent, so it says nothing about whether an owner runs: `notserving:`
+        # would be a false claim about an owner that may be live and serving. Returned at once, as for path_too_long:
+        # the permission failure does not change while we poll. Equality again: `rejected-permission` is an owner that
+        # answered, and keeps the budget.
+        if why == "permission":
+            return ("ambiguous:owner socket not reachable by this process (permission); fix the socket file's mode "
+                    "and the search permission of its directories for this user (restarting the owner will not help)")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
