@@ -9,6 +9,13 @@ with an `-alpha` suffix during the alpha phase.
 
 ## [Unreleased]
 
+### Added
+
+- `tools/model_switch_read.py draw` takes `--window FROM TO COUNT`: it draws COUNT of your own nodes created from
+  FROM to TO (`YYYY-MM-DD`, both days included, judged in UTC) as one stratum, instead of the six strata. It refuses,
+  and writes nothing, if the window holds fewer than COUNT candidates, and it cannot be combined with
+  `--allow-short`. Without the option the draw is unchanged.
+
 ## [v0.5.8] - 2026-12-12
 
 A patch release. The changes merged on `dev` since v0.5.7 ship with it. Read

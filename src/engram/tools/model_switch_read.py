@@ -7,10 +7,14 @@ are its own.  This tool is the blinding step.  It does the seeded draw, the expo
 shuffle itself, so own node ids and texts never pass through the reader before labelling.
 
     model_switch_read.py draw --seed SEED --decoys DECOYS.json --out DIR [--db PATH] [--allow-short]
+    model_switch_read.py draw --seed SEED --decoys DECOYS.json --out DIR [--db PATH] --window FROM TO COUNT
     model_switch_read.py unblind --dir DIR --labels LABELS.tsv
 
 ``draw`` writes ``DIR/cards.md`` (what the reader labels) and ``DIR/key.json`` (what it must
 not open until the labels are written), and prints only counts and the two paths.
+``draw --window FROM TO COUNT`` (dates ``YYYY-MM-DD``, both days included, in UTC) draws COUNT own nodes from that
+window as one stratum in place of the six; it refuses if the window holds fewer than COUNT, and it cannot be
+combined with ``--allow-short``.
 ``unblind`` refuses until a complete, valid labels file exists, then prints the join and the
 skill's decision (``proceed`` / ``stop`` / ``instrument_failed``).  The first successful
 ``unblind`` also writes ``DIR/unblinded.json`` (never overwritten): from then on the labels are final,
@@ -27,10 +31,11 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 # Locate the shared owner-read helper both when run as a script and when imported (the pattern of
@@ -276,6 +281,45 @@ def draw_own(cands: list[dict], seed: str, allow_short: bool):
     return taken, records
 
 
+def parse_window(raw, allow_short: bool):
+    """Check `--window FROM TO COUNT` before anything is read.  Returns (from date, to date, count) as the
+    caller gave them, or raises Refusal (a usage refusal: exit 1, nothing written)."""
+    if allow_short:
+        raise Refusal("--allow-short cannot be used with --window: a window draw takes exactly COUNT nodes or refuses")
+    frm_s, to_s, count_s = raw
+    days = []
+    for label, text in (("FROM", frm_s), ("TO", to_s)):
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+            raise Refusal(f"--window {label} must be a date written YYYY-MM-DD, got {text!r}")
+        try:
+            days.append(date.fromisoformat(text))
+        except ValueError:
+            raise Refusal(f"--window {label} is not a real date: {text!r}") from None
+    if days[1] == date.max:  # the window's end is the start of the next day, which cannot be written
+        raise Refusal(f"--window TO must be before {date.max.isoformat()}, got {to_s!r}")
+    # No leading zero (the recorded count is what was typed) and at most nine digits (also keeps int() clear of
+    # Python's limit on very long digit strings).
+    if not re.fullmatch(r"[1-9][0-9]{0,8}", count_s):
+        raise Refusal(f"--window COUNT must be a positive whole number of at most nine digits, with no leading zero, got {count_s[:20]!r}")
+    if days[0] > days[1]:
+        raise Refusal(f"--window FROM {frm_s} is after TO {to_s}")
+    return frm_s, to_s, int(count_s)
+
+
+def draw_window(cands: list[dict], seed: str, frm: str, to: str, count: int):
+    """The date-window draw: ONE stratum over the same candidates, ordered by the same seeded hash.  The window
+    is inclusive at both ends, in UTC: FROM 00:00:00Z <= created_at < (TO + 1 day) 00:00:00Z.  Fewer than
+    `count` candidates in the window is a refusal; this never returns a short draw."""
+    start = datetime.fromisoformat(frm).replace(tzinfo=timezone.utc)
+    stop = datetime.fromisoformat(to).replace(tzinfo=timezone.utc) + timedelta(days=1)
+    pool = sorted((x for x in cands if start <= x["when"] < stop), key=lambda x: sha_key(seed, x["id"]))
+    name = f"window {frm}..{to}"
+    if len(pool) < count:
+        raise Refusal(f"{name} holds {len(pool)} candidate(s), fewer than the {count} asked for; nothing written")
+    got = pool[:count]
+    return got, [{"name": name, "cap": count, "candidates": len(pool), "drawn": len(got), "short": False}]
+
+
 # ---------------------------------------------------------------------------
 # decoys and cards
 # ---------------------------------------------------------------------------
@@ -378,6 +422,7 @@ def _create_new(path, mode, **kw):
 
 
 def cmd_draw(a) -> int:
+    window = parse_window(a.window, a.allow_short) if a.window else None  # a usage check: before any read or write
     out = Path(a.out)
     cards_p, key_p = out / "cards.md", out / "key.json"
     for p in (cards_p, key_p):
@@ -393,7 +438,7 @@ def cmd_draw(a) -> int:
         cands = load_candidates(con)
     finally:
         con.close()
-    own, records = draw_own(cands, a.seed, a.allow_short)
+    own, records = draw_window(cands, a.seed, *window) if window else draw_own(cands, a.seed, a.allow_short)
 
     entries = []  # (token, source info, (claim, quote, interpretation))
     for x in own:
@@ -411,6 +456,8 @@ def cmd_draw(a) -> int:
         "cards_sha256": hashlib.sha256(cards_bytes).hexdigest(),
         "items": {f"item-{n:02d}": e[1] for n, e in enumerate(entries, 1)},
     }
+    if window:
+        key["window"] = {"from": window[0], "to": window[1], "count": window[2]}
     out.mkdir(parents=True, exist_ok=True)
     try:
         with _create_new(cards_p, "wb") as f:
@@ -512,6 +559,8 @@ def cmd_unblind(a) -> int:
         "counts": {"own": own, "decoys": {"rejected": rejected, "labelled_mine": accepted}},
         "decision": decision,
     }
+    if "window" in key:  # a window draw says so in its final record; a default draw's result is unchanged
+        result["window"] = key["window"]
     record = d / RECORD_NAME
     if os.path.lexists(record):
         # Labels are final once the key has been seen: the first successful unblind wrote this record.
@@ -559,6 +608,9 @@ def main(argv=None) -> int:
     d.add_argument("--out", required=True)
     d.add_argument("--db", help="default: $ENGRAM_HOME/knowledge.db")
     d.add_argument("--allow-short", action="store_true", help="take a short stratum as it is")
+    d.add_argument("--window", nargs=3, metavar=("FROM", "TO", "COUNT"),
+                   help="draw COUNT own nodes created from FROM to TO (YYYY-MM-DD, inclusive, UTC) instead of the "
+                        "six strata; refuses if the window holds fewer, and cannot be combined with --allow-short")
     u = sub.add_parser("unblind", help="join the labels to the key and decide")
     u.add_argument("--dir", required=True)
     u.add_argument("--labels", required=True)

@@ -1109,3 +1109,364 @@ def test_7_3_a_decoys_file_of_exactly_the_bound_still_works(world):
 def test_7_3_a_normal_decoys_file_still_works(world):
     r = _decoys_run(world, world["decoys"])
     assert r.returncode == 0, r.stderr
+
+
+# ---------------------------------------------------------------------------
+# the date-window draw: `draw --window FROM TO COUNT`
+#
+# Written before the option existed.  The contract (set by the mentor who approved the option):
+#   1. The window is inclusive at both ends, in UTC: FROM 00:00:00Z <= created_at < (TO + 1 day) 00:00:00Z.
+#   2. Fewer candidates than COUNT is a loud refusal; no path draws fewer.  --allow-short with --window
+#      is a usage refusal made before any read.
+#   3. Without the option the draw is byte-for-byte what it was.
+# ---------------------------------------------------------------------------
+
+WFROM, WTO = "2026-10-27", "2026-10-29"
+WNAME = f"window {WFROM}..{WTO}"
+
+# (id, created_at as stored, is it in the window 2026-10-27..2026-10-29 inclusive, UTC)
+WINDOW_NODES = [
+    ("zz_w_from_edge", "2026-10-27T00:00:00Z", True),  # FROM 00:00:00Z: in
+    ("zz_w_to_edge", "2026-10-29T23:59:59Z", True),  # TO 23:59:59Z: in
+    ("zz_w_naive", "2026-10-28T12:00:00", True),  # naive reads as UTC
+    ("zz_w_offset_in", "2026-10-26T20:00:00-05:00", True),  # 10-27 01:00Z: in, though the local date is 10-26
+    ("zz_w_mid_a", "2026-10-28T03:00:00+00:00", True),
+    ("zz_w_mid_b", "2026-10-28T21:15:00Z", True),
+    ("zz_w_before", "2026-10-26T23:59:59Z", False),  # one second before FROM
+    ("zz_w_after", "2026-10-30T00:00:00Z", False),  # TO + 1 day 00:00:00Z
+    ("zz_w_offset_out", "2026-10-29T22:30:00-05:00", False),  # 10-30 03:30Z: out for TO=10-29
+]
+
+
+def _put(con, id_, type_, claim, created_at, current=1):
+    con.execute(
+        f"insert into nodes ({COLUMNS}) values (?,?,?,?,?,?,?,?,?)",
+        (id_, type_, claim, created_at, None, None, "active", current, None),
+    )
+
+
+def make_window_world(tmp_path: Path) -> dict:
+    d = tmp_path / "wgraph"
+    d.mkdir()
+    db = d / "knowledge.db"
+    con = _new_db(db)
+    for id_, created, _ in WINDOW_NODES:
+        _put(con, id_, "observation", f"zebra-claim {id_}", created)
+    # In the window by date, but never drawable: the existing exclusions still hold.
+    _put(con, "zz_w_ev", "evidence", "zebra-claim evidence", "2026-10-28T01:00:00Z")
+    _put(con, "zz_w_pn", "person", "zebra-claim person", "2026-10-28T02:00:00Z")
+    _put(con, "zz_w_old", "observation", "zebra-claim superseded", "2026-10-28T04:00:00Z", current=0)
+    _put(con, "zz_w_ax", "axiom", "zebra-claim axiom (a seed node)", "2026-10-28T05:00:00Z")
+    con.commit()
+    con.close()
+    return {"db": db, "decoys": make_decoys(tmp_path / "decoys.json"), "out": tmp_path / "wout", "tmp": tmp_path}
+
+
+@pytest.fixture()
+def wworld(tmp_path):
+    return make_window_world(tmp_path)
+
+
+def wdraw(w, seed="w1", window=(WFROM, WTO, 6), out=None, *extra):
+    return draw(w["db"], out or w["out"], w["decoys"], seed, "--window", *map(str, window), *extra)
+
+
+def own_ids(out: Path) -> set:
+    key = json.loads((out / "key.json").read_text())
+    return {v["id"] for v in key["items"].values() if v["source"] == "own"}
+
+
+IN_IDS = {i for i, _, inside in WINDOW_NODES if inside}
+
+
+def test_window_draw_takes_exactly_the_nodes_inside_the_inclusive_utc_window(wworld):
+    r = wdraw(wworld)
+    assert r.returncode == 0, r.stderr
+    assert own_ids(wworld["out"]) == IN_IDS
+
+
+@pytest.mark.parametrize("id_,created,inside", WINDOW_NODES, ids=[n[0] for n in WINDOW_NODES])
+def test_window_boundary_each_node_is_judged_by_its_utc_instant(wworld, id_, created, inside):
+    # COUNT 6 equals the number of in-window nodes, so every in-window node is drawn and no out node can be.
+    r = wdraw(wworld)
+    assert r.returncode == 0, r.stderr
+    assert (id_ in own_ids(wworld["out"])) is inside
+
+
+def test_window_excludes_evidence_person_superseded_and_seed_nodes(wworld):
+    r = wdraw(wworld)
+    assert r.returncode == 0, r.stderr
+    assert not own_ids(wworld["out"]) & {"zz_w_ev", "zz_w_pn", "zz_w_old", "zz_w_ax"}
+
+
+def test_window_single_day_is_allowed_from_equal_to(wworld):
+    r = wdraw(wworld, "w1", ("2026-10-28", "2026-10-28", 3))
+    assert r.returncode == 0, r.stderr
+    assert own_ids(wworld["out"]) == {"zz_w_naive", "zz_w_mid_a", "zz_w_mid_b"}
+
+
+def test_window_key_records_the_window_and_one_stratum(wworld):
+    r = wdraw(wworld, "w1", (WFROM, WTO, 4))
+    assert r.returncode == 0, r.stderr
+    key = json.loads((wworld["out"] / "key.json").read_text())
+    assert key["window"] == {"from": WFROM, "to": WTO, "count": 4}
+    assert key["strata"] == [{"name": WNAME, "cap": 4, "candidates": 6, "drawn": 4, "short": False}]
+    assert key["allow_short"] is False
+    assert len(own_ids(wworld["out"])) == 4
+    assert len(key["items"]) == 4 + 4  # 4 own + the 4 decoys of make_decoys
+
+
+def test_window_stratum_record_when_count_equals_the_pool(wworld):
+    assert wdraw(wworld).returncode == 0
+    key = json.loads((wworld["out"] / "key.json").read_text())
+    assert key["strata"] == [{"name": WNAME, "cap": 6, "candidates": 6, "drawn": 6, "short": False}]
+
+
+def test_window_stdout_is_counts_and_paths_only(wworld):
+    r = wdraw(wworld, "w1", (WFROM, WTO, 4))
+    assert r.returncode == 0, r.stderr
+    out = r.stdout + "\n" + r.stderr
+    con = sqlite3.connect(wworld["db"])
+    for (nid,) in con.execute("select id from nodes"):
+        assert nid not in out
+    assert "zebra" not in out and "quokka" not in out
+    assert WNAME in r.stdout
+    assert str(wworld["out"] / "cards.md") in r.stdout and str(wworld["out"] / "key.json") in r.stdout
+    for name in STRATUM_NAMES:
+        assert name not in r.stdout  # the six strata are replaced, not added to
+
+
+def test_window_draw_is_ordered_by_the_seeded_hash_like_the_default_draw(world):
+    frm, to, count = "2026-01-10", "2026-01-30", 5
+    lo = datetime(2026, 1, 10, tzinfo=timezone.utc)
+    hi = datetime(2026, 1, 31, tzinfo=timezone.utc)
+    con = sqlite3.connect(world["db"])
+    pool = [
+        i for i, c, t, cur in con.execute("select id, created_at, type, is_current from nodes")
+        if cur == 1 and t not in ("evidence", "person") and lo <= datetime.fromisoformat(c) < hi
+        and not i.startswith(("zz_ax_", "zz_df_", "zz_gl_"))
+    ]
+    assert len(pool) > count
+    for seed in ("alpha", "beta-2"):
+        out = world["tmp"] / f"wo-{seed}"
+        r = draw(world["db"], out, world["decoys"], seed, "--window", frm, to, count)
+        assert r.returncode == 0, r.stderr
+        assert own_ids(out) == set(sorted(pool, key=lambda i: _h(seed, i))[:count])
+        key = json.loads((out / "key.json").read_text())
+        assert key["strata"][0]["candidates"] == len(pool)
+
+
+def test_window_draw_is_deterministic_per_seed_and_differs_across_seeds(world):
+    results = {}
+    for name, seed in (("a1", "same"), ("a2", "same"), ("b", "other")):
+        out = world["tmp"] / name
+        r = draw(world["db"], out, world["decoys"], seed, "--window", "2026-01-10", "2026-01-30", 5)
+        assert r.returncode == 0, r.stderr
+        results[name] = ((out / "cards.md").read_text(), json.loads((out / "key.json").read_text()))
+    assert results["a1"] == results["a2"]
+    assert results["a1"][0] != results["b"][0]
+    assert results["a1"][1]["items"] != results["b"][1]["items"]
+
+
+# -- too few candidates: loud, nothing written, never a short draw ---------------------------------------
+
+
+def test_window_too_few_candidates_is_refused_loudly_naming_window_and_both_numbers(wworld):
+    assert wdraw(wworld).returncode == 0  # control: the same window with COUNT 6 draws
+    out = wworld["tmp"] / "short-out"
+    r = wdraw(wworld, "w1", (WFROM, WTO, 7), out)
+    _assert_refusal(r)
+    assert r.stdout.strip() == ""
+    assert not out.exists() or not any(out.iterdir())
+    msg = r.stderr
+    assert WFROM in msg and WTO in msg
+    assert re.search(r"\b6\b", msg) and re.search(r"\b7\b", msg)
+    assert "zz_" not in msg and "zebra" not in msg
+
+
+def test_window_with_no_candidates_at_all_is_refused_with_zero_and_count(wworld):
+    out = wworld["tmp"] / "none-out"
+    r = wdraw(wworld, "w1", ("2030-01-01", "2030-01-02", 2), out)
+    _assert_refusal(r)
+    assert "2030-01-01" in r.stderr and "2030-01-02" in r.stderr
+    assert re.search(r"\b0\b", r.stderr) and re.search(r"\b2\b", r.stderr)
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_window_allow_short_is_a_usage_refusal_before_any_read(tmp_path):
+    # Neither the database nor the decoys file exists: a refusal about either would mean a read came first.
+    out = tmp_path / "o"
+    r = run("draw", "--seed", "s", "--decoys", tmp_path / "no-decoys.json", "--out", out,
+            "--db", tmp_path / "no.db", "--window", WFROM, WTO, 3, "--allow-short")
+    _assert_refusal(r)
+    assert "--allow-short" in r.stderr and "--window" in r.stderr
+    assert "not found" not in r.stderr and "decoys" not in r.stderr
+    assert not out.exists()
+
+
+def test_window_allow_short_is_refused_even_when_the_window_is_full(wworld):
+    out = wworld["tmp"] / "as-out"
+    r = wdraw(wworld, "w1", (WFROM, WTO, 6), out, "--allow-short")
+    _assert_refusal(r)
+    assert not out.exists() or not any(out.iterdir())
+
+
+# -- usage refusals: exit 1, nothing written -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        (WFROM, WTO, 0),
+        (WFROM, WTO, -1),
+        (WFROM, WTO, "abc"),
+        (WFROM, WTO, "2.5"),
+        (WFROM, WTO, "1e1"),
+        (WFROM, WTO, ""),
+        ("2026-13-01", WTO, 3),
+        ("2026-02-30", WTO, 3),
+        (WFROM, "10/29/2026", 3),
+        (WFROM, "2026-10-29T00:00:00", 3),
+        ("2026-1-5", WTO, 3),
+        ("", WTO, 3),
+        (WTO, WFROM, 3),  # FROM after TO
+        (WFROM, "9999-12-31", 3),  # the day after TO cannot be written
+        ("9999-12-31", "9999-12-31", 3),
+        (WFROM, WTO, "9" * 4301),  # past Python's int-string limit
+        (WFROM, WTO, "1" + "0" * 9),  # ten digits: past the bound on COUNT
+        (WFROM, WTO, "03"),  # leading zero: the recorded count must match what was typed
+        (WFROM, WTO, "006"),
+    ],
+    ids=lambda w: "-".join(map(str, w)) if isinstance(w, tuple) else None,
+)
+def test_window_bad_arguments_are_usage_refusals_and_write_nothing(wworld, window):
+    assert wdraw(wworld).returncode == 0  # control
+    out = wworld["tmp"] / "bad-out"
+    r = wdraw(wworld, "w1", window, out)
+    _assert_refusal(r)
+    assert r.stdout.strip() == ""
+    assert not out.exists() or not any(out.iterdir())
+
+
+def test_window_extreme_but_valid_dates_still_draw(wworld):
+    r = wdraw(wworld, "w1", ("0001-01-01", WTO, 3))
+    assert r.returncode == 0, r.stderr
+    assert json.loads((wworld["out"] / "key.json").read_text())["window"]["from"] == "0001-01-01"
+    out = wworld["tmp"] / "late-out"
+    r = wdraw(wworld, "w1", (WFROM, "9999-12-30", 2), out)
+    assert r.returncode == 0, r.stderr
+    assert json.loads((out / "key.json").read_text())["window"]["to"] == "9999-12-30"
+
+
+@pytest.mark.parametrize("count", ["1" + "0" * 9, "9" * 4301, "03", "006"])
+def test_window_bad_count_is_a_usage_refusal_not_the_too_few_one(wworld, count):
+    r = wdraw(wworld, "w1", (WFROM, WTO, count))
+    _assert_refusal(r)
+    assert "--window COUNT" in r.stderr, r.stderr[:200]
+
+
+def test_window_huge_count_refusal_does_not_echo_the_whole_argument(wworld):
+    r = wdraw(wworld, "w1", (WFROM, WTO, "7" * 5000))
+    _assert_refusal(r)
+    assert len(r.stderr) < 300, len(r.stderr)
+    assert "7" * 21 not in r.stderr
+
+
+def test_window_count_of_nine_digits_is_the_largest_accepted_shape(wworld):
+    # Past the pool size, so the refusal is the too-few one, not a usage one.
+    r = wdraw(wworld, "w1", (WFROM, WTO, 999999999))
+    _assert_refusal(r)
+    assert "999999999" in r.stderr and "holds" in r.stderr
+
+
+# -- no option: the draw is exactly what it was ----------------------------------------------------------
+
+# Computed once from the tool at origin/dev d23eb9b9 (the commit this option branched from), on make_fixture
+# and make_decoys here, and frozen.  Frozen hashes were chosen over loading the old module from git history
+# because a shallow CI checkout has no d23eb9b9 to `git show`, and because the old module needs the tool tree
+# beside it to import.  sha256 of (cards.md bytes, key.json bytes).
+FROZEN_DEFAULT_DRAWS = {
+    "freeze-1": ("42ea0ff19c09fe457015552217bfa0857313229f524a04bf4e6054734fa373b3",
+                 "dc9dd5a04723a892a90eb08e0d1c54a6947efc705e1e0333ea6b2d1053272707"),
+    "freeze-2": ("de2f9029de7b1c133bb2edbd6a460eac20662930e3729ce965ee92981b230795",
+                 "a547a13d961d45cffcd82aa7d72450f9876e0c2fdbaeef100e66bef1428b81dc"),
+}
+FROZEN_SHORT_DRAW = ("freeze-short",
+                     "36157e4dfee08c4deaa5942fffc03f326f07ce5238f116f020a8aa26d2adbd6b",
+                     "3444e64cb6b2b0334484b500cf9619fc5f1fec3b9d928d710bb24b62ee108d63")
+
+
+def _sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("seed", sorted(FROZEN_DEFAULT_DRAWS))
+def test_no_window_option_leaves_cards_and_key_byte_identical_to_dev_d23eb9b9(world, seed):
+    r = draw(world["db"], world["out"], world["decoys"], seed)
+    assert r.returncode == 0, r.stderr
+    cards, key = FROZEN_DEFAULT_DRAWS[seed]
+    assert _sha(world["out"] / "cards.md") == cards
+    assert _sha(world["out"] / "key.json") == key
+    assert "window" not in json.loads((world["out"] / "key.json").read_text())
+
+
+def test_no_window_option_allow_short_draw_is_byte_identical_to_dev_d23eb9b9(tmp_path):
+    db, decoys, out = _short_world(tmp_path)
+    seed, cards, key = FROZEN_SHORT_DRAW
+    r = draw(db, out, decoys, seed, "--allow-short")
+    assert r.returncode == 0, r.stderr
+    assert _sha(out / "cards.md") == cards
+    assert _sha(out / "key.json") == key
+
+
+# ---------------------------------------------------------------------------
+# unblind carries the window, so the final record says which draw it was
+# ---------------------------------------------------------------------------
+
+
+def _window_unblind(wworld, count=4):
+    r = wdraw(wworld, "w1", (WFROM, WTO, count))
+    assert r.returncode == 0, r.stderr
+    key = json.loads((wworld["out"] / "key.json").read_text())
+    labels = write_labels(
+        wworld["tmp"] / "wl.tsv", key, lambda i, k: "mine" if k["source"] == "own" else "not-recognised"
+    )
+    first = run("unblind", "--dir", wworld["out"], "--labels", labels)
+    assert first.returncode == 0, first.stderr
+    return key, labels, first
+
+
+def test_window_unblind_result_and_record_carry_the_window(wworld):
+    key, _, first = _window_unblind(wworld)
+    expected = {"from": WFROM, "to": WTO, "count": 4}
+    assert key["window"] == expected
+    assert json.loads(first.stdout)["window"] == expected
+    rec = json.loads((wworld["out"] / "unblinded.json").read_text())
+    assert rec["result"]["window"] == expected
+    assert rec["result"] == json.loads(first.stdout)
+
+
+def test_window_unblind_rerun_with_the_same_labels_prints_the_window_again(wworld):
+    _, labels, first = _window_unblind(wworld)
+    f = wworld["out"] / "unblinded.json"
+    before = f.read_bytes()
+    again = run("unblind", "--dir", wworld["out"], "--labels", labels)
+    assert again.returncode == 0, again.stderr
+    assert again.stdout == first.stdout
+    assert json.loads(again.stdout)["window"] == {"from": WFROM, "to": WTO, "count": 4}
+    assert f.read_bytes() == before
+
+
+def test_default_draw_unblind_has_no_window_key_and_is_byte_identical_to_today(world):
+    # Frozen from the unblind code before the window was carried: stdout and unblinded.json bytes.
+    assert draw(world["db"], world["out"], world["decoys"], "freeze-1").returncode == 0
+    key = json.loads((world["out"] / "key.json").read_text())
+    labels = write_labels(
+        world["tmp"] / "l.tsv", key, lambda i, k: "mine" if k["source"] == "own" else "not-recognised"
+    )
+    r = run("unblind", "--dir", world["out"], "--labels", labels)
+    assert r.returncode == 0, r.stderr
+    assert "window" not in json.loads(r.stdout)
+    assert "window" not in json.loads((world["out"] / "unblinded.json").read_text())["result"]
+    assert hashlib.sha256(r.stdout.encode()).hexdigest() == "914ec8f20e87fd857d5750437b7f90c788ef3d53341df5ccd6dcba83474a4298"
+    assert _sha(world["out"] / "unblinded.json") == "68ede9322f106803cc509b47d979c3c35a98e015cc9174562ba41f86f14b37fd"
