@@ -8018,7 +8018,10 @@ class LentConnection:
              TRANSACTION/SAVEPOINT action, and every PRAGMA not on the list (`query_only` in any
              spelling, `journal_mode`, `wal_checkpoint`, `writable_schema`, `locking_mode`, ...). It
              fires at prepare time on what SQLite parsed, so quoting, bracketing, comments, a CTE
-             prefix or a trigger cannot hide a write from it. A denial is raised from `execute` as
+             prefix or a trigger cannot hide a STATEMENT from it. Incremental blob I/O (`blobopen`)
+             and `deserialize` are not parsed statements: the authorizer never sees them, so the
+             wrapper refuses both by name on a read lender, and `query_only` (layer 1) is what stops
+             a blob write behind that. A denial is raised from `execute` as
              `LentConnectionWriteRefused` (not a `sqlite3.Error`) and recorded.
              Measured (Python 3.12.10, SQLite 3.49.1): SQLite does NOT tell a pragma read from a set:
              `PRAGMA user_version = 5` and `PRAGMA user_version(5)` both reach the authorizer as
@@ -8166,6 +8169,16 @@ class LentConnection:
     def create_collation(self, *args, **kwargs):
         self._refuse_on_read("create_collation")
         return self._conn.create_collation(*args, **kwargs)
+
+    # Blob I/O and deserialize are not parsed statements, so the authorizer never sees them (a blob
+    # write bypasses it entirely, and `deserialize` replaces the database image); refused by name here.
+    def blobopen(self, *args, **kwargs):
+        self._refuse_on_read("blobopen")
+        return self._conn.blobopen(*args, **kwargs)
+
+    def deserialize(self, *args, **kwargs):
+        self._refuse_on_read("deserialize")
+        return self._conn.deserialize(*args, **kwargs)
 
     # -- everything else is the real connection's ---------------------------
     # (`row_factory` included: `__setattr__` forwards the set, `__getattr__` the get.)

@@ -618,6 +618,24 @@ def test_10h_escape_hatches_on_the_wrapper_are_refused_on_a_read_lender(plain_db
         other.close()
 
 
+def test_10k_blobopen_and_deserialize_are_refused_by_name_on_a_read_lender(plain_db):
+    # Blob I/O and deserialize are not parsed statements: the authorizer cannot see them, so the wrapper must.
+    core = _core()
+    lent = core.LentConnection.for_read(plain_db)
+    with pytest.raises(core.LentConnectionWriteRefused):
+        lent.blobopen("nodes", "claim", 1, readonly=False)
+    with pytest.raises(core.LentConnectionWriteRefused):
+        lent.deserialize(b"")
+    # recorded: a body that swallows the error is still visible to the lender, which is the point of the
+    # named refusal (a bare sqlite3.OperationalError from query_only would be swallowed silently)
+    assert len(lent.refused_writes) == 2
+    # a NON-read lender forwards them to the real connection (no refusal from the wrapper)
+    writer = core.LentConnection(plain_db)
+    with pytest.raises(Exception) as ei:
+        writer.deserialize(b"")
+    assert not isinstance(ei.value, core.LentConnectionError)
+
+
 def test_10i_nested_lends_restore_the_outer_provider_then_the_normal_path(srv):
     core = _core()
     a, b = object(), object()
