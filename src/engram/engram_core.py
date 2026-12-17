@@ -7891,6 +7891,49 @@ _LENT_WRITE_VERBS = frozenset({
 # Statements that would end or reopen the lender's transaction behind the counted commit and the
 # raising rollback. Refused on every lent connection, read or not.
 _LENT_TXN_VERBS = frozenset({"BEGIN", "COMMIT", "END", "SAVEPOINT", "RELEASE"})
+
+# The read lender's authorizer ALLOWLIST (layer two). `sqlite3.Connection.set_authorizer` calls back
+# at PREPARE time for every action a statement would take, whatever its spelling (quoted, bracketed,
+# commented, CTE-prefixed, fired from a trigger or a view). Allowed: reading, function calls and
+# recursion. Everything else (every INSERT/UPDATE/DELETE/CREATE_*/DROP_*/ALTER_TABLE/ATTACH/DETACH/
+# REINDEX/ANALYZE/TRANSACTION/SAVEPOINT action) is denied by omission.
+_LENT_READ_ACTIONS = frozenset({
+    sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE,
+})
+# PRAGMAs allowed on a read lender, in two shapes. Measured on Python 3.12.10 / SQLite 3.49.1: for
+# SQLITE_PRAGMA the authorizer gets arg1 = the pragma name and arg2 = its argument or assigned value
+# as TEXT, or None when there is none, and `PRAGMA user_version = 5` and `PRAGMA user_version(5)` both
+# arrive as ('user_version', '5'): SQLite does not tell a set from a call, so a pragma with no
+# query-argument form is a read ONLY when arg2 is None.
+#   * no-argument reads: refused if arg2 is not None.
+#   * table-argument reads: arg2 is the table or index NAME the pragma looks at (`table_info(nodes)`),
+#     which is the read itself, so any arg2 is allowed.
+# Anything else is denied, `query_only` in every spelling included. A recording run of every tool
+# body of cell 11 under the real server issued exactly one PRAGMA on the lent connection:
+# `data_version` (no argument); the rest of the list is the introspection set a body may reach for.
+_LENT_READ_PRAGMAS_NO_ARG = frozenset({
+    "user_version", "schema_version", "data_version", "page_count", "page_size", "freelist_count",
+    "database_list",
+})
+_LENT_READ_PRAGMAS_TABLE_ARG = frozenset({
+    "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list",
+})
+
+
+def _lent_read_authorizer(action, arg1, arg2, dbname, source):
+    """The `set_authorizer` callback of a read lender: SQLITE_OK for the allowlist, SQLITE_DENY for
+    everything else (never SQLITE_IGNORE: a refusal must be loud)."""
+    if action in _LENT_READ_ACTIONS:
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA:
+        name = str(arg1 or "").lower()
+        if name in _LENT_READ_PRAGMAS_TABLE_ARG:
+            return sqlite3.SQLITE_OK
+        if name in _LENT_READ_PRAGMAS_NO_ARG and arg2 is None:
+            return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
 _LENT_LEADING_NOISE = re.compile(r"\s+|--[^\n]*(?:\n|$)|/\*.*?\*/|;", re.DOTALL)
 _LENT_FIRST_WORD = re.compile(r"[A-Za-z]+")
 
@@ -7918,12 +7961,12 @@ class _LentCursor:
 
     def execute(self, sql, *args, **kwargs):
         self._lent._check_statement(sql)
-        self._cur.execute(sql, *args, **kwargs)
+        self._lent._run(self._cur.execute, sql, *args, **kwargs)
         return self
 
     def executemany(self, sql, *args, **kwargs):
         self._lent._check_statement(sql)
-        self._cur.executemany(sql, *args, **kwargs)
+        self._lent._run(self._cur.executemany, sql, *args, **kwargs)
         return self
 
     def executescript(self, sql_script):
@@ -7956,21 +7999,50 @@ class LentConnection:
       * `rollback()` raises `LentConnectionRollback` (and adds one to `rollback_attempts`); it never
         succeeds silently. `with conn:` maps to the counted commit on success and to the raising
         rollback on an exception, never to the real ones.
-      * `execute`, `executemany`, `cursor()` (statements checked), `row_factory` get and set, and
-        every other attribute (`total_changes`, `in_transaction`, `create_function`, ...) keep
-        working and fall through to the real connection.
+      * `execute`, `executemany`, `cursor()` (statements checked), `row_factory` get and set (both go
+        to the real connection through `__getattr__` / `__setattr__`), and every other attribute
+        (`total_changes`, `in_transaction`, ...) keep working and fall through to the real connection.
       * `executescript` is refused on EVERY lent connection (`LentConnectionWriteRefused`): sqlite3
         COMMITS first and then runs the script, so it is a write path that would end the lender's
         transaction. A raw BEGIN/COMMIT/END/SAVEPOINT/RELEASE statement is refused for the same
         reason, and a raw ROLLBACK statement raises `LentConnectionRollback`.
-      * A READ lender (`LentConnection.for_read`) refuses, at that statement, any statement whose first
-        keyword is a write verb (INSERT/UPDATE/DELETE/REPLACE/CREATE/DROP/ALTER/VACUUM/ATTACH/DETACH/
-        REINDEX/ANALYZE) and any PRAGMA with an assignment. Every refusal is appended to the public
-        `refused_writes` list, so a body that swallows the exception is still visible to the lender.
+      * A READ lender (`LentConnection.for_read`) is guarded by THREE layers; a write is stopped at
+        that statement, and every refusal is appended to the public `refused_writes` list, so a body
+        that swallows the exception is still visible to the lender:
+          1. `PRAGMA query_only=ON` on the real connection (SQLite itself refuses a write).
+          2. `sqlite3.Connection.set_authorizer(_lent_read_authorizer)` on the real connection: an
+             ALLOWLIST at the statement level. Allowed: SQLITE_SELECT, SQLITE_READ, SQLITE_FUNCTION,
+             SQLITE_RECURSIVE, and SQLITE_PRAGMA for the names in `_LENT_READ_PRAGMAS_NO_ARG` (only
+             with no argument) and `_LENT_READ_PRAGMAS_TABLE_ARG`. Everything else is denied: every
+             INSERT/UPDATE/DELETE/CREATE_*/DROP_*/ALTER_TABLE/ATTACH/DETACH/REINDEX/ANALYZE/
+             TRANSACTION/SAVEPOINT action, and every PRAGMA not on the list (`query_only` in any
+             spelling, `journal_mode`, `wal_checkpoint`, `writable_schema`, `locking_mode`, ...). It
+             fires at prepare time on what SQLite parsed, so quoting, bracketing, comments, a CTE
+             prefix or a trigger cannot hide a write from it. A denial is raised from `execute` as
+             `LentConnectionWriteRefused` (not a `sqlite3.Error`) and recorded.
+             Measured (Python 3.12.10, SQLite 3.49.1): SQLite does NOT tell a pragma read from a set:
+             `PRAGMA user_version = 5` and `PRAGMA user_version(5)` both reach the authorizer as
+             ('user_version', '5'), and a bare `PRAGMA user_version` as ('user_version', None). So a
+             no-argument pragma is allowed only when arg2 is None, and a table-argument pragma
+             (`table_info(nodes)`: arg2 is the table name) is allowed with any arg2.
+          3. The wrapper's first-keyword verb check (INSERT/UPDATE/DELETE/REPLACE/CREATE/DROP/ALTER/
+             VACUUM/ATTACH/DETACH/REINDEX/ANALYZE, and a PRAGMA with `=`): a cheap, early refusal
+             with a clear message. It is a courtesy, not a guard: it sees only the first keyword
+             and the raw text, and nothing relies on it alone.
+        On a read lender the wrapper also REFUSES `set_authorizer`, `enable_load_extension`,
+        `load_extension`, `backup`, `create_function`, `create_aggregate` and `create_collation`
+        (no tool body in cell 11 uses any of them); a non-read lender forwards them.
 
-    The verb check is the second layer; the first is `PRAGMA query_only=ON` on the real connection
-    (set by `for_read`). The verb check looks only at the first keyword, so a CTE-prefixed write
-    (`WITH ... INSERT`) passes it and is stopped by layer one alone."""
+    The authorizer is installed on the connection the lender hands to `for_read`, so that connection
+    must be LENDER-OWNED: a read connection the lender dedicates to this purpose. It carries the
+    authorizer (and `query_only`) for as long as it lives, so the owner's write connection must be a
+    different object. The lender's own `commit`/BEGIN on it would also be denied (TRANSACTION).
+
+    BODIES ARE TRUSTED CODE. The pass-through (`__getattr__`, `__setattr__`), the private `_conn`
+    and `object.__setattr__` can still reach the real connection and undo all three layers
+    (`_conn.set_authorizer(None)`, `_conn.execute("PRAGMA query_only=0")`). This guards against a
+    read tool that writes by mistake, not against a body that goes looking; it is not a security
+    boundary."""
 
     _OWN = frozenset({"_conn", "_read_only", "commit_count", "rollback_attempts", "refused_writes"})
 
@@ -7983,15 +8055,34 @@ class LentConnection:
 
     @classmethod
     def for_read(cls, conn) -> "LentConnection":
-        """The read lender: turns `PRAGMA query_only=ON` on `conn` (layer one), then wraps it with the
-        write-verb check on (layer two)."""
+        """The read lender: turns `PRAGMA query_only=ON` on `conn` (layer one), installs the authorizer
+        allowlist on it (layer two), then wraps it with the verb check on (layer three). `conn` must be
+        a connection the lender owns (see the class docstring)."""
         conn.execute("PRAGMA query_only=ON")
+        conn.set_authorizer(_lent_read_authorizer)
         return cls(conn, read_only=True)
 
     # -- statement checks ---------------------------------------------------
-    def _refuse(self, sql, why):
+    def _refusal(self, sql, why) -> "LentConnectionWriteRefused":
         self.refused_writes.append((str(sql)[:200], why))
-        raise LentConnectionWriteRefused(f"{why}: {str(sql)[:120]!r}")
+        return LentConnectionWriteRefused(f"{why}: {str(sql)[:120]!r}")
+
+    def _refuse(self, sql, why):
+        raise self._refusal(sql, why)
+
+    def _run(self, fn, sql, *args, **kwargs):
+        """Run `fn(sql, ...)` on the real connection or cursor; an authorizer denial (layer two) is
+        re-raised as the lender's own refusal, so it is not a `sqlite3.Error` a body can swallow."""
+        try:
+            return fn(sql, *args, **kwargs)
+        except sqlite3.DatabaseError as err:
+            if self._read_only and "not authorized" in str(err):
+                raise self._refusal(sql, "denied by the read lender's authorizer") from err
+            raise
+
+    def _refuse_on_read(self, what):
+        if self._read_only:
+            self._refuse(what, f"{what}() is refused on a read-only lent connection")
 
     def _check_statement(self, sql) -> None:
         verb = _lent_first_keyword(sql)
@@ -8011,11 +8102,11 @@ class LentConnection:
     # -- the statement surface ----------------------------------------------
     def execute(self, sql, *args, **kwargs):
         self._check_statement(sql)
-        return _LentCursor(self, self._conn.execute(sql, *args, **kwargs))
+        return _LentCursor(self, self._run(self._conn.execute, sql, *args, **kwargs))
 
     def executemany(self, sql, *args, **kwargs):
         self._check_statement(sql)
-        return _LentCursor(self, self._conn.executemany(sql, *args, **kwargs))
+        return _LentCursor(self, self._run(self._conn.executemany, sql, *args, **kwargs))
 
     def executescript(self, sql_script):
         self._refuse(sql_script, "executescript commits first, then runs: refused on a lent connection")
@@ -8047,15 +8138,37 @@ class LentConnection:
         self.rollback()  # raises LentConnectionRollback; the body's own exception stays as __context__
         return False
 
+    # -- the hooks that reshape the real connection: refused on a read lender, forwarded otherwise ----
+    def set_authorizer(self, *args, **kwargs):
+        self._refuse_on_read("set_authorizer")
+        return self._conn.set_authorizer(*args, **kwargs)
+
+    def enable_load_extension(self, *args, **kwargs):
+        self._refuse_on_read("enable_load_extension")
+        return self._conn.enable_load_extension(*args, **kwargs)
+
+    def load_extension(self, *args, **kwargs):
+        self._refuse_on_read("load_extension")
+        return self._conn.load_extension(*args, **kwargs)
+
+    def backup(self, *args, **kwargs):
+        self._refuse_on_read("backup")
+        return self._conn.backup(*args, **kwargs)
+
+    def create_function(self, *args, **kwargs):
+        self._refuse_on_read("create_function")
+        return self._conn.create_function(*args, **kwargs)
+
+    def create_aggregate(self, *args, **kwargs):
+        self._refuse_on_read("create_aggregate")
+        return self._conn.create_aggregate(*args, **kwargs)
+
+    def create_collation(self, *args, **kwargs):
+        self._refuse_on_read("create_collation")
+        return self._conn.create_collation(*args, **kwargs)
+
     # -- everything else is the real connection's ---------------------------
-    @property
-    def row_factory(self):
-        return self._conn.row_factory
-
-    @row_factory.setter
-    def row_factory(self, value):
-        self._conn.row_factory = value
-
+    # (`row_factory` included: `__setattr__` forwards the set, `__getattr__` the get.)
     def __getattr__(self, name):
         return getattr(self._conn, name)
 

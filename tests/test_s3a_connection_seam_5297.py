@@ -16,8 +16,11 @@ The contract (written before the implementation; each cell names the ONE guard i
     * ``close()`` is a no-op; ``commit()`` is a COUNTED no-op that does not end the
       transaction; ``rollback()`` raises ``LentConnectionRollback``; ``with conn:`` maps to the
       counted commit on success and to the raising rollback on exception.
-    * The read lender is built with ``PRAGMA query_only=ON`` (layer one) AND refuses a
-      statement whose first keyword is a write verb (layer two), ``executescript`` included.
+    * The read lender is built with THREE layers: ``PRAGMA query_only=ON`` (layer one), a
+      ``sqlite3`` authorizer ALLOWLIST on the connection it wraps (layer two), and a cheap
+      first-keyword verb check with a clear message (layer three, ``executescript`` included).
+      Nothing relies on the verb check alone. ``set_authorizer`` / ``create_function`` / ``backup`` /
+      ``enable_load_extension`` ... on the wrapper are refused on a read lender.
 
   9a  per-call scope           pins: the reset in ``finally``
   9b  provider unset           pins: the unset path is today's
@@ -26,10 +29,17 @@ The contract (written before the implementation; each cell names the ONE guard i
   9e  rollback raises          pins: ``rollback()`` (and ``with conn:`` on exception)
   9f  provider before checks   pins: the provider check is the FIRST statement of ``_get_db``
   9g  provider does nothing    pins: no connect / setup / walguard / data-dir work
-  10a query_only              pins: layer one only (the probe statement passes layer two)
-  10b verb check              pins: layer two only (layer one is switched off by the cell)
+  10a query_only              pins: layer one only (the authorizer is switched off by the cell)
+  10b verb check              pins: layer three only (layers one and two are switched off by the cell)
   10c reads work              pins: a SELECT through the wrapper equals the raw connection
-  11  the 11 pure-read tools  pins: they only read, through ``_get_db``
+  10d quoted PRAGMA forms     pins: the authorizer allowlist (these forms pass the verb check)
+  10e write-capable PRAGMAs   pins: the PRAGMA allowlist (every name off the list, with/without argument)
+  10f read PRAGMAs            pins: the allowlisted reads still work; a set is refused
+  10g bodies under the guard  pins: the S-3a tool bodies run green with the authorizer on
+  10h wrapper escape hatches  pins: set_authorizer/create_function/backup/... refused on a read lender
+  10i nested lend             pins: the TOKEN reset (not a reset to None)
+  10j row_factory             pins: a lender's row_factory reaches the real connection
+  11  the 11 pure-read tools  pins: they only read, through ``_get_db`` (eight are the S-3a unit)
 """
 
 import json
@@ -51,7 +61,10 @@ sys.path.insert(0, REPO_ROOT)
 # ---------------------------------------------------------------------------
 
 def _core():
-    return sys.modules["engram_core"]
+    mod = sys.modules.get("engram_core")
+    if mod is None:  # a `-k` run that selects no `srv` cell: import it the way the fixture does
+        import engram_core as mod
+    return mod
 
 
 @pytest.fixture(scope="module")
@@ -121,6 +134,15 @@ def plain_db(tmp_path):
 
 def _count(conn):
     return conn.execute("SELECT count(*) FROM nodes").fetchone()[0]
+
+
+def _assert_still_guarded(conn):
+    """The real connection still refuses a write made straight on it (not through the wrapper).
+    A behavioural probe on purpose: a PRAGMA read would be denied by the authorizer, and lifting the
+    authorizer for the probe would put the guard back behind the mutation a cell is meant to catch."""
+    with pytest.raises(sqlite3.DatabaseError):  # OperationalError (query_only) or "not authorized"
+        conn.execute("CREATE TABLE guard_probe (x)")
+    assert conn.execute("SELECT count(*) FROM sqlite_master WHERE name = 'guard_probe'").fetchone()[0] == 0
 
 
 class FakeReal:
@@ -294,9 +316,11 @@ def test_9h_the_provider_is_per_context_not_per_process(srv):
 
 def test_10a_query_only_layer_refuses_a_write_at_that_statement(plain_db):
     """Pins layer one ONLY: the probe is a CTE-prefixed INSERT, whose first keyword is WITH, so
-    the verb check (layer two) does not see a write verb. Only `PRAGMA query_only` stops it."""
+    the verb check does not see a write verb; the authorizer is switched off by the cell. Only
+    `PRAGMA query_only` stops it."""
     core = _core()
     lent = core.LentConnection.for_read(plain_db)
+    plain_db.set_authorizer(None)
     before = _count(plain_db)
     with pytest.raises(sqlite3.OperationalError):
         lent.execute("WITH c(x) AS (SELECT 'z') INSERT INTO nodes SELECT x, x FROM c")
@@ -305,9 +329,11 @@ def test_10a_query_only_layer_refuses_a_write_at_that_statement(plain_db):
 
 
 def test_10b_verb_check_refuses_writes_with_query_only_switched_off(plain_db):
-    """Pins layer two ONLY: layer one is forced OFF on the underlying connection."""
+    """Pins the verb check (layer three) ONLY: layer one is forced OFF and the authorizer removed on
+    the underlying connection, so only the wrapper's own refusal can stop these."""
     core = _core()
     lent = core.LentConnection.for_read(plain_db)
+    plain_db.set_authorizer(None)
     plain_db.execute("PRAGMA query_only=OFF")
     assert plain_db.execute("PRAGMA query_only").fetchone()[0] == 0
     statements = [
@@ -343,6 +369,7 @@ def test_10b_verb_check_refuses_writes_with_query_only_switched_off(plain_db):
 def test_10b_verb_check_lets_reads_and_read_pragmas_through(plain_db):
     core = _core()
     lent = core.LentConnection.for_read(plain_db)
+    plain_db.set_authorizer(None)
     plain_db.execute("PRAGMA query_only=OFF")
     assert lent.execute("SELECT count(*) FROM nodes").fetchone()[0] == 3
     assert lent.execute("  select 1").fetchone()[0] == 1
@@ -368,13 +395,19 @@ def test_10c_reads_through_the_wrapper_equal_the_raw_connection(plain_db):
     assert lent.row_factory is None
     assert lent.in_transaction == plain_db.in_transaction
     assert lent.total_changes == plain_db.total_changes
-    lent.create_function("seam_const", 0, lambda: 41)
-    assert lent.execute("SELECT seam_const()").fetchone()[0] == 41
+    # a NON-read lender passes create_function through (a read lender refuses it: cell 10h)
+    writer = core.LentConnection(plain_db)
+    writer.create_function("seam_const", 0, lambda: 41)
+    assert writer.execute("SELECT seam_const()").fetchone()[0] == 41
 
 
 # ---------------------------------------------------------------------------
-# cell 11: the 11 pure-read tools are pure at runtime
+# cell 11: the pure-read tool bodies are pure at runtime
 # ---------------------------------------------------------------------------
+
+# Eleven bodies run here for coverage. The S-3a unit itself is EIGHT pure-read tools (stats,
+# diagnose, scan_emergence, list_focused, focus_sets, list, query_pattern, embedding_cluster); the
+# other three (surface, cascade_frontier, sign) are not part of it and are covered, not claimed.
 
 # (tool, payload, opens_a_connection_in_the_body). `engram_sign` reads config and the transcript, never
 # the store: it is pure, but its body makes no `_get_db` call, so it is exempt from the "asked for a
@@ -396,8 +429,9 @@ PURE_READ_TOOLS = [
 # FINDINGS (#5297 phase 0 runtime trace): these two tools are not pure read at the statement level.
 # Both reach `_get_embedding_restore_flag`, which runs `CREATE TABLE IF NOT EXISTS
 # embedding_restore_state` on every call. The table exists after setup, so the statement is a no-op
-# that `PRAGMA query_only=ON` lets through, but the verb check (layer two) refuses it, as it must: a
-# read lender cannot tell a no-op CREATE from a real one. Until that call is moved out of the read
+# that `PRAGMA query_only=ON` lets through, but the verb check (layer three) refuses it, as it must
+# (and the authorizer, layer two, would deny the CREATE_TABLE action too): a read lender cannot tell
+# a no-op CREATE from a real one. Until that call is moved out of the read
 # path, these two bodies cannot run on a read lender. strict=True: when the call is fixed, the
 # cell turns XPASS and fails, forcing this table to be updated.
 _NOT_PURE_AT_STATEMENT_LEVEL = {
@@ -406,12 +440,18 @@ _NOT_PURE_AT_STATEMENT_LEVEL = {
 }
 
 
+class _ExpectedRefusal(Exception):
+    """Raised by cell 11 ONLY when a known-impure body hits the lender's own write refusal. The
+    strict xfail below is pinned to this type, so any other error (a different RuntimeError, a
+    DB-missing error) is a real failure, not an expected one."""
+
+
 def _params():
     out = []
     for name, payload, opens in PURE_READ_TOOLS:
         marks = []
         if name in _NOT_PURE_AT_STATEMENT_LEVEL:
-            marks.append(pytest.mark.xfail(strict=True, raises=RuntimeError,
+            marks.append(pytest.mark.xfail(strict=True, raises=_ExpectedRefusal,
                                            reason=_NOT_PURE_AT_STATEMENT_LEVEL[name]))
         out.append(pytest.param(name, payload, opens, marks=marks, id=name))
     return out
@@ -433,7 +473,12 @@ def test_11_pure_read_tool_only_reads_through_get_db(srv, name, payload, opens):
     fn = getattr(srv, name)
     try:
         with core.lend_connection(provider):
-            out = fn() if payload is None else fn(payload_json=json.dumps(payload))
+            try:
+                out = fn() if payload is None else fn(payload_json=json.dumps(payload))
+            except core.LentConnectionWriteRefused as refusal:
+                if name in _NOT_PURE_AT_STATEMENT_LEVEL:
+                    raise _ExpectedRefusal(str(refusal)) from refusal
+                raise
     finally:
         real.close()
     assert isinstance(out, str)
@@ -443,3 +488,162 @@ def test_11_pure_read_tool_only_reads_through_get_db(srv, name, payload, opens):
     if opens:
         assert calls, f"{name} never asked for a connection through _get_db"
     json.loads(out)  # a JSON reply, not a refusal traceback
+
+
+# ---------------------------------------------------------------------------
+# cell 10 (round 2): the authorizer allowlist, the wrapper's escape hatches, nesting, row_factory
+# (placed after cell 11's tables, which cell 10g reuses)
+# ---------------------------------------------------------------------------
+
+# The forms the round-1 review showed turning `query_only` OFF past a regex verb check, plus the
+# comment-split form. All four are `PRAGMA query_only(0)` to SQLite.
+QUOTED_QUERY_ONLY_FORMS = [
+    'PRAGMA "query_only"(0)',
+    "PRAGMA [query_only](0)",
+    "PRAGMA query_only/**/(0)",
+    "PRAGMA query_only -- x\n(0)",
+]
+
+
+@pytest.mark.parametrize("form", QUOTED_QUERY_ONLY_FORMS, ids=["dquote", "bracket", "block-comment", "line-comment"])
+def test_10d_quoted_and_commented_query_only_forms_turn_nothing_off(plain_db, form):
+    core = _core()
+    lent = core.LentConnection.for_read(plain_db)
+    with pytest.raises(core.LentConnectionWriteRefused):
+        lent.execute(form)
+    _assert_still_guarded(plain_db)  # nothing was turned off
+    # the follow-up the reviewer used: a CTE-prefixed INSERT, which the verb check cannot see
+    with pytest.raises(core.LentConnectionWriteRefused):
+        lent.execute("WITH c(x) AS (SELECT 'z') INSERT INTO nodes SELECT x, x FROM c")
+    assert _count(plain_db) == 3
+    assert lent.refused_writes  # a body that swallows the error is still visible to the lender
+
+
+# Each name is OFF the allowlist, so it is refused with and without a value.
+WRITE_CAPABLE_PRAGMAS = ["journal_mode", "wal_checkpoint", "writable_schema", "locking_mode", "query_only"]
+PRAGMA_ARGS = {"journal_mode": "DELETE", "wal_checkpoint": "TRUNCATE", "writable_schema": "1",
+               "locking_mode": "EXCLUSIVE", "query_only": "0"}
+
+
+@pytest.mark.parametrize("with_arg", [False, True], ids=["bare", "with-arg"])
+@pytest.mark.parametrize("name", WRITE_CAPABLE_PRAGMAS)
+def test_10e_pragmas_off_the_allowlist_are_refused_on_the_read_lender(plain_db, name, with_arg):
+    core = _core()
+    lent = core.LentConnection.for_read(plain_db)
+    sql = f"PRAGMA {name}({PRAGMA_ARGS[name]})" if with_arg else f"PRAGMA {name}"
+    with pytest.raises(core.LentConnectionWriteRefused):
+        lent.execute(sql)
+    _assert_still_guarded(plain_db)
+    assert lent.refused_writes and lent.refused_writes[-1][0] == sql
+
+
+def test_10f_allowlisted_read_pragmas_work_and_a_set_is_refused(plain_db):
+    core = _core()
+    lent = core.LentConnection.for_read(plain_db)
+    cols = [r[1] for r in lent.execute("PRAGMA table_info(nodes)").fetchall()]
+    assert cols == ["id", "claim"]
+    assert lent.execute("PRAGMA user_version").fetchone()[0] == 0
+    assert lent.execute("PRAGMA main.user_version").fetchone()[0] == 0
+    for ok in ("PRAGMA index_list(nodes)", "PRAGMA data_version", "PRAGMA page_count",
+               "PRAGMA schema_version", "PRAGMA database_list", "PRAGMA table_xinfo(nodes)"):
+        lent.execute(ok).fetchall()
+    assert lent.refused_writes == []
+    # a set, in both spellings SQLite accepts, is refused (it reaches the authorizer as arg2 != None)
+    for bad in ("PRAGMA user_version = 5", "PRAGMA user_version(5)", "PRAGMA page_size = 8192"):
+        with pytest.raises(core.LentConnectionWriteRefused):
+            lent.execute(bad)
+    assert lent.execute("PRAGMA user_version").fetchone()[0] == 0
+
+
+_S3A_TOOLS = ("engram_stats", "engram_diagnose", "engram_scan_emergence", "engram_list_focused",
+              "engram_focus_sets", "engram_list", "engram_query_pattern", "engram_embedding_cluster")
+
+
+@pytest.mark.parametrize("name,payload", [(n, p) for n, p, _ in PURE_READ_TOOLS if n in _S3A_TOOLS],
+                         ids=[n for n, _, _ in PURE_READ_TOOLS if n in _S3A_TOOLS])
+def test_10g_s3a_bodies_run_green_with_the_authorizer_on(srv, name, payload):
+    core = _core()
+    real = core._get_db()
+    lent = core.LentConnection.for_read(real)
+    try:
+        # the authorizer is really on: a form only it can stop is refused before any body runs
+        with pytest.raises(core.LentConnectionWriteRefused):
+            lent.execute('PRAGMA "query_only"(0)')
+        lent.refused_writes.clear()
+        if payload is not None and payload.get("node_ids") == "@ids":
+            payload = dict(payload, node_ids=list(srv._seam_test_ids))
+        fn = getattr(srv, name)
+        try:
+            with core.lend_connection(lambda: lent):
+                out = fn() if payload is None else fn(payload_json=json.dumps(payload))
+        except core.LentConnectionWriteRefused as refusal:
+            if name in _NOT_PURE_AT_STATEMENT_LEVEL:
+                pytest.xfail(f"known (cell 11): {refusal}")
+            raise
+        assert name not in _NOT_PURE_AT_STATEMENT_LEVEL, f"{name} turned pure: update the table above"
+        json.loads(out)
+        assert lent.refused_writes == []
+        _assert_still_guarded(real)
+    finally:
+        real.set_authorizer(None)
+        real.close()
+
+
+def test_10h_escape_hatches_on_the_wrapper_are_refused_on_a_read_lender(plain_db):
+    core = _core()
+    lent = core.LentConnection.for_read(plain_db)
+    other = sqlite3.connect(":memory:")
+    try:
+        calls = [
+            ("set_authorizer", (None,)),
+            ("create_function", ("f", 0, lambda: 1)),
+            ("create_aggregate", ("g", 1, object)),
+            ("create_collation", ("c", lambda a, b: 0)),
+            ("backup", (other,)),
+            ("enable_load_extension", (True,)),
+            ("load_extension", ("nope",)),
+        ]
+        for name, args in calls:
+            with pytest.raises(core.LentConnectionWriteRefused):
+                getattr(lent, name)(*args)
+        assert len(lent.refused_writes) == len(calls)
+        # the refused set_authorizer(None) left the guard on
+        with pytest.raises(core.LentConnectionWriteRefused):
+            lent.execute('PRAGMA "query_only"(0)')
+        # a NON-read lender is not touched by this: it forwards
+        writer = core.LentConnection(plain_db)
+        writer.create_function("seam_h", 0, lambda: 1)
+        assert writer.execute("SELECT seam_h()").fetchone()[0] == 1
+    finally:
+        other.close()
+
+
+def test_10i_nested_lends_restore_the_outer_provider_then_the_normal_path(srv):
+    core = _core()
+    a, b = object(), object()
+    with core.lend_connection(lambda: a):
+        assert core._get_db() is a
+        with core.lend_connection(lambda: b):
+            assert core._get_db() is b
+        assert core._get_db() is a  # the TOKEN is reset: the outer provider is back
+    conn = core._get_db()
+    try:
+        assert conn is not a and conn is not b
+        assert isinstance(conn, sqlite3.Connection)
+    finally:
+        conn.close()
+
+
+def test_10j_row_factory_set_through_the_lender_reaches_the_real_connection(tmp_path):
+    core = _core()
+    raw = sqlite3.connect(str(tmp_path / "rf.db"))
+    try:
+        assert raw.row_factory is None
+        lent = core.LentConnection.for_read(raw)
+        lent.row_factory = sqlite3.Row
+        assert raw.row_factory is sqlite3.Row
+        assert lent.row_factory is sqlite3.Row
+        row = lent.execute("SELECT 7 AS x").fetchone()
+        assert isinstance(row, sqlite3.Row) and row["x"] == 7
+    finally:
+        raw.close()
