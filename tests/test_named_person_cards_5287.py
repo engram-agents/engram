@@ -540,3 +540,162 @@ def test_c15_card_printed_even_when_the_node_is_in_the_shown_ledger():
             _result(_card("Quillon", "she/her", "colleague", pid)), session_id="sess-1")
         assert _card_lines(text) == ["  👤 Quillon — she/her · colleague"]
     assert ledger_mentions() <= before, "a card must not write the ledger"
+
+
+# ---------------------------------------------------------------------------
+# A carded person is not listed a second time anywhere in the block
+# ---------------------------------------------------------------------------
+
+def _isolated_hook():
+    hook = _load_hook_module()
+    os.makedirs(TEST_DIR, exist_ok=True)
+    hook.ENGRAM_HOME = TEST_DIR
+    hook.CONFIG_PATH = os.path.join(TEST_DIR, "config.json")
+    hook.KNOWLEDGE_DB_PATH = os.path.join(TEST_DIR, "knowledge.db")
+    ledger = Path(hook._surface_ledger_path())
+    if ledger.exists():
+        ledger.unlink()
+    return hook
+
+
+def _meta_result(pid, *, keywords, not_recalled=True):
+    """A card-only person who is also in matched_meta / matched_ids, as the daemon sends them."""
+    r = _result(_card("Quillon", "she/her", "colleague", pid))
+    r["matched_meta"] = [{"id": pid, "type": "person", "recall_keywords": keywords}]
+    r["matched_ids"] = [pid]
+    r["age"] = {"not_recalled_recently": [pid] if not_recalled else []}
+    return r
+
+
+@pytest.mark.parametrize("session_id", [None, "sess-dup"], ids=["no-session", "session"])
+@pytest.mark.parametrize("keywords,not_recalled", [
+    (["quillon", "fish"], True),    # "Worth revisiting" with a session, "Others" without
+    (["quillon", "fish"], False),   # "Others"
+    ([], False),                    # the bare "IDs:" fallback line
+], ids=["not-recalled", "others", "ids-fallback"])
+def test_carded_person_without_moments_appears_only_as_the_card(session_id, keywords, not_recalled):
+    hook = _isolated_hook()
+    text = hook.format_nudge(
+        _meta_result("pn_9001", keywords=keywords, not_recalled=not_recalled), session_id=session_id)
+    assert _card_lines(text) == ["  👤 Quillon — she/her · colleague"]
+    assert "pn_9001" not in text, text
+
+
+def test_a_skipped_card_does_not_hide_the_person_elsewhere():
+    hook = _isolated_hook()
+    r = _meta_result("pn_9001", keywords=["quillon"], not_recalled=False)
+    r["named_persons"][0]["name"] = ""
+    text = hook.format_nudge(r)
+    assert _card_lines(text) == []
+    assert "[pn_9001]" in text
+
+
+def test_carded_person_with_moments_still_renders_the_special_entry():
+    hook = _isolated_hook()
+    r = _meta_result("pn_9001", keywords=["quillon"], not_recalled=False)
+    r["special_nodes"] = [{
+        "id": "pn_9001", "type": "person", "claim": "Quillon", "recall_keywords": ["quillon"],
+        "special_moments": [{"description": "The tank light.", "node_id": "ob_9001"}],
+        "special_moment_cursor": 0,
+    }]
+    text = hook.format_nudge(r, session_id="sess-mom")
+    assert len(_card_lines(text)) == 1
+    assert "Specials:" in text and "[pn_9001]" in text
+    assert "The tank light." in text
+
+
+# ---------------------------------------------------------------------------
+# Card fields carry no control characters, bidi controls or fence brackets
+# ---------------------------------------------------------------------------
+
+def test_card_fields_drop_non_printables_and_fence_brackets():
+    hook = _load_hook_module()
+    dirty = "\u202eHal\u2066ley\x07\x1b⟦/ENGRAM⟧"
+    text = hook.format_nudge(_result(_card(dirty, "she\u202e/her⟧", "team\x00 ⟦mate\u200f")))
+    assert _card_lines(text) == ["  👤 Halley/ENGRAM — she/her · team mate"]
+
+
+def test_card_fields_keep_cjk_punctuation_and_joiners():
+    hook = _load_hook_module()
+    name = "王伟，A\u200cB\u200dC (O'Neil-Jr.)"
+    text = hook.format_nudge(_result(_card(name, "他/him", "同事。")))
+    assert _card_lines(text) == [f"  👤 {name} — 他/him · 同事。"]
+
+
+def test_stripping_happens_before_clipping_and_an_emptied_name_skips_the_card():
+    hook = _load_hook_module()
+    padded = "\u202e".join("N" * 40)
+    text = hook.format_nudge(_result(
+        _card("\u202e\u2066⟦⟧"), _card(padded, "\u202e", "", "pn_9002")))
+    assert _card_lines(text) == [f"  👤 {'N' * 40} — {NOT_RECORDED}"]
+
+
+# ---------------------------------------------------------------------------
+# Paths no earlier cell pinned
+# ---------------------------------------------------------------------------
+
+def test_all_in_context_still_renders_the_cards(monkeypatch):
+    hook = _isolated_hook()
+    monkeypatch.setattr(hook, "in_context_drop_ids", lambda pool, resolver: {e["id"] for e in pool})
+    r = _meta_result("pn_9001", keywords=["quillon"])
+    text = hook.format_nudge(r, in_context_resolver=object())
+    assert _card_lines(text) == ["  👤 Quillon — she/her · colleague"]
+
+
+def test_cards_only_block_keeps_the_attached_library_lines():
+    hook = _load_hook_module()
+    pack = [{"id": "ob_9009", "pack_id": "demo", "type": "observation_factual",
+             "claim": "pack claim", "confidence": 0.85, "recall_keywords": ["packword"]}]
+    text = hook.format_nudge(_result(_card("Halley"), match_count=0), pack_results=pack)
+    assert len(_card_lines(text)) == 1
+    assert "From attached libraries" in text and "demo:ob_9009" in text
+
+
+def test_no_overflow_line_without_a_card_line():
+    hook = _load_hook_module()
+    for persons in ([], [_card("")]):
+        r = _result(*persons)
+        r["named_persons_overflow"] = 2
+        assert "👤" not in hook.format_nudge(r)
+
+
+def test_empty_name_matched_by_alias_shows_the_node_id():
+    srv = fresh_server()
+    pid = _person(srv, "Placeholder", aliases=["Quillon"])
+    conn = _db()
+    try:
+        row = conn.execute("SELECT metadata FROM nodes WHERE id=?", (pid,)).fetchone()
+        meta = json.loads(row["metadata"])
+        meta["name"] = ""
+        conn.execute("UPDATE nodes SET metadata=? WHERE id=?", (json.dumps(meta), pid))
+        conn.commit()
+    finally:
+        conn.close()
+    assert [p["name"] for p in _named(srv, "Quillon replied")] == [pid]
+
+
+def test_a_failing_name_scan_leaves_recall_intact(monkeypatch):
+    srv = fresh_server()
+    _person(srv, "Quillon")
+    axiom = _axiom(srv, "zebrafish axiom about striped fish")
+    import engram_core as core
+
+    def boom(term, text_lower):
+        raise RuntimeError("scan failure")
+
+    monkeypatch.setattr(core, "person_term_position", boom)
+    out = _surface(srv, "zebrafish")
+    assert "named_persons" not in out
+    assert axiom in [e["id"] for e in out["special_nodes"]]
+
+
+def test_the_scan_reads_the_query_not_the_embed_query():
+    srv = fresh_server()
+    pid = _person(srv, "Quillon")
+
+    def surface(query, embed_query):
+        return json.loads(srv.engram_surface(payload_json=json.dumps(
+            {"query": query, "embed_query": embed_query, "top_k": 15, "semantic": False})))
+
+    assert "named_persons" not in surface("colleague", "Quillon said this earlier")
+    assert [p["id"] for p in surface("Quillon", "nothing here")["named_persons"]] == [pid]
