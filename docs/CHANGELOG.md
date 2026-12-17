@@ -18,12 +18,15 @@ with an `-alpha` suffix during the alpha phase.
 ### Changed
 
 - The engramd owner remembers committed writes in the store instead of in memory (#5298, part of #2652), so a retry
-  with the same request_id after an owner restart replays the first reply and writes nothing. The exception: a reply
-  over 16 KiB is not stored (`use_reward` crosses that at roughly 170 ids), and its replay is answered
-  `replayed_unreproducible`, still writing nothing. It covers
+  with the same request_id after an owner restart replays the recorded outcome and writes nothing. In three cases that
+  is not the first reply: a reply over 16 KiB is not stored (`use_reward` crosses that at roughly 170 ids) and its
+  replay is answered `replayed_unreproducible`; a record still pending (no read-back verdict) is answered
+  `readback_mismatch`; and an unblock-run write whose owner crashed between the run-file write and the record's commit
+  left no record, so the retry runs it again. It covers
   `use_reward`, `fill_embeddings`, `publish_prepared_embeddings` and the two unblock-run writes. Records are kept for
-  7 days of wall-clock time and there is no longer a count limit. The pruning refuses only a forward clock jump larger
-  than that window; a smaller jump counts as real age, so it can remove a record that much early. Each of these replies now carries the read-back verdict, and a
+  7 days of wall-clock time and there is no longer a count limit. The pruning deletes nothing when more than 7 days have
+  passed since its last run (a forward clock jump or an idle gap); a smaller forward jump counts as real age, so it can
+  remove a record that much early. Each of these replies now carries the read-back verdict, and a
   write that a fresh connection cannot confirm is answered `readback_mismatch`, not `ok`. A store without the table
   refuses these writes as `ledger_unavailable`. The two unblock-run writes can now also answer `busy`.
 

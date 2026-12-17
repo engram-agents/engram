@@ -765,7 +765,7 @@ def _unreproducible(e):
     e.mp.setattr(e.ur._ec, "write", write)
 
 
-WRITTEN = [(_unverified, "was written but not verified"),
+WRITTEN = [(_unverified, "may have been written and is not verified"),
            (_unreproducible, "was written, but the owner cannot reproduce its reply")]
 
 
@@ -776,7 +776,7 @@ def test_a_start_that_wrote_the_run_says_so_and_how_to_check(env, inject, said):
     inject(e)
     r = start_run(e, [d2])
     assert said in r["error"] and "engram_cascade_frontier()" in r["error"], r
-    assert "could not start" not in r["error"], r
+    assert "could not start" not in r["error"] and "cascade_unblock_get" not in r["error"], r
     assert run_of(e)["targets"] == [d2], "the run is active"
 
 
@@ -788,7 +788,7 @@ def test_an_end_that_wrote_the_run_file_says_so_and_how_to_check(env, inject, sa
     inject(e)
     r = end_run(e)
     assert said in r["error"] and "engram_cascade_frontier()" in r["error"], r
-    assert "could not end" not in r["error"], r
+    assert "could not end" not in r["error"] and "cascade_unblock_get" not in r["error"], r
     assert run_of(e) is None
 
 
@@ -797,7 +797,8 @@ def test_a_derive_refusal_whose_run_was_written_but_not_verified_says_so(env):
     _o, (d1,) = chain(e, 1)
     _unverified(e)
     r = try_derive(e, [d1])
-    assert "was written but not verified" in r["guidance"], r["guidance"]
+    assert "may have been written and is not verified" in r["guidance"], r["guidance"]
+    assert "cascade_unblock_get" not in r["guidance"], r["guidance"]
     assert "unblock run not started" not in r["guidance"], r["guidance"]
     assert run_of(e)["targets"] == [d1]
 

@@ -6069,8 +6069,8 @@ class EngramdOwner:
             log.warning("write ledger: prune did not run (%s)", type(exc).__name__)
             return "failed"
         if outcome == "refused":
-            log.warning("write ledger: prune refused, the clock moved forward more than the retention window since "
-                        "the last run; %d rows are kept for one more window", count)
+            log.warning("write ledger: prune refused, more than the retention window has passed since the last run "
+                        "(a clock jump or an idle gap); %d rows are kept for one more window", count)
         level = logging.WARNING if count > lg.LEDGER_ROWS_WARN else logging.DEBUG
         log.log(level, "write ledger: %d rows, %d reply bytes", count, size)
         return outcome

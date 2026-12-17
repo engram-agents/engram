@@ -75,7 +75,7 @@ def reason_of(res) -> str:
 
 
 _WRITTEN = {
-    "committed_unverified": "was written but not verified",
+    "committed_unverified": "may have been written and is not verified",
     "committed": "was written, but the owner cannot reproduce its reply",
 }
 
@@ -87,7 +87,7 @@ def _not_ok(res, what: str, check: str) -> dict:
     if said is None:
         return {"ok": False, "error": reason_of(res)}
     return {"ok": False, "written": True,
-            "error": f"{what} {said} (owner: {res.reason}); {check} (owner method cascade_unblock_get)"}
+            "error": f"{what} {said} (owner: {res.reason}); {check}"}
 
 
 def fetch(data_dir, session, *, touch: bool = True) -> dict:

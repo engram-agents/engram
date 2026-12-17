@@ -1146,11 +1146,13 @@ def write(
     """A WRITE that comes back `Unavailable` (reason `timeout` or `protocol`) is INDETERMINATE: the owner may have
     committed before the reply was lost, so it is never "failed". The one remedy is ONE retry with the
     SAME request_id (an owner-side dedupe store answers it with the stored outcome, `duplicate=True`, without a
-    second bump); the id is echoed on every result type for exactly this. A `Rejected` is determinate only up to the COMMIT:
+    second bump; see below for which ops have one); the id is echoed on every result type for exactly this. A `Rejected` is determinate only up to the COMMIT:
     before it nothing was committed. Two reasons come AFTER it: `readback_mismatch` (`commit ==
     "committed_unverified"`; any failure while verifying a committed write lands there too), and
     `replayed_unreproducible` (a replay whose stored reply was too large to keep; `commit` is "committed" or
-    "committed_unverified"). A retry with the SAME request_id replays the outcome without a second write.
+    "committed_unverified"). For a recording op whose ledger row was committed, a retry with the SAME request_id replays the outcome
+    without a second write. That does not hold for `advance_moment_cursor` and `finish_embedding_regen`, which are
+    off the ledger, nor for an unblock-run write stopped between the run file and the ledger commit: it re-runs.
 
     Always ensures a request_id exists before constructing the wire
     message -- caller-supplied (for an explicit retry of a specific prior
