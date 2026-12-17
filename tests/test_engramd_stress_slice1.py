@@ -15,8 +15,8 @@ Written BEFORE the implementation (contract-first, docs/internal/CONTRACT-FIRST-
         the owner's WRITE_METHODS.
   C-f   the ack log is written AND fsynced before the client acts on the reply; a client killed between
         the reply and the write leaves a shortfall that is reported as `lost`.
-  C-g   m1 is today's code, not a hand edit: the harness asserts the text it claims to run is present
-        (for m1: the in-memory use_reward dedupe), and a mutant that did not apply is refused.
+  C-g   m1 is a mutant applied on purpose (use_reward's ledger lookup and record off; #5298): the harness
+        asserts each text it switches off is present, and a mutant that did not apply is refused.
 
 Every test docstring names the plausible-wrong implementation it must turn red under. The mutations that
 were actually run are listed in the PR body.
@@ -558,7 +558,7 @@ def test_below_the_liveness_floor_is_not_a_pass_never_red_or_pass(script):
 
 
 def test_a_control_that_stays_green_is_blind(script):
-    """C-c. m1 on S2/use_reward must be red; green is BLIND. Red under a decider that reads a green control
+    """C-c. m1 on S2-m1/use_reward must be red; green is BLIND. Red under a decider that reads a green control
     as PASS."""
     assert _verdict(script, control=True) == "BLIND"
     assert _verdict(script, control=True, reds=["O1: n1 touched twice"]) == "red"
@@ -590,14 +590,14 @@ def test_a_campaign_with_zero_cells_is_blind(script):
 
 def test_a_campaign_without_the_control_cell_is_blind_naming_it(script):
     """B1 / design section 4: a campaign whose mutant is not shown red is BLIND. Every cell clean but no
-    S2/use_reward cell: BLIND naming the missing control. With the control present and red: PASS. Red under a
+    S2-m1/use_reward cell: BLIND naming the missing control. With the control present and red: PASS. Red under a
     campaign that passes on the cells it happened to run."""
     verdict, why, code = script.campaign_verdict([_cell_row("S1/use_reward", "PASS")])
-    assert verdict == "BLIND" and "S2/use_reward" in why and code == script.EXIT_STRESS_BLIND
+    assert verdict == "BLIND" and "S2-m1/use_reward" in why and code == script.EXIT_STRESS_BLIND
     verdict, _why, code = script.campaign_verdict([_cell_row("S1/use_reward", "red"),
                                                     _cell_row("S1/advance_moment_cursor", "PASS")])
     assert verdict == "BLIND" and code == script.EXIT_STRESS_BLIND, "a red cell does not make up for a missing control"
-    ok = script.campaign_verdict([_cell_row("S1/use_reward", "PASS"), _cell_row("S2/use_reward", "red", True)])
+    ok = script.campaign_verdict([_cell_row("S1/use_reward", "PASS"), _cell_row("S2-m1/use_reward", "red", True)])
     assert ok[0] == "PASS" and ok[2] == 0
 
 
@@ -605,7 +605,7 @@ def test_a_campaign_of_only_the_control_is_blind_saying_so(script):
     """C1. The control red and nothing else: the oracle was shown to see m1 and nothing about anything else, so
     exit 0 would claim more than was shown. BLIND, exit 7, the reason says only the control ran. Red under a
     campaign that passes on the control alone."""
-    verdict, why, code = script.campaign_verdict([_cell_row("S2/use_reward", "red", True)])
+    verdict, why, code = script.campaign_verdict([_cell_row("S2-m1/use_reward", "red", True)])
     assert verdict == "BLIND" and code == script.EXIT_STRESS_BLIND and "only the control" in why
 
 
@@ -613,7 +613,7 @@ def test_the_control_with_a_clean_cell_passes_and_other_verdicts_are_unchanged(s
     """C2 + C3. Control + one clean non-control cell: PASS exit 0. Control + a BLIND cell: BLIND by that cell;
     + a red cell: red; + a NOT A PASS cell: NOT A PASS (it is not a cell that ran and passed). Red under a rule
     that makes the new check outrank or replace these."""
-    ctl = _cell_row("S2/use_reward", "red", True)
+    ctl = _cell_row("S2-m1/use_reward", "red", True)
     assert script.campaign_verdict([ctl, _cell_row("S1/use_reward", "PASS")])[::2] == ("PASS", 0)
     v = script.campaign_verdict([ctl, _cell_row("S1/use_reward", "BLIND")])
     assert v[0] == "BLIND" and "S1/use_reward" in v[1] and "only the control" not in v[1]
@@ -626,15 +626,15 @@ def test_the_control_with_a_clean_cell_passes_and_other_verdicts_are_unchanged(s
 def test_the_only_the_control_check_sits_after_missing_control_and_before_red(script):
     """C6. Precedence: BLIND cell, NOT A PASS cell, missing control, ONLY THE CONTROL, red, PASS. Pinned at both
     seams: a control-only list that ALSO has no control cell cannot exist, so the seam with `missing control` is
-    a list whose only cell is a non-control red (missing control wins over red: BLIND naming S2/use_reward), and
+    a list whose only cell is a non-control red (missing control wins over red: BLIND naming S2-m1/use_reward), and
     the seam with `red` is control + a red non-control (red wins: the control is not alone). Red under the new
     check placed before the missing-control check or after the red check."""
     v = script.campaign_verdict([_cell_row("S1/use_reward", "red")])
     assert v[0] == "BLIND" and "did not run" in v[1] and "only the control" not in v[1]
-    v = script.campaign_verdict([_cell_row("S2/use_reward", "red", True), _cell_row("S1/use_reward", "red")])
+    v = script.campaign_verdict([_cell_row("S2-m1/use_reward", "red", True), _cell_row("S1/use_reward", "red")])
     assert v[0] == "red"
-    v = script.campaign_verdict([_cell_row("S2/use_reward", "BLIND", True)])
-    assert v[0] == "BLIND" and "S2/use_reward" in v[1] and "only the control" not in v[1], "a BLIND cell first"
+    v = script.campaign_verdict([_cell_row("S2-m1/use_reward", "BLIND", True)])
+    assert v[0] == "BLIND" and "S2-m1/use_reward" in v[1] and "only the control" not in v[1], "a BLIND cell first"
 
 
 def _rep_for_print(**over):
@@ -656,10 +656,13 @@ def test_the_printed_report_names_what_slice_one_did_not_cover(script):
         assert item in line, item
 
 
-def test_a_control_only_run_exits_seven_with_the_control_still_red_and_the_line_printed(seat_home, tmp_path, capsys):
-    """C4 (the run Sol did). `--stress --stress-scenarios S2 --stress-ops use_reward` on a real scratch owner:
-    exit 7, the control row still reads `red`, and the printed summary (no --report) carries the not-covered
-    line. Red under a campaign that exits 0 on the control alone."""
+# Removed-test: tests/test_engramd_stress_slice1.py::test_a_control_only_run_exits_seven_with_the_control_still_red_and_the_line_printed -- renamed to test_an_s2_only_run_exits_zero_...: S2 now runs non-control cells beside the m1 control (#5298)
+def test_an_s2_only_run_exits_zero_with_the_control_still_red_and_the_line_printed(seat_home, tmp_path, capsys):
+    """C4. `--stress --stress-scenarios S2 --stress-ops use_reward` on a real scratch owner: the m1 control row
+    reads `red`, the two non-control S2 cells run beside it so the campaign exits 0, and the printed summary (no
+    --report) carries the not-covered line. A control-only campaign can no longer be asked for from the command line;
+    its BLIND verdict is pinned by the campaign_verdict unit tests. Red under a printer or runner that drops the
+    control row."""
     script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress_ctl")
     base = _short_dir()
     rc = script.main(["--stress", "--live-home", str(seat_home), "--tree", str(SRC_TREE), "--python", sys.executable,
@@ -667,12 +670,11 @@ def test_a_control_only_run_exits_seven_with_the_control_still_red_and_the_line_
                       "--stress-scenarios", "S2", "--stress-ops", "use_reward"])
     shutil.rmtree(base, ignore_errors=True)
     out = capsys.readouterr().out
-    assert rc == script.EXIT_STRESS_BLIND
-    assert any(ln.startswith("red") and "S2/use_reward" in ln for ln in out.splitlines()), out
+    assert rc == 0, out
+    assert any(ln.startswith("red") and "S2-m1/use_reward" in ln for ln in out.splitlines()), out
     # slice 2: a real run's report is a slice-2 report, so the printed line says `slice 2` (the synthetic report of
     # test_the_printed_report_names_what_slice_one_did_not_cover has no slice key and still prints `slice 1`)
     assert any(ln.startswith("not covered in slice 2:") for ln in out.splitlines())
-    assert "only the control" in out
 
 
 def _cursor_db(path):
@@ -832,24 +834,25 @@ def test_o6_for_the_cursor_compares_the_cursor_not_the_bytes(script):
 
 
 # --------------------------------------------------------------------------------------------------
-# C-g: m1 is today's code; a mutant must prove it applied
+# C-g: m1 is a mutant; a mutant must prove it applied
 # --------------------------------------------------------------------------------------------------
 
 def test_m1_premise_holds_on_todays_owner(script):
-    """C-g. Today's use_reward holds its dedupe in memory: the premise check passes on this tree. Red under a
+    """C-g. This tree's use_reward holds the ledger lookup and record m1 switches off: the check passes. Red under a
     check that is vacuous in the other direction (see the next test)."""
     script.m1_premise_check(SRC_TREE)
 
 
-def test_m1_premise_check_refuses_an_owner_without_the_in_memory_dedupe(script, tmp_path):
-    """C-g. A tree whose use_reward no longer holds the in-memory dedupe is not m1: the harness refuses and
-    says so (a future S-4.0 flip is noticed, not silently run as m1). Red under a check that always passes."""
+# Removed-test: tests/test_engramd_stress_slice1.py::test_m1_premise_check_refuses_an_owner_without_the_in_memory_dedupe -- renamed to ..._without_the_ledger_text_m1_switches_off: the write ledger (#5298) replaced the in-memory dedupe, and m1 is now a mutant built by switching the ledger lookup and record off
+def test_m1_premise_check_refuses_an_owner_without_the_ledger_text_m1_switches_off(script, tmp_path):
+    """C-g. A tree that does not hold the texts m1 switches off cannot be made into m1: the harness refuses and
+    says so. Red under a check that always passes."""
     tree = tmp_path / "tree"
     tree.mkdir()
     (tree / "engramd_owner.py").write_text("class EngramdOwner:\n    pass\n")
     with pytest.raises(script.HarnessError) as exc:
         script.m1_premise_check(tree)
-    assert "m1" in str(exc.value) and "in-memory" in str(exc.value)
+    assert "m1" in str(exc.value) and "re-baseline" in str(exc.value)
 
 
 def test_assert_text_present_names_what_is_missing(script, tmp_path):
@@ -946,7 +949,7 @@ def test_two_mutants_with_identical_failure_output_count_as_nothing_applied(scri
 
 
 def test_a_run_whose_tree_is_no_longer_m1_is_refused_before_it_starts(script, tmp_path, capsys):
-    """C-g at run level: a tree whose use_reward has lost the in-memory dedupe is refused (exit 4, naming m1)
+    """C-g at run level: a tree whose use_reward lacks the texts m1 switches off is refused (exit 4, naming m1)
     before any scratch directory exists, never run under the name m1. Red under a run that skips the premise
     check."""
     live = _fake_live(tmp_path)
@@ -1007,7 +1010,7 @@ def test_a_superseded_node_left_in_the_index_is_red_by_the_shared_predicate(scri
 
 
 # --------------------------------------------------------------------------------------------------
-# integration: real owner, real kill (S1 and S2 on today's code = m1)
+# integration: real owner, real kill (S1 and S2; the control is the m1 mutant cell)
 # --------------------------------------------------------------------------------------------------
 
 @pytest.fixture(scope="module")
@@ -1045,16 +1048,19 @@ def _cell(run, cell_id):
 
 
 # Removed-test: tests/test_engramd_stress_slice1.py::test_default_run_has_the_four_cells_and_names_its_run_file — renamed to ..._the_slice_one_campaign_has_the_four_cells_...: slice 2 (#2652) makes the DEFAULT campaign S1..S6, so slice 1's four-cell assertion now runs on the explicit `--stress-scenarios S1,S2`; the default campaign is pinned in tests/test_engramd_stress_slice2.py
-def test_the_slice_one_campaign_has_the_four_cells_and_names_its_run_file(full_run):
-    """The slice-1 campaign (`--stress-scenarios S1,S2`) is S1 and S2 on each of the two methods, with N=4 and a
+# Removed-test: tests/test_engramd_stress_slice1.py::test_the_slice_one_campaign_has_the_four_cells_and_names_its_run_file -- renamed to ..._has_its_six_cells_...: #5298 adds the m1 control cell and the pre-verdict cell to S2
+def test_the_slice_one_campaign_has_its_six_cells_and_names_its_run_file(full_run):
+    """The slice-1 campaign (`--stress-scenarios S1,S2`) is S1 and S2 on each of the two methods plus, on use_reward,
+    the m1 control and the pre-verdict window, with N=4 and a
     fixed seed written in the run file before the run. Red under a campaign that drops a cell or a run file that is
     missing."""
     rep = full_run["rep"]
     assert rep is not None, "no report written"
     assert sorted(c["id"] for c in rep["cells"]) == ["S1/advance_moment_cursor", "S1/use_reward",
+                                                      "S2-m1/use_reward", "S2-unverdicted/use_reward",
                                                       "S2/advance_moment_cursor", "S2/use_reward"]
     rf = json.loads((full_run["tmp"] / "run.json").read_text())
-    assert rf["n"] == 4 and isinstance(rf["seed"], int) and set(rf["floors"]) == {"S1", "S2"}
+    assert rf["n"] == 4 and isinstance(rf["seed"], int) and set(rf["floors"]) == {"S1", "S2", "S2-unverdicted"}
     assert rep["run_file"]["seed"] == rf["seed"]
     assert full_run["leftover"] == [], "the scratch directory must be removed"
 
@@ -1071,22 +1077,24 @@ def test_s1_kill_before_commit_leaves_the_write_absent_and_the_retry_applies_onc
     assert c["o1"]["ok"] and c["o5"]["ok"] and c["o4"]["reading1"]["ok"] and c["o4"]["reading2"]["ok"]
 
 
-def test_s2_kill_after_commit_double_applies_on_todays_code_so_o1_is_red(full_run):
-    """C-g / m1: kill after COMMIT, restart, same-id retry applies a second time because the dedupe died with
-    the process. O1 is red on today's code, and that red is the CONTROL: the cell is marked control, its
+# Removed-test: tests/test_engramd_stress_slice1.py::test_s2_kill_after_commit_double_applies_on_todays_code_so_o1_is_red -- renamed to test_m1_double_applies_after_a_kill_so_o1_is_red: today's code no longer double-applies (#5298); the assertions now read the m1 cell
+def test_m1_double_applies_after_a_kill_so_o1_is_red(full_run):
+    """C-g / m1: kill after COMMIT, restart, same-id retry applies a second time because m1 neither records nor
+    looks up the id. O1 is red on m1, and that red is the CONTROL: the cell is marked control, its
     verdict is `red`, and the campaign counts the control as fired, not as a failure. Red under an oracle that
     cannot see the second apply."""
-    c = _cell(full_run, "S2/use_reward")
+    c = _cell(full_run, "S2-m1/use_reward")
     assert c["control"] is True and c["verdict"] == "red"
     assert not c["o1"]["ok"] and any("twice" in p or "2" in p for p in c["o1"]["problems"])
     assert c["readings"]["after_kill"]["touches_total"] == 1, "S2: exactly the committed-before-the-reply write survived the kill"
     assert full_run["rep"]["campaign"]["control_fired"] is True
 
 
-def test_s2_produces_an_o6_comparison_and_it_is_unequal_on_todays_code(full_run):
+# Removed-test: tests/test_engramd_stress_slice1.py::test_s2_produces_an_o6_comparison_and_it_is_unequal_on_todays_code -- renamed to test_m1_produces_an_o6_comparison_and_it_is_unequal: it reads the m1 cell (#5298)
+def test_m1_produces_an_o6_comparison_and_it_is_unequal(full_run):
     """A3 / C-c2: the forced replay produced a comparison (so the campaign is not BLIND), and on m1 the retry's
     ack differs from the reconstructed original (rows are double-bumped). Red under an S2 with no comparison."""
-    c = _cell(full_run, "S2/use_reward")
+    c = _cell(full_run, "S2-m1/use_reward")
     assert c["o6"]["comparisons"] >= 1 and c["o6"]["equal"] == 0 and c["o6"]["mismatches"]
 
 
@@ -1121,11 +1129,11 @@ def test_the_campaign_verdict_and_exit(full_run):
 
 
 def test_the_control_fires_by_o1_and_the_campaign_passes_on_it(full_run):
-    """B2, at the verdict level. The S2/use_reward control is red BECAUSE O1 fired (a reason starting `O1 ` is
+    """B2, at the verdict level. The S2-m1/use_reward control is red BECAUSE O1 fired (a reason starting `O1 ` is
     among its reds), and the campaign verdict is PASS on that. Red under the reviewer's mutation in
     oracle_use_reward (`elif k < lo or k > hi:` -> `elif k < lo:`): O1 goes quiet, the control is red only by O5
     and O6, the cell reads BLIND and the campaign BLIND (exit 7), not PASS."""
-    c = _cell(full_run, "S2/use_reward")
+    c = _cell(full_run, "S2-m1/use_reward")
     assert c["verdict"] == "red" and any(r.startswith("O1 ") for r in c["reasons"]), c["reasons"]
     assert full_run["rep"]["campaign"]["verdict"] == "PASS"
 
@@ -1162,7 +1170,7 @@ def test_s2_with_the_retry_suppressed_has_zero_o6_comparisons_and_is_blind(seat_
     script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress_c2")
     rc, rep, _ = _real_run(script, seat_home, tmp_path, extra=[
         "--stress-scenarios", "S2", "--stress-ops", "use_reward", "--stress-suppress-retry"])
-    (c,) = rep["cells"]
+    (c,) = [c for c in rep["cells"] if c["id"] == "S2/use_reward"]
     assert c["o6"]["comparisons"] == 0 and c["verdict"] == "BLIND"
     assert rc == script.EXIT_STRESS_BLIND
 
@@ -1181,56 +1189,7 @@ def test_a_run_that_acks_almost_nothing_is_not_a_pass(seat_home, tmp_path):
     assert rc == script.EXIT_STRESS_NOT_A_PASS
 
 
-def test_a_scratch_owner_with_a_persistent_dedupe_is_green_on_s2_so_the_control_goes_blind(seat_home, tmp_path):
-    """C-c, and the instrument's PASS path. A tree whose use_reward dedupe survives a restart (a stand-in for
-    the S-4.0 ledger, built here by editing a COPY of the owner; the in-memory dedupe line is kept, so the m1
-    premise text check still passes) answers the retry as a true replay: O1 clean, one O6 comparison and it is
-    equal. Because the m1 control then stays green, the campaign is BLIND. Red under an oracle that calls every
-    S2 red (it would not discriminate) and under a campaign that reads a green control as PASS."""
-    tree = tmp_path / "tree"
-    shutil.copytree(SRC_TREE, tree, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    owner = tree / "engramd_owner.py"
-    text = owner.read_text()
-    # 1. the id of the call being made is remembered UNDER the owner lock (set in dedupe_check, which runs there)
-    a_old = "        fingerprint = _use_reward_fingerprint(node_ids, action)\n"
-    # 2. the ledger row is written and fsynced just BEFORE the commit (a real ledger is in the same
-    #    transaction; a file written one statement earlier is the closest stand-in the op authorizer allows)
-    b_old = "            expected = self._use_reward_read_rows(conn, unique_ids)\n"
-    # 3. a same-id retry that finds no in-memory entry consults the ledger and answers from the committed rows
-    c_old = "            prior = self._use_reward_seen.get(request_id)\n            if prior is None:\n                return None\n"
-    for old in (a_old, b_old, c_old):
-        assert text.count(old) == 1, old
-    a_new = a_old
-    b_new = b_old + (
-        "            import json as _j, os as _os\n"
-        "            with open(_os.path.join(str(self.engram_home), 'ur-ledger.jsonl'), 'a') as _f:\n"
-        "                _f.write(_j.dumps({'rid': self._cur_rid, 'fp': _use_reward_fingerprint(node_ids, action).hex()}) + '\\n')\n"
-        "                _f.flush(); _os.fsync(_f.fileno())\n")
-    c_new = (
-        "            self._cur_rid = request_id\n"
-        "            prior = self._use_reward_seen.get(request_id)\n"
-        "            if prior is None:\n"
-        "                import json as _j, os as _os\n"
-        "                _p = _os.path.join(str(self.engram_home), 'ur-ledger.jsonl')\n"
-        "                if _os.path.exists(_p):\n"
-        "                    for _ln in open(_p):\n"
-        "                        _r = _j.loads(_ln)\n"
-        "                        if _r['rid'] == request_id:\n"
-        "                            _rows = self._use_reward_read_rows(self._owner_conn, list(dict.fromkeys(node_ids)))\n"
-        "                            prior = {'fp': bytes.fromhex(_r['fp']), 'response': {'status': 'ok', 'result': {\n"
-        "                                'updated': list(_rows), 'bumped': len(_rows), 'restamped': len(_rows),\n"
-        "                                'restamp_error': None, 'rows': _rows, 'duplicate': False}}}\n"
-        "                            self._use_reward_seen[request_id] = prior\n"
-        "            if prior is None:\n                return None\n")
-    owner.write_text(text.replace(a_old, a_new).replace(b_old, b_new).replace(c_old, c_new))
-    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress_g")
-    rc, rep, _ = _real_run(script, seat_home, tmp_path, tree=tree, extra=[
-        "--stress-scenarios", "S2", "--stress-ops", "use_reward"])
-    (c,) = rep["cells"]
-    assert c["o1"]["ok"], c["o1"]["problems"]
-    assert c["o6"]["comparisons"] >= 1 and c["o6"]["equal"] == c["o6"]["comparisons"], c["o6"]
-    assert c["control"] is True and c["verdict"] == "BLIND"
-    assert rep["campaign"]["verdict"] == "BLIND" and rc == script.EXIT_STRESS_BLIND
+# Removed-test: tests/test_engramd_stress_slice1.py::test_a_scratch_owner_with_a_persistent_dedupe_is_green_on_s2_so_the_control_goes_blind -- the stand-in for the write ledger is obsolete: the shipped owner is persistent (#5298). Its two claims moved to tests/test_engramd_stress_rebaseline_5298.py: a persistent dedupe is O1-clean with an equal O6 (test_a_lost_ack_is_replayed_verified_and_compared), and a green control makes the campaign BLIND (test_an_m1_that_switches_nothing_off_is_green_and_the_campaign_blind)
 
 
 @pytest.mark.parametrize("scenario,override,expect,verdict,exit_code", [
@@ -1282,5 +1241,5 @@ def test_legacy_index_pollution_is_printed_rebuilt_and_the_run_starts_from_a_cle
     (c,) = rep["cells"]
     assert c["verdict"] == "PASS" and c["o4"]["reading1"]["fts_id_sets"]["ok"] and c["o4"]["reading2"]["fts_id_sets"]["ok"]
     # the cell is clean, but an S1-only run never showed the m1 control red: the CAMPAIGN is BLIND (exit 7)
-    assert rep["campaign"]["verdict"] == "BLIND" and "S2/use_reward" in rep["campaign"]["reason"]
+    assert rep["campaign"]["verdict"] == "BLIND" and "S2-m1/use_reward" in rep["campaign"]["reason"]
     assert rc == script.EXIT_STRESS_BLIND

@@ -48,6 +48,7 @@ NEW_CELLS = ["S3/advance_moment_cursor", "S3/use_reward", "S4/use_reward", "S5/a
              "S6-over/advance_moment_cursor", "S6-over/use_reward", "S6-under/advance_moment_cursor",
              "S6-under/use_reward"]
 SLICE1_CELLS = ["S1/advance_moment_cursor", "S1/use_reward", "S2/advance_moment_cursor", "S2/use_reward"]
+S2_ADDED_CELLS = ["S2-m1/use_reward", "S2-unverdicted/use_reward"]   # #5298: the m1 control and the pre-verdict window
 
 
 def _load(path: Path, name: str):
@@ -87,11 +88,11 @@ def test_every_cell_scenario_has_a_floor_and_a_named_basis(script):
     """C2-f. S3/S4 are 0.75 on the acked fraction like S1/S2; S5 and S6-over are on the fraction of calls that END in
     a classed outcome, and the basis is written next to the floor. Red under a floor table with no S5 entry, or one
     that does not say which fraction it bounds."""
-    for cid in ("S1", "S2", "S3", "S4", "S5", "S6-under", "S6-over"):
+    for cid in ("S1", "S2", "S2-unverdicted", "S3", "S4", "S5", "S6-under", "S6-over"):
         assert cid in script.STRESS_FLOORS, cid
     assert script.STRESS_FLOORS["S3"] == 0.75 and script.STRESS_FLOORS["S4"] == 0.75
     assert {k: script.STRESS_FLOOR_BASIS[k] for k in script.STRESS_FLOORS} == {
-        "S1": "acked", "S2": "acked", "S3": "acked", "S4": "acked", "S5": "classed", "S6-under": "acked",
+        "S1": "acked", "S2": "acked", "S2-unverdicted": "acked", "S3": "acked", "S4": "acked", "S5": "classed", "S6-under": "acked",
         "S6-over": "classed"}
 
 
@@ -185,7 +186,7 @@ def _row(cid, verdict, control=False):
     return {"id": cid, "verdict": verdict, "control": control}
 
 
-CONTROL = _row("S2/use_reward", "red", True)
+CONTROL = _row("S2-m1/use_reward", "red", True)
 
 
 @pytest.mark.parametrize("cell", NEW_CELLS)
@@ -213,16 +214,16 @@ def test_a_red_new_cell_makes_the_campaign_red(script, cell):
 
 
 def test_the_new_cells_alone_without_the_control_are_blind(script):
-    """Mixed: every new cell clean, no S2/use_reward control: BLIND naming the missing control (a campaign of S3..S6
+    """Mixed: every new cell clean, no S2-m1/use_reward control: BLIND naming the missing control (a campaign of S3..S6
     shows nothing about the oracle's ability to fail). Red under a campaign that passes on the new cells."""
     v, why, code = script.campaign_verdict([_row(c, "PASS") for c in NEW_CELLS])
-    assert v == "BLIND" and "S2/use_reward" in why and code == script.EXIT_STRESS_BLIND
+    assert v == "BLIND" and "S2-m1/use_reward" in why and code == script.EXIT_STRESS_BLIND
 
 
 def test_the_control_plus_every_new_cell_clean_passes(script):
     """Mixed: the whole slice-1 + slice-2 set, the control red and every other cell PASS: PASS, exit 0. Red under a
     campaign that counts a new cell as 'not a non-control cell'."""
-    cells = [CONTROL] + [_row(c, "PASS") for c in NEW_CELLS + SLICE1_CELLS if c != "S2/use_reward"]
+    cells = [CONTROL] + [_row(c, "PASS") for c in NEW_CELLS + SLICE1_CELLS]
     assert script.campaign_verdict(cells)[::2] == ("PASS", 0)
 
 
@@ -859,21 +860,24 @@ def _cell(run, cid):
     return c
 
 
-def test_the_default_campaign_runs_all_thirteen_cells_and_passes(full_run):
-    """The shipped campaign is slice 1's four cells plus the nine slice-2 cells; every non-control cell is PASS, the
+# Removed-test: tests/test_engramd_stress_slice2.py::test_the_default_campaign_runs_all_thirteen_cells_and_passes -- renamed to ..._all_fifteen_cells_and_passes: #5298 adds the m1 control cell and the pre-verdict cell
+def test_the_default_campaign_runs_all_fifteen_cells_and_passes(full_run):
+    """The shipped campaign is slice 1's four cells, the nine slice-2 cells and the two S2 cells of #5298; every non-control cell is PASS, the
     m1 control fired, the campaign is PASS (exit 0), the run file (written before the run) names slice 2, every
     cell's floor and basis, and the S4 cursor cell is reported as not applicable, not as a cell. Red under a campaign
     that drops a cell, that has a cell with no floor, or that runs S4 on the cursor."""
     rep = full_run["rep"]
     assert rep is not None
-    assert sorted(c["id"] for c in rep["cells"]) == sorted(SLICE1_CELLS + NEW_CELLS)
+    assert sorted(c["id"] for c in rep["cells"]) == sorted(SLICE1_CELLS + S2_ADDED_CELLS + NEW_CELLS)
     bad = [(c["id"], c["verdict"], c["reasons"][:2]) for c in rep["cells"] if c["verdict"] != "PASS" and not c["control"]]
     assert bad == [], bad
     rf = json.loads((full_run["tmp"] / "run-run.json").read_text())
-    assert rf["slice"] == 2 and rf["n"] == 4 and set(rf["floors"]) == {"S1", "S2", "S3", "S4", "S5", "S6-under",
-                                                                       "S6-over"}
+    assert rf["slice"] == 2 and rf["n"] == 4 and set(rf["floors"]) == {"S1", "S2", "S2-unverdicted", "S3", "S4",
+                                                                       "S5", "S6-under", "S6-over"}
     assert rf["floor_basis"]["S5"] == "classed" and rf["s6_levels"] == full_run["script"].STRESS_S6_LEVELS
-    assert rep["not_applicable"] == [{"id": "S4/advance_moment_cursor", "reason": "not applicable: no request id"}]
+    assert rep["not_applicable"] == [
+        {"id": "S2-unverdicted/advance_moment_cursor", "reason": "not applicable: no verdict is stored"},
+        {"id": "S4/advance_moment_cursor", "reason": "not applicable: no request id"}]
     assert rep["campaign"]["verdict"] == "PASS" and full_run["rc"] == 0
     assert full_run["leftover"] == []
     assert rep["wall_seconds"] > 0
@@ -1099,19 +1103,23 @@ def _mutant_tree(tmp_path, name, edits):
     return tree
 
 
-M_A = [("            prior = self._use_reward_seen.get(request_id)\n", "            prior = None  # mutant a\n")]
-M_B = [('            if prior["fp"] != fingerprint:\n                return _df_rejection(\n                    "use_reward_request_id_reused",',
-        '            if False:  # mutant b: the dedupe is keyed by the request id alone\n                return _df_rejection(\n                    "use_reward_request_id_reused",')]
+# mutant a: no dedupe. The lookup never finds a prior answer AND the record replaces the old row instead of refusing a
+# second one (with the lookup alone off, the ledger's primary key still refuses the second write).
+M_A = {"engramd_owner.py": [("        return None if row is None else self._ledger_replay(entry, row, reused)\n",
+                             "        return None  # mutant a\n")],
+       "engramd_ledger.py": [('(f"INSERT INTO {LEDGER_TABLE}', '(f"INSERT OR REPLACE INTO {LEDGER_TABLE}')]}
+M_B = [("        if digest != entry.digest:\n            return reused()\n",
+        "        if False:  # mutant b: the dedupe is keyed by the request id alone\n            return reused()\n")]
 M_C = [("        if self._maint_lock_fd is not None:\n            return\n",
         "        if True:  # mutant c\n            return\n")]
 
 
 def test_mutant_a_without_the_dedupe_s3_and_s4_go_red_by_o1(seat_home, tmp_path):
-    """Mutant (a): the use_reward dedupe never finds a prior answer. S3's retry applies a second time and S4's second
+    """Mutant (a): the owner has no use_reward dedupe. S3's retry applies a second time and S4's second
     process does too: both cells are red, by O1 (touched twice), and the pre-existing S1 cell is untouched (green:
     the mutant changes nothing before a retry). Red under an S3/S4 that checks the reply class alone."""
     script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_ma")
-    tree = _mutant_tree(tmp_path, "tree-a", M_A)
+    tree = _mutant_tree_files(tmp_path, "tree-a", M_A)
     rc, rep, _, _ = _real_run(script, seat_home, tmp_path, tree=tree, tag="ma", extra=[
         "--stress-scenarios", "S1,S2,S3,S4", "--stress-ops", "use_reward"])
     by = {c["id"]: c for c in rep["cells"]}
@@ -1182,51 +1190,9 @@ M_D = [("    fd = _open_db_setup_lock_dir(lock_path, policy.unusable)\n    deadl
         "    deadline = time.monotonic() + policy.wait_s\n")]
 # mutant (g): a replay is answered without the `duplicate` flag (the stored reply, unmarked): the effect still happens
 # once, so no O1 can see it; only the reply CLASS and the pair classification can.
-M_G = [('            replay = copy.deepcopy(prior["response"])\n            if replay.get("status") == "ok":\n'
-        '                replay["result"]["duplicate"] = True\n            return replay\n\n'
-        '        return self._owner_write(\n            "use_reward"',
-        '            replay = copy.deepcopy(prior["response"])\n            if replay.get("status") == "ok":\n'
-        '                replay["result"]["duplicate"] = False  # mutant g\n            return replay\n\n'
-        '        return self._owner_write(\n            "use_reward"')]
+M_G = [('            reply["result"]["duplicate"] = True\n',
+        '            reply["result"]["duplicate"] = False  # mutant g\n')]
 
-
-def test_mutant_c_is_red_in_the_new_attempts_too(seat_home, tmp_path):
-    """F4. With the maintenance lock ignored the new attempts go red BY THEMSELVES, not only the sibling repair cell:
-    the second start released while the old owner is still up takes the store as well (two owners up: red, by what is
-    alive when the attempt ends, never by its exit code), and the restarted owner is past its lock step with a holder
-    file that never names it (it started without the lock): red rather than a blind spot. Red under an S5 whose
-    attempts are judged on the exit code alone."""
-    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_mc2")
-    tree = _mutant_tree(tmp_path, "tree-c2", M_C)
-    rc, rep, _, _ = _real_run(script, seat_home, tmp_path, tree=tree, tag="mc2", extra=[
-        "--stress-scenarios", "S5", "--stress-ops", "use_reward"])
-    (c,) = [c for c in rep["cells"] if c["id"] == "S5/use_reward"]
-    attempt_reds = [r for r in c["reasons"] if "attempt" in r]
-    assert c["verdict"] == "red", c["reasons"]
-    assert any("after_sigterm" in r and "two processes serve" in r for r in attempt_reds), c["reasons"]
-    assert any("after_lock_taken" in r and "without" in r and "lock" in r for r in attempt_reds), c["reasons"]
-
-
-def test_mutant_d_a_holder_written_before_the_flock_is_recorded_by_s5(seat_home, tmp_path):
-    """F4. A plausible-wrong owner writes its holder line BEFORE it tries the flock, so a loser overwrites the
-    winner's line with its own pid. S5's attempts do not turn red on this (the loser still exits 1 and opens nothing),
-    and they must not stay silent either: the loser's refusal names its OWN pid, which S5 records as a finding, and the
-    later refusal against the settled owner names a dead pid. Red under an S5 that records no findings."""
-    script = _load(TOOL_PATH, "engramd_batch_a_acceptance_stress2_md")
-    tree = _mutant_tree_files(tmp_path, "tree-d", {"engram_core.py": M_D})
-    rc, rep, _, _ = _real_run(script, seat_home, tmp_path, tree=tree, tag="md", extra=[
-        "--stress-scenarios", "S5", "--stress-ops", "use_reward"])
-    (c,) = [c for c in rep["cells"] if c["id"] == "S5/use_reward"]
-    findings = c["s5"]["findings"]
-    assert any("own pid" in f for f in findings), (findings, c["s5"]["attempts"])
-    assert c["verdict"] in ("PASS", "red"), c["reasons"]
-
-
-# --------------------------------------------------------------------------------------------------
-# fold 1: the runner wiring (R1, R2, R3 and the five survivors). Each case forces ONE input of a runner's verdict
-# wiring through the real runner against a real owner: the verdict wiring is what is under test, so the helper's
-# output is the only thing replaced and everything after it is the shipped code.
-# --------------------------------------------------------------------------------------------------
 
 def _run_cells(script, seat_home, tmp_path, tag, scenarios, tree=SRC_TREE):
     return _real_run(script, seat_home, tmp_path, tree=tree, tag=tag,

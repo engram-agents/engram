@@ -3132,6 +3132,11 @@ def _use_reward_busy(detail: str, remedy: "str | None" = None) -> dict:
 LEDGER_DURABLE = "durable"  # engram_core.DURABILITY_DURABLE (a test pins the two): the owner does not import it at start
 
 
+# A row still `pending`: either the owner stopped, or storing the verdict failed. Say neither one happened for certain.
+_NO_VERDICT_RECORDED = ("no read-back verdict was recorded for this write (the owner stopped, or could not store it, "
+                        "before recording one)")
+
+
 def _ledger_unavailable() -> dict:
     """The determinate refusal for a store without the ledger table. Never a fall-back to memory."""
     return _df_rejection(
@@ -5951,6 +5956,9 @@ class EngramdOwner:
         unverified = verdict != LEDGER_DURABLE
         if verdict == lg.PENDING:
             verdict = "indeterminate"
+        if row[2] == lg.PENDING:
+            logging.getLogger("engramd_owner").warning("%s: replay of a committed write: %s", entry.method,
+                                                       _NO_VERDICT_RECORDED)
         if text is None:
             return {**_df_rejection(
                 "replayed_unreproducible",
@@ -5961,7 +5969,7 @@ class EngramdOwner:
         if row[2] == lg.PENDING:
             return {**_df_rejection(
                 "readback_mismatch",
-                "COMMITTED but UNVERIFIED: the write committed but no read-back verdict was recorded for it",
+                f"COMMITTED but UNVERIFIED: {_NO_VERDICT_RECORDED}",
                 "do not retry with a new request_id; retry with the SAME request_id to replay this outcome, and "
                 "inspect what it wrote"),
                 "commit": "committed_unverified", "verdict": verdict}

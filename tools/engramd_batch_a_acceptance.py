@@ -1359,8 +1359,11 @@ def _main(argv: Optional[List[str]]) -> int:
 # Design: engram#2652, comment 7638488361 (Borges v1) and Zephyr's A1-A6 (comment 7638513560). Slice 1:
 # scenarios S1 (owner SIGKILL before COMMIT) and S2 (SIGKILL after COMMIT, before the reply), on the two owner
 # writes that have an effect rule (`use_reward`, `advance_moment_cursor`), with N=4 client processes against one
-# REAL owner, on a scratch copy of a backup-API snapshot. m1 is today's code: S2 on `use_reward` is the CONTROL and
-# O1 MUST be red there (the in-memory dedupe dies with the process). Slice 2 adds S3 (the reply is lost, the owner
+# REAL owner, on a scratch copy of a backup-API snapshot. S2 on `use_reward` is the LOST ACK: the kill lands after the
+# read-back verdict is written and before the reply, so the retry is a verified replay. `S2-unverdicted` (use_reward
+# only) kills after COMMIT and before the verdict is stored: exactly one application, and the retry is answered
+# committed-but-unverified. m1 is a mutant tree applied on purpose (M1_EDITS: use_reward's ledger lookup and record
+# off), run as its own cell `S2-m1/use_reward`: it is the CONTROL and O1 MUST be red there. Slice 2 adds S3 (the reply is lost, the owner
 # is alive), S4 (the same request raced; use_reward only), S5 (restart under traffic) and S6 (slow disk, at two
 # levels): see `run_cell_s3` .. `run_cell_s6`. S5 and S6-over state their liveness floors on the fraction of calls
 # that END in a classed outcome (STRESS_FLOOR_BASIS), because they expect timeouts and refusals.
@@ -1369,8 +1372,8 @@ def _main(argv: Optional[List[str]]) -> int:
 #
 # What a verdict means. Exactly four: PASS, red, BLIND, NOT A PASS.
 #   BLIND       the instrument could not see: a kill scenario whose window-open marker never appeared (the kill
-#               did not land where the scenario says), a forced replay (S2) that produced no O6 comparison, or a
-#               control (m1) that stayed green.
+#               did not land where the scenario says), a forced replay (S2) that produced no O6 comparison, an
+#               S2-unverdicted cell that saw no retry of the killed write, or a control (m1) that stayed green.
 #   NOT A PASS  below the scenario's liveness floor (minimum acked fraction, written in the run file BEFORE the
 #               run): the oracle never got to run. Not red, not PASS.
 #   red         an oracle (O1, O4, O5, O6, or the scenario's own expectation) fired.
@@ -1383,7 +1386,7 @@ STRESS_VERDICTS = ("PASS", "red", "BLIND", "NOT A PASS")
 REPLY_CLASSES = ("ok", "replayed", "rejected", "unavailable", "indeterminate", "timeout")
 STRESS_SCENARIOS = ("S1", "S2", "S3", "S4", "S5", "S6")   # the names a run accepts; S6 is two cells (below)
 # The scenario ids of the CELLS: S6 (slow disk) runs at two levels, each its own cell with its own floor and verdict.
-STRESS_CELL_SCENARIOS = ("S1", "S2", "S3", "S4", "S5", "S6-under", "S6-over")
+STRESS_CELL_SCENARIOS = ("S1", "S2", "S2-unverdicted", "S3", "S4", "S5", "S6-under", "S6-over")
 STRESS_DEFAULT_OPS = ("use_reward", "advance_moment_cursor")
 STRESS_N = 4                 # client processes (slice 1: fixed small N, written in the run file)
 STRESS_CALLS = 2             # calls per client
@@ -1392,9 +1395,10 @@ STRESS_DELAY_S = 0.5         # the injected delay: under the 2.0 s client write 
 # Minimum fraction per cell scenario, and WHAT it is a fraction of. `acked`: calls acked at any attempt. `classed`
 # (S5, S6-over, which expect timeouts and refusals): calls that END in a classed outcome (an outcome line in the ack
 # log) -- NOT acked. The basis is written into the run file next to the floor.
-STRESS_FLOORS = {"S1": 0.75, "S2": 0.75, "S3": 0.75, "S4": 0.75, "S5": 0.75, "S6-under": 0.75, "S6-over": 0.75}
-STRESS_FLOOR_BASIS = {"S1": "acked", "S2": "acked", "S3": "acked", "S4": "acked", "S5": "classed",
-                      "S6-under": "acked", "S6-over": "classed"}
+STRESS_FLOORS = {"S1": 0.75, "S2": 0.75, "S2-unverdicted": 0.75, "S3": 0.75, "S4": 0.75, "S5": 0.75,
+                 "S6-under": 0.75, "S6-over": 0.75}
+STRESS_FLOOR_BASIS = {"S1": "acked", "S2": "acked", "S2-unverdicted": "acked", "S3": "acked", "S4": "acked",
+                      "S5": "classed", "S6-under": "acked", "S6-over": "classed"}
 STRESS_CLIENT_DEADLINE_S = 2.0   # engramd_client.OWNER_WRITE_CLIENT_TIMEOUT (copied, not imported: pinned by a test)
 # S6's two levels, written in the run file before the run and read back from it. `under` is below the client
 # deadline AND small enough that the writers queued on the owner's lock (it holds the lock for the delay) stay inside
@@ -1445,13 +1449,15 @@ STRESS_MARKER_WAIT_S = 20.0
 STRESS_PHASE_WAIT_S = 90.0
 ALPHA_MENTION = 0.10         # USE_ALPHA["mention"]: the Q-update the O1 rule inverts (copied, not imported)
 # The window each kill scenario waits for: (scenario, method) -> (module:attr target, marker ordinal to kill at).
-# S1 lands inside the op's execute step, before COMMIT. S2 lands on a call that runs only AFTER the commit:
-# `_moment_cursor_readback` (called only on an applied advance) and the SECOND `_use_reward_read_rows` of a
-# write (the first is the pre-commit "expected" read, the second the post-commit read-back).
+# S1 lands inside the op's execute step, before COMMIT. S2 lands on a call that runs only AFTER the commit and
+# before the reply: `_moment_cursor_readback` (called only on an applied advance) and, for use_reward, `_ledger_settle`
+# (the verdict is stored, the ack is not sent). S2-unverdicted lands on the SECOND `_use_reward_read_rows` of a write
+# (the first is the pre-commit "expected" read, the second the post-commit read-back): committed, no verdict stored.
 STRESS_WINDOWS: Dict[Tuple[str, str], Tuple[str, int]] = {
     ("S1", "use_reward"): ("engramd_owner:er.use_reward", 1),
     ("S1", "advance_moment_cursor"): ("engramd_owner:emc.advance_moment_cursor", 1),
-    ("S2", "use_reward"): ("engramd_owner:EngramdOwner._use_reward_read_rows", 2),
+    ("S2", "use_reward"): ("engramd_owner:EngramdOwner._ledger_settle", 1),
+    ("S2-unverdicted", "use_reward"): ("engramd_owner:EngramdOwner._use_reward_read_rows", 2),
     ("S2", "advance_moment_cursor"): ("engramd_owner:EngramdOwner._moment_cursor_readback", 1),
 }
 # Slice 2's injected function for S3, S4 and S6, per method. The wrapper in engramd_stage_profile writes the window
@@ -1483,7 +1489,8 @@ S6_NOT_COVERED = {
                    "itself cannot be delayed (sqlite3.Connection.commit is a C method)",
 }
 STRESS_HELP = ("the #2652 owner write-path stress test against a real scratch owner, on use_reward and "
-               "advance_moment_cursor: S1 owner SIGKILL before COMMIT, S2 SIGKILL after COMMIT before the reply, "
+               "advance_moment_cursor: S1 owner SIGKILL before COMMIT, S2 SIGKILL after COMMIT before the reply "
+               "(a lost ack, plus on use_reward the window before the verdict is stored and the m1 control), "
                "S3 reply lost with the owner alive, S4 the same request raced, S5 restart under traffic (SIGTERM, "
                "SIGKILL, second-owner starts inside the restart gap), S6 slow disk at two delay levels; uses "
                "--live-home, --tree, --report, --python and --scratch-base as above, with the same C1 refusals")
@@ -1495,8 +1502,21 @@ def stress_not_covered() -> List[str]:
             "real hook processes (the clients call engramd_client.write directly)",
             "S6: fsync on a slow device and a delay on the WAL checkpoint (no Python-level point)",
             "S6 commit_slow: " + S6_NOT_COVERED["commit_slow"]]
-STRESS_CONTROLS = {("S2", "use_reward")}   # m1: today's code; O1 must be red here
-M1_DEDUPE_NEEDLE = 'self._use_reward_seen: "OrderedDict[str, dict]" = OrderedDict()'
+STRESS_CONTROLS = {("S2-m1", "use_reward")}   # m1: the mutant below; O1 must be red here
+# m1, applied on purpose to a scratch copy of the tree: use_reward neither looks its request id up in the write ledger
+# nor records it, so a retry applies again. The third edit keeps the first ack an ack: with no row written, the
+# verdict's "the ledger row is there" check would answer every first call unverified.
+M1_EDITS: List[Tuple[str, str]] = [
+    ("self._use_reward_execute(conn, guard, node_ids, action, entry),\n"
+     "            intercept=lambda: self._ledger_lookup(entry, reused))",
+     "self._use_reward_execute(conn, guard, node_ids, action, entry),\n"
+     "            intercept=lambda: None)  # m1: no ledger lookup"),
+    ("self._ledger_insert(conn, entry, ok_reply(expected))", "pass  # m1: no ledger record"),
+    ("verdict = self._ledger_verdict(\n"
+     "                conn, entry, not found, lambda fresh: not problems(self._use_reward_read_rows(fresh, unique_ids)))",
+     "verdict = LEDGER_DURABLE if not found else \"not_durable\"  # m1: there is no row to require"),
+]
+S2_UNVERDICTED_WANT = ("indeterminate", "readback_mismatch", "committed_unverified")
 
 STRESS_EFFECT_RULES: Dict[str, str] = {
     "use_reward": "node utility_score moves by exactly one Q-update (alpha 0.10) per acked request_id; an unacked "
@@ -1767,7 +1787,7 @@ def decide_verdict(*, marker_seen: bool, kill_scenario: bool, forced_replay: boo
         if reds:
             return "BLIND", ("the control was red, but not by O1 (" + "; ".join(reds[:2]) + "): O1 is the oracle "
                              "that must see m1, so it did not fire")
-        return "BLIND", "the control stayed green: O1 must be red on today's code (m1), so the oracle is blind here"
+        return "BLIND", "the control stayed green: O1 must be red on m1, so the oracle is blind here"
     if reds:
         return "red", "; ".join(reds[:3])
     return "PASS", ""
@@ -1815,14 +1835,17 @@ def expand_scenarios(names: List[str]) -> List[str]:
                       "slices and are not stubbed)")
     out: List[str] = []
     for s in names:
-        out.extend(["S6-under", "S6-over"] if s == "S6" else [s])
+        out.extend(["S6-under", "S6-over"] if s == "S6" else ["S2", "S2-unverdicted"] if s == "S2" else [s])
     return out
 
 
 def not_applicable_cells(scenarios: List[str], ops: List[str]) -> List[Dict[str, str]]:
     """Cells the request names that have no meaning, stated in the report and never run or passed: S4 on
-    advance_moment_cursor (no request id to reuse; its replay is the compare-and-set that S2/S3 already exercise)."""
+    advance_moment_cursor (no request id to reuse; its replay is the compare-and-set that S2/S3 already exercise), and
+    S2-unverdicted on it (it stores no verdict, so it has no window before one)."""
     out = []
+    if ("S2" in scenarios or "S2-unverdicted" in scenarios) and "advance_moment_cursor" in ops:
+        out.append({"id": "S2-unverdicted/advance_moment_cursor", "reason": "not applicable: no verdict is stored"})
     if "S4" in scenarios and "advance_moment_cursor" in ops:
         out.append({"id": "S4/advance_moment_cursor", "reason": "not applicable: no request id"})
     return out
@@ -2137,17 +2160,38 @@ def assert_text_present(path, needle: str, label: str) -> None:
 
 
 def m1_premise_check(tree: Path) -> None:
-    """m1 is today's code, not a hand edit. Its premise is that `use_reward` still holds its dedupe in memory (dies
-    with the process). When that text goes away (S-4.0 landed), the control is no longer today's code: the harness
-    stops and says so, rather than running a different owner under the name m1. Limit: this is a text check on the
-    dedupe's declaration; a persistent layer ADDED beside the in-memory one is seen only by S2 itself."""
-    owner = Path(tree) / "engramd_owner.py"
+    """m1 switches off use_reward's ledger lookup and record (M1_EDITS). Its premise is that each text it switches off
+    is in the tree exactly once; otherwise the harness stops before anything runs, rather than running a different
+    owner under the name m1. Limit: a text check; a second dedupe added beside the ledger is seen only by m1 itself
+    staying green."""
+    text = (Path(tree) / "engramd_owner.py").read_text()
+    for old, _new in M1_EDITS:
+        if text.count(old) != 1:
+            raise HarnessError(f"m1 premise gone: the tree's use_reward holds {old!r} {text.count(old)} time(s) "
+                               "(need exactly 1); the m1 control cannot be built: re-baseline the campaign")
+
+
+def _apply_edit(target: Path, old: str, new: str, label: str, where: str) -> None:
+    text = target.read_text()
+    if old == new or text.count(old) != 1:
+        raise MutantNotApplied(f"{label}: the old text occurs {text.count(old)} time(s) in {where} "
+                               "(need exactly 1, and a different new text); nothing was applied")
+    target.write_text(text.replace(old, new))
+    assert_text_present(target, new, label)
+
+
+def build_m1_tree(tree, dest) -> Path:
+    """The m1 mutant: a scratch COPY of the tree under test (which may be a deployed tree with no git repository) with
+    M1_EDITS applied, each checked like any mutant edit. The tree itself is never written."""
+    dest = Path(dest)
+    shutil.copytree(tree, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     try:
-        assert_text_present(owner, M1_DEDUPE_NEEDLE, "m1")
-    except MutantNotApplied as exc:
-        raise HarnessError(f"m1 premise gone: the tree's use_reward no longer holds its dedupe in-memory "
-                           f"({exc}); the S2/use_reward control is no longer today's code: re-baseline the "
-                           "campaign (S-4.0?)") from exc
+        for old, new in M1_EDITS:
+            _apply_edit(dest / "engramd_owner.py", old, new, "m1", "engramd_owner.py")
+    except BaseException:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
+    return dest
 
 
 def build_mutant_tree(repo, dest, edits, label: str = "mutant") -> Path:
@@ -2162,13 +2206,7 @@ def build_mutant_tree(repo, dest, edits, label: str = "mutant") -> Path:
         raise HarnessError(f"{label}: cannot make a shared clone of {repo} ({exc})") from exc
     try:
         for rel, old, new in edits:
-            target = dest / rel
-            text = target.read_text()
-            if old == new or text.count(old) != 1:
-                raise MutantNotApplied(f"{label}: the old text occurs {text.count(old)} time(s) in {rel} "
-                                       "(need exactly 1, and a different new text); nothing was applied")
-            target.write_text(text.replace(old, new))
-            assert_text_present(target, new, label)
+            _apply_edit(dest / rel, old, new, label, rel)
     except BaseException:
         shutil.rmtree(dest, ignore_errors=True)
         raise
@@ -2659,15 +2697,17 @@ def _wait_ping(sc: Scratch, tree: Path, python: str, env: Dict[str, str], proc: 
 
 def run_cell(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf_path: Path, scenario: str,
              method: str, plan: Dict[str, Any], *, suppress_retry: bool = False,
-             inject_override: Optional[str] = None, procs: Optional[List[Any]] = None) -> Dict[str, Any]:
-    """One scenario on one method, end to end. -> the cell record (verdict included)."""
+             inject_override: Optional[str] = None, procs: Optional[List[Any]] = None,
+             label: Optional[str] = None) -> Dict[str, Any]:
+    """One scenario on one method, end to end. -> the cell record (verdict included). `label` names a cell that runs a
+    scenario's window and floor under its own id (the m1 control runs S2 on a mutant tree)."""
     procs = procs if procs is not None else []
-    cell_id = f"{scenario}/{method}"
+    cell_id = f"{label or scenario}/{method}"
     tag = cell_id.replace("/", "-")
     target, kill_n = STRESS_WINDOWS[(scenario, method)]
     if inject_override:
         target = inject_override
-    control = (scenario, method) in STRESS_CONTROLS
+    control = (label or scenario, method) in STRESS_CONTROLS
     delay = float(rf["delay_s"])
     marker_wait = float(rf.get("marker_wait_s", STRESS_MARKER_WAIT_S))
     fresh_run(sc, "stress", False, {}, {})
@@ -2872,6 +2912,27 @@ def run_cell(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf_pa
             reds.append(f"O6 {len(o6['mismatches'])} replayed ack(s) differ from the original "
                         f"({o6['mismatches'][0]['call_id']})")
 
+    # S2-unverdicted: the write that committed before the kill applies once, and its retry says it is unverified
+    unverdicted = None
+    if scenario == "S2-unverdicted" and reading1 is not None:
+        for c in flat:
+            nid = c["node_ids"][0]
+            rows = by_call.get(c["call_id"], [])
+            if (_touch_count(before["util"].get(nid), reading1["util"].get(nid)) != 1
+                    or any(r["class"] in ("ok", "replayed") for r in rows if r["attempt"] == 1)):
+                continue
+            for r in [r for r in rows if r["attempt"] == 2][-1:]:
+                unverdicted = {"call_id": c["call_id"], "retry_class": r["class"],
+                               "reason": r["fields"].get("reason"), "commit": r["fields"].get("commit"),
+                               "node_touches": _touch_count(before["util"].get(nid), reading2["util"].get(nid))}
+        if unverdicted is not None:
+            got = (unverdicted["retry_class"], unverdicted["reason"], unverdicted["commit"])
+            if got != S2_UNVERDICTED_WANT:
+                reds.append(f"{scenario}: the retry of the write committed before the kill was answered {got}, "
+                            f"expected {S2_UNVERDICTED_WANT}")
+            if unverdicted["node_touches"] != 1:
+                reds.append(f"{scenario}: that write applied {unverdicted['node_touches']} time(s), expected once")
+
     marker_seen = marker_row is not None
     if overshot:
         reds.append(f"the window ordinal {kill_n} on {target} was overshot (a later marker was already open): "
@@ -2879,6 +2940,8 @@ def run_cell(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf_pa
     verdict, why = decide_verdict(marker_seen=marker_seen, kill_scenario=True, forced_replay=forced_replay,
                                   o6_comparisons=o6["comparisons"], acked_fraction=acked_fraction, floor=floor,
                                   control=control, reds=reds)
+    if scenario == "S2-unverdicted" and marker_seen and unverdicted is None:
+        verdict, why = "BLIND", "no retry of the write committed before the kill was observed: nothing was judged"
     unacked = {}
     for c in flat:
         if not acked(c["call_id"]):
@@ -2886,7 +2949,7 @@ def run_cell(sc: Scratch, tree: Path, python: str, eb, rf: Dict[str, Any], rf_pa
             unacked[cls] = unacked.get(cls, 0) + 1
     findings = _diff_states(reading1, idle) if (reading1 is not None and idle is not None) else []
     return {
-        "id": cell_id, "scenario": scenario, "method": method, "verdict": verdict, "reasons": [why] + reds if why else reds,
+        "id": cell_id, "scenario": label or scenario, "method": method, "unverdicted": unverdicted, "verdict": verdict, "reasons": [why] + reds if why else reds,
         "control": control, "suppress_retry": suppress_retry, "window": {"target": target, "kill_at_n": kill_n},
         "marker": {"required": True, "seen": marker_seen, "row": marker_row, "killed": killed},
         "o1": {"ok": not problems_o1, "problems": problems_o1},
@@ -4375,8 +4438,13 @@ def _run_stress(args, live_home: Path, tree: Path, python: str, base: Path) -> i
                     continue
                 kw = dict(suppress_retry=bool(args.stress_suppress_retry),
                           inject_override=overrides.get(f"{scenario}/{method}"), procs=procs)
-                if scenario in ("S1", "S2"):
+                if scenario in ("S1", "S2", "S2-unverdicted"):
                     cells.append(run_cell(sc, tree, python, eb, rf, rf_path, scenario, method, plan, **kw))
+                    if scenario == "S2" and ("S2-m1", method) in STRESS_CONTROLS:
+                        m1_tree = build_m1_tree(tree, sc.root / "m1-tree")
+                        kw["inject_override"] = overrides.get(f"S2-m1/{method}")
+                        cells.append(run_cell(sc, m1_tree, python, eb, rf, rf_path, scenario, method, plan,
+                                              label="S2-m1", **kw))
                 elif scenario.startswith("S6"):
                     cells.append(run_cell_s6(sc, tree, python, eb, rf, rf_path, scenario, method, plan,
                                              baselines=baselines, **kw))
