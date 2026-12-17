@@ -23,6 +23,7 @@ with _query_pattern_impl, not to family H).
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -2606,6 +2607,59 @@ def _surface_signals(row: dict) -> dict:
     return {name: row.get(key) for name, key in _SURFACE_SIGNAL_ROW_KEYS.items()}
 
 
+def _named_persons(conn, query: str) -> "tuple[list[dict], int]":
+    """Current person nodes whose name or alias stands in `query` (#5287).
+
+    Returns (cards, overflow): at most core.MAX_NAMED_PERSON_CARDS dicts
+    {id, name, pronouns, relation}, ordered by each person's earliest match in
+    the query, and the count of the named persons beyond that cap. The
+    self-anchor is excluded. Aliases count only at 3+ characters and outside
+    core.COMMON_WORD_ALIASES; the name counts at any length. trust_tier is
+    never read. Fail-open: a failure gives ([], 0), never a broken recall.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT id, metadata FROM nodes "
+            "WHERE type = 'person' AND is_current = 1"
+        ).fetchall()
+        text_lower = query.lower()
+        found = []
+        for row in rows:
+            meta = core._metadata_dict(row["metadata"])
+            if meta.get("is_self"):
+                continue
+            name = meta.get("name")
+            name = name.strip() if isinstance(name, str) else ""
+            vocab = [name]
+            aliases = meta.get("aliases")
+            if isinstance(aliases, list):
+                for alias in aliases:
+                    if not isinstance(alias, str):
+                        continue
+                    alias = alias.strip()
+                    if (len(alias) >= 3
+                            and alias.lower() not in core.COMMON_WORD_ALIASES):
+                        vocab.append(alias)
+            positions = [core.person_term_position(t, text_lower) for t in vocab]
+            positions = [p for p in positions if p is not None]
+            if not positions:
+                continue
+            pronouns = meta.get("pronouns")
+            found.append((min(positions), row["id"], {
+                "id": row["id"],
+                "name": name or row["id"],
+                "pronouns": pronouns if isinstance(pronouns, str) else "",
+                "relation": core.person_relation(meta),
+            }))
+        found.sort(key=lambda item: item[:2])
+        cards = [item[2] for item in found[:core.MAX_NAMED_PERSON_CARDS]]
+        return cards, len(found) - len(cards)
+    except Exception:
+        logging.getLogger(__name__).debug(
+            "named-person scan failed", exc_info=True)
+        return [], 0
+
+
 def _surface_impl(
     query: str,
     top_k: int = 10,
@@ -2635,13 +2689,18 @@ def _surface_impl(
                                embed_query=embed_query)
         _surface_elapsed_ms = int((time.perf_counter() - t0) * 1000)
         results = search["results"]
+        # #5287: persons NAMED in the query, independent of the search above.
+        named_persons, named_overflow = _named_persons(conn, query)
 
         if not results:
             no_match: dict = {
                 "query": query,
                 "match_count": 0,
                 "message": "No matching nodes found in the knowledge graph.",
+                "named_persons": named_persons,
             }
+            if named_overflow:
+                no_match["named_persons_overflow"] = named_overflow
             if _surface_elapsed_ms > 500:
                 no_match["_surface_latency_ms"] = _surface_elapsed_ms
                 no_match["_surface_warning"] = (
@@ -2735,7 +2794,10 @@ def _surface_impl(
                         entry["special_moments"] = _moments
                         entry["special_moment_cursor"] = engram_moment_cursor.read_cursor(_pmeta.get("special_moment_cursor"))
                 special.append(entry)
-        special = special[:3]
+        # #5287: a carded person is not listed twice; dropped BEFORE the
+        # slice so another special can take the slot.
+        carded_ids = {p["id"] for p in named_persons}
+        special = [e for e in special if e["id"] not in carded_ids][:3]
 
         # --- Top claims (MMR-ordered, non-special) ---
         # Historically this block re-sorted claim_nodes by raw confidence-desc
@@ -2874,6 +2936,7 @@ def _surface_impl(
             "match_count": len(results),
             "type_counts": type_counts,
             "special_nodes": special,
+            "named_persons": named_persons,
             "top_claims": top_claims,
             "age": {
                 "current_turn": current_turn,
@@ -2897,6 +2960,8 @@ def _surface_impl(
             },
             "hint": "Use engram_inspect(node_id) for full detail on a specific node, or engram_get_subgraph(node_id) for full evidence chain.",
         }
+        if named_overflow:
+            summary["named_persons_overflow"] = named_overflow
         if stale_count:
             summary["issues"]["stale_nodes"] = stale_count
         if tainted_count:

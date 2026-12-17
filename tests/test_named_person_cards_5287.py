@@ -303,7 +303,7 @@ def test_c10_named_person_leaves_special_nodes_and_another_special_takes_the_slo
     srv = fresh_server()
     pid = _person(srv, "Quillon", relation="zebrafish researcher")
     for i in range(4):
-        _axiom(srv, f"zebrafish axiom number {i} about striped fish")
+        _axiom(srv, f"zebrafish axiom number {i} about striped fish seen by Quillon")
     unnamed = _surface(srv, "zebrafish")
     assert pid in [n["id"] for n in unnamed["special_nodes"]], "precondition: person is a special"
     named = _surface(srv, "zebrafish Quillon")
