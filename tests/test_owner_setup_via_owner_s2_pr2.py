@@ -229,7 +229,7 @@ def test_23_a_failing_rung_answers_failed_with_a_capped_error_and_the_server_rai
     try:
         conn = sqlite3.connect(str(db))
         try:
-            conn.execute(f"PRAGMA user_version = {latest - 1}")
+            conn.execute(f"PRAGMA user_version = {engram_core.RETRACT_BACKFILL_RUNG - 1}")
             conn.commit()
         finally:
             conn.close()
@@ -241,7 +241,7 @@ def test_23_a_failing_rung_answers_failed_with_a_capped_error_and_the_server_rai
         monkeypatch.setattr(core, "_backfill_pre_machine_retract_markers", boom)
         answer = _owner_read.write(_spec(home), "ensure_setup", {})
         assert answer["state"] == "failed", answer
-        assert answer["user_version"] == latest - 1
+        assert answer["user_version"] == engram_core.RETRACT_BACKFILL_RUNG - 1
         err = answer["error"]
         assert isinstance(err, str) and len(err) <= 500 and str(home) not in err, err
         # the server side: `_get_db` raises, and its message is capped and carries no path either

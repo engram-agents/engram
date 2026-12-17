@@ -5978,7 +5978,7 @@ class EngramdOwner:
 
     def _ledger_fresh_connection(self) -> sqlite3.Connection:
         """A connection that has never seen the write (opened per call, never pooled)."""
-        return sqlite3.connect(self.store_path.resolve().as_uri() + "?mode=ro", uri=True)
+        return _connect_store_ro(self.store_path)
 
     def _ledger_verdict(self, conn: sqlite3.Connection, entry, same_ok: bool, fresh_ok) -> str:
         """The read-back verdict of a committed write. `same_ok` is the op's check on the writing connection;
