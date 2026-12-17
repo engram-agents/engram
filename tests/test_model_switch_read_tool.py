@@ -135,6 +135,11 @@ def _h(seed: str, token: str) -> str:
     return hashlib.sha256((seed + ":" + token).encode("utf-8")).hexdigest()
 
 
+def _order_h(seed: str, token: str) -> str:
+    """Presentation order key (engram#5286), written here from the contract, never imported from the tool."""
+    return hashlib.sha256((seed + ":order:" + token).encode("utf-8")).hexdigest()
+
+
 def oracle_draw(db: Path, seed: str):
     con = sqlite3.connect(db)
     rows = con.execute(f"select {COLUMNS} from nodes").fetchall()
@@ -496,9 +501,10 @@ def test_5_key_contents(drawn):
     assert sorted(i["index"] for i in items.values() if i["source"] == "decoy") == [1, 2, 3, 4]
 
 
-def test_5_item_numbers_follow_the_final_hash_order(drawn):
+def test_5_item_numbers_follow_the_final_order_key_order(drawn):
+    # engram#5286: item numbers follow the presentation key (":order:" salt), not the selection key.
     tokens = [v["id"] if v["source"] == "own" else f"decoy-{v['index']}" for v in drawn["key"]["items"].values()]
-    assert tokens == sorted(tokens, key=lambda t: _h("seed-A", t))
+    assert tokens == sorted(tokens, key=lambda t: _order_h("seed-A", t))
 
 
 def _unblind(d, labels):
@@ -1379,21 +1385,23 @@ def test_window_count_of_nine_digits_is_the_largest_accepted_shape(wworld):
     assert "999999999" in r.stderr and "holds" in r.stderr
 
 
-# -- no option: the draw is exactly what it was ----------------------------------------------------------
+# -- no option: the draw matches its frozen hashes ----------------------------------------------------------
 
-# Computed once from the tool at origin/dev d23eb9b9 (the commit this option branched from), on make_fixture
-# and make_decoys here, and frozen.  Frozen hashes were chosen over loading the old module from git history
-# because a shallow CI checkout has no d23eb9b9 to `git show`, and because the old module needs the tool tree
+# Re-frozen for engram#5286 (the packet order key: item order and the key's "order" field changed by contract; the
+# own selection is pinned separately by literal ids in test_model_switch_read_order_5286.py).  Computed from
+# the tool with the order key (this PR), on make_fixture and make_decoys here, and frozen.  Frozen hashes were
+# chosen over loading an old module from git history because a shallow CI checkout has no old commit to
+# `git show`, and because the old module needs the tool tree
 # beside it to import.  sha256 of (cards.md bytes, key.json bytes).
 FROZEN_DEFAULT_DRAWS = {
-    "freeze-1": ("42ea0ff19c09fe457015552217bfa0857313229f524a04bf4e6054734fa373b3",
-                 "dc9dd5a04723a892a90eb08e0d1c54a6947efc705e1e0333ea6b2d1053272707"),
-    "freeze-2": ("de2f9029de7b1c133bb2edbd6a460eac20662930e3729ce965ee92981b230795",
-                 "a547a13d961d45cffcd82aa7d72450f9876e0c2fdbaeef100e66bef1428b81dc"),
+    "freeze-1": ("7975a57b140cf66c5091aba4bc4bbf694afcd682525e170b74e03325271a3997",
+                 "b5e4e0755ef8166101b6601712409c9a8559c3c87a39df2595e002b9c2c05f04"),
+    "freeze-2": ("6d6bbd27c8c5798108a5a14f843a5bfa8c34d092619b915c1d818aaac5f6b7a6",
+                 "58cef3741e6a00ce83151bc9871fc45585ed114d3507734c848c646bc367289c"),
 }
 FROZEN_SHORT_DRAW = ("freeze-short",
-                     "36157e4dfee08c4deaa5942fffc03f326f07ce5238f116f020a8aa26d2adbd6b",
-                     "3444e64cb6b2b0334484b500cf9619fc5f1fec3b9d928d710bb24b62ee108d63")
+                     "4ecaed0a9f066d7df752af50209cc1de4cf7da90f384a7ab7991963673e412b9",
+                     "a4f608dec99c629cca02e0c8ad8f421a6d0323aa1c18a1679fd0dab9a0dc9b89")
 
 
 def _sha(p: Path) -> str:
@@ -1401,7 +1409,7 @@ def _sha(p: Path) -> str:
 
 
 @pytest.mark.parametrize("seed", sorted(FROZEN_DEFAULT_DRAWS))
-def test_no_window_option_leaves_cards_and_key_byte_identical_to_dev_d23eb9b9(world, seed):
+def test_no_window_option_leaves_cards_and_key_byte_identical_to_frozen_draw(world, seed):
     r = draw(world["db"], world["out"], world["decoys"], seed)
     assert r.returncode == 0, r.stderr
     cards, key = FROZEN_DEFAULT_DRAWS[seed]
@@ -1410,7 +1418,7 @@ def test_no_window_option_leaves_cards_and_key_byte_identical_to_dev_d23eb9b9(wo
     assert "window" not in json.loads((world["out"] / "key.json").read_text())
 
 
-def test_no_window_option_allow_short_draw_is_byte_identical_to_dev_d23eb9b9(tmp_path):
+def test_no_window_option_allow_short_draw_is_byte_identical_to_frozen_draw(tmp_path):
     db, decoys, out = _short_world(tmp_path)
     seed, cards, key = FROZEN_SHORT_DRAW
     r = draw(db, out, decoys, seed, "--allow-short")
@@ -1468,5 +1476,5 @@ def test_default_draw_unblind_has_no_window_key_and_is_byte_identical_to_today(w
     assert r.returncode == 0, r.stderr
     assert "window" not in json.loads(r.stdout)
     assert "window" not in json.loads((world["out"] / "unblinded.json").read_text())["result"]
-    assert hashlib.sha256(r.stdout.encode()).hexdigest() == "914ec8f20e87fd857d5750437b7f90c788ef3d53341df5ccd6dcba83474a4298"
-    assert _sha(world["out"] / "unblinded.json") == "68ede9322f106803cc509b47d979c3c35a98e015cc9174562ba41f86f14b37fd"
+    assert hashlib.sha256(r.stdout.encode()).hexdigest() == "648d0ea7f468bd416d9bc747c3bb6424a82844d5b36138d3d2abe47997eea880"
+    assert _sha(world["out"] / "unblinded.json") == "35c2de50fbd57de19ec75082ee17472ccdca49aaabd9f581770120e6140154ad"

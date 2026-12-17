@@ -376,6 +376,7 @@
     {
       "path_prefix_or_glob": "tools/model_switch_read.py",
       "test_globs": [
+        "tests/test_model_switch_read_order_5286.py",
         "tests/test_model_switch_read_owner_4616.py",
         "tests/test_model_switch_read_tool.py"
       ],

@@ -14,7 +14,14 @@ with an `-alpha` suffix during the alpha phase.
 - `tools/model_switch_read.py draw` takes `--window FROM TO COUNT`: it draws COUNT of your own nodes created from
   FROM to TO (`YYYY-MM-DD`, both days included, judged in UTC) as one stratum, instead of the six strata. It refuses,
   and writes nothing, if the window holds fewer than COUNT candidates, and it cannot be combined with
-  `--allow-short`. Without the option the draw is unchanged.
+  `--allow-short`. Without the option the draw selects the same nodes as before.
+
+### Fixed
+
+- `tools/model_switch_read.py draw` no longer orders the cards by the key that selects them, which could put one
+  source's cards together in a block (#5286). The order now uses its own key, in both the default and the `--window`
+  draw, and `key.json` records `"order": "order-key-v1"`. A draw with a given seed therefore gives the same items as
+  before in a different order.
 
 ## [v0.5.8] - 2026-12-12
 

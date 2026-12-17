@@ -245,6 +245,12 @@ def sha_key(seed: str, token: str) -> str:
     return hashlib.sha256((seed + ":" + token).encode("utf-8")).hexdigest()
 
 
+def order_key(seed: str, token: str) -> str:
+    """Presentation order of the packet (engram#5286).  A separate salt from `sha_key`, which selects the own
+    cards: sorting the packet by the selection key put own cards first.  Used only by cmd_draw's sort."""
+    return hashlib.sha256((seed + ":order:" + token).encode("utf-8")).hexdigest()
+
+
 def draw_own(cands: list[dict], seed: str, allow_short: bool):
     """Walk the strata in order; returns (own nodes taken, per-stratum records)."""
     if not cands:
@@ -445,7 +451,7 @@ def cmd_draw(a) -> int:
         entries.append((x["id"], {"source": "own", "id": x["id"]}, (x["claim"], x["quote"], x["interpretation"])))
     for n, d in enumerate(decoys, 1):
         entries.append((f"decoy-{n}", {"source": "decoy", "index": n}, (d["claim"], d["quote"], d["interpretation"])))
-    entries.sort(key=lambda e: sha_key(a.seed, e[0]))
+    entries.sort(key=lambda e: order_key(a.seed, e[0]))  # presentation order, not the selection key
 
     cards = "\n".join(render_card(n, *e[2]) for n, e in enumerate(entries, 1))
     cards_bytes = cards.encode("utf-8")
@@ -453,6 +459,7 @@ def cmd_draw(a) -> int:
         "seed": a.seed,
         "allow_short": bool(a.allow_short),
         "strata": records,
+        "order": "order-key-v1",
         "cards_sha256": hashlib.sha256(cards_bytes).hexdigest(),
         "items": {f"item-{n:02d}": e[1] for n, e in enumerate(entries, 1)},
     }
