@@ -1330,6 +1330,12 @@ def test_window_allow_short_is_refused_even_when_the_window_is_full(wworld):
         ("2026-1-5", WTO, 3),
         ("", WTO, 3),
         (WTO, WFROM, 3),  # FROM after TO
+        (WFROM, "9999-12-31", 3),  # the day after TO cannot be written
+        ("9999-12-31", "9999-12-31", 3),
+        (WFROM, WTO, "9" * 4301),  # past Python's int-string limit
+        (WFROM, WTO, "1" + "0" * 9),  # ten digits: past the bound on COUNT
+        (WFROM, WTO, "03"),  # leading zero: the recorded count must match what was typed
+        (WFROM, WTO, "006"),
     ],
     ids=lambda w: "-".join(map(str, w)) if isinstance(w, tuple) else None,
 )
@@ -1340,6 +1346,30 @@ def test_window_bad_arguments_are_usage_refusals_and_write_nothing(wworld, windo
     _assert_refusal(r)
     assert r.stdout.strip() == ""
     assert not out.exists() or not any(out.iterdir())
+
+
+def test_window_extreme_but_valid_dates_still_draw(wworld):
+    r = wdraw(wworld, "w1", ("0001-01-01", WTO, 3))
+    assert r.returncode == 0, r.stderr
+    assert json.loads((wworld["out"] / "key.json").read_text())["window"]["from"] == "0001-01-01"
+    out = wworld["tmp"] / "late-out"
+    r = wdraw(wworld, "w1", (WFROM, "9999-12-30", 2), out)
+    assert r.returncode == 0, r.stderr
+    assert json.loads((out / "key.json").read_text())["window"]["to"] == "9999-12-30"
+
+
+@pytest.mark.parametrize("count", ["1" + "0" * 9, "9" * 4301, "03", "006"])
+def test_window_bad_count_is_a_usage_refusal_not_the_too_few_one(wworld, count):
+    r = wdraw(wworld, "w1", (WFROM, WTO, count))
+    _assert_refusal(r)
+    assert "--window COUNT" in r.stderr, r.stderr[:200]
+
+
+def test_window_count_of_nine_digits_is_the_largest_accepted_shape(wworld):
+    # Past the pool size, so the refusal is the too-few one, not a usage one.
+    r = wdraw(wworld, "w1", (WFROM, WTO, 999999999))
+    _assert_refusal(r)
+    assert "999999999" in r.stderr and "holds" in r.stderr
 
 
 # -- no option: the draw is exactly what it was ----------------------------------------------------------
