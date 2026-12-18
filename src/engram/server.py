@@ -6020,7 +6020,10 @@ def engram_scan_emergence(payload_json: str = "") -> str:
             similarity_threshold (float): Cosine similarity threshold for
                 clustering (default 0.55). Higher = stricter.
             focus (str): Scope of the scan — "self" (default), "all", or
-                "person:<pn_id>".
+                "person:<pn_id>". Every scope considers at most
+                SCAN_EMERGENCE_POOL_LIMIT nodes (500), the
+                highest-importance ones; the response's `pool_capped`
+                says when the store held more.
             node_type_filter (str): Comma-separated node types to include.
 
     Returns:
