@@ -278,7 +278,7 @@
     {
       "path": "engram_tool_reads.py",
       "tier": "essential",
-      "note": "engram-alpha#5297 (S-3a of #2652): the bodies of six pure-read MCP tools (engram_stats, engram_diagnose, engram_list_focused, engram_focus_sets, engram_list, engram_embedding_cluster), moved byte for byte out of server.py, plus _parse_payload and the two *_FIELDS constants they use. Imported by server.py (essential) and, lazily, by engramd_owner.py, so the same tier as server.py. Imports neither server nor fastmcp (a cell asserts it in a fresh interpreter): the owner runs the bodies."
+      "note": "engram-alpha#5297 (S-3a of #2652): the bodies of four pure-read MCP tools (engram_stats, engram_list_focused, engram_focus_sets, engram_list), moved byte for byte out of server.py, plus _parse_payload and the _LIST_FIELDS constant they use. Imported by server.py (essential) and, lazily, by engramd_owner.py, so the same tier as server.py. Imports neither server nor fastmcp (a cell asserts it in a fresh interpreter): the owner runs the bodies."
     },
     {
       "path": "engram_unblock_run.py",

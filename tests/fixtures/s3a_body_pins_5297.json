@@ -1,16 +1,4 @@
 {
- "engram_diagnose": {
-  "lines": 1,
-  "returns": "str",
-  "sha256": "2625c03537511411782129aeb71232ef34c4d0af00415b7b8a3d79b1d103ed16",
-  "signature": ""
- },
- "engram_embedding_cluster": {
-  "lines": 91,
-  "returns": "str",
-  "sha256": "b78d18ee302ccf5864e4a6e8e4c9f04dcc2c4c7a268eb50c7ef884b55e4a7586",
-  "signature": "payload_json: str"
- },
  "engram_focus_sets": {
   "lines": 1,
   "returns": "str",

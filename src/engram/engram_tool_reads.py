@@ -1,28 +1,28 @@
-"""The BODIES of six pure-read MCP tools, moved byte for byte out of `server.py` (#5297, unit S-3a of #2652).
+"""The BODIES of four pure-read MCP tools, moved byte for byte out of `server.py` (#5297, unit S-3a of #2652).
 
-The six: engram_stats, engram_diagnose, engram_list_focused, engram_focus_sets, engram_list,
-engram_embedding_cluster. NOT here (they stay on the server): engram_query_pattern (two of its patterns
-embed text and the owner has no embedder; it moves whole with S-3b), engram_surface, engram_sign (its body reads the
-CALLING process's environment and plugin root), engram_cascade_frontier (it already asks the owner) and
-engram_scan_emergence (its pure-Python cosine loop cannot be interrupted by the owner's statement deadline; bounding
-it changes the tool body, so it is its own change, issue 5323, and it joins the owner route in the unit after that).
+The four: engram_stats, engram_list_focused, engram_focus_sets, engram_list. NOT here (they stay on the server):
+engram_query_pattern (two of its patterns embed text and the owner has no embedder; it moves whole with S-3b),
+engram_surface, engram_sign (its body reads the CALLING process's environment and plugin root), engram_cascade_frontier
+(it already asks the owner), engram_scan_emergence and engram_embedding_cluster (each a pure-Python pairwise cosine loop
+that the owner's statement deadline cannot stop, holding the single tool-read lock for its whole run; scan_emergence is
+tracked in issue 5323, embedding_cluster joins after its loop uses the one-pass similarity matrix) and engram_diagnose
+(it would hold that same lock for its whole run and make its neighbours' queued reads give up; issue 5325).
 
 Why a module of its own (design seat ruling B, three conditions):
 
   1. The bodies are moved, not rewritten: every function below carries the statements of the body it had in
      `server.py`, character for character (tests/test_s3a_tool_reads_5297.py pins their sha256 against dev's), and the
-     module supplies the names they use under the aliases they had there: `core` (engram_core), `_query_mod`
-     (engram_query), `_stats_mod`, `_focus_mod`, `_get_db`, `_parse_payload`, the two `*_FIELDS`
-     constants, and the `_list_impl` / `_decode_embedding` forwarders. `server.py` imports
-     `_parse_payload` and the constants back from here.
+     module supplies the names they use under the aliases they had there: `_query_mod`
+     (engram_query), `_stats_mod`, `_focus_mod`, `_parse_payload`, the `_LIST_FIELDS`
+     constant, and the `_list_impl` forwarder. `server.py` imports
+     `_parse_payload` and the constant back from here.
   2. The decorated wrappers stay in `server.py` with the SAME name, signature and docstring (the tool schema the agent
      sees is built from them). The wrapper runs the body here in this process (flag `engramd.tool_reads_via_owner` OFF,
      the default) or asks the engramd owner to run it (flag ON).
   3. The connection seam is `engram_core._get_db`: a caller that LENDS a connection (`engram_core.lend_connection`)
      makes every `_get_db()` in a body return it. In the owner that is a `LentConnection.for_read` over a dedicated
      `query_only` connection, so the same body that opens the store directly in `server` reads on the owner's connection
-     there. No body opens a connection of its own to `knowledge.db`; `engram_diagnose` also opens the tool-timing and
-     the records databases read-only (other files; in the owner it reads the owner's view of the same files).
+     there. No body opens a connection of its own to `knowledge.db`.
 
 This module must import NEITHER `server` NOR `fastmcp`: the owner imports it (lazily, `engramd_owner._engram_tool_reads`)
 and must stay free of the MCP stack (a cell asserts it in a fresh interpreter). `tool_timing` stays SERVER-side: the
@@ -30,7 +30,6 @@ owner runs the bare body and the wrapper in `server` records the timing around t
 """
 import json
 
-import engram_core as core
 import engram_focus as _focus_mod
 import engram_query as _query_mod
 import engram_stats as _stats_mod
@@ -40,16 +39,14 @@ import engram_stats as _stats_mod
 # (the owner cannot import this module at start-up); a cell pins the two equal.
 TOOL_READS = {
     "engram_stats": True,
-    "engram_diagnose": False,
     "engram_list_focused": False,
     "engram_focus_sets": False,
     "engram_list": True,
-    "engram_embedding_cluster": True,
 }
 
 
 def run_body(tool, *args):
-    """Run the body of one of the six tools by name: `server.py`'s wrapper (flag OFF) and the owner's tool-read
+    """Run the body of one of the four tools by name: `server.py`'s wrapper (flag OFF) and the owner's tool-read
     methods (flag ON) both come through here, so the two arms call the very same function. KeyError for any other name.
 
     STATIC calls, one per tool (no `getattr`, no table of functions): the telemetry gate of tests/test_tiers_manifest.py
@@ -57,30 +54,18 @@ def run_body(tool, *args):
     that replaces a body on the module (to inject a write, a raise, a wrong type) is what both callers run."""
     if tool == "engram_stats":
         return engram_stats(*args)
-    if tool == "engram_diagnose":
-        return engram_diagnose(*args)
     if tool == "engram_list_focused":
         return engram_list_focused(*args)
     if tool == "engram_focus_sets":
         return engram_focus_sets(*args)
     if tool == "engram_list":
         return engram_list(*args)
-    if tool == "engram_embedding_cluster":
-        return engram_embedding_cluster(*args)
     raise KeyError(tool)
 
 
 # The compat forwarders `server.py` has under the same names (so the moved bodies read the same here).
-def _get_db(*args, **kwargs):
-    return core._get_db(*args, **kwargs)
-
-
 def _list_impl(*args, **kwargs):
     return _query_mod._list_impl(*args, **kwargs)
-
-
-def _decode_embedding(*args, **kwargs):
-    return _query_mod._decode_embedding(*args, **kwargs)
 
 
 def _parse_payload(payload_json):
@@ -118,11 +103,6 @@ _LIST_FIELDS = frozenset({
     "fields_json", "unlimited", "include_superseded",
 })
 
-_EMBEDDING_CLUSTER_FIELDS = frozenset({
-    "node_ids", "threshold", "min_cluster_size",
-})
-
-
 
 def engram_stats(payload_json: str = "{}") -> str:
     """The body of the `engram_stats` tool (the graph-level statistics, sectioned and windowed), moved from server.py unchanged (#5297).
@@ -158,17 +138,6 @@ def engram_stats(payload_json: str = "{}") -> str:
     return _stats_mod._stats_impl(mode=mode, sections=sections_param)
 
 
-def engram_diagnose() -> str:
-    """The body of the `engram_diagnose` tool (the quantitative health audit), moved from server.py unchanged (#5297).
-
-    The decorated wrapper in `server.py` keeps the tool's name, signature and docstring.
-    Besides the store (through `_get_db`) it opens the tool-timing and the records databases READ-ONLY by
-    direct connect: they are not `knowledge.db`. Run in the owner, it reads the owner's view of those two
-    files: the same uid, the same files, `core.DATA_DIR` being the owner's home.
-    """
-    return _stats_mod._diagnose_impl()
-
-
 def engram_list_focused() -> str:
     """The body of the `engram_list_focused` tool (the active focus list), moved from server.py unchanged (#5297).
 
@@ -200,103 +169,3 @@ def engram_list(payload_json: str = "{}") -> str:
                      f"Allowed: {sorted(_LIST_FIELDS)}"
         })
     return _list_impl(**params)
-
-
-def engram_embedding_cluster(payload_json: str) -> str:
-    """The body of the `engram_embedding_cluster` tool (the clustering of given node ids by their stored embeddings), moved from server.py unchanged (#5297).
-
-    The decorated wrapper in `server.py` keeps the tool's name, signature and docstring.
-    It asks `_get_db` for a connection and CLOSES nothing it was not handed; on a lent connection `close()` is
-    a no-op (`engram_core.LentConnection`), so the lender's connection survives the call.
-    """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _EMBEDDING_CLUSTER_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_EMBEDDING_CLUSTER_FIELDS)}"
-        })
-    if "node_ids" not in params:
-        return json.dumps({"error": "payload_json must include required field 'node_ids'"})
-    node_ids = params["node_ids"]
-    if not isinstance(node_ids, list) or not all(isinstance(x, str) for x in node_ids):
-        return json.dumps({"error": "'node_ids' must be a list of strings"})
-    if len(node_ids) > 500:
-        return json.dumps({"error": f"Too many node_ids ({len(node_ids)}); max 500"})
-
-    threshold = float(params.get("threshold", 0.55))
-    if not (0.0 <= threshold <= 1.0):
-        return json.dumps({"error": f"'threshold' must be in [0.0, 1.0]; got {threshold}"})
-    min_cluster_size = int(params.get("min_cluster_size", 2))
-    if min_cluster_size < 1:
-        return json.dumps({"error": f"'min_cluster_size' must be >= 1; got {min_cluster_size}"})
-
-    try:
-        conn = _get_db()
-    except Exception as e:
-        return json.dumps({"error": f"DB unavailable: {e}"})
-
-    # Fetch stored embeddings.
-    placeholders = ",".join("?" * len(node_ids)) if node_ids else "NULL"
-    rows = conn.execute(
-        f"SELECT id, embedding FROM nodes WHERE id IN ({placeholders})",
-        node_ids,
-    ).fetchall() if node_ids else []
-
-    id_to_vec: dict[str, list[float]] = {}
-    for row in rows:
-        vec = _decode_embedding(row["embedding"])
-        if vec is not None:
-            id_to_vec[row["id"]] = vec
-
-    unembedded = [nid for nid in node_ids if nid not in id_to_vec]
-    embedded_ids = list(id_to_vec.keys())
-
-    # Union-find clustering (transitive closure).
-    parent: dict[str, str] = {nid: nid for nid in embedded_ids}
-
-    def _find(x: str) -> str:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def _union(x: str, y: str) -> None:
-        px, py = _find(x), _find(y)
-        if px != py:
-            parent[py] = px
-
-    pair_count = 0
-    n = len(embedded_ids)
-    for i in range(n):
-        for j in range(i + 1, n):
-            a, b = embedded_ids[i], embedded_ids[j]
-            sim = core.EmbeddingManager.cosine_similarity(id_to_vec[a], id_to_vec[b])
-            pair_count += 1
-            if sim >= threshold:
-                _union(a, b)
-
-    # Collect groups.
-    groups: dict[str, list[str]] = {}
-    for nid in embedded_ids:
-        root = _find(nid)
-        groups.setdefault(root, []).append(nid)
-
-    clusters = sorted(
-        [g for g in groups.values() if len(g) >= min_cluster_size],
-        key=lambda g: -len(g),
-    )
-    singletons = [
-        nid for nid in embedded_ids
-        if len(groups[_find(nid)]) < min_cluster_size
-    ]
-
-    return json.dumps({
-        "clusters": clusters,
-        "singletons": singletons,
-        "unembedded": unembedded,
-        "pair_count": pair_count,
-        "embedding_model": core.DEFAULT_EMBEDDING_MODEL,
-    })

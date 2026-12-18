@@ -199,7 +199,7 @@ RUNTIME_FILES = {
     # #4421: the unblock run's server-side client. engram_revision (loaded by the session-start calibration block's
     # EngramClient) imports it at module level, so a fire in the installed layout loads it.
     "engram_unblock_run.py": "src/engram/engram_unblock_run.py",
-    # #5297 (S-3a): the bodies of six pure-read tools. server.py imports it at module level, and the session-start
+    # #5297 (S-3a): the bodies of four pure-read tools. server.py imports it at module level, and the session-start
     # calibration block's EngramClient loads server.py, so a fire in the installed layout loads it.
     "engram_tool_reads.py": "src/engram/engram_tool_reads.py",
     "engram_search_rules.py": "src/engram/engram_search_rules.py",

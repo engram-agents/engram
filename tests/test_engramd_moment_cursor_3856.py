@@ -145,7 +145,7 @@ def test_the_new_method_is_in_the_table_kind_write_and_the_read_set_is_unchanged
     assert OP in owner._methods
     assert {m for m, k in owner._method_kinds.items() if k == "write"} == set(eo.WRITE_METHODS)
     reads = {m for m, k in owner._method_kinds.items() if k == "read"}
-    assert reads == {"ping", "snapshot", "read", "df", "chain", "confidence_by_type", "cascade_unblock_get", "user_version", "store_class"} | set(eo.TOOL_READ_METHODS)  # the six pure-read tool methods: #5297; cascade_unblock_get: #4421; user_version: #2652 row 43; store_class: #5098
+    assert reads == {"ping", "snapshot", "read", "df", "chain", "confidence_by_type", "cascade_unblock_get", "user_version", "store_class"} | set(eo.TOOL_READ_METHODS)  # the four pure-read tool methods: #5297; cascade_unblock_get: #4421; user_version: #2652 row 43; store_class: #5098
 
 
 @requires_linux_owner

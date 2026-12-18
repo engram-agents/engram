@@ -366,22 +366,22 @@ SETUP_VIA_OWNER_FLAG_KEY = "setup_via_owner"
 # default (a new store method that forgets the guard fails safe).
 NO_STORE_METHODS = frozenset({"ping"})
 
-# #5297 (S-3a of #2652): the six pure-read tools the owner runs for the server, each a `read` method named exactly
+# #5297 (S-3a of #2652): the four pure-read tools the owner runs for the server, each a `read` method named exactly
 # like the tool. tool -> does it take a `payload_json` string. The wire params are {"payload_json": <the tool's raw
 # string argument>} for True and {} for False (the RAW string, not a parsed dict, so the body's own error replies are
 # byte-equal on both paths). NOT here, and registered nowhere in the owner: engram_query_pattern (two of its patterns
 # embed text and the owner has no embedder; it moves whole with S-3b), engram_surface, engram_sign, engram_cascade_frontier,
-# and engram_scan_emergence (its pure-Python cosine loop cannot be interrupted by the owner's statement deadline, so it
-# stays on the server until the loop is bounded: issue 5323).
+# engram_scan_emergence, engram_embedding_cluster and engram_diagnose. The first two of those three are pure-Python
+# pairwise cosine loops that the owner's statement deadline cannot stop (scan_emergence: issue 5323; embedding_cluster
+# joins after its loop uses the one-pass similarity matrix); diagnose would hold the single tool-read lock for its whole
+# run (issue 5325).
 # This is the owner's own copy of `engram_tool_reads.TOOL_READS` (the owner cannot import that module at start-up: it
 # pulls in engram_core and the family modules); a cell pins the two equal.
 TOOL_READ_METHODS = {
     "engram_stats": True,
-    "engram_diagnose": False,
     "engram_list_focused": False,
     "engram_focus_sets": False,
     "engram_list": True,
-    "engram_embedding_cluster": True,
 }
 # How long stop() waits for a tool body still running on the dedicated tool-read connection before it parks the
 # connection instead of closing it (a body never has its connection closed under it).
@@ -1728,7 +1728,7 @@ def _engram_core(home):
 
 
 def _engram_tool_reads(home):
-    """Import `engram_tool_reads` (the moved bodies of the six pure-read tools, #5297) LAZILY, on the first tool-read
+    """Import `engram_tool_reads` (the moved bodies of the four pure-read tools, #5297) LAZILY, on the first tool-read
     request, after pointing `engram_core` at `home` (`_engram_core`). It imports the family modules but NEITHER `server`
     NOR `fastmcp` (a cell asserts it in a fresh interpreter): the owner must stay free of the MCP stack. ImportError
     propagates to the handler, which names it."""
@@ -3755,7 +3755,7 @@ class EngramdOwner:
         # `_owner_lock`: a long snapshot holds that one, and a read must not
         # queue behind it (nor may a read ever take the owner-internal path).
         self._client_read_lock = threading.Lock()
-        # #5297 (S-3a): the dedicated connection the six pure-read TOOL methods run their bodies on, opened LAZILY on
+        # #5297 (S-3a): the dedicated connection the four pure-read TOOL methods run their bodies on, opened LAZILY on
         # the first tool read (a seat that never turns the flag on never pays for it), as `check_same_thread=False`.
         # It is its own object: never `_owner_conn` (the permissive owner-internal connection: a body must not hold
         # a handle that can write) and never `_client_read_conn` (its authorizer floor denies the dynamic SQL the
@@ -3860,7 +3860,7 @@ class EngramdOwner:
             "cascade_unblock_start": "write", "cascade_unblock_end": "write", "cascade_unblock_get": "read",
             "ensure_setup": "write",
         }
-        # #5297 (S-3a): the six pure-read tool methods. Each is a `read`, and none is in NO_STORE_METHODS, so the
+        # #5297 (S-3a): the four pure-read tool methods. Each is a `read`, and none is in NO_STORE_METHODS, so the
         # displacement guard in `_dispatch` covers them. Late-bound through `self`, like every entry above.
         for _tool_name in TOOL_READ_METHODS:
             self._methods[_tool_name] = (
@@ -7275,7 +7275,7 @@ class EngramdOwner:
     ) -> "tuple[dict | None, object]":
         """The lock / deadline / error tail shared by seven methods:
         `read`, `df`, `chain`, `confidence_by_type`, `user_version`, `store_class` and (#5297, with `lock` and
-        `record_lockwait=False`) the six pure-read tool methods, which wait on their own `_tool_read_lock`
+        `record_lockwait=False`) the four pure-read tool methods, which wait on their own `_tool_read_lock`
         and are not counted in the client-read lock-wait rollups.
         -> (failure_reply, outcome): `failure_reply` is a rejection dict (no time
         left, deadline abort, or a SQLite error) and `outcome` is then None;
@@ -7316,7 +7316,7 @@ class EngramdOwner:
             # no I/O: near-zero cost on the request path, not zero.
             record(family, "acquired", wait_ms)
 
-    # -- the six pure-read tool methods (#5297, S-3a of #2652) -----------------------------------------
+    # -- the four pure-read tool methods (#5297, S-3a of #2652) -----------------------------------------
 
     def _tool_read_runtime_unavailable(self, exc: Exception) -> dict:
         logging.getLogger("engramd_owner").warning("tool read: engram_tool_reads could not be imported: %s", exc)
@@ -7399,13 +7399,13 @@ class EngramdOwner:
         return "ok", result
 
     def _handle_tool_read(self, name: str, params: dict, deadline: float) -> dict:
-        """One of the six pure-read tool methods (#5297, S-3a of #2652): the tool's BARE body, moved byte for byte to
+        """One of the four pure-read tool methods (#5297, S-3a of #2652): the tool's BARE body, moved byte for byte to
         `engram_tool_reads`, run on this owner's dedicated read connection through the connection seam
         (`engram_core.lend_connection`) with a read `LentConnection` over it.
 
         Wire: params = {"payload_json": <the tool's raw string argument>} for the tools that take one (engram_stats,
-        engram_list, engram_embedding_cluster) and {} for the three that take none
-        (engram_diagnose, engram_list_focused, engram_focus_sets); anything else is a named `invalid_params` and nothing
+        engram_list) and {} for the two that take none
+        (engram_list_focused, engram_focus_sets); anything else is a named `invalid_params` and nothing
         runs. The RAW string, not a parsed dict, so the body's own error replies are byte-equal on both paths. Reply `ok`
         carries `result` = the body's return string.
 
@@ -7417,8 +7417,7 @@ class EngramdOwner:
         displacement self-check in `_dispatch` guards it.
 
         `tool_timing` stays server-side: the wrapper in `server` times the whole call, this hop included.
-        `engram_diagnose` also opens the tool-timing and records databases read-only by direct connect (not
-        knowledge.db): here it reads the owner's view of those files, the same uid and the same files. The owner has no
+        The owner has no
         embedder: no body reaches one (a cell traps `is_available` and `embed` so that one that did would fail loudly)."""
         refusal = _tool_read_param_refusal(name, TOOL_READ_METHODS[name], params)
         if refusal is not None:

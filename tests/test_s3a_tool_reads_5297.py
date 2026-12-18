@@ -1,15 +1,17 @@
-"""Cells for #5297 (unit S-3a of #2652), phase 1: the SIX pure-read tools run in the owner.
+"""Cells for #5297 (unit S-3a of #2652), phase 1: the FOUR pure-read tools run in the owner.
 
-Written BEFORE the implementation (contract-first). The six tools: engram_stats, engram_diagnose,
-engram_list_focused, engram_focus_sets, engram_list, engram_embedding_cluster.
+Written BEFORE the implementation (contract-first). The four tools: engram_stats, engram_list_focused,
+engram_focus_sets, engram_list.
 NOT moved (they stay on the server, asserted absent from the owner): engram_query_pattern (two of its
 patterns embed text and the owner has no embedder; it moves with S-3b), engram_surface, engram_sign,
-engram_cascade_frontier, and engram_scan_emergence (design seat ruling 12-18: its pure-Python cosine loop cannot be
-interrupted by the owner's statement deadline, so it stays on the server, exactly as on dev, until the loop is
-bounded: issue 5323; an exclusion guard pins it).
+engram_cascade_frontier, and three tools the design seat and the merge seat took out of S-3a on 12-18:
+engram_scan_emergence and engram_embedding_cluster (each a pure-Python pairwise cosine loop that the owner's
+statement deadline cannot stop, holding the single tool-read lock for its whole run; scan_emergence is issue 5323,
+embedding_cluster joins after its loop uses the one-pass similarity matrix) and engram_diagnose (it would hold that
+same lock for its whole run; issue 5325). One parametrised exclusion guard pins the three.
 
 The contract (design seat ruling B, three conditions; design note v2 decisions D1-D3):
-  * The six bodies live, byte for byte, in `engram_tool_reads` (a module that imports neither `server`
+  * The four bodies live, byte for byte, in `engram_tool_reads` (a module that imports neither `server`
     nor `fastmcp`); the decorated wrappers stay in `server` with the same name, signature and docstring.
   * Flag `engramd.tool_reads_via_owner` (default OFF, read through `engramd_owner_flags.flag_on` only):
     OFF runs the body in this process; ON asks the owner. ON never falls back to a direct read.
@@ -69,17 +71,17 @@ ABSENT = object()
 # tool -> takes a payload_json string argument
 TOOLS = {
     "engram_stats": True,
-    "engram_diagnose": False,
     "engram_list_focused": False,
     "engram_focus_sets": False,
     "engram_list": True,
-    "engram_embedding_cluster": True,
 }
 # Registered nowhere in the owner (asserted absent from its method table). engram_query_pattern leaves S-3a
 # whole (two patterns embed text); engram_sign and engram_cascade_frontier read the calling process's environment or
-# ask the owner; engram_scan_emergence stays server-side, exactly as on dev (its cosine loop cannot be interrupted by
-# the owner's statement deadline; bounding it changes the tool body: issue 5323). All are untouched controls.
-CONTROLS = ("engram_query_pattern", "engram_surface", "engram_sign", "engram_cascade_frontier", "engram_scan_emergence")
+# ask the owner. The EXCLUDED three stay server-side, exactly as on dev: scan_emergence and embedding_cluster are
+# pure-Python cosine loops the owner's statement deadline cannot stop, diagnose would hold the single tool-read lock
+# for its whole run. All of them are untouched controls.
+EXCLUDED = ("engram_scan_emergence", "engram_embedding_cluster", "engram_diagnose")
+CONTROLS = ("engram_query_pattern", "engram_surface", "engram_sign", "engram_cascade_frontier") + EXCLUDED
 
 # ---- the payload sequence per tool: (payload or None, expect_error) ----------------------------------------
 # `@ids` is replaced by the fixture's node ids. An invalid-JSON payload and an unknown field are in every
@@ -90,8 +92,9 @@ SEQUENCE = {
         ("not json", True), ('{"bogus": 1}', False),  # engram_stats ignores unknown fields (measured on dev)
         ('{"mode": "bogus"}', True),
     ],
+    # the three EXCLUDED tools are not moved (controls): their payloads drive the exclusion guard, the family control
+    # and the volatile-field cell, never cell 3a
     "engram_diagnose": [(None, False)],
-    # not a moved tool (a control): its payloads drive the exclusion guard and the controls cell, never cell 3a
     "engram_scan_emergence": [
         ("", False), ("{}", False),
         ('{"min_cluster_size": 2, "similarity_threshold": 0.5, "focus": "all"}', False),
@@ -103,7 +106,7 @@ SEQUENCE = {
         ("{}", False), ('{"node_type": "observation_factual", "limit": 3}', False),
         ('{"sort_by": "created", "limit": 2}', False), ("not json", True), ('{"bogus": 1}', True),
     ],
-    "engram_embedding_cluster": [
+    "engram_embedding_cluster": [  # an EXCLUDED tool: the exclusion guard and the family control use the first payload
         ('{"node_ids": "@ids"}', False), ('{"node_ids": "@ids", "threshold": 0.9}', False),
         ("not json", True), ('{"bogus": 1}', True), ('{"node_ids": "@ids", "threshold": 7}', True),
     ],
@@ -113,7 +116,8 @@ SEQUENCE = {
 # Two fields, by path (measured: the SAME arm run twice, one second apart, differs in these and nowhere else):
 #   engram_diagnose  /tool_timing        read from the server's own timing database, which the SERVER-side timing
 #                                        wrapper writes after every tool call (tool_timing stays server-side), so
-#                                        the two arms differ in its call counts;
+#                                        two calls differ in its call counts (diagnose is EXCLUDED from S-3a now; the
+#                                        exclusion guard compares its flag-ON and flag-OFF replies under this);
 #   engram_stats     /window/cutoff_iso  "now minus N hours" of the requested window (mode != "all"): a clock reading.
 VOLATILE_PATHS = {
     "engram_diagnose": (("tool_timing",),),
@@ -335,12 +339,12 @@ def spy(fx, monkeypatch):
     return OpenSpy(fx, monkeypatch)
 
 
-# The only function on EmbeddingManager a moved body may call under the trap: a pure static function on two stored
-# float lists, with no model behind it (design seat, 12-18). MEASURED, not guessed: of the six moved tools only
-# engram_embedding_cluster reaches an EmbeddingManager function, and it reaches exactly this one (a trace of every
-# function the class defines, over the payload sequence of each tool, found no other call). Everything else defined on
-# the class is trapped.
-TRAP_ALLOWLIST = frozenset({"cosine_similarity"})
+# The functions on EmbeddingManager a moved body may call under the trap. MEASURED, not guessed: a runtime trace that
+# wrapped every function the class defines (and `core._semantic_search`) and ran each of the four moved tools' payload
+# sequence, flag OFF and flag ON through a real owner, found NO call from any of the four. So the allowlist is EMPTY:
+# everything defined on the class is trapped, `cosine_similarity` included. (The excluded engram_embedding_cluster
+# is the one tool that does reach it: that is why it left S-3a with its pairwise loop.)
+TRAP_ALLOWLIST = frozenset()
 
 
 def embedder_functions(core) -> set:
@@ -378,19 +382,18 @@ def trap_embedder(fx: Env, monkeypatch):
 def test_the_trap_covers_every_embedder_function_except_the_allowlist(fx, monkeypatch):
     """Guard cell. The trapped set equals the class's functions minus the allowlist, so a method added to
     `EmbeddingManager` later is trapped by default instead of slipping past a hand-kept list; every trapped function
-    raises when called through the EXISTING instance, the allowlisted pure function still computes, and the instance
-    is the original object (no stub)."""
+    raises when called through the EXISTING instance, and the instance is the original object (no stub). The
+    allowlist is empty (measured by a runtime trace of the four tools), so `cosine_similarity` is trapped too."""
     core = fx.core
     before_instance = core._embedder
     expected = embedder_functions(core) - TRAP_ALLOWLIST
     trapped = trap_embedder(fx, monkeypatch)
     assert trapped == expected and trapped, (trapped, expected)
-    assert {"is_available", "embed", "embed_batch", "_load_model", "revive"} <= trapped, trapped
+    assert {"is_available", "embed", "embed_batch", "_load_model", "revive", "cosine_similarity"} <= trapped, trapped
     assert core._embedder is before_instance
     for name in sorted(trapped):
         with pytest.raises(AssertionError, match="EMBEDDER TRAP"):
             getattr(core._embedder, name)()
-    assert core.EmbeddingManager.cosine_similarity([1.0, 0.0], [1.0, 0.0]) == pytest.approx(1.0)
     with pytest.raises(AssertionError, match="EMBEDDER TRAP"):
         core._semantic_search()
 
@@ -452,28 +455,51 @@ class RecordingOwner:
         o._dispatch = recording_dispatch
 
 
+# For each EXCLUDED tool: (payload or None, the dev function the body runs through, as (owner-of-attribute, name)
+# looked up on the freshly imported modules, how many times it is called by ONE tool call, a check that the reply is
+# real work and not an empty or error reply). The spy is on a function of the DEV body path, so it sees the body run
+# IN THIS PROCESS: `_scan_emergence_impl` (server), `_get_db` (server's forwarder, which the dev body of
+# embedding_cluster calls once), `_diagnose_impl` (engram_stats, called by diagnose's dev wrapper).
+EXCLUDED_CALLS = {
+    "engram_scan_emergence": (SCAN_PAYLOAD, lambda fx: fx.srv, "_scan_emergence_impl",
+                              lambda r: r["pool_size"] == 5 and r["cluster_count"] >= 1 and r["clusters"]),
+    "engram_embedding_cluster": ('{"node_ids": "@ids"}', lambda fx: fx.srv, "_get_db",
+                                 lambda r: r["clusters"] and r["pair_count"] == 10 and len(r["unembedded"]) == 3),
+    "engram_diagnose": (None, lambda fx: fx.srv._stats_mod, "_diagnose_impl",
+                        lambda r: isinstance(r, dict) and r),
+}
+
+
+def _same_reply(tool, a, b):
+    """Byte-equal, except for the named volatile fields of `normalise` (diagnose's tool_timing)."""
+    return normalise(tool, a) == normalise(tool, b) if tool in VOLATILE_PATHS else a == b
+
+
 @requires_linux_owner
-def test_3a_exclusion_guard_scan_emergence_is_served_server_side_and_never_reaches_the_owner(fx, monkeypatch):
-    """Cell 3a (EXCLUSION GUARD, design seat ruling 12-18). `engram_scan_emergence` is NOT one of the six: its
-    pure-Python cosine loop cannot be interrupted by the owner's statement deadline, so an overrun would answer
-    `unavailable` for a healthy owner. With the flag ON and an owner up, a call to it
-      (a) runs dev's body IN THIS PROCESS (a spy on the server's own `_scan_emergence_impl` sees exactly one call) and
-          the reply is byte-equal to the flag-OFF reply and non-empty (the stored vectors are clustered);
+@pytest.mark.parametrize("tool", EXCLUDED)
+def test_3a_exclusion_guard_an_excluded_tool_is_served_server_side_and_never_reaches_the_owner(fx, monkeypatch, tool):
+    """Cell 3a (EXCLUSION GUARD, design seat rulings 12-18; merge seat's ruling on diagnose). `engram_scan_emergence`,
+    `engram_embedding_cluster` and `engram_diagnose` are NOT S-3a tools: the first two are pure-Python cosine loops
+    the owner's statement deadline cannot stop, diagnose would hold the single tool-read lock for its whole run. With
+    the flag ON and an owner up, a call to any of them
+      (a) runs dev's body IN THIS PROCESS (a spy on the dev body path sees exactly one call) and the reply equals the
+          flag-OFF reply (under `normalise` for diagnose's one volatile field) and is real work, not an error;
       (b) sends the owner NOTHING: the methods the owner served during that call are an EMPTY list (not even the
-          identity ping, since the flag-ON path is never entered for this tool), so `served` has no
-          "engram_scan_emergence";
-      (c) is not registered in the owner (`_methods`, `_method_kinds`, `TOOL_READ_METHODS`, `TOOL_READS`), so a direct ask
-          of the owner is an `unknown_operation`.
-    A change that routes it through the owner, or re-registers it there, turns this cell red."""
+          identity ping, since the flag-ON path is never entered for the tool), so `served` has no such method;
+      (c) is not registered in the owner (`_methods`, `_method_kinds`, `TOOL_READ_METHODS`, `TOOL_READS`), so a direct
+          ask of the owner is an `unknown_operation`.
+    A change that routes any of them through the owner, or re-registers it there, turns this cell red."""
+    payload_text, target_of, attr, real_work = EXCLUDED_CALLS[tool]
     fx.call("engram_stats", "{}")
-    payload = fx.payload(SCAN_PAYLOAD)
-    off = fx.call("engram_scan_emergence", payload)
+    payload = fx.payload(payload_text)
+    off = fx.call(tool, payload)
     reply_off = json.loads(off)
     assert reply_off.get("status") not in ("unavailable", "rejected") and "error" not in reply_off, off[:300]
-    assert reply_off["pool_size"] == 5 and reply_off["cluster_count"] >= 1 and reply_off["clusters"], reply_off
+    assert real_work(reply_off), reply_off
     fx.set_flag(True)
     impl_calls = []
-    real_impl = fx.srv._scan_emergence_impl
+    target = target_of(fx)
+    real_impl = getattr(target, attr)
 
     def spy_impl(*a, **k):
         impl_calls.append(1)
@@ -481,30 +507,40 @@ def test_3a_exclusion_guard_scan_emergence_is_served_server_side_and_never_reach
 
     with fx.owner() as o:
         rec = RecordingOwner(o)
-        monkeypatch.setattr(fx.srv, "_scan_emergence_impl", spy_impl)
-        on = fx.call("engram_scan_emergence", payload)
+        monkeypatch.setattr(target, attr, spy_impl)
+        on = fx.call(tool, payload)
+        monkeypatch.setattr(target, attr, real_impl)
         served_by_the_call = list(rec.served)
-        registered = ("engram_scan_emergence" in o._methods, "engram_scan_emergence" in o._method_kinds)
-        direct = fx.ec.read("engram_scan_emergence", {"payload_json": payload}, timeout=10.0, socket_path=o.socket_path)
-    assert on == off
-    assert impl_calls == [1], "the body did not run in this process, exactly once"
-    assert "engram_scan_emergence" not in served_by_the_call, served_by_the_call
+        registered = (tool in o._methods, tool in o._method_kinds)
+        params = {} if payload is None else {"payload_json": payload}
+        direct = fx.ec.read(tool, params, timeout=10.0, socket_path=o.socket_path)
+    assert _same_reply(tool, on, off), (tool, on[:300], off[:300])
+    assert impl_calls == [1], f"the dev body did not run in this process, exactly once: {impl_calls}"
+    assert tool not in served_by_the_call, served_by_the_call
     assert served_by_the_call == [], served_by_the_call  # the flag-ON path sends nothing for this tool
     assert registered == (False, False), registered
     assert isinstance(direct, fx.ec.Rejected) and direct.reason == "unknown_operation", direct
-    assert "engram_scan_emergence" not in fx.eo.TOOL_READ_METHODS
-    assert "engram_scan_emergence" not in fx.tool_reads().TOOL_READS
+    assert tool not in fx.eo.TOOL_READ_METHODS
+    assert tool not in fx.tool_reads().TOOL_READS
+
+
+# the control tools that run on the fixture store with a payload: (payload text or None)
+FAMILY_CONTROL_PAYLOADS = {
+    "engram_query_pattern": json.dumps({"pattern_name": "stale_load_bearing"}),
+    "engram_scan_emergence": SCAN_PAYLOAD,
+    "engram_embedding_cluster": '{"node_ids": "@ids"}',
+    "engram_diagnose": None,
+}
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("tool", ["engram_query_pattern", "engram_scan_emergence"])
+@pytest.mark.parametrize("tool", sorted(FAMILY_CONTROL_PAYLOADS))
 def test_3a_family_control_the_unmoved_tools_run_here_and_equal_flag_off_with_the_flag_on(fx, tool):
-    """Cell 3a-family control. The two untouched controls that run on the fixture store with a payload
-    (`engram_query_pattern`, `engram_scan_emergence`) give the same reply with the flag ON and an owner up as with
-    the flag OFF, and the owner is never asked for them: they are not on the owner route. A control routed through the
-    owner (or one that asks the owner's identity ping) turns this cell red."""
-    payload = json.dumps({"pattern_name": "stale_load_bearing"}) if tool == "engram_query_pattern" \
-        else fx.payload(SCAN_PAYLOAD)
+    """Cell 3a-family control. The untouched controls that run on the fixture store (`engram_query_pattern` and the
+    three EXCLUDED tools) give the same reply with the flag ON and an owner up as with the flag OFF, and the owner is
+    never asked for them: they are not on the owner route. A control routed through the owner (or one that asks the
+    owner's identity ping) turns this cell red."""
+    payload = fx.payload(FAMILY_CONTROL_PAYLOADS[tool])
     fx.call("engram_stats", "{}")
     off = fx.call(tool, payload)
     fx.set_flag(True)
@@ -513,18 +549,20 @@ def test_3a_family_control_the_unmoved_tools_run_here_and_equal_flag_off_with_th
         on = fx.call(tool, payload)
     assert rec.served == [], rec.served
     assert json.loads(on).get("status") not in ("unavailable", "rejected"), on[:300]
-    assert on == off
+    assert _same_reply(tool, on, off)
 
 
 def test_3a_the_normalisation_names_every_volatile_field_and_nothing_else(fx):
-    """The volatile fields are exactly `VOLATILE_PATHS`: with the SAME arm run twice, a second apart (so a
+    """The volatile fields are exactly `VOLATILE_PATHS` (over the four moved tools and engram_diagnose, whose one volatile
+    field the exclusion guard normalises): with the SAME arm run twice, a second apart (so a
     clock-derived field cannot hide inside one tick), every reply of every tool is byte-equal under `normalise`,
     and byte-equal without it for every tool that names no volatile path. A third volatile field would make this
     red (and cell 3a would be hiding it)."""
     fx.call("engram_stats", "{}")
-    first = {(t, p): fx.call(t, fx.payload(p)) for t in sorted(TOOLS) for p, _ in SEQUENCE[t]}
+    tools = sorted(TOOLS) + ["engram_diagnose"]  # diagnose is excluded from S-3a but its one volatile field stays pinned
+    first = {(t, p): fx.call(t, fx.payload(p)) for t in tools for p, _ in SEQUENCE[t]}
     time.sleep(1.2)
-    for tool in sorted(TOOLS):
+    for tool in tools:
         for payload, _ in SEQUENCE[tool]:
             a, b = first[(tool, payload)], fx.call(tool, fx.payload(payload))
             assert normalise(tool, a) == normalise(tool, b), (tool, payload)
@@ -922,12 +960,13 @@ def _dump_tools(srv):
             for n in names}
 
 
-def test_schema_the_six_moved_tools_and_the_five_controls_equal_devs(fx):
-    """Schema (A.2). The tool list the agent sees for the six moved tools and the five untouched controls
-    (engram_query_pattern, engram_surface, engram_sign, engram_cascade_frontier, engram_scan_emergence: eleven tools in
-    all) (name, description, input schema) equals the list captured from dev (a committed fixture, regenerated from
-    dev's own server.py). A changed wrapper docstring (m4) or signature turns this red."""
-    assert len(TOOLS) == 6 and len(CONTROLS) == 5
+def test_schema_the_four_moved_tools_and_the_seven_controls_equal_devs(fx):
+    """Schema (A.2). The tool list the agent sees for the four moved tools and the seven untouched controls
+    (engram_query_pattern, engram_surface, engram_sign, engram_cascade_frontier, engram_scan_emergence,
+    engram_embedding_cluster, engram_diagnose: eleven tools in all) (name, description, input schema) equals the list
+    captured from dev (a committed fixture, regenerated from dev's own server.py, never edited by hand). A changed
+    wrapper docstring (m4) or signature turns this red."""
+    assert len(TOOLS) == 4 and len(CONTROLS) == 7
     want = json.loads(SCHEMA_FIXTURE.read_text())
     got = json.loads(json.dumps(_dump_tools(fx.srv)))
     assert sorted(got) == sorted(want)
@@ -961,10 +1000,11 @@ def test_import_weight_the_owner_tool_read_path_loads_neither_server_nor_fastmcp
 # ===================================================================================================== method table
 
 
-def test_method_table_the_six_are_registered_as_reads_and_the_five_controls_are_not(fx, tmp_path):
-    """Method table. Each of the six is in `_methods` and `_method_kinds` as `read` and NOT in
+def test_method_table_the_four_are_registered_as_reads_and_the_seven_controls_are_not(fx, tmp_path):
+    """Method table. Each of the four is in `_methods` and `_method_kinds` as `read` and NOT in
     `NO_STORE_METHODS` (so the displacement guard covers it); `engram_query_pattern`, `engram_surface`,
-    `engram_sign`, `engram_cascade_frontier` and `engram_scan_emergence` are registered NOWHERE (m7)."""
+    `engram_sign`, `engram_cascade_frontier`, `engram_scan_emergence`, `engram_embedding_cluster` and
+    `engram_diagnose` are registered NOWHERE (m7)."""
     o = fx.eo.EngramdOwner(tmp_path / "h")
     for tool in TOOLS:
         assert tool in o._methods, tool
@@ -973,6 +1013,7 @@ def test_method_table_the_six_are_registered_as_reads_and_the_five_controls_are_
     for tool in CONTROLS:
         assert tool not in o._methods and tool not in o._method_kinds, tool
         assert tool not in fx.eo.NO_STORE_METHODS
+    assert len(TOOLS) == 4 and len(CONTROLS) == 7
     assert dict(fx.eo.TOOL_READ_METHODS) == TOOLS
     assert dict(fx.tool_reads().TOOL_READS) == TOOLS
 
@@ -982,7 +1023,7 @@ def test_method_table_the_six_are_registered_as_reads_and_the_five_controls_are_
 
 @requires_linux_owner
 def test_wire_params_are_exact(fx):
-    """Wire (B). `{"payload_json": <str>}` for the tools that take one, `{}` for the three that take none;
+    """Wire (B). `{"payload_json": <str>}` for the tools that take one, `{}` for the two that take none;
     anything else is a named `invalid_params` and nothing runs. The result is the body's return string."""
     with fx.owner() as o:
         sock = o.socket_path
@@ -1037,13 +1078,13 @@ def test_a_write_attempt_in_a_body_is_refused_at_the_statement_and_the_store_is_
     before = fx.digest()
 
     def writer(payload_json="{}"):
-        conn = tr._get_db()
+        conn = fx.core._get_db()
         conn.execute("INSERT INTO nodes (id, type, claim, created_at) VALUES ('written-by-a-read-tool', 'observation_factual', 'x', 'now')")
         conn.commit()
         return "{}"
 
     def swallower(payload_json="{}"):
-        conn = tr._get_db()
+        conn = fx.core._get_db()
         try:
             conn.execute("DELETE FROM nodes")
         except Exception:
@@ -1083,18 +1124,33 @@ def test_a_non_string_or_oversize_answer_is_a_named_rejection(fx, monkeypatch):
 
 
 @requires_linux_owner
-def test_embedding_cluster_through_the_lender_closes_nothing_for_real(fx):
-    """Cell 9 behaviour through the lender: the body asks `_get_db` for a connection and CLOSES it; on the lent
-    connection `close()` is a no-op, so the owner's dedicated connection stays usable for the next call."""
-    payload = fx.payload('{"node_ids": "@ids"}')
-    off = fx.call("engram_embedding_cluster", payload)
+@pytest.mark.parametrize("tool", sorted(TOOLS))
+def test_a_body_closing_the_lent_connection_closes_nothing_for_real(fx, monkeypatch, tool):
+    """Cell 9 behaviour through the lender, for EVERY moved body. Measured: each of the four bodies reaches a
+    `close()` on the connection it asked `_get_db` for; on the LENT connection `close()` is a no-op, so the owner's
+    dedicated connection stays usable and the next call answers the same. The cell COUNTS the closes (a spy on
+    `LentConnection.close`, so it cannot pass vacuously on a body that never closes): at least one per tool.
+    (It replaces the embedding_cluster-only cell, which left S-3a with that tool: no moved body is left that closes
+    nothing, and the diagnose-only pin of its two read-only side databases went with diagnose.)"""
+    closes = []
+    real_close = fx.core.LentConnection.close
+
+    def counting_close(self, *a, **k):
+        closes.append(1)
+        return real_close(self, *a, **k)
+
+    payload = fx.payload(SEQUENCE[tool][0][0])
+    off = fx.call(tool, payload)
     fx.set_flag(True)
     with fx.owner() as o:
+        monkeypatch.setattr(fx.core.LentConnection, "close", counting_close)
         for _ in range(3):
-            assert fx.call("engram_embedding_cluster", payload) == off
+            assert normalise(tool, fx.call(tool, payload)) == normalise(tool, off)
+        monkeypatch.setattr(fx.core.LentConnection, "close", real_close)
         conn = o._tool_read_conn
         assert conn is not None
         assert conn.execute("SELECT count(*) FROM nodes").fetchone()[0] > 0  # still open
+    assert len(closes) >= 3, f"{tool}: the cell saw {len(closes)} closes on the lent connection over three calls"
 
 
 # ===================================================================================================== lifecycle
@@ -1190,50 +1246,60 @@ def test_query_pattern_stays_on_the_server_and_its_telemetry_gains_one_line_per_
 # ===================================================================================================== sweep
 
 
-def test_sweep_no_body_obtains_a_connection_except_through_get_db():
-    """Sweep (A.3). In the module of moved bodies no line opens a connection: no `sqlite3.connect` and no
-    `sqlite3` import; the one way to a connection is `_get_db`, the forwarder to the seam in
-    `engram_core._get_db`."""
+def test_sweep_no_body_obtains_a_connection_except_through_the_seam():
+    """Sweep (A.3). In the module of moved bodies no line opens a connection: no `sqlite3.connect`, no `sqlite3`
+    import, and (since engram_embedding_cluster, the one body that called `_get_db` itself, left S-3a) no `_get_db`
+    call or forwarder either: each of the four bodies hands off to a family module (`engram_stats`, `engram_focus`,
+    `engram_query`), whose own connection comes from `engram_core._get_db`, the seam a lender replaces (cell 3b counts
+    the opens at run time). A body that starts opening a connection of its own turns this red."""
     src = (SRC / "engram_tool_reads.py").read_text()
     tree = ast.parse(src)
     assert not any(isinstance(n, ast.Attribute) and n.attr == "connect" for n in ast.walk(tree)), "a body connects"
     assert "import sqlite3" not in src
-    forwarder = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_get_db")
-    assert "core._get_db" in ast.unparse(forwarder)
+    assert not any(isinstance(n, ast.Name) and n.id == "_get_db" for n in ast.walk(tree)), "a body asks _get_db itself"
+    assert not any(isinstance(n, ast.FunctionDef) and n.name == "_get_db" for n in ast.walk(tree))
     for tool in TOOLS:
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == tool)
         assert not any(isinstance(n, ast.Attribute) and n.attr == "connect" for n in ast.walk(fn)), tool
 
 
-def test_the_ledger_carries_the_owner_connection_and_the_four_named_leftovers():
-    """Ledger (e). The owner's new tool-read connection has its Section 2 row, and the four leftovers each have a
+def test_the_ledger_carries_the_owner_connection_and_the_six_named_leftovers():
+    """Ledger (e). The owner's new tool-read connection has its Section 2 row, and the six leftovers each have a
     row with an owner unit: (1) `engram_cascade_frontier`'s remaining store read stays on the server in S-3a;
     (2) the timing wrapper's schema bootstrap stays server-side; (3) `engram_query_pattern` stays on the server
     (two of its patterns embed text and the owner has no embedder) and moves with S-3b; (4) `engram_scan_emergence`
-    stays on the server (its cosine loop cannot be bounded without changing the tool, issue 5323) and joins the owner
-    route in the unit after that issue."""
+    stays on the server (its cosine loop cannot be interrupted by the owner's deadline; issue 5323) and joins the owner
+    route in the unit after that issue; (5) `engram_embedding_cluster` stays on the server and joins in a later unit,
+    after its loop uses the one-pass similarity matrix (PR 5324); (6) `engram_diagnose` stays on the server and joins
+    in the follow-up unit of issue 5325 (lock scope or a per-tool deadline first)."""
     text = (REPO / "docs" / "internal" / "2652-migration-ledger.md").read_text()
     rows = [line for line in text.splitlines() if line.startswith("|")]
     assert any("_tool_read_connection()" in r and "sqlite3.connect(" in r for r in rows)
-    leftover = {key: [r for r in rows if "S-3a leftover " + key in r] for key in ("1", "2", "3", "4")}
+    leftover = {key: [r for r in rows if "S-3a leftover " + key + "," in r] for key in ("1", "2", "3", "4", "5", "6")}
     assert all(len(v) == 1 for v in leftover.values()), leftover
     assert "engram_cascade_frontier" in leftover["1"][0]
     assert "_ensure_schema_bootstrap" in leftover["2"][0] and "moves the server-side writes" in leftover["2"][0]
     assert "engram_query_pattern" in leftover["3"][0] and "S-3b" in leftover["3"][0] and "embed" in leftover["3"][0]
     assert "engram_scan_emergence" in leftover["4"][0] and "5323" in leftover["4"][0] and "the unit after #5323" in leftover["4"][0]
-    assert "seven" not in " ".join(r for r in rows if "S-3a" in r)
+    assert "engram_embedding_cluster" in leftover["5"][0] and "one-pass similarity matrix" in leftover["5"][0] \
+        and "a later unit" in leftover["5"][0]
+    assert "engram_diagnose" in leftover["6"][0] and "5325" in leftover["6"][0] and "the follow-up unit of #5325" in leftover["6"][0]
+    s3a_text = " ".join(r for r in rows if "S-3a" in r)
+    assert "seven" not in s3a_text and "six pure-read" not in s3a_text and "the six " not in s3a_text, "a stale tool count"
 
 
 # ===================================================================================================== 8 latency
 # Cell 8 is a MEASUREMENT, not a regression cell. Everything below was written, bands and seed included,
 # BEFORE the first run, and is never tuned after seeing results (Amendment 1, pre-registered).
-#   * Per tool family (list-like / analytics / scans): N_CALLS calls per arm, interleaved in a seeded random
+#   * Per tool family (list-like / analytics): N_CALLS calls per arm, interleaved in a seeded random
 #     order, after WARMUP warm calls per arm, on a fixture store of LAT_OBS observations; source layout.
 #   * The gate is an INTERVAL: a 95% bootstrap interval (RESAMPLES resamples, seed SEED) of each delta
 #     (ON minus OFF, at p50 and at p95); the cell PASSES only if the interval's UPPER bound is under the band.
 #   * NOISE CONTROL FIRST: an A/A pass (OFF vs OFF, same harness, same N, same seed scheme). Its interval's
 #     upper bound must sit well inside the band (<= AA_P50_MS at p50 and <= AA_P95_MS at p95), else the family
 #     reports `INSTRUMENT NOT SENSITIVE ENOUGH`: neither a pass nor a fail.
+#   * When ANY family reports it, the cell is NON-GATING (a skip with the table printed, naming those families), never a
+#     plain pass; only a run in which every family is sensitive and passes is a gating pass (`_fold_verdicts`).
 #   * The platform is recorded with every row; the band applies per platform.
 # Opt-in: `ENGRAM_S3A_LATENCY=1` (and marked `timing`, so a tracer skips it loudly). Not in the default selection.
 # N per arm. 200 is the pre-registered value (Amendment 1). The opt-in env var lowers it ONLY for the real-store run,
@@ -1268,11 +1334,54 @@ LAT_OBS = 120
 FAMILIES = {
     "list-like": [("engram_list", "{}"), ("engram_list", '{"node_type": "observation_factual", "limit": 20}'),
                   ("engram_list_focused", None), ("engram_focus_sets", None)],
-    "analytics": [("engram_stats", "{}"), ("engram_diagnose", None)],
-    # the family now holds the one remaining scan (engram_scan_emergence stays server-side, issue 5323); name, bands, N,
-    # seed, resamples and A/A limits are unchanged
-    "scans": [("engram_embedding_cluster", '{"node_ids": "@ids"}')],
+    # engram_diagnose and engram_embedding_cluster left S-3a (with engram_scan_emergence): the `scans` family held only
+    # embedding_cluster and is gone, `analytics` holds stats alone; bands, N, seed, resamples and A/A limits unchanged
+    "analytics": [("engram_stats", "{}")],
 }
+
+V_PASS = "PASS"
+V_MISSED = "BAND MISSED"
+V_INSENSITIVE = "INSTRUMENT NOT SENSITIVE ENOUGH"
+
+
+def _fold_verdicts(verdicts: dict, overridden: bool):
+    """Fold the per-family verdicts into the cell's outcome: -> (outcome, reason), outcome one of
+      "pass"        every family is sensitive and passed: the ONLY gating pass;
+      "fail"        a SENSITIVE family missed its band (a family reports BAND MISSED only if its A/A control was
+                    sensitive), whatever the others say;
+      "non-gating"  the run says nothing the gate can stand on: some family (or all) is INSTRUMENT NOT SENSITIVE ENOUGH
+                    and none missed, or the N override is on (a measurement, never the pre-registered gate).
+    A mixed run (one family insensitive, the rest PASS) is NOT a plain pass: a green cell would hide that a family went
+    unmeasured (Aleph's colleague-read suggestion). `verdicts` maps family -> V_PASS / V_MISSED / V_INSENSITIVE."""
+    missed = [f for f, v in verdicts.items() if v == V_MISSED]
+    insensitive = [f for f, v in verdicts.items() if v == V_INSENSITIVE]
+    if overridden:
+        return "non-gating", f"N override of the pre-registered {PREREGISTERED_N}: a measurement, never the gate"
+    if missed:
+        return "fail", f"latency band missed for {missed}"
+    if insensitive:
+        return "non-gating", f"INSTRUMENT NOT SENSITIVE ENOUGH for {insensitive}: neither a pass nor a fail"
+    return "pass", ""
+
+
+def test_8_the_verdict_folding_only_an_all_sensitive_all_pass_run_is_a_gating_pass():
+    """Cell 8 (verdict folding; no timing). All PASS -> pass; any BAND MISSED -> fail (also beside an insensitive family);
+    some insensitive and the rest PASS -> NON-GATING (the case a plain pass would have hidden); all insensitive ->
+    non-gating; the N override -> non-gating whatever the families say. The reason names the insensitive families."""
+    P, M, I = V_PASS, V_MISSED, V_INSENSITIVE
+    assert _fold_verdicts({"a": P, "b": P}, False) == ("pass", "")
+    assert _fold_verdicts({"a": P}, False) == ("pass", "")
+    assert _fold_verdicts({"a": P, "b": M}, False)[0] == "fail"
+    assert _fold_verdicts({"a": M}, False)[0] == "fail"
+    assert _fold_verdicts({"a": I, "b": M}, False)[0] == "fail"  # a sensitive family missed: still a failure
+    out, why = _fold_verdicts({"list-like": P, "analytics": I}, False)
+    assert out == "non-gating" and "analytics" in why and "list-like" not in why, (out, why)
+    out, why = _fold_verdicts({"list-like": I, "analytics": I}, False)
+    assert out == "non-gating" and "list-like" in why and "analytics" in why, (out, why)
+    assert _fold_verdicts({"a": P, "b": P}, True)[0] == "non-gating"
+    assert _fold_verdicts({"a": M, "b": I}, True)[0] == "non-gating"
+    assert _fold_verdicts({"a": I}, True)[0] == "non-gating"
+    assert list(FAMILIES) == ["list-like", "analytics"], "the families are list-like and analytics"
 
 
 def test_8_the_n_override_is_parsed_defensively_and_cannot_fall_below_its_floor(monkeypatch):
@@ -1343,7 +1452,8 @@ def _measure(fx, tools, flag_a, flag_b, seed):
                     reason="cell 8 is a measurement: set ENGRAM_S3A_LATENCY=1 to run it (not in the default selection)")
 def test_8_latency_delta_per_family_flag_off_vs_flag_on(fx, capsys):
     """Cell 8 (A6, Amendment 1). Prints one row per family and arm pair, with the platform; asserts the
-    interval gate, except where the A/A noise control says the instrument is not sensitive enough."""
+    interval gate; a run in which ANY family's A/A noise control says the instrument is not sensitive enough, or that
+    uses the N override, is NON-GATING (a skip, table printed): see `_fold_verdicts`."""
     real_store = os.environ.get("ENGRAM_S3A_LATENCY_STORE")
     if real_store:
         # REAL-STORE MODE (lead's ruling 12-18: a toy store can pass for the wrong reason): the fixture's
@@ -1369,7 +1479,7 @@ def test_8_latency_delta_per_family_flag_off_vs_flag_on(fx, capsys):
                 "claim": f"Latency claim number {i}.", "quote_type": "attributed_analysis"}))
         store_desc = f"{LAT_OBS + 8} observations"
     plat = f"{sys.platform} {platform.platform()} python {platform.python_version()} ({platform.python_implementation()})"
-    rows, failures, insensitive = [], [], []
+    rows, verdicts = [], {}
     # The ON arm talks to a REAL owner PROCESS (not a thread of this one: a thread would leave out the scheduler
     # hops of a cross-process round trip). The calls it makes are counted on the client side.
     served = []
@@ -1382,14 +1492,15 @@ def test_8_latency_delta_per_family_flag_off_vs_flag_on(fx, capsys):
     fx.ec.read = counting_read
     try:
         with real_owner_process(fx):
-            rows, failures, insensitive = _measure_all(fx, plat, served)
+            rows, verdicts = _measure_all(fx, plat, served)
     finally:
         fx.ec.read = real_read
     fx.set_flag(ABSENT)
     _print_cell_8(capsys, rows, store_desc)
-    assert not failures, f"latency band missed for {failures}: see the printed table (a finding, not a changed band)"
-    if insensitive and len(insensitive) == len(FAMILIES):
-        pytest.skip("INSTRUMENT NOT SENSITIVE ENOUGH for every family: neither a pass nor a fail")
+    outcome, reason = _fold_verdicts(verdicts, N_OVERRIDDEN)
+    assert outcome != "fail", f"{reason}: see the printed table (a finding, not a changed band)"
+    if outcome == "non-gating":
+        pytest.skip(f"NON-GATING: {reason} (the table above is the measurement)")
 
 
 @contextlib.contextmanager
@@ -1422,7 +1533,9 @@ def real_owner_process(fx):
 
 
 def _measure_all(fx, plat, served):
-    rows, failures, insensitive = [], [], []
+    """-> (rows, verdicts): one printed row per family, and family -> V_PASS / V_MISSED / V_INSENSITIVE for
+    `_fold_verdicts`. The numbers are computed exactly as before; only the folding moved out."""
+    rows, verdicts = [], {}
     for family, tools in FAMILIES.items():
         rng = random.Random(SEED)
         n0 = len(served)
@@ -1437,17 +1550,14 @@ def _measure_all(fx, plat, served):
         ab50 = _delta_interval(ab_a, ab_b, 0.50, rng)
         ab95 = _delta_interval(ab_a, ab_b, 0.95, rng)
         sensitive = aa50[2] <= AA_P50_MS and aa95[2] <= AA_P95_MS
-        verdict = "INSTRUMENT NOT SENSITIVE ENOUGH" if not sensitive else (
-            "PASS" if ab50[2] < BAND_P50_MS and ab95[2] < BAND_P95_MS else "BAND MISSED")
+        verdict = V_INSENSITIVE if not sensitive else (
+            V_PASS if ab50[2] < BAND_P50_MS and ab95[2] < BAND_P95_MS else V_MISSED)
         absolute = (_pct(ab_a, 0.50), _pct(ab_a, 0.95), _pct(ab_b, 0.50), _pct(ab_b, 0.95))
-        if verdict == "BAND MISSED" and not N_OVERRIDDEN:
-            failures.append(family)  # only the pre-registered N gates
+        verdicts[family] = verdict  # only the pre-registered N gates: `_fold_verdicts` takes N_OVERRIDDEN
         if N_OVERRIDDEN:
             verdict += f" [OVERRIDE of pre-registered N={PREREGISTERED_N}: NON-GATING]"
         rows.append((family, plat, aa50, aa95, ab50, ab95, verdict, absolute))
-        if not sensitive:
-            insensitive.append(family)
-    return rows, failures, insensitive
+    return rows, verdicts
 
 
 def _print_cell_8(capsys, rows, store_desc):

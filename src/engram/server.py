@@ -578,10 +578,10 @@ import engram_stats as _stats_mod
 import engram_query as _query_mod
 # ---- end #872 wave-8 family imports ----------------------------------
 
-# ---- #5297 (S-3a of #2652): the bodies of six pure-read tools -------------------------------------
+# ---- #5297 (S-3a of #2652): the bodies of four pure-read tools -------------------------------------
 # The bodies live in engram_tool_reads.py (it must NOT import this module: the engramd owner runs them). The decorated
 # wrappers below keep their name, signature and docstring; each calls `_tool_read`. `_parse_payload` and the three
-# `*_FIELDS` constants of those tools are defined there and imported back (the constants as aliases, at the place each
+# `_LIST_FIELDS` constant of those tools is defined there and imported back (as an alias, at the place it
 # was defined before), so every bare name here keeps resolving.
 import engram_tool_reads as _tool_reads
 from engram_tool_reads import _parse_payload  # noqa: F401  (every other tool in this file uses it)
@@ -1670,18 +1670,20 @@ mcp.tool = _timing_mcp_tool
 # ---------------------------------------------------------------------------
 # payload_json parsing helper (#1683)
 # ---------------------------------------------------------------------------
-# `_parse_payload` and the `*_FIELDS` constants of the six moved tools live in engram_tool_reads.py
+# `_parse_payload` and the `_LIST_FIELDS` constant of the four moved tools live in engram_tool_reads.py
 # (imported back near the top of this file, #5297): the moved bodies use them and the owner must not
 # import this module.
 
 
 # ---------------------------------------------------------------------------
-# The six pure-read tools: run here, or in the engramd owner (#5297, S-3a of #2652)
+# The four pure-read tools: run here, or in the engramd owner (#5297, S-3a of #2652)
 # ---------------------------------------------------------------------------
-# engram_stats, engram_diagnose, engram_list_focused, engram_focus_sets, engram_list and engram_embedding_cluster.
-# Their bodies are in engram_tool_reads.py; each wrapper below calls `_tool_read`. engram_scan_emergence is NOT one of
-# them: it stays here exactly as on dev (its pure-Python cosine loop cannot be interrupted by the owner's statement
-# deadline; bounding it changes the tool body, which is its own change, issue 5323).
+# engram_stats, engram_list_focused, engram_focus_sets and engram_list.
+# Their bodies are in engram_tool_reads.py; each wrapper below calls `_tool_read`. engram_scan_emergence,
+# engram_embedding_cluster and engram_diagnose are NOT among them: each stays here exactly as on dev. The first two are
+# pure-Python pairwise cosine loops that the owner's statement deadline cannot stop (scan_emergence: issue 5323;
+# embedding_cluster joins after its loop uses the one-pass similarity matrix); diagnose would hold the single tool-read
+# lock for its whole run (issue 5325).
 #
 #   * Flag `engramd.tool_reads_via_owner` OFF (the default; NOT in DEFAULT_ON): the body runs in this process, exactly
 #     as before the move.
@@ -1724,7 +1726,7 @@ def _tool_reads_flag_on() -> bool:
 
 
 def _tool_read(tool: str, *args) -> str:
-    """Run one of the six tool bodies: in this process (flag OFF), or in the owner (flag ON)."""
+    """Run one of the four tool bodies: in this process (flag OFF), or in the owner (flag ON)."""
     if not _tool_reads_flag_on():
         return _tool_reads.run_body(tool, *args)
     return _tool_read_via_owner(tool, {"payload_json": args[0]} if args else {})
@@ -4298,7 +4300,7 @@ def engram_diagnose() -> str:
           blobs in metadata_quarantine, then DELETE the reviewed rows and fix
           or null any live invalid blob; flare clears when both counts are 0.
     """
-    return _tool_read("engram_diagnose")
+    return _stats_mod._diagnose_impl()
 
 
 # DESIGN INTENT — engram_history
@@ -8506,7 +8508,9 @@ def engram_query_pattern(payload_json: str) -> str:
 # stored embedding column (computed over claim text at filing time).
 # ---------------------------------------------------------------------------
 
-_EMBEDDING_CLUSTER_FIELDS = _tool_reads._EMBEDDING_CLUSTER_FIELDS  # defined in engram_tool_reads.py (#5297)
+_EMBEDDING_CLUSTER_FIELDS = frozenset({
+    "node_ids", "threshold", "min_cluster_size",
+})
 
 
 @mcp.tool(
@@ -8557,7 +8561,97 @@ def engram_embedding_cluster(payload_json: str) -> str:
             embedding_model: model used for stored embeddings (informational).
         On error: {"error": "..."}.
     """
-    return _tool_read("engram_embedding_cluster", payload_json)
+    params, err = _parse_payload(payload_json)
+    if err:
+        return err
+    unknown = set(params.keys()) - _EMBEDDING_CLUSTER_FIELDS
+    if unknown:
+        return json.dumps({
+            "error": f"Unknown fields: {sorted(unknown)}. "
+                     f"Allowed: {sorted(_EMBEDDING_CLUSTER_FIELDS)}"
+        })
+    if "node_ids" not in params:
+        return json.dumps({"error": "payload_json must include required field 'node_ids'"})
+    node_ids = params["node_ids"]
+    if not isinstance(node_ids, list) or not all(isinstance(x, str) for x in node_ids):
+        return json.dumps({"error": "'node_ids' must be a list of strings"})
+    if len(node_ids) > 500:
+        return json.dumps({"error": f"Too many node_ids ({len(node_ids)}); max 500"})
+
+    threshold = float(params.get("threshold", 0.55))
+    if not (0.0 <= threshold <= 1.0):
+        return json.dumps({"error": f"'threshold' must be in [0.0, 1.0]; got {threshold}"})
+    min_cluster_size = int(params.get("min_cluster_size", 2))
+    if min_cluster_size < 1:
+        return json.dumps({"error": f"'min_cluster_size' must be >= 1; got {min_cluster_size}"})
+
+    try:
+        conn = _get_db()
+    except Exception as e:
+        return json.dumps({"error": f"DB unavailable: {e}"})
+
+    # Fetch stored embeddings.
+    placeholders = ",".join("?" * len(node_ids)) if node_ids else "NULL"
+    rows = conn.execute(
+        f"SELECT id, embedding FROM nodes WHERE id IN ({placeholders})",
+        node_ids,
+    ).fetchall() if node_ids else []
+
+    id_to_vec: dict[str, list[float]] = {}
+    for row in rows:
+        vec = _decode_embedding(row["embedding"])
+        if vec is not None:
+            id_to_vec[row["id"]] = vec
+
+    unembedded = [nid for nid in node_ids if nid not in id_to_vec]
+    embedded_ids = list(id_to_vec.keys())
+
+    # Union-find clustering (transitive closure).
+    parent: dict[str, str] = {nid: nid for nid in embedded_ids}
+
+    def _find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(x: str, y: str) -> None:
+        px, py = _find(x), _find(y)
+        if px != py:
+            parent[py] = px
+
+    pair_count = 0
+    n = len(embedded_ids)
+    for i in range(n):
+        for j in range(i + 1, n):
+            a, b = embedded_ids[i], embedded_ids[j]
+            sim = core.EmbeddingManager.cosine_similarity(id_to_vec[a], id_to_vec[b])
+            pair_count += 1
+            if sim >= threshold:
+                _union(a, b)
+
+    # Collect groups.
+    groups: dict[str, list[str]] = {}
+    for nid in embedded_ids:
+        root = _find(nid)
+        groups.setdefault(root, []).append(nid)
+
+    clusters = sorted(
+        [g for g in groups.values() if len(g) >= min_cluster_size],
+        key=lambda g: -len(g),
+    )
+    singletons = [
+        nid for nid in embedded_ids
+        if len(groups[_find(nid)]) < min_cluster_size
+    ]
+
+    return json.dumps({
+        "clusters": clusters,
+        "singletons": singletons,
+        "unembedded": unembedded,
+        "pair_count": pair_count,
+        "embedding_model": core.DEFAULT_EMBEDDING_MODEL,
+    })
 
 
 # ---------------------------------------------------------------------------
