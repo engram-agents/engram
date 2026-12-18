@@ -729,6 +729,23 @@ def test_5_owner_reached_but_timing_out_is_unavailable(fx, spy, monkeypatch):
     assert spy.from_body == [] and spy.attributed == []
 
 
+@requires_linux_owner
+def test_5_an_ok_answer_that_is_not_a_string_is_rejected_owner_answer_malformed(fx, spy):
+    """Cell 5 (colleague read: the success-shape branch was unpinned). The owner answers the TOOL op with an Ok whose
+    result is a dict, not the tool's reply string (the ping stays real): `rejected` with reason
+    `owner_answer_malformed`, no direct read, zero direct opens, and the dict is NOT stringified into a reply.
+    Mutant: `if True: return str(answer.result)` in the success branch turns this red."""
+    fx.call("engram_list", "{}")
+    fx.set_flag(True)
+    with fx.owner() as o:
+        spy.records.clear()  # the owner starts on this thread: its own start-up opens are not the bodies'
+        o._methods["engram_list"] = lambda params, deadline: {"status": "ok", "result": {"not": "a string"}}
+        reply = json.loads(fx.call("engram_list", "{}"))
+    assert reply["status"] == "rejected" and reply["reason"] == "owner_answer_malformed", reply
+    assert "a string" not in json.dumps(reply.get("result", "")), reply
+    assert spy.from_body == [] and spy.attributed == []
+
+
 def test_5_the_client_waits_past_the_owners_request_deadline(fx):
     """Cell 5 (inequality pin, as the write path pins its own): the timeout the server passes must exceed the
     owner's request deadline, so the owner's typed answer arrives before the client gives up."""
