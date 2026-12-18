@@ -38,7 +38,7 @@ with an `-alpha` suffix during the alpha phase.
   is off unless the value is the boolean `true`. With it on, the server first checks that the owner serves this
   home's store, then asks the owner, and returns the owner's answer unchanged. An owner that is down or too slow gives
   an `unavailable` reply with steps for the agent and for you; an owner that refuses, or serves another store, gives a
-  `rejected` reply. The server never reads the store itself in either case. The tool names, arguments and
+  `rejected` reply. The server does not read the store itself in either case (the one exception is the timing wrapper's once-per-process schema bootstrap, which stays server-side). The tool names, arguments and
   descriptions did not change, and with the setting off each tool runs as before. `engram_query_pattern`,
   `engram_surface`, `engram_sign` and `engram_cascade_frontier` are not part of this change. Because the setting name
   ends in `_via_owner`, the SessionStart owner launcher starts an owner when it is on.

@@ -1692,7 +1692,8 @@ mcp.tool = _timing_mcp_tool
 #     included. The schema bootstrap of that wrapper (`_ensure_schema_bootstrap`) is NOT moved: it is the one named
 #     exception to "this process opens knowledge.db zero times", and it runs at most once per store path.
 TOOL_READ_FLAG_KEY = "tool_reads_via_owner"
-# What ONE owner call (the identity ping, then the tool op) may take. A JUDGEMENT, not a measurement: it must exceed the
+# What EACH of the two owner calls (the identity ping, then the tool op) may take, so a flag-ON tool call can wait twice
+# this long in the worst case. A JUDGEMENT, not a measurement: it must exceed the
 # owner's own request deadline (engramd_owner.DEFAULT_REQUEST_DEADLINE, 5 s), so that the owner's typed answer
 # (deadline_exceeded, a refusal) arrives before this side gives up and reports an outage. A cell pins the inequality.
 TOOL_READ_OWNER_TIMEOUT_S = 8.0

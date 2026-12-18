@@ -216,6 +216,15 @@ class Env:
         """sha256 of the whole logical dump of the store, through a read-only connection of its own."""
         conn = sqlite3.connect(f"{(self.home / 'knowledge.db').as_uri()}?mode=ro", uri=True)
         try:
+            # On an interpreter that can load the vector extension, the store carries the vec0 virtual table, and a
+            # plain connection cannot dump it ("no such module: vec0"): load the extension when it is importable.
+            try:
+                import sqlite_vec
+                conn.enable_load_extension(True)
+                sqlite_vec.load(conn)
+                conn.enable_load_extension(False)
+            except (ImportError, AttributeError, sqlite3.OperationalError):
+                pass  # no loadable extension on this interpreter: the store then has no vec0 table either
             h = hashlib.sha256()
             for line in conn.iterdump():
                 h.update(line.encode("utf-8", "surrogatepass"))
@@ -336,6 +345,9 @@ def trap_embedder(fx: Env, monkeypatch):
     monkeypatch.setattr(core._embedder, "is_available", boom, raising=False)
     monkeypatch.setattr(core._embedder, "embed", boom, raising=False)
     monkeypatch.setattr(core, "_semantic_search", boom)
+    # the model loaders too: a body that reached `_load_model` / `revive` directly would otherwise bypass the trap
+    monkeypatch.setattr(core.EmbeddingManager, "_load_model", boom)
+    monkeypatch.setattr(core.EmbeddingManager, "revive", boom)
 
 
 # ===================================================================================================== 3a
@@ -394,11 +406,20 @@ def test_3a_scan_emergence_reaches_cosine_similarity_under_the_trap(fx, monkeypa
         calls.append(1)
         return real(a, b)
 
-    with fx.owner():
+    served = []
+    with fx.owner() as o:
+        real_dispatch = o._dispatch
+
+        def recording_dispatch(request, deadline):
+            served.append(request.get("method"))
+            return real_dispatch(request, deadline)
+
+        o._dispatch = recording_dispatch
         trap_embedder(fx, monkeypatch)
         monkeypatch.setattr(fx.core.EmbeddingManager, "cosine_similarity", staticmethod(spy))
         reply = json.loads(fx.call("engram_scan_emergence",
                                    fx.payload('{"min_cluster_size": 2, "similarity_threshold": 0.5, "focus": "all"}')))
+    assert served == ["ping", "engram_scan_emergence"], served  # the line ran IN THE OWNER, not in this process
     assert reply.get("status") not in ("unavailable", "rejected"), reply
     assert calls, "the stored-vector cosine was never executed: the trap passed without reaching it"
     assert reply["pool_size"] == 5 and reply["cluster_count"] >= 1 and reply["clusters"], reply
