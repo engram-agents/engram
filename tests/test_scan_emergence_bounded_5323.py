@@ -16,6 +16,8 @@ import shutil
 import sys
 import tempfile
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 TEST_DIR = tempfile.mkdtemp(prefix="engram_test_scan_emergence_bounded_5323_")
@@ -408,3 +410,31 @@ def test_c4_unequal_length_pool_through_the_tool_matches_reference(monkeypatch):
     ref = _reference_clusters(vecs, 0.9, 3, _cosine_today)
     assert len(ref) >= 1
     _assert_same(got, ref)
+
+
+# ── C4 (round 2): equal-length vectors take the numpy path ──────────────────
+
+def test_c4_equal_length_pool_uses_numpy_path(monkeypatch):
+    """With numpy importable and one vector length, the matrix is computed
+    through numpy. Observed by wrapping numpy.asarray for the one call, not by
+    timing: the pure path never calls it, so a numpy path that is switched
+    off or deleted leaves the spy uncalled."""
+    np = pytest.importorskip("numpy")
+    server = fresh_server()
+    import engram_epistemic
+    vecs = [[1.0, 0.1 * k, 0.2, 0.0, 0.3, 0.0, 0.1, 0.0] for k in range(1, 6)]
+    calls = []
+    real_asarray = np.asarray
+
+    def spy(a, *args, **kwargs):
+        calls.append(a)
+        return real_asarray(a, *args, **kwargs)
+
+    monkeypatch.setattr(np, "asarray", spy)
+    got = engram_epistemic._scan_similarity_matrix(vecs)
+    assert len(calls) == 1 and calls[0] is vecs, "numpy.asarray not called on the pool"
+    for i in range(len(vecs)):
+        for j in range(len(vecs)):
+            if i == j:
+                continue
+            assert abs(got[i][j] - _cosine_today(vecs[i], vecs[j])) <= 1e-12, (i, j)
