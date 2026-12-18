@@ -101,7 +101,7 @@ def test_1_claude_only_mapped(seat, capsys):
     assert code == 0
     assert "claude: 1 files" in out
     assert "claude-subagents: 0 files" in out
-    assert "codex: 0 files under codex" in out
+    assert "codex: 0 files (root absent)" in out
     assert f"{CLAUDE_ID}  message.model  anthropic:opus  1 rows" in out
     assert "UNMAPPED" not in out
 
@@ -193,7 +193,30 @@ def test_9_malformed_lines_counted_not_fatal(seat, capsys):
     claude_file(seat, ["{bad json", "[1, 2]", {"type": "user", "message": "text"}, "", asst(CLAUDE_ID)])
     code, out = run(seat, capsys)
     assert code == 0
-    assert "malformed lines skipped: 3" in out
+    assert "malformed lines skipped: 2" in out  # a string `message` is valid JSON the gate skips: not counted
+
+
+def test_9b_codex_non_dict_payload_is_malformed(seat, capsys):
+    codex_file(seat, [{"type": "turn_context", "timestamp": ts(), "payload": "x"},
+                      {"type": "token_usage_record", "timestamp": ts(), "payload": [1]}, turn(GPT)])
+    code, out = run(seat, capsys)
+    assert code == 0
+    assert "malformed lines skipped: 2" in out
+
+
+def test_9c_present_empty_root_says_plain_zero(seat, capsys):
+    seat["codex"].mkdir(parents=True)
+    claude_file(seat, [asst(CLAUDE_ID)])
+    _, out = run(seat, capsys)
+    assert "codex: 0 files;" in out or out.splitlines()[1].endswith("codex: 0 files")
+    assert "(root absent)" not in out
+    rep = json.loads(run(seat, capsys, json_out=True)[1])
+    assert rep["absent_roots"] == []
+
+
+def test_9d_absent_roots_in_json(seat, capsys):
+    rep = json.loads(run(seat, capsys, json_out=True)[1])
+    assert rep["absent_roots"] == ["claude", "claude-subagents", "codex"]
 
 
 def test_10_json_round_trips_with_listed_keys(seat, capsys, monkeypatch):
@@ -267,3 +290,69 @@ def test_13_exact_lookup_not_a_prefix_guess(seat, capsys, monkeypatch):
     codex_file(seat, [turn(UNMAPPED_NEIGHBOUR)])
     code, out = run(seat, capsys)
     assert code == 3 and "UNMAPPED" in out
+
+
+HOSTILE = ["/home/zz/hostzz.example.org/model", "model with space", "vendor/model-x"]
+ADV_ONLY = "adv/only host.zz"
+FORBIDDEN = ("adv/", "host.zz", "hostzz", "example.org", "/home", "with space", "vendor/", "model-x", "/model")
+
+
+def _sha(text):
+    import hashlib
+    return "<withheld id sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:12] + ">"
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_14_non_model_shaped_ids_are_withheld(seat, capsys, json_out):
+    claude_file(seat, [asst(h) for h in HOSTILE] + [att(HOSTILE[0]), asst(CLAUDE_ID)])
+    codex_file(seat, [turn(HOSTILE[2]), usage(ADV_ONLY)])
+    code, out = run(seat, capsys, json_out=json_out)
+    assert code == 3  # unmapped, withheld ids still count
+    for bad in FORBIDDEN:
+        assert bad not in out, bad
+    for h in HOSTILE:
+        assert _sha(h) in out
+    assert f"{CLAUDE_ID}  message.model  anthropic:opus  1 rows" in out if not json_out else CLAUDE_ID in out
+    if json_out:
+        rep = json.loads(out)
+        flags = {r["id"]: r["withheld"] for r in rep["ids"]}
+        assert flags[CLAUDE_ID] is False
+        assert all(flags[_sha(h)] is True for h in HOSTILE)
+        assert all(r["raw"] == [] for r in rep["ids"] if r["withheld"])
+        assert all("\t" not in line or _sha(HOSTILE[0]) not in line for line in rep["fixture_lines"])
+        assert not any(_sha(h) in " ".join(rep["fixture_lines"]) for h in HOSTILE)
+        assert rep["advisory_token_usage_only"] == [_sha(ADV_ONLY)]
+    else:
+        assert f"{_sha(HOSTILE[0])}: {tool.WITHHELD_NOTE}" in out
+        assert f"{_sha(HOSTILE[0])}\t" not in out
+        assert f"seen only in token_usage_record (the gate does not read this field): {_sha(ADV_ONLY)}" in out
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_14b_withheld_suffix_raw_and_disagreement(seat, capsys, json_out):
+    codex_file(seat, [turn(GPT), usage("/home/zz/hostzz.example.org/m")])
+    claude_file(seat, [asst(CLAUDE_ID + "[/home/zz/hostzz.example.org]")])
+    code, out = run(seat, capsys, json_out=json_out)
+    assert code == 0
+    for bad in FORBIDDEN:
+        assert bad not in out, bad
+    assert _sha("/home/zz/hostzz.example.org/m") in out
+
+
+def test_14c_withheld_id_mapped_by_table_is_not_unmapped(seat, capsys, monkeypatch):
+    """The lookup runs on the real string, not the placeholder."""
+    odd = "vendor/odd-model"
+    monkeypatch.setitem(engram_trust._NON_CLAUDE_MODEL_TABLE, odd, ("openai", "gpt", "1.0"))
+    claude_file(seat, [asst(odd)])
+    code, out = run(seat, capsys)
+    assert code == 0 and "vendor/" not in out and _sha(odd) in out and "openai:gpt" in out
+
+
+def test_15_fixture_date_is_earliest_sighting_overall(seat, capsys):
+    claude_file(seat, [asst(UNMAPPED_NEIGHBOUR, 40), asst(UNMAPPED_NEIGHBOUR, 5)])
+    code, out = run(seat, capsys, json_out=True)
+    rep = json.loads(out)
+    assert code == 3
+    assert rep["ids"][0]["first"] == day(5) and rep["ids"][0]["rows"] == 1
+    assert rep["fixture_lines"] == [f"{UNMAPPED_NEIGHBOUR}\tmessage.model, read {day(40)}"]
+    assert rep["older_than_window_distinct"] == 0

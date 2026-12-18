@@ -24,7 +24,11 @@ error.  A malformed line is counted, never fatal.
 
 Read-only: files are opened for reading and nothing is written anywhere.  Ids are matched exactly (the lineage
 comes only from ``engram_core.model_id_to_lineage``; no prefix or family guess), the trailing ``[...]`` suffix is
-stripped by the gate's own rule, and no path, directory name, session id or host name is ever printed.
+stripped by the gate's own rule.  No path, directory name, session id or host name is ever printed, and that is
+enforced by one rule: an id read from transcript content is printed only if, after the strip, it fully matches
+``[A-Za-z0-9._:@-]{1,120}`` (the charset of the model table's own keys, plus ``@``).  Any other id is still looked
+up (and still counts toward exit 3 if unmapped) but is printed as ``<withheld id sha256:XXXXXXXXXXXX>`` (the first
+12 hex of the sha256 of the stripped id), so its owner can find it in their own transcript; it gets no fixture line.
 Python standard library plus ``engram_core``; no network.
 """
 
@@ -32,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -53,6 +58,11 @@ ROLES = ("claude", "claude-subagents", "codex")
 REMARK = "a row needs an issue number before this line is valid"
 DEFAULT_DAYS = 30
 _DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})")
+_DISPLAYABLE_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120}$")
+# A raw id shown beside its stripped form may differ only by the gate's trailing suffix; its bracket content must
+# pass the same charset, or the raw is omitted.
+_RAW_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120}\s*\[[A-Za-z0-9._:@-]*\]$")
+WITHHELD_NOTE = "not a model-id shape; read the exact id from your own transcript before asking for a row"
 
 
 def strip_suffix(model_id: str) -> str:
@@ -60,10 +70,18 @@ def strip_suffix(model_id: str) -> str:
     return re.sub(r"\[[^\]]*\]\s*$", "", model_id.strip()).strip()
 
 
-def _safe(text: str, limit: int = 120) -> str:
-    """Printable form of an id read from a transcript: control characters become ``?``, long ids are cut."""
-    out = "".join(c if c.isprintable() else "?" for c in text)
-    return out if len(out) <= limit else out[:limit] + "..."
+def displayable(stripped_id: str) -> bool:
+    """True only if the stripped id is of model-id shape and so safe to print (no path, host name or space)."""
+    return bool(_DISPLAYABLE_RE.fullmatch(stripped_id))
+
+
+def placeholder(stripped_id: str) -> str:
+    h = hashlib.sha256(stripped_id.encode("utf-8", "replace")).hexdigest()[:12]
+    return f"<withheld id sha256:{h}>"
+
+
+def _shown(stripped_id: str) -> str:
+    return stripped_id if displayable(stripped_id) else placeholder(stripped_id)
 
 
 def _row_date(ts):
@@ -145,8 +163,6 @@ def scan_file(path, role, sink):
                     if last_turn is not None and last_turn != mid.strip():
                         sink("disagreement", (last_turn, mid.strip()), d, from_mtime)
                 continue
-            if "message" in row and not isinstance(row["message"], dict):
-                bad += 1
             att = row.get("attachment")
             if isinstance(att, dict) and att.get("type") == "model":
                 ident = att.get("identity")
@@ -185,6 +201,7 @@ def collect(claude_root, codex_root, since, today):
             malformed += bad
 
     groups = {}  # (stripped, field) -> dict
+    earliest = {}  # (stripped, field) -> earliest date over ALL gate readings, before the window included
     older_ids, gate_ids_all = set(), set()
     adv_ids = {}
     mtime_rows = 0
@@ -195,6 +212,7 @@ def collect(claude_root, codex_root, since, today):
                 adv_ids[sid] = True
             continue
         gate_ids_all.add(sid)
+        earliest[(sid, field)] = min(earliest.get((sid, field), d), d)
         if d < since:
             older_ids.add(sid)
             continue
@@ -215,11 +233,16 @@ def collect(claude_root, codex_root, since, today):
             rel = "-"
         else:
             rel = "own" if lin == self_lin else "foreign"
+        ok = displayable(sid)
+        raws = [r for r in g["raws"] if _RAW_RE.fullmatch(r)] if ok else []
         ids.append({
-            "id": _safe(sid), "raw": [_safe(r) for r in g["raws"]], "field": field,
+            "id": _shown(sid), "withheld": not ok, "raw": raws, "field": field,
             "lineage": lin or "UNMAPPED", "rows": g["n"],
-            "first": g["first"].isoformat(), "last": g["last"].isoformat(), "relation": rel})
-    fixtures = [f"{r['id']}\t{r['field']}, read {r['first']}" for r in ids if r["lineage"] == "UNMAPPED"]
+            "first": g["first"].isoformat(), "last": g["last"].isoformat(),
+            "first_seen_overall": earliest[(sid, field)].isoformat(), "relation": rel})
+    fixtures = [f"{r['id']}\t{r['field']}, read {r['first_seen_overall']}"
+                for r in ids if r["lineage"] == "UNMAPPED" and not r["withheld"]]
+    withheld_notes = [f"{r['id']}: {WITHHELD_NOTE}" for r in ids if r["lineage"] == "UNMAPPED" and r["withheld"]]
     return {
         "window": {"start": since.isoformat(), "end": today.isoformat(),
                    "dates_from": "row timestamps (file mtime for rows with none)",
@@ -229,10 +252,11 @@ def collect(claude_root, codex_root, since, today):
         "fields_read": list(GATE_FIELDS),
         "ids": ids,
         "fixture_lines": fixtures,
+        "withheld_notes": withheld_notes,
         "older_than_window_distinct": len(older_ids - in_window_ids),
         "malformed_lines": malformed,
-        "advisory_token_usage_only": sorted(_safe(i) for i in adv_ids if i not in gate_ids_all),
-        "advisory_disagreements": sorted([_safe(a), _safe(b)] for a, b in disagreements),
+        "advisory_token_usage_only": sorted({_shown(i) for i in adv_ids if i not in gate_ids_all}),
+        "advisory_disagreements": sorted([_shown(strip_suffix(a)), _shown(strip_suffix(b))] for a, b in disagreements),
         "advisory_field": ADVISORY_FIELD,
     }
 
@@ -244,7 +268,7 @@ def render_text(rep):
     parts = []
     for r in ROLES:
         n = rep["files_per_role"][r]
-        parts.append(f"{r}: {n} files under {r}" if r in rep["absent_roots"] else f"{r}: {n} files")
+        parts.append(f"{r}: {n} files (root absent)" if r in rep["absent_roots"] else f"{r}: {n} files")
     out.append("files scanned: " + "; ".join(parts))
     out.append("fields read: " + ", ".join(rep["fields_read"]))
     for r in rep["ids"]:
@@ -253,6 +277,7 @@ def render_text(rep):
     for line in rep["fixture_lines"]:
         out.append(line)
         out.append(REMARK)
+    out.extend(rep["withheld_notes"])
     out.append(f"older than window: {rep['older_than_window_distinct']} distinct ids (use --since)")
     out.append(f"malformed lines skipped: {rep['malformed_lines']}")
     if rep["advisory_token_usage_only"] or rep["advisory_disagreements"]:
@@ -272,7 +297,11 @@ def _date_arg(text):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0],
+        epilog="No path, host name or session id is ever printed: an id read from a transcript is shown only if it "
+               "matches [A-Za-z0-9._:@-]{1,120} after the suffix strip; any other id is looked up, counted, and "
+               "printed as <withheld id sha256:XXXXXXXXXXXX> (first 12 hex of the sha256 of the stripped id).")
     ap.add_argument("--claude-root", default=os.path.expanduser("~/.claude/projects"),
                     help="Claude Code projects root (default ~/.claude/projects)")
     ap.add_argument("--codex-root", default=os.path.join(
