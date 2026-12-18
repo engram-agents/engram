@@ -18,6 +18,7 @@ Checkpoint/backup layers (both written in _commit_snapshot on every nap):
 """
 
 import contextlib
+import contextvars
 import errno
 import functools
 import hashlib
@@ -4503,7 +4504,9 @@ def _ask_owner_for_store_class() -> "tuple[str, object]":
         client = owner_read.import_runtime("engramd_client")
         sock = client.socket_path_for_home(spec.home)
         pinged = client.read("ping", {}, timeout=spec.per_call, socket_path=sock)
-        # The client maps a pre-connect OSError (EACCES on the socket included) to `down`, as the sibling readers do, so an owner we cannot connect to for permission reasons reads as "nothing listening".
+        # Only `down` is "nothing is listening". A pre-connect PermissionError (EACCES / EPERM on the socket, #5164)
+        # is its own reason, `permission`: this process cannot reach an owner that may be live, so it falls to the
+        # decline below, never to the direct open.
         if isinstance(pinged, client.Unavailable) and pinged.reason == "down":
             return "down", None
         if not isinstance(pinged, client.Ok):
@@ -7677,11 +7680,15 @@ def _run_db_one_time_setup(
 #   owner LIVE, server-class                                         ask `ensure_setup` ONCE; no setup statement here;
 #   owner up but FAILING (ping not Ok, or the ask fails any other way)  no setup here; a store at the current schema
 #       proceeds, a store behind raises. A no-answer is never read as "the owner is old" nor as leave to migrate.
+#   owner socket UNREACHABLE for this user (ping or `ensure_setup` -> Unavailable `permission`, #5164)  the same safe
+#       route as FAILING (no setup, no ask; current proceeds, behind raises), never `direct`: nothing is known about
+#       the owner, which may be live. Only the wording differs (permission words; restarting the owner cannot help).
 # The caller class of `_get_db()` (#5097): an explicit `setup_wait` argument wins, else the process default, else the
 # server class. `EngramClient(setup_wait=...)` makes its class the process default (`_set_process_setup_wait`), so a hook
 # process stays a hook for every later tool call and never asks `ensure_setup` from its first one. A process that never
 # builds a client with a class has no default and is the server class, as before.
-# A "failing" decision (the ping did not succeed, the ask failed other than `down`, a malformed answer) is remembered
+# A "failing" decision (the ping did not succeed, the ask failed other than `down`, a malformed answer; a `permission`
+# failure too, with its kind remembered for the wording) is remembered
 # in-process for SETUP_OWNER_FAILING_CACHE_S per resolved DB path: inside the window nothing is pinged and nothing is
 # asked (a hung owner costs one ping per window, not one per call), but the read-only version probe still runs every
 # time, so a store behind still raises. The hook class pings with SETUP_OWNER_HOOK_PING_S, below every hook's budget.
@@ -7689,6 +7696,7 @@ SETUP_VIA_OWNER_FLAG_KEY = "setup_via_owner"
 SETUP_OWNER_FAILING_CACHE_S = 30.0
 SETUP_OWNER_HOOK_PING_S = 1.0
 _setup_owner_failing_until: "dict[str, float]" = {}   # resolved DB path -> time.monotonic() expiry
+_setup_owner_failing_kind: "dict[str, str]" = {}      # resolved DB path -> "failing" | "permission" (#5164), for the message
 _PROCESS_SETUP_WAIT: "str | None" = None
 
 
@@ -7731,8 +7739,10 @@ def _setup_owner_spec():
 
 
 def _classify_owner_for_setup(setup_wait: str = SETUP_WAIT_SERVER) -> str:
-    """"live" (ping Ok), "down" (ping Unavailable with reason `down`: nothing is listening) or "failing" (anything
-    else, including a client that cannot be loaded or that raises). The hook class pings with
+    """"live" (ping Ok), "down" (ping Unavailable with reason `down`: nothing is listening), "permission" (ping
+    Unavailable with reason `permission`, #5164: this process cannot reach the owner's socket, so nothing is known about
+    the owner and it must NOT read as `down`) or "failing" (anything else, including a client that cannot be loaded or
+    that raises). The hook class pings with
     SETUP_OWNER_HOOK_PING_S (#5097); every other class with the spec's `per_call`."""
     try:
         from tools import _owner_read as owner_read
@@ -7746,6 +7756,8 @@ def _classify_owner_for_setup(setup_wait: str = SETUP_WAIT_SERVER) -> str:
             return "live"
         if isinstance(pinged, client.Unavailable) and pinged.reason == "down":
             return "down"
+        if isinstance(pinged, client.Unavailable) and pinged.reason == "permission":
+            return "permission"
     except (Exception, SystemExit):
         pass
     return "failing"
@@ -7755,8 +7767,11 @@ def _refuse_beside_owner(text: str) -> "OwnerSetupRefused":
     return OwnerSetupRefused(capped_for_agent(text, DATA_DIR, SETUP_BESIDE_OWNER_MESSAGE_CHARS))
 
 
-def _no_setup_beside_failing_owner(why: str) -> None:
-    """The owner is up but gave no usable answer: this process does NO setup. `PRAGMA user_version` is read through a
+def _no_setup_beside_failing_owner(why: str, kind: str = "failing") -> None:
+    """The owner is up but gave no usable answer (`kind` "failing"), or this process cannot reach the owner's socket
+    (`kind` "permission", #5164): this process does NO setup in either case; only the lead sentence, the "beside ..."
+    clause and the remedy differ, because a permission failure says nothing about whether an owner is up and
+    restarting it cannot help. `PRAGMA user_version` is read through a
     NEW read-only connection (`mode=ro`, deliberately NOT `immutable`: an immutable open of a file the owner is writing
     can read torn state). At or above LATEST_SCHEMA_VERSION returns (the caller proceeds, and does not mark the path
     done, so the next call decides again); below it raises, naming the owner's failure.
@@ -7768,6 +7783,15 @@ def _no_setup_beside_failing_owner(why: str) -> None:
     Known bound (reviewer-fairy finding 2, 12-12): after an ask TIMEOUT the owner may still be inside its always-run,
     non-versioned self-heals with every rung already bumped. `found >= LATEST` then proceeds, as it should (the schema is
     current and those blocks are idempotent); nothing is marked done, so the next call asks again."""
+    if kind == "permission":
+        from tools import _owner_read as owner_read
+        lead = "this process cannot reach the engramd owner's socket (permission)"
+        beside = "an owner it cannot reach"
+        remedy = owner_read.PERMISSION_REMEDY + "."
+    else:
+        lead = f"the engramd owner is up but did not answer ensure_setup ({why})"
+        beside = "a live owner"
+        remedy = "Check the owner log, then restart the owner."
     try:
         uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
         probe = sqlite3.connect(uri, uri=True)
@@ -7777,33 +7801,35 @@ def _no_setup_beside_failing_owner(why: str) -> None:
             probe.close()
     except Exception as exc:
         raise _refuse_beside_owner(
-            f"the engramd owner is up but did not answer ensure_setup ({why}), and the store's schema version "
-            f"could not be read ({type(exc).__name__}). This server does not set up the store beside a live "
-            f"owner. Check the owner log, then restart the owner."
+            f"{lead}, and the store's schema version "
+            f"could not be read ({type(exc).__name__}). This server does not set up the store beside "
+            f"{beside}. {remedy}"
         ) from exc
     if found >= LATEST_SCHEMA_VERSION:
         return
     raise _refuse_beside_owner(
-        f"the engramd owner is up but did not answer ensure_setup ({why}), and the store is at schema version "
-        f"{found} while this server needs {LATEST_SCHEMA_VERSION}. This server does not migrate the store beside a "
-        f"live owner. Check the owner log, then restart the owner."
+        f"{lead}, and the store is at schema version "
+        f"{found} while this server needs {LATEST_SCHEMA_VERSION}. This server does not migrate the store beside "
+        f"{beside}. {remedy}"
     )
 
 
 def _decide_setup_beside_owner(setup_wait: str) -> "tuple[str, dict | None]":
     """The once-per-path decision (flag ON). Returns `(route, answer)`:
-      ("direct", None)    run today's setup (owner down);
+      ("direct", None)    run today's setup (owner down: nothing is listening; never a permission failure, #5164);
       ("skip", None)      a hook beside a live owner: nothing, and the path is not marked;
       ("current", None)   the owner gave no answer but the store is at the current schema: proceed, path not marked;
       ("answered", dict)  the owner's `ensure_setup` answer (state current/migrated, versions at least this server's).
     Raises OwnerSetupRefused (capped, no path) when the store must not be used."""
     from tools import _owner_read as owner_read
 
-    def _failing(why: str) -> "tuple[str, None]":
+    def _failing(why: str, kind: str = "failing") -> "tuple[str, None]":
         # Remember the failing decision BEFORE the probe, which may raise: a behind store must still be cached as
-        # "do not ping again", while the probe itself runs on every call.
+        # "do not ping again", while the probe itself runs on every call. `kind` "permission" (#5164) takes the same
+        # safe route with its own wording: the owner's socket is unreachable for this process, not "up and failing".
         _setup_owner_failing_until[_failing_key] = time.monotonic() + SETUP_OWNER_FAILING_CACHE_S
-        _no_setup_beside_failing_owner(why)
+        _setup_owner_failing_kind[_failing_key] = kind
+        _no_setup_beside_failing_owner(why, kind)
         return "current", None
 
     _failing_key = str(Path(DB_PATH).resolve())
@@ -7811,10 +7837,12 @@ def _decide_setup_beside_owner(setup_wait: str) -> "tuple[str, dict | None]":
     if _until is not None:
         if time.monotonic() < _until:
             _no_setup_beside_failing_owner(
-                f"the owner did not answer within the last {SETUP_OWNER_FAILING_CACHE_S:g} s"
+                f"the owner did not answer within the last {SETUP_OWNER_FAILING_CACHE_S:g} s",
+                _setup_owner_failing_kind.get(_failing_key, "failing"),
             )
             return "current", None
         _setup_owner_failing_until.pop(_failing_key, None)
+        _setup_owner_failing_kind.pop(_failing_key, None)
 
     state = _classify_owner_for_setup(setup_wait)
     if state == "down":
@@ -7823,12 +7851,18 @@ def _decide_setup_beside_owner(setup_wait: str) -> "tuple[str, dict | None]":
         return "skip", None
     if state == "failing":
         return _failing("the owner's ping did not succeed")
+    if state == "permission":
+        return _failing("the owner's ping failed for permission", "permission")
     try:
         answer = owner_read.write(_setup_owner_spec(), "ensure_setup", {})
     except Exception as exc:
         reason = getattr(exc, "owner_reason", None)
         if reason == "down":
             return "direct", None  # it died between the ping and the ask
+        if reason == "permission":
+            # #5164: the socket became unreachable between the ping and the ask: nothing was sent and nothing is
+            # known about the owner, so the safe route with the permission wording, never `direct`.
+            return _failing("the ensure_setup request failed for permission", "permission")
         return _failing(f"reason {reason or 'none'}, commit {getattr(exc, 'owner_commit', None) or 'none'}")
     ints = all(isinstance(answer.get(k), int) and not isinstance(answer.get(k), bool)
                for k in ("user_version", "owner_latest_schema_version"))
@@ -7877,6 +7911,367 @@ def _restore_state_from_owner_answer(conn: sqlite3.Connection, answer: dict) -> 
         return False
 
 
+# ---------------------------------------------------------------------------
+# The connection seam (#5297, unit S-3a of #2652, design decision D2).
+#
+# A tool body opens its own connection through `_get_db`. To run such a body on a connection that
+# someone else owns (the owner process's, in a later phase), a caller LENDS a connection to `_get_db`
+# for the duration of ONE call. Nothing but the cells of tests/test_s3a_connection_seam_5297.py uses
+# this yet; with no provider set, `_get_db` is exactly what it was.
+#
+#   * `lend_connection(provider)` sets a ContextVar and resets its TOKEN in `finally`: per call, not
+#     per thread (owner handler threads are reused, so a provider that outlived its call would leak
+#     into the next request on that thread). A ContextVar is not inherited by a thread the body
+#     itself starts: a `_get_db` made there takes the normal path.
+#   * `_get_db`, with a provider set, returns `provider()` and does nothing else.
+#   * `LentConnection` is the wrapper a lender hands out: `close()` is a no-op, `commit()` is a counted
+#     no-op, `rollback()` raises. `LentConnection.for_read` builds the read lender (see its docstring).
+# ---------------------------------------------------------------------------
+
+_LENT_PROVIDER: "contextvars.ContextVar[Optional[object]]" = contextvars.ContextVar(
+    "engram_lent_connection_provider", default=None
+)
+
+
+@contextlib.contextmanager
+def lend_connection(provider):
+    """Lend a connection to `_get_db` for the duration of the `with` block, in this context only.
+
+    `provider` is a zero-argument callable returning a connection-like object (normally a
+    `LentConnection`); `_get_db()` returns whatever it returns, on every call inside the block.
+    The ContextVar token is reset in `finally`, so an exception in the body cannot leave the
+    provider set for the next call on the same thread."""
+    token = _LENT_PROVIDER.set(provider)
+    try:
+        yield
+    finally:
+        _LENT_PROVIDER.reset(token)
+
+
+class LentConnectionError(RuntimeError):
+    """Base of the errors a `LentConnection` raises on purpose. Deliberately not a `sqlite3.Error`:
+    a tool body's own `except sqlite3.Error` must not be able to swallow a refusal. (A body's
+    `except Exception` still can; every refusal is therefore also recorded on the wrapper.)"""
+
+
+class LentConnectionRollback(LentConnectionError):
+    """A body called `rollback()` (or left a `with conn:` block on an exception) on a lent
+    connection. The lender owns the transaction; a lent connection never rolls back silently."""
+
+
+class LentConnectionWriteRefused(LentConnectionError):
+    """A statement a lent connection must not run: a write statement on a read lender, any
+    transaction-control statement, or `executescript` (which commits first and then runs)."""
+
+
+_LENT_WRITE_VERBS = frozenset({
+    "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER",
+    "VACUUM", "ATTACH", "DETACH", "REINDEX", "ANALYZE",
+})
+# Statements that would end or reopen the lender's transaction behind the counted commit and the
+# raising rollback. Refused on every lent connection, read or not.
+_LENT_TXN_VERBS = frozenset({"BEGIN", "COMMIT", "END", "SAVEPOINT", "RELEASE"})
+
+# The read lender's authorizer ALLOWLIST (layer two). `sqlite3.Connection.set_authorizer` calls back
+# at PREPARE time for every action a statement would take, whatever its spelling (quoted, bracketed,
+# commented, CTE-prefixed, fired from a trigger or a view). Allowed: reading, function calls and
+# recursion. Everything else (every INSERT/UPDATE/DELETE/CREATE_*/DROP_*/ALTER_TABLE/ATTACH/DETACH/
+# REINDEX/ANALYZE/TRANSACTION/SAVEPOINT action) is denied by omission.
+_LENT_READ_ACTIONS = frozenset({
+    sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE,
+})
+# PRAGMAs allowed on a read lender, in two shapes. Measured on Python 3.12.10 / SQLite 3.49.1: for
+# SQLITE_PRAGMA the authorizer gets arg1 = the pragma name and arg2 = its argument or assigned value
+# as TEXT, or None when there is none, and `PRAGMA user_version = 5` and `PRAGMA user_version(5)` both
+# arrive as ('user_version', '5'): SQLite does not tell a set from a call, so a pragma with no
+# query-argument form is a read ONLY when arg2 is None.
+#   * no-argument reads: refused if arg2 is not None.
+#   * table-argument reads: arg2 is the table or index NAME the pragma looks at (`table_info(nodes)`),
+#     which is the read itself, so any arg2 is allowed.
+# Anything else is denied, `query_only` in every spelling included. A recording run of every tool
+# body of cell 11 under the real server issued exactly one PRAGMA on the lent connection:
+# `data_version` (no argument); the rest of the list is the introspection set a body may reach for.
+_LENT_READ_PRAGMAS_NO_ARG = frozenset({
+    "user_version", "schema_version", "data_version", "page_count", "page_size", "freelist_count",
+    "database_list",
+})
+_LENT_READ_PRAGMAS_TABLE_ARG = frozenset({
+    "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list",
+})
+
+
+def _lent_read_authorizer(action, arg1, arg2, dbname, source):
+    """The `set_authorizer` callback of a read lender: SQLITE_OK for the allowlist, SQLITE_DENY for
+    everything else (never SQLITE_IGNORE: a refusal must be loud)."""
+    if action in _LENT_READ_ACTIONS:
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA:
+        name = str(arg1 or "").lower()
+        if name in _LENT_READ_PRAGMAS_TABLE_ARG:
+            return sqlite3.SQLITE_OK
+        if name in _LENT_READ_PRAGMAS_NO_ARG and arg2 is None:
+            return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+_LENT_LEADING_NOISE = re.compile(r"\s+|--[^\n]*(?:\n|$)|/\*.*?\*/|;", re.DOTALL)
+_LENT_FIRST_WORD = re.compile(r"[A-Za-z]+")
+
+
+def _lent_first_keyword(sql) -> str:
+    """The upper-cased first keyword of a statement, after whitespace, comments and stray `;`."""
+    text = str(sql)
+    pos = 0
+    while True:
+        m = _LENT_LEADING_NOISE.match(text, pos)
+        if not m or m.end() == pos:
+            break
+        pos = m.end()
+    m = _LENT_FIRST_WORD.match(text, pos)
+    return m.group(0).upper() if m else ""
+
+
+class _LentCursor:
+    """A cursor of a `LentConnection`: every statement it runs passes the same checks as the
+    connection's own `execute`. Everything else falls through to the real cursor."""
+
+    def __init__(self, lent, cursor):
+        object.__setattr__(self, "_lent", lent)
+        object.__setattr__(self, "_cur", cursor)
+
+    def execute(self, sql, *args, **kwargs):
+        self._lent._check_statement(sql)
+        self._lent._run(self._cur.execute, sql, *args, **kwargs)
+        return self
+
+    def executemany(self, sql, *args, **kwargs):
+        self._lent._check_statement(sql)
+        self._lent._run(self._cur.executemany, sql, *args, **kwargs)
+        return self
+
+    def executescript(self, sql_script):
+        return self._lent.executescript(sql_script)
+
+    @property
+    def connection(self):
+        return self._lent
+
+    def __iter__(self):
+        return iter(self._cur)
+
+    def __next__(self):
+        return next(self._cur)
+
+    def __getattr__(self, name):
+        return getattr(self._cur, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._cur, name, value)
+
+
+class LentConnection:
+    """A connection lent to a tool body by its owner: a wrapper around a real connection.
+
+    Contract (the cells of tests/test_s3a_connection_seam_5297.py):
+      * `close()` is a no-op: the body closes what it was given, the lender owns the real one.
+      * `commit()` is a COUNTED no-op: it adds one to the public `commit_count` and does not end the
+        transaction. The lender commits once, itself.
+      * `rollback()` raises `LentConnectionRollback` (and adds one to `rollback_attempts`); it never
+        succeeds silently. `with conn:` maps to the counted commit on success and to the raising
+        rollback on an exception, never to the real ones.
+      * `execute`, `executemany`, `cursor()` (statements checked), `row_factory` get and set (both go
+        to the real connection through `__getattr__` / `__setattr__`), and every other attribute
+        (`total_changes`, `in_transaction`, ...) keep working and fall through to the real connection.
+      * `executescript` is refused on EVERY lent connection (`LentConnectionWriteRefused`): sqlite3
+        COMMITS first and then runs the script, so it is a write path that would end the lender's
+        transaction. A raw BEGIN/COMMIT/END/SAVEPOINT/RELEASE statement is refused for the same
+        reason, and a raw ROLLBACK statement raises `LentConnectionRollback`.
+      * A READ lender (`LentConnection.for_read`) is guarded by THREE layers; a write is stopped at
+        that statement, and every refusal is appended to the public `refused_writes` list, so a body
+        that swallows the exception is still visible to the lender:
+          1. `PRAGMA query_only=ON` on the real connection (SQLite itself refuses a write).
+          2. `sqlite3.Connection.set_authorizer(_lent_read_authorizer)` on the real connection: an
+             ALLOWLIST at the statement level. Allowed: SQLITE_SELECT, SQLITE_READ, SQLITE_FUNCTION,
+             SQLITE_RECURSIVE, and SQLITE_PRAGMA for the names in `_LENT_READ_PRAGMAS_NO_ARG` (only
+             with no argument) and `_LENT_READ_PRAGMAS_TABLE_ARG`. Everything else is denied: every
+             INSERT/UPDATE/DELETE/CREATE_*/DROP_*/ALTER_TABLE/ATTACH/DETACH/REINDEX/ANALYZE/
+             TRANSACTION/SAVEPOINT action, and every PRAGMA not on the list (`query_only` in any
+             spelling, `journal_mode`, `wal_checkpoint`, `writable_schema`, `locking_mode`, ...). It
+             fires at prepare time on what SQLite parsed, so quoting, bracketing, comments, a CTE
+             prefix or a trigger cannot hide a STATEMENT from it. Incremental blob I/O (`blobopen`)
+             and `deserialize` are not parsed statements: the authorizer never sees them, so the
+             wrapper refuses both by name on a read lender, and `query_only` (layer 1) is what stops
+             a blob write behind that. A denial is raised from `execute` as
+             `LentConnectionWriteRefused` (not a `sqlite3.Error`) and recorded.
+             Measured (Python 3.12.10, SQLite 3.49.1): SQLite does NOT tell a pragma read from a set:
+             `PRAGMA user_version = 5` and `PRAGMA user_version(5)` both reach the authorizer as
+             ('user_version', '5'), and a bare `PRAGMA user_version` as ('user_version', None). So a
+             no-argument pragma is allowed only when arg2 is None, and a table-argument pragma
+             (`table_info(nodes)`: arg2 is the table name) is allowed with any arg2.
+          3. The wrapper's first-keyword verb check (INSERT/UPDATE/DELETE/REPLACE/CREATE/DROP/ALTER/
+             VACUUM/ATTACH/DETACH/REINDEX/ANALYZE, and a PRAGMA with `=`): a cheap, early refusal
+             with a clear message. It is a courtesy, not a guard: it sees only the first keyword
+             and the raw text, and nothing relies on it alone.
+        On a read lender the wrapper also REFUSES `set_authorizer`, `enable_load_extension`,
+        `load_extension`, `backup`, `create_function`, `create_aggregate` and `create_collation`
+        (no tool body in cell 11 uses any of them); a non-read lender forwards them.
+
+    The authorizer is installed on the connection the lender hands to `for_read`, so that connection
+    must be LENDER-OWNED: a read connection the lender dedicates to this purpose. It carries the
+    authorizer (and `query_only`) for as long as it lives, so the owner's write connection must be a
+    different object. The lender's own `commit`/BEGIN on it would also be denied (TRANSACTION).
+
+    BODIES ARE TRUSTED CODE. The pass-through (`__getattr__`, `__setattr__`), the private `_conn`
+    and `object.__setattr__` can still reach the real connection and undo all three layers
+    (`_conn.set_authorizer(None)`, `_conn.execute("PRAGMA query_only=0")`). This guards against a
+    read tool that writes by mistake, not against a body that goes looking; it is not a security
+    boundary."""
+
+    _OWN = frozenset({"_conn", "_read_only", "commit_count", "rollback_attempts", "refused_writes"})
+
+    def __init__(self, conn, *, read_only: bool = False):
+        object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_read_only", bool(read_only))
+        object.__setattr__(self, "commit_count", 0)
+        object.__setattr__(self, "rollback_attempts", 0)
+        object.__setattr__(self, "refused_writes", [])
+
+    @classmethod
+    def for_read(cls, conn) -> "LentConnection":
+        """The read lender: turns `PRAGMA query_only=ON` on `conn` (layer one), installs the authorizer
+        allowlist on it (layer two), then wraps it with the verb check on (layer three). `conn` must be
+        a connection the lender owns (see the class docstring)."""
+        conn.execute("PRAGMA query_only=ON")
+        conn.set_authorizer(_lent_read_authorizer)
+        return cls(conn, read_only=True)
+
+    # -- statement checks ---------------------------------------------------
+    def _refusal(self, sql, why) -> "LentConnectionWriteRefused":
+        self.refused_writes.append((str(sql)[:200], why))
+        return LentConnectionWriteRefused(f"{why}: {str(sql)[:120]!r}")
+
+    def _refuse(self, sql, why):
+        raise self._refusal(sql, why)
+
+    def _run(self, fn, sql, *args, **kwargs):
+        """Run `fn(sql, ...)` on the real connection or cursor; an authorizer denial (layer two) is
+        re-raised as the lender's own refusal, so it is not a `sqlite3.Error` a body can swallow."""
+        try:
+            return fn(sql, *args, **kwargs)
+        except sqlite3.DatabaseError as err:
+            if self._read_only and "not authorized" in str(err):
+                raise self._refusal(sql, "denied by the read lender's authorizer") from err
+            raise
+
+    def _refuse_on_read(self, what):
+        if self._read_only:
+            self._refuse(what, f"{what}() is refused on a read-only lent connection")
+
+    def _check_statement(self, sql) -> None:
+        verb = _lent_first_keyword(sql)
+        if verb == "ROLLBACK":
+            self.rollback()  # raises
+        if verb in _LENT_TXN_VERBS:
+            self._refuse(sql, "transaction control on a lent connection (the lender owns the transaction)")
+        if not self._read_only:
+            return
+        if verb in _LENT_WRITE_VERBS:
+            self._refuse(sql, f"write statement ({verb}) on a read-only lent connection")
+        if verb == "PRAGMA":
+            text = str(sql)
+            if "=" in text or re.search(r"query_only\s*\(", text, re.IGNORECASE):
+                self._refuse(sql, "PRAGMA assignment on a read-only lent connection")
+
+    # -- the statement surface ----------------------------------------------
+    def execute(self, sql, *args, **kwargs):
+        self._check_statement(sql)
+        return _LentCursor(self, self._run(self._conn.execute, sql, *args, **kwargs))
+
+    def executemany(self, sql, *args, **kwargs):
+        self._check_statement(sql)
+        return _LentCursor(self, self._run(self._conn.executemany, sql, *args, **kwargs))
+
+    def executescript(self, sql_script):
+        self._refuse(sql_script, "executescript commits first, then runs: refused on a lent connection")
+
+    def cursor(self, *args, **kwargs):
+        return _LentCursor(self, self._conn.cursor(*args, **kwargs))
+
+    # -- the transaction surface --------------------------------------------
+    def close(self):
+        return None
+
+    def commit(self):
+        object.__setattr__(self, "commit_count", self.commit_count + 1)
+
+    def rollback(self):
+        object.__setattr__(self, "rollback_attempts", self.rollback_attempts + 1)
+        raise LentConnectionRollback(
+            "rollback() on a lent connection: the lender owns the transaction and a lent connection "
+            "never rolls back silently"
+        )
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.commit()
+            return False
+        self.rollback()  # raises LentConnectionRollback; the body's own exception stays as __context__
+        return False
+
+    # -- the hooks that reshape the real connection: refused on a read lender, forwarded otherwise ----
+    def set_authorizer(self, *args, **kwargs):
+        self._refuse_on_read("set_authorizer")
+        return self._conn.set_authorizer(*args, **kwargs)
+
+    def enable_load_extension(self, *args, **kwargs):
+        self._refuse_on_read("enable_load_extension")
+        return self._conn.enable_load_extension(*args, **kwargs)
+
+    def load_extension(self, *args, **kwargs):
+        self._refuse_on_read("load_extension")
+        return self._conn.load_extension(*args, **kwargs)
+
+    def backup(self, *args, **kwargs):
+        self._refuse_on_read("backup")
+        return self._conn.backup(*args, **kwargs)
+
+    def create_function(self, *args, **kwargs):
+        self._refuse_on_read("create_function")
+        return self._conn.create_function(*args, **kwargs)
+
+    def create_aggregate(self, *args, **kwargs):
+        self._refuse_on_read("create_aggregate")
+        return self._conn.create_aggregate(*args, **kwargs)
+
+    def create_collation(self, *args, **kwargs):
+        self._refuse_on_read("create_collation")
+        return self._conn.create_collation(*args, **kwargs)
+
+    # Blob I/O and deserialize are not parsed statements, so the authorizer never sees them (a blob
+    # write bypasses it entirely, and `deserialize` replaces the database image); refused by name here.
+    def blobopen(self, *args, **kwargs):
+        self._refuse_on_read("blobopen")
+        return self._conn.blobopen(*args, **kwargs)
+
+    def deserialize(self, *args, **kwargs):
+        self._refuse_on_read("deserialize")
+        return self._conn.deserialize(*args, **kwargs)
+
+    # -- everything else is the real connection's ---------------------------
+    # (`row_factory` included: `__setattr__` forwards the set, `__getattr__` the get.)
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __setattr__(self, name, value):
+        if name in self._OWN:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._conn, name, value)
+
+
 def _get_db(setup_wait: "str | None" = None) -> sqlite3.Connection:
     """Get a database connection, creating tables if needed.
 
@@ -7912,6 +8307,10 @@ def _get_db(setup_wait: "str | None" = None) -> sqlite3.Connection:
     (`_set_process_setup_wait`, set by `EngramClient(setup_wait=...)`), else
     SETUP_WAIT_SERVER; an explicit argument wins over the process default.
     """
+    # #5297 (S-3a, D2): a lent connection (`lend_connection`) is returned as is, before anything else.
+    _lent_provider = _LENT_PROVIDER.get()
+    if _lent_provider is not None:
+        return _lent_provider()
     if setup_wait is None:
         setup_wait = _PROCESS_SETUP_WAIT if _PROCESS_SETUP_WAIT is not None else SETUP_WAIT_SERVER
     bootstrap_mode = _bootstrap_mode()
@@ -8234,6 +8633,69 @@ def person_relation(meta) -> str:
         if isinstance(v, str) and v.strip():
             return v
     return ""
+
+
+# --- Person name matching (#5287) -------------------------------------------
+# Aliases that are ordinary words never select a person in auto-recall; the
+# `name` field is not filtered. All lower case.
+COMMON_WORD_ALIASES = frozenset({
+    "me", "myself", "self", "i", "you", "we", "us", "it", "he", "she", "they",
+    "them", "him", "her", "my", "user", "human", "agent", "owner", "boss",
+    "assistant", "bot",
+})
+
+# The CJK characters two of which make an alias long enough to count: Han
+# (URO, extension A, compatibility, the two Han-script marks used in names, and
+# planes 2-3, where the later extensions live), Hiragana, Katakana (with the
+# small and halfwidth forms; not the punctuation marks) and Hangul syllables.
+_CJK_ALIAS_CHAR = (
+    "[\u3005\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0003ffff"
+    "\u3041-\u3096\u309d-\u309f"
+    "\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff\uff66-\uff9f\U0001b000-\U0001b16f"
+    "\uac00-\ud7a3]"
+)
+_TWO_CJK_RE = re.compile(_CJK_ALIAS_CHAR + "{2}")
+
+
+def person_alias_counts(alias) -> bool:
+    """True when an alias may select a person in auto-recall: not a common
+    word, and at least 3 characters, or exactly 2 that are both CJK. A single
+    character never counts. The `name` field is not filtered by this."""
+    if alias.lower() in COMMON_WORD_ALIASES:
+        return False
+    return len(alias) >= 3 or _TWO_CJK_RE.fullmatch(alias) is not None
+
+
+# Most name-matched person cards one recall block carries (#5287).
+MAX_NAMED_PERSON_CARDS = 4
+
+
+def person_term_position(term, text_lower):
+    r"""Offset of the first place `term` (a person's name or alias) stands in
+    `text_lower`, or None. `text_lower` is already lower-cased; an empty term
+    matches nothing.
+
+    Plain \b is Unicode-aware and treats CJK characters as \w, so it forms no
+    boundary between a CJK char and an adjacent ASCII term — it silently misses
+    "Lei" in "我见到了Wei昨天" just as much as it misses "王伟" in
+    "我和王伟讨论了" (verified empirically: branching only on term.isascii()
+    still fails the ASCII-glued-to-CJK case, since \b itself is the thing that
+    can't see a CJK-vs-ASCII transition as a boundary). Fix: define "boundary"
+    in ASCII-word terms only — not preceded/followed by an ASCII
+    letter/digit/underscore. This still blocks the "Al" ⊂ "Alex" false positive
+    (both ASCII) while treating any CJK-adjacent position as a valid boundary.
+    """
+    if not term or term.lower() not in text_lower:
+        return None  # no substring, no match: skip building the regex
+    pattern = (r'(?<![A-Za-z0-9_])' + re.escape(term.lower())
+               + r'(?![A-Za-z0-9_])')
+    match = re.search(pattern, text_lower)
+    return None if match is None else match.start()
+
+
+def person_term_matches(term, text_lower) -> bool:
+    """True when `term` stands in `text_lower` (see person_term_position)."""
+    return person_term_position(term, text_lower) is not None
 
 
 def _metadata_dict_for_write(raw, node_id, tool) -> "tuple[dict, Optional[str]]":

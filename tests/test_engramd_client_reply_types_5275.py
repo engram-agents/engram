@@ -10,7 +10,9 @@ base by design.
 
 from __future__ import annotations
 
+import copy
 import os
+import pickle
 import subprocess
 import sys
 
@@ -51,6 +53,29 @@ CASES = [
 IDS = [c[0].__name__ for c in CASES]
 ARGS = "cls,names,full,minimal,defaults"
 
+# A hashable variant of each class's full args (lists -> tuples), and a
+# replacement value per field that differs from the value in the full args.
+HASHABLE_FULL = {
+    Ok: OK_FULL,
+    Unavailable: ("/s", 2.5, ("a",), ("h",), "det", "rid", "why", 77),
+    Rejected: REJ_FULL,
+}
+ALT = {
+    "result": 2, "request_id": "rid2", "socket_path": "/t", "bound": 3.5,
+    "agent_steps": ["b"], "human_steps": ["i"], "detail": "det2",
+    "reason": "why2", "owner_pid": 78, "remedy": "rem2", "commit": "other",
+}
+
+
+def _vary(full, names, i, *, hashable=False):
+    out = list(full)
+    alt = ALT[names[i]]
+    if hashable and isinstance(alt, list):
+        alt = tuple(alt)
+    assert alt != out[i]
+    out[i] = alt
+    return out
+
 
 @pytest.mark.parametrize(ARGS, CASES, ids=IDS)
 def test_1_positional_order_and_defaults(cls, names, full, minimal, defaults):
@@ -84,6 +109,16 @@ def test_2_equality(cls, names, full, minimal, defaults):
     assert a is not None and not (a == None)  # noqa: E711
 
 
+@pytest.mark.parametrize(ARGS, CASES, ids=IDS)
+def test_2c_each_field_alone_breaks_equality(cls, names, full, minimal, defaults):
+    base = cls(*full)
+    for i, n in enumerate(names):
+        changed = cls(*_vary(full, names, i))
+        assert changed != base, n
+        assert not (changed == base), n
+        assert base != changed, n
+
+
 def test_2b_different_class_same_values():
     # Same field VALUES, different class: shared leading values.
     assert Ok("x", "r") != Rejected("x", "b", "c", "r")
@@ -109,6 +144,17 @@ def test_3_hashing():
         hash(Unavailable(*UNAVAIL_FULL))  # holds lists
     with pytest.raises(TypeError):
         hash(Unavailable("/s", 1.0, [], []))
+
+
+@pytest.mark.parametrize(ARGS, CASES, ids=IDS)
+def test_3b_unequal_instances_hash_differently(cls, names, full, minimal, defaults):
+    hfull = HASHABLE_FULL[cls]
+    base = cls(*hfull)
+    assert hash(base) == hash(cls(*hfull))
+    for i, n in enumerate(names):
+        changed = cls(*_vary(hfull, names, i, hashable=True))
+        assert changed != base, n
+        assert hash(changed) != hash(base), n
 
 
 @pytest.mark.parametrize(ARGS, CASES, ids=IDS)
@@ -168,7 +214,7 @@ def test_8_fields_attribute(cls, names, full, minimal, defaults):
 def test_9_import_is_light():
     code = (
         "import sys; sys.path.insert(0, %r); import engramd_client; "
-        "bad = [m for m in ('dataclasses', 'logging') if m in sys.modules]; "
+        "bad = [m for m in ('dataclasses', 'logging', 'inspect') if m in sys.modules]; "
         "print(','.join(bad)); sys.exit(1 if bad else 0)" % SRC_ENGRAM
     )
     proc = subprocess.run(
@@ -177,3 +223,41 @@ def test_9_import_is_light():
     assert proc.returncode == 0, (
         f"engramd_client import loaded: {proc.stdout.strip()!r} {proc.stderr[-500:]}"
     )
+
+
+@pytest.mark.parametrize(ARGS, CASES, ids=IDS)
+@pytest.mark.parametrize(
+    "roundtrip",
+    [
+        lambda x: pickle.loads(pickle.dumps(x)),
+        copy.copy,
+        copy.deepcopy,
+    ],
+    ids=["pickle", "copy", "deepcopy"],
+)
+def test_10_round_trips_stay_equal_and_frozen(
+    roundtrip, cls, names, full, minimal, defaults
+):
+    obj = cls(*full)
+    clone = roundtrip(obj)
+    assert type(clone) is cls
+    assert clone == obj
+    assert [getattr(clone, n) for n in names] == list(full)
+    for n in names:
+        with pytest.raises(AttributeError):
+            setattr(clone, n, "x")
+    with pytest.raises(AttributeError):
+        clone.brand_new_attribute = 1
+
+
+def test_11_pidfile_warn_logs_on_the_logger_named_engram_pidfile(caplog):
+    # `_warn` imports logging lazily (#5275) but its logger name must stay `engram_pidfile`, so a capture on
+    # logger="engram_pidfile" still sees the records (the contract its own comment states).
+    import logging
+
+    import engram_pidfile
+
+    with caplog.at_level(logging.WARNING, logger="engram_pidfile"):
+        engram_pidfile._warn("pidfile cell %s", "x")
+    records = [r for r in caplog.records if r.name == "engram_pidfile" and r.levelno == logging.WARNING]
+    assert [r.getMessage() for r in records] == ["pidfile cell x"], caplog.records
