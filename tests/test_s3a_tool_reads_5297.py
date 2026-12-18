@@ -1192,11 +1192,30 @@ def _measure(fx, tools, flag_a, flag_b, seed):
 def test_8_latency_delta_per_family_flag_off_vs_flag_on(fx, capsys):
     """Cell 8 (A6, Amendment 1). Prints one row per family and arm pair, with the platform; asserts the
     interval gate, except where the A/A noise control says the instrument is not sensitive enough."""
-    for i in range(LAT_OBS):  # the module's own store is grown in place; this cell runs last in the file
-        fx.srv.engram_add_observation(payload_json=json.dumps({
-            "url": f"https://example.com/lat{i}", "title": "Latency source",
-            "quoted_text": f"Latency claim number {i}.", "interpretation": "Latency fixture.",
-            "claim": f"Latency claim number {i}.", "quote_type": "attributed_analysis"}))
+    real_store = os.environ.get("ENGRAM_S3A_LATENCY_STORE")
+    if real_store:
+        # REAL-STORE MODE (lead's ruling 12-18: a toy store can pass for the wrong reason): the fixture's
+        # knowledge.db is replaced by a copy of the given store, taken through the SQLite backup API (WAL-aware,
+        # source opened read-only). `@ids` becomes the first 50 embedded node ids of that store.
+        src = sqlite3.connect(f"file:{real_store}?mode=ro", uri=True)
+        dst = sqlite3.connect(str(fx.home / "knowledge.db"))
+        src.backup(dst)
+        n_nodes = dst.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+        fx.ids = [r[0] for r in dst.execute("SELECT id FROM nodes WHERE embedding IS NOT NULL ORDER BY id LIMIT 50")]
+        dst.close()
+        src.close()
+        # a copy taken at an older schema must be migrated before the owner will start on it: forget this path's
+        # once-per-process setup mark so the next direct open runs the migration ladder on the copy
+        fx.core._db_setup_done_paths.clear()
+        fx.call("engram_stats", "{}")
+        store_desc = f"a copy of a real store, {n_nodes} nodes"
+    else:
+        for i in range(LAT_OBS):  # the module's own store is grown in place; this cell runs last in the file
+            fx.srv.engram_add_observation(payload_json=json.dumps({
+                "url": f"https://example.com/lat{i}", "title": "Latency source",
+                "quoted_text": f"Latency claim number {i}.", "interpretation": "Latency fixture.",
+                "claim": f"Latency claim number {i}.", "quote_type": "attributed_analysis"}))
+        store_desc = f"{LAT_OBS + 8} observations"
     plat = f"{sys.platform} {platform.platform()} python {platform.python_version()} ({platform.python_implementation()})"
     rows, failures, insensitive = [], [], []
     # The ON arm talks to a REAL owner PROCESS (not a thread of this one: a thread would leave out the scheduler
@@ -1215,7 +1234,7 @@ def test_8_latency_delta_per_family_flag_off_vs_flag_on(fx, capsys):
     finally:
         fx.ec.read = real_read
     fx.set_flag(ABSENT)
-    _print_cell_8(capsys, rows)
+    _print_cell_8(capsys, rows, store_desc)
     assert not failures, f"latency band missed for {failures}: see the printed table (a finding, not a changed band)"
     if insensitive and len(insensitive) == len(FAMILIES):
         pytest.skip("INSTRUMENT NOT SENSITIVE ENOUGH for every family: neither a pass nor a fail")
@@ -1277,9 +1296,9 @@ def _measure_all(fx, plat, served):
     return rows, failures, insensitive
 
 
-def _print_cell_8(capsys, rows):
+def _print_cell_8(capsys, rows, store_desc):
     with capsys.disabled():
-        print(f"\ncell 8: N={N_CALLS} per arm, warmup={WARMUP}, seed={SEED}, resamples={RESAMPLES}, store={LAT_OBS + 8} observations, "
+        print(f"\ncell 8: N={N_CALLS} per arm, warmup={WARMUP}, seed={SEED}, resamples={RESAMPLES}, store={store_desc}, "
               f"bands p50<{BAND_P50_MS} ms p95<{BAND_P95_MS} ms, A/A <= {AA_P50_MS}/{AA_P95_MS} ms, owner = a real process")
         for family, plat_, aa50, aa95, ab50, ab95, verdict, absolute in rows:
             f = lambda t: f"{t[0]:+.2f} [{t[1]:+.2f}, {t[2]:+.2f}]"  # noqa: E731
