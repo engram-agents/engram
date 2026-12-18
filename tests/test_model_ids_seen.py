@@ -292,7 +292,7 @@ def test_13_exact_lookup_not_a_prefix_guess(seat, capsys, monkeypatch):
     assert code == 3 and "UNMAPPED" in out
 
 
-HOSTILE = ["/home/zz/hostzz.example.org/model", "model with space", "vendor/model-x"]
+HOSTILE = ["/home/someone/hostzz.example.org/model", "model with space", "vendor/model-x"]
 ADV_ONLY = "adv/only host.zz"
 FORBIDDEN = ("adv/", "host.zz", "hostzz", "example.org", "/home", "with space", "vendor/", "model-x", "/model")
 
@@ -330,13 +330,13 @@ def test_14_non_model_shaped_ids_are_withheld(seat, capsys, json_out):
 
 @pytest.mark.parametrize("json_out", [False, True])
 def test_14b_withheld_suffix_raw_and_disagreement(seat, capsys, json_out):
-    codex_file(seat, [turn(GPT), usage("/home/zz/hostzz.example.org/m")])
-    claude_file(seat, [asst(CLAUDE_ID + "[/home/zz/hostzz.example.org]")])
+    codex_file(seat, [turn(GPT), usage("/home/someone/hostzz.example.org/m")])
+    claude_file(seat, [asst(CLAUDE_ID + "[/home/someone/hostzz.example.org]")])
     code, out = run(seat, capsys, json_out=json_out)
     assert code == 0
     for bad in FORBIDDEN:
         assert bad not in out, bad
-    assert _sha("/home/zz/hostzz.example.org/m") in out
+    assert _sha("/home/someone/hostzz.example.org/m") in out
 
 
 def test_14c_withheld_id_mapped_by_table_is_not_unmapped(seat, capsys, monkeypatch):
