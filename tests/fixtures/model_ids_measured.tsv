@@ -1,0 +1,8 @@
+# Measured non-Claude model ids only; a catalog listing is not a source.
+# <id> TAB <source: issue and field, never a path or a seat name>
+gpt-6.1-sol	#3922
+gpt-6.2-sol	#4968 turn_context.payload.model, read 2026-12-01
+gpt-6.3-astra	#5319 turn_context.payload.model, read 2026-12-18
+deepseek-flash	#3976
+deepseek-v4.1-flash	#3976
+deepseek-v4.1-flash:cloud	#3976

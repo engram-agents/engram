@@ -395,10 +395,11 @@ def test_parse_model_id_non_table_unchanged(mid):
 
 def test_supported_model_table_is_exactly_the_measured_rows():
     # Table grew for the DeepSeek seat (part of #3976) and the gpt-6.2-sol seat
-    # (#4968); equality is deliberate so a stray row still fails.
+    # (#4968) and the gpt-6.3-astra seat (#5319); equality is deliberate so a stray row still fails.
     assert engram_trust._NON_CLAUDE_MODEL_TABLE == {
         SOL: ("openai", "gpt", "6.1"),
         "gpt-6.2-sol": ("openai", "gpt", "6.2"),
+        "gpt-6.3-astra": ("openai", "gpt", "6.3"),
         "deepseek-flash": ("deepseek", "flash", ""),
         "deepseek-v4.1-flash": ("deepseek", "flash", "4.1"),
         "deepseek-v4.1-flash:cloud": ("deepseek", "flash", "4.1")}

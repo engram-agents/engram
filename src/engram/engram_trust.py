@@ -825,9 +825,17 @@ def _backfill_special_moment_about_edges(conn: sqlite3.Connection) -> int:
 # ``gpt-6.2-sol`` (#4968) is the one id that seat's transcript carries (measured
 # 2026-12-01 in ``turn_context.payload.model``, unsuffixed); other variants are
 # added only once measured.
+# ``gpt-6.3-astra`` (#5319) is the id that seat's rollouts carry (read by the
+# seat's owner 2026-12-18 in ``turn_context.payload.model``, unsuffixed); the
+# other ids in that harness's catalog are not rows, because they are listed, not
+# measured.  Two kinds of claim sit in that row: the id's existence was read from
+# the transcripts; the family assignment (``openai:gpt``) is a judgement from the
+# id's provider token under this table's own convention, the same one that made
+# ``gpt-6.2-sol`` a row.
 _NON_CLAUDE_MODEL_TABLE: dict[str, tuple[str, str, str]] = {
     "gpt-6.1-sol": ("openai", "gpt", "6.1"),
     "gpt-6.2-sol": ("openai", "gpt", "6.2"),
+    "gpt-6.3-astra": ("openai", "gpt", "6.3"),
     "deepseek-flash": ("deepseek", "flash", ""),
     "deepseek-v4.1-flash": ("deepseek", "flash", "4.1"),
     "deepseek-v4.1-flash:cloud": ("deepseek", "flash", "4.1"),
