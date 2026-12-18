@@ -400,3 +400,51 @@ def test_17_documented_dotted_non_model_string_prints_as_unmapped(seat, capsys):
     with pytest.raises(SystemExit):
         tool.main(["--help"])
     assert "read the output before pasting it" in " ".join(capsys.readouterr().out.split())
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_18_long_bracket_raw_is_not_printed(seat, capsys, json_out):
+    """A raw id whose bracket is longer than the bound is omitted; the stripped id still prints and still maps."""
+    claude_file(seat, [asst(CLAUDE_ID + "[" + "a" * 5000 + "]")])
+    code, out = run(seat, capsys, json_out=json_out)
+    assert code == 0  # the stripped id maps
+    assert "a" * 5000 not in out
+    assert len(out) < 4000
+    assert CLAUDE_ID in out
+    if json_out:
+        rep = json.loads(out)
+        assert [r["raw"] for r in rep["ids"]] == [[]]
+    else:
+        assert "(raw:" not in out
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_18b_long_bracket_unmapped_still_exits_3(seat, capsys, json_out):
+    claude_file(seat, [asst(UNMAPPED_NEIGHBOUR + "[" + "a" * 5000 + "]")])
+    code, out = run(seat, capsys, json_out=json_out)
+    assert code == 3
+    assert "a" * 5000 not in out
+    assert len(out) < 4000
+    assert UNMAPPED_NEIGHBOUR in out
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_18c_bracket_bound_is_exactly_40(seat, capsys, json_out):
+    ok = CLAUDE_ID + "[" + "b" * 40 + "]"
+    too_long = CLAUDE_ID + "[" + "c" * 41 + "]"
+    claude_file(seat, [asst(ok), asst(too_long)])
+    code, out = run(seat, capsys, json_out=json_out)
+    assert code == 0
+    assert ok in out
+    assert "c" * 41 not in out
+    if json_out:
+        assert json.loads(out)["ids"][0]["raw"] == [ok]
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_19_long_claude_family_lineage_is_bounded(seat, capsys, json_out):
+    """The lineage is derived from the id's own text for a claude- id; a very long one must not reach the output."""
+    claude_file(seat, [asst("claude-" + "a" * 5000 + "-4-7")])
+    code, out = run(seat, capsys, json_out=json_out)
+    assert "a" * 200 not in out
+    assert len(out) < 4000

@@ -32,7 +32,9 @@ still looked up (and still counts toward exit 3 if unmapped) but is printed as `
 (the first 12 hex of the sha256 of the stripped id), so its owner can find it in their own transcript; it gets no
 fixture line.  The rule does not detect host names: a string of that shape which is not a model id (for example a
 dotted name such as ``host.internal.example.com``) would still print, as UNMAPPED, so read the output before pasting
-it.  A raw id is shown beside its stripped form only if it is the id, at most one space, and a bracket suffix.
+it.  A raw id is shown beside its stripped form only if it is the id, at most one space, and a bracket suffix of at
+most 40 characters from the same charset.  The lineage column is bounded the same way (the gate's charset, at most
+120 characters each side of the colon, else a sha placeholder).
 Python standard library plus ``engram_core``; no network.
 """
 
@@ -67,7 +69,11 @@ _DISPLAYABLE_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120}$")
 # pass the same charset, or the raw is omitted.
 # At most one plain ASCII space may sit before the bracket: any other whitespace (newline, tab, U+2028, NBSP) would
 # reach the text output and could split a row, so such a raw is omitted.
-_RAW_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120} ?\[[A-Za-z0-9._:@-]*\]$")
+# The bracket content is length-bounded as well (at most 40 characters), so a raw id is at most 120 + 1 + 42 long.
+_RAW_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120} ?\[[A-Za-z0-9._:@-]{0,40}\]$")
+# The lineage of a ``claude-`` id is built from the id's own text, so it is bounded too: the gate's own charset, at
+# most 120 characters on each side of the colon; any other lineage is printed as a sha placeholder.
+_LINEAGE_SHOWN_RE = re.compile(r"^[a-z0-9_-]{1,120}:[a-z0-9._-]{1,120}$")
 WITHHELD_NOTE = "not a model-id shape; read the exact id from your own transcript before asking for a row"
 
 
@@ -77,13 +83,25 @@ def strip_suffix(model_id: str) -> str:
 
 
 def displayable(stripped_id: str) -> bool:
-    """True only if the stripped id is of model-id shape and so safe to print (no path, host name or space)."""
+    """True only if the stripped id fits the model-id charset and length bound.
+
+    That rules out path separators, spaces, control characters and anything longer than 120 characters.  It does not
+    rule out a dotted non-model string such as a host name, which fits the charset and can still print; see the
+    module docstring for that bound.
+    """
     return bool(_DISPLAYABLE_RE.fullmatch(stripped_id))
 
 
 def placeholder(stripped_id: str) -> str:
     h = hashlib.sha256(stripped_id.encode("utf-8", "replace")).hexdigest()[:12]
     return f"<withheld id sha256:{h}>"
+
+
+def _lineage_shown(lineage: str) -> str:
+    if _LINEAGE_SHOWN_RE.fullmatch(lineage):
+        return lineage
+    h = hashlib.sha256(lineage.encode("utf-8", "replace")).hexdigest()[:12]
+    return f"<withheld lineage sha256:{h}>"
 
 
 def _shown(stripped_id: str) -> str:
@@ -243,7 +261,7 @@ def collect(claude_root, codex_root, since, today):
         raws = [r for r in g["raws"] if _RAW_RE.fullmatch(r)] if ok else []
         ids.append({
             "id": _shown(sid), "withheld": not ok, "raw": raws, "field": field,
-            "lineage": lin or "UNMAPPED", "rows": g["n"],
+            "lineage": _lineage_shown(lin) if lin else "UNMAPPED", "rows": g["n"],
             "first": g["first"].isoformat(), "last": g["last"].isoformat(),
             "first_seen_overall": earliest[(sid, field)].isoformat(), "relation": rel})
     fixtures = [f"{r['id']}\t{r['field']}, read {r['first_seen_overall']}"
