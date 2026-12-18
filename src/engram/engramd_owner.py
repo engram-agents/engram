@@ -366,6 +366,27 @@ SETUP_VIA_OWNER_FLAG_KEY = "setup_via_owner"
 # default (a new store method that forgets the guard fails safe).
 NO_STORE_METHODS = frozenset({"ping"})
 
+# #5297 (S-3a of #2652): the four pure-read tools the owner runs for the server, each a `read` method named exactly
+# like the tool. tool -> does it take a `payload_json` string. The wire params are {"payload_json": <the tool's raw
+# string argument>} for True and {} for False (the RAW string, not a parsed dict, so the body's own error replies are
+# byte-equal on both paths). NOT here, and registered nowhere in the owner: engram_query_pattern (two of its patterns
+# embed text and the owner has no embedder; it moves whole with S-3b), engram_surface, engram_sign, engram_cascade_frontier,
+# engram_scan_emergence, engram_embedding_cluster and engram_diagnose. The first two of those three are pure-Python
+# pairwise cosine loops that the owner's statement deadline cannot stop (scan_emergence: issue 5323; embedding_cluster
+# joins after its loop uses the one-pass similarity matrix); diagnose would hold the single tool-read lock for its whole
+# run (issue 5325).
+# This is the owner's own copy of `engram_tool_reads.TOOL_READS` (the owner cannot import that module at start-up: it
+# pulls in engram_core and the family modules); a cell pins the two equal.
+TOOL_READ_METHODS = {
+    "engram_stats": True,
+    "engram_list_focused": False,
+    "engram_focus_sets": False,
+    "engram_list": True,
+}
+# How long stop() waits for a tool body still running on the dedicated tool-read connection before it parks the
+# connection instead of closing it (a body never has its connection closed under it).
+TOOL_READ_CLOSE_WAIT_S = 2.0
+
 # #3240 item 2: connections of a displaced owner are parked here for the life
 # of the process and never closed or cleared. Merely dropping the references
 # does NOT avoid a clean close in CPython: an unreferenced sqlite3.Connection
@@ -1704,6 +1725,33 @@ def _engram_core(home):
 
     engram_core._configure_paths(home)
     return engram_core
+
+
+def _engram_tool_reads(home):
+    """Import `engram_tool_reads` (the moved bodies of the four pure-read tools, #5297) LAZILY, on the first tool-read
+    request, after pointing `engram_core` at `home` (`_engram_core`). It imports the family modules but NEITHER `server`
+    NOR `fastmcp` (a cell asserts it in a fresh interpreter): the owner must stay free of the MCP stack. ImportError
+    propagates to the handler, which names it."""
+    _engram_core(home)
+    import engram_tool_reads
+
+    return engram_tool_reads
+
+
+def _tool_read_param_refusal(name: str, takes_payload: bool, params) -> "dict | None":
+    """Validate the wire params of a tool-read method; None = valid. Exactly `{"payload_json": <str>}` for a tool that
+    takes one, exactly `{}` for one that takes none; anything else is a named `invalid_params`, and nothing runs."""
+    if takes_payload:
+        if not isinstance(params, dict) or set(params) != {"payload_json"} or not isinstance(params["payload_json"], str):
+            return _df_rejection(
+                "invalid_params", f"{name} takes exactly one parameter, payload_json, a string",
+                'send {"payload_json": "<the tool\'s argument string>"}')
+        return None
+    if not isinstance(params, dict) or params:
+        keys = sorted(map(str, params)) if isinstance(params, dict) else ["<params>"]
+        return _df_rejection(
+            "invalid_params", f"{name} takes no parameters; got: " + ", ".join(keys), "send an empty params object")
+    return None
 
 
 class _ClientReadGate:
@@ -3707,6 +3755,19 @@ class EngramdOwner:
         # `_owner_lock`: a long snapshot holds that one, and a read must not
         # queue behind it (nor may a read ever take the owner-internal path).
         self._client_read_lock = threading.Lock()
+        # #5297 (S-3a): the dedicated connection the four pure-read TOOL methods run their bodies on, opened LAZILY on
+        # the first tool read (a seat that never turns the flag on never pays for it), as `check_same_thread=False`.
+        # It is its own object: never `_owner_conn` (the permissive owner-internal connection: a body must not hold
+        # a handle that can write) and never `_client_read_conn` (its authorizer floor denies the dynamic SQL the
+        # bodies issue; `query_only` plus the lender's checks are the guard here, per design decision D2).
+        # `_tool_read_lent` is the `LentConnection.for_read` over it: `PRAGMA query_only=ON` + a read authorizer
+        # allowlist + the verb check, so a write is refused at the statement. `_tool_read_lock` serialises its use
+        # (one body at a time; deliberately separate from `_client_read_lock` and `_owner_lock`). `_tool_read_closed`
+        # is set, under that lock, by the shutdown, so no request opens a connection nothing would close.
+        self._tool_read_conn: sqlite3.Connection | None = None
+        self._tool_read_lent = None
+        self._tool_read_lock = threading.Lock()
+        self._tool_read_closed = False
         # #4234: per-day read-lock wait counters; the file I/O happens on a background thread, never here.
         self._lockwait = _LockwaitCounters(self.socket_path.parent)
         self._lockwait_log_failed = False
@@ -3799,6 +3860,12 @@ class EngramdOwner:
             "cascade_unblock_start": "write", "cascade_unblock_end": "write", "cascade_unblock_get": "read",
             "ensure_setup": "write",
         }
+        # #5297 (S-3a): the four pure-read tool methods. Each is a `read`, and none is in NO_STORE_METHODS, so the
+        # displacement guard in `_dispatch` covers them. Late-bound through `self`, like every entry above.
+        for _tool_name in TOOL_READ_METHODS:
+            self._methods[_tool_name] = (
+                lambda params, deadline, _name=_tool_name: self._handle_tool_read(_name, params, deadline))
+            self._method_kinds[_tool_name] = "read"
         # #4421: the unblock run. `_unblock_lock` serialises every read-modify-write of the run file (taken BEFORE
         # `_owner_lock` by the two writes, never after it). `_unblock_now` is an instance attribute so a test drives
         # the clock.
@@ -5300,6 +5367,7 @@ class EngramdOwner:
                     _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)
             self._owner_conn = None
             self._client_read_conn = None
+            self._retire_tool_read_conn(park=True)  # #5297: the third connection, parked with the other two
         self._client_read_gate = None
         # #3882: the maintenance lock goes LAST -- after both connections are closed, so a repair tool that
         # takes it next never meets an open owner connection. NOT on a displaced substrate or after a stuck publish build: there the two
@@ -5349,6 +5417,8 @@ class EngramdOwner:
             except sqlite3.Error:
                 pass
             self._client_read_conn = None
+        # #5297: the tool-read connection is closed (or parked, when displaced / stuck) with the other two.
+        self._retire_tool_read_conn(park=self._displaced or self._publish_stuck)
 
     def wait_forever(self) -> None:
         """Block the calling thread until shutdown (a signal, or .stop()
@@ -7200,25 +7270,31 @@ class EngramdOwner:
                 logging.getLogger("engramd_owner").warning(
                     "lockwait counter failed (%s: %s); reads are unaffected", type(exc).__name__, exc)
 
-    def _run_client_read(self, deadline: float, run, family=LOCKWAIT_OTHER_FAMILY) -> "tuple[dict | None, object]":
-        """The lock / deadline / error tail shared by six methods:
-        `read`, `df`, `chain`, `confidence_by_type`, `user_version` and `store_class`.
+    def _run_client_read(
+        self, deadline: float, run, family=LOCKWAIT_OTHER_FAMILY, *, lock=None, record_lockwait: bool = True,
+    ) -> "tuple[dict | None, object]":
+        """The lock / deadline / error tail shared by seven methods:
+        `read`, `df`, `chain`, `confidence_by_type`, `user_version`, `store_class` and (#5297, with `lock` and
+        `record_lockwait=False`) the four pure-read tool methods, which wait on their own `_tool_read_lock`
+        and are not counted in the client-read lock-wait rollups.
         -> (failure_reply, outcome): `failure_reply` is a rejection dict (no time
         left, deadline abort, or a SQLite error) and `outcome` is then None;
         otherwise `failure_reply` is None and `outcome` is whatever
         `run(execution_deadline)` returned, computed under
-        `self._client_read_lock`."""
+        `self._client_read_lock` (or `lock`)."""
+        lock = self._client_read_lock if lock is None else lock
+        record = self._lockwait_record if record_lockwait else (lambda *_a, **_k: None)
         execution_deadline = deadline - READ_RESPONSE_RESERVE
         remaining = execution_deadline - time.monotonic()
         no_time_detail = "no execution time was left inside the request deadline (after reserving time to deliver the response)"
         if remaining <= 0:
-            self._lockwait_record(family, "no_time")  # rejected BEFORE the acquire: no lock wait happened (#4234)
+            record(family, "no_time")  # rejected BEFORE the acquire: no lock wait happened (#4234)
             return self._read_deadline_rejection(no_time_detail), None
         wait_started = time.monotonic()
-        acquired = self._client_read_lock.acquire(timeout=remaining)
+        acquired = lock.acquire(timeout=remaining)
         wait_ms = (time.monotonic() - wait_started) * 1000.0  # #4234: the acquire itself, nothing else
         if not acquired:
-            self._lockwait_record(family, "timed_out", wait_ms)
+            record(family, "timed_out", wait_ms)
             return self._read_deadline_rejection(no_time_detail), None
         try:
             try:
@@ -7234,11 +7310,183 @@ class EngramdOwner:
             except sqlite3.Error as exc:  # incl. DataError: a cell over SQLITE_LIMIT_LENGTH
                 return self._read_failed(exc), None
         finally:
-            self._client_read_lock.release()
+            lock.release()
             # #4234: runs on the request thread AFTER the lock release and BEFORE the reply is sent. The
             # family resolution (a sha256 of the SQL, for `read`) and the integer increments are CPU-only,
             # no I/O: near-zero cost on the request path, not zero.
-            self._lockwait_record(family, "acquired", wait_ms)
+            record(family, "acquired", wait_ms)
+
+    # -- the four pure-read tool methods (#5297, S-3a of #2652) -----------------------------------------
+
+    def _tool_read_runtime_unavailable(self, exc: Exception) -> dict:
+        logging.getLogger("engramd_owner").warning("tool read: engram_tool_reads could not be imported: %s", exc)
+        return {
+            "status": "rejected",
+            "reason": "tool_read_runtime_unavailable",
+            "detail": f"the owner could not import its tool-read runtime: {type(exc).__name__}",
+            "remedy": "the owner's runtime is incomplete (engram_tool_reads.py, engram_core.py and the family modules must sit beside engramd_owner.py); reinstall the plugin and restart the owner",
+        }
+
+    def _tool_read_body_failed(self, name: str, exc: BaseException) -> dict:
+        """A tool body raised. The wire carries the exception TYPE and a FIXED message; the detail (which can name
+        paths or row data) goes to the owner's log only, the same no-detail-on-the-wire rule as the pack routes."""
+        logging.getLogger("engramd_owner").warning(
+            "tool read %s: the body raised %s: %s", name, type(exc).__name__, exc, exc_info=exc)
+        return {
+            "status": "rejected",
+            "reason": "tool_read_body_failed",
+            "detail": f"{type(exc).__name__}: the tool body raised; the detail is in the owner log",
+            "remedy": "see the owner log; set engramd.tool_reads_via_owner to false in config.json to run the tool in the server process meanwhile",
+        }
+
+    def _tool_read_write_refused(self, name: str, refused) -> dict:
+        """A body tried to WRITE (or to roll back, or to run a script) on the read lender: the lender refused it at the
+        statement, so nothing was written. A rejection of its own, distinct from a body that raised."""
+        logging.getLogger("engramd_owner").warning(
+            "tool read %s: refused %d write attempt(s) on the read connection: %s", name, len(refused),
+            "; ".join(f"{sql!r}" for sql, *_ in refused[:3]))
+        return {
+            "status": "rejected",
+            "reason": "tool_read_write_refused",
+            "detail": f"{name} tried to write on the read-only connection; the statement was refused and nothing was written",
+            "remedy": "this is a defect in the tool body (a read tool must not write); see the owner log",
+        }
+
+    def _tool_read_connection(self, core):
+        """The lazily opened dedicated tool-read connection and its read lender. Called with `_tool_read_lock` held."""
+        if self._tool_read_conn is None:
+            conn = sqlite3.connect(str(self.store_path), check_same_thread=False)
+            try:
+                conn.row_factory = sqlite3.Row  # the bodies read columns by name, as `_get_db()`'s connection does
+                lent = core.LentConnection.for_read(conn)  # query_only=ON, the authorizer allowlist, the verb check
+            except BaseException:
+                conn.close()
+                raise
+            self._tool_read_conn, self._tool_read_lent = conn, lent
+        return self._tool_read_conn, self._tool_read_lent
+
+    def _run_tool_read_body(self, tool_reads, name: str, args: tuple, execution_deadline: float):
+        """Run ONE body on the tool-read connection, under the request deadline; called with `_tool_read_lock`
+        held. -> ("ok", <the body's return value>) or ("rejected", <a wire rejection dict>)."""
+        core = sys.modules["engram_core"]
+        if self._tool_read_closed:
+            return "rejected", {
+                "status": "rejected",
+                "reason": "owner_stopping",
+                "detail": "the owner is shutting down; its read path is closed",
+                "remedy": "retry once the owner has restarted",
+            }
+        conn, lent = self._tool_read_connection(core)
+        refused_before = len(lent.refused_writes)
+        _arm_read_deadline(conn, execution_deadline)
+        try:
+            with core.lend_connection(lambda: lent):
+                result = tool_reads.run_body(name, *args)
+        except core.LentConnectionError:
+            return "rejected", self._tool_read_write_refused(name, lent.refused_writes[refused_before:])
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) == getattr(sqlite3, "SQLITE_INTERRUPT", 9) \
+                    or str(exc) == "interrupted":
+                raise  # `_run_client_read` maps it to the deadline rejection
+            return "rejected", self._tool_read_body_failed(name, exc)
+        except Exception as exc:  # noqa: BLE001 -- a body's failure is a typed rejection, never a dropped connection
+            return "rejected", self._tool_read_body_failed(name, exc)
+        finally:
+            conn.set_progress_handler(None, 0)  # no stale deadline for the next call
+        if len(lent.refused_writes) > refused_before:
+            # the body swallowed the refusal and went on: the lender saw it all the same
+            return "rejected", self._tool_read_write_refused(name, lent.refused_writes[refused_before:])
+        return "ok", result
+
+    def _handle_tool_read(self, name: str, params: dict, deadline: float) -> dict:
+        """One of the four pure-read tool methods (#5297, S-3a of #2652): the tool's BARE body, moved byte for byte to
+        `engram_tool_reads`, run on this owner's dedicated read connection through the connection seam
+        (`engram_core.lend_connection`) with a read `LentConnection` over it.
+
+        Wire: params = {"payload_json": <the tool's raw string argument>} for the tools that take one (engram_stats,
+        engram_list) and {} for the two that take none
+        (engram_list_focused, engram_focus_sets); anything else is a named `invalid_params` and nothing
+        runs. The RAW string, not a parsed dict, so the body's own error replies are byte-equal on both paths. Reply `ok`
+        carries `result` = the body's return string.
+
+        Order: (1) validate; (2) the read path must be open (`owner_stopping`); (3) the lazy runtime import, after
+        validation and BEFORE the lock (a cold import must not hold it); (4) the shared lock / deadline / error tail
+        (`_run_client_read`, on `_tool_read_lock`); (5) the answer must be a string within MAX_READ_RESPONSE_BYTES.
+        A body that raises is `tool_read_body_failed` (the exception TYPE and a fixed message on the wire, the detail in
+        the log); a write attempt, swallowed or not, is `tool_read_write_refused`. Not in NO_STORE_METHODS, so the
+        displacement self-check in `_dispatch` guards it.
+
+        `tool_timing` stays server-side: the wrapper in `server` times the whole call, this hop included.
+        The owner has no
+        embedder: no body reaches one (a cell traps `is_available` and `embed` so that one that did would fail loudly)."""
+        refusal = _tool_read_param_refusal(name, TOOL_READ_METHODS[name], params)
+        if refusal is not None:
+            return refusal
+        if self._client_read_gate is None or self._tool_read_closed:
+            return {
+                "status": "rejected",
+                "reason": "owner_stopping",
+                "detail": "the owner is shutting down; its read path is closed",
+                "remedy": "retry once the owner has restarted",
+            }
+        try:
+            tool_reads = _engram_tool_reads(self.engram_home)
+        except ImportError as exc:
+            return self._tool_read_runtime_unavailable(exc)
+        args = (params["payload_json"],) if TOOL_READ_METHODS[name] else ()
+
+        def run(execution_deadline: float):
+            return self._run_tool_read_body(tool_reads, name, args, execution_deadline)
+
+        try:
+            failure, outcome = self._run_client_read(
+                deadline, run, family="tool_read", lock=self._tool_read_lock, record_lockwait=False)
+        except ImportError as exc:  # the runtime vanished between the import above and the body
+            return self._tool_read_runtime_unavailable(exc)
+        if failure is not None:
+            return failure
+        kind, outcome = outcome
+        if kind == "rejected":
+            return outcome  # a rejection built above
+        if not isinstance(outcome, str):
+            logging.getLogger("engramd_owner").warning(
+                "tool read %s: the body returned a %s, not a string; refusing, not coercing", name, type(outcome).__name__)
+            return _df_rejection(
+                "tool_read_result_malformed", f"{name} returned a {type(outcome).__name__}, not a string",
+                "this is a defect in the tool body; see the owner log")
+        wire_bytes = len(outcome.encode("utf-8", "surrogatepass"))
+        if wire_bytes > MAX_READ_RESPONSE_BYTES:
+            return {
+                "status": "rejected",
+                "reason": "result_too_large",
+                "detail": f"the result is {wire_bytes} bytes; the maximum is {MAX_READ_RESPONSE_BYTES}; nothing was sent",
+                "remedy": "narrow the request (a smaller limit or filter); do NOT restart the owner, the answer cannot be served through it as asked",
+            }
+        return {"status": "ok", "result": outcome}
+
+    def _retire_tool_read_conn(self, park: bool) -> None:
+        """Shutdown of the tool-read connection (#5297): the one place it is closed or parked. Takes `_tool_read_lock`
+        (bounded by TOOL_READ_CLOSE_WAIT_S) so a body is never closed under; sets `_tool_read_closed` first, under it, so
+        no later request opens a connection nothing would close. `park`: the displaced-substrate and stuck-publish
+        cases, where a connection must NOT be closed (a clean close of a stale holder checkpoints an orphan WAL over
+        newer data): it goes into `_DISPLACED_CONNECTIONS_KEEPALIVE`, as the other two do. A body still running after
+        the wait parks it too."""
+        got = self._tool_read_lock.acquire(timeout=TOOL_READ_CLOSE_WAIT_S)
+        try:
+            self._tool_read_closed = True
+            conn, self._tool_read_conn, self._tool_read_lent = self._tool_read_conn, None, None
+        finally:
+            if got:
+                self._tool_read_lock.release()
+        if conn is None:
+            return
+        if park or not got:
+            _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)
+            return
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
 
     def _handle_df(self, params: dict, deadline: float) -> dict:
         """The typed `df` method (U6b, #3665): document frequencies for a list of

@@ -32,6 +32,20 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
+- Four read tools can now run in the engramd owner instead of the server (unit S-3a of #2652, part of #5297):
+  `engram_stats`, `engram_list_focused`, `engram_focus_sets` and `engram_list`. The setting is
+  `engramd.tool_reads_via_owner` in `config.json`; it
+  is off unless the value is the boolean `true`. With it on, the server first checks that the owner serves this
+  home's store, then asks the owner, and returns the owner's answer unchanged. An owner that is down or too slow gives
+  an `unavailable` reply with steps for the agent and for you; an owner that refuses, or serves another store, gives a
+  `rejected` reply. The server does not read the store itself in either case (the one exception is the timing wrapper's once-per-process schema bootstrap, which stays server-side). The tool names, arguments and
+  descriptions did not change, and with the setting off each tool runs as before. `engram_query_pattern`,
+  `engram_surface`, `engram_sign` and `engram_cascade_frontier` are not part of this change. Three more read tools stay
+  on the server: `engram_scan_emergence` (a pure-Python loop that the owner's statement deadline cannot stop; its
+  loop is bounded on dev now, and the tool joins the owner route in its own unit, tracked in #5323),
+  `engram_embedding_cluster` (the same kind of loop; it joins after its loop uses the one-pass similarity matrix) and
+  `engram_diagnose` (it would hold the owner's single tool-read lock for its whole run; tracked in #5325). Because the setting name
+  ends in `_via_owner`, the SessionStart owner launcher starts an owner when it is on.
 - A person named in a prompt (by name, or by an alias of 3 or more characters, or of 2 Chinese, Japanese or Korean characters, that is not an everyday word) now gets
   a one-line card in auto-recall with their pronouns and relation, whether or not the search matched their node
   (#5287). Matching ignores case, so a name that is also a word ("sol") is matched too. At most 4 cards per prompt. A person with a card is no longer also

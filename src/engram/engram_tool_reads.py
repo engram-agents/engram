@@ -1,0 +1,171 @@
+"""The BODIES of four pure-read MCP tools, moved byte for byte out of `server.py` (#5297, unit S-3a of #2652).
+
+The four: engram_stats, engram_list_focused, engram_focus_sets, engram_list. NOT here (they stay on the server):
+engram_query_pattern (two of its patterns embed text and the owner has no embedder; it moves whole with S-3b),
+engram_surface, engram_sign (its body reads the CALLING process's environment and plugin root), engram_cascade_frontier
+(it already asks the owner), engram_scan_emergence and engram_embedding_cluster (each a pure-Python pairwise cosine loop
+that the owner's statement deadline cannot stop, holding the single tool-read lock for its whole run; scan_emergence is
+tracked in issue 5323, embedding_cluster joins after its loop uses the one-pass similarity matrix) and engram_diagnose
+(it would hold that same lock for its whole run and make its neighbours' queued reads give up; issue 5325).
+
+Why a module of its own (design seat ruling B, three conditions):
+
+  1. The bodies are moved, not rewritten: every function below carries the statements of the body it had in
+     `server.py`, character for character (tests/test_s3a_tool_reads_5297.py pins their sha256 against dev's), and the
+     module supplies the names they use under the aliases they had there: `_query_mod`
+     (engram_query), `_stats_mod`, `_focus_mod`, `_parse_payload`, the `_LIST_FIELDS`
+     constant, and the `_list_impl` forwarder. `server.py` imports
+     `_parse_payload` and the constant back from here.
+  2. The decorated wrappers stay in `server.py` with the SAME name, signature and docstring (the tool schema the agent
+     sees is built from them). The wrapper runs the body here in this process (flag `engramd.tool_reads_via_owner` OFF,
+     the default) or asks the engramd owner to run it (flag ON).
+  3. The connection seam is `engram_core._get_db`: a caller that LENDS a connection (`engram_core.lend_connection`)
+     makes every `_get_db()` in a body return it. In the owner that is a `LentConnection.for_read` over a dedicated
+     `query_only` connection, so the same body that opens the store directly in `server` reads on the owner's connection
+     there. No body opens a connection of its own to `knowledge.db`.
+
+This module must import NEITHER `server` NOR `fastmcp`: the owner imports it (lazily, `engramd_owner._engram_tool_reads`)
+and must stay free of the MCP stack (a cell asserts it in a fresh interpreter). `tool_timing` stays SERVER-side: the
+owner runs the bare body and the wrapper in `server` records the timing around the whole call, owner hop included.
+"""
+import json
+
+import engram_focus as _focus_mod
+import engram_query as _query_mod
+import engram_stats as _stats_mod
+
+# tool -> does it take a `payload_json` string argument (the wire params of the owner method are
+# {"payload_json": <that string>} for True, {} for False). `engramd_owner.TOOL_READ_METHODS` is the owner's own copy
+# (the owner cannot import this module at start-up); a cell pins the two equal.
+TOOL_READS = {
+    "engram_stats": True,
+    "engram_list_focused": False,
+    "engram_focus_sets": False,
+    "engram_list": True,
+}
+
+
+def run_body(tool, *args):
+    """Run the body of one of the four tools by name: `server.py`'s wrapper (flag OFF) and the owner's tool-read
+    methods (flag ON) both come through here, so the two arms call the very same function. KeyError for any other name.
+
+    STATIC calls, one per tool (no `getattr`, no table of functions): the telemetry gate of tests/test_tiers_manifest.py
+    refuses an undeclared dynamic dispatch. Each call looks the body up in this module's globals at CALL time, so a cell
+    that replaces a body on the module (to inject a write, a raise, a wrong type) is what both callers run."""
+    if tool == "engram_stats":
+        return engram_stats(*args)
+    if tool == "engram_list_focused":
+        return engram_list_focused(*args)
+    if tool == "engram_focus_sets":
+        return engram_focus_sets(*args)
+    if tool == "engram_list":
+        return engram_list(*args)
+    raise KeyError(tool)
+
+
+# The compat forwarders `server.py` has under the same names (so the moved bodies read the same here).
+def _list_impl(*args, **kwargs):
+    return _query_mod._list_impl(*args, **kwargs)
+
+
+def _parse_payload(payload_json):
+    """Parse a tool's payload_json string into a dict.
+
+    Returns (params, None) on success, or (None, <error-envelope-json-str>) on
+    failure. Catches TypeError (non-str payload) alongside JSONDecodeError so a
+    non-string payload returns the standard error envelope instead of an uncaught
+    exception (issue #1683). Error strings are byte-identical to the prior inline
+    blocks — this is behavior-preserving except that TypeError is now caught.
+
+    alpha#1944 — pops "override_lesson" before returning, if present. It is a
+    reserved field: engram-lesson-tripwire-hook.py's PreToolUse deny gate reads
+    it directly off the RAW tool_input (before the server ever sees the call)
+    to let a single overridden call through a "blocking" lesson. By the time
+    _parse_payload runs, the hook has already made its allow/deny decision —
+    the field has done its job and would otherwise fail every tool's own
+    unknown-field check (each tool's allowlist has no reason to know this
+    name). Stripped here, centrally, rather than added to every tool's
+    allowlist: one choke point instead of a per-tool list nobody keeps
+    current. No-op for the vast majority of calls, which never carry it.
+    """
+    try:
+        params = json.loads(payload_json)
+    except (json.JSONDecodeError, TypeError) as e:
+        return None, json.dumps({"error": f"Invalid JSON in payload_json: {e}"})
+    if not isinstance(params, dict):
+        return None, json.dumps({"error": "payload_json must be a JSON object"})
+    params.pop("override_lesson", None)
+    return params, None
+
+
+_LIST_FIELDS = frozenset({
+    "node_type", "status", "sort_by", "sort_order", "limit", "filters_json",
+    "fields_json", "unlimited", "include_superseded",
+})
+
+
+def engram_stats(payload_json: str = "{}") -> str:
+    """The body of the `engram_stats` tool (the graph-level statistics, sectioned and windowed), moved from server.py unchanged (#5297).
+
+    The decorated wrapper in `server.py` keeps the tool's name, signature and docstring.
+    """
+    params, err = _parse_payload(payload_json)
+    if err:
+        return err
+
+    mode = params.get("mode", "all")
+    sections_param = params.get("sections", None)
+
+    _VALID_MODES = {"all", "1-turn", "7-turn", "30-turn"}
+    if mode not in _VALID_MODES:
+        return json.dumps({
+            "error": f"Invalid mode '{mode}'. Must be one of: {sorted(_VALID_MODES)}"
+        })
+
+    # Section name validation is handled inside _stats_impl (engram_stats.py).
+    # engram-alpha#2940: engram_stats DOES compute "health_score" (plus a
+    # sibling "health_score_detail" object) when that section is requested,
+    # reading the latest health-v2 checkpoint via
+    # health.engine.read_latest_composed_summary() -- the same source
+    # engram_diagnose uses. health_score is None when no checkpoint has
+    # ever been written (never a fabricated live number).
+    if sections_param is not None:
+        if not isinstance(sections_param, list):
+            return json.dumps({"error": "sections must be a list of strings"})
+        if not all(isinstance(s, str) for s in sections_param):
+            return json.dumps({"error": "sections must be a list of strings"})
+
+    return _stats_mod._stats_impl(mode=mode, sections=sections_param)
+
+
+def engram_list_focused() -> str:
+    """The body of the `engram_list_focused` tool (the active focus list), moved from server.py unchanged (#5297).
+
+    The decorated wrapper in `server.py` keeps the tool's name, signature and docstring.
+    """
+    return _focus_mod._list_focused_impl()
+
+
+def engram_focus_sets() -> str:
+    """The body of the `engram_focus_sets` tool (the saved focus-set bookmarks), moved from server.py unchanged (#5297).
+
+    The decorated wrapper in `server.py` keeps the tool's name, signature and docstring.
+    """
+    return _focus_mod._focus_sets_impl()
+
+
+def engram_list(payload_json: str = "{}") -> str:
+    """The body of the `engram_list` tool (the mechanical filter/scan over node columns), moved from server.py unchanged (#5297).
+
+    The decorated wrapper in `server.py` keeps the tool's name, signature and docstring.
+    """
+    params, err = _parse_payload(payload_json)
+    if err:
+        return err
+    unknown = set(params.keys()) - _LIST_FIELDS
+    if unknown:
+        return json.dumps({
+            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
+                     f"Allowed: {sorted(_LIST_FIELDS)}"
+        })
+    return _list_impl(**params)

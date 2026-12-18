@@ -1,0 +1,157 @@
+{
+ "engram_cascade_frontier": {
+  "description": "Which cascade-marked nodes are ready to adjudicate right now.\n\nREAD-ONLY (engram-alpha#2013 slice 3): no marker mutation, no confidence\nrecompute, nothing written. Does not resolve/acknowledge anything \u2014 that\nis a later slice's write path (engram_cascade_resolve, not this tool).\n\nFrontier definition: a node is on the frontier iff it carries >=1\nPENDING cascade marker AND none of its cascade-ancestors (full\ntransitive closure via CASCADE_RELATIONS, computed fresh via the shared\nupstream walk \u2014 not just its one-hop direct premises) currently carries\na pending marker, for ANY cascade_event, against ANY root. Checked\nper-NODE across ALL of that node's own pending events at once \u2014 a node\ntouched by two cascade events is frontier only once every pending\nancestor, across both events, has resolved. A multi-event node appears\nexactly once in the output, with all its events listed.\n\nThe frontier IS the topological order, recomputed from marker state on\nevery call. There is no queue and no stored cursor: the MARKER-derived\nfields of the reply are a pure function of marker state, so identical\nmarker state always yields identical frontier, packets and counts. The\nreply additionally carries `unblock_run`, which IS session state: the run\nthis Claude Code session started (engram_cascade_start_unblock, or a\nderive refused on marked premises), held by the engramd owner. While a run\nis active, a call WITHOUT node_id returns the run's view (the union of its\ntargets' pending ancestors) instead of the whole graph.",
+  "input_schema": {
+   "additionalProperties": false,
+   "properties": {
+    "payload_json": {
+     "description": "JSON object (as a string) with these fields:\nnode_id (str, optional): Restrict to Mode C (minimal slice for\n    this one target). Omit for Mode B (whole-graph frontier).\nlimit (int, optional): K, the cap on how many FULL adjudication\n    packets are returned. Summaries are NEVER capped \u2014 every\n    frontier node gets a one-line summary regardless of K.\n    Default 5.",
+     "type": "string"
+    }
+   },
+   "required": [
+    "payload_json"
+   ],
+   "type": "object"
+  },
+  "name": "engram_cascade_frontier"
+ },
+ "engram_diagnose": {
+  "description": "Run a comprehensive, quantitative health audit of the knowledge graph.\n\nSide-effect-free: no memory refresh, no turn advance, no state mutation.\nReturns machine-readable metrics across seven dimensions: graph structure,\nepistemic health, memory health, provenance, agent experience, calibration,\nand read-tool contention. Use any time \u2014 companion to engram_reflect\n(sleep-only).\n\nReturns:\n    JSON with metrics grouped into: structure, epistemic, memory,\n    provenance, experience, calibration, and a top-level health_score\n    (0-100), sourced from the latest health-v2 checkpoint (see\n    health.engine.read_latest_composed_summary()) -- null when no\n    checkpoint has ever run. A sibling health_score_detail object\n    rides alongside it with points_in_play, unscored_aspects,\n    snapshot_id, checkpoint_mode, written_at, and composed_coverage\n    (or {\"error\": <reason>} when health_score is null).\n\n    - calibration (new, weight=0 in health_score):\n      - corpus: confidence distribution from _compute_confidence_distribution (no time filter) \u2014\n        by_type, by_quote_type, by_reasoning_type, by_source_class\n      - this_turn: same shape, mode=1-turn\n      - drift_by_type: per-type p50 delta between this_turn and corpus\n        (only reported when this_turn has \u22653 samples in that type)\n\n    - read_tool_contention: Optional. Surfaces (hour_utc, tool_name) buckets\n      where read tools (engram_query/inspect/list/get_subgraph) exceeded\n      latency thresholds in the last 7 days \u2014 present only when any bucket\n      is flagged. total_flagged_buckets counts distinct (hour_utc, tool_name)\n      pairs that exceeded thresholds in the 7-day window \u2014 may be >\n      worst_hours_shown if more than 10 buckets are flagged. See\n      the cornerstone-evolution derivation/the cornerstone-evolution derivation/the cornerstone-frame-evolution open question for context.\n\n    - backup_push (#4205): ALWAYS present.\n      {result, last_success_utc, last_attempt_utc, ahead, behind, flare}\n      read from $ENGRAM_HOME/backup-push-status.json (written by the snapshot\n      worker after every push to the off-disk remote). result is \"ok\" |\n      \"refused\" | \"rejected-size\" | \"error\" | \"no-remote\" | \"unreadable\", or null when the file\n      does not exist yet. flare is true when result != ok and the last\n      success is older than 24 h (or never), or when behind > 0.\n      Repair a refused remote with tools/backup_remote_repair.py.\n\n    - backup_archive (#4208): ALWAYS present.\n      {sql_count, sql_bytes, binary_count, binary_bytes, tracked_backup_count,\n      oldest, newest, flare} computed from $ENGRAM_HOME/db-backup/ (sql_* over\n      knowledge-*.sql, binary_* over binary/*.db; oldest/newest = the YYYY-MM-DD of\n      the oldest/newest archive, null when none). tracked_backup_count = paths\n      git tracks under the home that match any of the untrack globs (backups/**,\n      db-backup/**, *.db.*, *.bak-*), text or binary (a *.bak-* TEXT file counts), that\n      the backup run would untrack. flare is true when sql_bytes > 1 GiB or\n      tracked_backup_count > 0. On any failure the key is {\"error\": \"<class>: <msg>\"},\n      never absent.\n\n    - metadata_quarantine (#3425): ALWAYS present, 0 included.\n      {entity_kind, count, live_invalid_count, sample_ids, flare}.\n      count = ROWS in the metadata_quarantine table (migration rung 7\n      copied the raw blob of every node whose nodes.metadata was not valid\n      JSON there and set the node's metadata to NULL; a node re-quarantined\n      after a restore counts twice). sample_ids = DISTINCT node ids\n      (<= 10). live_invalid_count = nodes whose metadata is invalid RIGHT\n      NOW (slipped past the write guard). flare is true when EITHER count\n      is > 0 -- zero-or-investigate. To close the finding: review the raw\n      blobs in metadata_quarantine, then DELETE the reviewed rows and fix\n      or null any live invalid blob; flare clears when both counts are 0.",
+  "input_schema": {
+   "additionalProperties": false,
+   "properties": {},
+   "type": "object"
+  },
+  "name": "engram_diagnose"
+ },
+ "engram_embedding_cluster": {
+  "description": "Cluster a set of nodes by their stored embedding similarity.\n\nComputes pairwise cosine similarity over the stored embedding vectors\n(computed at filing time over each node's claim text) and returns\ntransitive-closure clusters where every pair within a cluster has\nsimilarity >= threshold. Uses existing sqlite-vec infrastructure with\nno on-the-fly model calls. Intended as a dream-fairy-callable primitive\nfor semantic gap-keyed lesson-candidate scans (cat-10 v2, issue #1154).",
+  "input_schema": {
+   "additionalProperties": false,
+   "properties": {
+    "payload_json": {
+     "description": "JSON object (as a string) with these fields:\nnode_ids (list[str], required): Node IDs to cluster (e.g.\n    [\"ob_XXXX\", \"ob_YYYY\", \"dv_ZZZZ\"]). At most 500 nodes.\nthreshold (float, optional): Cosine similarity threshold for\n    grouping two nodes together. Default 0.55. Range [0.0, 1.0].\nmin_cluster_size (int, optional): Minimum cluster size to include\n    in the \"clusters\" list. Singletons below this size go into\n    \"singletons\". Default 2.",
+     "type": "string"
+    }
+   },
+   "required": [
+    "payload_json"
+   ],
+   "type": "object"
+  },
+  "name": "engram_embedding_cluster"
+ },
+ "engram_focus_sets": {
+  "description": "List all saved focus sets with metadata and the current active_set_name.\n\nSorted recently-used first. Use load_count + last_loaded_at to identify\ncold-storage sets for cleanup. is_active flag marks the currently-loaded set.\n\nReturns:\n    JSON: {status, count, active_set_name, sets: [{name, node_count,\n    description, created_at, last_loaded_at, load_count, is_active}]}.",
+  "input_schema": {
+   "additionalProperties": false,
+   "properties": {},
+   "type": "object"
+  },
+  "name": "engram_focus_sets"
+ },
+ "engram_list": {
+  "description": "List nodes \u2014 single-field shorthand OR full structured filter.\n\nTwo modes, mutually exclusive:\n\nSingle-field mode (default, backward compat): pass node_type and/or\nstatus as plain strings. Returns the compact triage shape; the `claim`\nkey carries `recall_summary` when populated \u2014 truncated to 200 chars\nwith an ellipsis if longer \u2014 falling back to the claim truncated to\n130 chars. Question rows also carry `bears_on_count` (live `bears_on`\ntargets) and `bears_on_weight` (their summed importance_score, 3 places) \u2014\nthe open-question priority signal (#3615); other types get neither key.\n\nStructured-filter mode (issue #81): pass filters_json with a recursive\ncondition tree. Supports multi-field AND/OR/NOT composition, text\ncontains, ID-range, date-range, NULL handling, and cross-table\ncites/cited_by virtual fields. Optional fields_json projects only the\nlisted columns.\n\nDoes NOT refresh memory on any node (read-only scan, no side effects).\n\nFilter grammar (one recursive rule):\n    Condition := Atomic | Compound\n    Atomic    := {\"field\": str, \"op\": <atomic_op>, \"value\": <val>}\n    Compound  := {\"logic\": \"AND\" | \"OR\" | \"NOT\", \"conditions\": [Condition, ...]}\n\nTop-level shorthand: a bare list is implicit AND. Nested lists must be\nwrapped with `logic` explicitly. Max nesting depth 8.",
+  "input_schema": {
+   "additionalProperties": false,
+   "properties": {
+    "payload_json": {
+     "default": "{}",
+     "description": "JSON object (as a string) with these fields (all optional):\nnode_type (str, optional): Single-field filter by node type.\n    Empty = all types. Conflicts with a 'type' field in\n    filters_json (errors loudly). Unrecognized non-empty value\n    (not in core.VALID_NODE_TYPES) errors loudly rather than\n    silently returning zero rows.\nstatus (str, optional): Single-field filter by status.\n    Empty = all statuses. Conflicts with a 'status' field in\n    filters_json (errors loudly).\nsort_by (str, optional): Sort order \u2014 'id' (default), 'created'\n    (newest first), 'importance' (highest first), 'recalls'\n    (most recalled first), 'bears_on' (#3615: most live\n    bears_on targets first, then highest summed target\n    importance, then id ASC; sort_order flips count/weight\n    direction, id stays ASC; non-question rows count 0).\n    Unrecognized non-empty value errors\n    loudly rather than silently falling back to 'id' order.\nsort_order (str, optional): Direction override \u2014 'asc' or 'desc'\n    (case-insensitive). Empty = use sort_by's own default\n    direction (see above). Unrecognized non-empty value errors\n    loudly rather than silently falling back.\nlimit (int, optional): Cap on rows returned. Default 100. Set to\n    0 for a metadata-only response (total_matched without rows).\n    Ignored if unlimited=True. Hard ceiling 500 in single-field\n    mode (legacy); no ceiling in structured-filter mode.\nfilters_json (str, optional): JSON-encoded condition tree. A dict\n    (Compound or Atomic) or list (implicit AND shorthand at top\n    level). Empty string = use single-field mode.\nfields_json (str, optional): JSON-encoded list of column names to\n    project. Empty = return the default compact triage shape.\nunlimited (bool, optional): If True, return all matched rows\n    regardless of limit.\ninclude_superseded (bool, optional): If True, scan non-current\n    (superseded) nodes too. Default False.",
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "name": "engram_list"
+ },
+ "engram_list_focused": {
+  "description": "Return the current focus list \u2014 nodes pinned to survive compaction.\n\nPure-read; no recall refresh. Use at work-stream start to inspect inherited\nfocus, or mid-session to verify what's guaranteed to cross compaction.\nOrdered oldest-first so longest-pinned anchors surface up top.\n\nReturns:\n    JSON with focused nodes ordered by focused_at ASC (oldest first):\n    {status, count, cap, active_set_name, focused: [{id, type, claim,\n    confidence, focus_reason, focused_at}]}.",
+  "input_schema": {
+   "additionalProperties": false,
+   "properties": {},
+   "type": "object"
+  },
+  "name": "engram_list_focused"
+ },
+ "engram_query_pattern": {
+  "description": "Run a named compositional graph-pattern query.\n\nMechanical traversal + ranking; agent applies judgment to results. Calls\nare logged to ~/.engram/pattern_query_telemetry.jsonl ($ENGRAM_HOME) for preset calibration.",
+  "input_schema": {
+   "additionalProperties": false,
+   "properties": {
+    "payload_json": {
+     "description": "JSON object (as a string) with these fields:\npattern_name (str, required): One of the registered patterns:\n    - contradiction_obsolescence_ready: active contradictions\n      where one side is retracted/superseded, ranked by how\n      unambiguous the obsolescence signal is.\n    - open_question_answerable: open questions with a derivation\n      chain nearby (semantic) that may resolve them.\n    - stale_load_bearing: high-importance + low-recall non-\n      cornerstone nodes (re-engagement candidates).\n    - cornerstone_candidate: high-importance observations/\n      derivations being cited recently (distinct current citers\n      gained in the preset's recent window, not lifetime;\n      observations/derivations only, emergent-practice anchoring\n      candidates; axioms/goals/definitions excluded as\n      fundamental-by-type \u2014 see the engram-* skills / MCP docstrings / #180).\n    - tainted_still_valid: tainted derivations whose substantive\n      claim may survive the upstream retraction.\n    - recent_resolution_echo: still-open questions semantically\n      similar to a recent resolution's claim (echo candidates).\npreset (str, optional): One of high_precision / balanced (default)\n    / high_recall. Bundles (cosine_threshold, top_k,\n    min_confidence). Override individual parameters with the\n    *_override fields.\ncosine_threshold_override (float, optional): If >= 0, overrides\n    the preset's cosine_threshold. Default -1 (use preset).\ntop_k_override (int, optional): If >= 0, overrides the preset's\n    top_k. Default -1.\nmin_confidence_override (float, optional): If >= 0, overrides the\n    preset's min_confidence. Default -1.\nsummary_top_k (int, optional): How many top candidates get a\n    recall_summary (Tier 1). The remaining candidates get\n    recall_keywords only (Tier 2). Default 3. Clamped to\n    [0, candidate_count].",
+     "type": "string"
+    }
+   },
+   "required": [
+    "payload_json"
+   ],
+   "type": "object"
+  },
+  "name": "engram_query_pattern"
+ },
+ "engram_scan_emergence": {
+  "description": "Scan the graph for emergent patterns that could become cornerstones.\n\nSleep-cycle tool (dream-fairy category-4 consumer). Calling awake works\nbut is wasteful \u2014 the output is actionable only inside a dream context.\n\nPass options as one JSON object string in payload_json (or empty / \"{}\" for\ndefaults).",
+  "input_schema": {
+   "additionalProperties": false,
+   "properties": {
+    "payload_json": {
+     "default": "",
+     "description": "JSON object (as a string) with these optional fields:\nmin_cluster_size (int): Minimum cluster size to surface\n    (default 3).\nsimilarity_threshold (float): Cosine similarity threshold for\n    clustering (default 0.55). Higher = stricter.\nfocus (str): Scope of the scan \u2014 \"self\" (default), \"all\", or\n    \"person:<pn_id>\". Every scope considers at most\n    SCAN_EMERGENCE_POOL_LIMIT nodes (500), the\n    highest-importance ones; the response's `pool_capped`\n    says when the store held more.\nnode_type_filter (str): Comma-separated node types to include.",
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "name": "engram_scan_emergence"
+ },
+ "engram_sign": {
+  "description": "Build the signature line to end every external communication with.\n\nNever hand-type the line. On a refusal, fix the named field; never\nimprovise a line.",
+  "input_schema": {
+   "additionalProperties": false,
+   "properties": {
+    "payload_json": {
+     "default": "{}",
+     "description": "JSON object (as a string) with these optional fields:\nsession_id (str, optional): session whose transcript names the\n    running model. Default: the harness's CLAUDE_CODE_SESSION_ID in the\n    server's environment (then CLAUDE_SESSION_ID / ANTHROPIC_SESSION_ID);\n    with no id the tool refuses (session_marker) rather than guessing a marker.",
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "name": "engram_sign"
+ },
+ "engram_stats": {
+  "description": "Get a summary of the current knowledge graph state.\n\nPass options as one JSON object string in payload_json. Called with no\nargs (payload_json=\"{}\") returns all sections for the full graph.\n\nWhen mode != \"all\", all sections are restricted to nodes created within\nthe specified time window (approximated as 24h per turn unit).",
+  "input_schema": {
+   "additionalProperties": false,
+   "properties": {
+    "payload_json": {
+     "default": "{}",
+     "description": "JSON object (as a string) with these optional fields:\nmode (str, optional): Window filter \u2014 one of \"all\" (default),\n    \"1-turn\" (\u224824h), \"7-turn\" (\u2248168h), \"30-turn\" (\u2248720h).\n    When mode != \"all\", all sections reflect ONLY nodes created within\n    the window, and a `window` key is added to the response.\nsections (list of str, optional): Subset of sections to return.\n    Valid names: structure, edges, confidence, open_questions,\n    open_predictions, reasoning_breakdown, weakest_nodes,\n    health_score, memory, version. Default (omitted or null): all\n    sections. Unknown names are ignored with a logged warning.\n    health_score is sourced from the latest health-v2 checkpoint\n    (health.engine.read_latest_composed_summary(); see the\n    Returns section below) -- it is not itself live-computed.\n    health_score_detail is not a selectable section name; it\n    rides alongside health_score automatically whenever that\n    section is included.",
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "name": "engram_stats"
+ },
+ "engram_surface": {
+  "description": "Shallow recall: search the KG and return a compact summary nudge.\n\n\"This sounds familiar\" layer \u2014 quick scan, no memory refresh. Use this to\ndecide whether to dig deeper with engram_inspect (single node detail) or\nengram_get_subgraph (full evidence chain).",
+  "input_schema": {
+   "additionalProperties": false,
+   "properties": {
+    "payload_json": {
+     "description": "JSON object (as a string) with these fields:\nquery (str, required): Natural language search query (used for FTS\n    keyword matching, and as the default semantic query when\n    embed_query is None).\ntop_k (int, optional): Maximum nodes to scan (default 10).\nsemantic (bool, optional): Whether to include semantic (embedding)\n    search. Set False for fast keyword-only recall (useful in hooks\n    where latency matters). Default True.\nembed_query (str, optional): Optional separate semantic-search\n    string. When provided, semantic search uses embed_query while\n    FTS still uses query. Designed for the auto-surface hook to\n    prepend prev-response-tail for short prompts without polluting\n    FTS keyword matching. See alpha #177 area 1.\ninclude_query_embedding (bool, optional): Internal machinery flag\n    for the surface daemon (prompt-similarity habituation decay,\n    #257 rec 1) \u2014 default False. Adds a raw `query_embedding`\n    vector to the response. Not useful for ordinary agent calls.",
+     "type": "string"
+    }
+   },
+   "required": [
+    "payload_json"
+   ],
+   "type": "object"
+  },
+  "name": "engram_surface"
+ }
+}
