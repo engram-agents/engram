@@ -30,6 +30,7 @@ Cells (each names the ONE guard it pins; the mutants of the PR are named in the 
 from __future__ import annotations
 
 import ast
+import inspect
 import asyncio
 import contextlib
 import hashlib
@@ -330,24 +331,59 @@ def spy(fx, monkeypatch):
     return OpenSpy(fx, monkeypatch)
 
 
+# The only function on EmbeddingManager a tool body may call under the trap: a pure static function on two stored
+# float lists, with no model behind it (design seat, 12-18). Everything else defined on the class is trapped.
+TRAP_ALLOWLIST = frozenset({"cosine_similarity"})
+
+
+def embedder_functions(core) -> set:
+    """Every non-dunder function (plain, static or class method) defined on `EmbeddingManager`, ENUMERATED AT TEST
+    TIME from the class, never from a hand-kept list: a method added later is trapped by default."""
+    names = set()
+    for name, member in vars(core.EmbeddingManager).items():
+        if name.startswith("__") and name.endswith("__"):
+            continue
+        if isinstance(member, (staticmethod, classmethod)) or inspect.isfunction(member):
+            names.add(name)
+    return names
+
+
 def trap_embedder(fx: Env, monkeypatch):
-    """The EMBEDDER TRAP (design seat's addition, 12-18). The owner has no embedder: a body that reached one
-    would silently return empty candidates there. So `is_available()`, `embed()` and `core._semantic_search`
-    RAISE (never return False / empty: a quiet trap would let such a body pass). `cosine_similarity` is a
-    static pure function with no model behind it and is left alone."""
+    """The EMBEDDER TRAP (design seat, 12-18, amended). The owner has no embedder: a body that reached one would
+    silently return empty candidates there. So EVERY function defined on `EmbeddingManager` except the allowlist
+    RAISES (never returns False / empty: a quiet trap would let such a body pass), and so does
+    `core._semantic_search`. The existing embedder instance and class are patched; no stub object replaces them.
+    Returns the set of trapped names, for the guard cell."""
     core = fx.core
 
     def boom(*a, **k):
         raise AssertionError("EMBEDDER TRAP: a tool body reached the embedder")
 
-    monkeypatch.setattr(core.EmbeddingManager, "is_available", boom)
-    monkeypatch.setattr(core.EmbeddingManager, "embed", boom)
-    monkeypatch.setattr(core._embedder, "is_available", boom, raising=False)
-    monkeypatch.setattr(core._embedder, "embed", boom, raising=False)
+    trapped = embedder_functions(core) - TRAP_ALLOWLIST
+    for name in sorted(trapped):
+        monkeypatch.setattr(core.EmbeddingManager, name, boom)
     monkeypatch.setattr(core, "_semantic_search", boom)
-    # the model loaders too: a body that reached `_load_model` / `revive` directly would otherwise bypass the trap
-    monkeypatch.setattr(core.EmbeddingManager, "_load_model", boom)
-    monkeypatch.setattr(core.EmbeddingManager, "revive", boom)
+    return trapped
+
+
+def test_the_trap_covers_every_embedder_function_except_the_allowlist(fx, monkeypatch):
+    """Guard cell. The trapped set equals the class's functions minus the allowlist, so a method added to
+    `EmbeddingManager` later is trapped by default instead of slipping past a hand-kept list; every trapped function
+    raises when called through the EXISTING instance, the allowlisted pure function still computes, and the instance
+    is the original object (no stub)."""
+    core = fx.core
+    before_instance = core._embedder
+    expected = embedder_functions(core) - TRAP_ALLOWLIST
+    trapped = trap_embedder(fx, monkeypatch)
+    assert trapped == expected and trapped, (trapped, expected)
+    assert {"is_available", "embed", "embed_batch", "_load_model", "revive"} <= trapped, trapped
+    assert core._embedder is before_instance
+    for name in sorted(trapped):
+        with pytest.raises(AssertionError, match="EMBEDDER TRAP"):
+            getattr(core._embedder, name)()
+    assert core.EmbeddingManager.cosine_similarity([1.0, 0.0], [1.0, 0.0]) == pytest.approx(1.0)
+    with pytest.raises(AssertionError, match="EMBEDDER TRAP"):
+        core._semantic_search()
 
 
 # ===================================================================================================== 3a
