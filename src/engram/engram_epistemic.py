@@ -745,7 +745,7 @@ def _scan_emergence_impl(
                       AND n.is_current = 1
                       AND n.type IN ({placeholders})
                       AND n.embedding IS NOT NULL
-                    ORDER BY n.importance_score DESC LIMIT ?""",
+                    ORDER BY n.importance_score DESC, n.id LIMIT ?""",
                 [scope_person_id] + list(type_set) + [pool_limit + 1],
             ).fetchall()
         else:
@@ -755,7 +755,7 @@ def _scan_emergence_impl(
                     WHERE is_current = 1
                       AND type IN ({placeholders})
                       AND embedding IS NOT NULL
-                    ORDER BY importance_score DESC LIMIT ?""",
+                    ORDER BY importance_score DESC, id LIMIT ?""",
                 list(type_set) + [pool_limit + 1],
             ).fetchall()
         pool_capped = len(rows) > pool_limit

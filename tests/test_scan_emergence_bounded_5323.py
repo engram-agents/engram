@@ -303,3 +303,108 @@ def test_c1_every_candidate_query_carries_limit_plus_one(monkeypatch):
         pool_sql = [s for s in seen if "embedding IS NOT NULL" in s]
         assert len(pool_sql) == 1, (focus, pool_sql)
         assert pool_sql[0].rstrip().endswith("LIMIT 6"), (focus, pool_sql[0])
+
+
+# ── C2 (round 1): the cut is by importance, then ascending id ────────────────
+
+def _scopes():
+    return ("all", "self")
+
+
+def _kept_ids(r):
+    """Every cluster member is a kept pool node; the fixtures below put all
+    kept nodes in one tight cluster, so the members ARE the kept pool."""
+    assert len(r["clusters"]) == 1, r
+    return set(r["clusters"][0]["member_ids"])
+
+
+def _near_axis0(k):
+    return [1.0, 0.01 * k, 0, 0, 0, 0, 0, 0]
+
+
+def test_c2_order_disagrees_with_insertion_both_scopes(monkeypatch):
+    """The high-importance nodes are inserted LAST, so rowid order and
+    importance order disagree; only an ORDER BY importance DESC keeps them."""
+    for focus in _scopes():
+        server = fresh_server()
+        nodes = [(f"ob_{k:04d}", _axis(k), 0.1, True) for k in range(1, 5)]
+        nodes += [(f"ob_{k:04d}", _near_axis0(k), 0.9 - 0.01 * k, True) for k in range(5, 8)]
+        _seed(server, nodes)
+        _set_limit(monkeypatch, 3)
+        r = _scan(server, focus=focus, min_cluster_size=3)
+        assert r["pool_size"] == 3 and r["pool_capped"] is True, (focus, r)
+        assert _kept_ids(r) == {"ob_0005", "ob_0006", "ob_0007"}, focus
+
+
+def test_c2_ties_across_the_cut_keep_lowest_ids_both_scopes(monkeypatch):
+    """Equal importance across the cut. Rows are inserted in DESCENDING id
+    order, so insertion order is the opposite of the contract (ascending id)."""
+    for focus in _scopes():
+        server = fresh_server()
+        nodes = [(f"ob_{k:04d}", _near_axis0(k), 0.5, True) for k in range(8, 0, -1)]
+        _seed(server, nodes)
+        _set_limit(monkeypatch, 3)
+        r = _scan(server, focus=focus, min_cluster_size=3)
+        assert r["pool_size"] == 3 and r["pool_capped"] is True, (focus, r)
+        assert _kept_ids(r) == {"ob_0001", "ob_0002", "ob_0003"}, focus
+
+
+def test_c2_cut_is_the_same_set_on_every_call(monkeypatch):
+    server = fresh_server()
+    nodes = [(f"ob_{k:04d}", _near_axis0(k), 0.5, True) for k in range(8, 0, -1)]
+    _seed(server, nodes)
+    _set_limit(monkeypatch, 3)
+    for focus in _scopes():
+        first = _kept_ids(_scan(server, focus=focus, min_cluster_size=3))
+        for _ in range(3):
+            assert _kept_ids(_scan(server, focus=focus, min_cluster_size=3)) == first
+
+
+# ── C4 (round 1): unequal-length vectors take the pure path ─────────────────
+
+def _ragged_vectors():
+    vecs = [[1.0, 0.1 * k, 0.2, 0.0, 0.3, 0.0, 0.1, 0.0] for k in range(1, 6)]
+    vecs.append([1.0, 0.3, 0.2, 0.1, 0.0])  # one shorter vector
+    return vecs
+
+
+def _no_numpy_module():
+    """A stand-in numpy: importing it works, any use fails the test."""
+    import types
+
+    def boom(*a, **k):
+        raise AssertionError("numpy used for a pool of unequal-length vectors")
+
+    mod = types.ModuleType("numpy")
+    mod.asarray = boom
+    mod.array = boom
+    mod.linalg = types.SimpleNamespace(norm=boom)
+    return mod
+
+
+def test_c4_unequal_length_pool_uses_pure_path_and_matches_per_pair(monkeypatch):
+    server = fresh_server()
+    import engram_epistemic
+    vecs = _ragged_vectors()
+    monkeypatch.setitem(sys.modules, "numpy", _no_numpy_module())
+    got = engram_epistemic._scan_similarity_matrix(vecs)
+    for i in range(len(vecs)):
+        for j in range(len(vecs)):
+            if i == j:
+                continue
+            assert abs(got[i][j] - _cosine_today(vecs[i], vecs[j])) <= 1e-12, (i, j)
+
+
+def test_c4_unequal_length_pool_through_the_tool_matches_reference(monkeypatch):
+    server = fresh_server()
+    vecs = _ragged_vectors()
+    _seed(server, [(f"ob_{i + 1:04d}", v, 0.5, True) for i, v in enumerate(vecs)])
+    monkeypatch.setitem(sys.modules, "numpy", _no_numpy_module())
+    r = _scan(server, focus="all", min_cluster_size=3, similarity_threshold=0.9)
+    got = {
+        frozenset(c["member_ids"]): (c["centroid_id"], c["mean_centroid_similarity"])
+        for c in r["clusters"]
+    }
+    ref = _reference_clusters(vecs, 0.9, 3, _cosine_today)
+    assert len(ref) >= 1
+    _assert_same(got, ref)
