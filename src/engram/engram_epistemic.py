@@ -602,6 +602,49 @@ def _add_conjecture_impl(
         conn.close()
 
 
+# The one place the candidate-pool cap for engram_scan_emergence lives (#5323).
+# Every scope (self, person:<id>, all) reads at most this many nodes.
+SCAN_EMERGENCE_POOL_LIMIT = 500
+
+
+def _scan_similarity_matrix(vecs):
+    """Return the full pairwise cosine-similarity matrix of ``vecs`` (list of
+    lists). A zero-norm vector has similarity 0 with everything.
+
+    Uses numpy when it imports (normalise rows once, one matrix product);
+    otherwise a pure-Python path that normalises each vector once and takes
+    plain dot products. Vectors of unequal length use the pure path.
+    """
+    n = len(vecs)
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None and len({len(v) for v in vecs}) == 1:
+        m = np.asarray(vecs, dtype=np.float64)
+        norms = np.linalg.norm(m, axis=1)
+        norms[norms == 0] = 1.0  # zero rows stay zero, so their dot products are 0
+        m = m / norms[:, None]
+        return (m @ m.T).tolist()
+    unit = []
+    for v in vecs:
+        norm = sum(x * x for x in v) ** 0.5
+        unit.append([x / norm for x in v] if norm else None)
+    sim = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        ui = unit[i]
+        if ui is None:
+            continue
+        for j in range(i + 1, n):
+            uj = unit[j]
+            if uj is None:
+                continue
+            s = sum(x * y for x, y in zip(ui, uj))
+            sim[i][j] = s
+            sim[j][i] = s
+    return sim
+
+
 def _scan_emergence_impl(
     min_cluster_size: int = 3,
     similarity_threshold: float = 0.55,
@@ -641,8 +684,10 @@ def _scan_emergence_impl(
                - "self"         : only nodes linked via `about` to the
                                   self-anchor. Requires
                                   self-anchor to exist.
-               - "all"          : all nodes matching node_type_filter
-                                  (expensive on large graphs).
+               - "all"          : all nodes matching node_type_filter.
+               Every scope considers at most SCAN_EMERGENCE_POOL_LIMIT
+               nodes, the highest-importance ones; the response's
+               `pool_capped` says when the store held more.
                - "person:pn_XY" : only nodes linked via `about` to the given
                                   person node (the recall-summary calibration question relationship
                                   accretion).
@@ -690,6 +735,7 @@ def _scan_emergence_impl(
 
         # ── Fetch candidate pool ────────────────────────────────────────────
         placeholders = ",".join("?" * len(type_set))
+        pool_limit = SCAN_EMERGENCE_POOL_LIMIT
         if scope_person_id:
             rows = conn.execute(
                 f"""SELECT n.id, n.type, n.claim, n.embedding, n.created_at
@@ -698,8 +744,9 @@ def _scan_emergence_impl(
                     WHERE e.target_id = ? AND e.relation = 'about'
                       AND n.is_current = 1
                       AND n.type IN ({placeholders})
-                      AND n.embedding IS NOT NULL""",
-                [scope_person_id] + list(type_set),
+                      AND n.embedding IS NOT NULL
+                    ORDER BY n.importance_score DESC LIMIT ?""",
+                [scope_person_id] + list(type_set) + [pool_limit + 1],
             ).fetchall()
         else:
             rows = conn.execute(
@@ -708,9 +755,11 @@ def _scan_emergence_impl(
                     WHERE is_current = 1
                       AND type IN ({placeholders})
                       AND embedding IS NOT NULL
-                    ORDER BY importance_score DESC LIMIT 500""",
-                list(type_set),
+                    ORDER BY importance_score DESC LIMIT ?""",
+                list(type_set) + [pool_limit + 1],
             ).fetchall()
+        pool_capped = len(rows) > pool_limit
+        rows = rows[:pool_limit]
 
         candidates = []
         for r in rows:
@@ -727,6 +776,7 @@ def _scan_emergence_impl(
         if len(candidates) < min_cluster_size:
             return json.dumps({
                 "status": "ok", "focus": focus, "pool_size": len(candidates),
+                "pool_limit": pool_limit, "pool_capped": pool_capped,
                 "clusters": [],
                 "note": f"Pool size {len(candidates)} < min_cluster_size {min_cluster_size}.",
             })
@@ -744,13 +794,11 @@ def _scan_emergence_impl(
             if ra != rb:
                 parent[ra] = rb
 
-        sim_matrix = [[0.0] * n for _ in range(n)]
+        sim_matrix = _scan_similarity_matrix([c["vec"] for c in candidates])
         for i in range(n):
+            row = sim_matrix[i]
             for j in range(i + 1, n):
-                sim = core._embedder.cosine_similarity(candidates[i]["vec"], candidates[j]["vec"])
-                sim_matrix[i][j] = sim
-                sim_matrix[j][i] = sim
-                if sim >= similarity_threshold:
+                if row[j] >= similarity_threshold:
                     union(i, j)
 
         # ── Fetch self-link sets for signature 2 ────────────────────────────
@@ -811,6 +859,8 @@ def _scan_emergence_impl(
             "status": "ok",
             "focus": focus,
             "pool_size": n,
+            "pool_limit": pool_limit,
+            "pool_capped": pool_capped,
             "threshold": similarity_threshold,
             "min_cluster_size": min_cluster_size,
             "cluster_count": len(clusters),

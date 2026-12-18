@@ -150,6 +150,7 @@ def test_c3_pool_capped_flag_scoped_and_all(monkeypatch):
         assert r["pool_limit"] == 5 and r["pool_capped"] is True and r["pool_size"] == 5, (focus, r)
         server = fresh_server()
         _seed(server, _count_nodes(5))
+        _set_limit(monkeypatch, 5)  # fresh_server() reloads the module
         r = _scan(server, focus=focus, min_cluster_size=3)
         assert r["pool_limit"] == 5 and r["pool_capped"] is False and r["pool_size"] == 5, (focus, r)
 
@@ -163,6 +164,7 @@ def test_c3_fields_on_early_small_pool_return(monkeypatch):
     assert r["pool_limit"] == 5 and r["pool_capped"] is True, r
     server = fresh_server()
     _seed(server, _count_nodes(4))
+    _set_limit(monkeypatch, 5)  # fresh_server() reloads the module
     r = _scan(server, focus="self", min_cluster_size=9)
     assert r["pool_limit"] == 5 and r["pool_capped"] is False, r
 
