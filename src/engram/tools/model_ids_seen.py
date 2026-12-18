@@ -16,8 +16,9 @@ Fields read (the ones ``engram_signature`` reads for the model):
   * Advisory only (the gate does not read it): a ``token_usage_record`` row's ``payload.model``.
 
 Roots: ``~/.claude/projects`` (``*/*.jsonl`` and ``*/*/subagents/*.jsonl``) and ``$CODEX_HOME/sessions`` (default
-``~/.codex/sessions``, ``**/rollout-*.jsonl``).  Window: from today minus 30 days through today inclusive, which is 31 calendar dates,
-by row timestamp (a row with none takes its file's mtime date; the header says how many); ``--since 1970-01-01`` reads all history.
+``~/.codex/sessions``, ``**/rollout-*.jsonl``).  Window: from today minus 30 days through today inclusive, which is
+31 calendar dates, by row timestamp (a row with none takes its file's mtime date; the header says how many);
+``--since 1970-01-01`` reads all history.
 
 Exit 0: every id read from a gate field inside the window maps.  Exit 3: at least one is UNMAPPED.  Exit 2: usage
 error.  A malformed line is counted, never fatal.
