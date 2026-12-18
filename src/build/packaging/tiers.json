@@ -12,7 +12,7 @@
     "dynamic_dispatch_exclusions": [
       {
         "file": "engramd_ledger.py",
-        "line": 123,
+        "line": 124,
         "reason": "encode_reply picks a recording op's minimal reply form from the in-module MINIMAL_FORMS table (pure functions over a reply dict); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
         "zero_emit_file": true
       },

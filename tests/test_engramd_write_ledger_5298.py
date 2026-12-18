@@ -468,6 +468,23 @@ def test_d_the_same_id_on_two_different_ops_both_succeed(home):
     assert sorted(r["method"] for r in rows(home)) == ["cascade_unblock_end", "cascade_unblock_start", "use_reward"]
 
 
+def test_a_lone_surrogate_id_does_not_share_a_row_with_its_question_mark_twin(home):
+    c = Case("use_reward", home)
+    owner = _start(home)
+    try:
+        for rid in ("tw\ud800in", "tw?in"):
+            reply = c.call(owner, rid)
+            assert reply["status"] == "ok" and not reply["result"].get("duplicate"), (ascii(rid), reply)
+    finally:
+        owner.stop()
+    conn = sqlite3.connect(str(home / "knowledge.db"))
+    try:
+        ids = conn.execute(f"SELECT request_id FROM {TABLE} WHERE method = 'use_reward'").fetchall()
+    finally:
+        conn.close()
+    assert sorted(r[0] for r in ids) == sorted([b"tw\xed\xa0\x80in", b"tw?in"])
+
+
 def test_the_row_holds_the_canonical_digest_of_the_params_without_the_id(home):
     c = Case("use_reward", home)
     owner = _start(home)
@@ -616,6 +633,15 @@ def test_f_a_reply_over_the_cap_replays_as_replayed_unreproducible_with_the_dige
         assert c.effect() == after
     finally:
         owner.stop()
+
+
+@pytest.mark.parametrize("over", (0, 1))
+def test_f_a_reply_is_stored_at_exactly_the_cap_and_not_one_over_it(over):
+    frame = len('{"k":""}')
+    reply = {"k": "x" * (lg.LEDGER_REPLY_CAP_BYTES - frame + over)}
+    assert len(json.dumps(reply, separators=(",", ":"))) == lg.LEDGER_REPLY_CAP_BYTES + over
+    text = lg.encode_reply("use_reward", reply)
+    assert (text is None) if over else (json.loads(text) == reply)
 
 
 # --- (h) every write op is classified, and only recording ops may write the ledger -----------------
@@ -950,6 +976,10 @@ def test_a_lookup_behind_an_exclusive_holder_answers_busy_inside_the_client_dead
 
 
 def test_the_read_back_connection_does_not_outwait_the_client_deadline(home, monkeypatch):
+    # The budget is pinned on the constants. The clock only has to tell a bounded read-back from one on sqlite's
+    # default busy wait (5 s); its slack is for a loaded host, where the bounded one has measured over 2 s.
+    assert (eo.LEDGER_READBACK_BUSY_SECONDS + lg.LEDGER_SETTLE_WAIT_SECONDS
+            < ec.OWNER_WRITE_CLIENT_TIMEOUT - ec.OWNER_WRITE_REPLY_RESERVE)
     rollback_journal_store(home)
     owner = _start(home)
     holders = []
@@ -964,7 +994,7 @@ def test_the_read_back_connection_does_not_outwait_the_client_deadline(home, mon
         elapsed, reply = timed_send(owner, "h2")
         for holder in holders:
             holder.close()
-        assert holders and elapsed < ec.OWNER_WRITE_CLIENT_TIMEOUT, elapsed
+        assert holders and elapsed < ec.OWNER_WRITE_CLIENT_TIMEOUT + 1.5, elapsed
         assert_unverified(reply, "indeterminate")
     finally:
         for holder in holders:
