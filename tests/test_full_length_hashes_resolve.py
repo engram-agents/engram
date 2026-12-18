@@ -18,9 +18,16 @@ unnoticed.
 
 Contract (each clause is a cell below, run against a scratch git repo):
 
-  C1. A 40-hex string that ``git cat-file -e <hash>^{commit}`` resolves passes.
+  C1. A value resolves iff exactly one commit in ``git rev-list HEAD`` has a
+      full hash that starts with it; a 40-hex string that resolves passes.
+      The reachable list is read once per ``problems()`` call. A prefix shared
+      by two or more reachable commits does not resolve.
   C2. One that does not resolve and is not in EXCEPTIONS fails, and the
-      message names the file, the line number and the hash.
+      message names the file, the line number and the hash. Resolving means
+      reachable from HEAD, not merely present in the object store, so one
+      commit gives one verdict on every clone; a pin to a commit that is not
+      an ancestor of HEAD (one that exists only on a release branch, say)
+      does not resolve and is reported here, which is intended.
   C6. The scan also covers column-0 module-level constants of the shape
       ``NAME = "<7 to 40 lowercase hex>"`` (NAME matching ``_?[A-Z][A-Z0-9_]*``,
       optional trailing comment; double-quoted values only). The resolve check, C2's message and C3's
@@ -32,10 +39,13 @@ Contract (each clause is a cell below, run against a scratch git repo):
       that file, or the hash now resolves. An exception that outlives its reason
       hides the next member of the class.
   C4. On a shallow clone the real-scan cell skips and says so: an object absent
-      from a shallow clone proves nothing.
+      from a shallow clone proves nothing. ``problems()`` itself raises
+      ``ScanError`` there ("shallow clone: the reachable history is partial"),
+      never a verdict computed from a partial ``rev-list``.
   C5. The scanner's own failure raises and is never a pass: ``git`` not
       runnable, ``git ls-files`` returning no files for the scanned roots, or a
-      tracked file that cannot be read. An empty scan set fails loudly.
+      tracked file that cannot be read, or ``git rev-list HEAD`` failing (no
+      commit yet, not a repository). An empty scan set fails loudly.
 
 Files are enumerated with ``git ls-files``, never from a hand-written list.
 """
@@ -197,29 +207,41 @@ def _file_text(repo, rel) -> str | None:
         return None
 
 
-def resolves(repo, h) -> bool:
-    return _run_git(repo, "cat-file", "-e", f"{h}^{{commit}}").returncode == 0
+def reachable_commits(repo) -> list[str]:
+    """Full hashes of every commit reachable from HEAD, read once."""
+    proc = _run_git(repo, "rev-list", "HEAD")
+    if proc.returncode != 0:
+        raise ScanError(f"git rev-list HEAD failed: {proc.stderr.strip()}")
+    return proc.stdout.split()
+
+
+def _resolves_in(reachable, value) -> bool:
+    """True iff exactly one hash in ``reachable`` starts with ``value``."""
+    return bool(value) and sum(1 for h in reachable if h.startswith(value)) == 1
 
 
 def problems(repo, exceptions, inline_not_scanned=None) -> list[str]:
     """Every violation, as a message. An empty list is a pass."""
     occurrences = scan(repo, tracked_files(repo))
+    if is_shallow(repo):
+        raise ScanError("shallow clone: the reachable history is partial")
+    reachable = reachable_commits(repo)
     out = []
     for rel, lineno, h in occurrences:
-        if (rel, h) in exceptions or resolves(repo, h):
+        if (rel, h) in exceptions or _resolves_in(reachable, h):
             continue
         out.append(f"{rel}:{lineno}: {h} does not resolve to a commit in this repository")
     present = {(rel, h) for rel, _, h in occurrences}
     for (rel, h), reason in exceptions.items():
         if (rel, h) not in present:
             out.append(f"stale EXCEPTIONS entry {rel} {h} ({reason}): no longer occurs in that file")
-        elif resolves(repo, h):
+        elif _resolves_in(reachable, h):
             out.append(f"stale EXCEPTIONS entry {rel} {h} ({reason}): the hash now resolves")
     for (rel, ref), reason in (inline_not_scanned or {}).items():
         text = _file_text(repo, rel)
         if text is None or ref not in text:
             out.append(f"stale INLINE_NOT_SCANNED entry {rel} {ref} ({reason}): no longer occurs in that file")
-        elif resolves(repo, ref):
+        elif _resolves_in(reachable, ref):
             out.append(f"stale INLINE_NOT_SCANNED entry {rel} {ref} ({reason}): the ref now resolves")
     return out
 
@@ -472,6 +494,114 @@ class TestC5ScannerFailureRaises:
     def test_non_repo_raises(self, tmp_path):
         with pytest.raises(ScanError):
             problems(tmp_path, {})
+
+
+def _unreachable_commit_repo(tmp_path, files_for):
+    """A scratch repo holding a commit that HEAD cannot reach, and one main-line commit.
+
+    The unreachable commit is a real object made with ``git commit-tree`` and no ref, created
+    first so its hash can be written into the files of the main-line commit.
+    ``files_for(sha)`` returns {relpath: text}. Returns (path, sha of the unreachable commit).
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    tree = subprocess.run(
+        ["git", "-C", str(repo), "write-tree"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    sha = subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+         "commit-tree", tree, "-m", "orphan"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    for rel, text in files_for(sha).items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "main")
+    return repo, sha
+
+
+class TestReachability:
+    """R1-R3: a value resolves iff exactly one commit reachable from HEAD starts with it."""
+
+    def test_exception_whose_hash_is_an_unreachable_object_is_not_stale(self, tmp_path):
+        # The 5046 closing cell: the object exists in the store, HEAD cannot reach it, so the
+        # exception is still needed and the verdict matches a clone that never held the object.
+        repo, sha = _unreachable_commit_repo(tmp_path, lambda s: {"tests/test_a.py": f'PIN = "{s}"\n'})
+        kind = subprocess.run(
+            ["git", "-C", str(repo), "cat-file", "-t", sha], capture_output=True, text=True
+        ).stdout.strip()
+        assert kind == "commit"  # the object is really in the store
+        assert problems(repo, {("tests/test_a.py", sha): "private history"}) == []
+
+    def test_pin_to_an_unreachable_commit_is_reported(self, tmp_path):
+        repo, sha = _unreachable_commit_repo(tmp_path, lambda s: {"tests/test_a.py": f'# one\nPIN = "{s}"\n'})
+        msgs = problems(repo, {})
+        assert len(msgs) == 1
+        assert "tests/test_a.py:2" in msgs[0] and sha in msgs[0]
+
+    def test_inline_entry_whose_ref_is_an_unreachable_commit_is_not_stale(self, tmp_path):
+        repo, sha = _unreachable_commit_repo(
+            tmp_path, lambda s: {"tests/test_a.py": f'r = run(["git", "show", "{s[:8]}:x"])\n'}
+        )
+        assert problems(repo, {}, {("tests/test_a.py", sha[:8]): "a private branch"}) == []
+
+    def test_pin_on_another_branch_is_unreachable(self, tmp_path):
+        repo, _ = _make_repo(tmp_path, {"tests/test_a.py": "X = 1\n"})
+        _git(repo, "checkout", "-q", "-b", "other")
+        (repo / "tests/test_a.py").write_text("X = 2\n")
+        _git(repo, "commit", "-aq", "-m", "on other")
+        other = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        _git(repo, "checkout", "-q", "-")
+        (repo / "tests/test_b.py").write_text(f'PIN = "{other}"\n')
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "pin")
+        assert len(problems(repo, {})) == 1
+
+    def test_helper_unique_prefix_and_full_hash_resolve(self):
+        reachable = ["abc1230" + "0" * 33, "abc4560" + "0" * 33, "def7890" + "0" * 33]
+        assert _resolves_in(reachable, "def7890") is True
+        assert _resolves_in(reachable, "abc1230" + "0" * 33) is True
+
+    def test_helper_prefix_shared_by_two_reachable_commits_does_not_resolve(self):
+        reachable = ["abc1230" + "0" * 33, "abc4560" + "0" * 33]
+        assert _resolves_in(reachable, "abc") is False
+        assert _resolves_in(reachable, "abc1230") is True
+
+    def test_helper_value_matching_nothing_does_not_resolve(self):
+        assert _resolves_in(["abc1230" + "0" * 33], "fffffff") is False
+        assert _resolves_in([], "abc1230") is False
+
+
+class TestR4R5ReachableListFailures:
+    def test_shallow_clone_raises_naming_the_shallow_state(self, tmp_path):
+        src, _ = _make_repo(tmp_path, {"tests/test_a.py": "X = 1\n"})
+        (src / "tests/test_a.py").write_text("X = 2\n")
+        _git(src, "commit", "-aq", "-m", "c2")
+        clone = tmp_path / "shallow"
+        subprocess.run(
+            ["git", "clone", "-q", "--depth", "1", f"file://{src}", str(clone)],
+            check=True,
+            capture_output=True,
+        )
+        with pytest.raises(ScanError, match="shallow clone"):
+            problems(clone, {})
+
+    def test_repo_with_no_commit_raises(self, tmp_path):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        (repo / "tests").mkdir()
+        (repo / "tests/test_a.py").write_text("X = 1\n")
+        _git(repo, "add", "-A")
+        with pytest.raises(ScanError, match="rev-list"):
+            problems(repo, {})
 
 
 # ---------------------------------------------------------------------------
