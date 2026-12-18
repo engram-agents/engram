@@ -378,6 +378,32 @@ def test_3a_old_equals_new_through_a_real_owner(fx, tool, monkeypatch):
     assert fx.digest() == before, "the flag-ON arm changed the store"
 
 
+@requires_linux_owner
+def test_3a_scan_emergence_reaches_cosine_similarity_under_the_trap(fx, monkeypatch):
+    """Cell 3a-cosine (design seat, 12-18: the trap must patch `is_available` / `embed` on the EXISTING embedder, and
+    at least one flag-ON cell must actually execute the stored-vector cosine in `_scan_emergence_impl`). The fixture
+    stores embeddings on five nodes; with the flag ON and the trap armed, `engram_scan_emergence` over a threshold the
+    stored vectors clear returns a NON-EMPTY cluster list, and the static `cosine_similarity` is really called (a spy
+    around the real function: a stub that lacked it would be an AttributeError, and one that had it would hide this)."""
+    fx.call("engram_stats", "{}")
+    fx.set_flag(True)
+    calls = []
+    real = fx.core.EmbeddingManager.cosine_similarity
+
+    def spy(a, b):
+        calls.append(1)
+        return real(a, b)
+
+    with fx.owner():
+        trap_embedder(fx, monkeypatch)
+        monkeypatch.setattr(fx.core.EmbeddingManager, "cosine_similarity", staticmethod(spy))
+        reply = json.loads(fx.call("engram_scan_emergence",
+                                   fx.payload('{"min_cluster_size": 2, "similarity_threshold": 0.5, "focus": "all"}')))
+    assert reply.get("status") not in ("unavailable", "rejected"), reply
+    assert calls, "the stored-vector cosine was never executed: the trap passed without reaching it"
+    assert reply["pool_size"] == 5 and reply["cluster_count"] >= 1 and reply["clusters"], reply
+
+
 def test_3a_the_normalisation_names_every_volatile_field_and_nothing_else(fx):
     """The volatile fields are exactly `VOLATILE_PATHS`: with the SAME arm run twice, a second apart (so a
     clock-derived field cannot hide inside one tick), every reply of every tool is byte-equal under `normalise`,
