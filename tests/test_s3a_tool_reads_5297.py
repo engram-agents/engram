@@ -1,0 +1,1262 @@
+"""Cells for #5297 (unit S-3a of #2652), phase 1: the SEVEN pure-read tools run in the owner.
+
+Written BEFORE the implementation (contract-first). The seven tools: engram_stats, engram_diagnose,
+engram_scan_emergence, engram_list_focused, engram_focus_sets, engram_list, engram_embedding_cluster.
+NOT moved (they stay on the server, asserted absent from the owner): engram_query_pattern (two of its
+patterns embed text and the owner has no embedder; it moves with S-3b), engram_surface, engram_sign,
+engram_cascade_frontier.
+
+The contract (design seat ruling B, three conditions; design note v2 decisions D1-D3):
+  * The seven bodies live, byte for byte, in `engram_tool_reads` (a module that imports neither `server`
+    nor `fastmcp`); the decorated wrappers stay in `server` with the same name, signature and docstring.
+  * Flag `engramd.tool_reads_via_owner` (default OFF, read through `engramd_owner_flags.flag_on` only):
+    OFF runs the body in this process; ON asks the owner. ON never falls back to a direct read.
+  * ON, before any tool op: a store-identity check on the ping (`realpath` on both sides).
+  * The owner runs the bare body under `engram_core.lend_connection` with a READ `LentConnection` over a
+    dedicated, lazily opened `query_only` connection.
+
+Cells (each names the ONE guard it pins; the mutants of the PR are named in the comments):
+  3a   old = new            OFF vs ON through a real owner, byte-equal under a written normalisation, equal
+                            stores; every ON run is under the EMBEDDER TRAP (m11)
+  3a-pin  bodies byte-pinned  (m3: a body moved with one changed character)
+  3b   zero direct opens    the moved bodies open knowledge.db zero times in the server process; the schema
+                            bootstrap is the named exception and is bounded to once per path
+  4    owner down           `unavailable` with both guidance fields (m1 fallback, m8 empty field)
+  5    refusing / timing out `rejected` vs `unavailable` (m9 swapped)
+  5b   store identity       (m2 DB_PATH-only shortcut, m10 no realpath)
+  8    latency (opt-in)     A/A then A/B, per family, interval gate (Amendment 1)
+  schema / import weight / method table / write attempt / owner lifecycle / flag sweep
+"""
+from __future__ import annotations
+
+import ast
+import asyncio
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import platform
+import random
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import traceback
+from pathlib import Path
+
+import pytest
+
+from _owner_platform import requires_linux_owner
+
+TESTS = Path(__file__).resolve().parent
+REPO = TESTS.parent
+SRC = REPO / "src" / "engram"
+FIXTURES = TESTS / "fixtures"
+SCHEMA_FIXTURE = FIXTURES / "s3a_tool_schema_5297.json"
+BODY_PINS_FIXTURE = FIXTURES / "s3a_body_pins_5297.json"
+
+FLAG_KEY = "tool_reads_via_owner"
+ABSENT = object()
+
+# tool -> takes a payload_json string argument
+TOOLS = {
+    "engram_stats": True,
+    "engram_diagnose": False,
+    "engram_scan_emergence": True,
+    "engram_list_focused": False,
+    "engram_focus_sets": False,
+    "engram_list": True,
+    "engram_embedding_cluster": True,
+}
+# Registered nowhere in the owner (asserted absent from its method table). engram_query_pattern leaves S-3a
+# whole (two patterns embed text); the other three read the calling process's environment or ask the owner.
+CONTROLS = ("engram_query_pattern", "engram_surface", "engram_sign", "engram_cascade_frontier")
+
+# ---- the payload sequence per tool: (payload or None, expect_error) ----------------------------------------
+# `@ids` is replaced by the fixture's node ids. An invalid-JSON payload and an unknown field are in every
+# payload-taking tool's sequence, so `_parse_payload`'s own error replies are compared byte for byte too.
+SEQUENCE = {
+    "engram_stats": [
+        ("{}", False), ('{"mode": "7-turn"}', False), ('{"sections": ["structure", "edges"]}', False),
+        ("not json", True), ('{"bogus": 1}', False),  # engram_stats ignores unknown fields (measured on dev)
+        ('{"mode": "bogus"}', True),
+    ],
+    "engram_diagnose": [(None, False)],
+    "engram_scan_emergence": [
+        ("", False), ("{}", False),
+        ('{"min_cluster_size": 2, "similarity_threshold": 0.5, "focus": "all"}', False),
+        ("not json", True), ('{"bogus": 1}', True),
+    ],
+    "engram_list_focused": [(None, False)],
+    "engram_focus_sets": [(None, False)],
+    "engram_list": [
+        ("{}", False), ('{"node_type": "observation_factual", "limit": 3}', False),
+        ('{"sort_by": "created", "limit": 2}', False), ("not json", True), ('{"bogus": 1}', True),
+    ],
+    "engram_embedding_cluster": [
+        ('{"node_ids": "@ids"}', False), ('{"node_ids": "@ids", "threshold": 0.9}', False),
+        ("not json", True), ('{"bogus": 1}', True), ('{"node_ids": "@ids", "threshold": 7}', True),
+    ],
+}
+
+# ---- the normalisation of cell 3a: EVERY volatile field, by name; nothing else may differ -------------------
+# Two fields, by path (measured: the SAME arm run twice, one second apart, differs in these and nowhere else):
+#   engram_diagnose  /tool_timing        read from the server's own timing database, which the SERVER-side timing
+#                                        wrapper writes after every tool call (tool_timing stays server-side), so
+#                                        the two arms differ in its call counts;
+#   engram_stats     /window/cutoff_iso  "now minus N hours" of the requested window (mode != "all"): a clock reading.
+VOLATILE_PATHS = {
+    "engram_diagnose": (("tool_timing",),),
+    "engram_stats": (("window", "cutoff_iso"),),
+}
+
+
+def normalise(tool: str, text: str) -> str:
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return text
+    for path in VOLATILE_PATHS.get(tool, ()):
+        node = obj
+        for key in path[:-1]:
+            node = node.get(key) if isinstance(node, dict) else None
+        if isinstance(node, dict):
+            node.pop(path[-1], None)
+    return json.dumps(obj)
+
+
+# ===================================================================================================== fixture
+
+
+class Env:
+    """A real server wired to a scratch store (a few nodes, a self person, a focus list, a saved set, embeddings
+    on five nodes), plus helpers. Module state of `server` and every `engram_*` module is swapped for a fresh
+    import and restored afterwards, so no other file sees this one's modules."""
+
+    def __init__(self, n_obs: int = 8):
+        self.n_obs = n_obs
+        self._saved = {k: v for k, v in sys.modules.items() if k == "server" or k.startswith("engram_")}
+        for k in self._saved:
+            del sys.modules[k]
+        self.mp = pytest.MonkeyPatch()
+        self.mp.setenv("ENGRAM_NO_EMBEDDINGS", "1")
+        self.mp.setenv("ENGRAM_NO_POLARITY", "1")
+        import server
+        self.srv = server
+        self.core = sys.modules["engram_core"]
+        # Not `.resolve()`d: the owner socket lives under the home and a macOS TMPDIR is already long
+        # (the AF_UNIX path limit is 103 bytes there); the identity check resolves both sides itself.
+        self.base = Path(tempfile.mkdtemp(prefix="s3a-"))
+        self.home = self.base / "h"
+        server._configure_paths(str(self.home))
+        server._ensure_data_dir()
+        self.ids = []
+        for i in range(n_obs):
+            r = json.loads(server.engram_add_observation(payload_json=json.dumps({
+                "url": f"https://example.com/s3a{i}", "title": "S3a source",
+                "quoted_text": f"Fixture claim number {i}.", "interpretation": "Test interpretation.",
+                "claim": f"Fixture claim number {i}.", "quote_type": "attributed_analysis"})))
+            assert "observation_id" in r, r
+            self.ids.append(r["observation_id"])
+        assert json.loads(server.engram_add_person(payload_json=json.dumps({"name": "Fx", "is_self": True})))
+        for nid in self.ids[:5]:
+            assert json.loads(server.engram_link_about(payload_json=json.dumps({"node_id": nid})))["status"] == "linked"
+        d = json.loads(server.engram_derive(payload_json=json.dumps({
+            "claim": "Fixture derivation.", "supporting_ids": self.ids[:2],
+            "logical_chain": "Both fixture claims hold.", "reasoning_type": "deductive_modus_ponens"})))
+        assert "derivation_id" in d, d
+        conn = sqlite3.connect(str(self.home / "knowledge.db"))
+        vecs = {0: [1, 0.1, 0, 0, 0, 0, 0, 0], 1: [0.9, 0.2, 0, 0, 0, 0, 0, 0], 2: [1, 0, 0.1, 0, 0, 0, 0, 0],
+                3: [0, 1, 0, 0, 0, 0, 0, 0], 4: [0, 0.9, 0.1, 0, 0, 0, 0, 0]}
+        for k, v in vecs.items():
+            conn.execute("UPDATE nodes SET embedding=? WHERE id=?", (json.dumps(v), self.ids[k]))
+        conn.commit()
+        conn.close()
+        server.engram_focus(payload_json=json.dumps({"node_ids": self.ids[0], "reason": "fixture"}))
+        server.engram_focus_save(payload_json=json.dumps({"name": "fxset"}))
+        self.set_flag(ABSENT)
+        import engramd_client as ec
+        import engramd_owner as eo
+        self.ec, self.eo = ec, eo
+
+    # -- flag --------------------------------------------------------------------------------------
+    def set_flag(self, value):
+        """value: True / False / any other JSON value (written as is) / ABSENT (key removed)."""
+        path = self.home / "config.json"
+        cfg = json.loads(path.read_text()) if path.exists() else {}
+        section = cfg.setdefault("engramd", {})
+        if value is ABSENT:
+            section.pop(FLAG_KEY, None)
+        else:
+            section[FLAG_KEY] = value
+        tmp = path.with_name("config.json.tmp")
+        tmp.write_text(json.dumps(cfg), encoding="utf-8")
+        os.replace(tmp, path)
+
+    # -- calls ---------------------------------------------------------------------------------------
+    def payload(self, text):
+        if text is None:
+            return None
+        return text.replace('"@ids"', json.dumps(self.ids))
+
+    def call(self, tool: str, payload):
+        fn = getattr(self.srv, tool)
+        return fn() if payload is None else fn(payload_json=payload)
+
+    def tool_reads(self):
+        return sys.modules["engram_tool_reads"]
+
+    # -- the store ---------------------------------------------------------------------------------
+    def digest(self) -> str:
+        """sha256 of the whole logical dump of the store, through a read-only connection of its own."""
+        conn = sqlite3.connect(f"{(self.home / 'knowledge.db').as_uri()}?mode=ro", uri=True)
+        try:
+            h = hashlib.sha256()
+            for line in conn.iterdump():
+                h.update(line.encode("utf-8", "surrogatepass"))
+            return h.hexdigest()
+        finally:
+            conn.close()
+
+    # -- an owner on this home ---------------------------------------------------------------------
+    @contextlib.contextmanager
+    def owner(self, **kw):
+        o = self.eo.EngramdOwner(self.home, **kw)
+        o.start(install_signal_handlers=False)
+        try:
+            yield o
+        finally:
+            o.stop()
+
+    def close(self):
+        self.mp.undo()
+        for k in [k for k in sys.modules if k == "server" or k.startswith("engram_")]:
+            del sys.modules[k]
+        sys.modules.update(self._saved)
+        import shutil
+        shutil.rmtree(self.base, ignore_errors=True)
+
+
+@pytest.fixture(scope="module")
+def fx():
+    env = Env()
+    try:
+        yield env
+    finally:
+        env.close()
+
+
+@pytest.fixture(autouse=True)
+def _flag_off_between_cells(request):
+    """Every cell starts with the flag key absent (= OFF) and the embedder untouched."""
+    if "fx" in request.fixturenames:
+        request.getfixturevalue("fx").set_flag(ABSENT)
+    yield
+
+
+# ---- spies --------------------------------------------------------------------------------------------------
+
+
+class OpenSpy:
+    """Counts how often THIS thread (the server's side of the call) opens knowledge.db or asks for a
+    connection through `core._get_db`, each record carrying the stack so it can be attributed:
+      * `from_body`   : a frame of `engram_tool_reads.py` is on the stack (a MOVED body asked);
+      * `in_call`     : any record on the calling thread (between the wrapper's entry and its return);
+      * `bootstrap`   : the records whose stack holds `_ensure_schema_bootstrap` (the named exception);
+      * `attributed`  : in_call minus bootstrap: what the bodies are accountable for.
+    The owner runs in this process on its own threads: its records carry another thread id and are not the
+    server's."""
+
+    def __init__(self, fx: Env, mp: pytest.MonkeyPatch):
+        self.records = []
+        self.tid = threading.get_ident()
+        real_connect = sqlite3.connect
+        real_get_db = fx.core._get_db
+        spy = self
+
+        def rec(kind):
+            stack = [(os.path.basename(f.filename), f.name) for f in traceback.extract_stack()[:-2]]
+            spy.records.append((kind, threading.get_ident(), stack))
+
+        def spy_connect(*a, **k):
+            target = str(a[0]) if a else str(k.get("database", ""))
+            if "knowledge.db" in target:
+                rec("connect")
+            return real_connect(*a, **k)
+
+        def spy_get_db(*a, **k):
+            rec("get_db")
+            return real_get_db(*a, **k)
+
+        mp.setattr(sqlite3, "connect", spy_connect)
+        mp.setattr(fx.core, "_get_db", spy_get_db)
+
+    def _mine(self):
+        return [r for r in self.records if r[1] == self.tid]
+
+    @property
+    def in_call(self):
+        return self._mine()
+
+    @property
+    def bootstrap(self):
+        return [r for r in self._mine() if any(name == "_ensure_schema_bootstrap" for _, name in r[2])]
+
+    @property
+    def attributed(self):
+        return [r for r in self._mine() if not any(name == "_ensure_schema_bootstrap" for _, name in r[2])]
+
+    @property
+    def from_body(self):
+        return [r for r in self._mine() if any(fn == "engram_tool_reads.py" for fn, _ in r[2])]
+
+
+@pytest.fixture
+def spy(fx, monkeypatch):
+    return OpenSpy(fx, monkeypatch)
+
+
+def trap_embedder(fx: Env, monkeypatch):
+    """The EMBEDDER TRAP (design seat's addition, 12-18). The owner has no embedder: a body that reached one
+    would silently return empty candidates there. So `is_available()`, `embed()` and `core._semantic_search`
+    RAISE (never return False / empty: a quiet trap would let such a body pass). `cosine_similarity` is a
+    static pure function with no model behind it and is left alone."""
+    core = fx.core
+
+    def boom(*a, **k):
+        raise AssertionError("EMBEDDER TRAP: a tool body reached the embedder")
+
+    monkeypatch.setattr(core.EmbeddingManager, "is_available", boom)
+    monkeypatch.setattr(core.EmbeddingManager, "embed", boom)
+    monkeypatch.setattr(core._embedder, "is_available", boom, raising=False)
+    monkeypatch.setattr(core._embedder, "embed", boom, raising=False)
+    monkeypatch.setattr(core, "_semantic_search", boom)
+
+
+# ===================================================================================================== 3a
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("tool", sorted(TOOLS))
+def test_3a_old_equals_new_through_a_real_owner(fx, tool, monkeypatch):
+    """Cell 3a. One fixture store, one payload sequence per tool: the flag-OFF reply (the body in this process)
+    equals the flag-ON reply (the body in a real owner, over the socket) byte for byte under `normalise`, and the
+    store is equal after both arms. Every ON run is under the embedder trap: a body that needs the embedder
+    raises in the owner, the reply is then a `rejected` envelope, and this cell is red (m11)."""
+    fx.call("engram_stats", "{}")  # the one-time setup and the schema bootstrap run before the first digest
+    before = fx.digest()
+    off = {}
+    for payload, expect_error in SEQUENCE[tool]:
+        p = fx.payload(payload)
+        off[payload] = fx.call(tool, p)
+        parsed = json.loads(off[payload])
+        assert ("error" in parsed) == expect_error, (tool, payload, off[payload][:200])
+    assert fx.digest() == before, "the flag-OFF arm changed the store"
+    fx.set_flag(True)
+    served = []
+    with fx.owner() as o:
+        real_dispatch = o._dispatch
+
+        def recording_dispatch(request, deadline):
+            served.append(request.get("method"))
+            return real_dispatch(request, deadline)
+
+        o._dispatch = recording_dispatch
+        trap_embedder(fx, monkeypatch)
+        for payload, expect_error in SEQUENCE[tool]:
+            p = fx.payload(payload)
+            on = fx.call(tool, p)
+            assert json.loads(on).get("status") not in ("unavailable", "rejected"), (tool, payload, on[:300])
+            assert normalise(tool, on) == normalise(tool, off[payload]), (tool, payload)
+    # the ON arm really went through the owner: the identity ping, then the tool op, once per call
+    assert served == ["ping", tool] * len(SEQUENCE[tool]), served
+    assert fx.digest() == before, "the flag-ON arm changed the store"
+
+
+def test_3a_the_normalisation_names_every_volatile_field_and_nothing_else(fx):
+    """The volatile fields are exactly `VOLATILE_PATHS`: with the SAME arm run twice, a second apart (so a
+    clock-derived field cannot hide inside one tick), every reply of every tool is byte-equal under `normalise`,
+    and byte-equal without it for every tool that names no volatile path. A third volatile field would make this
+    red (and cell 3a would be hiding it)."""
+    fx.call("engram_stats", "{}")
+    first = {(t, p): fx.call(t, fx.payload(p)) for t in sorted(TOOLS) for p, _ in SEQUENCE[t]}
+    time.sleep(1.2)
+    for tool in sorted(TOOLS):
+        for payload, _ in SEQUENCE[tool]:
+            a, b = first[(tool, payload)], fx.call(tool, fx.payload(payload))
+            assert normalise(tool, a) == normalise(tool, b), (tool, payload)
+            if tool not in VOLATILE_PATHS:
+                assert a == b, (tool, payload)
+
+
+# ---- 3a-pin: the bodies are byte-pinned to dev's -------------------------------------------------------------
+
+
+def _body_text(path: Path, name: str):
+    src = path.read_text(encoding="utf-8")
+    lines = src.splitlines(keepends=True)
+    fn = {n.name: n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef)}[name]
+    body = fn.body
+    if isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) \
+            and isinstance(body[0].value.value, str):
+        body = body[1:]
+    return fn, "".join(lines[body[0].lineno - 1:fn.end_lineno])
+
+
+@pytest.mark.parametrize("tool", sorted(TOOLS))
+def test_3a_pin_the_moved_body_is_byte_equal_to_devs(tool):
+    """Cell 3a (pin). Flag OFF and flag ON both run the MOVED body, so only a pin taken from dev can tell that
+    a body moved with one changed character (m3). The fixture holds the sha256 of each body's source text
+    (the statements after the docstring) and its signature, captured from dev's server.py before the move."""
+    pins = json.loads(BODY_PINS_FIXTURE.read_text())
+    fn, text = _body_text(SRC / "engram_tool_reads.py", tool)
+    assert hashlib.sha256(text.encode("utf-8")).hexdigest() == pins[tool]["sha256"], (
+        f"{tool}: the body in engram_tool_reads.py differs from dev's body in server.py")
+    assert text.count("\n") == pins[tool]["lines"]
+    assert ast.unparse(fn.args) == pins[tool]["signature"]
+    assert (ast.unparse(fn.returns) if fn.returns else None) == pins[tool]["returns"]
+
+
+# ===================================================================================================== 3b
+
+
+def _only_bodies_count(spy: OpenSpy):
+    return len(spy.attributed)
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("tool", sorted(TOOLS))
+def test_3b_zero_direct_opens_from_the_moved_bodies_with_the_flag_on(fx, spy, tool):
+    """Cell 3b. Flag ON, owner up: this process opens knowledge.db (and asks `core._get_db`) ZERO times from
+    the moved bodies: attributed to the body by its frame, or by the window between the wrapper's entry and its
+    return. The schema bootstrap of the timing wrapper is the NAMED EXCEPTION and is excluded by its frame
+    (`_ensure_schema_bootstrap`); it is bounded by the next cell. The same spy sees > 0 with the flag OFF."""
+    payload = fx.payload(SEQUENCE[tool][0][0])
+    fx.call(tool, payload)  # warm: setup and bootstrap done
+    spy.records.clear()
+    fx.call(tool, payload)
+    assert len(spy.attributed) > 0 and len(spy.from_body) > 0, "the spy cannot see a flag-OFF direct open"
+    fx.set_flag(True)
+    with fx.owner():
+        # the owner starts on THIS thread in these cells: its own start-up opens are not the bodies'
+        spy.records.clear()
+        reply = fx.call(tool, payload)
+    assert json.loads(reply).get("status") not in ("unavailable", "rejected"), reply[:300]
+    assert spy.from_body == [], spy.from_body
+    assert spy.attributed == [], [(k, [n for _, n in s][-4:]) for k, _, s in spy.attributed]
+
+
+@requires_linux_owner
+def test_3b_the_schema_bootstrap_opens_at_most_once_per_process_per_store_path(fx, spy):
+    """Cell 3b (the named exception, bounded). The timing wrapper's `_ensure_schema_bootstrap` opens the store
+    on the first tool call of a path: NOT moved, NOT made eager (engram-pkg's init depends on that lazy
+    per-call trigger). Across many calls with the flag ON it must open at most ONCE."""
+    fx.srv._schema_bootstrap_paths.clear()
+    fx.set_flag(True)
+    with fx.owner():
+        spy.records.clear()  # the owner starts on this thread: its own start-up opens are not the bodies'
+        fx.call("engram_list", "{}")
+        first = len(spy.bootstrap)
+        assert first > 0, "the bootstrap did not run on the first call: the exception is not being measured"
+        assert spy.attributed == [], "a body opened the store"
+        for _ in range(6):
+            fx.call("engram_list", "{}")
+            fx.call("engram_stats", "{}")
+    assert len(spy.bootstrap) == first, "the schema bootstrap opened the store again after its first call"
+
+
+def test_3b_the_flag_off_run_is_the_direct_path(fx, spy):
+    """Cell 3b (control). With the flag key absent and an owner nowhere, every tool runs in this process."""
+    fx.call("engram_list", "{}")
+    spy.records.clear()
+    reply = fx.call("engram_list", "{}")
+    assert json.loads(reply)["status"] == "ok" and len(spy.from_body) > 0
+
+
+# ===================================================================================================== 4
+
+
+def _guidance(reply: dict):
+    for key in ("agent_steps", "human_steps"):
+        v = reply.get(key)
+        assert isinstance(v, list) and v and all(isinstance(s, str) and s.strip() for s in v), (key, v)
+
+
+@pytest.mark.parametrize("tool", sorted(TOOLS))
+def test_4_owner_down_flag_on_is_unavailable_with_both_guidance_fields(fx, spy, tool):
+    """Cell 4. Flag ON, nothing listening: `unavailable` (never a fallback to a direct read) with BOTH guidance
+    fields (what the agent can do; what it must ask its user to do), zero opens from the bodies, nothing written.
+    m1 (fall back to a direct read when nothing is listening) and m8 (one guidance field empty) turn THIS cell
+    red and no other."""
+    payload = fx.payload(SEQUENCE[tool][0][0])
+    fx.call(tool, payload)
+    before = fx.digest()
+    spy.records.clear()
+    fx.set_flag(True)
+    reply = json.loads(fx.call(tool, payload))
+    assert reply["status"] == "unavailable", reply
+    assert reply["tool"] == tool
+    _guidance(reply)
+    assert reply["reason"] == "down"
+    assert "error" in reply and "engram" in reply["error"].lower()
+    assert spy.from_body == [] and spy.attributed == []
+    assert fx.digest() == before
+
+
+def test_4_flag_off_with_the_owner_down_is_todays_path_byte_for_byte(fx):
+    """Cell 4 (control). Flag OFF and nothing listening: the reply is the direct body's, unchanged."""
+    first = fx.call("engram_list", "{}")
+    fx.set_flag(False)
+    assert fx.call("engram_list", "{}") == first
+    fx.set_flag(ABSENT)
+    assert fx.call("engram_list", "{}") == first
+
+
+# ===================================================================================================== 5
+
+
+@requires_linux_owner
+def test_5_owner_reached_and_refusing_is_rejected_not_unavailable(fx, spy):
+    """Cell 5. The owner answers and refuses: `rejected` with the OWNER's reason, a different type from
+    `unavailable`; zero direct opens. (m9 swaps the two for a timeout.)"""
+    fx.call("engram_list", "{}")
+    fx.set_flag(True)
+    with fx.owner() as o:
+        spy.records.clear()  # the owner starts on this thread: its own start-up opens are not the bodies'
+        o._methods["engram_list"] = lambda params, deadline: {
+            "status": "rejected", "reason": "cell_refusal", "detail": "the cell says no", "remedy": "none"}
+        reply = json.loads(fx.call("engram_list", "{}"))
+    assert reply["status"] == "rejected" and reply["reason"] == "cell_refusal", reply
+    assert "the cell says no" in json.dumps(reply)
+    assert "agent_steps" not in reply
+    assert spy.from_body == [] and spy.attributed == []
+
+
+@requires_linux_owner
+def test_5_owner_reached_but_timing_out_is_unavailable(fx, spy, monkeypatch):
+    """Cell 5. The owner is reached but does not answer inside the bound: `unavailable` (reason `timeout`) with
+    both guidance fields; zero direct opens."""
+    fx.call("engram_list", "{}")
+    fx.set_flag(True)
+    monkeypatch.setattr(fx.srv, "TOOL_READ_OWNER_TIMEOUT_S", 0.8)
+    with fx.owner(request_deadline=0.5) as o:
+        spy.records.clear()  # the owner starts on this thread: its own start-up opens are not the bodies'
+        o._methods["engram_list"] = lambda params, deadline: (time.sleep(1.6), {"status": "ok", "result": "{}"})[1]
+        reply = json.loads(fx.call("engram_list", "{}"))
+    assert reply["status"] == "unavailable" and reply["reason"] == "timeout", reply
+    _guidance(reply)
+    assert spy.from_body == [] and spy.attributed == []
+
+
+def test_5_the_client_waits_past_the_owners_request_deadline(fx):
+    """Cell 5 (inequality pin, as the write path pins its own): the timeout the server passes must exceed the
+    owner's request deadline, so the owner's typed answer arrives before the client gives up."""
+    assert fx.srv.TOOL_READ_OWNER_TIMEOUT_S > fx.eo.DEFAULT_REQUEST_DEADLINE
+
+
+# ===================================================================================================== 5b
+
+
+class FakeOwner:
+    """A listener on this home's owner socket that answers `ping` with a chosen result and records every op.
+    Any other op is answered with `tool_answer` (a canned `ok` string) when given, else refused."""
+
+    def __init__(self, home: Path, ec, ping_result, tool_answer=None):
+        self.path = ec.socket_path_for_home(home)
+        self.ping_result = ping_result
+        self.tool_answer = tool_answer
+        self.ops = []
+        os.makedirs(self.path.parent, mode=0o700, exist_ok=True)
+        if self.path.exists():
+            self.path.unlink()
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(str(self.path))
+        self.sock.listen(8)
+        self.sock.settimeout(0.2)
+        self._stop = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except (socket.timeout, OSError):
+                continue
+            try:
+                conn.settimeout(2.0)
+                data = b""
+                while b"\n" not in data:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                req = json.loads(data.decode())
+                self.ops.append(req.get("method"))
+                if req.get("method") == "ping":
+                    reply = {"status": "ok", "result": self.ping_result}
+                elif self.tool_answer is not None:
+                    reply = {"status": "ok", "result": self.tool_answer}
+                else:
+                    reply = {"status": "rejected", "reason": "fake", "detail": "fake owner", "remedy": "none"}
+                conn.sendall((json.dumps(reply) + "\n").encode())
+            except Exception:
+                pass
+            finally:
+                conn.close()
+
+    def close(self):
+        self._stop.set()
+        self.thread.join(timeout=3)
+        self.sock.close()
+        with contextlib.suppress(OSError):
+            self.path.unlink()
+
+
+@pytest.fixture
+def fake_owner(fx):
+    made = []
+
+    def make(ping_result, tool_answer=None):
+        f = FakeOwner(fx.home, fx.ec, ping_result, tool_answer)
+        made.append(f)
+        return f
+
+    yield make
+    for f in made:
+        f.close()
+
+
+def test_5b_an_owner_serving_another_store_is_rejected_naming_both_paths_and_no_op_is_sent(fx, spy, fake_owner):
+    """Cell 5b. An owner on this home's socket whose ping names ANOTHER store: `rejected`, naming both paths;
+    no tool op reaches it; zero direct opens. The ONLY thing wrong here is the ping's `store_path` (the
+    socket, the flag, and this process's DB_PATH under the home are all fine), so a check that compares only
+    `DB_PATH` to `home/knowledge.db` (m2) sends the op and turns this cell red, and no other."""
+    fx.call("engram_list", "{}")
+    spy.records.clear()
+    other = str(fx.base / "elsewhere" / "knowledge.db")
+    owner = fake_owner({"contract_version": "1.5", "store_path": other}, tool_answer=json.dumps({"canned": True}))
+    fx.set_flag(True)
+    reply = json.loads(fx.call("engram_list", "{}"))
+    assert reply["status"] == "rejected", reply
+    text = json.dumps(reply)
+    assert other in text and str(fx.core.DB_PATH) in text, text
+    assert owner.ops == ["ping"], owner.ops
+    assert spy.from_body == [] and spy.attributed == []
+
+
+@pytest.mark.parametrize("ping_result", [
+    {"contract_version": "1.5"},
+    {"contract_version": "1.5", "store_path": 7},
+    {"contract_version": "1.5", "store_path": None},
+    "not a dict",
+], ids=["no-store-path", "int-store-path", "null-store-path", "not-a-dict"])
+def test_5b_a_ping_with_no_string_store_path_is_rejected(fx, spy, fake_owner, ping_result):
+    """Cell 5b. The ping must NAME the store as a string; anything else is `rejected` (fail closed), the op
+    is never sent."""
+    fx.call("engram_list", "{}")
+    spy.records.clear()
+    owner = fake_owner(ping_result, tool_answer=json.dumps({"canned": True}))
+    fx.set_flag(True)
+    reply = json.loads(fx.call("engram_list", "{}"))
+    assert reply["status"] == "rejected", reply
+    assert owner.ops == ["ping"], owner.ops
+    assert spy.attributed == []
+
+
+@pytest.mark.parametrize("spelling", ["symlink", "dotdot"])
+def test_5b_an_honest_owner_spelling_the_same_file_differently_is_accepted(fx, fake_owner, spelling):
+    """Cell 5b. `realpath` on BOTH sides: an owner that spells this very file through a symlink or a `..`
+    path is honest and is ACCEPTED (the op is sent and its answer returned). Without realpath (m10) it is
+    refused and this cell is red."""
+    if spelling == "symlink":
+        alias = fx.base / "alias"
+        alias.symlink_to(fx.home, target_is_directory=True)
+        spelled = str(alias / "knowledge.db")
+    else:
+        (fx.home / "sub").mkdir(exist_ok=True)
+        spelled = str(fx.home / "sub" / ".." / "knowledge.db")
+    canned = json.dumps({"canned": spelling})
+    owner = fake_owner({"contract_version": "1.5", "store_path": spelled}, tool_answer=canned)
+    fx.set_flag(True)
+    reply = fx.call("engram_list", "{}")
+    assert reply == canned, reply
+    assert owner.ops == ["ping", "engram_list"], owner.ops
+
+
+# ---- the shared store-identity helper ------------------------------------------------------------------------
+
+
+def test_5b_the_store_identity_check_is_one_shared_helper(fx):
+    """Cell 5b (shared helper, not a third copy). `_ask_owner_for_store_class` and the new transport both
+    call the ONE helper in engram_core; neither carries its own `realpath` comparison of the ping's path."""
+    core_tree = ast.parse((SRC / "engram_core.py").read_text())
+    server_tree = ast.parse((SRC / "server.py").read_text())
+
+    def calls_of(tree, fname):
+        fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == fname)
+        names = {c.func.id if isinstance(c.func, ast.Name) else c.func.attr
+                 for c in ast.walk(fn) if isinstance(c, ast.Call) and isinstance(c.func, (ast.Name, ast.Attribute))}
+        return fn, names
+
+    ask_fn, ask_calls = calls_of(core_tree, "_ask_owner_for_store_class")
+    assert "_owner_store_identity" in ask_calls
+    transport_fn, transport_calls = calls_of(server_tree, "_tool_read_via_owner")
+    assert "_owner_store_identity" in transport_calls
+    for fn in (ask_fn, transport_fn):
+        assert "realpath" not in {c.func.attr for c in ast.walk(fn)
+                                  if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)}, fn.name
+
+
+def test_5b_the_helper_verdicts(fx, tmp_path, monkeypatch):
+    """The helper's own table: same file (plain, symlink, `..`), different file, no string path, a path that
+    cannot be compared (an OSError from `realpath`, as `_ask_owner_for_store_class` always handled it)."""
+    core = fx.core
+    db = tmp_path / "knowledge.db"
+    db.write_bytes(b"")
+    link_dir = tmp_path / "ln"
+    link_dir.symlink_to(tmp_path, target_is_directory=True)
+    (tmp_path / "d").mkdir()
+    assert core._owner_store_identity({"store_path": str(db)}, db)[0] == "same"
+    assert core._owner_store_identity({"store_path": str(link_dir / "knowledge.db")}, db)[0] == "same"
+    assert core._owner_store_identity({"store_path": str(tmp_path / "d" / ".." / "knowledge.db")}, db)[0] == "same"
+    verdict, detail = core._owner_store_identity({"store_path": str(tmp_path / "other.db")}, db)
+    assert verdict == "different" and str(tmp_path / "other.db") in detail and str(db) in detail
+    for bad in ({}, {"store_path": 3}, {"store_path": None}, "x", None, []):
+        assert core._owner_store_identity(bad, db)[0] == "unnamed"
+    def refuse(path):
+        raise OSError(5, "cell: cannot resolve")
+
+    monkeypatch.setattr(core.os.path, "realpath", refuse)
+    verdict, detail = core._owner_store_identity({"store_path": str(db)}, db)
+    assert verdict == "uncomparable" and "OSError" in detail
+
+
+# ===================================================================================================== m12 flag
+
+
+def test_flag_is_read_through_the_shared_resolver_only(fx):
+    """m12. The key is read through `engramd_owner_flags.flag_on` and nothing else: (a) behaviour: a written
+    non-boolean (`"true"`, `1`) is OFF, a key that is not written is OFF (it is not a default-ON key), only
+    the JSON boolean `true` is ON; (b) source: the key's name appears once as the module constant, and the
+    one reader calls `flag_on` with it and parses no config itself."""
+    flags = sys.modules.get("engramd_owner_flags") or __import__("engramd_owner_flags")
+    cfg = fx.home / "config.json"
+    for value, expected in ((True, True), (False, False), ("true", False), (1, False), (None, False), (ABSENT, False)):
+        fx.set_flag(value)
+        assert flags.flag_on(FLAG_KEY, cfg) is expected, value
+        assert fx.srv._tool_reads_flag_on() is expected, value
+    assert FLAG_KEY not in flags.DEFAULT_ON
+    assert FLAG_KEY.endswith(flags.OWNER_FLAG_SUFFIX)
+    tree = ast.parse((SRC / "server.py").read_text())
+    literals = [n for n in ast.walk(tree) if isinstance(n, ast.Constant) and n.value == FLAG_KEY]
+    assert len(literals) == 1, "the flag key is spelled more than once in server.py (a per-tool reader?)"
+    reader = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_tool_reads_flag_on")
+    assert any(isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == "flag_on"
+               for c in ast.walk(reader))
+    assert not any(isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                   and c.func.attr in ("load", "loads", "read_config_json") for c in ast.walk(reader))
+    fx.set_flag(ABSENT)
+
+
+def test_flag_on_starts_an_owner_for_the_launcher(fx):
+    """The launcher's SessionStart fallback asks `any_owner_flag_on` ("does anything on this seat need an
+    owner?"), matched by the `*_via_owner` pattern: the new key is found by it with no edit there."""
+    flags = __import__("engramd_owner_flags")
+    fx.set_flag(True)
+    assert FLAG_KEY in flags.owner_flags_on(fx.home / "config.json")
+    fx.set_flag(ABSENT)
+    assert FLAG_KEY not in flags.owner_flags_on(fx.home / "config.json")
+
+
+# ===================================================================================================== schema
+
+
+def _dump_tools(srv):
+    names = list(TOOLS) + list(CONTROLS)
+    tools = {t.name: t for t in asyncio.run(srv.mcp.list_tools())}
+    return {n: {"name": tools[n].name, "description": tools[n].description, "input_schema": tools[n].parameters}
+            for n in names}
+
+
+def test_schema_the_eleven_tools_equal_devs(fx):
+    """Schema (A.2). The tool list the agent sees for the seven moved tools and the four untouched controls
+    (name, description, input schema) equals the list captured from dev BEFORE the move (a committed fixture).
+    A changed wrapper docstring (m4) or signature turns this red."""
+    want = json.loads(SCHEMA_FIXTURE.read_text())
+    got = json.loads(json.dumps(_dump_tools(fx.srv)))
+    assert sorted(got) == sorted(want)
+    for name in sorted(want):
+        assert got[name] == want[name], name
+
+
+# ===================================================================================================== import weight
+
+
+def test_import_weight_the_owner_tool_read_path_loads_neither_server_nor_fastmcp(tmp_path):
+    """Import weight (A). In a FRESH interpreter, the owner's lazy loader of the tool-read module imports
+    neither `server` nor `fastmcp` (m5: the owner imports `server`)."""
+    home = tmp_path / "h"
+    home.mkdir()
+    code = textwrap.dedent(f"""
+        import sys
+        sys.path.insert(0, {str(SRC)!r})
+        import engramd_owner as eo
+        mod = eo._engram_tool_reads({str(home)!r})
+        assert mod.__name__ == "engram_tool_reads", mod
+        bad = [m for m in ("server", "fastmcp") if m in sys.modules]
+        assert not bad, bad
+        print("ok")
+    """)
+    env = dict(os.environ, ENGRAM_HOME=str(home), ENGRAM_NO_EMBEDDINGS="1")
+    done = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, env=env, timeout=120)
+    assert done.returncode == 0 and done.stdout.strip().endswith("ok"), (done.stdout[-500:], done.stderr[-800:])
+
+
+# ===================================================================================================== method table
+
+
+def test_method_table_the_seven_are_registered_as_reads_and_the_four_controls_are_not(fx, tmp_path):
+    """Method table. Each of the seven is in `_methods` and `_method_kinds` as `read` and NOT in
+    `NO_STORE_METHODS` (so the displacement guard covers it); `engram_query_pattern`, `engram_surface`,
+    `engram_sign` and `engram_cascade_frontier` are registered NOWHERE (m7)."""
+    o = fx.eo.EngramdOwner(tmp_path / "h")
+    for tool in TOOLS:
+        assert tool in o._methods, tool
+        assert o._method_kinds.get(tool) == "read", tool
+        assert tool not in fx.eo.NO_STORE_METHODS, tool
+    for tool in CONTROLS:
+        assert tool not in o._methods and tool not in o._method_kinds, tool
+        assert tool not in fx.eo.NO_STORE_METHODS
+    assert dict(fx.eo.TOOL_READ_METHODS) == TOOLS
+    assert dict(fx.tool_reads().TOOL_READS) == TOOLS
+
+
+# ===================================================================================================== the wire
+
+
+@requires_linux_owner
+def test_wire_params_are_exact(fx):
+    """Wire (B). `{"payload_json": <str>}` for the tools that take one, `{}` for the three that take none;
+    anything else is a named `invalid_params` and nothing runs. The result is the body's return string."""
+    with fx.owner() as o:
+        sock = o.socket_path
+        for tool, takes in TOOLS.items():
+            if takes:
+                bad = [{}, {"payload_json": 5}, {"payload_json": "{}", "extra": 1}, {"extra": 1}]
+                good = {"payload_json": fx.payload(SEQUENCE[tool][0][0])}
+            else:
+                bad = [{"payload_json": "{}"}, {"extra": 1}]
+                good = {}
+            for params in bad:
+                res = fx.ec.read(tool, params, timeout=10.0, socket_path=sock)
+                assert isinstance(res, fx.ec.Rejected) and res.reason == "invalid_params", (tool, params, res)
+            res = fx.ec.read(tool, good, timeout=10.0, socket_path=sock)
+            assert isinstance(res, fx.ec.Ok) and isinstance(res.result, str), (tool, res)
+            json.loads(res.result)
+
+
+# ===================================================================================================== owner failures
+
+
+@requires_linux_owner
+def test_a_body_that_raises_is_rejected_with_the_type_and_a_fixed_message_and_the_detail_stays_in_the_log(fx, caplog):
+    """Owner (B). A body that raises: `rejected`, reason `tool_read_body_failed`, the exception TYPE and a fixed
+    message on the wire; the detail (which may carry paths or row data) goes to the owner's log only."""
+    tr = fx.tool_reads()
+    real = tr.engram_list
+
+    def boom(payload_json="{}"):
+        raise ValueError("secret detail /private/path 4242")
+
+    tr.engram_list = boom
+    try:
+        with fx.owner() as o, caplog.at_level(logging.WARNING, logger="engramd_owner"):
+            res = fx.ec.read("engram_list", {"payload_json": "{}"}, timeout=10.0, socket_path=o.socket_path)
+    finally:
+        tr.engram_list = real
+    assert isinstance(res, fx.ec.Rejected) and res.reason == "tool_read_body_failed", res
+    wire = json.dumps([res.reason, res.detail, res.remedy])
+    assert "ValueError" in wire and "secret detail" not in wire and "4242" not in wire, wire
+    assert "secret detail" in caplog.text
+
+
+@requires_linux_owner
+def test_a_write_attempt_in_a_body_is_refused_at_the_statement_and_the_store_is_unchanged(fx):
+    """A write attempt (B, D2). A body that tries to WRITE (injected by monkeypatching the moved body) is refused
+    at the statement, the reply is the named `tool_read_write_refused` rejection (distinct from a body that
+    raised), and the store is byte-identical afterwards. Also when the body swallows the refusal. (m6: the read
+    connection loses its guards.)"""
+    tr = fx.tool_reads()
+    real = tr.engram_list
+    before = fx.digest()
+
+    def writer(payload_json="{}"):
+        conn = tr._get_db()
+        conn.execute("INSERT INTO nodes (id, type, claim, created_at) VALUES ('written-by-a-read-tool', 'observation_factual', 'x', 'now')")
+        conn.commit()
+        return "{}"
+
+    def swallower(payload_json="{}"):
+        conn = tr._get_db()
+        try:
+            conn.execute("DELETE FROM nodes")
+        except Exception:
+            pass
+        return "{}"
+
+    try:
+        with fx.owner() as o:
+            for body in (writer, swallower):
+                tr.engram_list = body
+                res = fx.ec.read("engram_list", {"payload_json": "{}"}, timeout=10.0, socket_path=o.socket_path)
+                assert isinstance(res, fx.ec.Rejected) and res.reason == "tool_read_write_refused", (body.__name__, res)
+                assert fx.digest() == before
+    finally:
+        tr.engram_list = real
+    assert fx.digest() == before
+
+
+@requires_linux_owner
+def test_a_non_string_or_oversize_answer_is_a_named_rejection(fx, monkeypatch):
+    """Owner (B). The wire result is the body's return STRING: anything else is `tool_read_result_malformed`;
+    a string over the owner's read-response bound is `result_too_large` (never sent, never read by the client as
+    an outage)."""
+    tr = fx.tool_reads()
+    real = tr.engram_list
+    try:
+        with fx.owner() as o:
+            tr.engram_list = lambda payload_json="{}": {"not": "a string"}
+            res = fx.ec.read("engram_list", {"payload_json": "{}"}, timeout=10.0, socket_path=o.socket_path)
+            assert isinstance(res, fx.ec.Rejected) and res.reason == "tool_read_result_malformed", res
+            monkeypatch.setattr(fx.eo, "MAX_READ_RESPONSE_BYTES", 100)
+            tr.engram_list = lambda payload_json="{}": "x" * 500
+            res = fx.ec.read("engram_list", {"payload_json": "{}"}, timeout=10.0, socket_path=o.socket_path)
+            assert isinstance(res, fx.ec.Rejected) and res.reason == "result_too_large", res
+    finally:
+        tr.engram_list = real
+
+
+@requires_linux_owner
+def test_embedding_cluster_through_the_lender_closes_nothing_for_real(fx):
+    """Cell 9 behaviour through the lender: the body asks `_get_db` for a connection and CLOSES it; on the lent
+    connection `close()` is a no-op, so the owner's dedicated connection stays usable for the next call."""
+    payload = fx.payload('{"node_ids": "@ids"}')
+    off = fx.call("engram_embedding_cluster", payload)
+    fx.set_flag(True)
+    with fx.owner() as o:
+        for _ in range(3):
+            assert fx.call("engram_embedding_cluster", payload) == off
+        conn = o._tool_read_conn
+        assert conn is not None
+        assert conn.execute("SELECT count(*) FROM nodes").fetchone()[0] > 0  # still open
+
+
+# ===================================================================================================== lifecycle
+
+
+@requires_linux_owner
+def test_the_tool_read_connection_is_lazy_dedicated_and_closed_at_stop(fx):
+    """Lifecycle (B). The connection is opened lazily (none before the first tool op), is its own object (never
+    the owner-internal or the client-read connection), and is closed with the others at stop."""
+    o = fx.eo.EngramdOwner(fx.home)
+    o.start(install_signal_handlers=False)
+    try:
+        assert o._tool_read_conn is None
+        res = fx.ec.read("engram_list_focused", {}, timeout=10.0, socket_path=o.socket_path)
+        assert isinstance(res, fx.ec.Ok)
+        conn = o._tool_read_conn
+        assert conn is not None and conn is not o._owner_conn and conn is not o._client_read_conn
+        assert conn.row_factory is sqlite3.Row
+    finally:
+        o.stop()
+    assert o._tool_read_conn is None
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+
+
+@requires_linux_owner
+def test_the_tool_read_connection_is_parked_not_closed_on_a_displaced_substrate(fx):
+    """Lifecycle (B), the displaced case: where `_client_read_conn` must NOT be closed, neither may this one
+    (a clean close of a stale holder checkpoints an orphan WAL over newer data): it is parked."""
+    o = fx.eo.EngramdOwner(fx.home)
+    o.start(install_signal_handlers=False)
+    keep_before = len(fx.eo._DISPLACED_CONNECTIONS_KEEPALIVE)
+    res = fx.ec.read("engram_focus_sets", {}, timeout=10.0, socket_path=o.socket_path)
+    assert isinstance(res, fx.ec.Ok)
+    conn = o._tool_read_conn
+    o._displaced = True
+    try:
+        o.stop()
+        assert any(conn is c for c in fx.eo._DISPLACED_CONNECTIONS_KEEPALIVE[keep_before:]), "not parked"
+        assert conn.execute("SELECT 1").fetchone()[0] == 1, "a displaced owner closed the connection"
+    finally:
+        for c in fx.eo._DISPLACED_CONNECTIONS_KEEPALIVE[keep_before:]:
+            with contextlib.suppress(Exception):
+                c.close()
+        del fx.eo._DISPLACED_CONNECTIONS_KEEPALIVE[keep_before:]
+        with contextlib.suppress(Exception):
+            o._release_maint_lock()
+
+
+@requires_linux_owner
+def test_a_request_after_stop_is_not_served_and_opens_nothing(fx):
+    """Lifecycle (B). Once the owner is stopping, a tool read answers `owner_stopping` and never lazily opens
+    a connection that nothing would close."""
+    o = fx.eo.EngramdOwner(fx.home)
+    o.start(install_signal_handlers=False)
+    o.stop()
+    out = o._handle_tool_read("engram_list_focused", {}, time.monotonic() + 5.0)
+    assert out["status"] == "rejected" and out["reason"] == "owner_stopping", out
+    assert o._tool_read_conn is None
+
+
+# ===================================================================================================== controls
+
+
+@requires_linux_owner
+def test_query_pattern_stays_on_the_server_and_its_telemetry_gains_one_line_per_call_on_both_paths(fx):
+    """Control (design seat ruling 12-17): `engram_query_pattern` is NOT moved. With the flag OFF and ON, it
+    runs on the server, appends exactly one telemetry line per call, and the owner never receives it."""
+    tele = Path(fx.core.DATA_DIR) / "pattern_query_telemetry.jsonl"
+    payload = json.dumps({"pattern_name": "stale_load_bearing"})
+
+    def lines():
+        return len(tele.read_text().splitlines()) if tele.exists() else 0
+
+    base = lines()
+    fx.srv.engram_query_pattern(payload_json=payload)
+    assert lines() == base + 1
+    fx.set_flag(True)
+    with fx.owner() as o:
+        seen = []
+        real = o._dispatch
+
+        def dispatch(request, deadline):
+            seen.append(request.get("method"))
+            return real(request, deadline)
+
+        o._dispatch = dispatch
+        fx.srv.engram_query_pattern(payload_json=payload)
+    assert lines() == base + 2
+    assert "engram_query_pattern" not in seen
+
+
+# ===================================================================================================== sweep
+
+
+def test_sweep_no_body_obtains_a_connection_except_through_get_db():
+    """Sweep (A.3). In the module of moved bodies no line opens a connection: no `sqlite3.connect` and no
+    `sqlite3` import; the one way to a connection is `_get_db`, the forwarder to the seam in
+    `engram_core._get_db`."""
+    src = (SRC / "engram_tool_reads.py").read_text()
+    tree = ast.parse(src)
+    assert not any(isinstance(n, ast.Attribute) and n.attr == "connect" for n in ast.walk(tree)), "a body connects"
+    assert "import sqlite3" not in src
+    forwarder = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_get_db")
+    assert "core._get_db" in ast.unparse(forwarder)
+    for tool in TOOLS:
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == tool)
+        assert not any(isinstance(n, ast.Attribute) and n.attr == "connect" for n in ast.walk(fn)), tool
+
+
+def test_the_ledger_carries_the_owner_connection_and_the_three_named_leftovers():
+    """Ledger (e). The owner's new tool-read connection has its Section 2 row, and the three leftovers each have a
+    row with an owner unit: (1) `engram_cascade_frontier`'s remaining store read stays on the server in S-3a;
+    (2) the timing wrapper's schema bootstrap stays server-side; (3) `engram_query_pattern` stays on the server
+    (two of its patterns embed text and the owner has no embedder) and moves with S-3b."""
+    text = (REPO / "docs" / "internal" / "2652-migration-ledger.md").read_text()
+    rows = [line for line in text.splitlines() if line.startswith("|")]
+    assert any("_tool_read_connection()" in r and "sqlite3.connect(" in r for r in rows)
+    leftover = {key: [r for r in rows if "S-3a leftover " + key in r] for key in ("1", "2", "3")}
+    assert all(len(v) == 1 for v in leftover.values()), leftover
+    assert "engram_cascade_frontier" in leftover["1"][0]
+    assert "_ensure_schema_bootstrap" in leftover["2"][0] and "moves the server-side writes" in leftover["2"][0]
+    assert "engram_query_pattern" in leftover["3"][0] and "S-3b" in leftover["3"][0] and "embed" in leftover["3"][0]
+
+
+# ===================================================================================================== 8 latency
+# Cell 8 is a MEASUREMENT, not a regression cell. Everything below was written, bands and seed included,
+# BEFORE the first run, and is never tuned after seeing results (Amendment 1, pre-registered).
+#   * Per tool family (list-like / analytics / scans): N_CALLS calls per arm, interleaved in a seeded random
+#     order, after WARMUP warm calls per arm, on a fixture store of LAT_OBS observations; source layout.
+#   * The gate is an INTERVAL: a 95% bootstrap interval (RESAMPLES resamples, seed SEED) of each delta
+#     (ON minus OFF, at p50 and at p95); the cell PASSES only if the interval's UPPER bound is under the band.
+#   * NOISE CONTROL FIRST: an A/A pass (OFF vs OFF, same harness, same N, same seed scheme). Its interval's
+#     upper bound must sit well inside the band (<= AA_P50_MS at p50 and <= AA_P95_MS at p95), else the family
+#     reports `INSTRUMENT NOT SENSITIVE ENOUGH`: neither a pass nor a fail.
+#   * The platform is recorded with every row; the band applies per platform.
+# Opt-in: `ENGRAM_S3A_LATENCY=1` (and marked `timing`, so a tracer skips it loudly). Not in the default selection.
+N_CALLS = 200
+WARMUP = 20
+SEED = 20261217
+RESAMPLES = 1000
+BAND_P50_MS = 15.0
+BAND_P95_MS = 40.0
+AA_P50_MS = 5.0
+AA_P95_MS = 15.0
+LAT_OBS = 120
+FAMILIES = {
+    "list-like": [("engram_list", "{}"), ("engram_list", '{"node_type": "observation_factual", "limit": 20}'),
+                  ("engram_list_focused", None), ("engram_focus_sets", None)],
+    "analytics": [("engram_stats", "{}"), ("engram_diagnose", None)],
+    "scans": [("engram_scan_emergence", '{"min_cluster_size": 2, "similarity_threshold": 0.5, "focus": "all"}'),
+              ("engram_embedding_cluster", '{"node_ids": "@ids"}')],
+}
+
+
+def _pct(values, q):
+    s = sorted(values)
+    k = (len(s) - 1) * q
+    lo = int(k)
+    hi = min(lo + 1, len(s) - 1)
+    return s[lo] + (s[hi] - s[lo]) * (k - lo)
+
+
+def _delta_interval(a, b, q, rng):
+    """(point, lo, hi): the delta of the q-quantile of b over a, and its 95% bootstrap interval."""
+    point = _pct(b, q) - _pct(a, q)
+    deltas = []
+    for _ in range(RESAMPLES):
+        ra = [a[rng.randrange(len(a))] for _ in a]
+        rb = [b[rng.randrange(len(b))] for _ in b]
+        deltas.append(_pct(rb, q) - _pct(ra, q))
+    deltas.sort()
+    return point, deltas[int(0.025 * RESAMPLES)], deltas[min(int(0.975 * RESAMPLES), RESAMPLES - 1)]
+
+
+def _measure(fx, tools, flag_a, flag_b, seed):
+    """Interleaved A/B timings in ms: arm A runs with the flag `flag_a`, arm B with `flag_b`."""
+    rng = random.Random(seed)
+    a, b = [], []
+
+    def timed(flag, k):
+        tool, payload = tools[k % len(tools)]
+        p = fx.payload(payload)
+        fx.set_flag(flag)
+        t0 = time.perf_counter()
+        reply = fx.call(tool, p)
+        ms = (time.perf_counter() - t0) * 1000.0
+        # a measurement of a failing call is not a measurement: every timed reply must be the tool's own answer
+        parsed = json.loads(reply)
+        assert isinstance(parsed, dict) and "error" not in parsed and parsed.get("status") not in (
+            "unavailable", "rejected"), (tool, flag, reply[:300])
+        return ms
+
+    for k in range(WARMUP):
+        timed(flag_a, k)
+        timed(flag_b, k)
+    for k in range(N_CALLS):
+        order = [(flag_a, a), (flag_b, b)]
+        rng.shuffle(order)
+        for flag, bucket in order:
+            bucket.append(timed(flag, k))
+    return a, b
+
+
+@requires_linux_owner
+@pytest.mark.timing
+@pytest.mark.skipif(os.environ.get("ENGRAM_S3A_LATENCY") != "1",
+                    reason="cell 8 is a measurement: set ENGRAM_S3A_LATENCY=1 to run it (not in the default selection)")
+def test_8_latency_delta_per_family_flag_off_vs_flag_on(fx, capsys):
+    """Cell 8 (A6, Amendment 1). Prints one row per family and arm pair, with the platform; asserts the
+    interval gate, except where the A/A noise control says the instrument is not sensitive enough."""
+    for i in range(LAT_OBS):  # the module's own store is grown in place; this cell runs last in the file
+        fx.srv.engram_add_observation(payload_json=json.dumps({
+            "url": f"https://example.com/lat{i}", "title": "Latency source",
+            "quoted_text": f"Latency claim number {i}.", "interpretation": "Latency fixture.",
+            "claim": f"Latency claim number {i}.", "quote_type": "attributed_analysis"}))
+    plat = f"{sys.platform} {platform.platform()} python {platform.python_version()} ({platform.python_implementation()})"
+    rows, failures, insensitive = [], [], []
+    # The ON arm talks to a REAL owner PROCESS (not a thread of this one: a thread would leave out the scheduler
+    # hops of a cross-process round trip). The calls it makes are counted on the client side.
+    served = []
+    real_read = fx.ec.read
+
+    def counting_read(method, params, **kw):
+        served.append(method)
+        return real_read(method, params, **kw)
+
+    fx.ec.read = counting_read
+    try:
+        with real_owner_process(fx):
+            rows, failures, insensitive = _measure_all(fx, plat, served)
+    finally:
+        fx.ec.read = real_read
+    fx.set_flag(ABSENT)
+    _print_cell_8(capsys, rows)
+    assert not failures, f"latency band missed for {failures}: see the printed table (a finding, not a changed band)"
+    if insensitive and len(insensitive) == len(FAMILIES):
+        pytest.skip("INSTRUMENT NOT SENSITIVE ENOUGH for every family: neither a pass nor a fail")
+
+
+@contextlib.contextmanager
+def real_owner_process(fx):
+    """`python engramd_owner.py` on the fixture home, until the ping answers; terminated afterwards (a process
+    this cell started, stopped by its own handle)."""
+    errlog = tempfile.TemporaryFile()
+    proc = subprocess.Popen([sys.executable, str(SRC / "engramd_owner.py")], env=dict(os.environ, ENGRAM_HOME=str(fx.home)),
+                            stdout=subprocess.DEVNULL, stderr=errlog)
+    sock = fx.ec.socket_path_for_home(fx.home)
+    try:
+        deadline = time.monotonic() + 60
+        while True:
+            if proc.poll() is not None:
+                errlog.seek(0)
+                raise AssertionError(f"the owner process exited {proc.returncode}: {errlog.read()[-800:]!r}")
+            if isinstance(fx.ec.read("ping", {}, timeout=1.0, socket_path=sock), fx.ec.Ok):
+                break
+            assert time.monotonic() < deadline, "the owner process never answered its ping"
+            time.sleep(0.1)
+        yield proc
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+        errlog.close()
+
+
+def _measure_all(fx, plat, served):
+    rows, failures, insensitive = [], [], []
+    for family, tools in FAMILIES.items():
+        rng = random.Random(SEED)
+        n0 = len(served)
+        aa_a, aa_b = _measure(fx, tools, False, False, SEED)
+        assert len(served) == n0, "the A/A pass reached the owner: both arms must be the direct path"
+        aa50 = _delta_interval(aa_a, aa_b, 0.50, rng)
+        aa95 = _delta_interval(aa_a, aa_b, 0.95, rng)
+        ab_a, ab_b = _measure(fx, tools, False, True, SEED)
+        # the ON arm really went through the owner: one ping and one tool op per call (warm-up included)
+        ops = served[n0:]
+        assert ops.count("ping") == N_CALLS + WARMUP and len(ops) == 2 * (N_CALLS + WARMUP), (family, len(ops))
+        ab50 = _delta_interval(ab_a, ab_b, 0.50, rng)
+        ab95 = _delta_interval(ab_a, ab_b, 0.95, rng)
+        sensitive = aa50[2] <= AA_P50_MS and aa95[2] <= AA_P95_MS
+        verdict = "INSTRUMENT NOT SENSITIVE ENOUGH" if not sensitive else (
+            "PASS" if ab50[2] < BAND_P50_MS and ab95[2] < BAND_P95_MS else "BAND MISSED")
+        absolute = (_pct(ab_a, 0.50), _pct(ab_a, 0.95), _pct(ab_b, 0.50), _pct(ab_b, 0.95))
+        rows.append((family, plat, aa50, aa95, ab50, ab95, verdict, absolute))
+        if verdict == "BAND MISSED":
+            failures.append(family)
+        if not sensitive:
+            insensitive.append(family)
+    return rows, failures, insensitive
+
+
+def _print_cell_8(capsys, rows):
+    with capsys.disabled():
+        print(f"\ncell 8: N={N_CALLS} per arm, warmup={WARMUP}, seed={SEED}, resamples={RESAMPLES}, store={LAT_OBS + 8} observations, "
+              f"bands p50<{BAND_P50_MS} ms p95<{BAND_P95_MS} ms, A/A <= {AA_P50_MS}/{AA_P95_MS} ms, owner = a real process")
+        for family, plat_, aa50, aa95, ab50, ab95, verdict, absolute in rows:
+            f = lambda t: f"{t[0]:+.2f} [{t[1]:+.2f}, {t[2]:+.2f}]"  # noqa: E731
+            print(f"  {family:10s} | {plat_} | A/A p50 {f(aa50)} p95 {f(aa95)} | A/B p50 {f(ab50)} p95 {f(ab95)} | {verdict}")
+            print(f"  {'':10s}   absolute ms, direct p50/p95 {absolute[0]:.2f}/{absolute[1]:.2f}, owner p50/p95 "
+                  f"{absolute[2]:.2f}/{absolute[3]:.2f}")

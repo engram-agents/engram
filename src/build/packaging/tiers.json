@@ -276,6 +276,11 @@
       "note": "The one shared compare-and-set advance of a person's moment-rotation cursor (#3856). Stdlib-only. Essential because the surface hook and engram_query import it (hard dependencies; the hook degrades to no cursor advance if it is missing)."
     },
     {
+      "path": "engram_tool_reads.py",
+      "tier": "essential",
+      "note": "engram-alpha#5297 (S-3a of #2652): the bodies of seven pure-read MCP tools (engram_stats, engram_diagnose, engram_scan_emergence, engram_list_focused, engram_focus_sets, engram_list, engram_embedding_cluster), moved byte for byte out of server.py, plus _parse_payload and the three *_FIELDS constants they use. Imported by server.py (essential) and, lazily, by engramd_owner.py, so the same tier as server.py. Imports neither server nor fastmcp (a cell asserts it in a fresh interpreter): the owner runs the bodies."
+    },
+    {
       "path": "engram_unblock_run.py",
       "tier": "essential",
       "note": "engram-alpha#4421: the server-side client of the owner-held unblock run (session key from engram_signature's shared resolver, owner socket from the caller's own data dir, one reason string per non-Ok answer). Imported by engram_revision.py (essential), so same tier; its only runtime import is engramd_client (guarded), so an owner-less install reads as 'owner unreachable', not a crash."

@@ -578,6 +578,15 @@ import engram_stats as _stats_mod
 import engram_query as _query_mod
 # ---- end #872 wave-8 family imports ----------------------------------
 
+# ---- #5297 (S-3a of #2652): the bodies of seven pure-read tools -------------------------------------
+# The bodies live in engram_tool_reads.py (it must NOT import this module: the engramd owner runs them). The decorated
+# wrappers below keep their name, signature and docstring; each calls `_tool_read`. `_parse_payload` and the three
+# `*_FIELDS` constants of those tools are defined there and imported back (the constants as aliases, at the place each
+# was defined before), so every bare name here keeps resolving.
+import engram_tool_reads as _tool_reads
+from engram_tool_reads import _parse_payload  # noqa: F401  (every other tool in this file uses it)
+# ---- end #5297 tool-read imports -------------------------------------------------------------------
+
 # ---- #872 wave-9 family imports --------------------------------------
 # Module names collide with @mcp.tool function names engram_add_observation
 # and engram_add_observation_batch — mandatory alias convention.
@@ -1661,34 +1670,152 @@ mcp.tool = _timing_mcp_tool
 # ---------------------------------------------------------------------------
 # payload_json parsing helper (#1683)
 # ---------------------------------------------------------------------------
-def _parse_payload(payload_json):
-    """Parse a tool's payload_json string into a dict.
+# `_parse_payload` and the `*_FIELDS` constants of the seven moved tools live in engram_tool_reads.py
+# (imported back near the top of this file, #5297): the moved bodies use them and the owner must not
+# import this module.
 
-    Returns (params, None) on success, or (None, <error-envelope-json-str>) on
-    failure. Catches TypeError (non-str payload) alongside JSONDecodeError so a
-    non-string payload returns the standard error envelope instead of an uncaught
-    exception (issue #1683). Error strings are byte-identical to the prior inline
-    blocks — this is behavior-preserving except that TypeError is now caught.
 
-    alpha#1944 — pops "override_lesson" before returning, if present. It is a
-    reserved field: engram-lesson-tripwire-hook.py's PreToolUse deny gate reads
-    it directly off the RAW tool_input (before the server ever sees the call)
-    to let a single overridden call through a "blocking" lesson. By the time
-    _parse_payload runs, the hook has already made its allow/deny decision —
-    the field has done its job and would otherwise fail every tool's own
-    unknown-field check (each tool's allowlist has no reason to know this
-    name). Stripped here, centrally, rather than added to every tool's
-    allowlist: one choke point instead of a per-tool list nobody keeps
-    current. No-op for the vast majority of calls, which never carry it.
-    """
+# ---------------------------------------------------------------------------
+# The seven pure-read tools: run here, or in the engramd owner (#5297, S-3a of #2652)
+# ---------------------------------------------------------------------------
+# engram_stats, engram_diagnose, engram_scan_emergence, engram_list_focused, engram_focus_sets, engram_list and
+# engram_embedding_cluster. Their bodies are in engram_tool_reads.py; each wrapper below calls `_tool_read`.
+#
+#   * Flag `engramd.tool_reads_via_owner` OFF (the default; NOT in DEFAULT_ON): the body runs in this process, exactly
+#     as before the move.
+#   * Flag ON: BEFORE any tool op, the owner's ping is checked for store identity (`core._owner_store_identity`, the one
+#     shared helper: `realpath` on both sides). Then ONE owner call runs the bare body on the owner's own read
+#     connection. The wire result is the body's return string, returned unchanged. An owner that cannot be reached or
+#     does not answer in time is `unavailable` (with agent and human guidance); an owner that answers and refuses, or
+#     serves another store, is `rejected`. NEVER a direct read, NEVER a fallback: flag OFF is the only opt-out.
+#   * `tool_timing` stays on THIS side: the timing wrapper of the decorated tool measures the whole call, owner hop
+#     included. The schema bootstrap of that wrapper (`_ensure_schema_bootstrap`) is NOT moved: it is the one named
+#     exception to "this process opens knowledge.db zero times", and it runs at most once per store path.
+TOOL_READ_FLAG_KEY = "tool_reads_via_owner"
+# What ONE owner call (the identity ping, then the tool op) may take. A JUDGEMENT, not a measurement: it must exceed the
+# owner's own request deadline (engramd_owner.DEFAULT_REQUEST_DEADLINE, 5 s), so that the owner's typed answer
+# (deadline_exceeded, a refusal) arrives before this side gives up and reports an outage. A cell pins the inequality.
+TOOL_READ_OWNER_TIMEOUT_S = 8.0
+_TOOL_READ_FLAG_OFF_STEP = (
+    f"To go back to the direct-read path meanwhile, set engramd.{TOOL_READ_FLAG_KEY} to false in "
+    "$ENGRAM_HOME/config.json."
+)
+_TOOL_READ_NEVER_DIRECT_STEP = (
+    "Do NOT read knowledge.db directly to work around this; tell the human what is shown here."
+)
+
+
+def _tool_reads_flag_on() -> bool:
+    """True iff `engramd.tool_reads_via_owner` is ON for this home's config. The ONE reader of the key, through the
+    shared resolver (`engramd_owner_flags.flag_on`): only the JSON boolean `true` is ON, an unwritten key is OFF
+    (the key is not in DEFAULT_ON), and a config that cannot be used turns it OFF. A resolver that cannot be loaded
+    reads as OFF, but not silently."""
     try:
-        params = json.loads(payload_json)
-    except (json.JSONDecodeError, TypeError) as e:
-        return None, json.dumps({"error": f"Invalid JSON in payload_json: {e}"})
-    if not isinstance(params, dict):
-        return None, json.dumps({"error": "payload_json must be a JSON object"})
-    params.pop("override_lesson", None)
-    return params, None
+        import engramd_owner_flags
+        return engramd_owner_flags.flag_on(TOOL_READ_FLAG_KEY, core.CONFIG_PATH) is True
+    except (Exception, SystemExit) as exc:
+        import sys as _sys
+        print(f"[engram tool-reads] engramd.{TOOL_READ_FLAG_KEY}: flag resolver unavailable "
+              f"({type(exc).__name__}); reading as OFF", file=_sys.stderr)
+        return False
+
+
+def _tool_read(tool: str, *args) -> str:
+    """Run one of the seven tool bodies: in this process (flag OFF), or in the owner (flag ON)."""
+    if not _tool_reads_flag_on():
+        return _tool_reads.run_body(tool, *args)
+    return _tool_read_via_owner(tool, {"payload_json": args[0]} if args else {})
+
+
+def _tool_read_unavailable(tool: str, reason: str, detail: str, agent_steps, human_steps, socket_path: str = "") -> str:
+    """The `unavailable` reply: the owner could not be reached or did not answer in time. `agent_steps` is what the
+    agent can try itself, `human_steps` what only the user can do (both lists of strings, from the client's own
+    `Unavailable`, plus the two lines every refusal of this transport carries)."""
+    return json.dumps({
+        "status": "unavailable",
+        "tool": tool,
+        "reason": reason,
+        "error": (f"[ENGRAM UNAVAILABLE: the engramd owner did not answer {tool}, so nothing was read. "
+                  f"engramd.{TOOL_READ_FLAG_KEY} is ON, so this server never reads the store directly.]"),
+        "detail": detail,
+        "socket_path": socket_path,
+        "agent_steps": list(agent_steps) + [_TOOL_READ_NEVER_DIRECT_STEP],
+        "human_steps": list(human_steps) + [_TOOL_READ_FLAG_OFF_STEP],
+    })
+
+
+def _tool_read_rejected(tool: str, reason: str, detail: str, remedy: str) -> str:
+    """The `rejected` reply: the owner was reached and refused (or is not the owner of this store)."""
+    return json.dumps({
+        "status": "rejected",
+        "tool": tool,
+        "reason": reason,
+        "error": (f"[ENGRAM: the engramd owner REFUSED {tool} (reason: {reason}); nothing was read and the store "
+                  f"was not read directly.]"),
+        "detail": detail,
+        "remedy": remedy,
+    })
+
+
+def _tool_read_via_owner(tool: str, params: dict) -> str:
+    """Flag ON: ask the owner for `tool`. Order: (1) the ping, whose `store_path` must be this process's store
+    (`core._owner_store_identity`; an owner that serves another store, or names none, is `rejected` naming both
+    paths, and no tool op is sent); (2) ONE tool op; (3) its answer must be the body's return string. Every failure
+    is a typed reply, never an exception and never a direct read."""
+    try:
+        import engramd_client as ec
+    except Exception as exc:  # a build without the client reads as an owner that cannot be reached, never a crash
+        return _tool_read_unavailable(
+            tool, "client_unavailable", f"engramd_client could not be loaded ({type(exc).__name__})",
+            ["Do not retry in a loop: the owner client itself failed to load."],
+            ["This is an install problem: reinstall the plugin and report the Detail line."],
+        )
+    try:
+        sock = ec.socket_path_for_home(Path(core.DATA_DIR))
+        pinged = ec.read("ping", {}, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+        if isinstance(pinged, ec.Ok):
+            verdict, why = core._owner_store_identity(pinged.result)
+            if verdict != "same":
+                this_store = str(core.DB_PATH)
+                sentence = {
+                    "different": f"the owner on this home's socket serves another store {why}",
+                    "unnamed": ("the owner's ping did not name the store it serves (no string `store_path`); the read "
+                                f"cannot be tied to this process's store ({this_store})"),
+                    "uncomparable": f"the owner's store path and this process's store ({this_store}) could not be compared ({why})",
+                }[verdict]
+                return _tool_read_rejected(
+                    tool, "owner_store_mismatch", sentence,
+                    "start the owner of THIS home (a second owner on the same host must not answer for this store), "
+                    f"or set engramd.{TOOL_READ_FLAG_KEY} to false in $ENGRAM_HOME/config.json")
+            answer = ec.read(tool, params, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+        else:
+            answer = pinged
+    except Exception as exc:  # `ec.read` does not raise by contract; belt
+        return _tool_read_unavailable(
+            tool, "client_raised", f"the owner client raised {type(exc).__name__}",
+            ["Do not retry in a loop: the client raised rather than reporting the owner down."],
+            ["This is a client-side bug: report the Detail line."],
+        )
+    if isinstance(answer, ec.Ok):
+        if isinstance(answer.result, str):
+            return answer.result
+        return _tool_read_rejected(
+            tool, "owner_answer_malformed",
+            f"the owner answered a {type(answer.result).__name__}, not the tool's reply string",
+            f"report this; set engramd.{TOOL_READ_FLAG_KEY} to false in $ENGRAM_HOME/config.json to read directly")
+    if isinstance(answer, ec.Unavailable):
+        return _tool_read_unavailable(
+            tool, answer.reason or "unavailable", answer.detail or "", answer.agent_steps, answer.human_steps,
+            str(answer.socket_path or ""))
+    if isinstance(answer, ec.Rejected):
+        remedy = answer.remedy
+        if answer.reason == "unknown_operation":
+            remedy = (f"the running owner predates this tool read: restart the owner on the current build, or set "
+                      f"engramd.{TOOL_READ_FLAG_KEY} to false in $ENGRAM_HOME/config.json")
+        return _tool_read_rejected(tool, answer.reason, answer.detail, remedy)
+    return _tool_read_rejected(
+        tool, "owner_answer_unusable", f"the owner client answered a {type(answer).__name__}",
+        f"report this; set engramd.{TOOL_READ_FLAG_KEY} to false in $ENGRAM_HOME/config.json to read directly")
 
 
 # ---- Ingestion tools ----
@@ -3996,33 +4123,7 @@ def engram_stats(payload_json: str = "{}") -> str:
             window (conditional): present only when mode != "all".
     """
     # ── Parse + validate payload ───────────────────────────────────────────
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    mode = params.get("mode", "all")
-    sections_param = params.get("sections", None)
-
-    _VALID_MODES = {"all", "1-turn", "7-turn", "30-turn"}
-    if mode not in _VALID_MODES:
-        return json.dumps({
-            "error": f"Invalid mode '{mode}'. Must be one of: {sorted(_VALID_MODES)}"
-        })
-
-    # Section name validation is handled inside _stats_impl (engram_stats.py).
-    # engram-alpha#2940: engram_stats DOES compute "health_score" (plus a
-    # sibling "health_score_detail" object) when that section is requested,
-    # reading the latest health-v2 checkpoint via
-    # health.engine.read_latest_composed_summary() -- the same source
-    # engram_diagnose uses. health_score is None when no checkpoint has
-    # ever been written (never a fabricated live number).
-    if sections_param is not None:
-        if not isinstance(sections_param, list):
-            return json.dumps({"error": "sections must be a list of strings"})
-        if not all(isinstance(s, str) for s in sections_param):
-            return json.dumps({"error": "sections must be a list of strings"})
-
-    return _stats_mod._stats_impl(mode=mode, sections=sections_param)
+    return _tool_read("engram_stats", payload_json)
 
 
 # DESIGN INTENT — engram_sign (engram-alpha#3450)
@@ -4194,7 +4295,7 @@ def engram_diagnose() -> str:
           blobs in metadata_quarantine, then DELETE the reviewed rows and fix
           or null any live invalid blob; flare clears when both counts are 0.
     """
-    return _stats_mod._diagnose_impl()
+    return _tool_read("engram_diagnose")
 
 
 # DESIGN INTENT — engram_history
@@ -5960,10 +6061,8 @@ def engram_retype_edge(payload_json: str) -> str:
     return _attach_walguard_banner(_retype_edge_impl(**params))
 
 
-_SCAN_EMERGENCE_FIELDS = frozenset({
-    "min_cluster_size", "similarity_threshold", "focus", "node_type_filter",
-})
 
+_SCAN_EMERGENCE_FIELDS = _tool_reads._SCAN_EMERGENCE_FIELDS  # defined in engram_tool_reads.py (#5297)
 
 
 @mcp.tool(
@@ -6033,19 +6132,7 @@ def engram_scan_emergence(payload_json: str = "") -> str:
     See _scan_emergence_impl for full semantics — kept callable with named
     kwargs for in-server callers.
     """
-    payload_json = payload_json or "{}"
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    unknown = set(params.keys()) - _SCAN_EMERGENCE_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_SCAN_EMERGENCE_FIELDS)}"
-        })
-
-    return _scan_emergence_impl(**params)
+    return _tool_read("engram_scan_emergence", payload_json)
 
 
 _GOAL_TENSION_FIELDS = frozenset({
@@ -7771,7 +7858,7 @@ def engram_list_focused() -> str:
         {status, count, cap, active_set_name, focused: [{id, type, claim,
         confidence, focus_reason, focused_at}]}.
     """
-    return _focus_mod._list_focused_impl()
+    return _tool_read("engram_list_focused")
 
 
 _FOCUS_SAVE_FIELDS = frozenset({
@@ -7978,7 +8065,7 @@ def engram_focus_sets() -> str:
         JSON: {status, count, active_set_name, sets: [{name, node_count,
         description, created_at, last_loaded_at, load_count, is_active}]}.
     """
-    return _focus_mod._focus_sets_impl()
+    return _tool_read("engram_focus_sets")
 
 
 _FOCUS_DELETE_SET_FIELDS = frozenset({
@@ -8132,10 +8219,7 @@ def engram_set_recall_summaries(payload_json: str) -> str:
 #
 # Max-depth-8 nesting on filter trees: practical safety, prevents arbitrary-
 # depth queries from bloating the SQL. Top-level bare list = implicit AND.
-_LIST_FIELDS = frozenset({
-    "node_type", "status", "sort_by", "sort_order", "limit", "filters_json",
-    "fields_json", "unlimited", "include_superseded",
-})
+_LIST_FIELDS = _tool_reads._LIST_FIELDS  # defined in engram_tool_reads.py (#5297), with the body that uses it
 
 
 @mcp.tool(
@@ -8272,16 +8356,7 @@ def engram_list(payload_json: str = "{}") -> str:
     See _list_impl for full semantics — kept callable with named kwargs for
     in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _LIST_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_LIST_FIELDS)}"
-        })
-    return _list_impl(**params)
+    return _tool_read("engram_list", payload_json)
 
 
 # ---------------------------------------------------------------------------
@@ -8414,9 +8489,7 @@ def engram_query_pattern(payload_json: str) -> str:
 # stored embedding column (computed over claim text at filing time).
 # ---------------------------------------------------------------------------
 
-_EMBEDDING_CLUSTER_FIELDS = frozenset({
-    "node_ids", "threshold", "min_cluster_size",
-})
+_EMBEDDING_CLUSTER_FIELDS = _tool_reads._EMBEDDING_CLUSTER_FIELDS  # defined in engram_tool_reads.py (#5297)
 
 
 @mcp.tool(
@@ -8467,97 +8540,7 @@ def engram_embedding_cluster(payload_json: str) -> str:
             embedding_model: model used for stored embeddings (informational).
         On error: {"error": "..."}.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _EMBEDDING_CLUSTER_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_EMBEDDING_CLUSTER_FIELDS)}"
-        })
-    if "node_ids" not in params:
-        return json.dumps({"error": "payload_json must include required field 'node_ids'"})
-    node_ids = params["node_ids"]
-    if not isinstance(node_ids, list) or not all(isinstance(x, str) for x in node_ids):
-        return json.dumps({"error": "'node_ids' must be a list of strings"})
-    if len(node_ids) > 500:
-        return json.dumps({"error": f"Too many node_ids ({len(node_ids)}); max 500"})
-
-    threshold = float(params.get("threshold", 0.55))
-    if not (0.0 <= threshold <= 1.0):
-        return json.dumps({"error": f"'threshold' must be in [0.0, 1.0]; got {threshold}"})
-    min_cluster_size = int(params.get("min_cluster_size", 2))
-    if min_cluster_size < 1:
-        return json.dumps({"error": f"'min_cluster_size' must be >= 1; got {min_cluster_size}"})
-
-    try:
-        conn = _get_db()
-    except Exception as e:
-        return json.dumps({"error": f"DB unavailable: {e}"})
-
-    # Fetch stored embeddings.
-    placeholders = ",".join("?" * len(node_ids)) if node_ids else "NULL"
-    rows = conn.execute(
-        f"SELECT id, embedding FROM nodes WHERE id IN ({placeholders})",
-        node_ids,
-    ).fetchall() if node_ids else []
-
-    id_to_vec: dict[str, list[float]] = {}
-    for row in rows:
-        vec = _decode_embedding(row["embedding"])
-        if vec is not None:
-            id_to_vec[row["id"]] = vec
-
-    unembedded = [nid for nid in node_ids if nid not in id_to_vec]
-    embedded_ids = list(id_to_vec.keys())
-
-    # Union-find clustering (transitive closure).
-    parent: dict[str, str] = {nid: nid for nid in embedded_ids}
-
-    def _find(x: str) -> str:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def _union(x: str, y: str) -> None:
-        px, py = _find(x), _find(y)
-        if px != py:
-            parent[py] = px
-
-    pair_count = 0
-    n = len(embedded_ids)
-    for i in range(n):
-        for j in range(i + 1, n):
-            a, b = embedded_ids[i], embedded_ids[j]
-            sim = core.EmbeddingManager.cosine_similarity(id_to_vec[a], id_to_vec[b])
-            pair_count += 1
-            if sim >= threshold:
-                _union(a, b)
-
-    # Collect groups.
-    groups: dict[str, list[str]] = {}
-    for nid in embedded_ids:
-        root = _find(nid)
-        groups.setdefault(root, []).append(nid)
-
-    clusters = sorted(
-        [g for g in groups.values() if len(g) >= min_cluster_size],
-        key=lambda g: -len(g),
-    )
-    singletons = [
-        nid for nid in embedded_ids
-        if len(groups[_find(nid)]) < min_cluster_size
-    ]
-
-    return json.dumps({
-        "clusters": clusters,
-        "singletons": singletons,
-        "unembedded": unembedded,
-        "pair_count": pair_count,
-        "embedding_model": core.DEFAULT_EMBEDDING_MODEL,
-    })
+    return _tool_read("engram_embedding_cluster", payload_json)
 
 
 # ---------------------------------------------------------------------------

@@ -32,6 +32,16 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
+- Seven read tools can now run in the engramd owner instead of the server (unit S-3a of #2652, part of #5297):
+  `engram_stats`, `engram_diagnose`, `engram_scan_emergence`, `engram_list_focused`, `engram_focus_sets`,
+  `engram_list` and `engram_embedding_cluster`. The setting is `engramd.tool_reads_via_owner` in `config.json`; it
+  is off unless the value is the boolean `true`. With it on, the server first checks that the owner serves this
+  home's store, then asks the owner, and returns the owner's answer unchanged. An owner that is down or too slow gives
+  an `unavailable` reply with steps for the agent and for you; an owner that refuses, or serves another store, gives a
+  `rejected` reply. The server never reads the store itself in either case. The tool names, arguments and
+  descriptions did not change, and with the setting off each tool runs as before. `engram_query_pattern`,
+  `engram_surface`, `engram_sign` and `engram_cascade_frontier` are not part of this change. Because the setting name
+  ends in `_via_owner`, the SessionStart owner launcher starts an owner when it is on.
 - A person named in a prompt (by name, or by an alias of 3 or more characters, or of 2 Chinese, Japanese or Korean characters, that is not an everyday word) now gets
   a one-line card in auto-recall with their pronouns and relation, whether or not the search matched their node
   (#5287). Matching ignores case, so a name that is also a word ("sol") is matched too. At most 4 cards per prompt. A person with a card is no longer also

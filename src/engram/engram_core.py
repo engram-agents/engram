@@ -4479,6 +4479,41 @@ def _owner_answer_words(client, answer) -> str:
     return f"unusable owner answer: {type(answer).__name__}"
 
 
+def _owner_store_identity(ping_result, db_path=None) -> "tuple[str, str]":
+    """The ONE store-identity check of an owner's ping (#5164 item 1, shared with the S-3a tool-read transport, #5297).
+
+    `ping_result` is the `result` of an `Ok` ping; `db_path` is the store THIS process uses (default `DB_PATH`).
+    Returns ``(verdict, detail)``:
+
+      ("same", "")            the ping's `store_path` is this process's store: `realpath` on BOTH sides, because an
+                              owner may legitimately spell the same file through a symlink or a `..` path and a raw
+                              string compare would refuse an honest owner
+      ("unnamed", "")         the ping has no string `store_path` (contract drift, or a peer that is not our owner):
+                              fail closed
+      ("uncomparable", why)   `realpath` raised an OSError: `why` is "<ExceptionName>: <first 80 chars>"
+      ("different", names)    another store path after `realpath`: `names` is "(owner: <path>; this process: <path>)",
+                              each path cut at 200 characters
+
+    "different" is path inequality after `realpath`, NOT proof that the two names are different stores: a bind mount or
+    a case-variant spelling on a case-insensitive filesystem names one file through two realpath strings. Every caller
+    treats it as a refusal (fail closed, retry). `contract_version` is deliberately not gated on: a version check would
+    refuse an owner for a reason unrelated to store identity. Callers word their own refusals from the verdict."""
+    owner_store = ping_result.get("store_path") if isinstance(ping_result, dict) else None
+    if not isinstance(owner_store, str):
+        return "unnamed", ""
+    mine = str(DB_PATH if db_path is None else db_path)
+    try:
+        same_store = os.path.realpath(owner_store) == os.path.realpath(mine)
+    except OSError as exc:
+        return "uncomparable", f"{type(exc).__name__}: {' '.join(str(exc).split())[:80]}"
+    if same_store:
+        return "same", ""
+    return "different", (
+        f"(owner: {owner_store[:200]}{'…' if len(owner_store) > 200 else ''}; "
+        f"this process: {mine[:200]}{'…' if len(mine) > 200 else ''})"
+    )
+
+
 def _ask_owner_for_store_class() -> "tuple[str, object]":
     """Ask the owner to classify the store. Returns ``(route, detail)``:
 
@@ -4511,29 +4546,16 @@ def _ask_owner_for_store_class() -> "tuple[str, object]":
             return "down", None
         if not isinstance(pinged, client.Ok):
             return "declined", _owner_answer_words(client, pinged)
-        result = pinged.result
-        owner_store = result.get("store_path") if isinstance(result, dict) else None
-        if not isinstance(owner_store, str):
+        verdict, why = _owner_store_identity(pinged.result)
+        if verdict == "unnamed":
             return "declined", (
                 "the owner's ping did not name the store it serves (no string `store_path`); "
                 "the classification cannot be tied to this store"
             )
-        try:
-            same_store = os.path.realpath(owner_store) == os.path.realpath(str(DB_PATH))
-        except OSError as exc:
-            return "declined", (
-                f"the store paths could not be compared ({type(exc).__name__}: "
-                f"{' '.join(str(exc).split())[:80]})"
-            )
-        if not same_store:
-            # Path inequality after realpath, NOT proof that the two names are different stores: a bind mount or a
-            # case-variant spelling on a case-insensitive filesystem names one file through two realpath strings.
-            # The message says what was established, and the direction is fail-closed either way (decline, retry).
-            return "declined", (
-                "the owner names a different store path "
-                f"(owner: {owner_store[:200]}{'…' if len(owner_store) > 200 else ''}; "
-                f"this process: {str(DB_PATH)[:200]}{'…' if len(str(DB_PATH)) > 200 else ''})"
-            )
+        if verdict == "uncomparable":
+            return "declined", f"the store paths could not be compared ({why})"
+        if verdict == "different":
+            return "declined", f"the owner names a different store path {why}"
         answer = client.read("store_class", {}, timeout=spec.per_call, socket_path=sock)
         if not isinstance(answer, client.Ok):
             return "declined", _owner_answer_words(client, answer)
