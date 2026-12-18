@@ -975,7 +975,7 @@ def test_a_lookup_behind_an_exclusive_holder_answers_busy_inside_the_client_dead
         owner.stop()
 
 
-def test_the_read_back_connection_does_not_outwait_the_client_deadline(home, monkeypatch):
+def test_the_read_back_connection_waits_a_bounded_time_not_the_sqlite_default_five_seconds(home, monkeypatch):
     # The budget is pinned on the constants. The clock only has to tell a bounded read-back from one on sqlite's
     # default busy wait (5 s); its slack is for a loaded host, where the bounded one has measured over 2 s.
     assert (eo.LEDGER_READBACK_BUSY_SECONDS + lg.LEDGER_SETTLE_WAIT_SECONDS
