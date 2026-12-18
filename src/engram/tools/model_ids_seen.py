@@ -16,8 +16,8 @@ Fields read (the ones ``engram_signature`` reads for the model):
   * Advisory only (the gate does not read it): a ``token_usage_record`` row's ``payload.model``.
 
 Roots: ``~/.claude/projects`` (``*/*.jsonl`` and ``*/*/subagents/*.jsonl``) and ``$CODEX_HOME/sessions`` (default
-``~/.codex/sessions``, ``**/rollout-*.jsonl``).  Window: the last 30 days by row timestamp (a row with none takes
-its file's mtime date; the header says how many); ``--since 1970-01-01`` reads all history.
+``~/.codex/sessions``, ``**/rollout-*.jsonl``).  Window: from today minus 30 days through today inclusive, which is 31 calendar dates,
+by row timestamp (a row with none takes its file's mtime date; the header says how many); ``--since 1970-01-01`` reads all history.
 
 Exit 0: every id read from a gate field inside the window maps.  Exit 3: at least one is UNMAPPED.  Exit 2: usage
 error.  A malformed line is counted, never fatal.
@@ -109,7 +109,11 @@ def _shown(stripped_id: str) -> str:
 
 
 def _row_date(ts):
-    """The UTC date of a row timestamp (ISO text or epoch number), or None."""
+    """The date of a row timestamp (ISO text or epoch number), or None.
+
+    For ISO text it is the date as written in the timestamp (no time-zone conversion; real transcripts are written
+    in UTC); an epoch number is read as UTC.
+    """
     if isinstance(ts, bool):
         return None
     if isinstance(ts, (int, float)):
@@ -129,13 +133,13 @@ def _row_date(ts):
 
 
 def _claude_files(root):
-    main = sorted(glob.glob(os.path.join(root, "*", "*.jsonl")))
-    sub = sorted(glob.glob(os.path.join(root, "*", "*", "subagents", "*.jsonl")))
+    main = sorted(glob.glob(os.path.join(glob.escape(root), "*", "*.jsonl")))
+    sub = sorted(glob.glob(os.path.join(glob.escape(root), "*", "*", "subagents", "*.jsonl")))
     return main, sub
 
 
 def _codex_files(root):
-    return sorted(glob.glob(os.path.join(root, "**", "rollout-*.jsonl"), recursive=True))
+    return sorted(glob.glob(os.path.join(glob.escape(root), "**", "rollout-*.jsonl"), recursive=True))
 
 
 def _good_id(v) -> bool:
@@ -335,7 +339,8 @@ def main(argv=None):
         os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "sessions"),
         help="Codex sessions root (default $CODEX_HOME/sessions, else ~/.codex/sessions)")
     ap.add_argument("--since", type=_date_arg, default=None,
-                    help="first day of the window, YYYY-MM-DD (default: 30 days ago; 1970-01-01 = all history)")
+                    help="first day of the window, YYYY-MM-DD (default: today minus 30 days, so the window runs from "
+                         "that day through today inclusive, 31 calendar dates; 1970-01-01 = all history)")
     ap.add_argument("--json", action="store_true", help="print the report as one JSON object")
     a = ap.parse_args(argv)
     today = datetime.now(timezone.utc).date()

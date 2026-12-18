@@ -183,7 +183,10 @@ def test_8_no_paths_in_output(seat, capsys, json_out):
           [asst(CLAUDE_ID)])
     codex_file(seat, [turn(GPT), usage("gpt-x")])
     code, out = run(seat, capsys, json_out=json_out)
-    assert "claude-subagents: 1 files" in out or json_out
+    if json_out:
+        assert json.loads(out)["files_per_role"] == {"claude": 1, "claude-subagents": 1, "codex": 1}
+    else:
+        assert "claude-subagents: 1 files" in out
     for token in ("ZZsecretdirZZ", "ZZprojdirZZ", "ZZsessionZZ", "ZZagentZZ", "ZZrolloutZZ", "11111111-2222",
                   str(seat["root"]), os.uname().nodename, "rollout-", ".jsonl"):
         assert token not in out, token
@@ -448,3 +451,53 @@ def test_19_long_claude_family_lineage_is_bounded(seat, capsys, json_out):
     code, out = run(seat, capsys, json_out=json_out)
     assert "a" * 200 not in out
     assert len(out) < 4000
+
+
+def test_20_since_day_is_inside_the_window_the_day_before_is_not(seat, capsys):
+    """--since D is the first day of the window: a row dated D is in, a row dated D-1 goes to the older line."""
+    claude_file(seat, [asst(UNMAPPED_NEIGHBOUR, 10), asst("zz-older-id", 11)])
+    code, out = run(seat, capsys, "--since", day(10), json_out=True)
+    rep = json.loads(out)
+    assert [(r["id"], r["rows"], r["first"]) for r in rep["ids"]] == [(UNMAPPED_NEIGHBOUR, 1, day(10))]
+    assert rep["older_than_window_distinct"] == 1
+    assert code == 3
+
+
+def test_21_default_window_is_today_minus_30_through_today(seat, capsys):
+    """The default window is 31 calendar dates: day-30 is in, day-31 is not."""
+    claude_file(seat, [asst(UNMAPPED_NEIGHBOUR, 30), asst("zz-older-id", 31)])
+    code, out = run(seat, capsys, json_out=True)
+    rep = json.loads(out)
+    assert rep["window"]["start"] == day(30) and rep["window"]["end"] == day(0)
+    assert [(r["id"], r["first"]) for r in rep["ids"]] == [(UNMAPPED_NEIGHBOUR, day(30))]
+    assert rep["older_than_window_distinct"] == 1
+    flat = " ".join(tool.__doc__.split())
+    assert "today minus 30 days through today inclusive, which is 31 calendar dates" in flat
+    with pytest.raises(SystemExit):
+        tool.main(["--help"])
+    assert "31 calendar dates" in " ".join(capsys.readouterr().out.split())
+
+
+def test_22_fixture_date_is_per_id_and_field(seat, capsys):
+    """The same unmapped id read in two fields on different days: each fixture line carries its own field's date."""
+    claude_file(seat, [asst(UNMAPPED_NEIGHBOUR, 8), asst(UNMAPPED_NEIGHBOUR, 2)])
+    codex_file(seat, [turn(UNMAPPED_NEIGHBOUR, 6)])
+    code, out = run(seat, capsys, json_out=True)
+    assert code == 3
+    assert sorted(json.loads(out)["fixture_lines"]) == sorted([
+        f"{UNMAPPED_NEIGHBOUR}\tmessage.model, read {day(8)}",
+        f"{UNMAPPED_NEIGHBOUR}\tturn_context.payload.model, read {day(6)}"])
+
+
+def test_23_glob_characters_in_a_root_name_are_literal(seat, capsys):
+    """A root named like a glob class (r[1]) must be read, not matched as a pattern (a false clean otherwise)."""
+    claude = seat["root"] / "r[1]"
+    codex = seat["root"] / "c[1]"
+    write(claude / "proj" / "sess.jsonl", [asst(UNMAPPED_NEIGHBOUR)])
+    write(claude / "proj" / "sess" / "subagents" / "agent-1.jsonl", [asst(UNMAPPED_NEIGHBOUR)])
+    write(codex / "2026" / "01" / "01" / "rollout-1.jsonl", [turn(GPT)])
+    code, out = run({"claude": claude, "codex": codex}, capsys, json_out=True)
+    rep = json.loads(out)
+    assert rep["files_per_role"] == {"claude": 1, "claude-subagents": 1, "codex": 1}
+    assert {r["id"] for r in rep["ids"]} == {UNMAPPED_NEIGHBOUR, GPT}
+    assert code == 3
