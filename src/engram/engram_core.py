@@ -4504,7 +4504,9 @@ def _ask_owner_for_store_class() -> "tuple[str, object]":
         client = owner_read.import_runtime("engramd_client")
         sock = client.socket_path_for_home(spec.home)
         pinged = client.read("ping", {}, timeout=spec.per_call, socket_path=sock)
-        # The client maps a pre-connect OSError (EACCES on the socket included) to `down`, as the sibling readers do, so an owner we cannot connect to for permission reasons reads as "nothing listening".
+        # Only `down` is "nothing is listening". A pre-connect PermissionError (EACCES / EPERM on the socket, #5164)
+        # is its own reason, `permission`: this process cannot reach an owner that may be live, so it falls to the
+        # decline below, never to the direct open.
         if isinstance(pinged, client.Unavailable) and pinged.reason == "down":
             return "down", None
         if not isinstance(pinged, client.Ok):
@@ -7631,11 +7633,15 @@ def _run_db_one_time_setup(
 #   owner LIVE, server-class                                         ask `ensure_setup` ONCE; no setup statement here;
 #   owner up but FAILING (ping not Ok, or the ask fails any other way)  no setup here; a store at the current schema
 #       proceeds, a store behind raises. A no-answer is never read as "the owner is old" nor as leave to migrate.
+#   owner socket UNREACHABLE for this user (ping or `ensure_setup` -> Unavailable `permission`, #5164)  the same safe
+#       route as FAILING (no setup, no ask; current proceeds, behind raises), never `direct`: nothing is known about
+#       the owner, which may be live. Only the wording differs (permission words; restarting the owner cannot help).
 # The caller class of `_get_db()` (#5097): an explicit `setup_wait` argument wins, else the process default, else the
 # server class. `EngramClient(setup_wait=...)` makes its class the process default (`_set_process_setup_wait`), so a hook
 # process stays a hook for every later tool call and never asks `ensure_setup` from its first one. A process that never
 # builds a client with a class has no default and is the server class, as before.
-# A "failing" decision (the ping did not succeed, the ask failed other than `down`, a malformed answer) is remembered
+# A "failing" decision (the ping did not succeed, the ask failed other than `down`, a malformed answer; a `permission`
+# failure too, with its kind remembered for the wording) is remembered
 # in-process for SETUP_OWNER_FAILING_CACHE_S per resolved DB path: inside the window nothing is pinged and nothing is
 # asked (a hung owner costs one ping per window, not one per call), but the read-only version probe still runs every
 # time, so a store behind still raises. The hook class pings with SETUP_OWNER_HOOK_PING_S, below every hook's budget.
@@ -7643,6 +7649,7 @@ SETUP_VIA_OWNER_FLAG_KEY = "setup_via_owner"
 SETUP_OWNER_FAILING_CACHE_S = 30.0
 SETUP_OWNER_HOOK_PING_S = 1.0
 _setup_owner_failing_until: "dict[str, float]" = {}   # resolved DB path -> time.monotonic() expiry
+_setup_owner_failing_kind: "dict[str, str]" = {}      # resolved DB path -> "failing" | "permission" (#5164), for the message
 _PROCESS_SETUP_WAIT: "str | None" = None
 
 
@@ -7685,8 +7692,10 @@ def _setup_owner_spec():
 
 
 def _classify_owner_for_setup(setup_wait: str = SETUP_WAIT_SERVER) -> str:
-    """"live" (ping Ok), "down" (ping Unavailable with reason `down`: nothing is listening) or "failing" (anything
-    else, including a client that cannot be loaded or that raises). The hook class pings with
+    """"live" (ping Ok), "down" (ping Unavailable with reason `down`: nothing is listening), "permission" (ping
+    Unavailable with reason `permission`, #5164: this process cannot reach the owner's socket, so nothing is known about
+    the owner and it must NOT read as `down`) or "failing" (anything else, including a client that cannot be loaded or
+    that raises). The hook class pings with
     SETUP_OWNER_HOOK_PING_S (#5097); every other class with the spec's `per_call`."""
     try:
         from tools import _owner_read as owner_read
@@ -7700,6 +7709,8 @@ def _classify_owner_for_setup(setup_wait: str = SETUP_WAIT_SERVER) -> str:
             return "live"
         if isinstance(pinged, client.Unavailable) and pinged.reason == "down":
             return "down"
+        if isinstance(pinged, client.Unavailable) and pinged.reason == "permission":
+            return "permission"
     except (Exception, SystemExit):
         pass
     return "failing"
@@ -7709,8 +7720,11 @@ def _refuse_beside_owner(text: str) -> "OwnerSetupRefused":
     return OwnerSetupRefused(capped_for_agent(text, DATA_DIR, SETUP_BESIDE_OWNER_MESSAGE_CHARS))
 
 
-def _no_setup_beside_failing_owner(why: str) -> None:
-    """The owner is up but gave no usable answer: this process does NO setup. `PRAGMA user_version` is read through a
+def _no_setup_beside_failing_owner(why: str, kind: str = "failing") -> None:
+    """The owner is up but gave no usable answer (`kind` "failing"), or this process cannot reach the owner's socket
+    (`kind` "permission", #5164): this process does NO setup in either case; only the lead sentence, the "beside ..."
+    clause and the remedy differ, because a permission failure says nothing about whether an owner is up and
+    restarting it cannot help. `PRAGMA user_version` is read through a
     NEW read-only connection (`mode=ro`, deliberately NOT `immutable`: an immutable open of a file the owner is writing
     can read torn state). At or above LATEST_SCHEMA_VERSION returns (the caller proceeds, and does not mark the path
     done, so the next call decides again); below it raises, naming the owner's failure.
@@ -7722,6 +7736,15 @@ def _no_setup_beside_failing_owner(why: str) -> None:
     Known bound (reviewer-fairy finding 2, 12-12): after an ask TIMEOUT the owner may still be inside its always-run,
     non-versioned self-heals with every rung already bumped. `found >= LATEST` then proceeds, as it should (the schema is
     current and those blocks are idempotent); nothing is marked done, so the next call asks again."""
+    if kind == "permission":
+        from tools import _owner_read as owner_read
+        lead = "this process cannot reach the engramd owner's socket (permission)"
+        beside = "an owner it cannot reach"
+        remedy = owner_read.PERMISSION_REMEDY + "."
+    else:
+        lead = f"the engramd owner is up but did not answer ensure_setup ({why})"
+        beside = "a live owner"
+        remedy = "Check the owner log, then restart the owner."
     try:
         uri = Path(DB_PATH).resolve().as_uri() + "?mode=ro"
         probe = sqlite3.connect(uri, uri=True)
@@ -7731,33 +7754,35 @@ def _no_setup_beside_failing_owner(why: str) -> None:
             probe.close()
     except Exception as exc:
         raise _refuse_beside_owner(
-            f"the engramd owner is up but did not answer ensure_setup ({why}), and the store's schema version "
-            f"could not be read ({type(exc).__name__}). This server does not set up the store beside a live "
-            f"owner. Check the owner log, then restart the owner."
+            f"{lead}, and the store's schema version "
+            f"could not be read ({type(exc).__name__}). This server does not set up the store beside "
+            f"{beside}. {remedy}"
         ) from exc
     if found >= LATEST_SCHEMA_VERSION:
         return
     raise _refuse_beside_owner(
-        f"the engramd owner is up but did not answer ensure_setup ({why}), and the store is at schema version "
-        f"{found} while this server needs {LATEST_SCHEMA_VERSION}. This server does not migrate the store beside a "
-        f"live owner. Check the owner log, then restart the owner."
+        f"{lead}, and the store is at schema version "
+        f"{found} while this server needs {LATEST_SCHEMA_VERSION}. This server does not migrate the store beside "
+        f"{beside}. {remedy}"
     )
 
 
 def _decide_setup_beside_owner(setup_wait: str) -> "tuple[str, dict | None]":
     """The once-per-path decision (flag ON). Returns `(route, answer)`:
-      ("direct", None)    run today's setup (owner down);
+      ("direct", None)    run today's setup (owner down: nothing is listening; never a permission failure, #5164);
       ("skip", None)      a hook beside a live owner: nothing, and the path is not marked;
       ("current", None)   the owner gave no answer but the store is at the current schema: proceed, path not marked;
       ("answered", dict)  the owner's `ensure_setup` answer (state current/migrated, versions at least this server's).
     Raises OwnerSetupRefused (capped, no path) when the store must not be used."""
     from tools import _owner_read as owner_read
 
-    def _failing(why: str) -> "tuple[str, None]":
+    def _failing(why: str, kind: str = "failing") -> "tuple[str, None]":
         # Remember the failing decision BEFORE the probe, which may raise: a behind store must still be cached as
-        # "do not ping again", while the probe itself runs on every call.
+        # "do not ping again", while the probe itself runs on every call. `kind` "permission" (#5164) takes the same
+        # safe route with its own wording: the owner's socket is unreachable for this process, not "up and failing".
         _setup_owner_failing_until[_failing_key] = time.monotonic() + SETUP_OWNER_FAILING_CACHE_S
-        _no_setup_beside_failing_owner(why)
+        _setup_owner_failing_kind[_failing_key] = kind
+        _no_setup_beside_failing_owner(why, kind)
         return "current", None
 
     _failing_key = str(Path(DB_PATH).resolve())
@@ -7765,10 +7790,12 @@ def _decide_setup_beside_owner(setup_wait: str) -> "tuple[str, dict | None]":
     if _until is not None:
         if time.monotonic() < _until:
             _no_setup_beside_failing_owner(
-                f"the owner did not answer within the last {SETUP_OWNER_FAILING_CACHE_S:g} s"
+                f"the owner did not answer within the last {SETUP_OWNER_FAILING_CACHE_S:g} s",
+                _setup_owner_failing_kind.get(_failing_key, "failing"),
             )
             return "current", None
         _setup_owner_failing_until.pop(_failing_key, None)
+        _setup_owner_failing_kind.pop(_failing_key, None)
 
     state = _classify_owner_for_setup(setup_wait)
     if state == "down":
@@ -7777,12 +7804,18 @@ def _decide_setup_beside_owner(setup_wait: str) -> "tuple[str, dict | None]":
         return "skip", None
     if state == "failing":
         return _failing("the owner's ping did not succeed")
+    if state == "permission":
+        return _failing("the owner's ping failed for permission", "permission")
     try:
         answer = owner_read.write(_setup_owner_spec(), "ensure_setup", {})
     except Exception as exc:
         reason = getattr(exc, "owner_reason", None)
         if reason == "down":
             return "direct", None  # it died between the ping and the ask
+        if reason == "permission":
+            # #5164: the socket became unreachable between the ping and the ask: nothing was sent and nothing is
+            # known about the owner, so the safe route with the permission wording, never `direct`.
+            return _failing("the ensure_setup request failed for permission", "permission")
         return _failing(f"reason {reason or 'none'}, commit {getattr(exc, 'owner_commit', None) or 'none'}")
     ints = all(isinstance(answer.get(k), int) and not isinstance(answer.get(k), bool)
                for k in ("user_version", "owner_latest_schema_version"))
