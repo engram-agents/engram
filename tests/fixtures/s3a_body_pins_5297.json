@@ -29,12 +29,6 @@
   "sha256": "1482cb8b9bf2f41f4da5e90eaad6d8c7eb8375cf02dbddebecb216b240d47648",
   "signature": ""
  },
- "engram_scan_emergence": {
-  "lines": 13,
-  "returns": "str",
-  "sha256": "0555bb995dbd4fea82f65eccc418220c2d3b054da8b5d40c33306ec688812a55",
-  "signature": "payload_json: str=''"
- },
  "engram_stats": {
   "lines": 27,
   "returns": "str",

@@ -1,17 +1,19 @@
-"""The BODIES of seven pure-read MCP tools, moved byte for byte out of `server.py` (#5297, unit S-3a of #2652).
+"""The BODIES of six pure-read MCP tools, moved byte for byte out of `server.py` (#5297, unit S-3a of #2652).
 
-The seven: engram_stats, engram_diagnose, engram_scan_emergence, engram_list_focused, engram_focus_sets,
-engram_list, engram_embedding_cluster. NOT here (they stay on the server): engram_query_pattern (two of its patterns
+The six: engram_stats, engram_diagnose, engram_list_focused, engram_focus_sets, engram_list,
+engram_embedding_cluster. NOT here (they stay on the server): engram_query_pattern (two of its patterns
 embed text and the owner has no embedder; it moves whole with S-3b), engram_surface, engram_sign (its body reads the
-CALLING process's environment and plugin root) and engram_cascade_frontier (it already asks the owner).
+CALLING process's environment and plugin root), engram_cascade_frontier (it already asks the owner) and
+engram_scan_emergence (its pure-Python cosine loop cannot be interrupted by the owner's statement deadline; bounding
+it changes the tool body, so it is its own change, issue 5323, and it joins the owner route in the unit after that).
 
 Why a module of its own (design seat ruling B, three conditions):
 
   1. The bodies are moved, not rewritten: every function below carries the statements of the body it had in
      `server.py`, character for character (tests/test_s3a_tool_reads_5297.py pins their sha256 against dev's), and the
      module supplies the names they use under the aliases they had there: `core` (engram_core), `_query_mod`
-     (engram_query), `_stats_mod`, `_focus_mod`, `_epistemic_mod`, `_get_db`, `_parse_payload`, the three `*_FIELDS`
-     constants, and the `_scan_emergence_impl` / `_list_impl` / `_decode_embedding` forwarders. `server.py` imports
+     (engram_query), `_stats_mod`, `_focus_mod`, `_get_db`, `_parse_payload`, the two `*_FIELDS`
+     constants, and the `_list_impl` / `_decode_embedding` forwarders. `server.py` imports
      `_parse_payload` and the constants back from here.
   2. The decorated wrappers stay in `server.py` with the SAME name, signature and docstring (the tool schema the agent
      sees is built from them). The wrapper runs the body here in this process (flag `engramd.tool_reads_via_owner` OFF,
@@ -29,7 +31,6 @@ owner runs the bare body and the wrapper in `server` records the timing around t
 import json
 
 import engram_core as core
-import engram_epistemic as _epistemic_mod
 import engram_focus as _focus_mod
 import engram_query as _query_mod
 import engram_stats as _stats_mod
@@ -40,7 +41,6 @@ import engram_stats as _stats_mod
 TOOL_READS = {
     "engram_stats": True,
     "engram_diagnose": False,
-    "engram_scan_emergence": True,
     "engram_list_focused": False,
     "engram_focus_sets": False,
     "engram_list": True,
@@ -49,7 +49,7 @@ TOOL_READS = {
 
 
 def run_body(tool, *args):
-    """Run the body of one of the seven tools by name: `server.py`'s wrapper (flag OFF) and the owner's tool-read
+    """Run the body of one of the six tools by name: `server.py`'s wrapper (flag OFF) and the owner's tool-read
     methods (flag ON) both come through here, so the two arms call the very same function. KeyError for any other name.
 
     STATIC calls, one per tool (no `getattr`, no table of functions): the telemetry gate of tests/test_tiers_manifest.py
@@ -59,8 +59,6 @@ def run_body(tool, *args):
         return engram_stats(*args)
     if tool == "engram_diagnose":
         return engram_diagnose(*args)
-    if tool == "engram_scan_emergence":
-        return engram_scan_emergence(*args)
     if tool == "engram_list_focused":
         return engram_list_focused(*args)
     if tool == "engram_focus_sets":
@@ -75,10 +73,6 @@ def run_body(tool, *args):
 # The compat forwarders `server.py` has under the same names (so the moved bodies read the same here).
 def _get_db(*args, **kwargs):
     return core._get_db(*args, **kwargs)
-
-
-def _scan_emergence_impl(*args, **kwargs):
-    return _epistemic_mod._scan_emergence_impl(*args, **kwargs)
 
 
 def _list_impl(*args, **kwargs):
@@ -118,10 +112,6 @@ def _parse_payload(payload_json):
     params.pop("override_lesson", None)
     return params, None
 
-
-_SCAN_EMERGENCE_FIELDS = frozenset({
-    "min_cluster_size", "similarity_threshold", "focus", "node_type_filter",
-})
 
 _LIST_FIELDS = frozenset({
     "node_type", "status", "sort_by", "sort_order", "limit", "filters_json",
@@ -177,27 +167,6 @@ def engram_diagnose() -> str:
     files: the same uid, the same files, `core.DATA_DIR` being the owner's home.
     """
     return _stats_mod._diagnose_impl()
-
-
-def engram_scan_emergence(payload_json: str = "") -> str:
-    """The body of the `engram_scan_emergence` tool (the scan for emergent cornerstone candidates), moved from server.py unchanged (#5297).
-
-    The decorated wrapper in `server.py` keeps the tool's name, signature and docstring.
-    `core._embedder.cosine_similarity` is a STATIC pure function on stored vectors: no model is loaded.
-    """
-    payload_json = payload_json or "{}"
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-
-    unknown = set(params.keys()) - _SCAN_EMERGENCE_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_SCAN_EMERGENCE_FIELDS)}"
-        })
-
-    return _scan_emergence_impl(**params)
 
 
 def engram_list_focused() -> str:

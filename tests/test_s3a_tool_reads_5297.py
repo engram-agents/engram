@@ -1,13 +1,15 @@
-"""Cells for #5297 (unit S-3a of #2652), phase 1: the SEVEN pure-read tools run in the owner.
+"""Cells for #5297 (unit S-3a of #2652), phase 1: the SIX pure-read tools run in the owner.
 
-Written BEFORE the implementation (contract-first). The seven tools: engram_stats, engram_diagnose,
-engram_scan_emergence, engram_list_focused, engram_focus_sets, engram_list, engram_embedding_cluster.
+Written BEFORE the implementation (contract-first). The six tools: engram_stats, engram_diagnose,
+engram_list_focused, engram_focus_sets, engram_list, engram_embedding_cluster.
 NOT moved (they stay on the server, asserted absent from the owner): engram_query_pattern (two of its
 patterns embed text and the owner has no embedder; it moves with S-3b), engram_surface, engram_sign,
-engram_cascade_frontier.
+engram_cascade_frontier, and engram_scan_emergence (design seat ruling 12-18: its pure-Python cosine loop cannot be
+interrupted by the owner's statement deadline, so it stays on the server, exactly as on dev, until the loop is
+bounded: issue 5323; an exclusion guard pins it).
 
 The contract (design seat ruling B, three conditions; design note v2 decisions D1-D3):
-  * The seven bodies live, byte for byte, in `engram_tool_reads` (a module that imports neither `server`
+  * The six bodies live, byte for byte, in `engram_tool_reads` (a module that imports neither `server`
     nor `fastmcp`); the decorated wrappers stay in `server` with the same name, signature and docstring.
   * Flag `engramd.tool_reads_via_owner` (default OFF, read through `engramd_owner_flags.flag_on` only):
     OFF runs the body in this process; ON asks the owner. ON never falls back to a direct read.
@@ -68,15 +70,16 @@ ABSENT = object()
 TOOLS = {
     "engram_stats": True,
     "engram_diagnose": False,
-    "engram_scan_emergence": True,
     "engram_list_focused": False,
     "engram_focus_sets": False,
     "engram_list": True,
     "engram_embedding_cluster": True,
 }
 # Registered nowhere in the owner (asserted absent from its method table). engram_query_pattern leaves S-3a
-# whole (two patterns embed text); the other three read the calling process's environment or ask the owner.
-CONTROLS = ("engram_query_pattern", "engram_surface", "engram_sign", "engram_cascade_frontier")
+# whole (two patterns embed text); engram_sign and engram_cascade_frontier read the calling process's environment or
+# ask the owner; engram_scan_emergence stays server-side, exactly as on dev (its cosine loop cannot be interrupted by
+# the owner's statement deadline; bounding it changes the tool body: issue 5323). All are untouched controls.
+CONTROLS = ("engram_query_pattern", "engram_surface", "engram_sign", "engram_cascade_frontier", "engram_scan_emergence")
 
 # ---- the payload sequence per tool: (payload or None, expect_error) ----------------------------------------
 # `@ids` is replaced by the fixture's node ids. An invalid-JSON payload and an unknown field are in every
@@ -88,6 +91,7 @@ SEQUENCE = {
         ('{"mode": "bogus"}', True),
     ],
     "engram_diagnose": [(None, False)],
+    # not a moved tool (a control): its payloads drive the exclusion guard and the controls cell, never cell 3a
     "engram_scan_emergence": [
         ("", False), ("{}", False),
         ('{"min_cluster_size": 2, "similarity_threshold": 0.5, "focus": "all"}', False),
@@ -331,8 +335,11 @@ def spy(fx, monkeypatch):
     return OpenSpy(fx, monkeypatch)
 
 
-# The only function on EmbeddingManager a tool body may call under the trap: a pure static function on two stored
-# float lists, with no model behind it (design seat, 12-18). Everything else defined on the class is trapped.
+# The only function on EmbeddingManager a moved body may call under the trap: a pure static function on two stored
+# float lists, with no model behind it (design seat, 12-18). MEASURED, not guessed: of the six moved tools only
+# engram_embedding_cluster reaches an EmbeddingManager function, and it reaches exactly this one (a trace of every
+# function the class defines, over the payload sequence of each tool, found no other call). Everything else defined on
+# the class is trapped.
 TRAP_ALLOWLIST = frozenset({"cosine_similarity"})
 
 
@@ -428,39 +435,85 @@ def test_3a_old_equals_new_through_a_real_owner(fx, tool, monkeypatch):
     assert fx.digest() == before, "the flag-ON arm changed the store"
 
 
-@requires_linux_owner
-def test_3a_scan_emergence_reaches_cosine_similarity_under_the_trap(fx, monkeypatch):
-    """Cell 3a-cosine (design seat, 12-18: the trap must patch `is_available` / `embed` on the EXISTING embedder, and
-    at least one flag-ON cell must actually execute the stored-vector cosine in `_scan_emergence_impl`). The fixture
-    stores embeddings on five nodes; with the flag ON and the trap armed, `engram_scan_emergence` over a threshold the
-    stored vectors clear returns a NON-EMPTY cluster list, and the static `cosine_similarity` is really called (a spy
-    around the real function: a stub that lacked it would be an AttributeError, and one that had it would hide this)."""
-    fx.call("engram_stats", "{}")
-    fx.set_flag(True)
-    calls = []
-    real = fx.core.EmbeddingManager.cosine_similarity
+SCAN_PAYLOAD = '{"min_cluster_size": 2, "similarity_threshold": 0.5, "focus": "all"}'
 
-    def spy(a, b):
-        calls.append(1)
-        return real(a, b)
 
-    served = []
-    with fx.owner() as o:
+class RecordingOwner:
+    """An owner on this home whose dispatch records every method it is asked for."""
+
+    def __init__(self, o):
+        self.served = []
         real_dispatch = o._dispatch
 
         def recording_dispatch(request, deadline):
-            served.append(request.get("method"))
+            self.served.append(request.get("method"))
             return real_dispatch(request, deadline)
 
         o._dispatch = recording_dispatch
-        trap_embedder(fx, monkeypatch)
-        monkeypatch.setattr(fx.core.EmbeddingManager, "cosine_similarity", staticmethod(spy))
-        reply = json.loads(fx.call("engram_scan_emergence",
-                                   fx.payload('{"min_cluster_size": 2, "similarity_threshold": 0.5, "focus": "all"}')))
-    assert served == ["ping", "engram_scan_emergence"], served  # the line ran IN THE OWNER, not in this process
-    assert reply.get("status") not in ("unavailable", "rejected"), reply
-    assert calls, "the stored-vector cosine was never executed: the trap passed without reaching it"
-    assert reply["pool_size"] == 5 and reply["cluster_count"] >= 1 and reply["clusters"], reply
+
+
+@requires_linux_owner
+def test_3a_exclusion_guard_scan_emergence_is_served_server_side_and_never_reaches_the_owner(fx, monkeypatch):
+    """Cell 3a (EXCLUSION GUARD, design seat ruling 12-18). `engram_scan_emergence` is NOT one of the six: its
+    pure-Python cosine loop cannot be interrupted by the owner's statement deadline, so an overrun would answer
+    `unavailable` for a healthy owner. With the flag ON and an owner up, a call to it
+      (a) runs dev's body IN THIS PROCESS (a spy on the server's own `_scan_emergence_impl` sees exactly one call) and
+          the reply is byte-equal to the flag-OFF reply and non-empty (the stored vectors are clustered);
+      (b) sends the owner NOTHING: the methods the owner served during that call are an EMPTY list (not even the
+          identity ping, since the flag-ON path is never entered for this tool), so `served` has no
+          "engram_scan_emergence";
+      (c) is not registered in the owner (`_methods`, `_method_kinds`, `TOOL_READ_METHODS`, `TOOL_READS`), so a direct ask
+          of the owner is an `unknown_operation`.
+    A change that routes it through the owner, or re-registers it there, turns this cell red."""
+    fx.call("engram_stats", "{}")
+    payload = fx.payload(SCAN_PAYLOAD)
+    off = fx.call("engram_scan_emergence", payload)
+    reply_off = json.loads(off)
+    assert reply_off.get("status") not in ("unavailable", "rejected") and "error" not in reply_off, off[:300]
+    assert reply_off["pool_size"] == 5 and reply_off["cluster_count"] >= 1 and reply_off["clusters"], reply_off
+    fx.set_flag(True)
+    impl_calls = []
+    real_impl = fx.srv._scan_emergence_impl
+
+    def spy_impl(*a, **k):
+        impl_calls.append(1)
+        return real_impl(*a, **k)
+
+    with fx.owner() as o:
+        rec = RecordingOwner(o)
+        monkeypatch.setattr(fx.srv, "_scan_emergence_impl", spy_impl)
+        on = fx.call("engram_scan_emergence", payload)
+        served_by_the_call = list(rec.served)
+        registered = ("engram_scan_emergence" in o._methods, "engram_scan_emergence" in o._method_kinds)
+        direct = fx.ec.read("engram_scan_emergence", {"payload_json": payload}, timeout=10.0, socket_path=o.socket_path)
+    assert on == off
+    assert impl_calls == [1], "the body did not run in this process, exactly once"
+    assert "engram_scan_emergence" not in served_by_the_call, served_by_the_call
+    assert served_by_the_call == [], served_by_the_call  # the flag-ON path sends nothing for this tool
+    assert registered == (False, False), registered
+    assert isinstance(direct, fx.ec.Rejected) and direct.reason == "unknown_operation", direct
+    assert "engram_scan_emergence" not in fx.eo.TOOL_READ_METHODS
+    assert "engram_scan_emergence" not in fx.tool_reads().TOOL_READS
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("tool", ["engram_query_pattern", "engram_scan_emergence"])
+def test_3a_family_control_the_unmoved_tools_run_here_and_equal_flag_off_with_the_flag_on(fx, tool):
+    """Cell 3a-family control. The two untouched controls that run on the fixture store with a payload
+    (`engram_query_pattern`, `engram_scan_emergence`) give the same reply with the flag ON and an owner up as with
+    the flag OFF, and the owner is never asked for them: they are not on the owner route. A control routed through the
+    owner (or one that asks the owner's identity ping) turns this cell red."""
+    payload = json.dumps({"pattern_name": "stale_load_bearing"}) if tool == "engram_query_pattern" \
+        else fx.payload(SCAN_PAYLOAD)
+    fx.call("engram_stats", "{}")
+    off = fx.call(tool, payload)
+    fx.set_flag(True)
+    with fx.owner() as o:
+        rec = RecordingOwner(o)
+        on = fx.call(tool, payload)
+    assert rec.served == [], rec.served
+    assert json.loads(on).get("status") not in ("unavailable", "rejected"), on[:300]
+    assert on == off
 
 
 def test_3a_the_normalisation_names_every_volatile_field_and_nothing_else(fx):
@@ -869,10 +922,12 @@ def _dump_tools(srv):
             for n in names}
 
 
-def test_schema_the_eleven_tools_equal_devs(fx):
-    """Schema (A.2). The tool list the agent sees for the seven moved tools and the four untouched controls
-    (name, description, input schema) equals the list captured from dev BEFORE the move (a committed fixture).
-    A changed wrapper docstring (m4) or signature turns this red."""
+def test_schema_the_six_moved_tools_and_the_five_controls_equal_devs(fx):
+    """Schema (A.2). The tool list the agent sees for the six moved tools and the five untouched controls
+    (engram_query_pattern, engram_surface, engram_sign, engram_cascade_frontier, engram_scan_emergence: eleven tools in
+    all) (name, description, input schema) equals the list captured from dev (a committed fixture, regenerated from
+    dev's own server.py). A changed wrapper docstring (m4) or signature turns this red."""
+    assert len(TOOLS) == 6 and len(CONTROLS) == 5
     want = json.loads(SCHEMA_FIXTURE.read_text())
     got = json.loads(json.dumps(_dump_tools(fx.srv)))
     assert sorted(got) == sorted(want)
@@ -906,10 +961,10 @@ def test_import_weight_the_owner_tool_read_path_loads_neither_server_nor_fastmcp
 # ===================================================================================================== method table
 
 
-def test_method_table_the_seven_are_registered_as_reads_and_the_four_controls_are_not(fx, tmp_path):
-    """Method table. Each of the seven is in `_methods` and `_method_kinds` as `read` and NOT in
+def test_method_table_the_six_are_registered_as_reads_and_the_five_controls_are_not(fx, tmp_path):
+    """Method table. Each of the six is in `_methods` and `_method_kinds` as `read` and NOT in
     `NO_STORE_METHODS` (so the displacement guard covers it); `engram_query_pattern`, `engram_surface`,
-    `engram_sign` and `engram_cascade_frontier` are registered NOWHERE (m7)."""
+    `engram_sign`, `engram_cascade_frontier` and `engram_scan_emergence` are registered NOWHERE (m7)."""
     o = fx.eo.EngramdOwner(tmp_path / "h")
     for tool in TOOLS:
         assert tool in o._methods, tool
@@ -1150,19 +1205,23 @@ def test_sweep_no_body_obtains_a_connection_except_through_get_db():
         assert not any(isinstance(n, ast.Attribute) and n.attr == "connect" for n in ast.walk(fn)), tool
 
 
-def test_the_ledger_carries_the_owner_connection_and_the_three_named_leftovers():
-    """Ledger (e). The owner's new tool-read connection has its Section 2 row, and the three leftovers each have a
+def test_the_ledger_carries_the_owner_connection_and_the_four_named_leftovers():
+    """Ledger (e). The owner's new tool-read connection has its Section 2 row, and the four leftovers each have a
     row with an owner unit: (1) `engram_cascade_frontier`'s remaining store read stays on the server in S-3a;
     (2) the timing wrapper's schema bootstrap stays server-side; (3) `engram_query_pattern` stays on the server
-    (two of its patterns embed text and the owner has no embedder) and moves with S-3b."""
+    (two of its patterns embed text and the owner has no embedder) and moves with S-3b; (4) `engram_scan_emergence`
+    stays on the server (its cosine loop cannot be bounded without changing the tool, issue 5323) and joins the owner
+    route in the unit after that issue."""
     text = (REPO / "docs" / "internal" / "2652-migration-ledger.md").read_text()
     rows = [line for line in text.splitlines() if line.startswith("|")]
     assert any("_tool_read_connection()" in r and "sqlite3.connect(" in r for r in rows)
-    leftover = {key: [r for r in rows if "S-3a leftover " + key in r] for key in ("1", "2", "3")}
+    leftover = {key: [r for r in rows if "S-3a leftover " + key in r] for key in ("1", "2", "3", "4")}
     assert all(len(v) == 1 for v in leftover.values()), leftover
     assert "engram_cascade_frontier" in leftover["1"][0]
     assert "_ensure_schema_bootstrap" in leftover["2"][0] and "moves the server-side writes" in leftover["2"][0]
     assert "engram_query_pattern" in leftover["3"][0] and "S-3b" in leftover["3"][0] and "embed" in leftover["3"][0]
+    assert "engram_scan_emergence" in leftover["4"][0] and "5323" in leftover["4"][0] and "the unit after #5323" in leftover["4"][0]
+    assert "seven" not in " ".join(r for r in rows if "S-3a" in r)
 
 
 # ===================================================================================================== 8 latency
@@ -1178,8 +1237,9 @@ def test_the_ledger_carries_the_owner_connection_and_the_three_named_leftovers()
 #   * The platform is recorded with every row; the band applies per platform.
 # Opt-in: `ENGRAM_S3A_LATENCY=1` (and marked `timing`, so a tracer skips it loudly). Not in the default selection.
 # N per arm. 200 is the pre-registered value (Amendment 1). The opt-in env var lowers it ONLY for the real-store run,
-# where one `engram_scan_emergence` call costs seconds (about 3 s on a store of 3,000 nodes) and 200 interleaved
-# calls per arm and pass would take an hour; a run at another N says so in its printed header.
+# where a heavier scan call costs seconds (the override was introduced for `engram_scan_emergence`, about 3 s on a store
+# of 3,000 nodes, which is no longer in this cell) and 200 interleaved calls per arm and pass could take an hour; a run
+# at another N says so in its printed header.
 PREREGISTERED_N = 200
 N_FLOOR = 20  # an override below the warm-up count would print zero-width intervals and a silent A/A control
 
@@ -1209,8 +1269,9 @@ FAMILIES = {
     "list-like": [("engram_list", "{}"), ("engram_list", '{"node_type": "observation_factual", "limit": 20}'),
                   ("engram_list_focused", None), ("engram_focus_sets", None)],
     "analytics": [("engram_stats", "{}"), ("engram_diagnose", None)],
-    "scans": [("engram_scan_emergence", '{"min_cluster_size": 2, "similarity_threshold": 0.5, "focus": "all"}'),
-              ("engram_embedding_cluster", '{"node_ids": "@ids"}')],
+    # the family now holds the one remaining scan (engram_scan_emergence stays server-side, issue 5323); name, bands, N,
+    # seed, resamples and A/A limits are unchanged
+    "scans": [("engram_embedding_cluster", '{"node_ids": "@ids"}')],
 }
 
 

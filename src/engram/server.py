@@ -578,7 +578,7 @@ import engram_stats as _stats_mod
 import engram_query as _query_mod
 # ---- end #872 wave-8 family imports ----------------------------------
 
-# ---- #5297 (S-3a of #2652): the bodies of seven pure-read tools -------------------------------------
+# ---- #5297 (S-3a of #2652): the bodies of six pure-read tools -------------------------------------
 # The bodies live in engram_tool_reads.py (it must NOT import this module: the engramd owner runs them). The decorated
 # wrappers below keep their name, signature and docstring; each calls `_tool_read`. `_parse_payload` and the three
 # `*_FIELDS` constants of those tools are defined there and imported back (the constants as aliases, at the place each
@@ -1670,16 +1670,18 @@ mcp.tool = _timing_mcp_tool
 # ---------------------------------------------------------------------------
 # payload_json parsing helper (#1683)
 # ---------------------------------------------------------------------------
-# `_parse_payload` and the `*_FIELDS` constants of the seven moved tools live in engram_tool_reads.py
+# `_parse_payload` and the `*_FIELDS` constants of the six moved tools live in engram_tool_reads.py
 # (imported back near the top of this file, #5297): the moved bodies use them and the owner must not
 # import this module.
 
 
 # ---------------------------------------------------------------------------
-# The seven pure-read tools: run here, or in the engramd owner (#5297, S-3a of #2652)
+# The six pure-read tools: run here, or in the engramd owner (#5297, S-3a of #2652)
 # ---------------------------------------------------------------------------
-# engram_stats, engram_diagnose, engram_scan_emergence, engram_list_focused, engram_focus_sets, engram_list and
-# engram_embedding_cluster. Their bodies are in engram_tool_reads.py; each wrapper below calls `_tool_read`.
+# engram_stats, engram_diagnose, engram_list_focused, engram_focus_sets, engram_list and engram_embedding_cluster.
+# Their bodies are in engram_tool_reads.py; each wrapper below calls `_tool_read`. engram_scan_emergence is NOT one of
+# them: it stays here exactly as on dev (its pure-Python cosine loop cannot be interrupted by the owner's statement
+# deadline; bounding it changes the tool body, which is its own change, issue 5323).
 #
 #   * Flag `engramd.tool_reads_via_owner` OFF (the default; NOT in DEFAULT_ON): the body runs in this process, exactly
 #     as before the move.
@@ -1722,7 +1724,7 @@ def _tool_reads_flag_on() -> bool:
 
 
 def _tool_read(tool: str, *args) -> str:
-    """Run one of the seven tool bodies: in this process (flag OFF), or in the owner (flag ON)."""
+    """Run one of the six tool bodies: in this process (flag OFF), or in the owner (flag ON)."""
     if not _tool_reads_flag_on():
         return _tool_reads.run_body(tool, *args)
     return _tool_read_via_owner(tool, {"payload_json": args[0]} if args else {})
@@ -6062,8 +6064,10 @@ def engram_retype_edge(payload_json: str) -> str:
     return _attach_walguard_banner(_retype_edge_impl(**params))
 
 
+_SCAN_EMERGENCE_FIELDS = frozenset({
+    "min_cluster_size", "similarity_threshold", "focus", "node_type_filter",
+})
 
-_SCAN_EMERGENCE_FIELDS = _tool_reads._SCAN_EMERGENCE_FIELDS  # defined in engram_tool_reads.py (#5297)
 
 
 @mcp.tool(
@@ -6133,7 +6137,19 @@ def engram_scan_emergence(payload_json: str = "") -> str:
     See _scan_emergence_impl for full semantics — kept callable with named
     kwargs for in-server callers.
     """
-    return _tool_read("engram_scan_emergence", payload_json)
+    payload_json = payload_json or "{}"
+    params, err = _parse_payload(payload_json)
+    if err:
+        return err
+
+    unknown = set(params.keys()) - _SCAN_EMERGENCE_FIELDS
+    if unknown:
+        return json.dumps({
+            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
+                     f"Allowed: {sorted(_SCAN_EMERGENCE_FIELDS)}"
+        })
+
+    return _scan_emergence_impl(**params)
 
 
 _GOAL_TENSION_FIELDS = frozenset({
