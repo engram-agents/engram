@@ -24,11 +24,15 @@ error.  A malformed line is counted, never fatal.
 
 Read-only: files are opened for reading and nothing is written anywhere.  Ids are matched exactly (the lineage
 comes only from ``engram_core.model_id_to_lineage``; no prefix or family guess), the trailing ``[...]`` suffix is
-stripped by the gate's own rule.  No path, directory name, session id or host name is ever printed, and that is
-enforced by one rule: an id read from transcript content is printed only if, after the strip, it fully matches
-``[A-Za-z0-9._:@-]{1,120}`` (the charset of the model table's own keys, plus ``@``).  Any other id is still looked
-up (and still counts toward exit 3 if unmapped) but is printed as ``<withheld id sha256:XXXXXXXXXXXX>`` (the first
-12 hex of the sha256 of the stripped id), so its owner can find it in their own transcript; it gets no fixture line.
+stripped by the gate's own rule.  What is printed is bounded by one rule, and the guarantee is exactly this:
+no path, directory name, session id or project dir name FROM THE SCANNED TREE is ever printed; an id read from
+transcript content is printed only if, after the strip, it fully matches ``[A-Za-z0-9._:@-]{1,120}`` (the charset of
+the model table's own keys, plus ``@``), which admits no whitespace, slash or control character.  Any other id is
+still looked up (and still counts toward exit 3 if unmapped) but is printed as ``<withheld id sha256:XXXXXXXXXXXX>``
+(the first 12 hex of the sha256 of the stripped id), so its owner can find it in their own transcript; it gets no
+fixture line.  The rule does not detect host names: a string of that shape which is not a model id (for example a
+dotted name such as ``host.internal.example.com``) would still print, as UNMAPPED, so read the output before pasting
+it.  A raw id is shown beside its stripped form only if it is the id, at most one space, and a bracket suffix.
 Python standard library plus ``engram_core``; no network.
 """
 
@@ -61,7 +65,9 @@ _DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})")
 _DISPLAYABLE_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120}$")
 # A raw id shown beside its stripped form may differ only by the gate's trailing suffix; its bracket content must
 # pass the same charset, or the raw is omitted.
-_RAW_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120}\s*\[[A-Za-z0-9._:@-]*\]$")
+# At most one plain ASCII space may sit before the bracket: any other whitespace (newline, tab, U+2028, NBSP) would
+# reach the text output and could split a row, so such a raw is omitted.
+_RAW_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120} ?\[[A-Za-z0-9._:@-]*\]$")
 WITHHELD_NOTE = "not a model-id shape; read the exact id from your own transcript before asking for a row"
 
 
@@ -299,9 +305,12 @@ def _date_arg(text):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description=__doc__.splitlines()[0],
-        epilog="No path, host name or session id is ever printed: an id read from a transcript is shown only if it "
-               "matches [A-Za-z0-9._:@-]{1,120} after the suffix strip; any other id is looked up, counted, and "
-               "printed as <withheld id sha256:XXXXXXXXXXXX> (first 12 hex of the sha256 of the stripped id).")
+        epilog="Guarantee: no path, directory name, session id or project dir name from the scanned tree is printed; "
+               "an id read from transcript content is printed only if it matches [A-Za-z0-9._:@-]{1,120} after the "
+               "suffix strip (no whitespace, slash or control character); any other id is looked up, counted, and "
+               "printed as <withheld id sha256:XXXXXXXXXXXX> (first 12 hex of the sha256 of the stripped id). A string "
+               "of that shape that is not a model id (for example a dotted name) would still print, as UNMAPPED, so "
+               "read the output before pasting it.")
     ap.add_argument("--claude-root", default=os.path.expanduser("~/.claude/projects"),
                     help="Claude Code projects root (default ~/.claude/projects)")
     ap.add_argument("--codex-root", default=os.path.join(

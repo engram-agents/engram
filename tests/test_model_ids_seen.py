@@ -356,3 +356,47 @@ def test_15_fixture_date_is_earliest_sighting_overall(seat, capsys):
     assert rep["ids"][0]["first"] == day(5) and rep["ids"][0]["rows"] == 1
     assert rep["fixture_lines"] == [f"{UNMAPPED_NEIGHBOUR}\tmessage.model, read {day(40)}"]
     assert rep["older_than_window_distinct"] == 0
+
+
+RAW_WS = ["\n", "\r", "\t", "\u2028", "\u00a0"]
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_16_whitespace_before_bracket_never_reaches_output(seat, capsys, json_out):
+    ids = {ws: f"zzws-{i}" for i, ws in enumerate(RAW_WS)}
+    claude_file(seat, [asst(f"{mid}{ws}[1m]") for ws, mid in ids.items()] + [asst(CLAUDE_ID + " [1m]")])
+    code, out = run(seat, capsys, json_out=json_out)
+    assert code == 3
+    if json_out:
+        rep = json.loads(out)
+        raws = {r["id"]: r["raw"] for r in rep["ids"]}
+        for mid in ids.values():
+            assert mid in raws and raws[mid] == []
+        assert raws[CLAUDE_ID] == [CLAUDE_ID + " [1m]"]
+    else:
+        rows = [ln for ln in out.splitlines() if "  message.model  " in ln]
+        assert len(rows) == len(RAW_WS) + 1  # no split row
+        assert len(out.rstrip("\n").splitlines()) == len(out.rstrip("\n").split("\n"))
+        for mid in ids.values():
+            assert any(ln.startswith(f"{mid}  message.model") for ln in rows)
+        assert f"{CLAUDE_ID} (raw: {CLAUDE_ID} [1m])  message.model" in out
+        assert out.count("(raw:") == 1
+    # "\n" is the line separator and "\t" the fixture-line separator; neither may come from a raw id.
+    for ws in ("\r", "\u2028", "\u00a0"):
+        assert ws not in out
+    body = [ln for ln in out.split("\n") if not ln.startswith("zzws-") or "  message.model  " in ln]
+    assert all("\t" not in ln for ln in body)
+
+
+def test_17_documented_dotted_non_model_string_prints_as_unmapped(seat, capsys):
+    """The documented bound: a dotted string of model-id shape is not detected as a host name; it prints, UNMAPPED."""
+    dotted = "host.internal.example.com"
+    claude_file(seat, [asst(dotted)])
+    code, out = run(seat, capsys)
+    assert code == 3
+    assert f"{dotted}  message.model  UNMAPPED" in out
+    assert "withheld" not in out
+    assert "read the output before pasting it" in " ".join(tool.__doc__.split())
+    with pytest.raises(SystemExit):
+        tool.main(["--help"])
+    assert "read the output before pasting it" in " ".join(capsys.readouterr().out.split())
