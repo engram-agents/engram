@@ -340,6 +340,8 @@ def embedder_functions(core) -> set:
     """Every non-dunder function (plain, static or class method) defined on `EmbeddingManager`, ENUMERATED AT TEST
     TIME from the class, never from a hand-kept list: a method added later is trapped by default."""
     names = set()
+    # Limit: a non-function member (a `property`, say) is not enumerated. None exists today; if one is added that can
+    # reach the model, this enumeration must grow to cover it (and the guard cell below will not notice by itself).
     for name, member in vars(core.EmbeddingManager).items():
         if name.startswith("__") and name.endswith("__"):
             continue
@@ -1178,7 +1180,23 @@ def test_the_ledger_carries_the_owner_connection_and_the_three_named_leftovers()
 # N per arm. 200 is the pre-registered value (Amendment 1). The opt-in env var lowers it ONLY for the real-store run,
 # where one `engram_scan_emergence` call costs seconds (about 3 s on a store of 3,000 nodes) and 200 interleaved
 # calls per arm and pass would take an hour; a run at another N says so in its printed header.
-N_CALLS = int(os.environ.get("ENGRAM_S3A_LATENCY_N", "200"))
+PREREGISTERED_N = 200
+N_FLOOR = 20  # an override below the warm-up count would print zero-width intervals and a silent A/A control
+
+
+def _n_calls() -> int:
+    """The override is parsed defensively: anything that is not an integer of at least `N_FLOOR` is ignored (a bad
+    value must not break collection of the file, nor weaken the gate down to one sample)."""
+    raw = os.environ.get("ENGRAM_S3A_LATENCY_N")
+    try:
+        n = int(raw) if raw else PREREGISTERED_N
+    except ValueError:
+        return PREREGISTERED_N
+    return n if n >= N_FLOOR else PREREGISTERED_N
+
+
+N_CALLS = _n_calls()
+N_OVERRIDDEN = N_CALLS != PREREGISTERED_N  # a run at another N is a MEASUREMENT, never a gate
 WARMUP = 20
 SEED = 20261217
 RESAMPLES = 1000
@@ -1194,6 +1212,19 @@ FAMILIES = {
     "scans": [("engram_scan_emergence", '{"min_cluster_size": 2, "similarity_threshold": 0.5, "focus": "all"}'),
               ("engram_embedding_cluster", '{"node_ids": "@ids"}')],
 }
+
+
+def test_8_the_n_override_is_parsed_defensively_and_cannot_fall_below_its_floor(monkeypatch):
+    """Cell 8's N override (real-store run only). Unset, empty, non-integer, and below-floor values all give the
+    pre-registered N (a bad value must neither break collection nor weaken the gate to one sample); a valid value at
+    or above the floor is used, and `N_OVERRIDDEN` marks that run non-gating."""
+    for raw, expected in [(None, 200), ("", 200), ("abc", 200), ("1.5", 200), ("1", 200), ("19", 200),
+                          ("20", 20), ("40", 40), ("200", 200)]:
+        if raw is None:
+            monkeypatch.delenv("ENGRAM_S3A_LATENCY_N", raising=False)
+        else:
+            monkeypatch.setenv("ENGRAM_S3A_LATENCY_N", raw)
+        assert _n_calls() == expected, (raw, expected)
 
 
 def _pct(values, q):
@@ -1348,9 +1379,11 @@ def _measure_all(fx, plat, served):
         verdict = "INSTRUMENT NOT SENSITIVE ENOUGH" if not sensitive else (
             "PASS" if ab50[2] < BAND_P50_MS and ab95[2] < BAND_P95_MS else "BAND MISSED")
         absolute = (_pct(ab_a, 0.50), _pct(ab_a, 0.95), _pct(ab_b, 0.50), _pct(ab_b, 0.95))
+        if verdict == "BAND MISSED" and not N_OVERRIDDEN:
+            failures.append(family)  # only the pre-registered N gates
+        if N_OVERRIDDEN:
+            verdict += f" [OVERRIDE of pre-registered N={PREREGISTERED_N}: NON-GATING]"
         rows.append((family, plat, aa50, aa95, ab50, ab95, verdict, absolute))
-        if verdict == "BAND MISSED":
-            failures.append(family)
         if not sensitive:
             insensitive.append(family)
     return rows, failures, insensitive
@@ -1358,6 +1391,9 @@ def _measure_all(fx, plat, served):
 
 def _print_cell_8(capsys, rows, store_desc):
     with capsys.disabled():
+        if N_OVERRIDDEN:
+            print(f"\ncell 8 OVERRIDE: N={N_CALLS} per arm instead of the pre-registered {PREREGISTERED_N}: "
+                  "every verdict below is NON-GATING (a measurement, not the pre-registered gate)")
         print(f"\ncell 8: N={N_CALLS} per arm, warmup={WARMUP}, seed={SEED}, resamples={RESAMPLES}, store={store_desc}, "
               f"bands p50<{BAND_P50_MS} ms p95<{BAND_P95_MS} ms, A/A <= {AA_P50_MS}/{AA_P95_MS} ms, owner = a real process")
         for family, plat_, aa50, aa95, ab50, ab95, verdict, absolute in rows:
