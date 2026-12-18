@@ -65,7 +65,7 @@ def test_every_rung_has_a_description():
 
 
 def test_outcome_is_recorded_for_a_caller_that_is_not_the_owner(home, monkeypatch):
-    core = _store_at(home, engram_core.LATEST_SCHEMA_VERSION - 1)
+    core = _store_at(home, engram_core.RETRACT_BACKFILL_RUNG - 1)
     monkeypatch.setattr(core, "_backfill_pre_machine_retract_markers",
                         lambda *a, **k: (_ for _ in ()).throw(sqlite3.DatabaseError("boom")))
     outcome = _run(core, home)

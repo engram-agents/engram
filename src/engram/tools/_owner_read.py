@@ -583,6 +583,8 @@ def write(spec: OwnerReadSpec, method: str, params: dict, request_id: str | None
                       safe only when the op is idempotent (fill_embeddings is: a compare-and-set).
       COMMITTED, NOT VERIFIED   Rejected(commit="committed_unverified", e.g. readback_mismatch): the owner
                       committed and its own read-back failed.
+      COMMITTED, REPLY GONE     Rejected(commit="committed", replayed_unreproducible): a replay of a committed
+                      write whose reply was too large to store.
       refused         any other Rejected: nothing was committed.
     An `Ok` whose result is not a dict is the malformed class and raises too."""
     err, key = spec.error_cls, spec.flag_key
@@ -640,6 +642,11 @@ def write(spec: OwnerReadSpec, method: str, params: dict, request_id: str | None
         if commit == "committed_unverified":
             raise _tagged(err(
                 f"the engramd owner {method} COMMITTED but could not verify it ({result.reason}: "
+                f"{result.detail}); {result.remedy}. Not writing the store directly."
+            ), result.reason, commit)
+        if commit == "committed":
+            raise _tagged(err(
+                f"the engramd owner {method} COMMITTED, but its reply cannot be reproduced ({result.reason}: "
                 f"{result.detail}); {result.remedy}. Not writing the store directly."
             ), result.reason, commit)
         raise _tagged(err(

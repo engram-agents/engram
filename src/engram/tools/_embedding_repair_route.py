@@ -24,7 +24,7 @@ store is unwritten or only marked, and every later batch would do the same), nev
 Failures are typed (all subclass `RouteError`, which carries `.results`):
   RouteChanged       the flag no longer matches the route this run opened with.
   OwnerFlagOff       the owner refused `flag_off`: this caller's route is stale (the owner's route-integrity refusal).
-  OwnerUnavailable   every other owner failure; `.reason`, `.commit` (None, "indeterminate" or "committed_unverified") and
+  OwnerUnavailable   every other owner failure; `.reason`, `.commit` (None, "indeterminate", "committed_unverified" or "committed") and
                      `.request_id` (the id used, so part B retries the SAME batch with the SAME id, which the owner replays
                      instead of re-writing).
   DirectWriteError   the direct route failed mid-batch; `.results` holds the rows already committed, in order.
@@ -88,7 +88,7 @@ class OwnerUnavailable(RouteError):
     stands for an owner answer that carried no reason: nothing here distinguishes the two). "path_too_long" (#4868) is the
     client's own code for a socket path it cannot address: nothing was sent, so `.commit` is None; "permission" (#5164) is
     the client's code for a socket this caller cannot reach (EACCES / EPERM): nothing was sent either, `.commit` is None; `.commit` is
-    None, "indeterminate" or "committed_unverified"; `.request_id` is the id the batch was sent with (None only when `open_route`'s
+    None, "indeterminate", "committed_unverified" or "committed"; `.request_id` is the id the batch was sent with (None only when `open_route`'s
     ping failed). The message is built from `_owner_read`'s own, which `owner_read.ping` and `owner_read.write` raise as this
     class (it is the spec's `error_cls`), so a bare `OwnerUnavailable(message)` is valid."""
 

@@ -1143,7 +1143,8 @@ def _cascade_start_unblock_impl(node_ids=None) -> str:
             return json.dumps({"error": "nothing pending under these nodes; nothing to unblock"})
         started = _unblock.start(core.DATA_DIR, session, ids, "explicit")
         if not started["ok"]:
-            return json.dumps({"error": f"could not start the unblock run: {started['error']}"})
+            error = started["error"] if started.get("written") else f"could not start the unblock run: {started['error']}"
+            return json.dumps({"error": error})
         summary = _cascade_run_summary(conn, started["run"], pending_ids)
     finally:
         conn.close()
@@ -1168,7 +1169,8 @@ def _cascade_end_unblock_impl() -> str:
         return json.dumps({"ended": None, "note": "no session id resolved; no run can exist for this session"})
     ended = _unblock.end(core.DATA_DIR, session)
     if not ended["ok"]:
-        return json.dumps({"error": f"could not end the unblock run: {ended['error']}"})
+        error = ended["error"] if ended.get("written") else f"could not end the unblock run: {ended['error']}"
+        return json.dumps({"error": error})
     out = {"ended": ended["ended"]}
     if ended.get("expired"):
         out["unblock_run_expired"] = ended["expired"]
@@ -1248,7 +1250,8 @@ def _cascade_unblock_on_derive_refusal(conn, block: dict, supporting_ids: list) 
                 started = True
                 lines.append(f"unblock run started for {', '.join(targets)}")
             else:
-                lines.append(f"unblock run not started: {res['error']}; use engram_cascade_frontier(node_id=...)")
+                lines.append(res["error"] if res.get("written") else
+                             f"unblock run not started: {res['error']}; use engram_cascade_frontier(node_id=...)")
     if expired_line:
         lines.append(expired_line)
     if status == "blocked_tainted":

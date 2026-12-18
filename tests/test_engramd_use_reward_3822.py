@@ -200,6 +200,17 @@ def norm(sql: str) -> str:
     return " ".join(_NUM.sub("?", s).split())
 
 
+def ledger_row(owner, request_id: str):
+    """(params_digest, reply, verdict) of the use_reward row for `request_id`, or None (#5298)."""
+    conn = sqlite3.connect(str(owner.store_path))
+    try:
+        return conn.execute(
+            "SELECT params_digest, reply, verdict FROM owner_write_ledger WHERE method = 'use_reward' AND request_id = ?",
+            (request_id.encode(),)).fetchone()
+    finally:
+        conn.close()
+
+
 # --- constants and the kind registry (8a, 8a-default) ----------------------------------------
 
 
@@ -208,7 +219,6 @@ def test_constants_are_named_and_pinned():
     assert eo.USE_REWARD_MAX_IDS == 500
     assert eo.USE_REWARD_NODE_ID_MAX_BYTES == 256
     assert eo.USE_REWARD_REQUEST_ID_MAX_BYTES == 128
-    assert eo.USE_REWARD_DEDUPE_CAP == 1024
     assert eo.METHOD_KINDS == frozenset({"read", "write"})
     assert ec.CONTRACT_VERSION == "1.5"
 
@@ -459,7 +469,7 @@ def test_a_post_commit_value_that_differs_is_not_ok_and_names_the_id(owner):
     assert "cannot be undone" in res.detail or "committed" in res.detail
     # the commit stands (it cannot be undone at that point): committed-but-unverified, reported loudly
     assert three(owner.store_path)["n_mid"][0] == 0.55
-    assert len(calls) == 2
+    assert len(calls) == 3  # in-transaction, same connection, fresh connection (#5298)
 
 
 @requires_linux_owner
@@ -543,44 +553,6 @@ def test_two_concurrent_same_request_id_calls_bump_once(owner):
     oks = [ok_result(r) for r in results]
     assert sorted(o["duplicate"] for o in oks) == [False, True]
     assert three(owner.store_path)["n_mid"][0] == 0.55
-
-
-@requires_linux_owner
-def test_the_dedupe_store_is_bounded_lru_eviction_means_a_replay_bumps_again(owner, monkeypatch):
-    """Pinned honestly: past the cap the OLDEST request_id is forgotten, and a replay of it bumps again."""
-    monkeypatch.setattr(eo, "USE_REWARD_DEDUPE_CAP", 3)
-    for i in range(4):
-        ok_result(call(owner, ["n_other"], request_id=f"lru-{i}"))
-    assert len(owner._use_reward_seen) == 3
-    q = three(owner.store_path)["n_other"][0]
-    again = ok_result(call(owner, ["n_other"], request_id="lru-0"))
-    assert again["duplicate"] is False
-    assert three(owner.store_path)["n_other"][0] > q
-    # a recent id is still deduped (LRU: touching refreshes)
-    r = ok_result(call(owner, ["n_other"], request_id="lru-3"))
-    assert r["duplicate"] is True
-
-
-@requires_linux_owner
-def test_KNOWN_BOUND_an_owner_restart_forgets_request_ids_so_a_retry_double_bumps(home):
-    """NOT coverage. The dedupe store is in-memory: an owner restart between commit and ack followed by a client
-    retry of the same request_id bumps a SECOND time (a small monotone over-credit, not corruption). A persisted
-    dedupe table is a schema change and out of scope (design seat). This cell pins the bound so it is never
-    mistaken for idempotency across restarts."""
-    db = make_store(home)
-    o1 = _start(home)
-    try:
-        assert ok_result(call(o1, ["n_mid"], request_id="restart-1"))["duplicate"] is False
-    finally:
-        o1.stop()
-    assert three(db)["n_mid"][0] == 0.55
-    o2 = _start(home)
-    try:
-        r = ok_result(call(o2, ["n_mid"], request_id="restart-1"))
-    finally:
-        o2.stop()
-    assert r["duplicate"] is False  # the bound: forgotten across the restart
-    assert three(db)["n_mid"][0] == round(0.55 + 0.1 * 0.45, 6)  # bumped twice
 
 
 # --- restamp failure, config parity -------------------------------------------------------------
@@ -714,7 +686,9 @@ def test_8c_only_the_three_columns_of_existing_rows_change(owner):
                 assert x == y and type(x) is type(y), (cols[i], x, y)
     assert changed <= set(THREE) and "utility_score" in changed and "recall_turn" in changed
     assert [r for r in after if r[0] == "n_other"] == [r for r in before if r[0] == "n_other"]
-    assert table_counts(owner.store_path) == counts  # no row created anywhere
+    after_counts = table_counts(owner.store_path)
+    assert after_counts.pop("owner_write_ledger") == counts.pop("owner_write_ledger") + 1  # the op's own record
+    assert after_counts == counts  # no other row created anywhere
     assert "missing_id" not in three(owner.store_path)
 
 
@@ -735,6 +709,11 @@ EXPECTED_STATEMENTS = {
     # handler), restore the prior value. Both literal forms normalise to these two shapes.
     "PRAGMA busy_timeout",
     "PRAGMA busy_timeout = ?",
+    # the write ledger (#5298): the lookup, the row in the op's transaction, the read-back, the verdict commit
+    "SELECT params_digest, reply, verdict FROM owner_write_ledger WHERE method = ? AND request_id = x?",
+    "INSERT INTO owner_write_ledger (method, request_id, params_digest, reply, verdict, committed_at) VALUES (?, x?, ?, ?, ?, ?)",
+    "SELECT ? FROM owner_write_ledger WHERE method = ? AND request_id = x?",
+    "UPDATE owner_write_ledger SET reply = ?, verdict = ? WHERE method = ? AND request_id = x?",
 }
 
 
@@ -1179,7 +1158,7 @@ def test_a_busy_refusal_is_not_recorded_so_the_same_request_id_retry_runs(owner,
         assert call(owner, ["n_mid"], request_id="retry-1").reason == "busy"
     finally:
         _release(blocker)
-    assert "retry-1" not in owner._use_reward_seen
+    assert ledger_row(owner, "retry-1") is None
     r = ok_result(call(owner, ["n_mid"], request_id="retry-1"))
     assert r["duplicate"] is False and three(owner.store_path)["n_mid"][0] == 0.55
 
@@ -1273,6 +1252,7 @@ _FLAT_MODULES = [
     "engram_regular_io.py", "engram_restamp.py", "engram_config_io.py", "engram_moment_cursor.py",
     "engram_home_resolver.py",  # #3863 step 2: engramd_client and engramd_owner import it
     "engram_checkpoint_log.py",  # #5100 slice 3: engramd_owner imports it
+    "engramd_ledger.py",  # #5298: engramd_owner imports it
 ]
 
 
@@ -1326,7 +1306,7 @@ def test_the_two_read_back_reads_run_in_the_right_phases_expected_in_the_txn_act
 
     owner._use_reward_read_rows = recording
     ok_result(call(owner, ["n_mid"]))
-    assert phases == [True, False], phases
+    assert phases == [True, False, False], phases  # the third is the fresh connection (#5298)
 
 
 @requires_linux_owner
@@ -1388,7 +1368,7 @@ def test_a_BaseException_rolls_the_transaction_back_and_the_next_op_does_not_com
         owner._handle_use_reward(params, _t.monotonic() + 5.0)
     monkeypatch.setattr(er, "use_reward", real)
     assert owner._owner_conn.in_transaction is False
-    assert "boom-1" not in owner._use_reward_seen
+    assert ledger_row(owner, "boom-1") is None
     owner._owner_conn.execute("UPDATE nodes SET claim = claim WHERE id = 'n_other'")  # permissive authorizer is back
     owner._owner_conn.rollback()
     assert three(owner.store_path)["n_mid"] == (0.5, 0.4, 2)  # nothing committed by the aborted request
@@ -1421,12 +1401,18 @@ def test_the_dedupe_entry_stores_a_32_byte_digest_not_the_ids(owner):
     ids = [("x" * 249) + f"{i:07d}" for i in range(500)]  # 500 ids of 256 bytes
     assert all(len(i.encode()) == 256 for i in ids)
     ok_result(call(owner, ids, request_id="big-1"))
-    fp = owner._use_reward_seen["big-1"]["fp"]
-    assert isinstance(fp, bytes) and len(fp) == 32, type(fp)
+    digest, reply, _verdict = ledger_row(owner, "big-1")
+    assert len(digest) == 64 and ids[0] not in digest
+    assert ids[0] not in reply  # none of these ids exists, so the reply names none
     res = call(owner, ids[:499], request_id="big-1")
     assert isinstance(res, ec.Rejected) and res.reason == "use_reward_request_id_reused", res
     again = ok_result(call(owner, ids, request_id="big-1"))
     assert again["duplicate"] is True
+
+
+# ===================================================================================================
+# Fold 3 (reviewer-fairy round 2): set-up exception safety, any failure after COMMIT, doc ties.
+# ===================================================================================================
 
 
 # --- (4) Zephyr: trigger-column disjointness, parsed from the schema --------------------------------
@@ -1545,7 +1531,7 @@ def test_a_BaseException_between_the_pragma_and_the_authorizer_install_restores_
     conn.execute("PRAGMA busy_timeout = 4321")
 
     class ExplodingGuard:
-        def __init__(self):
+        def __init__(self, *args, **kwargs):
             raise _Boom()
 
     monkeypatch.setattr(eo, "_UseRewardGuard", ExplodingGuard)
@@ -1613,7 +1599,7 @@ def test_an_Exception_in_the_post_commit_verification_is_committed_but_unverifie
     assert isinstance(res, ec.Rejected) and res.reason == "readback_mismatch", res  # typed, NOT internal_error
     assert "COMMITTED but UNVERIFIED" in res.detail and res.commit == "committed_unverified"
     assert three(owner.store_path)["n_mid"][0] == 0.55  # the commit stands
-    assert "post-1" in owner._use_reward_seen
+    assert ledger_row(owner, "post-1") is not None
     owner._use_reward_read_rows = real
     again = call(owner, ["n_mid"], request_id="post-1")
     assert isinstance(again, ec.Rejected) and again.reason == "readback_mismatch" and again.commit == "committed_unverified"
@@ -1638,7 +1624,7 @@ def test_a_SystemExit_in_the_post_commit_re_read_is_recorded_then_propagates_and
     with pytest.raises(SystemExit):
         owner._handle_use_reward({"node_ids": ["n_mid"], "action": "mention", "request_id": "post-2"}, _t.monotonic() + 5.0)
     owner._use_reward_read_rows = real
-    entry = owner._use_reward_seen["post-2"]["response"]  # recorded BEFORE the re-raise
+    entry = json.loads(ledger_row(owner, "post-2")[1])  # recorded BEFORE the re-raise
     assert entry["reason"] == "readback_mismatch" and entry["commit"] == "committed_unverified"
     assert conn.in_transaction is False and conn.execute("PRAGMA busy_timeout").fetchone()[0] == 4321
     conn.execute("UPDATE nodes SET claim = claim WHERE id = 'n_other'")  # permissive authorizer back

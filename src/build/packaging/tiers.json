@@ -11,6 +11,12 @@
     "degraded_threshold": 0.5,
     "dynamic_dispatch_exclusions": [
       {
+        "file": "engramd_ledger.py",
+        "line": 124,
+        "reason": "encode_reply picks a recording op's minimal reply form from the in-module MINIMAL_FORMS table (pure functions over a reply dict); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
+        "zero_emit_file": true
+      },
+      {
         "file": "engram_client.py",
         "line": 492,
         "reason": "Test/SDK harness (ClientHarness.call) invokes already-terminal @mcp.tool dispatch targets by name via a dict built from getattr(server, name); walk correctness is unaffected because dispatch targets are the walk's own stopping point, not an intermediate hop toward one."
@@ -204,6 +210,11 @@
     {
       "path": "engramd_client.py",
       "tier": "essential"
+    },
+    {
+      "path": "engramd_ledger.py",
+      "tier": "essential",
+      "note": "engram#5298 (S-4.0, part of #2652): the owner's durable write ledger (statements, digest, replay forms, age prune). Imported by engramd_owner.py (essential), so same tier."
     },
     {
       "path": "engramd_owner.py",
