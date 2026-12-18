@@ -277,3 +277,29 @@ def test_c4_zero_vector_never_clusters(monkeypatch):
     for pure in (False, True):
         got, _ = _run_c4(pure, monkeypatch)
         assert all("ob_0029" not in k for k in got)  # index 28 is the zero vector
+
+
+# ── C1/C3 (read bound): the limit is in the SQL, not only a Python slice ─────
+
+def test_c1_every_candidate_query_carries_limit_plus_one(monkeypatch):
+    """A Python slice after an unbounded fetch still gives the right response,
+    so the response cannot tell the two apart; the executed SQL can. The trace
+    callback reports statements with bound parameters expanded."""
+    for focus in ("self", "all", f"person:{SELF_ID}"):
+        server = fresh_server()
+        nodes = [(f"ob_{i:04d}", _axis(i), 0.5, True) for i in range(1, 9)]
+        _seed(server, nodes)
+        _set_limit(monkeypatch, 5)
+        seen = []
+        real_get_db = server.core._get_db
+
+        def traced():
+            conn = real_get_db()
+            conn.set_trace_callback(seen.append)
+            return conn
+
+        monkeypatch.setattr(server.core, "_get_db", traced)
+        _scan(server, focus=focus, min_cluster_size=3)
+        pool_sql = [s for s in seen if "embedding IS NOT NULL" in s]
+        assert len(pool_sql) == 1, (focus, pool_sql)
+        assert pool_sql[0].rstrip().endswith("LIMIT 6"), (focus, pool_sql[0])
