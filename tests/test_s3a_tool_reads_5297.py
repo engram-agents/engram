@@ -1175,7 +1175,10 @@ def test_the_ledger_carries_the_owner_connection_and_the_three_named_leftovers()
 #     reports `INSTRUMENT NOT SENSITIVE ENOUGH`: neither a pass nor a fail.
 #   * The platform is recorded with every row; the band applies per platform.
 # Opt-in: `ENGRAM_S3A_LATENCY=1` (and marked `timing`, so a tracer skips it loudly). Not in the default selection.
-N_CALLS = 200
+# N per arm. 200 is the pre-registered value (Amendment 1). The opt-in env var lowers it ONLY for the real-store run,
+# where one `engram_scan_emergence` call costs seconds (about 3 s on a store of 3,000 nodes) and 200 interleaved
+# calls per arm and pass would take an hour; a run at another N says so in its printed header.
+N_CALLS = int(os.environ.get("ENGRAM_S3A_LATENCY_N", "200"))
 WARMUP = 20
 SEED = 20261217
 RESAMPLES = 1000
