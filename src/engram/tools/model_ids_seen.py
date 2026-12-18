@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""tools/model_ids_seen.py: list the model ids this seat's transcripts carry and say which the gate cannot map (#5319).
+
+The model-family gate maps a model id to a lineage with an exact-id table; an id the table does not know is
+UNMAPPED.  This tool reads the seat's own Claude Code transcripts and Codex rollouts, in exactly the fields the
+gate reads, and prints one row per distinct (id, field): the lineage, the row count, first and last date, and
+whether the lineage is the seat's own.  Its output is meant to be pasted into an issue as the evidence for a new
+table row.
+
+    model_ids_seen.py [--claude-root DIR] [--codex-root DIR] [--since YYYY-MM-DD] [--json]
+
+Fields read (the ones ``engram_signature`` reads for the model):
+  * Claude: a row's ``message.model`` and an ``attachment`` row of type ``model``'s ``identity.modelId``.
+    A blank or ``<synthetic>`` ``message.model`` is skipped, as the gate skips it.
+  * Codex: a top-level ``turn_context`` row's ``payload.model``.
+  * Advisory only (the gate does not read it): a ``token_usage_record`` row's ``payload.model``.
+
+Roots: ``~/.claude/projects`` (``*/*.jsonl`` and ``*/*/subagents/*.jsonl``) and ``$CODEX_HOME/sessions`` (default
+``~/.codex/sessions``, ``**/rollout-*.jsonl``).  Window: the last 30 days by row timestamp (a row with none takes
+its file's mtime date; the header says how many); ``--since 1970-01-01`` reads all history.
+
+Exit 0: every id read from a gate field inside the window maps.  Exit 3: at least one is UNMAPPED.  Exit 2: usage
+error.  A malformed line is counted, never fatal.
+
+Read-only: files are opened for reading and nothing is written anywhere.  Ids are matched exactly (the lineage
+comes only from ``engram_core.model_id_to_lineage``; no prefix or family guess), the trailing ``[...]`` suffix is
+stripped by the gate's own rule, and no path, directory name, session id or host name is ever printed.
+Python standard library plus ``engram_core``; no network.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import sys
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+# The tool's own tree root (src/engram, or the plugin root) holds engram_core; put it on sys.path so the tool
+# runs as a script through the repo-root symlink as well as in place.
+_PKG_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PKG_ROOT not in sys.path:
+    sys.path.insert(0, _PKG_ROOT)
+
+import engram_core as core  # noqa: E402
+
+GATE_FIELDS = ("message.model", "attachment.identity.modelId", "turn_context.payload.model")
+ADVISORY_FIELD = "token_usage_record.payload.model"
+ROLES = ("claude", "claude-subagents", "codex")
+REMARK = "a row needs an issue number before this line is valid"
+DEFAULT_DAYS = 30
+_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})")
+
+
+def strip_suffix(model_id: str) -> str:
+    """The gate's own trailing-suffix strip, verbatim from ``engram_core.model_id_to_lineage``."""
+    return re.sub(r"\[[^\]]*\]\s*$", "", model_id.strip()).strip()
+
+
+def _safe(text: str, limit: int = 120) -> str:
+    """Printable form of an id read from a transcript: control characters become ``?``, long ids are cut."""
+    out = "".join(c if c.isprintable() else "?" for c in text)
+    return out if len(out) <= limit else out[:limit] + "..."
+
+
+def _row_date(ts):
+    """The UTC date of a row timestamp (ISO text or epoch number), or None."""
+    if isinstance(ts, bool):
+        return None
+    if isinstance(ts, (int, float)):
+        try:
+            sec = ts / 1000.0 if ts > 1e11 else float(ts)
+            return datetime.fromtimestamp(sec, tz=timezone.utc).date()
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(ts, str):
+        m = _DATE_RE.match(ts.strip())
+        if m:
+            try:
+                return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            except ValueError:
+                return None
+    return None
+
+
+def _claude_files(root):
+    main = sorted(glob.glob(os.path.join(root, "*", "*.jsonl")))
+    sub = sorted(glob.glob(os.path.join(root, "*", "*", "subagents", "*.jsonl")))
+    return main, sub
+
+
+def _codex_files(root):
+    return sorted(glob.glob(os.path.join(root, "**", "rollout-*.jsonl"), recursive=True))
+
+
+def _good_id(v) -> bool:
+    return isinstance(v, str) and bool(v.strip()) and v.strip() != "<synthetic>"
+
+
+def scan_file(path, role, sink):
+    """Read one file; call ``sink(field, raw_id, date, from_mtime)`` per model reading.  Returns
+    (opened, malformed_lines).  Never raises on content."""
+    try:
+        fh = open(path, encoding="utf-8", errors="replace")
+        mtime = datetime.fromtimestamp(os.path.getmtime(path), tz=timezone.utc).date()
+    except OSError:
+        return False, 0
+    bad = 0
+    last_turn = None
+    with fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                bad += 1
+                continue
+            if not isinstance(row, dict):
+                bad += 1
+                continue
+            d = _row_date(row.get("timestamp"))
+            from_mtime = d is None
+            if from_mtime:
+                d = mtime
+            if role == "codex":
+                kind = row.get("type")
+                if kind not in ("turn_context", "token_usage_record"):
+                    continue
+                payload = row.get("payload")
+                if not isinstance(payload, dict):
+                    bad += 1
+                    continue
+                mid = payload.get("model")
+                if not _good_id(mid):
+                    continue
+                if kind == "turn_context":
+                    last_turn = mid.strip()
+                    sink(GATE_FIELDS[2], mid.strip(), d, from_mtime)
+                else:
+                    sink(ADVISORY_FIELD, mid.strip(), d, from_mtime)
+                    if last_turn is not None and last_turn != mid.strip():
+                        sink("disagreement", (last_turn, mid.strip()), d, from_mtime)
+                continue
+            if "message" in row and not isinstance(row["message"], dict):
+                bad += 1
+            att = row.get("attachment")
+            if isinstance(att, dict) and att.get("type") == "model":
+                ident = att.get("identity")
+                mid = ident.get("modelId") if isinstance(ident, dict) else None
+                if _good_id(mid):
+                    sink(GATE_FIELDS[1], mid.strip(), d, from_mtime)
+            msg = row.get("message")
+            if isinstance(msg, dict) and _good_id(msg.get("model")):
+                sink(GATE_FIELDS[0], msg["model"].strip(), d, from_mtime)
+    return True, bad
+
+
+def collect(claude_root, codex_root, since, today):
+    """Scan everything; return the report dict (see ``main`` for the shape)."""
+    files = {r: 0 for r in ROLES}
+    absent = {}
+    malformed = 0
+    readings = []  # (field, raw, date, from_mtime) gate + advisory
+    disagreements = set()
+
+    def sink(field, raw, d, from_mtime):
+        if field == "disagreement":
+            if d >= since:
+                disagreements.add(raw)
+            return
+        readings.append((field, raw, d, from_mtime))
+
+    main_files, sub_files = _claude_files(claude_root)
+    absent["claude"] = absent["claude-subagents"] = not os.path.isdir(claude_root)
+    absent["codex"] = not os.path.isdir(codex_root)
+    for role, paths in (("claude", main_files), ("claude-subagents", sub_files), ("codex", _codex_files(codex_root))):
+        for p in paths:
+            opened, bad = scan_file(p, "codex" if role == "codex" else "claude", sink)
+            if opened:
+                files[role] += 1
+            malformed += bad
+
+    groups = {}  # (stripped, field) -> dict
+    older_ids, gate_ids_all = set(), set()
+    adv_ids = {}
+    mtime_rows = 0
+    for field, raw, d, from_mtime in readings:
+        sid = strip_suffix(raw)
+        if field == ADVISORY_FIELD:
+            if d >= since:
+                adv_ids[sid] = True
+            continue
+        gate_ids_all.add(sid)
+        if d < since:
+            older_ids.add(sid)
+            continue
+        if from_mtime:
+            mtime_rows += 1
+        g = groups.setdefault((sid, field), {"n": 0, "first": d, "last": d, "raws": []})
+        g["n"] += 1
+        g["first"] = min(g["first"], d)
+        g["last"] = max(g["last"], d)
+        if raw != sid and raw not in g["raws"]:
+            g["raws"].append(raw)
+    in_window_ids = {sid for sid, _f in groups}
+    self_lin = core._self_lineage() or ""
+    ids = []
+    for (sid, field), g in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+        lin = core.model_id_to_lineage(sid)
+        if not lin or not self_lin:
+            rel = "-"
+        else:
+            rel = "own" if lin == self_lin else "foreign"
+        ids.append({
+            "id": _safe(sid), "raw": [_safe(r) for r in g["raws"]], "field": field,
+            "lineage": lin or "UNMAPPED", "rows": g["n"],
+            "first": g["first"].isoformat(), "last": g["last"].isoformat(), "relation": rel})
+    fixtures = [f"{r['id']}\t{r['field']}, read {r['first']}" for r in ids if r["lineage"] == "UNMAPPED"]
+    return {
+        "window": {"start": since.isoformat(), "end": today.isoformat(),
+                   "dates_from": "row timestamps (file mtime for rows with none)",
+                   "rows_dated_by_mtime": mtime_rows},
+        "files_per_role": files,
+        "absent_roots": [r for r in ROLES if absent[r]],
+        "fields_read": list(GATE_FIELDS),
+        "ids": ids,
+        "fixture_lines": fixtures,
+        "older_than_window_distinct": len(older_ids - in_window_ids),
+        "malformed_lines": malformed,
+        "advisory_token_usage_only": sorted(_safe(i) for i in adv_ids if i not in gate_ids_all),
+        "advisory_disagreements": sorted([_safe(a), _safe(b)] for a, b in disagreements),
+        "advisory_field": ADVISORY_FIELD,
+    }
+
+
+def render_text(rep):
+    w = rep["window"]
+    out = [f"window: {w['start']} to {w['end']}; dates from {w['dates_from']}; "
+           f"{w['rows_dated_by_mtime']} rows dated by mtime"]
+    parts = []
+    for r in ROLES:
+        n = rep["files_per_role"][r]
+        parts.append(f"{r}: {n} files under {r}" if r in rep["absent_roots"] else f"{r}: {n} files")
+    out.append("files scanned: " + "; ".join(parts))
+    out.append("fields read: " + ", ".join(rep["fields_read"]))
+    for r in rep["ids"]:
+        shown = r["id"] + (f" (raw: {', '.join(r['raw'])})" if r["raw"] else "")
+        out.append(f"{shown}  {r['field']}  {r['lineage']}  {r['rows']} rows  {r['first']}  {r['last']}  {r['relation']}")
+    for line in rep["fixture_lines"]:
+        out.append(line)
+        out.append(REMARK)
+    out.append(f"older than window: {rep['older_than_window_distinct']} distinct ids (use --since)")
+    out.append(f"malformed lines skipped: {rep['malformed_lines']}")
+    if rep["advisory_token_usage_only"] or rep["advisory_disagreements"]:
+        out.append(f"advisory ({rep['advisory_field']}; the gate does not read this field):")
+        for i in rep["advisory_token_usage_only"]:
+            out.append(f"seen only in token_usage_record (the gate does not read this field): {i}")
+        for a, b in rep["advisory_disagreements"]:
+            out.append(f"turn_context model {a} and token_usage_record model {b} disagree")
+    return "\n".join(out)
+
+
+def _date_arg(text):
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").date()
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected YYYY-MM-DD")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--claude-root", default=os.path.expanduser("~/.claude/projects"),
+                    help="Claude Code projects root (default ~/.claude/projects)")
+    ap.add_argument("--codex-root", default=os.path.join(
+        os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "sessions"),
+        help="Codex sessions root (default $CODEX_HOME/sessions, else ~/.codex/sessions)")
+    ap.add_argument("--since", type=_date_arg, default=None,
+                    help="first day of the window, YYYY-MM-DD (default: 30 days ago; 1970-01-01 = all history)")
+    ap.add_argument("--json", action="store_true", help="print the report as one JSON object")
+    a = ap.parse_args(argv)
+    today = datetime.now(timezone.utc).date()
+    since = a.since or (today - timedelta(days=DEFAULT_DAYS))
+    rep = collect(a.claude_root, a.codex_root, since, today)
+    if a.json:
+        print(json.dumps(rep, sort_keys=True))
+    else:
+        print(render_text(rep))
+    return 3 if any(r["lineage"] == "UNMAPPED" for r in rep["ids"]) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

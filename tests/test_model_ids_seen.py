@@ -1,0 +1,269 @@
+"""Cells for engram#5319 (ask 2): tools/model_ids_seen.py, the seat-side list of model ids and which are unmapped.
+
+Every cell builds a tmp tree and points ``--claude-root`` / ``--codex-root`` at it; ``HOME`` and ``CODEX_HOME``
+are patched so a real seat's files are never read.  The self lineage and the model table are patched where a
+cell needs them.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import engram_core as core  # noqa: E402
+import engram_trust  # noqa: E402
+
+_TOOL = Path(__file__).resolve().parent.parent / "tools" / "model_ids_seen.py"
+_spec = importlib.util.spec_from_file_location("model_ids_seen_under_test", _TOOL)
+tool = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(tool)
+
+CLAUDE_ID = "claude-opus-4-7"
+GPT = "gpt-6.3-astra"
+UNMAPPED_NEIGHBOUR = "gpt-6.3-astra-preview"
+REMARK = "a row needs an issue number before this line is valid"
+
+
+def today():
+    return datetime.now(timezone.utc).date()
+
+
+def ts(days_ago=0):
+    d = today() - timedelta(days=days_ago)
+    return f"{d.isoformat()}T12:00:00.000Z"
+
+
+def day(days_ago):
+    return (today() - timedelta(days=days_ago)).isoformat()
+
+
+def write(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(r if isinstance(r, str) else json.dumps(r) for r in rows) + "\n")
+    return path
+
+
+def asst(model, days_ago=0):
+    return {"type": "assistant", "timestamp": ts(days_ago), "message": {"role": "assistant", "model": model}}
+
+
+def att(model, days_ago=0):
+    return {"type": "attachment", "timestamp": ts(days_ago),
+            "attachment": {"type": "model", "identity": {"modelId": model}}}
+
+
+def turn(model, days_ago=0):
+    return {"type": "turn_context", "timestamp": ts(days_ago), "payload": {"model": model}}
+
+
+def usage(model, days_ago=0):
+    return {"type": "token_usage_record", "timestamp": ts(days_ago), "payload": {"model": model}}
+
+
+@pytest.fixture
+def seat(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(home / "codex-home"))
+    monkeypatch.setattr(core, "_self_lineage", lambda: "anthropic:opus")
+    root = tmp_path / "ZZsecretdirZZ"
+    return {"claude": root / "claude", "codex": root / "codex", "root": root}
+
+
+def run(seat, capsys, *extra, json_out=False):
+    argv = ["--claude-root", str(seat["claude"]), "--codex-root", str(seat["codex"]), *extra]
+    if json_out:
+        argv.append("--json")
+    code = tool.main(argv)
+    return code, capsys.readouterr().out
+
+
+def claude_file(seat, rows, proj="ZZprojdirZZ", name="11111111-2222-3333-4444-ZZsessionZZ"):
+    return write(seat["claude"] / proj / f"{name}.jsonl", rows)
+
+
+def codex_file(seat, rows):
+    return write(seat["codex"] / "2026" / "01" / "01" / "rollout-ZZrolloutZZ.jsonl", rows)
+
+
+def test_1_claude_only_mapped(seat, capsys):
+    claude_file(seat, [asst(CLAUDE_ID)])
+    code, out = run(seat, capsys)
+    assert code == 0
+    assert "claude: 1 files" in out
+    assert "claude-subagents: 0 files" in out
+    assert "codex: 0 files under codex" in out
+    assert f"{CLAUDE_ID}  message.model  anthropic:opus  1 rows" in out
+    assert "UNMAPPED" not in out
+
+
+def test_2_unmapped_codex_fixture_line(seat, capsys, monkeypatch):
+    monkeypatch.delitem(engram_trust._NON_CLAUDE_MODEL_TABLE, GPT)
+    codex_file(seat, [turn(GPT, 3), turn(GPT, 1)])
+    code, out = run(seat, capsys)
+    assert code == 3
+    assert "UNMAPPED" in out
+    assert f"{GPT}\tturn_context.payload.model, read {day(3)}" in out
+    assert f"read {day(0)}" not in out
+    assert REMARK in out
+
+
+def test_3_real_table_maps_the_astra_id(seat, capsys):
+    codex_file(seat, [turn(GPT, 2)])
+    code, out = run(seat, capsys)
+    assert code == 0
+    assert "openai:gpt" in out and "UNMAPPED" not in out
+
+
+def test_4_one_row_per_field(seat, capsys):
+    claude_file(seat, [asst(CLAUDE_ID, 5), asst(CLAUDE_ID, 2), att(CLAUDE_ID, 4)])
+    code, out = run(seat, capsys, json_out=True)
+    rep = json.loads(out)
+    rows = {r["field"]: r for r in rep["ids"]}
+    assert set(rows) == {"message.model", "attachment.identity.modelId"}
+    assert rows["message.model"]["rows"] == 2
+    assert (rows["message.model"]["first"], rows["message.model"]["last"]) == (day(5), day(2))
+    assert rows["attachment.identity.modelId"]["rows"] == 1
+    assert rows["attachment.identity.modelId"]["first"] == day(4)
+
+
+def test_5_own_foreign_dash(seat, capsys, monkeypatch):
+    claude_file(seat, [asst(CLAUDE_ID), att("claude-sonnet-4-5")])
+    codex_file(seat, [turn(GPT)])
+    _, out = run(seat, capsys, json_out=True)
+    rel = {(r["id"], r["field"]): r["relation"] for r in json.loads(out)["ids"]}
+    assert rel[(CLAUDE_ID, "message.model")] == "own"
+    assert rel[(GPT, "turn_context.payload.model")] == "foreign"
+    assert core.model_id_to_lineage("claude-sonnet-4-5") == "anthropic:sonnet"
+    assert rel[("claude-sonnet-4-5", "attachment.identity.modelId")] == "foreign"
+    monkeypatch.setattr(core, "_self_lineage", lambda: "")
+    _, out = run(seat, capsys, json_out=True)
+    assert {r["relation"] for r in json.loads(out)["ids"]} == {"-"}
+
+
+def test_6_window(seat, capsys):
+    claude_file(seat, [asst(UNMAPPED_NEIGHBOUR, 40), asst(CLAUDE_ID, 1)])
+    code, out = run(seat, capsys)
+    assert code == 0
+    assert "older than window: 1 distinct ids (use --since)" in out
+    assert UNMAPPED_NEIGHBOUR not in out
+    code, out = run(seat, capsys, "--since", day(60))
+    assert code == 3
+    assert "older than window: 0 distinct ids" in out
+    assert UNMAPPED_NEIGHBOUR in out
+
+
+def test_7_token_usage_is_advisory_only(seat, capsys):
+    codex_file(seat, [turn(GPT), usage(UNMAPPED_NEIGHBOUR)])
+    code, out = run(seat, capsys, json_out=True)
+    rep = json.loads(out)
+    assert code == 0
+    assert rep["advisory_token_usage_only"] == [UNMAPPED_NEIGHBOUR]
+    assert all(r["id"] != UNMAPPED_NEIGHBOUR for r in rep["ids"])
+    assert rep["advisory_disagreements"] == [[GPT, UNMAPPED_NEIGHBOUR]]
+    code, text = run(seat, capsys)
+    assert code == 0
+    assert f"seen only in token_usage_record (the gate does not read this field): {UNMAPPED_NEIGHBOUR}" in text
+    assert "UNMAPPED" not in text
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_8_no_paths_in_output(seat, capsys, json_out):
+    claude_file(seat, [asst(CLAUDE_ID), "not json"])
+    write(seat["claude"] / "ZZprojdirZZ" / "11111111-2222-3333-4444-ZZsessionZZ" / "subagents" / "agent-ZZagentZZ.jsonl",
+          [asst(CLAUDE_ID)])
+    codex_file(seat, [turn(GPT), usage("gpt-x")])
+    code, out = run(seat, capsys, json_out=json_out)
+    assert "claude-subagents: 1 files" in out or json_out
+    for token in ("ZZsecretdirZZ", "ZZprojdirZZ", "ZZsessionZZ", "ZZagentZZ", "ZZrolloutZZ", "11111111-2222",
+                  str(seat["root"]), os.uname().nodename, "rollout-", ".jsonl"):
+        assert token not in out, token
+
+
+def test_9_malformed_lines_counted_not_fatal(seat, capsys):
+    claude_file(seat, ["{bad json", "[1, 2]", {"type": "user", "message": "text"}, "", asst(CLAUDE_ID)])
+    code, out = run(seat, capsys)
+    assert code == 0
+    assert "malformed lines skipped: 3" in out
+
+
+def test_10_json_round_trips_with_listed_keys(seat, capsys, monkeypatch):
+    monkeypatch.delitem(engram_trust._NON_CLAUDE_MODEL_TABLE, GPT)
+    codex_file(seat, [turn(GPT)])
+    code, out = run(seat, capsys, json_out=True)
+    assert code == 3
+    rep = json.loads(out)
+    assert {"window", "files_per_role", "fields_read", "ids", "fixture_lines", "older_than_window_distinct",
+            "malformed_lines", "advisory_token_usage_only"} <= set(rep)
+    assert rep["files_per_role"] == {"claude": 0, "claude-subagents": 0, "codex": 1}
+    assert rep["ids"][0]["lineage"] == "UNMAPPED"
+    assert rep["fixture_lines"] == [f"{GPT}\tturn_context.payload.model, read {day(0)}"]
+
+
+def test_11_suffix_strip_equals_the_gate_rule():
+    cases = {"claude-opus-4-7[1m]": "claude-opus-4-7", "claude-opus-4-7[200k] ": "claude-opus-4-7",
+             "claude-opus-4-7": "claude-opus-4-7", "claude-opus[x]y": "claude-opus[x]y"}
+    for raw, want in cases.items():
+        assert tool.strip_suffix(raw) == want
+        assert core.model_id_to_lineage(raw) == core.model_id_to_lineage(tool.strip_suffix(raw))
+    assert core.model_id_to_lineage("claude-opus[x]y") == ""  # the mid-string bracket is NOT stripped by the gate
+
+
+def test_11b_raw_shown_beside_stripped(seat, capsys):
+    claude_file(seat, [asst(CLAUDE_ID + "[1m]"), asst(CLAUDE_ID)])
+    _, out = run(seat, capsys)
+    assert f"{CLAUDE_ID} (raw: {CLAUDE_ID}[1m])  message.model  anthropic:opus  2 rows" in out
+
+
+def test_11c_synthetic_and_blank_are_skipped(seat, capsys):
+    claude_file(seat, [asst("<synthetic>"), asst("  "), asst(CLAUDE_ID)])
+    _, out = run(seat, capsys, json_out=True)
+    assert [r["id"] for r in json.loads(out)["ids"]] == [CLAUDE_ID]
+
+
+def test_11d_mtime_fallback_and_bad_date(seat, capsys):
+    p = claude_file(seat, [{"type": "assistant", "message": {"model": CLAUDE_ID}}])
+    old = (datetime.now(timezone.utc) - timedelta(days=4)).timestamp()
+    os.utime(p, (old, old))
+    _, out = run(seat, capsys, json_out=True)
+    rep = json.loads(out)
+    assert rep["ids"][0]["first"] == day(4)
+    assert rep["window"]["rows_dated_by_mtime"] == 1
+    with pytest.raises(SystemExit) as e:
+        tool.main(["--since", "not-a-date"])
+    assert e.value.code == 2
+
+
+def test_12_read_only(seat, capsys):
+    claude_file(seat, [asst(CLAUDE_ID)])
+    codex_file(seat, [turn(GPT)])
+
+    def snap():
+        out = {}
+        for base, dirs, files in os.walk(seat["root"].parent):
+            for n in dirs + files:
+                p = os.path.join(base, n)
+                st = os.stat(p)
+                out[p] = (st.st_mtime_ns, st.st_size)
+        return out
+
+    before = snap()
+    run(seat, capsys)
+    run(seat, capsys, json_out=True)
+    assert snap() == before
+
+
+def test_13_exact_lookup_not_a_prefix_guess(seat, capsys, monkeypatch):
+    """The neighbour id is unmapped under the real table; a startswith family guess would map it."""
+    codex_file(seat, [turn(UNMAPPED_NEIGHBOUR)])
+    code, out = run(seat, capsys)
+    assert code == 3 and "UNMAPPED" in out

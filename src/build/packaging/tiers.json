@@ -1062,6 +1062,11 @@
       "note": "engram#4596: counts ENGRAM write calls per dream-master run on the seat it runs on, for the model-family gate's sleep-cycle latency line in the PR body. Read-only measurement, not a CI gate; ENGRAM-development tooling, real file under repo-root tools/, so 'source' is set explicitly."
     },
     {
+      "path": "tools/model_ids_seen.py",
+      "tier": "dev",
+      "note": "engram#5319 ask 2: read-only list of the model ids a seat's own transcripts carry, in the fields the model-family gate reads, saying which the exact-id table cannot map. Evidence for a new table row; ENGRAM-development tooling, not wired into any boot or selfcheck step."
+    },
+    {
       "path": "tools/engramd_lockwait_report.py",
       "tier": "dev",
       "source": "tools/engramd_lockwait_report.py",
