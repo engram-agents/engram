@@ -230,7 +230,7 @@ def problems(repo, exceptions, inline_not_scanned=None) -> list[str]:
     for rel, lineno, h in occurrences:
         if (rel, h) in exceptions or _resolves_in(reachable, h):
             continue
-        out.append(f"{rel}:{lineno}: {h} does not resolve to a commit in this repository")
+        out.append(f"{rel}:{lineno}: {h} is not a unique prefix of a commit reachable from HEAD")
     present = {(rel, h) for rel, _, h in occurrences}
     for (rel, h), reason in exceptions.items():
         if (rel, h) not in present:
