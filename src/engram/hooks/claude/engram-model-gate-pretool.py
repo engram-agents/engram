@@ -178,11 +178,23 @@ def _deny_unmapped_own_text(source, model_id, self_lineage, home, helper=None, r
             f"Reading memory still works.")
 
 
+def _helper_shown(v):
+    """What a helper deny text prints for ``agent_type`` or ``agent_id`` (#5334): the one printer for the pair.
+    Both come from the harness payload.  A non-str value is checked first and goes to the placeholder branch
+    (``placeholder(str(v))``, so a dict or list cannot reach ``displayable``'s regex and the call cannot crash).
+    A str prints as it is only if it fits ``engram_signature``'s charset and length bound, else as the sha
+    placeholder.  No bracket strip (``_strip_id`` is model-id normalization only).  The path-safety check on
+    ``agent_id`` is separate and unchanged: ``engram_signature._bad_id``."""
+    if not isinstance(v, str):
+        return _sig.placeholder(str(v))
+    return v if _sig.displayable(v) else _sig.placeholder(v)
+
+
 def _helper_lead(source, helper):
     """The subject of a helper-agent (sub-agent) deny: names the HELPER, so the parent session does not
     read the text as its own model being wrong.  ``helper`` is ``(agent_type, agent_id)``."""
     agent_type, agent_id = helper
-    who = f"helper agent (`{agent_type}`, id `{agent_id}`)"
+    who = f"helper agent (`{_helper_shown(agent_type)}`, id `{_helper_shown(agent_id)}`)"
     return f"This call came from a {who}" if source == _SOURCE_CALL else f"The previous reply of a {who}"
 
 
