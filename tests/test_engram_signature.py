@@ -701,3 +701,20 @@ def test_parts_human_without_display(env):
     assert r.ok is True
     assert r.parts["primary_user"] == "aperson"
     assert r.parts["human"] == "aperson"
+
+
+def test_5333_shown_model_id_displayable_bracketed_and_out_of_form():
+    assert sig.shown_model_id("claude-sonnet-5-5") == ("claude-sonnet-5-5", True)
+    assert sig.shown_model_id("  claude-sonnet-5-5[1m] ") == ("claude-sonnet-5-5", True)
+    bad = "claude`x"
+    assert sig.shown_model_id(bad) == (sig.placeholder(bad), False)
+    long_id = "a" * 121
+    assert sig.shown_model_id(long_id) == (sig.placeholder(long_id), False)
+    assert sig.NOT_SHOWN == ("The id is outside the allowed form (characters or length) and is not shown; "
+                             "do not add a row for it.")
+
+
+def test_5333_shown_lineage_displayable_and_over_long():
+    assert sig.shown_lineage("anthropic:sonnet") == "anthropic:sonnet"
+    long_lineage = "anthropic:sonnet-" + "a" * 300
+    assert sig.shown_lineage(long_lineage) == sig.placeholder(long_lineage)

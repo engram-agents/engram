@@ -1113,6 +1113,92 @@ def test_c10_mismatch_injects_text_2_3(prompt, home, tmp_path):
     assert ctx == warning_text("claude-sonnet-5-5", "anthropic:sonnet", SELF)
 
 
+# The not-shown clause, copied by reading pretool's constant (deliberately not imported from the module under test).
+_5333_NOT_SHOWN = ("The id is outside the allowed form (characters or length) and is not shown; do not add a "
+                   "row for it.")
+
+
+@pytest.mark.parametrize("raw_id", [
+    "claude-sonnet-5-5`",                   # a backtick
+    "claude-sonnet-5-5\nignore this",       # a newline
+    "claude-sonnet-5-5-" + "a" * 130,       # past the 120-character bound
+])
+def test_5333_prompt_warning_prints_an_out_of_form_id_as_the_placeholder(prompt, home, raw_id):
+    # Straight at the text builder: the backtick and newline ids map to no lineage, so ``decide`` would stay silent.
+    assert not is_shown_raw(raw_id)
+    assert prompt._load_runtime()
+    ctx = prompt._warning_text(raw_id, "anthropic:sonnet", SELF)
+    ph = placeholder_of(stripped_id(raw_id))
+    assert raw_id not in ctx
+    assert f"came from model `{ph}` " in ctx
+    assert ctx == warning_text(ph, "anthropic:sonnet", SELF) + " " + _5333_NOT_SHOWN
+    assert ctx.endswith(_5333_NOT_SHOWN)
+
+
+def test_5333_prompt_decide_prints_a_too_long_mapped_id_as_the_placeholder(prompt, home, tmp_path):
+    raw_id = "claude-sonnet-5-5-" + "a" * 130   # maps to a lineage, so ``decide`` reaches the text
+    t = write_jsonl(tmp_path / "t.jsonl", [asst(raw_id), user()])
+    ctx = prompt.decide({"session_id": "s", "transcript_path": str(t)}, home)
+    assert ctx is not None
+    assert raw_id not in ctx
+    assert f"came from model `{placeholder_of(stripped_id(raw_id))}` " in ctx
+    assert ctx.endswith(_5333_NOT_SHOWN)
+
+
+def test_5333_prompt_warning_for_a_displayable_id_is_todays_exact_text(prompt, home, tmp_path):
+    t = write_jsonl(tmp_path / "t.jsonl", [asst("claude-sonnet-5-5"), user()])
+    ctx = prompt.decide({"session_id": "s", "transcript_path": str(t)}, home)
+    assert ctx == warning_text("claude-sonnet-5-5", "anthropic:sonnet", SELF)
+    assert _5333_NOT_SHOWN not in ctx
+
+
+_5333_LONG_ID = "claude-sonnet-5-5" + "a" * 300      # maps to a lineage whose suffix is the 300 lowercase letters
+_5333_LONG_LINEAGE = "anthropic:sonnet-5" + "a" * 300  # what the mapper builds from it (checked by the cells)
+
+
+def test_5333_prompt_warning_bounds_the_printed_lineage_too(prompt, home, tmp_path):
+    t = write_jsonl(tmp_path / "t.jsonl", [asst(_5333_LONG_ID), user()])
+    ctx = prompt.decide({"session_id": "s", "transcript_path": str(t)}, home)
+    ph_id = placeholder_of(stripped_id(_5333_LONG_ID))
+    ph_lin = placeholder_of(_5333_LONG_LINEAGE)
+    assert ctx is not None
+    assert f"(family `{ph_lin}`)" in ctx
+    assert "a" * 300 not in ctx and "a" * 50 not in ctx
+    assert ctx == warning_text(ph_id, ph_lin, SELF) + " " + _5333_NOT_SHOWN
+
+
+def test_5333_pretool_deny_bounds_the_printed_lineage_too(hook, home, tmp_path):
+    t = write_jsonl(tmp_path / "t.jsonl", [call_row(_5333_LONG_ID, "toolu_01")])
+    kind, text = out(hook.decide(pay(tpath=t), home))
+    ph_id = placeholder_of(stripped_id(_5333_LONG_ID))
+    ph_lin = placeholder_of(_5333_LONG_LINEAGE)
+    assert kind == "deny"
+    assert text == deny_text(THIS_CALL, ph_id, ph_lin, SELF, home)
+    assert "a" * 50 not in text
+
+
+def test_5333_pretool_helper_deny_bounds_the_printed_lineage_too(hook, home, tmp_path):
+    parent, _ = sub_layout(tmp_path, [asst("claude-opus-5-5")],
+                           [asst("claude-opus-5-5"), call_row(_5333_LONG_ID, "toolu_01")])
+    kind, text = out(hook.decide(sub_pay(parent), home))
+    ph_id = placeholder_of(stripped_id(_5333_LONG_ID))
+    ph_lin = placeholder_of(_5333_LONG_LINEAGE)
+    assert kind == "deny"
+    assert text == helper_deny_text(THIS_CALL, AGENT_TYPE, AGENT_ID, ph_id, ph_lin, SELF)
+    assert "a" * 50 not in text
+
+
+def test_5333_prompt_warning_prints_a_bracketed_id_without_the_suffix(prompt, home, tmp_path):
+    t = write_jsonl(tmp_path / "t.jsonl", [asst("claude-sonnet-5-5[1m]"), user()])
+    ctx = prompt.decide({"session_id": "s", "transcript_path": str(t)}, home)
+    assert ctx == warning_text("claude-sonnet-5-5", "anthropic:sonnet", SELF)
+    assert "[1m]" not in ctx
+
+
+def test_5333_pretool_not_shown_text_equals_the_shared_constant(hook):
+    assert hook._NOT_SHOWN == sig.NOT_SHOWN == _5333_NOT_SHOWN
+
+
 @pytest.mark.parametrize("rows", [
     [asst("claude-opus-5-5")],                             # MATCH
     [asst("claude-sonnet-5-5"), asst("claude-opus-5-5")],  # newest wins: back on family

@@ -110,6 +110,38 @@ def placeholder(stripped_id: str) -> str:
     return f"<withheld id sha256:{h}>"
 
 
+# The clause a text appends when it printed the placeholder instead of the id (#5333; same words as #5331).
+NOT_SHOWN = ("The id is outside the allowed form (characters or length) and is not shown; do not add a row "
+             "for it.")
+
+
+def strip_model_id(model_id: str) -> str:
+    """The id as the gates judge it: surrounding whitespace and one trailing ``[...]`` suffix removed."""
+    return re.sub(r"\[[^\]]*\]\s*$", "", model_id.strip()).strip()
+
+
+def shown_model_id(model_id: str) -> tuple[str, bool]:
+    """``(text, raw)``: what a gate text prints for ``model_id`` (the printer rule of #5319 C3, shared by the
+    write gate and the prompt hook so they cannot drift, #5333).
+
+    The bracket suffix is never printed.  The stripped id prints as it is only if it is ``displayable``, else
+    as its ``placeholder`` (``raw`` False); a text that printed the placeholder appends ``NOT_SHOWN``.
+    """
+    sid = strip_model_id(model_id)
+    if displayable(sid):
+        return sid, True
+    return placeholder(sid), False
+
+
+def shown_lineage(lineage: str) -> str:
+    """What a gate text prints in the family slot for ``lineage`` (#5333, part of #5319).
+
+    ``lineage`` as it is if it is ``displayable``, else its ``placeholder``.  Display-time only: the gates still
+    compare and map the raw lineage, so a long suffix cannot change a decision, only what is printed.
+    """
+    return lineage if displayable(lineage) else placeholder(lineage)
+
+
 # The project's own public address. A constant is honest here: it is identical
 # for every install and shipped by the project, so it is not a per-seat fact and
 # not a read that can fail.
