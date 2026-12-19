@@ -64,7 +64,7 @@ def _home_key(home: Path, env, tree_dir) -> str | None:
 
 def _in_user_unit(unit: str) -> bool:
     """True iff the cgroup file shows this process inside `unit` below a `user@<uid>.service`. A file that
-    cannot be read raises, which the caller of `remedy_text` turns into the unknown shape."""
+    cannot be read gives False, so the restart command is unknown."""
     try:
         with open(_CGROUP_PATH, encoding="utf-8", errors="replace") as fh:
             text = fh.read(_CGROUP_READ_CAP)

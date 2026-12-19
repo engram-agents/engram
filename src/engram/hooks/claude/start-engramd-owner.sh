@@ -798,7 +798,7 @@ _alive() {
 # appears twice and no log path is repeated: a long home must not push the promises into the middle.
 # The no-retry fact ("no supervisor will retry") is in the HEAD's opening words for the same reason: the
 # Flags ON list grows with every ON flag, so anything placed after it (such as the correction inside
-# $1) lands in the clipped middle at 3+ flags while the owner's own "the supervisor will retry" survives
+# $1) lands in the clipped middle once enough flags are ON, while the owner's own "the supervisor will retry" survives
 # in the tail. It is true for every caller on this path: no launchd GUI domain means nothing to retry.
 _launch_failed() {
     local _names _fate _optout _k _opt_note

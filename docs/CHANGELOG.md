@@ -13,7 +13,13 @@ with an `-alpha` suffix during the alpha phase.
 
 - The store's schema goes to version 12 (one new table, `owner_write_ledger`). The usual one-time setup adds it,
   after the usual pre-migration backup. An engramd owner of this version does not start on an older store unless
-  `engramd.setup_via_owner` is on, in which case it runs that setup itself.
+  `engramd.setup_via_owner` is on, in which case it runs that setup itself. That refusal now names the step that
+  migrates the store and the owner restart for the detected install shape, or says `shape unknown` (part of #5318).
+
+### Added
+
+- The engramd owner's `ping` reply may carry `build_stamp` and `build_commit`, the build it was started from, and the
+  build records `build_commit` in its manifest (part of #5318). Nothing compares them at session start yet.
 
 ### Changed
 
