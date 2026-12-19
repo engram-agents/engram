@@ -481,7 +481,7 @@ test('K status shows the digest pair, the state and the tester for a tagged step
   await $.turn.complete(COMPLETE)
   void seen
   expect(resultText(await callStep($, 'status'))).toBe(
-    `{"enabled":true,"lost_rows":0,"last":[{"step":"update","outcome":"ok","ref":"${SAMPLE_REF}","digest":"${SAMPLE_DIGEST}","annotation_digest":"${SAMPLE_DIGEST}","state":"tagged (tester-only)","tester":"sol","signer":"holder-a","helper":"${EH}/marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py"}]}`,
+    `{"enabled":true,"steps":["update","reload","replace","status"],"lost_rows":0,"last":[{"step":"update","outcome":"ok","ref":"${SAMPLE_REF}","digest":"${SAMPLE_DIGEST}","annotation_digest":"${SAMPLE_DIGEST}","state":"tagged (tester-only)","tester":"sol","signer":"holder-a","helper":"${EH}/marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py"}]}`,
   )
 })
 

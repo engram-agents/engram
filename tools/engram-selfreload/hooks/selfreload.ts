@@ -10,7 +10,7 @@
 // visible in a record. The binding holds against an agent that can change data and
 // configuration, not against one that edits the plugin tree, which is the boot path no mod gates.
 
-export const STEP_NAMES = ['update', 'reload', 'reconnect', 'status'] as const
+export const STEP_NAMES = ['update', 'reload', 'replace', 'status'] as const
 export type StepName = (typeof STEP_NAMES)[number]
 export type CommandStep = Exclude<StepName, 'status'>
 
@@ -21,7 +21,8 @@ export type CommandStep = Exclude<StepName, 'status'>
 export const COMMANDS = {
   update: { command: 'plugin', args: 'marketplace update engram-local' },
   reload: { command: 'reload-plugins', args: '--force' },
-  reconnect: { command: 'mcp', args: 'reconnect all' },
+  // `replace` (#5326) is a chain (stop, reconnect, confirm); this is the one command it issues.
+  replace: { command: 'mcp', args: 'reconnect all' },
 } as const
 
 export const TOOL_SHORT_NAME = 'selfreload_step'
@@ -34,6 +35,11 @@ export const MAX_CHAIN = 3
 export const STEP_TIMEOUT_MS = 120_000
 /** The content check is a local, bounded python run. */
 const GATE_TIMEOUT_MS = 20_000
+/** How long `replace` waits for the stopped server to exit, and for a new one after a reconnect. */
+const STOP_WAIT_S = 10
+const NEW_SERVER_WAIT_S = 30
+/** What a helper run gets on top of its own wait. */
+const HELPER_MARGIN_S = 15
 const LAST_KEPT = 5
 const REASON_MAX = 400
 
@@ -41,21 +47,29 @@ const REASON_MAX = 400
 export const CONTINUATION_INSTRUCTION =
   'Read the record with selfreload_step status, tell the person what happened, and continue the plan; call selfreload_step again only if the plan needs another step.'
 
-/** `refused`: the content check said no at run time, so the command never ran. */
-export type Outcome = 'ok' | 'error' | 'timeout' | 'refused'
+/**
+ * `refused`: a check said no at run time, so nothing was run (for `replace`: nothing was signalled).
+ * `no_server`: `replace` stopped the memory server and saw no new one.
+ */
+export type Outcome = 'ok' | 'error' | 'timeout' | 'refused' | 'no_server'
 
-/** The continuation text. `name` is a key of COMMANDS and `outcome` one of three literals. */
+/** The fixed sentence after `no_server`: the agent has no memory tools, so the line itself says what to do. */
+export const NO_SERVER_INSTRUCTION =
+  'The memory server was stopped and no new memory server was seen: stop work that needs memory, keep notes in a local file, and tell the person to type /mcp, pick engram and choose Reconnect. Do not call replace again.'
+
+/** The continuation text. `name` is a key of COMMANDS and `outcome` one of the Outcome literals. */
 export const continuationText = (name: CommandStep, outcome: Outcome): string =>
-  `engram-selfreload: the step '${name}' has run (outcome: ${outcome}). ${CONTINUATION_INSTRUCTION}`
+  `engram-selfreload: the step '${name}' has run (outcome: ${outcome}). ${outcome === 'no_server' ? NO_SERVER_INSTRUCTION : CONTINUATION_INSTRUCTION}`
 
 export const TOOL_SPEC = {
   name: TOOL_SHORT_NAME,
   description:
     'Queue ONE fixed plugin-upgrade step for this session; it runs when your turn ends, and you are then ' +
     'woken with a one-line outcome. step is a closed enum: update (refresh the plugin marketplace; the harness then reloads plugins by itself), ' +
-    'reload (reload plugins; only after an update that ran ok in this session, and once per update; whether a reload right after the harness reloads by itself is harmless is not measured), reconnect (reconnect MCP servers; only after a gated memory-server stop), ' +
-    'status (what this mod ran this session; runs nothing). One step pending at a time, at most three ' +
-    'mod-started turns in a row. update and reload are refused unless the content check passes. ' +
+    'reload (reload plugins; only after an update that ran ok in this session, and once per update; whether a reload right after the harness reloads by itself is harmless is not measured), ' +
+    'replace (Linux only: stop this session\'s own memory server, reconnect MCP servers and confirm a new one; needs an update that ran ok in this session and a checkpoint made after it; a stop can lose an in-flight call), ' +
+    'status (what this mod ran this session, and the step list; runs nothing). One step pending at a time, at most three ' +
+    'mod-started turns in a row. update, reload and replace are refused unless the content check passes. ' +
     'Use it only when the person has asked for an upgrade.',
   inputSchema: {
     type: 'object',
@@ -80,13 +94,14 @@ type Claim = {
   state: string | null
   tester: string | null
   signer: string | null
-  /** the helper file the check ran (null when no check ran: reconnect, or no seat home) */
+  /** the helper file the content check ran (null when no check ran: no seat home) */
   helper: string | null
 }
 const NO_CLAIM: Claim = { ref: null, digest: null, annotation_digest: null, state: null, tester: null, signer: null, helper: null }
 /** `ready` is false while the call that reserved the slot is still awaiting its check; such a slot is never run. */
 type Pending = Claim & { step: CommandStep; ready: boolean }
-type Last = Claim & { step: CommandStep; outcome: Outcome }
+/** `reason` is set for a `replace` that did not stop: the fixed wake line carries no reason. */
+type Last = Claim & { step: CommandStep; outcome: Outcome; reason?: string }
 
 /** The two release states and how the record names them. Anything else is never a state. */
 export const STATE_LABEL = { tagged: 'tagged (tester-only)', green: 'green' } as const
@@ -203,17 +218,33 @@ type Gated =
 
 /** Where the helper sits under the seat home: inside the installed (digested) plugin tree. */
 const INSTALLED_HELPER = 'marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py'
+const INSTALLED_REPLACE_HELPER = 'marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_replace.py'
+const PID = /^[1-9][0-9]{0,9}$/
+const TICKS = /^(?:0|[1-9][0-9]{0,18})$/
 /** A seat name as the helper prints it (the same shape its annotation parser accepts). */
 const SEAT_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/
 const DIGEST64 = /^[0-9a-f]{64}$/
 
+/** The one value of `key` in a helper's stdout, if it appears exactly once and fits `shape`; else undefined. */
+const field = (stdout: string, key: string, shape: RegExp): string | undefined => {
+  const found = stdout.split('\n').filter(l => l.startsWith(`${key}=`))
+  if (found.length !== 1) return undefined
+  const value = found[0]!.slice(key.length + 1).trim()
+  return shape.test(value) ? value : undefined
+}
+
+/** A helper's first line of stderr, made safe to show; else the exit code. */
+const whyOf = (proc: Proc): string => oneLine(proc.stderr.split('\n').find(l => l.trim() !== '') ?? '') || `exit ${proc.exitCode}`
+
 /**
- * update and reload: the content helper, by argument vector. Exit 0 must come with a ref, the digest the
+ * update, reload and replace: the content helper, by argument vector. Exit 0 must come with a ref, the digest the
  * helper computed, the digest from the signed annotation, a state (and a tester in the tagged state) and the signer.
  * Every value is read from the helper's stdout and validated; a key that is missing, repeated or malformed
  * refuses. Nothing here defaults: a state that is not exactly `tagged` or `green` is no state.
  */
 async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
+  // `replace` is gated as the update it finishes; the content helper knows the two content steps only.
+  const gated = step === 'replace' ? 'update' : step
   // The helper is told the seat's home as an argument (it reads no ENGRAM_HOME itself): the SAME home the
   // record rows go under. No home, no gate.
   let home: string | undefined
@@ -229,35 +260,25 @@ async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
   const helper = `${home}/${INSTALLED_HELPER}`
   let proc: Proc
   try {
-    proc = await io.runProcess(['python3', helper, 'gate', step, '--seat-home', home, '--mod-root', io.pluginRoot()], GATE_TIMEOUT_MS)
+    proc = await io.runProcess(['python3', helper, 'gate', gated, '--seat-home', home, '--mod-root', io.pluginRoot()], GATE_TIMEOUT_MS)
   } catch (err) {
     return { ok: false, reason: `the content check did not run (${oneLine(String(err))})`, helper }
   }
-  if (proc.exitCode !== 0) {
-    const why = oneLine(proc.stderr.split('\n').find(l => l.trim() !== '') ?? '') || `exit ${proc.exitCode}`
-    return { ok: false, reason: why, helper }
-  }
+  if (proc.exitCode !== 0) return { ok: false, reason: whyOf(proc), helper }
   const lines = (key: string): string[] => proc.stdout.split('\n').filter(l => l.startsWith(`${key}=`))
-  /** the one value of `key`, if it appears exactly once and fits `shape`; else undefined */
-  const field = (key: string, shape: RegExp): string | undefined => {
-    const found = lines(key)
-    if (found.length !== 1) return undefined
-    const value = found[0]!.slice(key.length + 1).trim()
-    return shape.test(value) ? value : undefined
-  }
-  const ref = field('ref', REF_HEX)
-  const digest = field('digest', DIGEST64)
+  const ref = field(proc.stdout, 'ref', REF_HEX)
+  const digest = field(proc.stdout, 'digest', DIGEST64)
   if (ref === undefined || digest === undefined) return { ok: false, reason: 'the content check passed without a ref and digest pair', helper }
-  const annotation = field('annotation_digest', DIGEST64)
+  const annotation = field(proc.stdout, 'annotation_digest', DIGEST64)
   if (annotation === undefined) return { ok: false, reason: 'the content check passed without a valid annotation digest', helper }
-  const named = field('state', /^(tagged|green)$/)
+  const named = field(proc.stdout, 'state', /^(tagged|green)$/)
   if (named !== 'tagged' && named !== 'green') return { ok: false, reason: 'the content check passed without a valid release state', helper }
   // The holder whose key verified the tag: exactly one line, in the shape of a seat name, in both states.
-  const signer = field('signer', SEAT_NAME)
+  const signer = field(proc.stdout, 'signer', SEAT_NAME)
   if (signer === undefined) return { ok: false, reason: 'the content check passed without a valid signer', helper }
   let tester: string | null = null
   if (named === 'tagged') {
-    const who = field('tester', SEAT_NAME)
+    const who = field(proc.stdout, 'tester', SEAT_NAME)
     if (who === undefined) return { ok: false, reason: 'the content check passed a tagged release without a valid tester', helper }
     tester = who
   } else if (lines('tester').length > 0) {
@@ -267,15 +288,15 @@ async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
 }
 
 /**
- * The record gate. reconnect: the mod's own record must show a gated memory-server stop in THIS session, with no
- * reconnect since. reload: it must show an `update` that ran ok in THIS session, with no reload since and no later
+ * The record gate, for `reload` alone (`replace` reads no stored permission; its helper reads the update row only
+ * to date the checkpoint). The mod's own record must show an `update` that ran ok in THIS session, with no reload since and no later
  * update that failed (the harness reloads by itself after an update, so a reload is only ever the second half of one).
- * A reload or reconnect that ran (ok, error or timeout) spends the grant; a refused one does not. A reload also spends
+ * A reload that ran (ok, error or timeout) spends the grant; a refused one does not. A reload also spends
  * it in memory (`state.reloadSpent`), so a reload row that could not be written does not leave it open. Checked when the
  * tool is called; the one-pending-slot rule means the record cannot change between that call and the run.
  */
-async function recordGranted(io: Io, state: State, step: 'reconnect' | 'reload'): Promise<boolean> {
-  if (step === 'reload' && state.reloadSpent) return false
+async function recordGranted(io: Io, state: State): Promise<boolean> {
+  if (state.reloadSpent) return false
   try {
     const home = await io.home()
     if (home === undefined) return false
@@ -288,14 +309,39 @@ async function recordGranted(io: Io, state: State, step: 'reconnect' | 'reload')
       const row = JSON.parse(await io.read(`${dir}/${name}`))
       if (row === null || typeof row !== 'object') return false
       if (row.session_id !== sid) continue
-      const opens = step === 'reconnect' ? 'server-stop' : 'update'
-      if (row.step === opens && row.outcome === 'ok') granted = true
-      else if (row.step === step && ['ok', 'error', 'timeout'].includes(row.outcome)) granted = false
-      else if (step === 'reload' && row.step === 'update' && ['error', 'timeout'].includes(row.outcome)) granted = false
+      if (row.step === 'update' && row.outcome === 'ok') granted = true
+      else if (row.step === 'reload' && ['ok', 'error', 'timeout'].includes(row.outcome)) granted = false
+      else if (row.step === 'update' && ['error', 'timeout'].includes(row.outcome)) granted = false
     }
     return granted
   } catch {
     return false
+  }
+}
+
+// ------------------------------------------------------------------ the replace helper
+
+/** `exitCode` null: the helper did not run to an answer, so what it did is not known. */
+type Answer = { exitCode: number | null; stdout: string; why: string }
+
+/** bin/selfreload_replace.py of the INSTALLED tree, by argument vector (the same position rule as the content helper). */
+async function replaceHelper(io: Io, sub: 'check' | 'stop' | 'confirm', rest: string[], waitS: number): Promise<Answer> {
+  try {
+    const home = await io.home()
+    if (home === undefined) return { exitCode: null, stdout: '', why: 'no seat home could be resolved' }
+    const argv = ['python3', `${home}/${INSTALLED_REPLACE_HELPER}`, sub, '--seat-home', home, '--mod-root', io.pluginRoot(), ...rest]
+    const proc = await io.runProcess(argv, (waitS + HELPER_MARGIN_S) * 1000)
+    return { exitCode: proc.exitCode, stdout: proc.stdout, why: whyOf(proc) }
+  } catch (err) {
+    return { exitCode: null, stdout: '', why: `the replace helper did not run (${oneLine(String(err))})` }
+  }
+}
+
+const sessionOrEmpty = async (io: Io): Promise<string> => {
+  try {
+    return await io.sessionId()
+  } catch {
+    return ''
   }
 }
 
@@ -314,11 +360,13 @@ export const toolHook =
     // C4 / C2: exactly one key, `step`, and it is in the closed enum.
     const extra = Object.keys(e).filter(k => !RESERVED.has(k) && k !== 'step')
     if (extra.length > 0) return refuse(asked, `refused: unexpected keys (${oneLine(extra.join(', '))}); the only parameter is step`)
+    // The old step: no stored row opens a stop or a reconnect any more.
+    if (e.step === 'reconnect') return refuse(undefined, 'refused: reconnect is not a step any more; use replace, which stops the memory server, reconnects and confirms the new one')
     if (!isStep(e.step)) return refuse(undefined, `refused: step must be one of ${STEP_NAMES.join(' | ')}`)
     const step = e.step
 
     if (step === 'status') {
-      return { result: JSON.stringify({ enabled, lost_rows: state.lost, last: state.last }) }
+      return { result: JSON.stringify({ enabled, steps: STEP_NAMES, lost_rows: state.lost, last: state.last }) }
     }
 
     // C3: one pending step at a time.
@@ -338,18 +386,17 @@ export const toolHook =
       return refuse(why, reason, helper)
     }
     try {
-      if (step === 'reconnect') {
-        if (!(await recordGranted(io, state, step))) {
-          return await refuseFree(step, 'refused: reconnect needs a gated memory-server stop recorded in this session with no reconnect since')
-        }
-      } else {
-        const gate = await contentGate(io, step)
-        if (!gate.ok) return await refuseFree(step, `refused: ${gate.reason}`, gate.helper)
-        if (step === 'reload' && !(await recordGranted(io, state, step))) {
-          return await refuseFree(step, 'refused: reload needs an update that ran ok in this session with no reload since (the harness reloads by itself after an update; run update first and read the record)', gate.helper)
-        }
-        // The request-time pair is not kept: the row and `status` record what the run-time check saw.
+      const gate = await contentGate(io, step)
+      if (!gate.ok) return await refuseFree(step, `refused: ${gate.reason}`, gate.helper)
+      if (step === 'reload' && !(await recordGranted(io, state))) {
+        return await refuseFree(step, 'refused: reload needs an update that ran ok in this session with no reload since (the harness reloads by itself after an update; run update first and read the record)', gate.helper)
       }
+      if (step === 'replace') {
+        // The preconditions once now, so a refusal reaches the agent in words. `stop` checks them all again.
+        const pre = await replaceHelper(io, 'check', ['--session', await sessionOrEmpty(io)], 0)
+        if (pre.exitCode !== 0) return await refuseFree(step, `refused: ${pre.why}`, gate.helper)
+      }
+      // The request-time pair is not kept: the row and `status` record what the run-time check saw.
       slot.ready = true
       return { result: `selfreload_step: ${step} queued; it runs when your turn ends, and you are woken with the outcome.` }
     } finally {
@@ -380,6 +427,43 @@ async function runWithTimeout(io: Io, step: CommandStep): Promise<Outcome> {
   })
 }
 
+/**
+ * The `replace` chain (#5326), after the run-time content check: stop (the helper checks everything again and
+ * confirms the exit), reconnect, confirm a NEW server; one more reconnect if none; then the rows and the wake.
+ * The command's own result proves nothing: only the helper's sight of a new process makes `ok`.
+ */
+async function runReplace(io: Io, state: State, claim: Claim): Promise<void> {
+  const step = 'replace'
+  const notRun = { command: null, args: null, literal: null }
+  const done = async (outcome: Outcome, row: Record<string, unknown>, reason?: string): Promise<void> => {
+    await note(io, state, { step, ...row, ...claim, outcome, ...(reason === undefined ? {} : { reason }) })
+    state.last = [...state.last, { step, outcome, ...claim, ...(reason === undefined ? {} : { reason }) } as Last].slice(-LAST_KEPT)
+    wake(io, state, step, outcome)
+  }
+  const stop = await replaceHelper(io, 'stop', ['--session', await sessionOrEmpty(io), '--wait-s', String(STOP_WAIT_S)], STOP_WAIT_S)
+  if (stop.exitCode === 1) return done('refused', notRun, `refused at run time: ${stop.why}`)
+  const pid = field(stop.stdout, 'stopped_pid', PID)
+  const ticks = field(stop.stdout, 'stopped_ticks', TICKS)
+  if (stop.exitCode !== 0 || pid === undefined || ticks === undefined) {
+    return done('error', notRun, stop.exitCode === 0 ? 'the replace helper passed without a stopped pid and tick' : stop.why)
+  }
+  const stopped = { stopped_pid: Number(pid), stopped_ticks: Number(ticks) }
+  await note(io, state, { step: 'server-stop', ...notRun, ...stopped, outcome: 'ok' })
+  const { command, args } = COMMANDS[step]
+  const confirm = ['--stopped-pid', pid, '--after-tick', ticks, '--wait-s', String(NEW_SERVER_WAIT_S)]
+  let newPid: string | undefined
+  let reconnects = 0
+  while (newPid === undefined && reconnects < 2) {
+    reconnects += 1
+    await runWithTimeout(io, step)
+    const seen = await replaceHelper(io, 'confirm', confirm, NEW_SERVER_WAIT_S)
+    newPid = seen.exitCode === 0 ? field(seen.stdout, 'new_pid', PID) : undefined
+  }
+  const ran = { command, args, literal: `/${command} ${args}`, ...stopped, reconnects }
+  if (newPid === undefined) return done('no_server', ran)
+  return done('ok', { ...ran, new_pid: Number(newPid) })
+}
+
 export const completeHook =
   (io: Io, state: State) =>
   async <R>(e: Record<string, any>, next: Next<R>): Promise<R> => {
@@ -400,24 +484,16 @@ export const completeHook =
     // the chain count only moves in this function, so a guard here could never fire. A later PR that
     // adds another way to fill the slot must check the budget at that door.)
     // R3: the check ran when the tool was called, and the model kept working after that. Run it AGAIN
-    // right before the command, and record what THIS run saw, never the request-time pair. (reconnect has
-    // no content check.)
-    let claim: Claim = p
-    if (p.step !== 'reconnect') {
-      const again = await contentGate(io, p.step)
-      if (!again.ok) {
-        await note(io, state, refusedRow(p.step, `refused at run time: ${again.reason}`, again.helper))
-        state.last = [...state.last, { step: p.step, outcome: 'refused', ...NO_CLAIM, helper: again.helper }].slice(-LAST_KEPT)
-        wake(io, state, p.step, 'refused')
-        return next(e)
-      }
-      claim = again
+    // right before the command, and record what THIS run saw, never the request-time pair.
+    const claim = await contentGate(io, p.step)
+    if (!claim.ok) {
+      const reason = `refused at run time: ${claim.reason}`
+      await note(io, state, refusedRow(p.step, reason, claim.helper))
+      const why = p.step === 'replace' ? { reason } : {}
+      state.last = [...state.last, { step: p.step, outcome: 'refused' as const, ...NO_CLAIM, helper: claim.helper, ...why }].slice(-LAST_KEPT)
+      wake(io, state, p.step, 'refused')
+      return next(e)
     }
-    const outcome = await runWithTimeout(io, p.step)
-    // Spend in memory too: a reload row that could not be written must not leave the grant open.
-    if (p.step === 'reload') state.reloadSpent = true
-    else if (p.step === 'update' && outcome === 'ok') state.reloadSpent = false
-    const { command, args } = COMMANDS[p.step]
     const seen: Claim = {
       ref: claim.ref,
       digest: claim.digest,
@@ -427,6 +503,15 @@ export const completeHook =
       signer: claim.signer,
       helper: claim.helper,
     }
+    if (p.step === 'replace') {
+      await runReplace(io, state, seen)
+      return next(e)
+    }
+    const outcome = await runWithTimeout(io, p.step)
+    // Spend in memory too: a reload row that could not be written must not leave the grant open.
+    if (p.step === 'reload') state.reloadSpent = true
+    else if (p.step === 'update' && outcome === 'ok') state.reloadSpent = false
+    const { command, args } = COMMANDS[p.step]
     // An update row says what it does not record: the harness reloads by itself after a marketplace update.
     const harness = p.step === 'update' ? { note: HARNESS_RELOAD_NOTE } : {}
     await note(io, state, { step: p.step, command, args, literal: `/${command} ${args}`, ...seen, ...harness, outcome })
@@ -437,7 +522,7 @@ export const completeHook =
 
 /**
  * Wake the agent with the FIXED sentence, only after the step has run or been refused. No command output,
- * no input, no error text is interpolated: `step` is a key of COMMANDS and `outcome` one of four literals.
+ * no input, no error text is interpolated: `step` is a key of COMMANDS and `outcome` one of the Outcome literals.
  */
 function wake(io: Io, state: State, step: CommandStep, outcome: Outcome): void {
   state.chain += 1

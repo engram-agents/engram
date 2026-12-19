@@ -785,7 +785,7 @@
       "path": "tools/engram-selfreload",
       "tier": "dev",
       "source": "tools/engram-selfreload",
-      "note": "tools/engram-selfreload = the self-reload mod (#4327 PR-A): a Claude Code mod (function-hook plugin) that gives the agent one model-callable tool, selfreload_step, for the fixed upgrade steps update / reload / reconnect / status. OFF by default, developer tier (not shipped to users; a developer installs it on purpose). bin/selfreload_check.py is its content-binding helper (digest, signed-tag check, export-and-compare). Real directory directly under repo-root tools/ (not mirrored under src/engram/tools/), so 'source' is set explicitly -- same pattern as the tools/mods and tools/probes entries."
+      "note": "tools/engram-selfreload = the self-reload mod (#4327 PR-A): a Claude Code mod (function-hook plugin) that gives the agent one model-callable tool, selfreload_step, for the fixed upgrade steps update / reload / replace / status. OFF by default, developer tier (not shipped to users; a developer installs it on purpose). bin/selfreload_check.py is its content-binding helper (digest, signed-tag check, export-and-compare); bin/selfreload_replace.py is the process half of `replace` (#5326, Linux only). Real directory directly under repo-root tools/ (not mirrored under src/engram/tools/), so 'source' is set explicitly -- same pattern as the tools/mods and tools/probes entries."
     },
     {
       "path": "tools/engram-regenerate-embeddings.py",
