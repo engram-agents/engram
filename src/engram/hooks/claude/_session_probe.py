@@ -201,7 +201,7 @@ def _store_version(fire: _Fire, home: Path, state: str, client, socket_path: Pat
             finally:
                 conn.close()
         else:
-            return None, True  # the owner is there and did not answer: never open behind its back
+            return None, True  # an owner may be there: never open behind its back
     except (Exception, SystemExit):  # noqa: BLE001
         return None, True
     return version, version is None
@@ -244,12 +244,24 @@ def _unit_state(fire: _Fire, home: Path, root: Path):
         return None
 
 
+def _socket_may_exist(socket_path: Path) -> bool:
+    """False only when the path is certainly absent. A directory this user cannot search does not
+    say that (`os.path.exists` reads it as absent), so the client is left to classify it."""
+    try:
+        os.stat(socket_path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def probe(engram_home: str, *, deadline: float, mono, load_client, any_owner_flag_on: bool):
     """-> (lines, restart count to store or None). `deadline` is on the `mono` clock. The caller
     stores the count with `store_restart_count` only after the lines were written out."""
     home = Path(engram_home)
     socket_path = home / "run" / "engramd.sock"  # engramd_client.socket_path_for_home, without the import
-    has_socket = os.path.exists(socket_path)
+    has_socket = _socket_may_exist(socket_path)
     if not has_socket and not any_owner_flag_on:
         return [], None
     fire = _Fire(deadline, mono)

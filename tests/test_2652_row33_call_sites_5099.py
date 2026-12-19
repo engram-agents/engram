@@ -58,8 +58,8 @@ negated gate; a call in the flag-ON branch is never recognised.
 SPECIALS are named, not exempt. Each carries a `special_shape` the scanner still reads off the
 site's AST: a flag-OFF shape (the session-start `user_version` guard holds if-else-branch, the
 surface liveness probe holds early-return-guard); for the session-start probe (#5318), that the
-call is in the body of `if state == "down":` (NOT flag-gated: with the owner not listening it reads
-the store whatever the flags say); or, for the attached-pack read, that its
+call is in the body of `if state == "down":` (no reader's flag gates it: once the probe runs, which
+needs a socket file or some owner flag on, and it concludes the owner is down, it reads the store); or, for the attached-pack read, that its
 `uri_params` argument is a string constant naming `immutable=1`. The last does not prove the
 first argument is a pack path; that part is the reason string's claim.
 
@@ -553,9 +553,8 @@ NAMED_SITES = {
     # session-start probe (#5318)
     (H + "_session_probe.py", "_store_version", 1): Entry(
         SPECIAL,
-        "reads PRAGMA user_version / table_list only, and only when nothing is listening on the owner "
-        "socket: a store behind the installed tree has to be reported with the owner down, so no flag "
-        "gates it",
+        "reads PRAGMA user_version / table_list only, and only when the probe concludes the owner is "
+        "down: a store behind the installed tree has to be reported then, so no reader's flag gates it",
         OWNER_DOWN_BRANCH,
     ),
     # user-identity hook: the gate is in the function's only caller
@@ -1355,6 +1354,7 @@ def test_a_constant_false_guard_is_not_a_gate():
     ('if state != "down":\n        connect_regular_ro(p)', False),
     ('if state == "up":\n        connect_regular_ro(p)', False),
     ('connect_regular_ro(p)', False),
+    ('if state == "down":\n        def g():\n            connect_regular_ro(p)', False),
 ])
 def test_owner_down_branch_reads_the_enclosing_test(body, expected):
     sites, _ = _sites("def f(state, p):\n    " + body + "\n")

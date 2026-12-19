@@ -632,6 +632,20 @@ def read(method, params, *, timeout=2.0, socket_path=None):
     assert not any("restart the owner." in ln for ln in lines)
 
 
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root searches any directory")
+def test_an_unsearchable_socket_directory_is_not_an_absent_owner(seat):
+    """A listening owner behind a `run/` this user cannot search: `exists` says False there, and
+    the store must not be opened as if nobody were listening."""
+    seat.store(N - 1)
+    with Owner(seat.home):
+        (seat.home / "run").chmod(0)
+        try:
+            lines = probe_lines(seat.fire())
+        finally:
+            (seat.home / "run").chmod(0o700)
+    assert lines == [NO_SOCKET_ACCESS.format(why="permission denied"), STORE_SCHEMA]
+
+
 def test_h_the_restart_count_file_is_kept_out_of_the_backup():
     import engram_core
     assert BASELINE in engram_core.ENGRAM_GITIGNORE_PATTERNS

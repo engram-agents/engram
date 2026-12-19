@@ -715,6 +715,7 @@
   "hooks/claude/_session_probe.py:_valid_version",
   "hooks/claude/_session_probe.py:tree_schema_version",
   "hooks/claude/_session_probe.py:_ask_owner",
+  "hooks/claude/_session_probe.py:_socket_may_exist",
   "hooks/claude/_session_probe.py:_remedy",
   "hooks/claude/_session_probe.py:_source_without_manifest",
   "hooks/claude/_session_probe.py:_migrate_step",
