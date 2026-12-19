@@ -4,14 +4,15 @@ Two axes, each detected from evidence or reported as unknown, never assumed:
 
   tree      `.engram-build-manifest.json` in the owner's directory -> plugin;
             a `hooks/claude/` directory there -> source.
-  launcher  SYSTEMD_EXEC_PID equals this process's pid -> systemd unit;
-            XPC_SERVICE_NAME is an owner label -> launchd job;
+  launcher  SYSTEMD_EXEC_PID equals this process's pid AND /proc/self/cgroup shows this home's
+            engramd-owner-<key>.service under a user manager -> systemd unit;
+            XPC_SERVICE_NAME equals this home's owner label -> launchd job;
             ENGRAMD_OWNER_LAUNCHED_BY is "session-hook" -> session hook.
             INVOCATION_ID is not evidence, and neither is a SYSTEMD_EXEC_PID naming another
             process: children of any unit inherit both.
 
-If either axis is unknown the text says `shape unknown: <axis>` and gives both generic steps.
-The text never promises that the owner recovers without the second step.
+An axis that is unknown says `shape unknown: <axis>` and gets the generic step; the other axis keeps
+its own step. The text never promises that the owner recovers without the second step.
 
 `remedy_text` may raise; the caller keeps its refusal and uses its own generic wording.
 """
@@ -28,9 +29,15 @@ LAUNCHED_BY_HOOK = "session-hook"
 _LABEL_PREFIX = "com.engram.engramd-owner."
 _KEY_HELPER_BOUND_SECONDS = 5.0
 
+_CGROUP_PATH = "/proc/self/cgroup"
+_CGROUP_READ_CAP = 64 * 1024
+
+# Every step ends with a tool call: the server runs the store's setup on its first tool call, not at connect.
 _MIGRATE = {
-    "plugin": "restart the surface daemon or reconnect the engram MCP server (/mcp in Claude Code)",
-    "source": "restart whatever runs server.py or the surface daemon from this source tree",
+    "plugin": "reconnect the engram MCP server (/mcp in Claude Code), then call any engram tool "
+              "(for example engram_stats)",
+    "source": "restart server.py from this source tree, then call any engram tool",
+    None: "restart whatever runs server.py, then call any engram tool",
 }
 
 
@@ -41,17 +48,6 @@ def detect_tree(tree_dir) -> str | None:
         return "plugin"
     if (tree_dir / "hooks" / "claude").is_dir():
         return "source"
-    return None
-
-
-def detect_launcher(env, pid: int) -> str | None:
-    """"unit", "launchd", "hook" or None."""
-    if env.get("SYSTEMD_EXEC_PID") == str(pid):
-        return "unit"
-    if env.get("XPC_SERVICE_NAME", "").startswith(_LABEL_PREFIX):
-        return "launchd"
-    if env.get(LAUNCHED_BY_ENV) == LAUNCHED_BY_HOOK:
-        return "hook"
     return None
 
 
@@ -66,26 +62,49 @@ def _home_key(home: Path, env, tree_dir) -> str | None:
     return key if done.returncode == 0 and re.fullmatch(r"[0-9a-f]{8}", key) else None
 
 
-def _restart_step(launcher: str | None, home: Path, env, tree_dir) -> str | None:
-    """The restart command for a detected launcher; None if there is none or it cannot be named."""
-    if launcher == "hook":
-        return "the next session start launches it (this process has exited; nothing to kill)"
-    if launcher is None:
-        return None
-    key = _home_key(home, env, tree_dir)
-    if key is None:
-        return None
-    if launcher == "unit":
+def _in_user_unit(unit: str) -> bool:
+    """True iff the cgroup file shows this process inside `unit` below a `user@<uid>.service`. A file that
+    cannot be read raises, which the caller of `remedy_text` turns into the unknown shape."""
+    try:
+        with open(_CGROUP_PATH, encoding="utf-8", errors="replace") as fh:
+            text = fh.read(_CGROUP_READ_CAP)
+    except OSError:
+        return False
+    for line in text.splitlines():
+        parts = line.partition(":")[2].partition(":")[2].split("/")
+        for i, part in enumerate(parts):
+            if part.startswith("user@") and part.endswith(".service"):
+                return unit in parts[i + 1:]
+    return False
+
+
+def restart_step(store_path, *, env, pid: int, tree_dir) -> str | None:
+    """The owner restart for the detected launcher; None if it cannot be detected or named.
+
+    SYSTEMD_EXEC_PID is set by systemd 248 or later (from its documentation; the version is not checked
+    here), so an owner under an older systemd reports unknown."""
+    home = Path(store_path).parent
+    if env.get("SYSTEMD_EXEC_PID") == str(pid):
+        key = _home_key(home, env, tree_dir)
+        if key is None or not _in_user_unit(f"engramd-owner-{key}.service"):
+            return None
         return f"systemctl --user restart engramd-owner-{key}.service"
-    return f"launchctl kickstart -k gui/{os.getuid()}/{_LABEL_PREFIX}{key}"
+    label = env.get("XPC_SERVICE_NAME", "")
+    if label.startswith(_LABEL_PREFIX):
+        key = _home_key(home, env, tree_dir)
+        if key is None or label != _LABEL_PREFIX + key:
+            return None
+        return f"launchctl kickstart -k gui/{os.getuid()}/{label}"
+    if env.get(LAUNCHED_BY_ENV) == LAUNCHED_BY_HOOK:
+        return "the next session start launches it (this process has exited; nothing to kill)"
+    return None
 
 
 def remedy_text(store_path, *, env, pid: int, tree_dir) -> str:
     """One line: the migrating step, then the owner restart, for the detected shape."""
     tree = detect_tree(tree_dir)
-    restart = _restart_step(detect_launcher(env, pid), Path(store_path).parent, env, tree_dir)
+    restart = restart_step(store_path, env=env, pid=pid, tree_dir=tree_dir)
     unknown = [axis for axis, value in (("tree", tree), ("launcher", restart)) if value is None]
-    if unknown:
-        return (f"shape unknown: {', '.join(unknown)}. First migrate the store: restart the surface daemon "
-                f"or whatever runs server.py. Then restart the owner the way it was started")
-    return f"First migrate the store: {_MIGRATE[tree]}. Then restart the owner: {restart}"
+    shape = f"shape unknown: {', '.join(unknown)}. " if unknown else ""
+    then = f"Then restart the owner: {restart}" if restart else "Then restart the owner the way it was started"
+    return f"{shape}First migrate the store: {_MIGRATE[tree]}. {then}"

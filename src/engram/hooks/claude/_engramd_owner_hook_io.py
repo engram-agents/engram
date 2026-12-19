@@ -93,7 +93,8 @@ from _hooklib import emit_context, open_regular_text, open_regular_text_append  
 _MARKER = "engramd_owner"
 LAUNCHD_BOUND_SECONDS = 3.0  # `launchctl print` is killed past this (Linux's systemctl bound is 3 s too)
 _NO_GUI_DOMAIN_TEXT = "Domain does not support specified action"  # rc 125's stderr, measured (#3780)
-_HEAD_CLIP = 600  # chars of message injected; the full message always goes to the log
+_HEAD_CLIP = 1200  # chars of message injected (#5318: a quoted remedy must survive); the full message always goes to the log
+_TRAILER_ROOM = 40  # chars kept free for emit_context's trailer line, its `head trimmed` form included
 
 # The serving probe (#3736). T is the WHOLE probe's budget and it is a named constant, because
 # every claim the probe makes is relative to it: it establishes "the owner did not answer a ping
@@ -394,16 +395,19 @@ def report(home: str, message: str) -> None:
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     _append_log(home, f"[{stamp}] [start-engramd-owner] {message}")
     budgets = get_harness_budgets(detect_harness())
+    target = min(budgets["head_budget"], budgets["budget"])
+    # emit_context drops a one-line head WHOLE when head plus trailer exceed `target`, so the clip leaves
+    # room for the trailer line (the unmeasured floor's target is _HEAD_CLIP itself).
     ctx = emit_context(
-        _clip_middle(message, _HEAD_CLIP), [],
-        budget=budgets["budget"], target=min(budgets["head_budget"], budgets["budget"]),
+        _clip_middle(message, min(_HEAD_CLIP, target - _TRAILER_ROOM)), [],
+        budget=budgets["budget"], target=target,
     )
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
 
 
 # #3775: the owner's own last line, read back from what THIS launch appended to the log.
 REFUSAL_READ_CAP_BYTES = 64 * 1024  # bytes read past the launch offset; its reason is written first, and short
-REFUSAL_CLIP_CHARS = 400            # the quoted line is clipped to this many characters
+REFUSAL_CLIP_CHARS = 600            # the quoted line is clipped to this many characters (#5318: the remedy is at its end)
 _OWNER_PREFIX = "[engramd] "
 _OWNER_LISTENING = "[engramd] listening on "  # the success line, never a reason
 # #5058: the owner's UTC stamp, the launcher's form. Strict: this exact shape (a 20-character UTC time in brackets, one space), once.

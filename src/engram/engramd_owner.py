@@ -1103,8 +1103,8 @@ def _behind_schema_remedy(store_path) -> str:
 
         return engramd_remedy.remedy_text(store_path, env=os.environ, pid=os.getpid(), tree_dir=_OWNER_TREE_DIR)
     except Exception:
-        return ("shape unknown: tree, launcher. First migrate the store: restart the surface daemon or whatever "
-                "runs server.py. Then restart the owner the way it was started")
+        return ("shape unknown: tree, launcher. First migrate the store: restart whatever runs server.py, then "
+                "call any engram tool. Then restart the owner the way it was started")
 
 
 def _require_store_schema_current(store_path) -> None:

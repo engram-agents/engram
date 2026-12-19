@@ -792,7 +792,7 @@ _alive() {
 # named refusal -- the ON flags, the recovery, and what the flagged readers will do (the stop hook
 # never falls back to the store once its flag reads ON, so an absent owner blocks every stop chain).
 # The words "not used" never appear here: the owner IS used, it is just absent.
-# ORDER MATTERS: _engramd_owner_hook_io.py report() clips the MIDDLE of any message over 600 chars
+# ORDER MATTERS: _engramd_owner_hook_io.py report() clips the MIDDLE of any message over 1200 chars
 # (_HEAD_CLIP), so the parts the contract promises -- flags, recovery, the readers' fate -- come first
 # and are short, and the path-bearing detail (the failure reason, ENGRAM_HOME) comes last. No path
 # appears twice and no log path is repeated: a long home must not push the promises into the middle.
