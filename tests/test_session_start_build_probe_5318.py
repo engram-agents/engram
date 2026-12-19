@@ -12,6 +12,7 @@ home, and fake `systemctl` / `pgrep` first on PATH. No cell touches a real home 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -32,8 +33,8 @@ HOOK_NAME = "engram-session-start-hook.py"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"),
-                                reason="the restart-count read is a systemd read; the cells assume Linux")
+LINUX = sys.platform.startswith("linux")
+linux_only = pytest.mark.skipif(not LINUX, reason="the restart-count read is a systemd read")
 
 N = 12
 STAMP, COMMIT = "20261218143804", "0123abcd"
@@ -56,10 +57,22 @@ SKIPPED = (I + "the owner and store check did not finish inside the session-star
            "what it did not report is unknown.")
 
 
-def behind(store: int, tree: int) -> str:
-    return (W + f"the store is at schema version {store} and the installed tree needs {tree}; to "
-            "migrate it, restart the surface daemon or reconnect the engram MCP server (/mcp) and "
-            "call an engram tool, then restart the owner.")
+PLUGIN_STEP = ("reconnect the engram MCP server (/mcp in Claude Code), then call any engram tool "
+               "(for example engram_stats)")
+SOURCE_STEP = "restart server.py from this source tree, then call any engram tool"
+NO_SOCKET_ACCESS = (I + "cannot tell which build the running owner daemon is from: this session cannot "
+                    "open its socket ({why}); restarting the owner does not fix this.")
+
+
+def behind(store: int, tree: int, step: str = PLUGIN_STEP) -> str:
+    return (W + f"the store is at schema version {store} and the installed tree needs {tree}. "
+            f"First migrate the store: {step}. Then restart the owner.")
+
+
+def restarted(count: int, running: bool = True) -> str:
+    now = "it is running now; " if running else ""
+    return (I + "the owner daemon's service unit restarted since the last session start (restart count "
+            f"{count}); {now}read its journal.")
 
 
 def loop(count: int) -> str:
@@ -151,10 +164,16 @@ class Owner:
 
 
 class Seat:
-    def __init__(self, base: Path, built: Path):
+    def __init__(self, base: Path, built: Path, source: bool = False):
         self.base = base
-        self.root = base / "engram"
+        self.root = base / "src" / "engram" if source else base / "engram"
         shutil.copytree(built, self.root)
+        self.hooks = self.root / "hooks"
+        if source:  # a source checkout: hooks under hooks/claude/, and no build manifest
+            (self.root / "hooks").rename(self.root / "claude-tmp")
+            self.hooks.mkdir()
+            (self.root / "claude-tmp").rename(self.hooks / "claude")
+            self.hooks = self.hooks / "claude"
         self.home = base / "h"
         self.home.mkdir()
         self.user_home = base / "u"
@@ -166,7 +185,7 @@ class Seat:
         self.imported = base / "core-imported"
         self.config()  # the defaults; a store without any config.json draws its own warning
         self.core(f"LATEST_SCHEMA_VERSION = {N}")
-        self.manifest(IDENT)
+        self.manifest(None if source else IDENT)
         self.tool("pgrep", "echo 4242; exit 0")
         self.systemctl()
         self.unit()
@@ -227,15 +246,19 @@ class Seat:
             conn.close()
 
     # -- one fire ---------------------------------------------------------------------------
-    def fire(self, source: str = "resume"):
+    def run(self, source: str = "resume", stdout=subprocess.PIPE, **extra_env):
         env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.user_home),
-               "ENGRAM_HOME": str(self.home), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+               "ENGRAM_HOME": str(self.home), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", **extra_env}
         began = time.monotonic()
         done = subprocess.run(
-            [sys.executable, str(self.root / "hooks" / HOOK_NAME)],
+            [sys.executable, str(self.hooks / HOOK_NAME)],
             input=json.dumps({"session_id": "s-5318", "transcript_path": "", "source": source}),
-            capture_output=True, text=True, env=env, cwd=str(self.base), timeout=30)
+            stdout=stdout, stderr=subprocess.PIPE, text=True, env=env, cwd=str(self.base), timeout=30)
         self.elapsed = time.monotonic() - began
+        return done
+
+    def fire(self, source: str = "resume", **extra_env):
+        done = self.run(source, **extra_env)
         assert done.returncode == 0, done.stderr
         self.stderr = done.stderr
         return json.loads(done.stdout.strip().splitlines()[-1])["hookSpecificOutput"]["additionalContext"]
@@ -246,6 +269,15 @@ def seat(built):
     base = Path(tempfile.mkdtemp(prefix="bp-"))  # short: the AF_UNIX path has a length limit
     try:
         yield Seat(base, built)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+@pytest.fixture
+def source_seat(built):
+    base = Path(tempfile.mkdtemp(prefix="bs-"))
+    try:
+        yield Seat(base, built, source=True)
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
@@ -292,7 +324,7 @@ def test_c3_equal_builds_current_store_healthy_unit_print_nothing(seat):
     assert "substrate health" not in ctx, ctx
     assert probe_lines(ctx) == []
     assert owner.methods == ["ping", "user_version"], owner.methods
-    assert len(seat.owner_unit_calls()) == 1, seat.owner_unit_calls()
+    assert len(seat.owner_unit_calls()) == (1 if LINUX else 0), seat.owner_unit_calls()
     assert not seat.imported.exists()
 
 
@@ -380,6 +412,7 @@ def test_c8_a_hung_owner_costs_one_call(seat):
     assert seat.elapsed < 4.0, seat.elapsed
 
 
+@linux_only
 def test_c8b_a_spent_budget_skips_the_probe_and_says_so(seat):
     """The earlier probes use up the budget: the owner is not called, the unit is not read."""
     seat.store(N)
@@ -396,6 +429,7 @@ def test_c8b_a_spent_budget_skips_the_probe_and_says_so(seat):
     assert seat.owner_unit_calls() == []
 
 
+@linux_only
 def test_c8c_a_hung_systemctl_is_bounded(seat):
     seat.store(N)
     seat.systemctl("exec sleep 30")
@@ -405,6 +439,7 @@ def test_c8c_a_hung_systemctl_is_bounded(seat):
     assert probe_lines(ctx) == [], ctx
 
 
+@linux_only
 def test_c9_every_line_is_whole_at_the_floor_budget(seat):
     seat.store(N - 1, focus=30)
     (seat.root / "platform.json").write_text(json.dumps({"platform": "unmeasured-harness"}))
@@ -426,6 +461,180 @@ def test_c10_the_manifest_size_bound(seat, size, want):
     seat.manifest(IDENT, size=size)
     with Owner(seat.home):
         assert probe_lines(seat.fire()) == want
+
+
+@linux_only
+@pytest.mark.parametrize("active,running", [("active", True), ("reloading", True), ("inactive", False),
+                                            ("deactivating", False)])
+def test_a_one_restart_and_not_failing_is_reported_without_a_remedy(seat, active, running):
+    seat.store(N)
+    (seat.home / BASELINE).write_text('{"nrestarts": 0}')
+    seat.unit(active=active, n=1)
+    with Owner(seat.home):
+        lines = probe_lines(seat.fire())
+    assert lines == [restarted(1, running)]
+    assert "restart the owner" not in lines[0]
+
+
+@linux_only
+@pytest.mark.parametrize("active", ["activating", "failed"])
+def test_a2_a_failing_unit_keeps_the_loop_line_with_a_stored_count(seat, active):
+    seat.store(N)
+    (seat.home / BASELINE).write_text('{"nrestarts": 0}')
+    seat.unit(active=active, n=1)
+    assert probe_lines(seat.fire()) == [loop(1)]
+
+
+# -- cells for mutants that survived the first round ----------------------------------------
+
+@linux_only
+def test_b1_the_unit_read_names_exactly_this_homes_owner_unit(seat):
+    seat.store(N)
+    key = hashlib.sha256(os.fsencode(os.path.realpath(seat.home))).hexdigest()[:8]
+    with Owner(seat.home):
+        seat.fire()
+    assert seat.owner_unit_calls() == [
+        f"--user show -p NRestarts -p ActiveState -p LoadState engramd-owner-{key}.service"]
+
+
+def test_b2_the_raw_read_connects_with_mode_ro(seat, tmp_path):
+    seat.store(N - 1)
+    log = tmp_path / "connects"
+    spy = tmp_path / "spy"
+    spy.mkdir()
+    (spy / "sitecustomize.py").write_text(
+        "import sqlite3\n_real = sqlite3.connect\n"
+        "def connect(*a, **k):\n"
+        f"    open({str(log)!r}, 'a').write(str(a[0]) + chr(10))\n"
+        "    return _real(*a, **k)\n"
+        "sqlite3.connect = connect\n")
+    assert behind(N - 1, N) in probe_lines(seat.fire(PYTHONPATH=str(spy)))
+    targets = [t for t in log.read_text().splitlines() if "knowledge.db" in t]
+    assert targets and all(t.startswith("file:") and t.endswith("?mode=ro") for t in targets), targets
+
+
+def test_b3_a_file_that_is_not_sqlite_is_a_named_unknown(seat):
+    (seat.home / "knowledge.db").write_bytes(b"this is not a database " * 200)
+    assert probe_lines(seat.fire()) == [STORE_SCHEMA]
+
+
+@linux_only
+def test_b4_a_fire_that_dies_before_its_output_keeps_the_old_count(seat):
+    seat.store(N)
+    (seat.home / BASELINE).write_text('{"nrestarts": 2}')
+    seat.unit(n=3)
+    with Owner(seat.home), open("/dev/full", "w") as full:
+        done = seat.run(stdout=full)
+    assert done.returncode != 0, done.stderr
+    assert len(seat.owner_unit_calls()) == 1, "the probe must have read the unit"
+    assert _baseline(seat) == 2
+
+
+@linux_only
+def test_b5_a_nearly_spent_deadline_bounds_every_timeout(seat, monkeypatch):
+    import subprocess as sp_module
+    hooks = str(SRC / "hooks" / "claude")
+    monkeypatch.syspath_prepend(hooks)
+    import _session_probe as probe
+    seen = []
+
+    class Client:
+        class Ok:
+            def __init__(self, result):
+                self.result = result
+
+        class Unavailable:
+            reason = "down"
+
+        def read(self, method, params, *, timeout, socket_path):
+            seen.append((method, timeout))
+            return self.Ok(dict(IDENT) if method == "ping" else {"user_version": N})
+
+    def run(argv, **kwargs):
+        seen.append((argv[0], kwargs["timeout"]))
+        return sp_module.CompletedProcess(argv, 0, "0123abcd\n" if argv[0] == "bash"
+                                          else "NRestarts=0\nLoadState=loaded\nActiveState=active\n", "")
+
+    monkeypatch.setattr(sp_module, "run", run)
+    (seat.home / "run").mkdir()
+    (seat.home / "run" / "engramd.sock").write_text("")
+    probe.probe(str(seat.home), deadline=100.05, mono=lambda: 100.0, load_client=lambda: Client(),
+                any_owner_flag_on=True)
+    assert [m for m, _ in seen] == ["ping", "user_version", "bash", "systemctl"], seen
+    assert all(0 < t <= 0.0501 for _, t in seen), seen
+
+
+def test_b6_a_failing_flag_helper_does_not_start_a_probe(seat):
+    seat.store(N - 1)
+    (seat.root / "engramd_owner_flags.py").write_text("raise RuntimeError('broken helper')\n")
+    seat.unit(active="failed", n=3)
+    assert probe_lines(seat.fire()) == []
+    assert seat.owner_unit_calls() == []
+
+
+# -- source checkout, empty shell, migrate step, unreachable socket ---------------------------
+
+@pytest.mark.parametrize("ping", [dict(IDENT), {}], ids=["identity", "no-identity"])
+def test_c_a_source_checkout_without_a_manifest_says_nothing_about_identity(source_seat, ping):
+    source_seat.store(N)
+    with Owner(source_seat.home, ping=ping) as owner:
+        ctx = source_seat.fire()
+    assert probe_lines(ctx) == [], ctx
+    assert "ping" in owner.methods
+
+
+def test_c_and_a_hung_owner_in_a_source_checkout_has_no_identity_line(source_seat):
+    source_seat.store(N)
+    with Owner(source_seat.home, hang=True):
+        assert probe_lines(source_seat.fire()) == [STORE_SCHEMA]
+
+
+def test_e_the_behind_line_of_a_source_tree_names_its_own_step(source_seat):
+    source_seat.store(N - 1)
+    assert probe_lines(source_seat.fire()) == [behind(N - 1, N, SOURCE_STEP)]
+
+
+def test_e2_the_step_is_the_remedy_modules_own_text(seat):
+    """Not a restatement: change the module's text and the line follows."""
+    remedy = seat.root / "engramd_remedy.py"
+    text = remedy.read_text()
+    assert "(for example engram_stats)" in text
+    remedy.write_text(text.replace("(for example engram_stats)", "(marker-xyz)"))
+    seat.store(N - 1)
+    assert "(marker-xyz). Then restart the owner." in probe_lines(seat.fire())[0]
+
+
+def test_d_an_empty_shell_is_no_store(seat):
+    conn = sqlite3.connect(str(seat.home / "knowledge.db"))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.close()
+    assert probe_lines(seat.fire()) == []
+
+
+def test_d2_version_zero_with_tables_is_behind(seat):
+    seat.store(0)
+    assert probe_lines(seat.fire()) == [behind(0, N)]
+
+
+@pytest.mark.parametrize("reason,why", [("permission", "permission denied"), ("local", "local socket error")])
+def test_f_a_socket_this_session_cannot_open_gets_no_restart_advice(seat, reason, why):
+    client = seat.root / "engramd_client.py"
+    client.write_text(client.read_text() + f"""
+
+def read(method, params, *, timeout=2.0, socket_path=None):
+    return _unavailable(socket_path=str(socket_path), bound=timeout, detail="x", request_id=None, reason={reason!r})
+""")
+    seat.store(N - 1)
+    (seat.home / "run").mkdir()
+    (seat.home / "run" / "engramd.sock").write_text("")
+    lines = probe_lines(seat.fire())
+    assert lines == [NO_SOCKET_ACCESS.format(why=why), STORE_SCHEMA]
+    assert not any("restart the owner." in ln for ln in lines)
+
+
+def test_h_the_restart_count_file_is_kept_out_of_the_backup():
+    import engram_core
+    assert BASELINE in engram_core.ENGRAM_GITIGNORE_PATTERNS
 
 
 def test_pins_against_the_real_tree():
@@ -455,6 +664,7 @@ def _baseline(seat):
     return json.loads(path.read_text())["nrestarts"] if path.exists() else None
 
 
+@linux_only
 def test_c11_the_loop_line_needs_a_stored_count_to_compare(seat):
     seat.store(N)
     with Owner(seat.home):
@@ -463,13 +673,14 @@ def test_c11_the_loop_line_needs_a_stored_count_to_compare(seat):
         assert _baseline(seat) == 2
         assert probe_lines(seat.fire()) == []  # unchanged
         seat.unit(n=3)
-        assert probe_lines(seat.fire()) == [loop(3)]
+        assert probe_lines(seat.fire()) == [restarted(3)]
         assert _baseline(seat) == 3
         seat.unit(n=0)  # a reboot resets the counter
         assert probe_lines(seat.fire()) == []
         assert _baseline(seat) == 0
 
 
+@linux_only
 @pytest.mark.parametrize("active", ["activating", "failed"])
 def test_c11b_a_failing_unit_is_named_without_a_stored_count(seat, active):
     seat.store(N)
@@ -477,6 +688,7 @@ def test_c11b_a_failing_unit_is_named_without_a_stored_count(seat, active):
     assert probe_lines(seat.fire()) == [loop(5)]
 
 
+@linux_only
 @pytest.mark.parametrize("load", ["not-found", "masked", "error", ""])
 def test_c12_a_unit_that_is_not_loaded_is_unknown_and_stores_nothing(seat, load):
     seat.store(N)
@@ -486,6 +698,7 @@ def test_c12_a_unit_that_is_not_loaded_is_unknown_and_stores_nothing(seat, load)
     assert not (seat.home / BASELINE).exists()
 
 
+@linux_only
 def test_c12b_a_failing_systemctl_is_silent_and_stores_nothing(seat):
     seat.store(N)
     seat.systemctl("exit 1")
@@ -493,6 +706,7 @@ def test_c12b_a_failing_systemctl_is_silent_and_stores_nothing(seat):
     assert not (seat.home / BASELINE).exists()
 
 
+@linux_only
 @pytest.mark.parametrize("content", ["not json", '{"nrestarts": true}', '{"nrestarts": "0"}', "[0]"])
 def test_c12c_a_corrupt_stored_count_is_no_baseline(seat, content):
     seat.store(N)
