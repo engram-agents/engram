@@ -347,6 +347,13 @@
       "note": "Operator-invoked clear verb (#3493); the test runs the real script as a subprocess in a temp ENGRAM_HOME."
     },
     {
+      "path_prefix_or_glob": "engramd_remedy.py",
+      "test_globs": [
+        "tests/test_owner_refusal_remedy_5318.py"
+      ],
+      "note": "engram#5318 slice 2: the remedy text of the owner's behind-schema refusal."
+    },
+    {
       "path_prefix_or_glob": "hooks/claude/_engramd_owner_hook_io.py",
       "test_globs": [
         "tests/test_owner_launcher_3663.py"

@@ -221,6 +221,11 @@
       "tier": "essential"
     },
     {
+      "path": "engramd_remedy.py",
+      "tier": "essential",
+      "note": "engram#5318 slice 2: the remedy text of the owner's behind-schema refusal (which install tree, which launcher). Imported by engramd_owner.py (essential), so same tier. Stdlib only."
+    },
+    {
       "path": "engramd_owner_flags.py",
       "tier": "essential",
       "note": "engram-alpha#3663 (U5, part of #2652): the one definition of 'an engramd.*_via_owner flag is on' (flag_on per key, any_owner_flag_on by pattern). Read by U4d's hook and by start-engramd-owner.sh; stdlib only."

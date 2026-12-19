@@ -445,10 +445,15 @@ def launch(home: str, python_bin: str, owner_py: str) -> str:
         offset = os.fstat(log.fileno()).st_size  # before Popen: this launch's bytes all land at/after it
     except OSError:
         log, log_state = open(os.devnull, "a"), "nolog"
+    # #5318: tell the owner who launched it (its refusal names the remedy by launcher), and drop any
+    # supervisor evidence inherited from the session, which would otherwise win over this marker.
+    env = {**os.environ, "ENGRAM_HOME": home, "ENGRAMD_OWNER_LAUNCHED_BY": "session-hook"}
+    env.pop("SYSTEMD_EXEC_PID", None)
+    env.pop("XPC_SERVICE_NAME", None)
     try:
         proc = subprocess.Popen(
             [python_bin, owner_py], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-            env={**os.environ, "ENGRAM_HOME": home}, start_new_session=True, close_fds=True,
+            env=env, start_new_session=True, close_fds=True,
         )
     except OSError:
         return "fail"
