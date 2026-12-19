@@ -87,7 +87,9 @@ import engram_pidfile
 # as loud). It takes no request_id: the compare-and-set makes a replay harmless.
 # "1.4" (#2652 row 43): the typed `user_version` read; the typed reads `df`, `chain` and `confidence_by_type` landed within 1.3 without a bump (drift, not a second rule).
 # "1.5" (#5098, ledger row 84): the typed `store_class` read (the config-missing refusal's classification); an added method, so MINOR.
-CONTRACT_VERSION = "1.5"
+# "1.6" (#5318): the `ping` result may also carry `build_stamp` and `build_commit` -- an added reply key, additive, so
+# MINOR. An older owner omits both, which engram_build_identity reads as unknown (the field, not this number, is the test).
+CONTRACT_VERSION = "1.6"
 # The `use_reward` write (#3822): the timeout a caller passes, and the slice of it reserved for the reply to
 # travel. The owner's total waiting budget (engramd_owner.OWNER_WRITE_LOCK_WAIT, 1.0 s) must stay strictly below
 # OWNER_WRITE_CLIENT_TIMEOUT - OWNER_WRITE_REPLY_RESERVE (1.5 s), so a `busy` refusal ARRIVES before the client

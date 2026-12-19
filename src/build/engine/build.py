@@ -1480,6 +1480,10 @@ def build_plugin(
         "build_stamp": build_stamp,
         "build_stamp_source": build_stamp_source,
     }
+    # #5318: the sha segment of the one build_version (7 or more characters, "g"-prefixed when all digits).
+    build_commit = build_version.rsplit(".", 1)[-1]
+    if build_commit != "unknown":
+        build_manifest["build_commit"] = build_commit
     with open(build_manifest_path, "w", encoding="utf-8") as f:
         json.dump(build_manifest, f, indent=2)
         f.write("\n")

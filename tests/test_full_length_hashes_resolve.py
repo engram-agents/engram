@@ -138,6 +138,18 @@ EXCEPTIONS = {
     ("tests/test_build_umask_reproducible_5117.py", "1700000000"): (
         "a reproducible-build epoch (SOURCE_DATE_EPOCH) fixture value, not a commit reference"
     ),
+    ("tests/test_engramd_build_identity_5318.py", "20261218143804"): (
+        "a build-stamp fixture (YYYYMMDDHHMMSS), not a commit reference"
+    ),
+    ("tests/test_engramd_build_identity_5318.py", "20261219000000"): (
+        "a second build-stamp fixture, not a commit reference"
+    ),
+    ("tests/test_engramd_build_identity_5318.py", "1a2b3c4d"): (
+        "a synthetic build_commit fixture, not a commit reference"
+    ),
+    ("tests/test_engramd_build_identity_5318.py", "9f8e7d6c"): (
+        "a second synthetic build_commit fixture, not a commit reference"
+    ),
 }
 
 # (repo-relative path, ref) -> why the scan cannot see this ref and it is a named skip.

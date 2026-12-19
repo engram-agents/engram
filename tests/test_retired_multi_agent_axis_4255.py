@@ -215,7 +215,8 @@ def test_built_manifest_and_build_log_do_not_mention_the_axis(conv_flagless):
     raw = (out / ".engram-build-manifest.json").read_text()
     assert "multi_agent" not in raw
     manifest = json.loads(raw)
-    assert set(manifest) == {"tier", "target", "identity", "shipped_paths", "build_stamp", "build_stamp_source"}
+    assert set(manifest) == {"tier", "target", "identity", "shipped_paths", "build_stamp", "build_stamp_source",
+                             "build_commit"}
     # This pin is the deterministic guard for the epoch. The two-build comparisons catch an ignored
     # epoch only when the two builds land in different seconds.
     assert (manifest["build_stamp"], manifest["build_stamp_source"]) == ("20231114221320", "SOURCE_DATE_EPOCH")

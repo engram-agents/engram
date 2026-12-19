@@ -37,7 +37,7 @@ the module's own naming rule (the read flags name their caller). Cells, each wri
     O7  the two facts are read on the read-only client connection (a write through it is refused)
     O8  a REAL owner answers `_refuse_config_missing` end to end
   Version, ledger:
-    V1  CONTRACT_VERSION == "1.5" (an added method is a MINOR change) and a real owner reports it
+    V1  CONTRACT_VERSION == "1.6" (an added method is a MINOR change) and a real owner reports it
     L1  row 84 is `behind-flag`, names the flag and the three paths; the direct ceiling is 3 (6 before S-2 and slice 4 of #5100); the checker passes
 """
 
@@ -754,7 +754,7 @@ def test_o8_a_real_owner_answers_the_refusal_end_to_end(home, monkeypatch):
 # ------------------------------------------------------------------------------------------ V1, L1
 
 def test_v1_the_added_method_bumps_the_minor_contract_version():
-    assert ec.CONTRACT_VERSION == "1.5"
+    assert ec.CONTRACT_VERSION == "1.6"
 
 
 def _checker():
