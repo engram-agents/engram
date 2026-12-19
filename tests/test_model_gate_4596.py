@@ -1468,8 +1468,8 @@ def test_5334_non_str_agent_id_prints_the_placeholder_and_does_not_crash(hook, b
 @pytest.mark.parametrize("bad", [{"k": "v"}, ["a", "b"], 7], ids=["dict", "list", "int"])
 def test_5334_non_str_agent_id_through_decide_does_not_crash(hook, home, tmp_path, bad):
     parent, _ = sub_layout(tmp_path, [], [call_row("claude-haiku-5-5", "toolu_01")])
-    res = hook.decide(sub_pay(parent, agent_id=bad), home)
-    assert res is not None   # the path check refuses a non-str id; the gate never goes silent
+    # the path check refuses a non-str id before any deny text is built, so the gate allows with the notice
+    assert out(hook.decide(sub_pay(parent, agent_id=bad), home)) == ("allow-context", unverified_text("subagent_id_invalid"))
 
 
 @pytest.mark.parametrize("bad", [{"k": "v"}, ["a", "b"], 7], ids=["dict", "list", "int"])
