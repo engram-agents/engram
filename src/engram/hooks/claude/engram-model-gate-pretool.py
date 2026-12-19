@@ -98,22 +98,19 @@ _SOURCE_PREVIOUS = "The previous reply in this session"
 
 
 _OWN_TOKEN_CAP = 8   # at most this many of the seat's own first tokens are named in a branch-(c) reason (#5319 L7)
+# Byte-copy of ``engram_signature.NOT_SHOWN`` (``_sig`` loads lazily, so no alias at import; a test pins equality).
 _NOT_SHOWN = ("The id is outside the allowed form (characters or length) and is not shown; do not add a row for it.")
 
 
 def _strip_id(model_id):
     """The id as the gate judges it: surrounding whitespace and one trailing ``[...]`` suffix removed."""
-    return re.sub(r"\[[^\]]*\]\s*$", "", model_id.strip()).strip()
+    return _sig.strip_model_id(model_id)
 
 
 def _shown(model_id):
-    """``(text, raw)``: what a gate text prints for ``model_id`` (#5319 C3).  The bracket suffix is never
-    printed.  The stripped id prints as it is only if it fits ``engram_signature``'s charset and length bound,
-    else as that module's sha placeholder (``raw`` False)."""
-    sid = _strip_id(model_id)
-    if _sig.displayable(sid):
-        return sid, True
-    return _sig.placeholder(sid), False
+    """``(text, raw)``: what a gate text prints for ``model_id`` (#5319 C3).  Delegates to the one shared
+    printer, ``engram_signature.shown_model_id``, so this hook and the prompt hook cannot drift (#5333)."""
+    return _sig.shown_model_id(model_id)
 
 
 def _remedy(self_lineage, home):
