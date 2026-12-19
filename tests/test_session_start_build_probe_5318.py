@@ -616,11 +616,14 @@ def test_d3_version_zero_and_an_empty_table_list_is_a_named_unknown(seat):
     probe's connection is stubbed. The real store is current, so a read that missed the stub is
     silent and fails here too."""
     seat.store(N)
+    executed = seat.home / "executed-sql"
     probe = seat.hooks / "_session_probe.py"
-    probe.write_text(probe.read_text() + """
+    probe.write_text(probe.read_text() + f"""
 
 class _NoTables:
     def execute(self, sql):
+        with open({str(executed)!r}, "a") as log:
+            log.write(sql + chr(10))
         self.rows = [(0,)] if sql == "PRAGMA user_version" else []
         return self
 
@@ -638,6 +641,8 @@ def connect_regular_ro(*args, **kwargs):
     return _NoTables()
 """)
     assert probe_lines(seat.fire()) == [STORE_SCHEMA]
+    # The line alone is not enough: the probe's catch-all prints it for any failure in the read.
+    assert "PRAGMA table_list" in executed.read_text().splitlines()
 
 
 def test_d2_version_zero_with_tables_is_behind(seat):
