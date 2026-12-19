@@ -1092,6 +1092,22 @@ def _connect_store_ro(store_path, *, immutable: bool = False, busy_seconds: floa
     return sqlite3.connect(Path(store_path).absolute().as_uri() + suffix, uri=True, timeout=busy_seconds)
 
 
+# #5318: the directory this owner was started from, which tells the plugin bundle from the source tree.
+_OWNER_TREE_DIR = Path(__file__).resolve().parent
+
+
+def _behind_schema_remedy(store_path) -> str:
+    """The next action for this install shape (engramd_remedy). A failure to detect it must never replace
+    the refusal, so any exception gives the unknown-shape wording with both generic steps."""
+    try:
+        import engramd_remedy
+
+        return engramd_remedy.remedy_text(store_path, env=os.environ, pid=os.getpid(), tree_dir=_OWNER_TREE_DIR)
+    except Exception:
+        return ("shape unknown: tree, launcher. First migrate the store: restart whatever runs server.py, then "
+                "call any engram tool. Then restart the owner the way it was started")
+
+
 def _require_store_schema_current(store_path) -> None:
     """Refuse (OwnerStoreBehindSchema) unless `store_path` exists and its
     `PRAGMA user_version` is >= `engram_core.LATEST_SCHEMA_VERSION` (#3753).
@@ -1159,8 +1175,7 @@ def _require_store_schema_current(store_path) -> None:
     if found < required:
         raise OwnerStoreBehindSchema(
             f"the store at {store_path} is at schema version {found}, but this owner requires "
-            f"{required}: it would classify its read templates against the old schema and drop "
-            f"those needing newer tables; migrate the store, then start the owner"
+            f"{required}. {_behind_schema_remedy(store_path)}"
         )
 
 

@@ -11,7 +11,7 @@ a reason from an exit code the hook cannot see; with nothing appended, keep toda
   C4  bash never opens the log (static scan); a non-regular log (`nolog`) -> no read, today's line
   C5  the read is bounded (byte cap, clipped output) and never blocks (FIFO swapped in after launch)
   C6  the wrapper must not claim a supervisor will retry on this unsupervised path, and that
-      correction must survive report()'s 600-char middle clip: with a long quote plus a long
+      correction must survive report()'s 1200-char middle clip: with a long quote plus a long
       ENGRAM_HOME, and on the no-GUI-domain path with several flags ON (a long fixed preamble)
   C7  the wrapper must not call whatever `[engramd] ` line it quotes a "refusal": the filter takes
       the last non-`listening on` owner line, which can be a shutdown notice
@@ -221,7 +221,7 @@ def test_c5_the_cap_is_a_named_constant_and_modest():
 def test_c5_a_huge_refusal_line_is_clipped(tmp_path):
     (tmp_path / "engramd-owner.log").write_text("[engramd] " + "x" * 1_000_000 + "\n", encoding="utf-8")
     out, _ = _refusal_since(tmp_path, 0)
-    assert out.startswith("xxxx") and 0 < len(out) <= 500, len(out)
+    assert out.startswith("xxxx") and 0 < len(out) <= 600, len(out)
 
 
 def test_c5_bytes_past_the_cap_are_not_read(tmp_path):
@@ -273,13 +273,13 @@ def test_c6_the_wrapper_does_not_promise_a_retry(seat):
     assert "new session" in line, line
 
 
-LONG_REFUSAL = ("store behind schema at /Users/seat/.engram/knowledge.db " + "because-of-a-long-reason " * 20
+LONG_REFUSAL = ("store behind schema at /Users/seat/.engram/knowledge.db " + "because-of-a-long-reason " * 30
                 + "and the supervisor will retry")
 
 
 def test_c6_the_correction_survives_the_clip_with_a_long_quote_and_a_long_home(tmp_path):
-    """Varies BOTH the quote (LONG_REFUSAL, ~400 chars after the clip: this is what drives the line over
-    the 600-char limit) and the home (~190 chars). The plain path puts ENGRAM_HOME after the quote, so
+    """Varies BOTH the quote (LONG_REFUSAL, ~600 chars after the clip: this is what drives the line over
+    the 1200-char limit) and the home (~190 chars). The plain path puts ENGRAM_HOME after the quote, so
     the home alone cannot clip the correction; the long quote is what makes the cell discriminating."""
     deep = tmp_path / "/".join(["d" * 60] * 3)
     deep.mkdir(parents=True)
@@ -296,11 +296,12 @@ def test_c6_the_correction_survives_the_clip_with_a_long_quote_and_a_long_home(t
     line = lines[0]
     assert "No supervisor will retry here" in line, line
     assert "new session" in line, line
-    assert len(line) <= 700, len(line)  # within the clip (600) plus the clip marker
+    assert " \u2026 " in line, "the cell must be clipped to discriminate"
+    assert len(line) <= 1230, len(line)  # within the clip (1200) plus the trailer line
     assert "\n" not in line
 
 
-# Short enough for the helper's 400-char quote clip to keep the owner's own closing clause.
+# Short enough for the helper's 600-char quote clip to keep the owner's own closing clause.
 SHORT_RETRY_REFUSAL = ("store behind schema at /Users/seat/.engram/knowledge.db; run the migration "
                        "and the supervisor will retry")
 MANY_FLAGS = {k: True for k in ("session_start_reads_via_owner", "stop_reads_via_owner",
@@ -311,7 +312,9 @@ def test_c6_the_correction_survives_the_clip_on_the_no_gui_path_with_many_flags(
     """macOS with no launchd GUI domain: the `OWNER REFUSED` preamble plus the `Flags ON:` list is long,
     and with 3+ flags it used to push the correction (inside `Owner launch failed: ...`) into the clipped
     middle while the owner's own 'the supervisor will retry' survived in the tail."""
-    dseat = DSeat(tmp_path / "seat")
+    deep = tmp_path / "/".join(["d" * 60] * 12)  # long enough that the message passes the 1200-char clip
+    deep.mkdir(parents=True)
+    dseat = DSeat(deep / "seat")
     _dying_words(dseat, f"[engramd] {SHORT_RETRY_REFUSAL}")
     dseat.config(MANY_FLAGS)
     dseat.launchctl("no_gui_domain")
@@ -325,7 +328,8 @@ def test_c6_the_correction_survives_the_clip_on_the_no_gui_path_with_many_flags(
     # The wrapper's own later sentence also says it, so pin that the no-GUI HEAD carries it.
     assert "no supervisor will retry" in line[:80].lower(), line[:80]
     assert "supervisor will retry" in line, "the owner's own clause is kept: the hazard being guarded"
-    assert len(line) <= 700, len(line)  # the clip really applied (600 plus the marker)
+    assert " \u2026 " in line, "the clip must apply for the head assertion to discriminate"
+    assert len(line) <= 1230, len(line)  # _HEAD_CLIP (1200) plus the trailer line
 
 
 # ---- C7 ----------------------------------------------------------------------------
