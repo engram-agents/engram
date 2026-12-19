@@ -20,6 +20,7 @@ independently of the hooks, so a drifting hook text fails loudly.
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib.util
 import json
 import os
@@ -68,21 +69,109 @@ def deny_text(source, model_id, lineage, self_lineage, home):
             + _tail(self_lineage, home))
 
 
-def deny_unmapped_text(source, model_id, self_lineage, home):
-    return (f"ENGRAM write blocked by the model-family gate. {source} came from model `{model_id}`, "
-            f"which the gate does not recognise as family `{self_lineage}`. " + _tail(self_lineage, home))
+# ---- the printer rule (#5319, C3): the gate prints the bracket-stripped id only, and only when it fully matches
+# [A-Za-z0-9._:@-]{1,120}; anything else prints as a placeholder.  Written here independently of the hook.
+_STRIP_RE = re.compile(r"\[[^\]]*\]\s*$")
+_SHOWN_RE = re.compile(r"[A-Za-z0-9._:@-]{1,120}")
+
+
+def stripped_id(model_id):
+    return _STRIP_RE.sub("", model_id.strip()).strip()
+
+
+def placeholder_of(sid):
+    return "<withheld id sha256:" + hashlib.sha256(sid.encode("utf-8", "replace")).hexdigest()[:12] + ">"
+
+
+def shown(model_id):
+    """What the gate prints for ``model_id``."""
+    sid = stripped_id(model_id)
+    return sid if _SHOWN_RE.fullmatch(sid) else placeholder_of(sid)
+
+
+def is_shown_raw(model_id):
+    return bool(_SHOWN_RE.fullmatch(stripped_id(model_id)))
+
+
+NOT_SHOWN_CLAUSE = ("The id has characters outside the allowed set and is not shown; do not add a row "
+                    "for it.")
+OWN_TOKEN_CAP = 8
+
+
+def own_tokens_clause(self_lineage):
+    """The seat's own first tokens, sorted, at most OWN_TOKEN_CAP shown, each through the printer rule."""
+    import engram_trust as _t
+    prov = self_lineage.partition(":")[0]
+    own = {prov} | ({"claude"} if prov == "anthropic" else set())
+    own |= {k.split("-")[0] for k, (p, f, _v) in _t._NON_CLAUDE_MODEL_TABLE.items() if f"{p}:{f}" == self_lineage}
+    toks = sorted(own)
+    cut = [f"`{shown(t)}`" for t in toks[:OWN_TOKEN_CAP]]
+    more = f", and {len(toks) - OWN_TOKEN_CAP} more" if len(toks) > OWN_TOKEN_CAP else ""
+    return ", ".join(cut) + more
+
+
+def reason_a(model_id, provider, self_lineage):
+    return (f"The id's provider is `{shown(provider)}`, not this seat's provider "
+            f"`{self_lineage.partition(':')[0]}`.")
+
+
+def reason_c(model_id, self_lineage):
+    first = stripped_id(model_id).split("-")[0]
+    return (f"The id's first token `{shown(first)}` is not one of this seat's own first tokens "
+            f"({own_tokens_clause(self_lineage)}).")
+
+
+def reason_d(self_lineage):
+    return f"The family word `{shown(self_lineage.partition(':')[2])}` is not a token of the id."
+
+
+def reason_cd(model_id, self_lineage):
+    """Branch c-foreign when the family word is a ``-`` token of the id, else branch d."""
+    fam = self_lineage.partition(":")[2].split("-")
+    toks = stripped_id(model_id).split("-")
+    present = any(toks[i:i + len(fam)] == fam for i in range(len(toks) - len(fam) + 1))
+    return reason_c(model_id, self_lineage) if present else reason_d(self_lineage)
+
+
+def deny_unmapped_text(source, model_id, self_lineage, home, provider="anthropic"):
+    return (f"ENGRAM write blocked by the model-family gate. {source} came from model `{shown(model_id)}`, "
+            f"which the gate does not recognise as family `{self_lineage}`. "
+            f"{reason_a(model_id, provider, self_lineage)} " + _tail(self_lineage, home))
+
+
+def table_row_sentence(model_id, self_lineage):
+    s = (f"If `{shown(model_id)}` is your own vendor's `{self_lineage}` model and the gate does not know it "
+         f"yet, add its exact id to the model table (`_NON_CLAUDE_MODEL_TABLE` in `engram_trust.py`, a "
+         f"reviewed change).")
+    return s if is_shown_raw(model_id) else s + " " + NOT_SHOWN_CLAUSE
 
 
 def deny_unmapped_c_text(source, model_id, self_lineage, home):
-    """Branches (c) and (d) deny: remedies in the order relaunch, table row, human's lineage decision.
-    (Round 9: branch (d) carries this same text; branch (a) keeps `deny_unmapped_text`.)"""
-    return (f"ENGRAM write blocked by the model-family gate. {source} came from model `{model_id}`, "
-            f"which the gate does not recognise as family `{self_lineage}`. Nothing was written. To continue: "
-            f"relaunch the session on a `{self_lineage}` model. If `{model_id}` is your own vendor's "
-            f"`{self_lineage}` model and the gate does not know it yet, add its exact id to the model table "
-            f"(`_NON_CLAUDE_MODEL_TABLE` in `engram_trust.py`, a reviewed change). If the change of model "
-            f"family is deliberate, that is the human's decision: change `self_lineage` in "
-            f"`{home}/config.json`. Reading memory still works.")
+    """Branches (c) and (d) deny: the branch's own reason, then the remedies in the order relaunch, table row,
+    human's lineage decision.  (Round 9: branch (d) carries the same remedies; branch (a) keeps
+    `deny_unmapped_text`.)  #5319: the reason clause sits beside the remedy."""
+    return (f"ENGRAM write blocked by the model-family gate. {source} came from model `{shown(model_id)}`, "
+            f"which the gate does not recognise as family `{self_lineage}`. "
+            f"{reason_cd(model_id, self_lineage)} Nothing was written. To continue: "
+            f"relaunch the session on a `{self_lineage}` model. {table_row_sentence(model_id, self_lineage)} "
+            f"If the change of model family is deliberate, that is the human's decision: change "
+            f"`self_lineage` in `{home}/config.json`. Reading memory still works.")
+
+
+def notice_unmapped_text(source, model_id, self_lineage, helper=None):
+    """#5319 C1/L1: the unmapped_model notice names the id, says it is not in the model table, names the
+    remedy; same lead as the denies (``helper`` = (agent_type, agent_id))."""
+    if helper:
+        at, aid = helper
+        lead = ("This call came from a" if source == THIS_CALL else "The previous reply of a")
+        lead += f" helper agent (`{at}`, id `{aid}`) running on model"
+    else:
+        lead = f"{source} came from model"
+    s = (f"ENGRAM model-family gate: this write went through UNVERIFIED (`unmapped_model`): {lead} "
+         f"`{shown(model_id)}`, which is not in the model table, so the gate cannot map it to a family; it was "
+         f"allowed because the id's name fits this seat's `{self_lineage}`. If it is your own vendor's model, "
+         f"the remedy is a reviewed row for its exact id in `_NON_CLAUDE_MODEL_TABLE` (`engram_trust.py`).")
+    return s if is_shown_raw(model_id) else s + " " + NOT_SHOWN_CLAUSE
 
 
 def unverified_text(code):
@@ -612,7 +701,8 @@ def test_c4_unmapped_a_shared_family_word_across_providers_denies(hook, home, tm
 
 def test_c4_unmapped_b_same_provider_family_token_present_allows_unverified(hook, home, tmp_path):
     t = _call(tmp_path, "claude-opus-5 beta")
-    assert out(hook.decide(pay(tpath=t), home)) == ("allow-context", unverified_text("unmapped_model"))
+    assert out(hook.decide(pay(tpath=t), home)) == (
+        "allow-context", notice_unmapped_text(THIS_CALL, "claude-opus-5 beta", SELF))
 
 
 def test_c4_unmapped_c_provider_not_recognised_family_token_present_first_token_foreign_denies(hook, home, tmp_path):
@@ -624,7 +714,8 @@ def test_c4_unmapped_c_provider_not_recognised_family_token_present_first_token_
 
 def test_c4_unmapped_c_provider_not_recognised_own_first_token_allows_unverified(hook, home, tmp_path):
     t = _call(tmp_path, "anthropic-opus-6")
-    assert out(hook.decide(pay(tpath=t), home)) == ("allow-context", unverified_text("unmapped_model"))
+    assert out(hook.decide(pay(tpath=t), home)) == (
+        "allow-context", notice_unmapped_text(THIS_CALL, "anthropic-opus-6", SELF))
 
 
 @pytest.mark.parametrize("model", ["mystery-9", "claude-sonnet-5 beta"])
@@ -668,7 +759,8 @@ def test_c4_unmapped_from_the_fallback_uses_the_previous_reply_wording(fast, hom
     assert out(fast.decide(pay(tpath=t2), home)) == (
         "deny", deny_unmapped_c_text(PREVIOUS, "mystery-opus-9", SELF, home))
     t3 = write_jsonl(tmp_path / "t3.jsonl", [asst("anthropic-opus-6")])
-    assert out(fast.decide(pay(tpath=t3), home)) == ("allow-context", unverified_text("unmapped_model"))
+    assert out(fast.decide(pay(tpath=t3), home)) == (
+        "allow-context", notice_unmapped_text(PREVIOUS, "anthropic-opus-6", SELF))
 
 
 # Rule U measured column: (lineage, id, expected).  Expected kinds: allow (silent), notice, deny_c (branch c
@@ -710,7 +802,7 @@ def _rule_u_expect(kind, lineage, model, home):
     if kind == "allow":
         return None, ""
     if kind == "notice":
-        return "allow-context", unverified_text("unmapped_model")
+        return "allow-context", notice_unmapped_text(THIS_CALL, model, lineage)
     if kind == "deny_c":
         return "deny", deny_unmapped_c_text(THIS_CALL, model, lineage, home)
     if kind == "deny_d":
@@ -736,14 +828,16 @@ def test_c4_rule_u_named_residual_an_own_first_token_passes_with_the_notice(hook
     A later change to this outcome must be a deliberate one: this cell goes red with it."""
     set_lineage(home, "openai:gpt")
     t = _call(tmp_path, "gpt-neox-20b")
-    assert out(hook.decide(pay(tpath=t), home)) == ("allow-context", unverified_text("unmapped_model"))
+    assert out(hook.decide(pay(tpath=t), home)) == (
+        "allow-context", notice_unmapped_text(THIS_CALL, "gpt-neox-20b", "openai:gpt"))
 
 
 def test_c4_rule_u_a_lineage_with_no_table_rows_trusts_only_its_provider_token(hook, home, tmp_path):
     """`acme:whiz` has no table row: own first tokens are just {acme}."""
     set_lineage(home, "acme:whiz")
     t = _call(tmp_path, "acme-whiz-1")
-    assert out(hook.decide(pay(tpath=t), home)) == ("allow-context", unverified_text("unmapped_model"))
+    assert out(hook.decide(pay(tpath=t), home)) == (
+        "allow-context", notice_unmapped_text(THIS_CALL, "acme-whiz-1", "acme:whiz"))
     t2 = write_jsonl(tmp_path / "t2.jsonl", [call_row("whiz-1", "toolu_01")])
     assert out(hook.decide(pay(tpath=t2), home)) == (
         "deny", deny_unmapped_c_text(THIS_CALL, "whiz-1", "acme:whiz", home))
@@ -778,7 +872,8 @@ def test_c4_rule_u_own_first_tokens_are_read_from_the_table_not_hard_coded(hook,
         "deny", deny_unmapped_c_text(THIS_CALL, "zz-flash-2", "deepseek:flash", home))
     monkeypatch.setitem(sys.modules["engram_trust"]._NON_CLAUDE_MODEL_TABLE, "zz-flash-1",
                         ("deepseek", "flash", "1"))
-    assert out(hook.decide(pay(tpath=t), home)) == ("allow-context", unverified_text("unmapped_model"))
+    assert out(hook.decide(pay(tpath=t), home)) == (
+        "allow-context", notice_unmapped_text(THIS_CALL, "zz-flash-2", "deepseek:flash"))
 
 
 def test_c4_every_allow_unverified_output_carries_text_2_2_with_its_code(fast, home, tmp_path):
@@ -1196,11 +1291,12 @@ def helper_deny_text(source, agent_type, agent_id, model_id, lineage, self_linea
             f"that is the human's decision.")
 
 
-def helper_deny_unmapped_text(source, agent_type, agent_id, model_id, self_lineage):
+def helper_deny_unmapped_text(source, agent_type, agent_id, model_id, self_lineage, provider="anthropic"):
     lead = "This call came from a" if source == THIS_CALL else "The previous reply of a"
     return (f"ENGRAM write blocked by the model-family gate. {lead} helper agent (`{agent_type}`, id "
-            f"`{agent_id}`) running on model `{model_id}`, which the gate does not recognise as family "
-            f"`{self_lineage}`. Nothing was written. The main session's own model is not affected by this "
+            f"`{agent_id}`) running on model `{shown(model_id)}`, which the gate does not recognise as family "
+            f"`{self_lineage}`. {reason_a(model_id, provider, self_lineage)} "
+            f"Nothing was written. The main session's own model is not affected by this "
             f"block. To let this helper write, its agent definition must run on a `{self_lineage}` model; "
             f"that is the human's decision.")
 
@@ -1208,12 +1304,11 @@ def helper_deny_unmapped_text(source, agent_type, agent_id, model_id, self_linea
 def helper_deny_unmapped_c_text(source, agent_type, agent_id, model_id, self_lineage):
     lead = "This call came from a" if source == THIS_CALL else "The previous reply of a"
     return (f"ENGRAM write blocked by the model-family gate. {lead} helper agent (`{agent_type}`, id "
-            f"`{agent_id}`) running on model `{model_id}`, which the gate does not recognise as family "
-            f"`{self_lineage}`. Nothing was written. The main session's own model is not affected by this "
-            f"block. To let this helper write, its agent definition must run on a `{self_lineage}` model. If "
-            f"`{model_id}` is your own vendor's `{self_lineage}` model and the gate does not know it yet, add "
-            f"its exact id to the model table (`_NON_CLAUDE_MODEL_TABLE` in `engram_trust.py`, a reviewed "
-            f"change). Changing `self_lineage` is the human's decision.")
+            f"`{agent_id}`) running on model `{shown(model_id)}`, which the gate does not recognise as family "
+            f"`{self_lineage}`. {reason_cd(model_id, self_lineage)} Nothing was written. The main session's "
+            f"own model is not affected by this "
+            f"block. To let this helper write, its agent definition must run on a `{self_lineage}` model. "
+            f"{table_row_sentence(model_id, self_lineage)} Changing `self_lineage` is the human's decision.")
 
 
 def sub_pay(tpath, session="sess-1", agent_id=AGENT_ID, agent_type=AGENT_TYPE, tid="toolu_01", **kw):
@@ -1306,7 +1401,8 @@ def test_r22_unmapped_branches_apply_to_the_helper_model(hook, home, tmp_path, m
     elif expect == "deny_c":
         assert got == ("deny", helper_deny_unmapped_c_text(THIS_CALL, AGENT_TYPE, AGENT_ID, model, self_lineage))
     else:
-        assert got == ("allow-context", unverified_text("unmapped_model"))
+        assert got == ("allow-context", notice_unmapped_text(
+            THIS_CALL, model, self_lineage, helper=(AGENT_TYPE, AGENT_ID)))
 
 
 # -- C14: the fallback reads the SUB-AGENT file, never the parent's
@@ -1551,6 +1647,14 @@ SITE_A_CODES = [
 ]
 
 
+def expected_notice(code):
+    """The notice text a site-A scenario prints: the generic one, except `unmapped_model` (#5319), whose
+    scenario (`_site_a_payload`) is the id `claude-opus-5 beta` on the default seat."""
+    if code == "unmapped_model":
+        return notice_unmapped_text(THIS_CALL, "claude-opus-5 beta", SELF)
+    return unverified_text(code)
+
+
 def _head_budget_floor():
     """UNMEASURED_HARNESS_FLOOR["head_budget"], read from `_harness` at TEST time."""
     return _load(HOOK_DIR / "_harness.py", "engram_harness_for_gate_test").UNMEASURED_HARNESS_FLOOR["head_budget"]
@@ -1607,9 +1711,9 @@ def test_k1_site_a_block_starts_with_the_trailer_and_carries_the_whole_notice(fa
     assert res is not None, code
     text = res["hookSpecificOutput"]["additionalContext"]
     assert TRAILER_RE.match(text), (code, text)
-    assert unverified_text(code) in text, (code, text)                 # never silent: the notice is NOT cut
-    assert fast._unverified_text(code) == unverified_text(code)
-    assert len(unverified_text(code)) < _head_budget_floor(), code     # fits the floor head budget
+    assert expected_notice(code) in text, (code, text)                 # never silent: the notice is NOT cut
+    assert fast._unverified_text(code) == unverified_text(code)        # the code-only text is unchanged (L9)
+    assert len(expected_notice(code)) < _head_budget_floor(), code     # fits the floor head budget
 
 
 def test_k2_site_b_constant_is_exact_short_and_the_function_is_stdlib_only(hook):
@@ -1647,7 +1751,7 @@ def test_k2b_healthy_imports_never_take_site_b_and_every_notice_carries_the_trai
     lines = [ln for ln in capsys.readouterr().out.splitlines() if ln.strip()]
     assert len(lines) == 1, (code, lines)
     text = json.loads(lines[0])["hookSpecificOutput"]["additionalContext"]
-    assert TRAILER_RE.match(text) and unverified_text(code) in text, (code, text)
+    assert TRAILER_RE.match(text) and expected_notice(code) in text, (code, text)
 
 
 def test_k4_the_test_map_selects_the_bounds_test_for_the_model_gate_hook_and_for_a_new_hook():
@@ -1775,3 +1879,378 @@ def test_k5_the_catch_all_row_exists_and_every_specific_hook_row_selects_dev_plu
     checked, problems = _k5_rows_problems(rtt, tmap, dev, census, bounds, str(REPO))
     assert not problems, problems
     assert checked >= 30, checked
+
+
+# ====================================================================== #5319 slice A: the notice names the id; the denies name their reason
+# Contract (written before the build; run red on the unchanged hook).  Part of #5319 (slice B records on a node,
+# a separate design).  Text only: no cell here changes which ids allow or deny.
+#   C1  the unmapped_model notice names the id, says it is not in the model table, names the remedy
+#   C2  every _unmapped deny keeps its remedy and adds its branch's own reason (helper variants too)
+#   C3  ONE printer rule for any id the gate prints; L3: the bracket suffix is never printed
+#   C4  length maxima, pinned with a 120-character id       C5/L5 import set       C6 deployed layout
+# Fixture ids are measured ones (already used above), except `llama-gpt-70b`, which is SYNTHETIC: a deny probe
+# (a foreign first token with the seat's family word), named by the security read.
+
+def _run(hook, home, tmp_path, model, lineage=SELF):
+    set_lineage(home, lineage)
+    return out(hook.decide(pay(tpath=_call(tmp_path, model)), home))
+
+
+# -- C1: the notice (branches b and c-own), literal clauses plus the exact text
+
+def test_5319_c1_notice_names_the_id_the_table_and_the_remedy(hook, home, tmp_path):
+    kind, text = _run(hook, home, tmp_path, "gpt-neox-20b", "openai:gpt")
+    assert kind == "allow-context"
+    assert "`gpt-neox-20b`" in text                                   # (i) the raw id, so it cannot go generic
+    assert "is not in the model table" in text                        # (ii)
+    assert "a reviewed row" in text and "`_NON_CLAUDE_MODEL_TABLE`" in text and "`engram_trust.py`" in text  # (iii)
+    assert "could not confirm which model made the call" not in text  # the model WAS read
+    assert text == notice_unmapped_text(THIS_CALL, "gpt-neox-20b", "openai:gpt")
+
+
+def test_5319_c1_notice_branch_b_and_c_own_carry_the_id(hook, home, tmp_path):
+    kind, text = _run(hook, home, tmp_path, "anthropic-opus-6")       # c-own
+    assert kind == "allow-context" and "`anthropic-opus-6`" in text
+    assert "could not confirm which model made the call" not in text
+    kind, text = _run(hook, home, tmp_path, "claude-opus-5 beta")     # b (a space: printed as a placeholder)
+    assert kind == "allow-context" and "claude-opus-5 beta" not in text
+    assert placeholder_of("claude-opus-5 beta") in text
+
+
+def test_5319_c1_notice_from_the_fallback_uses_the_previous_reply_lead(fast, home, tmp_path):
+    t = write_jsonl(tmp_path / "t.jsonl", [asst("anthropic-opus-6")])
+    kind, text = out(fast.decide(pay(tpath=t), home))
+    assert kind == "allow-context" and text.startswith(
+        "ENGRAM model-family gate: this write went through UNVERIFIED (`unmapped_model`): The previous reply in "
+        "this session came from model `anthropic-opus-6`")
+
+
+def test_5319_c1_every_other_unverified_code_keeps_its_text_byte_identical(hook):
+    """Pins two of them, as literal strings: the code-only text is untouched."""
+    assert hook._unverified_text("no_model_row") == (
+        "ENGRAM model-family gate: this write went through UNVERIFIED (`no_model_row`): the gate could not "
+        "confirm which model made the call.")
+    assert hook._unverified_text("fallback_newest_row") == (
+        "ENGRAM model-family gate: this write went through UNVERIFIED (`fallback_newest_row`): the gate could "
+        "not confirm which model made the call.")
+
+
+def test_5319_l9_unmapped_model_without_an_id_keeps_todays_text(hook):
+    """`_unverified("unmapped_model")` is reached only from `_unmapped`, with an id.  A path that emits the
+    code without an id keeps the code-only text (the old sentence)."""
+    assert hook._unverified_text("unmapped_model") == (
+        "ENGRAM model-family gate: this write went through UNVERIFIED (`unmapped_model`): the gate could not "
+        "confirm which model made the call.")
+    block = hook._unverified("unmapped_model")["hookSpecificOutput"]["additionalContext"]
+    assert unverified_text("unmapped_model") in block
+
+
+def test_5319_l1_helper_notice_has_the_helper_lead(hook, home, tmp_path):
+    set_lineage(home, SELF)
+    parent, _ = sub_layout(tmp_path, [], [call_row("anthropic-opus-6", "toolu_01")])
+    kind, text = out(hook.decide(sub_pay(parent), home))
+    assert kind == "allow-context"
+    assert ("This call came from a helper agent (`engram:engram-dream-master`, id `a1b2c3d4e5f6ghij`) running "
+            "on model `anthropic-opus-6`, which is not in the model table") in text
+    assert text == notice_unmapped_text(THIS_CALL, "anthropic-opus-6", SELF, helper=(AGENT_TYPE, AGENT_ID))
+
+
+# -- C2: one cell per branch, the reason clause as a literal, beside the unchanged remedy
+
+def test_5319_c2_branch_a_reason(hook, home, tmp_path):
+    kind, text = _run(hook, home, tmp_path, "claude-Opus-5", "openai:gpt")
+    assert kind == "deny"
+    assert "The id's provider is `anthropic`, not this seat's provider `openai`." in text
+    assert "relaunch the session on a `openai:gpt` model" in text and "add its exact id" not in text
+    assert text == deny_unmapped_text(THIS_CALL, "claude-Opus-5", "openai:gpt", home)
+
+
+def test_5319_c2_branch_c_foreign_reason_names_the_first_token_and_the_seats_own(hook, home, tmp_path):
+    kind, text = _run(hook, home, tmp_path, "opus-6")
+    assert kind == "deny"
+    assert "The id's first token `opus` is not one of this seat's own first tokens (`anthropic`, `claude`)." in text
+    assert text == deny_unmapped_c_text(THIS_CALL, "opus-6", SELF, home)
+
+
+def test_5319_c2_branch_d_reason_names_the_family_word(hook, home, tmp_path):
+    kind, text = _run(hook, home, tmp_path, "o5-mini", "openai:gpt")
+    assert kind == "deny"
+    assert "The family word `gpt` is not a token of the id." in text
+    assert text == deny_unmapped_c_text(THIS_CALL, "o5-mini", "openai:gpt", home)
+
+
+@pytest.mark.parametrize("model,lineage,reason", [
+    ("o5-mini", "openai:gpt", "The family word `gpt` is not a token of the id."),
+    # SYNTHETIC deny probe (not a measured id): foreign first token, the seat's family word present
+    ("llama-gpt-70b", "openai:gpt", "The id's first token `llama` is not one of this seat's own first tokens"),
+    ("opus-6", SELF, "The id's first token `opus` is not one of this seat's own first tokens"),
+    ("ds-v5-flash", "deepseek:flash", "The id's first token `ds` is not one of this seat's own first tokens"),
+    ("deepseek-v5-pro", "deepseek:flash", "The family word `flash` is not a token of the id."),
+])
+def test_5319_stay_denied_with_the_c2_reason(hook, home, tmp_path, model, lineage, reason):
+    kind, text = _run(hook, home, tmp_path, model, lineage)
+    assert kind == "deny" and reason in text
+    assert text == deny_unmapped_c_text(THIS_CALL, model, lineage, home)
+    assert "add its exact id to the model table" in text              # the remedy is still there
+
+
+@pytest.mark.parametrize("model,lineage,reason", [
+    ("claude-Opus-5", "openai:gpt", "The id's provider is `anthropic`, not this seat's provider `openai`."),
+    ("opus-6", SELF, "The id's first token `opus` is not one of this seat's own first tokens"),
+    ("o5-mini", "openai:gpt", "The family word `gpt` is not a token of the id."),
+])
+def test_5319_c2_helper_variants_carry_the_reason_clause(hook, home, tmp_path, model, lineage, reason):
+    set_lineage(home, lineage)
+    parent, _ = sub_layout(tmp_path, [], [call_row(model, "toolu_01")])
+    kind, text = out(hook.decide(sub_pay(parent), home))
+    assert kind == "deny" and reason in text and "helper agent" in text
+    assert "The main session's own model is not affected by this block." in text
+    if model == "claude-Opus-5":
+        assert text == helper_deny_unmapped_text(THIS_CALL, AGENT_TYPE, AGENT_ID, model, lineage)
+    else:
+        assert text == helper_deny_unmapped_c_text(THIS_CALL, AGENT_TYPE, AGENT_ID, model, lineage)
+
+
+def test_5319_l7_the_own_token_list_is_capped_and_each_token_goes_through_the_printer(hook, home, tmp_path,
+                                                                                      monkeypatch):
+    """A seat with many table rows: at most OWN_TOKEN_CAP (8) own first tokens are named, the rest counted."""
+    hook._load_runtime()
+    set_lineage(home, "acme:whiz")
+    tab = sys.modules["engram_trust"]._NON_CLAUDE_MODEL_TABLE
+    for i in range(12):
+        monkeypatch.setitem(tab, f"t{i:02d}{'k' * 100}-x", ("acme", "whiz", "1"))
+    monkeypatch.setitem(tab, "bad token-x", ("acme", "whiz", "1"))   # a first token with a space: a placeholder
+    kind, text = out(hook.decide(pay(tpath=_call(tmp_path, "whiz-1")), home))
+    assert kind == "deny"
+    assert ", and 6 more)" in text                                   # 14 own tokens, 8 shown
+    assert f"t05{'k' * 100}" in text and f"t06{'k' * 100}" not in text    # sorted, the first 8 only
+    assert "bad token" not in text and placeholder_of("bad token") in text
+    assert text == deny_unmapped_c_text(THIS_CALL, "whiz-1", "acme:whiz", home)
+
+
+# -- C3: one printer rule, notice and deny alike (notice ids are branch b/c-own ids, deny ids are c-foreign)
+
+BAD_IDS = [
+    ("space", "anthropic-opus-6 x", "mystery-opus-6 x"),
+    ("slash", "anthropic-opus-6/x", "mystery-opus-6/x"),
+    ("inner newline", "anthropic-opus-6\nx", "mystery-opus-6\nx"),
+    ("121 chars", "anthropic-opus-" + "9" * 106, "mystery-opus-" + "9" * 108),
+]
+
+
+@pytest.mark.parametrize("label,notice_id,deny_id", BAD_IDS, ids=[b[0].replace(" ", "_") for b in BAD_IDS])
+def test_5319_c3_a_bad_id_prints_the_placeholder_never_the_raw_text(hook, home, tmp_path, label, notice_id, deny_id):
+    assert len(notice_id) > 0 and (label != "121 chars" or len(notice_id) == len(deny_id) == 121)
+    for mid, kind in ((notice_id, "allow-context"), (deny_id, "deny")):
+        d = tmp_path / kind
+        d.mkdir()
+        got_kind, text = _run(hook, home, d, mid)
+        assert got_kind == kind, (label, kind)
+        assert placeholder_of(mid) in text, (label, kind)
+        assert mid not in text and mid.replace("\n", " ") not in text, (label, kind)
+        assert "\n" not in text, (label, kind)
+        assert NOT_SHOWN_CLAUSE in text, (label, kind)                # the placeholder remedy clause (L4)
+        assert "model_ids_seen" not in text                           # a dev-tier tool is never named
+
+
+def test_5319_c3_the_120_char_boundary_prints_raw(hook, home, tmp_path):
+    mid = "anthropic-opus-" + "9" * 105
+    assert len(mid) == 120
+    kind, text = _run(hook, home, tmp_path, mid)
+    assert kind == "allow-context" and f"`{mid}`" in text and "<withheld" not in text
+
+
+def test_5319_l2_a_trailing_newline_prints_the_stripped_id(hook, home, tmp_path):
+    kind, text = _run(hook, home, tmp_path, "anthropic-opus-6\n")
+    assert kind == "allow-context"
+    assert "`anthropic-opus-6`" in text and "<withheld" not in text and "\n" not in text
+    assert text == notice_unmapped_text(THIS_CALL, "anthropic-opus-6", SELF)
+
+
+@pytest.mark.parametrize("pad", [1, 40, 41, 5000])
+def test_5319_l3_bracket_content_is_never_printed_whatever_its_length(hook, home, tmp_path, pad):
+    content = "q" * pad
+    kind, text = _run(hook, home, tmp_path, f"anthropic-opus-6[{content}]")
+    assert kind == "allow-context" and "q" * 5 not in text and "[" not in text and "]" not in text
+    assert "`anthropic-opus-6`" in text
+    d = tmp_path / "deny"
+    d.mkdir()
+    kind, text = _run(hook, home, d, f"mystery-opus-6[{content}]")
+    assert kind == "deny" and "q" * 5 not in text and "[" not in text and "]" not in text
+    assert "`mystery-opus-6`" in text
+
+
+def test_5319_c3_the_mapped_deny_prints_through_the_same_rule(hook, home, tmp_path):
+    """`_deny_text` (a mapped id of another family) is bound too: a bracket suffix is not printed."""
+    kind, text = _run(hook, home, tmp_path, "claude-sonnet-5-5[" + "q" * 300 + "]")
+    assert kind == "deny" and "`claude-sonnet-5-5`" in text and "q" * 5 not in text
+
+
+def test_5319_c3_a_fragment_inside_a_reason_goes_through_the_same_rule(hook, home, tmp_path, monkeypatch):
+    """The parsed provider is printed through the rule, never raw (a fragment is a printed id too)."""
+    fake = lambda m: {"provider": "p q", "family": m, "version": ""}  # noqa: E731
+    monkeypatch.setattr(sys.modules["engram_trust"], "_parse_model_id", fake)
+    monkeypatch.setattr(hook, "_parse_model_id", fake)
+    kind, text = _run(hook, home, tmp_path, "mystery-opus-6", "openai:gpt")
+    assert kind == "deny" and "p q" not in text
+    assert f"The id's provider is `{placeholder_of('p q')}`" in text
+
+
+# -- C5 / L5: the printer adds no module to the hook's import set, and is stdlib-only.  No hard-coded module set
+# (it differs across Python versions); two facts are pinned instead.
+
+SIGNATURE_FILE = SRC_ENGRAM / "engram_signature.py"
+SIGNATURE_BASELINE_IMPORTS = {"__future__", "json", "os", "time", "dataclasses", "pathlib"}   # before #5319
+
+
+def test_5319_l5a_a_mapped_own_family_allow_does_not_import_the_dev_tier_tool(home, tmp_path):
+    """Fresh subprocess: a mapped own-family allow (silent) never imports `model_ids_seen` (dev tier)."""
+    t = write_jsonl(tmp_path / "t.jsonl", [call_row("claude-opus-5-5", "toolu_01")])
+    code = (
+        "import importlib.util, json, sys\n"
+        f"spec = importlib.util.spec_from_file_location('gate_under_test', {str(PRETOOL_FILE)!r})\n"
+        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+        f"res = m.decide(json.loads({json.dumps(json.dumps(pay(tpath=t)))}), {str(home)!r})\n"
+        "print(json.dumps({'res': res, 'seen': 'model_ids_seen' in sys.modules}))\n")
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PLUGIN_ROOT"}
+    env["ENGRAM_HOME"] = str(home)
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, cwd=str(tmp_path),
+                          timeout=60)
+    assert done.returncode == 0, done.stderr
+    got = json.loads(done.stdout.strip().splitlines()[-1])
+    assert got == {"res": None, "seen": False}
+
+
+def test_5319_l5b_the_printers_module_imports_only_re_and_hashlib_beyond_its_old_set():
+    """Read with `ast`: every top-level import of engram_signature.py is standard library, and what #5319 added
+    to the module's old import set is a subset of {re, hashlib}."""
+    tree = ast.parse(SIGNATURE_FILE.read_text(encoding="utf-8"))
+    mods = set()
+    for n in tree.body:
+        if isinstance(n, ast.Import):
+            mods.update(a.name.split(".")[0] for a in n.names)
+        elif isinstance(n, ast.ImportFrom):
+            mods.add((n.module or "").split(".")[0])
+    assert mods <= set(sys.stdlib_module_names) | {"__future__"}, mods
+    assert mods - SIGNATURE_BASELINE_IMPORTS <= {"re", "hashlib"}, mods
+    assert {"re", "hashlib"} <= mods                       # the printer is in this module, not elsewhere
+
+
+def test_5319_c3_one_place_the_tool_uses_the_signature_modules_printer():
+    """The rule lives in ONE place: `model_ids_seen` re-uses engram_signature's objects, it holds no copy."""
+    spec = importlib.util.spec_from_file_location("mis_for_5319", REPO / "src" / "engram" / "tools" / "model_ids_seen.py")
+    mis = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mis)
+    for name in ("_DISPLAYABLE_RE", "_RAW_RE", "displayable", "placeholder"):
+        assert getattr(mis, name) is getattr(sig, name), name
+    src = (REPO / "src" / "engram" / "tools" / "model_ids_seen.py").read_text(encoding="utf-8")
+    assert 're.compile(r"^[A-Za-z0-9._:@-]{1,120}$")' not in src and "hashlib.sha256(stripped_id" not in src
+
+
+@pytest.mark.parametrize("text,ok", [("a" * 120, True), ("a" * 121, False), ("abc\n", False), ("a\nb", False),
+                                     ("a b", False), ("a/b", False), ("", False), ("gpt-6.1-sol", True)])
+def test_5319_l2_displayable_is_a_fullmatch(text, ok):
+    """Keeps `fullmatch`: with `.match` the `$` would accept a trailing newline (`abc\\n`)."""
+    assert sig.displayable(text) is ok
+
+
+def test_5319_c3_placeholder_shape():
+    assert sig.placeholder("a b") == placeholder_of("a b")
+
+
+# -- C6: the deployed (flattened) layout, CLAUDE_PLUGIN_ROOT unset, the dev tier absent
+
+def _tier_of(path):
+    tiers = json.loads((REPO / "src" / "build" / "packaging" / "tiers.json").read_text(encoding="utf-8"))
+    rows = [r for r in tiers["mechanisms"] if r.get("path") == path]
+    assert len(rows) == 1, (path, rows)
+    return rows[0]["tier"]
+
+
+def test_5319_c6_the_printers_module_ships_at_the_hooks_tier_or_below():
+    order = {"essential": 0, "convenience": 1, "dev": 2}
+    hook_tier = _tier_of("hooks/claude/engram-model-gate-pretool.py")
+    assert hook_tier == "essential" and _tier_of("engram_signature.py") == "essential"
+    assert order[_tier_of("engram_signature.py")] <= order[hook_tier]
+
+
+def test_5319_c6_a_deployed_layout_reaches_the_printer_on_a_notice(home, tmp_path):
+    """hooks/ beside the runtime modules, CLAUDE_PLUGIN_ROOT unset, and no model_ids_seen.py (dev tier)."""
+    root = tmp_path / "deployed"
+    root.mkdir()
+    copy_runtime(root)
+    (root / "tools" / "model_ids_seen.py").unlink()        # dev tier: absent from a deployed tree
+    copy_hooks_flat(root)
+    t = write_jsonl(tmp_path / "t.jsonl", [call_row("anthropic-opus-6 x", "toolu_01")])
+    done = run_hook(home, pay(tpath=t), root / "hooks" / PRETOOL_FILE.name, cwd=str(tmp_path))
+    assert (done.returncode, done.stderr) == (0, "")
+    kind, text = out(json.loads(done.stdout))
+    assert kind == "allow-context"
+    assert placeholder_of("anthropic-opus-6 x") in text and "anthropic-opus-6 x" not in text
+    assert text == notice_unmapped_text(THIS_CALL, "anthropic-opus-6 x", SELF)
+
+
+# -- C4: the length bound.  Each text is pinned with a 120-character id (the longest the printer shows raw) and
+# with an id the printer replaces by its 33-character placeholder.  The pinned length EXCLUDES the seat's home path
+# (it is in every main-session deny), the helper's own identity text (agent type and id come from the payload)
+# and nothing else.  The seat's lineage is the shortest real one's length class; `self_lineage` is the config's own
+# text, never the id's.
+
+def _len_no_home(text, home):
+    return len(text) - text.count(str(home)) * len(str(home))
+
+
+_N120 = "anthropic-opus-" + "9" * 105          # branch b / c-own notice (seat anthropic:opus)
+_A120 = "claude-Opus-" + "x" * 108             # branch a deny (seat openai:gpt)
+_C120 = "m" * 115 + "-opus"                    # branch c-foreign deny (seat anthropic:opus): a 115-char first token
+_D120 = "z" * 120                             # branch d deny (seat openai:gpt)
+_M120 = "claude-sonnet-" + "9" * 106          # a mapped id of another family (seat anthropic:opus)
+assert all(len(x) == 120 for x in (_N120, _A120, _C120, _D120, _M120))
+
+# (name, id, lineage, helper?, pinned length)
+C4_LENGTHS = [
+    ("notice", _N120, SELF, False, 504), ("notice placeholder", _N120 + "/", SELF, False, 506),
+    ("notice helper", _N120, SELF, True, 584), ("notice helper placeholder", _N120 + "/", SELF, True, 586),
+    ("deny a", _A120, "openai:gpt", False, 547), ("deny a placeholder", _A120 + "/", "openai:gpt", False, 460),
+    ("deny a helper", _A120, "openai:gpt", True, 595),
+    ("deny a helper placeholder", _A120 + "/", "openai:gpt", True, 508),
+    ("deny c", _C120, SELF, False, 1003), ("deny c placeholder", _C120 + "/", SELF, False, 760),
+    ("deny c helper", _C120, SELF, True, 1070), ("deny c helper placeholder", _C120 + "/", SELF, True, 827),
+    ("deny d", _D120, "openai:gpt", False, 832), ("deny d placeholder", _D120 + "/", "openai:gpt", False, 747),
+    ("deny d helper", _D120, "openai:gpt", True, 899),
+    ("deny d helper placeholder", _D120 + "/", "openai:gpt", True, 814),
+    ("deny mapped", _M120, SELF, False, 502), ("deny mapped helper", _M120, SELF, True, 550),
+]
+
+
+@pytest.mark.parametrize("name,model,lineage,helper,pinned", C4_LENGTHS, ids=[c[0].replace(" ", "_") for c in C4_LENGTHS])
+def test_5319_c4_the_text_length_is_pinned_with_a_120_char_id(hook, home, tmp_path, name, model, lineage, helper, pinned):
+    set_lineage(home, lineage)
+    if helper:
+        parent, _ = sub_layout(tmp_path, [], [call_row(model, "toolu_01")])
+        kind, text = out(hook.decide(sub_pay(parent), home))
+    else:
+        kind, text = out(hook.decide(pay(tpath=_call(tmp_path, model)), home))
+    assert kind == ("allow-context" if name.startswith("notice") else "deny"), name
+    assert _len_no_home(text, home) == pinned, (name, _len_no_home(text, home))
+    if name.startswith("notice"):
+        assert len(text) < _head_budget_floor(), name            # the notice is never cut by the bounded renderer
+
+
+@pytest.mark.parametrize("n,main_len,helper_len", [(12, 1853, 1920), (400, 1855, 1922)])
+def test_5319_c4_the_branch_c_maximum_with_the_own_token_cap(hook, home, tmp_path, monkeypatch, n, main_len,
+                                                             helper_len):
+    """The worst case of the c-foreign text: a seat with many table rows whose first tokens are 120 characters
+    each.  Only OWN_TOKEN_CAP (8) are named, so the text grows only by the digits of the count ("and N more")."""
+    hook._load_runtime()
+    set_lineage(home, "acme:whiz")
+    tab = sys.modules["engram_trust"]._NON_CLAUDE_MODEL_TABLE
+    for i in range(n):
+        monkeypatch.setitem(tab, f"t{i:03d}{'k' * 116}-x", ("acme", "whiz", "1"))
+    model = "m" * 115 + "-whiz"
+    kind, text = out(hook.decide(pay(tpath=_call(tmp_path, model)), home))
+    assert kind == "deny" and _len_no_home(text, home) == main_len, _len_no_home(text, home)
+    (tmp_path / "h").mkdir()
+    parent, _ = sub_layout(tmp_path / "h", [], [call_row(model, "toolu_01")])
+    kind, text = out(hook.decide(sub_pay(parent), home))
+    assert kind == "deny" and _len_no_home(text, home) == helper_len, _len_no_home(text, home)

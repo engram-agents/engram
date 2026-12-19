@@ -32,6 +32,10 @@ Decision, in order (the PreToolUse payload carries ``tool_name``, ``tool_use_id`
        d. the family token is absent: DENY with the same branch-(c) text (three remedies, fixed order);
           branch (a) keeps the relaunch / ``self_lineage`` text, because the parser already knows the id is
           another vendor's, so a table row cannot be the fix.
+     Texts (#5319): the ``unmapped_model`` notice names the id, says the table has no row for it and names
+     the remedy (a reviewed row in ``_NON_CLAUDE_MODEL_TABLE``); every deny adds its branch's own reason beside
+     its remedy.  Any id (or fragment of one) a text prints goes through ``engram_signature``'s one printer
+     rule: the bracket-stripped id if it fits ``[A-Za-z0-9._:@-]{1,120}``, else a sha placeholder.
      ``mixed_harness``: DENY.  Every other code (``no_model_row``, ``transcript_path_missing``,
      ``transcript_not_found``, ``transcript_unreadable``, ``window_exceeded``, ``budget_expired_no_row``,
      ``internal_error``): allow, NEVER SILENT, text 2.2 with the code.
@@ -84,12 +88,32 @@ _core = None
 model_of_call = None
 _parse_model_id = None
 _trust = None   # the ``engram_trust`` module: branch (c) reads its ``_NON_CLAUDE_MODEL_TABLE`` at call time
+_sig = None     # the ``engram_signature`` module: the one printer rule for any model id a text names (#5319)
 
 
 # ------------------------------------------------------------------ fixed texts
 
 _SOURCE_CALL = "This call"
 _SOURCE_PREVIOUS = "The previous reply in this session"
+
+
+_OWN_TOKEN_CAP = 8   # at most this many of the seat's own first tokens are named in a branch-(c) reason (#5319 L7)
+_NOT_SHOWN = ("The id has characters outside the allowed set and is not shown; do not add a row for it.")
+
+
+def _strip_id(model_id):
+    """The id as the gate judges it: surrounding whitespace and one trailing ``[...]`` suffix removed."""
+    return re.sub(r"\[[^\]]*\]\s*$", "", model_id.strip()).strip()
+
+
+def _shown(model_id):
+    """``(text, raw)``: what a gate text prints for ``model_id`` (#5319 C3).  The bracket suffix is never
+    printed.  The stripped id prints as it is only if it fits ``engram_signature``'s charset and length bound,
+    else as that module's sha placeholder (``raw`` False)."""
+    sid = _strip_id(model_id)
+    if _sig.displayable(sid):
+        return sid, True
+    return _sig.placeholder(sid), False
 
 
 def _remedy(self_lineage, home):
@@ -99,6 +123,7 @@ def _remedy(self_lineage, home):
 
 
 def _deny_text(source, model_id, lineage, self_lineage, home, helper=None):
+    model_id = _shown(model_id)[0]
     if helper:
         return (f"ENGRAM write blocked by the model-family gate. {_helper_lead(source, helper)} running on "
                 f"model `{model_id}` (family `{lineage}`); this ENGRAM memory is locked to `{self_lineage}`. "
@@ -108,28 +133,34 @@ def _deny_text(source, model_id, lineage, self_lineage, home, helper=None):
             + _remedy(self_lineage, home))
 
 
-def _deny_unmapped_text(source, model_id, self_lineage, home, helper=None):
+def _deny_unmapped_text(source, model_id, self_lineage, home, helper=None, reason=""):
+    """Branch (a) deny.  ``reason`` is the branch's own sentence (#5319 C2), set beside the unchanged remedy."""
+    model_id = _shown(model_id)[0]
+    reason = f"{reason} " if reason else ""
     if helper:
         return (f"ENGRAM write blocked by the model-family gate. {_helper_lead(source, helper)} running on "
-                f"model `{model_id}`, which the gate does not recognise as family `{self_lineage}`. "
+                f"model `{model_id}`, which the gate does not recognise as family `{self_lineage}`. {reason}"
                 + _helper_remedy(self_lineage))
     return (f"ENGRAM write blocked by the model-family gate. {source} came from model `{model_id}`, "
-            f"which the gate does not recognise as family `{self_lineage}`. " + _remedy(self_lineage, home))
+            f"which the gate does not recognise as family `{self_lineage}`. {reason}" + _remedy(self_lineage, home))
 
 
-def _deny_unmapped_own_text(source, model_id, self_lineage, home, helper=None):
-    """Branch (c) and (d) deny: relaunch / agent definition, then a table row, then the human's decision."""
+def _deny_unmapped_own_text(source, model_id, self_lineage, home, helper=None, reason=""):
+    """Branch (c) and (d) deny: the branch's own reason, relaunch / agent definition, then a table row, then the
+    human's decision.  A placeholder id gets one more clause: no row can be added for an id that is not shown."""
+    model_id, raw = _shown(model_id)
+    reason = f"{reason} " if reason else ""
     table_row = (f"If `{model_id}` is your own vendor's `{self_lineage}` model and the gate does not know it "
                  f"yet, add its exact id to the model table (`_NON_CLAUDE_MODEL_TABLE` in `engram_trust.py`, "
-                 f"a reviewed change).")
+                 f"a reviewed change)." + ("" if raw else f" {_NOT_SHOWN}"))
     if helper:
         return (f"ENGRAM write blocked by the model-family gate. {_helper_lead(source, helper)} running on "
-                f"model `{model_id}`, which the gate does not recognise as family `{self_lineage}`. Nothing "
-                f"was written. The main session's own model is not affected by this block. To let this "
+                f"model `{model_id}`, which the gate does not recognise as family `{self_lineage}`. {reason}"
+                f"Nothing was written. The main session's own model is not affected by this block. To let this "
                 f"helper write, its agent definition must run on a `{self_lineage}` model. {table_row} "
                 f"Changing `self_lineage` is the human's decision.")
     return (f"ENGRAM write blocked by the model-family gate. {source} came from model `{model_id}`, which "
-            f"the gate does not recognise as family `{self_lineage}`. Nothing was written. To continue: "
+            f"the gate does not recognise as family `{self_lineage}`. {reason}Nothing was written. To continue: "
             f"relaunch the session on a `{self_lineage}` model. {table_row} If the change of model family "
             f"is deliberate, that is the human's decision: change `self_lineage` in `{home}/config.json`. "
             f"Reading memory still works.")
@@ -160,16 +191,29 @@ def _unverified_text(code):
             f"confirm which model made the call.")
 
 
+def _unmapped_notice_text(source, model_id, self_lineage, helper=None):
+    """The ``unmapped_model`` notice (#5319 C1): the model WAS read; the table has no row for it.  Same lead as
+    the denies (the source text, or the helper's lead).  The code-only ``_unverified_text`` is unchanged."""
+    model_id, raw = _shown(model_id)
+    lead = (f"{_helper_lead(source, helper)} running on model" if helper else f"{source} came from model")
+    return (f"ENGRAM model-family gate: this write went through UNVERIFIED (`unmapped_model`): {lead} "
+            f"`{model_id}`, which is not in the model table, so the gate cannot map it to a family; it was "
+            f"allowed because the id's name fits this seat's `{self_lineage}`. If it is your own vendor's "
+            f"model, the remedy is a reviewed row for its exact id in `_NON_CLAUDE_MODEL_TABLE` "
+            f"(`engram_trust.py`)." + ("" if raw else f" {_NOT_SHOWN}"))
+
+
 def _deny(text):
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                    "permissionDecisionReason": text}}
 
 
-def _unverified(code):
+def _unverified(code, text=None):
     """Allow, but say so.  The notice is rendered by the bounded renderer (trailer first, notice whole), as in
-    engram-model-gate-prompt.py; the notice is far under the head budget, so it is never cut."""
+    engram-model-gate-prompt.py; the notice is far under the head budget, so it is never cut.  ``text`` replaces
+    the code-only sentence (only the ``unmapped_model`` notice, which has an id to name)."""
     budget = get_harness_budgets(detect_harness())["budget"]
-    block = _emit_context(_unverified_text(code), [], budget=budget, target=budget)
+    block = _emit_context(text if text is not None else _unverified_text(code), [], budget=budget, target=budget)
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": block}}
 
 
@@ -270,7 +314,7 @@ def _is_write_tool(tool_name):
 
 def _load_runtime():
     """Import ``engram_core`` and ``engram_signature``; True when both are usable (cached)."""
-    global _core, model_of_call, _parse_model_id, _trust
+    global _core, model_of_call, _parse_model_id, _trust, _sig
     if _core is not None:
         return True
     d = _gate.find_dir(__file__, "engram_core.py", "engram_signature.py")
@@ -279,11 +323,13 @@ def _load_runtime():
     if d not in sys.path:
         sys.path.insert(0, d)
     import engram_core
+    import engram_signature
     from engram_signature import model_of_call as _moc
     import engram_trust
     from engram_trust import _parse_model_id as _pmi
     _core = engram_core
     _trust = engram_trust
+    _sig = engram_signature
     _parse_model_id = _pmi
     if model_of_call is None:  # (a test may have replaced it)
         model_of_call = _moc
@@ -303,6 +349,14 @@ def _own_first_tokens(self_lineage):
         if f"{prov}:{fam}" == self_lineage:
             own.add(key.split("-")[0])
     return own
+
+
+def _own_tokens_clause(self_lineage):
+    """The seat's own first tokens for a branch-(c) reason: sorted, at most ``_OWN_TOKEN_CAP`` named (each
+    through the printer rule), the rest counted."""
+    toks = sorted(_own_first_tokens(self_lineage))
+    shown = ", ".join(f"`{_shown(t)[0]}`" for t in toks[:_OWN_TOKEN_CAP])
+    return shown + (f", and {len(toks) - _OWN_TOKEN_CAP} more" if len(toks) > _OWN_TOKEN_CAP else "")
 
 
 def _unmapped(model_id, source_text, self_lineage, home, helper=None):
@@ -329,13 +383,19 @@ def _unmapped(model_id, source_text, self_lineage, home, helper=None):
     provider = (_parse_model_id(mid).get("provider") or "")
     self_provider, _, self_family = self_lineage.partition(":")
     if provider and provider != self_provider:                    # a
-        return _deny(_deny_unmapped_text(source_text, model_id, self_lineage, home, helper))
+        reason = (f"The id's provider is `{_shown(provider)[0]}`, not this seat's provider "
+                  f"`{self_provider}`.")
+        return _deny(_deny_unmapped_text(source_text, model_id, self_lineage, home, helper, reason))
     fam, toks = self_family.split("-"), mid.split("-")
     if any(toks[i:i + len(fam)] == fam for i in range(len(toks) - len(fam) + 1)):  # b, c
         if provider or toks[0] in _own_first_tokens(self_lineage):
-            return _unverified("unmapped_model")
-        return _deny(_deny_unmapped_own_text(source_text, model_id, self_lineage, home, helper))   # c, foreign
-    return _deny(_deny_unmapped_own_text(source_text, model_id, self_lineage, home, helper))   # d: same text as c
+            return _unverified("unmapped_model",
+                               _unmapped_notice_text(source_text, model_id, self_lineage, helper))
+        reason = (f"The id's first token `{_shown(toks[0])[0]}` is not one of this seat's own first tokens "
+                  f"({_own_tokens_clause(self_lineage)}).")
+        return _deny(_deny_unmapped_own_text(source_text, model_id, self_lineage, home, helper, reason))   # c, foreign
+    reason = f"The family word `{_shown(self_family)[0]}` is not a token of the id."
+    return _deny(_deny_unmapped_own_text(source_text, model_id, self_lineage, home, helper, reason))   # d: remedy text as c
 
 
 def _decide(payload, home):

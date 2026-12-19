@@ -70,13 +70,45 @@ is DECLARED provenance, not attestation or cryptographic proof.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field as _dc_field
 from pathlib import Path
 
 SEP = " · "
+
+# --- The model-id printer (#5319): ONE rule for any model id the gate, or the seat-side id list, prints from a
+# transcript.  Standard library only (re, hashlib): it ships at the model gate hook's own tier and the hook adds no
+# import of its own to reach it.  The text a reader sees is the stripped id when it fits the charset and the length
+# bound, else a short sha placeholder: path separators, spaces, newlines, control characters and anything over 120
+# characters never reach a message.
+_DISPLAYABLE_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120}$")
+# A raw id shown beside its stripped form may differ only by the gate's trailing suffix; its bracket content must
+# pass the same charset, or the raw is omitted.
+# At most one plain ASCII space may sit before the bracket: any other whitespace (newline, tab, U+2028, NBSP) would
+# reach the text output and could split a row, so such a raw is omitted.
+# The bracket content is length-bounded as well (at most 40 characters), so a raw id is at most 120 + 1 + 42 long.
+# (Only tools/model_ids_seen.py prints a raw form; the gate prints the stripped id alone.)
+_RAW_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120} ?\[[A-Za-z0-9._:@-]{0,40}\]$")
+
+
+def displayable(stripped_id: str) -> bool:
+    """True only if the stripped id fits the model-id charset and length bound.
+
+    That rules out path separators, spaces, control characters and anything longer than 120 characters.  It does not
+    rule out a dotted non-model string such as a host name, which fits the charset and can still print.  Keeps
+    ``fullmatch``: with ``match`` the ``$`` would accept a trailing newline.
+    """
+    return bool(_DISPLAYABLE_RE.fullmatch(stripped_id))
+
+
+def placeholder(stripped_id: str) -> str:
+    h = hashlib.sha256(stripped_id.encode("utf-8", "replace")).hexdigest()[:12]
+    return f"<withheld id sha256:{h}>"
+
 
 # The project's own public address. A constant is honest here: it is identical
 # for every install and shipped by the project, so it is not a per-seat fact and
