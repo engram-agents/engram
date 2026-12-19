@@ -4,7 +4,8 @@ Every fire reads three values and prints nothing when they agree:
 
   * the store's schema version: the owner's typed `user_version` read when the owner answers; a raw
     `mode=ro` sqlite open only when it is down. Never the store's normal open and never engram_core,
-    because that open migrates the store.
+    because that open migrates the store. The raw read does not migrate or modify the store (on a WAL
+    store it can still leave -shm/-wal files beside it).
   * the tree's LATEST_SCHEMA_VERSION, parsed from the text of engram_core.py (never imported).
   * the owner's build identity (`ping`) against the tree's build manifest, equality only.
 
@@ -46,14 +47,20 @@ TREE_SCHEMA_LINE = (_I + "cannot tell which store schema version the installed t
 # engram_build_identity.UNKNOWN_LINE with this module's prefix (a test pins the two): needed when that
 # module cannot be imported, or the owner never answered.
 OWNER_UNKNOWN_LINE = _I + "cannot tell which build the running owner daemon is from; restart the owner."
+_NO_ACCESS = (_I + "cannot tell which build the running owner daemon is from: this session cannot "
+              "open its socket ({why}); restarting the owner does not fix this.")
+# Ping refusals a restart cannot fix -> the fixed words for them.
+_NO_ACCESS_REASONS = {"permission": "permission denied", "local": "local socket error"}
 STORE_SCHEMA_LINE = _I + "cannot tell the store's schema version."
 SKIPPED_LINE = (_I + "the owner and store check did not finish inside the session-start time budget; "
                 "what it did not report is unknown.")
-_BEHIND = (_W + "the store is at schema version {store:d} and the installed tree needs {tree:d}; to "
-           "migrate it, restart the surface daemon or reconnect the engram MCP server (/mcp) and "
-           "call an engram tool, then restart the owner.")
+_BEHIND = (_W + "the store is at schema version {store:d} and the installed tree needs {tree:d}. "
+           "First migrate the store: {step}. Then restart the owner.")
 _LOOP = (_W + "the owner daemon's service unit is failing or restarting in a loop (restart count "
          "{count:d}); read its journal, then restart the owner.")
+_RESTARTED = (_I + "the owner daemon's service unit restarted since the last session start (restart "
+              "count {count:d}); {now}read its journal.")
+_RUNNING_STATES = ("active", "reloading")
 
 
 def tree_dir() -> Path:
@@ -101,9 +108,34 @@ class _Fire:
         return min(cap, left)
 
 
+def _remedy(root: Path):
+    """The tree's engramd_remedy module."""
+    if str(root) not in sys.path:
+        sys.path.append(str(root))
+    import engramd_remedy
+    return engramd_remedy
+
+
+def _source_without_manifest(root: Path) -> bool:
+    """A source checkout has no build manifest to compare with, by design: nothing to say."""
+    try:
+        return _remedy(root).detect_tree(root) == "source"
+    except (Exception, SystemExit):  # noqa: BLE001
+        return False
+
+
+def _migrate_step(root: Path) -> str:
+    """The remedy module's migrate step for this TREE's shape (never this process's environment)."""
+    try:
+        remedy = _remedy(root)
+        return remedy.migrate_step(remedy.detect_tree(root))
+    except (Exception, SystemExit):  # noqa: BLE001
+        return "restart whatever runs server.py, then call any engram tool"
+
+
 def _ask_owner(fire: _Fire, load_client, socket_path: Path):
-    """-> (state, client, ping result). state: "up", "down" (nothing listening), "unknown" (it
-    did not answer usably: hung, busy, refusing) or "skipped" (no time)."""
+    """-> (state, client, ping result or None). state: "up", "down" (nothing listening), "unknown"
+    (it did not answer usably: hung, busy, refusing), a key of _NO_ACCESS_REASONS, or "skipped"."""
     timeout = fire.left(PING_TIMEOUT_S)
     if not timeout:
         return "skipped", None, None
@@ -112,8 +144,11 @@ def _ask_owner(fire: _Fire, load_client, socket_path: Path):
         reply = client.read("ping", {}, timeout=timeout, socket_path=socket_path)
         if isinstance(reply, client.Ok):
             return "up", client, reply.result
-        if isinstance(reply, client.Unavailable) and reply.reason == "down":
-            return "down", None, None
+        if isinstance(reply, client.Unavailable):
+            if reply.reason == "down":
+                return "down", None, None
+            if reply.reason in _NO_ACCESS_REASONS:
+                return reply.reason, None, None
     except (Exception, SystemExit):  # noqa: BLE001 -- an advisory probe never breaks the hook
         pass
     return "unknown", None, None
@@ -154,6 +189,15 @@ def _store_version(fire: _Fire, home: Path, state: str, client, socket_path: Pat
             conn = connect_regular_ro(os.path.join(str(home), "knowledge.db"), timeout=timeout)
             try:
                 version = _valid_version(conn.execute("PRAGMA user_version").fetchone()[0])
+                if version == 0:
+                    # An empty shell is no store. PRAGMA table_list (SQLite 3.37+) because this read is
+                    # only ever run here: the owner's read registry refuses sqlite_master templates. It
+                    # always lists main.sqlite_schema, so no rows at all means "cannot tell".
+                    rows = conn.execute("PRAGMA table_list").fetchall()
+                    if not rows:
+                        return None, True
+                    if not any(r[0] == "main" and not r[1].startswith("sqlite_") for r in rows):
+                        return None, False
             finally:
                 conn.close()
         else:
@@ -181,12 +225,9 @@ def _unit_state(fire: _Fire, home: Path, root: Path):
     if not timeout:
         return None
     try:
-        if str(root) not in sys.path:
-            sys.path.append(str(root))
-        # Only the unit's NAME: the remedy module's shape detection reads the OWNER's own
+        # Only the unit's NAME: the remedy module's launcher detection reads the OWNER's own
         # environment and cgroup, and would misreport from this process.
-        import engramd_remedy
-        unit = engramd_remedy.owner_unit_name(home, env=os.environ, tree_dir=root, timeout=timeout)
+        unit = _remedy(root).owner_unit_name(home, env=os.environ, tree_dir=root, timeout=timeout)
         timeout = fire.left(SYSTEMCTL_TIMEOUT_S)
         if unit is None or not timeout:
             return None
@@ -215,12 +256,15 @@ def probe(engram_home: str, *, deadline: float, mono, load_client, any_owner_fla
     root = tree_dir()
 
     state, client, ping = _ask_owner(fire, load_client, socket_path) if has_socket else ("down", None, None)
-    if state == "up":
-        line = _identity_line(root, ping)
+    if state not in ("down", "skipped") and not _source_without_manifest(root):
+        if state == "up":
+            line = _identity_line(root, ping)
+        elif state == "unknown":
+            line = OWNER_UNKNOWN_LINE
+        else:
+            line = _NO_ACCESS.format(why=_NO_ACCESS_REASONS[state])
         if line:
             fire.lines.append(line)
-    elif state == "unknown":
-        fire.lines.append(OWNER_UNKNOWN_LINE)
 
     if state != "skipped":
         tree = tree_schema_version(root)
@@ -230,15 +274,18 @@ def probe(engram_home: str, *, deadline: float, mono, load_client, any_owner_fla
         if unknown:
             fire.lines.append(STORE_SCHEMA_LINE)
         elif tree is not None and store is not None and store < tree:
-            fire.lines.append(_BEHIND.format(store=store, tree=tree))
+            fire.lines.append(_BEHIND.format(store=store, tree=tree, step=_migrate_step(root)))
 
     count = None
     unit = _unit_state(fire, home, root)
     if unit is not None:
         count, active = unit
         stored = _read_baseline(home)
-        if active in ("activating", "failed") or (stored is not None and count > stored):
+        if active in ("activating", "failed"):
             fire.lines.append(_LOOP.format(count=count))
+        elif stored is not None and count > stored:
+            now = "it is running now; " if active in _RUNNING_STATES else ""
+            fire.lines.append(_RESTARTED.format(count=count, now=now))
 
     if fire.skipped:
         fire.lines.append(SKIPPED_LINE)

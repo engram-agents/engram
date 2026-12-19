@@ -41,6 +41,11 @@ _MIGRATE = {
 }
 
 
+def migrate_step(tree: str | None) -> str:
+    """The step that migrates the store on a `detect_tree` shape (fixed text)."""
+    return _MIGRATE[tree]
+
+
 def detect_tree(tree_dir) -> str | None:
     """"plugin", "source" or None. Looks in `tree_dir` only, never above it."""
     tree_dir = Path(tree_dir)
@@ -114,4 +119,4 @@ def remedy_text(store_path, *, env, pid: int, tree_dir) -> str:
     unknown = [axis for axis, value in (("tree", tree), ("launcher", restart)) if value is None]
     shape = f"shape unknown: {', '.join(unknown)}. " if unknown else ""
     then = f"Then restart the owner: {restart}" if restart else "Then restart the owner the way it was started"
-    return f"{shape}First migrate the store: {_MIGRATE[tree]}. {then}"
+    return f"{shape}First migrate the store: {migrate_step(tree)}. {then}"

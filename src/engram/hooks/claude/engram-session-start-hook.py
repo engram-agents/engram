@@ -220,7 +220,8 @@ def _owner_reads_enabled() -> bool:
 
 
 def _import_engramd_client():
-    """Lazy import (flag OFF must never import it), resolved layout-agnostically via the
+    """Lazy import (the owner-backed readers import it only with their flag ON; the #5318 probe
+    whenever an owner socket exists), resolved layout-agnostically via the
     shared resolver -- plugin root first, then a walk-parents search; never a fixed
     parents[N] (project CLAUDE.md, "Plugin build restructures code paths")."""
     runtime_dir = resolve_runtime_dir(ENGRAM_HOME, "engramd_client.py")
