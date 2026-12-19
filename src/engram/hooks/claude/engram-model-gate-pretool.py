@@ -129,6 +129,7 @@ def _own_suffix_row(model_id, lineage, self_lineage):
     if lp != sp or not lf.startswith(sf + "-"):
         return ""
     shown, raw = _shown(model_id)
+    # Row sentence then the not-shown clause is intended: the same pairing _deny_unmapped_own_text uses (the seat is told not to add a row for an id that is not shown).
     return (f"If `{shown}` is your own vendor's `{self_lineage}` model with a suffix the gate does not know yet, "
             f"add its exact id to the model table (`_NON_CLAUDE_MODEL_TABLE` in `engram_trust.py`, a reviewed "
             f"change)." + ("" if raw else f" {_NOT_SHOWN}") + " ")
