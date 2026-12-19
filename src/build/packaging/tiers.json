@@ -1308,6 +1308,12 @@
       "dest": "hooks/_hooklib.py"
     },
     {
+      "path": "hooks/claude/_session_probe.py",
+      "tier": "essential",
+      "dest": "hooks/_session_probe.py",
+      "note": "engram#5318 slice 3: the session-start probe (owner build, store schema, owner restart loop). Imported by engram-session-start-hook.py (essential), so same tier."
+    },
+    {
       "path": "hooks/claude/_harness.py",
       "tier": "essential",
       "dest": "hooks/_harness.py"

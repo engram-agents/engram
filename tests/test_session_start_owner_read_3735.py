@@ -234,6 +234,11 @@ def stub_modules(monkeypatch):
     monkeypatch.setitem(sys.modules, "engram_client", MagicMock(EngramClient=_NoCalibration))
 
 
+def no_session_probe(mod):
+    """#5318's probe sends its own `ping`; a cell that counts the cold-start wait's pings turns it off."""
+    mod._run_session_probe = lambda deadline: ([], None)
+
+
 def stub_calibration_reads(monkeypatch):
     """#3741: the in-process twin of `stub_modules`' `_NoCalibration` for the flag-ON path -- the
     calibration block's owner request is answered locally with an empty distribution (renders no
@@ -1258,7 +1263,9 @@ def test_d2_an_owner_that_never_comes_up_degrades_within_the_bound_with_one_wait
     pings = [c for c in out["calls"] if c[0] == "ping"]
     assert len(statements) == 1, statements
     assert 2 <= len(pings) <= int(mod_consts["WAIT"] / mod_consts["POLL"]) + 4, len(pings)
-    assert out["opens"] == []
+    # #5318: with the owner down, the session probe reads the schema version itself, once, read-only.
+    # The owner-backed readers still open nothing.
+    assert [(o["event"], o["ro"]) for o in out["opens"]] == [("connect", True)], out["opens"]
 
 
 def _constants(root: Path) -> dict:
@@ -1298,6 +1305,7 @@ def test_d5_an_owner_that_is_up_has_no_wait_and_no_wait_line(home, monkeypatch):
     """Owner already up: zero ping attempts, no wait line, no notice. Mutation: a ping before the
     first read (an unconditional probe) -> pings > 0 -> red."""
     mod = full_fire_setup(home, monkeypatch)
+    no_session_probe(mod)  # this cell counts the cold-start wait's pings only
     stub_calibration_reads(monkeypatch)
     s = Script(monkeypatch, lambda m, sql, n: None)
     with FakeOwner(home):
@@ -1313,6 +1321,7 @@ def test_d6_an_unavailable_after_a_success_does_not_wait(home, monkeypatch):
     mid-fire): no wait (the wait is for the cold start only: 'no read has succeeded yet').
     Mutation: wait after a success (M6) -> pings > 0 -> red."""
     mod = full_fire_setup(home, monkeypatch)
+    no_session_probe(mod)  # this cell counts the cold-start wait's pings only
     s = Script(monkeypatch, lambda m, sql, n: _unavailable("down", home) if (m == "read" and sql == SQL_FOCUS) else None)
     with FakeOwner(home):
         run = run_main(mod, home)
@@ -1362,6 +1371,7 @@ def test_d9_the_retry_after_the_wait_is_exactly_one_attempt(home, monkeypatch):
     exactly TWICE in all (the first try and ONE retry), the function degrades, and no second wait
     follows. Mutation: retry twice (M19) -> 3 sends -> red."""
     mod = full_fire_setup(home, monkeypatch)
+    no_session_probe(mod)  # this cell counts the cold-start wait's pings only
     state = {"n": 0}
 
     def h(method, sql, n):

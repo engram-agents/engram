@@ -90,6 +90,7 @@ from _hooklib import mark_probe_notice, probe_notice_due
 from _hooklib import import_owner_flags as _hooklib_import_owner_flags
 from _hooklib import engram_home_or_exit
 from _harness import detect_harness, get_harness_budgets
+import _session_probe
 
 ENGRAM_HOME = str(engram_home_or_exit())
 
@@ -449,6 +450,21 @@ def _pending_owner_health():
             return [_owner_wait_text(wait)], None
         return [], None
     except Exception:
+        return [], None
+
+
+def _run_session_probe(deadline: float):
+    """-> (lines, restart count to store): the #5318 probe (_session_probe.py). Never raises."""
+    try:
+        try:
+            any_flag = _import_owner_flags().any_owner_flag_on(os.path.join(ENGRAM_HOME, "config.json")) is True
+        except (Exception, SystemExit):  # noqa: BLE001 -- unreadable flags read OFF, as elsewhere
+            any_flag = False
+        return _session_probe.probe(
+            ENGRAM_HOME, deadline=deadline, mono=_mono,
+            load_client=_import_engramd_client, any_owner_flag_on=any_flag)
+    except Exception as exc:  # noqa: BLE001 -- advisory: never block session start
+        sys.stderr.write(f"engram-session-start-hook: build probe failed: {type(exc).__name__}\n")
         return [], None
 
 
@@ -3944,6 +3960,7 @@ def _main_impl() -> None:
     write_telemetry_record(manifest_id=_MAIN_MANIFEST_ID, event_type="engram.telemetry.reached", fields={})
 
     _t0 = time.perf_counter()
+    _fire_start = _mono()  # #5318: the session-start probe's deadline counts from here
 
     try:
         hook_input = json.load(sys.stdin)
@@ -4408,6 +4425,11 @@ def _main_impl() -> None:
         if not _injected_through_before or source == "compact":
             _persist_injected_through(ENGRAM_HOME, marker["session_id"], _checkpoint_advance_now)
 
+    # ── Build / schema probe (#5318) ──────────────────────────────────────
+    # After the last cheap store reader, so a cold-starting owner has been waited for; before
+    # calibration, the expensive tail. Its lines join the health lines near the end.
+    _probe_lines, _probe_restart_count = _run_session_probe(_fire_start + OWNER_FIRE_BUDGET_S)
+
     # ══ ORDERING INVARIANT (#1819, extended #2150) ══════════════════════════
     # This hook runs under a 5s harness timeout. If it overruns, the process is
     # KILLED and the ENTIRE additionalContext is lost — there is no partial
@@ -4725,6 +4747,9 @@ def _main_impl() -> None:
     # #3735: the owner line(s), now that every reader of the fire has run. They join the
     # substrate-health lines (priority class _P_HEALTH), so they are folded into `head` or
     # queued as the highest-priority body item exactly like every other health line.
+    if _probe_lines:  # #5318
+        _health_lines.extend(_probe_lines)
+        _health_text = "\n".join(_health_lines)
     _owner_lines, _owner_stamp_key = _pending_owner_health()
     if _owner_lines:
         _health_lines.extend(_owner_lines)
@@ -4861,6 +4886,14 @@ def _main_impl() -> None:
     }
     output_str = json.dumps(output_obj)
     print(output_str)
+
+    if _probe_restart_count is not None:
+        # #5318: the baseline moves only once this fire's output was written.
+        try:
+            sys.stdout.flush()
+            _session_probe.store_restart_count(ENGRAM_HOME, _probe_restart_count)
+        except Exception:
+            pass
 
     if _owner_stamp_key:
         # #3735: the rate-limit window is consumed only once the line has actually been

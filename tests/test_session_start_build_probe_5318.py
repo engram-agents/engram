@@ -164,6 +164,7 @@ class Seat:
         self.calls = base / "systemctl.calls"
         self.unit_file = base / "unit.out"
         self.imported = base / "core-imported"
+        self.config()  # the defaults; a store without any config.json draws its own warning
         self.core(f"LATEST_SCHEMA_VERSION = {N}")
         self.manifest(IDENT)
         self.tool("pgrep", "echo 4242; exit 0")
@@ -425,6 +426,24 @@ def test_c10_the_manifest_size_bound(seat, size, want):
     seat.manifest(IDENT, size=size)
     with Owner(seat.home):
         assert probe_lines(seat.fire()) == want
+
+
+def test_pins_against_the_real_tree():
+    """The probe copies three facts to avoid imports; each is pinned to its owner."""
+    import engram_build_identity
+    import engram_core
+    import engramd_client
+    hooks = str(SRC / "hooks" / "claude")
+    sys.path.insert(0, hooks)
+    try:
+        import _session_probe as probe
+    finally:
+        sys.path.remove(hooks)
+    assert probe.tree_dir() == SRC.resolve()
+    assert probe.tree_schema_version(SRC) == engram_core.LATEST_SCHEMA_VERSION
+    assert probe.OWNER_UNKNOWN_LINE.endswith(engram_build_identity.UNKNOWN_LINE.removeprefix("ENGRAM: "))
+    home = Path("/x/h")
+    assert engramd_client.socket_path_for_home(home) == home / "run" / "engramd.sock"
 
 
 # =========================================================================================
