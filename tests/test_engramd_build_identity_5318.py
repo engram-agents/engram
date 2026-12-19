@@ -102,6 +102,7 @@ def test_commit_only_on_the_owner_side_is_unknown():
 
 
 def test_no_commit_on_either_side_and_equal_stamp_is_equal():
+    # Accepted limit: stamp-only comparison, so two builds with the same committer second collide.
     assert_equal(check({"build_stamp": STAMP}, {"build_stamp": STAMP}))
 
 
@@ -340,13 +341,13 @@ def test_real_ping_omits_malformed_and_over_long_values(tmp_path):
 @requires_supported_owner
 def test_real_ping_does_not_follow_a_later_rebuild(tmp_path):
     with real_owner(tmp_path, lambda t: write_manifest(t, BOTH)) as (tree, ping):
-        before = ping()
+        # Rewritten BEFORE the first ping: a read deferred to the first ping would see the new build.
         write_manifest(tree, {"build_stamp": STAMP2, "build_commit": COMMIT2})
         after = ping()
         (tree / MANIFEST).unlink()
         gone = ping()
-    assert before == after == gone
-    assert after["build_stamp"] == STAMP
+    assert after == gone
+    assert (after["build_stamp"], after["build_commit"]) == (STAMP, COMMIT)
 
 
 @requires_supported_owner

@@ -67,7 +67,9 @@ def compare_build_identity(owner_reply, tree_identity) -> BuildCheck:
 
     STALE: a token well-formed on both sides differs. Otherwise UNKNOWN unless the stamp is
     well-formed on both sides and the commit is either well-formed on both or absent from both (a
-    token that was sent but is malformed is not an absent one)."""
+    token that was sent but is malformed is not an absent one). That last clause holds only for raw
+    input: both real producers (the owner and read_manifest_identity) drop malformed values first, so
+    through them a commit malformed on both sides leaves a stamp-only comparison."""
     owner, tree = shape_identity(owner_reply), shape_identity(tree_identity)
     if any(key in owner and key in tree and owner[key] != tree[key] for key in _SHAPES):
         return BuildCheck(STALE, STALE_LINE)
