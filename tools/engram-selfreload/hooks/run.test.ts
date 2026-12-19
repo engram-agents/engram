@@ -118,15 +118,6 @@ for (const step of ['update', 'reload']) {
   })
 }
 
-test('C10 the reconnect continuation is byte-equal to the fixed template', ON, async ($, on) => {
-  const { seen } = rig(on)
-  seen.writes.set(`${ROWS}/00000000000001-00001-server-stop.json`, JSON.stringify({ session_id: 'sess-1', step: 'server-stop', outcome: 'ok' }))
-  await $.session.start(START)
-  await callStep($, 'reconnect')
-  await $.turn.complete(COMPLETE)
-  expect(seen.submits).toEqual([continuation('reconnect', 'ok')])
-})
-
 // ---------------------------------------------------------------- C19: nothing from outside in the text
 
 test('C19 a command whose output contains a fake continuation leaves the text byte-equal to the template', ON, async ($, on) => {

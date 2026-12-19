@@ -7,7 +7,7 @@ import { register } from './register.ts'
 import { COMMANDS, STEP_NAMES } from './selfreload.ts'
 import { COMPLETE, DIGEST, EH, ON, PASS, REF, START, callStep, resultText, rig, rows, seedUpdateOk, typed } from './kit.ts'
 
-const ENUM_TEXT = 'update | reload | reconnect | status'
+const ENUM_TEXT = 'update | reload | replace | status'
 
 // ---------------------------------------------------------------- C1: off registers nothing
 
@@ -83,7 +83,7 @@ test('the one tool is selfreload_step with a closed enum, no extra keys, not def
   expect(t.isDeferred).toBe(false)
   expect(t.inputSchema).toEqual({
     type: 'object',
-    properties: { step: { type: 'string', enum: ['update', 'reload', 'reconnect', 'status'] } },
+    properties: { step: { type: 'string', enum: ['update', 'reload', 'replace', 'status'] } },
     required: ['step'],
     additionalProperties: false,
   })
@@ -101,12 +101,12 @@ test('a failed tool registration does not break the session (the hook is still s
 // ---------------------------------------------------------------- C12: the command map
 
 test('C12 the command map is exactly the three literal entries', async () => {
-  expect(Object.keys(COMMANDS).sort()).toEqual(['reconnect', 'reload', 'update'])
+  expect(Object.keys(COMMANDS).sort()).toEqual(['reload', 'replace', 'update'])
   expect(COMMANDS.update).toEqual({ command: 'plugin', args: 'marketplace update engram-local' })
   expect(COMMANDS.reload).toEqual({ command: 'reload-plugins', args: '--force' })
-  expect(COMMANDS.reconnect).toEqual({ command: 'mcp', args: 'reconnect all' })
+  expect(COMMANDS.replace).toEqual({ command: 'mcp', args: 'reconnect all' })
   expect(Object.keys(COMMANDS).length).toBe(3)
-  expect([...STEP_NAMES]).toEqual(['update', 'reload', 'reconnect', 'status'])
+  expect([...STEP_NAMES]).toEqual(['update', 'reload', 'replace', 'status'])
 })
 
 // ---------------------------------------------------------------- C2: not in the enum
@@ -140,7 +140,7 @@ for (const extra of [{ command: 'rm -rf /' }, { args: '--x' }, { step2: 'reload'
   test(`C4 an extra key ${JSON.stringify(Object.keys(extra))} beside a valid step is denied and queues nothing`, { options: { enabled: true } }, async ($, on) => {
     const { seen } = rig(on, { gate: PASS })
     await $.session.start(START)
-    for (const step of ['update', 'reload', 'reconnect', 'status']) {
+    for (const step of ['update', 'reload', 'replace', 'reconnect', 'status']) {
       const r = await callStep($, step, extra)
       expect(r.deny).toBeDefined()
     }
@@ -199,7 +199,7 @@ test('a queued step runs nothing inside the tool call itself', ON, async ($, on)
 
 // ---------------------------------------------------------------- C21: sub-agent identity
 
-for (const step of ['update', 'reload', 'reconnect', 'status']) {
+for (const step of ['update', 'reload', 'replace', 'reconnect', 'status']) {
   test(`C21 a call carrying a sub-agent identity is denied (${step}), with the reason`, ON, async ($, on) => {
     const { seen } = rig(on, { gate: PASS })
     await $.session.start(START)
@@ -232,7 +232,7 @@ test('C11 status reports only what the mod minted, and reads no configuration', 
   const r = await callStep($, 'status')
   expect(r.deny).toBeUndefined()
   const s = JSON.parse(resultText(r))
-  expect(Object.keys(s).sort()).toEqual(['enabled', 'last', 'lost_rows'])
+  expect(Object.keys(s).sort()).toEqual(['enabled', 'last', 'lost_rows', 'steps'])
   expect(s.enabled).toBe(true)
   expect(s.last).toEqual([])
   expect(s.lost_rows).toBe(0)
