@@ -12,13 +12,13 @@ One model-callable tool, `selfreload_step`, with one parameter `step`, a closed 
 |---|---|
 | `update` | `/plugin marketplace update engram-local` (the harness then reloads plugins by itself; see The record) |
 | `reload` | `/reload-plugins --force` |
-| `reconnect` | `/mcp reconnect all` |
-| `status` | nothing: reports what this mod ran this session |
+| `replace` | stops this session's own memory server, then `/mcp reconnect all`, then confirms a new server (Linux only; see Replace) |
+| `status` | nothing: reports `enabled`, the live step list `steps`, and what this mod ran this session |
 
 A call only fills ONE pending slot. When the turn ends (`turn.complete`) the mod consumes the slot first, runs the command with a timeout, writes a record row, and only then submits a fixed continuation so the agent wakes and sees the outcome:
 
 ```
-engram-selfreload: the step '<name>' has run (outcome: ok|error|timeout). <one fixed instruction sentence>
+engram-selfreload: the step '<name>' has run (outcome: ok|error|timeout|refused|no_server). <one fixed instruction sentence>
 ```
 
 Nothing is interpolated into that text: not the command's output, not an error message, not any input.
@@ -29,10 +29,24 @@ Nothing is interpolated into that text: not the command's output, not an error m
 - **One step pending at a time.** A second call is denied and names the pending one.
 - **Not for sub-agents.** A call that carries a sub-agent identity is denied.
 - **Turn budget.** At most 3 mod-started turns in a row. A prompt from a person (`composer` or `bridge` origin) resets the count. At 3 the next step is refused loudly and nothing is submitted.
-- **`update` and `reload`** run the helper `gate <step> --seat-home <home> --mod-root <the mod's own root>` (by argument vector, never a shell string) when the tool is called, and AGAIN right before the command runs at the end of the turn (the model keeps working in between). The helper that runs is the one in the **installed plugin tree**, `<home>/marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py`, found from the seat home and never from the folder the harness loaded the mod from (a plugin cache copy sits outside the digest, so an edit to it would change nothing the gate sees). The helper refuses when `--mod-root` is not that installed mod folder, or when it is itself not the installed copy; both refusals name both paths (the reason the agent sees is cut at 400 characters with no marker, so two very long paths can lose the end of the second; the row holds the same cut text). They are refused unless the helper exits 0 and prints, each exactly once: `ref` (40 hex, or 64 in a SHA-256 repository), `digest` (64 hex, what the mod's helper computed for the loaded tree), `annotation_digest` (64 hex, from the signed tag annotation), `state` (`tagged` or `green`), for `tagged` only `tester`, and `signer` (the pinned holder whose key verified the tag, in the shape of a seat name; it comes from the helper's pin, never from the annotation). A refusal at run time writes a `refused` row and wakes the agent with the outcome `refused`; the command does not run. The row holds the run-time values. `<home>` is the ENGRAM home the mod resolves for its record rows (`ENGRAM_HOME`, else `$HOME/.engram`); a mod with no home refuses. The pinned release-key map in the helper (`PINNED_KEYS`) carries **the two holder keys**, installed by hand; an empty map (a tree edited back to one) is refused in every case. The gate's inputs are wired: the deploy record `<home>/.deployed-version`, the clone named by `selfreload_source_clone` in `<home>/config.json`, and the installed root `<home>/marketplace/plugins/engram` (see `gate` below).
+- **`update`, `reload` and `replace`** (`replace` is gated as `gate update`) run the helper `gate <step> --seat-home <home> --mod-root <the mod's own root>` (by argument vector, never a shell string) when the tool is called, and AGAIN right before the command runs at the end of the turn (the model keeps working in between). The helper that runs is the one in the **installed plugin tree**, `<home>/marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py`, found from the seat home and never from the folder the harness loaded the mod from (a plugin cache copy sits outside the digest, so an edit to it would change nothing the gate sees). The helper refuses when `--mod-root` is not that installed mod folder, or when it is itself not the installed copy; both refusals name both paths (the reason the agent sees is cut at 400 characters with no marker, so two very long paths can lose the end of the second; the row holds the same cut text). They are refused unless the helper exits 0 and prints, each exactly once: `ref` (40 hex, or 64 in a SHA-256 repository), `digest` (64 hex, what the mod's helper computed for the loaded tree), `annotation_digest` (64 hex, from the signed tag annotation), `state` (`tagged` or `green`), for `tagged` only `tester`, and `signer` (the pinned holder whose key verified the tag, in the shape of a seat name; it comes from the helper's pin, never from the annotation). A refusal at run time writes a `refused` row and wakes the agent with the outcome `refused`; the command does not run. The row holds the run-time values. `<home>` is the ENGRAM home the mod resolves for its record rows (`ENGRAM_HOME`, else `$HOME/.engram`); a mod with no home refuses. The pinned release-key map in the helper (`PINNED_KEYS`) carries **the two holder keys**, installed by hand; an empty map (a tree edited back to one) is refused in every case. The gate's inputs are wired: the deploy record `<home>/.deployed-version`, the clone named by `selfreload_source_clone` in `<home>/config.json`, and the installed root `<home>/marketplace/plugins/engram` (see `gate` below).
 - **One slot, claimed at once.** The pending slot is claimed before the first check starts, so two parallel calls in one turn cannot both be queued: the second is denied with the pending step named. A call whose check refuses gives the slot back.
 - **`reload`** is refused unless the record shows an `update` row with outcome `ok` in this session, with no `reload` that ran since (ok, error or timeout; a refused one does not count) and no later `update` that failed. The harness already reloads plugins by itself after a marketplace update, so a `reload` is only ever the second half of an update; at most one reload runs between two updates (two updates in a row still allow one reload). A reload that ran also spends the grant in memory, so a reload row that could not be written does not leave it open for the rest of the process. The content check runs first, so a refusing helper's reason is the one the agent reads, and a record refusal still names the helper path that ran. The record is a file the agent can edit, so an update row put there by hand allows one reload, bounded by the turn budget. **Not measured:** whether a `reload` after the harness's own reload is harmless; the mod treats it as unknown and allows it once, on the record.
-- **`reconnect`** is refused unless a stop row for this session exists; nothing in this PR writes one. (A stop row is a `server-stop` row with outcome `ok`, with no reconnect since.) The mod never stops the server itself. The record is a file the agent can edit, so a stop row put there by hand allows one reconnect, bounded by the turn budget. `reconnect` has no content check.
+- **`reconnect` is not a step any more.** A call is refused with a pointer to `replace`, and nothing runs. No stored row opens the stop/reconnect path: a `server-stop` row, written by hand or by the mod, is read by nothing. The `reload` gate still reads the `update` row.
+
+## Replace
+
+`replace` (#5326) queues like the others and runs at turn end: content check, preconditions, stop, confirm the exit, `/mcp reconnect all`, confirm a new server, rows, one wake line. The preconditions are also checked when the tool is called, so a refusal reaches the agent in words. The process work is `bin/selfreload_replace.py`, run by argument vector from the installed tree only (a plugin cache copy refuses, as for the content helper). It refuses, and nothing is signalled, unless all hold:
+
+- the platform is Linux;
+- this session has an `update` row with outcome `ok`, and `<home>/compact/last-checkpoint.json` is newer than the latest one, says `backup_ok: true`, and its snapshot queue status is `ok` or `set_aside`. The record holds a status, not a count: a pending job too young to count as a backlog reads `ok`, so the step cannot see it;
+- exactly one process has a two-element argv that passes `identity_ok` (of `tools/check_stale_processes.py`), names this home's `marketplace/plugins/engram/server.py` by real path, has the helper's uid, and is a child of the helper's own parent.
+
+The identity is read again immediately before the signal. TERM only, never KILL. Exit means the (pid, `/proc` start tick) pair is gone (a zombie counts); not seen within 10 s, no reconnect is issued and the row says `error`. After the reconnect the helper waits 30 s for a new server of the same identity with a later start tick; if none, one more reconnect and wait; still none, the outcome is `no_server`. The command's own result is not evidence.
+
+Rows: `server-stop` only after a confirmed exit, then `replace` with the outcome. `<home>/selfreload/last-replace.txt` holds one JSON object (`outcome`, `stopped_pid`, `new_pid`, `time`; no secrets; written by temp file and rename) on every run that signalled or tried to, so it can be read when no memory server exists.
+
+**A TERM can lose an in-flight call; whether a multi-commit call could be left half-applied is not measured.** Not measured either: macOS, the desktop app.
 
 ## The record
 
@@ -81,7 +95,7 @@ These checks live in files the agent can edit. They prevent accidents and make e
 ```
 claude plugin validate tools/engram-selfreload
 claude plugin test tools/engram-selfreload
-python3 -m pytest tests/test_selfreload_check_4327.py
+python3 -m pytest tests/test_selfreload_check_4327.py tests/test_selfreload_replace_5326.py
 ```
 
 Install: the installer lists this mod in the seat's local marketplace, switched off. A person installs it with `/plugin install engram-selfreload@engram-local`, then sets Enabled.
