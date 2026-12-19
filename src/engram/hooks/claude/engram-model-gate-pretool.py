@@ -98,22 +98,19 @@ _SOURCE_PREVIOUS = "The previous reply in this session"
 
 
 _OWN_TOKEN_CAP = 8   # at most this many of the seat's own first tokens are named in a branch-(c) reason (#5319 L7)
+# Byte-copy of ``engram_signature.NOT_SHOWN`` (``_sig`` loads lazily, so no alias at import; a test pins equality).
 _NOT_SHOWN = ("The id is outside the allowed form (characters or length) and is not shown; do not add a row for it.")
 
 
 def _strip_id(model_id):
     """The id as the gate judges it: surrounding whitespace and one trailing ``[...]`` suffix removed."""
-    return re.sub(r"\[[^\]]*\]\s*$", "", model_id.strip()).strip()
+    return _sig.strip_model_id(model_id)
 
 
 def _shown(model_id):
-    """``(text, raw)``: what a gate text prints for ``model_id`` (#5319 C3).  The bracket suffix is never
-    printed.  The stripped id prints as it is only if it fits ``engram_signature``'s charset and length bound,
-    else as that module's sha placeholder (``raw`` False)."""
-    sid = _strip_id(model_id)
-    if _sig.displayable(sid):
-        return sid, True
-    return _sig.placeholder(sid), False
+    """``(text, raw)``: what a gate text prints for ``model_id`` (#5319 C3).  Delegates to the one shared
+    printer, ``engram_signature.shown_model_id``, so this hook and the prompt hook cannot drift (#5333)."""
+    return _sig.shown_model_id(model_id)
 
 
 def _remedy(self_lineage, home):
@@ -138,6 +135,7 @@ def _own_suffix_row(model_id, lineage, self_lineage):
 def _deny_text(source, model_id, lineage, self_lineage, home, helper=None):
     row = _own_suffix_row(model_id, lineage, self_lineage)
     model_id = _shown(model_id)[0]
+    lineage = _sig.shown_lineage(lineage)   # print-site bound (#5333); `row` above used the raw lineage
     if helper:
         return (f"ENGRAM write blocked by the model-family gate. {_helper_lead(source, helper)} running on "
                 f"model `{model_id}` (family `{lineage}`); this ENGRAM memory is locked to `{self_lineage}`. "
@@ -180,11 +178,23 @@ def _deny_unmapped_own_text(source, model_id, self_lineage, home, helper=None, r
             f"Reading memory still works.")
 
 
+def _helper_shown(v):
+    """What a helper deny text prints for ``agent_type`` or ``agent_id`` (#5334): the one printer for the pair.
+    Both come from the harness payload.  A non-str value is checked first and goes to the placeholder branch
+    (``placeholder(str(v))``, so a dict or list cannot reach ``displayable``'s regex and the call cannot crash).
+    A str prints as it is only if it fits ``engram_signature``'s charset and length bound, else as the sha
+    placeholder.  No bracket strip (``_strip_id`` is model-id normalization only).  The path-safety check on
+    ``agent_id`` is separate and unchanged: ``engram_signature._bad_id``."""
+    if not isinstance(v, str):
+        return _sig.placeholder(str(v))
+    return v if _sig.displayable(v) else _sig.placeholder(v)
+
+
 def _helper_lead(source, helper):
     """The subject of a helper-agent (sub-agent) deny: names the HELPER, so the parent session does not
     read the text as its own model being wrong.  ``helper`` is ``(agent_type, agent_id)``."""
     agent_type, agent_id = helper
-    who = f"helper agent (`{agent_type}`, id `{agent_id}`)"
+    who = f"helper agent (`{_helper_shown(agent_type)}`, id `{_helper_shown(agent_id)}`)"
     return f"This call came from a {who}" if source == _SOURCE_CALL else f"The previous reply of a {who}"
 
 

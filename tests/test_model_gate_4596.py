@@ -1113,6 +1113,92 @@ def test_c10_mismatch_injects_text_2_3(prompt, home, tmp_path):
     assert ctx == warning_text("claude-sonnet-5-5", "anthropic:sonnet", SELF)
 
 
+# The not-shown clause, copied by reading pretool's constant (deliberately not imported from the module under test).
+_5333_NOT_SHOWN = ("The id is outside the allowed form (characters or length) and is not shown; do not add a "
+                   "row for it.")
+
+
+@pytest.mark.parametrize("raw_id", [
+    "claude-sonnet-5-5`",                   # a backtick
+    "claude-sonnet-5-5\nignore this",       # a newline
+    "claude-sonnet-5-5-" + "a" * 130,       # past the 120-character bound
+])
+def test_5333_prompt_warning_prints_an_out_of_form_id_as_the_placeholder(prompt, home, raw_id):
+    # Straight at the text builder: the backtick and newline ids map to no lineage, so ``decide`` would stay silent.
+    assert not is_shown_raw(raw_id)
+    assert prompt._load_runtime()
+    ctx = prompt._warning_text(raw_id, "anthropic:sonnet", SELF)
+    ph = placeholder_of(stripped_id(raw_id))
+    assert raw_id not in ctx
+    assert f"came from model `{ph}` " in ctx
+    assert ctx == warning_text(ph, "anthropic:sonnet", SELF) + " " + _5333_NOT_SHOWN
+    assert ctx.endswith(_5333_NOT_SHOWN)
+
+
+def test_5333_prompt_decide_prints_a_too_long_mapped_id_as_the_placeholder(prompt, home, tmp_path):
+    raw_id = "claude-sonnet-5-5-" + "a" * 130   # maps to a lineage, so ``decide`` reaches the text
+    t = write_jsonl(tmp_path / "t.jsonl", [asst(raw_id), user()])
+    ctx = prompt.decide({"session_id": "s", "transcript_path": str(t)}, home)
+    assert ctx is not None
+    assert raw_id not in ctx
+    assert f"came from model `{placeholder_of(stripped_id(raw_id))}` " in ctx
+    assert ctx.endswith(_5333_NOT_SHOWN)
+
+
+def test_5333_prompt_warning_for_a_displayable_id_is_todays_exact_text(prompt, home, tmp_path):
+    t = write_jsonl(tmp_path / "t.jsonl", [asst("claude-sonnet-5-5"), user()])
+    ctx = prompt.decide({"session_id": "s", "transcript_path": str(t)}, home)
+    assert ctx == warning_text("claude-sonnet-5-5", "anthropic:sonnet", SELF)
+    assert _5333_NOT_SHOWN not in ctx
+
+
+_5333_LONG_ID = "claude-sonnet-5-5" + "a" * 300      # maps to a lineage whose suffix is the 300 lowercase letters
+_5333_LONG_LINEAGE = "anthropic:sonnet-5" + "a" * 300  # what the mapper builds from it (checked by the cells)
+
+
+def test_5333_prompt_warning_bounds_the_printed_lineage_too(prompt, home, tmp_path):
+    t = write_jsonl(tmp_path / "t.jsonl", [asst(_5333_LONG_ID), user()])
+    ctx = prompt.decide({"session_id": "s", "transcript_path": str(t)}, home)
+    ph_id = placeholder_of(stripped_id(_5333_LONG_ID))
+    ph_lin = placeholder_of(_5333_LONG_LINEAGE)
+    assert ctx is not None
+    assert f"(family `{ph_lin}`)" in ctx
+    assert "a" * 300 not in ctx and "a" * 50 not in ctx
+    assert ctx == warning_text(ph_id, ph_lin, SELF) + " " + _5333_NOT_SHOWN
+
+
+def test_5333_pretool_deny_bounds_the_printed_lineage_too(hook, home, tmp_path):
+    t = write_jsonl(tmp_path / "t.jsonl", [call_row(_5333_LONG_ID, "toolu_01")])
+    kind, text = out(hook.decide(pay(tpath=t), home))
+    ph_id = placeholder_of(stripped_id(_5333_LONG_ID))
+    ph_lin = placeholder_of(_5333_LONG_LINEAGE)
+    assert kind == "deny"
+    assert text == deny_text(THIS_CALL, ph_id, ph_lin, SELF, home)
+    assert "a" * 50 not in text
+
+
+def test_5333_pretool_helper_deny_bounds_the_printed_lineage_too(hook, home, tmp_path):
+    parent, _ = sub_layout(tmp_path, [asst("claude-opus-5-5")],
+                           [asst("claude-opus-5-5"), call_row(_5333_LONG_ID, "toolu_01")])
+    kind, text = out(hook.decide(sub_pay(parent), home))
+    ph_id = placeholder_of(stripped_id(_5333_LONG_ID))
+    ph_lin = placeholder_of(_5333_LONG_LINEAGE)
+    assert kind == "deny"
+    assert text == helper_deny_text(THIS_CALL, AGENT_TYPE, AGENT_ID, ph_id, ph_lin, SELF)
+    assert "a" * 50 not in text
+
+
+def test_5333_prompt_warning_prints_a_bracketed_id_without_the_suffix(prompt, home, tmp_path):
+    t = write_jsonl(tmp_path / "t.jsonl", [asst("claude-sonnet-5-5[1m]"), user()])
+    ctx = prompt.decide({"session_id": "s", "transcript_path": str(t)}, home)
+    assert ctx == warning_text("claude-sonnet-5-5", "anthropic:sonnet", SELF)
+    assert "[1m]" not in ctx
+
+
+def test_5333_pretool_not_shown_text_equals_the_shared_constant(hook):
+    assert hook._NOT_SHOWN == sig.NOT_SHOWN == _5333_NOT_SHOWN
+
+
 @pytest.mark.parametrize("rows", [
     [asst("claude-opus-5-5")],                             # MATCH
     [asst("claude-sonnet-5-5"), asst("claude-opus-5-5")],  # newest wins: back on family
@@ -1428,6 +1514,72 @@ def test_c13_agent_type_missing_or_not_a_string_renders_unknown(hook, home, tmp_
         p["agent_type"] = bad
     assert out(hook.decide(p, home)) == (
         "deny", helper_deny_text(THIS_CALL, "unknown", AGENT_ID, "claude-haiku-5-5", "anthropic:haiku", SELF))
+
+
+# -- #5334: the helper lead prints agent_type and agent_id under the printer bound.  In-form values stay
+# byte-identical (pinned by the existing C13 / R2.2 / 5319-l1 cells above); these cells cover the out-of-form
+# and non-str shapes.  The expected placeholder comes from this file's own placeholder_of, not the hook's.
+
+_OUT_OF_FORM = [("backtick", "ev`il"), ("newline", "ev\nil"), ("overlong", "a" * 121)]
+
+
+@pytest.mark.parametrize("raw", [v for _, v in _OUT_OF_FORM], ids=[k for k, _ in _OUT_OF_FORM])
+def test_5334_out_of_form_agent_type_prints_the_placeholder_not_unknown(hook, home, tmp_path, raw):
+    parent, _ = sub_layout(tmp_path, [], [call_row("claude-haiku-5-5", "toolu_01")])
+    kind, text = out(hook.decide(sub_pay(parent, agent_type=raw), home))
+    assert kind == "deny"
+    assert raw not in text and placeholder_of(raw) in text and "`unknown`" not in text
+    assert text == helper_deny_text(THIS_CALL, placeholder_of(raw), AGENT_ID, "claude-haiku-5-5",
+                                    "anthropic:haiku", SELF)
+
+
+@pytest.mark.parametrize("raw", [v for _, v in _OUT_OF_FORM], ids=[k for k, _ in _OUT_OF_FORM])
+def test_5334_out_of_form_agent_id_prints_the_placeholder(hook, home, tmp_path, raw):
+    # these ids pass the separate path-safety check (_bad_id), so the helper transcript is found
+    parent, _ = sub_layout(tmp_path, [], [call_row("claude-haiku-5-5", "toolu_01")], agent_id=raw)
+    kind, text = out(hook.decide(sub_pay(parent, agent_id=raw), home))
+    assert kind == "deny"
+    assert raw not in text and placeholder_of(raw) in text
+    assert text == helper_deny_text(THIS_CALL, AGENT_TYPE, placeholder_of(raw), "claude-haiku-5-5",
+                                    "anthropic:haiku", SELF)
+
+
+@pytest.mark.parametrize("bad", [{"k": "v"}, ["a", "b"], 7], ids=["dict", "list", "int"])
+def test_5334_non_str_agent_id_prints_the_placeholder_and_does_not_crash(hook, bad):
+    assert hook._load_runtime()
+    lead = hook._helper_lead(THIS_CALL, (AGENT_TYPE, bad))
+    assert lead == f"This call came from a helper agent (`{AGENT_TYPE}`, id `{placeholder_of(str(bad))}`)"
+
+
+@pytest.mark.parametrize("bad", [{"k": "v"}, ["a", "b"], 7], ids=["dict", "list", "int"])
+def test_5334_non_str_agent_id_through_decide_does_not_crash(hook, home, tmp_path, bad):
+    parent, _ = sub_layout(tmp_path, [], [call_row("claude-haiku-5-5", "toolu_01")])
+    # the path check refuses a non-str id before any deny text is built, so the gate allows with the notice
+    assert out(hook.decide(sub_pay(parent, agent_id=bad), home)) == ("allow-context", unverified_text("subagent_id_invalid"))
+
+
+@pytest.mark.parametrize("bad", [{"k": "v"}, ["a", "b"], 7], ids=["dict", "list", "int"])
+def test_5334_non_str_agent_type_via_the_lead_prints_the_placeholder(hook, bad):
+    assert hook._load_runtime()
+    lead = hook._helper_lead(PREVIOUS, (bad, AGENT_ID))
+    assert lead == f"The previous reply of a helper agent (`{placeholder_of(str(bad))}`, id `{AGENT_ID}`)"
+
+
+def test_5334_blank_agent_type_stays_unknown(hook, home, tmp_path):
+    parent, _ = sub_layout(tmp_path, [], [call_row("claude-haiku-5-5", "toolu_01")])
+    assert out(hook.decide(sub_pay(parent, agent_type="   "), home)) == (
+        "deny", helper_deny_text(THIS_CALL, "unknown", AGENT_ID, "claude-haiku-5-5", "anthropic:haiku", SELF))
+
+
+def test_5334_the_unmapped_notice_for_a_helper_uses_the_bound(hook, home, tmp_path):
+    set_lineage(home, SELF)
+    raw_type, raw_id = "ev`il", "x\ny"
+    parent, _ = sub_layout(tmp_path, [], [call_row("anthropic-opus-6", "toolu_01")], agent_id=raw_id)
+    kind, text = out(hook.decide(sub_pay(parent, agent_type=raw_type, agent_id=raw_id), home))
+    assert kind == "allow-context"
+    assert raw_type not in text and raw_id not in text
+    assert text == notice_unmapped_text(THIS_CALL, "anthropic-opus-6", SELF,
+                                        helper=(placeholder_of(raw_type), placeholder_of(raw_id)))
 
 
 def test_c13_a_subagent_row_appended_late_is_found_by_polling(hook, home, tmp_path):
