@@ -135,6 +135,7 @@ def _own_suffix_row(model_id, lineage, self_lineage):
 def _deny_text(source, model_id, lineage, self_lineage, home, helper=None):
     row = _own_suffix_row(model_id, lineage, self_lineage)
     model_id = _shown(model_id)[0]
+    lineage = _sig.shown_lineage(lineage)   # print-site bound (#5333); `row` above used the raw lineage
     if helper:
         return (f"ENGRAM write blocked by the model-family gate. {_helper_lead(source, helper)} running on "
                 f"model `{model_id}` (family `{lineage}`); this ENGRAM memory is locked to `{self_lineage}`. "

@@ -712,3 +712,9 @@ def test_5333_shown_model_id_displayable_bracketed_and_out_of_form():
     assert sig.shown_model_id(long_id) == (sig.placeholder(long_id), False)
     assert sig.NOT_SHOWN == ("The id is outside the allowed form (characters or length) and is not shown; "
                              "do not add a row for it.")
+
+
+def test_5333_shown_lineage_displayable_and_over_long():
+    assert sig.shown_lineage("anthropic:sonnet") == "anthropic:sonnet"
+    long_lineage = "anthropic:sonnet-" + "a" * 300
+    assert sig.shown_lineage(long_lineage) == sig.placeholder(long_lineage)

@@ -36,6 +36,7 @@ except Exception as _exc:  # noqa: BLE001 - main() reports it on stderr and stil
 _core = None
 read_model_tail = None
 shown_model_id = None
+shown_lineage = None
 NOT_SHOWN = None
 
 
@@ -43,7 +44,7 @@ def _warning_text(model_id, lineage, self_lineage):
     # The id goes through the one shared printer rule (#5333): bracket-stripped, then printed only if displayable.
     shown = shown_model_id(model_id)
     text = (f"ENGRAM model-family gate: the last reply in this session came from model `{shown[0]}` "
-            f"(family `{lineage}`), but this ENGRAM memory is locked to `{self_lineage}`. ENGRAM writes "
+            f"(family `{shown_lineage(lineage)}`), but this ENGRAM memory is locked to `{self_lineage}`. ENGRAM writes "
             f"are blocked while this holds. Per the identity rule: stop autonomous and loop work, and "
             f"tell the human which model this is and which family the memory is locked to. Relaunching "
             f"on `{self_lineage}`, or changing `self_lineage` in the config, is the human's decision.")
@@ -51,7 +52,7 @@ def _warning_text(model_id, lineage, self_lineage):
 
 
 def _load_runtime():
-    global _core, read_model_tail, shown_model_id, NOT_SHOWN
+    global _core, read_model_tail, shown_model_id, shown_lineage, NOT_SHOWN
     if _core is not None:
         return True
     d = _gate.find_dir(__file__, "engram_core.py", "engram_signature.py")
@@ -60,11 +61,12 @@ def _load_runtime():
     if d not in sys.path:
         sys.path.insert(0, d)
     import engram_core
-    from engram_signature import read_model_tail as _rmt, shown_model_id as _smi, NOT_SHOWN as _ns
+    from engram_signature import read_model_tail as _rmt, shown_model_id as _smi, shown_lineage as _sl, NOT_SHOWN as _ns
     _core = engram_core
     if read_model_tail is None:
         read_model_tail = _rmt
     shown_model_id = _smi
+    shown_lineage = _sl
     NOT_SHOWN = _ns
     return True
 

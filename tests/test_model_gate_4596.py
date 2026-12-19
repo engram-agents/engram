@@ -1152,6 +1152,42 @@ def test_5333_prompt_warning_for_a_displayable_id_is_todays_exact_text(prompt, h
     assert _5333_NOT_SHOWN not in ctx
 
 
+_5333_LONG_ID = "claude-sonnet-5-5" + "a" * 300      # maps to a lineage whose suffix is the 300 lowercase letters
+_5333_LONG_LINEAGE = "anthropic:sonnet-5" + "a" * 300  # what the mapper builds from it (checked by the cells)
+
+
+def test_5333_prompt_warning_bounds_the_printed_lineage_too(prompt, home, tmp_path):
+    t = write_jsonl(tmp_path / "t.jsonl", [asst(_5333_LONG_ID), user()])
+    ctx = prompt.decide({"session_id": "s", "transcript_path": str(t)}, home)
+    ph_id = placeholder_of(stripped_id(_5333_LONG_ID))
+    ph_lin = placeholder_of(_5333_LONG_LINEAGE)
+    assert ctx is not None
+    assert f"(family `{ph_lin}`)" in ctx
+    assert "a" * 300 not in ctx and "a" * 50 not in ctx
+    assert ctx == warning_text(ph_id, ph_lin, SELF) + " " + _5333_NOT_SHOWN
+
+
+def test_5333_pretool_deny_bounds_the_printed_lineage_too(hook, home, tmp_path):
+    t = write_jsonl(tmp_path / "t.jsonl", [call_row(_5333_LONG_ID, "toolu_01")])
+    kind, text = out(hook.decide(pay(tpath=t), home))
+    ph_id = placeholder_of(stripped_id(_5333_LONG_ID))
+    ph_lin = placeholder_of(_5333_LONG_LINEAGE)
+    assert kind == "deny"
+    assert text == deny_text(THIS_CALL, ph_id, ph_lin, SELF, home)
+    assert "a" * 50 not in text
+
+
+def test_5333_pretool_helper_deny_bounds_the_printed_lineage_too(hook, home, tmp_path):
+    parent, _ = sub_layout(tmp_path, [asst("claude-opus-5-5")],
+                           [asst("claude-opus-5-5"), call_row(_5333_LONG_ID, "toolu_01")])
+    kind, text = out(hook.decide(sub_pay(parent), home))
+    ph_id = placeholder_of(stripped_id(_5333_LONG_ID))
+    ph_lin = placeholder_of(_5333_LONG_LINEAGE)
+    assert kind == "deny"
+    assert text == helper_deny_text(THIS_CALL, AGENT_TYPE, AGENT_ID, ph_id, ph_lin, SELF)
+    assert "a" * 50 not in text
+
+
 def test_5333_prompt_warning_prints_a_bracketed_id_without_the_suffix(prompt, home, tmp_path):
     t = write_jsonl(tmp_path / "t.jsonl", [asst("claude-sonnet-5-5[1m]"), user()])
     ctx = prompt.decide({"session_id": "s", "transcript_path": str(t)}, home)

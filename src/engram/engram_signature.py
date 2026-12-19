@@ -133,6 +133,15 @@ def shown_model_id(model_id: str) -> tuple[str, bool]:
     return placeholder(sid), False
 
 
+def shown_lineage(lineage: str) -> str:
+    """What a gate text prints in the family slot for ``lineage`` (#5333, part of #5319).
+
+    ``lineage`` as it is if it is ``displayable``, else its ``placeholder``.  Display-time only: the gates still
+    compare and map the raw lineage, so a long suffix cannot change a decision, only what is printed.
+    """
+    return lineage if displayable(lineage) else placeholder(lineage)
+
+
 # The project's own public address. A constant is honest here: it is identical
 # for every install and shipped by the project, so it is not a per-seat fact and
 # not a read that can fail.
