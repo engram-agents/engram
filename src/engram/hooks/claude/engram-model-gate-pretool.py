@@ -98,7 +98,7 @@ _SOURCE_PREVIOUS = "The previous reply in this session"
 
 
 _OWN_TOKEN_CAP = 8   # at most this many of the seat's own first tokens are named in a branch-(c) reason (#5319 L7)
-_NOT_SHOWN = ("The id has characters outside the allowed set and is not shown; do not add a row for it.")
+_NOT_SHOWN = ("The id is outside the allowed form (characters or length) and is not shown; do not add a row for it.")
 
 
 def _strip_id(model_id):

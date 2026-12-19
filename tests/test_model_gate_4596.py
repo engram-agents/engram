@@ -93,8 +93,8 @@ def is_shown_raw(model_id):
     return bool(_SHOWN_RE.fullmatch(stripped_id(model_id)))
 
 
-NOT_SHOWN_CLAUSE = ("The id has characters outside the allowed set and is not shown; do not add a row "
-                    "for it.")
+NOT_SHOWN_CLAUSE = ("The id is outside the allowed form (characters or length) and is not shown; do not add a "
+                    "row for it.")
 OWN_TOKEN_CAP = 8
 
 
@@ -2096,6 +2096,52 @@ def test_5319_c3_a_fragment_inside_a_reason_goes_through_the_same_rule(hook, hom
     assert f"The id's provider is `{placeholder_of('p q')}`" in text
 
 
+@pytest.mark.parametrize("label,token", [("space", "a b"), ("slash", "a/b"), ("over 120", "m" * 130)],
+                         ids=["space", "slash", "over_120"])
+def test_5319_c3_the_c_foreign_reasons_first_token_goes_through_the_printer(hook, home, tmp_path, label, token):
+    """Branch c-foreign prints the id's first ``-`` token inside the reason; a token that fails the charset or
+    the length bound prints as its placeholder, never raw (the first token is the one fragment whose length an
+    id's writer controls)."""
+    kind, text = _run(hook, home, tmp_path, f"{token}-opus-9")
+    assert kind == "deny"
+    assert f"The id's first token `{placeholder_of(token)}` is not one of this seat's own first tokens" in text
+    assert token not in text, label
+
+
+def test_5319_c3_the_placeholder_clause_is_true_for_a_long_id_with_valid_characters(hook, home, tmp_path):
+    mid = "anthropic-opus-" + "9" * 106                       # 121 characters, every one allowed
+    assert len(mid) == 121 and re.fullmatch(r"[A-Za-z0-9._:@-]+", mid)
+    kind, text = _run(hook, home, tmp_path, mid)
+    assert kind == "allow-context" and placeholder_of(mid) in text and mid not in text
+    assert "The id is outside the allowed form (characters or length) and is not shown" in text
+    assert "characters outside the allowed set" not in text
+
+
+def test_5319_l7_exactly_the_cap_of_own_tokens_has_no_more_tail(hook, home, tmp_path, monkeypatch):
+    """OWN_TOKEN_CAP (8) own tokens are all named and nothing is counted as hidden; one more makes a tail."""
+    hook._load_runtime()
+    set_lineage(home, "acme:whiz")
+    tab = sys.modules["engram_trust"]._NON_CLAUDE_MODEL_TABLE
+    for i in range(OWN_TOKEN_CAP - 1):                          # plus the provider `acme`: exactly the cap
+        monkeypatch.setitem(tab, f"t{i}-x", ("acme", "whiz", "1"))
+    kind, text = out(hook.decide(pay(tpath=_call(tmp_path, "whiz-1")), home))
+    assert kind == "deny" and text == deny_unmapped_c_text(THIS_CALL, "whiz-1", "acme:whiz", home)
+    assert len(own_tokens_clause("acme:whiz").split(", ")) == OWN_TOKEN_CAP
+    assert "`t6`" in text and "more" not in text.split("tokens (")[1].split(").")[0]
+    d = tmp_path / "plus_one"
+    d.mkdir()
+    monkeypatch.setitem(tab, "t7-x", ("acme", "whiz", "1"))
+    kind, text = out(hook.decide(pay(tpath=_call(d, "whiz-1")), home))
+    assert kind == "deny" and ", and 1 more)." in text
+
+
+def test_5319_l2_a_space_before_the_bracket_suffix_prints_the_stripped_id(hook, home, tmp_path):
+    kind, text = _run(hook, home, tmp_path, "anthropic-opus-6 [1m]")
+    assert kind == "allow-context"
+    assert "`anthropic-opus-6`" in text and "<withheld" not in text and "[1m]" not in text
+    assert text == notice_unmapped_text(THIS_CALL, "anthropic-opus-6", SELF)
+
+
 # -- C5 / L5: the printer adds no module to the hook's import set, and is stdlib-only.  No hard-coded module set
 # (it differs across Python versions); two facts are pinned instead.
 
@@ -2209,16 +2255,16 @@ assert all(len(x) == 120 for x in (_N120, _A120, _C120, _D120, _M120))
 
 # (name, id, lineage, helper?, pinned length)
 C4_LENGTHS = [
-    ("notice", _N120, SELF, False, 504), ("notice placeholder", _N120 + "/", SELF, False, 506),
-    ("notice helper", _N120, SELF, True, 584), ("notice helper placeholder", _N120 + "/", SELF, True, 586),
+    ("notice", _N120, SELF, False, 504), ("notice placeholder", _N120 + "/", SELF, False, 518),
+    ("notice helper", _N120, SELF, True, 584), ("notice helper placeholder", _N120 + "/", SELF, True, 598),
     ("deny a", _A120, "openai:gpt", False, 547), ("deny a placeholder", _A120 + "/", "openai:gpt", False, 460),
     ("deny a helper", _A120, "openai:gpt", True, 595),
     ("deny a helper placeholder", _A120 + "/", "openai:gpt", True, 508),
-    ("deny c", _C120, SELF, False, 1003), ("deny c placeholder", _C120 + "/", SELF, False, 760),
-    ("deny c helper", _C120, SELF, True, 1070), ("deny c helper placeholder", _C120 + "/", SELF, True, 827),
-    ("deny d", _D120, "openai:gpt", False, 832), ("deny d placeholder", _D120 + "/", "openai:gpt", False, 747),
+    ("deny c", _C120, SELF, False, 1003), ("deny c placeholder", _C120 + "/", SELF, False, 772),
+    ("deny c helper", _C120, SELF, True, 1070), ("deny c helper placeholder", _C120 + "/", SELF, True, 839),
+    ("deny d", _D120, "openai:gpt", False, 832), ("deny d placeholder", _D120 + "/", "openai:gpt", False, 759),
     ("deny d helper", _D120, "openai:gpt", True, 899),
-    ("deny d helper placeholder", _D120 + "/", "openai:gpt", True, 814),
+    ("deny d helper placeholder", _D120 + "/", "openai:gpt", True, 826),
     ("deny mapped", _M120, SELF, False, 502), ("deny mapped helper", _M120, SELF, True, 550),
 ]
 
