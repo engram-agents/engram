@@ -859,6 +859,10 @@ def _parse_model_id(model_id: str) -> dict:
     Anthropic also issues IDs of the form claude-3-5-sonnet-20241022, where digits
     appear inside the family name — those would produce wrong field assignments here.
     Only pass IDs that match the {family}-{major}-{minor} scheme.
+
+    A non-numeric token after the version stays in the family name (`claude-opus-9-trial` → `anthropic:opus-trial`),
+    so such an id does not map to its unsuffixed family and is refused until its exact id is added as a reviewed
+    row; numeric date suffixes (`-20251001`) are ignored.
     """
     mid = model_id.strip()
     entry = _NON_CLAUDE_MODEL_TABLE.get(mid)

@@ -443,6 +443,8 @@ def test_no_network(env, monkeypatch):
     ("claude-opus-4-7[1m]", "anthropic:opus"),
     ("claude-haiku-4-5-20251001", "anthropic:haiku"),
     ("gpt-9", ""),
+    ("claude-opus-9-trial", "anthropic:opus-trial"),
+    ("claude-sonnet-4-5-preview", "anthropic:sonnet-preview"),
 ])
 def test_model_id_to_lineage(mid, expected):
     assert engram_core.model_id_to_lineage(mid) == expected
