@@ -720,8 +720,8 @@ def test_chain_does_not_widen_the_typed_statement_set():
 def test_chain_additive_contract_version_stays_1_1(chain_owner):  # 1.2 -> 1.3 by #3856 (advance_moment_cursor), still additive
     # #3822 (U11): the later, additive `use_reward` write bumped the shared constant 1.1 -> 1.2; chain itself
     # added no bump (the name keeps its #3740 origin).
-    assert ec.CONTRACT_VERSION == "1.5"
-    assert chain_owner.contract_version == "1.5"
+    assert ec.CONTRACT_VERSION == "1.6"
+    assert chain_owner.contract_version == "1.6"
 
 
 # --- deadline --------------------------------------------------------------------------------

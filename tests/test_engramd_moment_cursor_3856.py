@@ -127,7 +127,7 @@ def cursor_of(db, nid):
 
 def test_write_set_is_exactly_the_two_ops_and_the_version_is_1_3():  # name kept for a stable test id; the set is now the four ops
     assert eo.WRITE_METHODS == frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen", "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"})  # #4651: publish_prepared_embeddings; fill_embeddings / finish_embedding_regen: #3879; cascade_unblock_*: #4421
-    assert ec.CONTRACT_VERSION == "1.5"
+    assert ec.CONTRACT_VERSION == "1.6"
     assert eo.METHOD_KINDS == frozenset({"read", "write"})
 
 
@@ -178,8 +178,8 @@ def test_minor_skew_is_tolerated_both_ways():
 @requires_linux_owner
 def test_ping_reports_contract_1_3(owner):
     r = ec.read("ping", {}, socket_path=owner.socket_path, timeout=3.0)
-    assert isinstance(r, ec.Ok) and r.result["contract_version"] == "1.5"
-    assert owner.contract_version == "1.5"
+    assert isinstance(r, ec.Ok) and r.result["contract_version"] == "1.6"
+    assert owner.contract_version == "1.6"
 
 
 @requires_linux_owner

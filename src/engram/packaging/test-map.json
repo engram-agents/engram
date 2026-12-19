@@ -1418,6 +1418,7 @@
         "tests/test_build_declared_vs_copied.py",
         "tests/test_build_plugin_hooks_consistency.py",
         "tests/test_build_source_date_epoch_5061.py",
+        "tests/test_engramd_build_identity_5318.py",
         "tests/test_build_umask_reproducible_5117.py",
         "tests/test_deploy_tag_guard.py",
         "tests/test_dream_master_tools_list_4323.py",

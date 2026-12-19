@@ -220,7 +220,7 @@ def test_constants_are_named_and_pinned():
     assert eo.USE_REWARD_NODE_ID_MAX_BYTES == 256
     assert eo.USE_REWARD_REQUEST_ID_MAX_BYTES == 128
     assert eo.METHOD_KINDS == frozenset({"read", "write"})
-    assert ec.CONTRACT_VERSION == "1.5"
+    assert ec.CONTRACT_VERSION == "1.6"
 
 
 def test_the_closed_write_set_is_exactly_the_two_ops():
@@ -1222,8 +1222,8 @@ def test_another_sqlite_error_is_write_failed_not_an_unhandled_exception(owner, 
 @requires_linux_owner
 def test_ping_reports_contract_1_3(owner):
     r = ec.read("ping", {}, socket_path=owner.socket_path, timeout=3.0)
-    assert isinstance(r, ec.Ok) and r.result["contract_version"] == "1.5"
-    assert owner.contract_version == "1.5"
+    assert isinstance(r, ec.Ok) and r.result["contract_version"] == "1.6"
+    assert owner.contract_version == "1.6"
 
 
 def test_minor_skew_is_tolerated_both_ways_so_the_new_method_is_additive():
@@ -1253,6 +1253,7 @@ _FLAT_MODULES = [
     "engram_home_resolver.py",  # #3863 step 2: engramd_client and engramd_owner import it
     "engram_checkpoint_log.py",  # #5100 slice 3: engramd_owner imports it
     "engramd_ledger.py",  # #5298: engramd_owner imports it
+    "engram_build_identity.py",  # #5318: engramd_owner imports it
 ]
 
 

@@ -208,6 +208,11 @@
       "tier": "essential"
     },
     {
+      "path": "engram_build_identity.py",
+      "tier": "essential",
+      "note": "engram#5318 (part of #2652): reads, shape-checks and compares the build identity (build_stamp, build_commit) in the build manifest. Imported by engramd_owner.py (essential), so same tier; its only runtime import is engram_regular_io."
+    },
+    {
       "path": "engramd_client.py",
       "tier": "essential"
     },

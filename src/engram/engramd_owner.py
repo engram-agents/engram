@@ -271,6 +271,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from engram_checkpoint_log import last_checkpoint_timestamp as _last_checkpoint_timestamp
+import engram_build_identity
 import engram_home_resolver
 import engram_pidfile
 import engram_moment_cursor as emc
@@ -3706,6 +3707,8 @@ class EngramdOwner:
         self.max_request_bytes = max_request_bytes
         self.accept_poll_interval = accept_poll_interval
         self.contract_version = contract_version
+        # #5318: which build this process was started from. Filled ONCE by start(); `ping` reports it.
+        self._build_identity: dict = {}
         self.idle_worker_cap = idle_worker_cap
         self.idle_worker_timeout = idle_worker_timeout
         # A plain attribute so a test can use a tiny backlog to hit "backlog full" (#3680).
@@ -3909,6 +3912,9 @@ class EngramdOwner:
                 "failed); an owner object has one lifetime. Build a new EngramdOwner to start again"
             )
         self._start_called = True
+        # #5318: read before anything else start() does, from the manifest beside THIS file only. A rebuild of the
+        # tree later must not change what this process reports, so it is never re-read.
+        self._build_identity = engram_build_identity.read_manifest_identity(Path(__file__).resolve().parent)
         # #4282: the DEFERRING handler goes in before the first externally visible artifact (the maintenance
         # lock file, the bind, the pidfile), so there is no window in which a signal takes the default kill
         # (no cleanup) or runs stop() against a half-started owner. While `_starting` is up the handler only
@@ -6006,6 +6012,7 @@ class EngramdOwner:
             "result": {
                 "contract_version": self.contract_version,
                 "store_path": str(self.store_path),
+                **self._build_identity,  # #5318: at most build_stamp and build_commit
             },
         }
 
