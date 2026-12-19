@@ -373,3 +373,20 @@ def test_the_hook_launchers_child_carries_the_marker_and_no_supervisor_evidence(
         f"ENGRAM_HOME={tmp_path}",
     ]
     assert os.environ["SYSTEMD_EXEC_PID"] == "12345"  # the launcher's own environment is untouched
+
+
+def test_an_inherited_exec_pid_inside_the_right_unit_is_not_this_process(monkeypatch, tmp_path, home):
+    """The cgroup alone would pass (a child of the unit): SYSTEMD_EXEC_PID must name THIS process."""
+    monkeypatch.setenv("SYSTEMD_EXEC_PID", "1")
+    _cgroup(monkeypatch, tmp_path, _user_unit(f"engramd-owner-{_key(home)}.service"))
+    msg = _refusal(monkeypatch, tmp_path, home, "plugin", "none")
+    assert "shape unknown: launcher." in msg and "systemctl" not in msg, msg
+
+
+def test_the_first_service_part_must_be_the_user_manager(monkeypatch, tmp_path, home):
+    """A unit nested below some other `.service` (not `user@<uid>.service`) is not a user unit."""
+    monkeypatch.setenv("SYSTEMD_EXEC_PID", str(os.getpid()))
+    _cgroup(monkeypatch, tmp_path,
+            f"0::/system.slice/runner.service/engramd-owner-{_key(home)}.service\n")
+    msg = _refusal(monkeypatch, tmp_path, home, "plugin", "none")
+    assert "shape unknown: launcher." in msg and "systemctl" not in msg, msg

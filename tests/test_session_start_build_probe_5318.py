@@ -1,0 +1,483 @@
+"""Contract cells for #5318 slice 3 (part of #2652): the session-start probe that says when the
+running owner or the store is behind the installed tree.
+
+Three values each session: the store's schema version (the owner's typed read when it is up; a raw
+read-only open only when it is down), the tree's LATEST_SCHEMA_VERSION (read from the text of
+engram_core.py, never imported) and the owner's build identity against the tree's manifest. Plus a
+restart-loop signal from the owner's service unit. The healthy path prints nothing.
+
+Every cell runs the hook in the INSTALLED (flattened) layout, as a subprocess, with
+CLAUDE_PLUGIN_ROOT unset, a temporary ENGRAM_HOME and HOME, a scripted owner on a socket in that
+home, and fake `systemctl` / `pgrep` first on PATH. No cell touches a real home or a real unit.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC = REPO_ROOT / "src" / "engram"
+HOOK_NAME = "engram-session-start-hook.py"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"),
+                                reason="the restart-count read is a systemd read; the cells assume Linux")
+
+N = 12
+STAMP, COMMIT = "20261218143804", "0123abcd"
+IDENT = {"build_stamp": STAMP, "build_commit": COMMIT}
+OLD_IDENT = {"build_stamp": "20261101000000", "build_commit": "89abcdef"}
+MAX_MANIFEST_BYTES = 1_048_576
+BASELINE = "owner-restart-count.json"
+
+W = "⚠️  ENGRAM substrate health: "
+I = "ℹ️  ENGRAM substrate health: "
+STALE = W + "the running owner daemon is from a different build than the installed tree; restart the owner."
+UNKNOWN = I + "cannot tell which build the running owner daemon is from; restart the owner."
+MANIFEST = (I + "cannot read a build identity from the installed tree's manifest, so the owner daemon "
+            "cannot be compared with it; rebuild or reinstall the plugin (restarting the owner does "
+            "not fix this).")
+TREE_SCHEMA = (I + "cannot tell which store schema version the installed tree needs "
+               "(LATEST_SCHEMA_VERSION not readable in engram_core.py).")
+STORE_SCHEMA = I + "cannot tell the store's schema version."
+SKIPPED = (I + "the owner and store check did not finish inside the session-start time budget; "
+           "what it did not report is unknown.")
+
+
+def behind(store: int, tree: int) -> str:
+    return (W + f"the store is at schema version {store} and the installed tree needs {tree}; to "
+            "migrate it, restart the surface daemon or reconnect the engram MCP server (/mcp) and "
+            "call an engram tool, then restart the owner.")
+
+
+def loop(count: int) -> str:
+    return (W + "the owner daemon's service unit is failing or restarting in a loop (restart count "
+            f"{count}); read its journal, then restart the owner.")
+
+
+PROBE_MARKS = ("owner daemon", "schema version", "owner and store check", "owner daemon's service unit")
+
+
+# =========================================================================================
+# the installed tree, the home, the scripted owner, the fake tools
+# =========================================================================================
+
+@pytest.fixture(scope="module")
+def built(tmp_path_factory):
+    """The deployed layout: hooks/ flat (no hooks/claude/), runtime modules and tools/ at the root."""
+    root = tmp_path_factory.mktemp("plugin") / "engram"
+    (root / "hooks").mkdir(parents=True)
+    for p in (SRC / "hooks" / "claude").glob("*.py"):
+        shutil.copy(p, root / "hooks" / p.name)
+    for p in SRC.glob("*.py"):
+        shutil.copy(p, root / p.name)
+    (root / "tools").mkdir()
+    shutil.copy(SRC / "tools" / "engramd-owner-home-key.sh", root / "tools")
+    return root
+
+
+class Owner:
+    """A scripted owner socket. `ping` is the ping result dict; `version` the user_version result
+    (None: the owner rejects the method, as an older owner does); `hang` accepts and never answers."""
+
+    def __init__(self, home: Path, ping=None, version=N, hang=False):
+        self.ping = dict(IDENT) if ping is None else ping
+        self.version, self.hang = version, hang
+        self.methods = []
+        self.path = home / "run" / "engramd.sock"
+        self._stop = threading.Event()
+        self._held = []
+
+    def __enter__(self):
+        self.path.parent.mkdir(mode=0o700, exist_ok=True)
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(str(self.path))
+        self.srv.listen(8)
+        self.srv.settimeout(0.05)
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self.thread.join(timeout=2)
+        for c in self._held:
+            c.close()
+        self.srv.close()
+        self.path.unlink(missing_ok=True)
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.srv.accept()
+            except socket.timeout:
+                continue
+            conn.settimeout(2)
+            data = b""
+            try:
+                while b"\n" not in data:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                method = json.loads(data)["method"]
+            except (OSError, ValueError, KeyError):
+                conn.close()
+                continue
+            self.methods.append(method)
+            if self.hang:
+                self._held.append(conn)
+                continue
+            if method == "ping":
+                reply = {"status": "ok", "result": {"contract_version": "1.6", **self.ping}}
+            elif method == "user_version" and self.version is not None:
+                reply = {"status": "ok", "result": {"user_version": self.version}}
+            else:
+                reply = {"status": "rejected", "reason": "unknown_operation", "detail": "n/a", "remedy": "n/a"}
+            conn.sendall((json.dumps(reply) + "\n").encode())
+            conn.close()
+
+
+class Seat:
+    def __init__(self, base: Path, built: Path):
+        self.base = base
+        self.root = base / "engram"
+        shutil.copytree(built, self.root)
+        self.home = base / "h"
+        self.home.mkdir()
+        self.user_home = base / "u"
+        self.user_home.mkdir()
+        self.bin = base / "bin"
+        self.bin.mkdir()
+        self.calls = base / "systemctl.calls"
+        self.unit_file = base / "unit.out"
+        self.imported = base / "core-imported"
+        self.core(f"LATEST_SCHEMA_VERSION = {N}")
+        self.manifest(IDENT)
+        self.tool("pgrep", "echo 4242; exit 0")
+        self.systemctl()
+        self.unit()
+
+    # -- the tree ---------------------------------------------------------------------------
+    def core(self, line: str) -> None:
+        (self.root / "engram_core.py").write_text(
+            f"open({str(self.imported)!r}, 'w').close()\n# LATEST_SCHEMA_VERSION = 99\n{line}\n")
+
+    def manifest(self, data, size: int | None = None) -> None:
+        path = self.root / ".engram-build-manifest.json"
+        if data is None:
+            path.unlink(missing_ok=True)
+            return
+        text = json.dumps(data)
+        if size is not None:
+            text += " " * (size - len(text))
+        path.write_text(text)
+
+    # -- the fake tools ---------------------------------------------------------------------
+    def tool(self, name: str, body: str) -> None:
+        p = self.bin / name
+        p.write_text(f"#!/bin/sh\n{body}\n")
+        p.chmod(0o755)
+
+    def systemctl(self, prefix: str = "") -> None:
+        self.tool("systemctl", f'echo "$*" >> {self.calls}\n{prefix}\ncat {self.unit_file}')
+
+    def unit(self, load="loaded", active="active", n=0) -> None:
+        self.unit_file.write_text(f"NRestarts={n}\nLoadState={load}\nActiveState={active}\n")
+
+    def owner_unit_calls(self) -> list:
+        text = self.calls.read_text() if self.calls.exists() else ""
+        return [ln for ln in text.splitlines() if "engramd-owner-" in ln]
+
+    # -- the home ---------------------------------------------------------------------------
+    def store(self, version: int = N, focus: int = 0) -> Path:
+        db = self.home / "knowledge.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, claim TEXT, focus_reason TEXT, "
+                     "focused_at TEXT, is_current INTEGER)")
+        for i in range(focus):
+            conn.execute("INSERT INTO nodes VALUES (?, ?, ?, '2026-10-11T08:00:00Z', 1)",
+                         (f"ob_{i:04d}", "long focused claim " * 40, f"reason {i} " * 20))
+        conn.execute(f"PRAGMA user_version = {version}")
+        conn.commit()
+        conn.close()
+        return db
+
+    def config(self, **engramd) -> None:
+        (self.home / "config.json").write_text(json.dumps({"engramd": engramd}))
+
+    def version_of_store(self) -> int:
+        conn = sqlite3.connect(str(self.home / "knowledge.db"))
+        try:
+            return conn.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            conn.close()
+
+    # -- one fire ---------------------------------------------------------------------------
+    def fire(self, source: str = "resume"):
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.user_home),
+               "ENGRAM_HOME": str(self.home), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+        began = time.monotonic()
+        done = subprocess.run(
+            [sys.executable, str(self.root / "hooks" / HOOK_NAME)],
+            input=json.dumps({"session_id": "s-5318", "transcript_path": "", "source": source}),
+            capture_output=True, text=True, env=env, cwd=str(self.base), timeout=30)
+        self.elapsed = time.monotonic() - began
+        assert done.returncode == 0, done.stderr
+        self.stderr = done.stderr
+        return json.loads(done.stdout.strip().splitlines()[-1])["hookSpecificOutput"]["additionalContext"]
+
+
+@pytest.fixture
+def seat(built):
+    base = Path(tempfile.mkdtemp(prefix="bp-"))  # short: the AF_UNIX path has a length limit
+    try:
+        yield Seat(base, built)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def probe_lines(ctx: str) -> list:
+    return [ln for ln in ctx.split("\n") if any(m in ln for m in PROBE_MARKS)]
+
+
+# =========================================================================================
+# refusals first
+# =========================================================================================
+
+def test_c1_an_older_owner_on_a_current_store_is_named_stale(seat):
+    """Store N, tree N, owner an older build. A probe that checks only the store version says nothing."""
+    seat.store(N)
+    with Owner(seat.home, ping=OLD_IDENT, version=N):
+        assert probe_lines(seat.fire()) == [STALE]
+
+
+def test_c1b_equal_stamps_and_different_commits_are_stale(seat):
+    seat.store(N)
+    with Owner(seat.home, ping={**IDENT, "build_commit": "fedcba98"}):
+        assert probe_lines(seat.fire()) == [STALE]
+
+
+@pytest.mark.parametrize("ping", [
+    {},
+    {"build_stamp": "SENTINEL-" + "9" * 500, "build_commit": COMMIT},
+    {"build_stamp": STAMP, "build_commit": "SENTINEL-not-hex"},
+    {"build_stamp": 20261218143804, "build_commit": COMMIT},
+], ids=["absent", "over-long", "malformed-commit", "wrong-type"])
+def test_c2_an_owner_without_usable_identity_is_unknown_and_never_echoed(seat, ping):
+    seat.store(N)
+    with Owner(seat.home, ping=ping):
+        ctx = seat.fire()
+    assert probe_lines(ctx) == [UNKNOWN]
+    assert "SENTINEL" not in ctx + seat.stderr
+
+
+def test_c3_equal_builds_current_store_healthy_unit_print_nothing(seat):
+    seat.store(N)
+    with Owner(seat.home) as owner:
+        ctx = seat.fire()
+    assert "substrate health" not in ctx, ctx
+    assert probe_lines(ctx) == []
+    assert owner.methods == ["ping", "user_version"], owner.methods
+    assert len(seat.owner_unit_calls()) == 1, seat.owner_unit_calls()
+    assert not seat.imported.exists()
+
+
+def test_c4_a_store_behind_the_tree_names_both_versions_and_the_migrating_step(seat):
+    """The builds match: a matching stamp waives no other check."""
+    seat.store(N - 1)
+    with Owner(seat.home, version=N - 1):
+        assert probe_lines(seat.fire()) == [behind(N - 1, N)]
+
+
+def test_c4b_a_store_ahead_of_the_tree_has_no_schema_line(seat):
+    seat.store(N + 1)
+    with Owner(seat.home, version=N + 1):
+        assert probe_lines(seat.fire()) == []
+
+
+@pytest.mark.parametrize("sock", ["absent", "stale-file"])
+def test_c5_owner_down_reads_the_store_read_only(seat, sock):
+    seat.store(N - 1)
+    if sock == "stale-file":
+        (seat.home / "run").mkdir()
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(str(seat.home / "run" / "engramd.sock"))
+        s.close()
+    ctx = seat.fire()
+    assert probe_lines(ctx) == [behind(N - 1, N)]
+    assert seat.version_of_store() == N - 1
+
+
+def test_c5b_owner_down_and_no_store_creates_none_and_says_nothing(seat):
+    ctx = seat.fire()
+    assert probe_lines(ctx) == []
+    assert not (seat.home / "knowledge.db").exists()
+
+
+def test_c5c_the_owner_is_asked_for_the_version_and_the_local_file_is_not_read(seat):
+    seat.store(N)  # the file says current; the owner says behind
+    with Owner(seat.home, version=N - 2):
+        assert probe_lines(seat.fire()) == [behind(N - 2, N)]
+
+
+def test_c5d_no_socket_and_no_owner_flag_is_silent(seat):
+    seat.store(N - 1)
+    seat.config(store_read_reads_via_owner=False)
+    seat.unit(active="failed", n=7)
+    assert probe_lines(seat.fire()) == []
+    assert seat.owner_unit_calls() == []
+
+
+@pytest.mark.parametrize("version", [None, True, "SENTINEL", -1, 2 ** 40], ids=[
+    "older-owner", "bool", "string", "negative", "huge"])
+def test_c5e_an_unusable_owner_version_is_a_named_unknown(seat, version):
+    seat.store(N - 1)  # a fallback to the file would wrongly say "behind"
+    with Owner(seat.home, version=version):
+        ctx = seat.fire()
+    assert probe_lines(ctx) == [STORE_SCHEMA]
+    assert "SENTINEL" not in ctx
+
+
+def test_c6_an_unreadable_tree_manifest_has_its_own_line(seat):
+    seat.store(N)
+    seat.manifest(None)
+    with Owner(seat.home):
+        assert probe_lines(seat.fire()) == [MANIFEST]
+
+
+@pytest.mark.parametrize("line", [
+    "", "LATEST_SCHEMA_VERSION = compute()", "LATEST_SCHEMA_VERSION = 12\nLATEST_SCHEMA_VERSION = 13",
+    "    LATEST_SCHEMA_VERSION = 12",
+], ids=["absent", "not-a-literal", "twice", "indented"])
+def test_c7_an_unreadable_tree_version_is_a_named_unknown_never_equal(seat, line):
+    seat.store(N)
+    seat.core(line)
+    with Owner(seat.home):
+        assert probe_lines(seat.fire()) == [TREE_SCHEMA]
+    assert not seat.imported.exists()
+
+
+def test_c8_a_hung_owner_costs_one_call(seat):
+    seat.store(N)
+    with Owner(seat.home, hang=True) as owner:
+        ctx = seat.fire()
+    assert UNKNOWN in probe_lines(ctx) and STORE_SCHEMA in probe_lines(ctx), ctx
+    assert owner.methods.count("ping") == 1 and "user_version" not in owner.methods, owner.methods
+    assert seat.elapsed < 4.0, seat.elapsed
+
+
+def test_c8b_a_spent_budget_skips_the_probe_and_says_so(seat):
+    """The earlier probes use up the budget: the owner is not called, the unit is not read."""
+    seat.store(N)
+    seat.tool("pgrep", "exec sleep 3")
+    unit_dir = seat.user_home / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True)
+    (unit_dir / "engram-viz-user.service").write_text("")
+    seat.systemctl('case "$*" in *is-system-running*) sleep 0.9; exit 1;; '
+                   '*default.target*) sleep 0.9; exit 0;; *engram-viz*) sleep 0.9;; esac')
+    with Owner(seat.home, hang=True) as owner:
+        ctx = seat.fire()
+    assert probe_lines(ctx) == [SKIPPED], ctx
+    assert owner.methods == [], owner.methods
+    assert seat.owner_unit_calls() == []
+
+
+def test_c8c_a_hung_systemctl_is_bounded(seat):
+    seat.store(N)
+    seat.systemctl("exec sleep 30")
+    with Owner(seat.home):
+        ctx = seat.fire()
+    assert seat.elapsed < 4.0, seat.elapsed
+    assert probe_lines(ctx) == [], ctx
+
+
+def test_c9_every_line_is_whole_at_the_floor_budget(seat):
+    seat.store(N - 1, focus=30)
+    (seat.root / "platform.json").write_text(json.dumps({"platform": "unmeasured-harness"}))
+    seat.unit(active="failed", n=4)
+    seat.tool("pgrep", "exit 1")  # one more health line ahead of the probe's
+    with Owner(seat.home, ping=OLD_IDENT, version=N - 1):
+        ctx = seat.fire(source="compact")
+    assert len(ctx) <= 4000, len(ctx)
+    assert " cut" in ctx.split("\n")[0] and "0 cut" not in ctx.split("\n")[0], "the fixture must overflow"
+    lines = ctx.split("\n")
+    for want in (STALE, behind(N - 1, N), loop(4)):
+        assert want in lines, (want, ctx)
+
+
+@pytest.mark.parametrize("size,want", [(MAX_MANIFEST_BYTES, []), (MAX_MANIFEST_BYTES + 1, [MANIFEST])],
+                         ids=["exactly-max", "one-more"])
+def test_c10_the_manifest_size_bound(seat, size, want):
+    seat.store(N)
+    seat.manifest(IDENT, size=size)
+    with Owner(seat.home):
+        assert probe_lines(seat.fire()) == want
+
+
+# =========================================================================================
+# the restart-loop signal
+# =========================================================================================
+
+def _baseline(seat):
+    path = seat.home / BASELINE
+    return json.loads(path.read_text())["nrestarts"] if path.exists() else None
+
+
+def test_c11_the_loop_line_needs_a_stored_count_to_compare(seat):
+    seat.store(N)
+    with Owner(seat.home):
+        seat.unit(n=2)
+        assert probe_lines(seat.fire()) == []  # no baseline: unknown, not zero
+        assert _baseline(seat) == 2
+        assert probe_lines(seat.fire()) == []  # unchanged
+        seat.unit(n=3)
+        assert probe_lines(seat.fire()) == [loop(3)]
+        assert _baseline(seat) == 3
+        seat.unit(n=0)  # a reboot resets the counter
+        assert probe_lines(seat.fire()) == []
+        assert _baseline(seat) == 0
+
+
+@pytest.mark.parametrize("active", ["activating", "failed"])
+def test_c11b_a_failing_unit_is_named_without_a_stored_count(seat, active):
+    seat.store(N)
+    seat.unit(active=active, n=5)
+    assert probe_lines(seat.fire()) == [loop(5)]
+
+
+@pytest.mark.parametrize("load", ["not-found", "masked", "error", ""])
+def test_c12_a_unit_that_is_not_loaded_is_unknown_and_stores_nothing(seat, load):
+    seat.store(N)
+    seat.unit(load=load, active="failed", n=0)
+    assert probe_lines(seat.fire()) == []
+    assert len(seat.owner_unit_calls()) == 1, seat.owner_unit_calls()
+    assert not (seat.home / BASELINE).exists()
+
+
+def test_c12b_a_failing_systemctl_is_silent_and_stores_nothing(seat):
+    seat.store(N)
+    seat.systemctl("exit 1")
+    assert probe_lines(seat.fire()) == []
+    assert not (seat.home / BASELINE).exists()
+
+
+@pytest.mark.parametrize("content", ["not json", '{"nrestarts": true}', '{"nrestarts": "0"}', "[0]"])
+def test_c12c_a_corrupt_stored_count_is_no_baseline(seat, content):
+    seat.store(N)
+    (seat.home / BASELINE).write_text(content)
+    seat.unit(n=9)
+    assert probe_lines(seat.fire()) == []
+    assert _baseline(seat) == 9
