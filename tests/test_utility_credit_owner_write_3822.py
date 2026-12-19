@@ -891,6 +891,7 @@ def test_d_real_owner_first_attempt_times_out_after_commit_then_the_retry_gets_b
         first_finished = first_done.wait(15.0)           # let the owner's first handler finish before stopping it
     finally:
         o.stop()
+    assert len(calls) == 2, "the hook did not send exactly one retry"
     assert seen["held_before_retry"], "the wrapper did not hold the owner lock before the retry was sent"
     assert seen["held_until_answer"], "the retry had no answer while the wrapper held the owner lock"
     assert first_finished, "the owner's first handler did not finish"
@@ -963,8 +964,8 @@ def test_reply_lost_after_commit_the_single_retry_gets_the_stored_outcome_and_th
         first_finished = first_done.wait(15.0)           # before stopping the owner
     finally:
         o.stop()
+    assert len(calls) == 2, "the hook did not send exactly one retry"
     _assert_the_reply_was_lost_in_order(seen, first_finished)
-    assert len(calls) == 2
     assert calls[0][0] == calls[1][0] == calls[0][1] == calls[1][1]
     assert isinstance(calls[0][2], ec.Unavailable) and calls[0][2].reason == "timeout"
     assert isinstance(calls[1][2], ec.Ok) and calls[1][2].result["duplicate"] is True
@@ -988,8 +989,8 @@ def test_a_retry_with_a_NEW_request_id_would_double_bump_this_cell_pins_the_same
         first_finished = first_done.wait(15.0)
     finally:
         o.stop()
-    _assert_the_reply_was_lost_in_order(seen, first_finished)
     assert handled[0] == 2                                    # the owner handled two requests (the second a replay)
+    _assert_the_reply_was_lost_in_order(seen, first_finished)
     assert three(db)["ob_0001"][0] == 0.1 != 0.19
 
 
