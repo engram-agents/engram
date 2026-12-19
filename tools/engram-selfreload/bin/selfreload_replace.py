@@ -37,6 +37,7 @@ import signal
 import sys
 import tempfile
 import time
+from pathlib import Path
 from typing import NamedTuple
 
 PREFIX = "selfreload_replace"
@@ -190,7 +191,7 @@ def check_saved(seat_home: str, session: str, matcher) -> None:
 
     def read_object(path: str, what: str) -> dict:
         try:
-            value = json.loads(matcher.read_regular_text(matcher.Path(path)))
+            value = json.loads(matcher.read_regular_text(Path(path)))
         except (OSError, ValueError) as err:
             raise no(f"{what} is missing or unreadable") from err
         if not isinstance(value, dict):
@@ -277,7 +278,7 @@ def stop(seat_home: str, plugin_root: str, matcher, wait_s: float) -> str:
             if time.monotonic() >= deadline:
                 raise Failed(f"TERM was sent to pid {found.pid} and its exit was not confirmed within {wait_s:g}s")
             time.sleep(POLL_S)
-    except (Refused, Failed, OSError) as err:
+    except Exception as err:  # whatever it is, the stop was tried
         _try_write_last(seat_home, "error", found.pid)
         raise Failed(str(err)) from err
     _try_write_last(seat_home, "stopped", found.pid)
