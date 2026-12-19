@@ -178,6 +178,10 @@ RUNTIME_FILES = {
     # tests/test_engramd_a6_latency.py keeps this list honest).
     "hooks/engram-lesson-tripwire-hook.py": "src/engram/hooks/claude/engram-lesson-tripwire-hook.py",
     "hooks/_harness.py": "src/engram/hooks/claude/_harness.py",
+    # #5318: the session-start probe, and the two modules its fire loads.
+    "hooks/_session_probe.py": "src/engram/hooks/claude/_session_probe.py",
+    "engram_build_identity.py": "src/engram/engram_build_identity.py",
+    "engramd_remedy.py": "src/engram/engramd_remedy.py",
     "hooks/_same_batch_shadow.py": "src/engram/hooks/claude/_same_batch_shadow.py",
     "engramd_owner_flags.py": "src/engram/engramd_owner_flags.py",
     "engram_idf.py": "src/engram/engram_idf.py",

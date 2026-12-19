@@ -3515,6 +3515,8 @@ ENGRAM_GITIGNORE_PATTERNS = [
     "db-backup/binary/",
     # #4967: the supervisor-liveness Stop hook keeps one small per-session state file here.
     ".supervisor-liveness-*.json",
+    # #5318: the session-start probe's last-seen owner restart count (seat state, rewritten each fire).
+    "owner-restart-count.json",
 ]
 
 

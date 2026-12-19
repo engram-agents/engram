@@ -41,6 +41,11 @@ _MIGRATE = {
 }
 
 
+def migrate_step(tree: str | None) -> str:
+    """The step that migrates the store on a `detect_tree` shape (fixed text)."""
+    return _MIGRATE[tree]
+
+
 def detect_tree(tree_dir) -> str | None:
     """"plugin", "source" or None. Looks in `tree_dir` only, never above it."""
     tree_dir = Path(tree_dir)
@@ -51,15 +56,22 @@ def detect_tree(tree_dir) -> str | None:
     return None
 
 
-def _home_key(home: Path, env, tree_dir) -> str | None:
+def _home_key(home: Path, env, tree_dir, timeout: float | None = None) -> str | None:
     """The owner's home key from tools/engramd-owner-home-key.sh, the one derivation; None if it fails."""
     done = subprocess.run(
         ["bash", str(Path(tree_dir) / "tools" / "engramd-owner-home-key.sh"), str(home)],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
-        env=dict(env), timeout=_KEY_HELPER_BOUND_SECONDS,
+        env=dict(env), timeout=_KEY_HELPER_BOUND_SECONDS if timeout is None else timeout,
     )
     key = done.stdout.strip()
     return key if done.returncode == 0 and re.fullmatch(r"[0-9a-f]{8}", key) else None
+
+
+def owner_unit_name(home, *, env, tree_dir, timeout: float) -> str | None:
+    """This home's owner unit name, for a caller that is NOT the owner and so must not detect a shape.
+    None if the key cannot be derived; raises on timeout."""
+    key = _home_key(Path(home), env, tree_dir, timeout)
+    return f"engramd-owner-{key}.service" if key else None
 
 
 def _in_user_unit(unit: str) -> bool:
@@ -107,4 +119,4 @@ def remedy_text(store_path, *, env, pid: int, tree_dir) -> str:
     unknown = [axis for axis, value in (("tree", tree), ("launcher", restart)) if value is None]
     shape = f"shape unknown: {', '.join(unknown)}. " if unknown else ""
     then = f"Then restart the owner: {restart}" if restart else "Then restart the owner the way it was started"
-    return f"{shape}First migrate the store: {_MIGRATE[tree]}. {then}"
+    return f"{shape}First migrate the store: {migrate_step(tree)}. {then}"
