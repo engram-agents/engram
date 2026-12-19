@@ -1430,6 +1430,72 @@ def test_c13_agent_type_missing_or_not_a_string_renders_unknown(hook, home, tmp_
         "deny", helper_deny_text(THIS_CALL, "unknown", AGENT_ID, "claude-haiku-5-5", "anthropic:haiku", SELF))
 
 
+# -- #5334: the helper lead prints agent_type and agent_id under the printer bound.  In-form values stay
+# byte-identical (pinned by the existing C13 / R2.2 / 5319-l1 cells above); these cells cover the out-of-form
+# and non-str shapes.  The expected placeholder comes from this file's own placeholder_of, not the hook's.
+
+_OUT_OF_FORM = [("backtick", "ev`il"), ("newline", "ev\nil"), ("overlong", "a" * 121)]
+
+
+@pytest.mark.parametrize("raw", [v for _, v in _OUT_OF_FORM], ids=[k for k, _ in _OUT_OF_FORM])
+def test_5334_out_of_form_agent_type_prints_the_placeholder_not_unknown(hook, home, tmp_path, raw):
+    parent, _ = sub_layout(tmp_path, [], [call_row("claude-haiku-5-5", "toolu_01")])
+    kind, text = out(hook.decide(sub_pay(parent, agent_type=raw), home))
+    assert kind == "deny"
+    assert raw not in text and placeholder_of(raw) in text and "`unknown`" not in text
+    assert text == helper_deny_text(THIS_CALL, placeholder_of(raw), AGENT_ID, "claude-haiku-5-5",
+                                    "anthropic:haiku", SELF)
+
+
+@pytest.mark.parametrize("raw", [v for _, v in _OUT_OF_FORM], ids=[k for k, _ in _OUT_OF_FORM])
+def test_5334_out_of_form_agent_id_prints_the_placeholder(hook, home, tmp_path, raw):
+    # these ids pass the separate path-safety check (_bad_id), so the helper transcript is found
+    parent, _ = sub_layout(tmp_path, [], [call_row("claude-haiku-5-5", "toolu_01")], agent_id=raw)
+    kind, text = out(hook.decide(sub_pay(parent, agent_id=raw), home))
+    assert kind == "deny"
+    assert raw not in text and placeholder_of(raw) in text
+    assert text == helper_deny_text(THIS_CALL, AGENT_TYPE, placeholder_of(raw), "claude-haiku-5-5",
+                                    "anthropic:haiku", SELF)
+
+
+@pytest.mark.parametrize("bad", [{"k": "v"}, ["a", "b"], 7], ids=["dict", "list", "int"])
+def test_5334_non_str_agent_id_prints_the_placeholder_and_does_not_crash(hook, bad):
+    assert hook._load_runtime()
+    lead = hook._helper_lead(THIS_CALL, (AGENT_TYPE, bad))
+    assert lead == f"This call came from a helper agent (`{AGENT_TYPE}`, id `{placeholder_of(str(bad))}`)"
+
+
+@pytest.mark.parametrize("bad", [{"k": "v"}, ["a", "b"], 7], ids=["dict", "list", "int"])
+def test_5334_non_str_agent_id_through_decide_does_not_crash(hook, home, tmp_path, bad):
+    parent, _ = sub_layout(tmp_path, [], [call_row("claude-haiku-5-5", "toolu_01")])
+    res = hook.decide(sub_pay(parent, agent_id=bad), home)
+    assert res is not None   # the path check refuses a non-str id; the gate never goes silent
+
+
+@pytest.mark.parametrize("bad", [{"k": "v"}, ["a", "b"], 7], ids=["dict", "list", "int"])
+def test_5334_non_str_agent_type_via_the_lead_prints_the_placeholder(hook, bad):
+    assert hook._load_runtime()
+    lead = hook._helper_lead(PREVIOUS, (bad, AGENT_ID))
+    assert lead == f"The previous reply of a helper agent (`{placeholder_of(str(bad))}`, id `{AGENT_ID}`)"
+
+
+def test_5334_blank_agent_type_stays_unknown(hook, home, tmp_path):
+    parent, _ = sub_layout(tmp_path, [], [call_row("claude-haiku-5-5", "toolu_01")])
+    assert out(hook.decide(sub_pay(parent, agent_type="   "), home)) == (
+        "deny", helper_deny_text(THIS_CALL, "unknown", AGENT_ID, "claude-haiku-5-5", "anthropic:haiku", SELF))
+
+
+def test_5334_the_unmapped_notice_for_a_helper_uses_the_bound(hook, home, tmp_path):
+    set_lineage(home, SELF)
+    raw_type, raw_id = "ev`il", "x\ny"
+    parent, _ = sub_layout(tmp_path, [], [call_row("anthropic-opus-6", "toolu_01")], agent_id=raw_id)
+    kind, text = out(hook.decide(sub_pay(parent, agent_type=raw_type, agent_id=raw_id), home))
+    assert kind == "allow-context"
+    assert raw_type not in text and raw_id not in text
+    assert text == notice_unmapped_text(THIS_CALL, "anthropic-opus-6", SELF,
+                                        helper=(placeholder_of(raw_type), placeholder_of(raw_id)))
+
+
 def test_c13_a_subagent_row_appended_late_is_found_by_polling(hook, home, tmp_path):
     parent, sub = sub_layout(tmp_path, [asst("claude-opus-5-5")], [asst("claude-opus-5-5")])
     w = threading.Timer(0.25, append_jsonl, (sub, call_row("claude-haiku-5-5", "toolu_01")))
