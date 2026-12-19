@@ -389,6 +389,7 @@
   "hooks/claude/engram-model-gate-pretool.py:_strip_id",
   "hooks/claude/engram-model-gate-pretool.py:_shown",
   "hooks/claude/engram-model-gate-pretool.py:_remedy",
+  "hooks/claude/engram-model-gate-pretool.py:_own_suffix_row",
   "hooks/claude/engram-model-gate-pretool.py:_deny_text",
   "hooks/claude/engram-model-gate-pretool.py:_deny_unmapped_text",
   "hooks/claude/engram-model-gate-pretool.py:_deny_unmapped_own_text",

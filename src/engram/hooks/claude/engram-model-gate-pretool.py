@@ -122,15 +122,29 @@ def _remedy(self_lineage, home):
             f"in `{home}/config.json`. Reading memory still works.")
 
 
+def _own_suffix_row(model_id, lineage, self_lineage):
+    """The table-row remedy sentence (plus a trailing space) when ``lineage`` is the seat's own family plus a suffix, else "" (#5335)."""
+    lp, _, lf = lineage.partition(":")
+    sp, _, sf = self_lineage.partition(":")
+    if lp != sp or not lf.startswith(sf + "-"):
+        return ""
+    shown, raw = _shown(model_id)
+    # Row sentence then the not-shown clause is intended: the same pairing _deny_unmapped_own_text uses (the seat is told not to add a row for an id that is not shown).
+    return (f"If `{shown}` is your own vendor's `{self_lineage}` model with a suffix the gate does not know yet, "
+            f"add its exact id to the model table (`_NON_CLAUDE_MODEL_TABLE` in `engram_trust.py`, a reviewed "
+            f"change)." + ("" if raw else f" {_NOT_SHOWN}") + " ")
+
+
 def _deny_text(source, model_id, lineage, self_lineage, home, helper=None):
+    row = _own_suffix_row(model_id, lineage, self_lineage)
     model_id = _shown(model_id)[0]
     if helper:
         return (f"ENGRAM write blocked by the model-family gate. {_helper_lead(source, helper)} running on "
                 f"model `{model_id}` (family `{lineage}`); this ENGRAM memory is locked to `{self_lineage}`. "
-                + _helper_remedy(self_lineage))
+                + row + _helper_remedy(self_lineage))
     return (f"ENGRAM write blocked by the model-family gate. {source} came from model `{model_id}` "
             f"(family `{lineage}`); this ENGRAM memory is locked to `{self_lineage}`. "
-            + _remedy(self_lineage, home))
+            + row + _remedy(self_lineage, home))
 
 
 def _deny_unmapped_text(source, model_id, self_lineage, home, helper=None, reason=""):

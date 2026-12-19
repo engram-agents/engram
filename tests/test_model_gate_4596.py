@@ -69,6 +69,13 @@ def deny_text(source, model_id, lineage, self_lineage, home):
             + _tail(self_lineage, home))
 
 
+def row_sentence(model_id):
+    """#5335: the table-row remedy an own-family suffixed id gets, written here independently of the hook."""
+    return (f"If `{model_id}` is your own vendor's `{SELF}` model with a suffix the gate does not know yet, "
+            f"add its exact id to the model table (`_NON_CLAUDE_MODEL_TABLE` in `engram_trust.py`, a reviewed "
+            f"change). ")
+
+
 # ---- the printer rule (#5319, C3): the gate prints the bracket-stripped id only, and only when it fully matches
 # [A-Za-z0-9._:@-]{1,120}; anything else prints as a placeholder.  Written here independently of the hook.
 _STRIP_RE = re.compile(r"\[[^\]]*\]\s*$")
@@ -616,6 +623,66 @@ def test_c3_mismatch_from_the_calling_entry_denies_with_text_2_1(hook, home, tmp
     t = write_jsonl(tmp_path / "t.jsonl", [asst("claude-opus-5-5"), call_row("claude-sonnet-5-5", "toolu_01")])
     assert out(hook.decide(pay(tpath=t), home)) == (
         "deny", deny_text(THIS_CALL, "claude-sonnet-5-5", "anthropic:sonnet", SELF, home))
+
+
+def test_5335_own_family_suffix_names_the_row_remedy(hook, home, tmp_path):
+    t = write_jsonl(tmp_path / "t.jsonl", [call_row("claude-opus-9-trial", "toolu_01")])
+    kind, text = out(hook.decide(pay(tpath=t), home))
+    plain = deny_text(THIS_CALL, "claude-opus-9-trial", "anthropic:opus-trial", SELF, home)
+    lock = f"locked to `{SELF}`. "
+    assert kind == "deny"
+    assert text == plain.replace(lock, lock + row_sentence("claude-opus-9-trial"), 1)
+    assert "anthropic:opus-trial" in text and SELF in text
+    assert text.index("a reviewed change)") < text.index("Nothing was written")
+
+
+def test_5335_helper_own_family_suffix_names_the_row_remedy(hook, home, tmp_path):
+    parent, _ = sub_layout(tmp_path, [asst("claude-opus-5-5")],
+                           [asst("claude-opus-5-5"), call_row("claude-opus-9-trial", "toolu_01")])
+    kind, text = out(hook.decide(sub_pay(parent), home))
+    plain = helper_deny_text(THIS_CALL, AGENT_TYPE, AGENT_ID, "claude-opus-9-trial", "anthropic:opus-trial", SELF)
+    lock = f"locked to `{SELF}`. "
+    assert kind == "deny"
+    assert text == plain.replace(lock, lock + row_sentence("claude-opus-9-trial"), 1)
+    assert "anthropic:opus-trial" in text and SELF in text
+
+
+def test_5335_own_suffix_row_with_placeholder_for_an_id_outside_the_printable_form(hook, home, tmp_path):
+    raw_id = "claude-opus-4-7-" + "a" * 130   # maps to anthropic:opus-aaaa..., past the 120-char printer bound
+    assert not is_shown_raw(raw_id)
+    t = write_jsonl(tmp_path / "t.jsonl", [call_row(raw_id, "toolu_01")])
+    kind, text = out(hook.decide(pay(tpath=t), home))
+    ph = shown(raw_id)
+    assert ph == placeholder_of(stripped_id(raw_id))
+    fixed = "with a suffix the gate does not know yet, add its exact id to the model table"
+    not_shown = ("The id is outside the allowed form (characters or length) and is not shown; do not add a "
+                 "row for it.")
+    assert kind == "deny"
+    assert raw_id not in text
+    assert f"If `{ph}` is your own vendor's `{SELF}` model {fixed}" in text
+    assert "a reviewed change). " + not_shown + " Nothing was written" in text
+
+
+def test_5335_other_family_gets_no_row_sentence(hook, home, tmp_path):
+    # also pinned byte-exact by test_c3_mismatch_from_the_calling_entry_denies_with_text_2_1
+    t = write_jsonl(tmp_path / "t.jsonl", [call_row("claude-sonnet-5-5", "toolu_01")])
+    kind, text = out(hook.decide(pay(tpath=t), home))
+    assert kind == "deny" and "a reviewed change" not in text
+
+
+@pytest.mark.parametrize("lineage,expect", [
+    ("anthropic:opus-trial", True),
+    ("anthropic:opusx", False),
+    ("openai:opus-x", False),
+    ("anthropic:sonnet", False),
+    ("", False),
+    ("anthropic", False),
+    ("anthropic:", False),
+])
+def test_5335_own_suffix_row_condition(hook, lineage, expect):
+    assert hook._load_runtime()   # the printer rule lives in the lazily imported signature module
+    got = hook._own_suffix_row("claude-x-1", lineage, SELF)
+    assert (got != "") is expect
 
 
 def test_c3_non_anthropic_family_both_ways(hook, home, tmp_path):
