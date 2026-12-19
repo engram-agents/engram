@@ -58,6 +58,8 @@ if _PKG_ROOT not in sys.path:
     sys.path.insert(0, _PKG_ROOT)
 
 import engram_core as core  # noqa: E402
+# The printer rule (charset and length bound, the sha placeholder) lives in ONE place, engram_signature (#5319).
+from engram_signature import _DISPLAYABLE_RE, _RAW_RE, displayable, placeholder  # noqa: E402,F401
 
 GATE_FIELDS = ("message.model", "attachment.identity.modelId", "turn_context.payload.model")
 ADVISORY_FIELD = "token_usage_record.payload.model"
@@ -65,13 +67,6 @@ ROLES = ("claude", "claude-subagents", "codex")
 REMARK = "a row needs an issue number before this line is valid"
 DEFAULT_DAYS = 30
 _DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})")
-_DISPLAYABLE_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120}$")
-# A raw id shown beside its stripped form may differ only by the gate's trailing suffix; its bracket content must
-# pass the same charset, or the raw is omitted.
-# At most one plain ASCII space may sit before the bracket: any other whitespace (newline, tab, U+2028, NBSP) would
-# reach the text output and could split a row, so such a raw is omitted.
-# The bracket content is length-bounded as well (at most 40 characters), so a raw id is at most 120 + 1 + 42 long.
-_RAW_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,120} ?\[[A-Za-z0-9._:@-]{0,40}\]$")
 # The lineage of a ``claude-`` id is built from the id's own text, so it is bounded too: the gate's own charset, at
 # most 120 characters on each side of the colon; any other lineage is printed as a sha placeholder.
 _LINEAGE_SHOWN_RE = re.compile(r"^[a-z0-9_-]{1,120}:[a-z0-9._-]{1,120}$")
@@ -81,21 +76,6 @@ WITHHELD_NOTE = "not a model-id shape; read the exact id from your own transcrip
 def strip_suffix(model_id: str) -> str:
     """The gate's own trailing-suffix strip, verbatim from ``engram_core.model_id_to_lineage``."""
     return re.sub(r"\[[^\]]*\]\s*$", "", model_id.strip()).strip()
-
-
-def displayable(stripped_id: str) -> bool:
-    """True only if the stripped id fits the model-id charset and length bound.
-
-    That rules out path separators, spaces, control characters and anything longer than 120 characters.  It does not
-    rule out a dotted non-model string such as a host name, which fits the charset and can still print; see the
-    module docstring for that bound.
-    """
-    return bool(_DISPLAYABLE_RE.fullmatch(stripped_id))
-
-
-def placeholder(stripped_id: str) -> str:
-    h = hashlib.sha256(stripped_id.encode("utf-8", "replace")).hexdigest()[:12]
-    return f"<withheld id sha256:{h}>"
 
 
 def _lineage_shown(lineage: str) -> str:

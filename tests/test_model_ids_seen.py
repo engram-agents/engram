@@ -501,3 +501,46 @@ def test_23_glob_characters_in_a_root_name_are_literal(seat, capsys):
     assert rep["files_per_role"] == {"claude": 1, "claude-subagents": 1, "codex": 1}
     assert {r["id"] for r in rep["ids"]} == {UNMAPPED_NEIGHBOUR, GPT}
     assert code == 3
+
+
+# -- #5319 slice A: the two survivor cells named by the design read (the printer rule now lives in
+# engram_signature.py; this tool imports it, behaviour unchanged).
+
+@pytest.mark.parametrize("json_out", [False, True])
+@pytest.mark.parametrize("empty", ["[]", " []"])
+def test_24_an_empty_bracket_suffix_is_accepted_as_a_raw_form(seat, capsys, json_out, empty):
+    """`_RAW_RE` allows 0 to 40 bracket characters, so `id[]` and `id []` are shown raw beside the stripped id.
+    Pins the lower bound: a regex that needs one bracket character would drop the raw form."""
+    raw = CLAUDE_ID + empty
+    claude_file(seat, [asst(raw)])
+    code, out = run(seat, capsys, json_out=json_out)
+    assert code == 0
+    if json_out:
+        assert json.loads(out)["ids"][0]["raw"] == [raw]
+    else:
+        assert raw in out
+
+
+@pytest.mark.parametrize("json_out", [False, True])
+def test_25_the_lineage_bound_is_exactly_120_each_side(seat, capsys, monkeypatch, json_out):
+    """`_LINEAGE_SHOWN_RE`: 120 characters on each side of the colon are shown, 121 on either side prints the
+    sha placeholder.  A table row is the way to get a lineage of an exact length."""
+    cases = [("bnd-120-120", "a" * 120, "b" * 120, True),
+             ("bnd-121-120", "a" * 121, "b" * 120, False),
+             ("bnd-120-121", "a" * 120, "b" * 121, False)]
+    for mid, prov, fam, _shown in cases:
+        monkeypatch.setitem(engram_trust._NON_CLAUDE_MODEL_TABLE, mid, (prov, fam, "1"))
+    claude_file(seat, [asst(mid) for mid, *_ in cases])
+    code, out = run(seat, capsys, json_out=json_out)
+    assert code == 0
+    if json_out:
+        got = {r["id"]: r["lineage"] for r in json.loads(out)["ids"]}
+        for mid, prov, fam, shown in cases:
+            if shown:
+                assert got[mid] == f"{prov}:{fam}"
+            else:
+                assert got[mid].startswith("<withheld lineage sha256:") and prov not in got[mid]
+    else:
+        assert f"{'a' * 120}:{'b' * 120}" in out
+        assert out.count("<withheld lineage sha256:") == 2
+        assert "a" * 121 not in out and "b" * 121 not in out
