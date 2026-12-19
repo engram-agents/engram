@@ -9,6 +9,8 @@ Every fire reads three values and prints nothing when they agree:
   * the tree's LATEST_SCHEMA_VERSION, parsed from the text of engram_core.py (never imported).
   * the owner's build identity (`ping`) against the tree's build manifest, equality only.
 
+The only schema comparison is store < tree, so a store AHEAD of the installed tree is not reported.
+
 Plus a restart-loop signal from the owner's systemd user unit. Silent when there is no owner socket
 and no owner-backed flag is on. Every line is a fixed string; the only variable parts are validated
 integers. An owner reply is self-reported and is never echoed.

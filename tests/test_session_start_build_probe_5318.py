@@ -611,6 +611,35 @@ def test_d_an_empty_shell_is_no_store(seat):
     assert probe_lines(seat.fire()) == []
 
 
+def test_d3_version_zero_and_an_empty_table_list_is_a_named_unknown(seat):
+    """SQLite 3.37+ always lists main.sqlite_schema, so a real store cannot produce no rows: the
+    probe's connection is stubbed. The real store is current, so a read that missed the stub is
+    silent and fails here too."""
+    seat.store(N)
+    probe = seat.hooks / "_session_probe.py"
+    probe.write_text(probe.read_text() + """
+
+class _NoTables:
+    def execute(self, sql):
+        self.rows = [(0,)] if sql == "PRAGMA user_version" else []
+        return self
+
+    def fetchone(self):
+        return self.rows[0]
+
+    def fetchall(self):
+        return self.rows
+
+    def close(self):
+        pass
+
+
+def connect_regular_ro(*args, **kwargs):
+    return _NoTables()
+""")
+    assert probe_lines(seat.fire()) == [STORE_SCHEMA]
+
+
 def test_d2_version_zero_with_tables_is_behind(seat):
     seat.store(0)
     assert probe_lines(seat.fire()) == [behind(0, N)]
