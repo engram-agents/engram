@@ -841,22 +841,34 @@ def test_c_a_first_attempt_busy_is_determinate_still_not_applied_and_never_retri
 
 @requires_linux_owner
 def test_d_real_owner_first_attempt_times_out_after_commit_then_the_retry_gets_busy_and_the_line_is_indeterminate(home, monkeypatch):
-    """REAL owner. Attempt 1 (client timeout 0.3 s) COMMITS, then the owner keeps its lock for 1.8 s while the reply is
+    """REAL owner. Attempt 1 (client timeout 0.3 s) COMMITS, then the owner's lock is held again while the reply is
     lost. The retry (same request_id, 2.5 s client timeout so the typed answer can arrive) waits the owner's 1.0 s lock
     budget and gets the typed Rejected(busy). The bump WAS applied (once), so the line must not say 'not applied'.
-    The ordering is fixed by the owner's hard 1.0 s lock-wait bound vs the 1.8 s hold, not by a race."""
+    Two events fix the order, not wall time: the retry is not sent until the wrapper HOLDS the owner lock again (so it
+    cannot slip in between the commit's release and that take and be answered from the ledger), and the wrapper keeps
+    the lock until the retry has its answer. The wait flags are asserted in the test body, because a failure raised in
+    the owner's handler thread would not fail the test by itself."""
     db = make_store(home, flag=True)
     o = start_owner(home)
     try:
         real_method = o._methods["use_reward"]
         n = [0]
+        held, answered, first_done = threading.Event(), threading.Event(), threading.Event()
+        seen = {"held_before_retry": False, "held_until_answer": False}
 
         def commit_then_hold(params, deadline):
             r = real_method(params, deadline)
             n[0] += 1
             if n[0] == 1:
-                with o._owner_lock:
-                    time.sleep(1.8)
+                try:
+                    if o._owner_lock.acquire(timeout=10.0):
+                        try:
+                            held.set()
+                            seen["held_until_answer"] = answered.wait(10.0)
+                        finally:
+                            o._owner_lock.release()
+                finally:
+                    first_done.set()
             return r
         o._methods["use_reward"] = commit_then_hold
         monkeypatch.setattr(ec, "OWNER_WRITE_CLIENT_TIMEOUT", 0.3)
@@ -865,16 +877,24 @@ def test_d_real_owner_first_attempt_times_out_after_commit_then_the_retry_gets_b
         calls = []
 
         def spy(method, params, **k):
-            if calls:                                    # the retry only: let the typed answer arrive
+            retry = bool(calls)
+            if retry:                                    # the retry only: let the typed answer arrive
                 k = dict(k, timeout=2.5)
+                seen["held_before_retry"] = held.wait(10.0)
             res = real_write(method, params, **k)
             calls.append((params["request_id"], res))
+            if retry:
+                answered.set()
             return res
         monkeypatch.setattr(ec, "write", spy)
         stats = hook.credit_mentions(TEXT)
-        time.sleep(0.6)                                  # let the owner's first handler finish before stopping it
+        first_finished = first_done.wait(15.0)           # let the owner's first handler finish before stopping it
     finally:
         o.stop()
+    assert len(calls) == 2, "the hook did not send exactly one retry"
+    assert seen["held_before_retry"], "the wrapper did not hold the owner lock before the retry was sent"
+    assert seen["held_until_answer"], "the retry had no answer while the wrapper held the owner lock"
+    assert first_finished, "the owner's first handler did not finish"
     assert len(calls) == 2 and calls[0][0] == calls[1][0]
     assert isinstance(calls[0][1], ec.Unavailable) and calls[0][1].reason == "timeout"
     assert isinstance(calls[1][1], ec.Rejected) and calls[1][1].reason == "busy"
@@ -884,6 +904,53 @@ def test_d_real_owner_first_attempt_times_out_after_commit_then_the_retry_gets_b
     assert cols["ob_0001"][0] == 0.1 and cols["ob_0002"][0] == 0.55       # applied exactly once
 
 
+def _lose_the_first_reply(o, monkeypatch):
+    """Make the owner's first `use_reward` reply arrive after the client gave up, ordered by events, not wall time.
+
+    The first handler runs the real method (commit, lock released) and then waits, NOT holding the lock, until the retry
+    has its answer: so attempt 1 can only end in the client's 0.4 s timeout. The retry is not sent before that first
+    commit returned (a slow commit would otherwise still hold the lock and could answer it `busy`), and it gets a 2.5 s
+    client timeout. Returns (handled, calls, seen, first_done); the caller asserts `seen` and `first_done` in the test
+    body, because a failure raised in the owner's handler thread would not fail the test by itself."""
+    committed, answered, first_done = threading.Event(), threading.Event(), threading.Event()
+    seen = {"committed_before_retry": False, "held_back_until_answer": False}
+    handled, calls = [0], []
+    real_method = o._methods["use_reward"]
+
+    def reply_after_the_retry(params, deadline):
+        r = real_method(params, deadline)
+        handled[0] += 1
+        if handled[0] == 1:
+            try:
+                committed.set()
+                seen["held_back_until_answer"] = answered.wait(10.0)
+            finally:
+                first_done.set()
+        return r
+    o._methods["use_reward"] = reply_after_the_retry
+    monkeypatch.setattr(ec, "OWNER_WRITE_CLIENT_TIMEOUT", 0.4, raising=False)
+    real_write = ec.write
+
+    def spy(method, params, **k):
+        retry = bool(calls)
+        if retry:
+            k = dict(k, timeout=2.5)
+            seen["committed_before_retry"] = committed.wait(10.0)
+        res = real_write(method, params, **k)
+        calls.append((params["request_id"], k.get("request_id"), res))
+        if retry:
+            answered.set()
+        return res
+    monkeypatch.setattr(ec, "write", spy)
+    return handled, calls, seen, first_done
+
+
+def _assert_the_reply_was_lost_in_order(seen, first_finished):
+    assert seen["committed_before_retry"], "the first commit had not returned when the retry was sent"
+    assert seen["held_back_until_answer"], "the retry had no answer while the first reply was held back"
+    assert first_finished, "the owner's first handler did not finish"
+
+
 @requires_linux_owner
 def test_reply_lost_after_commit_the_single_retry_gets_the_stored_outcome_and_the_node_is_bumped_exactly_once(home, monkeypatch):
     """The owner COMMITS, then its reply arrives after the client timeout. The hook's one retry (same request_id) is
@@ -891,30 +958,14 @@ def test_reply_lost_after_commit_the_single_retry_gets_the_stored_outcome_and_th
     db = make_store(home, flag=True)
     o = start_owner(home)
     try:
-        real_method = o._methods["use_reward"]
-        n = [0]
-
-        def slow_after_commit(params, deadline):
-            r = real_method(params, deadline)
-            n[0] += 1
-            if n[0] == 1:
-                time.sleep(0.7)
-            return r
-        o._methods["use_reward"] = slow_after_commit
-        monkeypatch.setattr(ec, "OWNER_WRITE_CLIENT_TIMEOUT", 0.4, raising=False)
+        _, calls, seen, first_done = _lose_the_first_reply(o, monkeypatch)
         hook = load_hook(home, monkeypatch)
-        real_write = ec.write
-        calls = []
-
-        def spy(method, params, **k):
-            res = real_write(method, params, **k)
-            calls.append((params["request_id"], k.get("request_id"), res))
-            return res
-        monkeypatch.setattr(ec, "write", spy)
         stats = hook.credit_mentions(TEXT)
+        first_finished = first_done.wait(15.0)           # before stopping the owner
     finally:
         o.stop()
-    assert len(calls) == 2
+    assert len(calls) == 2, "the hook did not send exactly one retry"
+    _assert_the_reply_was_lost_in_order(seen, first_finished)
     assert calls[0][0] == calls[1][0] == calls[0][1] == calls[1][1]
     assert isinstance(calls[0][2], ec.Unavailable) and calls[0][2].reason == "timeout"
     assert isinstance(calls[1][2], ec.Ok) and calls[1][2].result["duplicate"] is True
@@ -932,22 +983,14 @@ def test_a_retry_with_a_NEW_request_id_would_double_bump_this_cell_pins_the_same
     db = make_store(home, flag=True)
     o = start_owner(home)
     try:
-        real_method = o._methods["use_reward"]
-        n = [0]
-
-        def slow(params, deadline):
-            r = real_method(params, deadline)
-            n[0] += 1
-            if n[0] == 1:
-                time.sleep(0.7)
-            return r
-        o._methods["use_reward"] = slow
-        monkeypatch.setattr(ec, "OWNER_WRITE_CLIENT_TIMEOUT", 0.4, raising=False)
+        handled, _, seen, first_done = _lose_the_first_reply(o, monkeypatch)
         hook = load_hook(home, monkeypatch)
         hook.credit_mentions(TEXT)
+        first_finished = first_done.wait(15.0)
     finally:
         o.stop()
-    assert n[0] == 2                                    # the owner handled two requests (the second a replay)
+    assert handled[0] == 2                                    # the owner handled two requests (the second a replay)
+    _assert_the_reply_was_lost_in_order(seen, first_finished)
     assert three(db)["ob_0001"][0] == 0.1 != 0.19
 
 
