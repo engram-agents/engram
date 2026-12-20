@@ -8,6 +8,7 @@ units, store or plugin.
 """
 
 import ast
+import datetime
 import grp
 import json
 import os
@@ -251,6 +252,18 @@ def test_open_log_leaves_a_window_it_cannot_find_an_open_record_in_and_starts_th
     assert [p.name for p in seat.logs()] == ["window-000007.jsonl", "window-000008.jsonl"]
     assert old.read_bytes() == content
     assert seat.records()[0]["event"] == "open"
+    assert seat.records()[0]["from_build"] == OLD
+
+
+@linux_only
+@pytest.mark.parametrize("content", [b"", b"not json\n"])
+def test_a_window_with_no_records_keeps_the_restart_count_even_with_an_unknown_build(seat, content):
+    (seat.home / "upgrade-logs").mkdir()
+    (seat.home / "upgrade-logs" / "window-000001.jsonl").write_bytes(content)
+    seat.build(None)
+    seat.unit(4)
+    _ok(seat.open_log())
+    assert seat.records()[0]["nrestarts"] == 4
 
 
 def test_after_that_open_log_later_steps_append_to_the_new_window(seat):
@@ -263,7 +276,7 @@ def test_after_that_open_log_later_steps_append_to_the_new_window(seat):
     assert seat.logs()[0].read_bytes() == old
     assert [r["step"] for r in seat.records()] == [*STEPS, "after-verify"]
     (line,) = seat.transitions()
-    assert line["from_build"] == OLD
+    assert line["from_build"] == "unknown"
     assert "already open" not in _ok(seat.open_log())
 
 
@@ -287,6 +300,90 @@ def test_the_module_docstring_lists_exit_code_4():
     doc = ast.get_docstring(ast.parse((SRC / "tools" / "upgrade_flow.py").read_text(encoding="utf-8")))
     codes = " ".join(doc[doc.index("Exit codes:"):].split())
     assert "4 open-log recorded nothing" in codes
+
+
+# -- no false baseline after a window that was never opened ----------------------------------------
+
+
+def _baseline(seat):
+    record = seat.records()[0]
+    assert record["event"] == "open"
+    return record["from_build"], record["nrestarts"]
+
+
+@linux_only
+def test_a_rerun_after_the_rebuild_records_no_false_baseline(seat):
+    seat.build(NEW)  # the first upgrade onto the tool: rebuilt, open-log was skipped
+    seat.unit(4)
+    _ok(seat.checks("after-rebuild"))
+    seat.unit(6)
+    out = _ok(seat.open_log())  # Step 3 run again
+    assert "build unknown, owner unit restarts unknown" in out
+    assert _baseline(seat) == ("unknown", "unknown")
+    out = _ok(seat.checks())
+    assert "owner unit restarts: before unknown, after 6" in out
+    (line,) = seat.transitions()
+    assert line["from_build"] == "unknown" and line["to_build"] == NEW
+
+
+@linux_only
+def test_any_record_of_the_installed_build_is_enough(seat):
+    seat.unit(4)
+    _ok(seat.checks("after-rebuild"))
+    seat.build(NEW)
+    _ok(seat.checks("before-reconnect"))
+    seat.build(OLD)  # matches the first record only
+    _ok(seat.open_log())
+    assert _baseline(seat) == ("unknown", "unknown")
+
+
+@linux_only
+def test_a_later_record_of_the_installed_build_is_enough(seat):
+    seat.unit(4)
+    _ok(seat.checks("after-rebuild"))
+    seat.build(NEW)
+    _ok(seat.checks("before-reconnect"))
+    _ok(seat.open_log())
+    assert _baseline(seat) == ("unknown", "unknown")
+
+
+@linux_only
+def test_an_orphan_of_another_build_keeps_the_real_values(seat):
+    seat.unit(4)
+    _ok(seat.checks("after-rebuild"))
+    _ok(seat.checks("before-reconnect"))
+    seat.build(NEW)
+    seat.unit(6)
+    _ok(seat.open_log())
+    assert _baseline(seat) == (NEW, 6)
+
+
+@linux_only
+def test_the_logged_build_is_shaped_before_it_is_compared(seat):
+    _ok(seat.checks("after-rebuild"))
+    log = seat.logs()[0]
+    (record,) = seat.records()
+    record["build"] = {**OLD, "extra": "x"}
+    log.write_text(json.dumps(record) + "\n")
+    _ok(seat.open_log())
+    assert _baseline(seat) == ("unknown", "unknown")
+
+
+@linux_only
+def test_an_unknown_installed_build_with_an_orphan_gives_unknown_restarts(seat):
+    seat.unit(4)
+    _ok(seat.checks("after-rebuild"))
+    seat.build(None)
+    _ok(seat.open_log())
+    assert _baseline(seat) == ("unknown", "unknown")
+
+
+@linux_only
+def test_a_closed_window_with_no_open_record_keeps_the_real_values(seat):
+    seat.unit(4)
+    _ok(seat.checks())  # the first upgrade, verified
+    _ok(seat.open_log())  # the next one, same build installed
+    assert _baseline(seat) == (OLD, 4)
 
 
 # -- the transition line ------------------------------------------------------------------------
@@ -513,11 +610,20 @@ def test_the_own_db_remedy_promises_nothing(seat):
     assert str(d / "own.db") in first and "rebuild" not in first
 
 
+def _wait_for_a_later_stamp(previous, timeout=30.0):
+    """Return once the UTC stamp sorts strictly after `previous`; the wall clock can step back."""
+    deadline = time.monotonic() + timeout
+    while datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") <= previous:
+        assert time.monotonic() < deadline, f"the clock did not pass {previous} in {timeout} s"
+        time.sleep(0.05)
+
+
 def test_the_already_open_message_says_how_to_set_the_window_aside(seat):
     """A rename, so the record is kept; a second one must not overwrite the first."""
-    kept = []
+    kept, previous = [], ""
     for _ in range(2):
         _ok(seat.open_log())
+        _wait_for_a_later_stamp(previous)  # the kept name carries the second
         out = _kept(seat.open_log())
         (log,) = [p for p in seat.logs() if p.name.endswith(".jsonl")]
         content = log.read_text()
@@ -526,7 +632,7 @@ def test_the_already_open_message_says_how_to_set_the_window_aside(seat):
         subprocess.run(["sh", "-c", command.split("; then ")[0]], check=True)
         assert not log.exists()
         kept.append(content)
-        time.sleep(1.1)  # the kept name carries the second
+        previous = command.split("; then ")[0].rsplit(".abandoned-", 1)[1].strip("'")
     assert sorted(p.read_text() for p in seat.logs()) == sorted(kept)
     assert "already open" not in _ok(seat.open_log())
 
@@ -799,11 +905,32 @@ def test_every_skill_block_that_calls_the_tool_is_self_contained():
     assert all(export in b and root in b for b in blocks)
 
 
-def test_the_blocks_before_verify_skip_a_tree_without_the_tool():
-    blocks = _bash_blocks(SKILL.read_text(encoding="utf-8"))
-    for step in _tool_steps()[:-1]:
-        (block,) = [b for b in blocks if _call(step) in b]
-        assert block.index('if [ -f "$ROOT/tools/upgrade_flow.py" ]; then') < block.index(_call(step))
+def _run_block(block, tmp_path, with_tool):
+    """Run one skill block with a scratch plugin root and HOME; the fake venv python records calls."""
+    root, home, calls = tmp_path / "root", tmp_path / "home", tmp_path / "calls"
+    (root / "tools").mkdir(parents=True)
+    if with_tool:
+        (root / "tools" / "upgrade_flow.py").write_text("")
+    python = home / ".engram" / "venv" / "bin" / "python3"
+    python.parent.mkdir(parents=True)
+    python.write_text('#!/bin/sh\necho "$@" >> "$CALLS"\n')
+    python.chmod(0o755)
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "ENGRAM_HOME": str(home / ".engram"),
+           "CLAUDE_PLUGIN_ROOT": str(root), "CALLS": str(calls)}
+    done = subprocess.run(["bash", "-c", block], env=env, cwd=tmp_path, capture_output=True, text=True,
+                          timeout=60)
+    return done, calls.read_text() if calls.exists() else ""
+
+
+@pytest.mark.parametrize("step", STEPS[:-1])
+def test_a_block_before_verify_skips_a_tree_without_the_tool(tmp_path, step):
+    (block,) = [b for b in _bash_blocks(SKILL.read_text(encoding="utf-8")) if _call(step) in b]
+    done, calls = _run_block(block, tmp_path / "without", with_tool=False)
+    assert done.returncode == 0, done.stderr
+    assert "skipped" in done.stdout
+    assert calls == ""
+    done, calls = _run_block(block, tmp_path / "with", with_tool=True)
+    assert "upgrade_flow.py" in calls and "skipped" not in done.stdout  # the recorder can see a call
 
 
 def test_each_middle_step_is_recorded_before_the_action_it_names():
