@@ -112,6 +112,49 @@ spec = importlib.util.spec_from_file_location("helper_under_test", helper)
 mod = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = mod
 spec.loader.exec_module(mod)
+shift = os.environ.get("LISTED_TICK_SHIFT")
+if shift:
+    # the listing saw another start tick than the one the pid has now (a reused pid)
+    listed = mod.find_server
+
+    def find_shifted(*a, **kw):
+        found = listed(*a, **kw)
+        return found._replace(ticks=found.ticks + int(shift))
+
+    mod.find_server = find_shifted
+fake_stat = os.environ.get("FAKE_STAT")
+if fake_stat:
+    # What the helper's own reads of /proc/<pid>/stat show: `zombie:<pid>` at once; `unreadable` and
+    # `new-tick` only after the TERM was sent. A real process cannot be put in these states safely.
+    import builtins, io
+    sent = []
+    guarded_kill = os.kill
+
+    def kill_and_note(pid, sig):
+        guarded_kill(pid, sig)
+        if sig == signal.SIGTERM:
+            sent.append(pid)
+
+    os.kill = kill_and_note
+
+    def fake_open(path, *a, **kw):
+        parts = str(path).split("/")
+        if parts[1:2] != ["proc"] or parts[-1] != "stat" or len(parts) != 4 or not parts[2].isdigit():
+            return builtins.open(path, *a, **kw)
+        pid = int(parts[2])
+        if fake_stat == "unreadable" and pid in sent:
+            raise PermissionError(13, "Permission denied")
+        with builtins.open(path, *a, **kw) as fh:
+            text = fh.read()
+        head, rest = text.rsplit(")", 1)
+        fields = rest.split()
+        if fake_stat == "zombie:%d" % pid:
+            fields[0] = "Z"
+        if fake_stat == "new-tick" and pid in sent:
+            fields[19] = str(int(fields[19]) + 1)
+        return io.StringIO(head + ") " + " ".join(fields))
+
+    mod.open = fake_open
 change = os.environ.get("CHANGE_AFTER_LISTING")
 if change:
     real_find = mod.find_server
@@ -138,7 +181,7 @@ def _install(home: Path) -> Path:
     bindir = root / "tools" / "engram-selfreload" / "bin"
     bindir.mkdir(parents=True)
     (root / "server.py").write_text(FAKE_SERVER)
-    for name in ("engram_regular_io.py", "engram_config_io.py"):
+    for name in ("engram_regular_io.py", "engram_config_io.py", "engram_snapshot_backlog.py"):
         shutil.copy(REPO / "src" / "engram" / name, root / name)
     for name in ("__init__.py", "_owner_read.py", "check_stale_processes.py"):
         shutil.copy(REPO / "src" / "engram" / "tools" / name, root / "tools" / name)
@@ -181,6 +224,12 @@ class Seat:
         now = datetime.now(timezone.utc)
         self.update_row(now - timedelta(seconds=120))
         self.checkpoint(checkpoint_at=_stamp(now - timedelta(seconds=60)))
+
+    def queue(self, *entries: dict):
+        """The snapshot worker's own queue file, which the record cannot stand in for."""
+        d = self.home / "db-backup" / ".pending"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "queue.jsonl").write_text("".join(json.dumps(e) + "\n" for e in entries))
 
     def new_wrapper(self) -> Wrapper:
         w = Wrapper(self.tmp / "wrapper.py")
@@ -485,6 +534,138 @@ def test_a_set_aside_job_is_not_a_pending_one(seat):
     seat.checkpoint(snapshot_backlog={**BACKLOG, "status": "set_aside"})
     r = seat.run("stop")
     assert r["code"] == 0, r
+
+
+# ---------------------------------------------------------------- the queue itself (the record holds no count)
+
+
+def _job(age_s: float = 0.0, seq: int = 1) -> dict:
+    return {"type": "job", "turn": 1, "seq": seq, "ts": time.time() - age_s}
+
+
+def _directory_queue(s):
+    (s.home / "db-backup" / ".pending" / "queue.jsonl").mkdir(parents=True)
+
+
+QUEUE_CASES = {
+    "young-job": lambda s: s.queue(_job()),
+    "young-job-after-a-done-one": lambda s: s.queue(_job(seq=1), {"type": "done", "turn": 1, "seq": 1}, _job(seq=2)),
+    "young-job-beside-a-set-aside-one": lambda s: s.queue(
+        _job(seq=1), {"type": "set_aside", "turn": 1, "seq": 1, "reason": "x"}, _job(seq=2)),
+    "old-job": lambda s: s.queue(_job(age_s=3600)),
+    "a-directory": _directory_queue,
+    "not-utf8": lambda s: (s.queue(), (s.home / "db-backup" / ".pending" / "queue.jsonl").write_bytes(b"\xff\n")),
+    "job-without-a-time": lambda s: s.queue({"type": "job", "turn": 1, "seq": 1}),
+}
+
+
+@pytest.mark.parametrize("case", list(QUEUE_CASES))
+def test_a_pending_or_unreadable_snapshot_queue_is_refused(seat, case):
+    pid = seat.spawn()
+    QUEUE_CASES[case](seat)  # the record still says `ok`
+    for cmd in ("check", "stop"):
+        r = seat.run(cmd)
+        _refused(seat, r, pid)
+        assert "checkpoint, then call replace again" in r["stderr"], r
+        assert "snapshot queue" in r["stderr"], r
+
+
+@pytest.mark.parametrize("entries", [
+    (), ({"type": "job", "turn": 1, "seq": 1, "ts": 1.0}, {"type": "done", "turn": 1, "seq": 1}),
+], ids=["empty", "all-done"])
+def test_a_queue_with_nothing_pending_passes(seat, entries):
+    seat.spawn()
+    seat.queue(*entries)
+    r = seat.run("stop")
+    assert r["code"] == 0, r
+
+
+def test_an_installed_tree_without_the_queue_reader_is_refused(seat):
+    pid = seat.spawn()
+    (seat.home / "marketplace" / "plugins" / "engram" / "engram_snapshot_backlog.py").unlink()
+    _refused(seat, seat.run("stop"), pid)
+
+
+# ---------------------------------------------------------------- narrow cells, each against one wrong rule
+
+
+def test_a_server_launched_by_the_grandparent_does_not_count(seat):
+    # this pytest process is the wrapper's parent, so it is the helper's grandparent
+    p = subprocess.Popen([sys.executable, str(seat.server)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip() == "ready"
+        r = seat.run("stop")
+        assert r["code"] == 1, r
+        assert seat.signals() == ""
+        assert p.poll() is None
+    finally:
+        p.kill()
+        p.wait()
+
+
+@pytest.mark.parametrize("server_side, home_side", [("real", "link"), ("link", "real")])
+def test_a_symlinked_seat_home_still_finds_its_server(seat, server_side, home_side):
+    link = seat.tmp / "link"
+    link.symlink_to(seat.home)
+    homes = {"real": seat.home, "link": link}
+    under = Path("marketplace") / "plugins" / "engram"
+    pid = seat.spawn([sys.executable, str(homes[server_side] / under / "server.py")])
+    home = homes[home_side]
+    r = seat.run("stop", home=str(home), mod_root=home / under / "tools" / "engram-selfreload")
+    assert r["code"] == 0, r
+    assert f"stopped_pid={pid}" in r["stdout"]
+
+
+def test_a_path_that_only_looks_like_the_server_after_normpath_is_refused(seat):
+    # <home>/hop/../marketplace/... collapses textually to this home's server and resolves to another file
+    other = seat.tmp / "other"
+    (other / "deep").mkdir(parents=True)
+    (other / "marketplace" / "plugins" / "engram").mkdir(parents=True)
+    (other / "marketplace" / "plugins" / "engram" / "server.py").write_text(FAKE_SERVER)
+    (seat.home / "hop").symlink_to(other / "deep")
+    pid = seat.spawn([sys.executable, f"{seat.home}/hop/../marketplace/plugins/engram/server.py"])
+    _refused(seat, seat.run("stop"), pid)
+
+
+def test_a_listed_pid_that_now_has_another_start_tick_is_not_signalled(seat):
+    pid = seat.spawn()
+    r = seat.run("stop", env={"LISTED_TICK_SHIFT": "-1"})
+    assert r["code"] == 2, r
+    assert seat.signals() == ""
+    assert seat.alive(pid)
+
+
+def test_an_unreadable_stat_after_term_is_not_an_exit(seat):
+    pid = seat.spawn(env={"FAKE_IGNORE_TERM": "1"})
+    r = seat.run("stop", wait="0.5", env={"FAKE_STAT": "unreadable"})
+    assert r["code"] == 2, r
+    assert "stopped_pid=" not in r["stdout"]
+    assert seat.alive(pid)
+
+
+def test_a_pid_that_has_another_start_tick_after_term_is_gone(seat):
+    seat.spawn(env={"FAKE_IGNORE_TERM": "1"})
+    r = seat.run("stop", wait="0.5", env={"FAKE_STAT": "new-tick"})
+    assert r["code"] == 0, r
+
+
+def test_confirm_does_not_count_a_process_its_stat_calls_a_zombie(seat):
+    # A synthetic state: a real zombie also has an empty cmdline, so the argv rule already refuses it.
+    pid = seat.spawn()
+    r = seat.run("confirm", "--stopped-pid", "999999999", "--after-tick", "0", wait="0.3",
+                 env={"FAKE_STAT": f"zombie:{pid}"})
+    assert r["code"] == 1, r
+    assert "new_pid=" not in r["stdout"]
+
+
+@pytest.mark.parametrize("millis", [0, 500])
+def test_a_checkpoint_in_the_same_second_as_the_update_row_is_refused(seat, millis):
+    pid = seat.spawn()
+    second = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=60)
+    shutil.rmtree(seat.home / "selfreload" / "rows")
+    seat.update_row(second + timedelta(milliseconds=millis))
+    seat.checkpoint(checkpoint_at=_stamp(second))
+    _refused(seat, seat.run("stop"), pid)
 
 
 # ---------------------------------------------------------------- the new server

@@ -122,6 +122,17 @@ for (const [label, answer] of [
   })
 }
 
+const STOPPED_LINES = `stopped_pid=${STOPPED_PID}\nstopped_ticks=${STOPPED_TICKS}\n`
+for (const [code, outcome] of [[1, 'refused'], [2, 'error'], [127, 'error']] as const) {
+  test(`the stop helper's exit code ${code} decides, even with well-formed stopped lines`, ON, async ($, on) => {
+    const { seen } = rig(on, { gate: PASS, helper: { stop: { exitCode: code, stdout: STOPPED_LINES, stderr: 'x' } } })
+    await $.session.start(START)
+    await round($)
+    expect(seen.commandCalls.length).toBe(0)
+    expect(rows(seen).map(x => [x.step, x.outcome])).toEqual([['replace', outcome]])
+  })
+}
+
 // ---------------------------------------------------------------- the new server
 
 test('no new server: one retry, then no_server, never ok, and the wake line says so', ON, async ($, on) => {
@@ -133,6 +144,14 @@ test('no new server: one retry, then no_server, never ok, and the wake line says
   expect(seen.submits).toEqual([wakeText('replace', 'no_server')])
   expect(seen.submits[0]).toContain('no new memory server')
   expect(seen.submits[0]).toContain('/mcp')
+})
+
+test("confirm's exit code decides, even with a well-formed new_pid line", ON, async ($, on) => {
+  const { seen } = rig(on, { gate: PASS, helper: { confirm: { exitCode: 1, stdout: `new_pid=${NEW_PID}\n` } } })
+  await $.session.start(START)
+  await round($)
+  expect(rows(seen).at(-1)!.outcome).toBe('no_server')
+  expect(seen.commandCalls.length).toBe(2)
 })
 
 test('the retry brings the server: ok, after exactly two reconnects', ON, async ($, on) => {
@@ -157,14 +176,15 @@ test('a command that throws does not decide: the new server does', ON, async ($,
   expect(rows(seen).at(-1)!.outcome).toBe('ok')
 })
 
-// ---------------------------------------------------------------- no stored row opens the path
+// ---------------------------------------------------------------- a server-stop row is read by nothing
 
 test('a hand-written stop row does not let reconnect run, and reconnect is refused with the pointer', ON, async ($, on) => {
   const { seen } = rig(on, { gate: PASS })
   seedRow(seen, '00000000000001-00001-server-stop', STOP_ROW)
   await $.session.start(START)
   const r = await callStep($, 'reconnect')
-  expect(r.deny).toContain('replace')
+  expect(r.deny).toContain('not a step any more')
+  expect(r.deny).toContain('use replace')
   await $.turn.complete(COMPLETE)
   expect(seen.commandCalls.length).toBe(0)
   expect(seen.processCalls.length).toBe(0)
