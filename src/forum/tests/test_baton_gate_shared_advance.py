@@ -410,3 +410,107 @@ def test_skew_leaves_a_non_gated_flip_working(tmp_path, monkeypatch):
     assert resp.status_code == 201, resp.get_json()
     f, _ = parse_frontmatter(world.store.read_project("pool-9001-bunch"))
     assert f["turn"] == OTHER
+
+
+# ---------------------------------------------------------------------------
+# Round 2: a colleague-held baton with NO anchor fails closed when the gate
+# module is unavailable (the anchored branch already did)
+# ---------------------------------------------------------------------------
+
+def _make_gate_unavailable(world, monkeypatch, tmp_path, how):
+    if how == "cannot_load":
+        monkeypatch.setattr(server_mod, "_BATON_GATE_MODULE_CACHE", [None])
+    else:
+        _install_skewed_gate(world, monkeypatch, tmp_path, how)
+    assert server_mod._load_baton_gate() is None
+
+
+UNAVAILABLE = ["cannot_load", "advance_gate", "bound_repo"]
+
+# (target, extra body fields): every flip a client can send at the baton whose
+# target is NOT its colleague (the colleague hand-off has its own cells below).
+NOANCHOR_FLIPS = [
+    pytest.param(SEAT, {}, id="to-merge-seat"),
+    pytest.param(SEAT, {"transition_phase": "merge"}, id="to-merge-seat-claiming-merge"),
+    pytest.param(OTHER, {}, id="to-other-agent"),
+    pytest.param(OTHER, {"phase": "merge"}, id="to-other-agent-phase-merge"),
+    pytest.param(OTHER, {"transition_phase": "peer"}, id="to-other-agent-transition-peer"),
+    pytest.param(AUTHOR, {"phase": "fairy"}, id="back-to-author-phase-fairy"),
+]
+
+
+@pytest.mark.parametrize("how", UNAVAILABLE)
+@pytest.mark.parametrize("to,extra", NOANCHOR_FLIPS)
+def test_c1_unanchored_colleague_held_flip_refuses_when_the_gate_is_unavailable(
+        tmp_path, monkeypatch, how, to, extra):
+    world = World(tmp_path, monkeypatch)
+    world.seed(github=None)
+    before = world.store.read_project("PR-9001")
+    seq_before = world.allocator.current()
+    _make_gate_unavailable(world, monkeypatch, tmp_path, how)
+
+    resp = world.flip(to=to, **extra)
+    assert resp.status_code == 422, resp.get_json()
+    err = resp.get_json()["error"]
+    assert "flip gate unavailable" in err
+    assert "could not load its gate module" in err
+    assert "no anchor" in err
+    assert "See server logs." in err
+
+    assert world.store.read_project("PR-9001") == before      # turn, phase, log: untouched
+    assert world.allocator.current() == seq_before
+    assert world.gh.calls == []
+
+
+@pytest.mark.parametrize("how", UNAVAILABLE)
+def test_c2_unanchored_baton_with_no_colleague_still_flips_without_the_module(
+        tmp_path, monkeypatch, how):
+    world = World(tmp_path, monkeypatch)
+    world.seed(github=None, colleague=None, phase="claimed", turn=AUTHOR)
+    _make_gate_unavailable(world, monkeypatch, tmp_path, how)
+
+    resp = world.flip(to=OTHER, agent=AUTHOR, reason="handing over")
+    assert resp.status_code == 201, resp.get_json()
+    f, _ = world.fields()
+    assert f["turn"] == OTHER
+
+
+def test_c3_the_same_unanchored_flip_is_not_refused_as_unavailable_with_the_module(
+        tmp_path, monkeypatch):
+    # Control for C1: with the module loaded, the back-to-author flip of the very
+    # same baton (a row C1 refuses) goes through, so C1's 422 comes from the
+    # unavailable branch and from nothing else.
+    world = World(tmp_path, monkeypatch)
+    world.seed(github=None)
+    resp = world.flip(to=AUTHOR, phase="fairy")
+    assert resp.status_code == 201, resp.get_json()
+    f, _ = world.fields()
+    assert f["turn"] == AUTHOR
+
+
+@pytest.mark.parametrize("how", UNAVAILABLE)
+@pytest.mark.parametrize("target", [COLLEAGUE, "  " + COLLEAGUE.upper() + " "], ids=["exact", "padded-upper"])
+def test_the_author_to_colleague_handoff_proceeds_without_the_module(tmp_path, monkeypatch, how, target):
+    # The flip whose target IS the baton's colleague is never a maintainer flip,
+    # so it does not need the module: decided from the fields alone.
+    world = World(tmp_path, monkeypatch)
+    world.seed(github=None, phase="fairy", turn=AUTHOR)
+    _make_gate_unavailable(world, monkeypatch, tmp_path, how)
+
+    resp = world.flip(to=target, agent=AUTHOR, reason="ready for review")
+    assert resp.status_code == 201, resp.get_json()
+    f, _ = world.fields()
+    assert f["turn"] == COLLEAGUE
+
+
+@pytest.mark.parametrize("how", UNAVAILABLE)
+def test_c4_an_anchored_baton_still_refuses_through_the_anchored_text(tmp_path, monkeypatch, how):
+    world = World(tmp_path, monkeypatch)
+    world.seed()
+    before = world.store.read_project("PR-9001")
+    _make_gate_unavailable(world, monkeypatch, tmp_path, how)
+    resp = world.flip(to=OTHER)
+    assert resp.status_code == 422, resp.get_json()
+    err = resp.get_json()["error"]
+    assert "refusing to flip a PR-anchored baton" in err
+    assert world.store.read_project("PR-9001") == before

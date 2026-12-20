@@ -556,11 +556,29 @@ def _check_flip_gate(
         # anchored case below and hand it to the strict gate, whose first check
         # refuses a missing anchor. A baton with no colleague (so no peer
         # phase) and anything that is not PR-shaped are unchanged.
+        #
+        # Read the colleague BEFORE loading the gate: "no colleague" needs no
+        # module, so a missing or stale gate module must not block it.
+        colleague_name = (fields.get("colleague") or "").strip().lower()
+        if not colleague_name:
+            return None
         gate = _load_baton_gate()
         if gate is None:
-            return None
-        colleague_name = (fields.get("colleague") or "").strip().lower()
-        if not colleague_name or not gate._is_pr_baton(pid, fields):
+            # Same state the anchored branch fails closed on. A flip whose
+            # target IS the colleague is the author -> colleague hand-off, never
+            # a maintainer flip, so it is decided from the fields alone and
+            # proceeds; any other target could be the merge seat and cannot be
+            # classified without the module.
+            if (to_agent or "").strip().lower() == colleague_name:
+                return None
+            return (
+                f"flip gate unavailable for {pid} (server could not load its "
+                "gate module) -- refusing to flip a colleague-held baton that "
+                "has no anchor without being able to verify it. "
+                "See server logs.",
+                422,
+            )
+        if not gate._is_pr_baton(pid, fields):
             return None
         current_holder = (fields.get("turn") or "").strip().lower()
         author_name = (fields.get("author") or "").strip().lower() or gate._derive_legacy_author(body)
