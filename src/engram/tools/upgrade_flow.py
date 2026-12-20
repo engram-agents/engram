@@ -103,41 +103,60 @@ def restart_count(home: Path):
 
 
 def snapshot_verdict(home: Path):
-    """-> (None, "") when the publisher would accept <home>/snapshots, else (reason, detail). An absent
-    directory passes: the publisher creates it at 0700. Anything that cannot be told is a refusal."""
+    """-> None when the publisher would accept <home>/snapshots, else (reason, detail, action).
+
+    Which destination the directory is comes from the publisher's own plan_from_home: the shared
+    publish directory when the config names it (judged by the shared rules, never created by the
+    publisher), else the own view's (created at 0700 when absent, so absent passes). Anything that
+    cannot be told is a refusal."""
     path = home / "snapshots"
     try:
         if not home.is_dir():
-            return "check_unavailable", f"the ENGRAM home {home} is not a directory this user can read"
-        try:
-            os.lstat(path)
-        except FileNotFoundError:
-            return None, ""
-        except OSError:
-            pass  # the publisher's check names it
+            return _cannot_check(path, f"the ENGRAM home {home} is not a directory this user can read")
         import engram_snapshot_publish as publish
-        cfg = publish.PublishConfig(enabled=True, dir=str(path), reader_group=None, view="own")
-        result = publish.check_destination(cfg, publish.OWN_DEST)
+        import engram_snapshot_views as views
+        plan = views.plan_from_home(home)
+        if plan.shared is not None and views._same_path(plan.shared.dir, str(path)):
+            cfg, spec = plan.shared, publish.SHARED_DEST
+        else:
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                return None
+            except OSError:
+                pass  # the publisher's check names it
+            if plan.own_state == "off_config_invalid":
+                reason, _, detail = plan.off_reason.partition(": ")
+                return reason, detail, (f"fix snapshot_publish in {shlex.quote(str(home / 'config.json'))} "
+                                        "(next line says what is wrong)")
+            cfg = publish.PublishConfig(enabled=True, dir=str(path), reader_group=None, view="own")
+            spec = publish.OWN_DEST
+        result = publish.check_destination(cfg, spec)
         if result.ok is True:
-            return None, ""
-        return str(result.reason), str(result.detail)  # a None reason must not read as a pass
+            return None
+        reason = str(result.reason)  # a None reason must not read as a pass
+        return reason, str(result.detail), _block_action(cfg, spec, reason, publish)
     except (Exception, SystemExit) as exc:  # noqa: BLE001
-        return "check_unavailable", f"{type(exc).__name__}: {exc}"
+        return _cannot_check(path, f"{type(exc).__name__}: {exc}")
 
 
-def _block_action(home: Path, reason: str) -> str:
-    path = home / "snapshots"
-    quoted = shlex.quote(str(path))
+def _cannot_check(path: Path, detail: str):
+    return "check_unavailable", detail, f"find why {shlex.quote(str(path))} cannot be checked (next line)"
+
+
+def _block_action(cfg, spec, reason: str, publish) -> str:
+    quoted = shlex.quote(cfg.dir)
+    shared = spec is publish.SHARED_DEST
     if reason == "dir_wrong_mode":
-        act = f"run: chmod 700 {quoted}"
-    elif reason.startswith("dest_"):
-        act = f"move {shlex.quote(str(path / 'own.db'))} aside (the owner rebuilds it)"
-    elif reason == "check_unavailable":
-        act = f"find why {quoted} cannot be checked (next line)"
-    else:
-        act = f"make {quoted} a real directory, owned by you, mode 700 (next line says what is wrong)"
-    # not cut: a cut path would be a wrong command
-    return _short(f"BLOCK: {act}; then run checks --step {FINAL_STEP} again", 4096)
+        # symbolic: a numeric mode leaves a directory's setgid bit in place under GNU chmod
+        bits = "u=rwx,g=rx,o=,u-s,-t" if shared else "u=rwx,go=,ug-s,-t"
+        return f"run: chmod {bits} {quoted}"
+    if reason.startswith("dest_"):
+        return f"move {shlex.quote(os.path.join(cfg.dir, spec.dest_name))} aside"
+    if shared:
+        return (f"make {quoted} what the shared publish config needs: a real directory, owned by you, "
+                f"group {shlex.quote(str(cfg.reader_group))}, mode 750 (next line says what is wrong)")
+    return f"make {quoted} a real directory, owned by you, mode 700 (next line says what is wrong)"
 
 
 # -- the log -------------------------------------------------------------------------------------
@@ -217,6 +236,8 @@ def open_log(home: Path) -> int:
             since = records[0].get("at") if records else UNKNOWN
             print(_short(f"an upgrade window is already open (since {since}); nothing recorded"))
             print(_short(f"log: {path}"))
+            # not cut: a cut path would name another file
+            print(f"if that window was abandoned, delete {path} and run open-log again")
             return EXIT_OK
         build, count = installed_build(), restart_count(home)
         path = _new_log(home, number)
@@ -248,7 +269,8 @@ def _restart_line(before, after) -> str:
 
 def checks(home: Path, step: str) -> int:
     final = step == FINAL_STEP
-    reason, detail = snapshot_verdict(home) if final else (None, "")
+    verdict = snapshot_verdict(home) if final else None
+    reason, detail, action = verdict if verdict else (None, "", "")
     build, after = installed_build(), restart_count(home)
     before, from_build, log_path, error = UNKNOWN, UNKNOWN, None, None
     try:
@@ -276,7 +298,8 @@ def checks(home: Path, step: str) -> int:
         error = exc
 
     if reason is not None:
-        print(_block_action(home, reason))
+        # not cut short: a cut path would be a wrong command
+        print(_short(f"BLOCK: {action}; then run checks --step {FINAL_STEP} again", 4096))
         print(_short(f"why: {reason}: {detail}"))
     else:
         outcome = "ok" if error is None else "log not written"

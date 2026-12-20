@@ -34,6 +34,7 @@
     {
       "path_prefix_or_glob": "hooks/claude/_session_probe.py",
       "test_globs": [
+        "tests/test_upgrade_flow_5318.py",
         "tests/test_session_start_build_probe_5318.py",
         "tests/test_2652_row33_call_sites_5099.py",
         "tests/test_engramd_read_scan.py",
@@ -499,6 +500,32 @@
         "tests/test_store_path_precheck_3960.py"
       ],
       "note": "engram-alpha#3921: the ranking core and its owner-read entry layer (flag weakest_load_bearing_reads_via_owner). The test loads the file by path (spec_from_file_location) and runs it as a subprocess, invisible to the layer-1 import graph; the seven registered read templates also tie it to tests/test_engramd_read_scan.py."
+    },
+    {
+      "path_prefix_or_glob": "engram_snapshot_publish.py",
+      "test_globs": [
+        "tests/test_snapshot_publish_5100.py",
+        "tests/test_snapshot_views_5100.py",
+        "tests/test_upgrade_flow_5318.py"
+      ],
+      "note": "engram-alpha#5318: tools/upgrade_flow.py reads this module; its test copies the tool's tree and runs it as a subprocess, invisible to the layer-1 import graph."
+    },
+    {
+      "path_prefix_or_glob": "engram_snapshot_views.py",
+      "test_globs": [
+        "tests/test_snapshot_views_5100.py",
+        "tests/test_upgrade_flow_5318.py"
+      ],
+      "note": "engram-alpha#5318: tools/upgrade_flow.py reads this module; its test copies the tool's tree and runs it as a subprocess, invisible to the layer-1 import graph."
+    },
+    {
+      "path_prefix_or_glob": "engram_build_identity.py",
+      "test_globs": [
+        "tests/test_engramd_build_identity_5318.py",
+        "tests/test_session_start_build_probe_5318.py",
+        "tests/test_upgrade_flow_5318.py"
+      ],
+      "note": "engram-alpha#5318: tools/upgrade_flow.py reads this module; its test copies the tool's tree and runs it as a subprocess, invisible to the layer-1 import graph."
     },
     {
       "path_prefix_or_glob": "tools/upgrade_flow.py",

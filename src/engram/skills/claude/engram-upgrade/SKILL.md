@@ -119,6 +119,7 @@ git -C "$SOURCE_DIR" log --oneline "$DEPLOYED..origin/$UPSTREAM_BRANCH" -- "src/
 **First, open the upgrade log**, before anything is rebuilt. It records the installed build and the owner unit's restart count:
 
 ```bash
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"   # without it systemctl --user fails and the restart count reads unknown
 ROOT="${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}"
 if [ -f "$ROOT/tools/upgrade_flow.py" ]; then
   "$HOME/.engram/venv/bin/python3" "$ROOT/tools/upgrade_flow.py" open-log; echo "exit $?"
@@ -440,11 +441,12 @@ Then through the **plugin MCP** (after Step 5's reconnect): call `engram_stats` 
 ### The fixed upgrade checks (run it; a BLOCK fails the upgrade)
 
 ```bash
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"   # without it systemctl --user fails and the restart count reads unknown
 ROOT="${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}"
 "$HOME/.engram/venv/bin/python3" "$ROOT/tools/upgrade_flow.py" checks --step after-verify; echo "exit $?"
 ```
 
-Exit 0: the checks passed and the upgrade window is closed. **Exit 1 means BLOCK: the upgrade is not done.** The first line says what to do; do it, then run the command again. Today the block is one thing: `<ENGRAM home>/snapshots` is in a state in which the snapshot publisher refuses to publish (most often its mode is not 700), and nothing else in this step would show that. The tool changes nothing itself. Exit 3: the upgrade log could not be read or written; the verdict is still printed, and the named error says what to fix. The restart line does not block: `unknown` is not zero, and `INCREASED` means the owner unit restarted by itself during the window, so read its journal.
+Exit 0: the checks passed and the upgrade window is closed. **Exit 1 means BLOCK: the upgrade is not done.** The first line says what to do; do it, then run the command again. Today the block is one thing: `<ENGRAM home>/snapshots` fails the snapshot publisher's destination checks (directory kind, owner, mode, the published file, and the group when it is also the shared publish directory), or the publish config cannot be read. Most often its mode is not 700. Nothing else in this step would show that. The publisher's `.gitignore` step is not checked, so a pass does not rule out that refusal. The tool changes nothing itself. Exit 3: the upgrade log could not be read or written; the verdict is still printed, and the named error says what to fix. The restart line does not block: `unknown` is not zero, and `INCREASED` means the owner unit restarted by itself during the window, so read its journal.
 
 ### The check that DOES discriminate
 

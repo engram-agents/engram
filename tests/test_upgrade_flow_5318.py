@@ -95,7 +95,8 @@ class Seat:
         tool = str(self.root / "tools" / "upgrade_flow.py")
         argv = [sys.executable, tool, *args]
         if platform:
-            code = ("import runpy, sys; sys.platform = %r; sys.argv = sys.argv[1:]; "
+            # ctypes.util first: under a faked platform it would load another OS's modules
+            code = ("import ctypes.util, runpy, sys; sys.platform = %r; sys.argv = sys.argv[1:]; "
                     "runpy.run_path(sys.argv[0], run_name='__main__')" % platform)
             argv = [sys.executable, "-c", code, tool, *args]
         return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
@@ -254,7 +255,7 @@ def test_a_snapshot_directory_that_is_not_0700_blocks_and_leads_with_the_action(
     done = seat.checks()
     assert done.returncode == 1
     first = _lines(done)[0]
-    assert first.startswith("BLOCK: ") and "chmod 700" in first and str(d) in first
+    assert first.startswith("BLOCK: ") and "chmod u=rwx,go=,ug-s,-t " in first and str(d) in first
     assert "dir_wrong_mode" in done.stdout
     assert (d.stat().st_mode & 0o7777) == mode  # the tool changes nothing
     d.chmod(0o700)
