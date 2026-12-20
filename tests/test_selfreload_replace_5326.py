@@ -138,7 +138,8 @@ def _install(home: Path) -> Path:
     bindir = root / "tools" / "engram-selfreload" / "bin"
     bindir.mkdir(parents=True)
     (root / "server.py").write_text(FAKE_SERVER)
-    shutil.copy(REPO / "src" / "engram" / "engram_regular_io.py", root / "engram_regular_io.py")
+    for name in ("engram_regular_io.py", "engram_config_io.py"):
+        shutil.copy(REPO / "src" / "engram" / name, root / name)
     for name in ("__init__.py", "_owner_read.py", "check_stale_processes.py"):
         shutil.copy(REPO / "src" / "engram" / "tools" / name, root / "tools" / name)
     if HELPER_SRC.exists():

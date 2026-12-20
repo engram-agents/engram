@@ -25,7 +25,7 @@ parent. Exactly one process must match. The parent is read from the helper itsel
 environment. A process is "the same" one while its (pid, start tick from /proc/<pid>/stat) pair is.
 
 `<home>/selfreload/last-replace.txt` (one JSON object: outcome, stopped_pid, new_pid, time) is written by every run
-that signalled or tried to, so it can be read when no memory server exists.
+that signalled or tried to (indented JSON, temp file and rename), so it can be read when no memory server exists.
 """
 from __future__ import annotations
 
@@ -35,7 +35,6 @@ import json
 import os
 import signal
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -83,7 +82,7 @@ def check_position(seat_home: str, mod_root: str) -> str:
 
 def load_matcher(plugin_root: str):
     """tools/check_stale_processes.py of the installed tree: `identity_ok`, the start-tick parser and the
-    bounded regular-file reader."""
+    bounded regular-file reader. Also imports the installed tree's engram_config_io."""
     path = os.path.join(plugin_root, "tools", "check_stale_processes.py")
     sys.dont_write_bytecode = True
     sys.path.insert(0, plugin_root)
@@ -92,6 +91,7 @@ def load_matcher(plugin_root: str):
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
+        importlib.import_module("engram_config_io")  # the writer of last-replace.txt; fail here, before any signal
     except (Exception, SystemExit) as err:  # it exits 4 on a partial install
         raise Refused(f"the process matcher cannot be loaded from {path} ({type(err).__name__})") from err
     return module
@@ -236,18 +236,13 @@ def check_saved(seat_home: str, session: str, matcher) -> None:
 
 
 def write_last(seat_home: str, outcome: str, stopped_pid: int, new_pid: int | None = None) -> None:
+    import engram_config_io  # the installed tree's shared temp-file + rename writer (keeps mode and group)
+
     directory = os.path.join(seat_home, "selfreload")
     os.makedirs(directory, exist_ok=True)
-    text = json.dumps({"outcome": outcome, "stopped_pid": stopped_pid, "new_pid": new_pid,
-                       "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n"
-    handle, temporary = tempfile.mkstemp(dir=directory, prefix=".last-replace-")
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.replace(temporary, os.path.join(directory, "last-replace.txt"))
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    engram_config_io.write_config_json(os.path.join(directory, "last-replace.txt"), {
+        "outcome": outcome, "stopped_pid": stopped_pid, "new_pid": new_pid,
+        "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 
 def _try_write_last(seat_home: str, outcome: str, stopped_pid: int, new_pid: int | None = None) -> None:

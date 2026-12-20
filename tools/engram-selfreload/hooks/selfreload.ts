@@ -53,13 +53,17 @@ export const CONTINUATION_INSTRUCTION =
  */
 export type Outcome = 'ok' | 'error' | 'timeout' | 'refused' | 'no_server'
 
-/** The fixed sentence after `no_server`: the agent has no memory tools, so the line itself says what to do. */
-export const NO_SERVER_INSTRUCTION =
-  'The memory server was stopped and no new memory server was seen: stop work that needs memory, keep notes in a local file, and tell the person to type /mcp, pick engram and choose Reconnect. Do not call replace again.'
-
 /** The continuation text. `name` is a key of COMMANDS and `outcome` one of the Outcome literals. */
 export const continuationText = (name: CommandStep, outcome: Outcome): string =>
-  `engram-selfreload: the step '${name}' has run (outcome: ${outcome}). ${outcome === 'no_server' ? NO_SERVER_INSTRUCTION : CONTINUATION_INSTRUCTION}`
+  `engram-selfreload: the step '${name}' has run (outcome: ${outcome}). ${CONTINUATION_INSTRUCTION}`
+
+/** The whole line after `no_server`, fixed: the agent has no memory tools, so the line itself says what to do. */
+export const NO_SERVER_TEXT =
+  "engram-selfreload: the step 'replace' has run (outcome: no_server). The memory server was stopped and no new memory server was seen: stop work that needs memory, keep notes in a local file, and tell the person to type /mcp, pick engram and choose Reconnect. Do not call replace again."
+
+/** What the agent is woken with. */
+export const wakeText = (name: CommandStep, outcome: Outcome): string =>
+  outcome === 'no_server' ? NO_SERVER_TEXT : continuationText(name, outcome)
 
 export const TOOL_SPEC = {
   name: TOOL_SHORT_NAME,
@@ -242,9 +246,9 @@ const whyOf = (proc: Proc): string => oneLine(proc.stderr.split('\n').find(l => 
  * Every value is read from the helper's stdout and validated; a key that is missing, repeated or malformed
  * refuses. Nothing here defaults: a state that is not exactly `tagged` or `green` is no state.
  */
-async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
+async function contentGate(io: Io, asked: CommandStep): Promise<Gated> {
   // `replace` is gated as the update it finishes; the content helper knows the two content steps only.
-  const gated = step === 'replace' ? 'update' : step
+  const step = asked === 'replace' ? 'update' : asked
   // The helper is told the seat's home as an argument (it reads no ENGRAM_HOME itself): the SAME home the
   // record rows go under. No home, no gate.
   let home: string | undefined
@@ -260,7 +264,7 @@ async function contentGate(io: Io, step: CommandStep): Promise<Gated> {
   const helper = `${home}/${INSTALLED_HELPER}`
   let proc: Proc
   try {
-    proc = await io.runProcess(['python3', helper, 'gate', gated, '--seat-home', home, '--mod-root', io.pluginRoot()], GATE_TIMEOUT_MS)
+    proc = await io.runProcess(['python3', helper, 'gate', step, '--seat-home', home, '--mod-root', io.pluginRoot()], GATE_TIMEOUT_MS)
   } catch (err) {
     return { ok: false, reason: `the content check did not run (${oneLine(String(err))})`, helper }
   }
@@ -528,7 +532,7 @@ function wake(io: Io, state: State, step: CommandStep, outcome: Outcome): void {
   state.chain += 1
   const fail = (err: unknown) => io.log(`engram-selfreload: the continuation could not be submitted: ${oneLine(String(err))}`)
   try {
-    void io.submit(continuationText(step, outcome)).then(
+    void io.submit(wakeText(step, outcome)).then(
       // a hook above may DROP the prompt: that resolves, with the reason, instead of rejecting
       r => {
         const dropped = (r as { drop?: unknown } | undefined)?.drop

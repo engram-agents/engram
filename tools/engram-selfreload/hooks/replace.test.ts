@@ -2,7 +2,7 @@
 // The process work (identity, TERM, exit, the new server) is the python helper's and has its own cells in
 // tests/test_selfreload_replace_5326.py; here the helper is a stand-in that answers by subcommand.
 import { expect, test } from 'claude-code/testing'
-import { COMMANDS, continuationText } from './selfreload.ts'
+import { COMMANDS, continuationText, wakeText } from './selfreload.ts'
 import { COMPLETE, EH, NEW_PID, PASS, ROWS, SESSION, START, STOPPED_PID, STOPPED_TICKS, callStep, resultText, rig, rows, seedRow, typed } from './kit.ts'
 
 const ON = { options: { enabled: true } }
@@ -130,7 +130,7 @@ test('no new server: one retry, then no_server, never ok, and the wake line says
   await round($)
   expect(chain(seen.events)).toEqual(['check', 'stop', RECONNECT, 'confirm', RECONNECT, 'confirm'])
   expect(rows(seen).map(x => [x.step, x.outcome])).toEqual([['server-stop', 'ok'], ['replace', 'no_server']])
-  expect(seen.submits).toEqual([continuationText('replace', 'no_server')])
+  expect(seen.submits).toEqual([wakeText('replace', 'no_server')])
   expect(seen.submits[0]).toContain('no new memory server')
   expect(seen.submits[0]).toContain('/mcp')
 })
