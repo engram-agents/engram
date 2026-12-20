@@ -7,6 +7,7 @@ against a scratch ENGRAM home, with a fake `systemctl` first on PATH, so no cell
 units, store or plugin.
 """
 
+import grp
 import json
 import os
 import shutil
@@ -35,6 +36,10 @@ _COPIES = {
     "engram_regular_io.py": "engram_regular_io.py",
     "engram_snapshot_publish.py": "engram_snapshot_publish.py",
     "engramd_remedy.py": "engramd_remedy.py",
+    "engram_snapshot_views.py": "engram_snapshot_views.py",
+    "engram_snapshot_narrow.py": "engram_snapshot_narrow.py",
+    "engram_snapshot_stats.py": "engram_snapshot_stats.py",
+    "engram_confidence.py": "engram_confidence.py",
 }
 
 linux_only = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="systemd unit counts are Linux-only")
@@ -317,6 +322,110 @@ def test_the_block_applies_at_after_verify_only(seat):
         assert "BLOCK" not in _ok(seat.checks(step))
 
 
+# -- the printed remedy works --------------------------------------------------------------------
+
+
+def _printed_command(done):
+    first = _lines(done)[0]
+    assert first.startswith("BLOCK: run: "), done.stdout
+    return first[len("BLOCK: run: "):first.index("; then ")]
+
+
+@pytest.mark.parametrize("mode", [0o2750, 0o1777, 0o4755, 0o2700])
+def test_running_the_printed_command_clears_the_block(seat, mode):
+    """GNU chmod keeps a directory's setgid bit under a numeric mode, so `chmod 700` would loop."""
+    d = seat.snapshots(mode)
+    done = seat.checks()
+    assert done.returncode == 1
+    subprocess.run(["sh", "-c", _printed_command(done)], check=True)
+    _ok(seat.checks())
+    assert (d.stat().st_mode & 0o7777) == 0o700
+
+
+# -- the shared publish directory is <home>/snapshots --------------------------------------------
+
+
+def _shared_config(seat, **extra):
+    block = {"enabled": True, "dir": str(seat.home / "snapshots"),
+             "reader_group": grp.getgrgid(os.getegid()).gr_name, **extra}
+    (seat.home / "config.json").write_text(json.dumps({"snapshot_publish": block}))
+
+
+def _shared_dir(seat, mode):
+    d = seat.snapshots(0o700)
+    os.chown(d, -1, os.getegid())
+    d.chmod(mode)
+    return d
+
+
+@pytest.mark.parametrize("mode", [0o750, 0o2750])
+@pytest.mark.parametrize("extra", [{}, {"own_view": False}])
+def test_a_shared_publish_directory_is_judged_as_the_shared_one(seat, mode, extra):
+    _shared_config(seat, **extra)
+    d = _shared_dir(seat, mode)
+    out = _ok(seat.checks())
+    assert "BLOCK" not in out
+    assert (d.stat().st_mode & 0o7777) == mode
+
+
+@pytest.mark.parametrize("mode", [0o700, 0o2770, 0o1750])
+def test_the_printed_command_for_a_shared_directory_keeps_it_shared(seat, mode):
+    _shared_config(seat)
+    d = _shared_dir(seat, mode)
+    done = seat.checks()
+    assert done.returncode == 1
+    subprocess.run(["sh", "-c", _printed_command(done)], check=True)
+    _ok(seat.checks())
+    assert (d.stat().st_mode & 0o777) == 0o750
+
+
+def test_an_absent_shared_directory_blocks_because_the_publisher_does_not_create_it(seat):
+    _shared_config(seat)
+    done = seat.checks()
+    assert done.returncode == 1
+    assert "dir_missing" in done.stdout and "mode 700" not in done.stdout
+
+
+def test_a_shared_directory_elsewhere_leaves_the_own_view_rule(seat):
+    _shared_config(seat, dir=str(seat.home / "elsewhere"))
+    seat.snapshots(0o750)
+    assert seat.checks().returncode == 1
+
+
+def test_a_plan_that_cannot_be_asked_is_a_stop(seat):
+    seat.snapshots(0o700)
+    (seat.root / "engram_snapshot_views.py").unlink()
+    done = seat.checks()
+    assert done.returncode == 1
+    assert "check_unavailable" in done.stdout and "chmod" not in done.stdout
+
+
+@pytest.mark.parametrize("config", ["not json", '{"snapshot_publish": {"enabled": "yes"}}'])
+def test_an_unusable_publish_config_blocks_without_a_chmod(seat, config):
+    """The publisher then publishes nothing and which kind the directory is cannot be told."""
+    (seat.home / "config.json").write_text(config)
+    seat.snapshots(0o750)
+    done = seat.checks()
+    assert done.returncode == 1
+    assert "config.json" in _lines(done)[0] and "chmod" not in done.stdout
+
+
+def test_the_own_db_remedy_promises_nothing(seat):
+    d = seat.snapshots(0o700)
+    (d / "own.db").mkdir()
+    first = _lines(seat.checks())[0]
+    assert str(d / "own.db") in first and "rebuild" not in first
+
+
+def test_the_already_open_message_says_how_to_discard_the_window(seat):
+    _ok(seat.open_log())
+    out = _ok(seat.open_log())
+    log = seat.logs()[0]
+    assert f"delete {log}" in out
+    log.unlink()
+    assert "already open" not in _ok(seat.open_log())
+
+
 # -- restart counts -----------------------------------------------------------------------------
 
 
@@ -455,16 +564,10 @@ def test_the_one_record_appended_after_a_torn_line_is_still_readable(seat):
     assert readable == ["before-rebuild", "before-reconnect"]
 
 
-_UNTELLING_PUBLISHER = """
-import collections
+_UNTELLING_CHECK = """
 
-PublishConfig = collections.namedtuple("PublishConfig", "enabled dir reader_group view")
-OWN_DEST = None
-Result = collections.namedtuple("Result", "ok reason detail")
-
-
-def check_destination(cfg, spec):
-    return Result(%s, %s, "stub")
+def check_destination(cfg, spec=SHARED_DEST):
+    return PublishResult(%s, %s, "stub", None)
 """
 
 
@@ -472,10 +575,12 @@ def check_destination(cfg, spec):
 @pytest.mark.parametrize("reason", ["'checked'", "None"])
 def test_a_verdict_that_is_neither_true_nor_false_blocks(seat, ok, reason):
     seat.snapshots(0o700)
-    (seat.root / "engram_snapshot_publish.py").write_text(_UNTELLING_PUBLISHER % (ok, reason))
+    module = seat.root / "engram_snapshot_publish.py"
+    module.write_text(module.read_text() + _UNTELLING_CHECK % (ok, reason))
     done = seat.checks()
     assert done.returncode == 1, done.stdout + done.stderr
     assert _lines(done)[0].startswith("BLOCK: ")
+    assert "check_unavailable" not in done.stdout  # the stub was really asked
 
 
 def test_the_log_directory_is_created_private(seat):
@@ -556,3 +661,25 @@ def test_the_skill_opens_the_log_before_the_rebuild_and_checks_in_verify():
     step8 = _section(text, "## Step 8 ", "## Step 9 ")
     assert 'upgrade_flow.py" checks --step after-verify' in step8
     assert "BLOCK" in step8
+
+
+def test_both_skill_blocks_set_the_user_runtime_directory():
+    text = SKILL.read_text(encoding="utf-8")
+    export = 'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"'
+    blocks = [b for b in text.split("```bash")[1:] if "upgrade_flow.py" in b.split("```")[0]]
+    assert len(blocks) == 2
+    assert all(export in b.split("```")[0] for b in blocks)
+
+
+def test_the_skill_states_what_the_block_does_not_check():
+    step8 = _section(SKILL.read_text(encoding="utf-8"), "## Step 8 ", "## Step 9 ")
+    assert ".gitignore" in step8
+
+
+@pytest.mark.parametrize("source", ["hooks/claude/_session_probe.py", "engram_snapshot_publish.py",
+                                    "engram_snapshot_views.py", "engram_build_identity.py",
+                                    "tools/upgrade_flow.py"])
+def test_a_change_to_what_the_tool_reads_selects_these_cells(source):
+    rows = json.loads((SRC / "packaging" / "test-map.json").read_text(encoding="utf-8"))["mappings"]
+    globs = [g for r in rows if r["path_prefix_or_glob"] == source for g in r["test_globs"]]
+    assert "tests/test_upgrade_flow_5318.py" in globs
