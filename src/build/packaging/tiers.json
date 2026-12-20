@@ -705,6 +705,10 @@
       "tier": "convenience"
     },
     {
+      "path": "tools/upgrade_flow.py",
+      "tier": "convenience"
+    },
+    {
       "path": "tools/claude_config_diff.py",
       "tier": "convenience"
     },

@@ -83,7 +83,7 @@ class Seat:
         return d
 
     def run(self, *args, platform=None, env_extra=None):
-        env = {k: v for k, v in os.environ.items() if k not in ("ENGRAM_HOME", "CLAUDE_PLUGIN_ROOT")}
+        env = {k: v for k, v in os.environ.items() if k not in ("ENGRAM_HOME", "CLAUDE_PLUGIN_ROOT", "PYTHONPATH")}
         env.update(HOME=str(self.user_home), ENGRAM_HOME=str(self.home), FAKE_UNIT_FILE=str(self.unit_file),
                    PATH=str(self.bin) + os.pathsep + env.get("PATH", ""), PYTHONDONTWRITEBYTECODE="1")
         env.update(env_extra or {})
@@ -298,6 +298,7 @@ def test_a_directory_that_cannot_be_stat_ed_is_a_stop_not_a_pass(seat):
 
 
 def test_a_check_that_cannot_run_is_a_stop_not_a_pass(seat):
+    seat.snapshots(0o700)  # an absent directory never needs the publisher's module
     (seat.root / "engram_snapshot_publish.py").unlink()
     done = seat.checks()
     assert done.returncode == 1
