@@ -1924,7 +1924,7 @@ def test_the_readme_digest_exclusions_and_the_reconnect_sentence_are_the_rulings
     digest_line = next(l for l in readme.splitlines() if l.startswith("- `digest <root>`"))
     assert "*.pyc" not in digest_line
     assert "every file under a `__pycache__/` directory is outside the binding" in readme
-    assert "No stored row opens the stop/reconnect path" in readme
+    assert "A `server-stop` row, written by hand or by the mod, is read by nothing" in readme
 
 
 # ---- item 9: a refusal for a differing tree NAMES the differing paths (paths and hashes only, never content)

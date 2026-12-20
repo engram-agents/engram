@@ -9,6 +9,12 @@ reconnect itself; this file never does.
 These checks live in files the agent can edit. They prevent accidents and leave a record; they are no control
 against an agent that edits the plugin tree.
 
+The stop and reconnect sequence was measured by hand and with a dummy server on a Linux terminal seat; the replace step itself has not been run on a live seat.
+
+Saved first (`check`, `stop`): this session has an ok `update` row; the checkpoint record is newer, says its backup
+is ok and its queue status is clear; and the installed tree's `engram_snapshot_backlog.read_backlog` reads the
+queue itself with no pending job (the record holds no count, so a young job shows only there).
+
 Subcommands (every one also needs `--seat-home <absolute dir> --mod-root <absolute dir>`)
   check    --session <id>                 every precondition and the identity; signals nothing
   stop     --session <id> --wait-s <s>    the same, then TERM to the one server; prints `stopped_pid=`, `stopped_ticks=`
@@ -82,7 +88,7 @@ def check_position(seat_home: str, mod_root: str) -> str:
 
 def load_matcher(plugin_root: str):
     """tools/check_stale_processes.py of the installed tree: `identity_ok`, the start-tick parser and the
-    bounded regular-file reader. Also imports the installed tree's engram_config_io."""
+    bounded regular-file reader. Also loads the installed tree's engram_config_io and engram_snapshot_backlog."""
     path = os.path.join(plugin_root, "tools", "check_stale_processes.py")
     sys.dont_write_bytecode = True
     sys.path.insert(0, plugin_root)
@@ -92,6 +98,11 @@ def load_matcher(plugin_root: str):
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
         importlib.import_module("engram_config_io")  # the writer of last-replace.txt; fail here, before any signal
+        backlog = importlib.util.spec_from_file_location(
+            "engram_snapshot_backlog", os.path.join(plugin_root, "engram_snapshot_backlog.py"))
+        reader = importlib.util.module_from_spec(backlog)
+        sys.modules[backlog.name] = reader
+        backlog.loader.exec_module(reader)
     except (Exception, SystemExit) as err:  # it exits 4 on a partial install
         raise Refused(f"the process matcher cannot be loaded from {path} ({type(err).__name__})") from err
     return module
@@ -184,7 +195,8 @@ def gone(found: Found, matcher) -> bool:
 
 
 def check_saved(seat_home: str, session: str, matcher) -> None:
-    """A checkpoint with a good backup and no backlog, newer than this session's latest ok `update` row."""
+    """A checkpoint with a good backup, newer than this session's latest ok `update` row, and nothing pending in
+    the snapshot queue."""
 
     def no(why: str) -> Refused:
         return Refused(f"{why}; {REMEDY}")
@@ -230,6 +242,17 @@ def check_saved(seat_home: str, session: str, matcher) -> None:
         raise no("the checkpoint record has no readable time") from err
     if at * 1000 <= updated:
         raise no("the last checkpoint is older than this session's update")
+
+    # The record holds a status, not a count: read the queue itself, with the installed tree's reader.
+    try:
+        queue = sys.modules["engram_snapshot_backlog"].read_backlog(seat_home)
+        state, pending = queue["status"], queue["pending"]
+    except Exception as err:
+        raise no(f"the snapshot queue cannot be read ({type(err).__name__})") from err
+    if state not in ("ok", "backlog", "set_aside") or type(pending) is not int:
+        raise no("the snapshot queue cannot be read")
+    if pending != 0:
+        raise no(f"the snapshot queue has {pending} pending job(s)")
 
 
 # --------------------------------------------------------------------------- last-replace.txt
@@ -320,7 +343,7 @@ def _parse(argv: list[str]) -> tuple[str, dict[str, str]]:
 def main(argv: list[str]) -> int:
     try:
         if sys.platform != "linux":
-            raise Refused(f"this step is measured on Linux only, not on {sys.platform}")
+            raise Refused(f"this step runs on Linux only, not on {sys.platform}")
         command, given = _parse(argv)
         home = given["--seat-home"]
         plugin_root = check_position(home, given["--mod-root"])

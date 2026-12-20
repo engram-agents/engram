@@ -292,8 +292,8 @@ async function contentGate(io: Io, asked: CommandStep): Promise<Gated> {
 }
 
 /**
- * The record gate, for `reload` alone (`replace` reads no stored permission; its helper reads the update row only
- * to date the checkpoint). The mod's own record must show an `update` that ran ok in THIS session, with no reload since and no later
+ * The record gate, for `reload` alone. A `server-stop` row is read by nothing; `replace` has its own preconditions
+ * in its helper (the `update` row and the checkpoint record, both files the agent can edit). The mod's own record must show an `update` that ran ok in THIS session, with no reload since and no later
  * update that failed (the harness reloads by itself after an update, so a reload is only ever the second half of one).
  * A reload that ran (ok, error or timeout) spends the grant; a refused one does not. A reload also spends
  * it in memory (`state.reloadSpent`), so a reload row that could not be written does not leave it open. Checked when the
@@ -364,7 +364,7 @@ export const toolHook =
     // C4 / C2: exactly one key, `step`, and it is in the closed enum.
     const extra = Object.keys(e).filter(k => !RESERVED.has(k) && k !== 'step')
     if (extra.length > 0) return refuse(asked, `refused: unexpected keys (${oneLine(extra.join(', '))}); the only parameter is step`)
-    // The old step: no stored row opens a stop or a reconnect any more.
+    // The old step. A `server-stop` row is read by nothing.
     if (e.step === 'reconnect') return refuse(undefined, 'refused: reconnect is not a step any more; use replace, which stops the memory server, reconnects and confirms the new one')
     if (!isStep(e.step)) return refuse(undefined, `refused: step must be one of ${STEP_NAMES.join(' | ')}`)
     const step = e.step
