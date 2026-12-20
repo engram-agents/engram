@@ -1571,6 +1571,18 @@ def test_5334_blank_agent_type_stays_unknown(hook, home, tmp_path):
         "deny", helper_deny_text(THIS_CALL, "unknown", AGENT_ID, "claude-haiku-5-5", "anthropic:haiku", SELF))
 
 
+def test_5334_bracketed_agent_type_is_not_bracket_stripped(hook, home, tmp_path):
+    # `[` is outside the printer charset, so the whole raw value goes to the placeholder; a strip before
+    # `displayable` would print the stripped name (Luria's survivor on PR 5339).
+    raw = "engram:engram-coder-fairy[1m]"
+    parent, _ = sub_layout(tmp_path, [], [call_row("claude-haiku-5-5", "toolu_01")])
+    kind, text = out(hook.decide(sub_pay(parent, agent_type=raw), home))
+    assert kind == "deny"
+    assert placeholder_of(raw) in text and "engram:engram-coder-fairy" not in text
+    assert text == helper_deny_text(THIS_CALL, placeholder_of(raw), AGENT_ID, "claude-haiku-5-5",
+                                    "anthropic:haiku", SELF)
+
+
 def test_5334_the_unmapped_notice_for_a_helper_uses_the_bound(hook, home, tmp_path):
     set_lineage(home, SELF)
     raw_type, raw_id = "ev`il", "x\ny"
