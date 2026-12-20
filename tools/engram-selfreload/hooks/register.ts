@@ -3,7 +3,7 @@ import { TOOL_NAME, completeHook, newState, promptHook, startHook, toolHook, typ
 
 /**
  * engram-selfreload (#4327 PR-A): one model-callable tool, `selfreload_step`, that queues a fixed
- * step (update, reload, reconnect, status) and runs it when the turn ends.
+ * step (update, reload, replace, status) and runs it when the turn ends.
  *
  * OFF by default. Anything but `options.enabled === true` registers NOTHING: no tool, no hook, no
  * step, no continuation. Every registration carries a `.catch` that replays `next`, so a failure

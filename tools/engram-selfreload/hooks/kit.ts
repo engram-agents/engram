@@ -23,6 +23,10 @@ export const COMPLETE = { answer: 'done', durationMs: 5, isAborted: false, turnI
 export type Gate = { exitCode: number; stdout?: string; stderr?: string } | 'throw'
 export type CommandBehaviour = 'ok' | 'throw' | 'hang' | { text: string } | { delayMs: number } | { throwText: string }
 
+export const STOPPED_PID = 111
+export const STOPPED_TICKS = 222
+export const NEW_PID = 333
+
 export type RigOptions = {
   /** env the mod sees; default ENGRAM_HOME=/eh */
   env?: Record<string, string>
@@ -33,6 +37,11 @@ export type RigOptions = {
    * helper call, in order, the last repeating: the first call is the request-time check, the second the run-time one.
    */
   gate?: Gate | Gate[]
+  /**
+   * what bin/selfreload_replace.py answers, by subcommand (default: every one passes). An array is one answer per call
+   * of that subcommand, in order, the last repeating.
+   */
+  helper?: Partial<Record<'check' | 'stop' | 'confirm', Gate | Gate[]>>
   /** the FIRST helper call does not answer until the returned `release()` is called (a request-time check still in flight) */
   holdFirstGate?: boolean
   /** what `command.run` does beneath the mod */
@@ -87,6 +96,14 @@ export function rig(on: On, options: RigOptions = {}) {
   let release: () => void = () => {}
   const held = options.holdFirstGate ? new Promise<void>(resolve => (release = resolve)) : undefined
 
+  const helperAnswers: Record<string, Gate | Gate[]> = {
+    check: { exitCode: 0 },
+    stop: { exitCode: 0, stdout: `stopped_pid=${STOPPED_PID}\nstopped_ticks=${STOPPED_TICKS}\n` },
+    confirm: { exitCode: 0, stdout: `new_pid=${NEW_PID}\n` },
+    ...options.helper,
+  }
+  const helperCalls: Record<string, number> = {}
+
   on('session.start', async (_$, e) => ({ cwd: e.cwd }))
   on('turn.complete', async (_$, e) => ({ text: e.answer }))
   on('session.id', async () => {
@@ -117,9 +134,18 @@ export function rig(on: On, options: RigOptions = {}) {
     seen.touched.process += 1
     seen.processCalls.push([...e.argv])
     seen.events.push(`process:${e.argv.join(' ')}`)
-    const gate = gateAnswers[Math.min(gateCalls, gateAnswers.length - 1)]!
-    gateCalls += 1
-    if (held !== undefined && gateCalls === 1) await held
+    let gate: Gate
+    if (e.argv[1]?.endsWith('/selfreload_replace.py')) {
+      const sub = e.argv[2]!
+      const answers = [helperAnswers[sub]!].flat()
+      const n = helperCalls[sub] ?? 0
+      helperCalls[sub] = n + 1
+      gate = answers[Math.min(n, answers.length - 1)]!
+    } else {
+      gate = gateAnswers[Math.min(gateCalls, gateAnswers.length - 1)]!
+      gateCalls += 1
+      if (held !== undefined && gateCalls === 1) await held
+    }
     if (gate === 'throw') throw new Error('python3 not found')
     return {
       value: {

@@ -1456,8 +1456,11 @@ def test_no_model_no_network_no_shell_string():
     assert "io.runProcess(['python3', helper, 'gate', step, '--seat-home', home, '--mod-root', io.pluginRoot()]" in logic
     assert "const helper = `${home}/${INSTALLED_HELPER}`" in logic
     assert "const INSTALLED_HELPER = 'marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_check.py'" in logic
-    assert "pluginRoot()}/bin" not in logic and len(re.findall(r"pluginRoot\(\)", logic)) == 1  # the one --mod-root argument (the Io type declares a member, not a call)
-    assert len(re.findall(r"runProcess\(", logic)) == 1  # the one call (the Io type is `runProcess:`)
+    assert "pluginRoot()}/bin" not in logic and len(re.findall(r"pluginRoot\(\)", logic)) == 2  # the --mod-root argument of each helper (the Io type declares a member, not a call)
+    assert len(re.findall(r"runProcess\(", logic)) == 2  # the content helper and the replace helper (#5326)
+    assert "const argv = ['python3', `${home}/${INSTALLED_REPLACE_HELPER}`, sub, '--seat-home', home, '--mod-root', io.pluginRoot(), ...rest]" in logic
+    assert "const INSTALLED_REPLACE_HELPER = 'marketplace/plugins/engram/tools/engram-selfreload/bin/selfreload_replace.py'" in logic
+    assert "io.runProcess(argv, (waitS + HELPER_MARGIN_S) * 1000)" in logic
 
 
 def test_command_run_is_called_only_with_the_closed_map():
@@ -1657,7 +1660,7 @@ def test_r7_export_is_not_redirected_either(tmp_path, shims):
 def test_r8_the_readme_does_not_claim_reconnect_is_refused_in_every_case():
     readme = (MOD / "README.md").read_text(encoding="utf-8")
     assert "refused in every case here too" not in readme
-    assert "stop row" in readme and "nothing in this PR writes one" in readme
+    assert "`reconnect` is not a step any more" in readme and "nothing in this PR writes one" not in readme
 
 
 # ------------------------------------------------------------------ round 3: the security read's folds
@@ -1921,7 +1924,7 @@ def test_the_readme_digest_exclusions_and_the_reconnect_sentence_are_the_rulings
     digest_line = next(l for l in readme.splitlines() if l.startswith("- `digest <root>`"))
     assert "*.pyc" not in digest_line
     assert "every file under a `__pycache__/` directory is outside the binding" in readme
-    assert "refused unless a stop row for this session exists; nothing in this PR writes one" in readme
+    assert "A `server-stop` row, written by hand or by the mod, is read by nothing" in readme
 
 
 # ---- item 9: a refusal for a differing tree NAMES the differing paths (paths and hashes only, never content)
