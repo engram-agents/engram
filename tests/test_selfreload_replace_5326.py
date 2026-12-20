@@ -559,6 +559,9 @@ QUEUE_CASES = {
 }
 
 
+PENDING_CASES = {"young-job", "young-job-after-a-done-one", "young-job-beside-a-set-aside-one", "old-job"}
+
+
 @pytest.mark.parametrize("case", list(QUEUE_CASES))
 def test_a_pending_or_unreadable_snapshot_queue_is_refused(seat, case):
     pid = seat.spawn()
@@ -566,8 +569,13 @@ def test_a_pending_or_unreadable_snapshot_queue_is_refused(seat, case):
     for cmd in ("check", "stop"):
         r = seat.run(cmd)
         _refused(seat, r, pid)
-        assert "checkpoint, then call replace again" in r["stderr"], r
         assert "snapshot queue" in r["stderr"], r
+        if case in PENDING_CASES:
+            # a new checkpoint queues a new job: telling the agent to checkpoint would loop
+            assert "wait a few seconds, then call replace again; do not checkpoint again" in r["stderr"], r
+            assert "checkpoint, then call replace again" not in r["stderr"], r
+        else:
+            assert "checkpoint, then call replace again" in r["stderr"], r
 
 
 @pytest.mark.parametrize("entries", [

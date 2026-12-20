@@ -49,6 +49,8 @@ PREFIX = "selfreload_replace"
 PLUGIN = ("marketplace", "plugins", "engram")
 INSTALLED_MOD = PLUGIN + ("tools", "engram-selfreload")
 REMEDY = "checkpoint, then call replace again"
+# A new checkpoint queues a new snapshot job, so for a pending one the remedy is to wait.
+PENDING_REMEDY = "wait a few seconds, then call replace again; do not checkpoint again"
 POLL_S = 0.05
 
 
@@ -252,7 +254,7 @@ def check_saved(seat_home: str, session: str, matcher) -> None:
     if state not in ("ok", "backlog", "set_aside") or type(pending) is not int:
         raise no("the snapshot queue cannot be read")
     if pending != 0:
-        raise no(f"the snapshot queue has {pending} pending job(s)")
+        raise Refused(f"the snapshot queue has {pending} pending job(s); {PENDING_REMEDY}")
 
 
 # --------------------------------------------------------------------------- last-replace.txt
