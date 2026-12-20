@@ -1711,3 +1711,272 @@ def _reviewer_approval_state(pr_number, repo, reviewer_login) -> tuple:
     if state == "DISMISSED":
         return ("dismissed", f"{reviewer_login}'s latest review was dismissed")
     return ("unknown", f"unrecognized review state {state!r}")
+
+
+# ---------------------------------------------------------------------------
+# The strict ``peer -> merge`` gate composition (shared by the forum and any
+# other caller that must reach the identical verdict).
+# ---------------------------------------------------------------------------
+
+# Per-login verdicts that refuse an advance even when ANOTHER mapped login of the
+# same colleague is `approved_current` (R4).
+APPROVAL_BLOCKERS = frozenset({"changes_requested", "ambiguous", "unknown", "incomplete"})
+
+
+def bound_repo(pid: str, login_map_cfg: Optional[dict]) -> Optional[str]:
+    """The ``owner/repo`` (lower-case) the baton id's prefix maps to in the admin
+    ``repos`` table, or None when that cannot be known: no map configured / map
+    unreadable or untrusted / the id carries no ``<PREFIX>-<N>`` / the prefix is
+    not in the table. None keeps the narrow pre-round-5 behaviour (state it: with
+    no table there is nothing to check a repo against)."""
+    m = _ID_BIND_RE.fullmatch(pid or "")
+    cfg = login_map_cfg or {}
+    if m is None or not cfg.get("path"):
+        return None
+    try:
+        login_map = _load_login_map(
+            cfg.get("path"),
+            extra_trusted_uids=cfg.get("admin_uids") or (),
+            trust_anchor=cfg.get("trust_anchor") or "/",
+        )
+    except LoginMapError:
+        return None
+    return (getattr(login_map, "repos", None) or {}).get(m.group("prefix").upper())
+
+
+def advance_gate(pid: str, fields: dict, body: str, to_agent: str,
+                 login_map_cfg: Optional[dict], *, github_off: bool, off_texts: dict, warn):
+    """The ONE strict gate for the edge ``phase: peer -> phase: merge`` (#3039 U2b).
+
+    Called by BOTH spellings the forum offers -- ``POST /api/projects/<pid>/advance``
+    and a ``POST .../flip`` that resolves as this transition -- so a refusal is
+    identical (same text, same status) whichever door was used, and there is
+    no skip path. Any other caller that must reach the same verdict calls this
+    same function.
+
+    The caller owns what is deployment-specific: ``github_off`` is the
+    decision whether GitHub integration is off (nothing is read from GitHub);
+    ``off_texts`` is a dict with the three texts the off ticket carries
+    (``detail``, ``warning``, ``log_note``); ``warn(fmt, *args)`` is the
+    logging callable for the gate's advisory lines. A caller whose store can
+    hold a repeated frontmatter key refuses that BEFORE calling this.
+
+    Returns ``(refusal, ticket)``: ``refusal`` is ``(message, status)`` or
+    None; ``ticket`` (on pass) carries what the check-and-set write must
+    re-verify under the lock plus the two verdicts. ``ticket["noop"]`` is True
+    when the baton is already at ``merge`` (nothing to check, nothing to write).
+
+    Order: local checks first (anchor, phase, target, colleague, map), then CI
+    (red/pending refuse; ``unknown`` stays ADVISORY and is reported as a
+    warning), then the approval verdict (ONLY ``approved_current`` passes;
+    ``unknown``/``incomplete`` refuse). The two verdicts are kept separate in
+    the ticket and in the refusal text.
+    """
+    github_anchor = (fields.get("github") or "").strip().lower()
+    parsed = _parse_github_anchor(github_anchor)
+    if not github_anchor:
+        # Round 6 (R-b): no anchor => no PR to verify. Refused here, before any
+        # status/phase/gh work, naming the missing anchor.
+        return (
+            (f"'{pid}' has no github anchor, so there is no PR whose CI/approval the "
+             "peer->merge advance can verify. The anchor can only be set while the baton is "
+             "in 'fairy' (it is write-once afterwards); it cannot be added at peer/merge.", 422),
+            None,
+        )
+    if parsed is None or parsed[0] != "pr":
+        return (
+            (f"'{pid}' is not a PR baton (its github anchor must be "
+             "pr/<owner>/<repo>/<N>); the peer->merge advance applies only to PR batons.", 422),
+            None,
+        )
+    pr_num, pr_repo = parsed[2], parsed[1]
+    anchor_shown = None
+    if pr_repo is None:
+        # Round 6 (D1): DERIVE, never write. An unqualified ``pr/<N>`` is read as
+        # ``pr/<repos[prefix]>/<N>`` -- the repo comes from the admin login map by
+        # the baton id's prefix, never from the request -- so a legacy unqualified
+        # peer baton can still advance without any anchor write. The number is
+        # still bound to the id below. No map / unmapped prefix => refused, as ever.
+        anchor_shown = github_anchor
+        pr_repo = bound_repo(pid, login_map_cfg)
+    if pr_repo is None:
+        # Same refusal as the weak flip gate has always given (#1918/#2511).
+        return (
+            (f"'{pid}' has no repo-qualified github anchor -- refusing to "
+             f"guess which repo's PR #{pr_num} to verify "
+             "CI/approval/colleague state against. Run "
+             f"'baton anchor {pid} --github pr/<owner>/<repo>/{pr_num}' "
+             "first.", 422),
+            None,
+        )
+    status = (fields.get("status") or "").strip().lower()
+    if status in ("merged", "cancelled"):
+        return ((f"'{pid}' is {status}; cannot advance a closed baton.", 422), None)
+
+    try:
+        cur_phase, _legacy = _resolve_phase(fields, is_bunch=False)
+    except PoolSentinelUnresolved as e:
+        return ((f"cannot evaluate flip gate for {pid}: {e}", 422), None)
+    if cur_phase == "merge":
+        return (None, {"noop": True})
+    if cur_phase not in ("peer", ""):
+        # #3914: message-only. A 'fairy' baton WITH a colleague reaches 'peer' only
+        # via a flip to that colleague (it writes fairy->peer), so say so, naming the
+        # baton id and the colleague. Fairy without a colleague (no such route) and
+        # every other phase keep the text below exactly. Status stays 409.
+        msg = (f"'{pid}' is in phase {cur_phase!r}, not 'peer'; the peer->merge "
+               "advance applies only to a baton in the peer phase.")
+        hint_colleague = (fields.get("colleague") or "").strip().lower()
+        if cur_phase == "fairy" and hint_colleague:
+            msg += (f" To reach peer, flip it to its colleague first "
+                    f"(baton flip {pid} {hint_colleague}), which writes the "
+                    "fairy->peer transition; then advance.")
+        return ((msg, 409), None)
+
+    to_agent = (to_agent or "").strip().lower()
+    current_holder = (fields.get("turn") or "").strip().lower()
+    colleague_name = (fields.get("colleague") or "").strip().lower()
+    author_name = (fields.get("author") or "").strip().lower() or _derive_legacy_author(body)
+    participants = [
+        p.strip().lower()
+        for p in re.split(r"[,\[\]]", fields.get("participants", ""))
+        if p.strip()
+    ]
+    try:
+        is_sentinel = _is_legacy_pool_sentinel(to_agent)
+        is_merge_target = _is_maintainer_flip(to_agent, current_holder, colleague_name, author_name)
+    except PoolSentinelUnresolved as e:
+        return ((f"cannot evaluate flip gate for {pid}: {e}", 422), None)
+    if not is_sentinel and to_agent not in participants:
+        return (
+            (f"'{to_agent}' is not a participant in {pid} (participants: {participants}); "
+             "name the merge seat.", 422),
+            None,
+        )
+    if not is_merge_target:
+        return (
+            (f"'{to_agent}' is not a merge-seat target for {pid}: it is the current "
+             "holder, the colleague, or the author.", 422),
+            None,
+        )
+
+    if not colleague_name:
+        return (
+            (f"{pid} has no colleague assigned, so there is no reviewer whose approval "
+             "the peer->merge advance can check. Set one: "
+             f"'baton set-colleague {pid} <agent>'.", 422),
+            None,
+        )
+    cfg = login_map_cfg or {}
+    if github_off:
+        # #3568 OFF: nothing is read from GitHub, so no login map is REQUIRED and no
+        # approval can be checked. The id<->anchor binding is not a GitHub read: it
+        # still applies whenever a map (the only home of the ``repos`` table) loads.
+        try:
+            off_map = _load_login_map(
+                cfg.get("path"),
+                extra_trusted_uids=cfg.get("admin_uids") or (),
+                trust_anchor=cfg.get("trust_anchor") or "/",
+            )
+        except LoginMapError:
+            off_map = None
+        if off_map is not None:
+            off_binding = _anchor_id_binding_refusal(
+                pid, pr_repo, pr_num, getattr(off_map, "repos", None), anchor_shown=anchor_shown)
+            if off_binding is not None:
+                return ((off_binding, 422), None)
+        warn(
+            "advance gate: GitHub integration is off -- advancing %s without reading CI or approval", pid)
+        return (
+            None,
+            {
+                "noop": False,
+                "anchor": github_anchor,
+                "colleague": colleague_name,
+                "pr": pr_num,
+                "repo": pr_repo,
+                "ci": {"state": "unknown", "detail": off_texts["detail"]},
+                "approval": {"state": "unknown", "detail": off_texts["detail"]},
+                "warnings": [off_texts["warning"]],
+                "log_note": off_texts["log_note"],
+            },
+        )
+    try:
+        login_map = _load_login_map(
+            cfg.get("path"),
+            extra_trusted_uids=cfg.get("admin_uids") or (),
+            trust_anchor=cfg.get("trust_anchor") or "/",
+        )
+    except LoginMapError as e:
+        return ((str(e), 422), None)
+    # A2 (round 4): the baton id binds the anchor's number AND repo -- checked
+    # BEFORE any GitHub call, so a re-pointed or mis-anchored baton never even
+    # causes a query against the wrong PR.
+    binding_refusal = _anchor_id_binding_refusal(
+        pid, pr_repo, pr_num, getattr(login_map, "repos", None), anchor_shown=anchor_shown)
+    if binding_refusal is not None:
+        return ((binding_refusal, 422), None)
+    logins = login_map.get(colleague_name)
+    if not logins:
+        return (
+            (f"colleague '{colleague_name}' has no entry in the baton login map, so their "
+             "GitHub approval cannot be identified. The admin must add the mapping.", 422),
+            None,
+        )
+
+    ci_state, ci_detail = _pr_ci_state(pr_num, repo=pr_repo)
+    if ci_state in ("red", "pending"):
+        return (
+            (f"CI is {ci_state} on PR #{pr_num} ({ci_detail}) -- the current "
+             "tip is not merge-ready. Re-flip when checks are green.", 422),
+            None,
+        )
+    warnings = []
+    if ci_state == "unknown":
+        warn(
+            "advance gate: could not verify CI state for PR #%s (%s) -- proceeding anyway",
+            pr_num, ci_detail,
+        )
+        warnings.append(f"could not verify CI state for PR #{pr_num} ({ci_detail}); CI is advisory here")
+
+    # R4 (round 4): EVERY mapped login is read (no stopping at the first
+    # approval). Pass = at least one `approved_current` AND no login's verdict is
+    # a blocker -- `changes_requested` / `ambiguous` (an objection or an
+    # unorderable pair of opinions) or `unknown` / `incomplete` (we could not
+    # tell whether that login objects: unknown must not render as permitted).
+    # `no_review` / `dismissed` / `stale_head` / `self_review` beside an
+    # approving login are fine -- they hold no standing objection.
+    verdicts = []
+    approval = None
+    for login in logins:
+        state, detail = _reviewer_approval_state(pr_num, pr_repo, login)
+        verdicts.append((login, state, detail))
+        if state == "approved_current" and approval is None:
+            approval = (state, detail)
+    blockers = [v for v in verdicts if v[1] in APPROVAL_BLOCKERS]
+    if approval is None or blockers:
+        shown = "; ".join(f"{login}: {state} ({detail})" for login, state, detail in verdicts)
+        why = (
+            "a mapped login of the colleague objects or cannot be read"
+            if approval is not None else "no current approval"
+        )
+        return (
+            (f"approval check refused on PR #{pr_num}: {why} by "
+             f"{colleague_name}'s mapped GitHub account(s) ({shown}). Only an APPROVED review on the "
+             "current head, still that account's latest opinionated review, with no other mapped "
+             "login objecting, advances peer -> merge.", 422),
+            None,
+        )
+    return (
+        None,
+        {
+            "noop": False,
+            "anchor": github_anchor,
+            "colleague": colleague_name,
+            "pr": pr_num,
+            "repo": pr_repo,
+            "ci": {"state": ci_state, "detail": ci_detail},
+            "approval": {"state": approval[0], "detail": approval[1]},
+            "warnings": warnings,
+        },
+    )
