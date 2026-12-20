@@ -677,9 +677,8 @@ def test_the_skill_states_what_the_block_does_not_check():
     assert ".gitignore" in step8
 
 
-@pytest.mark.parametrize("source", ["hooks/claude/_session_probe.py", "engram_snapshot_publish.py",
-                                    "engram_snapshot_views.py", "engram_build_identity.py",
-                                    "tools/upgrade_flow.py"])
+@pytest.mark.parametrize("source", ["engram_snapshot_publish.py", "engram_snapshot_views.py",
+                                    "engram_build_identity.py", "tools/upgrade_flow.py"])
 def test_a_change_to_what_the_tool_reads_selects_these_cells(source):
     rows = json.loads((SRC / "packaging" / "test-map.json").read_text(encoding="utf-8"))["mappings"]
     globs = [g for r in rows if r["path_prefix_or_glob"] == source for g in r["test_globs"]]

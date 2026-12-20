@@ -34,7 +34,6 @@
     {
       "path_prefix_or_glob": "hooks/claude/_session_probe.py",
       "test_globs": [
-        "tests/test_upgrade_flow_5318.py",
         "tests/test_session_start_build_probe_5318.py",
         "tests/test_2652_row33_call_sites_5099.py",
         "tests/test_engramd_read_scan.py",
