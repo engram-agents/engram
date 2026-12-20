@@ -7,6 +7,7 @@ against a scratch ENGRAM home, with a fake `systemctl` first on PATH, so no cell
 units, store or plugin.
 """
 
+import ast
 import grp
 import json
 import os
@@ -135,6 +136,13 @@ def _lines(done):
     return done.stdout.splitlines()
 
 
+def _kept(done):
+    """open-log that records nothing because a window is already open: its own exit code, 4."""
+    assert done.returncode == 4, done.stdout + done.stderr
+    assert "already open" in done.stdout
+    return done.stdout
+
+
 # -- the closed set of steps --------------------------------------------------------------------
 
 
@@ -182,8 +190,7 @@ def test_second_open_log_never_overwrites(seat):
     before = seat.logs()[0].read_text()
     seat.build(NEW)
     seat.unit(9)
-    out = _ok(seat.open_log())
-    assert "already open" in out
+    _kept(seat.open_log())
     assert len(seat.logs()) == 1
     assert seat.logs()[0].read_text() == before
     _ok(seat.checks())
@@ -205,14 +212,81 @@ def test_a_passing_after_verify_ends_the_window(seat):
 def test_a_passing_intermediate_step_does_not_end_the_window(seat):
     _ok(seat.open_log())
     _ok(seat.checks("after-rebuild"))
-    assert "already open" in _ok(seat.open_log())
+    _kept(seat.open_log())
 
 
 def test_a_blocked_after_verify_does_not_end_the_window(seat):
     _ok(seat.open_log())
     seat.snapshots(0o755)
     assert seat.checks().returncode == 1
-    assert "already open" in _ok(seat.open_log())
+    _kept(seat.open_log())
+
+
+# -- a window with no open record is not an open window -------------------------------------------
+
+
+@linux_only
+@pytest.mark.parametrize("step", STEPS[1:-1])
+def test_open_log_starts_a_new_window_after_a_middle_step_made_one(seat, step):
+    seat.unit(3)
+    _ok(seat.checks(step))
+    old = seat.logs()[0].read_bytes()
+    seat.build(NEW)
+    seat.unit(6)
+    out = _ok(seat.open_log())
+    assert "already open" not in out
+    assert [p.name for p in seat.logs()] == ["window-000001.jsonl", "window-000002.jsonl"]
+    assert seat.logs()[0].read_bytes() == old
+    (record,) = seat.records()
+    assert record["event"] == "open" and record["step"] == "before-rebuild"
+    assert record["from_build"] == NEW and record["nrestarts"] == 6
+
+
+@pytest.mark.parametrize("content", [b"", b"not json\n", b'{"step": "before-rebuild", "event": "op'])
+def test_open_log_leaves_a_window_it_cannot_find_an_open_record_in_and_starts_the_next(seat, content):
+    (seat.home / "upgrade-logs").mkdir()
+    old = seat.home / "upgrade-logs" / "window-000007.jsonl"
+    old.write_bytes(content)
+    _ok(seat.open_log())
+    assert [p.name for p in seat.logs()] == ["window-000007.jsonl", "window-000008.jsonl"]
+    assert old.read_bytes() == content
+    assert seat.records()[0]["event"] == "open"
+
+
+def test_after_that_open_log_later_steps_append_to_the_new_window(seat):
+    _ok(seat.checks("after-rebuild"))
+    old = seat.logs()[0].read_bytes()
+    _ok(seat.open_log())
+    for step in STEPS[1:]:
+        _ok(seat.checks(step))
+    assert len(seat.logs()) == 2
+    assert seat.logs()[0].read_bytes() == old
+    assert [r["step"] for r in seat.records()] == [*STEPS, "after-verify"]
+    (line,) = seat.transitions()
+    assert line["from_build"] == OLD
+    assert "already open" not in _ok(seat.open_log())
+
+
+def test_middle_steps_with_no_open_log_still_share_one_window(seat):
+    for step in STEPS[1:-1]:
+        _ok(seat.checks(step))
+    assert len(seat.logs()) == 1
+    assert [r["step"] for r in seat.records()] == list(STEPS[1:-1])
+
+
+def test_a_window_with_an_open_record_is_kept_byte_identical_after_a_middle_step(seat):
+    _ok(seat.open_log())
+    _ok(seat.checks("before-reconnect"))
+    old = seat.logs()[0].read_bytes()
+    _kept(seat.open_log())
+    assert len(seat.logs()) == 1
+    assert seat.logs()[0].read_bytes() == old
+
+
+def test_the_module_docstring_lists_exit_code_4():
+    doc = ast.get_docstring(ast.parse((SRC / "tools" / "upgrade_flow.py").read_text(encoding="utf-8")))
+    codes = " ".join(doc[doc.index("Exit codes:"):].split())
+    assert "4 open-log recorded nothing" in codes
 
 
 # -- the transition line ------------------------------------------------------------------------
@@ -444,7 +518,7 @@ def test_the_already_open_message_says_how_to_set_the_window_aside(seat):
     kept = []
     for _ in range(2):
         _ok(seat.open_log())
-        out = _ok(seat.open_log())
+        out = _kept(seat.open_log())
         (log,) = [p for p in seat.logs() if p.name.endswith(".jsonl")]
         content = log.read_text()
         assert "delete" not in out
@@ -694,12 +768,52 @@ def test_the_skill_opens_the_log_before_the_rebuild_and_checks_in_verify():
     assert "BLOCK" in step8
 
 
-def test_both_skill_blocks_set_the_user_runtime_directory():
-    text = SKILL.read_text(encoding="utf-8")
+def _bash_blocks(text):
+    return [b.split("```")[0] for b in text.split("```bash")[1:]]
+
+
+def _tool_steps():
+    tree = ast.parse((SRC / "tools" / "upgrade_flow.py").read_text(encoding="utf-8"))
+    (value,) = [n.value for n in tree.body
+                if isinstance(n, ast.Assign) and [getattr(x, "id", None) for x in n.targets] == ["STEPS"]]
+    return ast.literal_eval(value)
+
+
+def _call(step):
+    """The call that records `step` in a skill block; open-log stands for the first step."""
+    return 'upgrade_flow.py" ' + ("open-log" if step == _tool_steps()[0] else f"checks --step {step}")
+
+
+def test_every_step_of_the_tool_has_a_call_in_the_skill():
+    blocks = _bash_blocks(SKILL.read_text(encoding="utf-8"))
+    missing = [s for s in _tool_steps() if not any(_call(s) in b for b in blocks)]
+    assert missing == []
+
+
+def test_every_skill_block_that_calls_the_tool_is_self_contained():
+    """Each shell block is a fresh shell."""
     export = 'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"'
-    blocks = [b for b in text.split("```bash")[1:] if "upgrade_flow.py" in b.split("```")[0]]
-    assert len(blocks) == 2
-    assert all(export in b.split("```")[0] for b in blocks)
+    root = 'ROOT="${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}"'
+    blocks = [b for b in _bash_blocks(SKILL.read_text(encoding="utf-8")) if "upgrade_flow.py" in b]
+    assert len(blocks) == len(_tool_steps())
+    assert all(export in b and root in b for b in blocks)
+
+
+def test_the_blocks_before_verify_skip_a_tree_without_the_tool():
+    blocks = _bash_blocks(SKILL.read_text(encoding="utf-8"))
+    for step in _tool_steps()[:-1]:
+        (block,) = [b for b in blocks if _call(step) in b]
+        assert block.index('if [ -f "$ROOT/tools/upgrade_flow.py" ]; then') < block.index(_call(step))
+
+
+def test_each_middle_step_is_recorded_before_the_action_it_names():
+    text = SKILL.read_text(encoding="utf-8")
+    step3 = _section(text, "## Step 3 ", "## Step 4 ")
+    assert step3.index('--target "$TARGET"') < step3.index(_call("after-rebuild"))
+    step5 = _section(text, "## Step 5 ", "## Step 5.5 ")
+    assert step5.index(_call("before-reconnect")) < step5.index("**Which route")
+    owner = _section(text, "### (b) engramd owner", "### (c) Gate")
+    assert owner.index("**Neither:**") < owner.index(_call("before-owner-restart")) < owner.index("**(b1)")
 
 
 def test_the_skill_states_what_the_block_does_not_check():
