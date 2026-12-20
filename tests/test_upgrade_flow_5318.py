@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -369,7 +370,7 @@ def test_a_shared_publish_directory_is_judged_as_the_shared_one(seat, mode, extr
     assert (d.stat().st_mode & 0o7777) == mode
 
 
-@pytest.mark.parametrize("mode", [0o700, 0o2770, 0o1750])
+@pytest.mark.parametrize("mode", [0o700, 0o2770, 0o1750, 0o4750])
 def test_the_printed_command_for_a_shared_directory_keeps_it_shared(seat, mode):
     _shared_config(seat)
     d = _shared_dir(seat, mode)
@@ -385,6 +386,26 @@ def test_an_absent_shared_directory_blocks_because_the_publisher_does_not_create
     done = seat.checks()
     assert done.returncode == 1
     assert "dir_missing" in done.stdout and "mode 700" not in done.stdout
+
+
+def test_a_symlink_to_the_configured_shared_directory_is_the_shared_one(seat):
+    real = seat.home / "published"
+    real.mkdir()
+    os.chown(real, -1, os.getegid())
+    real.chmod(0o750)
+    (seat.home / "snapshots").symlink_to(real)
+    _shared_config(seat, dir=str(real))
+    assert "BLOCK" not in _ok(seat.checks())
+
+
+def test_an_unknown_reader_group_points_at_the_config_not_the_directory(seat):
+    _shared_config(seat, reader_group="no-such-group-5318")
+    _shared_dir(seat, 0o750)
+    done = seat.checks()
+    assert done.returncode == 1 and "group_unknown" in done.stdout
+    first = _lines(done)[0]
+    assert "no-such-group-5318" in first and "reader_group" in first and "config.json" in first
+    assert "real directory" not in first
 
 
 def test_a_shared_directory_elsewhere_leaves_the_own_view_rule(seat):
@@ -418,12 +439,21 @@ def test_the_own_db_remedy_promises_nothing(seat):
     assert str(d / "own.db") in first and "rebuild" not in first
 
 
-def test_the_already_open_message_says_how_to_discard_the_window(seat):
-    _ok(seat.open_log())
-    out = _ok(seat.open_log())
-    log = seat.logs()[0]
-    assert f"delete {log}" in out
-    log.unlink()
+def test_the_already_open_message_says_how_to_set_the_window_aside(seat):
+    """A rename, so the record is kept; a second one must not overwrite the first."""
+    kept = []
+    for _ in range(2):
+        _ok(seat.open_log())
+        out = _ok(seat.open_log())
+        (log,) = [p for p in seat.logs() if p.name.endswith(".jsonl")]
+        content = log.read_text()
+        assert "delete" not in out
+        command = next(line for line in out.splitlines() if "run: " in line).split("run: ", 1)[1]
+        subprocess.run(["sh", "-c", command.split("; then ")[0]], check=True)
+        assert not log.exists()
+        kept.append(content)
+        time.sleep(1.1)  # the kept name carries the second
+    assert sorted(p.read_text() for p in seat.logs()) == sorted(kept)
     assert "already open" not in _ok(seat.open_log())
 
 
@@ -675,6 +705,7 @@ def test_both_skill_blocks_set_the_user_runtime_directory():
 def test_the_skill_states_what_the_block_does_not_check():
     step8 = _section(SKILL.read_text(encoding="utf-8"), "## Step 8 ", "## Step 9 ")
     assert ".gitignore" in step8
+    assert "only when that directory exists" in step8
 
 
 @pytest.mark.parametrize("source", ["engram_snapshot_publish.py", "engram_snapshot_views.py",

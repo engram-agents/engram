@@ -135,7 +135,12 @@ def snapshot_verdict(home: Path):
         if result.ok is True:
             return None
         reason = str(result.reason)  # a None reason must not read as a pass
-        return reason, str(result.detail), _block_action(cfg, spec, reason, publish)
+        if reason == "group_unknown":
+            action = (f"create the group {shlex.quote(str(cfg.reader_group))}, or fix snapshot_publish.reader_group "
+                      f"in {shlex.quote(str(home / 'config.json'))}")
+        else:
+            action = _block_action(cfg, spec, reason, publish)
+        return reason, str(result.detail), action
     except (Exception, SystemExit) as exc:  # noqa: BLE001
         return _cannot_check(path, f"{type(exc).__name__}: {exc}")
 
@@ -237,7 +242,10 @@ def open_log(home: Path) -> int:
             print(_short(f"an upgrade window is already open (since {since}); nothing recorded"))
             print(_short(f"log: {path}"))
             # not cut: a cut path would name another file
-            print(f"if that window was abandoned, delete {path} and run open-log again")
+            # a rename keeps the record; the new name is not one latest_log reads
+            aside = f"{path}.abandoned-{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}"
+            print(f"if that window was abandoned, run: mv -n {shlex.quote(str(path))} {shlex.quote(aside)}; "
+                  "then run open-log again")
             return EXIT_OK
         build, count = installed_build(), restart_count(home)
         path = _new_log(home, number)
