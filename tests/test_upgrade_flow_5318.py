@@ -503,7 +503,7 @@ def _section(text, start, end):
 def test_the_skill_opens_the_log_before_the_rebuild_and_checks_in_verify():
     text = SKILL.read_text(encoding="utf-8")
     step3 = _section(text, "## Step 3 ", "## Step 4 ")
-    assert step3.index('upgrade_flow.py" open-log') < step3.index("install-local-marketplace.sh --target")
+    assert step3.index('upgrade_flow.py" open-log') < step3.index('--target "$TARGET"')
     assert "first upgrade" in step3
     step8 = _section(text, "## Step 8 ", "## Step 9 ")
     assert 'upgrade_flow.py" checks --step after-verify' in step8
