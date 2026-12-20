@@ -10,6 +10,7 @@
 One log file per window, <home>/upgrade-logs/window-NNNNNN.jsonl, one JSON object per line, each with
 its `step`. A window ends at an after-verify `checks` that passes. `checks` also works with no window
 (the first upgrade onto this tool): from_build and the restart count before are then "unknown".
+To open-log a window with no `open` record is not an open one: it starts the next.
 
 The tool sends no signal, restarts nothing, opens no store and changes no permission.
 
@@ -18,7 +19,8 @@ variable or a checkout. The build identity reader, the restart-count read and th
 check are the owner's, the session probe's and the publisher's own.
 
 Exit codes: 0 ok; 1 BLOCK (the first output line is the action); 2 usage (unknown step, relative
-ENGRAM_HOME); 3 the log could not be read or written. Stdlib only.
+ENGRAM_HOME); 3 the log could not be read or written; 4 open-log recorded nothing because a window is
+already open. Stdlib only.
 """
 
 from __future__ import annotations
@@ -37,7 +39,7 @@ STEPS = ("before-rebuild", "after-rebuild", "before-reconnect", "before-owner-re
 FINAL_STEP = STEPS[-1]
 LOG_DIRNAME = "upgrade-logs"
 UNKNOWN = "unknown"
-EXIT_OK, EXIT_BLOCK, EXIT_USAGE, EXIT_LOG = 0, 1, 2, 3
+EXIT_OK, EXIT_BLOCK, EXIT_USAGE, EXIT_LOG, EXIT_ALREADY_OPEN = 0, 1, 2, 3, 4
 
 _LOG_NAME = re.compile(r"window-([0-9]{6,})\.jsonl")
 _UNIT_BUDGET_S = 10.0
@@ -237,7 +239,8 @@ def _log_error(exc: LogError) -> None:
 def open_log(home: Path) -> int:
     try:
         path, number, records = latest_log(home)
-        if path is not None and not _is_closed(records):
+        # a window that a middle step made on its own has no `open` record: nothing in it to keep
+        if not _is_closed(records) and any(r.get("event") == "open" for r in records):
             since = records[0].get("at") if records else UNKNOWN
             print(_short(f"an upgrade window is already open (since {since}); nothing recorded"))
             print(_short(f"log: {path}"))
@@ -246,7 +249,7 @@ def open_log(home: Path) -> int:
             aside = f"{path}.abandoned-{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}"
             print(f"if that window was abandoned, run: mv -n {shlex.quote(str(path))} {shlex.quote(aside)}; "
                   "then run open-log again")
-            return EXIT_OK
+            return EXIT_ALREADY_OPEN
         build, count = installed_build(), restart_count(home)
         path = _new_log(home, number)
         append(path, [{"step": STEPS[0], "event": "open", "at": _now(), "from_build": build,
