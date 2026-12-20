@@ -7061,6 +7061,7 @@ def engram_derive(payload_json: str) -> str:
                 premises to the conclusion. Show your work.
             reasoning_type (str, optional): The type of logical argument. See
                 _derive_impl docstring for the full list and confidence discounts.
+                ABDUCTIVE: abductive_best_explanation = the hypothesis that best fits the premises, rivals not ruled out (x0.80, cap 0.80); abductive_elimination = rivals named and each ruled out by a cited premise, so the one left stands (x0.88, cap 0.90).
                 DISCIPLINE NOTE — inductive_generalization: use only when
                 premises are from MULTIPLE INDEPENDENT nodes citing DISTINCT
                 evidence sources (typically 2+). NOT for: restating a single

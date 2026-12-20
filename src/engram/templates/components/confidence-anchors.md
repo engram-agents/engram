@@ -6,7 +6,7 @@ surfaces: [CLAUDE.md]
 anchor: "Confidence calibration anchors"
 order: 10
 merge: replace
-version: 2
+version: 3
 ---
 ## Confidence calibration anchors
 
@@ -24,6 +24,7 @@ Confidence is computed, not chosen. Observations take it from `quote_type` + `so
 - `0.92+` — inductive_generalization with broad support
 - `0.75` — deductive_modus_ponens (never above the weakest premise)
 - `0.55` — abductive_best_explanation: tentative best fit
+- `0.60` — abductive_elimination: rivals named, each ruled out by a cited node
 - `0.45` — inductive_analogy: structural similarity only
 - `0.25` — speculative or open-question recommendation
 
