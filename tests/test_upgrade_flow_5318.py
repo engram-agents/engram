@@ -439,6 +439,54 @@ def test_a_torn_last_line_does_not_swallow_the_next_record(seat):
     assert "already open" not in _ok(seat.open_log())
 
 
+def test_the_one_record_appended_after_a_torn_line_is_still_readable(seat):
+    """One intermediate step appends exactly one record, so a missing newline cannot hide behind a
+    second record that lands on its own line."""
+    _ok(seat.open_log())
+    log = seat.logs()[0]
+    log.write_text(log.read_text() + '{"step": "after-reb')
+    _ok(seat.checks("before-reconnect"))
+    readable = []
+    for line in log.read_text().splitlines():
+        try:
+            readable.append(json.loads(line)["step"])
+        except ValueError:
+            pass
+    assert readable == ["before-rebuild", "before-reconnect"]
+
+
+_UNTELLING_PUBLISHER = """
+import collections
+
+PublishConfig = collections.namedtuple("PublishConfig", "enabled dir reader_group view")
+OWN_DEST = None
+Result = collections.namedtuple("Result", "ok reason detail")
+
+
+def check_destination(cfg, spec):
+    return Result(%s, %s, "stub")
+"""
+
+
+@pytest.mark.parametrize("ok", ["None", "1", "'yes'"])
+@pytest.mark.parametrize("reason", ["'checked'", "None"])
+def test_a_verdict_that_is_neither_true_nor_false_blocks(seat, ok, reason):
+    seat.snapshots(0o700)
+    (seat.root / "engram_snapshot_publish.py").write_text(_UNTELLING_PUBLISHER % (ok, reason))
+    done = seat.checks()
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert _lines(done)[0].startswith("BLOCK: ")
+
+
+def test_the_log_directory_is_created_private(seat):
+    old = os.umask(0o022)  # inherited by the tool; a tighter umask would hide a looser mode
+    try:
+        _ok(seat.open_log())
+    finally:
+        os.umask(old)
+    assert ((seat.home / "upgrade-logs").stat().st_mode & 0o7777) == 0o700
+
+
 # -- an unwritable log --------------------------------------------------------------------------
 
 

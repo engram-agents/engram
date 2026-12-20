@@ -120,7 +120,7 @@ def snapshot_verdict(home: Path):
         result = publish.check_destination(cfg, publish.OWN_DEST)
         if result.ok is True:
             return None, ""
-        return result.reason, result.detail
+        return str(result.reason), str(result.detail)  # a None reason must not read as a pass
     except (Exception, SystemExit) as exc:  # noqa: BLE001
         return "check_unavailable", f"{type(exc).__name__}: {exc}"
 
