@@ -10,7 +10,7 @@
 One log file per window, <home>/upgrade-logs/window-NNNNNN.jsonl, one JSON object per line, each with
 its `step`. A window ends at an after-verify `checks` that passes. `checks` also works with no window
 (the first upgrade onto this tool): from_build and the restart count before are then "unknown".
-To open-log a window with no `open` record is not an open one: it starts the next.
+open-log does not treat a window with no `open` record as open: it starts the next one.
 
 The tool sends no signal, restarts nothing, opens no store and changes no permission.
 
@@ -241,7 +241,7 @@ def open_log(home: Path) -> int:
         path, number, records = latest_log(home)
         # a window that a middle step made on its own has no `open` record: nothing in it to keep
         if not _is_closed(records) and any(r.get("event") == "open" for r in records):
-            since = records[0].get("at") if records else UNKNOWN
+            since = records[0].get("at")
             print(_short(f"an upgrade window is already open (since {since}); nothing recorded"))
             print(_short(f"log: {path}"))
             # not cut: a cut path would name another file
@@ -251,6 +251,12 @@ def open_log(home: Path) -> int:
                   "then run open-log again")
             return EXIT_ALREADY_OPEN
         build, count = installed_build(), restart_count(home)
+        # A never-opened, unclosed window that logged the installed build: this may be a re-run after its
+        # rebuild or the next upgrade after it was never verified. The data cannot tell which, so
+        # "unknown" is chosen over a possibly false "before" value.
+        if records and not _is_closed(records) and (
+                build == UNKNOWN or any(_shaped_build(r.get("build")) == build for r in records)):
+            build, count = UNKNOWN, UNKNOWN
         path = _new_log(home, number)
         append(path, [{"step": STEPS[0], "event": "open", "at": _now(), "from_build": build,
                        "nrestarts": count}])

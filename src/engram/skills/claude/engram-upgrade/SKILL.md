@@ -128,7 +128,7 @@ else
 fi
 ```
 
-On the first upgrade onto this text the installed tree does not have the tool yet, so open-log is skipped: go on. Step 8's check still runs, and reports the earlier build and restart count as `unknown`.
+On the first upgrade onto this text the installed tree does not have the tool yet, so open-log is skipped: go on. Step 8's check still runs, and reports the earlier build and restart count as `unknown`. They also read `unknown` when an earlier attempt logged middle steps without open-log and never passed Step 8, and the installed build is one it logged or cannot be read (running Step 3 again after the rebuild, for example).
 
 Exit 4 from open-log is not a failure: an earlier attempt's window is kept. Go on, or set it aside with the printed command and run open-log again.
 
