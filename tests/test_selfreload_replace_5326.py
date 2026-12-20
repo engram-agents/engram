@@ -594,6 +594,17 @@ def test_an_installed_tree_without_the_queue_reader_is_refused(seat):
     _refused(seat, seat.run("stop"), pid)
 
 
+def test_a_queue_reader_that_raises_is_refused(seat):
+    pid = seat.spawn()
+    reader = seat.home / "marketplace" / "plugins" / "engram" / "engram_snapshot_backlog.py"
+    reader.write_text("def read_backlog(engram_home):\n    raise RuntimeError('boom')\n")
+    for cmd in ("check", "stop"):
+        r = seat.run(cmd)
+        _refused(seat, r, pid)
+        assert ("the snapshot queue cannot be read (RuntimeError); checkpoint, then call replace again"
+                in r["stderr"]), r
+
+
 # ---------------------------------------------------------------- narrow cells, each against one wrong rule
 
 

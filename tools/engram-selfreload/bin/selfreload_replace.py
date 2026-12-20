@@ -49,8 +49,10 @@ PREFIX = "selfreload_replace"
 PLUGIN = ("marketplace", "plugins", "engram")
 INSTALLED_MOD = PLUGIN + ("tools", "engram-selfreload")
 REMEDY = "checkpoint, then call replace again"
-# A new checkpoint queues a new snapshot job, so for a pending one the remedy is to wait.
-PENDING_REMEDY = "wait a few seconds, then call replace again; do not checkpoint again"
+# A checkpoint normally queues a new snapshot job, so for a pending one the remedy is to wait. A job that keeps
+# failing can stay pending, so the wait has an end.
+PENDING_REMEDY = ("wait a few seconds, then call replace again; do not checkpoint again; if this repeats after a "
+                  "few minutes, stop retrying and use the typed reconnect command")
 POLL_S = 0.05
 
 
