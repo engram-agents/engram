@@ -116,6 +116,20 @@ git -C "$SOURCE_DIR" log --oneline "$DEPLOYED..origin/$UPSTREAM_BRANCH" -- "src/
 
 ## Step 3 — Rebuild + re-assemble the local marketplace (agent-run)
 
+**First, open the upgrade log**, before anything is rebuilt. It records the installed build and the owner unit's restart count:
+
+```bash
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"   # without it systemctl --user fails and the restart count reads unknown
+ROOT="${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}"
+if [ -f "$ROOT/tools/upgrade_flow.py" ]; then
+  "$HOME/.engram/venv/bin/python3" "$ROOT/tools/upgrade_flow.py" open-log; echo "exit $?"
+else
+  echo "upgrade_flow.py is not installed yet: open-log skipped"
+fi
+```
+
+On the first upgrade onto this text the installed tree does not have the tool yet, so open-log is skipped: go on. Step 8's check still runs, and reports the earlier build and restart count as `unknown`.
+
 First identify the host target. In Codex sessions, use `codex`; otherwise default to `claude-code`.
 
 ```bash
@@ -443,6 +457,16 @@ Then through the **plugin MCP** (after Step 5's reconnect): call `engram_stats` 
 
 **It does NOT establish that the new server is running.** A node count cannot discriminate a reconnected process from one that never restarted. And the `version` block in the same response is *worse* than merely silent about it: the `version` section of `engram_stats.py` does a `read_text` on `${ENGRAM_HOME:-$HOME/.engram}/.deployed-version` **inside the request handler**, at call time, with no caching — and Step 3 rewrote that marker. **So a server that never reconnected reports the new `alpha_sha` identically.** (Finding: Mira, 2026-09-07, from correcting an over-confident upgrade certification; re-verified against the source 2026-09-10.)
 
+### The fixed upgrade checks (run it; a BLOCK fails the upgrade)
+
+```bash
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"   # without it systemctl --user fails and the restart count reads unknown
+ROOT="${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}"
+"$HOME/.engram/venv/bin/python3" "$ROOT/tools/upgrade_flow.py" checks --step after-verify; echo "exit $?"
+```
+
+Exit 0: the checks passed and the upgrade window is closed. **Exit 1 means BLOCK: the upgrade is not done.** The first line says what to do; do it, then run the command again. Today the block is one thing: `<ENGRAM home>/snapshots` fails the snapshot publisher's destination checks (directory kind, owner, mode, the published file, and the group when it is also the shared publish directory), or the publish config is unusable. That config block applies only when that directory exists; with no `snapshots` directory it passes. Most often its mode is not 700. Nothing else in this step would show that. The publisher's `.gitignore` step is not checked, so a pass does not rule out that refusal. The tool changes nothing itself. Exit 3: the upgrade log could not be read or written; the verdict is still printed, and the named error says what to fix. The restart line does not block: `unknown` is not zero, and `INCREASED` means the owner unit restarted by itself during the window, so read its journal.
+
 ### The check that DOES discriminate
 
 Run this in addition, not instead. Paste it whole — the guards are the point, not decoration.
@@ -535,7 +559,7 @@ On Codex, also verify installed-cache files match the marketplace if hooks are t
 
 **For a thorough operational health check** (recommended after any upgrade): load and run the `engram-health-exam` skill. It covers the full runtime layer — hook delivery, surface daemon, viz server, config sanity, schema/migration — beyond the single `engram_stats` probe above. The `engram_stats` call here is the minimum gate; `engram-health-exam` is the full exam.
 
-**Checkpoint**: marker SHA matches the intended commit + `engram_stats` returns the expected graph + **the discriminating block above exits 0** (one server; argv is the marketplace source, not the cache — both hard-gated) + **you read the born-at epoch yourself and it is after your reconnect** + `.upgrade-pre-sha` scratch file removed.
+**Checkpoint**: `upgrade_flow.py checks --step after-verify` exits 0 + marker SHA matches the intended commit + `engram_stats` returns the expected graph + **the discriminating block above exits 0** (one server; argv is the marketplace source, not the cache — both hard-gated) + **you read the born-at epoch yourself and it is after your reconnect** + `.upgrade-pre-sha` scratch file removed.
 
 Note which half is mechanical and which is yours: the block *enforces* the pid count, the non-empty reads, the control, and the cache check — any of those failing exits 1. It **cannot** enforce the birth time, because only you know when you ran the reconnect; it prints the epoch and you compare. Do not read `exit 0` as covering that one. The `engram_stats` call alone establishes none of it.
 

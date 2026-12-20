@@ -762,3 +762,23 @@ def test_c12c_a_corrupt_stored_count_is_no_baseline(seat, content):
     seat.unit(n=9)
     assert probe_lines(seat.fire()) == []
     assert _baseline(seat) == 9
+
+
+@linux_only
+def test_the_upgrade_flow_tool_reads_the_restart_count_through_the_probe(tmp_path):
+    """tools/upgrade_flow.py calls the probe's `_Fire` and `_unit_state`; renaming either would make it
+    record "unknown" without an error. It lives here because this file is what a probe change selects."""
+    home, fakes = tmp_path / "home", tmp_path / "bin"
+    home.mkdir()
+    fakes.mkdir()
+    fake = fakes / "systemctl"
+    fake.write_text("#!/bin/sh\nprintf 'NRestarts=7\\nActiveState=active\\nLoadState=loaded\\n'\n")
+    fake.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_PLUGIN_ROOT", "PYTHONPATH")}
+    env.update(HOME=str(tmp_path), ENGRAM_HOME=str(home), PYTHONDONTWRITEBYTECODE="1",
+               PATH=str(fakes) + os.pathsep + env.get("PATH", ""))
+    done = subprocess.run([sys.executable, str(SRC / "tools" / "upgrade_flow.py"), "open-log"],
+                          env=env, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stdout + done.stderr
+    (log,) = (home / "upgrade-logs").iterdir()
+    assert json.loads(log.read_text())["nrestarts"] == 7
