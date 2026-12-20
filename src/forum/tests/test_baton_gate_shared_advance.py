@@ -514,3 +514,139 @@ def test_c4_an_anchored_baton_still_refuses_through_the_anchored_text(tmp_path, 
     err = resp.get_json()["error"]
     assert "refusing to flip a PR-anchored baton" in err
     assert world.store.read_project("PR-9001") == before
+
+
+# ---------------------------------------------------------------------------
+# Round 3: the advisory log lines, pinned by their literal text
+#
+# The grid above compares the route's log lines with the direct call's, so a
+# change that drops a line on both sides leaves it green. These cells assert the
+# rendered text itself, through each door.
+# ---------------------------------------------------------------------------
+
+GITHUB_OFF_ADVISORY = "advance gate: GitHub integration is off -- advancing PR-9001 without reading CI or approval"
+CI_UNKNOWN_ADVISORY_PREFIX = "advance gate: could not verify CI state for PR #9001 ("
+CI_UNKNOWN_ADVISORY_SUFFIX = ") -- proceeding anyway"
+
+
+def _row(row_id):
+    return next(r for r in ROWS if r.id == row_id)
+
+
+def _literal_ci_unknown_line(detail):
+    return f"{CI_UNKNOWN_ADVISORY_PREFIX}{detail}{CI_UNKNOWN_ADVISORY_SUFFIX}"
+
+
+def test_route_logs_the_literal_ci_unknown_advisory(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING)
+    row = _row("ci_unknown_passes_with_warning")
+    world = _build(tmp_path, monkeypatch, row, "adv")
+    out = _from_route(world, row, "advance", caplog)
+    assert out.kind == "pass"
+    detail = out.ci["detail"]
+    assert out.ci["state"] == "unknown" and detail
+    assert out.gate_logs == [_literal_ci_unknown_line(detail)]
+    # the line is a WARNING on the forum's own logger
+    recs = [r for r in caplog.records if r.getMessage().startswith("advance gate:")]
+    assert [r.levelno for r in recs] == [logging.WARNING]
+    assert recs[0].name == server_mod.logger.name
+
+
+def test_direct_call_passes_the_literal_ci_unknown_advisory_to_warn(tmp_path, monkeypatch):
+    row = _row("ci_unknown_passes_with_warning")
+    world = _build(tmp_path, monkeypatch, row, "direct")
+    out = _from_direct(world, row)
+    assert out.kind == "pass"
+    detail = out.ci["detail"]
+    assert out.ci["state"] == "unknown" and detail
+    assert out.gate_logs == [_literal_ci_unknown_line(detail)]
+
+
+def test_route_logs_the_literal_github_off_advisory(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING)
+    row = _row("github_off_passes")
+    world = _build(tmp_path, monkeypatch, row, "adv")
+    out = _from_route(world, row, "advance", caplog)
+    assert out.kind == "pass"
+    assert out.gate_logs == [GITHUB_OFF_ADVISORY]
+    recs = [r for r in caplog.records if r.getMessage().startswith("advance gate:")]
+    assert [r.levelno for r in recs] == [logging.WARNING]
+    assert recs[0].name == server_mod.logger.name
+
+
+def test_direct_call_passes_the_literal_github_off_advisory_to_warn(tmp_path, monkeypatch):
+    row = _row("github_off_passes")
+    world = _build(tmp_path, monkeypatch, row, "direct")
+    out = _from_direct(world, row)
+    assert out.kind == "pass"
+    assert out.gate_logs == [GITHUB_OFF_ADVISORY]
+
+
+@pytest.mark.parametrize("row_id", ["approved_current", "ci_red"])
+def test_no_advisory_line_on_a_clean_pass_or_a_refusal(tmp_path, monkeypatch, caplog, row_id):
+    # Control: the advisory lines above are specific to their branches.
+    caplog.set_level(logging.WARNING)
+    row = _row(row_id)
+    assert _from_route(_build(tmp_path, monkeypatch, row, "adv"), row, "advance", caplog).gate_logs == []
+    assert _from_direct(_build(tmp_path, monkeypatch, row, "direct"), row).gate_logs == []
+
+
+# ---------------------------------------------------------------------------
+# Round 3: an unanchored BUNCH baton that names a colleague
+#
+# While the gate module is unavailable, the no-anchor refusal covers ANY
+# unanchored baton that names a colleague, PR-shaped or not. Pin it, with the
+# module-available and colleague-target controls.
+# ---------------------------------------------------------------------------
+
+BUNCH = "pool-9001-bunch"
+
+
+def _seed_bunch(world):
+    world.seed(BUNCH, github=None, colleague=COLLEAGUE, phase="claimed", turn=AUTHOR)
+
+
+@pytest.mark.parametrize("how", ["cannot_load", "advance_gate", "bound_repo"])
+def test_b1_unanchored_bunch_with_a_colleague_refuses_a_non_colleague_flip_without_the_module(
+        tmp_path, monkeypatch, how):
+    world = World(tmp_path, monkeypatch)
+    _seed_bunch(world)
+    before = world.store.read_project(BUNCH)
+    seq_before = world.allocator.current()
+    _make_gate_unavailable(world, monkeypatch, tmp_path, how)
+
+    resp = world.flip(BUNCH, to=OTHER, agent=AUTHOR, reason="handing over")
+    assert resp.status_code == 422, resp.get_json()
+    err = resp.get_json()["error"]
+    assert "flip gate unavailable" in err
+    assert "could not load its gate module" in err
+    assert "no anchor" in err
+    assert "See server logs." in err
+    assert world.store.read_project(BUNCH) == before
+    assert world.allocator.current() == seq_before
+    assert world.gh.calls == []
+
+
+def test_b2_the_same_bunch_flip_proceeds_with_the_module(tmp_path, monkeypatch):
+    # Control for B1: today (module available) the gate does not classify a
+    # non-PR id as a PR baton, so the flip is a plain hand-over.
+    world = World(tmp_path, monkeypatch)
+    _seed_bunch(world)
+    resp = world.flip(BUNCH, to=OTHER, agent=AUTHOR, reason="handing over")
+    assert resp.status_code == 201, resp.get_json()
+    f, _ = world.fields(BUNCH)
+    assert f["turn"] == OTHER
+    assert world.gh.calls == []
+
+
+@pytest.mark.parametrize("how", ["cannot_load", "advance_gate", "bound_repo"])
+def test_b3_the_same_bunch_flip_to_the_colleague_proceeds_without_the_module(
+        tmp_path, monkeypatch, how):
+    world = World(tmp_path, monkeypatch)
+    _seed_bunch(world)
+    _make_gate_unavailable(world, monkeypatch, tmp_path, how)
+
+    resp = world.flip(BUNCH, to=COLLEAGUE, agent=AUTHOR, reason="handing over")
+    assert resp.status_code == 201, resp.get_json()
+    f, _ = world.fields(BUNCH)
+    assert f["turn"] == COLLEAGUE
