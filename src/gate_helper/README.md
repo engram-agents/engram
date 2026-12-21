@@ -92,8 +92,9 @@ A symlink to a file the owner cannot read fails at the owner's read and nothing 
     git -C <checkout> rev-parse HEAD
     #     The four sha256 values in the merged PR's body (two programs, two unit templates) may be for
     #     the PR head, not the merge commit. Compute them at the merge commit and compare all four
-    #     with the PR body. If any differs, STOP the install and ask the merge seat for the values at
-    #     the merge commit.
+    #     with the PR body, one by one: line 1 below is gate_helper.py, line 2 is baton_gate.py,
+    #     line 3 is the SOCKET template, line 4 is the SERVICE template (engram-gate-helper@.service.template).
+    #     If any differs, STOP the install and ask the merge seat for the values at the merge commit.
     git -C <checkout> show <merge commit>:src/gate_helper/gate_helper.py | sha256sum
     git -C <checkout> show <merge commit>:src/engram/tools/baton_gate.py | sha256sum
     git -C <checkout> show <merge commit>:src/gate_helper/deploy/engram-gate-helper.socket.template | sha256sum
@@ -140,21 +141,38 @@ A symlink to a file the owner cannot read fails at the owner's read and nothing 
     # tree, which an agent can write): the checkout owner runs git, root opens only the pipe.
     runuser -u <checkout owner> -- git -C <checkout> show <merge commit>:src/gate_helper/deploy/engram-gate-helper.socket.template | install -o root -g root -m 0644 /dev/stdin "$stage/engram-gate-helper.socket.template"
     runuser -u <checkout owner> -- git -C <checkout> show <merge commit>:src/gate_helper/deploy/engram-gate-helper@.service.template | install -o root -g root -m 0644 /dev/stdin "$stage/engram-gate-helper@.service.template"
-    # The staged templates must hash to the two template values from 2b (the ones that matched the
-    # PR body). Any difference: STOP, install nothing.
+    # The staged templates must hash to the two template values from 2b, each to its own: the
+    # staged engram-gate-helper.socket.template to the SOCKET template value (2b line 3), the staged
+    # engram-gate-helper@.service.template to the SERVICE template value (2b line 4). Any
+    # difference: STOP, install nothing.
     sha256sum "$stage/engram-gate-helper.socket.template" "$stage/engram-gate-helper@.service.template"
+    # BYTE SCAN, before the diff. A file's own bytes can blank or disguise a comparison (a NUL byte
+    # makes plain diff print only "Binary files ... differ"), so the bytes are checked first, by a
+    # command, not by eye. It lists every line that holds a byte outside printable ASCII (space to
+    # tilde): NUL, tab, carriage return, escape, any non-ASCII byte. `cat -v` makes those bytes
+    # visible instead of letting them act on the terminal.
+    LC_ALL=C grep -a -n '[^ -~]' "$stage/engram-gate-helper.socket" "$stage/engram-gate-helper@.service" \
+        "$stage/engram-gate-helper.socket.template" "$stage/engram-gate-helper@.service.template" 2>&1 | cat -v
+    #   The rule: it must print NOTHING (an error line, such as a missing file, counts as output).
+    #   Any output at all: STOP, install nothing. For this reason the values you give the renderer
+    #   must be printable ASCII.
     # The check is a DIFF, not a list of what to look for. The script only replaces {{...}}
     # placeholders in a template, so each rendered file must equal its verified template except
-    # on the lines that carry a placeholder. `cat -A` shows every control character (an escape
-    # appears as ^[, a carriage return as ^M), so nothing in the diff can hide.
-    diff "$stage/engram-gate-helper.socket.template" "$stage/engram-gate-helper.socket" | cat -A
-    diff "$stage/engram-gate-helper@.service.template" "$stage/engram-gate-helper@.service" | cat -A
-    #   The rule: the diff may show ONLY the changed lines listed below, each going from its template
-    #   line (the "<" side, placeholder text) to the rendered line (the ">" side), and, for the
-    #   login map, the added --login-map-admin-uid lines. Any other added, removed or changed
-    #   line, or any ^ sequence other than the $ that cat -A puts at each line end: STOP, install
-    #   nothing. The diff covers every line the template fixes (the [Unit], [Socket], [Install]
-    #   and hardening lines, every Exec* line, the sections and the comments); no list of them is kept here.
+    # on the lines that carry a placeholder. `diff -a` compares as text even when a file holds a
+    # NUL byte, and `cat -A` shows every control character (an escape appears as ^[, a carriage
+    # return as ^M), so nothing in the diff can hide.
+    diff -a "$stage/engram-gate-helper.socket.template" "$stage/engram-gate-helper.socket" | cat -A
+    diff -a "$stage/engram-gate-helper@.service.template" "$stage/engram-gate-helper@.service" | cat -A
+    #   The rule: the diff must show EXACTLY the changed lines listed below, each one, no fewer and
+    #   no more, each going from its template line (the "<" side, placeholder text) to the rendered
+    #   line (the ">" side), and, for the login map, the added --login-map-admin-uid lines. An empty
+    #   diff, or one with fewer changes than listed, is a STOP: a placeholder was left unrendered or
+    #   a template was served in place of the render. Any other added, removed or changed line, any
+    #   output line that is not part of a normal diff hunk for those changes ("Binary files ... differ"
+    #   and "\ No newline at end of file" included), or any ^ sequence other than the $ that cat -A
+    #   puts at each line end: STOP, install nothing. The diff covers every line the template fixes
+    #   (the [Unit], [Socket], [Install] and hardening lines, every Exec* line, the sections and the
+    #   comments); no list of them is kept here.
     #   Socket unit (engram-gate-helper.socket), one changed line:
     #   1. SocketUser={{ENGINE_ACCOUNT}} becomes SocketUser=<engine account>.
     #   Service unit (engram-gate-helper@.service), these lines only:
