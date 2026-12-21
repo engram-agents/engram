@@ -270,6 +270,11 @@ from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+try:
+    import resource
+except ImportError:  # no per-thread usage then: the split falls back to time.thread_time
+    resource = None
+
 from engram_checkpoint_log import last_checkpoint_timestamp as _last_checkpoint_timestamp
 import engram_build_identity
 import engram_home_resolver
@@ -683,6 +688,151 @@ class _KeyedRateLimiter:
                 del self.table[next(iter(self.table))]
             self.table[key] = [now, 0]
             return carried
+
+
+# Time split on the failed and slow request lines (#4271). A failed request's line, and ONE WARNING for a
+# delivered request over SLOW_REQUEST_LOG_MS, say where the time went: the phases of the request and the
+# worker thread's own CPU, disk blocks and context switches. Without it a cold disk read and a busy Python
+# thread look the same. Output goes to the owner log only; nothing is added to any reply.
+SLOW_REQUEST_LOG_MS = 500
+
+
+def _split_clock() -> float:
+    """The split's own clock read. Looked up at CALL time so a test can make only the split's reads raise
+    and so a patched `time` module still drives it."""
+    return time.monotonic()
+
+
+def _split_usage() -> tuple:
+    """(cpu seconds, blocks read, voluntary switches, involuntary switches) of the calling thread, from ONE
+    getrusage(RUSAGE_THREAD) read. Without RUSAGE_THREAD (macOS): CPU from time.thread_time and None for the
+    rest, which print as n/a. Everything is looked up at call time."""
+    flag = getattr(resource, "RUSAGE_THREAD", None) if resource is not None else None
+    if flag is not None:
+        r = resource.getrusage(flag)
+        return (r.ru_utime + r.ru_stime, r.ru_inblock, r.ru_nvcsw, r.ru_nivcsw)
+    return (time.thread_time(), None, None, None)
+
+
+class _RequestMarks:
+    """The phase marks of ONE request, held in a threading.local on the owner (workers are reused, so the
+    owner sets it at the top of `_handle_connection` and clears it in the `finally`). Shared code only
+    (`_handle_connection`, `_run_client_read`, `_owner_write`); no handler marks anything. Every method
+    swallows its own failure and flags `broken`, so a failing instrument can change nothing on the wire."""
+
+    __slots__ = ("accept", "dispatch_start", "dispatch_end", "first_lock_begin", "lock_wait", "run", "runs",
+                 "depth", "run_start", "usage0", "broken")
+
+    def __init__(self, accept: float) -> None:
+        self.accept = accept
+        self.dispatch_start = self.dispatch_end = self.first_lock_begin = self.run_start = None
+        self.lock_wait = 0.0  # seconds, summed over the outermost lock sections
+        self.run = 0.0
+        self.runs = 0  # sections that were acquired and released: 0 means run is n/a, not 0
+        self.depth = 0
+        self.broken = False
+        try:
+            self.usage0 = _split_usage()
+        except Exception:
+            self.usage0 = None
+
+    def dispatch_begin(self) -> None:
+        try:
+            self.dispatch_start = _split_clock()
+        except Exception:
+            self.broken = True
+
+    def dispatch_done(self) -> None:
+        try:
+            self.dispatch_end = _split_clock()
+        except Exception:
+            self.broken = True
+
+    def lock_section(self, ok: bool, begin: float, end: float) -> None:
+        """An acquire that began at `begin` and returned at `end` (acquired when `ok`). Only the outermost
+        section counts: a nested one is inside the outer one's run."""
+        try:
+            if self.depth == 0:
+                if self.first_lock_begin is None:
+                    self.first_lock_begin = begin
+                self.lock_wait += end - begin
+                if ok:
+                    self.run_start = end
+                    self.depth = 1
+            elif ok:
+                self.depth += 1
+        except Exception:
+            self.broken = True
+
+    def lock_section_now(self, ok: bool, begin: float) -> None:
+        try:
+            self.lock_section(ok, begin, _split_clock())
+        except Exception:
+            self.broken = True
+
+    def lock_released(self) -> None:
+        """Call just before the release of a lock whose acquire succeeded."""
+        try:
+            self.depth -= 1
+            if self.depth == 0:
+                self.run += _split_clock() - self.run_start
+                self.runs += 1
+        except Exception:
+            self.broken = True
+
+
+def _split_ms(seconds: float) -> int:
+    return int(round(seconds * 1000))
+
+
+def _split_columns(marks: "_RequestMarks | None", now: float) -> str:
+    """The columns, closed at the SAME `now` the record uses for `elapsed`, so the printed numbers add up to
+    it (within rounding). `after_lock` is the remainder of `_dispatch`, which makes the sum hold by
+    construction. n/a means not measured or not reached, never 0. Raises when there is nothing to print."""
+    if marks is None or marks.broken:
+        raise ValueError("no usable marks")
+    read = _split_ms((now if marks.dispatch_start is None else marks.dispatch_start) - marks.accept)
+    if marks.dispatch_start is None:  # failed before _dispatch: read holds everything
+        return f"; split ms: read {read}, dispatch n/a, lock_wait n/a, run n/a, send n/a"
+    if marks.dispatch_end is None:
+        raise ValueError("dispatch never ended")
+    send = _split_ms(now - marks.dispatch_end)
+    dispatch = marks.dispatch_end - marks.dispatch_start
+    if marks.first_lock_begin is None:  # a handler with its own lock code, or no lock reached
+        return f"; split ms: read {read}, dispatch {_split_ms(dispatch)}, lock_wait n/a, run n/a, send {send}"
+    before = marks.first_lock_begin - marks.dispatch_start
+    after = dispatch - before - marks.lock_wait - marks.run
+    run = _split_ms(marks.run) if marks.runs else "n/a"
+    return (f"; split ms: read {read}, before_lock {_split_ms(before)}, lock_wait {_split_ms(marks.lock_wait)}, "
+            f"run {run}, after_lock {_split_ms(after)}, send {send}")
+
+
+def _split_thread(marks: "_RequestMarks | None") -> str:
+    """The thread figures: deltas between the request's first usage read and one read now."""
+    if marks is None or marks.usage0 is None:
+        raise ValueError("no usage at the start")
+    start, end = marks.usage0, _split_usage()
+    cpu = _split_ms(end[0] - start[0])
+    if start[1] is None or end[1] is None:
+        return f"; thread: cpu {cpu} ms, blocks n/a, switches n/a"
+    return (f"; thread: cpu {cpu} ms, blocks {end[1] - start[1]}, "
+            f"switches {end[2] - start[2]} voluntary {end[3] - start[3]} involuntary")
+
+
+def _split_text(marks: "_RequestMarks | None", now: float) -> str:
+    """The split for one record; never raises. A part that could not be had prints `; split n/a` in its
+    place, so a failing instrument costs the line its numbers and nothing else."""
+    if marks is None:
+        return "; split n/a"
+    try:
+        columns = _split_columns(marks, now)
+    except Exception:
+        columns = "; split n/a"
+    try:
+        thread = _split_thread(marks)
+    except Exception:
+        thread = "; split n/a"
+    return columns + thread
 
 # Accept backlog (#3680). listen(5) let a burst of ~6+ simultaneous hook processes
 # overflow the kernel's accept queue: the client's connect() failed at once with EAGAIN
@@ -3741,6 +3891,11 @@ class EngramdOwner:
         # Failed-request log limiter (#4271): the same class, keyed (route, cause).
         self._request_failure_limiter = _KeyedRateLimiter()
         self._request_failure_log = self._request_failure_limiter.table
+        # Slow-request limiter (#4271): its OWN table, so slow keys cannot evict a failure key (the table
+        # drops its oldest key at the cap) and a failure's suppressed count is never lost to them.
+        self._slow_request_limiter = _KeyedRateLimiter()
+        # The request's phase marks (#4271): one per worker thread, set and cleared by `_handle_connection`.
+        self._req_local = threading.local()
         # Refusal drains in flight (#3845); the lock is never held across I/O.
         self._refusal_drains_lock = threading.Lock()
         self._refusal_drains = 0
@@ -5612,18 +5767,22 @@ class EngramdOwner:
         except Exception:
             pass  # a raising logging.Filter must never cost the peer its typed rejection or the drain
 
-    def _emit_failure_record(self, key: tuple, level: int, msg: str, args_for, *,
-                             exc_info: bool = False) -> None:
+    def _emit_failure_record(self, key, level: int, msg: str, args_for, *,
+                             exc_info: bool = False, limiter: "_KeyedRateLimiter | None" = None,
+                             now: "float | None" = None) -> None:
         """The one body behind the failed-request logs (#4271): admit `key` through
         `self._request_failure_limiter` (REQUEST_FAILURE_LOG_WINDOW / _MAX_KEYS), append the
         suppressed-count tail to `msg` (a trailing "%s") and to the args, log at `level` on logger
         "engramd_owner", and swallow anything that goes wrong. `args_for(now)` builds the format
         args from the same monotonic `now` the limiter was given, inside the guard, so building them
-        cannot raise either. Call it from the `except` block when `exc_info` is True. Never raises:
-        a failing log layer must not cost the client its reply, the drain or the close."""
+        cannot raise either. Call it from the `except` block when `exc_info` is True. `limiter` (default the
+        failure limiter) and `now` (default a fresh clock read) let the slow-request line use its own table
+        and the clock read that decided it was slow. Never raises: a failing log layer must not cost the
+        client its reply, the drain or the close."""
         try:
-            now = time.monotonic()
-            carried = self._request_failure_limiter.admit(
+            if now is None:
+                now = time.monotonic()
+            carried = (self._request_failure_limiter if limiter is None else limiter).admit(
                 key, now, REQUEST_FAILURE_LOG_WINDOW, REQUEST_FAILURE_LOG_MAX_KEYS)
             if carried is None:
                 return
@@ -5640,9 +5799,43 @@ class EngramdOwner:
         body. Never raises (see `_emit_failure_record`)."""
         self._emit_failure_record(
             (route, cause), logging.WARNING,
-            "request failed: route %s, cause %s, elapsed %d ms of a %d ms deadline",
+            "request failed: route %s, cause %s, elapsed %d ms of a %d ms deadline%s",
             lambda now: (route, cause, int(round((now - accept_time) * 1000)),
-                         int(round((deadline - accept_time) * 1000))))
+                         int(round((deadline - accept_time) * 1000)),
+                         _split_text(self._current_marks(), now)))
+
+    def _log_slow_request(self, route: str, accept_time: float, now: float) -> None:
+        """One bounded WARNING per route per window for a DELIVERED request that took over
+        SLOW_REQUEST_LOG_MS (#4271): `request slow: route R, elapsed E ms` + the split. Its own limiter, so
+        it can never push a failure key out of the failure table. Route is the sanitized method only; never
+        params, SQL, args, row data, request_id or a reply body. Never raises."""
+        self._emit_failure_record(
+            route, logging.WARNING, "request slow: route %s, elapsed %d ms%s",
+            lambda now: (route, int(round((now - accept_time) * 1000)),
+                         _split_text(self._current_marks(), now)),
+            limiter=self._slow_request_limiter, now=now)
+
+    def _begin_marks(self, accept_time: float) -> "_RequestMarks | None":
+        """Start this request's phase marks on the calling thread. Never raises."""
+        try:
+            marks = _RequestMarks(accept_time)
+            self._req_local.marks = marks
+            return marks
+        except Exception:
+            return None
+
+    def _current_marks(self) -> "_RequestMarks | None":
+        """The calling thread's marks, or None outside a request. Never raises."""
+        try:
+            return self._req_local.marks
+        except Exception:
+            return None
+
+    def _clear_marks(self) -> None:
+        try:
+            self._req_local.marks = None
+        except Exception:
+            pass
 
     def _log_handler_exception(self, route: str, exc_class: str, accept_time: float, deadline: float,
                                secondary: bool) -> None:
@@ -5662,9 +5855,10 @@ class EngramdOwner:
         else:
             self._emit_failure_record(
                 (route, cause), logging.ERROR,
-                "request failed: route %s, cause %s, elapsed %d ms of a %d ms deadline",
+                "request failed: route %s, cause %s, elapsed %d ms of a %d ms deadline%s",
                 lambda now: (route, cause, int(round((now - accept_time) * 1000)),
-                             int(round((deadline - accept_time) * 1000))), exc_info=True)
+                             int(round((deadline - accept_time) * 1000)),
+                             _split_text(self._current_marks(), now)), exc_info=True)
 
     def _log_unexpected_exception(self, route: str) -> None:
         """The ONE ERROR (with traceback) for a request whose method raised unexpectedly (#4271 round 3):
@@ -5782,6 +5976,8 @@ class EngramdOwner:
         # #4271: True once this request has a record (fail(), or the unexpected-exception .error()).
         # Every later exit, and the outer handler_error guard below, logs only while it is False.
         already_logged = False
+        # #4271: the phase marks of this request, on this thread; cleared in the finally below.
+        marks = self._begin_marks(accept_time)
 
         def fail(cause: str) -> None:
             # #4271: one WARNING per failed request. `_log_request_failure` never raises; the guard
@@ -5848,9 +6044,13 @@ class EngramdOwner:
                 route = _request_failure_text(method)
             if method == "snapshot":
                 deadline = accept_time + self.snapshot_request_deadline
+            if marks is not None:
+                marks.dispatch_begin()
             try:
                 response = self._dispatch(request, deadline)
             except Exception as exc:
+                if marks is not None:
+                    marks.dispatch_done()
                 # Catch-all for an UNEXPECTED exception in any method (the
                 # deadline/limit aborts and every other deliberate refusal are
                 # mapped INSIDE the handlers and returned, so they never reach
@@ -5867,6 +6067,9 @@ class EngramdOwner:
                     "detail": f"{type(exc).__name__}: {exc}"[:200],
                     "remedy": "owner bug (an unexpected exception inside the owner, not an outage): see the owner log",
                 }
+            else:
+                if marks is not None:
+                    marks.dispatch_done()
             # Bound the response send by the SAME (possibly method-
             # extended) remaining deadline -- a client that stops reading
             # after sending its request shouldn't be able to hold this
@@ -5913,6 +6116,15 @@ class EngramdOwner:
                         rejected, reason = False, None
                     if rejected:
                         fail("rejected:" + _request_failure_text(reason))
+                    elif method != "snapshot":
+                        # #4271: a delivered request over SLOW_REQUEST_LOG_MS gets one bounded line. Under
+                        # the threshold this is one clock read and one compare: no string, no log call.
+                        try:
+                            slow_now = time.monotonic()
+                            if int(round((slow_now - accept_time) * 1000)) > SLOW_REQUEST_LOG_MS:
+                                self._log_slow_request(route, accept_time, slow_now)
+                        except Exception:
+                            pass
         except Exception as exc:
             # #4271: an exception raised outside _dispatch (json.loads RecursionError on deeply nested
             # input, json.dumps on an unserializable response, conn.settimeout, _read_request_line, ...)
@@ -5926,7 +6138,10 @@ class EngramdOwner:
             self._log_handler_exception(route, type(exc).__name__, accept_time, deadline, already_logged)
             return
         finally:
-            conn.close()
+            try:
+                conn.close()
+            finally:
+                self._clear_marks()
 
     def _read_request_line(self, conn: socket.socket, deadline: float,
                            framing: dict | None = None) -> bytes | None:
@@ -6251,9 +6466,13 @@ class EngramdOwner:
         and `attempt(conn, guard)` it, retrying a `_busy` attempt every USE_REWARD_BUSY_RETRY_SLEEP until the
         budget is spent; authorizer and busy_timeout are restored in a `finally` on every exit path. A recording op
         (one with an `intercept`) then runs the ledger's age prune when it is due, outside any transaction."""
+        marks = self._current_marks()
         wait_started = time.monotonic()
         budget = max(0.0, min(OWNER_WRITE_LOCK_WAIT, deadline - wait_started))
-        if not self._owner_lock.acquire(timeout=budget):
+        got_lock = self._owner_lock.acquire(timeout=budget)
+        if marks is not None:  # #4271: the acquired time, taken once, on both outcomes
+            marks.lock_section_now(got_lock, wait_started)
+        if not got_lock:
             return _use_reward_busy("the owner's write lock was not free within the lock-wait budget",
                                     busy_remedy if intercept is None else _LEDGER_BUSY_REMEDY)
         try:
@@ -6342,6 +6561,8 @@ class EngramdOwner:
                 self._ledger_prune_locked()
             return response
         finally:
+            if marks is not None:
+                marks.lock_released()
             self._owner_lock.release()
 
     def _use_reward_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", node_ids: list, action: str,
@@ -7312,9 +7533,13 @@ class EngramdOwner:
         if remaining <= 0:
             record(family, "no_time")  # rejected BEFORE the acquire: no lock wait happened (#4234)
             return self._read_deadline_rejection(no_time_detail), None
+        marks = self._current_marks()
         wait_started = time.monotonic()
         acquired = lock.acquire(timeout=remaining)
-        wait_ms = (time.monotonic() - wait_started) * 1000.0  # #4234: the acquire itself, nothing else
+        acquired_at = time.monotonic()
+        wait_ms = (acquired_at - wait_started) * 1000.0  # #4234: the acquire itself, nothing else
+        if marks is not None:  # #4271: the same two reads, not a second clock pair
+            marks.lock_section(acquired, wait_started, acquired_at)
         if not acquired:
             record(family, "timed_out", wait_ms)
             return self._read_deadline_rejection(no_time_detail), None
@@ -7332,6 +7557,8 @@ class EngramdOwner:
             except sqlite3.Error as exc:  # incl. DataError: a cell over SQLITE_LIMIT_LENGTH
                 return self._read_failed(exc), None
         finally:
+            if marks is not None:
+                marks.lock_released()
             lock.release()
             # #4234: runs on the request thread AFTER the lock release and BEFORE the reply is sent. The
             # family resolution (a sha256 of the SQL, for `read`) and the integer increments are CPU-only,
