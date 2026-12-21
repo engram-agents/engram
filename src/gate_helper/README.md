@@ -63,7 +63,7 @@ tests also do not show that any other account is refused by the socket, that `So
 works with a second uid, that root is refused, or a real GitHub call. Those belong to the
 install check.
 
-## Install (an admin, as root; nothing here is run by the repository)
+## Install (an admin; most steps as root, steps 2b and 5's render as an ordinary user; nothing here is run by the repository)
 
 Use placeholders; fill in the real accounts, paths and the digest of the INSTALLED module.
 
@@ -74,7 +74,10 @@ Use placeholders; fill in the real accounts, paths and the digest of the INSTALL
     install -d -o root -g root -m 0755 /usr/local/lib/engram-gate-helper
     install -d -o root -g root -m 0755 /usr/local/lib/engram-gate-helper/empty
 
-    # 2b. put the checkout at the PR's merge commit, detached, and confirm it. The copy in step 3,
+    # 2b. put the checkout at the PR's merge commit, detached, and confirm it. Run this as the ORDINARY
+    #     user who owns the checkout, not root: root running git there would run the repository's hooks
+    #     (for example .git/hooks/post-checkout) as root, and recent git refuses it as "dubious ownership".
+    #     The copy in step 3,
     #     the hash check in 3b and the render in step 5 all use this commit and no other.
     git -C <checkout> checkout --detach <merge commit>
     git -C <checkout> rev-parse HEAD
