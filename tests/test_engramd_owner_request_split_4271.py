@@ -656,6 +656,48 @@ def test_8d_a_handler_error_failure_line_carries_the_split(owner, warn_log):
     assert "dispatch n/a, lock_wait n/a, run n/a, send n/a" in msg, msg
 
 
+def _slow_reply(owner, reply, spend=0.7):
+    """A dispatch that spends `spend` fake seconds and returns `reply`."""
+    def dispatch(request, deadline):
+        _Clock.now += spend
+        return reply
+
+    owner._dispatch = dispatch
+
+
+def test_8e_a_slow_request_with_a_rejected_reply_gets_one_failure_line_and_no_slow_line(owner, warn_log, clock):
+    _slow_reply(owner, {"status": "rejected", "reason": "busy", "detail": "d", "remedy": "r"})
+    _drive(owner, _req("ping"))
+    recs = _owner_records(warn_log)
+    assert len(recs) == 1, [r.getMessage() for r in recs]
+    assert not _slows(warn_log), "a request that already has a record gets no slow line"
+    msg = _failures(warn_log)[0].getMessage()
+    assert "route ping, cause rejected:busy, elapsed 700 ms of a 5000 ms deadline; split ms: " in msg, msg
+
+
+def test_8f_control_the_same_slow_request_with_an_ok_reply_gets_one_slow_line_and_no_failure_line(owner, warn_log, clock):
+    _slow_reply(owner, {"status": "ok", "result": {}})
+    _drive(owner, _req("ping"))
+    recs = _owner_records(warn_log)
+    assert len(recs) == 1, [r.getMessage() for r in recs]
+    assert len(_slows(warn_log)) == 1 and not _failures(warn_log)
+    assert _elapsed(_slows(warn_log)[0].getMessage()) == 700
+
+
+def test_8g_a_slow_request_whose_method_raises_gets_only_the_unexpected_exception_record(owner, warn_log, clock):
+    def boom(request, deadline):
+        _Clock.now += 0.7
+        raise RuntimeError("boom")
+
+    owner._dispatch = boom
+    _drive(owner, _req("ping"))
+    recs = _owner_records(warn_log)
+    assert [r.getMessage() for r in recs] == ["unexpected exception in method ping (RuntimeError)"], \
+        [r.getMessage() for r in recs]
+    assert recs[0].levelno == logging.ERROR
+    assert not _slows(warn_log) and not _failures(warn_log)
+
+
 # -- 9. the slow limiter is its own -------------------------------------------------------------------------
 
 
