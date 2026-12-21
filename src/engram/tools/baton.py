@@ -89,6 +89,9 @@ from baton_gate import (
     _derive_legacy_author,
     _gh_read_json,
     _rest_review_rows,
+    _BATON_LOGIN_MAP_ENV,
+    RepoRowError,
+    append_agent_repo_row,
 )
 
 # ---------------------------------------------------------------------------
@@ -3616,6 +3619,40 @@ def cmd_ready(args: argparse.Namespace, config: dict, agent_name: str, client: F
     sys.exit(status)
 
 
+def cmd_repo_add(args: argparse.Namespace, config: dict, agent_name: str, client) -> None:
+    """Append one agent repo row (#5025). Local file write; no GitHub, no forum call."""
+    map_path = getattr(args, "login_map", None) or os.environ.get(_BATON_LOGIN_MAP_ENV)
+    if not map_path or not str(map_path).strip():
+        print(
+            f"baton repo-add: no login map path (pass --login-map or set ${_BATON_LOGIN_MAP_ENV}); "
+            "the rows file lives beside it in baton-repos.d/",
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_VALIDATION)
+    agent = (agent_name or "").strip().lower()
+    raw_uids = list(getattr(args, "admin_uid", None) or [])
+    raw_uids += [u for u in os.environ.get("ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS", "").split(",") if u.strip()]
+    try:
+        admin_uids = tuple(int(str(u).strip()) for u in raw_uids)
+    except ValueError:
+        print("baton repo-add: --admin-uid / $ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS must be integers",
+              file=sys.stderr)
+        sys.exit(EXIT_VALIDATION)
+    try:
+        target = append_agent_repo_row(map_path, agent, args.prefix, args.repo,
+                                       extra_trusted_uids=admin_uids)
+    except RepoRowError as e:
+        print(f"baton repo-add: {e}", file=sys.stderr)
+        sys.exit(EXIT_VALIDATION)
+    print(
+        f"baton repo-add: appended {args.prefix.strip().upper()} -> {args.repo.strip().lower()} "
+        f"to {target}\n"
+        "note: this only checked your own file. If another agent's file names this prefix "
+        "for a different repo, the row may conflict and the loader will refuse it until the "
+        "admin adds a row."
+    )
+
+
 # ---------------------------------------------------------------------------
 # Argument parser
 # ---------------------------------------------------------------------------
@@ -4086,6 +4123,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="Evaluate all gates and print the verdict; do not merge.",
     )
 
+    # -- repo-add --
+    p_repo_add = subparsers.add_parser(
+        "repo-add",
+        help="Append an agent repo row (a baton-id prefix -> owner/repo) to your own file",
+        description=(
+            "Define a baton-id PREFIX for a repository, in your own append-only file\n"
+            "(<login map dir>/baton-repos.d/<your agent>.jsonl). One line is appended\n"
+            "with a single O_APPEND write; nothing is ever edited or removed.\n\n"
+            "A row may DEFINE a prefix, never REDEFINE one: a prefix the admin map\n"
+            "already has is refused, the earlier row in your file wins, and a prefix\n"
+            "that two files name for different repos is refused everywhere until the\n"
+            "admin adds a row. The owner must be in the admin map's allowed_orgs.\n\n"
+            "No GitHub call is made, at write time or read time.\n\n"
+            "v1 limit: this writes the LOCAL file, so it works only on the host that\n"
+            "holds the login map. Off-host seats cannot use it yet."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p_repo_add.add_argument("prefix", metavar="PREFIX", help="Baton-id prefix (e.g. STUDIO-PR)")
+    p_repo_add.add_argument("repo", metavar="owner/repo", help="The repository the prefix names")
+    p_repo_add.add_argument(
+        "--admin-uid", metavar="UID", action="append", default=None,
+        help=("An admin uid besides root that may own the rows directory (repeatable; "
+              "default: $ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS, comma-separated)"),
+    )
+    p_repo_add.add_argument(
+        "--login-map", metavar="PATH", default=None,
+        help=f"Path of the admin login map (default: ${_BATON_LOGIN_MAP_ENV})",
+    )
+
     # -- ready --
     p_ready = subparsers.add_parser(
         "ready",
@@ -4209,6 +4276,8 @@ def main() -> None:
         cmd_merge(args, config, agent_name, client)
     elif args.subcommand == "ready":
         cmd_ready(args, config, agent_name, client)
+    elif args.subcommand == "repo-add":
+        cmd_repo_add(args, config, agent_name, client)
     else:
         parser.print_help()
         sys.exit(EXIT_VALIDATION)

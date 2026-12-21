@@ -86,9 +86,10 @@ import os
 import re
 import stat
 import subprocess
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from types import MappingProxyType
+from typing import NamedTuple, Optional
 
 
 def engram_home() -> Path:
@@ -1357,16 +1358,88 @@ def _check_map_component(st, label: str, trusted: frozenset, *, want_dir: bool) 
 
 
 class LoginMap(dict):
-    """``{agent(lower): [login(lower), ...]}`` plus ``.repos``.
+    """``{agent(lower): [login(lower), ...]}`` plus the repos tables.
 
-    ``repos`` is the admin-owned id-prefix table (#3039 U2b round 4, A2): an
-    UPPER-CASED baton-id prefix (``PR``, ``UMWELT-PR``) -> the lower-cased
-    ``owner/repo`` a baton with that prefix may be anchored to. It is a dict
-    subclass so existing callers that treat the result as the agent map keep
-    working unchanged.
+    ``repos`` is the EFFECTIVE id-prefix table: an UPPER-CASED baton-id prefix
+    (``PR``, ``UMWELT-PR``) -> the lower-cased ``owner/repo`` a baton with that
+    prefix may be anchored to. It is the admin rows plus the accepted agent rows
+    (#5025); ``repos_admin`` is the admin rows alone; ``row_report`` lists every
+    agent row or file that was refused, with the reason. It is a dict subclass so
+    existing callers that treat the result as the agent map keep working unchanged.
     """
 
-    repos: dict = {}
+    # Class-level defaults are immutable: a bare ``LoginMap()`` must not share a
+    # mutable table with every other instance.  ``_validate_login_map`` sets
+    # fresh per-instance dicts / a list.
+    repos = MappingProxyType({})
+    repos_admin = MappingProxyType({})
+    row_report: tuple = ()
+    allowed_orgs = None
+    row_writers = None
+
+
+# ---------------------------------------------------------------------------
+# #5025 -- agent-added repo rows (append-only per-agent files beside the map)
+#
+# Rule: an agent row may DEFINE a prefix, never REDEFINE one.  Logins stay
+# admin-locked.  The attack closed is moving a prefix to borrow another repo's
+# same-number approval: admin rows win, files are append-only (the first row of a
+# prefix wins), and a prefix claimed for two repos is a conflict, refused until
+# the admin adds a row.  An older copy of this loader ignores the two new admin
+# keys and the rows dir, so it sees no agent rows (fails closed).
+# ---------------------------------------------------------------------------
+
+_ROWS_DIR_NAME = "baton-repos.d"
+_ROW_MAX_FILE_BYTES = 64 * 1024
+_ROW_MAX_LINE_BYTES = 4096
+_ROW_KEYS = frozenset({"prefix", "repo", "added_at"})
+FS_APPEND_FL = 0x00000020
+_AGENT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]*")
+_PREFIX_BODY_RE = re.compile(r"[A-Z0-9][A-Z0-9_.-]*")
+# `_ID_BIND_RE` splits an id at the FIRST digit run, so a prefix holding
+# `-<digits>` followed by `-` or the end can never be the prefix of any id.
+_UNREACHABLE_PREFIX_RE = re.compile(r"-[0-9]+(?:-|$)")
+
+
+class RowRefusal(NamedTuple):
+    file: str
+    line: Optional[int]
+    reason: str
+
+
+class RepoRowError(Exception):
+    """`baton repo-add` refused (the message names the cause); nothing was written."""
+
+
+def _normalize_baton_prefix(prefix) -> Optional[str]:
+    """THE prefix normalizer, shared by admin validation and agent rows: strip,
+    ASCII upper-case, ``[A-Z0-9][A-Z0-9_.-]*``, and not a prefix no id can reach.
+    Returns the normalized prefix, or None."""
+    if not isinstance(prefix, str):
+        return None
+    key = "".join(c.upper() if "a" <= c <= "z" else c for c in prefix.strip())
+    if _PREFIX_BODY_RE.fullmatch(key) is None:
+        return None
+    if _UNREACHABLE_PREFIX_RE.search(key) is not None:
+        return None
+    return key
+
+
+def _normalize_row_repo(repo, allowed_orgs) -> tuple:
+    """(repo, None) or (None, reason) for an agent row's repo: strip, ASCII only,
+    lower, ``_repo_slug_is_valid`` (ASCII; never the Unicode ``_REPO_SLUG_RE``),
+    owner in ``allowed_orgs``."""
+    if not isinstance(repo, str):
+        return None, "repo must be a string"
+    cleaned = repo.strip()
+    if not cleaned.isascii():       # before lower(): U+212A lower-cases to ASCII 'k'
+        return None, f"repo {repo!r} is not an ASCII owner/repo"
+    cleaned = cleaned.lower()
+    if not _repo_slug_is_valid(cleaned):
+        return None, f"repo {repo!r} is not an owner/repo slug"
+    if cleaned.split("/", 1)[0] not in allowed_orgs:
+        return None, f"owner of {cleaned!r} is not in allowed_orgs"
+    return cleaned, None
 
 
 def _validate_repos(raw_repos) -> dict:
@@ -1380,7 +1453,13 @@ def _validate_repos(raw_repos) -> dict:
     for prefix, repo in raw_repos.items():
         if not isinstance(prefix, str) or not prefix.strip():
             raise _login_map_fail(f"'repos' prefix {prefix!r} must be a non-empty string")
-        key = prefix.strip().upper()
+        key = _normalize_baton_prefix(prefix)
+        if key is None:
+            raise _login_map_fail(
+                f"'repos' prefix {prefix!r} is not a valid baton-id prefix (ASCII letters, "
+                "digits, '_', '.', '-', starting with a letter or digit, and no '-<digits>' "
+                "segment, which no baton id can reach)"
+            )
         if key in out:
             raise _login_map_fail(
                 f"'repos' prefix {key!r} appears twice (prefixes are case-insensitive)"
@@ -1393,7 +1472,48 @@ def _validate_repos(raw_repos) -> dict:
     return out
 
 
-def _validate_login_map(data) -> dict:
+def _validate_allowed_orgs(raw) -> list:
+    if not isinstance(raw, list) or not raw:
+        raise _login_map_fail("'allowed_orgs' must be a non-empty list of lower-case owner strings")
+    out = []
+    for org in raw:
+        if (not isinstance(org, str) or not org or not org.isascii() or org != org.lower()
+                or "/" in org or org != org.strip()):
+            raise _login_map_fail(
+                f"'allowed_orgs' entry {org!r} must be a non-empty lower-case ASCII owner string"
+            )
+        out.append(org)
+    return out
+
+
+def _validate_row_writers(raw, trusted) -> dict:
+    if not isinstance(raw, dict):
+        raise _login_map_fail("'row_writers' must be an object of agent -> unix uid")
+    out: dict = {}
+    seen_uids: dict = {}
+    for agent, uid in raw.items():
+        key = agent.strip().lower() if isinstance(agent, str) else None
+        if not key or _AGENT_NAME_RE.fullmatch(key) is None:
+            raise _login_map_fail(
+                f"'row_writers' agent {agent!r} must be a file-name-safe agent name")
+        if key in out:
+            raise _login_map_fail(f"'row_writers' agent {key!r} appears twice (case-insensitive)")
+        if isinstance(uid, bool) or not isinstance(uid, int) or uid <= 0:
+            raise _login_map_fail(f"'row_writers' uid for {key!r} must be a positive integer")
+        if uid in trusted:
+            raise _login_map_fail(
+                f"'row_writers' uid {uid} for {key!r} is root or an admin uid; a row writer "
+                "must not be able to write the admin map")
+        if uid in seen_uids:
+            raise _login_map_fail(
+                f"'row_writers' uid {uid} is shared by {seen_uids[uid]!r} and {key!r}; uids "
+                "must be unique")
+        seen_uids[uid] = key
+        out[key] = uid
+    return out
+
+
+def _validate_login_map(data, *, trusted=frozenset({0})) -> dict:
     """Schema validation; returns a :class:`LoginMap`
     ({agent(lower): [login(lower), ...]} with ``.repos``)."""
     if not isinstance(data, dict):
@@ -1433,8 +1553,312 @@ def _validate_login_map(data) -> dict:
                 cleaned.append(low)
         out[key] = cleaned
     result = LoginMap(out)
-    result.repos = _validate_repos(data.get("repos"))
+    result.repos_admin = _validate_repos(data.get("repos"))
+    result.repos = dict(result.repos_admin)
+    result.row_report = []
+    # #5025: both keys optional; absent = agent rows OFF. Present but malformed
+    # fails the whole map like any other bad key.
+    result.allowed_orgs = (_validate_allowed_orgs(data["allowed_orgs"])
+                           if "allowed_orgs" in data else None)
+    result.row_writers = (_validate_row_writers(data["row_writers"], trusted)
+                          if "row_writers" in data else None)
     return result
+
+
+def _parse_row_line(line: bytes, allowed_orgs) -> tuple:
+    """One untrusted row line -> ((prefix, repo), None) or (None, reason)."""
+    if len(line) > _ROW_MAX_LINE_BYTES:
+        return None, f"line is longer than {_ROW_MAX_LINE_BYTES} bytes (4096)"
+    try:
+        text = line.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "line is not valid UTF-8"
+
+    def _no_dupes(pairs):
+        keys = [k for k, _v in pairs]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate key")
+        return dict(pairs)
+
+    try:
+        obj = json.loads(text, object_pairs_hook=_no_dupes)
+    except (ValueError, RecursionError):
+        return None, "line is not valid JSON (or repeats a key)"
+    if not isinstance(obj, dict):
+        return None, "line is not a JSON object"
+    if set(obj) != _ROW_KEYS:
+        return None, "keys must be exactly prefix, repo, added_at"
+    if not all(isinstance(obj[k], str) for k in _ROW_KEYS):
+        return None, "prefix, repo and added_at must all be strings"
+    prefix = _normalize_baton_prefix(obj["prefix"])
+    if prefix is None:
+        return None, f"prefix {obj['prefix']!r} is not a valid baton-id prefix"
+    repo, why = _normalize_row_repo(obj["repo"], allowed_orgs)
+    if repo is None:
+        return None, why
+    return (prefix, repo), None
+
+
+def _split_row_lines(raw: bytes) -> list:
+    """[(1-based line number, bytes)] for the non-blank lines of a rows file."""
+    pieces = raw.split(b"\n")
+    if pieces and pieces[-1] == b"":
+        pieces.pop()
+    return [(i, p) for i, p in enumerate(pieces, 1) if p.strip()]
+
+
+def _row_fd_fstat(fd):
+    return os.fstat(fd)
+
+
+def _row_fd_flags(fd) -> int:
+    """FS_IOC_GETFLAGS for an open fd; 0 when the platform cannot say (so the
+    append check fails closed there)."""
+    import struct
+    try:
+        import fcntl
+        req = (2 << 30) | (struct.calcsize("l") << 16) | (ord("f") << 8) | 1
+        buf = fcntl.ioctl(fd, req, b"\0" * 8)
+        return struct.unpack("=i", buf[:4])[0]
+    except (ImportError, OSError, struct.error):
+        return 0
+
+
+def _row_fd_after_stat(fd) -> None:
+    """Test seam: runs after a row file's fstat checks and before its bytes are read."""
+    return None
+
+
+def _row_file_refusal(fd, st, name, uid_to_agent, flags_of) -> tuple:
+    """The file-level checks on ONE open row-file fd, shared by the loader and the
+    writer: (agent, None) or (None, reason).  ``uid_to_agent`` maps the uids that
+    may own a row file to their agent; the file name must be ``<agent>.jsonl``."""
+    if not stat.S_ISREG(st.st_mode):
+        return None, "is not a regular file"
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return None, f"is group- or world-writable (mode {oct(stat.S_IMODE(st.st_mode))})"
+    agent = uid_to_agent.get(st.st_uid)
+    if agent is None:
+        return None, f"has owner uid {st.st_uid}, which is not the row_writers uid for this file"
+    if name != f"{agent}.jsonl":
+        return None, f"file name does not match its owner's agent ({agent}.jsonl)"
+    if not (flags_of(fd) & FS_APPEND_FL):
+        return None, "does not carry the append-only flag (chattr +a)"
+    if st.st_size > _ROW_MAX_FILE_BYTES:
+        return None, f"is larger than 64 KiB ({_ROW_MAX_FILE_BYTES} bytes)"
+    return agent, None
+
+
+def _read_row_file(dfd, name, uid_to_agent, seams) -> tuple:
+    """(bytes, agent) or (None, reason).  Every check is on ONE fd.  An OSError
+    from fstat, the flags read or the read itself is a refusal of THIS file, never
+    an exception out of the loader."""
+    fstat, flags_of, after = seams
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | cloexec, dir_fd=dfd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "is a symlink (symlinks are refused)"
+        return None, f"cannot be opened: {exc.strerror}"
+    try:
+        st = fstat(fd)
+        agent, why = _row_file_refusal(fd, st, name, uid_to_agent, flags_of)
+        if agent is None:
+            return None, why
+        after(fd)
+        chunks, got = [], 0
+        while got <= _ROW_MAX_FILE_BYTES:
+            chunk = os.read(fd, _ROW_MAX_FILE_BYTES + 1 - got)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            got += len(chunk)
+        if got > _ROW_MAX_FILE_BYTES:
+            return None, "is larger than 64 KiB (grew while being read)"
+        return b"".join(chunks), agent
+    except OSError as exc:
+        return None, f"could not be read: {exc.strerror or exc}"
+    finally:
+        os.close(fd)
+
+
+def _load_agent_rows(parent_fd, result, trusted, seams) -> None:
+    """Merge the accepted agent rows into ``result.repos`` (admin rows win) and
+    append every refusal to ``result.row_report``.  Never raises for a bad rows
+    dir or file: those are refused and reported, and the admin rows stay."""
+    if result.allowed_orgs is None or result.row_writers is None:
+        return
+    report = result.row_report
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    try:
+        dfd = os.open(_ROWS_DIR_NAME, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                      | os.O_NOFOLLOW | cloexec, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return
+        why = ("is a symlink or not a directory (symlinks are refused)"
+               if exc.errno in (errno.ELOOP, errno.ENOTDIR) else f"cannot be opened: {exc.strerror}")
+        report.append(RowRefusal(_ROWS_DIR_NAME, None, why))
+        return
+    try:
+        try:
+            _check_map_component(os.fstat(dfd), _ROWS_DIR_NAME, trusted, want_dir=True)
+        except LoginMapError as exc:
+            report.append(RowRefusal(_ROWS_DIR_NAME, None, str(exc)))
+            return
+        try:
+            names = sorted(os.listdir(dfd))
+        except OSError as exc:
+            report.append(RowRefusal(_ROWS_DIR_NAME, None, f"cannot be listed: {exc.strerror}"))
+            return
+        uid_to_agent = {uid: agent for agent, uid in result.row_writers.items()}
+        claims: dict = {}      # prefix -> {repo: [(file, line)]}
+        for name in names:
+            raw, agent_or_why = _read_row_file(dfd, name, uid_to_agent, seams)
+            if raw is None:
+                report.append(RowRefusal(name, None, agent_or_why))
+                continue
+            first_line: dict = {}
+            for lineno, line in _split_row_lines(raw):
+                parsed, why = _parse_row_line(line, result.allowed_orgs)
+                if parsed is None:
+                    report.append(RowRefusal(name, lineno, why))
+                    continue
+                prefix, repo = parsed
+                if prefix in result.repos_admin:
+                    report.append(RowRefusal(
+                        name, lineno, f"prefix {prefix!r} already has an admin row; an agent "
+                        "row may define a prefix, never redefine one"))
+                elif prefix in first_line:
+                    report.append(RowRefusal(
+                        name, lineno, f"duplicate of line {first_line[prefix]} (the earlier "
+                        "line wins)"))
+                else:
+                    first_line[prefix] = lineno
+                    claims.setdefault(prefix, {}).setdefault(repo, []).append((name, lineno))
+        for prefix, by_repo in claims.items():
+            if len(by_repo) > 1:
+                shown = ", ".join(sorted(by_repo))
+                for where in by_repo.values():
+                    for fname, lineno in where:
+                        report.append(RowRefusal(
+                            fname, lineno, f"conflict: prefix {prefix!r} is claimed for more "
+                            f"than one repo ({shown}); refused until the admin adds a row"))
+                continue
+            result.repos[prefix] = next(iter(by_repo))
+    finally:
+        os.close(dfd)
+
+
+def _unverified_admin_data(map_path, trusted=frozenset({0})) -> LoginMap:
+    """The writer's read of the admin map: NOT trust-checked (the loader re-checks
+    and re-validates every row it reads, so the writer's view is advisory)."""
+    try:
+        with open(str(map_path), "rb") as fh:
+            raw = fh.read(_LOGIN_MAP_MAX_BYTES + 1)
+        if len(raw) > _LOGIN_MAP_MAX_BYTES:
+            raise RepoRowError(f"{map_path} is larger than {_LOGIN_MAP_MAX_BYTES} bytes")
+        return _validate_login_map(json.loads(raw.decode("utf-8")), trusted=trusted)
+    except OSError as exc:
+        raise RepoRowError(f"cannot read the login map {map_path}: {exc.strerror}")
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RepoRowError(f"the login map {map_path} is not valid JSON: {exc}")
+    except LoginMapError as exc:
+        raise RepoRowError(str(exc))
+
+
+def append_agent_repo_row(map_path, agent: str, prefix, repo, *, now=None,
+                          extra_trusted_uids=(), _row_fstat=None, _row_flags=None):
+    """`baton repo-add`: validate like the loader, then ONE ``O_APPEND`` write of
+    one line to ``<map dir>/baton-repos.d/<agent>.jsonl``.  No GitHub call.  The
+    file must already exist (root creates it with ``chattr +a``); it is never
+    created, truncated or followed through a symlink.  Before writing, the SAME
+    file-level checks the loader runs are made on the writer's own fd (regular,
+    not group/world-writable, owned by this agent's ``row_writers`` uid, append
+    flag), plus the loader's directory check on the rows dir; any failure refuses
+    and writes nothing.  ``extra_trusted_uids`` are the admin uids besides root
+    (the loader's ``extra_trusted_uids``).  If the file's last line lacks a
+    newline, a leading newline rides in the SAME write, and the sum of the file
+    and the write is held to the loader's 64 KiB cap.  Returns the file path.  The
+    writer cannot see other agents' files, so a row it accepts may still conflict
+    with theirs and be refused by the loader."""
+    if not isinstance(agent, str) or _AGENT_NAME_RE.fullmatch(agent) is None:
+        raise RepoRowError(f"agent {agent!r} is not a valid agent name")
+    trusted = frozenset({0}) | frozenset(int(u) for u in (extra_trusted_uids or ()))
+    admin = _unverified_admin_data(map_path, trusted)
+    if admin.allowed_orgs is None or admin.row_writers is None:
+        raise RepoRowError(
+            "agent repo rows are off: the admin map has no 'allowed_orgs' and 'row_writers' keys")
+    if agent not in admin.row_writers:
+        raise RepoRowError(f"agent {agent!r} is not in the admin map's 'row_writers'")
+    norm = _normalize_baton_prefix(prefix)
+    if norm is None:
+        raise RepoRowError(f"prefix {prefix!r} is not a valid baton-id prefix")
+    if norm in admin.repos_admin:
+        raise RepoRowError(
+            f"prefix {norm!r} already has an admin row; an agent row may define a prefix, "
+            "never redefine one")
+    repo_norm, why = _normalize_row_repo(repo, admin.allowed_orgs)
+    if repo_norm is None:
+        raise RepoRowError(why)
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    line = (json.dumps({"prefix": norm, "repo": repo_norm, "added_at": stamp},
+                       separators=(",", ":")) + "\n").encode("utf-8")
+    if len(line) - 1 > _ROW_MAX_LINE_BYTES:
+        raise RepoRowError(f"the row is longer than {_ROW_MAX_LINE_BYTES} bytes (4096)")
+    fstat = _row_fstat or _row_fd_fstat
+    flags_of = _row_flags or _row_fd_flags
+    rows_dir = os.path.join(os.path.dirname(os.path.abspath(str(map_path))), _ROWS_DIR_NAME)
+    name = f"{agent}.jsonl"
+    target = os.path.join(rows_dir, name)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    try:
+        dfd = os.open(rows_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | cloexec)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise RepoRowError(f"{rows_dir} does not exist; the admin creates it")
+        raise RepoRowError(f"cannot open {rows_dir}: {exc.strerror}")
+    try:
+        try:
+            _check_map_component(os.fstat(dfd), rows_dir, trusted, want_dir=True)
+        except LoginMapError as exc:
+            raise RepoRowError(f"{exc}; the admin must fix the directory")
+        try:
+            fd = os.open(name, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | cloexec, dir_fd=dfd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise RepoRowError(
+                    f"{target} does not exist; the admin creates the per-agent file (append-only)")
+            raise RepoRowError(f"cannot open {target}: {exc.strerror}")
+        try:
+            try:
+                st = fstat(fd)
+                ok, why = _row_file_refusal(fd, st, name, {admin.row_writers[agent]: agent}, flags_of)
+            except OSError as exc:
+                raise RepoRowError(f"cannot check {target}: {exc.strerror or exc}")
+            if ok is None:
+                raise RepoRowError(f"{target} {why}; the admin must fix the file")
+            existing = os.pread(fd, _ROW_MAX_FILE_BYTES + 1, 0)
+            for _no, old in _split_row_lines(existing):
+                parsed, _why = _parse_row_line(old, admin.allowed_orgs)
+                if parsed is not None and parsed[0] == norm:
+                    raise RepoRowError(
+                        f"prefix {norm!r} is already defined in your file ({parsed[1]}); the "
+                        "earlier line wins and rows are never edited")
+            payload = (b"\n" if existing and not existing.endswith(b"\n") else b"") + line
+            if len(existing) + len(payload) > _ROW_MAX_FILE_BYTES:
+                raise RepoRowError(
+                    f"{target} would exceed 64 KiB ({_ROW_MAX_FILE_BYTES} bytes) with this row; "
+                    "the loader would refuse the whole file")
+            written = os.write(fd, payload)
+            if written != len(payload):
+                raise RepoRowError(f"short write to {target} ({written} of {len(payload)} bytes)")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+    return target
 
 
 # A baton id binds its anchor (#3039 U2b round 4, A2): ``<prefix>-<N>[-suffix]``.
@@ -1488,8 +1912,16 @@ def _load_login_map(
     extra_trusted_uids=(),
     trust_anchor: str = "/",
     _before_leaf_open=None,
+    _row_fstat=None,
+    _row_flags=None,
+    _row_after_stat=None,
 ) -> dict:
     """Load + validate the protected agent -> GitHub-login map.  Fails closed.
+
+    #5025: the effective ``repos`` table is merged HERE, once, for every consumer:
+    the admin rows plus the accepted agent rows from ``baton-repos.d/`` beside the
+    map (see the block above ``_ROWS_DIR_NAME``).  A bad agent row or file never
+    fails the map; it is refused and listed in ``.row_report``.
 
     Integrity rules (the forum server runs as an AGENT unix account, so
     "owned by the server's own uid" is NOT acceptable -- the file would be
@@ -1508,7 +1940,10 @@ def _load_login_map(
     (which cannot chown to root) can root the walk at a scratch directory; it
     must be an ancestor of `path`, and components at or above it are not
     checked.  `_before_leaf_open` is a test seam run after the directory walk
-    and before the leaf is opened.
+    and before the leaf is opened.  ``_row_fstat`` / ``_row_flags`` /
+    ``_row_after_stat`` are the test seams of the agent-row reader (the fstat of a
+    row file, its FS_IOC_GETFLAGS, and a hook between its checks and its read);
+    the defaults are the module's ``_row_fd_*`` functions, looked up at call time.
     """
     if path is None or not str(path).strip():
         raise _login_map_fail(
@@ -1574,20 +2009,26 @@ def _load_login_map(
             raise _login_map_fail(f"{leaf} is larger than {_LOGIN_MAP_MAX_BYTES} bytes")
         with os.fdopen(os.dup(leaf_fd), "rb") as fh:
             raw = fh.read(_LOGIN_MAP_MAX_BYTES + 1)
+        if len(raw) > _LOGIN_MAP_MAX_BYTES:
+            raise _login_map_fail(f"{leaf} is larger than {_LOGIN_MAP_MAX_BYTES} bytes")
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise _login_map_fail(f"{leaf} is not valid JSON")
+        result = _validate_login_map(data, trusted=trusted)
+        # `cur` is still the open fd of the map's own directory: the rows dir is
+        # opened beside the map through it, never by path.
+        _load_agent_rows(
+            cur, result, trusted,
+            (_row_fstat or _row_fd_fstat, _row_flags or _row_fd_flags,
+             _row_after_stat or _row_fd_after_stat))
     finally:
         for fd in fds:
             try:
                 os.close(fd)
             except OSError:
                 pass
-
-    if len(raw) > _LOGIN_MAP_MAX_BYTES:
-        raise _login_map_fail(f"{leaf} is larger than {_LOGIN_MAP_MAX_BYTES} bytes")
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        raise _login_map_fail(f"{leaf} is not valid JSON")
-    return _validate_login_map(data)
+    return result
 
 
 _REPO_SLUG_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
