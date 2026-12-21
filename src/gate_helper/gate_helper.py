@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The gate helper (baton board, slice 4, stage A): one process per connection.
+"""The gate helper (baton board, slice 4): one process per connection.
 
 systemd starts this program once per accepted connection on a unix socket
 (`Accept=yes`) and hands it the connection as file descriptor 0. It reads ONE request
@@ -7,8 +7,11 @@ line, answers ONE reply line on that same socket, and exits. It alone holds the
 read-only GitHub token; the world engine decides nothing about GitHub itself.
 
 It loads the shared gate module (`baton_gate.py`) from its own pinned bytes (sha256 given
-by the unit) and calls the module's `advance_gate`. It writes nothing anywhere except
-the single-flight lock file and the one journal line on standard error.
+by the unit) and answers one of six operations from it: classify, advance, recheck,
+review_ci, anchor_check, terminal. What each one needs (token, login map, lock, the
+id-to-anchor binding, the word of its yes) is a row of one table, not a step written six
+times. It writes nothing anywhere except the single-flight lock file and the one journal
+line on standard error.
 
 Standard library only; it must run under `python3 -I`.
 
@@ -59,9 +62,12 @@ MAX_BATON_ID_CHARS = 128
 FIXED_ERROR = "the gate helper could not complete the check"
 BUSY_TEXT = "a check for this baton is already running"
 
-# Names the helper itself calls on the loaded gate module (its own skew list). Stage B
-# adds names here and adds rows to OPERATIONS; nothing else changes.
-GATE_NAMES = ("advance_gate", "configure_service_github_identity", "_parse_github_anchor")
+# Names the helper itself calls on the loaded gate module (its own skew list). One missing
+# refuses every operation, `classify` included: the module is the point of the call.
+GATE_NAMES = ("_is_pr_baton", "_is_maintainer_flip", "PoolSentinelUnresolved", "advance_gate",
+              "configure_service_github_identity", "_parse_github_anchor", "_load_login_map",
+              "LoginMapError", "_anchor_id_binding_refusal", "_pr_ci_state", "_pr_identity",
+              "pr_author_refusal", "pr_terminal_state")
 
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _BATON_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*-[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -70,6 +76,9 @@ _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 # The world's own status and phase words for `advance` (amendment 1).
 ADVANCE_STATUSES = frozenset({"open", "in_progress", "review"})
 ADVANCE_PHASES = frozenset({"fairy", "peer"})
+CI_STATES = frozenset({"green", "red", "pending", "unknown"})
+TERMINAL_STATES = frozenset({"merged", "closed", "open"})
+MAX_CLASSIFY_GITHUB_CHARS = 200
 
 # Secrets scrubbed from every logged line and from the reply (step 9).
 _SECRETS: list = []
@@ -113,6 +122,7 @@ class Context:
         self.request: Optional[dict] = None
         self.args = None
         self.gate = None
+        self.login_map = None
         self.empty_dir = ""
         self.started = time.monotonic()
         self.lock_fd = None
@@ -329,23 +339,23 @@ def _plain_name(value, what: str, *, allow_empty: bool = False) -> str:
     return value
 
 
-ADVANCE_TOP_KEYS = frozenset({"v", "op", "baton_id", "to", "fields"})
+TOP_KEYS_WITH_TO = frozenset({"v", "op", "baton_id", "to", "fields"})
+TOP_KEYS_NO_TO = frozenset({"v", "op", "baton_id", "fields"})
 ADVANCE_FIELD_KEYS = frozenset({"github", "status", "phase", "turn", "colleague", "author", "participants"})
+CLASSIFY_FIELD_KEYS = frozenset({"github", "turn", "colleague", "author"})
+ANCHOR_CHECK_FIELD_KEYS = frozenset({"github", "participants", "colleague"})
+GITHUB_ONLY_FIELD_KEYS = frozenset({"github"})
 
 
-def validate_advance(req: dict) -> None:
-    """Section 4 points 2-4, with amendments 1 and 2. The pool marker is never a name."""
+def _fields_of(req: dict, keys: frozenset) -> dict:
+    """The `fields` object, with exactly the keys of the operation (no more, no fewer)."""
     fields = req["fields"]
-    if not isinstance(fields, dict) or set(fields) != ADVANCE_FIELD_KEYS:
+    if not isinstance(fields, dict) or set(fields) != keys:
         raise Refusal(422, "fields has an unknown or missing key")
-    _plain_name(req["to"], "to")
-    for key in ("github", "status", "phase"):
-        if not isinstance(fields[key], str):
-            raise Refusal(422, f"{key} must be a string")
-    _plain_name(fields["turn"], "turn")
-    _plain_name(fields["author"], "author")
-    _plain_name(fields["colleague"], "colleague", allow_empty=True)
-    parts = fields["participants"]
+    return fields
+
+
+def _check_participants(parts) -> None:
     if not isinstance(parts, list):
         raise Refusal(422, "participants must be a list")
     if len(parts) > MAX_PARTICIPANTS:
@@ -353,12 +363,73 @@ def validate_advance(req: dict) -> None:
     for entry in parts:
         if not (isinstance(entry, str) and _NAME_RE.fullmatch(entry)):
             raise Refusal(422, "a participant is not a plain agent name")
+
+
+def _check_github_is_text(fields: dict) -> None:
+    if not isinstance(fields["github"], str):
+        raise Refusal(422, "github must be a string")
+
+
+def _advance_phase_rule(phase: str) -> None:
+    if phase == "merge":
+        raise Refusal(409, "phase merge is not checked here: use recheck")
+    if phase not in ADVANCE_PHASES:
+        raise Refusal(422, "phase must be fairy or peer")
+
+
+def _recheck_phase_rule(phase: str) -> None:
+    if phase != "merge":
+        raise Refusal(409, "phase must be merge: use advance")
+
+
+def _validate_strict_gate(req: dict, phase_rule: Callable) -> None:
+    """Section 4 points 2-4 for the two operations that run the shared gate. They differ in
+    one thing only: the phases they accept. The pool marker is never a name."""
+    fields = _fields_of(req, ADVANCE_FIELD_KEYS)
+    _plain_name(req["to"], "to")
+    for key in ("github", "status", "phase"):
+        if not isinstance(fields[key], str):
+            raise Refusal(422, f"{key} must be a string")
+    _plain_name(fields["turn"], "turn")
+    _plain_name(fields["author"], "author")
+    _plain_name(fields["colleague"], "colleague", allow_empty=True)
+    _check_participants(fields["participants"])
     if fields["status"] not in ADVANCE_STATUSES:
         raise Refusal(409, "status is not one of open, in_progress, review")
-    if fields["phase"] == "merge":
-        raise Refusal(409, "phase merge is not checked here: use recheck")
-    if fields["phase"] not in ADVANCE_PHASES:
-        raise Refusal(422, "phase must be fairy or peer")
+    phase_rule(fields["phase"])
+
+
+def validate_advance(req: dict) -> None:
+    _validate_strict_gate(req, _advance_phase_rule)
+
+
+def validate_recheck(req: dict) -> None:
+    _validate_strict_gate(req, _recheck_phase_rule)
+
+
+def validate_classify(req: dict) -> None:
+    """`classify` is asked about EVERY baton, bunches too: `github` may be a bunch anchor, an
+    unqualified `pr/<N>` or empty, so only its size and characters are checked here; the
+    qualified-anchor rule belongs to the five operations that read GitHub."""
+    fields = _fields_of(req, CLASSIFY_FIELD_KEYS)
+    _plain_name(req["to"], "to")
+    _check_github_is_text(fields)
+    github = fields["github"]
+    if len(github) > MAX_CLASSIFY_GITHUB_CHARS or not all(0x20 <= ord(ch) <= 0x7E for ch in github):
+        raise Refusal(422, "github is too long or not printable ASCII")
+    for key in ("turn", "colleague", "author"):
+        _plain_name(fields[key], key, allow_empty=True)
+
+
+def validate_github_only(req: dict) -> None:
+    _check_github_is_text(_fields_of(req, GITHUB_ONLY_FIELD_KEYS))
+
+
+def validate_anchor_check(req: dict) -> None:
+    fields = _fields_of(req, ANCHOR_CHECK_FIELD_KEYS)
+    _check_github_is_text(fields)
+    _plain_name(fields["colleague"], "colleague", allow_empty=True)
+    _check_participants(fields["participants"])
 
 
 def validate_request(req, ctx: "Context"):
@@ -537,6 +608,10 @@ def prepare_token(args, ctx: Context, credentials_dir: Optional[str]) -> None:
 # Step 8: the operations
 # ---------------------------------------------------------------------------
 
+def precheck_none(req: dict, ctx: Context) -> None:
+    """For `classify`, which takes any anchor."""
+
+
 def precheck_anchor_form(req: dict, ctx: Context) -> None:
     """After the names are checked, before any token or GitHub use: the world has no
     default repository, so the anchor must be `pr/<owner>/<repo>/<N>` (spec section 4 point 5).
@@ -550,6 +625,29 @@ def precheck_anchor_form(req: dict, ctx: Context) -> None:
         raise Refusal(422, "the github anchor is not pr/<owner>/<repo>/<N>")
 
 
+def _qualified_anchor(req: dict, ctx: Context) -> tuple:
+    """(repo, number) of an anchor that `precheck_anchor_form` has already accepted."""
+    parsed = ctx.gate._parse_github_anchor(req["fields"]["github"].strip().lower())
+    return parsed[1], parsed[2]
+
+
+def bind_anchor(req: dict, ctx: Context, map_cfg: dict) -> None:
+    """The id-to-anchor binding (number AND repository) against the login map, before any
+    GitHub call, for the rows that ask for it. A binding failure is a refusal (422); a map
+    that does not load is an error (503). `advance` and `recheck` do this inside the gate."""
+    repo, number = _qualified_anchor(req, ctx)
+    try:
+        login_map = ctx.gate._load_login_map(
+            map_cfg["path"], extra_trusted_uids=map_cfg["admin_uids"], trust_anchor=map_cfg["trust_anchor"])
+    except ctx.gate.LoginMapError:
+        raise Refusal(503, "the baton login map could not be loaded")
+    refusal = ctx.gate._anchor_id_binding_refusal(
+        ctx.baton_id, repo, number, getattr(login_map, "repos", None))
+    if refusal is not None:
+        raise Refusal(422, refusal)
+    ctx.login_map = login_map
+
+
 _OFF_TEXTS = {"detail": "GitHub integration is off", "warning": "GitHub integration is off",
               "log_note": "GitHub integration is off"}
 _TICKET_KEYS = ("anchor", "colleague", "pr", "repo", "ci", "approval", "warnings")
@@ -561,10 +659,12 @@ def _log_gate_warning(ctx: Context) -> None:
     _log(f"gate-helper: op={ctx.op} baton={ctx.baton_id} gate warning, see the reply's warnings")
 
 
-def run_advance(req: dict, ctx: Context, map_cfg: Optional[dict]) -> None:
+def _run_strict_gate(req: dict, ctx: Context, map_cfg: Optional[dict], gate_phase: str) -> None:
+    """The shared peer-to-merge gate, for `advance` and `recheck` alike. `gate_phase` is the
+    phase the GATE is handed; it is the only thing the two operations differ in here."""
     f = req["fields"]
     fields = {
-        "github": f["github"], "status": f["status"], "phase": f["phase"], "turn": f["turn"],
+        "github": f["github"], "status": f["status"], "phase": gate_phase, "turn": f["turn"],
         "colleague": f["colleague"], "author": f["author"],
         # The gate takes participants as one string and splits it on commas and brackets;
         # every entry was checked to be a plain name, so this join cannot make two people of one.
@@ -587,23 +687,101 @@ def run_advance(req: dict, ctx: Context, map_cfg: Optional[dict]) -> None:
     raise Yes({k: ticket[k] for k in _TICKET_KEYS})
 
 
+def run_advance(req: dict, ctx: Context, map_cfg: Optional[dict]) -> None:
+    _run_strict_gate(req, ctx, map_cfg, req["fields"]["phase"])
+
+
+def run_recheck(req: dict, ctx: Context, map_cfg: Optional[dict]) -> None:
+    # The baton is already at merge: handed that phase the gate would say "already at merge"
+    # having checked nothing. The helper, not the engine, hands it `peer` so the strict check runs.
+    _run_strict_gate(req, ctx, map_cfg, "peer")
+
+
+def run_classify(req: dict, ctx: Context, map_cfg: Optional[dict]) -> None:
+    f = req["fields"]
+    try:
+        is_pr = ctx.gate._is_pr_baton(ctx.baton_id, {"github": f["github"]})
+        is_merge_seat = ctx.gate._is_maintainer_flip(req["to"], f["turn"], f["colleague"], f["author"])
+    except ctx.gate.PoolSentinelUnresolved:
+        # Never "false": an unresolved marker is no answer, and the engine keeps its own rule.
+        raise Refusal(503, "the pool marker could not be resolved")
+    if not (isinstance(is_pr, bool) and isinstance(is_merge_seat, bool)):
+        raise Refusal(503, FIXED_ERROR)
+    raise Yes({"is_pr": is_pr, "is_merge_seat": is_merge_seat})
+
+
+def run_review_ci(req: dict, ctx: Context, map_cfg: Optional[dict]) -> None:
+    repo, number = _qualified_anchor(req, ctx)
+    got = ctx.gate._pr_ci_state(number, repo)
+    if not (isinstance(got, tuple) and len(got) == 2):
+        raise Refusal(503, FIXED_ERROR)
+    state, detail = got
+    if not (isinstance(state, str) and state in CI_STATES and isinstance(detail, str)):
+        raise Refusal(503, FIXED_ERROR)
+    raise Yes({"ci": {"state": state, "detail": detail}})
+
+
+def run_anchor_check(req: dict, ctx: Context, map_cfg: Optional[dict]) -> None:
+    repo, number = _qualified_anchor(req, ctx)
+    got = ctx.gate._pr_identity(number, repo)
+    if not (isinstance(got, tuple) and len(got) == 2):
+        raise Refusal(503, FIXED_ERROR)
+    state, detail = got
+    if state == "absent":
+        raise Refusal(422, f"PR {repo}#{number} does not exist on GitHub, so no baton can be anchored to it")
+    if state != "exists" or not isinstance(detail, str):
+        raise Refusal(503, "the PR could not be read from GitHub")
+    f = req["fields"]
+    # The author check is the gate's own function, shared with the forum: no second copy here.
+    refusal = ctx.gate.pr_author_refusal(repo, number, detail, f["participants"], f["colleague"], ctx.login_map)
+    if refusal is not None:
+        raise Refusal(422, refusal)
+    raise Yes({"pr": number, "repo": repo, "author_login": detail})
+
+
+def run_terminal(req: dict, ctx: Context, map_cfg: Optional[dict]) -> None:
+    repo, number = _qualified_anchor(req, ctx)
+    state = ctx.gate.pr_terminal_state(number, repo)
+    if state not in TERMINAL_STATES:
+        # "unknown" (or anything else) is never an answer: the PR's state was not read.
+        raise Refusal(503, "the PR state could not be read from GitHub")
+    raise Yes({"state": state})
+
+
 class Operation(NamedTuple):
     """One row of the closed table. What an operation needs is a property of its row,
-    not a fixed step: a later operation may run without a token, a map or the lock."""
-    keys: frozenset
+    not a fixed step: a row may run without a token, a map or the lock."""
+    keys: frozenset          # the request's top-level keys; `to` is in them or it is not
     yes_word: str            # the reply word for this operation's yes
     takes_lock: bool
     needs_token: bool
     needs_map: bool
+    needs_binding: bool      # the id-to-anchor binding before GitHub (else the gate does it)
     validate: Callable       # step 3, request shape
     precheck: Callable       # after step 6, before step 7
     run: Callable            # step 8; raises Yes or Refusal
 
 
 OPERATIONS = {
+    "classify": Operation(
+        keys=TOP_KEYS_WITH_TO, yes_word="answer", takes_lock=False, needs_token=False, needs_map=False,
+        needs_binding=False, validate=validate_classify, precheck=precheck_none, run=run_classify),
     "advance": Operation(
-        keys=ADVANCE_TOP_KEYS, yes_word="pass", takes_lock=True, needs_token=True, needs_map=True,
-        validate=validate_advance, precheck=precheck_anchor_form, run=run_advance),
+        keys=TOP_KEYS_WITH_TO, yes_word="pass", takes_lock=True, needs_token=True, needs_map=True,
+        needs_binding=False, validate=validate_advance, precheck=precheck_anchor_form, run=run_advance),
+    "recheck": Operation(
+        keys=TOP_KEYS_WITH_TO, yes_word="pass", takes_lock=True, needs_token=True, needs_map=True,
+        needs_binding=False, validate=validate_recheck, precheck=precheck_anchor_form, run=run_recheck),
+    "review_ci": Operation(
+        keys=TOP_KEYS_NO_TO, yes_word="answer", takes_lock=True, needs_token=True, needs_map=True,
+        needs_binding=True, validate=validate_github_only, precheck=precheck_anchor_form, run=run_review_ci),
+    "anchor_check": Operation(
+        keys=TOP_KEYS_NO_TO, yes_word="pass", takes_lock=True, needs_token=True, needs_map=True,
+        needs_binding=True, validate=validate_anchor_check, precheck=precheck_anchor_form,
+        run=run_anchor_check),
+    "terminal": Operation(
+        keys=TOP_KEYS_NO_TO, yes_word="answer", takes_lock=True, needs_token=True, needs_map=True,
+        needs_binding=True, validate=validate_github_only, precheck=precheck_anchor_form, run=run_terminal),
 }
 
 
@@ -703,11 +881,13 @@ def serve(sock: socket.socket, args, ctx: Context, credentials_dir: Optional[str
     # 7. PATH trust, then the token
     if row.needs_token:
         prepare_token(args, ctx, credentials_dir)
-    # 8. the operation
+    # 8. the operation (its id-to-anchor binding first, when its row asks for one)
     map_cfg = None
     if row.needs_map:
         map_cfg = {"path": args.login_map, "admin_uids": list(args.login_map_admin_uid),
                    "trust_anchor": args.test_only_trust_anchor}
+    if row.needs_binding:
+        bind_anchor(request, ctx, map_cfg)
     row.run(request, ctx, map_cfg)
     raise Refusal(503, FIXED_ERROR)  # a run that neither says yes nor refuses is an error
 

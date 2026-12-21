@@ -6,8 +6,9 @@ socket pair as file descriptor 0 and stdout / stderr captured separately, the RE
 shared gate module (`src/engram/tools/baton_gate.py`, or a byte-changed copy with its
 own matching digest), and a fake `gh` that logs every call.
 
-Stage A: operation `advance` only. The cells of the other operations (terminal,
-preflip, classify, the answer shape) belong to stage B and are absent on purpose.
+Stage A: operation `advance`. Stage B (the second half of this file) adds `classify`,
+`recheck`, `review_ci`, `anchor_check` and `terminal`; their cells were written before
+their rows.
 
 Test files belong to the test's own uid, not root, so the trusted owner of the PATH
 chain, of the install chain and of the map are test-only arguments of the program
@@ -50,10 +51,15 @@ OLD = "b" * 40
 REPO = "example-org/example-repo"
 FIXED_ERROR = "the gate helper could not complete the check"
 
-STAGE_A_NAMES = ("advance_gate", "configure_service_github_identity", "_parse_github_anchor")
+# The thirteen names the helper calls on the loaded gate module (spec section 5, step 6).
+GATE_NAMES_ALL = ("_is_pr_baton", "_is_maintainer_flip", "PoolSentinelUnresolved", "advance_gate",
+                  "configure_service_github_identity", "_parse_github_anchor", "_load_login_map",
+                  "LoginMapError", "_anchor_id_binding_refusal", "_pr_ci_state", "_pr_identity",
+                  "pr_author_refusal", "pr_terminal_state")
+STAGE_A_NAMES = GATE_NAMES_ALL
 
-# The closed list of stage A: everything else is refused like any unknown operation.
-OTHER_OPS = ["classify", "terminal", "preflip", "recheck", "review_ci", "anchor_check", "frobnicate"]
+# The closed list: everything else is refused like any unknown operation.
+OTHER_OPS = ["preflip", "frobnicate"]
 
 
 def _load_helper_module():
@@ -78,6 +84,17 @@ t0 = time.time()
 with open(CALLS, "a") as fh:
     fh.write(json.dumps({{"pid": os.getpid(), "argv": argv, "env": dict(os.environ), "t0": t0}}) + "\n")
 time.sleep(float(S.get("delay", 0)))
+if S.get("hold_file"):
+    # The FIRST call to get here waits until the file exists; every later call goes on at once.
+    try:
+        _fd = os.open(S["hold_file"] + ".held", os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        pass
+    else:
+        os.close(_fd)
+        _end = time.time() + 40
+        while not os.path.exists(S["hold_file"]) and time.time() < _end:
+            time.sleep(0.02)
 def out(obj):
     sys.stdout.write(json.dumps(obj))
 def fail(text):
@@ -94,6 +111,14 @@ if argv[:2] == ["pr", "view"]:
         out({{"mergeStateStatus": S.get("merge_state", "CLEAN"), "headRefOid": head}})
     elif fields == "headRefOid,author":
         out({{"headRefOid": head, "author": {{"login": S.get("author", "example-gh-author")}}}})
+    elif fields == "number,author":
+        if S.get("identity_fail"):
+            fail(S["identity_fail"])
+        out({{"number": int(argv[2]), "author": {{"login": S.get("author", "example-gh-author")}}}})
+    elif fields == "state":
+        if S.get("state_fail"):
+            fail(S["state_fail"])
+        out(S["pr_state_body"] if "pr_state_body" in S else {{"state": S.get("pr_state", "OPEN")}})
     else:
         fail("unexpected fields " + fields)
 elif argv[0] == "api" and "/reviews?" in argv[1]:
@@ -822,10 +847,10 @@ def test_G_a_module_lacking_a_name_the_helper_calls_is_refused(rig, name):
     rig.assert_no_gh()
 
 
-def test_G_the_names_list_is_the_one_stage_a_tuple():
+def test_G_the_names_list_is_the_one_tuple_of_thirteen():
     mod = _load_helper_module()
-    assert tuple(mod.GATE_NAMES) == STAGE_A_NAMES
-    assert set(mod.OPERATIONS) == {"advance"}
+    assert tuple(mod.GATE_NAMES) == GATE_NAMES_ALL
+    assert set(mod.OPERATIONS) == {"classify", "advance", "recheck", "review_ci", "anchor_check", "terminal"}
 
 
 @pytest.mark.parametrize("which", ["install_dir", "install_parent"])
@@ -1757,3 +1782,1042 @@ def test_A4_8_a_group_writable_empty_directory_is_refused_though_its_parent_is_f
 def test_A4_8_the_empty_directory_owner_is_part_of_the_same_walk(rig):
     res = rig.run(**{"--test-only-install-owner-uid": str(MY_UID + 1)})
     expect(res, "error", 503, "install directory")
+
+
+# ===========================================================================
+# STAGE B: classify, recheck, review_ci, anchor_check, terminal
+# Cells written before the rows (contract-first). Every cell runs the real program.
+# ===========================================================================
+
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+
+BOARD_SRC = ROOT / "src" / "forum" / "board_projects.py"
+
+WORDS = {"classify": "answer", "advance": "pass", "recheck": "pass",
+         "review_ci": "answer", "anchor_check": "pass", "terminal": "answer"}
+ALL_OPS = sorted(WORDS)
+GITHUB_OPS = ["advance", "recheck", "review_ci", "anchor_check", "terminal"]
+NEW_GITHUB_OPS = ["recheck", "review_ci", "anchor_check", "terminal"]
+LOCK_OPS = GITHUB_OPS
+ANCHOR = f"pr/{REPO}/9001"
+
+
+def op_request(op, **over):
+    """A good request for each operation. `f_<key>` changes a field, anything else a top key."""
+    if op == "advance":
+        return good_request(**over)
+    if op == "recheck":
+        return good_request(**{"op": "recheck", "f_phase": "merge", **over})
+    req = {"v": 1, "op": op, "baton_id": "PR-9001"}
+    if op == "classify":
+        req["to"] = "maint-agent"
+        req["fields"] = {"github": ANCHOR, "turn": "author-agent", "colleague": "colleague-agent",
+                         "author": "author-agent"}
+    elif op in ("review_ci", "terminal"):
+        req["fields"] = {"github": ANCHOR}
+    elif op == "anchor_check":
+        req["fields"] = {"github": ANCHOR, "participants": ["author-agent", "colleague-agent"],
+                         "colleague": "colleague-agent"}
+    else:
+        raise AssertionError(op)
+    for k, v in over.items():
+        if k.startswith("f_"):
+            req["fields"][k[2:]] = v
+        else:
+            req[k] = v
+    return req
+
+
+def reply_without_op(res):
+    return {k: v for k, v in res.reply.items() if k != "op"}
+
+
+class Held:
+    """A request really in progress: the fake gh's first call waits on a file the test controls."""
+
+    def __init__(self, rig, req):
+        self.rig = rig
+        self.hold = rig.root / "hold"
+        rig.scenario(hold_file=str(self.hold))
+        self.proc = rig.start()
+        self.proc.send(enc(req))
+        assert _wait_for(lambda: Path(str(self.hold) + ".held").exists(), 15), "the request never reached gh"
+
+    def release(self) -> Result:
+        self.hold.write_text("go")
+        return self.proc.finish(raw=self.proc.read_reply(timeout=30))
+
+
+# ---------------------------------------------------------------------------
+# The table, and the main path that reads it
+# ---------------------------------------------------------------------------
+
+EXPECTED_ROWS = {
+    # op: (top keys, field keys, takes lock, needs token, needs map, needs binding, yes word)
+    "classify": ({"v", "op", "baton_id", "to", "fields"}, {"github", "turn", "colleague", "author"},
+                 False, False, False, False, "answer"),
+    "advance": ({"v", "op", "baton_id", "to", "fields"},
+                {"github", "status", "phase", "turn", "colleague", "author", "participants"},
+                True, True, True, False, "pass"),
+    "recheck": ({"v", "op", "baton_id", "to", "fields"},
+                {"github", "status", "phase", "turn", "colleague", "author", "participants"},
+                True, True, True, False, "pass"),
+    "review_ci": ({"v", "op", "baton_id", "fields"}, {"github"}, True, True, True, True, "answer"),
+    "anchor_check": ({"v", "op", "baton_id", "fields"}, {"github", "participants", "colleague"},
+                     True, True, True, True, "pass"),
+    "terminal": ({"v", "op", "baton_id", "fields"}, {"github"}, True, True, True, True, "answer"),
+}
+
+
+def test_B_the_table_holds_what_the_spec_says_for_every_row():
+    mod = _load_helper_module()
+    assert set(mod.OPERATIONS) == set(EXPECTED_ROWS)
+    for op, (top, _fields, lock, token, mp, binding, word) in EXPECTED_ROWS.items():
+        row = mod.OPERATIONS[op]
+        assert (set(row.keys), row.takes_lock, row.needs_token, row.needs_map, row.needs_binding,
+                row.yes_word) == (top, lock, token, mp, binding, word), op
+
+
+def test_B_the_main_path_does_not_name_an_operation():
+    mod = _load_helper_module()
+    import inspect
+    src = inspect.getsource(mod.serve) + inspect.getsource(mod.build_reply)
+    for op in WORDS:
+        assert f'"{op}"' not in src and f"'{op}'" not in src, f"the main path names {op}"
+
+
+@pytest.mark.parametrize("op", ALL_OPS)
+def test_E_a_missing_key_and_an_extra_key_are_refused_at_every_level(rig, op):
+    top, fields = EXPECTED_ROWS[op][0], EXPECTED_ROWS[op][1]
+    # a key that belongs to another operation; advance and recheck hold every other field, so "extra"
+    foreign_field = next(k for k in ("status", "phase", "participants", "turn", "colleague", "author", "extra")
+                         if k not in fields)
+    foreign_top = "to" if "to" not in top else "extra"
+    cases = []
+    for key in top:                                    # one missing top-level key
+        r = op_request(op)
+        del r[key]
+        cases.append(("missing top " + key, r))
+    for key in fields:                                 # one missing field key
+        r = op_request(op)
+        del r["fields"][key]
+        cases.append(("missing field " + key, r))
+    r = op_request(op)
+    r[foreign_top] = "maint-agent"
+    cases.append(("extra top " + foreign_top, r))
+    r = op_request(op)
+    r["fields"][foreign_field] = "x"
+    cases.append(("extra field " + foreign_field, r))
+    r = op_request(op)
+    r["fields"]["repo"] = "other/repo"
+    cases.append(("a field that names a repository", r))
+    for label, req in cases:
+        res = rig.run(req)
+        assert res.verdict == "refuse" and res.code == 422, (label, res.reply)
+    rig.assert_no_gh()
+
+
+# ---------------------------------------------------------------------------
+# K. classify
+# ---------------------------------------------------------------------------
+
+def _direct_gate(rig, monkeypatch):
+    mod = _fresh_gate()
+    monkeypatch.setenv("ENGRAM_HOME", str(rig.empty))
+    monkeypatch.setenv("BATON_POOL_SENTINEL", MARKER)
+    return mod
+
+
+def _classify(rig, **over):
+    return rig.run(op_request("classify", **over))
+
+
+def test_K_the_answer_is_the_two_module_functions_for_every_row_of_the_truth_table(rig, monkeypatch):
+    gate = _direct_gate(rig, monkeypatch)
+    names = ("agent-a", "agent-b", "agent-c")
+    ctx = [(to, turn, col, author)
+           for to in names for turn in ("agent-a", "agent-b", "")
+           for col in ("agent-a", "agent-c", "") for author in ("agent-a", "agent-b", "")]
+    assert len(ctx) == 81
+
+    def one(row):
+        to, turn, col, author = row
+        res = _classify(rig, to=to, f_turn=turn, f_colleague=col, f_author=author)
+        return row, res
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(one, ctx))
+    seen = set()
+    for (to, turn, col, author), res in results:
+        want = gate._is_maintainer_flip(to, turn, col, author)
+        seen.add(want)
+        expect(res, "answer", 200)
+        assert res.reply["result"]["is_merge_seat"] is want, (to, turn, col, author, res.reply)
+    assert seen == {True, False}, "the grid must cover both answers"
+    rig.assert_no_gh()
+
+
+def test_K_is_pr_equals_the_module_function_for_bunch_unqualified_and_empty_anchors(rig, monkeypatch):
+    gate = _direct_gate(rig, monkeypatch)
+    ids = ["PR-9001", "pool-12", "UMWELT-PR-7", "bunch-x"]
+    anchors = ["", "pr/o/r/1", "pr/1", "project/12", "project/o/12", "bogus-anchor"]
+    rows = [(i, a) for i in ids for a in anchors]
+
+    def one(row):
+        bid, anchor = row
+        return row, rig.run(op_request("classify", baton_id=bid, f_github=anchor))
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(one, rows))
+    seen = set()
+    for (bid, anchor), res in results:
+        want = gate._is_pr_baton(bid, {"github": anchor})
+        seen.add(want)
+        expect(res, "answer", 200)
+        assert res.reply["result"]["is_pr"] is want, (bid, anchor, res.reply)
+    assert seen == {True, False}
+    # the three shapes the spec names, said outright
+    assert rig.run(op_request("classify", baton_id="PR-12", f_github="pr/12")).reply["result"]["is_pr"] is True
+    assert rig.run(op_request("classify", baton_id="PR-12", f_github="")).reply["result"]["is_pr"] is True
+    assert rig.run(op_request("classify", baton_id="pool-12", f_github="project/12")).reply["result"]["is_pr"] is False
+    rig.assert_no_gh()
+
+
+def test_K_an_empty_author_gates_more_never_less(rig):
+    # With an empty author nobody is exempt as "the author", so a flip to them reads as a merge-seat flip.
+    r = _classify(rig, to="agent-x", f_turn="agent-y", f_colleague="agent-z", f_author="")
+    assert r.reply["result"]["is_merge_seat"] is True
+    r = _classify(rig, to="agent-x", f_turn="agent-y", f_colleague="agent-z", f_author="agent-x")
+    assert r.reply["result"]["is_merge_seat"] is False
+    r = _classify(rig, to="agent-x", f_turn="agent-y", f_colleague="", f_author="")
+    assert r.reply["result"]["is_merge_seat"] is True
+
+
+def test_K_the_reply_shape_is_two_booleans(rig):
+    res = _classify(rig)
+    expect(res, "answer", 200)
+    assert set(res.reply["result"]) == {"is_pr", "is_merge_seat"}
+    assert all(isinstance(v, bool) for v in res.reply["result"].values())
+    assert res.reply["op"] == "classify" and res.reply["baton_id"] == "PR-9001"
+
+
+def test_K_an_unresolved_pool_marker_is_503_never_false(rig):
+    rig.install_gate(extra=(
+        "def _is_maintainer_flip(*a, **k):\n"
+        "    raise PoolSentinelUnresolved('cannot determine pool sentinel: SECRET-DETAIL')\n"))
+    res = _classify(rig)
+    expect(res, "error", 503)
+    assert res.reply["result"] == {}
+    assert "SECRET-DETAIL" not in res.raw.decode() + res.stderr + res.stdout
+    assert res.verdict != "answer"
+
+
+def test_K_it_answers_with_no_token_file_no_map_and_a_failing_path_check(rig):
+    (rig.creds / "gh-token").unlink()
+    os.chmod(rig.bin, 0o775)                                      # the PATH check would fail
+    os.chmod(rig.locks, 0)                                        # a lock could not even be made
+    try:
+        res = rig.run(op_request("classify"), **{"--login-map": str(rig.root / "no-such-map.json")})
+    finally:
+        os.chmod(rig.locks, 0o700)
+    expect(res, "answer", 200)
+    rig.assert_no_gh()
+    assert lock_files(rig) == []
+
+
+def test_K_the_token_file_is_not_opened_and_no_lock_file_is_made(rig):
+    watch = TokenWatch(rig)
+    try:
+        os.chmod(rig.bin, 0o775)
+        res = _classify(rig)
+        expect(res, "answer", 200)
+        assert not watch.opened, "classify opened the token file"
+    finally:
+        watch.stop()
+    assert lock_files(rig) == [], "classify made a lock file"
+    rig.assert_no_gh()
+
+
+def test_K_two_at_once_on_one_baton_both_answer(rig):
+    procs = [rig.start() for _ in range(3)]
+    for p in procs:
+        p.send(enc(op_request("classify")))
+    results = [p.finish(raw=p.read_reply(timeout=30)) for p in procs]
+    for r in results:
+        expect(r, "answer", 200)
+    assert lock_files(rig) == []
+
+
+@pytest.mark.parametrize("held_op", ["advance", "recheck"])
+def test_K_two_at_once_also_while_an_advance_holds_its_lock(rig, held_op):
+    held = Held(rig, op_request(held_op))
+    try:
+        assert len(lock_files(rig)) == 1, "the held request does not hold a lock"
+        procs = [rig.start() for _ in range(2)]
+        for p in procs:
+            p.send(enc(op_request("classify")))
+        results = [p.finish(raw=p.read_reply(timeout=30)) for p in procs]
+        for r in results:
+            expect(r, "answer", 200)
+        # the held one is still held: its gh call has not been released
+        assert held.proc.p.poll() is None
+    finally:
+        done = held.release()
+    expect(done, "pass", 200)
+    assert len(lock_files(rig)) == 1, "classify made a lock file of its own"
+
+
+def test_K_it_still_loads_and_hash_checks_the_gate_module(rig):
+    rig.install_gate(extra=rig.marker_code("ran"))
+    res = rig.run(op_request("classify"), **{"--gate-sha256": "0" * 64})
+    expect(res, "error", 503, "gate module digest")
+    assert not rig.marked("ran")
+    rig.install_gate(drop_name="_is_maintainer_flip")
+    res = _classify(rig)
+    expect(res, "error", 503, "gate module lacks")
+    rig.install_gate()
+    res = rig.run(op_request("classify"), **{"--test-only-install-owner-uid": str(MY_UID + 1)})
+    expect(res, "error", 503, "install directory")
+
+
+@pytest.mark.parametrize("field,value", [
+    ("github", "x" * 201), ("github", "pr/\u00e9/r/1"), ("github", "pr/o/r/1\n"), ("github", "pr/o\x01/r/1"),
+    ("github", "pr/o/r/1\u202e"), ("github", 5), ("github", None),
+    ("turn", "Upper"), ("turn", MARKER), ("colleague", MARKER), ("author", MARKER), ("author", "a,b"),
+    ("colleague", "a b"), ("turn", 7),
+])
+def test_K_the_fields_are_checked_for_size_and_characters_and_names(rig, field, value):
+    res = _classify(rig, **{"f_" + field: value})
+    expect(res, "refuse", 422)
+    assert res.reply["op"] == "classify"
+    rig.assert_no_gh()
+
+
+def test_K_a_github_value_of_exactly_200_printable_characters_is_accepted(rig):
+    res = _classify(rig, f_github="p" * 200)
+    expect(res, "answer", 200)
+
+
+@pytest.mark.parametrize("to", ["", "Upper", MARKER, "a,b", "x" * 65, 5, None])
+def test_K_the_target_must_be_a_plain_name_and_never_the_pool_marker(rig, to):
+    res = _classify(rig, to=to)
+    expect(res, "refuse", 422)
+    rig.assert_no_gh()
+
+
+# ---------------------------------------------------------------------------
+# A. the verdict words
+# ---------------------------------------------------------------------------
+
+def test_A_the_table_gives_the_word_each_operation_may_say():
+    mod = _load_helper_module()
+    for op, word in WORDS.items():
+        assert mod.OPERATIONS[op].yes_word == word, op
+
+
+@pytest.mark.parametrize("op", ALL_OPS)
+def test_A_a_yes_is_in_the_operations_own_word_and_a_no_is_never_the_other_word(rig, op):
+    res = rig.run(op_request(op))
+    expect(res, WORDS[op], 200)
+    other = "answer" if WORDS[op] == "pass" else "pass"
+    # a refusal, an error and a busy answer carry neither yes-word
+    bad = op_request(op)
+    bad["fields"]["github"] = "pr/9001" if op != "classify" else "x" * 300
+    ref = rig.run(bad)
+    assert ref.verdict == "refuse" and ref.verdict not in WORDS.values()
+    rig.install_gate(extra="def advance_gate(*a, **k):\n    raise RuntimeError('x')\n"
+                           "def _pr_ci_state(*a, **k):\n    raise RuntimeError('x')\n"
+                           "def _pr_identity(*a, **k):\n    raise RuntimeError('x')\n"
+                           "def pr_terminal_state(*a, **k):\n    raise RuntimeError('x')\n"
+                           "def _is_pr_baton(*a, **k):\n    raise RuntimeError('x')\n")
+    err = rig.run(op_request(op))
+    expect(err, "error", 503, FIXED_ERROR)
+    assert err.verdict != other
+
+
+# ---------------------------------------------------------------------------
+# C. recheck
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("phase", ["peer", "fairy", "", "pool", "Merge", "merge "])
+def test_C_a_phase_other_than_merge_is_refused_with_zero_gh_calls(rig, phase):
+    res = rig.run(op_request("recheck", f_phase=phase))
+    expect(res, "refuse", 409, "phase")
+    assert res.reply["op"] == "recheck"
+    rig.assert_no_gh()
+
+
+@pytest.mark.parametrize("status", ["done", "in-progress", "merged", "cancelled", "closed", ""])
+def test_C_the_status_rules_are_those_of_advance(rig, status):
+    res = rig.run(op_request("recheck", f_status=status))
+    expect(res, "refuse", 409, "status")
+    rig.assert_no_gh()
+
+
+@pytest.mark.parametrize("field", ["f_author", "f_turn"])
+def test_C_an_empty_turn_or_author_is_refused_as_for_advance(rig, field):
+    res = rig.run(op_request("recheck", **{field: ""}))
+    assert res.verdict == "refuse", res.reply
+    rig.assert_no_gh()
+
+
+def test_C_the_pool_marker_and_bad_names_are_refused_as_for_advance(rig):
+    for over in ({"to": MARKER}, {"f_turn": MARKER}, {"f_participants": ["a,b"]}, {"to": "Upper"}):
+        res = rig.run(op_request("recheck", **over))
+        expect(res, "refuse", 422)
+    rig.assert_no_gh()
+
+
+def test_C_the_gate_is_handed_peer_by_the_helper_and_advance_is_handed_what_was_sent(rig):
+    dump = rig.mark / "phases.json"
+    rig.install_gate(extra=(
+        "import json as _j\n"
+        "_orig_adv = advance_gate\n"
+        "def advance_gate(pid, fields, *a, **k):\n"
+        f"    open({str(dump)!r}, 'a').write(_j.dumps(fields['phase']) + chr(10))\n"
+        "    return _orig_adv(pid, fields, *a, **k)\n"))
+    expect(rig.run(op_request("recheck")), "pass", 200)
+    expect(rig.run(op_request("advance")), "pass", 200)
+    expect(rig.run(op_request("advance", f_phase="fairy")), "refuse", 409)
+    assert dump.read_text().split() == ['"peer"', '"peer"', '"fairy"']
+
+
+@pytest.mark.parametrize("case", sorted(PARITY_CASES))
+def test_C_recheck_gives_the_reply_of_advance_except_for_op(rig, case):
+    scen, label = PARITY_CASES[case]
+    rig.scenario(**scen)
+    adv = rig.run(op_request("advance"))
+    rig.reset_calls()
+    rec = rig.run(op_request("recheck"))
+    assert adv.reply is not None and rec.reply is not None, (adv.stderr, rec.stderr)
+    assert rec.reply["op"] == "recheck" and adv.reply["op"] == "advance"
+    assert reply_without_op(rec) == reply_without_op(adv)
+    assert rec.verdict == adv.verdict and rec.code == adv.code
+    assert rec.reply["verdict"] in ("pass", "refuse")
+
+
+def test_C_red_ci_a_stale_approval_and_a_removed_approval_each_refuse_422(rig):
+    rig.scenario(merge_state="BLOCKED", runs=_runs(("completed", "failure")))
+    expect(rig.run(op_request("recheck")), "refuse", 422, "CI is red")
+    rig.scenario(merge_state="CLEAN", runs={"total_count": 0, "workflow_runs": []},
+                 reviews=[rv(1, GH_COLLEAGUE, "APPROVED", oid=OLD)])
+    res = rig.run(op_request("recheck"))
+    expect(res, "refuse", 422, "stale_head")
+    rig.scenario(reviews=[rv(1, GH_COLLEAGUE, "APPROVED", ts="2026-10-01T10:00:00Z"),
+                          rv(2, GH_COLLEAGUE, "DISMISSED", ts="2026-10-01T11:00:00Z")])
+    res = rig.run(op_request("recheck"))
+    expect(res, "refuse", 422, "approval check refused")
+    rig.scenario(reviews=[])
+    expect(rig.run(op_request("recheck")), "refuse", 422, "no_review")
+
+
+def test_C_the_gate_noop_ticket_is_an_error_for_recheck_too(rig):
+    rig.install_gate(extra="def advance_gate(*a, **k):\n    return (None, {'noop': True})\n")
+    res = rig.run(op_request("recheck"))
+    expect(res, "error", 503, "noop")
+    assert res.verdict != "pass"
+
+
+def test_C_recheck_is_not_the_gates_already_at_merge_answer(rig):
+    # A gate handed phase merge unchanged would say "noop" having checked nothing: with red CI
+    # the helper must still refuse 422 on CI, and must have read CI.
+    rig.scenario(merge_state="BLOCKED", runs=_runs(("completed", "failure")))
+    res = rig.run(op_request("recheck"))
+    expect(res, "refuse", 422, "CI is red")
+    assert rig.calls(), "recheck made no GitHub read"
+
+
+# ---------------------------------------------------------------------------
+# F. review_ci
+# ---------------------------------------------------------------------------
+
+CI_SCENARIOS = {
+    "green": dict(merge_state="CLEAN"),
+    "red": dict(merge_state="BLOCKED", runs=_runs(("completed", "failure"))),
+    "pending": dict(merge_state="BLOCKED", runs=_runs(("in_progress", None))),
+    "unknown": dict(merge_state="BLOCKED", runs={"total_count": "x"}),
+}
+
+
+@pytest.mark.parametrize("state", sorted(CI_SCENARIOS))
+def test_F_each_of_the_four_states_comes_back_as_an_answer_unchanged(rig, state):
+    rig.scenario(**CI_SCENARIOS[state])
+    res = rig.run(op_request("review_ci"))
+    expect(res, "answer", 200)
+    assert res.reply["op"] == "review_ci" and res.reply["baton_id"] == "PR-9001"
+    assert set(res.reply["result"]) == {"ci"}
+    assert set(res.reply["result"]["ci"]) == {"state", "detail"}
+    assert res.reply["result"]["ci"]["state"] == state
+    assert isinstance(res.reply["result"]["ci"]["detail"], str) and res.reply["result"]["ci"]["detail"]
+    # CI only: no review was read, no approval is part of this answer
+    assert not any("/reviews" in " ".join(c["argv"]) for c in rig.calls())
+
+
+@pytest.mark.parametrize("state", sorted(CI_SCENARIOS))
+def test_F_the_state_equals_a_direct_call_of_the_gates_reader(rig, monkeypatch, state):
+    rig.scenario(**CI_SCENARIOS[state])
+    res = rig.run(op_request("review_ci"))
+    mod = _fresh_gate()
+    monkeypatch.setenv("PATH", str(rig.bin))
+    monkeypatch.setenv("ENGRAM_HOME", str(rig.empty))
+    monkeypatch.setenv("BATON_POOL_SENTINEL", MARKER)
+    assert mod.configure_service_github_identity(environ={"GH_TOKEN": TOKEN}, config_dir=str(rig.empty))
+    want_state, want_detail = mod._pr_ci_state("9001", REPO)
+    assert res.reply["result"]["ci"] == {"state": want_state, "detail": want_detail}
+
+
+@pytest.mark.parametrize("bad", ["weird", "", None, 7, "GREEN", ["green"]])
+def test_F_a_state_outside_the_four_is_an_error(rig, bad):
+    rig.install_gate(extra=f"def _pr_ci_state(*a, **k):\n    return ({bad!r}, 'detail')\n")
+    res = rig.run(op_request("review_ci"))
+    expect(res, "error", 503)
+    assert res.verdict != "answer" and res.reply["result"] == {}
+
+
+def test_F_a_reader_that_does_not_return_a_pair_is_an_error(rig):
+    rig.install_gate(extra="def _pr_ci_state(*a, **k):\n    return 'green'\n")
+    expect(rig.run(op_request("review_ci")), "error", 503)
+    rig.install_gate(extra="def _pr_ci_state(*a, **k):\n    return ('green', 5)\n")
+    expect(rig.run(op_request("review_ci")), "error", 503)
+
+
+def test_F_the_reader_is_handed_the_number_and_the_repository_of_the_anchor(rig):
+    dump = rig.mark / "args.json"
+    rig.install_gate(extra=(
+        "import json as _j\n"
+        "_orig = _pr_ci_state\n"
+        "def _pr_ci_state(*a, **k):\n"
+        f"    open({str(dump)!r}, 'w').write(_j.dumps({{'a': list(a), 'k': k}}))\n"
+        "    return _orig(*a, **k)\n"))
+    expect(rig.run(op_request("review_ci")), "answer", 200)
+    seen = json.loads(dump.read_text())
+    assert sorted(seen["a"] + list(seen["k"].values())) == sorted(["9001", REPO]), seen
+
+
+# ---------------------------------------------------------------------------
+# T. terminal
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("state,word", [("MERGED", "merged"), ("CLOSED", "closed"), ("OPEN", "open")])
+def test_T_merged_closed_and_open_are_answers(rig, state, word):
+    rig.scenario(pr_state=state)
+    res = rig.run(op_request("terminal"))
+    expect(res, "answer", 200)
+    assert res.reply["result"] == {"state": word}
+    assert res.reply["op"] == "terminal"
+
+
+@pytest.mark.parametrize("scen", [
+    dict(state_fail="gh timed out"), dict(pr_state="DRAFT"), dict(pr_state=""), dict(pr_state_body=[]),
+    dict(pr_state_body={"state": None}), dict(pr_state_body={"state": 3}), dict(pr_state_body={}),
+], ids=["unreadable", "a-state-github-does-not-have", "empty-state", "list-body", "null-state", "int-state",
+        "no-state"])
+def test_T_unreadable_and_a_state_github_does_not_have_are_errors_never_answers(rig, scen):
+    rig.scenario(**scen)
+    res = rig.run(op_request("terminal"))
+    expect(res, "error", 503)
+    assert res.verdict != "answer" and res.reply["result"] == {}
+    assert rig.calls(), "the cell never reached gh, so it proved nothing about reading"
+
+
+def test_T_a_gate_that_says_unknown_is_an_error(rig):
+    rig.install_gate(extra="def pr_terminal_state(*a, **k):\n    return 'unknown'\n")
+    res = rig.run(op_request("terminal"))
+    expect(res, "error", 503)
+    rig.install_gate(extra="def pr_terminal_state(*a, **k):\n    return 'weird'\n")
+    expect(rig.run(op_request("terminal")), "error", 503)
+
+
+@pytest.mark.parametrize("scen", [
+    dict(pr_state="MERGED"), dict(pr_state="CLOSED"), dict(pr_state="OPEN"), dict(pr_state="merged"),
+    dict(pr_state="DRAFT"), dict(pr_state=""), dict(state_fail="boom"), dict(pr_state_body=[]),
+    dict(pr_state_body={"state": 3}), dict(pr_state_body={}),
+])
+def test_T_parity_with_the_boards_pr_state_on_the_same_recorded_gh_answers(rig, monkeypatch, scen):
+    rig.scenario(**scen)
+    res = rig.run(op_request("terminal"))
+    board = _load_board()
+    monkeypatch.setenv("PATH", str(rig.bin))
+    board_state = board._gh_pr_state("9001", REPO)
+    if board_state == "unknown":
+        expect(res, "error", 503)
+    else:
+        expect(res, "answer", 200)
+        assert res.reply["result"]["state"] == board_state
+
+
+def _load_board():
+    spec = importlib.util.spec_from_file_location("board_projects_under_test", BOARD_SRC)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------------------
+# I. anchor_check
+# ---------------------------------------------------------------------------
+
+PARITY_MAP = {
+    "version": 1,
+    "map": {"author-agent": ["example-gh-author"], "colleague-agent": [GH_COLLEAGUE],
+            "other-agent": ["example-gh-other"], "maint-agent": ["example-gh-maint"]},
+    "repos": {"PR": REPO},
+}
+
+
+def _anchor_request(**over):
+    return op_request("anchor_check", **over)
+
+
+def test_I_the_author_is_a_participant_the_colleague_or_unknown_to_the_map_is_a_pass(rig):
+    rig.write_map(PARITY_MAP)
+    rig.scenario(author="example-gh-author")
+    res = rig.run(_anchor_request(f_participants=["author-agent", "colleague-agent"]))
+    expect(res, "pass", 200)
+    assert res.reply["op"] == "anchor_check"
+    assert res.reply["result"] == {"pr": "9001", "repo": REPO, "author_login": "example-gh-author"}
+    # only the colleague wrote it, and the colleague is not among the participants
+    rig.scenario(author=GH_COLLEAGUE)
+    expect(rig.run(_anchor_request(f_participants=["author-agent"])), "pass", 200)
+    # a login the map does not know passes
+    rig.scenario(author="someone-the-map-does-not-know")
+    expect(rig.run(_anchor_request()), "pass", 200)
+
+
+def test_I_a_mapped_author_who_is_neither_participant_nor_colleague_is_refused_422(rig):
+    rig.write_map(PARITY_MAP)
+    rig.scenario(author="example-gh-other")
+    res = rig.run(_anchor_request())
+    expect(res, "refuse", 422, "was opened by GitHub user 'example-gh-other' (other-agent)")
+    assert res.reply["result"] == {}
+    assert res.message.startswith(f"PR {REPO}#9001 was opened by")
+
+
+def test_I_the_colleague_counts_even_when_it_is_the_only_one_who_wrote_it_and_is_empty_otherwise(rig):
+    rig.write_map(PARITY_MAP)
+    rig.scenario(author="example-gh-other")
+    expect(rig.run(_anchor_request(f_colleague="other-agent", f_participants=["author-agent"])), "pass", 200)
+    expect(rig.run(_anchor_request(f_colleague="", f_participants=["author-agent"])), "refuse", 422)
+    expect(rig.run(_anchor_request(f_colleague="", f_participants=["other-agent"])), "pass", 200)
+
+
+def test_I_the_author_login_comes_back_lower_case(rig):
+    rig.write_map(PARITY_MAP)
+    rig.scenario(author="Example-GH-Author")
+    res = rig.run(_anchor_request())
+    expect(res, "pass", 200)
+    assert res.reply["result"]["author_login"] == "example-gh-author"
+
+
+def test_I_an_absent_pr_is_refused_422_and_names_the_pr(rig):
+    rig.scenario(identity_fail="GraphQL: Could not resolve to a PullRequest with the number of 9001.")
+    res = rig.run(_anchor_request())
+    expect(res, "refuse", 422, f"{REPO}#9001")
+    assert "does not exist" in res.message
+    assert rig.calls()
+
+
+@pytest.mark.parametrize("fail", ["gh timed out after 15s", "HTTP 502", "authentication required", ""])
+def test_I_an_unreadable_pr_is_an_error_503(rig, fail):
+    rig.scenario(identity_fail=fail or "x")
+    res = rig.run(_anchor_request())
+    expect(res, "error", 503)
+    assert res.reply["result"] == {}
+    assert rig.calls()
+
+
+def test_I_any_state_the_helper_does_not_know_is_an_error(rig):
+    for ret in ("('weird', 'x')", "('exists', None)", "('exists', 5)", "'exists'", "None", "('absent',)"):
+        rig.install_gate(extra=f"def _pr_identity(*a, **k):\n    return {ret}\n")
+        res = rig.run(_anchor_request())
+        assert res.verdict == "error" and res.code == 503, (ret, res.reply)
+
+
+def test_I_the_author_check_is_the_gates_function_handed_the_baton_as_sent(rig):
+    dump = rig.mark / "author-args.json"
+    rig.install_gate(extra=(
+        "import json as _j\n"
+        "def pr_author_refusal(repo, number, login, participants, colleague, login_map):\n"
+        f"    open({str(dump)!r}, 'w').write(_j.dumps([repo, number, login, participants, colleague,\n"
+        "        sorted(login_map)]))\n"
+        "    return 'THE GATE SENTENCE'\n"))
+    rig.scenario(author="example-gh-author")
+    res = rig.run(_anchor_request(f_participants=["author-agent", "x-agent"], f_colleague="colleague-agent"))
+    expect(res, "refuse", 422)
+    assert res.message == "THE GATE SENTENCE"
+    repo, number, login, parts, colleague, agents = json.loads(dump.read_text())
+    assert (repo, number, login, parts, colleague) == (REPO, "9001", "example-gh-author",
+                                                       ["author-agent", "x-agent"], "colleague-agent")
+    assert agents == ["colleague-agent"]
+
+
+FORUM_INIT_CHILD = r'''
+import json, os, subprocess, sys, tempfile
+from pathlib import Path
+src, tests_dir, tools_dir = sys.argv[1:4]
+sys.path[:0] = [src, tests_dir]
+sys.path.append(tools_dir)
+cfg = json.loads(sys.stdin.read())
+import pytest
+from flask import Flask
+from forum.tests.auth_plumbing import wrap_client
+from test_baton_advance_api import World
+mp = pytest.MonkeyPatch()
+_real_client = Flask.test_client
+mp.setattr(Flask, "test_client", lambda self, *a, **k: wrap_client(_real_client(self, *a, **k)))
+real_run = subprocess.run
+with tempfile.TemporaryDirectory() as d:
+    world = World(Path(d), mp, with_map=False)
+    world.app.config["BATON_LOGIN_MAP"] = cfg["map"]
+    world.app.config["BATON_LOGIN_MAP_ADMIN_UIDS"] = (os.getuid(),)
+    world.app.config["BATON_LOGIN_MAP_TRUST_ANCHOR"] = cfg["anchor"]
+    def shim(cmd, *a, **k):
+        if cmd and cmd[0] == "gh":
+            cmd = [cfg["gh"], *cmd[1:]]
+        return real_run(cmd, *a, **k)
+    mp.setattr(subprocess, "run", shim)
+    out = []
+    for i, case in enumerate(cfg["cases"]):
+        Path(cfg["scenario"]).write_text(json.dumps(case["scenario"]))
+        body = {"agent": case["participants"][0], "project_id": f"PR-{9001 + i}", "title": "t",
+                "status": "in-progress", "turn": case["participants"][0], "turn_reason": "r",
+                "participants": case["participants"], "colleague": case["colleague"],
+                "author": case["participants"][0], "github": f"pr/{cfg['repo']}/{9001 + i}"}
+        r = world.client.post("/api/projects", json=body)
+        out.append({"status": r.status_code, "error": (r.get_json() or {}).get("error")})
+print(json.dumps(out))
+'''
+
+PARITY_ANCHOR_CASES = {
+    "author_is_a_participant": (dict(author="example-gh-author"), ["author-agent", "maint-agent"], "colleague-agent"),
+    "only_the_colleague": (dict(author=GH_COLLEAGUE), ["author-agent", "maint-agent"], "colleague-agent"),
+    "mapped_but_not_on_the_baton": (dict(author="example-gh-other"), ["author-agent", "maint-agent"],
+                                    "colleague-agent"),
+    "login_the_map_does_not_know": (dict(author="someone-unmapped"), ["author-agent", "maint-agent"],
+                                    "colleague-agent"),
+    "pr_absent": (dict(identity_fail="Could not resolve to a PullRequest"), ["author-agent", "maint-agent"],
+                  "colleague-agent"),
+    "pr_unreadable": (dict(identity_fail="gh timed out after 15s"), ["author-agent", "maint-agent"],
+                      "colleague-agent"),
+}
+
+
+def test_I_parity_the_forums_init_route_and_the_helper_give_the_same_yes_or_no(rig):
+    rig.write_map(PARITY_MAP)
+    names = sorted(PARITY_ANCHOR_CASES)
+    payload = {"map": str(rig.map_path), "anchor": str(rig.root), "gh": str(rig.bin / "gh"),
+               "scenario": str(rig.scen), "repo": REPO,
+               "cases": [{"scenario": {"head": HEAD, "merge_state": "CLEAN", **PARITY_ANCHOR_CASES[n][0]},
+                          "participants": PARITY_ANCHOR_CASES[n][1], "colleague": PARITY_ANCHOR_CASES[n][2]}
+                         for n in names]}
+    child = subprocess.run(
+        [sys.executable, "-I", "-c", FORUM_INIT_CHILD, str(ROOT / "src"), str(ROOT / "src" / "forum" / "tests"),
+         str(ROOT / "src" / "engram" / "tools")],
+        input=json.dumps(payload), capture_output=True, text=True, cwd=str(ROOT), timeout=180,
+        env={"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", ""), "FORUM_NO_EMBEDDINGS": "1"})
+    assert child.returncode == 0, child.stderr[-3000:]
+    forum = json.loads(child.stdout.strip().splitlines()[-1])
+    answers = {}
+    for i, name in enumerate(names):
+        scen, parts, colleague = PARITY_ANCHOR_CASES[name]
+        rig.scenario(**{"head": HEAD, "merge_state": "CLEAN", "identity_fail": None, **scen})
+        number = 9001 + i
+        req = op_request("anchor_check", baton_id=f"PR-{number}", f_github=f"pr/{REPO}/{number}",
+                         f_participants=parts, f_colleague=colleague)
+        res = rig.run(req)
+        helper_yes = res.verdict == "pass"
+        forum_yes = forum[i]["status"] == 201
+        assert helper_yes == forum_yes, (name, res.reply, forum[i])
+        if not forum_yes:
+            assert res.verdict in ("refuse", "error") and forum[i]["status"] == 422, (name, forum[i])
+        answers[name] = helper_yes
+    # not vacuous: the table has both answers
+    assert set(answers.values()) == {True, False}, answers
+    assert answers["mapped_but_not_on_the_baton"] is False and answers["only_the_colleague"] is True
+
+
+# ---------------------------------------------------------------------------
+# N. the id-to-anchor binding, before any GitHub call
+# ---------------------------------------------------------------------------
+
+BINDING_OPS = ["review_ci", "anchor_check", "terminal"]
+
+
+@pytest.mark.parametrize("op", BINDING_OPS)
+@pytest.mark.parametrize("what", ["wrong_number", "wrong_repo", "prefix_not_in_the_map"])
+def test_N_a_binding_failure_is_a_422_with_zero_gh_calls_and_its_own_reason(rig, op, what):
+    if what == "wrong_number":
+        req, needle = op_request(op, f_github=f"pr/{REPO}/9002"), "does not match its id"
+    elif what == "wrong_repo":
+        req, needle = op_request(op, f_github="pr/example-org/other-repo/9001"), "does not match its id"
+    else:
+        req, needle = op_request(op, baton_id="UNMAPPED-PR-9001"), "no entry in the baton login map"
+    res = rig.run(req)
+    expect(res, "refuse", 422, needle)
+    assert res.reply["op"] == op and res.reply["result"] == {}
+    rig.assert_no_gh()
+
+
+@pytest.mark.parametrize("op", BINDING_OPS)
+def test_N_the_baton_id_must_carry_a_number(rig, op):
+    res = rig.run(op_request(op, baton_id="PR-abc"))
+    expect(res, "refuse", 422, "carries no PR number")
+    rig.assert_no_gh()
+
+
+@pytest.mark.parametrize("op", BINDING_OPS)
+@pytest.mark.parametrize("how", ["missing", "group_writable", "symlink", "no_admin_uid"])
+def test_N_a_login_map_that_does_not_load_is_a_503_with_zero_gh_calls(rig, op, how):
+    extra = {}
+    if how == "missing":
+        rig.map_path.unlink()
+    elif how == "group_writable":
+        os.chmod(rig.map_path, 0o664)
+    elif how == "symlink":
+        real = rig.cfg / "real-map.json"
+        rig.map_path.rename(real)
+        rig.map_path.symlink_to(real)
+    else:
+        extra = {"--login-map-admin-uid": None}
+    res = rig.run(op_request(op), **extra)
+    expect(res, "error", 503, "login map")
+    assert res.reply["result"] == {}
+    rig.assert_no_gh()
+
+
+@pytest.mark.parametrize("op", BINDING_OPS)
+def test_N_the_binding_is_checked_against_the_map_the_unit_names_not_the_request(rig, op):
+    # The same request passes when the map holds the prefix and is refused when it does not.
+    ok = rig.run(op_request(op))
+    assert ok.verdict in ("pass", "answer"), ok.reply
+    rig.write_map({"version": 1, "map": {"colleague-agent": [GH_COLLEAGUE]}, "repos": {"OTHER": REPO}})
+    rig.reset_calls()
+    res = rig.run(op_request(op))
+    expect(res, "refuse", 422, "no entry in the baton login map")
+    rig.assert_no_gh()
+
+
+@pytest.mark.parametrize("op", BINDING_OPS)
+def test_N_a_repository_the_map_gives_in_another_case_still_binds(rig, op):
+    rig.write_map({"version": 1, "map": {"colleague-agent": [GH_COLLEAGUE]},
+                   "repos": {"PR": "Example-Org/Example-Repo"}})
+    res = rig.run(op_request(op, f_github=f"pr/{REPO}/9001"))
+    assert res.verdict in ("pass", "answer"), res.reply
+
+
+@pytest.mark.parametrize("op", BINDING_OPS)
+def test_N_every_gh_call_comes_after_the_binding(rig, op):
+    # With a good binding the reads are made; with a bad one none is: the order is observable.
+    rig.run(op_request(op))
+    assert rig.calls()
+    rig.reset_calls()
+    rig.run(op_request(op, f_github=f"pr/{REPO}/9002"))
+    rig.assert_no_gh()
+
+
+@pytest.mark.parametrize("op", ["advance", "recheck"])
+def test_N_for_advance_and_recheck_the_binding_stays_the_shared_gates_own_422(rig, op):
+    res = rig.run(op_request(op, f_github=f"pr/{REPO}/9002"))
+    expect(res, "refuse", 422, "does not match its id")
+    rig.assert_no_gh()
+    rig.map_path.unlink()
+    res = rig.run(op_request(op))
+    expect(res, "refuse", 422, "baton login map")
+
+
+# ---------------------------------------------------------------------------
+# The anchor form, the tokens and the locks, for the new operations
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("op", NEW_GITHUB_OPS)
+@pytest.mark.parametrize("anchor", ["", "project/12", "pr/9001", "pr/o/r/x", "x"])
+def test_B_the_new_operations_take_only_a_qualified_pr_anchor_before_the_token_step(rig, op, anchor):
+    (rig.creds / "gh-token").unlink()
+    os.chmod(rig.bin, 0o775)
+    res = rig.run(op_request(op, f_github=anchor))
+    expect(res, "refuse", 422, "github anchor")
+    rig.assert_no_gh()
+
+
+@pytest.mark.parametrize("op", NEW_GITHUB_OPS)
+def test_B_the_token_and_path_checks_apply_to_each_new_github_operation(rig, op):
+    os.chmod(rig.bin, 0o775)
+    expect(rig.run(op_request(op)), "error", 503, "PATH directory")
+    os.chmod(rig.bin, 0o755)
+    (rig.creds / "gh-token").unlink()
+    expect(rig.run(op_request(op)), "error", 503, "GitHub token")
+    rig.assert_no_gh()
+
+
+@pytest.mark.parametrize("op", NEW_GITHUB_OPS)
+def test_B_a_refusal_made_while_validating_names_the_operation_and_baton(rig, op):
+    req = op_request(op)
+    req["fields"]["extra"] = "x"
+    res = rig.run(req)
+    expect(res, "refuse", 422)
+    assert res.reply["op"] == op and res.reply["baton_id"] == "PR-9001"
+
+
+@pytest.mark.parametrize("op", LOCK_OPS)
+def test_H3_the_new_operations_take_the_single_flight_lock_too(rig, op):
+    held = Held(rig, op_request(op))
+    try:
+        res = rig.run(op_request(op))
+        expect(res, "refuse", 409, "already running")
+        assert res.reply["op"] == op and res.reply["baton_id"] == "PR-9001"
+    finally:
+        done = held.release()
+    assert done.verdict in ("pass", "answer"), done.reply
+
+
+def test_H3_the_lock_name_holds_the_operation_so_an_advance_and_a_recheck_run_together(rig):
+    held = Held(rig, op_request("advance"))
+    try:
+        res = rig.run(op_request("recheck"))
+        expect(res, "pass", 200)                  # not "already running": it is another operation
+        assert held.proc.p.poll() is None
+        assert len(lock_files(rig)) == 2
+    finally:
+        done = held.release()
+    expect(done, "pass", 200)
+
+
+@pytest.mark.parametrize("first,second", [("advance", "review_ci"), ("review_ci", "terminal"),
+                                          ("terminal", "anchor_check"), ("recheck", "advance")])
+def test_H3_two_different_operations_on_one_baton_run_together(rig, first, second):
+    held = Held(rig, op_request(first))
+    try:
+        res = rig.run(op_request(second))
+        assert res.verdict in ("pass", "answer"), res.reply
+    finally:
+        held.release()
+
+
+def test_H3_the_lock_is_per_baton_for_the_new_operations_too(rig):
+    held = Held(rig, op_request("review_ci"))
+    try:
+        res = rig.run(op_request("review_ci", baton_id="PR-9002", f_github=f"pr/{REPO}/9002"))
+        expect(res, "answer", 200)
+    finally:
+        held.release()
+
+
+# ---------------------------------------------------------------------------
+# G.e and P.e for the new names
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name", GATE_NAMES_ALL)
+@pytest.mark.parametrize("op", ALL_OPS)
+def test_G_e_a_module_lacking_any_of_the_thirteen_names_is_refused_for_every_operation(rig, name, op):
+    rig.install_gate(drop_name=name)
+    res = rig.run(op_request(op))
+    expect(res, "error", 503, "gate module lacks")
+    assert name in res.message
+    assert res.reply["result"] == {}
+    rig.assert_no_gh()
+
+
+@pytest.mark.parametrize("op", ["review_ci", "anchor_check", "terminal", "classify"])
+def test_P_e_no_noop_verdict_and_no_pass_from_a_fact_operation(rig, op):
+    res = rig.run(op_request(op))
+    assert res.verdict == WORDS[op]
+    assert res.verdict != "noop"
+
+
+# ---------------------------------------------------------------------------
+# D. cleaning, for the new operations' strings
+# ---------------------------------------------------------------------------
+
+def test_D_ci_detail_of_review_ci_arrives_cleaned_and_cut(rig):
+    rig.install_gate(extra=(
+        "def _pr_ci_state(*a, **k):\n"
+        "    return ('green', 'bad\\x00\\x1b[31m\\u202e\\u200b' + 'x' * 5000)\n"))
+    res = rig.run(op_request("review_ci"))
+    expect(res, "answer", 200)
+    detail = res.reply["result"]["ci"]["detail"]
+    assert "\x00" not in detail and "\x1b" not in detail and "\u202e" not in detail and "\u200b" not in detail
+    assert detail.startswith("bad[31mx") and len(detail) == 2000
+    assert "\\u202e" not in res.raw.decode()
+
+
+def test_D_the_author_login_of_anchor_check_arrives_cleaned(rig):
+    rig.scenario(author="ab\u202ecd\x07ef\u200bgh")
+    res = rig.run(op_request("anchor_check"))
+    expect(res, "pass", 200)
+    assert res.reply["result"]["author_login"] == "abcdefgh"
+    assert "\\u202e" not in res.raw.decode()
+
+
+def test_D_a_warning_and_ci_detail_of_recheck_arrive_cleaned_and_cut(rig):
+    rig.install_gate(extra=(
+        "def advance_gate(*a, **k):\n"
+        "    return (None, {'noop': False, 'anchor': 'pr/o/r/1', 'colleague': 'c', 'pr': '1', 'repo': 'o/r',\n"
+        "        'ci': {'state': 'green', 'detail': 'bad\\x00\\x1b[31m\\u202e' + 'x' * 5000},\n"
+        "        'approval': {'state': 'approved_current', 'detail': 'ok\\nline\\u202e'},\n"
+        "        'warnings': ['w\\x07\\u202e' + 'y' * 3000]})\n"))
+    res = rig.run(op_request("recheck"))
+    expect(res, "pass", 200)
+    r = res.reply["result"]
+    assert "\x00" not in r["ci"]["detail"] and len(r["ci"]["detail"]) == 2000
+    assert r["approval"]["detail"] == "ok line"
+    assert len(r["warnings"][0]) == 2000 and "\x07" not in r["warnings"][0]
+    assert "\u202e" not in json.dumps(r, ensure_ascii=False)
+
+
+def test_D_a_refusal_message_of_the_new_operations_is_cleaned_and_cut(rig):
+    rig.install_gate(extra=(
+        "def pr_author_refusal(*a, **k):\n"
+        "    return 'bad\\x00\\u202e' + 'z' * 5000\n"))
+    rig.write_map(PARITY_MAP)
+    rig.scenario(author="example-gh-other")
+    res = rig.run(op_request("anchor_check"))
+    expect(res, "refuse", 422)
+    assert "\x00" not in res.message and "\u202e" not in res.message and len(res.message) == 2000
+
+
+def test_D_a_cleaned_reply_over_32_kib_is_the_fixed_error_for_the_new_operations(rig):
+    rig.install_gate(extra=(
+        "def advance_gate(*a, **k):\n"
+        "    return (None, {'noop': False, 'anchor': 'pr/o/r/1', 'colleague': 'c', 'pr': '1',\n"
+        "        'repo': 'o/r', 'ci': {'state': 'green', 'detail': 'd'},\n"
+        "        'approval': {'state': 'approved_current', 'detail': 'd'},\n"
+        "        'warnings': ['w' * 2000 for _ in range(20)]})\n"))
+    res = rig.run(op_request("recheck"))
+    expect(res, "error", 503, FIXED_ERROR)
+
+
+def test_D_a_token_hidden_by_zero_width_characters_is_a_leak_in_every_new_result(rig):
+    seen = ("_seen = []\n"
+            "_orig_cfg = configure_service_github_identity\n"
+            "def configure_service_github_identity(environ=None, config_dir=None):\n"
+            "    _seen.append(environ['GH_TOKEN'])\n"
+            "    return _orig_cfg(environ=environ, config_dir=config_dir)\n")
+    variants = {
+        "review_ci": "def _pr_ci_state(*a, **k):\n    return ('green', '\\u200b'.join(_seen[0]))\n",
+        "anchor_check": "def _pr_identity(*a, **k):\n    return ('exists', '\\u200b'.join(_seen[0]))\n",
+    }
+    for op, code in variants.items():
+        rig.install_gate(extra=seen + code)
+        res = rig.run(op_request(op))
+        expect(res, "error", 503, FIXED_ERROR)
+        no_token_anywhere(res)
+
+
+# ---------------------------------------------------------------------------
+# What each new operation reads, and nothing else
+# ---------------------------------------------------------------------------
+
+def test_B_the_new_operations_never_read_what_they_do_not_need(rig):
+    # review_ci reads CI only; anchor_check the PR's identity only; terminal its state only.
+    wanted = {"review_ci": "mergeStateStatus,headRefOid", "anchor_check": "number,author", "terminal": "state"}
+    for op, field in wanted.items():
+        rig.reset_calls()
+        rig.run(op_request(op))
+        calls = rig.calls()
+        assert calls, op
+        for c in calls:
+            argv = c["argv"]
+            assert not any("/reviews" in a for a in argv), (op, argv)
+            if op == "review_ci" and argv[0] == "api":
+                continue                                  # the workflow-runs read of the same CI question
+            assert argv[:2] == ["pr", "view"] and argv[argv.index("--json") + 1] == field, (op, argv)

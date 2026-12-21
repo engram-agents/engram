@@ -1,12 +1,27 @@
-# Gate helper (baton board, slice 4, stage A)
+# Gate helper (baton board, slice 4)
 
 A small standard-library program that systemd starts once per connection. It answers one
 JSON question on a unix socket and exits. It alone holds a read-only GitHub token. It
 writes nothing anywhere except one lock file per check and one journal line.
 
-Stage A answers one operation, `advance`: "may this baton move from `peer` to `merge`?".
 It loads the pinned bytes of the shared gate module (`src/engram/tools/baton_gate.py`) and
-calls its `advance_gate`. Any other operation name is refused like an unknown one.
+answers one of six operations from it. The list is closed: any other operation name is
+refused like an unknown one. What each operation needs is a row of one table in the program
+(its request keys, whether it takes the lock, needs the token, needs the login map, needs the
+id-to-anchor binding before GitHub, and the word of its yes), not a step written six times.
+
+| Operation | Asks | Reads GitHub | Yes-word | Token, map, lock |
+|---|---|---|---|---|
+| `classify` | Is this a PR baton, and is this flip a merge-seat flip? | nothing | `answer` | none of the three |
+| `advance` | May this baton move from `peer` to `merge`? | CI, reviews | `pass` | all three; the gate binds the anchor |
+| `recheck` | The baton is already at `merge`: may its turn go to a merge seat again? Same code as `advance`; the helper hands the gate `peer` | CI, reviews | `pass` | as `advance` |
+| `review_ci` | What is the CI state before a review request? | CI | `answer` | all three, and the binding |
+| `anchor_check` | Is this the PR the id names, does it exist, is its author on the baton? | the PR and its author | `pass` | all three, and the binding |
+| `terminal` | Is the anchored PR merged, closed or open? | the PR state | `answer` | all three, and the binding |
+
+`pass` is a permission and comes only from `advance`, `recheck` and `anchor_check`; `answer`
+is a fact, never a permission, and comes only from `classify`, `review_ci` and `terminal`.
+An unreadable PR or an unknown state is `error` (503), never an answer.
 
 ## Files
 
@@ -25,8 +40,8 @@ One line of UTF-8 JSON each way, newline-ended. Request at most 16 KiB, reply at
      "fields": {"github": "pr/<owner>/<repo>/123", "status": "open", "phase": "peer",
                 "turn": "name", "colleague": "name", "author": "name", "participants": ["a", "b"]}}
 
-Verdicts of stage A: `pass` (the only answer that lets the engine write a gated change),
-`refuse` (codes 403, 409, 422) and `error` (503). Every string in the reply is cleaned
+Verdicts: `pass` (permits a write), `answer` (a fact), `refuse` (codes 403, 409, 422) and
+`error` (503). Every string in the reply is cleaned
 (newline, carriage return and tab become a space; other control, format, surrogate and line
 or paragraph separator characters are removed) and cut to 2,000 characters. A reply that is
 still over 32 KiB is replaced by the fixed `error`. An end of file, a reset or a timeout on
