@@ -1455,3 +1455,305 @@ def test_U_the_renderer_writes_nothing_outside_out(tmp_path):
     assert sorted(p.name for p in out.iterdir()) == ["engram-gate-helper.socket", "engram-gate-helper@.service"]
     assert list(cwd.iterdir()) == []
     assert TOKEN not in "".join(p.read_text() for p in out.iterdir())
+
+
+# ---------------------------------------------------------------------------
+# Amendment 4, corrections to stage A (points 1 to 8)
+# ---------------------------------------------------------------------------
+
+class TokenWatch:
+    """Replace the token file by a FIFO and record whether anything opens it for reading.
+
+    A writer opened with O_NONBLOCK succeeds only while a reader holds, or waits in, an
+    open of that FIFO, so `opened` is evidence from the file system and not from the reply.
+    The watcher then closes its end, so a reader that did open gets an end of file at once
+    (an empty token) and never hangs."""
+
+    def __init__(self, rig):
+        self.path = rig.creds / "gh-token"
+        if self.path.exists() or self.path.is_symlink():
+            self.path.unlink()
+        os.mkfifo(self.path, 0o600)
+        self.opened = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._poll, daemon=True)
+        self._thread.start()
+
+    def _poll(self):
+        while not self._stop.is_set():
+            try:
+                fd = os.open(self.path, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:
+                time.sleep(0.002)
+                continue
+            self.opened = True
+            os.close(fd)
+            time.sleep(0.002)
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=2)
+
+
+def lock_files(rig):
+    return sorted(p.name for p in rig.locks.iterdir())
+
+
+# -- point 1: a refusal names its operation ----------------------------------
+
+def _drop_field(key):
+    def f(req):
+        del req["fields"][key]
+    return f
+
+
+NAMED_REFUSALS = {
+    "status_done": (lambda r: r["fields"].update(status="done"), 409),
+    "phase_merge": (lambda r: r["fields"].update(phase="merge"), 409),
+    "phase_empty": (lambda r: r["fields"].update(phase=""), 422),
+    "bad_name_to": (lambda r: r.update(to="Upper"), 422),
+    "bad_participant": (lambda r: r["fields"].update(participants=["a,b"]), 422),
+    "pool_marker_as_turn": (lambda r: r["fields"].update(turn=MARKER), 422),
+    "missing_field_key": (_drop_field("author"), 422),
+    "extra_field_key": (lambda r: r["fields"].update(extra="x"), 422),
+    "extra_top_key": (lambda r: r.update(extra="x"), 422),
+    "missing_to": (lambda r: r.pop("to"), 422),
+    "wrong_version": (lambda r: r.update(v=2), 422),
+    "unqualified_anchor": (lambda r: r["fields"].update(github="pr/9001"), 422),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NAMED_REFUSALS))
+def test_A4_1_a_refusal_made_while_validating_names_its_operation_and_baton(rig, case):
+    mutate, code = NAMED_REFUSALS[case]
+    req = good_request()
+    mutate(req)
+    res = rig.run(req)
+    expect(res, "refuse", code)
+    assert res.reply["op"] == "advance", res.reply
+    assert res.reply["baton_id"] == "PR-9001", res.reply
+    rig.assert_no_gh()
+
+
+def test_A4_1_a_valid_op_with_an_invalid_baton_id_echoes_the_op_only(rig):
+    res = rig.run(good_request(baton_id="PR/9001"))
+    expect(res, "refuse", 422)
+    assert res.reply["op"] == "advance" and res.reply["baton_id"] is None, res.reply
+    rig.assert_no_gh()
+
+
+def test_A4_1_an_unknown_op_is_echoed_as_null(rig):
+    res = rig.run(good_request(op="frobnicate"))
+    expect(res, "refuse", 422)
+    assert res.reply["op"] is None, res.reply
+    rig.assert_no_gh()
+
+
+def test_A4_1_a_non_string_op_or_baton_id_is_echoed_as_null(rig):
+    for req in (good_request(op=["advance"]), good_request(baton_id=["PR-9001"]), good_request(op={"a": 1})):
+        res = rig.run(req)
+        expect(res, "refuse", 422)
+        assert res.reply["op"] is None or res.reply["op"] == "advance"
+        assert not isinstance(res.reply["baton_id"], (list, dict))
+    # the op that is a list is never echoed as if it were the operation
+    assert rig.run(good_request(op=["advance"])).reply["op"] is None
+    rig.assert_no_gh()
+
+
+def test_A4_1_the_403_names_neither(rig):
+    res = rig.run(argv=rig.argv(**{"--engine-uid": str(MY_UID + 1)}))
+    expect(res, "refuse", 403)
+    assert res.reply["op"] is None and res.reply["baton_id"] is None, res.reply
+
+
+def test_A4_1_a_refusal_before_the_request_is_read_names_neither(rig):
+    # A good request is waiting on the socket; the helper refuses first, so it never read it.
+    res = rig.run(**{"--pool-marker": "merge-seat"})
+    expect(res, "error", 503, "pool marker")
+    assert res.reply["op"] is None and res.reply["baton_id"] is None, res.reply
+    (rig.empty / "x").write_text("x")
+    res = rig.run()
+    expect(res, "error", 503, "empty directory")
+    assert res.reply["op"] is None and res.reply["baton_id"] is None, res.reply
+
+
+@pytest.mark.parametrize("raw", [b"{not json\n", b"[1]\n", b"\n"])
+def test_A4_1_a_request_that_is_not_an_object_names_neither(rig, raw):
+    res = rig.run(raw=raw)
+    expect(res, "refuse", 422)
+    assert res.reply["op"] is None and res.reply["baton_id"] is None, res.reply
+
+
+def test_A4_1_a_repeated_key_names_neither(rig):
+    res = rig.run(raw=_dup_key_raw("phase").encode() + b"\n")
+    expect(res, "refuse", 422, "repeated key")
+    assert res.reply["op"] is None and res.reply["baton_id"] is None, res.reply
+
+
+def test_A4_1_the_gates_own_refusal_and_a_busy_lock_name_them_too(rig):
+    expect(rig.run(good_request(f_phase="fairy")), "refuse", 409, "not 'peer'")
+    res = rig.run(good_request(f_phase="fairy"))
+    assert res.reply["op"] == "advance" and res.reply["baton_id"] == "PR-9001"
+    rig.scenario(delay=2)
+    first = rig.start()
+    first.send(enc(good_request()))
+    assert _wait_for(lambda: rig.calls())
+    busy = rig.run()
+    expect(busy, "refuse", 409, "already running")
+    assert busy.reply["op"] == "advance" and busy.reply["baton_id"] == "PR-9001"
+    first.finish(raw=first.read_reply(timeout=30))
+
+
+# -- point 2: the gate's warning is logged ------------------------------------
+
+WARN_LINE = "gate-helper: op=advance baton=PR-9001 gate warning, see the reply's warnings"
+
+
+def test_A4_2_the_gates_warning_writes_one_fixed_journal_line(rig):
+    rig.scenario(merge_state="BLOCKED", runs={"total_count": "x"})   # CI unknown: advisory, a warning
+    res = rig.run()
+    expect(res, "pass", 200)
+    assert res.reply["result"]["warnings"], res.reply
+    assert res.stderr.splitlines().count(WARN_LINE) == 1, res.stderr
+
+
+def test_A4_2_no_text_from_the_gate_goes_into_the_line(rig):
+    secret = "GATE-OR-GITHUB-TEXT-77"
+    rig.install_gate(extra=(
+        "_orig_adv = advance_gate\n"
+        "def advance_gate(*a, **k):\n"
+        f"    k['warn']('text from github: %s', {secret!r})\n"
+        "    return _orig_adv(*a, **k)\n"))
+    res = rig.run()
+    expect(res, "pass", 200)
+    assert res.stderr.splitlines().count(WARN_LINE) == 1, res.stderr
+    assert secret not in res.stderr and secret not in res.stdout and secret not in res.raw.decode()
+
+
+def test_A4_2_no_warning_no_line(rig):
+    res = rig.run()
+    expect(res, "pass", 200)
+    assert "gate warning" not in res.stderr, res.stderr
+
+
+# -- point 3: one anchor-form check, before the token step ---------------------
+
+@pytest.mark.parametrize("anchor", ["", "project/12", "project/o/12", "pr/o/r/x", "issue/1", "pr//r/1", "x"])
+def test_A4_3_an_anchor_that_is_not_pr_owner_repo_n_is_refused_before_the_token_step(rig, anchor):
+    # No token file and a failing PATH check: the answer must still be the anchor refusal, so
+    # neither the PATH check nor the token read came first.
+    (rig.creds / "gh-token").unlink()
+    os.chmod(rig.bin, 0o775)
+    res = rig.run(good_request(f_github=anchor))
+    expect(res, "refuse", 422, "pr/<owner>/<repo>/<N>")
+    rig.assert_no_gh()
+
+
+def test_A4_3_the_unqualified_form_keeps_its_own_words(rig):
+    (rig.creds / "gh-token").unlink()
+    expect(rig.run(good_request(f_github="pr/9001")), "refuse", 422, "unqualified")
+    rig.assert_no_gh()
+
+
+def test_A4_3_a_qualified_anchor_goes_on_to_the_token_step(rig):
+    (rig.creds / "gh-token").unlink()
+    expect(rig.run(), "error", 503, "GitHub token")
+
+
+# -- points 4 to 8: cells for checks the program already makes ----------------
+
+def test_A4_4_the_path_check_comes_before_the_token_is_read(rig):
+    (rig.creds / "gh-token").unlink()
+    os.chmod(rig.bin, 0o775)
+    res = rig.run()
+    expect(res, "error", 503, "PATH directory")
+    rig.assert_no_gh()
+
+
+def test_A4_4_a_failing_path_check_does_not_open_the_token_file(rig):
+    watch = TokenWatch(rig)
+    try:
+        os.chmod(rig.bin, 0o775)
+        res = rig.run()
+        expect(res, "error", 503, "PATH directory")
+        assert not watch.opened, "the token file was opened before the PATH check refused"
+    finally:
+        watch.stop()
+    rig.assert_no_gh()
+
+
+def test_A4_4_the_token_file_is_opened_when_the_path_check_passes(rig):
+    # The control for the cell above: the watcher does see an open.
+    watch = TokenWatch(rig)
+    try:
+        res = rig.run()
+        expect(res, "error", 503, "GitHub token")
+        assert watch.opened, "the watcher cannot see an open, so the cell above proves nothing"
+    finally:
+        watch.stop()
+
+
+def test_A4_5_a_token_hidden_by_zero_width_characters_is_still_a_leak(rig):
+    rig.install_gate(extra=(
+        "_seen = []\n"
+        "_orig_cfg = configure_service_github_identity\n"
+        "def configure_service_github_identity(environ=None, config_dir=None):\n"
+        "    _seen.append(environ['GH_TOKEN'])\n"
+        "    return _orig_cfg(environ=environ, config_dir=config_dir)\n"
+        "def advance_gate(*a, **k):\n"
+        "    return (None, {'noop': False, 'anchor': 'pr/o/r/1', 'colleague': 'c', 'pr': '1', 'repo': 'o/r',\n"
+        "        'ci': {'state': 'green', 'detail': '\\u200b'.join(_seen[0])},\n"
+        "        'approval': {'state': 'approved_current', 'detail': 'x'}, 'warnings': []})\n"))
+    res = rig.run()
+    expect(res, "error", 503, FIXED_ERROR)
+    assert res.reply["result"] == {}
+    no_token_anywhere(res)
+    assert "\u200b" not in res.raw.decode("utf-8") and "u200b" not in res.raw.decode("utf-8")
+
+
+def test_A4_5_the_same_text_without_the_token_is_not_taken_for_a_leak(rig):
+    # Control: the zero-width characters alone, on text that is not the token, pass and are cleaned.
+    rig.install_gate(extra=(
+        "def advance_gate(*a, **k):\n"
+        "    return (None, {'noop': False, 'anchor': 'pr/o/r/1', 'colleague': 'c', 'pr': '1', 'repo': 'o/r',\n"
+        "        'ci': {'state': 'green', 'detail': '\\u200b'.join('abcdef')},\n"
+        "        'approval': {'state': 'approved_current', 'detail': 'x'}, 'warnings': []})\n"))
+    res = rig.run()
+    expect(res, "pass", 200)
+    assert res.reply["result"]["ci"]["detail"] == "abcdef"
+
+
+def test_A4_6_a_map_owned_by_the_test_uid_is_refused_without_an_admin_uid(rig):
+    # Every file here belongs to the test's own uid. Without --login-map-admin-uid that uid is
+    # not trusted: the map's admin uids come from the unit, never from the process's own uid.
+    res = rig.run(**{"--login-map-admin-uid": None})
+    expect(res, "refuse", 422, "baton login map")
+    rig.assert_no_gh()
+
+
+def test_A4_6_the_same_map_is_accepted_with_the_admin_uid(rig):
+    expect(rig.run(), "pass", 200)
+
+
+@pytest.mark.parametrize("mode", [0o664, 0o646])
+def test_A4_7_a_gate_module_file_that_others_can_write_is_refused_and_does_not_run(rig, mode):
+    rig.install_gate(extra=rig.marker_code("ran"))     # the digest is of these very bytes
+    os.chmod(rig.gate, mode)
+    res = rig.run()
+    expect(res, "error", 503, "gate module could not be opened")
+    assert not rig.marked("ran")
+    rig.assert_no_gh()
+
+
+def test_A4_8_a_group_writable_empty_directory_is_refused_though_its_parent_is_fine(rig):
+    rig.install_gate(extra=rig.marker_code("ran"))
+    os.chmod(rig.empty, 0o775)
+    res = rig.run()
+    expect(res, "error", 503, "install directory")
+    assert not rig.marked("ran")
+    rig.assert_no_gh()
+
+
+def test_A4_8_the_empty_directory_owner_is_part_of_the_same_walk(rig):
+    res = rig.run(**{"--test-only-install-owner-uid": str(MY_UID + 1)})
+    expect(res, "error", 503, "install directory")

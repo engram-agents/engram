@@ -63,6 +63,10 @@ Use placeholders; fill in the real accounts, paths and the digest of the INSTALL
     install -o root -g root -m 0644 src/gate_helper/gate_helper.py /usr/local/lib/engram-gate-helper/gate_helper.py
     install -o root -g root -m 0644 src/engram/tools/baton_gate.py /usr/local/lib/engram-gate-helper/baton_gate.py
 
+    # 3b. compare the sha256 of the two INSTALLED files with the two values written in the merged
+    #     PR. A checkout that an agent can write is not a trusted source by itself.
+    sha256sum /usr/local/lib/engram-gate-helper/gate_helper.py /usr/local/lib/engram-gate-helper/baton_gate.py
+
     # 4. a NEW read-only token for the helper alone (Pull requests, Actions, Commit statuses,
     #    Metadata), in a root-owned 0600 file outside any home directory
     install -m 0600 -o root -g root /dev/null <token file>      # then put the token in it

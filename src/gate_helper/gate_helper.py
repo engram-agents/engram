@@ -361,12 +361,21 @@ def validate_advance(req: dict) -> None:
         raise Refusal(422, "phase must be fairy or peer")
 
 
-def validate_request(req) -> tuple:
-    """Returns (row, request). Raises Refusal. Sets nothing on the context."""
+def validate_request(req, ctx: "Context"):
+    """Returns the operation's row. Raises Refusal. As soon as the operation is a known one
+    and the baton id passes the id rule, they are put on the context, before any other check
+    can refuse: a reply with a wrong or missing `op` or `baton_id` is no answer to the engine,
+    so a refusal it must act on (a 409 and its reason) has to name both (amendment 4, point 1)."""
     if not isinstance(req, dict):
         raise Refusal(422, "request is not a JSON object")
     op = req.get("op")
     row = OPERATIONS.get(op) if isinstance(op, str) else None
+    if row is not None:
+        ctx.op = op
+    baton_id = req.get("baton_id")
+    if (isinstance(baton_id, str) and len(baton_id) <= MAX_BATON_ID_CHARS
+            and _BATON_ID_RE.fullmatch(baton_id)):
+        ctx.baton_id = baton_id
     if row is None:
         # One text for a name that is not in the closed list, whatever the name.
         raise Refusal(422, "unknown operation")
@@ -375,9 +384,7 @@ def validate_request(req) -> tuple:
     version = req["v"]
     if isinstance(version, bool) or version != PROTOCOL_VERSION or not isinstance(version, int):
         raise Refusal(422, "unsupported protocol version")
-    baton_id = req["baton_id"]
-    if not (isinstance(baton_id, str) and len(baton_id) <= MAX_BATON_ID_CHARS
-            and _BATON_ID_RE.fullmatch(baton_id)):
+    if ctx.baton_id is None:
         raise Refusal(422, "baton_id breaks the baton id rule")
     row.validate(req)
     return row
@@ -530,18 +537,28 @@ def prepare_token(args, ctx: Context, credentials_dir: Optional[str]) -> None:
 # Step 8: the operations
 # ---------------------------------------------------------------------------
 
-def precheck_advance(req: dict, ctx: Context) -> None:
+def precheck_anchor_form(req: dict, ctx: Context) -> None:
     """After the names are checked, before any token or GitHub use: the world has no
-    default repository, so an unqualified anchor is refused here (spec section 4 point 5)."""
+    default repository, so the anchor must be `pr/<owner>/<repo>/<N>` (spec section 4 point 5).
+    One check for every operation that reads GitHub (amendment 4, point 3). It needs the gate's
+    own anchor parser, which is why it runs after the module is loaded and before step 7."""
     anchor = req["fields"]["github"].strip().lower()
     parsed = ctx.gate._parse_github_anchor(anchor)
     if parsed is not None and parsed[0] == "pr" and parsed[1] is None:
         raise Refusal(422, "the github anchor is unqualified; use pr/<owner>/<repo>/<N>")
+    if parsed is None or parsed[0] != "pr":
+        raise Refusal(422, "the github anchor is not pr/<owner>/<repo>/<N>")
 
 
 _OFF_TEXTS = {"detail": "GitHub integration is off", "warning": "GitHub integration is off",
               "log_note": "GitHub integration is off"}
 _TICKET_KEYS = ("anchor", "colleague", "pr", "repo", "ci", "approval", "warnings")
+
+
+def _log_gate_warning(ctx: Context) -> None:
+    """The gate's `warn` callable: one journal line of fixed text. Nothing the gate or GitHub
+    said goes into it; the same warning text is in the reply's `warnings`, cleaned."""
+    _log(f"gate-helper: op={ctx.op} baton={ctx.baton_id} gate warning, see the reply's warnings")
 
 
 def run_advance(req: dict, ctx: Context, map_cfg: Optional[dict]) -> None:
@@ -555,7 +572,7 @@ def run_advance(req: dict, ctx: Context, map_cfg: Optional[dict]) -> None:
     }
     refusal, ticket = ctx.gate.advance_gate(
         req["baton_id"], fields, "", req["to"], map_cfg,
-        github_off=False, off_texts=_OFF_TEXTS, warn=lambda *a, **k: None)
+        github_off=False, off_texts=_OFF_TEXTS, warn=lambda *a, **k: _log_gate_warning(ctx))
     if refusal is not None:
         if not (isinstance(refusal, tuple) and len(refusal) == 2 and isinstance(refusal[0], str)
                 and refusal[1] in (409, 422)):
@@ -586,7 +603,7 @@ class Operation(NamedTuple):
 OPERATIONS = {
     "advance": Operation(
         keys=ADVANCE_TOP_KEYS, yes_word="pass", takes_lock=True, needs_token=True, needs_map=True,
-        validate=validate_advance, precheck=precheck_advance, run=run_advance),
+        validate=validate_advance, precheck=precheck_anchor_form, run=run_advance),
 }
 
 
@@ -675,8 +692,8 @@ def serve(sock: socket.socket, args, ctx: Context, credentials_dir: Optional[str
         raise Refusal(503, "the gate helper's empty directory is missing or not empty")
     # 3. read and validate
     request = parse_request(read_request_line(sock))
-    row = validate_request(request)
-    ctx.op, ctx.baton_id, ctx.request = request["op"], request["baton_id"], request
+    row = validate_request(request, ctx)
+    ctx.request = request
     # 4. the lock
     if row.takes_lock:
         ctx.lock_fd = take_lock(args.lock_dir, ctx.op, ctx.baton_id)
