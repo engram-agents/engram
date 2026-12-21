@@ -496,6 +496,80 @@ def test_5c_the_marks_are_cleared_even_when_close_raises(owner, warn_log, clock)
     assert owner._req_local.marks is None
 
 
+@pytest.mark.parametrize("park_in", ["before_lock", "run"])
+def test_5d_two_overlapping_requests_on_two_threads_keep_their_own_marks(owner, warn_log, clock, park_in):
+    """C5: the marks are per thread. Request A (lock marks) parks inside its dispatch; request B (no lock
+    marks) runs start to finish on another thread of the SAME owner; A resumes. With one shared marks slot,
+    B's start replaces A's marks and B's end clears them, so A loses its lock columns or its whole split.
+    The fake clock is shared, so B's 700 ms also passes for A, inside the phase A parked in."""
+    parked, resume = threading.Event(), threading.Event()
+    errors = []
+
+    def dispatch(request, deadline):
+        if request.get("method") == "plain_b":
+            _Clock.now += 0.7
+            return {"status": "ok", "result": {}}
+        # request A: its fake lock is built here, on A's thread, so only A pays its wait
+        lock = _FakeLock(0.2)
+
+        def park():
+            parked.set()
+            if not resume.wait(10):
+                errors.append("A was never resumed")
+
+        def body(execution_deadline):
+            _Clock.now += 0.3
+            if park_in == "run":
+                park()
+            return "done"
+
+        _Clock.now += 0.1
+        if park_in == "before_lock":
+            park()
+        failure, _ = owner._run_client_read(deadline, body, lock=lock, record_lockwait=False)
+        _Clock.now += 0.05
+        return failure if failure is not None else {"status": "ok", "result": {}}
+
+    owner._dispatch = dispatch
+
+    def worker(method):
+        try:
+            _drive(owner, _req(method))
+        except BaseException as exc:  # an exception in a worker thread must reach the test
+            errors.append(f"{method}: {exc!r}")
+
+    thread_a = threading.Thread(target=worker, args=("parked_a",), daemon=True)
+    thread_b = threading.Thread(target=worker, args=("plain_b",), daemon=True)
+    thread_a.start()
+    try:
+        assert parked.wait(10), "A never reached its park point"
+        thread_b.start()
+        thread_b.join(10)
+        assert not thread_b.is_alive(), "B did not finish while A was parked"
+    finally:
+        resume.set()
+    thread_a.join(10)
+    assert not thread_a.is_alive(), "A did not finish after it was resumed"
+    assert errors == []
+
+    by_route = {r.getMessage().split("route ", 1)[1].split(",", 1)[0]: r.getMessage()
+                for r in _slows(warn_log)}
+    assert sorted(by_route) == ["parked_a", "plain_b"], [r.getMessage() for r in _owner_records(warn_log)]
+    line_a, line_b = by_route["parked_a"], by_route["plain_b"]
+    # A: B's 700 ms lands in the phase A parked in; every other phase is A's own
+    expected_a = ({"read": 0, "before_lock": 800, "lock_wait": 200, "run": 300, "after_lock": 50, "send": 0}
+                  if park_in == "before_lock" else
+                  {"read": 0, "before_lock": 100, "lock_wait": 200, "run": 1000, "after_lock": 50, "send": 0})
+    assert _cols(line_a) == expected_a, line_a
+    assert _elapsed(line_a) == 1350
+    _assert_sum(line_a)
+    # B: the dispatch form, its own 700 ms, nothing of A's lock marks
+    assert _cols(line_b) == {"read": 0, "dispatch": 700, "lock_wait": None, "run": None, "send": 0}, line_b
+    assert "lock_wait n/a, run n/a" in line_b and "before_lock" not in line_b
+    assert _elapsed(line_b) == 700
+    _assert_sum(line_b)
+
+
 # -- 6. the threshold --------------------------------------------------------------------------------
 
 
