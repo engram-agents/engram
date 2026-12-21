@@ -155,18 +155,36 @@ _SPACE_CHARS = {"\n": " ", "\r": " ", "\t": " "}
 _REMOVED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
 
-def _clean_text(text: str) -> str:
-    """The cleaning rule for every string in the reply (amendment 3): newline, carriage
-    return and tab become one space; every other character of category Cc, Cf, Cs, Zl or Zp
-    is removed (this covers the direction marks, zero-width and soft-hyphen characters
-    that can disguise text); then cut. Text that came from GitHub is shown as data."""
+def _remove_chars(text: str) -> str:
+    """The removal step of the cleaning rule, with no cut: newline, carriage return and tab
+    become one space; every other character of category Cc, Cf, Cs, Zl or Zp is removed (this
+    covers the direction marks, zero-width and soft-hyphen characters that can disguise text)."""
     out = []
     for ch in text:
         if ch in _SPACE_CHARS:
             out.append(_SPACE_CHARS[ch])
         elif unicodedata.category(ch) not in _REMOVED_CATEGORIES:
             out.append(ch)
-    return "".join(out)[:MAX_TEXT_CHARS]
+    return "".join(out)
+
+
+def _clean_text(text: str) -> str:
+    """The cleaning rule for every string in the reply (amendment 3): the removal step, then
+    the cut. Text that came from GitHub is shown as data."""
+    return _remove_chars(text)[:MAX_TEXT_CHARS]
+
+
+def _carries_secret(value) -> bool:
+    """True when any string anywhere in `value` (a value at any depth, or a dict key), after the
+    removal step and BEFORE the cut, holds a secret. The cut would otherwise hide a secret that
+    straddles it or lies past it, and the check on the encoded reply could not see it."""
+    if isinstance(value, str):
+        return any(s and (s in value or s in _remove_chars(value)) for s in _SECRETS)
+    if isinstance(value, dict):
+        return any(_carries_secret(str(k)) or _carries_secret(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_carries_secret(v) for v in value)
+    return False
 
 
 def _clean_any(value):
@@ -803,6 +821,8 @@ def build_reply(ctx: Context, outcome: Exception) -> tuple:
         verdict = "error" if outcome.code == 503 else "refuse"
         verdict, code, message, result = verdict, outcome.code, outcome.message, {}
     else:
+        verdict, code, message, result = "error", 503, FIXED_ERROR, {}
+    if _carries_secret([message, result]):  # every string, before the cut (a secret past it is a leak too)
         verdict, code, message, result = "error", 503, FIXED_ERROR, {}
     data = _encode_reply(ctx, verdict, code, message, result)
     text = data.decode("ascii")

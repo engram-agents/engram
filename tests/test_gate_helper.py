@@ -2821,3 +2821,112 @@ def test_B_the_new_operations_never_read_what_they_do_not_need(rig):
             if op == "review_ci" and argv[0] == "api":
                 continue                                  # the workflow-runs read of the same CI question
             assert argv[:2] == ["pr", "view"] and argv[argv.index("--json") + 1] == field, (op, argv)
+
+
+# ---------------------------------------------------------------------------
+# Round 2: the secret check reads every string BEFORE the cut (in-process cells on build_reply)
+# ---------------------------------------------------------------------------
+
+_CUT = 2000
+_SECRET = "ghp_SYNTHETIC_round2_secret_ABCDEFGH"
+
+
+def _reply_for(secret_text_result=None, message="", secret=_SECRET):
+    """build_reply on a fresh module with `secret` registered. Returns (reply dict, verdict, code)."""
+    mod = _load_helper_module()
+    mod._SECRETS.append(secret)
+    ctx = mod.Context()
+    ctx.op, ctx.baton_id = "terminal", "PR-1"
+    outcome = (mod.Refusal(422, message) if message else mod.Yes(secret_text_result or {}))
+    data, verdict, code = mod.build_reply(ctx, outcome)
+    return json.loads(data.decode("ascii")), verdict, code, mod, ctx, outcome
+
+
+def _is_fixed_error(reply, verdict, code):
+    return (verdict, code, reply["verdict"], reply["code"], reply["message"], reply["result"]) == (
+        "error", 503, "error", 503, FIXED_ERROR, {})
+
+
+def _where_to_put(kind, text):
+    if kind == "result_value":
+        return {"result": {"state": "merged", "detail": text}}
+    if kind == "nested_value":
+        return {"result": {"a": [{"b": {"c": [text]}}]}}
+    if kind == "dict_key":
+        return {"result": {"x": {text: "v"}}}
+    raise AssertionError(kind)
+
+
+_SPOTS = ["result_value", "nested_value", "dict_key"]
+
+
+@pytest.mark.parametrize("spot", _SPOTS)
+def test_R2_a_secret_that_straddles_the_cut_is_the_fixed_error(spot):
+    text = "x" * (_CUT - 10) + _SECRET + "tail"          # only the first 10 characters of the secret would survive
+    reply, verdict, code, *_ = _reply_for(_where_to_put(spot, text)["result"])
+    assert _is_fixed_error(reply, verdict, code)
+
+
+@pytest.mark.parametrize("spot", _SPOTS)
+def test_R2_a_secret_wholly_past_the_cut_is_the_fixed_error(spot):
+    text = "x" * (_CUT + 50) + _SECRET                    # the cut would drop it entirely
+    reply, verdict, code, *_ = _reply_for(_where_to_put(spot, text)["result"])
+    assert _is_fixed_error(reply, verdict, code)
+
+
+def test_R2_a_secret_in_the_message_past_the_cut_is_the_fixed_error():
+    reply, verdict, code, *_ = _reply_for(message="y" * (_CUT + 5) + _SECRET)
+    assert _is_fixed_error(reply, verdict, code)
+
+
+@pytest.mark.parametrize("spot", _SPOTS)
+@pytest.mark.parametrize("sep", ["\u200b", "\u00ad", "\u202e"])
+def test_R2_a_secret_split_by_a_removed_character_is_the_fixed_error(spot, sep):
+    text = "z" * (_CUT + 30) + sep.join(_SECRET)          # split, AND past the cut: both rules at once
+    reply, verdict, code, *_ = _reply_for(_where_to_put(spot, text)["result"])
+    assert _is_fixed_error(reply, verdict, code)
+
+
+def test_R2_a_secret_split_by_a_newline_is_not_rebuilt_and_never_shows():
+    # A newline becomes a space, so removal does not rebuild the secret: the reply is then not a
+    # leak. Whatever the verdict, the secret itself is nowhere in the bytes.
+    text = _SECRET[:8] + "\n" + _SECRET[8:]
+    reply, verdict, code, *_ = _reply_for({"detail": text})
+    assert _SECRET not in json.dumps(reply)
+
+
+def test_R2_a_string_without_a_secret_is_cleaned_and_cut_as_before():
+    plain = "".join(chr(ord("a") + i % 26) for i in range(2500))
+    reply, verdict, code, *_ = _reply_for({"detail": plain, "other": "a\u200bb\nc"})
+    assert (verdict, code) == ("answer", 200)
+    assert reply["result"]["detail"] == plain[:_CUT] and len(reply["result"]["detail"]) == _CUT
+    assert reply["result"]["other"] == "ab c"
+
+
+def test_R2_the_whole_reply_check_stays_for_the_secret_and_for_the_size():
+    reply, verdict, code, *_ = _reply_for({"detail": "see " + _SECRET})
+    assert _is_fixed_error(reply, verdict, code)
+    big = {"rows": ["q" * _CUT for _ in range(20)]}       # each string within the cut, the reply over 32 KiB
+    reply, verdict, code, *_ = _reply_for(big)
+    assert _is_fixed_error(reply, verdict, code)
+
+
+@pytest.mark.parametrize("spot", _SPOTS)
+def test_R2_the_journal_line_never_carries_the_secret(spot, capsys):
+    text = "x" * (_CUT - 10) + _SECRET
+    result = _where_to_put(spot, text)["result"]
+    mod = _load_helper_module()
+    mod._SECRETS.append(_SECRET)
+    ctx = mod.Context()
+    ctx.op, ctx.baton_id = "terminal", "PR-1"
+    a, b = socket.socketpair()
+    try:
+        mod.send_reply(a, ctx, mod.Yes(result))
+        sent = b.recv(65536).decode("ascii")
+    finally:
+        a.close()
+        b.close()
+    err = capsys.readouterr().err
+    assert _SECRET not in err and _SECRET[:10] not in err
+    assert "verdict=error code=503" in err
+    assert _SECRET not in sent and json.loads(sent)["message"] == FIXED_ERROR

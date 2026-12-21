@@ -43,8 +43,10 @@ One line of UTF-8 JSON each way, newline-ended. Request at most 16 KiB, reply at
 Verdicts: `pass` (permits a write), `answer` (a fact), `refuse` (codes 403, 409, 422) and
 `error` (503). Every string in the reply is cleaned
 (newline, carriage return and tab become a space; other control, format, surrogate and line
-or paragraph separator characters are removed) and cut to 2,000 characters. A reply that is
-still over 32 KiB is replaced by the fixed `error`. An end of file, a reset or a timeout on
+or paragraph separator characters are removed) and cut to 2,000 characters. The token check
+reads each string after the removal and BEFORE the cut, so a token that straddles the cut or
+lies past it still turns the whole reply into the fixed `error`. A reply that is
+still over 32 KiB is replaced by the same fixed `error`. An end of file, a reset or a timeout on
 the engine's side is a refusal.
 
 `status` must be `open`, `in_progress` or `review` (else 409). `phase` must be `fairy` or
@@ -81,17 +83,24 @@ Use placeholders; fill in the real accounts, paths and the digest of the INSTALL
     #     the hash check in 3b and the render in step 5 all use this commit and no other.
     git -C <checkout> checkout --detach <merge commit>
     git -C <checkout> rev-parse HEAD
+    #     The two sha256 values in the merged PR's body may be for the PR head, not the merge commit.
+    #     Compute them at the merge commit and compare both with the PR body. If either differs, STOP
+    #     the install and ask the merge seat for the values at the merge commit.
+    git -C <checkout> show <merge commit>:src/gate_helper/gate_helper.py | sha256sum
+    git -C <checkout> show <merge commit>:src/engram/tools/baton_gate.py | sha256sum
 
     # 3. the program and the gate module, copied as root, root-owned, not writable by others
     install -o root -g root -m 0644 <checkout>/src/gate_helper/gate_helper.py /usr/local/lib/engram-gate-helper/gate_helper.py
     install -o root -g root -m 0644 <checkout>/src/engram/tools/baton_gate.py /usr/local/lib/engram-gate-helper/baton_gate.py
 
-    # 3b. compare the sha256 of the two INSTALLED files with the two values written in the merged
-    #     PR. A checkout that an agent can write is not a trusted source by itself.
+    # 3b. compare the sha256 of the two INSTALLED files with the same two values (the ones that
+    #     matched in 2b). Step 3 copies from a checkout that an agent can write, which is safe only
+    #     because this check reads the root-owned copies and nothing else.
     sha256sum /usr/local/lib/engram-gate-helper/gate_helper.py /usr/local/lib/engram-gate-helper/baton_gate.py
 
     # 4. a NEW read-only token for the helper alone (Pull requests, Actions, Commit statuses,
-    #    Metadata), in a root-owned 0600 file outside any home directory
+    #    Metadata), in a root-owned 0600 file outside any home directory,
+    #    in a directory only root can write
     install -m 0600 -o root -g root /dev/null <token file>      # then put the token in it
 
     # 5. render the units as an ORDINARY user (not root) into a new scratch directory, with the
@@ -104,11 +113,15 @@ Use placeholders; fill in the real accounts, paths and the digest of the INSTALL
         --login-map <path of the root-owned login map, not under /home> \
         --login-map-admin-uid <uid> --pool-marker pool:merge-seat \
         --token-file <token file> --out "$scratch"
-    # read both rendered files before they go anywhere
-    cat "$scratch/engram-gate-helper.socket" "$scratch/engram-gate-helper@.service"
-    # then, as root, install them
+    # as root: copy both files ONCE into a new root-owned staging directory (mktemp -d gives 0700).
+    # The scratch directory belongs to a user, who could swap a file after the admin read it.
+    stage=$(mktemp -d)
     install -o root -g root -m 0644 "$scratch/engram-gate-helper.socket" \
-        "$scratch/engram-gate-helper@.service" /etc/systemd/system/
+        "$scratch/engram-gate-helper@.service" "$stage"/
+    # read both files FROM the staging directory, then install FROM it
+    cat "$stage/engram-gate-helper.socket" "$stage/engram-gate-helper@.service"
+    install -o root -g root -m 0644 "$stage/engram-gate-helper.socket" \
+        "$stage/engram-gate-helper@.service" /etc/systemd/system/
     systemctl daemon-reload
     systemctl enable --now engram-gate-helper.socket
 
@@ -117,10 +130,17 @@ be. Every later change of `baton_gate.py` needs a new copy and a new digest, by 
 until then the helper keeps running the old, pinned copy. The helper program must sit in the
 same directory as the gate module: the install-directory check refuses otherwise.
 
+The helper needs the login map. Where the forum skips the anchor binding and the author check
+when no login map is configured, the helper fails closed: `--login-map` is required and a map
+that cannot be loaded is a 503, because every GitHub answer it gives depends on the anchor binding.
+
 ### Install check (only the real host can give it)
 
-    a) the engine's account connects and gets an answer
+    a) the engine's account sends one `terminal` request for a real MERGED PR (its baton id prefix
+       is in the map's `repos` table for that repository) and gets verdict `answer`, state `merged`:
+       {"v": 1, "op": "terminal", "baton_id": "PR-<N>", "fields": {"github": "pr/<owner>/<repo>/<N>"}}
     b) another agent's account gets "Permission denied"
     c) root connects and gets the 403 line
 
-Until (a) and (b) are run, the socket access rule is not shown.
+Until (a) and (b) are run, the socket access rule is not shown. (a) also shows the token and `gh`
+working: a `classify` request would get an answer without running `gh` or reading the token.
