@@ -267,6 +267,20 @@ def _plain(owner, spend: float):
     owner._dispatch = dispatch
 
 
+class _Guard:
+    """The smallest guard `_owner_write` accepts: it allows every statement and holds no state."""
+
+    allow_rollback = False
+    allow_busy_pragma = False
+
+    @staticmethod
+    def authorizer(*a):
+        return sqlite3.SQLITE_OK
+
+    def reset(self):
+        pass
+
+
 # -- 1. one forced case per column ----------------------------------------------------------------
 
 
@@ -335,17 +349,6 @@ def test_2c_a_lock_timeout_prints_the_wait_run_is_na_and_the_sum_holds(owner, wa
 
 
 def test_2d_a_write_through_owner_write_adds_up(owner, warn_log, clock, monkeypatch):
-    class _Guard:
-        allow_rollback = False
-        allow_busy_pragma = False
-
-        @staticmethod
-        def authorizer(*a):
-            return sqlite3.SQLITE_OK
-
-        def reset(self):
-            pass
-
     monkeypatch.setattr(owner, "_owner_lock", _FakeLock(0.2013, inner=owner._owner_lock))
 
     def attempt(conn, guard):
@@ -761,6 +764,69 @@ def test_10_a_raising_split_read_leaves_the_reply_bytes_identical(owner, warn_lo
         assert "; split n/a" in last, last
         assert last.startswith("request slow: " if kind == "slow" else "request failed: ")
         assert "suppressed" not in last.split("; split n/a")[0]
+
+
+@pytest.mark.parametrize("k", [1, 2, 3, 4])
+@pytest.mark.parametrize("path", ["read", "write"])
+def test_10b_a_split_clock_that_dies_partway_leaves_the_reply_and_the_lock_alone(
+        owner, warn_log, clock, monkeypatch, path, k):
+    """`_RequestMarks` swallows every failure of its own clock reads. `lock_section_now` (write path) runs after
+    the lock is taken and BEFORE the `try` whose `finally` releases it, so a leak from it would hold the lock
+    for good. A read makes 3 split-clock calls, a write 4; k = 4 on the read path never dies (the control)."""
+    lock = owner._client_read_lock if path == "read" else owner._owner_lock
+    total = 3 if path == "read" else 4
+
+    def dispatch(request, deadline):
+        _Clock.now += 0.7
+        if path == "read":
+            failure, _ = owner._run_client_read(deadline, lambda execution_deadline: "done")
+            return failure if failure is not None else {"status": "ok", "result": {}}
+        return owner._owner_write("split_probe", deadline, _Guard,
+                                  lambda conn, guard: {"status": "ok", "result": {}})
+
+    owner._dispatch = dispatch
+    real_clock = eo._split_clock
+    seen = {"calls": 0, "raised": 0, "die_from": None}
+
+    def counting_clock():
+        seen["calls"] += 1
+        if seen["die_from"] is not None and seen["calls"] >= seen["die_from"]:
+            seen["raised"] += 1
+            raise RuntimeError("split clock died")
+        return real_clock()
+
+    monkeypatch.setattr(eo, "_split_clock", counting_clock)
+
+    baseline = _drive(owner, _req("ping"))
+    assert json.loads(baseline)["status"] == "ok", baseline
+    assert seen["calls"] == total and seen["raised"] == 0, seen
+    assert len(_owner_records(warn_log)) == 1 and len(_slows(warn_log)) == 1
+    assert "; split n/a" not in _slows(warn_log)[0].getMessage()
+
+    _Clock.now += eo.REQUEST_FAILURE_LOG_WINDOW + 1  # the limiter admits the same key again
+    seen.update(calls=0, raised=0, die_from=k)
+    patched = _drive(owner, _req("ping"))
+
+    got_lock = lock.acquire(timeout=0.5)
+    if got_lock:
+        lock.release()
+    else:
+        # release the leaked lock BEFORE failing, or the fixture's `owner.stop()` would hang on it
+        lock.release()
+        pytest.fail(f"the {path} lock is still held after a request whose split clock died from call {k}")
+    # Where the lock section's own read died (write, k <= 2) no section was marked, so `lock_released` has
+    # nothing to close and makes no read: that request makes one call fewer.
+    expected_calls = total - 1 if (path == "write" and k <= 2) else total
+    assert seen["calls"] == expected_calls, seen
+    assert seen["raised"] == max(0, expected_calls - k + 1), seen
+    assert patched == baseline
+    recs = _owner_records(warn_log)
+    assert len(recs) == 2 and len(_slows(warn_log)) == 2, [r.getMessage() for r in recs]
+    last = _slows(warn_log)[-1].getMessage()
+    if k <= total:
+        assert "; split n/a" in last, last
+    else:
+        assert "; split n/a" not in last and "; split ms: " in last, last
 
 
 # -- 11. the thread figures ---------------------------------------------------------------------------------------
