@@ -133,9 +133,27 @@ A symlink to a file the owner cannot read fails at the owner's read and nothing 
     stage=$(mktemp -d)
     runuser -u <checkout owner> -- cat "$scratch/engram-gate-helper.socket" | install -o root -g root -m 0644 /dev/stdin "$stage/engram-gate-helper.socket"
     runuser -u <checkout owner> -- cat "$scratch/engram-gate-helper@.service" | install -o root -g root -m 0644 /dev/stdin "$stage/engram-gate-helper@.service"
-    # read both files FROM the staging directory (root-owned), then install FROM it; a changed
-    # byte in the scratch copy shows here, to the admin's eye
+    # read both files FROM the staging directory (root-owned), then install FROM it. The user chose
+    # every value in them, so the admin's read is the only check. Read them, and compare each item.
+    # Any line not in the list, or any value that is not the admin's own: STOP, install nothing.
     cat "$stage/engram-gate-helper.socket" "$stage/engram-gate-helper@.service"
+    #   Service unit (engram-gate-helper@.service):
+    #   1. User= is the helper account from step 1.
+    #   2. ExecStart= is /usr/bin/python3 -I /usr/local/lib/engram-gate-helper/gate_helper.py with
+    #      --gate-module /usr/local/lib/engram-gate-helper/baton_gate.py, --path-dir /usr/bin and
+    #      --lock-dir /run/engram-gate-helper-locks, exactly.
+    #   3. In ExecStart=, --engine-uid is the engine's uid; --gate-sha256 equals the 3b value for
+    #      baton_gate.py; --login-map is the root-owned map, with one --login-map-admin-uid per
+    #      admin uid you gave and no other; --pool-marker is the one you gave.
+    #   4. LoadCredential=gh-token: is followed by the token file from step 4, and nothing else.
+    #   5. No other Exec* line (ExecStartPre, ExecStartPost, ExecStop, ...), no Environment= or
+    #      EnvironmentFile=, no extra section, no drop-in. The rest is the template's: StandardInput=socket,
+    #      StandardOutput/StandardError=journal, RuntimeDirectory* and RuntimeMaxSec=45, NoNewPrivileges
+    #      through RestrictAddressFamilies, and the [Unit] lines.
+    #   Socket unit (engram-gate-helper.socket):
+    #   6. ListenStream=/run/engram-gate-helper.sock; SocketUser= is the engine account;
+    #      SocketMode=0600; Accept=yes; MaxConnections=4; TriggerLimitBurst=0; no other line
+    #      in [Socket].
     install -o root -g root -m 0644 "$stage/engram-gate-helper.socket" \
         "$stage/engram-gate-helper@.service" /etc/systemd/system/
     systemctl daemon-reload
