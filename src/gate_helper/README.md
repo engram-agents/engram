@@ -90,11 +90,14 @@ A symlink to a file the owner cannot read fails at the owner's read and nothing 
     #     the hash check in 3b and the render in step 5 all use this commit and no other.
     git -C <checkout> checkout --detach <merge commit>
     git -C <checkout> rev-parse HEAD
-    #     The two sha256 values in the merged PR's body may be for the PR head, not the merge commit.
-    #     Compute them at the merge commit and compare both with the PR body. If either differs, STOP
-    #     the install and ask the merge seat for the values at the merge commit.
+    #     The four sha256 values in the merged PR's body (two programs, two unit templates) may be for
+    #     the PR head, not the merge commit. Compute them at the merge commit and compare all four
+    #     with the PR body. If any differs, STOP the install and ask the merge seat for the values at
+    #     the merge commit.
     git -C <checkout> show <merge commit>:src/gate_helper/gate_helper.py | sha256sum
     git -C <checkout> show <merge commit>:src/engram/tools/baton_gate.py | sha256sum
+    git -C <checkout> show <merge commit>:src/gate_helper/deploy/engram-gate-helper.socket.template | sha256sum
+    git -C <checkout> show <merge commit>:src/gate_helper/deploy/engram-gate-helper@.service.template | sha256sum
 
     # 3. the program and the gate module: the checkout owner reads, root writes the root-owned,
     #    not-group-or-other-writable copy. Root never opens a path inside the checkout.
@@ -133,27 +136,37 @@ A symlink to a file the owner cannot read fails at the owner's read and nothing 
     stage=$(mktemp -d)
     runuser -u <checkout owner> -- cat "$scratch/engram-gate-helper.socket" | install -o root -g root -m 0644 /dev/stdin "$stage/engram-gate-helper.socket"
     runuser -u <checkout owner> -- cat "$scratch/engram-gate-helper@.service" | install -o root -g root -m 0644 /dev/stdin "$stage/engram-gate-helper@.service"
-    # read both files FROM the staging directory (root-owned), then install FROM it. The user chose
-    # every value in them, so the admin's read is the only check. Read them, and compare each item.
-    # Any line not in the list, or any value that is not the admin's own: STOP, install nothing.
-    cat "$stage/engram-gate-helper.socket" "$stage/engram-gate-helper@.service"
-    #   Service unit (engram-gate-helper@.service):
-    #   1. User= is the helper account from step 1.
-    #   2. ExecStart= is /usr/bin/python3 -I /usr/local/lib/engram-gate-helper/gate_helper.py with
-    #      --gate-module /usr/local/lib/engram-gate-helper/baton_gate.py, --path-dir /usr/bin and
-    #      --lock-dir /run/engram-gate-helper-locks, exactly.
-    #   3. In ExecStart=, --engine-uid is the engine's uid; --gate-sha256 equals the 3b value for
-    #      baton_gate.py; --login-map is the root-owned map, with one --login-map-admin-uid per
-    #      admin uid you gave and no other; --pool-marker is the one you gave.
-    #   4. LoadCredential=gh-token: is followed by the token file from step 4, and nothing else.
-    #   5. No other Exec* line (ExecStartPre, ExecStartPost, ExecStop, ...), no Environment= or
-    #      EnvironmentFile=, no extra section, no drop-in. The rest is the template's: StandardInput=socket,
-    #      StandardOutput/StandardError=journal, RuntimeDirectory* and RuntimeMaxSec=45, NoNewPrivileges
-    #      through RestrictAddressFamilies, and the [Unit] lines.
-    #   Socket unit (engram-gate-helper.socket):
-    #   6. ListenStream=/run/engram-gate-helper.sock; SocketUser= is the engine account;
-    #      SocketMode=0600; Accept=yes; MaxConnections=4; TriggerLimitBurst=0; no other line
-    #      in [Socket].
+    # Stage the two TEMPLATES the same way, from the merge commit's git objects (not the working
+    # tree, which an agent can write): the checkout owner runs git, root opens only the pipe.
+    runuser -u <checkout owner> -- git -C <checkout> show <merge commit>:src/gate_helper/deploy/engram-gate-helper.socket.template | install -o root -g root -m 0644 /dev/stdin "$stage/engram-gate-helper.socket.template"
+    runuser -u <checkout owner> -- git -C <checkout> show <merge commit>:src/gate_helper/deploy/engram-gate-helper@.service.template | install -o root -g root -m 0644 /dev/stdin "$stage/engram-gate-helper@.service.template"
+    # The staged templates must hash to the two template values from 2b (the ones that matched the
+    # PR body). Any difference: STOP, install nothing.
+    sha256sum "$stage/engram-gate-helper.socket.template" "$stage/engram-gate-helper@.service.template"
+    # The check is a DIFF, not a list of what to look for. The script only replaces {{...}}
+    # placeholders in a template, so each rendered file must equal its verified template except
+    # on the lines that carry a placeholder. `cat -A` shows every control character (an escape
+    # appears as ^[, a carriage return as ^M), so nothing in the diff can hide.
+    diff "$stage/engram-gate-helper.socket.template" "$stage/engram-gate-helper.socket" | cat -A
+    diff "$stage/engram-gate-helper@.service.template" "$stage/engram-gate-helper@.service" | cat -A
+    #   The rule: the diff may show ONLY the changed lines listed below, each going from its template
+    #   line (the "<" side, placeholder text) to the rendered line (the ">" side), and, for the
+    #   login map, the added --login-map-admin-uid lines. Any other added, removed or changed
+    #   line, or any ^ sequence other than the $ that cat -A puts at each line end: STOP, install
+    #   nothing. The diff covers every line the template fixes (the [Unit], [Socket], [Install]
+    #   and hardening lines, every Exec* line, the sections and the comments); no list of them is kept here.
+    #   Socket unit (engram-gate-helper.socket), one changed line:
+    #   1. SocketUser={{ENGINE_ACCOUNT}} becomes SocketUser=<engine account>.
+    #   Service unit (engram-gate-helper@.service), these lines only:
+    #   2. User={{HELPER_ACCOUNT}} becomes User=<helper account from step 1>.
+    #   3. --engine-uid {{ENGINE_UID}} \ becomes --engine-uid <the engine's uid> \
+    #   4. --gate-sha256 {{GATE_SHA256}} \ becomes --gate-sha256 <the 3b value for baton_gate.py> \
+    #   5. --login-map {{LOGIN_MAP}}{{LOGIN_MAP_ADMIN_ARGS}} \ becomes --login-map <the root-owned map> \
+    #      followed by exactly one added line "    --login-map-admin-uid <uid> \" per admin uid you
+    #      gave, and no other added line.
+    #   6. --pool-marker {{POOL_MARKER}} \ becomes --pool-marker <the marker you gave> \
+    #   7. LoadCredential=gh-token:{{TOKEN_FILE}} becomes LoadCredential=gh-token:<the token file from step 4>
+    #   Compare each value on those lines with your own input; the diff proves nothing else changed.
     install -o root -g root -m 0644 "$stage/engram-gate-helper.socket" \
         "$stage/engram-gate-helper@.service" /etc/systemd/system/
     systemctl daemon-reload
