@@ -3630,14 +3630,26 @@ def cmd_repo_add(args: argparse.Namespace, config: dict, agent_name: str, client
         )
         sys.exit(EXIT_VALIDATION)
     agent = (agent_name or "").strip().lower()
+    raw_uids = list(getattr(args, "admin_uid", None) or [])
+    raw_uids += [u for u in os.environ.get("ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS", "").split(",") if u.strip()]
     try:
-        target = append_agent_repo_row(map_path, agent, args.prefix, args.repo)
+        admin_uids = tuple(int(str(u).strip()) for u in raw_uids)
+    except ValueError:
+        print("baton repo-add: --admin-uid / $ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS must be integers",
+              file=sys.stderr)
+        sys.exit(EXIT_VALIDATION)
+    try:
+        target = append_agent_repo_row(map_path, agent, args.prefix, args.repo,
+                                       extra_trusted_uids=admin_uids)
     except RepoRowError as e:
         print(f"baton repo-add: {e}", file=sys.stderr)
         sys.exit(EXIT_VALIDATION)
     print(
         f"baton repo-add: appended {args.prefix.strip().upper()} -> {args.repo.strip().lower()} "
-        f"to {target}"
+        f"to {target}\n"
+        "note: this only checked your own file. If another agent's file names this prefix "
+        "for a different repo, the row may conflict and the loader will refuse it until the "
+        "admin adds a row."
     )
 
 
@@ -4131,6 +4143,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_repo_add.add_argument("prefix", metavar="PREFIX", help="Baton-id prefix (e.g. STUDIO-PR)")
     p_repo_add.add_argument("repo", metavar="owner/repo", help="The repository the prefix names")
+    p_repo_add.add_argument(
+        "--admin-uid", metavar="UID", action="append", default=None,
+        help=("An admin uid besides root that may own the rows directory (repeatable; "
+              "default: $ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS, comma-separated)"),
+    )
     p_repo_add.add_argument(
         "--login-map", metavar="PATH", default=None,
         help=f"Path of the admin login map (default: ${_BATON_LOGIN_MAP_ENV})",

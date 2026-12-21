@@ -26,13 +26,17 @@ the growth-during-read point are injected through the loader's `_row_flags`,
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
 import types
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -47,6 +51,7 @@ import baton_gate  # noqa: E402
 # Measured on the real host: FS_IOC_GETFLAGS on the open fd.
 FLAGS_APPEND = 0x80020   # append bit set
 FLAGS_PLAIN = 0x80000    # append bit clear
+NOW = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
 ME = os.getuid()
 UID_A = 40001
 UID_B = 40002
@@ -139,6 +144,20 @@ class Fx:
 @pytest.fixture
 def fx(tmp_path):
     return Fx(tmp_path)
+
+
+@contextlib.contextmanager
+def deadline(seconds=5):
+    """Fail (never hang) when the body blocks, e.g. an open() on a FIFO."""
+    def boom(*_a):
+        raise TimeoutError(f"blocked for more than {seconds}s")
+    old = signal.signal(signal.SIGALRM, boom)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def reasons(m) -> str:
@@ -288,7 +307,8 @@ class TestC3FileTrust:
         fx.put("agent-b.jsonl", [row("B-PR", "example-org/b-repo")], uid=UID_B)
         fx.mkdir()
         os.mkfifo(fx.rows_dir / "agent-a.jsonl")
-        m = fx.load()
+        with deadline():
+            m = fx.load()
         assert "AGENT-PR" not in m.repos and m.repos["B-PR"] == "example-org/b-repo"
         assert "regular" in reasons(m)
 
@@ -382,6 +402,57 @@ class TestC3FileTrust:
         assert fx.load().repos_admin == {"PR": REPO, "UMWELT-PR": "example-org/umwelt-repo"}
 
 
+class TestC3ReadErrorsNeverRaise:
+    """A bad row file must never raise out of _load_login_map (round 2, item 4)."""
+
+    def _setup(self, fx):
+        fx.put("agent-b.jsonl", [row("B-PR", "example-org/b-repo")], uid=UID_B)
+        p = fx.put("agent-a.jsonl", [row("AGENT-PR", AGENT_REPO)])
+        return os.stat(p).st_ino
+
+    def _assert_contained(self, fx, m):
+        assert "AGENT-PR" not in m.repos
+        assert m.repos["B-PR"] == "example-org/b-repo" and m.repos["PR"] == REPO
+        assert m.repos_admin == {"PR": REPO, "UMWELT-PR": "example-org/umwelt-repo"}
+        assert any(r.file == "agent-a.jsonl" and "boom" in r.reason for r in m.row_report), reasons(m)
+
+    def test_fstat_oserror_is_a_refusal(self, fx):
+        bad = self._setup(fx)
+
+        def fstat(fd):
+            if os.fstat(fd).st_ino == bad:
+                raise OSError(errno.EIO, "boom")
+            return fx._fstat(fd)
+
+        self._assert_contained(fx, fx.load(_row_fstat=fstat))
+
+    def test_read_oserror_is_a_refusal(self, fx, monkeypatch):
+        bad = self._setup(fx)
+        real_read = os.read
+
+        def read(fd, n):
+            if os.fstat(fd).st_ino == bad:
+                raise OSError(errno.EIO, "boom")
+            return real_read(fd, n)
+
+        monkeypatch.setattr(os, "read", read)
+        self._assert_contained(fx, fx.load())
+
+    def test_listdir_oserror_is_reported_and_admin_rows_stay(self, fx, monkeypatch):
+        fx.put("agent-a.jsonl", [row("AGENT-PR", AGENT_REPO)])
+        real = os.listdir
+
+        def listdir(arg="."):
+            if isinstance(arg, int):
+                raise OSError(errno.EIO, "listboom")
+            return real(arg)
+
+        monkeypatch.setattr(os, "listdir", listdir)
+        m = fx.load()
+        assert "AGENT-PR" not in m.repos and m.repos == m.repos_admin
+        assert "cannot be listed" in reasons(m) and "listboom" in reasons(m)
+
+
 # ---------------------------------------------------------------------------
 # C4 -- row validation
 # ---------------------------------------------------------------------------
@@ -440,6 +511,7 @@ class TestC4Rows:
     @pytest.mark.parametrize("bad", [
         "", "   ", "-X", ".X", "A B", "A/B", "A\nB", "é-PR", "\u0130-PR",
         "A-1-B", "A-12", "PR-9001", "A-1-", "a-1-b",
+        "\u0131-PR", "\u017f-PR",   # .upper() of these is ASCII 'I' / 'S': ASCII-only upper-casing
         5, None,
     ])
     def test_normalizer_refuses(self, bad):
@@ -542,6 +614,16 @@ class TestC4Rows:
 # ---------------------------------------------------------------------------
 
 class TestC5Result:
+    def test_class_level_defaults_are_immutable(self):
+        with pytest.raises(TypeError):
+            baton_gate.LoginMap.repos["X-PR"] = REPO
+        with pytest.raises(TypeError):
+            baton_gate.LoginMap.repos_admin["X-PR"] = REPO
+        assert not hasattr(baton_gate.LoginMap.row_report, "append")
+        bare = baton_gate.LoginMap()
+        assert bare.repos.get("PR") is None and bare.repos_admin.get("PR") is None
+        assert list(bare.row_report) == []
+
     def test_result_is_still_the_agent_map_dict(self, fx):
         fx.put("agent-a.jsonl", [row("AGENT-PR", AGENT_REPO)])
         m = fx.load()
@@ -608,8 +690,12 @@ class TestC7Writer:
         fx.put("agent-a.jsonl", [row("OLD-PR", AGENT_REPO)])
         return fx
 
-    def _write(self, fx, prefix="NEW-PR", repo=AGENT_REPO, agent="agent-a"):
-        return baton_gate.append_agent_repo_row(str(fx.map_path), agent, prefix, repo)
+    def _write(self, fx, prefix="NEW-PR", repo=AGENT_REPO, agent="agent-a", **kw):
+        kw.setdefault("now", NOW)
+        kw.setdefault("extra_trusted_uids", (ME,))
+        kw.setdefault("_row_fstat", fx._fstat)
+        kw.setdefault("_row_flags", fx._flags)
+        return baton_gate.append_agent_repo_row(str(fx.map_path), agent, prefix, repo, **kw)
 
     def test_appends_exactly_one_line_and_keeps_old_content(self, wfx):
         p = wfx.rows_dir / "agent-a.jsonl"
@@ -699,6 +785,156 @@ class TestC7Writer:
         with pytest.raises(baton_gate.RepoRowError):
             self._write(wfx, agent=agent)
 
+    # -- round 2, items 1 and 2: glue and size -----------------------------
+
+    @staticmethod
+    def _line(prefix="NEW-PR", repo=AGENT_REPO) -> bytes:
+        return (json.dumps({"prefix": prefix, "repo": repo,
+                            "added_at": NOW.strftime("%Y-%m-%dT%H:%M:%SZ")},
+                           separators=(",", ":")) + "\n").encode()
+
+    def test_unterminated_last_line_gets_a_leading_newline_in_the_same_write(self, fx, monkeypatch):
+        fx.put("agent-a.jsonl", [], raw=row("OLD-PR", AGENT_REPO).encode())   # no trailing "\n"
+        writes = []
+        real_write = os.write
+
+        def spy(fd, data):
+            writes.append(bytes(data))
+            return real_write(fd, data)
+
+        monkeypatch.setattr(os, "write", spy)
+        self._write(fx)
+        assert len(writes) == 1 and writes[0].startswith(b"\n") and writes[0].count(b"\n") == 2
+        m = fx.load()
+        assert m.repos["OLD-PR"] == AGENT_REPO and m.repos["NEW-PR"] == AGENT_REPO
+        assert m.row_report == []
+
+    def test_terminated_file_gets_no_extra_newline(self, wfx):
+        p = wfx.rows_dir / "agent-a.jsonl"
+        before = p.read_bytes()
+        self._write(wfx)
+        assert p.read_bytes() == before + self._line()
+
+    CAP = 64 * 1024
+
+    @pytest.mark.parametrize("slack, ok", [(0, True), (1, True), (-1, False)])
+    def test_size_boundary_with_a_terminated_file(self, fx, slack, ok):
+        line = self._line()
+        # existing + line == CAP - slack  (slack -1  =>  one byte over)
+        raw = b"\n" * (self.CAP - len(line) - slack)
+        p = fx.put("agent-a.jsonl", [], raw=raw)
+        if ok:
+            self._write(fx)
+            assert p.read_bytes() == raw + line and len(p.read_bytes()) <= self.CAP
+            assert fx.load().repos["NEW-PR"] == AGENT_REPO
+        else:
+            with pytest.raises(baton_gate.RepoRowError) as ei:
+                self._write(fx)
+            assert "64" in str(ei.value) and p.read_bytes() == raw
+
+    @pytest.mark.parametrize("slack, ok", [(0, True), (-1, False)])
+    def test_size_boundary_counts_the_leading_newline(self, fx, slack, ok):
+        line = self._line()
+        old = row("OLD-PR", AGENT_REPO).encode()
+        # existing (unterminated) + "\n" + line == CAP - slack
+        raw = b"\n" * (self.CAP - len(line) - 1 - len(old) - slack) + old
+        p = fx.put("agent-a.jsonl", [], raw=raw)
+        if ok:
+            self._write(fx)
+            assert len(p.read_bytes()) == self.CAP
+            assert fx.load().repos["NEW-PR"] == AGENT_REPO
+        else:
+            with pytest.raises(baton_gate.RepoRowError):
+                self._write(fx)
+            assert p.read_bytes() == raw
+
+    def test_existing_file_already_over_the_cap_is_refused(self, fx):
+        raw = b"\n" * (self.CAP + 10)
+        p = fx.put("agent-a.jsonl", [], raw=raw)
+        with pytest.raises(baton_gate.RepoRowError):
+            self._write(fx)
+        assert p.read_bytes() == raw
+
+    # -- round 2, item 3: the writer's own file-level checks ----------------
+
+    def _refused_and_untouched(self, fx, monkeypatch, *, needle=None, **kw):
+        p = fx.rows_dir / "agent-a.jsonl"
+        before = p.read_bytes()
+        writes = []
+        real_write = os.write
+        monkeypatch.setattr(os, "write", lambda fd, d: writes.append(d) or real_write(fd, d))
+        with pytest.raises(baton_gate.RepoRowError) as ei:
+            self._write(fx, **kw)
+        assert "admin must fix" in str(ei.value) or "row_writers" in str(ei.value), str(ei.value)
+        if needle:
+            assert needle in str(ei.value), str(ei.value)
+        assert writes == [] and p.read_bytes() == before
+
+    @pytest.mark.parametrize("mode", [0o664, 0o646])
+    def test_group_or_world_writable_file_is_refused(self, wfx, monkeypatch, mode):
+        os.chmod(wfx.rows_dir / "agent-a.jsonl", mode)
+        self._refused_and_untouched(wfx, monkeypatch, needle="writable")
+
+    def test_owner_uid_must_be_the_agents_row_writers_uid(self, wfx, monkeypatch):
+        wfx.uid_of_ino[os.stat(wfx.rows_dir / "agent-a.jsonl").st_ino] = UID_B
+        self._refused_and_untouched(wfx, monkeypatch, needle="uid")
+
+    def test_unmapped_owner_uid_is_refused(self, wfx, monkeypatch):
+        wfx.uid_of_ino[os.stat(wfx.rows_dir / "agent-a.jsonl").st_ino] = 49999
+        self._refused_and_untouched(wfx, monkeypatch, needle="uid")
+
+    def test_missing_append_flag_is_refused(self, wfx, monkeypatch):
+        wfx.flags_of_ino[os.stat(wfx.rows_dir / "agent-a.jsonl").st_ino] = FLAGS_PLAIN
+        self._refused_and_untouched(wfx, monkeypatch, needle="append")
+
+    def test_non_regular_file_is_refused(self, wfx, monkeypatch):
+        def fstat(fd):
+            st = wfx._fstat(fd)
+            st.st_mode = stat.S_IFIFO | 0o644
+            return st
+        self._refused_and_untouched(wfx, monkeypatch, needle="regular", _row_fstat=fstat)
+
+    def test_rows_dir_group_writable_is_refused(self, wfx, monkeypatch):
+        os.chmod(wfx.rows_dir, 0o775)
+        self._refused_and_untouched(wfx, monkeypatch, needle="writable")
+
+    def test_rows_dir_owned_by_an_untrusted_uid_is_refused(self, wfx, monkeypatch):
+        # no admin uid named: the test user is neither root nor trusted
+        self._refused_and_untouched(wfx, monkeypatch, needle="owner", extra_trusted_uids=())
+
+    def test_writer_uses_the_module_seams_by_default(self, wfx, monkeypatch):
+        monkeypatch.setattr(baton_gate, "_row_fd_flags", lambda fd: FLAGS_PLAIN)
+        p = wfx.rows_dir / "agent-a.jsonl"
+        before = p.read_bytes()
+        with pytest.raises(baton_gate.RepoRowError):
+            baton_gate.append_agent_repo_row(
+                str(wfx.map_path), "agent-a", "NEW-PR", AGENT_REPO, now=NOW,
+                extra_trusted_uids=(ME,), _row_fstat=wfx._fstat)
+        assert p.read_bytes() == before
+
+    def test_agent_not_in_row_writers_is_refused(self, wfx):
+        wfx.put("agent-c.jsonl", [])
+        p = wfx.rows_dir / "agent-c.jsonl"
+        with pytest.raises(baton_gate.RepoRowError) as ei:
+            self._write(wfx, agent="agent-c")
+        assert "not in the admin map's 'row_writers'" in str(ei.value) and p.read_bytes() == b""
+
+    # -- round 2, item 5: the remaining writer guards -----------------------
+
+    def test_line_longer_than_4kib_is_refused(self, wfx):
+        p = wfx.rows_dir / "agent-a.jsonl"
+        before = p.read_bytes()
+        with pytest.raises(baton_gate.RepoRowError) as ei:
+            self._write(wfx, "BIG-PR", "example-org/" + "r" * 4100)
+        assert "4096" in str(ei.value) and p.read_bytes() == before
+
+    def test_short_write_is_an_error(self, wfx, monkeypatch):
+        real_write = os.write
+        monkeypatch.setattr(os, "write", lambda fd, d: real_write(fd, d[:-1]) if len(d) > 1 else 0)
+        with pytest.raises(baton_gate.RepoRowError) as ei:
+            self._write(wfx)
+        assert "short write" in str(ei.value)
+
     def test_c9_admin_file_bytes_unchanged_by_load_and_by_writer(self, wfx):
         p = wfx.map_path
         digest = lambda: hashlib.sha256(p.read_bytes()).hexdigest()  # noqa: E731
@@ -734,15 +970,23 @@ class TestC7Cli:
 
     def test_cmd_appends_for_the_invoking_agent(self, fx, monkeypatch, capsys):
         fx.put("agent-a.jsonl", [])
+        monkeypatch.setattr(baton_gate, "_row_fd_fstat", fx._fstat)
+        monkeypatch.setattr(baton_gate, "_row_fd_flags", fx._flags)
+        monkeypatch.setenv("ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS", str(ME))
         b = self._baton()
         args = b.build_parser().parse_args(
             ["repo-add", "cli-pr", AGENT_REPO, "--login-map", str(fx.map_path)])
         b.cmd_repo_add(args, {}, "agent-a", client=None)
         assert fx.load().repos["CLI-PR"] == AGENT_REPO
-        assert "CLI-PR" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "CLI-PR" in out
+        assert "may conflict" in out   # the writer cannot see other agents' files
 
-    def test_cmd_refusal_exits_validation_and_writes_nothing(self, fx, capsys):
+    def test_cmd_refusal_exits_validation_and_writes_nothing(self, fx, monkeypatch, capsys):
         p = fx.put("agent-a.jsonl", [])
+        monkeypatch.setattr(baton_gate, "_row_fd_fstat", fx._fstat)
+        monkeypatch.setattr(baton_gate, "_row_fd_flags", fx._flags)
+        monkeypatch.setenv("ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS", str(ME))
         b = self._baton()
         args = b.build_parser().parse_args(
             ["repo-add", "PR", AGENT_REPO, "--login-map", str(fx.map_path)])
@@ -758,3 +1002,28 @@ class TestC7Cli:
         with pytest.raises(SystemExit) as ei:
             b.cmd_repo_add(args, {}, "agent-a", client=None)
         assert ei.value.code == b.EXIT_VALIDATION
+
+    def test_cmd_without_admin_uids_refuses_an_untrusted_dir_owner(self, fx, monkeypatch, capsys):
+        p = fx.put("agent-a.jsonl", [])
+        monkeypatch.setattr(baton_gate, "_row_fd_fstat", fx._fstat)
+        monkeypatch.setattr(baton_gate, "_row_fd_flags", fx._flags)
+        monkeypatch.delenv("ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS", raising=False)
+        b = self._baton()
+        args = b.build_parser().parse_args(
+            ["repo-add", "cli-pr", AGENT_REPO, "--login-map", str(fx.map_path)])
+        with pytest.raises(SystemExit) as ei:
+            b.cmd_repo_add(args, {}, "agent-a", client=None)
+        assert ei.value.code == b.EXIT_VALIDATION and p.read_bytes() == b""
+        assert "admin must fix" in capsys.readouterr().err
+
+    def test_admin_uid_option_names_the_trusted_uid(self, fx, monkeypatch):
+        fx.put("agent-a.jsonl", [])
+        monkeypatch.setattr(baton_gate, "_row_fd_fstat", fx._fstat)
+        monkeypatch.setattr(baton_gate, "_row_fd_flags", fx._flags)
+        monkeypatch.delenv("ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS", raising=False)
+        b = self._baton()
+        args = b.build_parser().parse_args(
+            ["repo-add", "cli-pr", AGENT_REPO, "--login-map", str(fx.map_path),
+             "--admin-uid", str(ME)])
+        b.cmd_repo_add(args, {}, "agent-a", client=None)
+        assert fx.load().repos["CLI-PR"] == AGENT_REPO

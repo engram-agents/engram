@@ -88,6 +88,7 @@ import stat
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import NamedTuple, Optional
 
 
@@ -1367,9 +1368,12 @@ class LoginMap(dict):
     existing callers that treat the result as the agent map keep working unchanged.
     """
 
-    repos: dict = {}
-    repos_admin: dict = {}
-    row_report: list = []
+    # Class-level defaults are immutable: a bare ``LoginMap()`` must not share a
+    # mutable table with every other instance.  ``_validate_login_map`` sets
+    # fresh per-instance dicts / a list.
+    repos = MappingProxyType({})
+    repos_admin = MappingProxyType({})
+    row_report: tuple = ()
     allowed_orgs = None
     row_writers = None
 
@@ -1625,8 +1629,30 @@ def _row_fd_after_stat(fd) -> None:
     return None
 
 
+def _row_file_refusal(fd, st, name, uid_to_agent, flags_of) -> tuple:
+    """The file-level checks on ONE open row-file fd, shared by the loader and the
+    writer: (agent, None) or (None, reason).  ``uid_to_agent`` maps the uids that
+    may own a row file to their agent; the file name must be ``<agent>.jsonl``."""
+    if not stat.S_ISREG(st.st_mode):
+        return None, "is not a regular file"
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return None, f"is group- or world-writable (mode {oct(stat.S_IMODE(st.st_mode))})"
+    agent = uid_to_agent.get(st.st_uid)
+    if agent is None:
+        return None, f"has owner uid {st.st_uid}, which is not the row_writers uid for this file"
+    if name != f"{agent}.jsonl":
+        return None, f"file name does not match its owner's agent ({agent}.jsonl)"
+    if not (flags_of(fd) & FS_APPEND_FL):
+        return None, "does not carry the append-only flag (chattr +a)"
+    if st.st_size > _ROW_MAX_FILE_BYTES:
+        return None, f"is larger than 64 KiB ({_ROW_MAX_FILE_BYTES} bytes)"
+    return agent, None
+
+
 def _read_row_file(dfd, name, uid_to_agent, seams) -> tuple:
-    """(bytes, agent) or (None, reason).  Every check is on ONE fd."""
+    """(bytes, agent) or (None, reason).  Every check is on ONE fd.  An OSError
+    from fstat, the flags read or the read itself is a refusal of THIS file, never
+    an exception out of the loader."""
     fstat, flags_of, after = seams
     cloexec = getattr(os, "O_CLOEXEC", 0)
     try:
@@ -1637,19 +1663,9 @@ def _read_row_file(dfd, name, uid_to_agent, seams) -> tuple:
         return None, f"cannot be opened: {exc.strerror}"
     try:
         st = fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None, "is not a regular file"
-        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            return None, f"is group- or world-writable (mode {oct(stat.S_IMODE(st.st_mode))})"
-        agent = uid_to_agent.get(st.st_uid)
+        agent, why = _row_file_refusal(fd, st, name, uid_to_agent, flags_of)
         if agent is None:
-            return None, f"has owner uid {st.st_uid}, which is not a row_writers uid"
-        if name != f"{agent}.jsonl":
-            return None, f"file name does not match its owner's agent ({agent}.jsonl)"
-        if not (flags_of(fd) & FS_APPEND_FL):
-            return None, "does not carry the append-only flag (chattr +a)"
-        if st.st_size > _ROW_MAX_FILE_BYTES:
-            return None, f"is larger than 64 KiB ({_ROW_MAX_FILE_BYTES} bytes)"
+            return None, why
         after(fd)
         chunks, got = [], 0
         while got <= _ROW_MAX_FILE_BYTES:
@@ -1661,6 +1677,8 @@ def _read_row_file(dfd, name, uid_to_agent, seams) -> tuple:
         if got > _ROW_MAX_FILE_BYTES:
             return None, "is larger than 64 KiB (grew while being read)"
         return b"".join(chunks), agent
+    except OSError as exc:
+        return None, f"could not be read: {exc.strerror or exc}"
     finally:
         os.close(fd)
 
@@ -1733,7 +1751,7 @@ def _load_agent_rows(parent_fd, result, trusted, seams) -> None:
         os.close(dfd)
 
 
-def _unverified_admin_data(map_path) -> LoginMap:
+def _unverified_admin_data(map_path, trusted=frozenset({0})) -> LoginMap:
     """The writer's read of the admin map: NOT trust-checked (the loader re-checks
     and re-validates every row it reads, so the writer's view is advisory)."""
     try:
@@ -1741,7 +1759,7 @@ def _unverified_admin_data(map_path) -> LoginMap:
             raw = fh.read(_LOGIN_MAP_MAX_BYTES + 1)
         if len(raw) > _LOGIN_MAP_MAX_BYTES:
             raise RepoRowError(f"{map_path} is larger than {_LOGIN_MAP_MAX_BYTES} bytes")
-        return _validate_login_map(json.loads(raw.decode("utf-8")))
+        return _validate_login_map(json.loads(raw.decode("utf-8")), trusted=trusted)
     except OSError as exc:
         raise RepoRowError(f"cannot read the login map {map_path}: {exc.strerror}")
     except (UnicodeDecodeError, ValueError) as exc:
@@ -1750,14 +1768,25 @@ def _unverified_admin_data(map_path) -> LoginMap:
         raise RepoRowError(str(exc))
 
 
-def append_agent_repo_row(map_path, agent: str, prefix, repo, *, now=None):
+def append_agent_repo_row(map_path, agent: str, prefix, repo, *, now=None,
+                          extra_trusted_uids=(), _row_fstat=None, _row_flags=None):
     """`baton repo-add`: validate like the loader, then ONE ``O_APPEND`` write of
     one line to ``<map dir>/baton-repos.d/<agent>.jsonl``.  No GitHub call.  The
     file must already exist (root creates it with ``chattr +a``); it is never
-    created, truncated or followed through a symlink.  Returns the file path."""
+    created, truncated or followed through a symlink.  Before writing, the SAME
+    file-level checks the loader runs are made on the writer's own fd (regular,
+    not group/world-writable, owned by this agent's ``row_writers`` uid, append
+    flag), plus the loader's directory check on the rows dir; any failure refuses
+    and writes nothing.  ``extra_trusted_uids`` are the admin uids besides root
+    (the loader's ``extra_trusted_uids``).  If the file's last line lacks a
+    newline, a leading newline rides in the SAME write, and the sum of the file
+    and the write is held to the loader's 64 KiB cap.  Returns the file path.  The
+    writer cannot see other agents' files, so a row it accepts may still conflict
+    with theirs and be refused by the loader."""
     if not isinstance(agent, str) or _AGENT_NAME_RE.fullmatch(agent) is None:
         raise RepoRowError(f"agent {agent!r} is not a valid agent name")
-    admin = _unverified_admin_data(map_path)
+    trusted = frozenset({0}) | frozenset(int(u) for u in (extra_trusted_uids or ()))
+    admin = _unverified_admin_data(map_path, trusted)
     if admin.allowed_orgs is None or admin.row_writers is None:
         raise RepoRowError(
             "agent repo rows are off: the admin map has no 'allowed_orgs' and 'row_writers' keys")
@@ -1777,33 +1806,58 @@ def append_agent_repo_row(map_path, agent: str, prefix, repo, *, now=None):
     line = (json.dumps({"prefix": norm, "repo": repo_norm, "added_at": stamp},
                        separators=(",", ":")) + "\n").encode("utf-8")
     if len(line) - 1 > _ROW_MAX_LINE_BYTES:
-        raise RepoRowError(f"the row is longer than {_ROW_MAX_LINE_BYTES} bytes")
-    target = os.path.join(os.path.dirname(os.path.abspath(str(map_path))), _ROWS_DIR_NAME,
-                          f"{agent}.jsonl")
+        raise RepoRowError(f"the row is longer than {_ROW_MAX_LINE_BYTES} bytes (4096)")
+    fstat = _row_fstat or _row_fd_fstat
+    flags_of = _row_flags or _row_fd_flags
+    rows_dir = os.path.join(os.path.dirname(os.path.abspath(str(map_path))), _ROWS_DIR_NAME)
+    name = f"{agent}.jsonl"
+    target = os.path.join(rows_dir, name)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(target, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        dfd = os.open(rows_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW | cloexec)
     except OSError as exc:
         if exc.errno == errno.ENOENT:
-            raise RepoRowError(
-                f"{target} does not exist; the admin creates the per-agent file (append-only)")
-        raise RepoRowError(f"cannot open {target}: {exc.strerror}")
+            raise RepoRowError(f"{rows_dir} does not exist; the admin creates it")
+        raise RepoRowError(f"cannot open {rows_dir}: {exc.strerror}")
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise RepoRowError(f"{target} is not a regular file")
-        existing = os.pread(fd, _ROW_MAX_FILE_BYTES + 1, 0)
-        if len(existing) > _ROW_MAX_FILE_BYTES:
-            raise RepoRowError(f"{target} is larger than 64 KiB; the loader would refuse it")
-        for _no, old in _split_row_lines(existing):
-            parsed, _why = _parse_row_line(old, admin.allowed_orgs)
-            if parsed is not None and parsed[0] == norm:
+        try:
+            _check_map_component(os.fstat(dfd), rows_dir, trusted, want_dir=True)
+        except LoginMapError as exc:
+            raise RepoRowError(f"{exc}; the admin must fix the directory")
+        try:
+            fd = os.open(name, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | cloexec, dir_fd=dfd)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
                 raise RepoRowError(
-                    f"prefix {norm!r} is already defined in your file ({parsed[1]}); the "
-                    "earlier line wins and rows are never edited")
-        written = os.write(fd, line)
-        if written != len(line):
-            raise RepoRowError(f"short write to {target} ({written} of {len(line)} bytes)")
+                    f"{target} does not exist; the admin creates the per-agent file (append-only)")
+            raise RepoRowError(f"cannot open {target}: {exc.strerror}")
+        try:
+            try:
+                st = fstat(fd)
+                ok, why = _row_file_refusal(fd, st, name, {admin.row_writers[agent]: agent}, flags_of)
+            except OSError as exc:
+                raise RepoRowError(f"cannot check {target}: {exc.strerror or exc}")
+            if ok is None:
+                raise RepoRowError(f"{target} {why}; the admin must fix the file")
+            existing = os.pread(fd, _ROW_MAX_FILE_BYTES + 1, 0)
+            for _no, old in _split_row_lines(existing):
+                parsed, _why = _parse_row_line(old, admin.allowed_orgs)
+                if parsed is not None and parsed[0] == norm:
+                    raise RepoRowError(
+                        f"prefix {norm!r} is already defined in your file ({parsed[1]}); the "
+                        "earlier line wins and rows are never edited")
+            payload = (b"\n" if existing and not existing.endswith(b"\n") else b"") + line
+            if len(existing) + len(payload) > _ROW_MAX_FILE_BYTES:
+                raise RepoRowError(
+                    f"{target} would exceed 64 KiB ({_ROW_MAX_FILE_BYTES} bytes) with this row; "
+                    "the loader would refuse the whole file")
+            written = os.write(fd, payload)
+            if written != len(payload):
+                raise RepoRowError(f"short write to {target} ({written} of {len(payload)} bytes)")
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        os.close(dfd)
     return target
 
 
