@@ -65,9 +65,16 @@ tests also do not show that any other account is refused by the socket, that `So
 works with a second uid, that root is refused, or a real GitHub call. Those belong to the
 install check.
 
-## Install (an admin; most steps as root, steps 2b and 5's render as an ordinary user; nothing here is run by the repository)
+## Install (an admin; most steps as root; steps 2b and 5's render run as the ordinary user, and the reads in steps 3 and 5 run as the checkout owner through `runuser`; nothing here is run by the repository)
 
 Use placeholders; fill in the real accounts, paths and the digest of the INSTALLED module.
+
+The rule for every root command below: **root never opens a path that an ordinary account
+controls.** GNU `install`, `cp` and `cat` follow symlinks, so a root `install` from a checkout
+or a scratch directory could be made to copy a root-only file (the token file, `/etc/shadow`)
+into a world-readable one. The ordinary account does the reading and root only writes:
+`runuser -u <owner> -- cat <path> | install -o root -g root -m 0644 /dev/stdin <destination>`.
+A symlink to a file the owner cannot read fails at the owner's read and nothing is written.
 
     # 1. a system account for the helper: no login, not an agent, in no agent group
     useradd --system --no-create-home --shell /usr/sbin/nologin <helper account>
@@ -89,13 +96,16 @@ Use placeholders; fill in the real accounts, paths and the digest of the INSTALL
     git -C <checkout> show <merge commit>:src/gate_helper/gate_helper.py | sha256sum
     git -C <checkout> show <merge commit>:src/engram/tools/baton_gate.py | sha256sum
 
-    # 3. the program and the gate module, copied as root, root-owned, not writable by others
-    install -o root -g root -m 0644 <checkout>/src/gate_helper/gate_helper.py /usr/local/lib/engram-gate-helper/gate_helper.py
-    install -o root -g root -m 0644 <checkout>/src/engram/tools/baton_gate.py /usr/local/lib/engram-gate-helper/baton_gate.py
+    # 3. the program and the gate module: the checkout owner reads, root writes the root-owned,
+    #    not-group-or-other-writable copy. Root never opens a path inside the checkout.
+    runuser -u <checkout owner> -- cat <checkout>/src/gate_helper/gate_helper.py | install -o root -g root -m 0644 /dev/stdin /usr/local/lib/engram-gate-helper/gate_helper.py
+    runuser -u <checkout owner> -- cat <checkout>/src/engram/tools/baton_gate.py | install -o root -g root -m 0644 /dev/stdin /usr/local/lib/engram-gate-helper/baton_gate.py
 
     # 3b. compare the sha256 of the two INSTALLED files with the same two values (the ones that
-    #     matched in 2b). Step 3 copies from a checkout that an agent can write, which is safe only
-    #     because this check reads the root-owned copies and nothing else.
+    #     matched in 2b). The copy in step 3 is read by the checkout owner, so a symlink in the
+    #     checkout can expose nothing that owner could not already read. An agent can still write
+    #     the checkout, so this check, which reads the root-owned copies and nothing else, catches
+    #     any content that is not the merge commit's.
     sha256sum /usr/local/lib/engram-gate-helper/gate_helper.py /usr/local/lib/engram-gate-helper/baton_gate.py
 
     # 4. a NEW read-only token for the helper alone (Pull requests, Actions, Commit statuses,
@@ -106,6 +116,7 @@ Use placeholders; fill in the real accounts, paths and the digest of the INSTALL
     # 5. render the units as an ORDINARY user (not root) into a new scratch directory, with the
     #    digest of the INSTALLED gate module. No repository script is run as root: a checkout is
     #    not a trusted source (see 3b), and the script only needs to read the installed module.
+    #    The user's commands:
     scratch=$(mktemp -d)
     digest=$(sha256sum /usr/local/lib/engram-gate-helper/baton_gate.py | cut -d' ' -f1)
     <checkout>/src/gate_helper/deploy/render-units.sh --engine-account <engine account> --engine-uid <uid> \
@@ -113,12 +124,17 @@ Use placeholders; fill in the real accounts, paths and the digest of the INSTALL
         --login-map <path of the root-owned login map, not under /home> \
         --login-map-admin-uid <uid> --pool-marker pool:merge-seat \
         --token-file <token file> --out "$scratch"
-    # as root: copy both files ONCE into a new root-owned staging directory (mktemp -d gives 0700).
-    # The scratch directory belongs to a user, who could swap a file after the admin read it.
+    echo "$scratch"
+    # as root: root's shell does not have the user's variable, so set it to the path the user
+    # just printed. Copy both files ONCE into a new root-owned staging directory (mktemp -d gives
+    # 0700); the checkout owner (the same account that rendered) does the reading, so root never
+    # opens the scratch directory, which belongs to a user who could swap a file or plant a symlink.
+    scratch=<the path the ordinary user printed>
     stage=$(mktemp -d)
-    install -o root -g root -m 0644 "$scratch/engram-gate-helper.socket" \
-        "$scratch/engram-gate-helper@.service" "$stage"/
-    # read both files FROM the staging directory, then install FROM it
+    runuser -u <checkout owner> -- cat "$scratch/engram-gate-helper.socket" | install -o root -g root -m 0644 /dev/stdin "$stage/engram-gate-helper.socket"
+    runuser -u <checkout owner> -- cat "$scratch/engram-gate-helper@.service" | install -o root -g root -m 0644 /dev/stdin "$stage/engram-gate-helper@.service"
+    # read both files FROM the staging directory (root-owned), then install FROM it; a changed
+    # byte in the scratch copy shows here, to the admin's eye
     cat "$stage/engram-gate-helper.socket" "$stage/engram-gate-helper@.service"
     install -o root -g root -m 0644 "$stage/engram-gate-helper.socket" \
         "$stage/engram-gate-helper@.service" /etc/systemd/system/
