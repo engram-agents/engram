@@ -74,9 +74,14 @@ Use placeholders; fill in the real accounts, paths and the digest of the INSTALL
     install -d -o root -g root -m 0755 /usr/local/lib/engram-gate-helper
     install -d -o root -g root -m 0755 /usr/local/lib/engram-gate-helper/empty
 
+    # 2b. put the checkout at the PR's merge commit, detached, and confirm it. The copy in step 3,
+    #     the hash check in 3b and the render in step 5 all use this commit and no other.
+    git -C <checkout> checkout --detach <merge commit>
+    git -C <checkout> rev-parse HEAD
+
     # 3. the program and the gate module, copied as root, root-owned, not writable by others
-    install -o root -g root -m 0644 src/gate_helper/gate_helper.py /usr/local/lib/engram-gate-helper/gate_helper.py
-    install -o root -g root -m 0644 src/engram/tools/baton_gate.py /usr/local/lib/engram-gate-helper/baton_gate.py
+    install -o root -g root -m 0644 <checkout>/src/gate_helper/gate_helper.py /usr/local/lib/engram-gate-helper/gate_helper.py
+    install -o root -g root -m 0644 <checkout>/src/engram/tools/baton_gate.py /usr/local/lib/engram-gate-helper/baton_gate.py
 
     # 3b. compare the sha256 of the two INSTALLED files with the two values written in the merged
     #     PR. A checkout that an agent can write is not a trusted source by itself.
@@ -86,13 +91,21 @@ Use placeholders; fill in the real accounts, paths and the digest of the INSTALL
     #    Metadata), in a root-owned 0600 file outside any home directory
     install -m 0600 -o root -g root /dev/null <token file>      # then put the token in it
 
-    # 5. render the units with the digest of the INSTALLED gate module
+    # 5. render the units as an ORDINARY user (not root) into a new scratch directory, with the
+    #    digest of the INSTALLED gate module. No repository script is run as root: a checkout is
+    #    not a trusted source (see 3b), and the script only needs to read the installed module.
+    scratch=$(mktemp -d)
     digest=$(sha256sum /usr/local/lib/engram-gate-helper/baton_gate.py | cut -d' ' -f1)
-    src/gate_helper/deploy/render-units.sh --engine-account <engine account> --engine-uid <uid> \
+    <checkout>/src/gate_helper/deploy/render-units.sh --engine-account <engine account> --engine-uid <uid> \
         --helper-account <helper account> --gate-sha256 "$digest" \
         --login-map <path of the root-owned login map, not under /home> \
         --login-map-admin-uid <uid> --pool-marker pool:merge-seat \
-        --token-file <token file> --out /etc/systemd/system
+        --token-file <token file> --out "$scratch"
+    # read both rendered files before they go anywhere
+    cat "$scratch/engram-gate-helper.socket" "$scratch/engram-gate-helper@.service"
+    # then, as root, install them
+    install -o root -g root -m 0644 "$scratch/engram-gate-helper.socket" \
+        "$scratch/engram-gate-helper@.service" /etc/systemd/system/
     systemctl daemon-reload
     systemctl enable --now engram-gate-helper.socket
 
