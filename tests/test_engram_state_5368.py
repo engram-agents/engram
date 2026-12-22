@@ -1,12 +1,11 @@
 """The state list and the state module (engram 5368, PR 1a).
 
-The contract cells (C1 to C11), the security cells (S1 to S6, without the two S6 rows that
-belong to the guard PR) and the README cell. Every test works in a temporary data directory.
-No test sleeps and then expects a later wall-clock second: file times are set with os.utime
-and cleanup takes the clock as a parameter.
+The contract cells (C1 to C11), the security cells (S1 to S4 and S6, without the two S6 rows
+that belong to the guard PR) and the README cell. Every test works in a temporary data directory.
 """
 
 import ast
+import contextlib
 import errno
 import json
 import os
@@ -39,7 +38,6 @@ MODULE = SRC / "engram_state.py"
 LIST = SRC / "engram_state_list.py"
 README = REPO / "docs" / "ENGRAM_STATE.md"
 
-DAY = 86400
 MARKER = "MARKERWORD"
 
 
@@ -58,7 +56,6 @@ STATES = [
     _entry("strict", on_corrupt="refuse"),
     _entry("pins", starts_from="seat-pins"),
     _entry("rebuilt", rebuild="from_test"),
-    _entry("transcript-path"),
     _entry("seat-pins", scope="seat"),
     _entry("seat-log", scope="seat", shape="rows"),
     _entry("old-file", scope="seat", where="old-file.json"),
@@ -190,6 +187,8 @@ def check_list(states, rebuilders):
             bad.append("%s: starts_from is not a seat state" % n)
         if "rebuild" in e and e["rebuild"] not in rebuilders:
             bad.append("%s: rebuild names no function" % n)
+        if "rebuild" in e and e["shape"] == "rows":
+            bad.append("%s: rebuild on rows (append never calls it)" % n)
         if not (isinstance(e.get("max_bytes", 1), int) and e.get("max_bytes", 1) > 0):
             bad.append("%s: max_bytes" % n)
     return bad
@@ -223,6 +222,7 @@ def test_test_list_is_well_formed():
     _entry("x", extra=1), _entry("X"), _entry("x", scope="both"), _entry("x", shape="db"),
     _entry("x", sensitive=False), _entry("x", scope="seat", on_compact="clear"),
     _entry("x", rebuild="nothing"), _entry("x", grows="maybe"), _entry("x", starts_from="x"),
+    _entry("x", shape="rows", rebuild="from_test"),
 ])
 def test_list_check_refuses(bad):
     assert check_list([bad], REBUILDERS)
@@ -541,8 +541,10 @@ def test_c9_bad_status_has_no_value_and_writes_raise(store, data, which):
         with pytest.raises(NoValue) as nv:
             r.value
         assert nv.value.status == status
-        for call in (lambda **k: store.write("recall", mind, {}, **k),
-                     lambda **k: store.update("recall", mind, lambda v: v, **k)):
+        calls = [lambda **k: store.update("recall", mind, lambda v: v, **k)]
+        if status != "too_large":  # a write replaces a file over the limit
+            calls.append(lambda **k: store.write("recall", mind, {}, **k))
+        for call in calls:
             with pytest.raises(StateNotWritten) as e:
                 call()
             assert e.value.status == status
@@ -787,6 +789,154 @@ def test_module_level_relative_home_is_unreadable_and_makes_nothing(tmp_path, mo
     monkeypatch.setattr(engram_state, "STATES", STATES)
     assert engram_state.read("recall", M).status == "unreadable"
     assert os.listdir(tmp_path) == []
+
+
+# ---------------------------------------------------------------- failures and replacements
+
+def test_a_failure_after_the_lock_is_taken_leaks_nothing(store, monkeypatch):
+    store.write("recall", M, {"a": 1})
+    real = os.dup
+    failed = []
+
+    def dup(fd):
+        if not failed:
+            failed.append(1)
+            raise OSError(errno.EMFILE, "no more")
+        return real(fd)
+
+    before = len(os.listdir("/dev/fd"))
+    monkeypatch.setattr(os, "dup", dup)
+    assert store.write("recall", M, {"a": 2}, best_effort=True) == "unreadable"
+    assert failed and len(os.listdir("/dev/fd")) == before
+    assert store.write("recall", M, {"a": 3}) == "ok", "the lock was let go"
+
+
+ROWS_COPY = [_entry("seat-log", scope="seat", shape="rows"),
+             _entry("log", shape="rows", starts_from="seat-log", max_bytes=100)]
+
+
+def test_first_touch_answers_what_it_saved(data, capsys):
+    s = StateStore(data, states=ROWS_COPY)
+    s.write("seat-log", SEAT, [{"i": i, "v": MARKER} for i in range(6)])
+    capsys.readouterr()
+    first = s.read("log", M)
+    lines = stderr_lines(capsys)
+    second = s.read("log", M)
+    assert first.status == "ok"
+    assert first.value == second.value
+    assert [r["i"] for r in first.value] == [3, 4, 5]
+    assert lines == ["[engram state] log: 3 rows dropped to fit the limit"]
+
+
+@pytest.mark.parametrize("name,fname,new", [
+    ("recall", "recall.json", {"a": 1}),
+    ("shown", "shown.jsonl", [{"i": 1}]),
+    ("strict", "strict.json", {"a": 1}),
+])
+def test_write_replaces_an_oversize_file(store, data, capsys, name, fname, new):
+    p = mdir(data) / fname
+    p.parent.mkdir(parents=True)
+    p.write_bytes(b"x" * 1000 if name != "strict" else b"x" * (70 * 1024))
+    assert store.write(name, M, new) == "ok"
+    assert stderr_lines(capsys) == ["[engram state] %s: the file over the limit was replaced" % name]
+    r = store.read(name, M)
+    assert (r.status, r.value) == ("ok", new)
+
+
+def test_update_leaves_an_oversize_file(store, data):
+    p = mdir(data) / "recall.json"
+    p.parent.mkdir(parents=True)
+    p.write_bytes(b"x" * 1000)
+    with pytest.raises(StateNotWritten) as e:
+        store.update("recall", M, lambda v: {"a": 1})
+    assert e.value.status == "too_large"
+    assert p.read_bytes() == b"x" * 1000
+
+
+def _plant_rows(data, blob):
+    p = mdir(data) / "shown.jsonl"
+    p.parent.mkdir(parents=True)
+    p.write_bytes(blob)
+    return p
+
+
+TWO_BAD = b'{"i": 1}\nMARKERWORD\n{"i": 2}\nMARKERWORD too\n'
+
+
+@pytest.mark.parametrize("call", [
+    lambda s: s.update("shown", M, lambda rows: rows),
+    lambda s: s.write("shown", M, [{"i": 9}]),
+], ids=["update", "write"])
+def test_a_rewrite_says_how_many_unreadable_rows_it_lost(store, data, capsys, call):
+    p = _plant_rows(data, TWO_BAD)
+    assert call(store) == "ok"
+    assert MARKER not in p.read_text()
+    assert stderr_lines(capsys) == ["[engram state] shown: 2 unreadable rows dropped"]
+
+
+def test_a_trimming_append_says_how_many_unreadable_rows_it_lost(store, data, capsys):
+    p = _plant_rows(data, TWO_BAD + b"".join(b'{"i": %d}\n' % i for i in range(3, 38)))
+    assert 380 < p.stat().st_size <= 400, "under the limit, and no room for one more row"
+    assert store.append("shown", M, {"i": "a long new row"}) == "trimmed"
+    assert stderr_lines(capsys) == ["[engram state] shown: 2 unreadable rows dropped"]
+
+
+def test_an_append_that_does_not_rewrite_is_silent(store, data, capsys):
+    p = _plant_rows(data, TWO_BAD)
+    assert store.append("shown", M, {"i": 3}) == "ok"
+    assert p.read_bytes() == TWO_BAD + b'{"i": 3}\n'
+    assert stderr_lines(capsys) == []
+
+
+@pytest.mark.parametrize("call", [
+    lambda s: s.read("pins", M),
+    lambda s: s.update("pins", M, lambda v: v, best_effort=True),
+], ids=["read", "update"])
+def test_a_bad_seat_value_is_reported_under_the_seat_state(store, data, capsys, call):
+    p = data / "state" / "seat" / "seat-pins.json"
+    p.parent.mkdir(parents=True)
+    p.write_bytes(b"bad")
+    call(store)
+    assert stderr_lines(capsys) == ["[engram state] seat-pins: corrupt"]
+
+
+def test_on_compact_with_no_mind_prints_nothing(store, data, capsys):
+    assert store.on_compact(None) == {"recall": "no_mind", "shown": "no_mind", "third": "no_mind"}
+    assert stderr_lines(capsys) == []
+    assert listing(data) == {}
+
+
+def test_a_folder_removed_between_open_and_lock_is_made_again(store, data, monkeypatch):
+    store.write("recall", M, {"a": 1})
+    real = engram_state._take_lock
+    calls = []
+
+    def take_lock(folder_fd, name, deadline=None):
+        calls.append(1)
+        if len(calls) == 1:
+            shutil.rmtree(mdir(data))
+        return real(folder_fd, name, deadline)
+
+    monkeypatch.setattr(engram_state, "_take_lock", take_lock)
+    assert store.write("recall", M, {"a": 2}) == "ok"
+    assert len(calls) == 2
+    assert store.read("recall", M).value == {"a": 2}
+
+
+def test_first_touch_looks_again_under_the_lock(store, data, monkeypatch):
+    store.write("seat-pins", SEAT, {"from": "seat"})
+    real = store._locked
+
+    @contextlib.contextmanager
+    def another_writer_first(entry, parts):
+        StateStore(data, states=STATES).write("pins", M, {"from": "another writer"})
+        with real(entry, parts) as fd:
+            yield fd
+
+    monkeypatch.setattr(store, "_locked", another_writer_first)
+    r = store.read("pins", M)
+    assert (r.status, r.value) == ("ok", {"from": "another writer"})
+    assert json.loads((mdir(data) / "pins.json").read_text()) == {"from": "another writer"}
 
 
 # ---------------------------------------------------------------- S1
@@ -1068,233 +1218,6 @@ def test_s4_helper_folder_1001_gets_no_state(store, data, capsys):
 
 # ---------------------------------------------------------------- S5
 
-NOW = 1_800_000_000.0
-
-
-def age(root, days, now=NOW):
-    t = now - days * DAY
-    for base, dirs, files in os.walk(root, topdown=False):
-        for n in files + dirs:
-            os.utime(os.path.join(base, n), (t, t), follow_symlinks=False)
-    os.utime(root, (t, t))
-
-
-def quiet(store, data, tmp_path, sid="old1", transcript_days=20):
-    mind = Mind(sid)
-    store.write("recall", mind, {"a": 1})
-    store.append("shown", mind, {"a": 1})
-    store.write("recall", Mind(sid, "h1"), {"a": 1})
-    t = tmp_path / ("transcript-%s.jsonl" % sid)
-    t.write_text("x")
-    os.utime(t, (NOW - transcript_days * DAY,) * 2)
-    store.write("transcript-path", mind, {"path": str(t)})
-    root = data / "state" / "minds" / sid
-    age(root, 20)
-    return root
-
-
-def test_s5_a_quiet_folder_with_every_known_file_is_removed(store, data, tmp_path, capsys):
-    root = quiet(store, data, tmp_path)
-    d = root / "main"
-    (d / "recall.json").write_bytes(b"bad")
-    store.write("recall", Mind("old1"), {"b": 2})
-    proc = child(KILLED_WRITE.replace('Mind("s1")', 'Mind("old1")'), data)
-    proc.communicate(timeout=30)
-    assert proc.returncode == -signal.SIGKILL
-    names = os.listdir(d)
-    for suffix in (".json", ".jsonl", ".lock", ".corrupt", ".tmp"):
-        assert any(n.endswith(suffix) for n in names), suffix
-    age(root, 20)
-    capsys.readouterr()
-    store.cleanup("s-now", now=NOW)
-    assert not root.exists()
-    lines = stderr_lines(capsys)
-    assert len(lines) == 1 and "old1" not in lines[0]
-    assert (data / "state" / "minds").is_dir()
-
-
-def test_s5_starting_session_is_kept(store, data, tmp_path):
-    root = quiet(store, data, tmp_path)
-    before = listing(root)
-    store.cleanup("old1", now=NOW)
-    assert listing(root) == before
-
-
-@pytest.mark.parametrize("case", [
-    "file13", "transcript13", "unknown_file", "unknown_temp", "bad_session_name", "bad_helper_name",
-    "clock_earlier", "transcript_future", "transcript_gone", "transcript_bad", "fifo", "subfolder", "file_at_session_level",
-])
-def test_s5_any_doubt_keeps_the_folder(store, data, tmp_path, capsys, case):
-    days = {"transcript13": 13, "transcript_future": -1}.get(case, 20)
-    root = quiet(store, data, tmp_path, transcript_days=days)
-    d = root / "main"
-    now = NOW
-    if case == "file13":
-        os.utime(root / "helper-h1" / "recall.json", (NOW - 13 * DAY,) * 2)
-    elif case in ("unknown_file", "unknown_temp"):
-        p = d / ("notes.txt" if case == "unknown_file" else "other.json.0123456789abcdef.tmp")
-        p.write_text("x")
-        os.utime(p, (NOW - 20 * DAY,) * 2)
-    elif case == "bad_session_name":
-        root.rename(root.parent / "Old1")
-        root = root.parent / "Old1"
-    elif case == "bad_helper_name":
-        (root / "helper-h1").rename(root / "helper-H1")
-    elif case == "clock_earlier":
-        now = NOW - 21 * DAY
-    elif case == "transcript_gone":
-        (tmp_path / "transcript-old1.jsonl").unlink()
-    elif case == "transcript_bad":
-        (d / "transcript-path.json").write_bytes(b"bad")
-        os.utime(d / "transcript-path.json", (NOW - 20 * DAY,) * 2)
-    elif case == "fifo":
-        os.mkfifo(d / "counter.json")
-        os.utime(d / "counter.json", (NOW - 20 * DAY,) * 2)
-    elif case == "subfolder":
-        (d / "sub").mkdir()
-        os.utime(d / "sub", (NOW - 20 * DAY,) * 2)
-    elif case == "file_at_session_level":
-        (root / "recall.json").write_text("{}")
-        os.utime(root / "recall.json", (NOW - 20 * DAY,) * 2)
-    before = listing(root)
-    capsys.readouterr()
-    store.cleanup("s-now", now=now)
-    assert listing(root) == before
-    lines = stderr_lines(capsys)
-    if case in ("file13", "transcript13"):
-        assert lines == [], "a folder in use is kept without a word"
-    elif case != "bad_session_name":
-        assert len(lines) == 1 and "kept" in lines[0] and "old1" not in lines[0]
-    if case in ("clock_earlier", "transcript_future"):
-        # the age rule alone would keep these silently: the line says the clock is in doubt
-        assert "newer than the clock" in lines[0]
-
-
-def test_s5_fourteen_days_is_the_line(store, data, tmp_path):
-    kept = quiet(store, data, tmp_path, "keep1", transcript_days=15)
-    gone = quiet(store, data, tmp_path, "gone1", transcript_days=15)
-    age(kept, 13)
-    age(gone, 15)
-    store.cleanup("s-now", now=NOW)
-    assert kept.exists() and not gone.exists()
-
-
-def test_s5_another_owner_keeps_the_folder(store, data, tmp_path, monkeypatch):
-    root = quiet(store, data, tmp_path)
-    before = listing(root)
-    real = os.geteuid()
-    monkeypatch.setattr(os, "geteuid", lambda: real + 1)
-    store.cleanup("s-now", now=NOW)
-    monkeypatch.undo()
-    assert listing(root) == before
-
-
-def test_s5_a_file_touched_after_the_scan_keeps_the_folder(store, data, tmp_path, monkeypatch):
-    root = quiet(store, data, tmp_path)
-    before = listing(root)
-    target = root / "main" / "shown.jsonl"
-    monkeypatch.setattr(store, "_after_scan", lambda: os.utime(target, (NOW, NOW)))
-    store.cleanup("s-now", now=NOW)
-    assert listing(root) == before
-
-
-def test_s5_each_file_is_checked_again_just_before_its_unlink(store, data, tmp_path, monkeypatch):
-    root = quiet(store, data, tmp_path)
-    touched = []
-
-    def before_unlink(folder_fd, name):
-        if not name.endswith(".lock") and not touched:
-            touched.append(name)
-            os.utime(name, (NOW, NOW), dir_fd=folder_fd, follow_symlinks=False)
-
-    monkeypatch.setattr(store, "_before_unlink", before_unlink)
-    store.cleanup("s-now", now=NOW)
-    assert touched
-    assert [p for p in root.rglob(touched[0])], "the touched file is still there"
-
-
-def test_s5_a_link_named_like_a_declared_file_is_removed_not_followed(store, data, tmp_path):
-    v = _victim(tmp_path)
-    os.utime(v / "recall.json", (NOW - 30 * DAY,) * 2)
-    root = quiet(store, data, tmp_path)
-    (root / "main" / "counter.json").symlink_to(v / "recall.json")
-    age(root, 20)
-    before = listing(v)
-    store.cleanup("s-now", now=NOW)
-    assert not root.exists()
-    assert listing(v) == before
-
-
-def test_s5_a_linked_session_folder_is_not_entered(store, data, tmp_path):
-    v = _victim(tmp_path)
-    age(v, 30)
-    (data / "state" / "minds").mkdir(parents=True)
-    (data / "state" / "minds" / "old2").symlink_to(v)
-    before = listing(v)
-    store.cleanup("s-now", now=NOW)
-    assert listing(v) == before
-    assert (data / "state" / "minds" / "old2").is_symlink()
-
-
-def test_s5_a_held_lock_keeps_every_file(store, data, tmp_path, capsys):
-    root = quiet(store, data, tmp_path)
-    before = listing(root)
-    capsys.readouterr()
-    with Holder(root / "helper-h1" / "recall.lock"):
-        store.cleanup("s-now", now=NOW)
-    assert listing(root) == before
-    assert len(stderr_lines(capsys)) == 1
-
-
-def test_s5_a_writer_of_a_state_with_no_lock_file_yet_is_locked_out(store, data, tmp_path, monkeypatch):
-    """Data without its lock file: cleanup makes the lock and holds it while it deletes."""
-    root = quiet(store, data, tmp_path)
-    (root / "main" / "recall.lock").unlink()
-    seen = []
-    monkeypatch.setattr(store, "_after_scan", lambda: None)
-
-    def before_unlink(folder_fd, name):
-        if name == "recall.json" and not seen:
-            seen.append(StateStore(data, states=STATES).write("recall", Mind("old1"), {}, best_effort=True))
-
-    monkeypatch.setattr(store, "_before_unlink", before_unlink)
-    store.cleanup("s-now", now=NOW)
-    assert seen == ["busy"]
-
-
-def test_s5_empty_old_folder_goes_and_young_one_stays(store, data):
-    base = data / "state" / "minds"
-    for sid, days in (("e-old", 20), ("e-new", 1)):
-        (base / sid / "main").mkdir(parents=True)
-        age(base / sid, days)
-    store.cleanup("s-now", now=NOW)
-    assert sorted(os.listdir(base)) == ["e-new"]
-
-
-def _many(data, temps):
-    d = data / "state" / "minds" / "big" / "main"
-    d.mkdir(parents=True)
-    for i in range(temps):
-        os.close(os.open(d / ("recall.json.%016x.tmp" % i), os.O_WRONLY | os.O_CREAT, 0o600))
-    age(data / "state" / "minds" / "big", 20)
-    return d
-
-
-def test_s5_5001_entries_delete_nothing(store, data, tmp_path, capsys):
-    d = _many(data, 4999)  # 4999 files, 1 mind folder, 1 session folder
-    capsys.readouterr()
-    store.cleanup("s-now", now=NOW)
-    assert len(os.listdir(d)) == 4999
-    lines = stderr_lines(capsys)
-    assert len(lines) == 1 and "5001" in lines[0]
-
-
-def test_s5_5000_entries_are_cleaned(store, data):
-    d = _many(data, 4998)
-    store.cleanup("s-now", now=NOW)
-    assert not d.parent.exists()
-
-
 def test_s5_source_guard_no_recursive_delete():
     tree = ast.parse(MODULE.read_text(encoding="utf-8"))
     used = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
@@ -1312,11 +1235,6 @@ def test_s5_a_lock_left_by_a_killed_holder_does_not_block(store, data):
         pass
     assert (mdir(data) / "recall.lock").exists()
     assert store.write("recall", M, {}) == "ok"
-
-
-def test_s5_no_state_folder_is_a_quiet_no_op(store, data, capsys):
-    store.cleanup("s-now", now=NOW)
-    assert listing(data) == {} and stderr_lines(capsys) == []
 
 
 # ---------------------------------------------------------------- S6
@@ -1371,7 +1289,6 @@ def test_s6_no_value_on_stderr_or_in_a_message_for_any_status(store, data, capsy
     store.on_compact(M)
     (d / "counter.json").symlink_to(tmp_path / MARKER)
     raises(lambda: store.write("counter", M, {"v": MARKER}))
-    store.cleanup("s1", now=NOW)
     assert seen >= {"ok", "missing", "trimmed", "no_mind", "unreadable", "corrupt", "too_large", "busy"}
     err = capsys.readouterr().err
     assert err

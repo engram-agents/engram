@@ -12,6 +12,7 @@ Layout under the data directory (folders 0700, files 0600)::
 
 Every folder is opened one level at a time, relative to its parent's descriptor, and no link is
 followed below the data directory. Writers hold a lock file per state; readers take no lock.
+No cleanup exists yet; it must exist before any state moves here.
 
 A call for a mind state passes a `Mind` (or None, which means the caller does not know who it is);
 a call for a seat state passes `SEAT`.
@@ -32,18 +33,13 @@ import time
 from dataclasses import dataclass
 
 from engram_config_io import atomic_write_text
-from engram_regular_io import describe_file_kind
 from engram_state_list import STATES
 
 STATUSES = ("ok", "missing", "trimmed", "no_mind", "unreadable", "corrupt", "too_large", "busy")
 
 DEFAULT_MAX_BYTES = 64 * 1024
 MAX_HELPER_FOLDERS = 1000
-CLEANUP_MAX_ENTRIES = 5000
-CLEANUP_QUIET_SECONDS = 14 * 86400
 COMPACT_WAIT_SECONDS = 1.0
-# The mind state that holds {"path": <transcript path>}. Cleanup reads it when the list declares it.
-TRANSCRIPT_STATE = "transcript-path"
 
 # Functions named by an entry's `rebuild` field: fn(store, mind) -> value.
 REBUILDERS = {}
@@ -94,6 +90,7 @@ class _Status(Exception):
 
     def __init__(self, status, err=None):
         self.status = status
+        self.name = None  # set when the trouble is in another state than the one asked for
         self.err = errno.errorcode.get(err, "OSError") if err is not None else None
         super().__init__(status)
 
@@ -160,6 +157,12 @@ def _say(text):
 def _report(name, status, err=None):
     """One line: the state's name, the status, an errno name. Never a value or a path."""
     _say("%s: %s%s" % (name, status, " (%s)" % err if err else ""))
+
+
+def _say_lost_rows(name, count):
+    """A rewrite keeps only the rows that parse. Say how many it lost, never what was in them."""
+    if count:
+        _say("%s: %d unreadable rows dropped" % (name, count))
 
 
 def _max_bytes(entry):
@@ -353,7 +356,7 @@ def _serialise(entry, value):
     return "".join(lines), "trimmed" if dropped else "ok"
 
 
-def _write_file(folder_fd, entry, text):
+def _put_file(folder_fd, entry, text):
     try:
         atomic_write_text(_file_name(entry), text, follow_symlinks=False, mode=0o600, dir_fd=folder_fd)
     except OSError as exc:
@@ -441,37 +444,42 @@ class StateStore:
 
     @contextlib.contextmanager
     def _locked(self, entry, parts):
-        """The state's folder, with its lock held. A folder removed by cleanup is made again once."""
+        """The state's folder, with its lock held. A folder removed under us is made again once."""
         folder_fd = lock_fd = None
-        for _ in range(2):
-            try:
-                with self._folder(parts, create=True) as fd:
-                    lock_fd = _take_lock(fd, entry["name"])
-                    if lock_fd is not None:
-                        folder_fd = os.dup(fd)
-                        break
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                raise _Status("unreadable", exc.errno) from None
-        else:
-            raise _Status("busy")
         try:
+            for _ in range(2):
+                try:
+                    with self._folder(parts, create=True) as fd:
+                        lock_fd = _take_lock(fd, entry["name"])
+                        if lock_fd is not None:
+                            folder_fd = os.dup(fd)
+                            break
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise _Status("unreadable", exc.errno) from None
+            else:
+                raise _Status("busy")
             yield folder_fd  # the body turns its own OSErrors into a status
         finally:
-            os.close(lock_fd)
-            os.close(folder_fd)
+            for held in (lock_fd, folder_fd):
+                if held is not None:
+                    os.close(held)
 
     def _start_value(self, entry, mind):
         """(value a new file begins with, is it a copy of an existing seat value)."""
         seat_name = entry.get("starts_from")
         if seat_name:
             seat = self._entry(seat_name)
-            with self._folder(self._parts(seat, SEAT), create=False) as fd:
-                if fd is not None:
-                    status, value, _ = _load(fd, seat)
-                    if status == "ok":
-                        return value, True
+            try:
+                with self._folder(self._parts(seat, SEAT), create=False) as fd:
+                    if fd is not None:
+                        status, value, _ = _load(fd, seat)
+                        if status == "ok":
+                            return value, True
+            except _Status as stop:
+                stop.name = seat_name
+                raise
         return self._fresh(entry, mind), False
 
     def _fresh(self, entry, mind):
@@ -498,7 +506,7 @@ class StateStore:
                     value = self._fresh(entry, mind)
         except _Status as stop:
             if stop.status != "no_mind":
-                _report(name, stop.status, stop.err)
+                _report(stop.name or name, stop.status, stop.err)
             return Result(name, stop.status)
         return Result(name, status, value, skipped)
 
@@ -510,24 +518,38 @@ class StateStore:
                 return status, value, skipped
             value, copied = self._start_value(entry, mind)
             text, _ = _serialise(entry, value)
-            _write_file(fd, entry, text)
-            return ("ok" if copied else "missing"), value, 0
+            _put_file(fd, entry, text)
+            # answer what was saved: rows may have been trimmed to fit
+            if entry["shape"] == "rows":
+                saved = _parse_rows(text.encode("ascii"))[0]
+                if len(saved) < len(value):
+                    _say("%s: %d rows dropped to fit the limit" % (entry["name"], len(value) - len(saved)))
+            else:
+                saved = json.loads(text)
+            return ("ok" if copied else "missing"), saved, 0
 
     def write(self, name, mind, value, best_effort=False):
-        """Replace the value. Returns "ok" or "trimmed"."""
+        """Replace the value, also of a file over the limit. Returns "ok" or "trimmed"."""
         entry = self._entry(name)
 
         def op(parts):
             text, status = _serialise(entry, value)
             with self._locked(entry, parts) as fd:
+                skipped, oversize = 0, False
                 try:
-                    _load(fd, entry)
+                    skipped = _load(fd, entry)[2]
                 except _Status as stop:
-                    if stop.status != "corrupt":
+                    if stop.status == "too_large":
+                        oversize = True  # the whole value is replaced: the old one is not needed
+                    elif stop.status == "corrupt":
+                        self._found_corrupt(entry, fd)
+                        _set_aside(fd, entry)
+                    else:
                         raise
-                    self._found_corrupt(entry, fd)
-                    _set_aside(fd, entry)
-                _write_file(fd, entry, text)
+                _put_file(fd, entry, text)
+                if oversize:
+                    _say("%s: the file over the limit was replaced" % name)
+                _say_lost_rows(name, skipped)
             return status
 
         return self._writing(entry, mind, best_effort, op)
@@ -538,9 +560,9 @@ class StateStore:
 
         def op(parts):
             with self._locked(entry, parts) as fd:
-                aside = False
+                aside, skipped = False, 0
                 try:
-                    found, value, _ = _load(fd, entry)
+                    found, value, skipped = _load(fd, entry)
                 except _Status as stop:
                     if stop.status != "corrupt":
                         raise
@@ -553,7 +575,8 @@ class StateStore:
                 text, status = _serialise(entry, fn(value))
                 if aside:
                     _set_aside(fd, entry)
-                _write_file(fd, entry, text)
+                _put_file(fd, entry, text)
+                _say_lost_rows(name, skipped)
             return status
 
         return self._writing(entry, mind, best_effort, op)
@@ -610,7 +633,8 @@ class StateStore:
             finally:
                 os.close(fd)
             lines, _ = _fit_rows(_encode_rows(rows) + [line.decode("ascii")], limit)
-            _write_file(folder_fd, entry, "".join(lines))
+            _put_file(folder_fd, entry, "".join(lines))
+            _say_lost_rows(entry["name"], skipped)
             return "trimmed"
         raise _Status("corrupt")
 
@@ -625,9 +649,9 @@ class StateStore:
         try:
             return op(self._parts(entry, mind))
         except _Status as stop:
-            status, err = stop.status, stop.err
+            status, err, at = stop.status, stop.err, stop.name or name
         if status not in ("no_mind", "busy"):
-            _report(name, status, err)
+            _report(at, status, err)
         if best_effort:
             return status
         raise StateNotWritten(name, status)
@@ -647,7 +671,7 @@ class StateStore:
                 out[name] = self._clear(entry, mind, deadline)
             except _Status as stop:
                 out[name], err = stop.status, stop.err
-            if out[name] not in ("ok", "missing"):
+            if out[name] not in ("ok", "missing", "no_mind"):
                 _report(name, out[name], err)
         return out
 
@@ -676,226 +700,6 @@ class StateStore:
                     os.close(lock_fd)
             except OSError as exc:
                 raise _Status("unreadable", exc.errno) from None
-
-    # -- cleanup
-
-    def cleanup(self, starting_session_id, now=None):
-        """Remove the folders of sessions that have been quiet for 14 days. A whole session folder
-        goes or stays; any doubt keeps it. Returns the number of folders removed.
-
-        Two known limits, to be lifted before anything calls this (engram 5368): above
-        CLEANUP_MAX_ENTRIES nothing is deleted, and _remove holds every helper folder and lock
-        open at once, so a folder that needs more than the open-file limit is always kept."""
-        now = time.time() if now is None else now
-        removed = 0
-        try:
-            with self._folder(("state", "minds"), create=False) as minds_fd:
-                if minds_fd is None:
-                    return 0
-                plans, entries = self._scan(minds_fd)
-                if entries > CLEANUP_MAX_ENTRIES:
-                    _say("cleanup: %d entries or more, over the limit of %d; nothing deleted"
-                         % (entries, CLEANUP_MAX_ENTRIES))
-                    return 0
-                self._after_scan()
-                for plan in plans:
-                    if plan["sid"] == starting_session_id:
-                        continue
-                    try:
-                        verdict = self._judge(minds_fd, plan, now)
-                        if verdict == "recent":
-                            continue
-                        if verdict is None:
-                            verdict = self._remove(minds_fd, plan)
-                    except _Status as stop:
-                        verdict = stop.status
-                    except OSError as exc:
-                        verdict = errno.errorcode.get(exc.errno, "OSError")
-                    files = sum(len(f) for f in plan["folders"].values())
-                    if verdict is None:
-                        removed += 1
-                        _say("cleanup: removed a quiet session folder (%d files)" % files)
-                    else:
-                        _say("cleanup: kept a session folder, %s (%d files)" % (verdict, files))
-        except _Status as stop:
-            _report("cleanup", stop.status, stop.err)
-        except OSError as exc:
-            _report("cleanup", "unreadable", errno.errorcode.get(exc.errno, "OSError"))
-        return removed
-
-    def _after_scan(self):
-        """Test seam: between the scan and the deletions."""
-
-    def _before_unlink(self, folder_fd, name):
-        """Test seam: just before one file is checked again and unlinked."""
-
-    def _scan(self, minds_fd):
-        """(one plan per entry of minds/, number of entries seen). Stops once over the limit."""
-        plans, count = [], 0
-        for sid in sorted(os.listdir(minds_fd)):
-            plan = {"sid": sid, "folders": {}, "times": {}, "doubt": None}
-            plans.append(plan)
-            count += 1
-            try:
-                if not _good_id(sid):
-                    raise _Status("bad name")
-                session_fd = _open_folder(minds_fd, sid, False)
-                try:
-                    plan["times"][""] = os.fstat(session_fd).st_mtime
-                    for leaf in sorted(os.listdir(session_fd)):
-                        count += 1
-                        if count > CLEANUP_MAX_ENTRIES:
-                            return plans, count
-                        if not (leaf == "main" or leaf.startswith("helper-") and _good_id(leaf[7:])):
-                            plan["doubt"] = "bad name"
-                            continue
-                        leaf_fd = _open_folder(session_fd, leaf, False)
-                        try:
-                            plan["times"][leaf] = os.fstat(leaf_fd).st_mtime
-                            files = plan["folders"][leaf] = {}
-                            for name in os.listdir(leaf_fd):
-                                count += 1
-                                if count > CLEANUP_MAX_ENTRIES:
-                                    return plans, count
-                                files[name] = os.stat(name, dir_fd=leaf_fd, follow_symlinks=False)
-                        finally:
-                            os.close(leaf_fd)
-                finally:
-                    os.close(session_fd)
-            except _Status:
-                plan["doubt"] = "bad name or owner"
-            except OSError as exc:
-                plan["doubt"] = errno.errorcode.get(exc.errno, "OSError")
-        return plans, count
-
-    def _state_of(self, file_name):
-        """The declared mind state this file belongs to, or None for an unknown name."""
-        for name, entry in self.states.items():
-            if entry["scope"] != "mind" or entry["where"] != "state/":
-                continue
-            fname = _file_name(entry)
-            if file_name in (fname, name + ".lock", name + ".corrupt"):
-                return name
-            if re.fullmatch(re.escape(fname) + r"\.[0-9a-f]{16}\.tmp", file_name):
-                return name
-        return None
-
-    def _judge(self, minds_fd, plan, now):
-        """None to remove, "recent", or the doubt that keeps the folder."""
-        if plan["doubt"]:
-            return plan["doubt"]
-        times = []
-        for files in plan["folders"].values():
-            for name, st in files.items():
-                if self._state_of(name) is None:
-                    return "unknown file"
-                if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
-                    return "a %s" % describe_file_kind(st.st_mode)
-                if st.st_uid != os.geteuid():
-                    return "another owner"
-                times.append(st.st_mtime)
-        times = times or list(plan["times"].values())
-        if max(times) > now:
-            return "a file newer than the clock"
-        if now - max(times) < CLEANUP_QUIET_SECONDS:
-            return "recent"
-        return self._judge_transcripts(minds_fd, plan, now)
-
-    def _judge_transcripts(self, minds_fd, plan, now):
-        entry = self.states.get(TRANSCRIPT_STATE)
-        if entry is None or entry["where"] != "state/":
-            return None
-        for leaf, files in plan["folders"].items():
-            if _file_name(entry) not in files:
-                continue
-            with self._folder(("state", "minds", plan["sid"], leaf), create=False) as fd:
-                if fd is None:
-                    return "a folder that went away"
-                _, value, _ = _load(fd, entry)
-            path = value.get("path") if isinstance(value, dict) else None
-            if not (isinstance(path, str) and os.path.isabs(path)):
-                return "no transcript path"
-            try:
-                changed = os.stat(path).st_mtime
-            except (OSError, ValueError):
-                return "a transcript that cannot be checked"
-            if changed > now:
-                return "a transcript newer than the clock"
-            if now - changed < CLEANUP_QUIET_SECONDS:
-                return "recent"
-        return None
-
-    def _remove(self, minds_fd, plan):
-        """Delete one session folder. Returns None when it is gone, else why it was kept."""
-        folders, locks, made = {}, [], []
-        session_fd = _open_folder(minds_fd, plan["sid"], False)
-        try:
-            for leaf in plan["folders"]:
-                folders[leaf] = _open_folder(session_fd, leaf, False)
-            # every lock, without waiting, before anything is deleted
-            for leaf, files in plan["folders"].items():
-                for name in sorted({self._state_of(f) for f in files}):
-                    lock_name = name + ".lock"
-                    lock_fd = _take_lock(folders[leaf], name)
-                    if lock_fd is None:
-                        return self._keep(folders, made, "busy")
-                    locks.append(lock_fd)
-                    if lock_name not in files:
-                        files[lock_name] = os.fstat(lock_fd)
-                        made.append((leaf, lock_name))
-            for leaf, files in plan["folders"].items():
-                if set(os.listdir(folders[leaf])) != set(files) or not all(
-                        self._unchanged(folders[leaf], n, st) for n, st in files.items()):
-                    return self._keep(folders, made, "changed since the scan")
-            if set(os.listdir(session_fd)) != set(plan["folders"]):
-                return self._keep(folders, made, "changed since the scan")
-            ordered = [(leaf, n) for leaf, files in plan["folders"].items() for n in files]
-            ordered.sort(key=lambda item: item[1].endswith(".lock"))  # lock files last
-            for leaf, name in ordered:
-                self._before_unlink(folders[leaf], name)
-                if not self._unchanged(folders[leaf], name, plan["folders"][leaf][name]):
-                    return self._keep(folders, made, "changed since the scan")
-                os.unlink(name, dir_fd=folders[leaf])
-            for leaf in folders:
-                os.rmdir(leaf, dir_fd=session_fd)
-            os.rmdir(plan["sid"], dir_fd=minds_fd)
-            return None
-        except _Status as stop:
-            return self._keep(folders, made, stop.status)
-        except OSError as exc:
-            return self._keep(folders, made, errno.errorcode.get(exc.errno, "OSError"))
-        finally:
-            for fd in locks + list(folders.values()):
-                os.close(fd)
-            os.close(session_fd)
-
-    def _keep(self, folders, made, why):
-        """Take back the lock files cleanup itself made, so they do not make the folder look used."""
-        for leaf, name in made:
-            try:
-                os.unlink(name, dir_fd=folders[leaf])
-            except OSError:
-                pass
-        return why
-
-    def _unchanged(self, folder_fd, name, seen):
-        """Is `name` still the file the scan saw, checked on an open descriptor?"""
-        try:
-            if stat.S_ISLNK(seen.st_mode):
-                now = os.stat(name, dir_fd=folder_fd, follow_symlinks=False)
-            else:
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                             dir_fd=folder_fd)
-                try:
-                    now = os.fstat(fd)
-                finally:
-                    os.close(fd)
-        except OSError:
-            return False
-        return (now.st_dev, now.st_ino, now.st_uid, now.st_mode & 0o170000, now.st_size,
-                now.st_mtime_ns) == (
-            seen.st_dev, seen.st_ino, seen.st_uid, seen.st_mode & 0o170000, seen.st_size,
-            seen.st_mtime_ns)
 
 
 # ---------------------------------------------------------------- module-level calls
@@ -963,6 +767,7 @@ folder. The memory server sees neither the agent id nor any other sign of a help
 
 ## Limits
 
+- No cleanup exists yet; it must exist before any state moves here.
 - The memory server cannot tell a helper, or a sub-agent echo, from its parent, so state it writes
   is kept apart per session only.
 - This is a known limit for the echo work, not settled for it: before any echo design relies on

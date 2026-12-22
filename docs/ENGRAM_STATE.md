@@ -33,6 +33,7 @@ folder. The memory server sees neither the agent id nor any other sign of a help
 
 ## Limits
 
+- No cleanup exists yet; it must exist before any state moves here.
 - The memory server cannot tell a helper, or a sub-agent echo, from its parent, so state it writes
   is kept apart per session only.
 - This is a known limit for the echo work, not settled for it: before any echo design relies on

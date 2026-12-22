@@ -12,7 +12,7 @@ sensitive (true when it can hold words from the work).
 Fields an entry may have: max_bytes (default 65536), on_compact (keep or clear; default keep),
 starts_from (the seat state a new mind copies once), on_corrupt (set_aside or refuse; default
 set_aside for mind state and refuse for seat state), rebuild (the name of a function in
-engram_state.py), why (needed when a mind state is not sensitive).
+engram_state.py; not for rows, because append never calls it), why (needed when a mind state is not sensitive).
 
 For an entry that is not under `state/` the file may use another format than its shape word
 says; `about` says so. Its limits are set when it moves.
