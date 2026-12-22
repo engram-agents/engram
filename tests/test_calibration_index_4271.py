@@ -162,7 +162,7 @@ def _rows(n: int, prefix: str = "n") -> list:
     for i in range(n):
         conf = None if i % 11 == 0 else ((i * 7) % 90 + 10) / 100
         status = ["active", None, "retracted", "active", "superseded"][i % 5]
-        current = 0 if i % 7 == 0 else 1
+        current = 0 if i % 13 == 0 else 1  # 13: coprime with the type cycle, so every type has live rows
         created = _ts(NOW - timedelta(hours=ages_h[(i // 3) % 4], seconds=i))
         out.append((f"{prefix}{i:05d}", types[i % len(types)], conf, created, current, status))
     return out
@@ -308,8 +308,23 @@ def _expected(rows: list, mode: str) -> dict:
             continue
         cuts = statistics.quantiles(vals, n=100, method="inclusive") if len(vals) > 1 else vals * 99
         out[ntype] = {"n": len(vals), "mean": round(sum(vals) / len(vals), 3)}
-        out[ntype].update({f"p{p}": round(cuts[p - 1], 2) for p in (25, 50, 75, 90, 95)})
+        out[ntype].update({f"p{p}": cuts[p - 1] for p in (25, 50, 75, 90, 95)})  # unrounded
     return out
+
+
+def _assert_matches(got: dict, expected: dict):
+    """`n` and `mean` exactly. A percentile must be a two-decimal rounding of the unrounded value: a value
+    that sits on a half (0.935) may round either way, because two correct float formulas differ there."""
+    assert got.keys() == expected.keys()
+    for mode in expected:
+        have, want = got[mode]["by_type"], expected[mode]["by_type"]
+        assert have.keys() == want.keys(), mode
+        for ntype, stats in want.items():
+            assert have[ntype].keys() == stats.keys()
+            for key, value in stats.items():
+                if key.startswith("p"):
+                    value = pytest.approx(value, abs=0.005 + 1e-9)
+                assert have[ntype][key] == value, (mode, ntype, key)
 
 
 def test_c3_same_answers_with_and_without_the_index(core):
@@ -327,14 +342,15 @@ def test_c3_same_answers_with_and_without_the_index(core):
             conn.close()
 
     expected = {m: {"by_type": _expected(rows, m)} for m in engram_stats.STATS_MODES}
-    assert all(expected[m]["by_type"] for m in expected)
+    for m in expected:  # a type with no live row would leave its answers unchecked
+        assert set(expected[m]["by_type"]) == set(engram_stats._CONFIDENCE_BEARING_TYPES), m
     assert name in _index_names(core)
     assert _uses_index(core, _plan(core, *_captured(core, "all")[0]))
     with_index = answers()
     _execute(core, f"DROP INDEX {name}")
     without_index = answers()
-    assert with_index == expected
-    assert without_index == expected
+    assert with_index == without_index
+    _assert_matches(with_index, expected)
 
 
 # ----------------------------------------------------------------- C4
