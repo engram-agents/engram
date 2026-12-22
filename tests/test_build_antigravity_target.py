@@ -250,7 +250,8 @@ def test_built_skill_note_lists_names(bundles, skill, names):
         ("Use `Monitor` here.", ["Monitor"]),
         ("Use the Monitor tool.", ["Monitor"]),
         ("Agent(subagent_type='x')", ["Agent", "subagent_type"]),
-        ("see src/build/packaging/mcp.json and tools/compact-request.py", []),
+        ("skills/loop and tools/reload-plugins are paths", []),
+        ("see /loop.md and /reload-plugins.py", []),
         ("run /loop. Then `/reload-plugins` again", ["/loop", "/reload-plugins"]),
         ("run /compact, /mcp, /plugin and /context", []),
         ("`/loop`", ["/loop"]),
@@ -260,6 +261,8 @@ def test_built_skill_note_lists_names(bundles, skill, names):
         ("/loop-mode.json", []),
         ("in ~/.claude/CLAUDE.md under ${CLAUDE_PLUGIN_ROOT}", ["CLAUDE_PLUGIN_ROOT", "~/.claude/"]),
         ("MyTodoWriter and TaskCreated", []),
+        ("MyTodoWrite", []),
+        ("an Agent-tool call", ["Agent"]),
     ],
 )
 def test_build_matcher_cases(text, expected):
@@ -332,6 +335,24 @@ def test_exclude_entry_matching_only_the_manifest_path_is_honoured():
     )
     assert kept == []
     assert dropped == {"agents/helper.md"}
+
+
+def test_exclude_entry_matching_only_the_destination_is_honoured():
+    entry = {"path": "elsewhere/helper.md", "dest": "agents/helper.md"}
+    kept, dropped = engine.apply_exclude(
+        {"mechanisms": [entry]}, [entry], ["agents/"]
+    )
+    assert kept == []
+    assert dropped == {"elsewhere/helper.md"}
+
+
+def test_note_on_a_skill_without_frontmatter_is_refused(tmp_path):
+    skill = tmp_path / "bare" / "SKILL.md"
+    skill.parent.mkdir()
+    skill.write_bytes(b"Monitor the run.\n")
+    with pytest.raises(RuntimeError, match="no frontmatter"):
+        engine.add_skill_notes(str(tmp_path), ["Monitor"])
+    assert skill.read_bytes() == b"Monitor the run.\n"
 
 
 def test_missing_hooks_json_still_fails_for_claude_code(tmp_path, monkeypatch):

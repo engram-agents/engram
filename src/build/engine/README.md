@@ -126,10 +126,12 @@ does not make a target.
 
 Two optional profile fields are plain data, used by `antigravity`:
 
-- `exclude`: bundle path prefixes the target does not ship, applied before the
-  ship set is made. An entry that matches nothing fails the build. Excluding
-  `hooks/hooks.json` also skips generating it and its consistency check; the
-  hook scripts still ship.
+- `exclude`: paths the target does not ship, applied before the ship set is
+  made. An entry is matched on the manifest path and on the bundle destination.
+  One ending in `/` matches everything under it; any other matches that exact
+  path or that directory's contents. An entry that matches nothing fails the
+  build. Excluding `hooks/hooks.json` also skips generating it and its
+  consistency check; the hook scripts still ship.
 - `unavailable_names`: names the harness's documentation does not list. A built
   `SKILL.md` that uses one gets a one-line note after its frontmatter.
   `tool_only` marks a name that is also an ordinary word.
