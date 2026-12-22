@@ -29,11 +29,11 @@
 
 ## Build engine (tools/engine/ + build-plugin.sh wrapper)
 
-Phase 1 (manifest load → tier filter → copy to build/plugin/) · Phase 2 (hooks.json generation, reference resolution) · Phase 3 (platform profiles, --target claude-code|codex, --identity self|foreign with leak-scan). Files: manifest.py (load/validate/resolve: ships(m) := rank(tier) ≤ rank(chosen)) · build.py (transforms + codex emitters) · steps.py (convergent step-DAG for flows) · cli.py (build/plan/run/doctor). PROD-VERIFIED: graduated via golden-equivalence (#793), legacy bash retired. Codex target: implemented, **untested** (no codex-target test — L4 finding).
+Phase 1 (manifest load → tier filter → copy to build/plugin/) · Phase 2 (hooks.json generation, reference resolution) · Phase 3 (platform profiles, --target claude-code|codex|antigravity, --identity self|foreign with leak-scan). Files: manifest.py (load/validate/resolve: ships(m) := rank(tier) ≤ rank(chosen)) · build.py (transforms + codex emitters) · steps.py (convergent step-DAG for flows) · cli.py (build/plan/run/doctor). PROD-VERIFIED: graduated via golden-equivalence (#793), legacy bash retired. Codex target: implemented, **untested** (no codex-target test — L4 finding).
 
 ## Platform profiles (src/build/packaging/platforms/)
 
-claude-code.json (identity_doc CLAUDE.md, .mcp.json, hook envelope text-ok) · codex.json (AGENTS.md, config-toml-block, strict-json envelopes, min 0.136.0). Loaded at Phase 3, baked into bundle as platform.json. No gemini profile (the lane was RETIRED by #865; Claude/Codex are the two active targets).
+claude-code.json (identity_doc CLAUDE.md, .mcp.json, hook envelope text-ok) · codex.json (AGENTS.md, config-toml-block, strict-json envelopes, min 0.136.0) · antigravity.json (.antigravity-plugin manifest, mcp_config.json, no hooks wired, no agents shipped, min 1.5.22; built and tested by the build tests, not yet run inside Antigravity). Loaded at Phase 3, baked into bundle as platform.json. No gemini profile (the lane was RETIRED by #865; Claude Code and Codex are the targets the installers offer).
 
 ## Installers
 

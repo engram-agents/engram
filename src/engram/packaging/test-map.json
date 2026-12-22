@@ -1465,6 +1465,7 @@
     {
       "path_prefix_or_glob": "src/build/",
       "test_globs": [
+        "tests/test_build_antigravity_target.py",
         "tests/test_build_declared_vs_copied.py",
         "tests/test_build_plugin_hooks_consistency.py",
         "tests/test_build_source_date_epoch_5061.py",
