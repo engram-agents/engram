@@ -132,8 +132,9 @@ Two optional profile fields are plain data, used by `antigravity`:
   path or that directory's contents. An entry that matches nothing fails the
   build. Excluding `hooks/hooks.json` also skips generating it and its
   consistency check; the hook scripts still ship.
-- `unavailable_names`: names the harness's documentation does not list. A built
-  `SKILL.md` that uses one gets a one-line note after its frontmatter.
+- `unavailable_names`: names the harness's documentation does not list as its
+  own (it may still mention one as another tool's name). A built `SKILL.md` that
+  uses one gets a one-line note after its frontmatter.
   `tool_only` marks a name that is also an ordinary word.
 
 ## The copy layer — and its structural constraint

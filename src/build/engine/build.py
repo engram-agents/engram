@@ -78,7 +78,8 @@ Phase 3 additions
     For antigravity: emits .antigravity-plugin/plugin.json and mcp_config.json;
     the profile's "exclude" list drops agents, output styles and
     hooks/hooks.json, and its "unavailable_names" table (names the
-    harness's documentation does not list) puts a note on skills.
+    harness's documentation does not list as its own) puts a note on
+    skills.
     For codex: emits .codex-plugin/plugin.json, hooks.json references
     the profile's plugin_root_env (CLAUDE_PLUGIN_ROOT — Codex injects this
     variable natively), and the MCP config is emitted as a plain JSON object.
@@ -398,7 +399,7 @@ def apply_exclude(
 
 
 # ---------------------------------------------------------------------------
-# skill notes for names a harness's documentation does not list
+# skill notes for names a harness's documentation does not list as its own
 # ---------------------------------------------------------------------------
 
 
@@ -449,7 +450,7 @@ def add_skill_notes(skills_root: str, table: list[Any]) -> int:
         end = frontmatter.end()
         note = (
             "> Written for Claude Code. This harness's documentation does not list "
-            "these names: "
+            "these names as its own: "
             f"{', '.join(names)}.\n"
         )
         with open(path, "w", encoding="utf-8", newline="") as f:

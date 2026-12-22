@@ -43,7 +43,7 @@ TOOL_ONLY = {"Agent"}
 
 NOTE_PREFIX = (
     "> Written for Claude Code. This harness's documentation does not list "
-    "these names: "
+    "these names as its own: "
 )
 
 
