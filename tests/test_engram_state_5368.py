@@ -1669,6 +1669,12 @@ def test_a_seat_folder_without_the_seat_file_gives_nothing_to_copy(store, data):
     assert seen == [{}]
 
 
+def test_an_empty_seat_value_is_a_value_to_copy(store):
+    store.write("seat-pins", SEAT, {})
+    r = store.read("pins", M)
+    assert (r.status, r.value) == ("ok", {}), "a copy, not a first run"
+
+
 def test_one_good_row_among_bad_ones_is_not_corrupt_to_an_append(store, data, capsys):
     blob = b'junk\njunk\n{"i": 1}\njunk\n'
     d = _plant(data, "shown.jsonl", blob)
@@ -1678,13 +1684,13 @@ def test_one_good_row_among_bad_ones_is_not_corrupt_to_an_append(store, data, ca
     assert stderr_lines(capsys) == []
 
 
-def _no_rebuild(store, mind):
-    raise RuntimeError("cannot rebuild")
-
-
+@pytest.mark.parametrize("exc", [RuntimeError, ValueError, KeyError, OSError])
 @pytest.mark.parametrize("blob", [None, b"bad"], ids=["missing", "corrupt"])
-def test_a_failed_rebuild_gives_no_value_and_writes_nothing(data, blob):
-    s = StateStore(data, states=STATES, rebuilders={"from_test": _no_rebuild})
+def test_a_failed_rebuild_gives_no_value_and_writes_nothing(data, blob, exc):
+    def no_rebuild(store, mind):
+        raise exc("cannot rebuild")
+
+    s = StateStore(data, states=STATES, rebuilders={"from_test": no_rebuild})
     p = mdir(data) / "rebuilt.json"
     if blob is not None:
         _plant(data, "rebuilt.json", blob)
