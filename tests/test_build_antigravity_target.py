@@ -33,15 +33,17 @@ VENDOR_MANIFEST_KEYS = {
 # against the profile, and matched with this file's own rules.
 NAMES = [
     "ScheduleWakeup", "CronCreate", "CronList", "CronDelete", "TaskCreate",
-    "TaskUpdate", "TaskStop", "SendMessage", "AskUserQuestion", "EnterPlanMode",
-    "ExitPlanMode", "TodoWrite", "Monitor", "ToolSearch", "Agent",
-    "subagent_type", "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR", "~/.claude/",
-    "/reload-plugins", "/compact", "/mcp",
+    "TaskUpdate", "TaskList", "TaskStop", "SendMessage", "AskUserQuestion",
+    "EnterPlanMode", "ExitPlanMode", "TodoWrite", "Monitor", "ToolSearch",
+    "Agent", "WebFetch", "WebSearch", "subagent_type", "run_in_background",
+    "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR", "CLAUDE_CODE_SESSION_ID",
+    "~/.claude/", "/loop", "/reload-plugins",
 ]
-TOOL_ONLY = {"Monitor", "Agent"}
+TOOL_ONLY = {"Agent"}
 
 NOTE_PREFIX = (
-    "> Written for Claude Code. These names do not exist in this harness: "
+    "> Written for Claude Code. This harness's documentation does not list "
+    "these names: "
 )
 
 
@@ -215,15 +217,47 @@ def test_note_is_on_exactly_the_matching_skills(bundles):
     assert clean, "every skill matched the table"
 
 
+def test_names_the_vendor_documents_stay_out_of_the_table():
+    table = engine.load_platform_profile(REPO_ROOT, "antigravity")["unavailable_names"]
+    listed = {e if isinstance(e, str) else e["name"] for e in table}
+    # The vendor documents these as its own commands, so do not add them back.
+    assert not listed & {"/compact", "/mcp", "/plugin", "/context"}
+
+
+@pytest.mark.parametrize(
+    "skill, names",
+    [
+        ("engram-sleep", ["Monitor", "run_in_background"]),
+        ("engram-deep-research", ["WebFetch", "WebSearch", "/loop"]),
+        ("engram-trust-tier", ["CLAUDE_CODE_SESSION_ID"]),
+    ],
+)
+def test_built_skill_note_lists_names(bundles, skill, names):
+    agy, _ = bundles
+    built = _read(os.path.join(agy, "skills", skill, "SKILL.md"))
+    notes = [line for line in built.splitlines() if line.startswith(NOTE_PREFIX)]
+    assert len(notes) == 1, skill
+    listed = notes[0][len(NOTE_PREFIX):].rstrip(".").split(", ")
+    assert set(names) <= set(listed), listed
+
+
 @pytest.mark.parametrize(
     "text, expected",
     [
-        ("Monitor the run. The Agent (a person) replied.", []),
+        ("The Agent (a person) replied.", []),
+        ("Monitor the run.", ["Monitor"]),
+        ("monitor the run.", []),
         ("Use `Monitor` here.", ["Monitor"]),
         ("Use the Monitor tool.", ["Monitor"]),
         ("Agent(subagent_type='x')", ["Agent", "subagent_type"]),
         ("see src/build/packaging/mcp.json and tools/compact-request.py", []),
-        ("run /compact. Then `/mcp` reconnect", ["/compact", "/mcp"]),
+        ("run /loop. Then `/reload-plugins` again", ["/loop", "/reload-plugins"]),
+        ("run /compact, /mcp, /plugin and /context", []),
+        ("`/loop`", ["/loop"]),
+        ("a /loop prompt", ["/loop"]),
+        ("~/.engram/loop-mode.json", []),
+        ("$HOME/.engram}/loop-scratch.md", []),
+        ("/loop-mode.json", []),
         ("in ~/.claude/CLAUDE.md under ${CLAUDE_PLUGIN_ROOT}", ["CLAUDE_PLUGIN_ROOT", "~/.claude/"]),
         ("MyTodoWriter and TaskCreated", []),
     ],
@@ -289,6 +323,15 @@ def test_exclude_entry_matching_nothing_is_an_error(tmp_path, monkeypatch, typo)
     monkeypatch.setattr(engine, "load_platform_profile", with_typo)
     with pytest.raises(RuntimeError, match="matches nothing"):
         _build(str(tmp_path / "out"))
+
+
+def test_exclude_entry_matching_only_the_manifest_path_is_honoured():
+    entry = {"path": "agents/helper.md", "dest": "elsewhere/helper.md"}
+    kept, dropped = engine.apply_exclude(
+        {"mechanisms": [entry]}, [entry], ["agents/"]
+    )
+    assert kept == []
+    assert dropped == {"agents/helper.md"}
 
 
 def test_missing_hooks_json_still_fails_for_claude_code(tmp_path, monkeypatch):

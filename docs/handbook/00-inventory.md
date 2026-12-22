@@ -195,6 +195,7 @@
 |---|---|---|---|---|
 | `src/build/packaging/README.md` | dev-only | — | _?_ | _unswept_ |
 | `src/build/packaging/mcp.json` | dev-only | — | _?_ | _unswept_ |
+| `src/build/packaging/platforms/antigravity.json` | dev-only | — | _?_ | _unswept_ |
 | `src/build/packaging/platforms/claude-code.json` | dev-only | — | _?_ | _unswept_ |
 | `src/build/packaging/platforms/codex.json` | dev-only | — | _?_ | _unswept_ |
 | `src/build/packaging/tiers.json` | dev-only | — | _?_ | _unswept_ |
@@ -273,6 +274,7 @@
 | `tests/test_baton_hook.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_bootstrap_codex.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_bootstrap_fresh_db.py` | dev-only | — | _?_ | _unswept_ |
+| `tests/test_build_antigravity_target.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_build_plugin_hooks_consistency.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_cascade_semantics.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_closure_checker.py` | dev-only | — | _?_ | _unswept_ |
