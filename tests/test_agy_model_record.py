@@ -436,6 +436,13 @@ def test_f5_just_under_the_cap_is_read(home):
     assert _record(payload, home)["node_id"] == "ob_7001"
 
 
+@pytest.mark.parametrize("over, read", [(0, True), (1, False)], ids=["at-the-cap", "one-over"])
+def test_f5_the_cap_is_exact(home, over, read):
+    raw = json.dumps(_payload()).encode()
+    _run(raw + b" " * (8 * 1024 * 1024 + over - len(raw)), home)
+    assert _record_file(home).exists() is read
+
+
 def _assert_refused(proc):
     lines = proc.stderr.decode().strip().split("\n")
     assert len(lines) == 1 and lines[0], lines
@@ -510,6 +517,16 @@ def test_f5_symlink_in_place_of_the_folder(tmp_path, home):
     assert elsewhere.stat().st_mode & 0o777 == 0o755
 
 
+def test_f5_folder_of_another_user(home, monkeypatch):
+    hook = _load_hook(monkeypatch)
+    monkeypatch.syspath_prepend(str(SRC))
+    (home / "model-record").mkdir()
+    monkeypatch.setattr(hook.os, "getuid", lambda: os.geteuid() + 1)
+    with pytest.raises(hook._Refused):
+        hook._write(str(home), [{"v": 1}])
+    assert os.listdir(home / "model-record") == []
+
+
 # ---------------------------------------------------------------------------
 # F6: one test per point no run has measured
 # ---------------------------------------------------------------------------
@@ -566,6 +583,11 @@ def test_f6_batch_item_errors(home):
     assert lines[-1]["reason"] == "call_errored"
 
 
+def test_f6_batch_goes_on_after_an_odd_item(home):
+    result = json.dumps({"results": [3, None, {"observation_id": "ob_7001"}]})
+    assert _record(_payload(tool=BATCH, result=result), home)["node_id"] == "ob_7001"
+
+
 def test_f6_unmapped_name(home):
     line = _record(_payload(model=UNMAPPED), home)
     assert (line["model_id"], line["lineage"], line["status"], line["reason"]) == (
@@ -586,6 +608,11 @@ def test_f6_unusable_name(home, model):
     line = _record(_payload(model=model), home)
     assert (line["model_id"], line["lineage"], line["model_source"], line["reason"]) == (
         None, None, "none", "model_invalid")
+
+
+def test_f6_a_name_of_200_is_kept(home):
+    line = _record(_payload(model="x" * 200), home)
+    assert (line["model_id"], line["reason"]) == ("x" * 200, "model_not_mapped")
 
 
 def test_f6_result_reason_wins_over_model_reason(home):
@@ -714,6 +741,13 @@ def test_f8_first_record_is_line_one(home):
     lines = _text(home).split("\n")
     assert len(lines) == 2 and lines[1] == ""
     assert json.loads(lines[0])["node_id"] == "ob_7001"
+
+
+def test_f8_records_follow_each_other_without_a_blank_line(home):
+    for _ in range(3):
+        _run(_payload(), home)
+    lines = _text(home).split("\n")
+    assert len(lines) == 4 and lines[3] == "" and all(lines[:3])
 
 
 # ---------------------------------------------------------------------------
@@ -854,6 +888,32 @@ def test_f9_first_recorded_node_is_compared_and_old_ones_are_not(home):
     assert out["matches"] == ["ob_7001"]
     assert out["no_record"] == []
     assert out["compared"] == 1
+
+
+def test_f9_edges_of_both_windows_are_inside(home):
+    _graph(home, [
+        ("ob_7001", "observation", _at(1)), ("ob_7002", "observation", _at(9)),
+        ("ob_7003", "observation", _at(10)),
+    ])
+    _write_lines(home, [_line("ob_7001", second=10)])
+    assert _report_json(home)["no_record"] == ["ob_7003"]
+    since = _report_json(home, "--since", _at(10))
+    assert (since["matches"], since["no_record"]) == (["ob_7001"], ["ob_7003"])
+
+
+@pytest.mark.parametrize("version", [2, True, "1", None])
+def test_f9_a_line_of_another_version_is_not_read(home, version):
+    _graph(home, [("ob_7001", "observation", _at(1))])
+    _write_lines(home, [_line("ob_7001", v=version)])
+    out = _report_json(home)
+    assert out["unreadable_rows"] == 1 and out["matches"] == []
+
+
+def test_f9_lines_that_disagree_about_the_gate(home):
+    _graph(home, [("ob_7001", "observation", _at(1))])
+    _write_lines(home, [_line("ob_7001"), _line("ob_7001", gate_verdict="verified")])
+    out = _report_json(home)
+    assert out["gate"] == {"conflicting records": 1} and out["matches"] == []
 
 
 def test_f9_every_axis_value(home):
