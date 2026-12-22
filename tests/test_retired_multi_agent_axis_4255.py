@@ -155,7 +155,8 @@ def test_flag_through_a_symlinked_output_root_and_tmpdir_with_trailing_slash(con
 @pytest.mark.parametrize("tier", ["essential", "convenience", "dev"])
 def test_shipped_paths_equal_the_tier_predicate_over_tiers_json(tier, tmp_path):
     manifest = json.loads(TIERS_JSON.read_text())
-    expected = {e["path"] for e in manifest["mechanisms"] if TIER_RANK[e["tier"]] <= TIER_RANK[tier]}
+    expected = {e["path"] for e in manifest["mechanisms"]
+                if TIER_RANK[e["tier"]] <= TIER_RANK[tier] and "claude-code" in e.get("targets", ["claude-code"])}
     r = _via_sh(tmp_path / "plugin", "--tier", tier, "--multi-agent")
     assert r.returncode == 0, r.stderr
     shipped = json.loads((tmp_path / "plugin" / ".engram-build-manifest.json").read_text())["shipped_paths"]
@@ -168,7 +169,7 @@ def test_selection_functions_lost_the_parameter():
     from tools.engine import build, manifest
     assert list(inspect.signature(manifest.select_shippables).parameters) == ["manifest", "tier"]
     assert list(inspect.signature(build.select_shippables_with_identity).parameters) == [
-        "manifest", "tier", "identity"]
+        "manifest", "tier", "identity", "target"]
     assert "multi_agent" not in inspect.signature(build.build_plugin).parameters
     assert "multi_agent" not in inspect.signature(build.write_build_manifest).parameters
 
