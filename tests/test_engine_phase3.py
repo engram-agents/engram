@@ -544,7 +544,7 @@ class TestCodexEmissionWithEngramHome:
         commands = _hook_commands(os.path.join(REPO_ROOT, "src", "engram"))
         assert commands
         for command in commands:
-            assert not re.search(r";|&&|\||\n", command), command
+            assert not re.search(r"[;&|\n]", command), command
 
 
 # ---------------------------------------------------------------------------
