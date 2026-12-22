@@ -52,6 +52,10 @@ LEFT_OUT_TYPES = ("evidence", "prediction")
 CONFLICT = "conflicting records"
 NO_SELF = "no self_lineage in the record"
 HARNESS = "antigravity"  # the only one that writes this file
+FIRST_UNREAD = (
+    "The first line is a call whose node could not be read. That node is older than its line, so it is "
+    "not in this list; --since with an earlier time lists it."
+)
 NOTES = (
     "Changes to existing nodes are not covered (for example engram_requote, engram_update_task).",
     "The clock can step back, so the starting edge is not exact to the second.",
@@ -177,6 +181,8 @@ def build_report(home, since=None):
         "matches": [], "differs": [], "unknown": {}, "recomputed": [], "no_record": [],
         "gate": {}, "notes": list(NOTES),
     }
+    if since is None and rows and rows[0]["node_id"] is None:
+        report["notes"].append(FIRST_UNREAD)
     gate = Counter()
     for node_id, node_type, created_at in sorted(nodes, key=lambda n: _id_order(str(n[0]))):
         if node_type in LEFT_OUT_TYPES:
@@ -208,7 +214,8 @@ def build_report(home, since=None):
                or (not lineage and "no lineage in the record") or (not own and NO_SELF)
                or (line["status"] != "ok" and "status is not ok")
                or (line["model_source"] != "hook_payload" and "model_source is not hook_payload")
-               or (line["harness"] != HARNESS and f"harness is not {HARNESS}") or None)
+               or (line["harness"] != HARNESS and f"harness is not {HARNESS}")
+               or (line["gate_verdict"] != "no_gate" and "gate_verdict is not no_gate") or None)
         if why:
             report["unknown"].setdefault(why, []).append(node_id)
             if not lineage and model_id:

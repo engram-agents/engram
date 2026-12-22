@@ -443,6 +443,22 @@ def test_f5_over_the_cap_is_read_to_the_end(home):
     assert (proc.returncode, out.strip()) == (0, b"{}")
 
 
+def test_f5_over_the_cap_is_read_in_pieces(home, monkeypatch):
+    hook = _load_hook(monkeypatch)
+    sizes, left = [], [b"x", b"x", b""]
+
+    class Stdin:
+        class buffer:  # noqa: N801 - the name the hook uses
+            @staticmethod
+            def read(size=-1):
+                sizes.append(size)
+                return left.pop(0)
+
+    monkeypatch.setattr(sys, "stdin", Stdin)
+    hook.record(b" " * (hook.STDIN_MAX_BYTES + 1))
+    assert len(sizes) == 3 and all(0 < size <= hook.STDIN_MAX_BYTES for size in sizes)
+
+
 def test_f5_a_long_odd_name_takes_no_time(home, monkeypatch):
     hook = _load_hook(monkeypatch)
     began = time.monotonic()
@@ -989,6 +1005,27 @@ def test_f9_model_name_is_printed_through_the_gate_printer(home):
     assert "sha256" in out
 
 
+def test_f9_recomputed_name_is_printed_through_the_gate_printer(home):
+    name = "claude-opus-4-" + "8" * 150  # maps to a family, and is too long to print
+    _graph(home, [("ob_7001", "observation", _at(1))])
+    _write_lines(home, [_unknown("ob_7001", "mapper_unavailable", model_id=name)])
+    (entry,) = _report_json(home)["recomputed"]
+    assert entry["lineage"] == "anthropic:opus"
+    assert name not in entry["model"] and "sha256" in entry["model"]
+
+
+def test_f9_a_first_line_without_a_node_is_said(home):
+    """Its node is older than the line, so without --since no list can hold it."""
+    note = "The first line is a call whose node could not be read."
+    _graph(home, [("ob_7001", "observation", _at(9))])
+    _write_lines(home, [_null("result_unparsed", 10)])
+    assert _report_json(home)["no_record"] == [] and note in _report(home)
+    assert _report_json(home, "--since", _at(0))["no_record"] == ["ob_7001"]
+    assert note not in _report(home, "--since", _at(0))
+    _write_lines(home, [_line("ob_7001"), _null("result_unparsed", 20)])
+    assert note not in _report(home)
+
+
 @pytest.mark.parametrize("second", [
     {"model_id": "claude-fable-5-0", "lineage": "anthropic:fable"},
     {"self_lineage": "anthropic:fable"},
@@ -1020,8 +1057,14 @@ def test_f9_same_content_twice_is_one(home):
     ({"model_source": "none"}, "model_source is not hook_payload"),
     ({"model_source": "calling_row"}, "model_source is not hook_payload"),
     ({"harness": "codex"}, "harness is not antigravity"),
+    ({"harness": "claude-code"}, "harness is not antigravity"),
+    ({"gate_verdict": "verified"}, "gate_verdict is not no_gate"),
+    ({"gate_verdict": "unverified"}, "gate_verdict is not no_gate"),
+    ({"gate_verdict": "dormant"}, "gate_verdict is not no_gate"),
+    ({"gate_verdict": "not_seen"}, "gate_verdict is not no_gate"),
 ], ids=["no model", "empty model", "a reason", "no lineage", "no self", "status", "source none",
-        "source row", "harness"])
+        "source row", "harness", "harness claude-code", "gate verified", "gate unverified",
+        "gate dormant", "gate not seen"])
 def test_f9_a_line_that_contradicts_itself_is_unknown(home, over, why):
     """The hook writes no such line, but the file can be changed: doubt never reads as a match."""
     _graph(home, [("ob_7001", "observation", _at(1))])
