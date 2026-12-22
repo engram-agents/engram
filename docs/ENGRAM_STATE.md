@@ -298,7 +298,7 @@ Dead: only a path constant exists. Nothing reads or writes it.
 
 #### `unblock-runs`
 
-The premise ids of a focused unblock, one set for each session, inside one file. An expired set is dropped after seven days.
+The premise ids of a focused unblock, one set for each session, inside one file. The key is the session id the memory server has, so a helper shares its parent's set: it is per session at best. An expired set is dropped after seven days.
 
 - Where: `unblock-runs.json`
 - Written by: `engramd_owner.py`
@@ -671,7 +671,7 @@ One line for each pattern search.
 The outcome of the latest attempt to push the backup off disk. It can hold text from git.
 
 - Where: `backup-push-status.json`
-- Written by: `engram_core.py`
+- Written by: `engram_core.py`, `tools/backup_remote_repair.py`
 - Shape: `json`; grows: fixed; can hold words from the work: yes
 
 #### `forum-status-publish`

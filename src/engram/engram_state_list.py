@@ -803,7 +803,7 @@ STATES = [
     {
         "name": "unblock-runs",
         "scope": "mind",
-        "about": "The premise ids of a focused unblock, one set for each session, inside one file. An expired set is dropped after seven days.",
+        "about": "The premise ids of a focused unblock, one set for each session, inside one file. The key is the session id the memory server has, so a helper shares its parent's set: it is per session at best. An expired set is dropped after seven days.",
         "writers": ["engramd_owner.py"],
         "shape": "json",
         "where": "unblock-runs.json",
@@ -815,7 +815,7 @@ STATES = [
         "name": "backup-push-status",
         "scope": "seat",
         "about": "The outcome of the latest attempt to push the backup off disk. It can hold text from git.",
-        "writers": ["engram_core.py"],
+        "writers": ["engram_core.py", "tools/backup_remote_repair.py"],
         "shape": "json",
         "where": "backup-push-status.json",
         "grows": "fixed",

@@ -20,8 +20,9 @@ directory itself, whatever was assigned to it.
 
 A part of the path is read from a literal, an f-string (a hole is `*`), a name holding one of these,
 or a constant in capitals to which the modules that
-define it give one value. A part it cannot read is written `?<source>` and
-is a finding, never a skip.
+define it give one value (only plain `NAME = "text"` lines count as a definition). A part it can
+read in no way is written `?<source>` and is a finding. A name that has a readable value beside one
+it cannot read gives only the readable one.
 
 A collected path must fit the `where` of a list entry, or have a line in
 `tests/data/undeclared_state_baseline_5368.txt`: one `*::*::<path>` line for a path the scan can
@@ -34,6 +35,7 @@ The static guard promises nothing beyond those forms. Among what it does NOT see
 - a directory under a name of its own: passed in as a parameter (`home`), returned by a function,
   held in an attribute (`self.dir`) or imported from another module; an environment held in a name;
 - a name given by unpacking, a loop, `with`, `:=`, `/=` or under `nonlocal`;
+- the value a caller passes for a file name that also has a literal value (`if not n: n = "a.json"`);
 - a second unreadable part with the same source text in the same function, because a baseline line
   has no line number;
 - a new name that fits the pattern of a declared entry: `sessions/new.json` is taken for
@@ -48,7 +50,9 @@ baseline.
 
 What the live guard does NOT see:
 - a file written outside the data directory, such as into the temporary login home or temporary
-  folder (a Python hook that reaches a real data directory is refused, and that is reported);
+  folder. In a Python process that a hook starts, the calls in `_PATHS` below are refused in a real
+  data directory, and that is reported. A shell the hook starts, or a Python started with `-S`,
+  `-I` or `-E`, is not watched;
 - a file that is created and removed in one run, and an empty folder;
 - a new name that fits the pattern of a declared entry, or a new file inside a record folder;
 - a hook branch that an empty data directory does not reach;
@@ -712,6 +716,8 @@ NOT_SEEN = {
     "augmented": 'd = ENGRAM_HOME\nd /= "new-thing.txt"',
     "nonlocal": 'def f():\n    d = None\n    def g():\n        nonlocal d\n        d = ENGRAM_HOME\n    g()\n'
                 '    return d / "new-thing.txt"',
+    "a value beside a literal": 'def f(n):\n    if not n:\n        n = "a.json"\n    return ENGRAM_HOME / n\n'
+                                'f("new-thing.txt")',
     "a parameter called home": 'def f(home):\n    return home / "new-thing.txt"',
 }
 
@@ -751,8 +757,9 @@ def test_a_new_name_that_fits_a_declared_pattern_is_taken_for_it(tmp_path):
 
 # ---------------------------------------------------------------- the live guard
 
-# Loaded by every Python process a hook starts. It refuses the real data directory and the network,
-# so a leak cannot happen and is also written down. Other processes on the machine cannot disturb it.
+# Loaded by each Python process a hook starts, unless it was started with `-S`, `-I` or `-E`. For the calls
+# it watches it refuses the real data directory and the network, and writes the attempt down. Other
+# processes on the machine cannot disturb it.
 SITECUSTOMIZE = r'''
 import os
 import socket
@@ -764,8 +771,8 @@ if _LOG:
     _OK = [os.path.realpath(p) for p in os.environ["GUARD_ALLOWED"].split(os.pathsep) if p]
     _FD = os.open(_LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     _PATHS = {"open": 1, "os.listdir": 1, "os.scandir": 1, "os.mkdir": 1, "os.remove": 1,
-              "os.rmdir": 1, "os.chmod": 1, "os.truncate": 1, "os.rename": 2, "os.link": 2,
-              "os.symlink": 2, "sqlite3.connect": 1}
+              "os.rmdir": 1, "os.chmod": 1, "os.chown": 1, "os.utime": 1, "os.truncate": 1,
+              "os.rename": 2, "os.link": 2, "os.symlink": 2, "sqlite3.connect": 1}
 
     def _under(path, roots):
         return any(path == r or path.startswith(r + os.sep) for r in roots)
@@ -892,7 +899,7 @@ def run_hook(command, payload, root, protected, timeout=60):
         _, stderr = proc.communicate(timeout=10)
         code = "timeout"
     try:
-        os.killpg(proc.pid, signal.SIGKILL)  # nothing this hook started may outlive the test
+        os.killpg(proc.pid, signal.SIGKILL)  # what is left of its group; a child in a session of its own is not reached
     except (ProcessLookupError, PermissionError):
         pass
     notes = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
@@ -1121,6 +1128,23 @@ def test_live_the_real_data_directory_is_refused_and_reported(tmp_path):
     """ % str(real), protected=[real])
     assert len([p for p in problems if "reached the real data directory" in p]) == 4, problems
     assert not (real / "leak.json").exists()
+
+
+def test_live_a_changed_time_or_owner_in_the_real_directory_is_refused(tmp_path):
+    real = tmp_path / "stands-for-the-real-home"
+    real.mkdir()
+    (real / "secret").write_text("s", encoding="utf-8")
+    os.utime(real / "secret", (1, 1))
+    problems, _ = _live(tmp_path, """
+        name = os.path.join(%r, "secret")
+        for call in (lambda: os.utime(name, (5, 5)), lambda: os.chown(name, -1, -1)):
+            try:
+                call()
+            except OSError:
+                pass
+    """ % str(real), protected=[real])
+    assert len([p for p in problems if "reached the real data directory" in p]) == 4, problems
+    assert (real / "secret").stat().st_mtime == 1
 
 
 def test_live_has_no_network(tmp_path):
