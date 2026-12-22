@@ -16,6 +16,12 @@ chain, of the install chain and of the map are test-only arguments of the progra
 (cell U). No check skips itself because a test runs it: the tests move the owner and
 the trust anchor, never switch a check off.
 
+The helper reads the caller's uid with SO_PEERCRED, so it is Linux-only. Where
+SO_PEERCRED is missing (macOS), the cells that start the helper are skipped by the
+test file; cells that only import the helper module, run the render script or read
+files run everywhere. This is a skip of whole cells for the platform, not a check of
+the helper switching itself off.
+
 Identities here are SYNTHETIC.
 """
 
@@ -191,6 +197,9 @@ class Proc:
     """One helper process with one end of a socket pair as fd 0."""
 
     def __init__(self, rig, args, env):
+        if not hasattr(socket, "SO_PEERCRED"):
+            pytest.skip("the gate helper reads the caller's uid with SO_PEERCRED, which this "
+                        "platform does not have: the helper is Linux-only")
         a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.t0 = time.time()
         self.p = subprocess.Popen(
