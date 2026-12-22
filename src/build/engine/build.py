@@ -638,7 +638,7 @@ def emit_codex_mcp_json(
         "command": f"${{{root_env}}}/launch-engram-server.sh",
         "args": [],
     }
-    if engram_home:
+    if engram_home is not None:
         server_entry["env"] = {"ENGRAM_HOME": engram_home}
 
     mcp_config = {"mcpServers": {"engram": server_entry}}
@@ -657,7 +657,8 @@ def rewrite_hooks_for_codex(
     """Rewrite hook commands to use the codex profile's plugin_root_env.
 
     Replaces ${CLAUDE_PLUGIN_ROOT} with ${<plugin_root_env>} in all hook
-    commands, and prepends ENGRAM_HOME=<path> if engram_home is given.
+    commands.  If engram_home is given, a command that has no ENGRAM_HOME= of
+    its own gets ENGRAM_HOME=<path> in front, with the path quoted for ``sh``.
 
     With codex.json correctly setting plugin_root_env = "CLAUDE_PLUGIN_ROOT",
     this function becomes a no-op for the variable substitution (replacing
@@ -686,8 +687,8 @@ def rewrite_hooks_for_codex(
         # Replace plugin root env reference
         cmd = cmd.replace(old_root, new_root)
         # Prepend ENGRAM_HOME if requested and not already present
-        if engram_home and "ENGRAM_HOME=" not in cmd:
-            cmd = f"ENGRAM_HOME={engram_home} {cmd}"
+        if engram_home is not None and "ENGRAM_HOME=" not in cmd:
+            cmd = f"ENGRAM_HOME={shlex.quote(engram_home)} {cmd}"
         return cmd
 
     import copy
@@ -920,8 +921,8 @@ def antigravity_record_command(engram_home: str | None) -> str:
     return command
 
 
-def check_antigravity_home(engram_home: str | None) -> None:
-    """Refuse a ``--engram-home`` that the hook could not use at run time."""
+def check_pinned_home(engram_home: str | None) -> None:
+    """Refuse a ``--engram-home`` that a hook could not use at run time."""
     if engram_home is None:
         return
     if (
@@ -1475,8 +1476,8 @@ def build_plugin(
     emit_target = TARGET_EMITTERS.get(target)
     if emit_target is None:
         _die(f"Unknown target {target!r}; known: {', '.join(sorted(TARGET_EMITTERS))}")
-    if target == "antigravity":
-        check_antigravity_home(engram_home)
+    if target in ("antigravity", "codex"):
+        check_pinned_home(engram_home)
 
     # Load platform profile
     profile = load_platform_profile(repo_root, target)

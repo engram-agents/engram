@@ -30,6 +30,7 @@ import ast
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -65,6 +66,19 @@ def _run_build(args: list[str], output_dir: str | None = None) -> "subprocess.Co
         text=True,
         timeout=120,
     )
+
+
+def _hook_commands(root: str) -> list[str]:
+    """Every hook command in ``root``/hooks/hooks.json, in file order."""
+    with open(os.path.join(root, "hooks", "hooks.json"), encoding="utf-8") as f:
+        data = json.load(f)
+    return [
+        entry["command"]
+        for groups in data["hooks"].values()
+        for group in groups
+        for entry in group["hooks"]
+        if "command" in entry
+    ]
 
 
 def _collect_all_text_content(root: str) -> list[tuple[str, str]]:
@@ -461,6 +475,76 @@ class TestCodexEmissionWithEngramHome:
         assert env.get("ENGRAM_HOME") == "/test/engram/home", (
             f"ENGRAM_HOME in .mcp.json is {env.get('ENGRAM_HOME')!r}, expected '/test/engram/home'"
         )
+
+    def test_plain_home_command_text(self, codex_bundle_with_home):
+        """A home of plain path characters is put in the command as it is."""
+        commands = _hook_commands(codex_bundle_with_home)
+        assert commands
+        for command in commands:
+            assert command.startswith("ENGRAM_HOME=/test/engram/home "), command
+
+    @pytest.fixture(scope="class")
+    def awkward_bundles(self, tmp_path_factory) -> tuple[str, str, str]:
+        """(home, bundle pinned to that home, bundle without a home)."""
+        home = str(tmp_path_factory.mktemp("awkward") / "a home's $(echo ran)")
+        pinned = str(tmp_path_factory.mktemp("codex_awkward"))
+        unpinned = str(tmp_path_factory.mktemp("codex_unpinned"))
+        for out, extra in ((pinned, ["--engram-home", home]), (unpinned, [])):
+            result = _run_build(
+                ["--target", "codex", "--tier", "essential"] + extra, output_dir=out
+            )
+            assert result.returncode == 0, result.stderr
+        return home, pinned, unpinned
+
+    def test_every_hook_command_gets_the_home_through_sh(self, awkward_bundles, tmp_path):
+        """``sh`` reads the built prefix back as exactly the home given."""
+        home, pinned, unpinned = awkward_bundles
+        commands = _hook_commands(pinned)
+        rests = _hook_commands(unpinned)
+        assert len(commands) == len(rests)
+        env = {k: v for k, v in os.environ.items() if k != "ENGRAM_HOME"}
+        checked = 0
+        for command, rest in zip(commands, rests):
+            assert command.endswith(rest), command
+            prefix = command[: -len(rest)]
+            assert prefix.startswith("ENGRAM_HOME="), command
+            proc = subprocess.run(
+                ["sh", "-c", prefix + "printenv ENGRAM_HOME"],
+                capture_output=True, text=True, cwd=tmp_path, env=env, timeout=30,
+            )
+            assert (proc.returncode, proc.stdout) == (0, home + "\n"), proc.stderr
+            checked += 1
+        assert checked >= 1
+
+    def test_mcp_env_holds_the_home_unquoted(self, awkward_bundles):
+        """The .mcp.json env is JSON, not shell text."""
+        home, pinned, _ = awkward_bundles
+        with open(os.path.join(pinned, ".mcp.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        assert data["mcpServers"]["engram"]["env"] == {"ENGRAM_HOME": home}
+
+    @pytest.mark.parametrize("bad", ["", "relative/home", "~/x", "/a\nhome"],
+                             ids=["empty", "relative", "tilde", "newline"])
+    def test_bad_home_is_refused_before_the_output_is_touched(self, tmp_path, bad):
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "keep").write_text("x")
+        result = _run_build(
+            ["--target", "codex", "--tier", "essential", "--engram-home", bad],
+            output_dir=str(out),
+        )
+        assert result.returncode != 0, result.stdout
+        assert f"--engram-home {bad!r}" in result.stderr
+        assert os.listdir(out) == ["keep"]
+        assert (out / "keep").read_text() == "x"
+
+    def test_source_hook_commands_are_not_compound(self):
+        """A prefix assignment reaches only the first simple command of a line,
+        so a compound hook command would run its later parts without the home."""
+        commands = _hook_commands(os.path.join(REPO_ROOT, "src", "engram"))
+        assert commands
+        for command in commands:
+            assert not re.search(r";|&&|\||\n", command), command
 
 
 # ---------------------------------------------------------------------------
