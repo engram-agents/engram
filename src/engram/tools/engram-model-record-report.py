@@ -53,8 +53,8 @@ CONFLICT = "conflicting records"
 NO_SELF = "no self_lineage in the record"
 HARNESS = "antigravity"  # the only one that writes this file
 FIRST_UNREAD = (
-    "The first line is a call whose node could not be read. That node is older than its line, so it is "
-    "not in this list; --since with an earlier time lists it."
+    "The first readable line is a call whose node could not be read. If that call made a node, the node is older than "
+    "the record and in no list here; --since with an earlier time would list it."
 )
 NOTES = (
     "Changes to existing nodes are not covered (for example engram_requote, engram_update_task).",
@@ -209,7 +209,8 @@ def build_report(home, since=None):
         line = lines[0]
         model_id, lineage, own = line.get("model_id"), line.get("lineage"), line.get("self_lineage")
         # The first thing the line leaves open, or None: doubt does not read as a match.  Not checked: whether
-        # ``lineage`` is what the name maps to (the table changes with time) and whether ``tool`` creates nodes.
+        # ``lineage`` is what the name maps to (the table changes with time), whether ``tool`` creates nodes,
+        # and the ids and times of the call.
         why = (line.get("reason") or (not model_id and "no model in the record")
                or (not lineage and "no lineage in the record") or (not own and NO_SELF)
                or (line["status"] != "ok" and "status is not ok")

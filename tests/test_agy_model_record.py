@@ -1014,16 +1014,24 @@ def test_f9_recomputed_name_is_printed_through_the_gate_printer(home):
     assert name not in entry["model"] and "sha256" in entry["model"]
 
 
-def test_f9_a_first_line_without_a_node_is_said(home):
-    """Its node is older than the line, so without --since no list can hold it."""
-    note = "The first line is a call whose node could not be read."
-    _graph(home, [("ob_7001", "observation", _at(9))])
-    _write_lines(home, [_null("result_unparsed", 10)])
-    assert _report_json(home)["no_record"] == [] and note in _report(home)
+FIRST = "The first readable line is a call whose node could not be read. If that call made a node,"
+
+
+@pytest.mark.parametrize("more", [False, True], ids=["alone", "before a named line"])
+@pytest.mark.parametrize("reason", ["result_unparsed", "result_missing", "call_errored"])
+def test_f9_a_first_line_without_a_node_is_said(home, reason, more):
+    """If it made a node, that node is older than the line, so without --since no list can hold it."""
+    _graph(home, [("ob_7001", "observation", _at(9))] + [("ob_7002", "observation", _at(19))] * more)
+    _write_lines(home, [_null(reason, 10)] + [_line("ob_7002", second=20)] * more)
+    assert _report_json(home)["no_record"] == [] and FIRST in _report(home)
     assert _report_json(home, "--since", _at(0))["no_record"] == ["ob_7001"]
-    assert note not in _report(home, "--since", _at(0))
+    assert FIRST not in _report(home, "--since", _at(0))
+
+
+def test_f9_a_later_line_without_a_node_is_not_said_to_be_first(home):
+    _graph(home, [("ob_7001", "observation", _at(9))])
     _write_lines(home, [_line("ob_7001"), _null("result_unparsed", 20)])
-    assert note not in _report(home)
+    assert FIRST not in _report(home)
 
 
 @pytest.mark.parametrize("second", [
@@ -1066,7 +1074,7 @@ def test_f9_same_content_twice_is_one(home):
         "source row", "harness", "harness claude-code", "gate verified", "gate unverified",
         "gate dormant", "gate not seen"])
 def test_f9_a_line_that_contradicts_itself_is_unknown(home, over, why):
-    """The hook writes no such line, but the file can be changed: doubt never reads as a match."""
+    """Of these the hook writes only "no self" (that setting unset); the others take a changed file."""
     _graph(home, [("ob_7001", "observation", _at(1))])
     _write_lines(home, [_line("ob_7001", **over)])
     out = _report_json(home)
