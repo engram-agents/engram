@@ -49,7 +49,7 @@ def test_the_table_covers_every_case_and_both_answers():
     assert combos == want
     assert len(_FLIP["rows"]) == len(want)
     assert {r["expected"] for r in _FLIP["rows"]} == {True, False}
-    assert len(_TABLE["is_pr_baton"]) >= 12
+    assert len(_TABLE["is_pr_baton"]) >= 15  # rows are added, not dropped
     assert {r["expected"] for r in _TABLE["is_pr_baton"]} == {True, False}
 
 
@@ -73,3 +73,27 @@ def test_is_maintainer_flip_matches_the_table(row, monkeypatch):
 def test_is_pr_baton_matches_the_table(row):
     got = baton_gate._is_pr_baton(row["baton_id"], {"github": row["anchor"]})
     assert got is row["expected"], row["why"]
+
+
+# Cells the shared table does not hold. They pin this repository's code only.
+
+def _flip(monkeypatch, to_agent, holder, colleague, author, marker="hu"):
+    monkeypatch.setattr(baton_gate, "_resolve_pool_sentinel", lambda *a, **kw: marker)
+    return baton_gate._is_maintainer_flip(to_agent, holder, colleague, author)
+
+
+def test_the_pool_marker_wins_over_every_exemption(monkeypatch):
+    assert _flip(monkeypatch, "hu", "hu", "hu", "hu") is True
+
+
+@pytest.mark.parametrize("to_agent, holder, colleague, author", [
+    ("HH", "hh", "cc", "aa"),       # another case is another name
+    ("h", "hh", "cc", "aa"),        # part of the holder's name
+    ("aa-two", "hh", "cc", "aa"),   # a name that begins with the author's
+])
+def test_an_exemption_needs_the_exact_name(to_agent, holder, colleague, author, monkeypatch):
+    assert _flip(monkeypatch, to_agent, holder, colleague, author) is True
+
+
+def test_a_pr_id_may_carry_a_suffix():
+    assert baton_gate._is_pr_baton("PR-92-paper", {"github": ""}) is True
