@@ -162,7 +162,8 @@ SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef) + COM
 END = (float("inf"), 0)
 # One conversion of a `%` format string: the mapping key and the type letter.
 PERCENT = re.compile(r"%(\([^)]*\))?[-#0 +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?([diouxXeEfFgGcrsa%])")
-# A parameter is followed back into its own arguments once.
+# How often one parameter is followed on one way: into its argument, and once more when that argument
+# leads back to it.
 DEPTH = 2
 
 
@@ -1030,6 +1031,38 @@ def test_many_calls_of_a_function_of_itself_end_in_time(tmp_path):
 def test_a_method_of_the_file_does_not_hide_the_call_of_that_name(tmp_path, method, use):
     source = 'class C:\n    def %s(self, *a):\n        return ENGRAM_HOME / "a"\np = %s' % (method, use)
     assert "b/new-thing.txt" in _scan(tmp_path, source)
+
+
+@pytest.mark.parametrize("source,expected", [
+    ('class C:\n    @classmethod\n    def f(cls, d):\n        return d / "n"\nC.f(ENGRAM_HOME)', ["n"]),
+    ('def f(d, /):\n    return d / "n"\nf(ENGRAM_HOME)', ["n"]),
+    ('async def f(d):\n    return d / "n"\nf(ENGRAM_HOME)', ["n"]),
+    # the argument of the call and the value given inside the function both count
+    ('def g(d):\n    if not d:\n        d = ENGRAM_HOME / "a"\n    return d\np = g(ENGRAM_HOME / "b") / "n"',
+     ["a", "a/n", "b", "b/n"]),
+    # a default is read where the function is defined, not inside it
+    ('d = ENGRAM_HOME\ndef g(x=d):\n    d = 1\n    return x\np = g() / "n"', ["n"]),
+])
+def test_how_a_function_is_followed(tmp_path, source, expected):
+    assert sorted(set(_scan(tmp_path, source))) == expected
+
+
+@pytest.mark.parametrize("part,expected", [
+    ('"%s-%s" % ("a", "b")', "a-b"),
+    ('"{1}-{0}".format("a", "b")', "b-a"),
+    # Python would write 'a' with quotes, or pad it: the operand itself is not the text
+    ('"%r.x" % "a"', "*.x"),
+    ('"{!r}.x".format("a")', "*.x"),
+    ('"{:>4}.x".format("a")', "*.x"),
+])
+def test_which_operand_fills_which_field(tmp_path, part, expected):
+    assert _scan(tmp_path, "p = ENGRAM_HOME / (%s)" % part) == [expected]
+
+
+def test_a_starred_constant_with_two_values_is_not_read(tmp_path):
+    (tmp_path / "one.py").write_text('STATE_PARTS = ("d", "a.json")\n', encoding="utf-8")
+    (tmp_path / "two.py").write_text('STATE_PARTS = ("d", "b.json")\n', encoding="utf-8")
+    assert _scan(tmp_path, "p = ENGRAM_HOME.joinpath(*one.STATE_PARTS)") == ["?*one.STATE_PARTS"]
 
 
 def test_a_starred_constant_of_another_module_is_read(tmp_path):
