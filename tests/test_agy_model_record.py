@@ -926,6 +926,23 @@ def test_f9_same_content_twice_is_one(home):
     assert out["gate"] == {"no_gate": 1}
 
 
+@pytest.mark.parametrize("over, why", [
+    ({"model_id": None, "model_source": "none"}, "no model in the record"),
+    ({"model_id": ""}, "no model in the record"),
+    ({"reason": "model_not_given"}, "model_not_given"),
+    ({"lineage": None}, "no lineage in the record"),
+    ({"self_lineage": None}, "no self_lineage in the record"),
+    ({"status": "unknown"}, "status is not ok"),
+], ids=["no model", "empty model", "a reason", "no lineage", "no self", "status"])
+def test_f9_a_line_that_contradicts_itself_is_unknown(home, over, why):
+    """The hook writes no such line, but the file can be changed: doubt never reads as a match."""
+    _graph(home, [("ob_7001", "observation", _at(1))])
+    _write_lines(home, [_line("ob_7001", **over)])
+    out = _report_json(home)
+    assert out["unknown"] == {why: ["ob_7001"]}
+    assert out["matches"] == [] and out["differs"] == []
+
+
 @pytest.mark.parametrize("state", ["missing", "empty", "unreadable"])
 def test_f9_no_record_file(home, state):
     _graph(home, [("ob_7001", "observation", _at(1))])

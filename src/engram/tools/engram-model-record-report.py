@@ -201,8 +201,11 @@ def build_report(home, since=None):
             continue
         line = lines[0]
         model_id, lineage, own = line.get("model_id"), line.get("lineage"), line.get("self_lineage")
-        if line["status"] != "ok" or not lineage or not own:
-            why = line["reason"] or (NO_SELF if not own else "no lineage in the record")
+        # The first thing the line leaves open, or None.  Doubt never reads as a match.
+        why = (line.get("reason") or (not model_id and "no model in the record")
+               or (not lineage and "no lineage in the record") or (not own and NO_SELF)
+               or (line["status"] != "ok" and "status is not ok") or None)
+        if why:
             report["unknown"].setdefault(why, []).append(node_id)
             if not lineage and model_id:
                 today = _lineage_today(model_id)
@@ -212,7 +215,7 @@ def build_report(home, since=None):
         elif lineage == own:
             report["matches"].append(node_id)
         else:
-            report["differs"].append({"id": node_id, "model": shown_model_id(model_id or "")[0]})
+            report["differs"].append({"id": node_id, "model": shown_model_id(model_id)[0]})
     report["gate"] = dict(sorted(gate.items()))
     return report
 
