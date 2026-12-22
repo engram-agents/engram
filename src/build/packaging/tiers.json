@@ -12,7 +12,7 @@
     "dynamic_dispatch_exclusions": [
       {
         "file": "engram_state.py",
-        "line": 482,
+        "line": 490,
         "reason": "StateStore._fresh calls the function an entry's rebuild field names, from the in-module REBUILDERS table (or one a test passes in); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
         "zero_emit_file": true
       },
@@ -359,7 +359,7 @@
     {
       "path": "engram_state.py",
       "tier": "essential",
-      "note": "engram#5368: the one module that reads and writes ENGRAM's internal state under <data dir>/state/, as engram_state_list.py declares it. Stdlib plus engram_config_io and engram_regular_io at import; engram_home_resolver and engram_core are imported inside the calls that need them. Nothing calls it yet. Essential because hooks, the server and tools are to import it."
+      "note": "engram#5368: the one module that reads and writes ENGRAM's internal state under <data dir>/state/, as engram_state_list.py declares it. Stdlib plus engram_config_io and engram_state_list at import; engram_home_resolver and engram_core are imported inside the calls that need them. Nothing calls it yet. Essential because hooks, the server and tools are to import it."
     },
     {
       "path": "engram_state_list.py",
