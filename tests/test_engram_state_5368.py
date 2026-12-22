@@ -1120,10 +1120,11 @@ def test_s5_starting_session_is_kept(store, data, tmp_path):
 
 @pytest.mark.parametrize("case", [
     "file13", "transcript13", "unknown_file", "unknown_temp", "bad_session_name", "bad_helper_name",
-    "clock_earlier", "transcript_gone", "transcript_bad", "fifo", "subfolder", "file_at_session_level",
+    "clock_earlier", "transcript_future", "transcript_gone", "transcript_bad", "fifo", "subfolder", "file_at_session_level",
 ])
-def test_s5_any_doubt_keeps_the_folder(store, data, tmp_path, case):
-    root = quiet(store, data, tmp_path, transcript_days=13 if case == "transcript13" else 20)
+def test_s5_any_doubt_keeps_the_folder(store, data, tmp_path, capsys, case):
+    days = {"transcript13": 13, "transcript_future": -1}.get(case, 20)
+    root = quiet(store, data, tmp_path, transcript_days=days)
     d = root / "main"
     now = NOW
     if case == "file13":
@@ -1154,9 +1155,17 @@ def test_s5_any_doubt_keeps_the_folder(store, data, tmp_path, case):
         (root / "recall.json").write_text("{}")
         os.utime(root / "recall.json", (NOW - 20 * DAY,) * 2)
     before = listing(root)
+    capsys.readouterr()
     store.cleanup("s-now", now=now)
-    after = listing(root)
-    assert {k: v for k, v in before.items()} == after
+    assert listing(root) == before
+    lines = stderr_lines(capsys)
+    if case in ("file13", "transcript13"):
+        assert lines == [], "a folder in use is kept without a word"
+    elif case != "bad_session_name":
+        assert len(lines) == 1 and "kept" in lines[0] and "old1" not in lines[0]
+    if case in ("clock_earlier", "transcript_future"):
+        # the age rule alone would keep these silently: the line says the clock is in doubt
+        assert "newer than the clock" in lines[0]
 
 
 def test_s5_fourteen_days_is_the_line(store, data, tmp_path):
