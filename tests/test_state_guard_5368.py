@@ -21,8 +21,8 @@ directory itself, whatever was assigned to it.
 A part of the path is read from a literal, an f-string (a hole is `*`), a name holding one of these,
 or a constant in capitals to which the modules that
 define it give one value (only plain `NAME = "text"` lines count as a definition). A part it can
-read in no way is written `?<source>` and is a finding. A name that has a readable value beside one
-it cannot read gives only the readable one.
+read in no way is written `?<source>` and is a finding, also beside a readable value of the same name.
+A value from an argument, a loop or unpacking is not: then only the readable value is seen.
 
 A collected path must fit the `where` of a list entry, or have a line in
 `tests/data/undeclared_state_baseline_5368.txt`: one `*::*::<path>` line for a path the scan can
@@ -50,9 +50,10 @@ baseline.
 
 What the live guard does NOT see:
 - a file written outside the data directory, such as into the temporary login home or temporary
-  folder. In a Python process that a hook starts, the calls in `_PATHS` below are refused in a real
-  data directory, and that is reported. A shell the hook starts, or a Python started with `-S`,
-  `-I` or `-E`, is not watched;
+  folder. In a Python process that a hook starts, a call in `_PATHS` below that reaches a real data
+  directory is refused, and that is reported. Not watched: a shell, a Python started with `-S`, `-I`
+  or `-E` or with an environment of its own, a path under the interpreter's own folder, and a link
+  in the data directory that points out of it;
 - a file that is created and removed in one run, and an empty folder;
 - a new name that fits the pattern of a declared entry, or a new file inside a record folder;
 - a hook branch that an empty data directory does not reach;
@@ -662,6 +663,11 @@ def test_every_value_and_every_branch_gives_a_site(tmp_path, source, expected):
 ])
 def test_a_name_that_refers_to_itself_ends(tmp_path, source, expected):
     assert sorted(_scan(tmp_path, source)) == expected
+
+
+def test_an_unreadable_value_beside_a_readable_one_is_a_finding(tmp_path):
+    source = 'n = "a.json"\nif x:\n    n = make_name()\np = ENGRAM_HOME / n'
+    assert sorted(_scan(tmp_path, source)) == ["?n", "a.json"]
 
 
 @pytest.mark.parametrize("function", [
