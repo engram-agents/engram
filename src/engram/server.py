@@ -7053,7 +7053,9 @@ def engram_derive(payload_json: str) -> str:
         payload_json: JSON object (as a string) with these fields:
             claim (str, required): The atomic, falsifiable claim being derived.
             supporting_ids (str, required): Comma-separated claim-bearing node IDs
-                (e.g. 'ob_NNNN_A,ob_NNNN_B,dv_NNNN'). Citing one clause of a
+                (e.g. 'ob_NNNN_A,ob_NNNN_B,dv_NNNN').
+                The cited nodes must each be one of these types: observation_factual, observation_predictive, derivation, theory, axiom, conjecture.
+                Citing one clause of a
                 compound node? Extract that clause as its own atomic node
                 first (evidence: the compound node), then derive from the
                 extract - premises and cascades are node-grained.
