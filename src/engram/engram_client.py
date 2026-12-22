@@ -166,7 +166,7 @@ TOOL_SCHEMAS = {
         },
     },
     "engram_add_lesson": {
-        "description": "Create a lesson node derived from one or more error incident observations. Lessons are abstract corrective patterns extracted from incidents (Gollwitzer-style implementation intentions). Claim-bearing, importance-anchored. Single-payload signature — pass all fields as one JSON object string in payload_json. Required: claim, incident_ids, scaffolding_nudge, logical_chain.",
+        "description": "Create a lesson node derived from one or more error incident observations. Lessons are abstract corrective patterns extracted from incidents (Gollwitzer-style implementation intentions). Non-claim-bearing, importance-anchored. Single-payload signature — pass all fields as one JSON object string in payload_json. Required: claim, incident_ids, scaffolding_nudge, logical_chain.",
         "parameters": {
             "payload_json": {"type": "string", "description": "JSON object (as a string) with lesson fields. Required: claim (the abstract corrective pattern — action-focused), incident_ids (comma-separated observation IDs of concrete error incidents), scaffolding_nudge (the action-focused prompt injected when the tripwire fires), logical_chain (how incidents lead to this lesson). Optional: reasoning_type (one of deductive_modus_ponens/deductive_modus_tollens/deductive_hypothetical_syllogism/deductive_disjunctive/deductive_reductio/deductive_conjunction/inductive_generalization/inductive_enumeration/inductive_statistical/inductive_analogy/inductive_causal/abductive_best_explanation/abductive_elimination/authority_expert/authority_consensus; default 'inductive_generalization'), context_ids (comma-separated node IDs cited).", "required": True},
         },
