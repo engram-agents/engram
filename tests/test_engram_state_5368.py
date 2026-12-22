@@ -1,7 +1,7 @@
 """The state list and the state module (engram 5368, PR 1a).
 
-The contract cells (C1 to C11), the security cells (S1 to S4 and S6, without the two S6 rows
-that belong to the guard PR) and the README cell. Every test works in a temporary data directory.
+The contract cells (C1 to C11), the security cells (S1 to S6, without the two S6 rows
+that belong to the guard PR and the S5 rows that belong to the cleanup PR) and the README cell. Every test works in a temporary data directory.
 """
 
 import ast
@@ -809,6 +809,171 @@ def test_a_failure_after_the_lock_is_taken_leaks_nothing(store, monkeypatch):
     assert store.write("recall", M, {"a": 2}, best_effort=True) == "unreadable"
     assert failed and len(os.listdir("/dev/fd")) == before
     assert store.write("recall", M, {"a": 3}) == "ok", "the lock was let go"
+
+
+BAD = {"json": ("recall", "recall.json", b"bad \xff\r\n bytes"), "rows": ("shown", "shown.jsonl", b"junk \xff\r\n")}
+REPLACING = {
+    "write": ("json", lambda s: s.write("recall", M, {"a": 1})),
+    "update": ("json", lambda s: s.update("recall", M, lambda v: {"a": 1})),
+    "append": ("rows", lambda s: s.append("shown", M, {"i": 1})),
+}
+
+
+def _fail_writing(monkeypatch, suffix):
+    real = engram_state.atomic_write_text
+
+    def full(path, text, **kw):
+        if path.endswith(suffix):
+            raise OSError(errno.ENOSPC, "no space")
+        return real(path, text, **kw)
+
+    monkeypatch.setattr(engram_state, "atomic_write_text", full)
+
+
+@pytest.mark.parametrize("call", REPLACING)
+def test_a_write_that_fails_after_the_set_aside_does_not_look_like_a_first_run(store, data, monkeypatch, call):
+    shape, do = REPLACING[call]
+    name, fname, bad = BAD[shape]
+    d = mdir(data)
+    d.mkdir(parents=True)
+    (d / fname).write_bytes(bad)
+    with monkeypatch.context() as m:
+        _fail_writing(m, fname)
+        with pytest.raises(StateNotWritten):
+            do(store)
+    assert store.read(name, M).status == "corrupt"
+    assert (d / fname).read_bytes() == bad
+    assert do(store) == "ok"
+    assert (d / (name + ".corrupt")).read_bytes() == bad, "every byte is kept"
+    assert store.read(name, M).status == "ok"
+
+
+@pytest.mark.parametrize("call", REPLACING)
+def test_nothing_is_replaced_when_the_bad_bytes_cannot_be_kept(store, data, monkeypatch, call):
+    shape, do = REPLACING[call]
+    name, fname, bad = BAD[shape]
+    d = mdir(data)
+    d.mkdir(parents=True)
+    (d / fname).write_bytes(bad)
+    _fail_writing(monkeypatch, ".corrupt")
+    with pytest.raises(StateNotWritten) as e:
+        do(store)
+    assert e.value.status == "corrupt"
+    assert (d / fname).read_bytes() == bad
+
+
+def test_a_write_killed_after_the_set_aside_does_not_look_like_a_first_run(store, data):
+    d = mdir(data)
+    d.mkdir(parents=True)
+    (d / "recall.json").write_bytes(b"bad")
+    code = KILLED_WRITE.replace("os.replace = die", """real = os.replace
+def second(src, dst, **kw):
+    if dst == "recall.json":
+        die()
+    return real(src, dst, **kw)
+os.replace = second""")
+    proc = child(code, data)
+    proc.communicate(timeout=30)
+    assert proc.returncode == -signal.SIGKILL
+    assert (d / "recall.corrupt").read_bytes() == b"bad"
+    assert store.read("recall", M).status == "corrupt"
+
+
+def test_an_update_function_that_fails_sets_nothing_aside(store, data):
+    d = mdir(data)
+    d.mkdir(parents=True)
+    (d / "recall.json").write_bytes(b"bad")
+
+    def fn(value):
+        raise KeyError("the caller's own error")
+
+    with pytest.raises(KeyError):
+        store.update("recall", M, fn)
+    assert (d / "recall.json").read_bytes() == b"bad"
+    assert not (d / "recall.corrupt").exists()
+
+
+def test_an_append_that_cannot_write_says_so(store, monkeypatch):
+    store.append("shown", M, {"i": 1})
+
+    def full(fd, data):
+        raise OSError(errno.ENOSPC, "no space")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "write", full)
+        status = store.append("shown", M, {"i": 2}, best_effort=True)
+    assert status == "unreadable"
+    assert store.read("shown", M).value == [{"i": 1}]
+
+
+def test_an_append_written_in_pieces_is_whole(store, monkeypatch):
+    real = os.write
+    with monkeypatch.context() as m:
+        m.setattr(os, "write", lambda fd, data: real(fd, data[:3]))
+        assert store.append("shown", M, {"i": 12345}) == "ok"
+    assert store.read("shown", M).value == [{"i": 12345}]
+
+
+def _json_of(size):
+    value = {"a": "x" * (size - len(json.dumps({"a": ""})))}
+    assert len(json.dumps(value)) == size
+    return value
+
+
+def _row_of(size):
+    """A row whose line, with its newline, has `size` bytes."""
+    return _json_of(size - 1)
+
+
+def test_the_json_limit_is_exact(store, data):
+    assert store.write("recall", M, _json_of(200)) == "ok"
+    assert store.read("recall", M).value == _json_of(200)
+    assert store.write("recall", M, _json_of(201), best_effort=True) == "too_large"
+    (mdir(data) / "recall.json").write_text(json.dumps(_json_of(201)))
+    assert store.read("recall", M).status == "too_large"
+
+
+def test_the_rows_limit_is_exact(store):
+    assert store.append("shown", M, _row_of(400)) == "ok"
+    assert store.append("shown", M, _row_of(401), best_effort=True) == "too_large"
+    assert store.read("shown", M).value == [_row_of(400)]
+    for last, status in ((100, "ok"), (101, "trimmed")):
+        assert store.write("shown", M, [_row_of(100)] * 3) == "ok"
+        assert store.append("shown", M, _row_of(last)) == status
+        assert store.write("shown", M, [_row_of(100)] * 3 + [_row_of(last)]) == status
+
+
+def test_a_trim_drops_the_oldest_half_rounded_up(store):
+    rows = [dict(_row_of(80), i=i) for i in range(5)]
+    assert store.write("shown", M, rows) == "trimmed"
+    assert [r["i"] for r in store.read("shown", M).value] == [3, 4]
+
+
+def test_one_good_row_among_bad_ones_is_not_corrupt(store, data):
+    d = mdir(data)
+    d.mkdir(parents=True)
+    (d / "shown.jsonl").write_bytes(b'junk\njunk\n{"i": 1}\njunk\n')
+    r = store.read("shown", M)
+    assert (r.status, r.value, r.skipped_rows) == ("ok", [{"i": 1}], 3)
+
+
+def test_a_lock_file_replaced_under_us_is_not_trusted(store, data, monkeypatch):
+    import fcntl
+    real = fcntl.flock
+    lock = mdir(data) / "recall.lock"
+    calls = []
+
+    def flock(fd, op):
+        real(fd, op)
+        calls.append(1)
+        if len(calls) == 1:
+            other = lock.with_name("other")
+            other.touch(mode=0o600)
+            os.replace(other, lock)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    assert store.write("recall", M, {"a": 1}) == "ok"
+    assert len(calls) == 2, "the lock now at the name was taken"
 
 
 ROWS_COPY = [_entry("seat-log", scope="seat", shape="rows"),

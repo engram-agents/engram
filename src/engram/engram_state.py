@@ -11,7 +11,8 @@ Layout under the data directory (folders 0700, files 0600)::
     state/minds/<session id>/helper-<agent id>/<name>.json|.jsonl
 
 Every folder is opened one level at a time, relative to its parent's descriptor, and no link is
-followed below the data directory. Writers hold a lock file per state; readers take no lock.
+followed below the data directory. Writers hold a lock file per state. Readers take no lock, except
+the first read of a state with `starts_from`, which saves the copy it makes.
 No cleanup exists yet; it must exist before any state moves here.
 
 A call for a mind state passes a `Mind` (or None, which means the caller does not know who it is);
@@ -260,13 +261,13 @@ def _parse_rows(data):
     return rows, skipped
 
 
-def _load(folder_fd, entry):
-    """(status, value, skipped rows). Raises _Status for unreadable, corrupt and too_large."""
+def _read_file(folder_fd, entry):
+    """The bytes of the state's file, or None when there is none. Raises _Status."""
     try:
         fd = os.open(_file_name(entry), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                      dir_fd=folder_fd)
     except FileNotFoundError:
-        return "missing", None, 0
+        return None
     except OSError as exc:
         raise _Status("unreadable", exc.errno) from None
     try:
@@ -278,6 +279,14 @@ def _load(folder_fd, entry):
         os.close(fd)
     if len(data) > _max_bytes(entry):
         raise _Status("too_large")
+    return data
+
+
+def _load(folder_fd, entry):
+    """(status, value, skipped rows). Raises _Status for unreadable, corrupt and too_large."""
+    data = _read_file(folder_fd, entry)
+    if data is None:
+        return "missing", None, 0
     if entry["shape"] == "rows":
         rows, skipped = _parse_rows(data)
         if skipped and not rows:
@@ -321,9 +330,18 @@ def _take_lock(folder_fd, name, deadline=None):
 
 
 def _set_aside(folder_fd, entry):
-    """Rename a file that was read and found bad to <name>.corrupt."""
+    """Copy a file that was read and found bad to <name>.corrupt.
+
+    A copy, not a rename: the bad file stays until the new value replaces it, so a write that fails
+    or is killed in between leaves `corrupt` behind, never `missing`, which would look like a first run.
+    """
+    data = _read_file(folder_fd, entry)
+    if data is None:
+        return
     try:
-        os.replace(_file_name(entry), entry["name"] + ".corrupt", src_dir_fd=folder_fd, dst_dir_fd=folder_fd)
+        # latin-1 maps every byte to one character and back
+        atomic_write_text(entry["name"] + ".corrupt", data.decode("latin-1"), encoding="latin-1",
+                          follow_symlinks=False, mode=0o600, dir_fd=folder_fd)
     except OSError as exc:
         raise _Status("corrupt", exc.errno) from None
 
@@ -542,7 +560,7 @@ class StateStore:
                     if stop.status == "too_large":
                         oversize = True  # the whole value is replaced: the old one is not needed
                     elif stop.status == "corrupt":
-                        self._found_corrupt(entry, fd)
+                        self._found_corrupt(entry)
                         _set_aside(fd, entry)
                     else:
                         raise
@@ -566,7 +584,7 @@ class StateStore:
                 except _Status as stop:
                     if stop.status != "corrupt":
                         raise
-                    self._found_corrupt(entry, fd)
+                    self._found_corrupt(entry)
                     aside = True
                     value = self._fresh(entry, mind)
                 else:
@@ -600,45 +618,43 @@ class StateStore:
 
     def _append_line(self, entry, folder_fd, line):
         limit = _max_bytes(entry)
-        for _ in range(2):  # the second pass is the fresh file after a set aside
-            try:
-                fd = os.open(_file_name(entry),
-                             os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                             0o600, dir_fd=folder_fd)
-            except OSError as exc:
-                raise _Status("unreadable", exc.errno) from None
-            try:
-                size = _check_file(fd).st_size
-                if size <= limit:
-                    data = os.pread(fd, size, 0) if size else b""
-                else:  # over the limit: only the newest tail is read, from a line start
-                    data = os.pread(fd, limit + 1, size - limit - 1).partition(b"\n")[2]
-                rows, skipped = _parse_rows(data)
-                if not rows and size > limit:
-                    raise _Status("too_large")  # no row in the tail: nothing shows what to keep
-                if skipped and not rows:
-                    self._found_corrupt(entry, folder_fd)
-                    _set_aside(folder_fd, entry)
-                    continue
-                if size and data and not data.endswith(b"\n"):
-                    line_out = b"\n" + line
-                else:
-                    line_out = line
+        try:
+            fd = os.open(_file_name(entry),
+                         os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         0o600, dir_fd=folder_fd)
+        except OSError as exc:
+            raise _Status("unreadable", exc.errno) from None
+        try:
+            size = _check_file(fd).st_size
+            if size <= limit:
+                data = os.pread(fd, size, 0) if size else b""
+            else:  # over the limit: only the newest tail is read, from a line start
+                data = os.pread(fd, limit + 1, size - limit - 1).partition(b"\n")[2]
+            rows, skipped = _parse_rows(data)
+            if not rows and size > limit:
+                raise _Status("too_large")  # no row in the tail: nothing shows what to keep
+            bad = bool(skipped and not rows)
+            if not bad:
+                line_out = b"\n" + line if data and not data.endswith(b"\n") else line
                 if size <= limit and size + len(line_out) <= limit:
                     while line_out:
                         line_out = line_out[os.write(fd, line_out):]
                     return "ok"
-            except OSError as exc:
-                raise _Status("unreadable", exc.errno) from None
-            finally:
-                os.close(fd)
-            lines, _ = _fit_rows(_encode_rows(rows) + [line.decode("ascii")], limit)
-            _put_file(folder_fd, entry, "".join(lines))
-            _say_lost_rows(entry["name"], skipped)
-            return "trimmed"
-        raise _Status("corrupt")
+        except OSError as exc:
+            raise _Status("unreadable", exc.errno) from None
+        finally:
+            os.close(fd)
+        if bad:
+            self._found_corrupt(entry)
+            _set_aside(folder_fd, entry)
+            _put_file(folder_fd, entry, line.decode("ascii"))
+            return "ok"
+        lines, _ = _fit_rows(_encode_rows(rows) + [line.decode("ascii")], limit)
+        _put_file(folder_fd, entry, "".join(lines))
+        _say_lost_rows(entry["name"], skipped)
+        return "trimmed"
 
-    def _found_corrupt(self, entry, folder_fd):
+    def _found_corrupt(self, entry):
         """A write met a file that was read and found bad: refuse, or go on to set it aside."""
         if _on_corrupt(entry) == "refuse":
             raise _Status("corrupt")
