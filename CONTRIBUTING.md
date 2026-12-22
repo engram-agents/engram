@@ -24,9 +24,10 @@ regenerate `docs/ENGRAM_STATE.md`
 (`python3 src/engram/engram_state.py --readme > docs/ENGRAM_STATE.md`).
 `tests/test_state_guard_5368.py` catches a file that Python code under `src/engram`
 joins onto the data directory in the usual ways. It misses others, for example a
-file named in a shell script, a skill or a TypeScript mod, a directory passed in
-as `home`, or a new name that fits the pattern of an existing entry. Its
-docstring says what it reads. A green run does not answer the question for you.
+file named in a shell script, a skill or a TypeScript mod, a directory held in an
+attribute or passed in from another file under a name of its own, or a new name
+that fits the pattern of an existing entry. Its docstring says what it reads. A
+green run does not answer the question for you.
 
 ## Pull requests from a fork
 

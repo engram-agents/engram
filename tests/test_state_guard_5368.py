@@ -18,11 +18,25 @@ above it. A name spelled like the data directory is taken for it when no value o
 directory, and also when it is a parameter. An attribute spelled like it is taken for the data
 directory itself, whatever was assigned to it.
 
-A part of the path is read from a literal, an f-string (a hole is `*`), a name holding one of these,
-or a constant in capitals to which the modules that
-define it give one value (only plain `NAME = "text"` lines count as a definition). A part it can
-read in no way is written `?<source>` and is a finding, also beside a readable value of the same name.
-A value from an argument, a loop or unpacking is not: then only the readable value is seen.
+A directory or a path can also come through a function of the same file:
+- a parameter takes each argument given for it at a call in this file, by position or by keyword,
+  and its default value. A method called on an object does not count `self` or `cls`. After a
+  starred argument no position is known;
+- a call of the function is what its `return` values are, with the arguments of that call.
+A bare `f(...)` means every function called `f` outside a class body, `x.f(...)` every method called
+`f`, whatever `x` is. Inside a function each parameter takes the arguments of every call, so two
+parameters give every combination. Functions that call themselves or each other are followed a
+bounded number of times.
+
+A part of the path, the name joined on, is read from a literal, an f-string (a hole is `*`), a name
+holding one of these, or a constant in capitals to which the modules that define it give one value.
+In `a + b`, `a % b` and `a.format(b)` an operand that cannot be read is `*` when literal text stands
+beside it; a format string that cannot be read leaves the whole part unreadable. An operand fills
+only a `%` conversion `s` without a key, or a `{}` or numbered field without a format; every other
+field is `*`. A starred tuple or list after the directory, `*NAMES`, gives its elements.
+Only plain `NAME = "text"` lines, and tuples of such text, count as a definition of a constant. A part
+that can be read in no way is written `?<source>` and is a finding. A name that has a readable value
+beside one that cannot be read gives only the readable one.
 
 A collected path must fit the `where` of a list entry, or have a line in
 `tests/data/undeclared_state_baseline_5368.txt`: one `*::*::<path>` line for a path the scan can
@@ -30,12 +44,24 @@ read, a line for one file and function for a path with a `?`.
 
 The static guard promises nothing beyond those forms. Among what it does NOT see:
 - shell scripts, skills and the TypeScript mods;
-- `with_name`, `with_suffix`, string addition, `%`, `.format`, an f-string that starts with the
-  directory, `.parent`, and a subscript other than the environment (`cfg["data_dir"]`);
-- a directory under a name of its own: passed in as a parameter (`home`), returned by a function,
-  held in an attribute (`self.dir`) or imported from another module; an environment held in a name;
+- `with_name`, `with_suffix`, `.parent`, and a subscript other than the environment
+  (`cfg["data_dir"]`);
+- a directory put together with `+`, `%`, `.format` or an f-string that starts with the directory;
+  these are read in the name joined on, not in the directory;
+- under a name of its own, a directory that crosses a file boundary: imported from another module,
+  returned by a function of another module, or passed in by a call in another file. A parameter that
+  is given a value in this file is read from those values alone, and no `?` stands for what other
+  files pass;
+- what a function yields, what `await` gives, the arguments of a constructor (`C(x)` does not reach
+  `__init__`), of a lambda, or of a function handed over or called under another name (`run(f, x)`,
+  `g = f`), and the items of a starred argument;
+- `C.f(obj, x)`, a method called on its class with the object as an argument: the positions shift;
+- a starred argument that holds the directory itself (`os.path.join(*parts)`);
+- a file name returned by a function: the part is `?`, a finding that does not name the file;
+- a directory held in an attribute (`self.dir`, also a property), an environment held in a name,
+  and `a and b`;
 - a name given by unpacking, a loop, `with`, `:=`, `/=` or under `nonlocal`;
-- the value a caller passes for a file name that also has a literal value (`if not n: n = "a.json"`);
+- a value that cannot be read, for a file name that also has a readable one;
 - a second unreadable part with the same source text in the same function, because a baseline line
   has no line number;
 - a new name that fits the pattern of a declared entry: `sessions/new.json` is taken for
@@ -50,10 +76,9 @@ baseline.
 
 What the live guard does NOT see:
 - a file written outside the data directory, such as into the temporary login home or temporary
-  folder. In a Python process that a hook starts, a call in `_PATHS` below that reaches a real data
-  directory is refused, and that is reported. Not watched: a shell, a Python started with `-S`, `-I`
-  or `-E` or with an environment of its own, a path under the interpreter's own folder, and a link
-  in the data directory that points out of it;
+  folder. In a Python process that a hook starts, the calls in `_PATHS` below are refused in a real
+  data directory, and that is reported. A shell the hook starts, or a Python started with `-S`,
+  `-I` or `-E`, is not watched;
 - a file that is created and removed in one run, and an empty folder;
 - a new name that fits the pattern of a declared entry, or a new file inside a record folder;
 - a hook branch that an empty data directory does not reach;
@@ -70,6 +95,7 @@ import pwd
 import re
 import signal
 import shutil
+import string
 import subprocess
 import sys
 import textwrap
@@ -100,19 +126,17 @@ COVERING = ("record folder:", "archive:", "installed code:")
 
 # Declared entries that no collected path fits. One more is a failure, and so is one less.
 UNSEEN = {
-    # the directory comes in as a parameter under another name
-    "engramd-owner-log", "engramd-pid", "model-fallbacks", "same-batch-shadow-ledger",
-    "supervisor-liveness", "upgrade-logs", "backup-watermark",
-    "codex-wake-state", "codex-wake-status", "codex-wake-pid", "codex-wake-log",
-    # a function returns the directory
-    "backup-worker-state", "telemetry", "telemetry-done", "same-batch-seen", "same-batch-pos",
-    "same-batch-skips",
-    # an attribute holds the directory
+    # the directory comes in as a parameter and no call in the same file says what it is
+    "engramd-owner-log", "engramd-pid",
+    # an attribute holds the directory: of the object, or of the parsed command line
+    "backup-watermark", "codex-wake-state", "codex-wake-status", "codex-wake-pid", "codex-wake-log",
     "lockwait-rollup", "session-log-events",
     # the file name comes from a loop over names
     "compact-inflight", "boot-charge-override",
-    # the name is made with with_name
-    "dream-lottery-history",
+    # the name is made with with_name, or by adding to the whole path
+    "dream-lottery-history", "telemetry-done",
+    # a part of the path cannot be read, so its site has a baseline line instead
+    "recall-route-ledger",
     # under src/engram, only shell scripts build these names
     "surface-daemon-log", "forum-updates-cursor", "forum-mention-seen", "forum-mention-cursor",
     # no code under src/engram builds the name
@@ -132,6 +156,10 @@ def load_states(path=LIST):
 COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef) + COMPREHENSIONS
 END = (float("inf"), 0)
+# One conversion of a `%` format string: the mapping key and the type letter.
+PERCENT = re.compile(r"%(\([^)]*\))?[-#0 +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?([diouxXeEfFgGcrsa%])")
+# A parameter is followed back into its own arguments once.
+DEPTH = 2
 
 
 def _last(node):
@@ -143,14 +171,23 @@ def _last(node):
 
 
 def _constants(tree):
-    out = {}
+    """(name -> string, name -> tuple of strings) among the module's own assignments."""
+    out, rows = {}, {}
     for node in tree.body:
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) \
-                and isinstance(node.value.value, str):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    out[target.id] = node.value.value
-    return out
+        if not isinstance(node, ast.Assign):
+            continue
+        try:
+            value = ast.literal_eval(node.value)
+        except ValueError:
+            continue
+        for target in node.targets:
+            if not isinstance(target, ast.Name):
+                continue
+            if isinstance(value, str):
+                out[target.id] = value
+            elif isinstance(value, (tuple, list)) and all(isinstance(v, str) for v in value):
+                rows[target.id] = tuple(value)
+    return out, rows
 
 
 class _Scope:
@@ -159,6 +196,7 @@ class _Scope:
     def __init__(self, node):
         self.node, self.values, self.params = node, {}, set()
         self.globals, self.inner, assigned = set(), [], []
+        self.calls, self.returns = [], []
         todo = list(ast.iter_child_nodes(node))
         while todo:
             child = todo.pop()
@@ -179,6 +217,10 @@ class _Scope:
                     name = child.name
                 elif isinstance(child, ast.Global):
                     self.globals.update(child.names)
+                elif isinstance(child, ast.Call):
+                    self.calls.append(child)
+                elif isinstance(child, ast.Return) and child.value:
+                    self.returns.append(child.value)
                 elif isinstance(child, ast.Assign):
                     assigned += [(t.id, child.value) for t in child.targets if isinstance(t, ast.Name)]
                 elif isinstance(child, ast.AnnAssign) and child.value and isinstance(child.target, ast.Name):
@@ -188,20 +230,54 @@ class _Scope:
         self.assigned = sorted(assigned, key=lambda a: (a[1].lineno, a[1].col_offset))
 
 
+def _defaults(args):
+    """parameter name -> its default value."""
+    positional = args.posonlyargs + args.args
+    out = {a.arg: value for a, value in zip(positional[::-1], args.defaults[::-1])}
+    out.update({a.arg: value for a, value in zip(args.kwonlyargs, args.kw_defaults) if value})
+    return out
+
+
+def _given(args, call):
+    """parameter name -> the argument this call gives it. After a starred argument no position is
+    known. A method called on an object does not count `self` or `cls`."""
+    positional = [a.arg for a in args.posonlyargs + args.args]
+    if isinstance(call.func, ast.Attribute) and positional[:1] in (["self"], ["cls"]):
+        positional = positional[1:]
+    out = {}
+    for name, value in zip(positional, call.args):
+        if isinstance(value, ast.Starred):
+            break
+        out[name] = value
+    named = {a.arg for a in args.args + args.kwonlyargs}
+    out.update({k.arg: k.value for k in call.keywords if k.arg in named})
+    return out
+
+
+def _targets(functions, call):
+    """The functions of this file that `call` can mean: a bare name means every function of that
+    name outside a class body, a call on an object every method of that name."""
+    kind = isinstance(call.func, ast.Attribute)
+    return functions.get((kind, _last(call.func)), ())
+
+
 def _chains(tree):
     """(id(scope node) -> the scopes whose names it sees, the module first;
-    id(value of a name) -> the `used` that holds inside that value)."""
-    chains, scopes, own = {}, [], {}
+    id(value of a name) -> the `used` that holds inside that value;
+    (is a method, name) -> the chain of each function of the file)."""
+    chains, scopes, own, functions = {}, [], {}, {}
 
-    def build(node, outer):
+    def build(node, outer, method):
         scope = _Scope(node)
         chain = [s for s in outer if not isinstance(s.node, ast.ClassDef)] + [scope]
         chains[id(node)] = chain
         scopes.append(chain)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions.setdefault((method, node.name), []).append(chain)
         for child in scope.inner:
-            build(child, chain)
+            build(child, chain, isinstance(node, ast.ClassDef))
 
-    build(tree, [])
+    build(tree, [], False)
     module = scopes[0][-1]
     for chain in scopes:
         scope = chain[-1]
@@ -210,9 +286,23 @@ def _chains(tree):
             module.values.setdefault(name, [])
         for name, value in scope.assigned:
             home = module if name in scope.globals else scope
-            home.values[name].append((value, chain))
+            home.values[name].append((value, chain, False))
             own[id(value)] = {(id(home), name): (value.lineno, value.col_offset)}
-    return chains, own
+
+    def passed(function, name, value, chain):
+        if name in function.values:
+            function.values[name].append((value, chain, True))
+            own[id(value)] = {**own.get(id(value), {}), ("arg", id(value)): True}
+
+    for chain in scopes:
+        if isinstance(chain[-1].node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for name, value in _defaults(chain[-1].node.args).items():
+                passed(chain[-1], name, value, chain[:-1])
+        for call in chain[-1].calls:
+            for target in _targets(functions, call):
+                for name, value in _given(target[-1].node.args, call).items():
+                    passed(target[-1], name, value, chain)
+    return chains, own, functions
 
 
 def _environment(node):
@@ -252,30 +342,61 @@ def _split(node):
 
 
 class _Reader:
-    """Follows the names of one file. `used` maps a name on the way to the place of its value:
-    inside that value the same name means only an earlier value, so no chain of names goes round."""
+    """Follows the names, calls and parameters of one file.
 
-    def __init__(self, shared):
-        self.shared = shared
+    `used` marks what is on the way to here, so that no chain goes round: a name to the place of its
+    value (inside that value the same name means only an earlier one), an argument, how often a
+    parameter was followed, and a function whose return is being read.
+    `env` holds the parameters of the calls being read: (id(scope), name) -> the argument with the
+    scopes, `used` and `env` of its caller. A parameter not in it takes the arguments of every call."""
 
-    def values(self, name, chain, used):
-        """(the scope that binds `name` or None, [(value, its chain, the new `used`)])."""
+    def __init__(self, shared, rows):
+        self.shared, self.shared_rows, self.functions = shared, rows, {}
+
+    def values(self, name, chain, used, env):
+        """(the scope that binds `name` or None, [(value, its chain, the new `used`, its `env`)])."""
         for index in range(len(chain) - 1, -1, -1):
             scope = chain[index]
-            if name in scope.values:
-                key = (id(scope), name)
-                return scope, [(value, where, {**used, key: (value.lineno, value.col_offset)})
-                               for value, where in scope.values[name]
-                               if (value.lineno, value.col_offset) < used.get(key, END)]
+            if name not in scope.values:
+                continue
+            key = (id(scope), name)
+            bound = env.get(key)
+            out = []
+            for value, where, argument in scope.values[name]:
+                if not argument:
+                    place = (value.lineno, value.col_offset)
+                    if place < used.get(key, END):
+                        out.append((value, where, {**used, key: place}, env))
+                elif not bound:
+                    depth = used.get(("depth",) + key, 0)
+                    if ("arg", id(value)) not in used and depth < DEPTH:
+                        below = {**used, ("arg", id(value)): True, ("depth",) + key: depth + 1}
+                        out.append((value, where, below, {}))
+            return scope, out + [bound] if bound else out
         return None, []
 
-    def paths(self, node, chain, used):
+    def returned(self, call, chain, used, env):
+        """(value, chain, used, env) for each return of each function `call` can mean."""
+        for function in _targets(self.functions, call):
+            scope = function[-1]
+            marker = ("return", id(scope))
+            if marker in used or not scope.returns:
+                continue
+            frame = {key: value for key, value in env.items() if key[0] != id(scope)}
+            for name, value in _defaults(scope.node.args).items():
+                frame[id(scope), name] = (value, function[:-1], used, {})
+            for name, value in _given(scope.node.args, call).items():
+                frame[id(scope), name] = (value, chain, used, env)
+            for value in scope.returns:
+                yield value, function, {**used, marker: True}, frame
+
+    def paths(self, node, chain, used, env):
         """The paths below the data directory that `node` can be; "" is the directory itself."""
         if isinstance(node, ast.Name):
-            scope, values = self.values(node.id, chain, used)
+            scope, values = self.values(node.id, chain, used, env)
             out = set()
-            for value, where, below in values:
-                out |= self.paths(value, where, below)
+            for value, where, below, frame in values:
+                out |= self.paths(value, where, below, frame)
             if ROOT_NAME.match(node.id) and (not out or node.id in scope.params):
                 out.add("")
             return out
@@ -283,55 +404,146 @@ class _Reader:
             return {""} if ROOT_NAME.match(node.attr) else set()
         if _environment(node) or (isinstance(node, ast.Call) and _last(node.func) in RESOLVERS):
             return {""}
+        returns = set()  # added to the reading below, never instead of it: a method can be called `join`
+        if isinstance(node, ast.Call):
+            for value, where, below, frame in self.returned(node, chain, used, env):
+                returns |= self.paths(value, where, below, frame)
         bases, parts = _split(node)
         out = set()
         for base in bases:
-            out |= self.paths(base, chain, used)
+            out |= self.paths(base, chain, used, env)
         for part in parts:
             if not out:
                 break
-            out = {(head + "/" if head else "") + tail
-                   for head in out for tail in self.texts(part, chain, used)}
-        return out
+            if isinstance(part, ast.Starred):
+                rows = self.rows(part.value, chain, used, env)
+            else:
+                rows = [[self.texts(part, chain, used, env)]]
+            longer = set()
+            for row in rows:
+                heads = out
+                for tails in row:
+                    heads = {(head + "/" if head else "") + tail for head in heads for tail in tails}
+                longer |= heads
+            out = longer
+        return out | returns
 
-    def texts(self, node, chain, used):
+    def rows(self, node, chain, used, env):
+        """What `*node` can give: for each value of `node`, the strings of each of its elements."""
+        if isinstance(node, (ast.Tuple, ast.List)):
+            return [[self.texts(element, chain, used, env) for element in node.elts]]
+        name = _last(node)
+        if isinstance(node, ast.Name):
+            scope, values = self.values(name, chain, used, env)
+            out = []
+            for value, where, below, frame in values:
+                out += self.rows(value, where, below, frame)
+            if out:
+                return out
+        if name and name.isupper() and len(self.shared_rows.get(name, ())) == 1:
+            return [[{text} for text in row] for row in self.shared_rows[name]]
+        return [[{"?*" + ast.unparse(node)}]]
+
+    def texts(self, node, chain, used, env):
         """The strings a part can be; `?<source>` for what cannot be read."""
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return {node.value}
         if isinstance(node, ast.JoinedStr):
             return {"".join(v.value if isinstance(v, ast.Constant) else "*" for v in node.values)}
+        built = self.built(node, chain, used, env)
+        if built:
+            return set().union(*(self.joined(node, pieces) for pieces in built))
         name = _last(node)
         if isinstance(node, ast.Name):
-            scope, values = self.values(name, chain, used)
+            scope, values = self.values(name, chain, used, env)
             out = set()
-            for value, where, below in values:
+            for value, where, below, frame in values:
                 out |= {"?" + name if text.startswith("?") else text
-                        for text in self.texts(value, where, below)}
+                        for text in self.texts(value, where, below, frame)}
             if out or (scope and (scope.values[name] or name in scope.params)):
                 return out or {"?" + name}
         if name and name.isupper() and len(self.shared.get(name, ())) == 1:
             return set(self.shared[name])
         return {"?" + ast.unparse(node)}
 
+    def built(self, node, chain, used, env):
+        """For `a + b`, `"..." % x` and `"...".format(x)`: one list of pieces for each format string,
+        a piece being the strings it can be. None for another expression."""
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return [[self.texts(node.left, chain, used, env), self.texts(node.right, chain, used, env)]]
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+            form, operands = node.left, node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+            form, operands = node.func.value, node.args
+        else:
+            return None
+
+        def hole(number, plain):
+            if plain and number < len(operands):
+                return self.texts(operands[number], chain, used, env)
+            return {"?"}
+
+        out = []
+        for text in self.texts(form, chain, used, env):
+            if text.startswith("?"):
+                return None
+            if isinstance(node, ast.BinOp):
+                chunks, number = PERCENT.split(text), 0
+                pieces = [{chunks[0]}]
+                for key, kind, after in zip(chunks[1::3], chunks[2::3], chunks[3::3]):
+                    if kind == "%":
+                        pieces.append({"%"})
+                    else:
+                        pieces.append(hole(number, kind == "s" and not key))
+                        number += 1
+                    pieces.append({after})
+            else:
+                pieces, number = [], 0
+                try:
+                    fields = list(string.Formatter().parse(text))
+                except ValueError:
+                    return None
+                for literal, field, spec, conversion in fields:
+                    pieces.append({literal})
+                    if field is None:
+                        continue
+                    index, number = (number, number + 1) if field == "" else (field, number)
+                    plain = str(index).isdigit() and not spec and conversion in (None, "s")
+                    pieces.append(hole(int(index) if plain else 0, plain))
+            out.append(pieces)
+        return out
+
+    def joined(self, node, pieces):
+        """The pieces in one string. A piece that cannot be read is `*` when literal text stands
+        beside it; with no literal at all the whole expression is unreadable."""
+        out = {("", False)}
+        for piece in pieces:
+            out = {(head + ("*" if tail.startswith("?") else tail),
+                    literal or (not tail.startswith("?") and bool(tail.strip("*"))))
+                   for head, literal in out for tail in piece}
+        return {text if literal else "?" + ast.unparse(node) for text, literal in out}
+
 
 def collect(src):
     """(file, function, path, line) for every path joined onto a data directory under `src`."""
     trees = {p: ast.parse(p.read_text(encoding="utf-8")) for p in sorted(Path(src).rglob("*.py"))
              if "__pycache__" not in p.parts and p.name != LIST.name}
-    shared = {}
+    shared, rows = {}, {}
     for tree in trees.values():
-        for key, value in _constants(tree).items():
-            shared.setdefault(key, set()).add(value)
-    reader = _Reader(shared)
+        for into, found in zip((shared, rows), _constants(tree)):
+            for key, value in found.items():
+                into.setdefault(key, set()).add(value)
+    reader = _Reader(shared, rows)
     sites = []
     for file, tree in trees.items():
-        (chains, own), inner = _chains(tree), set()
+        chains, own, reader.functions = _chains(tree)
+        inner = set()
 
         def walk(node, chain, names, used):
             for child in ast.iter_child_nodes(node):
                 here = {**used, **own.get(id(child), {})}
                 if isinstance(child, (ast.BinOp, ast.Call)) and id(child) not in inner:
-                    found = sorted(reader.paths(child, chain, here) - {""})
+                    found = sorted(reader.paths(child, chain, here, {}) - {""})
                     if found:
                         todo = list(_split(child)[0])
                         while todo:  # the shorter paths inside this one are not sites of their own
@@ -601,6 +813,32 @@ SEEN_FORMS = {
     "environ, subscript": 'p = Path(os.environ["ENGRAM_HOME"]){sub} / "new-thing.txt"',
     "environ, get": 'p = Path(os.environ.get("ENGRAM_HOME", d)){sub} / "new-thing.txt"',
     "getenv": 'p = Path(os.getenv("ENGRAM_HOME")){sub} / "new-thing.txt"',
+    "a parameter by position": 'def f(d):\n    return d / "new-thing.txt"\nf(ENGRAM_HOME{sub})',
+    "a parameter by keyword": 'def f(x, d):\n    return d / "new-thing.txt"\nf(1, d=ENGRAM_HOME{sub})',
+    "a parameter by default": 'def f(d=ENGRAM_HOME{sub}):\n    return d / "new-thing.txt"',
+    "a keyword-only default": 'def f(*, d=ENGRAM_HOME{sub}):\n    return d / "new-thing.txt"',
+    "a parameter of a method": 'class C:\n    def f(self, d):\n        return d / "new-thing.txt"\n'
+                               'C().f(ENGRAM_HOME{sub})',
+    "a parameter at the second call": 'def f(d):\n    return d / "new-thing.txt"\nf(ENGRAM_HOME / "other")\n'
+                                      'f(ENGRAM_HOME{sub})',
+    "a parameter passed on": 'def g(e):\n    return e / "new-thing.txt"\ndef f(d):\n    return g(d)\n'
+                             'f(ENGRAM_HOME{sub})',
+    "a parameter for the file name": 'def f(n):\n    return ENGRAM_HOME{sub} / n\nf("new-thing.txt")',
+    "a returned directory": 'def d():\n    return ENGRAM_HOME{sub}\np = d() / "new-thing.txt"',
+    "a returned path": 'def d(n):\n    return ENGRAM_HOME{sub} / n\np = d("new-thing.txt")',
+    "a directory returned by a method": 'class C:\n    def d(self):\n        return ENGRAM_HOME{sub}\n'
+                                        '    def f(self):\n        return self.d() / "new-thing.txt"',
+    "a return through two functions": 'def a():\n    return ENGRAM_HOME{sub}\ndef b():\n    return a()\n'
+                                      'p = b() / "new-thing.txt"',
+    "the second definition of a name": 'if x:\n    def d():\n        return other\nelse:\n    def d():\n'
+                                       '        return ENGRAM_HOME{sub}\np = d() / "new-thing.txt"',
+    "a starred tuple in joinpath": 'P = ("new-thing.txt",)\np = (ENGRAM_HOME{sub}).joinpath(*P)',
+    "a starred tuple in Path": 'P = ("new-thing.txt",)\np = Path(ENGRAM_HOME{sub}, *P)',
+    "a starred list in join": 'P = ["new-thing.txt"]\np = os.path.join(ENGRAM_HOME{sub}, *P)',
+    "a starred literal": 'p = Path(ENGRAM_HOME{sub}, *("new-thing.txt",))',
+    "plus in a part": 'p = ENGRAM_HOME{sub} / ("new-" + "thing.txt")',
+    "percent in a part": 'p = ENGRAM_HOME{sub} / ("%s.txt" % "new-thing")',
+    "format in a part": 'p = ENGRAM_HOME{sub} / "{{}}.txt".format("new-thing")',
 }
 
 
@@ -665,17 +903,13 @@ def test_a_name_that_refers_to_itself_ends(tmp_path, source, expected):
     assert sorted(_scan(tmp_path, source)) == expected
 
 
-def test_an_unreadable_value_beside_a_readable_one_is_a_finding(tmp_path):
-    source = 'n = "a.json"\nif x:\n    n = make_name()\np = ENGRAM_HOME / n'
-    assert sorted(_scan(tmp_path, source)) == ["?n", "a.json"]
-
-
 @pytest.mark.parametrize("function", [
     'def f():\n    d = other\n    return d / "n"',
     'def f(d):\n    return d / "n"',
     'def f():\n    for d in other:\n        p = d / "n"',
     'def f():\n    return [d / "n" for d in other]',
     'def f():\n    from other import d\n    return d / "n"',
+    'def f():\n    try:\n        g()\n    except E as d:\n        return d / "n"',
 ])
 def test_a_function_name_hides_a_module_name(tmp_path, function):
     assert _scan(tmp_path, 'd = ENGRAM_HOME / "a"\n' + function) == ["a"]
@@ -700,6 +934,107 @@ def test_a_class_body_name_is_not_seen_by_a_method(tmp_path):
     assert _scan(tmp_path, source) == ["a"]
 
 
+# ---------------------------------------------------------------- parameters, returns, built names
+
+@pytest.mark.parametrize("part,expected", [
+    ('"new-" + key + ".txt"', "new-*.txt"),
+    ('".new-%s.txt" % sid', ".new-*.txt"),
+    ('".new-%s-%03d.txt" % (sid, n)', ".new-*-*.txt"),
+    ('"new-%(k)s.txt" % m', "new-*.txt"),
+    ('"new-%d%%.txt" % n', "new-*%.txt"),
+    ('"new-{}-{x:03d}.txt".format(sid, x=n)', "new-*-*.txt"),
+    ('"{0}.txt".format(NAME)', "new-.txt"),
+    ('"{n}.txt".format(n=NAME)', "*.txt"),
+    ('NAME + key', "new-*"),
+    ('key + ".new"', "*.new"),
+    ('a + b', "?a + b"),
+    ('a + f"{b}"', "?a + f'{b}'"),
+    ('"" + a', "?'' + a"),
+    ('"%s" % a', "?'%s' % a"),
+    ('"{}".format(a)', "?'{}'.format(a)"),
+    ('fmt % a', "?fmt % a"),
+])
+def test_a_built_part_is_read(tmp_path, part, expected):
+    assert _scan(tmp_path, 'NAME = "new-"\np = ENGRAM_HOME / (%s)' % part) == [expected]
+
+
+def test_a_built_name_held_in_a_name_is_read(tmp_path):
+    assert _scan(tmp_path, 'def f(k):\n    n = "new-" + k + ".txt"\n    return ENGRAM_HOME / n') == ["new-*.txt"]
+
+
+@pytest.mark.parametrize("source,expected", [
+    # A call gives the parameters of that call, not those of every call.
+    ('def p(n):\n    return ENGRAM_HOME / n\nq = p("a") / "c"\nr = p("b") / "d"',
+     ["a", "a/c", "b", "b/d"]),
+    ('def p(d, n="z"):\n    return d / n\nq = p(ENGRAM_HOME)\nr = p(ENGRAM_HOME / "a", "b")',
+     ["a", "a/b", "a/z", "b", "z"]),
+    # Inside the function itself the two parameters give every combination; a call does not.
+    ('def j(d, n):\n    return d / n\np = j(j(ENGRAM_HOME, "a"), "b") / "z"',
+     ["a", "a/a", "a/b", "a/b/z", "b"]),
+    ('def f(a, d):\n    return d / "n"\nf(*x, ENGRAM_HOME)', []),
+    ('def f(a, d):\n    return d / "n"\nf(**x)', []),
+    ('def f(d):\n    return d / "n"\nother.f(ENGRAM_HOME)', []),
+    ('class C:\n    def f(self, d):\n        return d / "n"\nf(ENGRAM_HOME)', []),
+])
+def test_which_argument_reaches_which_parameter(tmp_path, source, expected):
+    assert sorted(set(_scan(tmp_path, source))) == expected
+
+
+@pytest.mark.parametrize("source,expected", [
+    ('def f(d):\n    f(d)\n    return d / "n"\nf(ENGRAM_HOME)', "n"),
+    ('def f(d):\n    f(d / "x")\n    return d / "n"\nf(ENGRAM_HOME)', "x/n"),
+    ('def f(d):\n    g(d / "x")\ndef g(e):\n    f(e / "y")\n    p = e / "n"\nf(ENGRAM_HOME)', "x/n"),
+    ('def f(d):\n    return f(d / "x")\np = f(ENGRAM_HOME) / "n"\nq = ENGRAM_HOME / "n"', "n"),
+    ('def d(k):\n    return d(k) or ENGRAM_HOME\np = d(1) / "n"', "n"),
+    ('def a():\n    return b() / "x"\ndef b():\n    return a() or ENGRAM_HOME\np = a() / "n"', "x/n"),
+    ('def f(n):\n    f(n + "x")\n    return ENGRAM_HOME / n\nf("n")', "n"),
+    ('def f(d):\n    y = f(d)\n    return y or d\np = f(ENGRAM_HOME) / "n"', "n"),
+])
+def test_functions_that_call_themselves_end(tmp_path, source, expected):
+    assert expected in _scan(tmp_path, source)
+
+
+def test_many_calls_of_a_function_of_itself_end_in_time(tmp_path):
+    calls = "".join('    f(d / "c%d")\n' % i for i in range(12))
+    returns = " or ".join('r(e / "c%d")' % i for i in range(12))
+    source = 'def f(d):\n%s    return d / "n"\nf(ENGRAM_HOME)\ndef r(e):\n    return %s\np = r(ENGRAM_HOME)' \
+             % (calls, returns)
+    started = time.monotonic()
+    assert "c0/n" in _scan(tmp_path, source)
+    assert time.monotonic() - started < 20
+
+
+@pytest.mark.parametrize("method,use", [
+    ("resolve", '(ENGRAM_HOME / "b").resolve() / "new-thing.txt"'),
+    ("join", 'os.path.join(ENGRAM_HOME, "b", "new-thing.txt")'),
+])
+def test_a_method_of_the_file_does_not_hide_the_call_of_that_name(tmp_path, method, use):
+    source = 'class C:\n    def %s(self, *a):\n        return ENGRAM_HOME / "a"\np = %s' % (method, use)
+    assert "b/new-thing.txt" in _scan(tmp_path, source)
+
+
+def test_a_starred_constant_of_another_module_is_read(tmp_path):
+    (tmp_path / "names.py").write_text('STATE_PARTS = ("d", "a.json")\n', encoding="utf-8")
+    assert _scan(tmp_path, "p = ENGRAM_HOME.joinpath(*names.STATE_PARTS)") == ["d/a.json"]
+
+
+def test_a_starred_name_that_cannot_be_read_is_a_finding(tmp_path):
+    assert _scan(tmp_path, "p = ENGRAM_HOME.joinpath(*parts)") == ["?*parts"]
+
+
+# ---------------------------------------------------------------- small rules
+
+def test_a_local_name_spelled_like_the_data_directory_keeps_its_value(tmp_path):
+    source = 'def f():\n    data_dir = ENGRAM_HOME / "a"\n    p = data_dir / "n"'
+    assert _scan(tmp_path, source) == ["a", "a/n"]
+
+
+def test_a_constant_with_two_values_is_not_read(tmp_path):
+    (tmp_path / "one.py").write_text('STATE_NAME = "a.json"\n', encoding="utf-8")
+    (tmp_path / "two.py").write_text('STATE_NAME = "b.json"\n', encoding="utf-8")
+    assert _scan(tmp_path, "p = ENGRAM_HOME / names.STATE_NAME") == ["?names.STATE_NAME"]
+
+
 # One for each form the docstring names as not seen. Each source writes new-thing.txt in real Python.
 NOT_SEEN = {
     "with_name": 'p = (ENGRAM_HOME / "a").with_name("new-thing.txt")',
@@ -711,8 +1046,22 @@ NOT_SEEN = {
     "subscript": 'p = cfg["data_dir"] / "new-thing.txt"',
     "parent": 'p = (ENGRAM_HOME / "a.db").parent / "new-thing.txt"',
     "environment held elsewhere": 'e = os.environ\np = Path(e["ENGRAM_HOME"]) / "new-thing.txt"',
-    "parameter": 'def f(d):\n    return d / "new-thing.txt"\nf(ENGRAM_HOME)',
-    "returned by a function": 'def d():\n    return ENGRAM_HOME / "a"\np = d() / "new-thing.txt"',
+    "a constructor": 'class C:\n    def __init__(self, d):\n        self.p = d / "new-thing.txt"\nC(ENGRAM_HOME)',
+    "a function handed over": 'def f(d):\n    return d / "new-thing.txt"\nrun(f, ENGRAM_HOME)',
+    "a lambda": 'f = lambda d: d / "new-thing.txt"\nf(ENGRAM_HOME)',
+    "another name of the function": 'def f(d):\n    return d / "new-thing.txt"\ng = f\ng(ENGRAM_HOME)',
+    "a method called on its class": 'class C:\n    def f(self, d):\n        return d / "new-thing.txt"\n'
+                                    'C.f(C(), ENGRAM_HOME)',
+    "a starred directory in join": 'P = (ENGRAM_HOME, "new-thing.txt")\np = os.path.join(*P)',
+    "a starred directory in Path": 'P = (ENGRAM_HOME, "new-thing.txt")\np = Path(*P)',
+    "a property": 'class C:\n    @property\n    def d(self):\n        return ENGRAM_HOME\n    def f(self):\n'
+                  '        return self.d / "new-thing.txt"',
+    "a starred argument": 'def f(d):\n    return d / "new-thing.txt"\nf(*(ENGRAM_HOME,))',
+    "yielded by a function": 'def d():\n    yield ENGRAM_HOME\nfor p in map(str, d()):\n    q = d() / "new-thing.txt"',
+    "awaited": 'async def d():\n    return ENGRAM_HOME\nasync def f():\n    p = await d() / "new-thing.txt"',
+    "and": 'p = (other and ENGRAM_HOME) / "new-thing.txt"',
+    "a file name returned by a function": 'def n():\n    return "new-thing.txt"\np = ENGRAM_HOME / n()',
+    "plus as the directory": 'p = (ENGRAM_HOME / ("a" + x)).parent / "new-thing.txt"',
     "attribute": 'class C:\n    def f(self):\n        self.d = ENGRAM_HOME / "a"\n'
                  '        return self.d / "new-thing.txt"',
     "unpacking": 'd, e = ENGRAM_HOME / "a", 1\np = d / "new-thing.txt"',
@@ -744,6 +1093,20 @@ def test_a_folder_line_does_not_cover_a_new_file_in_the_static_guard(tmp_path):
     problems = _problems(tmp_path, 'p = ENGRAM_HOME / "diary" / "new-thing.txt"',
                          "*::*::diary::not-state: record folder: diary entries\n")
     assert any("names 'diary/new-thing.txt'," in p for p in problems), problems
+
+
+def test_a_function_of_another_module_is_not_followed(tmp_path):
+    (tmp_path / "names.py").write_text('def state_dir():\n    return ENGRAM_HOME / "a"\n'
+                                       'def write(d):\n    return d / "new-thing.txt"\n', encoding="utf-8")
+    for source in ('from names import state_dir\np = state_dir() / "new-thing.txt"',
+                   'import names\np = names.state_dir() / "new-thing.txt"',
+                   'from names import write\nwrite(ENGRAM_HOME)'):
+        assert _scan(tmp_path, source) == ["a"]  # the site of names.py itself
+
+
+def test_a_call_in_this_file_stands_for_the_calls_from_other_files(tmp_path):
+    (tmp_path / "other.py").write_text('import planted\nplanted.write("new-thing.txt")\n', encoding="utf-8")
+    assert _scan(tmp_path, 'def write(n):\n    return ENGRAM_HOME / n\nwrite("a")') == ["a", "a"]
 
 
 def test_only_python_files_are_read(tmp_path):

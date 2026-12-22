@@ -64,6 +64,14 @@ Ids of nodes already shown in a session. A helper's ids land in its parent's rec
 - Written by: `hooks/claude/_hooklib.py`
 - Shape: `rows`; grows: trimmed; can hold words from the work: yes
 
+#### `recall-route-ledger`
+
+What each recall route ranked and showed, one file per route and session, written while the recall probe is on. The in-context check reads the shown ids back, so a helper's ids count for its parent.
+
+- Where: `probe/mods-recall/<session id>/routes/<route>.jsonl`
+- Written by: `hooks/claude/_hooklib.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
 #### `feeling-nudge-active`
 
 A pending request to tag the next feeling report with its source. Any mind can spend it today. The memory server writes it, so it cannot tell a helper from its parent: it is per session at best. The source for after a compaction is never armed.
@@ -458,6 +466,22 @@ Backup jobs waiting and done.
 - Written by: `engram_snapshot_worker.py`
 - Shape: `rows`; grows: trimmed; can hold words from the work: yes
 
+#### `backup-last-seq`
+
+The highest sequence number the backup queue has given out. A plain text number.
+
+- Where: `db-backup/.pending/last-seq`
+- Written by: `engram_snapshot_worker.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `backup-discard-request`
+
+A request, made by hand, to discard one set-aside backup job. The backup worker acts on it and removes it.
+
+- Where: `db-backup/.pending/discard-<turn>-<seq>.request`
+- Written by: `tools/snapshot_set_aside.py`, `engram_snapshot_worker.py (removes it)`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
 #### `presence-mode`
 
 A set presence mode that overrides the derived one.
@@ -650,6 +674,14 @@ Findings of the same-batch check. It stops growing at a limit of its own.
 - Written by: `hooks/claude/_same_batch_shadow.py`
 - Shape: `rows`; grows: can grow; can hold words from the work: yes
 
+#### `same-batch-cap-reached`
+
+A marker that the ledger of the same-batch check is at its limit and the row saying so is written. Removed when the ledger is below the limit again.
+
+- Where: `same-batch-shadow/cap-reached`
+- Written by: `hooks/claude/_same_batch_shadow.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
 #### `telemetry`
 
 Telemetry rows, one file per process until they are read into a database.
@@ -736,6 +768,14 @@ Which graph contents the latest dated archive holds, so an unchanged graph is no
 
 - Where: `db-backup/.watermark.json`
 - Written by: `tools/backup_knowledge_db.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `health-dream-projection`
+
+The measures of the latest health checkpoint, one for each metric, for the dream. Replaced at each checkpoint.
+
+- Where: `health-snapshots/health-snapshot-dream.json`
+- Written by: `health/engine.py`
 - Shape: `json`; grows: fixed; can hold words from the work: no
 
 #### `codex-compact-prompt`

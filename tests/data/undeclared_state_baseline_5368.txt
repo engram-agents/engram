@@ -16,15 +16,27 @@
 *::*::compact::not-state: folder: the compaction files in it are declared one by one
 *::*::db-backup::not-state: folder: holds the dated archives and the backup queue
 *::*::db-backup/.pending::not-state: folder: holds the backup queue and the captured snapshots
+*::*::db-backup/.pending/*.tmp::not-state: not a path of its own: a temporary file that is renamed into place
+*::*::db-backup/.pending/drainer.lock::not-state: lock: held by the backup worker while it drains
+*::*::db-backup/.pending/queue.lock::not-state: lock: held while the backup queue is changed
+*::*::db-backup/.pending/set-aside-*-*.db::not-state: database: the captured snapshot of a set-aside backup job
+*::*::db-backup/.pending/set-aside-*-*.db*::not-state: database: a set-aside snapshot and its SQLite side files
+*::*::db-backup/.pending/split.lock::not-state: lock: held while the text dump is split
 *::*::db-backup/binary::not-state: archive: binary copies of the graph store
+*::*::db-backup/knowledge-*.db::not-state: archive: dated binary copies of the graph store
+*::*::db-backup/pre-migration-v*-*.db::not-state: archive: a binary copy of the graph store taken before a migration
 *::*::diary::not-state: record folder: diary entries
 *::*::engram-surface-daemon.py::not-state: installed code: the recall daemon script
 *::*::engram_idf.py::not-state: installed code: a module of the runtime
+*::*::engramd_owner_flags.py::not-state: installed code: a module of the runtime
+*::*::engramd_read_templates.json.not-found::not-state: not a path of its own: a name that is never written, given to the loader when the list is missing
 *::*::evidence-archive::not-state: archive: copies of evidence
 *::*::forum-token::not-state: secret: a credential, not state
 *::*::health-snapshots::not-state: record folder: health snapshots and their database
+*::*::health-snapshots/*-*-*.json::not-state: record folder: one health snapshot for each checkpoint
 *::*::history::not-state: record folder: history entries
 *::*::history/*.md::not-state: record folder: history entries, one file for each day
+*::*::history/dream::not-state: record folder: dream records
 *::*::hook-overflow/9999999999-*.txt::not-state: not a path of its own: a sample name that only measures a length
 *::*::hooks::not-state: installed code: hook scripts or git hooks
 *::*::hooks.scatter-backup::not-state: installed code: old hooks moved aside by setup
@@ -33,12 +45,17 @@
 *::*::knowledge.sql.d/MANIFEST.json::not-state: record folder: the manifest of the text dump
 *::*::logs::not-state: folder: the session logs and fallback logs in it are declared
 *::*::logs/index.db::not-state: database: the index of the logs
+*::*::logs/sessions::not-state: folder: the session event logs in it are declared
 *::*::marketplace::not-state: installed code: the plugin tree
 *::*::marketplace/plugins/engram::not-state: installed code: the plugin tree
+*::*::marketplace/plugins/engram/hooks/start-engram-daemon.sh::not-state: installed code: a script named in a restart command
 *::*::marketplace/plugins/engram/server.py::not-state: installed code: the memory server
+*::*::marketplace/plugins/engram/tools/engramd-owner-home-key.sh::not-state: installed code: a script named in a restart command
+*::*::marketplace/plugins/engram/tools/setup-surface-daemon-service.sh::not-state: installed code: a script named in a restart command
 *::*::migrations/cites-step3::not-state: record folder: records of the one-time citation migration
 *::*::migrations/cites-step3/already-covered-*.json::not-state: record folder: records of the one-time citation migration
 *::*::migrations/cites-step3/frozen-history-*.json::not-state: record folder: records of the one-time citation migration
+*::*::migrations/cites-step3/knowledge-before-cites-step3-*.db::not-state: archive: the copy of the graph store taken before the citation migration
 *::*::migrations/cites-step3/ledger-*.json::not-state: record folder: records of the one-time citation migration
 *::*::migrations/cites-step3/lost-relation-*.json::not-state: record folder: records of the one-time citation migration
 *::*::migrations/cites-step3/needs-seat-read-*.json::not-state: record folder: records of the one-time citation migration
@@ -48,11 +65,15 @@
 *::*::recall-daemon.lockdir::not-state: lock: held by the recall daemon
 *::*::recall-daemon.sock::not-state: socket: the recall daemon listens on it
 *::*::run/engramd.sock::not-state: socket: the owner process listens on it
+*::*::same-batch-shadow::not-state: folder: the files of the same-batch check in it are declared
+*::*::same-batch-shadow/lock::not-state: lock: held by the same-batch check
+*::*::secrets::not-state: secret: the folder of credentials, not state
 *::*::server.py::not-state: installed code: the memory server
 *::*::session-logs-archive::not-state: archive: copies of session logs
 *::*::session-start-overflow::not-state: record folder: one file for each cut start message
 *::*::session-start-overflow/*-*.md::not-state: record folder: one file for each cut start message
 *::*::sessions::not-state: folder: the per-session files in it are declared one by one
+*::*::snapshots::not-state: database: the folder of the published copy of the graph store
 *::*::telemetry::not-state: folder: its row files are declared
 *::*::telemetry/records.db::not-state: database: the telemetry rows read in from the row files
 *::*::tool_timing.db::not-state: database: tool timing
@@ -61,17 +82,44 @@
 *::*::transcript-archive::not-state: archive: daily transcripts
 *::*::tripwire-overflow::not-state: record folder: one file for each cut tripwire message
 *::*::tripwire-overflow/*-*.txt::not-state: record folder: one file for each cut tripwire message
+*::*::upgrade-logs::not-state: folder: the upgrade logs in it are declared
 bootstrap.py::_memory_found::?name::not-state: not a path of its own: a loop over two declared files and the history and diary folders
 engram_core.py::_commit_snapshot_sync::?fname::not-state: not a path of its own: a loop over declared files that go into the backup
+engram_core.py::_finish_binary_backup::db-backup/?filename::not-state: archive: a binary copy of the graph store
 engram_core.py::_install_rewrite_guard::?hooks::not-state: installed code: the hooks folder that git names
 engram_core.py::_install_rewrite_guard::?hooks/reference-transaction::not-state: installed code: a git hook
-engram_signature.py::_find_marker::sessions/?sid + '.json'::not-state: not a path of its own: a session marker, declared as session-marker
+engram_core.py::_write_binary_backup::db-backup/?filename::not-state: archive: a binary copy of the graph store
+engram_snapshot_backlog.py::_scan::db-backup/.pending/?base::not-state: database: captured snapshots, only their size is read
 engram_snapshot_worker.py::_commit_snapshot_files::?f::not-state: not a path of its own: a loop over declared files that go into the backup
-engram_snapshot_worker.py::_pending_dir::?*_PENDING_SUBPATH::not-state: folder: holds the backup queue and the captured snapshots
-engram_snapshot_worker.py::make_layout_commit::?*_PENDING_SUBPATH::not-state: folder: holds the backup queue and the captured snapshots
-engramd_owner.py::EngramdOwner._load_read_registry::?READ_TEMPLATES_FILENAME + '.not-found'::not-state: not a path of its own: a name that is never written, given to the loader when the list is missing
-hooks/claude/_hooklib.py::resolve_runtime_dir::?sentinel::not-state: installed code: looks for a runtime file
+engram_snapshot_worker.py::_finish_set_aside_renames::db-backup/.pending/?old_name + sfx::not-state: database: a captured snapshot of the graph store
+engram_snapshot_worker.py::_process_discard_requests::db-backup/.pending/?_snapshot_name(turn, seq)::not-state: database: a captured snapshot of the graph store
+engram_snapshot_worker.py::_process_job::db-backup/.pending/?job.get('snapshot', _snapshot_name(turn, seq))::not-state: database: a captured snapshot of the graph store
+engram_snapshot_worker.py::_regenerate_derived_files::db-backup/.pending/?job.get('snapshot', _snapshot_name(turn, seq))::not-state: database: a captured snapshot of the graph store
+engram_snapshot_worker.py::_rename_set_aside_snapshot::db-backup/.pending/?new_name + suffix::not-state: database: a captured snapshot of the graph store
+engram_snapshot_worker.py::_rename_set_aside_snapshot::db-backup/.pending/?old_name::not-state: database: a captured snapshot of the graph store
+engram_snapshot_worker.py::owner_snapshot_dest::db-backup/.pending/?_snapshot_name(turn, seq)::not-state: database: a captured snapshot of the graph store
+engram_snapshot_worker.py::write_durable_snapshot::db-backup/.pending/?_snapshot_name(turn, seq)::not-state: database: a captured snapshot of the graph store
+health/engine.py::_latest_snapshot_filename::health-snapshots/?name::not-state: record folder: health snapshots, read to find the newest
+health/engine.py::read_latest_composed_summary::health-snapshots/?filename::not-state: record folder: health snapshots, read to find the newest
+hooks/claude/_hooklib.py::build_exclusion_resolver::probe/mods-recall/?sid/routes::not-state: folder: the route ledgers in it are declared
+hooks/claude/_hooklib.py::write_route_ledger::probe/mods-recall/?sid::not-state: record folder: the recall probe directory of one session
+hooks/claude/_hooklib.py::write_route_ledger::probe/mods-recall/?sid/routes::not-state: folder: the route ledgers in it are declared
+hooks/claude/_hooklib.py::write_route_ledger::probe/mods-recall/?sid/routes/*.jsonl::not-state: not a path of its own: declared as recall-route-ledger
+hooks/claude/engram-model-gate-pretool.py::_prune_fallback_logs::logs/?name::not-state: not a path of its own: a loop that removes old fallback logs
 hooks/claude/engram-session-start-hook.py::history_arc_block::history/?name::not-state: record folder: history entries, listed to find the newest
 hooks/claude/engram-session-start-hook.py::prune_stale_session_markers::sessions/?name::not-state: not a path of its own: a loop that removes old session markers
 tools/away_night_wake.py::_resolve_charge::?name::not-state: not a path of its own: reads the boot charge files declared as boot-charge-override and boot-charge-profile
+tools/backup_remote_repair.py::_take_drainer_lock::?DRAINER_LOCK_REL::not-state: lock: the backup worker's drainer lock
+tools/check_stale_processes.py::_judge::?pidfile::not-state: not a path of its own: a loop over declared process id and ready files
 tools/compact-request.py::main::compact/?name::not-state: not a path of its own: a loop that removes declared compaction files
+tools/dream_pickup.py::_latest::history/dream/?f::not-state: record folder: dream records
+tools/dream_pickup.py::_latest::history/dream/?names[-1]::not-state: record folder: dream records
+tools/dream_pickup.py::_locked::history/dream/?names[-1]::not-state: record folder: dream records
+tools/dream_pickup.py::_write_atomic::history/dream/?names[-1]::not-state: record folder: dream records
+tools/dream_pickup.py::main::history/dream/?names[-1]::not-state: record folder: dream records
+tools/restore_drill.py::_home_state::?name::not-state: not a path of its own: a loop that reads the graph store and its side files
+tools/secrets_check.py::check::secrets/?name::not-state: secret: the credentials, listed to check their modes
+tools/secrets_check.py::check.judge::secrets/?name::not-state: secret: the credentials, listed to check their modes
+tools/study_queue.py::dream_candidates::history/dream/?names[-1]::not-state: record folder: dream records
+tools/study_queue.py::latest_dream_report::history/dream/?names[-1]::not-state: record folder: dream records
+tools/upgrade_flow.py::latest_log::upgrade-logs/?name::not-state: not a path of its own: reads the newest of the declared upgrade logs
