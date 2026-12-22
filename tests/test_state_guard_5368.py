@@ -141,6 +141,10 @@ UNSEEN = {
     "surface-daemon-log", "forum-updates-cursor", "forum-mention-seen", "forum-mention-cursor",
     # no code under src/engram builds the name
     "boot-env", "ask-files",
+    "loop-scratch", "upgrade-pre-sha", "repo-aliases", "dream-person-known-findings", "forum-url-answer",
+    "forum-url-hint", "viz-agents", "viz-server-output", "ci-cost-record", "codex-loop-host-state",
+    "boot-cwd", "wake-checker-heartbeat", "credential-probe-result", "selfreload-rows",
+    "selfreload-last-replace",
 }
 
 
@@ -1086,8 +1090,7 @@ NOT_SEEN = {
     "augmented": 'd = ENGRAM_HOME\nd /= "new-thing.txt"',
     "nonlocal": 'def f():\n    d = None\n    def g():\n        nonlocal d\n        d = ENGRAM_HOME\n    g()\n'
                 '    return d / "new-thing.txt"',
-    "a value beside a literal": 'def f(n):\n    if not n:\n        n = "a.json"\n    return ENGRAM_HOME / n\n'
-                                'f("new-thing.txt")',
+    "a value beside a literal": 'n = "a.json"\nfor n in ("new-thing.txt",):\n    p = ENGRAM_HOME / n',
     "a parameter called home": 'def f(home):\n    return home / "new-thing.txt"',
 }
 

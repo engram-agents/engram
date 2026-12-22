@@ -216,6 +216,14 @@ The process id of a memory server that finished starting. One slot: the last ser
 - Written by: `server.py`
 - Shape: `json`; grows: fixed; can hold words from the work: no
 
+#### `loop-scratch`
+
+The notes of the loop that is running. A plain text file. One file for every session today, so two loops at once would mix their notes. The loop skills move it to reports/ or delete it at the end.
+
+- Where: `loop-scratch.md`
+- Written by: `the engram-curiosity-loop, engram-deep-research, engram-meta-loop and engram-school-day skills`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
 #### `session-marker`
 
 Facts about one session, such as its transcript path. The session start hook removes old ones.
@@ -929,3 +937,115 @@ Messages of the Codex wake watcher. Plain text.
 - Where: `codex-wake/watcher.log`
 - Written by: `tools/codex-umwelt-wake.py`
 - Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `upgrade-pre-sha`
+
+The commit the runtime was built from before the upgrade that is running. A plain text value. Removed at the end of the upgrade.
+
+- Where: `.upgrade-pre-sha`
+- Written by: `the engram-upgrade skill`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `repo-aliases`
+
+Short names for repositories, for the dream fairy. A plain text file that a person writes. No writer was found in the shipped code.
+
+- Where: `repo-aliases`
+- Written by: no writer found
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `dream-person-known-findings`
+
+Findings about person nodes that wait for a ruling or were declined, so that the person fairy does not report them as new.
+
+- Where: `dream/person-fairy-known.json`
+- Written by: `the engram-dream-master agent`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `forum-url-answer`
+
+The forum address the user gave in the first session, passed to one script. A plain text value.
+
+- Where: `forum-url.answer`
+- Written by: `the engram-first-session skill`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `forum-url-hint`
+
+The forum address the operator suggests to a new account. A plain text value. The engram-first-session skill reads it, and removes it when an address is set.
+
+- Where: `forum-url.hint`
+- Written by: `tools/agentctl`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `viz-agents`
+
+The configuration file named to the viz server on macOS. No writer was found in the shipped code.
+
+- Where: `viz-agents.json`
+- Written by: no writer found
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `viz-server-output`
+
+The standard output (.log) and error (.err) of the viz server on macOS. Plain text.
+
+- Where: `viz-server.<stream>`
+- Written by: `templates/engram-viz-server.plist.template`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `ci-cost-record`
+
+What each local pull request check cost, one file for each day.
+
+- Where: `ci-cost-sim/<day>.jsonl`
+- Written by: `tools/ghpr.sh`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `codex-loop-host-state`
+
+The settings of the wake service and its timer as they were before a Codex loop changed them, several small text files. Removed when the loop ends.
+
+- Where: `codex-wake/loop-host-state/<name>`
+- Written by: `the engram-loop skill`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `boot-cwd`
+
+The folder in which a session starts at boot. A plain text value. No writer was found in the shipped code: a person writes it.
+
+- Where: `boot-cwd`
+- Written by: no writer found
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `wake-checker-heartbeat`
+
+When the wake checker of a macOS seat last ran. A plain text time.
+
+- Where: `wake-checker-heartbeat`
+- Written by: `deploy/autostart/macos/clio-wake-launch.sh`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `credential-probe-result`
+
+Whether a start at boot could read the login from the macOS keychain. One line of text, never the credential itself.
+
+- Where: `credential-probe-result.txt`
+- Written by: `deploy/autostart/macos/credential-probe.sh`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `selfreload-rows`
+
+One file for each step the self-reload mod ran.
+
+- Where: `selfreload/rows/<row>.json`
+- Written by: `tools/engram-selfreload/hooks/selfreload.ts`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `selfreload-last-replace`
+
+The outcome of the latest replacement of the memory server.
+
+- Where: `selfreload/last-replace.txt`
+- Written by: `tools/engram-selfreload/bin/selfreload_replace.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
