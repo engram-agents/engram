@@ -18,6 +18,11 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
+- `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
+  row or file with the reason (part of #5354).
+- The build engine can produce an Antigravity bundle with `--target antigravity` [part of #3074]. The bundle carries
+  the skills, the memory server config and the hook scripts; no hooks are wired and no agents ship. It is built and
+  tested by the build tests, and has not yet been run inside Antigravity. The installer does not offer it yet.
 - The engramd owner's `ping` reply may carry `build_stamp` and `build_commit`, the build it was started from, and the
   build records `build_commit` in its manifest (part of #5318). Nothing compares them at session start yet.
 
@@ -68,6 +73,7 @@ with an `-alpha` suffix during the alpha phase.
   page cache. The index is built by the usual start-up setup, once the store has a row it covers, and the schema
   version does not change. If it cannot be
   built, one line on stderr names it, start-up goes on and the next start tries again (part of #4271).
+- The `engram-baton` skill now names the command to run when `baton` is not on PATH, as on a Mac seat (#5306).
 - `tools/model_switch_read.py draw` no longer orders the cards by the key that selects them, which could put one
   source's cards together in a block (#5286). The order now uses its own key, in both the default and the `--window`
   draw, and `key.json` records `"order": "order-key-v1"`. A draw with a given seed therefore gives the same items as

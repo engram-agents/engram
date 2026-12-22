@@ -2,7 +2,7 @@
 
 Usage:
     python3 -m tools.engine.cli build [--tier T] [--output DIR]
-                                      [--target <claude-code|codex>]
+                                      [--target <claude-code|codex|antigravity>]
                                       [--identity <self|foreign>]
                                       [--engram-home PATH]
     python3 -m tools.engine.cli plan <flow>
@@ -23,9 +23,9 @@ Exit codes for `run`:
 Flag-compatible with tools/build-plugin.sh (build subcommand):
     --tier <essential|convenience|dev>   depth tier (default: manifest's default_tier)
     --output <DIR>                        output directory (default: build/plugin)
-    --target <claude-code|codex>          platform target (default: claude-code)
+    --target <claude-code|codex|antigravity>  platform target (default: claude-code)
     --identity <self|foreign>             identity scope (default: self)
-    --engram-home <PATH>                  ENGRAM_HOME path for foreign/codex bundles
+    --engram-home <PATH>                  ENGRAM_HOME path for foreign/codex/antigravity bundles
     --help / -h                           show help and exit
 
 Must be run from the repo root (the directory containing server.py).
@@ -89,7 +89,7 @@ def build_command(args: list[str]) -> int:
         "--target",
         default="claude-code",
         metavar="TARGET",
-        help="Platform target: claude-code (default) or codex",
+        help="Platform target: claude-code (default), codex or antigravity",
     )
     parser.add_argument(
         "--identity",
@@ -135,7 +135,7 @@ def build_command(args: list[str]) -> int:
         print(
             "Usage: python3 -m tools.engine.cli build "
             "[--tier <essential|convenience|dev>] [--output DIR]\n"
-            "       [--target <claude-code|codex>] [--identity <self|foreign>]\n"
+            "       [--target <claude-code|codex|antigravity>] [--identity <self|foreign>]\n"
             "       [--engram-home PATH]\n"
             "\n"
             "Assembles the ENGRAM plugin tree.\n"
@@ -145,7 +145,7 @@ def build_command(args: list[str]) -> int:
             "                      Default: the manifest's default_tier (convenience).\n"
             "                      Cumulative: dev includes convenience includes essential.\n"
             "  --output <DIR>      Output directory. Default: build/plugin\n"
-            "  --target <TARGET>   Platform target: claude-code (default) or codex.\n"
+            "  --target <TARGET>   Platform target: claude-code (default), codex or antigravity.\n"
             "  --identity <scope>  Identity scope: self (default) or foreign.\n"
             "                      foreign drops identity_coupled entries and runs a\n"
             "                      leak-scan over the emitted bundle.\n"
@@ -164,7 +164,7 @@ def build_command(args: list[str]) -> int:
         return 0
 
     # Validate --target
-    valid_targets = {"claude-code", "codex"}
+    valid_targets = {"claude-code", "codex", "antigravity"}
     if parsed.target not in valid_targets:
         print(
             f"[build-plugin] ERROR: Unknown --target {parsed.target!r}. "

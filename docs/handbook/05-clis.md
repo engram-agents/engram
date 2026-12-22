@@ -49,10 +49,10 @@
 
 ### 4. engine — plugin build system
 **what** — Multi-phase plugin assembly + flow-execution CLI; tiered output, platform targets (the depth tier is the only build filter; one retired build switch is still accepted and ignored, with one stderr line, #4255).
-**verbs** — build (--tier, --output, --target claude-code|codex, --identity, --engram-home) · plan · run (--ack-changeset, --allow-branch) · doctor.
+**verbs** — build (--tier, --output, --target claude-code|codex|antigravity, --identity, --engram-home) · plan · run (--ack-changeset, --allow-branch) · doctor.
 **state surfaces** — R: src/build/packaging/tiers.json, src/build/packaging/platforms/*.json; W: build/plugin/.
 **tier** — convenience.
-**status** — PROD-VERIFIED for claude-code target (every build); **codex target SCAFFOLDED-UNTESTED** — handlers exist (build.py:206–302: emit_codex_plugin_json, emit_codex_mcp_json, rewrite_hooks_for_codex) but no codex-target test. (#803 shipped it 2026-06-05; expected-young.)
+**status** — PROD-VERIFIED for claude-code target (every build); **codex target SCAFFOLDED-UNTESTED** — handlers exist (build.py:206–302: emit_codex_plugin_json, emit_codex_mcp_json, rewrite_hooks_for_codex) but no codex-target test. (#803 shipped it 2026-06-05; expected-young.) **antigravity target**: built and tested by the build tests, not yet run inside Antigravity.
 **tests** — test_engine_flows.py, test_engine_unit.py, test_engine_phase3.py, test_engine_steps.py.
 
 ## Secondary CLI-capable tools (tiered)

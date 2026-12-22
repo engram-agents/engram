@@ -16,11 +16,37 @@ import os
 import re
 import subprocess
 import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VAR = "SOURCE_DATE_EPOCH"
+STAMP_FORMAT = "%Y%m%d%H%M%S"
+
+
+def _clock_stamp():
+    return datetime.now(tz=timezone.utc).strftime(STAMP_FORMAT)
+
+
+def _wait_past(stamp, limit=10.0):
+    """Wait until the wall clock is at least 2 seconds past ``stamp``.
+
+    A fixed sleep is not enough: ``time.sleep`` follows the monotonic clock,
+    the stamp follows the wall clock, and time sync can step the wall clock
+    back. The margin is 2 seconds, not 1, so that a one-second step back after
+    this returns still leaves the next stamp later than ``stamp``.
+    """
+    first = datetime.strptime(stamp, STAMP_FORMAT).replace(tzinfo=timezone.utc)
+    target = (first + timedelta(seconds=2)).strftime(STAMP_FORMAT)
+    deadline = time.monotonic() + limit
+    while _clock_stamp() < target:
+        if time.monotonic() >= deadline:
+            pytest.fail(
+                f"wall clock did not reach {target} within {limit} s "
+                f"(it reads {_clock_stamp()})"
+            )
+        time.sleep(0.05)
 
 
 def _cbv():
@@ -71,7 +97,7 @@ def test_stamp_is_utc_under_a_non_utc_zone(monkeypatch, tmp_path):
 def test_set_same_value_twice_is_identical_across_seconds(monkeypatch, tmp_path):
     monkeypatch.setenv(VAR, "1700000000")
     a = _cbv()(str(tmp_path), "0.1.0")
-    time.sleep(1.1)
+    _wait_past(_clock_stamp())
     b = _cbv()(str(tmp_path), "0.1.0")
     assert a == b
 
@@ -100,7 +126,7 @@ def test_plus_inner_whitespace_underscore_unicode_digits_refuse(monkeypatch, tmp
 def test_unset_uses_clock_and_seconds_apart_differ(monkeypatch, tmp_path):
     monkeypatch.delenv(VAR, raising=False)
     a = _cbv()(str(tmp_path), "0.1.0")
-    time.sleep(1.1)
+    _wait_past(a.split("-dev.")[1][:14])
     b = _cbv()(str(tmp_path), "0.1.0")
     assert a != b
     assert re.match(r"^0\.1\.0-dev\.\d{14}\.", a)
@@ -244,13 +270,13 @@ def test_two_builds_same_epoch_have_equal_tree_digest_unset_differs(monkeypatch,
 
     monkeypatch.setenv(VAR, "1700000000")
     _build_real(tmp_path, "a")
-    time.sleep(1.1)  # a clock read anywhere in the build would now differ
+    _wait_past(_clock_stamp())  # a clock read anywhere in the build would now differ
     _build_real(tmp_path, "b")
     assert digest(str(tmp_path / "a")) == digest(str(tmp_path / "b"))
 
     # Control: with the variable unset, the same helper says the roots differ.
     monkeypatch.delenv(VAR, raising=False)
-    _build_real(tmp_path, "c")
-    time.sleep(1.1)
+    c = _build_real(tmp_path, "c")
+    _wait_past(c["build_stamp"])
     _build_real(tmp_path, "d")
     assert digest(str(tmp_path / "c")) != digest(str(tmp_path / "d"))

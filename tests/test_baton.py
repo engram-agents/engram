@@ -2056,6 +2056,8 @@ class TestClaim:
             'subcommand:merge:help': 'Gate-checked squash merge for a PR baton',
             'subcommand:repo-add:metavar': 'repo-add',
             'subcommand:repo-add:help': 'Append an agent repo row (a baton-id prefix -> owner/repo) to your own file',
+            'subcommand:repo-list:metavar': 'repo-list',
+            'subcommand:repo-list:help': 'Read-only: list the effective prefix -> repo table and every refused agent row',
             'subcommand:ready:metavar': 'ready',
             'subcommand:ready:help': 'Read-only owner-press readiness check (never merges)',
         }, (
