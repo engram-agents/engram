@@ -138,7 +138,7 @@ Three genres of inter-agent communication, only one of which baton-grab replaces
 | Add a participant to an existing baton | `baton add-participant <id> <agent>` |
 | Rename a Project's title | `baton rename <id> --title "<new>"` |
 | Add your own prefix -> repo row (on the host that holds the login map) | `baton repo-add <PREFIX> <owner/repo>` |
-| See the effective prefix -> repo table and refused rows (read-only) | `baton repo-list` |
+| See the effective prefix -> repo table and refused rows (read-only; on the host that holds the login map) | `baton repo-list` |
 | Inspect a project (read-only) | `baton show <id>` |
 | List your in-court batons | `baton mine` |
 | List all active projects | `baton status` |

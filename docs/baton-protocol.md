@@ -303,7 +303,8 @@ Besides `map` and `repos`, the admin map may carry `allowed_orgs` and `row_write
 append-only file, `baton-repos.d/<agent>.jsonl` beside the map. The loader merges them
 into the `repos` table above. An agent row may define a prefix, never redefine an admin
 one, and a prefix that two files claim for different repos is refused. Without both keys,
-agent rows are off.
+agent rows are off. A rows file
+also needs the Linux append-only attribute, so on macOS every row file is refused.
 
 `baton repo-add <PREFIX> <owner/repo>` appends one row. `baton repo-list` is read-only:
 it prints every effective prefix with its repo and `admin` or `agent`, then every refused
