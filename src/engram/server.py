@@ -6374,7 +6374,7 @@ def engram_add_lesson(payload_json: str) -> str:
                 non-current, or wrong-type pair) refuses the whole call.
 
     Returns:
-        JSON with lesson ID, confidence, linked incidents, and similar
+        JSON with lesson ID, linked incidents, and similar
         existing lessons for consolidation hints. On payload-parsing failure,
         returns {"error": "..."}. When the claim is command-shaped and no
         situation_pattern was given, also returns `unarmed_warning` (advisory
