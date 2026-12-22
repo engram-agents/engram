@@ -23,6 +23,9 @@ with an `-alpha` suffix during the alpha phase.
 - The build engine can produce an Antigravity bundle with `--target antigravity` [part of #3074]. The bundle carries
   the skills, the memory server config and the hook scripts; no hooks are wired and no agents ship. It is built and
   tested by the build tests, and has not yet been run inside Antigravity. The installer does not offer it yet.
+- A declared list of ENGRAM's internal state and one module that reads and writes it (`engram_state_list.py`,
+  `engram_state.py`, described in `docs/ENGRAM_STATE.md`). Nothing uses the module yet, so no seat behaves
+  differently (part of #5368).
 - The engramd owner's `ping` reply may carry `build_stamp` and `build_commit`, the build it was started from, and the
   build records `build_commit` in its manifest (part of #5318). Nothing compares them at session start yet.
 

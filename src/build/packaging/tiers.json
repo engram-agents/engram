@@ -11,6 +11,12 @@
     "degraded_threshold": 0.5,
     "dynamic_dispatch_exclusions": [
       {
+        "file": "engram_state.py",
+        "line": 508,
+        "reason": "StateStore._fresh calls the function an entry's rebuild field names, from the in-module REBUILDERS table (or one a test passes in); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
+        "zero_emit_file": true
+      },
+      {
         "file": "engramd_ledger.py",
         "line": 124,
         "reason": "encode_reply picks a recording op's minimal reply form from the in-module MINIMAL_FORMS table (pure functions over a reply dict); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
@@ -349,6 +355,16 @@
       "path": "engram_regular_io.py",
       "tier": "essential",
       "note": "Non-blocking, regular-file-only text opens (open_regular_text / read_regular_text / open_regular_text_write / open_regular_text_append; #3591, #3628): a FIFO at a config/marker/log path raises OSError instead of hanging a hook under its 5 s timeout. Stdlib-only. Also holds the shared pidfile write (write_pidfile, NotRegularFile, describe_file_kind, kind_of_path; #3773). Essential because engram_config_io and engram_log_emitter import it (hard dependencies), as does engramd_owner.py, and so do the Convenience-tier tools monitor-supervisor.py and codex-umwelt-wake.py (hard dependencies; they refuse with a named error if it is missing) (hooks/_hooklib.py keeps its own identical copy, pinned by tests/test_regular_io_parity_3628.py). Layering: hooks import core, never the reverse."
+    },
+    {
+      "path": "engram_state.py",
+      "tier": "essential",
+      "note": "engram#5368: the one module that reads and writes ENGRAM's internal state under <data dir>/state/, as engram_state_list.py declares it. Stdlib plus engram_config_io and engram_state_list at import; engram_home_resolver and engram_core are imported inside the calls that need them. Nothing calls it yet. Essential because hooks, the server and tools are to import it."
+    },
+    {
+      "path": "engram_state_list.py",
+      "tier": "essential",
+      "note": "engram#5368: the declared list of ENGRAM's internal state, plain literals only. Essential because engram_state.py imports it (a hard dependency)."
     },
     {
       "path": "engram_search_rules.py",

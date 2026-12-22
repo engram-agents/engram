@@ -1,0 +1,659 @@
+# ENGRAM internal state
+
+This file is generated from `src/engram/engram_state_list.py` by `engram_state.py --readme`.
+Do not edit it by hand.
+
+No hook, server or tool uses the state module yet, and no state has moved (engram 5368).
+
+## The question
+
+> Is this for the whole seat, or for one mind?
+
+- **Seat**: every session and helper of this agent should see the value.
+- **Mind**: it describes one context window: one main session or one helper.
+
+A test for a hard case: if a second session started now, should it see this value?
+
+## Layout
+
+```
+<data dir>/state/                              0700
+  minds/<session id>/main/<name>.json|.jsonl
+  minds/<session id>/helper-<agent id>/<name>.json|.jsonl
+  seat/<name>.json|.jsonl
+```
+
+Files are 0600. Existing seat files stay where they are: they are listed here, not moved.
+
+## The two kinds of echo
+
+A **session echo** is a fresh session with its own session id: a main mind. A **sub-agent echo**
+carries its parent's session id and its own agent id in hook calls: a helper mind, in its helper
+folder. The memory server sees neither the agent id nor any other sign of a helper.
+
+## Limits
+
+- No cleanup exists yet; it must exist before any state moves here.
+- The memory server cannot tell a helper, or a sub-agent echo, from its parent, so state it writes
+  is kept apart per session only.
+- This is a known limit for the echo work, not settled for it: before any echo design relies on
+  server-written state being per mind, it is reopened.
+- A helper gets no "already in my context" filter, because its compaction is not signalled, so its
+  `on_compact: clear` states never clear.
+
+## The list
+
+Shape: `json` is one value, replaced whole; `rows` is lines added at the end. For a state that is
+not under `state/`, the file may use another format; its description says so.
+
+### Mind state
+
+#### `in-turn-recall-state`
+
+Recent search terms and shown node ids of the in-turn recall hook. One list for every mind today.
+
+- Where: `in-turn-recall-state.json`
+- Written by: `hooks/claude/engram-lesson-tripwire-hook.py`
+- Shape: `json`; grows: trimmed; can hold words from the work: yes
+
+#### `shown`
+
+Ids of nodes already shown in a session. A helper's ids land in its parent's record today. The writer trims the file at its own limit.
+
+- Where: `sessions/<session id>.shown.jsonl`
+- Written by: `hooks/claude/_hooklib.py`
+- Shape: `rows`; grows: trimmed; can hold words from the work: yes
+
+#### `feeling-nudge-active`
+
+A pending request to tag the next feeling report with its source. Any mind can spend it today. The memory server writes it, so it cannot tell a helper from its parent: it is per session at best. The source for after a compaction is never armed.
+
+- Where: `feeling-nudge-active.json`
+- Written by: `engram_core.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `prompt-counter`
+
+A count of prompts. All sessions add to one number. Nothing resets prompts_since_compaction, although its name says so.
+
+- Where: `prompt-counter.json`
+- Written by: `hooks/claude/engram-surface-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `last-compact-at`
+
+When the last compaction happened and for which transcript. One slot for every session.
+
+- Where: `last-compact-at.json`
+- Written by: `hooks/claude/engram-postcompact-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `write-nudge-last-fire`
+
+How far the write nudge has read one transcript. One slot for every session.
+
+- Where: `.write-nudge-last-fire.json`
+- Written by: `hooks/claude/engram-stop-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `loop-arm-nudge-last-fire`
+
+How far the loop-arm nudge has read one transcript. One slot for every session.
+
+- Where: `.loop-arm-nudge-last-fire.json`
+- Written by: `hooks/claude/engram-loop-arm-stop-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `quiet-wake-counter`
+
+A count of quiet loop wakes and the transcript it belongs to. The last writer wins today.
+
+- Where: `.quiet-wake-counter.json`
+- Written by: `hooks/claude/engram-loop-arm-stop-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `deference-detected`
+
+A finding of the deference detector, waiting for the next prompt. It names no session, so another session can get it.
+
+- Where: `deference-detected.json`
+- Written by: `hooks/claude/engram-deference-detector-stop.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `deference-cooldown-at`
+
+When a person last typed, to quiet the deference detector. A plain text time, not JSON. Shared by every session.
+
+- Where: `deference-cooldown-at.txt`
+- Written by: `hooks/claude/engram-deference-detector-prompt.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `current_user`
+
+Who is speaking in a session. Any session start deletes it.
+
+- Where: `current_user.json`
+- Written by: `hooks/claude/engram-user-identity-hook.py`, `hooks/claude/engram-session-start-hook.py (removes it)`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `last-user-msg`
+
+When the last message from a person arrived. Shared by every session.
+
+- Where: `last-user-msg.json`
+- Written by: `hooks/claude/engram-time-bar-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `compact-request`
+
+A request to compact one session. One slot: a second session's request deletes the first.
+
+- Where: `compact/request.json`
+- Written by: `tools/compact-request.py`, `tools/mods/engram-compaction`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `compact-context`
+
+The text a requested compaction carries. Markdown, not JSON. One slot for every session.
+
+- Where: `compact/context.md`
+- Written by: `tools/compact-request.py`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `compact-context-sha256`
+
+The hash of the compaction text. Plain text, not JSON.
+
+- Where: `compact/context.sha256`
+- Written by: `tools/compact-request.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `compact-inflight`
+
+A marker that a compaction request is being carried out.
+
+- Where: `compact/inflight`
+- Written by: `tools/mods/engram-compaction`, `tools/compact-request.py (removes it)`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `last-checkpoint`
+
+The verdict of the latest nap or sleep checkpoint. One slot: a second session replaces it.
+
+- Where: `compact/last-checkpoint.json`
+- Written by: `engram_lifecycle.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `backstop-last`
+
+The outcome of the latest backstop compaction request. One slot for every session.
+
+- Where: `compact/backstop-last.json`
+- Written by: `hooks/claude/engram-nap-compact-backstop-stop.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `backstop-surfaced`
+
+Which backstop outcome was already shown to the agent. One slot for every session.
+
+- Where: `compact/backstop-surfaced.json`
+- Written by: `hooks/claude/engram-surface-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `mcp-tools-ready`
+
+The process id of a memory server that finished starting. One slot: the last server to start wins.
+
+- Where: `mcp-tools-ready.json`
+- Written by: `server.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `session-marker`
+
+Facts about one session, such as its transcript path. The session start hook removes old ones.
+
+- Where: `sessions/<session id>.json`
+- Written by: `hooks/claude/engram-session-start-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `piece-c`
+
+A part of the session start text, kept aside for one session. Plain text, not JSON.
+
+- Where: `sessions/<session id>-piece-c.txt`
+- Written by: `hooks/claude/engram-session-start-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `supervisor-liveness`
+
+What the monitor supervisor check last saw in one session. A bad id falls back to one shared name.
+
+- Where: `.supervisor-liveness-<session id>.json`
+- Written by: `hooks/claude/engram-supervisor-liveness-stop.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `same-batch-seen`
+
+Message ids the same-batch check has judged, one file per session.
+
+- Where: `same-batch-shadow/seen-<hash>.txt`
+- Written by: `hooks/claude/_same_batch_shadow.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `same-batch-pos`
+
+How far the same-batch check has read, one file per session and transcript.
+
+- Where: `same-batch-shadow/pos-<hash>.json`
+- Written by: `hooks/claude/_same_batch_shadow.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `same-batch-skips`
+
+One line each time the same-batch check put a pass off.
+
+- Where: `same-batch-shadow/skips-<hash>.txt`
+- Written by: `hooks/claude/_same_batch_shadow.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: no
+
+#### `session-log-events`
+
+Log events of one session. Hooks and the memory server write them. The server cannot tell a helper from its parent, so its events are filed with the parent's.
+
+- Where: `logs/sessions/<session id>.l<level>.jsonl`
+- Written by: `engram_log_emitter.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `loop-mode`
+
+The loop marker. No reader checks which session wrote it, so it switches every session into loop behaviour today. The engram-loop skill creates it.
+
+- Where: `loop-mode.json`
+- Written by: `the engram-loop skill`, `tools/loop_marker_set.py`, `tools/loop_prompt.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `write-reminder`
+
+Dead: the prompt hook reads it on every prompt, and no writer of a new one was found in the repository.
+
+- Where: `write-reminder.json`
+- Written by: `hooks/claude/engram-surface-hook.py (rewrites one that exists; no creator found)`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `toolcall-repair-pending`
+
+Dead: the prompt hook reads it and no writer was found in the repository.
+
+- Where: `toolcall-repair-pending.json`
+- Written by: no writer found
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `cornerstone-anchor-state`
+
+Dead: only a path constant exists. Nothing reads or writes it.
+
+- Where: `cornerstone-anchor-state.json`
+- Written by: no writer found
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+### Seat state
+
+#### `principle-trigger-state`
+
+Holds both kinds and will be split: learned strength and enactments are seat state, the cooldown of a principle is mind state.
+
+- Where: `principle-trigger-state.json`
+- Written by: `hooks/claude/engram-surface-hook.py`, `hooks/claude/engram-utility-credit-mention-stop.py`, `engram_core.py`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `surface-ledger`
+
+Holds both kinds and will be split: the list of what each session was shown is mind state, the person-moment cooldown list is seat state.
+
+- Where: `surface-ledger.json`
+- Written by: `hooks/claude/engram-surface-hook.py`, `engram_query.py`
+- Shape: `json`; grows: trimmed; can hold words from the work: yes
+
+#### `forum-surfaced-cursor`
+
+Up to where new forum posts were shown. A plain text value. Any session's prompt hook moves it today.
+
+- Where: `forum-surfaced-cursor.txt`
+- Written by: `hooks/claude/engram-forum-prompt-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `inter-agent-surfaced-cursor`
+
+Up to where new letters were shown. A plain text value. Any session's prompt hook moves it today.
+
+- Where: `inter-agent-surfaced-cursor.txt`
+- Written by: `hooks/claude/engram-inter-agent-prompt-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `error_patterns`
+
+No writer was found in the repository. It may be meant to be written by hand. The prompt hook reads it.
+
+- Where: `error_patterns.json`
+- Written by: no writer found
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `knowledge-sql`
+
+The text dump of the graph, for version control. SQL text, not JSON.
+
+- Where: `knowledge.sql`
+- Written by: `engram_backup.py`, `engram_snapshot_worker.py`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `graph_snapshot`
+
+A readable summary of the graph. Markdown, not JSON.
+
+- Where: `graph_snapshot.md`
+- Written by: `engram_snapshot_worker.py`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `session_log`
+
+The log of checkpoints. Markdown entries added at the end.
+
+- Where: `session_log.md`
+- Written by: `engram_lifecycle.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `warm-briefing`
+
+The note a new session reads first. Markdown, not JSON. Setup creates it and the agent edits it by hand.
+
+- Where: `warm-briefing.md`
+- Written by: `bootstrap.py`, `the agent`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `ask-files`
+
+Queues of questions for people, one file each. Markdown, not JSON. No writer was found in the shipped code: the agent writes them by hand.
+
+- Where: `ask-<name>.md`
+- Written by: `the agent`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `config`
+
+The settings of the seat.
+
+- Where: `config.json`
+- Written by: `bootstrap.py`, `engram_core.py`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `boot-env`
+
+Environment settings for starting the agent. Shell text, not JSON. No writer was found in the shipped code: a person writes it.
+
+- Where: `boot-env`
+- Written by: no writer found
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `seed-manifest`
+
+What setup seeded into the graph.
+
+- Where: `seed-manifest.json`
+- Written by: `bootstrap.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `deployed-version`
+
+Which build is installed. Lines of text, not JSON.
+
+- Where: `.deployed-version`
+- Written by: `tools/install-local-marketplace.sh`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `engramd-pid`
+
+The process id of the owner process. Plain text.
+
+- Where: `engramd.pid`
+- Written by: `engramd_owner.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `recall-daemon-pid`
+
+The process id of the recall daemon. Plain text.
+
+- Where: `recall-daemon.pid`
+- Written by: `hooks/claude/engram-surface-daemon.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `monitor-supervisor-pid`
+
+The process id of the monitor supervisor. Plain text.
+
+- Where: `.monitor-supervisor.pid`
+- Written by: `tools/monitor-supervisor.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `monitor-supervisor-status`
+
+The latest status of the monitor supervisor.
+
+- Where: `.monitor-supervisor-status.json`
+- Written by: `tools/monitor-supervisor.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `backup-queue`
+
+Backup jobs waiting and done.
+
+- Where: `db-backup/.pending/queue.jsonl`
+- Written by: `engram_snapshot_worker.py`
+- Shape: `rows`; grows: trimmed; can hold words from the work: yes
+
+#### `presence-mode`
+
+A set presence mode that overrides the derived one.
+
+- Where: `presence-mode.json`
+- Written by: `tools/presence.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `last-user-activity`
+
+When a person was last active at this seat. A plain text number.
+
+- Where: `last-user-activity`
+- Written by: `hooks/claude/engram-time-bar-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `last-sleep-success`
+
+When the last sleep finished. It is the one seat file among the per-session files.
+
+- Where: `sessions/last-sleep-success.json`
+- Written by: `tools/write_sleep_marker.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `dream-lottery`
+
+The state of the draw for dream topics.
+
+- Where: `dream-lottery.json`
+- Written by: `tools/dream_lottery.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `dream-lottery-history`
+
+One line for each draw of dream topics.
+
+- Where: `dream-lottery-history.jsonl`
+- Written by: `tools/dream_lottery.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `forum-read-cursor`
+
+Dead: a forum read position that nothing reads. The forum tool can still set it.
+
+- Where: `forum-read-cursor.txt`
+- Written by: `tools/forum.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `inter-agent-read-cursor`
+
+Up to where letters were read. A plain text value.
+
+- Where: `inter-agent-read-cursor.txt`
+- Written by: `tools/ia.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `forum-updates-cursor`
+
+The position of the forum updates monitor. Plain text, one file per forum address.
+
+- Where: `.forum-updates-cursor.<checksum>`
+- Written by: `tools/forum-updates-monitor.sh`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `forum-mention-seen`
+
+The mentions the forum mention monitor has seen. Plain text, one file per forum address.
+
+- Where: `.forum-mention-seen.<checksum>`
+- Written by: `tools/forum-mention-monitor.sh`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `forum-mention-cursor`
+
+The position of the forum mention monitor. Plain text, one file per forum address.
+
+- Where: `.forum-mention-seen.<checksum>.cursor`
+- Written by: `tools/forum-mention-monitor.sh`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `forum-hook-cache`
+
+A cache of the forum prompt hook.
+
+- Where: `forum-hook-cache.json`
+- Written by: `hooks/claude/engram-forum-prompt-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `baton-status-cache`
+
+A cache of the baton prompt hook.
+
+- Where: `baton-status-cache.json`
+- Written by: `hooks/claude/engram-baton-prompt-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `principle_triggers`
+
+The triggers of principles, rebuilt from the graph.
+
+- Where: `principle_triggers.json`
+- Written by: `engram_core.py`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `error_incidents`
+
+Error incidents and their lessons, rebuilt from the graph.
+
+- Where: `error_incidents.json`
+- Written by: `engram_core.py`, `engram_epistemic.py`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `cornerstone_anchors`
+
+Anchor words of cornerstones, rebuilt from the graph.
+
+- Where: `cornerstone_anchors.json`
+- Written by: `engram_core.py`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `lesson-fire-ranks`
+
+How often each lesson fired, used to rank them.
+
+- Where: `lesson-fire-ranks.json`
+- Written by: `tools/lesson-pattern-audit.py`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `probe-unknown-notice`
+
+When a failed probe was last reported.
+
+- Where: `probe-unknown-notice.json`
+- Written by: `hooks/claude/_hooklib.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `owner-restart-count`
+
+A baseline count of owner process restarts.
+
+- Where: `owner-restart-count.json`
+- Written by: `hooks/claude/_session_probe.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `lesson-tripwire-loader-notice`
+
+When a loader failure of the lesson tripwire was last reported.
+
+- Where: `lesson-tripwire-loader-notice.json`
+- Written by: `hooks/claude/engram-lesson-tripwire-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `daemon-launch-attempt`
+
+When the recall daemon was last started. A plain text number.
+
+- Where: `daemon-launch-attempt`
+- Written by: `hooks/claude/start-engram-daemon.sh`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `in-turn-recall-ledger`
+
+The search terms of every in-turn recall. It has no limit on age or size today and does not move before that is decided.
+
+- Where: `in-turn-recall-ledger.jsonl`
+- Written by: `hooks/claude/engram-lesson-tripwire-hook.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `tripwire-fire-ledger`
+
+One line each time a lesson tripwire fired.
+
+- Where: `tripwire-fire-ledger.jsonl`
+- Written by: `hooks/claude/engram-lesson-tripwire-hook.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `lesson-prevention-ledger`
+
+One line each time a lesson may have prevented an error.
+
+- Where: `lesson-prevention-ledger.jsonl`
+- Written by: `hooks/claude/engram-lesson-tripwire-hook.py`, `tools/reconcile_lesson_demotions.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `same-batch-shadow-ledger`
+
+Findings of the same-batch check. It stops growing at a limit of its own.
+
+- Where: `same-batch-shadow-ledger.jsonl`
+- Written by: `hooks/claude/_same_batch_shadow.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `telemetry`
+
+Telemetry rows, one file per process until they are read into a database.
+
+- Where: `telemetry/<process>-<id>.jsonl`
+- Written by: `engram_telemetry_store.py`
+- Shape: `rows`; grows: trimmed; can hold words from the work: yes
+
+#### `pattern_query_telemetry`
+
+One line for each pattern search.
+
+- Where: `pattern_query_telemetry.jsonl`
+- Written by: `engram_query.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
