@@ -75,8 +75,10 @@ Phase 3 additions
   - --target claude-code|codex|antigravity (default: claude-code = today's
     behavior).  Each target has its own arm in TARGET_EMITTERS; an unknown one
     is refused.
-    For antigravity: emits .antigravity-plugin/plugin.json and mcp_config.json;
-    the profile's "exclude" list drops agents, output styles and
+    For antigravity: emits .antigravity-plugin/plugin.json, mcp_config.json and
+    a root hooks.json that wires the model record hook (manifest entries with a
+    "targets" list ship only there); the profile's "exclude" list drops agents,
+    output styles and
     hooks/hooks.json, and its "unavailable_names" table (names the
     harness's documentation does not list as its own) puts a note on
     skills.
