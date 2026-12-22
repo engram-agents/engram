@@ -14,6 +14,20 @@ Thank you for helping. This page is short on purpose.
 - Small fixes and doc corrections can go straight to a pull request.
 - Run the tests that touch your change and say what you ran in the pull request.
 
+## A new internal state file
+
+Before you add a file that ENGRAM writes under its data directory, answer one
+question: is this for the whole seat, or for one mind? A seat value is one that
+every session and helper of the agent should see. A mind value describes one
+context window. Then add one entry to `src/engram/engram_state_list.py` and
+regenerate `docs/ENGRAM_STATE.md`
+(`python3 src/engram/engram_state.py --readme > docs/ENGRAM_STATE.md`).
+`tests/test_state_guard_5368.py` catches a file that Python code under `src/engram`
+joins onto the data directory in the usual ways. It misses others, for example a
+file named in a shell script, a skill or a TypeScript mod, a directory passed in
+as `home`, or a new name that fits the pattern of an existing entry. Its
+docstring says what it reads. A green run does not answer the question for you.
+
 ## Pull requests from a fork
 
 - A fork pull request gets a red check named

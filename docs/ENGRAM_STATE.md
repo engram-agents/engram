@@ -296,6 +296,14 @@ Dead: only a path constant exists. Nothing reads or writes it.
 - Written by: no writer found
 - Shape: `json`; grows: fixed; can hold words from the work: yes
 
+#### `unblock-runs`
+
+The premise ids of a focused unblock, one set for each session, inside one file. The key is the session id the memory server has, so a helper shares its parent's set: it is per session at best. An expired set is dropped after seven days.
+
+- Where: `unblock-runs.json`
+- Written by: `engramd_owner.py`
+- Shape: `json`; grows: trimmed; can hold words from the work: yes
+
 ### Seat state
 
 #### `principle-trigger-state`
@@ -656,4 +664,228 @@ One line for each pattern search.
 
 - Where: `pattern_query_telemetry.jsonl`
 - Written by: `engram_query.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `backup-push-status`
+
+The outcome of the latest attempt to push the backup off disk. It can hold text from git.
+
+- Where: `backup-push-status.json`
+- Written by: `engram_core.py`, `tools/backup_remote_repair.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `forum-status-publish`
+
+The status the forum prompt hook last published for this agent, to limit how often it publishes.
+
+- Where: `forum-status-publish.json`
+- Written by: `hooks/claude/engram-forum-prompt-hook.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `git-gc-stamp`
+
+The date of the last daily git gc. A plain text date.
+
+- Where: `.git-gc-stamp`
+- Written by: `engram_core.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `substrate-degraded`
+
+The marker that the graph store is in a degraded state.
+
+- Where: `.substrate-degraded.json`
+- Written by: `engram_walguard.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `daemon-idle-shutdown`
+
+The time the recall daemon stopped because it was idle. A plain text number. The next daemon removes it.
+
+- Where: `daemon-idle-shutdown`
+- Written by: `hooks/claude/engram-surface-daemon.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `first-run-pending`
+
+Marks an install whose first session has not happened. It holds a time and the install path.
+
+- Where: `first-run-pending`
+- Written by: `bootstrap.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `claude-md-record`
+
+Which CLAUDE.md file and which block hash setup wrote, so that uninstall acts only on its own block.
+
+- Where: `claude-md-block.json`
+- Written by: `bootstrap.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `backup-worker-state`
+
+The backoff and failing job of the backup worker. Advisory only.
+
+- Where: `db-backup/.pending/worker-state.json`
+- Written by: `engram_snapshot_worker.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `backup-watermark`
+
+Which graph contents the latest dated archive holds, so an unchanged graph is not archived again.
+
+- Where: `db-backup/.watermark.json`
+- Written by: `tools/backup_knowledge_db.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `codex-compact-prompt`
+
+The compaction instructions for Codex. Markdown, not JSON. Setup renders it and the first session fills in the name.
+
+- Where: `codex-compact-prompt.md`
+- Written by: `bootstrap.py`, `the engram-first-session skill`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `boot-charge-profile`
+
+One word that picks the boot charge template. Plain text. No writer was found in the shipped code: a person writes it.
+
+- Where: `boot-charge-profile`
+- Written by: no writer found
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `boot-charge-override`
+
+A boot charge a person wrote to replace the shipped template. Markdown, not JSON. No writer was found in the shipped code.
+
+- Where: `boot-charge<suffix>.md`
+- Written by: no writer found
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `anchoring-advisory`
+
+One line for each observation write, with the hard facts its quote does not carry.
+
+- Where: `anchoring_advisory.jsonl`
+- Written by: `engram_observation.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `deference-detector-log`
+
+One line for each scan of the deference detector. It names rules, not text. Plain text.
+
+- Where: `deference-detector.log`
+- Written by: `hooks/claude/engram-deference-detector-stop.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: no
+
+#### `loop-arm-reply-gate-log`
+
+One line for each decision of the loop reply gate. No message text. Plain text.
+
+- Where: `loop-arm-reply-gate.log`
+- Written by: `hooks/claude/engram-loop-arm-stop-hook.py`
+- Shape: `rows`; grows: trimmed; can hold words from the work: no
+
+#### `utility-credit-mention-log`
+
+What the mention credit hook did and what failed. Plain text, with error messages.
+
+- Where: `utility-credit-mention.log`
+- Written by: `hooks/claude/engram-utility-credit-mention-stop.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `engramd-owner-log`
+
+Messages of the owner process and of the hook that starts it. Plain text.
+
+- Where: `engramd-owner.log`
+- Written by: `hooks/claude/_engramd_owner_hook_io.py`, `engramd_owner.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `surface-daemon-log`
+
+Messages of the recall daemon and of the script that starts it. Plain text.
+
+- Where: `surface-daemon.log`
+- Written by: `hooks/claude/start-engram-daemon.sh`, `hooks/claude/engram-surface-daemon.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `model-fallbacks`
+
+One line each time the model gate could not read the calling model. One file for each day; old days are removed.
+
+- Where: `logs/fallbacks-<day>.jsonl`
+- Written by: `hooks/claude/engram-model-gate-pretool.py`
+- Shape: `rows`; grows: trimmed; can hold words from the work: no
+
+#### `lockwait-rollup`
+
+Counts of read lock waits in the owner process. One file for each day, and no old day is removed.
+
+- Where: `run/lockwait-<day>.json`
+- Written by: `engramd_owner.py`
+- Shape: `json`; grows: can grow; can hold words from the work: no
+
+#### `upgrade-logs`
+
+The steps of one upgrade window, one file for each window.
+
+- Where: `upgrade-logs/window-<number>.jsonl`
+- Written by: `tools/upgrade_flow.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: no
+
+#### `toolcall-invocations`
+
+Read by a repair baseline tool. No writer was found in the repository.
+
+- Where: `toolcall-invocations.jsonl`
+- Written by: no writer found
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `toolcall-repairs`
+
+Read by a repair baseline tool. No writer was found in the repository.
+
+- Where: `toolcall-repairs.jsonl`
+- Written by: no writer found
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `telemetry-done`
+
+A telemetry row file whose process has ended, renamed so that it can be read into the database and removed.
+
+- Where: `telemetry/<process>-<id>.jsonl.done`
+- Written by: `engram_telemetry_store.py`
+- Shape: `rows`; grows: trimmed; can hold words from the work: yes
+
+#### `codex-wake-state`
+
+What the Codex wake watcher has delivered and still owes.
+
+- Where: `codex-wake/state.json`
+- Written by: `tools/codex-umwelt-wake.py`
+- Shape: `json`; grows: trimmed; can hold words from the work: yes
+
+#### `codex-wake-status`
+
+The latest status of the Codex wake watcher.
+
+- Where: `codex-wake/status.json`
+- Written by: `tools/codex-umwelt-wake.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `codex-wake-pid`
+
+The process id of the Codex wake watcher. Plain text.
+
+- Where: `codex-wake/watcher.pid`
+- Written by: `tools/codex-umwelt-wake.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `codex-wake-log`
+
+Messages of the Codex wake watcher. Plain text.
+
+- Where: `codex-wake/watcher.log`
+- Written by: `tools/codex-umwelt-wake.py`
 - Shape: `rows`; grows: can grow; can hold words from the work: yes
