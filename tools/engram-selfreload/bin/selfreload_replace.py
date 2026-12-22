@@ -36,8 +36,10 @@ gives the pids. The rule above is unchanged. The order inside `identity` is: uid
 argv, so the argument read is only ever asked about this account's live children of the helper's parent. EPERM (a
 process of another account, or root's) means "not ours, skip" ONLY in the pid enumeration; everywhere else it is
 "unreadable" and refuses, so an exit check never takes it for "gone". ESRCH means gone, and a zombie answers ESRCH.
-Every read must return the whole record, the argv parse takes exactly `argc` strings and never reads the
-environment, and a pid list that may be truncated refuses. The start tick on macOS is the start time in microseconds
+Every read must return the whole record and a pid list that may be truncated refuses. The argv parse is the shared
+measured rule of the installed tree's `engram_pidfile.procargs2_argv` (the same one the pidfile reader uses): exactly
+`argc` strings, never the environment. An empty argv[0], or any padding that does not match the measured layout, is
+never parsed and never matches: that process cannot be signalled or counted by `confirm`. The start tick on macOS is the start time in microseconds
 (wall clock, not a count since boot): a clock stepped back by more than the old server's age between `stop` and
 `confirm` makes `confirm` report no new server. That fails closed (no wrong signal).
 
@@ -53,7 +55,6 @@ import importlib.util
 import json
 import os
 import signal
-import struct
 import sys
 import time
 from pathlib import Path
@@ -105,9 +106,14 @@ def check_position(seat_home: str, mod_root: str) -> str:
     return os.path.join(seat_home, *PLUGIN)
 
 
+_pidfile = None  # the installed tree's engram_pidfile, set by load_matcher
+
+
 def load_matcher(plugin_root: str):
     """tools/check_stale_processes.py of the installed tree: `identity_ok`, the start-tick parser and the
-    bounded regular-file reader. Also loads the installed tree's engram_config_io and engram_snapshot_backlog."""
+    bounded regular-file reader. Also loads the installed tree's engram_config_io, engram_snapshot_backlog and
+    engram_pidfile (the shared KERN_PROCARGS2 parse)."""
+    global _pidfile
     path = os.path.join(plugin_root, "tools", "check_stale_processes.py")
     sys.dont_write_bytecode = True
     sys.path.insert(0, plugin_root)
@@ -117,6 +123,7 @@ def load_matcher(plugin_root: str):
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
         importlib.import_module("engram_config_io")  # the writer of last-replace.txt; fail here, before any signal
+        _pidfile = importlib.import_module("engram_pidfile")  # the argv parse; fail here too
         backlog = importlib.util.spec_from_file_location(
             "engram_snapshot_backlog", os.path.join(plugin_root, "engram_snapshot_backlog.py"))
         reader = importlib.util.module_from_spec(backlog)
@@ -254,6 +261,8 @@ def read_bsdinfo(pid: int) -> _BsdInfo | None:
     is not a whole record raises Refused. A buffer the call did not fill is never read (zeroed, it says uid 0)."""
     n, info, err = _pidinfo_call(pid)
     if n == ctypes.sizeof(_BsdInfo):
+        if info.pbi_pid != pid:
+            raise Refused(f"proc_pidinfo answered for pid {info.pbi_pid}, not {pid}")
         return info
     if n <= 0 and err == errno.ESRCH:
         return None
@@ -274,33 +283,11 @@ def _stat_darwin(pid: int) -> tuple[str, int, int] | None:
     return None if info is None else _fields_darwin(info)
 
 
-def parse_procargs2(raw: bytes) -> list[str]:
-    """The argv of a KERN_PROCARGS2 buffer: int argc, the exec path and its NUL padding, then exactly argc
-    NUL-terminated strings (an empty one is still one). The environment after them is never read. A buffer with
-    fewer than argc terminated strings refuses."""
-    if len(raw) < 4:
-        raise Refused("the argument buffer is too short")
-    (argc,) = struct.unpack("i", raw[:4])
-    if argc < 0:
-        raise Refused("the argument buffer has a negative argument count")
-    end = raw.find(b"\0", 4)
-    if end < 0:
-        raise Refused("the argument buffer has no end to the executable path")
-    pos = end
-    while pos < len(raw) and raw[pos] == 0:
-        pos += 1  # the padding after the path
-    argv = []
-    for _ in range(argc):
-        end = raw.find(b"\0", pos)
-        if end < 0:
-            raise Refused("the argument buffer has fewer arguments than its count")
-        argv.append(os.fsdecode(raw[pos:end]))
-        pos = end + 1
-    return argv
-
-
 def read_argv(pid: int) -> list[str] | None:
-    """The argv of `pid`, or None for ESRCH. A failed or short read refuses; ENOMEM is retried once, larger."""
+    """The argv of `pid`, or None for ESRCH and for a buffer the shared measured rule does not recognise (an empty
+    argv[0] among them). A failed or short read refuses; ENOMEM is retried once, larger."""
+    if _pidfile is None:
+        raise Refused("the shared argument parse is not loaded")
     rc, argmax, err = _argmax_call()
     if rc != 0 or argmax <= 0:
         raise Refused(f"the argument size limit cannot be read ({os.strerror(err)})")
@@ -308,14 +295,14 @@ def read_argv(pid: int) -> list[str] | None:
     for attempt in (0, 1):
         rc, raw, err = _procargs_call(pid, size)
         if rc == 0:
-            return parse_procargs2(raw)
+            argv = _pidfile.procargs2_argv(raw)
+            return None if argv is None else [os.fsdecode(b) for b in argv]
         if err == errno.ESRCH:
             return None
         if err == errno.ENOMEM and attempt == 0:
             size *= 2
             continue
         raise Refused(f"the arguments of pid {pid} cannot be read ({os.strerror(err)})")
-    raise Refused(f"the arguments of pid {pid} did not fit the buffer")  # not reached: the loop returns or raises
 
 
 def _list_pids_darwin() -> list[int]:
@@ -347,6 +334,8 @@ def _identity_darwin(pid: int, parent: int, plugin_root: str, matcher) -> Found 
         return None
     argv = read_argv(pid)
     if argv is None:
+        # gone since the state read, or an argv the measured rule does not recognise (an empty argv[0], an odd
+        # padding): not the server, so it can never be signalled and `confirm` never counts it
         return None
     if len(argv) != 2 or not matcher.identity_ok(argv, "server.py") or not os.path.isabs(argv[1]):
         return None

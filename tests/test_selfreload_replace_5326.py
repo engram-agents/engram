@@ -35,6 +35,8 @@ from pathlib import Path
 
 import pytest
 
+import engram_pidfile  # the shared KERN_PROCARGS2 parse; tests/conftest.py puts src/engram on sys.path
+
 DARWIN = sys.platform == "darwin"
 pytestmark = pytest.mark.skipif(sys.platform not in ("linux", "darwin"),
                                 reason="the replace helper reads the process table on Linux and macOS only (#5326)")
@@ -255,7 +257,7 @@ def _install(home: Path) -> Path:
     bindir = root / "tools" / "engram-selfreload" / "bin"
     bindir.mkdir(parents=True)
     (root / "server.py").write_text(FAKE_SERVER)
-    for name in ("engram_regular_io.py", "engram_config_io.py", "engram_snapshot_backlog.py"):
+    for name in ("engram_regular_io.py", "engram_config_io.py", "engram_snapshot_backlog.py", "engram_pidfile.py"):
         shutil.copy(REPO / "src" / "engram" / name, root / name)
     for name in ("__init__.py", "_owner_read.py", "check_stale_processes.py"):
         shutil.copy(REPO / "src" / "engram" / "tools" / name, root / "tools" / name)
@@ -938,6 +940,7 @@ def mod():
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    module._pidfile = engram_pidfile  # what load_matcher sets from the installed tree
     yield module
     sys.modules.pop(spec.name, None)
 
@@ -953,10 +956,14 @@ def matcher():
     sys.modules.pop(spec.name, None)
 
 
-def _procargs(argv, env=(), exec_path=None, pad=3, argc=None) -> bytes:
-    """A KERN_PROCARGS2 buffer: int argc, exec path, NUL padding, argc strings, then the environment."""
+def _procargs(argv, env=(), exec_path=None, pad=None, argc=None) -> bytes:
+    """A KERN_PROCARGS2 buffer: int argc, exec path, NUL padding, argc strings, then the environment. The padding
+    is the measured one (argv[0] at the next multiple of 8 after the path's NUL, counted from after argc) unless
+    `pad` forces 1 + pad NULs."""
+    path = (argv[0] if exec_path is None else exec_path).encode()
+    nuls = -(-(len(path) + 1) // 8) * 8 - len(path) if pad is None else 1 + pad
     out = struct.pack("i", len(argv) if argc is None else argc)
-    out += (exec_path or argv[0]).encode() + b"\0" * (1 + pad)
+    out += path + b"\0" * nuls
     out += b"".join(a.encode() + b"\0" for a in argv)
     return out + b"".join(e.encode() + b"\0" for e in env)
 
@@ -1023,10 +1030,16 @@ def _identity(mod, matcher, pid):
 
 # ---- contract 6: the KERN_PROCARGS2 parse is exact
 
-def test_the_argument_parse_takes_exactly_argc_strings_and_never_reads_the_environment(mod):
+def _argv(raw: bytes):
+    """The shared parse, as the helper hands it on: strings, or None."""
+    parts = engram_pidfile.procargs2_argv(raw)
+    return None if parts is None else [os.fsdecode(x) for x in parts]
+
+
+def test_the_argument_parse_takes_exactly_argc_strings_and_never_reads_the_environment():
     env = ["PATH=/usr/bin", "DECOY=" + PLUGIN_ROOT + "/server.py", "LAST=1"]
-    assert mod.parse_procargs2(_procargs(SERVER_ARGV, env=env)) == SERVER_ARGV
-    assert mod.parse_procargs2(_procargs(SERVER_ARGV[:1], env=env)) == SERVER_ARGV[:1]
+    assert _argv(_procargs(SERVER_ARGV, env=env)) == SERVER_ARGV
+    assert _argv(_procargs(SERVER_ARGV[:1], env=env)) == SERVER_ARGV[:1]
 
 
 def test_an_environment_string_that_ends_in_server_py_is_not_an_argument(mod, matcher, table):
@@ -1038,9 +1051,9 @@ def test_an_environment_string_that_ends_in_server_py_is_not_an_argument(mod, ma
     assert _identity(mod, matcher, 11) == (11, START_SEC * 10**6 + START_USEC)
 
 
-def test_an_empty_argument_is_still_an_argument(mod):
-    assert mod.parse_procargs2(_procargs(["/usr/bin/python3", ""], env=["A=b"])) == ["/usr/bin/python3", ""]
-    assert mod.parse_procargs2(_procargs(["/usr/bin/python3", "", "x"])) == ["/usr/bin/python3", "", "x"]
+def test_an_empty_argument_after_argv0_is_still_an_argument():
+    assert _argv(_procargs(["/usr/bin/python3", ""], env=["A=b"])) == ["/usr/bin/python3", ""]
+    assert _argv(_procargs(["/usr/bin/python3", "", "x"])) == ["/usr/bin/python3", "", "x"]
 
 
 def test_an_empty_argument_does_not_make_a_third_element_pass_as_two(mod, matcher, table):
@@ -1048,29 +1061,48 @@ def test_an_empty_argument_does_not_make_a_third_element_pass_as_two(mod, matche
     assert _identity(mod, matcher, 12) is None
 
 
+SEAT_SERVER = PLUGIN_ROOT + "/server.py"
+# Clio's shape: argv ['', <abs python>] and the exact server path as the FIRST environment string. A parse that
+# skips every NUL after the exec path swallows the empty argv[0] and reads [<abs python>, <server path>].
+EMPTY_ARGV0 = _procargs(["", "/usr/bin/python3"], env=[SEAT_SERVER, "A=b"], exec_path="/usr/bin/python3")
+
+
+def test_an_empty_argv0_is_never_parsed():
+    assert engram_pidfile.procargs2_argv(EMPTY_ARGV0) is None
+
+
+def test_an_empty_argv0_with_the_server_path_in_the_environment_never_matches(mod, matcher, table):
+    table.add(15, args=EMPTY_ARGV0)
+    assert mod.read_argv(15) is None
+    assert _identity(mod, matcher, 15) is None
+    assert mod.matches(PLUGIN_ROOT, matcher) == []
+
+
 @pytest.mark.parametrize("raw", [
-    pytest.param(struct.pack("i", 3) + b"/p\0\0" + b"a\0b\0", id="argc-3-two-strings"),
-    pytest.param(struct.pack("i", 2) + b"/p\0\0" + b"a\0b", id="last-string-unterminated"),
-    pytest.param(struct.pack("i", 1) + b"/p\0\0", id="no-strings-at-all"),
+    pytest.param(_procargs(["/p", "a", "b"], argc=4), id="argc-4-three-strings"),
+    pytest.param(_procargs(["/p", "a"])[:-1], id="last-string-unterminated"),
+    pytest.param(struct.pack("i", 1) + b"/p\0" + b"\0" * 5, id="no-strings-at-all"),
     pytest.param(struct.pack("i", 1) + b"/p", id="no-nul-after-the-path"),
     pytest.param(b"\x02\0", id="shorter-than-argc"),
     pytest.param(b"", id="empty"),
-    pytest.param(struct.pack("i", -1) + b"/p\0\0a\0", id="negative-argc"),
+    pytest.param(_procargs(["/p", "a"], argc=-1), id="negative-argc"),
+    pytest.param(struct.pack("i", 2) + b"/p\0x\0\0\0\0\0" + b"/p\0a\0", id="padding-not-all-nul"),
+    pytest.param(_procargs(["/p", "a"], pad=8), id="padding-wider-than-the-rule"),
+    pytest.param(_procargs(["/usr/bin/python3", "a"], pad=0), id="padding-narrower-than-the-rule"),
 ])
-def test_a_buffer_with_fewer_than_argc_strings_is_refused(mod, raw):
-    with pytest.raises(mod.Refused):
-        mod.parse_procargs2(raw)
+def test_a_buffer_the_measured_rule_does_not_recognise_is_not_parsed(raw):
+    assert engram_pidfile.procargs2_argv(raw) is None
 
 
-def test_a_truncated_buffer_is_refused_by_the_reader(mod, matcher, table):
+def test_a_truncated_buffer_is_not_read_by_the_reader(mod, matcher, table):
     table.add(13, args=_procargs(SERVER_ARGV)[:-9])  # cut inside the second argument
-    with pytest.raises(mod.Refused):
-        _identity(mod, matcher, 13)
+    assert mod.read_argv(13) is None
+    assert _identity(mod, matcher, 13) is None
 
 
 def test_the_framework_python_shape_passes_identity(mod, matcher, table):
     argv = [FRAMEWORK, PLUGIN_ROOT + "/server.py"]
-    table.add(14, args=_procargs(argv, exec_path=FRAMEWORK, pad=7, env=["HOME=/Users/x"]))
+    table.add(14, args=_procargs(argv, exec_path=FRAMEWORK, env=["HOME=/Users/x"]))
     found = _identity(mod, matcher, 14)
     assert found is not None and found.pid == 14
 
@@ -1241,16 +1273,74 @@ def test_a_failed_argument_read_refuses(mod, table, monkeypatch, err):
         mod.read_argv(72)
 
 
-def test_a_short_successful_argument_read_refuses(mod, table, monkeypatch):
+def test_a_short_successful_argument_read_is_not_an_argv(mod, table, monkeypatch):
     _scripted(table, monkeypatch, [(0, b"\x02\0", 0)])
-    with pytest.raises(mod.Refused):
-        mod.read_argv(73)
+    assert mod.read_argv(73) is None  # the shared rule does not recognise it: never a match, never signalled
 
 
 def test_a_failed_argmax_refuses(mod, table, monkeypatch):
     monkeypatch.setattr(mod, "_argmax_call", lambda: (-1, 0, errno.EPERM))
     with pytest.raises(mod.Refused):
         mod.read_argv(74)
+
+
+# ---- the shared parse: one rule in one place (#5326 round 2)
+
+RAW_CASES = [
+    pytest.param(_procargs(SERVER_ARGV, env=["A=b"]), id="server-shape"),
+    pytest.param(_procargs([FRAMEWORK, SEAT_SERVER], exec_path=FRAMEWORK), id="framework-shape"),
+    pytest.param(_procargs(["/usr/bin/python3", ""], env=["A=b"]), id="empty-second-argument"),
+    pytest.param(EMPTY_ARGV0, id="empty-argv0"),
+    pytest.param(_procargs(["/p", "a"])[:-1], id="unterminated-last"),
+    pytest.param(_procargs(["/p", "a"], pad=8), id="wide-padding"),
+    pytest.param(b"\x02\0", id="short"),
+    pytest.param(b"", id="empty"),
+]
+
+
+@pytest.mark.parametrize("raw", RAW_CASES)
+def test_the_helper_and_the_pidfile_reader_agree_on_every_buffer(mod, table, monkeypatch, raw):
+    _scripted(table, monkeypatch, [(0, raw, 0)])
+    shared = engram_pidfile.procargs2_argv(raw)
+    assert mod.read_argv(80) == (None if shared is None else [os.fsdecode(x) for x in shared])
+
+
+@pytest.mark.parametrize("raw", RAW_CASES)
+def test_the_pidfile_command_line_is_the_shared_parse_joined(monkeypatch, raw):
+    monkeypatch.setattr(engram_pidfile, "_darwin_procargs2", lambda pid: (raw, 0))
+    shared = engram_pidfile.procargs2_argv(raw)
+    want = None if shared is None else b" ".join(shared).decode("utf-8", "replace")
+    assert engram_pidfile._read_process_cmdline_darwin(1) == want
+
+
+def test_a_relative_argv1_never_passes_whatever_the_cwd(mod, matcher, table, monkeypatch, tmp_path):
+    # `server.py`, relative, read from a helper whose cwd IS the plugin root: its realpath equals the seat's
+    # server, so only the absolute-path check keeps it out (the Linux reader has the same check)
+    monkeypatch.chdir(tmp_path)
+    table.add(16, args=_procargs(["/usr/bin/python3", "server.py"]))
+    assert mod.identity(16, FIXED_PARENT, str(tmp_path), matcher) is None
+    # the same record with the absolute path passes, so the cell is not trivially None
+    table.add(17, args=_procargs(["/usr/bin/python3", str(tmp_path / "server.py")]))
+    assert mod.identity(17, FIXED_PARENT, str(tmp_path), matcher) is not None
+
+
+def test_a_pbi_pid_that_is_not_the_pid_asked_about_refuses(mod, matcher, table):
+    table.add(18)
+    table.rows[18][1].pbi_pid = 19  # the kernel answered for another process
+    with pytest.raises(mod.Refused):
+        mod.read_bsdinfo(18)
+    with pytest.raises(mod.Refused):
+        _identity(mod, matcher, 18)
+    with pytest.raises(mod.Refused):
+        mod.matches(PLUGIN_ROOT, matcher)
+
+
+def test_the_installed_trees_pidfile_reader_is_loaded_before_any_signal(seat):
+    (seat.home / "marketplace" / "plugins" / "engram" / "engram_pidfile.py").unlink()
+    pid = seat.spawn()
+    r = seat.run("stop")
+    _refused(seat, r, pid)
+    assert "process matcher cannot be loaded" in r["stderr"], r
 
 
 # ---- contract 7: the pid list is whole or it refuses
@@ -1354,6 +1444,58 @@ def test_the_real_reader_agrees_with_an_independent_read_of_this_process(mod, ma
     finally:
         child.kill()
         child.wait()
+
+
+# execve(2) from ctypes, so the environment can hold a bare string (a dict-based os.execve writes NAME=value).
+RAW_EXEC = """\
+import ctypes, os, sys
+lib = ctypes.CDLL(None, use_errno=True)
+lib.execve.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p)]
+exe, argv, env = sys.argv[1], sys.argv[2].split("|"), sys.argv[3].split("|")
+vec = lambda xs: (ctypes.c_char_p * (len(xs) + 1))(*[x.encode() for x in xs], None)
+lib.execve(exe.encode(), vec(argv), vec(env))
+sys.exit("execve failed, errno %d" % ctypes.get_errno())
+"""
+
+
+def _blind_nul_skip(raw: bytes) -> list[bytes]:
+    """The parse this PR started with: skip every NUL after the exec path, then take argc strings."""
+    (argc,) = struct.unpack("i", raw[:4])
+    pos = raw.index(b"\0", 4)
+    while raw[pos] == 0:
+        pos += 1
+    out = []
+    for _ in range(argc):
+        end = raw.index(b"\0", pos)
+        out.append(raw[pos:end])
+        pos = end + 1
+    return out
+
+
+@only_darwin
+def test_a_real_process_with_an_empty_argv0_and_the_server_path_in_its_environment_never_matches(
+        seat, mod, matcher):
+    """Clio's shape, made real: argv ['', <a python-named script>], environment [<this seat's server.py>] and
+    nothing else, started by raw execve as a direct child of the helper's parent (the wrapper)."""
+    fake = seat.tmp / "fake"
+    fake.mkdir()
+    (fake / "python3").write_text("echo ready\n/bin/sleep 120\n")
+    (seat.tmp / "raw_exec.py").write_text(RAW_EXEC)
+    pid = seat.spawn([sys.executable, str(seat.tmp / "raw_exec.py"), "/bin/sh", "|" + str(fake / "python3"),
+                      str(seat.server)])
+    # control: this IS the attack shape, so the old blind parse would have passed it
+    _, raw, err = mod._procargs_call(pid, mod._argmax_call()[1])
+    assert err == 0
+    assert struct.unpack("i", raw[:4])[0] == 2
+    assert _blind_nul_skip(raw)[:2] == [str(fake / "python3").encode(), str(seat.server).encode()]
+    # the claim: it is neither read nor matched, by the reader or by the helper run on the real table
+    assert mod.read_argv(pid) is None
+    wrapper_pid = seat.claude.p.pid
+    assert mod.identity(pid, wrapper_pid, str(seat.server.parent), matcher) is None
+    r = seat.run("check")
+    _refused(seat, r, pid)
+    assert "0 processes match" in r["stderr"], r
+    assert engram_pidfile.procargs2_argv(raw) is None  # and the shared rule says why: an empty argv[0]
 
 
 @only_darwin

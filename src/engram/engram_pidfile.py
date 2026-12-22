@@ -261,10 +261,9 @@ def _read_process_start_time_darwin(pid: int) -> float | None:
     return sec + usec / 1e6
 
 
-def _read_process_cmdline_darwin(pid: int) -> str | None:
-    """argv of `pid` joined with spaces (the shape _read_process_cmdline
-    returns on Linux), or None if unreadable (cross-uid EINVAL, vanished,
-    libc missing, malformed).
+def procargs2_argv(raw: bytes) -> list[bytes] | None:
+    """The argv of a KERN_PROCARGS2 buffer as bytes, or None when the buffer
+    is not the layout measured below. Pure: no syscall, no process read.
 
     KERN_PROCARGS2 layout: int32 argc, the exec path, NUL padding, then argc
     argv strings, then the environment. The padding is not a blind run of
@@ -273,14 +272,10 @@ def _read_process_cmdline_darwin(pid: int) -> str | None:
     terminating NUL, counted from raw[4:] (granularity 8, not 16). We compute
     that offset instead of stripping NULs. If the padding bytes are not all
     NUL, fewer than argc terminated strings follow, or argv[0] itself is
-    EMPTY, the layout is not what we measured: return None (unreadable ->
-    conservative True), never guess. An empty argv[0] is therefore
-    "unreadable", not parsed (see the comment at the check)."""
-    try:
-        raw, _err = _darwin_procargs2(pid)
-    except (OSError, AttributeError):
-        return None
-    if raw is None or len(raw) < 4:
+    EMPTY, the layout is not what we measured: return None, never guess. An
+    empty argv[0] is therefore "unreadable", not parsed (see the comment at
+    the check). The environment after the argc strings is never read."""
+    if len(raw) < 4:
         return None
     try:
         argc = struct.unpack_from("i", raw, 0)[0]
@@ -305,7 +300,23 @@ def _read_process_cmdline_darwin(pid: int) -> str | None:
     # conservative outcome as a cross-uid EINVAL.
     if not parts[0]:
         return None
-    return b" ".join(parts[:argc]).decode("utf-8", "replace")
+    return parts[:argc]
+
+
+def _read_process_cmdline_darwin(pid: int) -> str | None:
+    """argv of `pid` joined with spaces (the shape _read_process_cmdline
+    returns on Linux), or None if unreadable (cross-uid EINVAL, vanished,
+    libc missing, malformed). The layout rule is procargs2_argv's."""
+    try:
+        raw, _err = _darwin_procargs2(pid)
+    except (OSError, AttributeError):
+        return None
+    if raw is None:
+        return None
+    argv = procargs2_argv(raw)
+    if argv is None:
+        return None
+    return b" ".join(argv).decode("utf-8", "replace")
 
 
 # --- Cleanup identity (#4068 point 4) -------------------------------------
