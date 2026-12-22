@@ -39,9 +39,10 @@ process of another account, or root's) means "not ours, skip" ONLY in the pid en
 Every read must return the whole record and a pid list that may be truncated refuses. The argv parse is the shared
 measured rule of the installed tree's `engram_pidfile.procargs2_argv` (the same one the pidfile reader uses): exactly
 `argc` strings, never the environment. An empty argv[0], or any padding that does not match the measured layout, is
-never parsed and never matches: that process cannot be signalled or counted by `confirm`. The start tick on macOS is the start time in microseconds
-(wall clock, not a count since boot): a clock stepped back by more than the old server's age between `stop` and
-`confirm` makes `confirm` report no new server. That fails closed (no wrong signal).
+never parsed and never matches: that process cannot be signalled or counted by `confirm`. The start tick on macOS
+is the start time in microseconds (wall clock, not a count since boot): a clock stepped back by more than the old
+server's age between `stop` and `confirm` makes `confirm` report no new server. That fails closed (no wrong
+signal).
 
 `<home>/selfreload/last-replace.txt` (one JSON object: outcome, stopped_pid, new_pid, time) is written by every run
 that signalled or tried to (indented JSON, temp file and rename), so it can be read when no memory server exists.
