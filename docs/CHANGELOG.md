@@ -18,6 +18,8 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
+- `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
+  row or file with the reason (part of #5354).
 - The build engine can produce an Antigravity bundle with `--target antigravity` [part of #3074]. The bundle carries
   the skills, the memory server config and the hook scripts; no hooks are wired and no agents ship. It is built and
   tested by the build tests, and has not yet been run inside Antigravity. The installer does not offer it yet.
