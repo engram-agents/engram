@@ -3517,6 +3517,9 @@ ENGRAM_GITIGNORE_PATTERNS = [
     ".supervisor-liveness-*.json",
     # #5318: the session-start probe's last-seen owner restart count (seat state, rewritten each fire).
     "owner-restart-count.json",
+    # #5368: the state module's folder (seat/ and minds/) stays on this machine. The leading
+    # slash means only the data directory's own folder.
+    "/state/",
 ]
 
 
@@ -3734,7 +3737,9 @@ def _untrack_gitignored_paths(data_dir: "Path", patterns: list) -> list:
             return removed  # not a git repo yet (or a bare/non-standard layout) — nothing to untrack
         # Concrete path patterns only — a glob like *.db or *?mode=* isn't a
         # literal path `git rm -- <path>` can target.
-        concrete = [p.rstrip("/") for p in patterns if "*" not in p and "?" not in p]
+        # A leading slash anchors a .gitignore pattern to the root; in a pathspec it would
+        # mean the file system's root, which git refuses. So it is stripped too.
+        concrete = [p.strip("/") for p in patterns if "*" not in p and "?" not in p]
         import sys
         env = os.environ.copy()
         env["GIT_TERMINAL_PROMPT"] = "0"  # never prompt for credentials/input
