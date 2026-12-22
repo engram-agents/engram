@@ -7059,8 +7059,11 @@ def engram_derive(payload_json: str) -> str:
                 extract - premises and cascades are node-grained.
             logical_chain (str, required): Explicit reasoning connecting the cited
                 premises to the conclusion. Show your work.
-            reasoning_type (str, optional): The type of logical argument. See
-                _derive_impl docstring for the full list and confidence discounts.
+            reasoning_type (str, optional): The type of logical argument.
+                One of: deductive_modus_ponens, deductive_modus_tollens, deductive_hypothetical_syllogism, deductive_disjunctive, deductive_reductio, deductive_conjunction (the claim is all the premises joined by AND);
+                inductive_generalization, inductive_enumeration (one source lists the instances), inductive_statistical, inductive_analogy, inductive_causal;
+                abductive_best_explanation, abductive_elimination;
+                authority_expert, authority_consensus (independent sources agree).
                 ABDUCTIVE: abductive_best_explanation = the hypothesis that best fits the premises, rivals not ruled out (x0.80, cap 0.80); abductive_elimination = rivals named and each ruled out by a cited premise, so the one left stands (x0.88, cap 0.90).
                 DISCIPLINE NOTE — inductive_generalization: use only when
                 premises are from MULTIPLE INDEPENDENT nodes citing DISTINCT
@@ -7073,7 +7076,8 @@ def engram_derive(payload_json: str) -> str:
                 response key was removed in #4728; the lineage check is the
                 standpoint ⚠ inductive_generalization line in structure_warnings.)
             derivation_mode (str, optional): LEGACY — use reasoning_type instead.
-                Kept for backward compatibility: "chain" or "corroboration".
+                Kept for backward compatibility: "chain" or "corroboration". These are
+                values of this legacy field only, not of reasoning_type.
             context_ids (str, optional): Comma-separated node IDs for context
                 references (e.g. definitions). Creates 'about' edges (cites is
                 observation->evidence only).
@@ -7113,8 +7117,8 @@ def engram_derive(payload_json: str) -> str:
         structured block response (BLOCKED_TAINTED, BLOCKED_CONTRADICTED, or
         BLOCKED_STALE). On payload-parsing failure, returns {"error": "..."}.
 
-    See _derive_impl for full reasoning-type list, confidence-computation
-    semantics, and structural-validation details.
+    See _derive_impl for confidence-computation semantics and
+    structural-validation details.
     """
     # alpha #2574 WS5: `reached` -- see engram_add_observation above for the
     # full rationale. This target is reached from BOTH of engram_derive.py's
