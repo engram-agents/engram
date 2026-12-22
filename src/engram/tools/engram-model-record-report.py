@@ -51,6 +51,7 @@ GATE_VERDICTS = ("verified", "unverified", "dormant", "no_gate", "not_seen")
 LEFT_OUT_TYPES = ("evidence", "prediction")
 CONFLICT = "conflicting records"
 NO_SELF = "no self_lineage in the record"
+SUFFIX = "same family name, other suffix"
 HARNESS = "antigravity"  # the only one that writes this file
 FIRST_UNREAD = (
     "The first readable line is a call whose node could not be read. If that call made a node, the node is older than "
@@ -226,6 +227,10 @@ def build_report(home, since=None):
                         {"id": node_id, "model": shown_model_id(model_id)[0], "lineage": today})
         elif lineage == own:
             report["matches"].append(node_id)
+        elif lineage.partition("-")[0] == own.partition("-")[0]:
+            # A word after the version stays in the family (claude-opus-5-6-medium: anthropic:opus-medium).
+            # It may be an effort setting or another model, so it is no match and no warning.
+            report["unknown"].setdefault(SUFFIX, []).append(node_id)
         else:
             report["differs"].append({"id": node_id, "model": shown_model_id(model_id)[0]})
     report["gate"] = dict(sorted(gate.items()))

@@ -997,6 +997,30 @@ def test_f9_every_axis_value(home):
     assert "conv-secret" not in _report(home, "--json")
 
 
+@pytest.mark.parametrize("model, own, verdict", [
+    ("claude-opus-5-6-medium", "anthropic:opus", "unknown"),
+    ("claude-opus-4-6-thinking", "anthropic:opus", "unknown"),
+    ("claude-opus-5-6", "anthropic:opus-medium", "unknown"),
+    ("claude-opus-5-6-high", "anthropic:opus-medium", "unknown"),
+    ("claude-opus-5-6-medium", "anthropic:opus-medium", "matches"),
+    ("claude-sonnet-5-6-medium", "anthropic:opus", "differs"),
+    ("claude-sonnet-5-6-medium", "anthropic:opus-medium", "differs"),
+    ("claude-opusx-5-6", "anthropic:opus", "differs"),
+    ("claude-opus-5-6", "openai:opus", "differs"),
+])
+def test_f9_a_suffix_on_the_family_is_unknown(home, model, own, verdict):
+    # The name goes through the real mapper, by way of the hook: a word after the version stays in the family.
+    (home / "config.json").write_text(json.dumps({"self_lineage": own}), encoding="utf-8")
+    row = _record(_payload(model=model), home)
+    assert row["status"] == "ok" and row["self_lineage"] == own
+    _graph(home, [(row["node_id"], "observation", row["recorded_at"])])
+    out = _report_json(home)
+    unknown = {"same family name, other suffix": [row["node_id"]]} if verdict == "unknown" else {}
+    assert out["unknown"] == unknown
+    assert out["matches"] == ([row["node_id"]] if verdict == "matches" else [])
+    assert [d["id"] for d in out["differs"]] == ([row["node_id"]] if verdict == "differs" else [])
+
+
 def test_f9_model_name_is_printed_through_the_gate_printer(home):
     _graph(home, [("ob_7001", "observation", _at(1))])
     _write_lines(home, [_line("ob_7001", model_id="bad name!", lineage="anthropic:fable")])
@@ -1038,7 +1062,8 @@ def test_f9_a_later_line_without_a_node_is_not_said_to_be_first(home):
     {"model_id": "claude-fable-5-0", "lineage": "anthropic:fable"},
     {"self_lineage": "anthropic:fable"},
     {"call_id": "another"},
-], ids=["model", "self", "call"])
+    {"model_id": "claude-opus-4-9"},
+], ids=["model", "self", "call", "model name only"])
 def test_f9_conflicting_lines(home, second):
     _graph(home, [("ob_7001", "observation", _at(1))])
     _write_lines(home, [_line("ob_7001"), _line("ob_7001", second=11, **second)])
