@@ -129,6 +129,12 @@ def _ts(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
 
 
+def _logged_checkpoint(server) -> datetime:
+    """The time of the last checkpoint in session_log.md, as the server reads it."""
+    stamp = server._last_checkpoint_timestamp(server.core.LOG_PATH)
+    return datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc)
+
+
 def _wait_past_mtime(path, limit=10.0):
     """Wait until the wall clock is at least 2 seconds past the whole second
     of ``path``'s mtime, or fail after ``limit`` seconds of monotonic time.
@@ -873,18 +879,20 @@ def test_three_nap_regression_note_wording_true_under_both_anchors():
     r1 = json.loads(server.engram_nap(payload_json=json.dumps({"message": "first nap"})))
     assert "error" not in r1, f"nap #1 returned an error: {r1}"
 
-    # --- Step 5b performed once, immediately after nap #1 (mtime = real
-    #     "now", which postdates nap #1's own just-written checkpoint). Then
-    #     a real (not simulated) wait until the wall clock is at least 2
-    #     seconds past this write's whole second -- checkpoint timestamps
-    #     truncate to whole seconds (core._now()[:19]), so nap #2's
-    #     checkpoint must land in a LATER second than this write, or it
-    #     could tie or precede it and defeat the ordering this test depends
-    #     on. ---
+    # --- Step 5b performed once, right after nap #1. The mtime is set to
+    #     nap #1's own checkpoint time, the earliest that still counts as
+    #     written since it, so no clock read decides that side. Then a real
+    #     (not simulated) wait until the wall clock is at least 2 seconds
+    #     past it -- checkpoint timestamps truncate to whole seconds
+    #     (core._now()[:19]), so nap #2's checkpoint must land in a LATER
+    #     second, or it could tie or precede the mtime and defeat the
+    #     ordering this test depends on. ---
     wb_path.write_text(
         "# Warm Briefing\n\n## From this session\n\nRotated once, right after nap #1.\n",
         encoding="utf-8",
     )
+    nap1_ts = _logged_checkpoint(server)
+    _touch_at(wb_path, nap1_ts)
     _wait_past_mtime(wb_path)
 
     # --- Nap #2: sanity check -- the rotation above must register as
@@ -902,8 +910,13 @@ def test_three_nap_regression_note_wording_true_under_both_anchors():
         f"silent; got {wb2}"
     )
 
-    # --- warm-briefing.md is deliberately left untouched between nap #2
-    #     and nap #3 (Step 5b skipped after nap #2). ---
+    # --- warm-briefing.md is not written between nap #2 and nap #3 (Step
+    #     5b skipped after nap #2). Its mtime moves to one second before
+    #     nap #2's checkpoint, still not before nap #1's, so a comparison
+    #     that is one second too lenient turns this test red. ---
+    nap2_ts = _logged_checkpoint(server)
+    assert nap2_ts - timedelta(seconds=1) >= nap1_ts
+    _touch_at(wb_path, nap2_ts - timedelta(seconds=1))
 
     # --- Nap #3: THE discriminating case. warm-briefing's mtime is after
     #     nap #1's checkpoint (written "this session") but before nap #2's
