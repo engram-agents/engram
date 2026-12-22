@@ -1406,6 +1406,19 @@
       "note": "engram-alpha#4596: the model-family gate's next-turn warning (UserPromptSubmit). Same tier as the write block it explains."
     },
     {
+      "path": "hooks/antigravity/engram-agy-model-record.py",
+      "tier": "essential",
+      "dest": "hooks/engram-agy-model-record.py",
+      "targets": ["antigravity"],
+      "note": "engram-alpha#3074: PostToolUse hook for the Antigravity harness. Appends one line per newly created node to <ENGRAM_HOME>/model-record/agy.jsonl saying which model made the call. Wired by the root hooks.json the build writes for that target; ships in no other bundle. Essential: the record cannot be made afterwards."
+    },
+    {
+      "path": "tools/engram-model-record-report.py",
+      "tier": "essential",
+      "targets": ["antigravity"],
+      "note": "engram-alpha#3074: read-only report over the model record (matches / DIFFERS / UNKNOWN / NO RECORD). Same tier and target as the hook that writes the record."
+    },
+    {
       "path": "hooks/claude/_model_gatelib.py",
       "tier": "essential",
       "dest": "hooks/_model_gatelib.py",

@@ -316,9 +316,10 @@
     {
       "path_prefix_or_glob": "model_gate_write_tools.json",
       "test_globs": [
+        "tests/test_agy_model_record.py",
         "tests/test_model_gate_4596.py"
       ],
-      "note": "#4596: the generated write-tool list; C8 compares it with hooks.json and server.py's annotations."
+      "note": "#4596: the generated write-tool list; C8 compares it with hooks.json and server.py's annotations. #3074: every listed tool is in one of the model record hook's two lists."
     },
     {
       "path_prefix_or_glob": "tools/gen_model_gate_write_tools.py",
@@ -405,6 +406,20 @@
         "tests/test_model_ids_seen.py"
       ],
       "note": "#5319: seat-side model-id check. The tests run the tool as a subprocess/module entry, so the layer-1 import graph cannot see the link."
+    },
+    {
+      "path_prefix_or_glob": "hooks/antigravity/engram-agy-model-record.py",
+      "test_globs": [
+        "tests/test_agy_model_record.py"
+      ],
+      "note": "#3074: the Antigravity model record hook. The tests run it as a subprocess, so the layer-1 import graph cannot see the link."
+    },
+    {
+      "path_prefix_or_glob": "tools/engram-model-record-report.py",
+      "test_globs": [
+        "tests/test_agy_model_record.py"
+      ],
+      "note": "#3074: the report over the model record, run as a subprocess by its tests."
     },
     {
       "path_prefix_or_glob": "tools/baton_gate.py",
@@ -1466,6 +1481,7 @@
     {
       "path_prefix_or_glob": "src/build/",
       "test_globs": [
+        "tests/test_agy_model_record.py",
         "tests/test_build_antigravity_target.py",
         "tests/test_build_declared_vs_copied.py",
         "tests/test_build_plugin_hooks_consistency.py",

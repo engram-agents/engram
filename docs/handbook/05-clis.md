@@ -57,7 +57,7 @@
 
 ## Secondary CLI-capable tools (tiered)
 
-engram-pkg (convenience — package authoring, isolated namespace) · inspect_raw.py, verify_quote.py, recall_summary_validator.py, cohort_dispatch.py, dream_master_batch.py, write_sleep_marker.py, erase_session_block.py, engram-regenerate-embeddings.py (essential) · compute_task_time.py (convenience).
+engram-pkg (convenience — package authoring, isolated namespace) · engram-model-record-report.py (essential, antigravity bundle only — read-only: which model wrote which node, from the model record) · inspect_raw.py, verify_quote.py, recall_summary_validator.py, cohort_dispatch.py, dream_master_batch.py, write_sleep_marker.py, erase_session_block.py, engram-regenerate-embeddings.py (essential) · compute_task_time.py (convenience).
 
 ## Manifest gaps (dispatcher-verified)
 

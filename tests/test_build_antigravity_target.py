@@ -2,8 +2,11 @@
 
 The bundle shape follows the vendor's plugin docs: a manifest at
 ``.antigravity-plugin/plugin.json`` with no keys outside the vendor schema, a
-root ``mcp_config.json``, no Claude Code ``.mcp.json``, no hooks file, no
-agents and no output styles. Skills that name Claude Code things carry a note.
+root ``mcp_config.json``, a root ``hooks.json`` in the vendor's native format
+(the model record hook only), no Claude Code ``.mcp.json`` or
+``hooks/hooks.json``, no agents and no output styles. Skills that name Claude
+Code things carry a note. The F10 tests cover the build side of the model
+record.
 """
 
 from __future__ import annotations
@@ -11,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 
@@ -19,6 +23,7 @@ import pytest
 from tools.engine import build as engine
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MANIFEST = os.path.join(REPO_ROOT, "src", "build", "packaging", "tiers.json")
 
 SCHEMA_URL = "https://antigravity.google/schemas/v1/plugin.json"
 
@@ -67,6 +72,18 @@ def _expected_names(text: str) -> list[str]:
         if hit:
             found.append(name)
     return found
+
+
+RECORD_HOOK = "engram-agy-model-record.py"
+RECORD_REPORT = "engram-model-record-report.py"
+RECORD_COMMAND = f'"$HOME/.engram/venv/bin/python3" -B ./hooks/{RECORD_HOOK}'
+
+
+def _hooks_json(command: str) -> dict:
+    return {"engram-model-record": {"PostToolUse": [{
+        "matcher": "call_mcp_tool|mcp_.*",
+        "hooks": [{"type": "command", "command": command, "timeout": 10}],
+    }]}}
 
 
 def _build(out: str, target: str = "antigravity", tier: str = "convenience", **kw) -> str:
@@ -167,11 +184,11 @@ def test_generated_files_are_recorded(bundles):
 def test_absent_and_present(tmp_path, tier):
     agy = _build(str(tmp_path / "agy"), tier=tier)
     cc = _build(str(tmp_path / "cc"), target="claude-code", tier=tier)
-    for rel in (".mcp.json", "hooks/hooks.json", "hooks.json", "agents", "output-styles"):
+    for rel in (".mcp.json", "hooks/hooks.json", "agents", "output-styles"):
         assert not os.path.exists(os.path.join(agy, rel)), rel
     for rel in ("launch-engram-server.sh", "plugin.json", "platform.json"):
         assert os.path.isfile(os.path.join(agy, rel)), rel
-    assert _hook_scripts(agy) == _hook_scripts(cc)
+    assert _hook_scripts(agy) == _hook_scripts(cc) | {RECORD_HOOK}
     assert _hook_scripts(agy)
     assert _skills(agy) == _skills(cc)
 
@@ -365,3 +382,115 @@ def test_missing_hooks_json_still_fails_for_claude_code(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "check_hooks_consistency", delete_then_check)
     with pytest.raises(FileNotFoundError):
         _build(str(tmp_path / "out"), target="claude-code")
+
+
+# ---------------------------------------------------------------------------
+# F10: the model record's hooks.json and manifest entries
+# ---------------------------------------------------------------------------
+
+
+def test_f10_exact_hooks_json(bundles):
+    agy, _ = bundles
+    assert _json(os.path.join(agy, "hooks.json")) == _hooks_json(RECORD_COMMAND)
+    record = _json(os.path.join(agy, ".engram-build-manifest.json"))
+    assert "hooks.json" in record["shipped_paths"]
+    for rel in ("hooks.json", f"hooks/{RECORD_HOOK}", f"tools/{RECORD_REPORT}"):
+        assert os.path.isfile(os.path.join(agy, rel)), rel
+
+
+@pytest.mark.parametrize("tier", ["essential", "dev"])
+def test_f10_record_files_ship_in_every_tier(tmp_path, tier):
+    agy = _build(str(tmp_path / "out"), tier=tier)
+    assert os.path.isfile(os.path.join(agy, "hooks", RECORD_HOOK))
+    assert os.path.isfile(os.path.join(agy, "tools", RECORD_REPORT))
+
+
+def test_f10_engram_home_reaches_the_hook_through_sh(tmp_path):
+    home = tmp_path / "a home with 'quote' and $HOME and space"
+    home.mkdir()
+    agy = _build(str(tmp_path / "out"), tier="essential", engram_home=str(home))
+    command = _json(os.path.join(agy, "hooks.json"))["engram-model-record"]["PostToolUse"][0]["hooks"][0]["command"]
+    assert command == f"ENGRAM_HOME={shlex.quote(str(home))} {RECORD_COMMAND}"
+    server = _json(os.path.join(agy, "mcp_config.json"))["mcpServers"]["engram"]
+    assert server["env"] == {"ENGRAM_HOME": str(home)}
+
+    # the command names the venv python under $HOME: stand one in
+    python = tmp_path / "user" / ".engram" / "venv" / "bin" / "python3"
+    python.parent.mkdir(parents=True)
+    python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+    python.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k not in ("ENGRAM_HOME", "CLAUDE_PLUGIN_ROOT")}
+    env["HOME"] = str(tmp_path / "user")
+    payload = {"toolCall": {"id": "c", "name": "mcp_engram_engram_ask"},
+               "result": json.dumps({"question_id": "qu_7001"}), "modelName": "claude-opus-4-8"}
+    proc = subprocess.run(["sh", "-c", command], input=json.dumps(payload), capture_output=True,
+                          text=True, cwd=agy, env=env, timeout=60)
+    assert (proc.returncode, proc.stdout.strip()) == (0, "{}"), proc.stderr
+    line = json.loads((home / "model-record" / "agy.jsonl").read_text())
+    assert line["node_id"] == "qu_7001"
+
+
+@pytest.mark.parametrize("bad", ["", "relative/home", "~/home", "/a\nhome", "/a\x7fhome", "/a\x85home"],
+                         ids=["empty", "relative", "tilde", "newline", "del", "c1"])
+def test_f10_bad_engram_home_is_refused(tmp_path, bad):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "keep").write_text("x")
+    with pytest.raises(RuntimeError, match="engram-home"):
+        _build(str(out), engram_home=bad)
+    assert sorted(os.listdir(out)) == ["keep"]
+
+
+def test_f10_build_fails_when_the_script_is_missing(tmp_path):
+    manifest = engine.load_manifest(MANIFEST)
+    manifest["mechanisms"] = [e for e in manifest["mechanisms"] if not e["path"].endswith(RECORD_HOOK)]
+    with pytest.raises(RuntimeError, match=RECORD_HOOK):
+        _build(str(tmp_path / "out"), manifest=manifest)
+
+
+@pytest.mark.parametrize("command", ["true", '"$HOME/.engram/venv/bin/python3" -B ./hook.py'])
+def test_f10_build_fails_when_no_command_names_a_hook(tmp_path, monkeypatch, command):
+    monkeypatch.setattr(engine, "antigravity_record_command", lambda _home: command)
+    with pytest.raises(RuntimeError, match="names no hook"):
+        _build(str(tmp_path / "out"))
+
+
+def test_f10_gate_reads_commands_at_any_depth(tmp_path):
+    (tmp_path / "hooks").mkdir()
+    (tmp_path / "hooks" / "present.py").write_text("")
+    data = {"a": {"b": [{"c": [{"command": "./hooks/present.py"}, {"command": "./hooks/absent.sh"}]}]}}
+    (tmp_path / "hooks.json").write_text(json.dumps(data))
+    assert engine.check_native_hooks(str(tmp_path), "hooks.json") == ["absent.sh"]
+
+
+@pytest.mark.parametrize("targets", [["antigravty"], ["antigravity", "nonesuch"], "antigravity", []],
+                         ids=["typo", "one-unknown", "not-a-list", "empty"])
+def test_f10_bad_targets_entry_is_an_error(tmp_path, targets):
+    manifest = engine.load_manifest(MANIFEST)
+    entry = next(e for e in manifest["mechanisms"] if e["path"].endswith(RECORD_HOOK))
+    entry["targets"] = targets
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "keep").write_text("x")
+    with pytest.raises(RuntimeError, match="targets"):
+        # for another target too: a wrong name must not just drop the file
+        _build(str(out), target="claude-code", manifest=manifest)
+    assert sorted(os.listdir(out)) == ["keep"]
+
+
+def test_f10_bad_targets_are_an_error_at_a_tier_that_leaves_the_entry_out(tmp_path):
+    manifest = engine.load_manifest(MANIFEST)
+    entry = next(e for e in manifest["mechanisms"] if e["path"].endswith(RECORD_HOOK))
+    entry["targets"], entry["tier"] = ["antigravty"], "convenience"
+    with pytest.raises(RuntimeError, match="targets"):
+        _build(str(tmp_path / "out"), tier="essential", manifest=manifest)
+
+
+@pytest.mark.parametrize("target", ["claude-code", "codex"])
+def test_f10_other_targets_lack_the_record_files(tmp_path, target):
+    out = _build(str(tmp_path / "out"), target=target, tier="dev")
+    for rel in (f"hooks/{RECORD_HOOK}", f"tools/{RECORD_REPORT}", "hooks.json"):
+        assert not os.path.exists(os.path.join(out, rel)), rel
+    shipped = _json(os.path.join(out, ".engram-build-manifest.json"))["shipped_paths"]
+    assert not [p for p in shipped if RECORD_HOOK in p or RECORD_REPORT in p]
+    assert RECORD_HOOK not in _read(os.path.join(out, "hooks", "hooks.json"))

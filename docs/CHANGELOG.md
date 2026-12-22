@@ -20,8 +20,17 @@ with an `-alpha` suffix during the alpha phase.
 
 - `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
   row or file with the reason (part of #5354).
+- In the Antigravity bundle, a PostToolUse hook records which model made each newly created node, in
+  `model-record/agy.jsonl` under the ENGRAM home, and `engram-model-record-report.py` reports from it [part of #3074].
+  It is built from the vendor's documentation and has not been run inside Antigravity. It is a record after the write,
+  not a guard. A node from a model name the gate's parser does not know reads UNKNOWN, as does one whose
+  name only adds or changes a word after the seat's own family (`claude-opus-5-6-medium`), and a write outside the MCP
+  tools reads NO RECORD. The file is readable only by the seat's own user, who can also change it, so it is no evidence
+  against forging. It grows by one line per node and is not pruned in this version. The claude-code and codex bundles
+  get neither file.
 - The build engine can produce an Antigravity bundle with `--target antigravity` [part of #3074]. The bundle carries
-  the skills, the memory server config and the hook scripts; no hooks are wired and no agents ship. It is built and
+  the skills, the memory server config and the hook scripts; no agents ship, and the one hook wired is the model
+  record above. It is built and
   tested by the build tests, and has not yet been run inside Antigravity. The installer does not offer it yet.
 - A declared list of ENGRAM's internal state and one module that reads and writes it (`engram_state_list.py`,
   `engram_state.py`, described in `docs/ENGRAM_STATE.md`). Nothing uses the module yet, so no seat behaves
