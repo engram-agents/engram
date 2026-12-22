@@ -907,12 +907,13 @@ def test_an_append_that_cannot_write_says_so(store, monkeypatch):
     assert store.read("shown", M).value == [{"i": 1}]
 
 
-def test_an_append_written_in_pieces_is_whole(store, monkeypatch):
+def test_an_append_written_in_pieces_is_whole(store, data, monkeypatch):
     real = os.write
     with monkeypatch.context() as m:
         m.setattr(os, "write", lambda fd, data: real(fd, data[:3]))
         assert store.append("shown", M, {"i": 12345}) == "ok"
     assert store.read("shown", M).value == [{"i": 12345}]
+    assert (mdir(data) / "shown.jsonl").read_bytes() == b'{"i": 12345}\n'
 
 
 def _json_of(size):

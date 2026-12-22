@@ -638,7 +638,7 @@ class StateStore:
                 line_out = b"\n" + line if data and not data.endswith(b"\n") else line
                 if size <= limit and size + len(line_out) <= limit:
                     try:
-                        while True:  # not `while line_out`: its jump back lies outside this try (3.12)
+                        while True:  # the way out is in here, so that the whole loop lies inside this try
                             line_out = line_out[os.write(fd, line_out):]
                             if not line_out:
                                 return "ok"
