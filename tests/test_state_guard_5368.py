@@ -2,30 +2,58 @@
 
 Two guards over `src/engram/engram_state_list.py`.
 
-The STATIC guard reads the Python source. It collects each path that a data directory name
-(ENGRAM_HOME, ENGRAM_DIR, ENGRAM_HOME_PATH, DATA_DIR, data_dir, engram_home, with or without a
-leading underscore, as a name or an attribute) or the shared home resolver joins with `/` or
-`os.path.join` to literals, f-strings or a module constant. A hole in an f-string is `*`. A part it
-cannot read is written `?<source>` and is a finding, never a skip. A collected path must match the
-`where` of a list entry, or have a line in `tests/data/undeclared_state_baseline_5368.txt`.
+The STATIC guard reads the Python files under `src/engram`, except the list. It collects a path below
+the data directory that is made with `/`, `os.path.join`, `.joinpath(...)` or `Path(directory, part)`.
+It takes these for the data directory:
+- a name or attribute ENGRAM_HOME, ENGRAM_DIR, ENGRAM_HOME_PATH, DATA_DIR, data_dir or engram_home,
+  with or without a leading underscore; a call of the shared home resolver;
+- `os.environ["ENGRAM_HOME"]`, `os.environ.get("ENGRAM_HOME", ...)`, `os.getenv("ENGRAM_HOME", ...)`;
+- any of these inside `Path`, `str`, `os.fspath`, `abspath`, `realpath`, `expanduser` or `.resolve()`.
 
-The LIVE guard runs each registered hook in an empty temporary data directory, once as a main mind
-and once as a helper. Every file it creates must be declared or in the baseline, or be the lock of a declared state or
-a SQLite side file of a database in the baseline.
+A directory can come through a name given by `name = value` or `name: type = value`: in the function,
+a function around it, the class body or the module (under `global` it counts for the module), also in
+several steps. The nearest of these that binds the name wins. Each value gives a site, and so does
+each side of `a or b` and of `x if c else y`. Inside its own value a name means only a value assigned
+above it. A name spelled like the data directory is taken for it when no value of it is below the data
+directory, and also when it is a parameter. An attribute spelled like it is taken for the data
+directory itself, whatever was assigned to it.
 
-What the static guard does NOT see:
+A part of the path is read from a literal, an f-string (a hole is `*`), a name holding one of these,
+or a constant in capitals to which the modules that
+define it give one value. A part it cannot read is written `?<source>` and
+is a finding, never a skip.
+
+A collected path must fit the `where` of a list entry, or have a line in
+`tests/data/undeclared_state_baseline_5368.txt`: one `*::*::<path>` line for a path the scan can
+read, a line for one file and function for a path with a `?`.
+
+The static guard promises nothing beyond those forms. Among what it does NOT see:
 - shell scripts, skills and the TypeScript mods;
-- a path built across functions, and a directory first held in another variable
-  (`SESSIONS_DIR / name`); the declared entries this hides are listed in UNSEEN below;
-- `with_name`, `with_suffix`, `joinpath`, an f-string that starts with the directory, and a
-  directory read straight from the environment;
+- `with_name`, `with_suffix`, string addition, `%`, `.format`, an f-string that starts with the
+  directory, `.parent`, and a subscript other than the environment (`cfg["data_dir"]`);
+- a directory under a name of its own: passed in as a parameter (`home`), returned by a function,
+  held in an attribute (`self.dir`) or imported from another module; an environment held in a name;
+- a name given by unpacking, a loop, `with`, `:=`, `/=` or under `nonlocal`;
 - a second unreadable part with the same source text in the same function, because a baseline line
-  has no line number.
+  has no line number;
+- a new name that fits the pattern of a declared entry: `sessions/new.json` is taken for
+  `sessions/<session id>.json`.
+The declared entries that no collected path fits are listed in UNSEEN below.
+
+The LIVE guard runs each hook registered in `hooks.json` in an empty temporary data directory, once
+as a main mind and once as a helper. Each file left in that directory must fit a list entry or a
+`*::*` line of the baseline, lie in a baseline folder whose reason says record folder, archive or
+installed code, or be the lock of a declared state or a SQLite side file of a database in the
+baseline.
 
 What the live guard does NOT see:
+- a file written outside the data directory, such as into the temporary login home or temporary
+  folder (a Python hook that reaches a real data directory is refused, and that is reported);
+- a file that is created and removed in one run, and an empty folder;
+- a new name that fits the pattern of a declared entry, or a new file inside a record folder;
 - a hook branch that an empty data directory does not reach;
 - a hook that catches its own import error and exits 0 in silence;
-- what a shell hook reads outside the data directory (only Python processes are watched).
+- what a shell hook reads or writes in a real data directory (only Python processes are watched).
 """
 
 import ast
@@ -62,22 +90,28 @@ RESOLVERS = {
 # Calls that hand back the path they were given.
 WRAPPERS = {"Path", "str", "fspath", "abspath", "realpath", "expanduser", "resolve"}
 
-# A not-state folder whose reason starts with one of these also covers the files inside it.
+# In the live run, a not-state folder whose reason starts with one of these also covers its files.
 COVERING = ("record folder:", "archive:", "installed code:")
 
-# Declared entries the static scan does not see. One more is a failure, and so is one less.
+# Declared entries that no collected path fits. One more is a failure, and so is one less.
 UNSEEN = {
-    # a directory held in another variable first
-    "shown", "piece-c", "supervisor-liveness", "same-batch-seen", "same-batch-pos", "same-batch-skips",
-    "session-log-events", "compact-request", "compact-context", "compact-context-sha256",
-    "compact-inflight", "last-checkpoint", "backstop-last", "backup-queue", "backup-worker-state",
-    "backup-watermark", "dream-lottery-history", "telemetry", "model-fallbacks", "lockwait-rollup",
-    "upgrade-logs", "telemetry-done", "codex-wake-state", "codex-wake-status", "codex-wake-pid", "codex-wake-log",
-    # built from a name passed in, or in another way the scan does not read
-    "ask-files", "engramd-pid", "engramd-owner-log", "surface-daemon-log", "boot-charge-override",
-    "forum-updates-cursor", "forum-mention-seen", "forum-mention-cursor", "same-batch-shadow-ledger",
-    # no code names it
-    "boot-env",
+    # the directory comes in as a parameter under another name
+    "engramd-owner-log", "engramd-pid", "model-fallbacks", "same-batch-shadow-ledger",
+    "supervisor-liveness", "upgrade-logs", "backup-watermark",
+    "codex-wake-state", "codex-wake-status", "codex-wake-pid", "codex-wake-log",
+    # a function returns the directory
+    "backup-worker-state", "telemetry", "telemetry-done", "same-batch-seen", "same-batch-pos",
+    "same-batch-skips",
+    # an attribute holds the directory
+    "lockwait-rollup", "session-log-events",
+    # the file name comes from a loop over names
+    "compact-inflight", "boot-charge-override",
+    # the name is made with with_name
+    "dream-lottery-history",
+    # under src/engram, only shell scripts build these names
+    "surface-daemon-log", "forum-updates-cursor", "forum-mention-seen", "forum-mention-cursor",
+    # no code under src/engram builds the name
+    "boot-env", "ask-files",
 }
 
 
@@ -89,6 +123,11 @@ def load_states(path=LIST):
 
 
 # ---------------------------------------------------------------- the collector
+
+COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef) + COMPREHENSIONS
+END = (float("inf"), 0)
+
 
 def _last(node):
     if isinstance(node, ast.Name):
@@ -109,18 +148,165 @@ def _constants(tree):
     return out
 
 
-def _is_root(node):
+class _Scope:
+    """The names one module, function, class body or comprehension binds, and no inner one."""
+
+    def __init__(self, node):
+        self.node, self.values, self.params = node, {}, set()
+        self.globals, self.inner, assigned = set(), [], []
+        todo = list(ast.iter_child_nodes(node))
+        while todo:
+            child = todo.pop()
+            if isinstance(child, SCOPES):
+                self.inner.append(child)
+                name = getattr(child, "name", None)
+            else:
+                todo.extend(ast.iter_child_nodes(child))
+                name = None
+                if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+                    name = child.id
+                elif isinstance(child, ast.arg):
+                    name = child.arg
+                    self.params.add(name)
+                elif isinstance(child, ast.alias):
+                    name = child.asname or child.name.split(".")[0]
+                elif isinstance(child, ast.ExceptHandler):
+                    name = child.name
+                elif isinstance(child, ast.Global):
+                    self.globals.update(child.names)
+                elif isinstance(child, ast.Assign):
+                    assigned += [(t.id, child.value) for t in child.targets if isinstance(t, ast.Name)]
+                elif isinstance(child, ast.AnnAssign) and child.value and isinstance(child.target, ast.Name):
+                    assigned.append((child.target.id, child.value))
+            if name:
+                self.values.setdefault(name, [])
+        self.assigned = sorted(assigned, key=lambda a: (a[1].lineno, a[1].col_offset))
+
+
+def _chains(tree):
+    """(id(scope node) -> the scopes whose names it sees, the module first;
+    id(value of a name) -> the `used` that holds inside that value)."""
+    chains, scopes, own = {}, [], {}
+
+    def build(node, outer):
+        scope = _Scope(node)
+        chain = [s for s in outer if not isinstance(s.node, ast.ClassDef)] + [scope]
+        chains[id(node)] = chain
+        scopes.append(chain)
+        for child in scope.inner:
+            build(child, chain)
+
+    build(tree, [])
+    module = scopes[0][-1]
+    for chain in scopes:
+        scope = chain[-1]
+        for name in scope.globals:
+            scope.values.pop(name, None)
+            module.values.setdefault(name, [])
+        for name, value in scope.assigned:
+            home = module if name in scope.globals else scope
+            home.values[name].append((value, chain))
+            own[id(value)] = {(id(home), name): (value.lineno, value.col_offset)}
+    return chains, own
+
+
+def _environment(node):
+    """os.environ["ENGRAM_HOME"], environ.get("ENGRAM_HOME", ...), os.getenv("ENGRAM_HOME", ...)."""
+    if isinstance(node, ast.Subscript):
+        owner, key = node.value, node.slice
+    elif isinstance(node, ast.Call) and node.args and (
+            _last(node.func) == "getenv" or (_last(node.func) == "get" and isinstance(node.func, ast.Attribute)
+                                             and _last(node.func.value) == "environ")):
+        owner, key = None, node.args[0]
+    else:
+        return False
+    return (owner is None or _last(owner) == "environ") \
+        and isinstance(key, ast.Constant) and key.value == "ENGRAM_HOME"
+
+
+def _split(node):
+    """(the expressions this one takes its directory from, the parts it adds to them)."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return [node.left], [node.right]
+    if isinstance(node, ast.IfExp):
+        return [node.body, node.orelse], []
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+        return node.values, []
     if isinstance(node, ast.Call):
         name = _last(node.func)
-        if name in RESOLVERS:
-            return True
+        method = [node.func.value] if isinstance(node.func, ast.Attribute) else []
+        if name == "join" and node.args:
+            return node.args[:1], node.args[1:]
+        if name == "joinpath":
+            return method, node.args
+        if name == "Path" and node.args:
+            return node.args[:1], node.args[1:]
         if name in WRAPPERS:
-            if node.args:
-                return _is_root(node.args[0])
-            return isinstance(node.func, ast.Attribute) and _is_root(node.func.value)
-        return False
-    name = _last(node)
-    return bool(name and ROOT_NAME.match(name))
+            return node.args[:1] or method, []
+    return [], []
+
+
+class _Reader:
+    """Follows the names of one file. `used` maps a name on the way to the place of its value:
+    inside that value the same name means only an earlier value, so no chain of names goes round."""
+
+    def __init__(self, shared):
+        self.shared = shared
+
+    def values(self, name, chain, used):
+        """(the scope that binds `name` or None, [(value, its chain, the new `used`)])."""
+        for index in range(len(chain) - 1, -1, -1):
+            scope = chain[index]
+            if name in scope.values:
+                key = (id(scope), name)
+                return scope, [(value, where, {**used, key: (value.lineno, value.col_offset)})
+                               for value, where in scope.values[name]
+                               if (value.lineno, value.col_offset) < used.get(key, END)]
+        return None, []
+
+    def paths(self, node, chain, used):
+        """The paths below the data directory that `node` can be; "" is the directory itself."""
+        if isinstance(node, ast.Name):
+            scope, values = self.values(node.id, chain, used)
+            out = set()
+            for value, where, below in values:
+                out |= self.paths(value, where, below)
+            if ROOT_NAME.match(node.id) and (not out or node.id in scope.params):
+                out.add("")
+            return out
+        if isinstance(node, ast.Attribute):
+            return {""} if ROOT_NAME.match(node.attr) else set()
+        if _environment(node) or (isinstance(node, ast.Call) and _last(node.func) in RESOLVERS):
+            return {""}
+        bases, parts = _split(node)
+        out = set()
+        for base in bases:
+            out |= self.paths(base, chain, used)
+        for part in parts:
+            if not out:
+                break
+            out = {(head + "/" if head else "") + tail
+                   for head in out for tail in self.texts(part, chain, used)}
+        return out
+
+    def texts(self, node, chain, used):
+        """The strings a part can be; `?<source>` for what cannot be read."""
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return {node.value}
+        if isinstance(node, ast.JoinedStr):
+            return {"".join(v.value if isinstance(v, ast.Constant) else "*" for v in node.values)}
+        name = _last(node)
+        if isinstance(node, ast.Name):
+            scope, values = self.values(name, chain, used)
+            out = set()
+            for value, where, below in values:
+                out |= {"?" + name if text.startswith("?") else text
+                        for text in self.texts(value, where, below)}
+            if out or (scope and (scope.values[name] or name in scope.params)):
+                return out or {"?" + name}
+        if name and name.isupper() and len(self.shared.get(name, ())) == 1:
+            return set(self.shared[name])
+        return {"?" + ast.unparse(node)}
 
 
 def collect(src):
@@ -131,63 +317,28 @@ def collect(src):
     for tree in trees.values():
         for key, value in _constants(tree).items():
             shared.setdefault(key, set()).add(value)
+    reader = _Reader(shared)
     sites = []
     for file, tree in trees.items():
-        local = _constants(tree)
+        (chains, own), inner = _chains(tree), set()
 
-        def text(node):
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                return node.value
-            if isinstance(node, ast.JoinedStr):
-                return "".join(v.value if isinstance(v, ast.Constant) else "*" for v in node.values)
-            name = _last(node)
-            if isinstance(node, ast.Name) and name in local:
-                return local[name]
-            if name and name.isupper() and len(shared.get(name, ())) == 1:
-                return next(iter(shared[name]))
-            return "?" + ast.unparse(node)
-
-        def path(node):
-            """The path below the data directory, "" for the directory itself, None for another."""
-            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-                base = path(node.left)
-                if base is None:
-                    return None
-                return (base + "/" if base else "") + text(node.right)
-            if isinstance(node, ast.Call) and _last(node.func) == "join" and node.args:
-                base = path(node.args[0])
-                if base is None:
-                    return None
-                return "/".join(([base] if base else []) + [text(a) for a in node.args[1:]])
-            if _is_root(node):
-                return ""
-            if isinstance(node, ast.Call) and _last(node.func) in WRAPPERS and len(node.args) == 1:
-                return path(node.args[0])
-            return None
-
-        inner = set()
-
-        def walk(node, scope):
+        def walk(node, chain, names, used):
             for child in ast.iter_child_nodes(node):
-                named = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-                below = scope + [child.name] if named else scope
+                here = {**used, **own.get(id(child), {})}
                 if isinstance(child, (ast.BinOp, ast.Call)) and id(child) not in inner:
-                    found = path(child)
+                    found = sorted(reader.paths(child, chain, here) - {""})
                     if found:
-                        part = child
-                        while True:  # the shorter paths inside this one are not sites of their own
-                            if isinstance(part, ast.BinOp):
-                                part = part.left
-                            elif isinstance(part, ast.Call) and part.args:
-                                part = part.args[0]
-                            else:
-                                break
+                        todo = list(_split(child)[0])
+                        while todo:  # the shorter paths inside this one are not sites of their own
+                            part = todo.pop()
                             inner.add(id(part))
-                        sites.append((file.relative_to(src).as_posix(), ".".join(scope) or "<module>",
-                                      found, child.lineno))
-                walk(child, below)
+                            todo.extend(_split(part)[0])
+                        sites.extend((file.relative_to(src).as_posix(), ".".join(names) or "<module>",
+                                      path, child.lineno) for path in found)
+                named = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                walk(child, chains.get(id(child), chain), names + [child.name] if named else names, here)
 
-        walk(tree, [])
+        walk(tree, chains[id(tree)], [], {})
     return sites
 
 
@@ -203,8 +354,16 @@ def where_pattern(entry):
     return re.sub(r"<[^>]*>", "*", entry["where"])
 
 
+def fits(path, entry):
+    """`path` is a file of `entry`. A `<...>` of the entry never stands for a dot, so that
+    `sessions/<session id>.json` does not take `sessions/<id>.new.json` for its own."""
+    pattern = where_pattern(entry)
+    return matches(path, pattern) and \
+        [part.count(".") for part in path.split("/")] == [part.count(".") for part in pattern.split("/")]
+
+
 def declared(path, states):
-    return "?" not in path and any(matches(path, where_pattern(e)) for e in states)
+    return "?" not in path and any(fits(path, e) for e in states)
 
 
 def parse_baseline(text):
@@ -230,27 +389,42 @@ def parse_baseline(text):
 
 
 def check_static(sites, states, baseline_text):
+    """A readable path has one baseline line, `*::*::<path>`, for every file and function. A path
+    with an unreadable part keeps its file and function."""
     lines, problems = parse_baseline(baseline_text)
     keys = [line[:3] for line in lines]
     for key in sorted(set(k for k in keys if keys.count(k) > 1)):
         problems.append("baseline line repeated: %s::%s::%s" % key)
     known = set(keys)
+    everywhere = {path for file, function, path in known if (file, function) == ("*", "*")}
+    for file, function, path in sorted(known):
+        key = (file, function, path)
+        if "?" in path:
+            if "*" in (file, function):
+                problems.append("an unreadable path keeps its file and function: %s::%s::%s" % key)
+        elif (file, function) != ("*", "*"):
+            problems.append("a readable path is listed once, as *::*, not %s::%s::%s" % key)
+            if path in everywhere:
+                problems.append("both a *::* line and a per-function line for %r" % path)
     undeclared = {}
     for file, function, path, number in sites:
         if not declared(path, states):
-            undeclared.setdefault((file, function, path), number)
+            key = ("*", "*", path) if "?" not in path else (file, function, path)
+            undeclared.setdefault(key, (file, function, number))
     for key in sorted(undeclared):
         if key not in known:
+            file, function, number = undeclared[key]
             problems.append("%s (%s, line %d) names %r, which is not declared. %s"
-                            % (key[0], key[1], undeclared[key], key[2], QUESTION))
+                            % (file, function, number, key[2], QUESTION))
     for key in sorted(known - set(undeclared)):
-        problems.append("baseline line with no matching site: %s::%s::%s" % key)
+        if key[:2] == ("*", "*") or "?" in key[2]:
+            problems.append("baseline line with no matching site: %s::%s::%s" % key)
     return problems
 
 
 def unseen_entries(sites, states):
     return {e["name"] for e in states
-            if not any("?" not in s[2] and matches(s[2], where_pattern(e)) for s in sites)}
+            if not any("?" not in s[2] and fits(s[2], e) for s in sites)}
 
 
 def static_guard(sites):
@@ -341,15 +515,46 @@ def test_a_planted_new_name_fails_with_the_question(tmp_path):
 
 
 SITE = [("planted.py", "<module>", "a.db", 1)]
+UNREADABLE = [("planted.py", "f", "?n", 1)]
 
 
 def test_a_baseline_line_covers_its_site():
-    assert check_static(SITE, [], "planted.py::<module>::a.db::not-state: database\n") == []
+    assert check_static(SITE, [], "*::*::a.db::not-state: database\n") == []
+    assert check_static(UNREADABLE, [], "planted.py::f::?n::not-state: a loop\n") == []
 
 
-def test_a_stale_baseline_line_fails():
-    text = "planted.py::<module>::gone.db::not-state: database\n"
+def test_a_line_for_a_path_covers_every_file_and_function():
+    sites = SITE + [("other.py", "f", "a.db", 7)]
+    assert check_static(sites, [], "*::*::a.db::not-state: database\n") == []
+
+
+@pytest.mark.parametrize("text", [
+    "*::*::gone.db::not-state: database\n",
+    "planted.py::f::?gone::not-state: a loop\n",
+])
+def test_a_stale_baseline_line_fails(text):
     assert any("no matching site" in p for p in check_static([], [], text))
+
+
+@pytest.mark.parametrize("text", [
+    "*::*::?n::not-state: a loop\n",
+    "planted.py::*::?n::not-state: a loop\n",
+    "*::f::?n::not-state: a loop\n",
+])
+def test_a_star_for_an_unreadable_path_is_refused(text):
+    problems = check_static(UNREADABLE, [], text)
+    assert any("keeps its file and function" in p for p in problems), problems
+
+
+@pytest.mark.parametrize("line", ["planted.py::<module>", "planted.py::*", "*::<module>"])
+def test_a_readable_path_is_listed_for_every_file_or_not_at_all(line):
+    problems = check_static(SITE, [], "%s::a.db::not-state: database\n" % line)
+    assert any("is listed once, as *::*" in p for p in problems), problems
+
+
+def test_both_kinds_of_line_for_one_path_fail():
+    text = "*::*::a.db::not-state: database\nplanted.py::<module>::a.db::not-state: database\n"
+    assert any("both a *::* line and a per-function line" in p for p in check_static(SITE, [], text))
 
 
 @pytest.mark.parametrize("kind,word", [
@@ -358,8 +563,190 @@ def test_a_stale_baseline_line_fails():
     ("not-state:   ", "needs a reason"),
 ])
 def test_a_bad_kind_or_a_missing_reason_fails(kind, word):
-    problems = check_static(SITE, [], "planted.py::<module>::a.db::%s\n" % kind)
+    problems = check_static(SITE, [], "*::*::a.db::%s\n" % kind)
     assert any(word in p for p in problems), problems
+
+
+# ---------------------------------------------------------------- names, branches and several parts
+
+FOLDER_LINE = "*::*::sessions::not-state: folder: its files are declared\n"
+NEW = "new-thing.txt"
+
+# {sub} is empty, or a directory that already has a baseline line.
+SEEN_FORMS = {
+    "a module name": 'S = ENGRAM_HOME{sub}\np = S / "new-thing.txt"',
+    "a function name": 'def f():\n    d = ENGRAM_HOME{sub}\n    return d / "new-thing.txt"',
+    "a class body name": 'class C:\n    d = ENGRAM_HOME{sub}\n    p = d / "new-thing.txt"',
+    "an annotated name": 'S: Path = ENGRAM_HOME{sub}\np = S / "new-thing.txt"',
+    "a closure": 'def f():\n    d = ENGRAM_HOME{sub}\n    def g():\n        return d / "new-thing.txt"',
+    "a global": 'def s():\n    global S\n    S = ENGRAM_HOME{sub}\ndef f():\n    return S / "new-thing.txt"',
+    "two steps": 'A = ENGRAM_HOME{sub}\nB = A\np = B / "new-thing.txt"',
+    "a name for the file": 'def f():\n    n = "new-thing.txt"\n    return ENGRAM_HOME{sub} / n',
+    "the first of two values": 'def f(x):\n    d = ENGRAM_HOME{sub}\n    if x:\n        d = ENGRAM_HOME / "other"\n'
+                               '    return d / "new-thing.txt"',
+    "the second of two values": 'def f(x):\n    d = ENGRAM_HOME / "other"\n    if x:\n        d = ENGRAM_HOME{sub}\n'
+                                '    return d / "new-thing.txt"',
+    "a resolved path": 'p = (ENGRAM_HOME{sub}).resolve() / "new-thing.txt"',
+    "or, first": 'p = ((ENGRAM_HOME{sub}) or elsewhere) / "new-thing.txt"',
+    "or, last": 'p = (elsewhere or ENGRAM_HOME{sub}) / "new-thing.txt"',
+    "if, first": 'p = ((ENGRAM_HOME{sub}) if x else elsewhere) / "new-thing.txt"',
+    "if, last": 'p = (elsewhere if x else ENGRAM_HOME{sub}) / "new-thing.txt"',
+    "joinpath": 'p = (ENGRAM_HOME{sub}).joinpath("new-thing.txt")',
+    "Path of several parts": 'p = Path(ENGRAM_HOME{sub}, "new-thing.txt")',
+    "environ, subscript": 'p = Path(os.environ["ENGRAM_HOME"]){sub} / "new-thing.txt"',
+    "environ, get": 'p = Path(os.environ.get("ENGRAM_HOME", d)){sub} / "new-thing.txt"',
+    "getenv": 'p = Path(os.getenv("ENGRAM_HOME")){sub} / "new-thing.txt"',
+}
+
+
+def _problems(tmp_path, source, baseline="", states=None):
+    (tmp_path / "planted.py").write_text(textwrap.dedent(source) + "\n", encoding="utf-8")
+    return check_static(collect(tmp_path), load_states() if states is None else states, baseline)
+
+
+@pytest.mark.parametrize("form", sorted(SEEN_FORMS))
+def test_a_new_name_alone_is_reported(tmp_path, form):
+    problems = _problems(tmp_path, SEEN_FORMS[form].format(sub=""))
+    assert any("names %r," % NEW in p and QUESTION in p for p in problems), problems
+
+
+@pytest.mark.parametrize("form", sorted(SEEN_FORMS))
+def test_a_new_name_under_a_known_directory_is_reported(tmp_path, form):
+    source = 'KNOWN = ENGRAM_HOME / "sessions"\n' + SEEN_FORMS[form].format(sub=' / "sessions"')
+    problems = _problems(tmp_path, source, FOLDER_LINE)
+    assert any("names %r," % ("sessions/" + NEW) in p and QUESTION in p for p in problems), problems
+
+
+def test_a_new_session_file_through_a_directory_name_is_reported(tmp_path):
+    source = 'S = ENGRAM_HOME / "sessions"\np = S / f"{sid}.new.json"'
+    problems = _problems(tmp_path, source, FOLDER_LINE)
+    assert len(problems) == 1 and "names 'sessions/*.new.json'," in problems[0], problems
+
+
+def test_a_declared_session_file_through_a_directory_name_passes(tmp_path):
+    source = 'S = ENGRAM_HOME / "sessions"\np = S / f"{sid}.json"'
+    assert _problems(tmp_path, source, FOLDER_LINE) == []
+
+
+def test_a_placeholder_does_not_stand_for_a_dot():
+    states = load_states()
+    assert covering_entry("sessions/abc.json", states)["name"] == "session-marker"
+    assert covering_entry("sessions/abc.new.json", states) is None
+
+
+@pytest.mark.parametrize("source,expected", [
+    ('def f(x):\n    d = ENGRAM_HOME / "a"\n    if x:\n        d = ENGRAM_HOME / "b"\n    p = d / "n"',
+     ["a", "a/n", "b", "b/n"]),
+    ('p = ((ENGRAM_HOME / "a") if x else (ENGRAM_HOME / "b")) / "n"', ["a/n", "b/n"]),
+    ('p = ((ENGRAM_HOME / "a") or (ENGRAM_HOME / "b")) / "n"', ["a/n", "b/n"]),
+    ('p = ENGRAM_HOME.joinpath("a", "n")', ["a/n"]),
+    ('p = Path(ENGRAM_HOME, "a", "n")', ["a/n"]),
+    ('def f(x):\n    n = "a"\n    if x:\n        n = f"b-{x}"\n    p = ENGRAM_HOME / n', ["a", "b-*"]),
+    ('def f(x):\n    n = "a"\n    if x:\n        n = x\n    p = ENGRAM_HOME / n', ["?n", "a"]),
+    ('def f(data_dir):\n    if not data_dir:\n        data_dir = ENGRAM_HOME / "a"\n    p = data_dir / "n"',
+     ["a", "a/n", "n"]),
+])
+def test_every_value_and_every_branch_gives_a_site(tmp_path, source, expected):
+    assert sorted(_scan(tmp_path, source)) == expected
+
+
+@pytest.mark.parametrize("source,expected", [
+    ('d = ENGRAM_HOME\nd = d / "a"\np = d / "n"', ["a", "a/n", "n"]),
+    ('a = b / "x"\nb = a / "y"\np = a / "n"', []),
+    ('def f():\n    data_dir = Path(data_dir)\n    p = data_dir / "n"', ["n"]),
+    ('def f():\n    n = n\n    p = ENGRAM_HOME / n', ["?n"]),
+])
+def test_a_name_that_refers_to_itself_ends(tmp_path, source, expected):
+    assert sorted(_scan(tmp_path, source)) == expected
+
+
+@pytest.mark.parametrize("function", [
+    'def f():\n    d = other\n    return d / "n"',
+    'def f(d):\n    return d / "n"',
+    'def f():\n    for d in other:\n        p = d / "n"',
+    'def f():\n    return [d / "n" for d in other]',
+    'def f():\n    from other import d\n    return d / "n"',
+])
+def test_a_function_name_hides_a_module_name(tmp_path, function):
+    assert _scan(tmp_path, 'd = ENGRAM_HOME / "a"\n' + function) == ["a"]
+
+
+def test_a_comprehension_name_does_not_hide_the_name_outside_it(tmp_path):
+    source = 'd = ENGRAM_HOME / "a"\ndef f():\n    x = [d for d in other]\n    return d / "n"'
+    assert _scan(tmp_path, source) == ["a", "a/n"]
+
+
+@pytest.mark.parametrize("source,expected", [
+    ('def f(data_dir):\n    data_dir = ENGRAM_HOME / "a"\n    p = data_dir / "n"', ["a", "a/n", "n"]),
+    ('self.data_dir = ENGRAM_HOME / "a"\np = self.data_dir / "n"', ["a", "n"]),
+    ('p = (ENGRAM_HOME.expanduser().resolve(strict=True)) / "n"', ["n"]),
+])
+def test_what_a_name_spelled_like_the_data_directory_is_taken_for(tmp_path, source, expected):
+    assert sorted(_scan(tmp_path, source)) == expected
+
+
+def test_a_class_body_name_is_not_seen_by_a_method(tmp_path):
+    source = 'class C:\n    d = ENGRAM_HOME / "a"\n    def f(self):\n        return d / "n"'
+    assert _scan(tmp_path, source) == ["a"]
+
+
+# One for each form the docstring names as not seen. Each source writes new-thing.txt in real Python.
+NOT_SEEN = {
+    "with_name": 'p = (ENGRAM_HOME / "a").with_name("new-thing.txt")',
+    "with_suffix": 'p = (ENGRAM_HOME / "new-thing").with_suffix(".txt")',
+    "string addition": 'p = str(ENGRAM_HOME) + "/new-thing.txt"',
+    "percent": 'p = "%s/new-thing.txt" % ENGRAM_HOME',
+    "format": 'p = "{}/new-thing.txt".format(ENGRAM_HOME)',
+    "f-string": 'p = f"{ENGRAM_HOME}/new-thing.txt"',
+    "subscript": 'p = cfg["data_dir"] / "new-thing.txt"',
+    "parent": 'p = (ENGRAM_HOME / "a.db").parent / "new-thing.txt"',
+    "environment held elsewhere": 'e = os.environ\np = Path(e["ENGRAM_HOME"]) / "new-thing.txt"',
+    "parameter": 'def f(d):\n    return d / "new-thing.txt"\nf(ENGRAM_HOME)',
+    "returned by a function": 'def d():\n    return ENGRAM_HOME / "a"\np = d() / "new-thing.txt"',
+    "attribute": 'class C:\n    def f(self):\n        self.d = ENGRAM_HOME / "a"\n'
+                 '        return self.d / "new-thing.txt"',
+    "unpacking": 'd, e = ENGRAM_HOME / "a", 1\np = d / "new-thing.txt"',
+    "loop": 'for d in (ENGRAM_HOME / "a",):\n    p = d / "new-thing.txt"',
+    "with": 'with scope(ENGRAM_HOME / "a") as d:\n    p = d / "new-thing.txt"',
+    "walrus": 'if (d := ENGRAM_HOME / "a"):\n    p = d / "new-thing.txt"',
+    "augmented": 'd = ENGRAM_HOME\nd /= "new-thing.txt"',
+    "nonlocal": 'def f():\n    d = None\n    def g():\n        nonlocal d\n        d = ENGRAM_HOME\n    g()\n'
+                '    return d / "new-thing.txt"',
+    "a parameter called home": 'def f(home):\n    return home / "new-thing.txt"',
+}
+
+
+@pytest.mark.parametrize("form", sorted(NOT_SEEN))
+def test_a_form_the_docstring_calls_unseen_is_unseen(tmp_path, form):
+    assert not [path for path in _scan(tmp_path, NOT_SEEN[form]) if path.endswith("new-thing.txt")]
+
+
+def test_a_path_imported_from_another_module_is_not_seen(tmp_path):
+    (tmp_path / "names.py").write_text('STATE_DIR = ENGRAM_HOME / "a"\n', encoding="utf-8")
+    for source in ('from names import STATE_DIR\np = STATE_DIR / "new-thing.txt"',
+                   'import names\np = names.STATE_DIR / "new-thing.txt"'):
+        assert _scan(tmp_path, source) == ["a"]
+
+
+def test_a_folder_line_does_not_cover_a_new_file_in_the_static_guard(tmp_path):
+    problems = _problems(tmp_path, 'p = ENGRAM_HOME / "diary" / "new-thing.txt"',
+                         "*::*::diary::not-state: record folder: diary entries\n")
+    assert any("names 'diary/new-thing.txt'," in p for p in problems), problems
+
+
+def test_only_python_files_are_read(tmp_path):
+    for name in ("hook.sh", "SKILL.md", "mod.ts"):
+        (tmp_path / name).write_text('ENGRAM_HOME / "new-thing.txt"\n', encoding="utf-8")
+    assert collect(tmp_path) == []
+
+
+def test_a_second_unreadable_part_of_the_same_text_is_not_reported(tmp_path):
+    source = 'def f(n):\n    open(ENGRAM_HOME / n)\n    n = other\n    open(ENGRAM_HOME / n)'
+    assert _problems(tmp_path, source, "planted.py::f::?n::not-state: a loop\n") == []
+
+
+def test_a_new_name_that_fits_a_declared_pattern_is_taken_for_it(tmp_path):
+    assert _problems(tmp_path, 'p = ENGRAM_HOME / "sessions" / "new.json"') == []
 
 
 # ---------------------------------------------------------------- the live guard
@@ -533,7 +920,7 @@ def created_files(data):
 
 def covering_entry(path, states):
     for e in states:
-        if matches(path, where_pattern(e)):
+        if fits(path, e):
             return e
     return None
 
@@ -668,6 +1055,30 @@ def test_live_only_the_companions_of_known_files_pass(tmp_path, name, passes):
         open(os.path.join(os.environ["ENGRAM_HOME"], %r), "w").close()
     """ % name)
     assert (problems == []) is passes, problems
+
+
+@pytest.mark.parametrize("body", [
+    'open(os.path.join(os.environ["HOME"], "new-thing.json"), "w").close()',
+    'open(os.path.join(os.environ["TMPDIR"], "new-thing.json"), "w").close()',
+    'p = os.path.join(os.environ["ENGRAM_HOME"], "new-thing.json")\nopen(p, "w").close()\nos.remove(p)',
+    'os.mkdir(os.path.join(os.environ["ENGRAM_HOME"], "new-thing"))',
+    'os.mkdir(os.path.join(os.environ["ENGRAM_HOME"], "sessions"))\n'
+    'open(os.path.join(os.environ["ENGRAM_HOME"], "sessions", "new.json"), "w").close()',
+    'try:\n    import no_such_module_5368\nexcept ImportError:\n    pass',
+])
+def test_live_what_the_docstring_says_it_does_not_see(tmp_path, body):
+    problems, _ = _live(tmp_path, body)
+    assert problems == []
+
+
+def test_live_what_a_shell_hook_does_in_a_protected_directory_is_not_seen(tmp_path):
+    real = tmp_path / "stands-for-the-real-home"
+    real.mkdir()
+    (real / "secret").write_text("s", encoding="utf-8")
+    command = 'cat "%s"; : > "%s"' % (real / "secret", real / "leak.json")
+    results = run_live([("Stop", "", command)], tmp_path / "runs", [real])
+    problems, _ = check_live(results, load_states(), _baseline_lines())
+    assert problems == [] and (real / "leak.json").exists()
 
 
 def test_live_a_helper_write_into_mind_state_is_recorded(tmp_path):

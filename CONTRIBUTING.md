@@ -22,7 +22,11 @@ every session and helper of the agent should see. A mind value describes one
 context window. Then add one entry to `src/engram/engram_state_list.py` and
 regenerate `docs/ENGRAM_STATE.md`
 (`python3 src/engram/engram_state.py --readme > docs/ENGRAM_STATE.md`).
-`tests/test_state_guard_5368.py` fails when a file is missing from the list.
+`tests/test_state_guard_5368.py` catches a file that Python code under `src/engram`
+joins onto the data directory in the usual ways. It misses others, for example a
+file named in a shell script, a skill or a TypeScript mod, a directory passed in
+as `home`, or a new name that fits the pattern of an existing entry. Its
+docstring says what it reads. A green run does not answer the question for you.
 
 ## Pull requests from a fork
 
