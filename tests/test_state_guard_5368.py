@@ -832,6 +832,8 @@ SEEN_FORMS = {
                                       'p = b() / "new-thing.txt"',
     "the second definition of a name": 'if x:\n    def d():\n        return other\nelse:\n    def d():\n'
                                        '        return ENGRAM_HOME{sub}\np = d() / "new-thing.txt"',
+    "the first definition of a name": 'if x:\n    def d():\n        return ENGRAM_HOME{sub}\nelse:\n    def d():\n'
+                                      '        return other\np = d() / "new-thing.txt"',
     "a starred tuple in joinpath": 'P = ("new-thing.txt",)\np = (ENGRAM_HOME{sub}).joinpath(*P)',
     "a starred tuple in Path": 'P = ("new-thing.txt",)\np = Path(ENGRAM_HOME{sub}, *P)',
     "a starred list in join": 'P = ["new-thing.txt"]\np = os.path.join(ENGRAM_HOME{sub}, *P)',
@@ -971,6 +973,12 @@ def test_a_built_name_held_in_a_name_is_read(tmp_path):
     # Inside the function itself the two parameters give every combination; a call does not.
     ('def j(d, n):\n    return d / n\np = j(j(ENGRAM_HOME, "a"), "b") / "z"',
      ["a", "a/a", "a/b", "a/b/z", "b"]),
+    # A call that gives no value takes the default, not what another call gives.
+    ('def p(d, n="z"):\n    return d / n\nq = p(ENGRAM_HOME) / "c"\nr = p(ENGRAM_HOME, "b")', ["b", "z", "z/c"]),
+    # Inside its own argument a parameter does not take that argument.
+    ('def f(d):\n    f(d / "x")\nf(ENGRAM_HOME)', ["x"]),
+    # A parameter is followed back into its own arguments once, without a return to carry it.
+    ('def f(d):\n    f(d / "x")\n    p = d / "n"\nf(ENGRAM_HOME)', ["n", "x", "x/n"]),
     ('def f(a, d):\n    return d / "n"\nf(*x, ENGRAM_HOME)', []),
     ('def f(a, d):\n    return d / "n"\nf(**x)', []),
     ('def f(d):\n    return d / "n"\nother.f(ENGRAM_HOME)', []),
