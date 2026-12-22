@@ -1305,4 +1305,14 @@ STATES = [
         "grows": "fixed",
         "sensitive": False,
     },
+    {
+        "name": "antigravity-model-record",
+        "scope": "seat",
+        "about": "Which model made each new node in an Antigravity session, one line for each node. Every conversation adds to the one file, and each line names its conversation.",
+        "writers": ["hooks/antigravity/engram-agy-model-record.py"],
+        "shape": "rows",
+        "where": "model-record/agy.jsonl",
+        "grows": "can grow",
+        "sensitive": False,
+    },
 ]

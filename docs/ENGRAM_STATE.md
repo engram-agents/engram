@@ -1057,3 +1057,11 @@ The outcome of the latest replacement of the memory server.
 - Where: `selfreload/last-replace.txt`
 - Written by: `tools/engram-selfreload/bin/selfreload_replace.py`
 - Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `antigravity-model-record`
+
+Which model made each new node in an Antigravity session, one line for each node. Every conversation adds to the one file, and each line names its conversation.
+
+- Where: `model-record/agy.jsonl`
+- Written by: `hooks/antigravity/engram-agy-model-record.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: no

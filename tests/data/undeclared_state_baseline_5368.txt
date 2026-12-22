@@ -61,6 +61,7 @@
 *::*::migrations/cites-step3/needs-seat-read-*.json::not-state: record folder: records of the one-time citation migration
 *::*::migrations/cites-step3/promotion-candidates-*.json::not-state: record folder: records of the one-time citation migration
 *::*::migrations/cites-step3/refile-by-source-*.json::not-state: record folder: records of the one-time citation migration
+*::*::model-record::not-state: folder: the model record in it is declared
 *::*::probe/mods-recall::not-state: record folder: records of the recall probe
 *::*::recall-daemon.lockdir::not-state: lock: held by the recall daemon
 *::*::recall-daemon.sock::not-state: socket: the recall daemon listens on it
