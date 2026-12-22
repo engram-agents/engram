@@ -149,6 +149,7 @@
 | file | ship | tier/reason | mechanism | status |
 |---|---|---|---|---|
 | `hooks/hooks.json` | UNMAPPED ⚠ | — | _?_ | _unswept_ |
+| `hooks/antigravity/engram-agy-model-record.py` | shipped | essential (antigravity bundle only) | model record hook | _unswept_ |
 
 ## hooks/claude (20 files)
 
@@ -271,6 +272,7 @@
 | `tests/test_axiom_definition_conjecture.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_baton.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_baton_autopull.py` | dev-only | — | _?_ | _unswept_ |
+| `tests/test_agy_model_record.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_baton_hook.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_bootstrap_codex.py` | dev-only | — | _?_ | _unswept_ |
 | `tests/test_bootstrap_fresh_db.py` | dev-only | — | _?_ | _unswept_ |
@@ -433,6 +435,7 @@
 | `tools/deference_baseline.py` | shipped | dev | _?_ | _unswept_ |
 | `tools/dream_master_batch.py` | shipped | essential | _?_ | _unswept_ |
 | `tools/engram-fix-git-backup.sh` | shipped | convenience | _?_ | _unswept_ |
+| `tools/engram-model-record-report.py` | shipped | essential (antigravity bundle only) | model record report | _unswept_ |
 | `tools/engram-regenerate-embeddings.py` | shipped | essential | _?_ | _unswept_ |
 | `tools/forum.py` | shipped | convenience | _?_ | _unswept_ |
 | `tools/forum_backfill_embeddings.py` | forum-deploy | — | _?_ | _unswept_ |

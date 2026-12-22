@@ -482,6 +482,16 @@ it is now removed.
 
 ---
 
+## **9b. Antigravity PostToolUse Hook — engram-agy-model-record.py**
+
+Ships only in the `antigravity` bundle, wired by the root `hooks.json` the build writes (the vendor's native format);
+it is not in `hooks/hooks.json`. After a tool that creates a node, it appends one line per new node to
+`model-record/agy.jsonl` under the ENGRAM home, saying which model made the call. It prints `{}` and exits 0 on every
+path, and never replaces a tool's output. `engram-model-record-report.py` reads the file. Built from the vendor's
+documentation; not run inside Antigravity (#3074). Tests: test_agy_model_record.py.
+
+---
+
 ## **10. Coverage Summary** *(dispatcher-normalized counts; recount during accuracy pass)*
 
 ### **Hook Inventory by Event Type**

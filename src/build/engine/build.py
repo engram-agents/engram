@@ -95,8 +95,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any, NoReturn
 
@@ -399,6 +401,38 @@ def apply_exclude(
 
 
 # ---------------------------------------------------------------------------
+# manifest "targets": an entry that ships in some targets only
+# ---------------------------------------------------------------------------
+
+
+def apply_targets(
+    manifest: dict[str, Any],
+    entries: list[dict[str, Any]],
+    target: str,
+) -> list[dict[str, Any]]:
+    """Drop the entries whose ``targets`` list does not name ``target``.
+
+    No ``targets`` field means every target.  Every declared value in the whole
+    manifest (any tier) is checked, so a misspelt name is an error and cannot
+    silently drop a file.
+    """
+    for entry in manifest.get("mechanisms", []):
+        if "targets" not in entry:
+            continue
+        names = entry["targets"]
+        if (
+            not isinstance(names, list)
+            or not names
+            or any(n not in TARGET_EMITTERS for n in names)
+        ):
+            _die(
+                f"Manifest entry {entry['path']!r} has a bad targets value {names!r}: "
+                f"it must be a non-empty list of {', '.join(sorted(TARGET_EMITTERS))}"
+            )
+    return [e for e in entries if target in e.get("targets", [target])]
+
+
+# ---------------------------------------------------------------------------
 # skill notes for names a harness's documentation does not list as its own
 # ---------------------------------------------------------------------------
 
@@ -468,8 +502,10 @@ def select_shippables_with_identity(
     manifest: dict[str, Any],
     tier: str,
     identity: str,
+    target: str = "claude-code",
 ) -> list[dict[str, Any]]:
-    """Return shippable entries, filtering identity_coupled when identity=foreign.
+    """Return shippable entries, filtering identity_coupled when identity=foreign
+    and entries whose ``targets`` list does not name ``target``.
 
     Extends select_shippables with the identity axis:
       - identity=self (default): no additional filtering (today's behavior).
@@ -484,13 +520,15 @@ def select_shippables_with_identity(
         Passed through to select_shippables.
     identity:
         "self" or "foreign".
+    target:
+        The platform target (see :func:`apply_targets`).
 
     Returns
     -------
     list[dict]
         Filtered shippable entries.
     """
-    entries = select_shippables(manifest, tier)
+    entries = apply_targets(manifest, select_shippables(manifest, tier), target)
     if identity == "foreign":
         entries = [e for e in entries if not e.get("identity_coupled")]
     return entries
@@ -862,6 +900,73 @@ def _emit_codex_agent_toml(
 
 ANTIGRAVITY_SCHEMA = "https://antigravity.google/schemas/v1/plugin.json"
 
+ANTIGRAVITY_RECORD_HOOK = "engram-agy-model-record.py"
+
+
+def antigravity_record_command(engram_home: str | None) -> str:
+    """The model record hook's command.
+
+    The vendor runs a hook command through ``sh`` from the plugin root, so the
+    script path is relative.  ``-B`` because the plugin folder is read-only.
+    The vendor promises ``env`` to MCP servers only, so a custom home is put in
+    the command too, or the hook would record in another home than the one the
+    server writes to.
+    """
+    command = f'"{PYTHON_SUBSTITUTION_VALUE}" -B ./hooks/{ANTIGRAVITY_RECORD_HOOK}'
+    if engram_home is not None:
+        command = f"ENGRAM_HOME={shlex.quote(engram_home)} {command}"
+    return command
+
+
+def check_antigravity_home(engram_home: str | None) -> None:
+    """Refuse a ``--engram-home`` that the hook could not use at run time."""
+    if engram_home is None:
+        return
+    if (
+        not engram_home
+        or not os.path.isabs(engram_home)
+        or any(unicodedata.category(c) == "Cc" for c in engram_home)
+    ):
+        _die(
+            f"--engram-home {engram_home!r} is refused for this target: it must be "
+            f"a non-empty absolute path without control characters"
+        )
+
+
+def _command_strings(node: Any):
+    """Every string under a ``command`` key, at any depth."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "command" and isinstance(value, str):
+                yield value
+            else:
+                yield from _command_strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _command_strings(value)
+
+
+def check_native_hooks(plugin_root: str, hooks_rel: str) -> list[str]:
+    """The hooks.json gate for the vendor's native shape.
+
+    Returns the sorted ``hooks/<file>`` names that a command refers to and the
+    bundle does not hold.  A file that names no hook script at all is refused:
+    a gate that finds nothing to check must not pass.
+    """
+    with open(os.path.join(plugin_root, hooks_rel), encoding="utf-8") as f:
+        data = json.load(f)
+    referenced = {
+        m.group(1)
+        for command in _command_strings(data)
+        for m in HOOK_REF_RE.finditer(command)
+    }
+    if not referenced:
+        _die(f"{hooks_rel} consistency check failed: it names no hook script")
+    return sorted(
+        name for name in referenced
+        if not os.path.exists(os.path.join(plugin_root, "hooks", name))
+    )
+
 
 def _write_json(path: str, data: dict[str, Any]) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -942,7 +1047,29 @@ def _emit_antigravity_target(
         server["env"] = {"ENGRAM_HOME": engram_home}
     _log(f"  (antigravity) emitting {mcp_rel}")
     _write_json(os.path.join(plugin_root, mcp_rel), {"mcpServers": {"engram": server}})
-    return [manifest_rel, mcp_rel]
+
+    hooks_rel = profile["hooks_config"]
+    _log(f"  (antigravity) emitting {hooks_rel}")
+    _write_json(
+        os.path.join(plugin_root, hooks_rel),
+        {
+            "engram-model-record": {
+                "PostToolUse": [
+                    {
+                        "matcher": "call_mcp_tool|mcp_.*",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": antigravity_record_command(engram_home),
+                                "timeout": 10,
+                            }
+                        ],
+                    }
+                ]
+            }
+        },
+    )
+    return [manifest_rel, mcp_rel, hooks_rel]
 
 
 TARGET_EMITTERS = {
@@ -1346,6 +1473,8 @@ def build_plugin(
     emit_target = TARGET_EMITTERS.get(target)
     if emit_target is None:
         _die(f"Unknown target {target!r}; known: {', '.join(sorted(TARGET_EMITTERS))}")
+    if target == "antigravity":
+        check_antigravity_home(engram_home)
 
     # Load platform profile
     profile = load_platform_profile(repo_root, target)
@@ -1362,7 +1491,7 @@ def build_plugin(
     )
 
     # Build shipping set (with identity axis filtering)
-    shipped_entries = select_shippables_with_identity(manifest, tier, identity)
+    shipped_entries = select_shippables_with_identity(manifest, tier, identity, target)
     shipped_entries, excluded_paths = apply_exclude(manifest, shipped_entries, exclude)
     ship_set = _build_ship_set(shipped_entries)
     entries_by_path = _entries_by_path(shipped_entries)
@@ -1673,6 +1802,13 @@ def build_plugin(
         _log(
             f"hooks.json ↔ shipped-files: OK ({n_referenced} referenced, all present)"
         )
+
+    if target == "antigravity":
+        hooks_rel = profile["hooks_config"]
+        missing = check_native_hooks(plugin_root, hooks_rel)
+        if missing:
+            _die(f"{hooks_rel} consistency check failed: missing hook file(s) {missing}")
+        _log(f"{hooks_rel} ↔ shipped-files: OK")
 
     # ── 6c. Declared-vs-copied reconciliation gate ───────────────────────────
     # Historically (#1962), every one of the seven copy sections dispatched by

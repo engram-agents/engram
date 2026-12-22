@@ -33,7 +33,7 @@ Phase 1 (manifest load → tier filter → copy to build/plugin/) · Phase 2 (ho
 
 ## Platform profiles (src/build/packaging/platforms/)
 
-claude-code.json (identity_doc CLAUDE.md, .mcp.json, hook envelope text-ok) · codex.json (AGENTS.md, config-toml-block, strict-json envelopes, min 0.136.0) · antigravity.json (.antigravity-plugin manifest, mcp_config.json, no hooks wired, no agents shipped, min 1.5.22; built and tested by the build tests, not yet run inside Antigravity). Loaded at Phase 3, baked into bundle as platform.json. No gemini profile (the lane was RETIRED by #865; Claude Code and Codex are the targets the installers offer).
+claude-code.json (identity_doc CLAUDE.md, .mcp.json, hook envelope text-ok) · codex.json (AGENTS.md, config-toml-block, strict-json envelopes, min 0.136.0) · antigravity.json (.antigravity-plugin manifest, mcp_config.json, a root hooks.json that wires only the model record hook, no agents shipped, min 1.5.22; built and tested by the build tests, not yet run inside Antigravity). Loaded at Phase 3, baked into bundle as platform.json. No gemini profile (the lane was RETIRED by #865; Claude Code and Codex are the targets the installers offer).
 
 ## Installers
 

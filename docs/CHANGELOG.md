@@ -20,8 +20,16 @@ with an `-alpha` suffix during the alpha phase.
 
 - `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
   row or file with the reason (part of #5354).
+- In the Antigravity bundle, a PostToolUse hook records which model made each newly created node, in
+  `model-record/agy.jsonl` under the ENGRAM home, and `engram-model-record-report.py` reports from it [part of #3074].
+  It is built from the vendor's documentation and has not been run inside Antigravity. It is a record after the write,
+  not a guard. A node from a model name the gate's parser does not know reads UNKNOWN, and a write outside the MCP
+  tools reads NO RECORD. The file is readable only by the seat's own user, who can also change it, so it is no evidence
+  against forging. It grows by one line per node and is not pruned in this version. The claude-code and codex bundles
+  get neither file.
 - The build engine can produce an Antigravity bundle with `--target antigravity` [part of #3074]. The bundle carries
-  the skills, the memory server config and the hook scripts; no hooks are wired and no agents ship. It is built and
+  the skills, the memory server config and the hook scripts; no agents ship, and the one hook wired is the model
+  record above. It is built and
   tested by the build tests, and has not yet been run inside Antigravity. The installer does not offer it yet.
 - The engramd owner's `ping` reply may carry `build_stamp` and `build_commit`, the build it was started from, and the
   build records `build_commit` in its manifest (part of #5318). Nothing compares them at session start yet.
