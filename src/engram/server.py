@@ -6298,7 +6298,13 @@ def engram_add_lesson(payload_json: str) -> str:
             incident_ids (str, required): Comma-separated observation IDs of incidents.
             scaffolding_nudge (str, required): The action-focused prompt injected when tripwire fires.
             logical_chain (str, required): How the incidents lead to this lesson.
-            reasoning_type (str, optional): Default 'inductive_generalization'.
+            reasoning_type (str, optional): One of: deductive_modus_ponens,
+                deductive_modus_tollens, deductive_hypothetical_syllogism,
+                deductive_disjunctive, deductive_reductio, deductive_conjunction,
+                inductive_generalization, inductive_enumeration, inductive_statistical,
+                inductive_analogy, inductive_causal, abductive_best_explanation,
+                abductive_elimination, authority_expert, authority_consensus.
+                Default 'inductive_generalization'.
             context_ids (str, optional): Comma-separated node IDs for context references.
             situation_pattern (str, optional): Regex matched by the PreToolUse
                 tripwire hook (build_match_target() in
@@ -6368,7 +6374,7 @@ def engram_add_lesson(payload_json: str) -> str:
                 non-current, or wrong-type pair) refuses the whole call.
 
     Returns:
-        JSON with lesson ID, confidence, linked incidents, and similar
+        JSON with lesson ID, linked incidents, and similar
         existing lessons for consolidation hints. On payload-parsing failure,
         returns {"error": "..."}. When the claim is command-shaped and no
         situation_pattern was given, also returns `unarmed_warning` (advisory
@@ -7053,14 +7059,24 @@ def engram_derive(payload_json: str) -> str:
         payload_json: JSON object (as a string) with these fields:
             claim (str, required): The atomic, falsifiable claim being derived.
             supporting_ids (str, required): Comma-separated claim-bearing node IDs
-                (e.g. 'ob_NNNN_A,ob_NNNN_B,dv_NNNN'). Citing one clause of a
+                (e.g. 'ob_NNNN_A,ob_NNNN_B,dv_NNNN').
+                The cited nodes must each be one of these types: observation_factual,
+                observation_predictive, derivation, theory, axiom, conjecture.
+                Citing one clause of a
                 compound node? Extract that clause as its own atomic node
                 first (evidence: the compound node), then derive from the
                 extract - premises and cascades are node-grained.
             logical_chain (str, required): Explicit reasoning connecting the cited
                 premises to the conclusion. Show your work.
-            reasoning_type (str, optional): The type of logical argument. See
-                _derive_impl docstring for the full list and confidence discounts.
+            reasoning_type (str, optional): The type of logical argument.
+                One of: deductive_modus_ponens, deductive_modus_tollens,
+                deductive_hypothetical_syllogism, deductive_disjunctive, deductive_reductio,
+                deductive_conjunction (the claim is all the premises joined by AND);
+                inductive_generalization, inductive_enumeration (one source lists
+                distinct, independent instances), inductive_statistical, inductive_analogy,
+                inductive_causal;
+                abductive_best_explanation, abductive_elimination;
+                authority_expert, authority_consensus (independent sources agree).
                 ABDUCTIVE: abductive_best_explanation = the hypothesis that best fits the premises, rivals not ruled out (x0.80, cap 0.80); abductive_elimination = rivals named and each ruled out by a cited premise, so the one left stands (x0.88, cap 0.90).
                 DISCIPLINE NOTE — inductive_generalization: use only when
                 premises are from MULTIPLE INDEPENDENT nodes citing DISTINCT
@@ -7073,7 +7089,8 @@ def engram_derive(payload_json: str) -> str:
                 response key was removed in #4728; the lineage check is the
                 standpoint ⚠ inductive_generalization line in structure_warnings.)
             derivation_mode (str, optional): LEGACY — use reasoning_type instead.
-                Kept for backward compatibility: "chain" or "corroboration".
+                Kept for backward compatibility: "chain" or "corroboration". These are
+                values of this legacy field only, not of reasoning_type.
             context_ids (str, optional): Comma-separated node IDs for context
                 references (e.g. definitions). Creates 'about' edges (cites is
                 observation->evidence only).
@@ -7113,8 +7130,8 @@ def engram_derive(payload_json: str) -> str:
         structured block response (BLOCKED_TAINTED, BLOCKED_CONTRADICTED, or
         BLOCKED_STALE). On payload-parsing failure, returns {"error": "..."}.
 
-    See _derive_impl for full reasoning-type list, confidence-computation
-    semantics, and structural-validation details.
+    See _derive_impl for confidence-computation semantics and
+    structural-validation details.
     """
     # alpha #2574 WS5: `reached` -- see engram_add_observation above for the
     # full rationale. This target is reached from BOTH of engram_derive.py's
