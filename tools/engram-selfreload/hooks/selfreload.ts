@@ -71,7 +71,7 @@ export const TOOL_SPEC = {
     'Queue ONE fixed plugin-upgrade step for this session; it runs when your turn ends, and you are then ' +
     'woken with a one-line outcome. step is a closed enum: update (refresh the plugin marketplace; the harness then reloads plugins by itself), ' +
     'reload (reload plugins; only after an update that ran ok in this session, and once per update; whether a reload right after the harness reloads by itself is harmless is not measured), ' +
-    'replace (Linux only: stop this session\'s own memory server, reconnect MCP servers and confirm a new one; needs an update that ran ok in this session and a checkpoint made after it; a stop can lose an in-flight call), ' +
+    'replace (stop this session\'s own memory server, reconnect MCP servers and confirm a new one; Linux, and macOS is built but its first live run is pending, so on a Mac the person types the reconnect; needs an update that ran ok in this session and a checkpoint made after it; a stop can lose an in-flight call), ' +
     'status (what this mod ran this session, and the step list; runs nothing). One step pending at a time, at most three ' +
     'mod-started turns in a row. update, reload and replace are refused unless the content check passes. ' +
     'Use it only when the person has asked for an upgrade.',

@@ -9,12 +9,24 @@ the seat home is a tmp directory (no live server.py has that realpath), the serv
 the wrapper, and every helper run goes through `driver.py`, which replaces os.kill with a version
 that REFUSES any target that is not a descendant of this pytest process (and fails the cell). The
 guard holds under a mutated helper too. Nothing here matches a process by name.
+
+Linux and macOS. The helper reads the process table with /proc on Linux and with libproc + sysctl on macOS
+(the same identity rule). The seams a real process cannot produce differ per platform, so the DRIVER has one
+version of each for the platform it runs on. On macOS the guard is PROVEN FIRST: the `guard_proven` fixture
+(which every `seat` depends on) runs the driver against processes this file spawned and fails the whole file
+before any stop cell if the guard lets a non-descendant through. The cells that need only byte fixtures or
+fake seams (the parsers, the EPERM and ESRCH mapping, the pid-list rules) run on every platform.
 """
 from __future__ import annotations
 
+import ctypes
+import errno
+import importlib.util
 import json
 import os
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -23,7 +35,10 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="the first replace helper is Linux only (#5326)")
+DARWIN = sys.platform == "darwin"
+pytestmark = pytest.mark.skipif(sys.platform not in ("linux", "darwin"),
+                                reason="the replace helper reads the process table on Linux and macOS only (#5326)")
+only_darwin = pytest.mark.skipif(not DARWIN, reason="reads the real macOS process table")
 
 REPO = Path(__file__).resolve().parent.parent
 HELPER_SRC = REPO / "tools" / "engram-selfreload" / "bin" / "selfreload_replace.py"
@@ -35,6 +50,9 @@ if os.environ.get("FAKE_IGNORE_TERM"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 trigger = os.environ.get("FAKE_EXEC_TRIGGER")
 print("ready", flush=True)
+if os.environ.get("FAKE_EXIT_AFTER"):
+    time.sleep(float(os.environ["FAKE_EXIT_AFTER"]))
+    sys.exit(0)
 while True:
     if trigger and os.path.exists(trigger) and len(sys.argv) == 1:
         os.execv(sys.executable, [sys.executable, sys.argv[0], "extra"])
@@ -68,19 +86,30 @@ for p in kids.values():
 # Runs the helper with a signal guard and the few seams a real process cannot produce (platform, uid,
 # a change of identity between the listing and the signal).
 DRIVER = """\
-import importlib.util, os, signal, sys, time
+import ctypes, importlib.util, os, signal, subprocess, sys, time  # ctypes first: it reads sys.platform at import
 root = int(os.environ["GUARD_ROOT"])
 log = os.environ["GUARD_LOG"]
 real_kill = os.kill
+IS_DARWIN = sys.platform == "darwin"  # read before FAKE_PLATFORM can change it
+
+def parent_of(pid):
+    if IS_DARWIN:
+        # absolute path: a test puts a fake `ps` first on PATH
+        out = subprocess.run(["/bin/ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=10)
+        if out.returncode != 0:
+            raise ValueError("no such process")
+        return int(out.stdout.strip())
+    with open("/proc/%d/stat" % pid) as f:
+        return int(f.read().rsplit(")", 1)[1].split()[1])
 
 def descends(pid):
     for _ in range(64):
         if pid == root:
             return True
         try:
-            with open("/proc/%d/stat" % pid) as f:
-                pid = int(f.read().rsplit(")", 1)[1].split()[1])
-        except (OSError, ValueError, IndexError):
+            pid = parent_of(pid)
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
             return False
         if pid <= 1:
             return False
@@ -101,6 +130,15 @@ def guarded(pid, sig):
 
 os.kill = guarded
 os.killpg = lambda *a: refuse("killpg %r" % (a,))
+probe = os.environ.get("GUARD_PROBE")
+if probe:
+    # the guard's own proof: aim one TERM at a pid the test spawned, report whether the guard let it through
+    try:
+        os.kill(int(probe), signal.SIGTERM)
+        print("sent")
+    except RuntimeError:
+        print("refused")
+    sys.exit(0)
 if hasattr(signal, "pidfd_send_signal"):
     signal.pidfd_send_signal = lambda *a: refuse("pidfd_send_signal %r" % (a,))
 helper = sys.argv[1]
@@ -124,9 +162,9 @@ if shift:
     mod.find_server = find_shifted
 fake_stat = os.environ.get("FAKE_STAT")
 if fake_stat:
-    # What the helper's own reads of /proc/<pid>/stat show: `zombie:<pid>` at once; `unreadable` and
-    # `new-tick` only after the TERM was sent. A real process cannot be put in these states safely.
-    import builtins, io
+    # What the helper's own reads of the process table show: `zombie:<pid>` at once; `unreadable` and
+    # `new-tick` only after the TERM was sent; `eperm-recheck` only after the listing. A real process cannot
+    # be put in these states safely.
     sent = []
     guarded_kill = os.kill
 
@@ -136,6 +174,9 @@ if fake_stat:
             sent.append(pid)
 
     os.kill = kill_and_note
+
+if fake_stat and not IS_DARWIN:
+    import builtins, io
 
     def fake_open(path, *a, **kw):
         parts = str(path).split("/")
@@ -155,18 +196,51 @@ if fake_stat:
         return io.StringIO(head + ") " + " ".join(fields))
 
     mod.open = fake_open
+
+if fake_stat and IS_DARWIN:
+    import errno
+    real_call = mod._pidinfo_call
+    after_listing = []
+
+    def fake_call(pid):
+        n, info, err = real_call(pid)
+        if after_listing or (fake_stat == "unreadable" and pid in sent):
+            return 0, info, errno.EPERM  # what libproc says for a process it will not show
+        if n > 0 and fake_stat == "zombie:%d" % pid:
+            info.pbi_status = 5  # SZOMB
+        if n > 0 and fake_stat == "new-tick" and pid in sent:
+            info.pbi_start_tvusec += 1
+        return n, info, err
+
+    mod._pidinfo_call = fake_call
+    if fake_stat == "eperm-recheck":
+        listed_once = mod.find_server
+
+        def find_then_hide(*a, **kw):
+            found = listed_once(*a, **kw)
+            after_listing.append(True)
+            return found
+
+        mod.find_server = find_then_hide
 change = os.environ.get("CHANGE_AFTER_LISTING")
 if change:
     real_find = mod.find_server
+
+    def has_extra(pid):
+        if IS_DARWIN:
+            out = subprocess.run(["/bin/ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True,
+                                 text=True, timeout=10)
+            return out.stdout.strip().endswith("extra")
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return f.read().endswith(b"extra\\0")
 
     def find_then_change(*a, **kw):
         found = real_find(*a, **kw)
         open(change, "w").close()
         deadline = time.time() + 10
         while time.time() < deadline:
-            with open("/proc/%d/cmdline" % found.pid, "rb") as f:
-                if f.read().endswith(b"extra\\0"):
-                    break
+            if has_extra(found.pid):
+                break
             time.sleep(0.01)
         return found
 
@@ -287,8 +361,52 @@ class Seat:
         return (self.home / "selfreload" / "last-replace.txt").exists()
 
 
+SLEEPER = [sys.executable, "-c", "import time; time.sleep(120)"]
+
+
+@pytest.fixture(scope="module")
+def guard_proven(tmp_path_factory):
+    """The signal guard, proven against processes THIS fixture spawned, before any cell that can stop a process.
+    Targets are only ever the two sleepers below (children of this pytest process); a guard that fails lets
+    one of them take a TERM and nothing else. Returns the evidence for the cell that asserts it."""
+    tmp = tmp_path_factory.mktemp("guard")
+    (tmp / "driver.py").write_text(DRIVER)
+    a = subprocess.Popen(SLEEPER)
+    b = subprocess.Popen(SLEEPER)
+    c = subprocess.Popen(SLEEPER)
+    evidence = {}
+    try:
+        def probe(root: int, target: int, name: str) -> str:
+            log = tmp / (name + ".log")
+            r = subprocess.run([sys.executable, str(tmp / "driver.py"), "unused"], capture_output=True, text=True,
+                               timeout=30, env={**os.environ, "GUARD_ROOT": str(root), "GUARD_LOG": str(log),
+                                                "GUARD_PROBE": str(target)})
+            assert r.returncode == 0, r
+            evidence[name] = (r.stdout.strip(), log.exists())
+            return r.stdout.strip()
+
+        # not a descendant of the root: the sleeper `b` is a child of pytest, the root here is the sleeper `a`
+        refused = probe(a.pid, b.pid, "non-descendant")
+        survived = b.poll() is None
+        # a pid that does not exist is not a descendant either
+        refused_none = probe(os.getpid(), 999999999, "no-such-pid")
+        # the positive control: a child of the root is let through, so the refusals above are not a dead guard
+        allowed = probe(os.getpid(), c.pid, "descendant")
+        c.wait(timeout=10)
+        evidence["summary"] = (refused, survived, refused_none, allowed, c.returncode)
+        if (refused, survived, refused_none, allowed, c.returncode) != ("refused", True, "refused", "sent", -15):
+            pytest.fail("the signal guard does not work on this platform: %r; no stop cell may run" % (evidence,),
+                        pytrace=False)
+        yield evidence
+    finally:
+        for proc in (a, b, c):
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+
 @pytest.fixture
-def seat(tmp_path):
+def seat(tmp_path, guard_proven):
     s = Seat(tmp_path)
     yield s
     for w in s.wrappers:
@@ -305,7 +423,28 @@ def _refused(seat: Seat, r: dict, *pids: int, wrapper=None):
     assert not seat.has_last(), "a run that neither signalled nor tried to writes no last-replace.txt"
 
 
+# struct proc_bsdinfo of <sys/proc_info.h>, written out by hand here (not taken from the helper) so a layout
+# slip in the helper is not silently shared with the test: 12 u32, comm[16], name[32], 5 u32, i32, 2 u64.
+BSDINFO = struct.Struct("=12I16s32s5IiQQ")
+
+
+def _darwin_pidinfo(pid: int):
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_pidinfo.restype = ctypes.c_int
+    buf = ctypes.create_string_buffer(BSDINFO.size)
+    ctypes.set_errno(0)
+    n = lib.proc_pidinfo(pid, 3, 0, buf, BSDINFO.size)  # PROC_PIDTBSDINFO
+    return n, BSDINFO.unpack(buf.raw) if n == BSDINFO.size else None, ctypes.get_errno()
+
+
 def _ticks(pid: int) -> int:
+    """The start tick the way the helper must report it: Linux, field 22 of /proc/<pid>/stat; macOS, the start
+    time in microseconds."""
+    if DARWIN:
+        n, fields, err = _darwin_pidinfo(pid)
+        assert n == BSDINFO.size, (n, err)
+        return fields[-2] * 10**6 + fields[-1]
     with open(f"/proc/{pid}/stat") as f:
         return int(f.read().rsplit(")", 1)[1].split()[19])
 
@@ -356,6 +495,18 @@ def test_framework_interpreter_argv_shape_passes_identity(seat):
 # ---------------------------------------------------------------- identity refusals
 
 
+def _interpreter_that_keeps_argv0() -> str:
+    """An interpreter whose process shows the argv[0] it was given. On macOS the framework `python3` is a stub
+    that re-executes Python.app's binary with argv[0] rewritten to that binary's path (the shape the live server
+    has), so a process started through it can never be called "vim"; the binary inside the app does not."""
+    if not DARWIN:
+        return sys.executable
+    app = Path(sys.base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+    if not app.exists():
+        pytest.skip("no Python.app binary under sys.base_prefix to start without the re-exec")
+    return str(app)
+
+
 @pytest.mark.parametrize("case", ["other-path", "dotdot-other", "prefix-sibling", "third-element", "not-python"])
 def test_a_process_that_is_not_this_homes_server_is_refused(seat, case):
     other = seat.tmp / "other"
@@ -374,7 +525,7 @@ def test_a_process_that_is_not_this_homes_server_is_refused(seat, case):
     elif case == "third-element":
         argv = [sys.executable, str(seat.server), "extra"]
     else:
-        argv, executable = ["vim", str(seat.server)], sys.executable
+        argv, executable = ["vim", str(seat.server)], _interpreter_that_keeps_argv0()
     pid = seat.spawn(argv, executable=executable)
     _refused(seat, seat.run("stop"), pid)
 
@@ -447,8 +598,8 @@ def test_a_different_ps_start_text_does_not_make_a_live_process_gone(seat):
 # ---------------------------------------------------------------- platform and position
 
 
-@pytest.mark.parametrize("platform", ["darwin", "win32", "freebsd14", "linux2"])
-def test_a_platform_that_is_not_linux_is_refused(seat, platform):
+@pytest.mark.parametrize("platform", ["win32", "freebsd14", "linux2", "cygwin", "aix"])
+def test_a_platform_that_is_not_linux_or_macos_is_refused(seat, platform):
     pid = seat.spawn()
     for cmd in ("check", "stop"):
         _refused(seat, seat.run(cmd, env={"FAKE_PLATFORM": platform}), pid)
@@ -754,4 +905,506 @@ def test_a_record_that_cannot_be_written_refuses_before_the_signal(seat):
     assert r["code"] == 1, r
     assert "last-replace.txt" in r["stderr"], r
     assert seat.signals() == ""
+    assert seat.alive(pid)
+
+
+# ================================================================ the signal guard, proven first
+
+def test_the_signal_guard_refuses_a_non_descendant_and_lets_a_descendant_through(guard_proven):
+    """Every cell below that stops a process depends on `guard_proven`; this cell reads what it saw. The guard
+    was aimed only at sleepers this file spawned: one that is not under the guard's root (refused, still
+    alive), a pid that does not exist (refused), and one that is (let through: the control that shows the
+    refusals are not a guard that refuses everything)."""
+    assert guard_proven["non-descendant"] == ("refused", True)  # refused, and the refusal was logged
+    assert guard_proven["no-such-pid"] == ("refused", True)
+    assert guard_proven["descendant"] == ("sent", False)
+    assert guard_proven["summary"] == ("refused", True, "refused", "sent", -15)
+
+
+# ================================================================ the macOS reader, on byte fixtures and fake seams
+# These run on every platform: they call the reader's parsers and mappings directly, with the libproc and sysctl
+# calls replaced by seams. No process is read and none is signalled.
+
+PLUGIN_ROOT = "/seat/marketplace/plugins/engram"
+FIXED_UID, FIXED_PARENT = 501, 4000
+SERVER_ARGV = ["/usr/bin/python3", PLUGIN_ROOT + "/server.py"]
+FRAMEWORK = "/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python"
+START_SEC, START_USEC = 1_766_000_000, 123_456
+
+
+@pytest.fixture
+def mod():
+    spec = importlib.util.spec_from_file_location("helper_under_pure_test", HELPER_SRC)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    yield module
+    sys.modules.pop(spec.name, None)
+
+
+@pytest.fixture
+def matcher():
+    path = REPO / "src" / "engram" / "tools" / "check_stale_processes.py"
+    spec = importlib.util.spec_from_file_location("matcher_under_pure_test", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    yield module
+    sys.modules.pop(spec.name, None)
+
+
+def _procargs(argv, env=(), exec_path=None, pad=3, argc=None) -> bytes:
+    """A KERN_PROCARGS2 buffer: int argc, exec path, NUL padding, argc strings, then the environment."""
+    out = struct.pack("i", len(argv) if argc is None else argc)
+    out += (exec_path or argv[0]).encode() + b"\0" * (1 + pad)
+    out += b"".join(a.encode() + b"\0" for a in argv)
+    return out + b"".join(e.encode() + b"\0" for e in env)
+
+
+class FakeTable:
+    """The libc calls of the macOS reader, replaced. `rows` map a pid to a record or to a call result."""
+
+    def __init__(self, mod):
+        self.mod = mod
+        self.rows: dict[int, tuple] = {}
+        self.args: dict[int, object] = {}
+        self.argv_asked: list[int] = []
+        self.sizes: list[int] = []
+
+    def add(self, pid, *, ppid=FIXED_PARENT, uid=FIXED_UID, status=2, args=SERVER_ARGV, usec=START_USEC):
+        info = self.mod._BsdInfo()
+        info.pbi_pid, info.pbi_ppid, info.pbi_uid, info.pbi_status = pid, ppid, uid, status
+        info.pbi_start_tvsec, info.pbi_start_tvusec = START_SEC, usec
+        self.rows[pid] = ("ok", info)
+        if args is not None:
+            self.args[pid] = _procargs(args) if isinstance(args, list) else args
+        return pid
+
+    def fail(self, pid, n, err):
+        self.rows[pid] = ("call", n, err)
+
+    def pidinfo(self, pid):
+        row = self.rows.get(pid, ("call", 0, errno.ESRCH))
+        if row[0] == "ok":
+            return ctypes.sizeof(self.mod._BsdInfo), row[1], 0
+        return row[1], self.mod._BsdInfo(), row[2]
+
+    def procargs(self, pid, size):
+        self.argv_asked.append(pid)
+        self.sizes.append(size)
+        row = self.args.get(pid, errno.ESRCH)
+        return (0, row, 0) if isinstance(row, bytes) else (-1, b"", row)
+
+    def listpids(self, capacity):
+        if capacity == 0:
+            return len(self.rows), [], 0
+        pids = sorted(self.rows)[:capacity]
+        return len(pids), pids, 0
+
+    def install(self, monkeypatch):
+        monkeypatch.setattr(self.mod, "_darwin", lambda: True)
+        monkeypatch.setattr(self.mod, "_pidinfo_call", lambda pid: self.pidinfo(pid))
+        monkeypatch.setattr(self.mod, "_procargs_call", lambda pid, size: self.procargs(pid, size))
+        monkeypatch.setattr(self.mod, "_argmax_call", lambda: (0, 1 << 20, 0))
+        monkeypatch.setattr(self.mod, "_listpids_call", lambda capacity: self.listpids(capacity))
+        monkeypatch.setattr(os, "getuid", lambda: FIXED_UID)
+        monkeypatch.setattr(os, "getppid", lambda: FIXED_PARENT)
+        return self
+
+
+@pytest.fixture
+def table(mod, monkeypatch):
+    return FakeTable(mod).install(monkeypatch)
+
+
+def _identity(mod, matcher, pid):
+    return mod.identity(pid, FIXED_PARENT, PLUGIN_ROOT, matcher)
+
+
+# ---- contract 6: the KERN_PROCARGS2 parse is exact
+
+def test_the_argument_parse_takes_exactly_argc_strings_and_never_reads_the_environment(mod):
+    env = ["PATH=/usr/bin", "DECOY=" + PLUGIN_ROOT + "/server.py", "LAST=1"]
+    assert mod.parse_procargs2(_procargs(SERVER_ARGV, env=env)) == SERVER_ARGV
+    assert mod.parse_procargs2(_procargs(SERVER_ARGV[:1], env=env)) == SERVER_ARGV[:1]
+
+
+def test_an_environment_string_that_ends_in_server_py_is_not_an_argument(mod, matcher, table):
+    # one argument short of the server shape, with the server path sitting in the environment
+    table.add(10, args=_procargs(["/usr/bin/python3"], env=[PLUGIN_ROOT + "/server.py"]))
+    assert _identity(mod, matcher, 10) is None
+    # and the server shape with the same string in the environment is still exactly two elements
+    table.add(11, args=_procargs(SERVER_ARGV, env=[PLUGIN_ROOT + "/server.py"]))
+    assert _identity(mod, matcher, 11) == (11, START_SEC * 10**6 + START_USEC)
+
+
+def test_an_empty_argument_is_still_an_argument(mod):
+    assert mod.parse_procargs2(_procargs(["/usr/bin/python3", ""], env=["A=b"])) == ["/usr/bin/python3", ""]
+    assert mod.parse_procargs2(_procargs(["/usr/bin/python3", "", "x"])) == ["/usr/bin/python3", "", "x"]
+
+
+def test_an_empty_argument_does_not_make_a_third_element_pass_as_two(mod, matcher, table):
+    table.add(12, args=_procargs(SERVER_ARGV + [""]))
+    assert _identity(mod, matcher, 12) is None
+
+
+@pytest.mark.parametrize("raw", [
+    pytest.param(struct.pack("i", 3) + b"/p\0\0" + b"a\0b\0", id="argc-3-two-strings"),
+    pytest.param(struct.pack("i", 2) + b"/p\0\0" + b"a\0b", id="last-string-unterminated"),
+    pytest.param(struct.pack("i", 1) + b"/p\0\0", id="no-strings-at-all"),
+    pytest.param(struct.pack("i", 1) + b"/p", id="no-nul-after-the-path"),
+    pytest.param(b"\x02\0", id="shorter-than-argc"),
+    pytest.param(b"", id="empty"),
+    pytest.param(struct.pack("i", -1) + b"/p\0\0a\0", id="negative-argc"),
+])
+def test_a_buffer_with_fewer_than_argc_strings_is_refused(mod, raw):
+    with pytest.raises(mod.Refused):
+        mod.parse_procargs2(raw)
+
+
+def test_a_truncated_buffer_is_refused_by_the_reader(mod, matcher, table):
+    table.add(13, args=_procargs(SERVER_ARGV)[:-9])  # cut inside the second argument
+    with pytest.raises(mod.Refused):
+        _identity(mod, matcher, 13)
+
+
+def test_the_framework_python_shape_passes_identity(mod, matcher, table):
+    argv = [FRAMEWORK, PLUGIN_ROOT + "/server.py"]
+    table.add(14, args=_procargs(argv, exec_path=FRAMEWORK, pad=7, env=["HOME=/Users/x"]))
+    found = _identity(mod, matcher, 14)
+    assert found is not None and found.pid == 14
+
+
+def test_the_identity_rule_is_the_linux_rule(mod, matcher, table):
+    other = PLUGIN_ROOT.replace("/seat/", "/other/")
+    table.add(20, args=[SERVER_ARGV[0], other + "/server.py"])        # another home
+    table.add(21, args=[SERVER_ARGV[0], "server.py"])                 # not absolute
+    table.add(22, args=["/usr/bin/vim", PLUGIN_ROOT + "/server.py"])  # not a python
+    table.add(23, args=SERVER_ARGV + ["extra"])                       # three elements
+    table.add(24, args=SERVER_ARGV[:1])                               # one element
+    for pid in (20, 21, 22, 23, 24):
+        assert _identity(mod, matcher, pid) is None, pid
+    table.add(26)
+    assert _identity(mod, matcher, 26) is not None
+
+
+# ---- contract 8: ticks are the start time in microseconds
+
+def test_ticks_are_the_start_time_in_microseconds(mod, matcher, table):
+    table.add(30)
+    found = _identity(mod, matcher, 30)
+    assert found.ticks == START_SEC * 10**6 + START_USEC
+    assert re.fullmatch(r"(?:0|[1-9][0-9]{0,18})", str(found.ticks))  # the mod's TICKS pattern
+    assert found.ticks < 2**53  # a JS Number holds it exactly
+    table.add(31, usec=START_USEC + 1)
+    assert _identity(mod, matcher, 31).ticks == found.ticks + 1
+
+
+# ---- contract 2: uid first, then state and parent, then argv
+
+def test_the_arguments_are_asked_only_about_this_accounts_live_children_of_the_parent(mod, matcher, table):
+    table.fail(1, 0, errno.EPERM)                       # root's
+    table.add(2, uid=FIXED_UID + 1)                     # another account's, readable
+    table.add(3, ppid=FIXED_PARENT + 1)                 # another parent
+    table.add(4, status=5)                              # a zombie record
+    table.add(6)                                        # ours
+    # 5 does not exist (ESRCH): no row
+    found = mod.matches(PLUGIN_ROOT, matcher)
+    assert [f.pid for f in found] == [6]
+    assert table.argv_asked == [6], "KERN_PROCARGS2 was asked about a process that is not this account's child"
+
+
+# ---- contract 3: EPERM is "not ours" only in the enumeration
+
+def test_eperm_in_the_enumeration_is_skipped_not_refused(mod, matcher, table):
+    table.fail(1, 0, errno.EPERM)
+    table.add(2)
+    assert _identity(mod, matcher, 1) is None
+    assert [f.pid for f in mod.matches(PLUGIN_ROOT, matcher)] == [2]
+
+
+def test_eperm_in_the_exit_check_is_not_gone(mod, matcher, table):
+    table.add(40)
+    found = _identity(mod, matcher, 40)
+    table.fail(40, 0, errno.EPERM)
+    with pytest.raises(mod.Refused):
+        mod._stat(40, matcher)  # the shared per-pid reader never turns EPERM into "no such process"
+    assert mod.gone(found, matcher) is False
+
+
+def test_eperm_in_the_pre_signal_reread_is_not_the_same_process(mod, matcher, table):
+    table.add(41)
+    found = _identity(mod, matcher, 41)
+    table.fail(41, 0, errno.EPERM)
+    assert _identity(mod, matcher, 41) != found  # stop() raises Failed on this and sends no signal
+
+
+# ---- contract 4: ESRCH is gone / not present; a zombie reads as gone
+
+def test_esrch_is_gone_and_not_present(mod, matcher, table):
+    table.add(50)
+    found = _identity(mod, matcher, 50)
+    del table.rows[50]  # proc_pidinfo: 0 with ESRCH
+    assert mod._stat(50, matcher) is None
+    assert _identity(mod, matcher, 50) is None
+    assert mod.gone(found, matcher) is True
+
+
+def test_a_process_that_exits_between_the_two_reads_is_not_present(mod, matcher, table):
+    table.add(51)
+    del table.args[51]  # the argument read gets ESRCH
+    assert _identity(mod, matcher, 51) is None
+
+
+def test_a_zombie_record_reads_as_state_z_and_never_matches(mod, matcher, table):
+    table.add(52, status=5)
+    assert mod._stat(52, matcher)[0] == "Z"
+    assert _identity(mod, matcher, 52) is None
+    table.add(53)
+    found = _identity(mod, matcher, 53)
+    table.add(53, status=5)
+    assert mod.gone(found, matcher) is True
+
+
+def test_a_changed_start_time_is_gone(mod, matcher, table):
+    table.add(54)
+    found = _identity(mod, matcher, 54)
+    table.add(54, usec=START_USEC + 5)
+    assert mod.gone(found, matcher) is True
+    table.add(54)
+    assert mod.gone(found, matcher) is False
+
+
+# ---- contract 5: proc_pidinfo must fill the whole record
+
+BAD_RETURNS = [
+    pytest.param(0, errno.EIO, id="zero-with-eio"),
+    pytest.param(-1, errno.EIO, id="minus-one-with-eio"),
+    pytest.param(0, 0, id="zero-with-no-errno"),
+    pytest.param(40, 0, id="short"),
+    pytest.param(40, errno.ESRCH, id="short-with-a-stale-esrch"),
+    pytest.param(200, 0, id="larger"),
+    pytest.param(0, errno.EACCES, id="zero-with-eacces"),
+]
+
+
+@pytest.mark.parametrize("n, err", BAD_RETURNS)
+def test_a_proc_pidinfo_return_that_is_not_the_whole_record_refuses(mod, matcher, table, monkeypatch, n, err):
+    table.add(60)
+    looks_right = table.rows[60][1]  # a record that LOOKS like the server but was not filled by the call
+    monkeypatch.setattr(mod, "_pidinfo_call", lambda pid: (n, looks_right, err))
+    with pytest.raises(mod.Refused):
+        _identity(mod, matcher, 60)
+    with pytest.raises(mod.Refused):
+        mod._stat(60, matcher)
+    assert mod.gone(mod.Found(60, 1), matcher) is False  # unreadable is not gone
+
+
+@pytest.mark.parametrize("n, err", [(0, errno.EIO), (40, 0), (-1, errno.EIO)])
+def test_a_bad_proc_pidinfo_return_in_the_enumeration_refuses_it_is_not_a_skip(mod, matcher, table, n, err):
+    table.add(61)
+    table.fail(62, n, err)
+    with pytest.raises(mod.Refused):
+        mod.matches(PLUGIN_ROOT, matcher)
+
+
+# ---- contract 6 (the call): size from ARGMAX, retry once on ENOMEM, refuse otherwise
+
+def _scripted(table, monkeypatch, script):
+    """A procargs seam that answers from `script`, a list of (rc, raw, err), and remembers the sizes asked."""
+    calls = list(script)
+
+    def procargs(pid, size):
+        table.sizes.append(size)
+        return calls.pop(0)
+
+    monkeypatch.setattr(table.mod, "_procargs_call", procargs)
+
+
+def test_the_buffer_is_sized_from_argmax_and_enomem_is_retried_once_larger(mod, table, monkeypatch):
+    _scripted(table, monkeypatch, [(-1, b"", errno.ENOMEM), (0, _procargs(SERVER_ARGV), 0)])
+    assert mod.read_argv(70) == SERVER_ARGV
+    assert table.sizes[0] == 1 << 20 and table.sizes[1] > table.sizes[0]
+
+
+def test_enomem_twice_refuses(mod, table, monkeypatch):
+    _scripted(table, monkeypatch, [(-1, b"", errno.ENOMEM)] * 2)
+    with pytest.raises(mod.Refused):
+        mod.read_argv(71)
+    assert len(table.sizes) == 2  # once, larger, and no more
+
+
+@pytest.mark.parametrize("err", [errno.EPERM, errno.EINVAL, errno.EIO])
+def test_a_failed_argument_read_refuses(mod, table, monkeypatch, err):
+    _scripted(table, monkeypatch, [(-1, b"", err)])
+    with pytest.raises(mod.Refused):
+        mod.read_argv(72)
+
+
+def test_a_short_successful_argument_read_refuses(mod, table, monkeypatch):
+    _scripted(table, monkeypatch, [(0, b"\x02\0", 0)])
+    with pytest.raises(mod.Refused):
+        mod.read_argv(73)
+
+
+def test_a_failed_argmax_refuses(mod, table, monkeypatch):
+    monkeypatch.setattr(mod, "_argmax_call", lambda: (-1, 0, errno.EPERM))
+    with pytest.raises(mod.Refused):
+        mod.read_argv(74)
+
+
+# ---- contract 7: the pid list is whole or it refuses
+
+def test_the_pid_list_is_sized_by_a_probe_with_headroom(mod, monkeypatch):
+    asked = []
+
+    def call(capacity):
+        asked.append(capacity)
+        return (7, [], 0) if capacity == 0 else (7, [3, 4, 5, 6, 7, 8, 9], 0)
+
+    monkeypatch.setattr(mod, "_listpids_call", call)
+    assert mod._list_pids_darwin() == [3, 4, 5, 6, 7, 8, 9]
+    assert asked[0] == 0 and asked[1] > 7
+
+
+def test_a_pid_list_that_filled_the_buffer_is_retried_larger(mod, monkeypatch):
+    asked = []
+
+    def call(capacity):
+        asked.append(capacity)
+        if capacity == 0:
+            return 10, [], 0
+        n = capacity if len(asked) == 2 else 12  # the first sized call comes back full, the second does not
+        return n, list(range(1, n + 1)), 0
+
+    monkeypatch.setattr(mod, "_listpids_call", call)
+    assert mod._list_pids_darwin() == list(range(1, 13))
+    assert asked[2] > asked[1]
+
+
+def test_a_pid_list_that_fills_the_buffer_twice_is_refused(mod, monkeypatch):
+    monkeypatch.setattr(mod, "_listpids_call",
+                        lambda c: (10, [], 0) if c == 0 else (c, list(range(1, c + 1)), 0))
+    with pytest.raises(mod.Refused):
+        mod._list_pids_darwin()
+
+
+@pytest.mark.parametrize("fail_at", [0, 1])
+def test_a_pid_list_call_that_fails_is_refused(mod, monkeypatch, fail_at):
+    state = []
+
+    def call(capacity):
+        state.append(capacity)
+        if len(state) - 1 == fail_at:
+            return -1, [], errno.EPERM
+        return (5, [], 0) if capacity == 0 else (5, [1, 2, 3, 4, 5], 0)
+
+    monkeypatch.setattr(mod, "_listpids_call", call)
+    with pytest.raises(mod.Refused):
+        mod._list_pids_darwin()
+
+
+def test_a_match_list_is_never_built_from_a_partial_table(mod, matcher, table, monkeypatch):
+    table.add(80)
+    monkeypatch.setattr(mod, "_listpids_call",
+                        lambda c: (10, [], 0) if c == 0 else (c, [80] * c, 0))
+    with pytest.raises(mod.Refused):
+        mod.matches(PLUGIN_ROOT, matcher)
+
+
+# ---- contract 10: the platform guard
+
+@pytest.mark.parametrize("platform, accepted", [
+    ("linux", True), ("darwin", True), ("win32", False), ("freebsd14", False), ("linux2", False),
+    ("cygwin", False), ("aix", False)])
+def test_the_platform_guard_accepts_linux_and_darwin_only(mod, monkeypatch, capsys, platform, accepted):
+    monkeypatch.setattr(sys, "platform", platform)
+    assert mod.main(["no-such-command"]) == 1  # past the guard it is a usage refusal; before it, the platform one
+    err = capsys.readouterr().err
+    assert ("usage:" in err) is accepted, err
+    assert (f"not on {platform}" in err) is (not accepted), err
+
+
+# ================================================================ the macOS reader on real processes (darwin only)
+
+@only_darwin
+def test_every_libc_call_has_argtypes_restype_and_errno(mod):
+    lib = mod._libc()
+    for name in ("proc_pidinfo", "proc_listallpids", "sysctl"):
+        fn = getattr(lib, name)
+        assert fn.argtypes is not None and fn.restype is not None, name
+        assert fn._flags_ & ctypes._FUNCFLAG_USE_ERRNO, name
+
+
+@only_darwin
+def test_the_real_reader_agrees_with_an_independent_read_of_this_process(mod, matcher):
+    me = os.getpid()
+    state, ppid, ticks = mod._stat(me, matcher)
+    assert ppid == os.getppid()
+    assert ticks == _ticks(me)
+    assert state != "Z"
+    # a real child, with an empty argument and a server.py-looking string in its environment
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "", "x"],
+                             env={**os.environ, "DECOY": "/x/server.py"})
+    try:
+        argv = mod.read_argv(child.pid)
+        assert argv[1:] == ["-c", "import time; time.sleep(60)", "", "x"], argv
+        assert os.path.basename(argv[0]) == os.path.basename(sys.executable)
+        assert mod._stat(child.pid, matcher)[1] == me
+    finally:
+        child.kill()
+        child.wait()
+
+
+@only_darwin
+def test_a_real_enumeration_meets_eperm_and_skips_it(mod, matcher):
+    n, _, err = _darwin_pidinfo(1)
+    if n == BSDINFO.size:
+        pytest.skip("this account can read pid 1; there is no EPERM to meet")
+    assert (n, err) == (0, errno.EPERM)
+    with pytest.raises(mod.Refused):
+        mod._stat(1, matcher)  # the per-pid reader reports it
+    assert mod.identity(1, os.getppid(), PLUGIN_ROOT, matcher) is None  # the enumeration skips it
+    pids = mod._list_pids_darwin()
+    assert 1 in pids and os.getpid() in pids
+
+
+@only_darwin
+def test_a_real_zombie_reads_as_gone_and_is_never_a_match(seat, mod, matcher):
+    """The pinned shape: a child that has exited and has not been reaped (its parent, the wrapper, has not
+    polled). proc_pidinfo answers ESRCH for it, the same as for a reaped process."""
+    pid = seat.spawn(env={"FAKE_EXIT_AFTER": "0.2"})
+    deadline = time.monotonic() + 10
+    out = ""
+    while time.monotonic() < deadline:
+        out = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
+        if out.strip().startswith("Z"):
+            break
+        time.sleep(0.05)
+    assert out.strip().startswith("Z"), f"the child never became a zombie: {out!r}"
+    assert mod._stat(pid, matcher) is None
+    r = seat.run("check")
+    _refused(seat, r)
+    assert "0 processes match" in r["stderr"], r
+    r = seat.run("confirm", "--stopped-pid", "999999999", "--after-tick", "0", wait="0.3")
+    assert r["code"] == 1 and "new_pid=" not in r["stdout"], r
+
+
+@only_darwin
+def test_eperm_at_the_prestop_reread_sends_no_signal(seat):
+    pid = seat.spawn()
+    r = seat.run("stop", env={"FAKE_STAT": "eperm-recheck"})
+    assert r["code"] == 2, r
+    assert "stopped_pid=" not in r["stdout"]
+    assert seat.signals() == ""
+    assert seat.alive(pid)
+    assert seat.last()["outcome"] == "error"
+
+
+@only_darwin
+def test_a_run_that_meets_other_accounts_processes_still_finds_its_one_server(seat):
+    """Every real darwin run walks the whole table, EPERM and all; this one says so in its own name."""
+    pid = seat.spawn()
+    r = seat.run("check")
+    assert r["code"] == 0, r
     assert seat.alive(pid)
