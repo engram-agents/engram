@@ -105,6 +105,9 @@ def _confidence_by_type(conn: sqlite3.Connection, created_at_filter: str, filter
         " AND (status IS NULL OR status != 'retracted')"
     )
     by_type: dict = {}
+    # #4271: this statement is served by the partial covering index engram_core.CALIBRATION_INDEX_SQL,
+    # whose WHERE is this filter. Rewording the filter makes the read slow again with no error
+    # (tests/test_calibration_index_4271.py pins the plan).
     for ntype in _CONFIDENCE_BEARING_TYPES:
         rows = conn.execute(
             "SELECT confidence FROM nodes WHERE type = ?"
