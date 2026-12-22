@@ -15,6 +15,7 @@ Cells (C-numbers are the spec's):
   C6  bound_repo and advance_gate (OFF branch here) read the merged table
   C7  writer `baton repo-add`
   C9  admin file bytes unchanged by load and by repo-add
+Added later: admin-wins at the consumers, and the `baton repo-list` contract.
 (C0, the one-fixture cell across the server consumers, is in
 src/forum/tests/test_baton_gate_repo_rows_5025.py.)
 
@@ -1027,3 +1028,218 @@ class TestC7Cli:
              "--admin-uid", str(ME)])
         b.cmd_repo_add(args, {}, "agent-a", client=None)
         assert fx.load().repos["CLI-PR"] == AGENT_REPO
+
+
+# ---------------------------------------------------------------------------
+# #5354 -- consumer-level admin-wins, and the read-only `baton repo-list` verb
+# ---------------------------------------------------------------------------
+
+class TestAdminWinsAtConsumers:
+    """An agent row naming an admin prefix with another repo changes nothing a
+    consumer answers."""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, fx, monkeypatch):
+        monkeypatch.setattr(baton_gate, "_row_fd_fstat", fx._fstat)
+        monkeypatch.setattr(baton_gate, "_row_fd_flags", fx._flags)
+        monkeypatch.setattr(baton_gate, "_is_maintainer_flip", lambda *a, **k: True)
+        monkeypatch.setattr(baton_gate, "_is_legacy_pool_sentinel", lambda *a, **k: False)
+        self.asked = []
+
+        def ci(number, repo):
+            self.asked.append(repo)
+            return ("green", "stub")
+
+        def approval(number, repo, login):
+            self.asked.append(repo)
+            return ("approved_current", "stub")
+
+        monkeypatch.setattr(baton_gate, "_pr_ci_state", ci)
+        monkeypatch.setattr(baton_gate, "_reviewer_approval_state", approval)
+        fx.put("agent-a.jsonl", [row("PR", OTHER_REPO)])
+
+    def _cfg(self, fx):
+        return {"path": str(fx.map_path), "admin_uids": (ME,), "trust_anchor": str(fx.tmp)}
+
+    def _advance(self, fx, anchor, github_off):
+        fields = {"github": anchor, "status": "in-progress", "phase": "peer",
+                  "turn": "example-agent-b", "colleague": "example-agent-b",
+                  "author": "example-agent-a", "participants": "[example-agent-a, example-agent-b, seat]"}
+        return baton_gate.advance_gate(
+            "PR-77", fields, "", "seat", self._cfg(fx), github_off=github_off,
+            off_texts={"detail": "d", "warning": "w", "log_note": "l"},
+            warn=lambda *a, **k: None)
+
+    def test_bound_repo_answers_with_the_admin_repo(self, fx):
+        assert baton_gate.bound_repo("PR-77", self._cfg(fx)) == REPO
+
+    @pytest.mark.parametrize("github_off", [True, False])
+    def test_advance_gate_accepts_the_admin_anchor(self, fx, github_off):
+        for anchor in (f"pr/{REPO}/77", "pr/77"):
+            refusal, ticket = self._advance(fx, anchor, github_off)
+            assert refusal is None and ticket["repo"] == REPO
+        assert set(self.asked) == (set() if github_off else {REPO})
+
+    @pytest.mark.parametrize("github_off", [True, False])
+    def test_advance_gate_refuses_the_agent_rows_repo(self, fx, github_off):
+        refusal, ticket = self._advance(fx, f"pr/{OTHER_REPO}/77", github_off)
+        assert ticket is None and refusal[1] == 422
+        assert f"pr/{REPO}/77" in refusal[0]
+        assert self.asked == []
+
+
+class TestRepoList:
+    """Contract of `baton repo-list` (read-only)."""
+
+    @pytest.fixture(autouse=True)
+    def _window(self, isolate_hook_loads):
+        yield
+
+    @pytest.fixture(autouse=True)
+    def _env(self, fx, monkeypatch):
+        monkeypatch.delenv("ENGRAM_BATON_LOGIN_MAP", raising=False)
+        monkeypatch.delenv("ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS", raising=False)
+        monkeypatch.setattr(baton_gate, "_row_fd_fstat", fx._fstat)
+        monkeypatch.setattr(baton_gate, "_row_fd_flags", fx._flags)
+
+    def _baton(self, fx, monkeypatch):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("baton_cli_5354", _ROOT / "src/engram/tools/baton.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        # The tests cannot make "/.../tmp" trusted: root the walk at the scratch dir.
+        real = mod._load_login_map
+        monkeypatch.setattr(
+            mod, "_load_login_map",
+            lambda path, **kw: real(path, trust_anchor=str(fx.tmp), **kw))
+        return mod
+
+    def _run(self, fx, monkeypatch, *extra, path=None, uid=True):
+        b = self._baton(fx, monkeypatch)
+        argv = ["repo-list", "--login-map", str(path or fx.map_path)]
+        if uid:
+            argv += ["--admin-uid", str(ME)]
+        args = b.build_parser().parse_args(argv + list(extra))
+        b.cmd_repo_list(args, {}, "agent-a", client=None)
+
+    def _fails(self, fx, monkeypatch, capsys, **kw):
+        with pytest.raises(SystemExit) as ei:
+            self._run(fx, monkeypatch, **kw)
+        out, err = capsys.readouterr()
+        assert ei.value.code not in (0, None)
+        assert out == ""
+        assert err.startswith("baton repo-list: ") and err.count("\n") == 1
+        return err
+
+    def test_lists_every_effective_prefix_with_repo_and_source(self, fx, monkeypatch, capsys):
+        fx.put("agent-a.jsonl", [row("AGENT-PR", AGENT_REPO)])
+        self._run(fx, monkeypatch)      # returns: exit 0
+        lines = capsys.readouterr().out.splitlines()
+        assert f"PR\t{REPO}\tadmin" in lines
+        assert "UMWELT-PR\texample-org/umwelt-repo\tadmin" in lines
+        assert f"AGENT-PR\t{AGENT_REPO}\tagent" in lines
+        assert "refused\tnone" in lines
+
+    def test_refused_rows_and_files_carry_file_line_and_reason(self, fx, monkeypatch, capsys):
+        fx.put("agent-a.jsonl", [row("AGENT-PR", AGENT_REPO), row("PR", OTHER_REPO)])
+        fx.put("agent-b.jsonl", [row("B-PR", AGENT_REPO)], uid=UID_B, flags=FLAGS_PLAIN)
+        self._run(fx, monkeypatch)      # refused rows do not change the exit code
+        lines = capsys.readouterr().out.splitlines()
+        refused = [ln.split("\t") for ln in lines if ln.startswith("refused\t")]
+        assert len(refused) == 2
+        assert refused[0][1:3] == ["agent-a.jsonl", "2"] and "admin row" in refused[0][3]
+        assert refused[1][1:3] == ["agent-b.jsonl", "-"] and "append-only" in refused[1][3]
+        assert "refused\tnone" not in lines
+        assert f"PR\t{REPO}\tadmin" in lines
+
+    def test_conflicted_prefix_is_not_listed_as_effective(self, fx, monkeypatch, capsys):
+        fx.put("agent-a.jsonl", [row("C-PR", AGENT_REPO)])
+        fx.put("agent-b.jsonl", [row("C-PR", OTHER_REPO)], uid=UID_B)
+        self._run(fx, monkeypatch)
+        out = capsys.readouterr().out
+        assert not any(ln.startswith("C-PR\t") for ln in out.splitlines())
+        assert sum(ln.startswith("refused\t") and "\tconflict:" in ln for ln in out.splitlines()) == 2
+
+    def test_rows_off_is_said(self, tmp_path, monkeypatch, capsys):
+        (tmp_path / "off").mkdir()
+        f = Fx(tmp_path / "off", admin_map(allowed_orgs=_DROP, row_writers=_DROP))
+        self._run(f, monkeypatch)
+        out = capsys.readouterr().out
+        assert "agent rows\toff" in out
+
+    def test_says_which_admin_uids_and_caller_uid_it_used(self, fx, monkeypatch, capsys):
+        monkeypatch.setenv("ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS", "40009")
+        self._run(fx, monkeypatch)
+        out = capsys.readouterr().out
+        line = next(ln for ln in out.splitlines() if ln.startswith("admin uids\t"))
+        assert str(ME) in line and "40009" in line
+        assert f"running as uid\t{ME}" in out.splitlines()
+        assert "forum server" in out
+
+    def test_env_supplies_map_and_admin_uids(self, fx, monkeypatch, capsys):
+        monkeypatch.setenv("ENGRAM_BATON_LOGIN_MAP", str(fx.map_path))
+        monkeypatch.setenv("ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS", str(ME))
+        b = self._baton(fx, monkeypatch)
+        b.cmd_repo_list(b.build_parser().parse_args(["repo-list"]), {}, "agent-a", client=None)
+        assert f"PR\t{REPO}\tadmin" in capsys.readouterr().out.splitlines()
+
+    def test_no_map_path(self, fx, monkeypatch, capsys):
+        b = self._baton(fx, monkeypatch)
+        with pytest.raises(SystemExit) as ei:
+            b.cmd_repo_list(b.build_parser().parse_args(["repo-list"]), {}, "a", client=None)
+        out, err = capsys.readouterr()
+        assert ei.value.code == b.EXIT_VALIDATION and out == "" and err.count("\n") == 1
+
+    def test_missing_map_file(self, fx, monkeypatch, capsys):
+        self._fails(fx, monkeypatch, capsys, path=fx.cfg / "absent.json")
+
+    def test_invalid_map(self, fx, monkeypatch, capsys):
+        fx.set_map("{not json")
+        assert "JSON" in self._fails(fx, monkeypatch, capsys)
+
+    def test_untrusted_owner_without_admin_uid(self, fx, monkeypatch, capsys):
+        assert "owner uid" in self._fails(fx, monkeypatch, capsys, uid=False)
+
+    def test_non_integer_admin_uid(self, fx, monkeypatch, capsys):
+        monkeypatch.setenv("ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS", "root")
+        assert "integer" in self._fails(fx, monkeypatch, capsys)
+
+    def test_os_error_while_loading_is_one_line(self, fx, monkeypatch, capsys):
+        b = self._baton(fx, monkeypatch)
+
+        def boom(path, **kw):
+            raise OSError(errno.EIO, "injected\nerror")
+
+        monkeypatch.setattr(b, "_load_login_map", boom)
+        args = b.build_parser().parse_args(["repo-list", "--login-map", str(fx.map_path)])
+        with pytest.raises(SystemExit) as ei:
+            b.cmd_repo_list(args, {}, "a", client=None)
+        out, err = capsys.readouterr()
+        assert ei.value.code == b.EXIT_VALIDATION and out == "" and err.count("\n") == 1
+
+    def test_control_characters_in_a_file_name_cannot_forge_a_line(self, fx, monkeypatch, capsys):
+        fx.put("x\nPR\tevil.jsonl", [])
+        self._run(fx, monkeypatch)
+        lines = capsys.readouterr().out.splitlines()
+        assert not any(ln.startswith("PR\tevil") for ln in lines)
+        assert any(ln.startswith("refused\tx\\nPR\\tevil.jsonl\t-\t") for ln in lines)
+
+    def test_writes_nothing(self, fx, monkeypatch, capsys):
+        fx.put("agent-a.jsonl", [row("AGENT-PR", AGENT_REPO), row("PR", OTHER_REPO)])
+
+        def snapshot():
+            return {str(p): (p.stat().st_mtime_ns, p.stat().st_mode,
+                             p.read_bytes() if p.is_file() else None)
+                    for p in [fx.cfg, *fx.cfg.rglob("*")]}
+
+        before = snapshot()
+        self._run(fx, monkeypatch)
+        assert snapshot() == before
+
+    def test_main_dispatches_repo_list_without_a_forum(self, fx, monkeypatch, capsys):
+        b = self._baton(fx, monkeypatch)
+        monkeypatch.setattr(b, "_load_config", lambda: {})
+        monkeypatch.setattr(sys, "argv", ["baton", "repo-list", "--login-map",
+                                          str(fx.map_path), "--admin-uid", str(ME)])
+        b.main()
+        assert f"PR\t{REPO}\tadmin" in capsys.readouterr().out.splitlines()

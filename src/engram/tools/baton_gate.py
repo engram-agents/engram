@@ -1928,8 +1928,9 @@ def _anchor_id_binding_refusal(project_id: str, anchor_repo: str, anchor_number:
                                repos: dict, anchor_shown: Optional[str] = None) -> Optional[str]:
     """None when the PR anchor is the one the baton id names, else the refusal text.
 
-    The id must carry a number; its prefix must have an entry in the admin-owned
-    ``repos`` table; the anchor's number must equal the id's number AND its
+    The id must carry a number; its prefix must have an entry in ``repos``, which
+    callers pass as the effective table (``LoginMap.repos``: admin rows plus
+    accepted agent rows); the anchor's number must equal the id's number AND its
     ``owner/repo`` must equal that table entry (case-insensitive). PURE.
 
     ``anchor_shown`` (round 6, D1): when the caller DERIVED ``anchor_repo`` from

@@ -296,6 +296,31 @@ add the prefix.* Only `advance` and a `flip` to the merge seat REFUSE on a missi
 anchor, and `POST /anchor`) do not refuse a qualified anchor on an absent row; `init`
 with a bare `pr/<N>` anchor does, because it cannot qualify it without the row.
 
+#### Agent repo rows: `baton repo-add` and `baton repo-list`
+
+Besides `map` and `repos`, the admin map may carry `allowed_orgs` and `row_writers`
+(agent -> unix uid). With both, agents add `prefix -> owner/repo` rows to their own
+append-only file, `baton-repos.d/<agent>.jsonl` beside the map. The loader merges them
+into the `repos` table above. An agent row may define a prefix, never redefine an admin
+one, and a prefix that two files claim for different repos is refused. Without both keys,
+agent rows are off. A rows file
+also needs the Linux append-only attribute, so on macOS every row file is refused.
+
+`baton repo-add <PREFIX> <owner/repo>` appends one row. `baton repo-list` is read-only:
+it prints every effective prefix with its repo and `admin` or `agent`, then every refused
+row or file with file, line (`-` for a whole file) and reason, or `refused none`. It exits
+0 when the map loaded, even with refused rows, and non-zero with one line on stderr when it
+did not. It writes nothing.
+
+Both take the map path from `--login-map` or `$ENGRAM_BATON_LOGIN_MAP`, and the admin uids
+(besides root) from `--admin-uid` plus `$ENGRAM_BATON_LOGIN_MAP_ADMIN_UIDS`. The forum
+server takes its admin uids from `--baton-login-map-admin-uid` plus the same environment
+variable name, read from **its own** environment. The CLI cannot see the server's
+settings. If the writer or `repo-list` uses different admin uids, a different uid or a
+different map path than the server, they can disagree about the rows directory and the
+files in it. **The loader in the server decides.** A clean `repo-add` or `repo-list` does
+not show that the server accepts the row.
+
 A colleague with several mapped logins advances only if at least one login has a
 current approval and none has an objection (`changes_requested`), an unorderable
 pair of opinions (`ambiguous`: same `submittedAt`, different states) or an unreadable
