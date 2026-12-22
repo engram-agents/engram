@@ -6298,7 +6298,13 @@ def engram_add_lesson(payload_json: str) -> str:
             incident_ids (str, required): Comma-separated observation IDs of incidents.
             scaffolding_nudge (str, required): The action-focused prompt injected when tripwire fires.
             logical_chain (str, required): How the incidents lead to this lesson.
-            reasoning_type (str, optional): Default 'inductive_generalization'.
+            reasoning_type (str, optional): One of: deductive_modus_ponens,
+                deductive_modus_tollens, deductive_hypothetical_syllogism,
+                deductive_disjunctive, deductive_reductio, deductive_conjunction,
+                inductive_generalization, inductive_enumeration, inductive_statistical,
+                inductive_analogy, inductive_causal, abductive_best_explanation,
+                abductive_elimination, authority_expert, authority_consensus.
+                Default 'inductive_generalization'.
             context_ids (str, optional): Comma-separated node IDs for context references.
             situation_pattern (str, optional): Regex matched by the PreToolUse
                 tripwire hook (build_match_target() in
@@ -7054,7 +7060,8 @@ def engram_derive(payload_json: str) -> str:
             claim (str, required): The atomic, falsifiable claim being derived.
             supporting_ids (str, required): Comma-separated claim-bearing node IDs
                 (e.g. 'ob_NNNN_A,ob_NNNN_B,dv_NNNN').
-                The cited nodes must each be one of these types: observation_factual, observation_predictive, derivation, theory, axiom, conjecture.
+                The cited nodes must each be one of these types: observation_factual,
+                observation_predictive, derivation, theory, axiom, conjecture.
                 Citing one clause of a
                 compound node? Extract that clause as its own atomic node
                 first (evidence: the compound node), then derive from the
@@ -7062,8 +7069,12 @@ def engram_derive(payload_json: str) -> str:
             logical_chain (str, required): Explicit reasoning connecting the cited
                 premises to the conclusion. Show your work.
             reasoning_type (str, optional): The type of logical argument.
-                One of: deductive_modus_ponens, deductive_modus_tollens, deductive_hypothetical_syllogism, deductive_disjunctive, deductive_reductio, deductive_conjunction (the claim is all the premises joined by AND);
-                inductive_generalization, inductive_enumeration (one source lists the instances), inductive_statistical, inductive_analogy, inductive_causal;
+                One of: deductive_modus_ponens, deductive_modus_tollens,
+                deductive_hypothetical_syllogism, deductive_disjunctive, deductive_reductio,
+                deductive_conjunction (the claim is all the premises joined by AND);
+                inductive_generalization, inductive_enumeration (one source lists
+                distinct, independent instances), inductive_statistical, inductive_analogy,
+                inductive_causal;
                 abductive_best_explanation, abductive_elimination;
                 authority_expert, authority_consensus (independent sources agree).
                 ABDUCTIVE: abductive_best_explanation = the hypothesis that best fits the premises, rivals not ruled out (x0.80, cap 0.80); abductive_elimination = rivals named and each ruled out by a cited premise, so the one left stands (x0.88, cap 0.90).
