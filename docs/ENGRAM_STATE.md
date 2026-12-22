@@ -514,6 +514,14 @@ When the last sleep finished. It is the one seat file among the per-session file
 - Written by: `tools/write_sleep_marker.py`
 - Shape: `json`; grows: fixed; can hold words from the work: no
 
+#### `sleep-lock`
+
+Which session runs the automatic sleep of one night. The file is empty; its age says whether that run is still going. One file for each day, and no old day is removed.
+
+- Where: `sleep-locks/<day>.lock`
+- Written by: `the agent, told to by hooks/claude/engram-session-start-hook.py`
+- Shape: `json`; grows: can grow; can hold words from the work: no
+
 #### `dream-lottery`
 
 The state of the draw for dream topics.

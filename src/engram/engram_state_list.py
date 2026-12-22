@@ -607,6 +607,16 @@ STATES = [
         "sensitive": False,
     },
     {
+        "name": "sleep-lock",
+        "scope": "seat",
+        "about": "Which session runs the automatic sleep of one night. The file is empty; its age says whether that run is still going. One file for each day, and no old day is removed.",
+        "writers": ["the agent, told to by hooks/claude/engram-session-start-hook.py"],
+        "shape": "json",
+        "where": "sleep-locks/<day>.lock",
+        "grows": "can grow",
+        "sensitive": False,
+    },
+    {
         "name": "dream-lottery",
         "scope": "seat",
         "about": "The state of the draw for dream topics.",

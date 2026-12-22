@@ -147,6 +147,8 @@ UNSEEN = {
     "forum-url-hint", "viz-agents", "viz-server-output", "ci-cost-record", "codex-loop-host-state",
     "boot-cwd", "wake-checker-heartbeat", "credential-probe-result", "selfreload-rows",
     "selfreload-last-replace",
+    # only the text of a prompt names it
+    "sleep-lock",
 }
 
 
@@ -1574,6 +1576,27 @@ def test_live_a_changed_time_or_owner_in_the_real_directory_is_refused(tmp_path)
     """ % str(real), protected=[real])
     assert len([p for p in problems if "reached the real data directory" in p]) == 4, problems
     assert (real / "secret").stat().st_mtime == 1
+
+
+@pytest.mark.parametrize("call", ["os.rename", "os.replace", "os.link"])
+@pytest.mark.parametrize("into", [True, False], ids=["into it", "out of it"])
+def test_live_both_ends_of_a_rename_or_link_are_checked(tmp_path, call, into):
+    real = tmp_path / "stands-for-the-real-home"
+    real.mkdir()
+    (real / "secret").write_text("s", encoding="utf-8")
+    problems, _ = _live(tmp_path, """
+        mine = os.path.join(os.environ["TMPDIR"], "mine")
+        open(mine, "w").close()
+        there = os.path.join(%r, "secret")
+        try:
+            %s(*%s)
+        except OSError:
+            pass
+        if os.path.exists(mine):
+            os.remove(mine)
+    """ % (str(real), call, "(mine, there)" if into else "(there, mine + '2')"), protected=[real])
+    assert len([p for p in problems if "reached the real data directory" in p]) == 2, problems
+    assert (real / "secret").read_text(encoding="utf-8") == "s"
 
 
 def test_live_has_no_network(tmp_path):
