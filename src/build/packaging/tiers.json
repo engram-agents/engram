@@ -1829,6 +1829,10 @@
       "reason": "separately-deployed forum community service — second deploy target, see src/forum/deploy/; ships via its own build path, not through build-plugin.sh (issue #868)"
     },
     {
+      "path": "src/gate_helper/",
+      "reason": "separately-deployed gate helper (baton board slice 4) — installed by an admin as root-owned files plus systemd units, see src/gate_helper/README.md; never part of the plugin bundle"
+    },
+    {
       "path": "tools/forum_backup.py",
       "reason": "separately-deployed forum community service — second deploy target, see src/forum/deploy/; server-host maintenance script, run from the repo on the forum host, not from the plugin (issue #868)"
     },

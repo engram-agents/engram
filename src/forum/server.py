@@ -298,7 +298,8 @@ def _load_baton_gate():
     # Version skew: the installed copy may be older than this server. A module
     # that lacks the shared gate names cannot judge an advance, so it is treated
     # exactly like one that failed to load (callers fail closed on None).
-    missing = [n for n in ("advance_gate", "bound_repo") if not callable(getattr(module, n, None))]
+    missing = [n for n in ("advance_gate", "bound_repo", "pr_author_refusal")
+               if not callable(getattr(module, n, None))]
     if missing:
         logger.warning(
             "installed baton gate module %s is older than the server (missing %s); "
@@ -1462,21 +1463,10 @@ def _pr_exists_refusal(gate, route: str, project_id: str, github: str, participa
     if state != "exists":
         return (f"{route} {project_id}: could not read PR {repo}#{number} from GitHub "
                 f"({detail}); nothing was created. Retry in a moment.")
-    # The reader already lower-cases; the reverse lookup is case-insensitive here too.
-    login = detail.strip().lower() if isinstance(detail, str) else ""
-    if not login or login_map is None:
-        return None
-    owners = sorted(a for a, logins in login_map.items() if login in logins)
-    if not owners:
-        return None
-    present = {(p or "").strip().lower() for p in participants}
-    if colleague:
-        present.add(colleague.strip().lower())
-    if present.intersection(owners):
-        return None
-    return (f"{route} {project_id}: PR {repo}#{number} was opened by GitHub user {login!r} "
-            f"({', '.join(owners)}), who is not on this baton's participants. The PR belongs "
-            f"to someone not on the baton -- check the number.")
+    # The author check lives in the gate module, shared with the gate helper; only the
+    # route and the id are the forum's own words.
+    refusal = gate.pr_author_refusal(repo, number, detail, participants, colleague, login_map)
+    return f"{route} {project_id}: {refusal}" if refusal is not None else None
 
 
 def _id_exists(store, project_id: str) -> bool:

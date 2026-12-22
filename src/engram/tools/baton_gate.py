@@ -1147,6 +1147,63 @@ def _pr_identity(pr_number: str, repo: str) -> tuple:
     return ("exists", login.strip().lower())
 
 
+_PR_TERMINAL_STATES = {"MERGED": "merged", "CLOSED": "closed", "OPEN": "open"}
+
+
+def pr_terminal_state(pr_number: str, repo: str) -> str:
+    """Is PR ``<repo>#<pr_number>`` merged, closed or open?  ``"merged"`` | ``"closed"`` |
+    ``"open"`` | ``"unknown"``; never raises.
+
+    The same read as the forum board's ``board_projects._gh_pr_state`` (which stays: the
+    board imports it without this module on purpose), through the one spawn point
+    `_gh_read_json`: service identity, scrubbed stderr, 15 s (the board allows 10 s).
+    The slug and the number are validated before any spawn, as `_pr_identity` does.
+    Anything GitHub did not plainly say is ``unknown``.
+    """
+    try:
+        if not _repo_slug_is_valid(repo):
+            return "unknown"
+        if not (isinstance(pr_number, str) and _ascii_digits(pr_number)):
+            return "unknown"
+        body, why = _gh_read_json(["pr", "view", pr_number, "--json", "state", "--repo", repo])
+        if why is not None or not isinstance(body, dict):
+            return "unknown"
+        state = body.get("state")
+        if not isinstance(state, str):
+            return "unknown"
+        return _PR_TERMINAL_STATES.get(state.upper(), "unknown")
+    except Exception:  # noqa: BLE001 -- "never raises": a caller treats unknown as unreadable
+        return "unknown"
+
+
+def pr_author_refusal(repo, number, login, participants, colleague, login_map) -> Optional[str]:
+    """The author check of a new PR baton (#3638), MOVED here from the forum's
+    ``_pr_exists_refusal`` so the forum and the gate helper share ONE copy.
+
+    PURE: no read, no map loading, no logging. ``login`` is the PR author's GitHub login (as
+    `_pr_identity` returns it); ``login_map`` is the loaded agent map or None.  None when the
+    login is empty, there is no map, the map does not know the login, or a mapped owner of
+    the login is a participant or the colleague.  Otherwise the refusal sentence, which the
+    caller may put its own ``<route> <id>: `` in front of.  Best-effort by design: a login
+    the map does not know passes.  ``participants`` None counts as empty and a missing
+    colleague adds nobody.
+    """
+    login = login.strip().lower() if isinstance(login, str) else ""
+    if not login or login_map is None:
+        return None
+    owners = sorted(a for a, logins in login_map.items() if login in logins)
+    if not owners:
+        return None
+    present = {(p or "").strip().lower() for p in (participants or ())}
+    if colleague:
+        present.add(colleague.strip().lower())
+    if present.intersection(owners):
+        return None
+    return (f"PR {repo}#{number} was opened by GitHub user {login!r} "
+            f"({', '.join(owners)}), who is not on this baton's participants. The PR belongs "
+            f"to someone not on the baton -- check the number.")
+
+
 def _rest_review_rows(repo: str, pr_str: str) -> tuple:
     """Walk `pulls/<N>/reviews` by explicit page: ``(rows, None)`` or
     ``(None, (state, reason))`` with state ``unknown`` or ``incomplete``."""
