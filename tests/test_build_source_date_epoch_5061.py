@@ -97,7 +97,7 @@ def test_stamp_is_utc_under_a_non_utc_zone(monkeypatch, tmp_path):
 def test_set_same_value_twice_is_identical_across_seconds(monkeypatch, tmp_path):
     monkeypatch.setenv(VAR, "1700000000")
     a = _cbv()(str(tmp_path), "0.1.0")
-    time.sleep(1.1)
+    _wait_past(_clock_stamp())
     b = _cbv()(str(tmp_path), "0.1.0")
     assert a == b
 
