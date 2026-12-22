@@ -1007,9 +1007,16 @@ def test_many_calls_of_a_function_of_itself_end_in_time(tmp_path):
     returns = " or ".join('r(e / "c%d")' % i for i in range(12))
     source = 'def f(d):\n%s    return d / "n"\nf(ENGRAM_HOME)\ndef r(e):\n    return %s\np = r(ENGRAM_HOME)' \
              % (calls, returns)
-    started = time.monotonic()
-    assert "c0/n" in _scan(tmp_path, source)
-    assert time.monotonic() - started < 20
+    def late(number, frame):
+        raise AssertionError("the collector did not end in time")
+
+    before = signal.signal(signal.SIGALRM, late)
+    signal.alarm(20)  # a lost guard fails here instead of running for hours
+    try:
+        assert "c0/n" in _scan(tmp_path, source)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
 
 
 @pytest.mark.parametrize("method,use", [
