@@ -2086,7 +2086,7 @@
     },
     {
       "path": "src/build/packaging/platforms/",
-      "reason": "Per-platform profile sources (claude-code.json, codex.json) — baked by the build engine into the bundle's platform.json; build input, not a depth-tier-gated mechanism"
+      "reason": "Per-platform profile sources (claude-code.json, codex.json, antigravity.json) — baked by the build engine into the bundle's platform.json; build input, not a depth-tier-gated mechanism"
     },
     {
       "path": "src/build/packaging/tiers.json",
