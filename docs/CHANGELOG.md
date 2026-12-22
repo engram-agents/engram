@@ -66,6 +66,7 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- The `engram-baton` skill now names the command to run when `baton` is not on PATH, as on a Mac seat (#5306).
 - `tools/model_switch_read.py draw` no longer orders the cards by the key that selects them, which could put one
   source's cards together in a block (#5286). The order now uses its own key, in both the default and the `--window`
   draw, and `key.json` records `"order": "order-key-v1"`. A draw with a given seed therefore gives the same items as
