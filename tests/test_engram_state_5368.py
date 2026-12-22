@@ -54,6 +54,7 @@ STATES = [
     _entry("third", on_compact="clear"),
     _entry("counter"),
     _entry("strict", on_corrupt="refuse"),
+    _entry("strict-rows", shape="rows", on_corrupt="refuse"),
     _entry("pins", starts_from="seat-pins"),
     _entry("rebuilt", rebuild="from_test"),
     _entry("seat-pins", scope="seat"),
@@ -1638,17 +1639,20 @@ def test_nothing_is_replaced_when_the_bad_bytes_cannot_be_read_again(store, data
     assert not (d / (name + ".corrupt")).exists()
 
 
-def test_c5b_append_refuses_a_corrupt_file_of_a_refusing_state(store, data, capsys):
-    p = data / "state" / "seat" / "seat-log.jsonl"
+@pytest.mark.parametrize("name, mind, folder", [
+    ("seat-log", SEAT, "state/seat"), ("strict-rows", M, "state/minds/s1/main"),
+], ids=["seat, by default", "mind, by its entry"])
+def test_c5b_append_refuses_a_corrupt_file_of_a_refusing_state(store, data, capsys, name, mind, folder):
+    p = data / folder / (name + ".jsonl")
     p.parent.mkdir(parents=True)
     p.write_bytes(b"junk\n")
     with pytest.raises(StateNotWritten) as e:
-        store.append("seat-log", SEAT, {"i": 1})
+        store.append(name, mind, {"i": 1})
     assert e.value.status == "corrupt"
-    assert store.append("seat-log", SEAT, {"i": 1}, best_effort=True) == "corrupt"
+    assert store.append(name, mind, {"i": 1}, best_effort=True) == "corrupt"
     assert p.read_bytes() == b"junk\n"
-    assert not (p.parent / "seat-log.corrupt").exists()
-    assert stderr_lines(capsys) == ["[engram state] seat-log: corrupt"] * 2
+    assert not (p.parent / (name + ".corrupt")).exists()
+    assert stderr_lines(capsys) == ["[engram state] %s: corrupt" % name] * 2
 
 
 @pytest.mark.parametrize("call", KEPT)
@@ -1673,6 +1677,14 @@ def test_an_empty_seat_value_is_a_value_to_copy(store):
     store.write("seat-pins", SEAT, {})
     r = store.read("pins", M)
     assert (r.status, r.value) == ("ok", {}), "a copy, not a first run"
+
+
+def test_an_emptied_mind_value_does_not_copy_the_seat_again(store):
+    store.write("seat-pins", SEAT, {"pins": [1]})
+    store.write("pins", M, {})
+    seen = []
+    assert store.update("pins", M, lambda v: seen.append(v) or {"a": 1}) == "ok"
+    assert seen == [{}]
 
 
 def test_one_good_row_among_bad_ones_is_not_corrupt_to_an_append(store, data, capsys):
