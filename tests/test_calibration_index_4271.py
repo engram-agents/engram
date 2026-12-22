@@ -2,8 +2,8 @@
 
 `engram_stats._confidence_by_type` reads one number from each live, confidence-bearing node, but had to
 load the whole wide row to get it. `idx_nodes_calibration` holds exactly the columns that read needs,
-under the read's own filter. It is created by the every-start setup (`_run_db_one_time_setup`), with no
-`user_version` change: a failed build costs a slow read, never a start.
+under the read's own filter. It is created by the every-start setup (`_run_db_one_time_setup`) once some
+row matches that filter, with no `user_version` change: a failed build costs a slow read, never a start.
 
 Contract (written before the implementation). Each cell says what makes it red.
 
@@ -19,6 +19,11 @@ Contract (written before the implementation). Each cell says what makes it red.
   C5  A FAILED BUILD IS HARMLESS, `setup_via_owner` off and on: `user_version` unchanged, setup returns,
       one stderr line names the index, the owner starts. Red: the exception gets out, silent failure.
   C6  THE NEXT START BUILDS IT; a further run builds nothing and prints nothing about it.
+  C7  NO MATCHING ROW, NO INDEX, no stderr; a later start creates it once a row matches. Red: unconditional
+      build. The nap cell is why: SQLite 3.45.1 writes no statistics row for an empty index, so every nap
+      would re-analyze.
+  C8  AN EXISTING INDEX STAYS, whatever the rows say. Red: a drop when nothing matches.
+  C9  A FAILED PROBE is one stderr line and setup returns. Red: the exception gets out, silent failure.
 
 C2 covers the registered read templates only (`engramd_read_templates.json`), not the other static
 statements on `nodes`: no enumeration of those exists in this repository. Its stale statistics describe
@@ -51,6 +56,7 @@ from conftest import fresh_module  # noqa: E402
 from _owner_platform import requires_linux_owner  # noqa: E402
 
 import engram_core  # noqa: E402
+import engram_lifecycle  # noqa: E402
 import engram_stats  # noqa: E402
 import engramd_client as ec  # noqa: E402
 import engramd_owner as eo  # noqa: E402
@@ -123,6 +129,16 @@ def _execute(core, *statements):
         conn.close()
 
 
+def _setup(core):
+    """The every-start setup again, on the store as it is now."""
+    conn = _open(core)
+    try:
+        core._run_db_one_time_setup(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _version(core) -> int:
     return _query(core, "PRAGMA user_version")[0][0]
 
@@ -177,6 +193,7 @@ def _populate(core, stats: str, stale_rows: int = 0):
                 [(f"s{i}", "axiom", 0.5, _ts(NOW), 1, "retracted") for i in range(20)])
         _execute(core, "ANALYZE")
     _insert(core, _rows(3000))
+    _execute(core, _const(core, "CALIBRATION_INDEX_SQL"))  # not setup: it rewrites some seeded rows
     if stats == "analyzed":
         _execute(core, "ANALYZE")
 
@@ -333,6 +350,7 @@ def test_c3_same_answers_with_and_without_the_index(core):
     assert any(r[2] is None for r in rows) and any(r[4] == 0 for r in rows)
     assert any(r[5] == "retracted" for r in rows) and any(r[5] is None for r in rows)
     _insert(core, rows)
+    _execute(core, _const(core, "CALIBRATION_INDEX_SQL"))  # not setup: it rewrites some seeded rows
 
     def answers():
         conn = sqlite3.connect(str(core.DB_PATH))
@@ -359,13 +377,14 @@ def test_c3_same_answers_with_and_without_the_index(core):
 def test_c4_a_fresh_store_and_an_upgraded_one_end_with_the_same_index(core, home):
     name = _const(core, "CALIBRATION_INDEX_NAME")
     assert name == "idx_nodes_calibration"  # the ruled name
+    _insert(core, _rows(50))
+    _setup(core)
     fresh = _query(core, INDEX_ROWS_SQL)
     assert name in [n for n, _ in fresh]
     assert _version(core) == core.LATEST_SCHEMA_VERSION
 
     # the file an earlier build left behind: schema 12, no such index, with rows in it
     _execute(core, f"DROP INDEX {name}", "PRAGMA user_version = 12")
-    _insert(core, _rows(50))
     upgraded = _new_core(home)
     upgraded._get_db().close()
     assert _query(upgraded, INDEX_ROWS_SQL) == fresh  # same names AND same SQL
@@ -492,3 +511,69 @@ def test_c6_setup_builds_once_then_does_nothing(core, capsys):
     run()
     assert creates == [name]  # no second build
     assert _index_lines(capsys.readouterr().err) == []
+
+
+# ----------------------------------------------------------------- C7 / C8 / C9
+
+
+def _unmatched_rows() -> list:
+    """One row per way of falling outside the index's filter."""
+    ts = _ts(NOW)
+    return [
+        ("u-retracted", "axiom", 0.5, ts, 1, "retracted"),
+        ("u-superseded", "axiom", 0.5, ts, 0, "active"),
+        ("u-no-confidence", "question", None, ts, 1, "active"),
+    ]
+
+
+@pytest.mark.parametrize("rows", [[], _unmatched_rows()], ids=["empty", "only_unmatched"])
+def test_c7_no_matching_row_means_no_index_until_one_exists(core, capsys, rows):
+    name = _const(core, "CALIBRATION_INDEX_NAME")
+    _insert(core, rows)
+    capsys.readouterr()
+    _setup(core)
+    assert name not in _index_names(core)
+    assert _index_lines(capsys.readouterr().err) == []
+
+    _insert(core, [("m", "axiom", 0.5, _ts(NOW), 1, None)])
+    _setup(core)
+    assert name in _index_names(core)
+
+
+def test_c7_a_nap_on_a_store_with_no_matching_row_leaves_drifted_stats_alone(core):
+    lc = fresh_module(engram_lifecycle)
+    lc.core._configure_paths(str(core.DB_PATH.parent))
+    _insert(core, [(f"a{i}", "axiom", None, _ts(NOW), 1, "active") for i in range(400)])
+    _setup(core)
+    # SQLite >= 3.46 writes a "0 0" row for an empty partial index and 3.45.1 writes none. Delete it,
+    # so this cell meets the older engine's statistics on every version.
+    _execute(core, "ANALYZE", "DELETE FROM sqlite_stat1 WHERE idx='idx_nodes_calibration'")
+    _insert(core, [(f"b{i}", "axiom", None, _ts(NOW), 1, "active") for i in range(800)])
+    rows_seen = "SELECT stat FROM sqlite_stat1 WHERE idx='idx_nodes_created_at'"
+    before = _query(core, rows_seen)
+    assert before[0][0].split()[0] == "400"
+    lc._checkpoint_internal("t", advance_turn=False)
+    assert _query(core, rows_seen) == before, "the nap ran a full ANALYZE"
+
+
+def test_c8_an_existing_index_stays_when_no_row_matches(core):
+    name = _const(core, "CALIBRATION_INDEX_NAME")
+    _execute(core, _const(core, "CALIBRATION_INDEX_SQL"))
+    _insert(core, _unmatched_rows())
+    before = _query(core, INDEX_ROWS_SQL)
+    _setup(core)
+    assert name in _index_names(core)
+    assert _query(core, INDEX_ROWS_SQL) == before
+
+
+def test_c9_a_failing_probe_does_not_stop_setup(core, monkeypatch, capsys):
+    name = _const(core, "CALIBRATION_INDEX_NAME")
+    _as_before_the_index(core)
+    before = _version(core)
+    monkeypatch.setattr(core, "CALIBRATION_INDEX_WHERE", "no_such_column = 1", raising=False)
+    capsys.readouterr()
+    _setup(core)  # must not raise
+    lines = _index_lines(capsys.readouterr().err)
+    assert len(lines) == 1 and "FAILED" in lines[0], lines
+    assert name not in _index_names(core)
+    assert _version(core) == before

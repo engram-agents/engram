@@ -5451,12 +5451,17 @@ _CREATED_AT_INDEX_SQL = "CREATE INDEX IF NOT EXISTS idx_nodes_created_at ON node
 # #4271: the covering index for the calibration read (engram_stats._confidence_by_type). Its WHERE is that
 # query's own filter, so SQLite uses it only for statements that ask for exactly those rows. No schema
 # version: without it the answers are the same and one read is slower, so a failed build must never stop a
-# start. Created by the every-start block at the end of _run_db_one_time_setup.
+# start. Created by the every-start block at the end of _run_db_one_time_setup, and only once some row
+# matches the WHERE: ANALYZE on SQLite 3.45.1 writes no sqlite_stat1 row for an empty index, so every nap
+# would re-analyze `nodes`.
 CALIBRATION_INDEX_NAME = "idx_nodes_calibration"
+CALIBRATION_INDEX_WHERE = (
+    "is_current = 1 AND (status IS NULL OR status != 'retracted') AND confidence IS NOT NULL"
+)
 CALIBRATION_INDEX_SQL = (
     f"CREATE INDEX IF NOT EXISTS {CALIBRATION_INDEX_NAME} "
     "ON nodes(type, confidence, created_at, is_current, status) "
-    "WHERE is_current = 1 AND (status IS NULL OR status != 'retracted') AND confidence IS NOT NULL"
+    f"WHERE {CALIBRATION_INDEX_WHERE}"
 )
 
 
@@ -7699,9 +7704,10 @@ def _run_db_one_time_setup(
 
     # #4271: after the column additions and the migration ladder, so every column it names exists. Its own
     # guarded statement: a failed build is one stderr line, `user_version` is not touched, startup goes on
-    # and the next start retries.
+    # and the next start retries. No matching row yet: no index (see CALIBRATION_INDEX_NAME).
     try:
-        conn.execute(CALIBRATION_INDEX_SQL)
+        if conn.execute(f"SELECT 1 FROM nodes WHERE {CALIBRATION_INDEX_WHERE} LIMIT 1").fetchone():
+            conn.execute(CALIBRATION_INDEX_SQL)
     except sqlite3.Error as _calibration_err:
         print(
             f"[_run_db_one_time_setup] index {CALIBRATION_INDEX_NAME} (#4271) FAILED to build, "
