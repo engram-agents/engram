@@ -637,9 +637,17 @@ class StateStore:
             if not bad:
                 line_out = b"\n" + line if data and not data.endswith(b"\n") else line
                 if size <= limit and size + len(line_out) <= limit:
-                    while line_out:
-                        line_out = line_out[os.write(fd, line_out):]
-                    return "ok"
+                    try:
+                        while True:  # the way out is in here, so that the whole loop lies inside this try
+                            line_out = line_out[os.write(fd, line_out):]
+                            if not line_out:
+                                return "ok"
+                    except BaseException:
+                        # A part of the row may be in the file: cut it off, still under the lock.
+                        # A cut that fails too must not hide the error of the write.
+                        with contextlib.suppress(OSError):
+                            os.ftruncate(fd, size)
+                        raise
         except OSError as exc:
             raise _Status("unreadable", exc.errno) from None
         finally:

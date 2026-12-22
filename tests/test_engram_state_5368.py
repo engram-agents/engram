@@ -54,6 +54,7 @@ STATES = [
     _entry("third", on_compact="clear"),
     _entry("counter"),
     _entry("strict", on_corrupt="refuse"),
+    _entry("strict-rows", shape="rows", on_corrupt="refuse"),
     _entry("pins", starts_from="seat-pins"),
     _entry("rebuilt", rebuild="from_test"),
     _entry("seat-pins", scope="seat"),
@@ -906,12 +907,13 @@ def test_an_append_that_cannot_write_says_so(store, monkeypatch):
     assert store.read("shown", M).value == [{"i": 1}]
 
 
-def test_an_append_written_in_pieces_is_whole(store, monkeypatch):
+def test_an_append_written_in_pieces_is_whole(store, data, monkeypatch):
     real = os.write
     with monkeypatch.context() as m:
         m.setattr(os, "write", lambda fd, data: real(fd, data[:3]))
         assert store.append("shown", M, {"i": 12345}) == "ok"
     assert store.read("shown", M).value == [{"i": 12345}]
+    assert (mdir(data) / "shown.jsonl").read_bytes() == b'{"i": 12345}\n'
 
 
 def _json_of(size):
@@ -1492,3 +1494,249 @@ def test_readme_says_what_the_design_asks():
         assert part in flat, part
     for e in engram_state.STATES:
         assert "`%s`" % e["name"] in text
+
+
+# ---------------------------------------------------------------- an append that fails half way
+
+# name, mind, file below the data directory, lock file below it
+CUT_STATES = {
+    "seat": ("seat-log", SEAT, "state/seat/seat-log.jsonl", "state/seat/seat-log.lock"),
+    "mind": ("shown", M, "state/minds/s1/main/shown.jsonl", "state/minds/s1/main/shown.lock"),
+}
+# the bytes before (None: no file) and the rows a read then gives
+CUT_BEFORE = {
+    "new": (None, []),
+    "rows": (b'{"i": 1}\n{"i": 2}\n', [{"i": 1}, {"i": 2}]),
+    "no-line-end": (b'{"i": 1}\n{"i": 2}', [{"i": 1}, {"i": 2}]),
+}
+
+
+def _write_part_then_fail(monkeypatch, exc):
+    """os.write takes 4 bytes, then raises `exc`. Returns the list of calls."""
+    real = os.write
+    calls = []
+
+    def write(fd, data):
+        calls.append(1)
+        if len(calls) == 1:
+            return real(fd, data[:4])
+        raise exc
+
+    monkeypatch.setattr(os, "write", write)
+    return calls
+
+
+def _lock_is_held(path):
+    import fcntl
+    fd = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
+@pytest.mark.parametrize("before", CUT_BEFORE)
+@pytest.mark.parametrize("who", CUT_STATES)
+def test_an_append_that_fails_half_way_leaves_the_old_rows(store, data, monkeypatch, capsys, who, before):
+    name, mind, rel, lock = CUT_STATES[who]
+    blob, rows = CUT_BEFORE[before]
+    p = data / rel
+    if blob is not None:
+        p.parent.mkdir(parents=True)
+        p.write_bytes(blob)
+    real_cut = os.ftruncate
+    held = []
+
+    def cut(fd, size):
+        held.append(_lock_is_held(data / lock))
+        real_cut(fd, size)
+
+    with monkeypatch.context() as m:
+        calls = _write_part_then_fail(m, OSError(errno.ENOSPC, "no space"))
+        m.setattr(os, "ftruncate", cut)
+        with pytest.raises(StateNotWritten) as e:
+            store.append(name, mind, {"i": 3})
+    assert len(calls) == 2, "a part was written before the failure"
+    assert e.value.status == "unreadable"
+    assert stderr_lines(capsys) == ["[engram state] %s: unreadable (ENOSPC)" % name]
+    assert p.read_bytes() == (blob or b"")
+    assert held == [True], "cut once, under the lock"
+    r = store.read(name, mind)
+    assert (r.status, r.value, r.skipped_rows) == ("ok", rows, 0)
+    assert store.append(name, mind, {"i": 3}) == "ok"
+    assert store.read(name, mind).value == rows + [{"i": 3}]
+
+
+@pytest.mark.parametrize("who", CUT_STATES)
+def test_a_cut_that_fails_too_does_not_hide_the_write_error(store, data, monkeypatch, capsys, who):
+    name, mind, rel, _lock = CUT_STATES[who]
+    store.append(name, mind, {"i": 1})
+    cuts = []
+
+    def no_cut(fd, size):
+        cuts.append(size)
+        raise OSError(errno.EIO, "no cut")
+
+    with monkeypatch.context() as m:
+        _write_part_then_fail(m, OSError(errno.ENOSPC, "no space"))
+        m.setattr(os, "ftruncate", no_cut)
+        assert store.append(name, mind, {"i": 2}, best_effort=True) == "unreadable"
+    assert cuts == [len(b'{"i": 1}\n')]
+    assert stderr_lines(capsys) == ["[engram state] %s: unreadable (ENOSPC)" % name]
+    assert (data / rel).read_bytes() == b'{"i": 1}\n{"i"', "nothing could take the part away"
+
+
+def test_an_append_stopped_by_any_error_leaves_the_old_rows(store, data, monkeypatch):
+    store.append("shown", M, {"i": 1})
+    with monkeypatch.context() as m:
+        _write_part_then_fail(m, KeyboardInterrupt())
+        with pytest.raises(KeyboardInterrupt):
+            store.append("shown", M, {"i": 2})
+    assert (mdir(data) / "shown.jsonl").read_bytes() == b'{"i": 1}\n'
+    assert store.append("shown", M, {"i": 3}) == "ok", "the lock was let go"
+
+
+# ---------------------------------------------------------------- behaviours the code has, pinned
+
+KEPT = {
+    "write": ("recall", "recall.json", lambda s: s.write("recall", M, {"a": 1})),
+    "update": ("recall", "recall.json", lambda s: s.update("recall", M, lambda v: {"a": 1})),
+    "append": ("shown", "shown.jsonl", lambda s: s.append("shown", M, {"i": 1})),
+}
+
+
+def _plant(data, fname, blob):
+    d = mdir(data)
+    d.mkdir(parents=True)
+    (d / fname).write_bytes(blob)
+    return d
+
+
+@pytest.mark.parametrize("call", KEPT)
+def test_nothing_is_replaced_when_the_bad_bytes_cannot_be_read_again(store, data, monkeypatch, call):
+    name, fname, do = KEPT[call]
+    d = _plant(data, fname, b"junk\n")
+    real = engram_state._set_aside
+    reached = []
+
+    def no_read(fd, n):
+        raise OSError(errno.EIO, "no read")
+
+    def set_aside_that_cannot_read(folder_fd, entry):
+        reached.append(1)
+        with monkeypatch.context() as m:
+            m.setattr(os, "read", no_read)
+            return real(folder_fd, entry)
+
+    monkeypatch.setattr(engram_state, "_set_aside", set_aside_that_cannot_read)
+    with pytest.raises(StateNotWritten) as e:
+        do(store)
+    assert reached == [1]
+    assert e.value.status == "unreadable"
+    assert (d / fname).read_bytes() == b"junk\n"
+    assert not (d / (name + ".corrupt")).exists()
+
+
+@pytest.mark.parametrize("name, mind, folder", [
+    ("seat-log", SEAT, "state/seat"), ("strict-rows", M, "state/minds/s1/main"),
+], ids=["seat, by default", "mind, by its entry"])
+def test_c5b_append_refuses_a_corrupt_file_of_a_refusing_state(store, data, capsys, name, mind, folder):
+    p = data / folder / (name + ".jsonl")
+    p.parent.mkdir(parents=True)
+    p.write_bytes(b"junk\n")
+    with pytest.raises(StateNotWritten) as e:
+        store.append(name, mind, {"i": 1})
+    assert e.value.status == "corrupt"
+    assert store.append(name, mind, {"i": 1}, best_effort=True) == "corrupt"
+    assert p.read_bytes() == b"junk\n"
+    assert not (p.parent / (name + ".corrupt")).exists()
+    assert stderr_lines(capsys) == ["[engram state] %s: corrupt" % name] * 2
+
+
+@pytest.mark.parametrize("call", KEPT)
+def test_c5b_a_write_that_sets_aside_says_corrupt_once(store, data, capsys, call):
+    name, fname, do = KEPT[call]
+    _plant(data, fname, b"junk\n")
+    assert do(store) == "ok"
+    assert stderr_lines(capsys) == ["[engram state] %s: corrupt" % name]
+
+
+def test_a_seat_folder_without_the_seat_file_gives_nothing_to_copy(store, data):
+    (data / "state" / "seat").mkdir(parents=True)
+    r = store.read("pins", M)
+    assert (r.status, r.value) == ("missing", {}), "not a copy"
+    assert json.loads((mdir(data) / "pins.json").read_text()) == {}
+    seen = []
+    assert store.update("pins", Mind("s2"), lambda v: seen.append(v) or {"a": 1}) == "ok"
+    assert seen == [{}]
+
+
+def test_an_empty_seat_value_is_a_value_to_copy(store):
+    store.write("seat-pins", SEAT, {})
+    r = store.read("pins", M)
+    assert (r.status, r.value) == ("ok", {}), "a copy, not a first run"
+
+
+def test_an_emptied_mind_value_does_not_copy_the_seat_again(store):
+    store.write("seat-pins", SEAT, {"pins": [1]})
+    store.write("pins", M, {})
+    seen = []
+    assert store.update("pins", M, lambda v: seen.append(v) or {"a": 1}) == "ok"
+    assert seen == [{}]
+
+
+def test_one_good_row_among_bad_ones_is_not_corrupt_to_an_append(store, data, capsys):
+    blob = b'junk\njunk\n{"i": 1}\njunk\n'
+    d = _plant(data, "shown.jsonl", blob)
+    assert store.append("shown", M, {"i": 2}) == "ok"
+    assert (d / "shown.jsonl").read_bytes() == blob + b'{"i": 2}\n'
+    assert not (d / "shown.corrupt").exists()
+    assert stderr_lines(capsys) == []
+
+
+@pytest.mark.parametrize("exc", [RuntimeError, ValueError, KeyError, OSError])
+@pytest.mark.parametrize("blob", [None, b"bad"], ids=["missing", "corrupt"])
+def test_a_failed_rebuild_gives_no_value_and_writes_nothing(data, blob, exc):
+    def no_rebuild(store, mind):
+        raise exc("cannot rebuild")
+
+    s = StateStore(data, states=STATES, rebuilders={"from_test": no_rebuild})
+    p = mdir(data) / "rebuilt.json"
+    if blob is not None:
+        _plant(data, "rebuilt.json", blob)
+        assert s.read("rebuilt", M).status == "corrupt"
+    else:
+        r = s.read("rebuilt", M)
+        assert r.status == "unreadable"
+        with pytest.raises(NoValue):
+            r.value
+    ran = []
+    with pytest.raises(StateNotWritten) as e:
+        s.update("rebuilt", M, lambda v: ran.append(v) or {"n": 1})
+    assert e.value.status == "unreadable"
+    assert ran == []
+    assert (p.read_bytes() if p.exists() else None) == blob
+    assert not (mdir(data) / "rebuilt.corrupt").exists()
+
+
+def test_update_on_a_missing_file_begins_from_the_rebuild(store):
+    assert store.update("rebuilt", M, lambda v: {"seen": v}) == "ok"
+    assert store.read("rebuilt", M).value == {"seen": {"n": 42}}
+
+
+def test_append_to_a_new_mind_copies_the_seat_rows_first(data):
+    s = StateStore(data, states=ROWS_COPY)
+    s.write("seat-log", SEAT, [{"i": 0}, {"i": 1}])
+    assert s.append("log", M, {"i": 2}) == "ok"
+    assert s.read("log", M).value == [{"i": 0}, {"i": 1}, {"i": 2}]
+
+
+def test_update_on_a_corrupt_file_does_not_begin_from_the_seat_value(store, data):
+    store.write("seat-pins", SEAT, {"pins": [1]})
+    _plant(data, "pins.json", b"bad")
+    seen = []
+    assert store.update("pins", M, lambda v: seen.append(v) or {"a": 1}) == "ok"
+    assert seen == [{}]
