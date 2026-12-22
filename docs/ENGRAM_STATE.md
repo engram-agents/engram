@@ -28,7 +28,8 @@ Files are 0600. Existing seat files stay where they are: they are listed here, n
 ## The two kinds of echo
 
 A **session echo** is a fresh session with its own session id: a main mind. A **sub-agent echo**
-carries its parent's session id and its own agent id: a helper mind, in its helper folder.
+carries its parent's session id and its own agent id in hook calls: a helper mind, in its helper
+folder. The memory server sees neither the agent id nor any other sign of a helper.
 
 ## Limits
 

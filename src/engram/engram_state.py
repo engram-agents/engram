@@ -681,7 +681,11 @@ class StateStore:
 
     def cleanup(self, starting_session_id, now=None):
         """Remove the folders of sessions that have been quiet for 14 days. A whole session folder
-        goes or stays; any doubt keeps it. Returns the number of folders removed."""
+        goes or stays; any doubt keeps it. Returns the number of folders removed.
+
+        Two known limits, to be lifted before anything calls this (engram 5368): above
+        CLEANUP_MAX_ENTRIES nothing is deleted, and _remove holds every helper folder and lock
+        open at once, so a folder that needs more than the open-file limit is always kept."""
         now = time.time() if now is None else now
         removed = 0
         try:
@@ -954,7 +958,8 @@ Files are 0600. Existing seat files stay where they are: they are listed here, n
 ## The two kinds of echo
 
 A **session echo** is a fresh session with its own session id: a main mind. A **sub-agent echo**
-carries its parent's session id and its own agent id: a helper mind, in its helper folder.
+carries its parent's session id and its own agent id in hook calls: a helper mind, in its helper
+folder. The memory server sees neither the agent id nor any other sign of a helper.
 
 ## Limits
 
