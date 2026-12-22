@@ -82,6 +82,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 TEST_DIR = tempfile.mkdtemp(prefix="engram_test_nap_warm_briefing_advisory_")
@@ -125,6 +127,29 @@ def _ts(dt: datetime) -> str:
     just a plain timestamp string now, no marker-file fixture needed."""
     assert dt.tzinfo is not None, "_ts requires a tz-aware datetime (state the UTC instant explicitly)"
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _wait_past_mtime(path, limit=10.0):
+    """Wait until the wall clock is at least 2 seconds past the whole second
+    of ``path``'s mtime, or fail after ``limit`` seconds of monotonic time.
+
+    A fixed sleep is not enough: ``time.sleep`` follows the monotonic clock,
+    the mtime and the checkpoint timestamp follow the wall clock, and time
+    sync can step the wall clock back. The margin is 2 seconds, not 1, so
+    that a one-second step back after this returns still leaves the next
+    checkpoint in a later second than the mtime.
+    """
+    target = int(os.path.getmtime(path)) + 2
+    deadline = time.monotonic() + limit
+    while time.time() < target:
+        if time.monotonic() >= deadline:
+            clock = datetime.fromtimestamp(time.time(), tz=timezone.utc)
+            awaited = datetime.fromtimestamp(target, tz=timezone.utc)
+            pytest.fail(
+                f"wall clock did not reach {awaited.isoformat()} within "
+                f"{limit} s (it reads {clock.isoformat()})"
+            )
+        time.sleep(0.05)
 
 
 # ---------------------------------------------------------------------------
@@ -849,18 +874,18 @@ def test_three_nap_regression_note_wording_true_under_both_anchors():
     assert "error" not in r1, f"nap #1 returned an error: {r1}"
 
     # --- Step 5b performed once, immediately after nap #1 (mtime = real
-    #     "now", which postdates nap #1's own just-written checkpoint). A
-    #     real (not simulated) sleep follows, crossing at least one whole
-    #     second boundary -- checkpoint timestamps truncate to whole
-    #     seconds (core._now()[:19]), so nap #2's checkpoint must be
-    #     forced to land in a LATER second than this write, or nap #2's
-    #     real-time checkpoint could tie or precede it and defeat the
-    #     ordering this test depends on. ---
+    #     "now", which postdates nap #1's own just-written checkpoint). Then
+    #     a real (not simulated) wait until the wall clock is at least 2
+    #     seconds past this write's whole second -- checkpoint timestamps
+    #     truncate to whole seconds (core._now()[:19]), so nap #2's
+    #     checkpoint must land in a LATER second than this write, or it
+    #     could tie or precede it and defeat the ordering this test depends
+    #     on. ---
     wb_path.write_text(
         "# Warm Briefing\n\n## From this session\n\nRotated once, right after nap #1.\n",
         encoding="utf-8",
     )
-    time.sleep(1.1)
+    _wait_past_mtime(wb_path)
 
     # --- Nap #2: sanity check -- the rotation above must register as
     #     written-since-nap-#1 (confirms the fixture is set up correctly
