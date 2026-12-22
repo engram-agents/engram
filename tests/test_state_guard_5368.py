@@ -35,8 +35,9 @@ beside it; a format string that cannot be read leaves the whole part unreadable.
 only a `%` conversion `s` without a key, or a `{}` or numbered field without a format; every other
 field is `*`. A starred tuple or list after the directory, `*NAMES`, gives its elements.
 Only plain `NAME = "text"` lines, and tuples of such text, count as a definition of a constant. A part
-that can be read in no way is written `?<source>` and is a finding. A name that has a readable value
-beside one that cannot be read gives only the readable one.
+that can be read in no way is written `?<source>` and is a finding. That also
+holds beside a readable value of the same name, except for a value from a loop or unpacking: then only
+the readable value is seen.
 
 A collected path must fit the `where` of a list entry, or have a line in
 `tests/data/undeclared_state_baseline_5368.txt`: one `*::*::<path>` line for a path the scan can
@@ -61,7 +62,7 @@ The static guard promises nothing beyond those forms. Among what it does NOT see
 - a directory held in an attribute (`self.dir`, also a property), an environment held in a name,
   and `a and b`;
 - a name given by unpacking, a loop, `with`, `:=`, `/=` or under `nonlocal`;
-- a value that cannot be read, for a file name that also has a readable one;
+- a value from a loop or unpacking, for a file name that also has a readable one;
 - a second unreadable part with the same source text in the same function, because a baseline line
   has no line number;
 - a new name that fits the pattern of a declared entry: `sessions/new.json` is taken for
@@ -76,9 +77,10 @@ baseline.
 
 What the live guard does NOT see:
 - a file written outside the data directory, such as into the temporary login home or temporary
-  folder. In a Python process that a hook starts, the calls in `_PATHS` below are refused in a real
-  data directory, and that is reported. A shell the hook starts, or a Python started with `-S`,
-  `-I` or `-E`, is not watched;
+  folder. In a Python process that a hook starts, a call in `_PATHS` below that reaches a real data
+  directory is refused, and that is reported. Not watched: a shell, a Python started with `-S`, `-I`
+  or `-E` or with an environment of its own, a path under the interpreter's own folder, and a link
+  in the data directory that points out of it;
 - a file that is created and removed in one run, and an empty folder;
 - a new name that fits the pattern of a declared entry, or a new file inside a record folder;
 - a hook branch that an empty data directory does not reach;
@@ -910,6 +912,11 @@ def test_a_name_that_refers_to_itself_ends(tmp_path, source, expected):
     assert sorted(_scan(tmp_path, source)) == expected
 
 
+def test_an_unreadable_value_beside_a_readable_one_is_a_finding(tmp_path):
+    source = 'n = "a.json"\nif x:\n    n = make_name()\np = ENGRAM_HOME / n'
+    assert sorted(_scan(tmp_path, source)) == ["?n", "a.json"]
+
+
 @pytest.mark.parametrize("function", [
     'def f():\n    d = other\n    return d / "n"',
     'def f(d):\n    return d / "n"',
@@ -1040,7 +1047,9 @@ def test_a_method_of_the_file_does_not_hide_the_call_of_that_name(tmp_path, meth
     # the argument of the call and the value given inside the function both count
     ('def g(d):\n    if not d:\n        d = ENGRAM_HOME / "a"\n    return d\np = g(ENGRAM_HOME / "b") / "n"',
      ["a", "a/n", "b", "b/n"]),
-    # a default is read where the function is defined, not inside it
+    # a default is read where the function is defined, not inside it and not at the call
+    ('d = ENGRAM_HOME\ndef g(x=d):\n    return x\ndef h():\n    d = 1\n    return g() / "n"', ["n"]),
+    ('async def f(d=ENGRAM_HOME):\n    return d / "n"', ["n"]),
     ('d = ENGRAM_HOME\ndef g(x=d):\n    d = 1\n    return x\np = g() / "n"', ["n"]),
 ])
 def test_how_a_function_is_followed(tmp_path, source, expected):
