@@ -802,6 +802,7 @@ def test_s1_bad_id_is_no_mind_and_makes_nothing(store, data, bad):
     for mind in (Mind(bad), Mind("s1", bad) if bad is not None else Mind(None)):
         assert store.read("recall", mind).status == "no_mind"
         assert store.write("recall", mind, {}, best_effort=True) == "no_mind"
+        assert store.update("recall", mind, lambda v: {"ran": 1}, best_effort=True) == "no_mind"
         assert store.append("shown", mind, {}, best_effort=True) == "no_mind"
         assert store.read("pins", mind).status == "no_mind"
         assert set(store.on_compact(mind).values()) == {"no_mind"}
@@ -918,6 +919,7 @@ def test_s2_source_guard_every_write_and_open_is_bound():
     for c in writes:
         kw = {k.arg: ast.unparse(k.value) for k in c.keywords}
         assert "dir_fd" in kw and kw["dir_fd"] != "None"
+        assert kw.get("follow_symlinks") == "False"
         assert kw.get("mode") == "384"  # ast.unparse prints 0o600 as a decimal
     opens = list(_calls(tree, "os.open"))
     assert opens

@@ -888,8 +888,10 @@ class StateStore:
                     os.close(fd)
         except OSError:
             return False
-        return (now.st_dev, now.st_ino, now.st_mode & 0o170000, now.st_size, now.st_mtime_ns) == (
-            seen.st_dev, seen.st_ino, seen.st_mode & 0o170000, seen.st_size, seen.st_mtime_ns)
+        return (now.st_dev, now.st_ino, now.st_uid, now.st_mode & 0o170000, now.st_size,
+                now.st_mtime_ns) == (
+            seen.st_dev, seen.st_ino, seen.st_uid, seen.st_mode & 0o170000, seen.st_size,
+            seen.st_mtime_ns)
 
 
 # ---------------------------------------------------------------- module-level calls
