@@ -430,6 +430,6 @@ def test_the_children_stay_apart_when_the_run_sets_the_bytecode_flag():
              test_an_owner_child_with_another_sqlite_refuses)
     p = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
                         *(f"{__file__}::{c.__name__}" for c in cells)],
-                       env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), cwd=REPO_ROOT,
+                       env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTEST_ADDOPTS=""), cwd=REPO_ROOT,
                        capture_output=True, text=True, timeout=120)
     assert p.returncode == 0 and "3 passed" in p.stdout, p.stdout + p.stderr
