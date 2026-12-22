@@ -94,9 +94,7 @@ NOT_CREATING = (
     "engram_update_task",
 )
 
-# The WHOLE name must match: an eager call is ``mcp_<server>_<tool>``, and a server may be renamed, so
-# neither the server's name nor a split on ``_`` is used.
-_NAME_RE = re.compile(r"(?:.*_)?(engram_[a-z_]+)")
+_TOOL_PREFIX = "engram_"
 _ID_RE = re.compile(r"[a-z]{2}_[0-9]{1,12}")
 
 
@@ -115,10 +113,13 @@ def tool_of(data):
         name = args.get("ToolName") if isinstance(args, dict) else None
     if not isinstance(name, str):
         return None
-    match = _NAME_RE.fullmatch(name)
-    if match is None or match.group(1) not in CREATES:
+    # An eager call is ``mcp_<server>_<tool>``, and a server may be renamed, so the server's name is not used.
+    # The tool is all of the text from the last prefix to the END of the name, at the start or after a ``_``.
+    # Plain string search: a pattern here took seconds on a long odd name.
+    start = name.rfind(_TOOL_PREFIX)
+    if start < 0 or (start > 0 and name[start - 1] != "_") or name[start:] not in CREATES:
         return None
-    return match.group(1)
+    return name[start:]
 
 
 def _ids_in(obj, tool):
@@ -282,6 +283,8 @@ def _write(home, lines):
 def record(raw):
     """Handle one payload (the bytes of stdin).  Writes nothing for anything but a creating tool."""
     if len(raw) > STDIN_MAX_BYTES:
+        while sys.stdin.buffer.read(1024 * 1024):  # to the end, so that the writer gets no broken pipe
+            pass
         return
     try:
         data = json.loads(raw)

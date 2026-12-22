@@ -478,6 +478,14 @@ def test_f10_bad_targets_entry_is_an_error(tmp_path, targets):
     assert sorted(os.listdir(out)) == ["keep"]
 
 
+def test_f10_bad_targets_are_an_error_at_a_tier_that_leaves_the_entry_out(tmp_path):
+    manifest = engine.load_manifest(MANIFEST)
+    entry = next(e for e in manifest["mechanisms"] if e["path"].endswith(RECORD_HOOK))
+    entry["targets"], entry["tier"] = ["antigravty"], "convenience"
+    with pytest.raises(RuntimeError, match="targets"):
+        _build(str(tmp_path / "out"), tier="essential", manifest=manifest)
+
+
 @pytest.mark.parametrize("target", ["claude-code", "codex"])
 def test_f10_other_targets_lack_the_record_files(tmp_path, target):
     out = _build(str(tmp_path / "out"), target=target, tier="dev")

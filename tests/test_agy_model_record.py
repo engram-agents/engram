@@ -21,6 +21,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -371,7 +372,7 @@ def test_f3_every_call_form_records(home, form, server):
     _payload(tool=OBS + "\n", form="eager"),
 ], ids=["query", "non-creating", "no-anchor", "other-lazy", "other-eager", "newline-lazy", "newline-eager"])
 def test_f3_other_names_give_no_line(home, payload):
-    _run(payload, home)
+    assert _run(payload, home).stderr == b""
     assert not _record_file(home).exists()
 
 
@@ -429,6 +430,29 @@ def test_f5_over_the_cap(home):
     payload = _payload(lastUserInput="x" * (8 * 1024 * 1024))
     _run(payload, home)
     assert not _record_file(home).exists()
+
+
+def test_f5_over_the_cap_is_read_to_the_end(home):
+    proc = subprocess.Popen([sys.executable, "-B", str(HOOK)], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, env=_env(home))
+    chunk = b" " * (1024 * 1024)
+    for _ in range(24):
+        proc.stdin.write(chunk)  # BrokenPipeError here when the hook stops reading
+        proc.stdin.flush()
+    out, _ = proc.communicate(timeout=60)
+    assert (proc.returncode, out.strip()) == (0, b"{}")
+
+
+def test_f5_a_long_odd_name_takes_no_time(home, monkeypatch):
+    hook = _load_hook(monkeypatch)
+    began = time.monotonic()
+    assert hook.tool_of(_payload(tool="engram_" * 32000 + "!", form="eager")) is None
+    assert time.monotonic() - began < 2
+
+
+def test_f5_an_import_that_prints_adds_nothing_to_the_answer(tmp_path, home):
+    hook = _fake_tree(tmp_path, "print('NOISE')\ndef model_id_to_lineage(m):\n    print('NOISE')\n    return 'a:b'\n")
+    assert _record(_payload(), home, hook=hook)["lineage"] == "a:b"  # _run checks stdout
 
 
 def test_f5_just_under_the_cap_is_read(home):
@@ -993,7 +1017,11 @@ def test_f9_same_content_twice_is_one(home):
     ({"lineage": None}, "no lineage in the record"),
     ({"self_lineage": None}, "no self_lineage in the record"),
     ({"status": "unknown"}, "status is not ok"),
-], ids=["no model", "empty model", "a reason", "no lineage", "no self", "status"])
+    ({"model_source": "none"}, "model_source is not hook_payload"),
+    ({"model_source": "calling_row"}, "model_source is not hook_payload"),
+    ({"harness": "codex"}, "harness is not antigravity"),
+], ids=["no model", "empty model", "a reason", "no lineage", "no self", "status", "source none",
+        "source row", "harness"])
 def test_f9_a_line_that_contradicts_itself_is_unknown(home, over, why):
     """The hook writes no such line, but the file can be changed: doubt never reads as a match."""
     _graph(home, [("ob_7001", "observation", _at(1))])
@@ -1043,6 +1071,40 @@ def test_f9_since(home):
     assert out["no_record"] == ["ob_7003"]
     assert out["unread_calls"] == {"call_errored": 1}
     assert out["compared"] == 2
+
+
+def test_f9_since_sees_a_conflict_with_an_older_line(home):
+    _graph(home, [("ob_7001", "observation", _at(1))])
+    _write_lines(home, [
+        _line("ob_7001", second=5, model_id="claude-fable-5-0", lineage="anthropic:fable"),
+        _line("ob_7001", second=25),
+    ])
+    out = _report_json(home, "--since", _at(20))
+    assert out["unknown"] == {"conflicting records": ["ob_7001"]}
+    assert out["matches"] == []
+
+
+def test_f9_a_node_with_an_unreadable_time_is_kept_in(home):
+    _graph(home, [("ob_7001", "observation", "not a time"), ("ob_7002", "observation", None)])
+    _write_lines(home, [_null("result_missing")])
+    assert _report_json(home, "--since", _at(20))["no_record"] == ["ob_7001", "ob_7002"]
+    assert _report_json(home)["no_record"] == ["ob_7001", "ob_7002"]
+
+
+@pytest.mark.parametrize("zone", ["UTC+5", "UTC-5"])
+def test_f9_a_since_without_a_zone_is_utc(home, monkeypatch, zone):
+    monkeypatch.setenv("TZ", zone)
+    _graph(home, [("ob_7001", "observation", _at(10)), ("ob_7002", "observation", _at(30))])
+    assert _report_json(home, "--since", "2026-01-01T00:00:20")["no_record"] == ["ob_7002"]
+
+
+def test_f9_a_symlink_in_place_of_the_record_is_not_followed(home, tmp_path):
+    _graph(home, [("ob_7001", "observation", _at(1))])
+    _write_lines(home, [_line("ob_7001")])
+    _record_file(home).rename(tmp_path / "elsewhere")
+    _record_file(home).symlink_to(tmp_path / "elsewhere")
+    out = _report_json(home)
+    assert (out["record_file"], out["matches"]) == ("unreadable", [])
 
 
 def test_f9_database_is_unchanged(home):

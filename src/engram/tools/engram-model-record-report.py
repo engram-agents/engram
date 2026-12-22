@@ -51,6 +51,7 @@ GATE_VERDICTS = ("verified", "unverified", "dormant", "no_gate", "not_seen")
 LEFT_OUT_TYPES = ("evidence", "prediction")
 CONFLICT = "conflicting records"
 NO_SELF = "no self_lineage in the record"
+HARNESS = "antigravity"  # the only one that writes this file
 NOTES = (
     "Changes to existing nodes are not covered (for example engram_requote, engram_update_task).",
     "The clock can step back, so the starting edge is not exact to the second.",
@@ -201,10 +202,13 @@ def build_report(home, since=None):
             continue
         line = lines[0]
         model_id, lineage, own = line.get("model_id"), line.get("lineage"), line.get("self_lineage")
-        # The first thing the line leaves open, or None.  Doubt never reads as a match.
+        # The first thing the line leaves open, or None: doubt does not read as a match.  Not checked: whether
+        # ``lineage`` is what the name maps to (the table changes with time) and whether ``tool`` creates nodes.
         why = (line.get("reason") or (not model_id and "no model in the record")
                or (not lineage and "no lineage in the record") or (not own and NO_SELF)
-               or (line["status"] != "ok" and "status is not ok") or None)
+               or (line["status"] != "ok" and "status is not ok")
+               or (line["model_source"] != "hook_payload" and "model_source is not hook_payload")
+               or (line["harness"] != HARNESS and f"harness is not {HARNESS}") or None)
         if why:
             report["unknown"].setdefault(why, []).append(node_id)
             if not lineage and model_id:
