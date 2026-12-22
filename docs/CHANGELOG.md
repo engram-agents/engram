@@ -63,6 +63,10 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- The session-start calibration read now comes from a covering index, `idx_nodes_calibration`, so it no longer has to
+  load whole node rows; on a large store that is what could push it past its time bound when the file was not in the
+  page cache. The index is built by the usual start-up setup and the schema version does not change. If it cannot be
+  built, one line on stderr names it, start-up goes on and the next start tries again (part of #4271).
 - `tools/model_switch_read.py draw` no longer orders the cards by the key that selects them, which could put one
   source's cards together in a block (#5286). The order now uses its own key, in both the default and the `--window`
   draw, and `key.json` records `"order": "order-key-v1"`. A draw with a given seed therefore gives the same items as

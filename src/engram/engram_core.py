@@ -5448,6 +5448,17 @@ def _take_pre_migration_backup_if_pending(
 # every-start self-heal in _run_db_one_time_setup, so the two cannot drift.
 _CREATED_AT_INDEX_SQL = "CREATE INDEX IF NOT EXISTS idx_nodes_created_at ON nodes(created_at)"
 
+# #4271: the covering index for the calibration read (engram_stats._confidence_by_type). Its WHERE is that
+# query's own filter, so SQLite uses it only for statements that ask for exactly those rows. No schema
+# version: without it the answers are the same and one read is slower, so a failed build must never stop a
+# start. Created by the every-start block at the end of _run_db_one_time_setup.
+CALIBRATION_INDEX_NAME = "idx_nodes_calibration"
+CALIBRATION_INDEX_SQL = (
+    f"CREATE INDEX IF NOT EXISTS {CALIBRATION_INDEX_NAME} "
+    "ON nodes(type, confidence, created_at, is_current, status) "
+    "WHERE is_current = 1 AND (status IS NULL OR status != 'retracted') AND confidence IS NOT NULL"
+)
+
 
 def _rung_ready(conn: sqlite3.Connection, target: int, backup_ok: bool) -> bool:
     """Whether migration rung `target` may run right now.
@@ -7685,6 +7696,18 @@ def _run_db_one_time_setup(
                 )
     except Exception:
         pass  # Don't block startup on check failures
+
+    # #4271: after the column additions and the migration ladder, so every column it names exists. Its own
+    # guarded statement: a failed build is one stderr line, `user_version` is not touched, startup goes on
+    # and the next start retries.
+    try:
+        conn.execute(CALIBRATION_INDEX_SQL)
+    except sqlite3.Error as _calibration_err:
+        print(
+            f"[_run_db_one_time_setup] index {CALIBRATION_INDEX_NAME} (#4271) FAILED to build, "
+            f"will retry on next startup: {_calibration_err!r}",
+            file=sys.stderr,
+        )
 
     # #3075 C5 round 2: signal the caller (_get_db(), still holding
     # _db_setup_lock at the call site) whether an async embedding
