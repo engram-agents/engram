@@ -291,7 +291,7 @@ STATES = [
     {
         "name": "session-log-events",
         "scope": "mind",
-        "about": "Log events of one session. The memory server writes under its own session id, so a helper's events are filed with its parent's.",
+        "about": "Log events of one session. Hooks and the memory server write them. The server cannot tell a helper from its parent, so its events are filed with the parent's.",
         "writers": ["engram_log_emitter.py"],
         "shape": "rows",
         "where": "logs/sessions/<session id>.l<level>.jsonl",

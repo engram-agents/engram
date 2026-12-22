@@ -256,7 +256,7 @@ One line each time the same-batch check put a pass off.
 
 #### `session-log-events`
 
-Log events of one session. The memory server writes under its own session id, so a helper's events are filed with its parent's.
+Log events of one session. Hooks and the memory server write them. The server cannot tell a helper from its parent, so its events are filed with the parent's.
 
 - Where: `logs/sessions/<session id>.l<level>.jsonl`
 - Written by: `engram_log_emitter.py`
