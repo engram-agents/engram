@@ -922,17 +922,21 @@ def antigravity_record_command(engram_home: str | None) -> str:
 
 
 def check_pinned_home(engram_home: str | None) -> None:
-    """Refuse a ``--engram-home`` that a hook could not use at run time."""
+    """Refuse a ``--engram-home`` that a hook could not use at run time.
+
+    The path is used as it is given: ``~`` and ``$NAME`` are not expanded.
+    """
     if engram_home is None:
         return
     if (
         not engram_home
         or not os.path.isabs(engram_home)
-        or any(unicodedata.category(c) == "Cc" for c in engram_home)
+        # Cs: a byte that is not UTF-8 arrives as a lone surrogate.
+        or any(unicodedata.category(c) in ("Cc", "Cs") for c in engram_home)
     ):
         _die(
             f"--engram-home {engram_home!r} is refused for this target: it must be "
-            f"a non-empty absolute path without control characters"
+            f"a non-empty absolute path in valid UTF-8, without control characters"
         )
 
 

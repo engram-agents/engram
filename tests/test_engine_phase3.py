@@ -483,10 +483,11 @@ class TestCodexEmissionWithEngramHome:
         for command in commands:
             assert command.startswith("ENGRAM_HOME=/test/engram/home "), command
 
-    @pytest.fixture(scope="class")
-    def awkward_bundles(self, tmp_path_factory) -> tuple[str, str, str]:
+    @pytest.fixture(scope="class", params=["a home's $(echo ran)", "a$(echo${IFS}ran)b", "it's", "$HOME"],
+                    ids=["space and more", "command", "quote", "variable"])
+    def awkward_bundles(self, request, tmp_path_factory) -> tuple[str, str, str]:
         """(home, bundle pinned to that home, bundle without a home)."""
-        home = str(tmp_path_factory.mktemp("awkward") / "a home's $(echo ran)")
+        home = str(tmp_path_factory.mktemp("awkward") / request.param)
         pinned = str(tmp_path_factory.mktemp("codex_awkward"))
         unpinned = str(tmp_path_factory.mktemp("codex_unpinned"))
         for out, extra in ((pinned, ["--engram-home", home]), (unpinned, [])):
@@ -523,8 +524,8 @@ class TestCodexEmissionWithEngramHome:
             data = json.load(f)
         assert data["mcpServers"]["engram"]["env"] == {"ENGRAM_HOME": home}
 
-    @pytest.mark.parametrize("bad", ["", "relative/home", "~/x", "/a\nhome"],
-                             ids=["empty", "relative", "tilde", "newline"])
+    @pytest.mark.parametrize("bad", ["", "relative/home", "~/x", "/a\nhome", "/a\udcffhome"],
+                             ids=["empty", "relative", "tilde", "newline", "not UTF-8"])
     def test_bad_home_is_refused_before_the_output_is_touched(self, tmp_path, bad):
         out = tmp_path / "out"
         out.mkdir()
@@ -538,13 +539,14 @@ class TestCodexEmissionWithEngramHome:
         assert os.listdir(out) == ["keep"]
         assert (out / "keep").read_text() == "x"
 
-    def test_source_hook_commands_are_not_compound(self):
+    def test_a_prefix_reaches_every_source_hook_command_whole(self):
         """A prefix assignment reaches only the first simple command of a line,
-        so a compound hook command would run its later parts without the home."""
+        and the shell expands ``$ENGRAM_HOME`` in that line before it applies."""
         commands = _hook_commands(os.path.join(REPO_ROOT, "src", "engram"))
         assert commands
         for command in commands:
-            assert not re.search(r"[;&|\n]", command), command
+            assert not re.search(r"[;&|\n]", re.sub(r"\d?>&\d", "", command)), command
+            assert "ENGRAM_HOME" not in command, command
 
 
 # ---------------------------------------------------------------------------
