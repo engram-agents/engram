@@ -14,8 +14,9 @@ Every folder is opened one level at a time, relative to its parent's descriptor,
 followed below the data directory. Writers hold a lock file per state. Readers take no lock, except
 the first read of a state with `starts_from`, which saves the copy it makes.
 
-`cleanup` removes the folders of quiet sessions. `mind_state_health` counts the leaves without a usable
-transcript record or transcript, and the folders over their bound. Nothing calls them yet.
+`cleanup` removes the folders of quiet sessions. `mind_state_health` counts the leaves with no record, a
+transcript that is gone or a corrupt record, and the folders over their bound. It does not count an
+unreadable record or a transcript that cannot be checked. Nothing calls them yet.
 
 For mind state, five paths also take a shared lock on the session folder itself and keep it until
 the whole operation has ended: `write`, `update`, `append`, the first read of a state with
@@ -36,7 +37,6 @@ Core module: it must not import from hooks/. `python3 engram_state.py --readme` 
 docs/ENGRAM_STATE.md.
 """
 
-import bisect
 import contextlib
 import errno
 import fcntl
@@ -59,7 +59,7 @@ COMPACT_WAIT_SECONDS = 1.0
 
 CLEANUP_BUDGET = 5000  # entries for one run of cleanup, checked between session folders
 CLEANUP_QUIET_DAYS = 14  # when every leaf has a transcript that is there and unchanged that long
-CLEANUP_NO_TRANSCRIPT_DAYS = 90  # when a leaf has no usable transcript
+CLEANUP_NO_TRANSCRIPT_DAYS = 90  # when a leaf has no usable transcript and no other one is newer than 14 days
 TRANSCRIPT_STATE = "transcript-path"
 _DAY = 86400
 
@@ -995,8 +995,11 @@ class StateStore:
             return "corrupt", None
 
     def _judge(self, session_fd, scan, entry, now, bound):
-        """(may the folder go, the words for its line). The words are None for a folder that
-        only waits for its 14 or 90 days: that is the ordinary case, and `mind_state_health` counts it.
+        """(may the folder go, the words for its line). The words are None for a folder that only waits
+        for its 14 or 90 days: that is the ordinary case, and a waiting folder gives no line.
+        `mind_state_health` counts only leaves with no record, a transcript that is gone or a corrupt
+        record, so a waiting folder with a good transcript, or with no leaf, is in none of its counts.
+        With `now` None the clock is read here, after the scan, and again after the transcripts.
         Quiet time comes from mtime: of each file (of a link itself), of each leaf folder and of the
         session folder. A write changes the file's; making, renaming or removing a file changes the
         folder's. ctime is not used: narrowing a mode moves it."""
@@ -1004,9 +1007,10 @@ class StateStore:
             return False, "over bound: %d entries seen, bound %d" % (scan.count, bound)
         if scan.doubt:
             return False, scan.doubt
-        if scan.newest > now:
+        clock = time.time() if now is None else now
+        if scan.newest > clock:
             return False, "an entry newer than the clock"
-        quiet = now - scan.newest
+        quiet = clock - scan.newest
         if quiet < CLEANUP_QUIET_DAYS * _DAY:
             return False, None
         records = [self._record(session_fd, leaf, entry) for leaf in sorted(scan.leaves)]
@@ -1016,9 +1020,10 @@ class StateStore:
         if "unchecked" in kinds:
             return False, "transcript cannot be checked"
         changed = [at for kind, at in records if kind == "there"]
-        if any(at > now for at in changed):
+        clock = time.time() if now is None else now
+        if any(at > clock for at in changed):
             return False, "transcript newer than the clock"
-        if any(now - at < CLEANUP_QUIET_DAYS * _DAY for at in changed):
+        if any(clock - at < CLEANUP_QUIET_DAYS * _DAY for at in changed):
             return False, None
         days = CLEANUP_NO_TRANSCRIPT_DAYS
         if "gone" in kinds:
@@ -1078,6 +1083,10 @@ class StateStore:
     def _before_unlink(self, folder_fd, name):
         """Test seam: just before one file is checked again and removed."""
 
+    def _first(self, count):
+        """The place where a run of cleanup begins, among `count` names; `count` is at least 1."""
+        return int.from_bytes(os.urandom(8), "big") % count
+
     def _clean_one(self, minds_fd, sid, entry, now, known, bound):
         """Judge one name in minds/ and remove it if it may go: (entries looked at, was it removed)."""
         count = 1
@@ -1117,21 +1126,34 @@ class StateStore:
         return count, False
 
     def cleanup(self, starting_session_id, now=None):
-        """Remove the folders of quiet sessions. A folder is judged as a whole; only an error or a change
-        during the removal can leave a part of one. Returns how many folders are gone.
+        """Remove the folders of quiet sessions. A folder is judged as a whole; only an error, a change
+        during the removal or a killed process can leave a part of one, and a killed process prints no
+        line. Returns how many folders are gone.
 
-        The names in minds/ are taken in sorted order, from the first one after the starting id and
-        round once. The starting session's own folder is not looked at. One run stops before the next
-        folder once it has looked at CLEANUP_BUDGET entries; a folder it began is judged whole.
-        `folder_bound` says when a folder is too large to be judged.
+        The starting session's own folder is taken out of the names in minds/ first and is not looked
+        at. The other names are taken in sorted order, from a random place and round once. The starting
+        id has no say in the place. In a run with N folders each one is the first with chance 1/N; no
+        number of runs is sure to reach a given folder. One run stops before the next folder once it has
+        looked at CLEANUP_BUDGET entries; a folder it began is judged whole. `folder_bound` says when a
+        folder is too large to be judged.
+
+        cleanup takes the exclusive lock on a session folder before it can know that the folder is young,
+        so a live session that writes a state at that moment gets `busy`.
 
         A quiet folder goes after CLEANUP_QUIET_DAYS when every leaf has a transcript that is there and
-        unchanged that long, and after CLEANUP_NO_TRANSCRIPT_DAYS when a leaf has a transcript that is
-        gone, or no record, or a corrupt one; a folder with no leaf counts as one with no record. It
-        stays however old for: a bad or unknown name, a link in place of a folder, something that is not
-        a file, another owner, a read error, an unreadable record, a transcript that cannot be checked,
-        a time newer than the clock, a lock that is not free, or more entries than the bound.
-        With no usable starting id, or a list without the transcript record, nothing is removed."""
+        unchanged that long. It goes after CLEANUP_NO_TRANSCRIPT_DAYS when a leaf has a transcript that
+        is gone, or no record, or a corrupt one, and every other leaf's transcript is unchanged for
+        CLEANUP_QUIET_DAYS; a folder with no leaf counts as one with no record. It stays however old for:
+        a bad or unknown name, a link in place of a folder, something that is not a file, another owner, a
+        read error, an unreadable record, a transcript that cannot be checked, a time newer than the
+        clock, a lock that is not free, or more entries than the bound.
+
+        A `now` that is passed is used everywhere. Without it the clock is read for each folder, after
+        its scan and again after its transcripts.
+
+        With no usable starting id, or a list without the transcript record, nothing is removed. Such a
+        run does not start anywhere: without the id nothing would protect the starting session's own
+        folder."""
         if not _good_id(starting_session_id):
             _say("cleanup: no usable starting session id; nothing removed")
             return 0
@@ -1139,18 +1161,15 @@ class StateStore:
         if entry is None:
             _say("cleanup: no transcript record in the list; nothing removed")
             return 0
-        now = time.time() if now is None else now
         known, bound = self._known_names(), self.folder_bound()
         removed = looked = 0
         try:
             with self._minds() as minds_fd:
                 if minds_fd is None:
                     return 0
-                names = sorted(os.listdir(minds_fd))
-                start = bisect.bisect_right(names, starting_session_id)
+                names = sorted(name for name in os.listdir(minds_fd) if name != starting_session_id)
+                start = self._first(len(names)) if names else 0
                 for sid in names[start:] + names[:start]:
-                    if sid == starting_session_id:
-                        continue
                     if looked >= CLEANUP_BUDGET:
                         break
                     count, gone = self._clean_one(minds_fd, sid, entry, now, known, bound)
@@ -1296,10 +1315,14 @@ folder. The memory server sees neither the agent id nor any other sign of a help
   start must be in place before any state moves here.
 - A folder goes after 14 quiet days when every leaf has a `transcript-path` record of a transcript that
   is there and unchanged as long. It goes after 90 quiet days when a leaf has a transcript that is gone,
-  no record or a corrupt one.
+  no record or a corrupt one, and every other leaf's transcript is unchanged for 14 days.
 - It stays with no time limit for a bad or unknown name, a link in place of a folder, something that is
   not a file, another owner, a read error, an unreadable record, a transcript that cannot be checked or
   a time newer than the clock. The starting session's own folder always stays.
+- A run starts at a random place among the session folders. No number of runs is sure to reach a given
+  folder.
+- Cleanup takes the exclusive lock on a session folder before it can know that the folder is young, so
+  a live session that writes a state at that moment gets `busy`.
 - One run stops before the next folder once it has looked at 5000 entries. A folder with more entries
   than the list and the helper cap allow is kept.
 - The memory server cannot tell a helper, or a sub-agent echo, from its parent, so state it writes
