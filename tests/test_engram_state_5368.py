@@ -4346,6 +4346,22 @@ def test_tp_a_transcript_path_without_the_ending_gives_no_base(project, capsys, 
     assert len(stderr_lines(capsys)) == 1
 
 
+@pytest.mark.parametrize("name", [".jsonl", "..jsonl", "...jsonl"])
+def test_tp_a_transcript_name_with_no_session_in_it_gives_no_base(project, capsys, name):
+    """Without its ending the string names the project folder or the one above, not a session's folder."""
+    tp = str(project.folder / name)
+    at = str(project.folder / "another-session" / "subagents" / "mine.jsonl")
+    assert path_of(dict(project.payload("SubagentStop", PAID, at=at), transcript_path=tp)) == tp
+    assert len(stderr_lines(capsys)) == 1
+
+
+@pytest.mark.parametrize("harness", [CLAUDE] + OTHERS)
+def test_tp_a_main_mind_never_gets_an_agent_path(project, harness):
+    payload = project.payload("Stop", at=project.own())
+    assert path_of(payload, harness) == project.main
+    assert path_of(dict(payload, transcript_path=None), harness) is None
+
+
 @pytest.mark.parametrize("linked", ["transcript", "agent", "both"])
 def test_tp_a_session_folder_reached_through_a_link_fits_and_is_resolved(project, data, linked):
     link = project.folder.parent / "link"
@@ -4545,6 +4561,23 @@ def test_pr_a_record_that_stays_busy_gives_nothing_after_a_short_wait(project, d
     assert ended and out == [None]
     assert 0.18 <= took < 1.5
     assert not _rec(data).exists()
+
+
+def test_pr_only_busy_is_tried_again(project, pstore, monkeypatch):
+    calls = []
+
+    def refuse(name, *a, **k):
+        calls.append(name)
+        raise engram_state.StateNotWritten(name, "too_large")
+
+    monkeypatch.setattr(pstore, "write", refuse)
+    assert pstore.prepare(_start(project), CLAUDE, "plain") is None
+    assert calls == ["transcript-path"]
+
+
+def test_pr_the_wait_is_short():
+    """A hook calls prepare inside a turn; the timing test above cannot tell 0.2 s from 1 s on a slow computer."""
+    assert engram_state.PREPARE_WAIT_SECONDS == 0.2
 
 
 def test_pr_a_record_that_is_freed_in_time_gives_the_mind(project, data, pstore):

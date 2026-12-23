@@ -208,7 +208,9 @@ def transcript_path_of(payload, harness):
     if _usable(own):
         if not claude:
             return own
-        if given is not None and given.endswith(".jsonl"):
+        # a file name with nothing, "." or ".." before the ending names no folder of a session
+        if given is not None and given.endswith(".jsonl") and \
+                os.path.basename(given) not in (".jsonl", "..jsonl", "...jsonl"):
             found = _resolved_below(own, given[:-len(".jsonl")])
             if found is not None:
                 return found
