@@ -1525,7 +1525,7 @@ def test_readme_says_what_the_design_asks():
         assert part in flat, part
     for part in ("7 later dates", "A state may live in a session folder only if a missing one is safe for an old "
                  "session with a long transcript: at most something is repeated, never a wrong decision, and never a "
-                 "warning that stays silent", "ahead on some of the eight dates", "ahead on all eight",
+                 "warning that stays silent", "far ahead on all eight dates", "far ahead on some of the eight dates",
                  "resumed only after eight dates on which it was found due",
                  "once a week", "longer than the hook's wait"):
         assert part in flat.replace("*", ""), part
