@@ -1525,7 +1525,7 @@ def test_readme_says_what_the_design_asks():
         assert part in flat, part
     for part in ("7 later dates", "A state may live in a session folder only if a missing one is safe for an old "
                  "session with a long transcript: at most something is repeated, never a wrong decision, and never a "
-                 "warning that stays silent", "far ahead on all eight dates", "far ahead on some of the eight dates",
+                 "warning that stays silent", "far ahead on all eight dates", "wrong at some of the eight looks, ahead or behind",
                  "resumed only after eight dates on which it was found due",
                  "once a week", "longer than the hook's wait"):
         assert part in flat.replace("*", ""), part
@@ -4165,8 +4165,9 @@ CASES = {
     "N2-one-start-a-week": ({"a": 85}, _starts(100, 107), None),
     "N3-clock-8-behind-then-right": ({"a": 75}, [("setoff", -8)] + _starts(100) + [("setoff", 0)] + _starts(100.04),
                                      None),
+    # The word changes the transcript, so the count starts over on day 107; removed 7 dates later.
     "N4-spoke-with-clock-30-behind": ({"a": 80}, _daily(100, 106) + [("setoff", -30), ("speak", 106.5, "a"),
-                                      ("setoff", 0)] + _daily(107, 110), None),
+                                      ("setoff", 0)] + _daily(107, 117), 114),
     # Used on day 100 by a clock 30 days behind: due at once, so only the wait is left.
     "L5-used-with-clock-30-behind-then-right": ({"a": 80}, [("setoff", -30), ("speak", 100, "a"), ("setoff", 0)]
                                                 + _daily(100, 112), 107),

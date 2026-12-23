@@ -1211,13 +1211,15 @@ class StateStore:
         above that is not noted until there is room.
 
         So four limits stay. (1) The clock is far ahead on all eight dates with a look: the folder of a
-        session that was used recently can go. (2) It is far ahead on some of them, and right on at least
-        one: the folder still needs its 14 or 90 quiet days by the right clock, but the wait after them can
-        shrink to nothing, because a date counted by a wrong clock stays counted once the right clock is
-        past it. (3) It was behind when a session was last used, and is right afterwards: the files look
-        older by that much, so up to that much of the 14 or 90 quiet days is skipped, and when it skips them
-        all, only the wait is left. (4) A session that is resumed only after eight dates on which it was found
-        due has lost its folder.
+        session that was used recently can go. (2) It is wrong at some of those looks, ahead or behind, and
+        right at one or more: the folder still needs its 14 or 90 quiet days by the right clock, but the wait
+        after them can shrink to nothing, because a date counted by a wrong clock stays counted once the right
+        clock is past it. (3) It was behind when a session was last used, and is right afterwards: the files
+        look older by that much, so up to that much of the 14 or 90 quiet days is skipped, and when it skips
+        them all, only the wait is left. (4) A session that is resumed only after eight dates on which it was
+        found due has lost its folder. The same holds for a session that is left open and idle for so long,
+        because only a start renews the folder. Its next start writes a new record. Dates count also when only
+        automatic starts ran, on a computer that stays on.
 
         The note's lock is held from its read, over all folders, to its write, so two runs at one time
         cannot both count. A run that cannot lock or read the note removes nothing. A run that is killed
@@ -1228,7 +1230,9 @@ class StateStore:
         id has no say in the place. In a run with N folders each one is the first with chance 1/N; no
         number of runs is sure to reach a given folder. One run stops before the next folder once it has
         looked at CLEANUP_BUDGET entries; a folder it began is judged whole. `folder_bound` says when a
-        folder is too large to be judged.
+        folder is too large to be judged. A run that does not reach a folder leaves its count standing. So
+        with more folders than one run reaches, a right start in between does not always help against wrong
+        dates.
 
         cleanup takes the exclusive lock on a session folder before it can know that the folder is young,
         so a live session gets `busy` if at that moment it writes a state, or reads one with `starts_from`
@@ -1424,13 +1428,16 @@ folder. The memory server sees neither the agent id nor any other sign of a help
   count over. On a seat that is used once a week, the removal comes about seven weeks after the first look.
 - Limit: a clock that is far ahead on all eight dates with a look. The folder of a session that was used
   recently can go.
-- Limit: a clock that is far ahead on some of the eight dates, and right on at least one. The folder still
-  needs its 14 or 90 quiet days by the right clock, but the wait after them can shrink to nothing: a date
-  counted by a wrong clock stays counted once the right clock is past it.
+- Limit: a clock that is wrong at some of the eight looks, ahead or behind, and right at one or more.
+  The folder still needs its 14 or 90 quiet days by the right clock, but the wait after them can shrink to
+  nothing: a date counted by a wrong clock stays counted once the right clock is past it.
 - Limit: a clock that was behind when a session was last used, and is right afterwards. The files look older
   by that much, so up to that much of the 14 or 90 quiet days is skipped. When it skips them all, only the
   wait for 7 later dates is left.
 - Limit: a session that is resumed only after eight dates on which it was found due has lost its folder.
+  The same holds for a session that is left open and idle for so long, because only a start renews the
+  folder. Its next start writes a new record. Dates count also when only automatic starts ran, on a
+  computer that stays on.
 - Each start of a main session that names a usable transcript path writes the record again. That makes the
   folder young, also when the session is resumed after a long pause. If the record is not written,
   because the write fails or a cleanup holds the folder for longer than the hook's wait, the folder
@@ -1448,7 +1455,9 @@ folder. The memory server sees neither the agent id nor any other sign of a help
   a live session gets `busy` if at that moment it writes a state, or reads one with `starts_from` for
   the first time, which saves a copy.
 - One run stops before the next folder once it has looked at 5000 entries. A folder it did not reach
-  gets no count in that run. A folder with more entries than the list and the helper cap allow is kept.
+  gets no count in that run, and its count is left standing. So with more folders than one run reaches, a
+  right start in between does not always help against wrong dates. A folder with more entries than the
+  list and the helper cap allow is kept.
 - The note holds at most 5000 entries; a due folder above that stays until there is room. When the note
   is missing or corrupt, every folder has its first look again. When it cannot be locked or read, that
   start removes nothing.
