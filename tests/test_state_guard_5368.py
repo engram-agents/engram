@@ -1154,6 +1154,8 @@ _GET = 'class C:\n    def get(self, name):\n        return ENGRAM_HOME / name\n'
     # `cfg` may be a plain dict: its `get` must not hide that nobody knows the name
     (_GET + 'cfg.get("a")', ["?name", "a"]),
     (_GET + 'cfg.get("a")\nC().get("b")', ["a", "b"]),
+    # this call says what the name is, for its own result
+    (_GET + 'p = cfg.get("a") / "c"', ["?name", "a", "a/c"]),
     (_GET + 'C.get("a")', ["a"]),
     (_GET + '    def g(self):\n        self.get("a")', ["a"]),
     (_GET + '    @classmethod\n    def g(cls):\n        cls.get("a")', ["a"]),
@@ -1172,11 +1174,18 @@ def test_a_call_on_an_unknown_object_leaves_the_name_unknown(tmp_path, source, e
     # few expressions, but the strings they make multiply
     'def w(d, n, k):\n    w(d / n, k, n)\n    w(d / k, n, k)\n    w(d, n + k, k + n)\n    return d / n / k\n'
     'w(ENGRAM_HOME, "a", "b")',
+    # one short expression, 60 ** 6 strings
+    'def f(n):\n    return ENGRAM_HOME / (n + n + n + n + n + n)\n' + "".join('f("%d-")\n' % i for i in range(60)),
 ])
 def test_a_path_that_takes_too_long_fails_with_its_line(tmp_path, source):
     with _in_time():
         with pytest.raises(AssertionError, match=r"planted\.py:2: this path needs more than MAX_STEPS"):
             _scan(tmp_path, source)
+
+
+def test_the_limit_holds_for_each_path_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "MAX_STEPS", 20)
+    assert len(_scan(tmp_path, "".join('p = ENGRAM_HOME / "a%d"\n' % i for i in range(40)))) == 40
 
 
 def test_a_starred_constant_with_two_values_is_not_read(tmp_path):
