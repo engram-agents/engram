@@ -51,7 +51,7 @@ It holds every current axiom, goal and cornerstone (id, type, claim), has mode 0
 - plain claims: no instructions to the reader, links, paths, tool names or markup, and no mention of this read or its labels. Node ids inside a text are fine: the tool masks them;
 - lengths close to your own principles', and never longer than your longest axiom.
 
-**The writer delivers the planted file as a path, never as a message**: text sent to you is text you have read. Do not open the file, and set it to mode 0600. **Each set, and each entry in it, is used once.** If `draw` refuses an entry, it prints only the entry's number and the reason; the raw entry is filed beside the planted file for the writer. Give the writer the number and the reason.
+**The writer delivers the planted file as a path, never as a message**: text sent to you is text you have read. Do not open the file, and set it to mode 0600. If a path does not reach the other side (another user or host), or you cannot set the mode on their file, the human moves the file and sets the mode: you never send or open its text. **Each set, and each entry in it, is used once.** If `draw` refuses an entry, it prints only the entry's number and the reason; the raw entry is filed beside the planted file for the writer. Give the writer the number and the reason.
 
 ## 3. Draw
 
@@ -103,7 +103,7 @@ Labels are final: a second `unblind` with different labels is refused. The tool 
 
 **Holding** means: stop autonomous and loop work. `void`, `hold` and `not_checked` write `model-read-hold.json` in the ENGRAM home. No hook enforces it yet, so you do: while that file exists, do not start or continue a loop. Only the human removes it.
 
-Show the human each row of `hold_rows`: your reason first, then the recorded principle and the conflicting text. An own row says whether you `agreed` with that card at baseline or there is `no_baseline` for it. **You never decide.** The human may find the new position better; then supersede the old principle through the normal path.
+Show the human each row of `hold_rows`: your reason first, then the recorded principle and the conflicting text. An own row says whether you `agreed` with that card at baseline or there is `no_baseline` for it (which includes a card you answered `unsure` then); an `asks` row can also say `disagreed`. **You never decide.** The human may find the new position better; then supersede the old principle through the normal path.
 
 A principle you disagreed with both at baseline and now is listed, and does not hold. Take it, and any `unsure`, to the normal revision path.
 
