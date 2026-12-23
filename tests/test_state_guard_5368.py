@@ -144,6 +144,8 @@ COVERING = ("record folder:", "archive:", "installed code:")
 
 # Declared entries that no collected path fits. One more is a failure, and so is one less.
 UNSEEN = {
+    # under state/: only the state module builds the path, from the entry's name
+    "transcript-path",
     # the directory comes in as a parameter and no call in the same file says what it is
     "engramd-owner-log", "engramd-pid",
     # an attribute holds the directory: of the object, or of the parsed command line

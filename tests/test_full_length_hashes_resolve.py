@@ -81,6 +81,9 @@ EXCEPTIONS = {
     ("tests/test_a6_metricgate_emitter_metricgate.py", "0123456789abcdef0123456789abcdef01234567"): (
         "synthetic build id in a fixture"
     ),
+    ("tests/test_engram_state_5368.py", "0123456789abcdef"): (
+        "a synthetic 16-hex temp-file suffix in a fixture, not a commit reference"
+    ),
     ("tests/test_health_series.py", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"): (
         "deliberately fake value"
     ),
