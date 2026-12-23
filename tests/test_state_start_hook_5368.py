@@ -142,6 +142,14 @@ def test_the_same_path_again_writes_nothing_and_a_new_one_replaces_it(seat):
     assert json.loads(seat.record_file().read_text()) == {"path": str(second)}
 
 
+def test_the_path_is_kept_as_it_was_given_and_not_resolved(seat):
+    seat.transcript("t.jsonl")
+    (seat.tmp / "link").symlink_to(seat.transcripts)
+    given = str(seat.tmp / "link" / "t.jsonl")
+    assert seat.run(good(given)) == []
+    assert json.loads(seat.record_file().read_text()) == {"path": given}
+
+
 @pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact"])
 def test_every_source_gives_the_same_result(seat, source):
     path = seat.transcript("t.jsonl")

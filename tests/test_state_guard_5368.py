@@ -88,7 +88,8 @@ The LIVE guard runs each hook registered in `hooks.json` in an empty temporary d
 as a main mind and once as a helper. Each file left in that directory must fit a list entry or a
 `*::*` line of the baseline, lie in a baseline folder whose reason says record folder, archive or
 installed code, or be the lock of a declared state or a SQLite side file of a database in the
-baseline.
+baseline. An entry whose `where` is `state/` fits only its own file in the folders the state module
+makes: `state/seat/`, or `main/` and `helper-<agent id>/` below `state/minds/<session id>/`.
 
 What the live guard does NOT see:
 - a file written outside the data directory, such as into the temporary login home or temporary
@@ -1644,9 +1645,19 @@ def created_files(data):
     return sorted(p.relative_to(data).as_posix() for p in data.rglob("*") if not p.is_dir())
 
 
+def state_folder_patterns(entry, ending=None):
+    """The files of an entry whose `where` is `state/`, as the state module lays them out."""
+    if entry["where"] != "state/":
+        return []
+    name = "%s.%s" % (entry["name"], ending or {"json": "json", "rows": "jsonl"}[entry["shape"]])
+    if entry["scope"] == "seat":
+        return ["state/seat/" + name]
+    return ["state/minds/*/main/" + name, "state/minds/*/helper-*/" + name]
+
+
 def covering_entry(path, states):
     for e in states:
-        if fits(path, e):
+        if fits(path, e) or any(matches(path, pattern) for pattern in state_folder_patterns(e)):
             return e
     return None
 
@@ -1668,7 +1679,9 @@ def companion_of_known(name, states, lines):
     """The file beside a known one: the lock of a declared state, or what SQLite puts beside a
     database. The scan never sees these names, so the baseline cannot list them."""
     if name.endswith(".lock"):
-        return covering_entry(name[:-len(".lock")], states) is not None
+        return any(fits(name[:-len(".lock")], e)
+                   or any(matches(name, pattern) for pattern in state_folder_patterns(e, "lock"))
+                   for e in states)
     base = re.sub(r"-(wal|shm|journal)$", "", name)
     return base != name and any(
         matches(base, pattern) and kind.startswith("not-state: database")
@@ -1760,6 +1773,61 @@ def test_live_a_new_file_in_a_folder_of_declared_files_fails(tmp_path):
         open(os.path.join(os.environ["ENGRAM_HOME"], "compact", "new-thing.json"), "w").close()
     """)
     assert len(problems) == 2 and all("compact/new-thing.json" in p for p in problems)
+
+
+LAYOUT_STATES = [{"name": "%s-%s" % (scope, shape), "scope": scope, "shape": shape, "where": "state/"}
+                 for scope in ("seat", "mind") for shape in ("json", "rows")]
+
+
+def test_the_files_the_state_module_makes_are_covered(tmp_path):
+    """The layout is written a second time in `state_folder_patterns`; this holds it to the module."""
+    from engram_state import SEAT, Mind, StateStore
+    store = StateStore(tmp_path, states=LAYOUT_STATES)
+    for entry in LAYOUT_STATES:
+        for mind in ([SEAT] if entry["scope"] == "seat" else [Mind("s1"), Mind("s1", "a1")]):
+            if entry["shape"] == "json":
+                store.write(entry["name"], mind, {"k": 1})
+            else:
+                store.append(entry["name"], mind, {"k": 1})
+    made = created_files(tmp_path)
+    locks = [name for name in made if name.endswith(".lock")]
+    assert len(locks) == 6 and len(made) == 12  # two seat states, two mind states in two leaves
+    for name in made:
+        entry = covering_entry(name, LAYOUT_STATES)
+        if name in locks:
+            assert entry is None and companion_of_known(name, LAYOUT_STATES, []), name
+        else:
+            assert entry["name"] == Path(name).stem, name
+
+
+@pytest.mark.parametrize("name", [
+    "state/minds/s1/main/new-thing.json",
+    "state/minds/s1/main/new-thing.lock",
+    "state/minds/s1/main/mind-json.jsonl",
+    "state/minds/s1/main/mind-json.txt",
+    "state/minds/s1/main/mind-json.json.lock",
+    "state/minds/s1/main/seat-json.json",
+    "state/minds/s1/main/deeper/mind-json.json",
+    "state/minds/s1/other/mind-json.json",
+    "state/minds/s1/mind-json.json",
+    "state/seat/mind-json.json",
+    "state/seat/mind-json.lock",
+    "state/mind-json.json",
+    "mind-json.json",
+])
+def test_a_file_the_state_module_does_not_make_is_not_covered(name):
+    assert covering_entry(name, LAYOUT_STATES) is None
+    assert not companion_of_known(name, LAYOUT_STATES, [])
+
+
+def test_live_a_new_file_beside_a_declared_one_in_the_state_folder_fails(tmp_path):
+    problems, _ = _live(tmp_path, """
+        d = os.path.join(os.environ["ENGRAM_HOME"], "state", "minds", "s1", "main")
+        os.makedirs(d)
+        for name in ("transcript-path.json", "transcript-path.lock", "new-thing.json"):
+            open(os.path.join(d, name), "w").close()
+    """)
+    assert len(problems) == 2 and all("main/new-thing.json" in p for p in problems), problems
 
 
 def test_live_a_record_folder_covers_its_files(tmp_path):
