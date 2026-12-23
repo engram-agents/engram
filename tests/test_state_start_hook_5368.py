@@ -610,3 +610,44 @@ def test_a_helper_fire_leaves_the_note_as_it_is(seat):
     before = seat.note().read_bytes()
     assert seat.run(good(seat.transcript("t.jsonl"), agent_id="a1")) == []
     assert seat.note().read_bytes() == before and seat.folder("old-one").is_dir()
+
+
+# ---------------------------------------------------------------- where the path comes from
+
+# The hook's path is replaced, to see that it asks the module for it and with which word for the harness.
+_ASK = """
+def ask(payload, harness):
+    sys.stderr.write('asked %r %r\\n' % (harness, payload.get('source')))
+    return '/made/up/answer.jsonl'
+engram_state.transcript_path_of = ask
+engram_state.cleanup = lambda *a, **k: None
+"""
+
+
+def _plugin(seat, platform):
+    plugin = seat.tmp / "plugin"
+    (plugin / "hooks").mkdir(parents=True)
+    for source in SRC.glob("*.py"):
+        shutil.copy2(source, plugin / source.name)
+    for source in (SRC / "hooks" / "claude").glob("*.py"):
+        shutil.copy2(source, plugin / "hooks" / source.name)
+    (plugin / "platform.json").write_text(json.dumps({"platform": platform}))
+    return plugin / "hooks" / HOOK_NAME
+
+
+@pytest.mark.parametrize("platform", ["claude-code", "codex"])
+def test_the_hook_takes_the_path_from_the_module_with_the_harness_of_the_build(seat, platform):
+    hook = _plugin(seat, platform)
+    lines = seat.run(good(seat.transcript("t.jsonl")), hook=hook, setup=_ASK)
+    assert lines == ["asked %r 'startup'" % platform]
+    assert json.loads(seat.record_file().read_text()) == {"path": "/made/up/answer.jsonl"}
+
+
+@pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact", "fork"])
+def test_the_built_hook_writes_the_given_path_of_a_main_mind(seat, source):
+    path = seat.transcript("t.jsonl")
+    (seat.tmp / "link").symlink_to(seat.transcripts)
+    given = str(seat.tmp / "link" / "t.jsonl")
+    extra = {"source": source, "agent_transcript_path": "/another.jsonl"}
+    assert seat.run(good(given, **extra), hook=_plugin(seat, "claude-code")) == []
+    assert json.loads(seat.record_file().read_text()) == {"path": given}
