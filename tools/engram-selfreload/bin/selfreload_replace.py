@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""selfreload_replace.py: the process half of the self-reload mod's `replace` step (#5326). Linux only.
+"""selfreload_replace.py: the process half of the self-reload mod's `replace` step (#5326). Linux and macOS.
 
 The mod runs this by argument vector (never a shell string), from the installed plugin tree only. It finds the
 memory server that belongs to THIS seat home and to THIS helper's own parent (the harness process that launched
@@ -30,12 +30,28 @@ matcher in this repo, imported from the installed tree); `realpath(argv[1])` equ
 parent. Exactly one process must match. The parent is read from the helper itself, never from an argument or the
 environment. A process is "the same" one while its (pid, start tick from /proc/<pid>/stat) pair is.
 
+macOS (darwin) reads the same facts from the kernel instead of /proc, with ctypes and libc only: `proc_pidinfo`
+(PROC_PIDTBSDINFO) gives uid, parent, state and start time; `sysctl` KERN_PROCARGS2 gives the argv; `proc_listallpids`
+gives the pids. The rule above is unchanged. The order inside `identity` is: uid first, then state and parent, then
+argv, so the argument read is only ever asked about this account's live children of the helper's parent. EPERM (a
+process of another account, or root's) means "not ours, skip" ONLY in the pid enumeration; everywhere else it is
+"unreadable" and refuses, so an exit check never takes it for "gone". ESRCH means gone, and a zombie answers ESRCH.
+Every read must return the whole record and a pid list that may be truncated refuses. The argv parse is the shared
+measured rule of the installed tree's `engram_pidfile.procargs2_argv` (the same one the pidfile reader uses): exactly
+`argc` strings, never the environment. An empty argv[0], or any padding that does not match the measured layout, is
+never parsed and never matches: that process cannot be signalled or counted by `confirm`. The start tick on macOS
+is the start time in microseconds (wall clock, not a count since boot): a clock stepped back by more than the old
+server's age between `stop` and `confirm` makes `confirm` report no new server. That fails closed (no wrong
+signal).
+
 `<home>/selfreload/last-replace.txt` (one JSON object: outcome, stopped_pid, new_pid, time) is written by every run
 that signalled or tried to (indented JSON, temp file and rename), so it can be read when no memory server exists.
 """
 from __future__ import annotations
 
 import calendar
+import ctypes
+import errno
 import importlib.util
 import json
 import os
@@ -54,6 +70,7 @@ REMEDY = "checkpoint, then call replace again"
 PENDING_REMEDY = ("wait a few seconds, then call replace again; do not checkpoint again; if this repeats after a "
                   "few minutes, stop retrying and use the typed reconnect command")
 POLL_S = 0.05
+PLATFORMS = ("linux", "darwin")
 
 
 class Refused(Exception):
@@ -90,9 +107,14 @@ def check_position(seat_home: str, mod_root: str) -> str:
     return os.path.join(seat_home, *PLUGIN)
 
 
+_pidfile = None  # the installed tree's engram_pidfile, set by load_matcher
+
+
 def load_matcher(plugin_root: str):
     """tools/check_stale_processes.py of the installed tree: `identity_ok`, the start-tick parser and the
-    bounded regular-file reader. Also loads the installed tree's engram_config_io and engram_snapshot_backlog."""
+    bounded regular-file reader. Also loads the installed tree's engram_config_io, engram_snapshot_backlog and
+    engram_pidfile (the shared KERN_PROCARGS2 parse)."""
+    global _pidfile
     path = os.path.join(plugin_root, "tools", "check_stale_processes.py")
     sys.dont_write_bytecode = True
     sys.path.insert(0, plugin_root)
@@ -102,6 +124,7 @@ def load_matcher(plugin_root: str):
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
         importlib.import_module("engram_config_io")  # the writer of last-replace.txt; fail here, before any signal
+        _pidfile = importlib.import_module("engram_pidfile")  # the argv parse; fail here too
         backlog = importlib.util.spec_from_file_location(
             "engram_snapshot_backlog", os.path.join(plugin_root, "engram_snapshot_backlog.py"))
         reader = importlib.util.module_from_spec(backlog)
@@ -115,8 +138,16 @@ def load_matcher(plugin_root: str):
 # --------------------------------------------------------------------------- the process table
 
 
+def _darwin() -> bool:
+    return sys.platform == "darwin"
+
+
 def _stat(pid: int, matcher) -> tuple[str, int, int] | None:
     """(state, ppid, start tick), or None when there is no such process. Anything unreadable refuses."""
+    return _stat_darwin(pid) if _darwin() else _stat_linux(pid, matcher)
+
+
+def _stat_linux(pid: int, matcher) -> tuple[str, int, int] | None:
     try:
         with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
             text = fh.read()
@@ -135,8 +166,193 @@ def _stat(pid: int, matcher) -> tuple[str, int, int] | None:
     return state, ppid, ticks
 
 
+# --------------------------------------------------------------------------- the macOS reader (libproc + sysctl)
+
+PROC_PIDTBSDINFO = 3
+CTL_KERN, KERN_ARGMAX, KERN_PROCARGS2 = 1, 8, 49
+SZOMB = 5
+STATE_LETTER = {1: "I", 2: "R", 3: "S", 4: "T", SZOMB: "Z"}  # SIDL SRUN SSLEEP SSTOP SZOMB
+PID_HEADROOM = 256
+
+
+class _BsdInfo(ctypes.Structure):
+    """struct proc_bsdinfo of <sys/proc_info.h>."""
+    _fields_ = [("pbi_flags", ctypes.c_uint32), ("pbi_status", ctypes.c_uint32), ("pbi_xstatus", ctypes.c_uint32),
+                ("pbi_pid", ctypes.c_uint32), ("pbi_ppid", ctypes.c_uint32), ("pbi_uid", ctypes.c_uint32),
+                ("pbi_gid", ctypes.c_uint32), ("pbi_ruid", ctypes.c_uint32), ("pbi_rgid", ctypes.c_uint32),
+                ("pbi_svuid", ctypes.c_uint32), ("pbi_svgid", ctypes.c_uint32), ("rfu_1", ctypes.c_uint32),
+                ("pbi_comm", ctypes.c_char * 16), ("pbi_name", ctypes.c_char * 32),
+                ("pbi_nfiles", ctypes.c_uint32), ("pbi_pgid", ctypes.c_uint32), ("pbi_pjobc", ctypes.c_uint32),
+                ("e_tdev", ctypes.c_uint32), ("e_tpgid", ctypes.c_uint32), ("pbi_nice", ctypes.c_int32),
+                ("pbi_start_tvsec", ctypes.c_uint64), ("pbi_start_tvusec", ctypes.c_uint64)]
+
+
+class Unreadable(Refused):
+    """The process table would not show this pid (EPERM). Only the pid enumeration may skip it; every other
+    reader lets it refuse, so it is never taken for "gone"."""
+
+
+_libc_handle = None
+
+
+def _libc():
+    """libSystem with argtypes, restype and errno capture set on every call this file makes."""
+    global _libc_handle
+    if _libc_handle is None:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        lib.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.proc_listallpids.restype = ctypes.c_int
+        lib.sysctl.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+                               ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+        lib.sysctl.restype = ctypes.c_int
+        _libc_handle = lib
+    return _libc_handle
+
+
+# The four raw calls below are the only places libc is touched; each returns what it saw and decides nothing.
+
+
+def _pidinfo_call(pid: int) -> tuple[int, _BsdInfo, int]:
+    """(return value, the buffer, errno)."""
+    info = _BsdInfo()
+    lib = _libc()
+    ctypes.set_errno(0)
+    n = lib.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info))
+    return n, info, ctypes.get_errno()
+
+
+def _procargs_call(pid: int, size: int) -> tuple[int, bytes, int]:
+    """(return value, the bytes the call filled, errno)."""
+    lib = _libc()
+    buf = ctypes.create_string_buffer(size)
+    length = ctypes.c_size_t(size)
+    mib = (ctypes.c_int * 3)(CTL_KERN, KERN_PROCARGS2, pid)
+    ctypes.set_errno(0)
+    rc = lib.sysctl(mib, 3, buf, ctypes.byref(length), None, 0)
+    err = ctypes.get_errno()
+    return rc, (buf.raw[:min(length.value, size)] if rc == 0 else b""), err
+
+
+def _argmax_call() -> tuple[int, int, int]:
+    """(return value, KERN_ARGMAX, errno)."""
+    lib = _libc()
+    value = ctypes.c_int(0)
+    length = ctypes.c_size_t(ctypes.sizeof(value))
+    mib = (ctypes.c_int * 2)(CTL_KERN, KERN_ARGMAX)
+    ctypes.set_errno(0)
+    rc = lib.sysctl(mib, 2, ctypes.byref(value), ctypes.byref(length), None, 0)
+    return rc, value.value, ctypes.get_errno()
+
+
+def _listpids_call(capacity: int) -> tuple[int, list[int], int]:
+    """(count or -1, the pids, errno). Capacity 0 passes a NULL buffer: the count to expect."""
+    lib = _libc()
+    ctypes.set_errno(0)
+    if capacity == 0:
+        return lib.proc_listallpids(None, 0), [], ctypes.get_errno()
+    buf = (ctypes.c_int * capacity)()
+    n = lib.proc_listallpids(buf, ctypes.sizeof(buf))
+    return n, (list(buf[:n]) if n > 0 else []), ctypes.get_errno()
+
+
+def read_bsdinfo(pid: int) -> _BsdInfo | None:
+    """The record, or None for ESRCH (no such process, or a zombie). EPERM raises Unreadable; anything else that
+    is not a whole record raises Refused. A buffer the call did not fill is never read (zeroed, it says uid 0)."""
+    n, info, err = _pidinfo_call(pid)
+    if n == ctypes.sizeof(_BsdInfo):
+        if info.pbi_pid != pid:
+            raise Refused(f"proc_pidinfo answered for pid {info.pbi_pid}, not {pid}")
+        return info
+    if n <= 0 and err == errno.ESRCH:
+        return None
+    if n <= 0 and err == errno.EPERM:
+        raise Unreadable(f"pid {pid} cannot be read ({os.strerror(err)})")
+    raise Refused(f"pid {pid} could not be read (proc_pidinfo returned {n}, errno {err})")
+
+
+def _fields_darwin(info: _BsdInfo) -> tuple[str, int, int]:
+    """(state letter, ppid, start tick). The tick is the start time in microseconds: wall clock, not a count
+    since boot."""
+    return (STATE_LETTER.get(info.pbi_status, "?"), info.pbi_ppid,
+            info.pbi_start_tvsec * 10**6 + info.pbi_start_tvusec)
+
+
+def _stat_darwin(pid: int) -> tuple[str, int, int] | None:
+    info = read_bsdinfo(pid)
+    return None if info is None else _fields_darwin(info)
+
+
+def read_argv(pid: int) -> list[str] | None:
+    """The argv of `pid`, or None for ESRCH and for a buffer the shared measured rule does not recognise (an empty
+    argv[0] among them). A failed or short read refuses; ENOMEM is retried once, larger."""
+    if _pidfile is None:
+        raise Refused("the shared argument parse is not loaded")
+    rc, argmax, err = _argmax_call()
+    if rc != 0 or argmax <= 0:
+        raise Refused(f"the argument size limit cannot be read ({os.strerror(err)})")
+    size = argmax
+    for attempt in (0, 1):
+        rc, raw, err = _procargs_call(pid, size)
+        if rc == 0:
+            argv = _pidfile.procargs2_argv(raw)
+            return None if argv is None else [os.fsdecode(b) for b in argv]
+        if err == errno.ESRCH:
+            return None
+        if err == errno.ENOMEM and attempt == 0:
+            size *= 2
+            continue
+        raise Refused(f"the arguments of pid {pid} cannot be read ({os.strerror(err)})")
+
+
+def _list_pids_darwin() -> list[int]:
+    """Every pid, or a refusal: a list that may have been cut short is never returned."""
+    n, _, err = _listpids_call(0)
+    if n < 0:
+        raise Refused(f"the process table cannot be read ({os.strerror(err)})")
+    capacity = n + PID_HEADROOM
+    for _ in range(2):
+        n, pids, err = _listpids_call(capacity)
+        if n < 0:
+            raise Refused(f"the process table cannot be read ({os.strerror(err)})")
+        if n < capacity:
+            return [pid for pid in pids[:n] if pid > 0]
+        capacity *= 2  # it filled the buffer, so it may have been cut short: ask again, larger
+    raise Refused("the process table did not fit the buffer it was read into")
+
+
+def _identity_darwin(pid: int, parent: int, plugin_root: str, matcher) -> Found | None:
+    """The Linux rule, read from libproc: uid first, then state and parent, then argv."""
+    try:
+        info = read_bsdinfo(pid)
+    except Unreadable:
+        return None  # another account's or root's process: not ours. The one place EPERM is a skip.
+    if info is None or info.pbi_uid != os.getuid():
+        return None
+    state, ppid, ticks = _fields_darwin(info)
+    if ppid != parent or state in ("Z", "X"):
+        return None
+    argv = read_argv(pid)
+    if argv is None:
+        # gone since the state read, or an argv the measured rule does not recognise (an empty argv[0], an odd
+        # padding): not the server, so it can never be signalled and `confirm` never counts it
+        return None
+    if len(argv) != 2 or not matcher.identity_ok(argv, "server.py") or not os.path.isabs(argv[1]):
+        return None
+    if os.path.realpath(argv[1]) != os.path.realpath(os.path.join(plugin_root, "server.py")):
+        return None
+    return Found(pid, ticks)
+
+
 def identity(pid: int, parent: int, plugin_root: str, matcher) -> Found | None:
     """`pid` as this seat's memory server under `parent`, or None when it is some other process."""
+    if _darwin():
+        return _identity_darwin(pid, parent, plugin_root, matcher)
+    return _identity_linux(pid, parent, plugin_root, matcher)
+
+
+def _identity_linux(pid: int, parent: int, plugin_root: str, matcher) -> Found | None:
     try:
         uid = os.stat(f"/proc/{pid}").st_uid
     except (FileNotFoundError, ProcessLookupError):
@@ -167,14 +383,20 @@ def identity(pid: int, parent: int, plugin_root: str, matcher) -> Found | None:
     return Found(pid, ticks)
 
 
+def _list_pids() -> list[int]:
+    if _darwin():
+        return _list_pids_darwin()
+    try:
+        return [int(name) for name in os.listdir("/proc") if name.isdigit()]
+    except OSError as err:
+        raise Refused(f"the process table cannot be read ({err.strerror})") from err
+
+
 def matches(plugin_root: str, matcher) -> list[Found]:
     parent = os.getppid()
     if parent <= 1:
         raise Refused("this helper has no launching parent process")
-    try:
-        pids = [int(name) for name in os.listdir("/proc") if name.isdigit()]
-    except OSError as err:
-        raise Refused(f"the process table cannot be read ({err.strerror})") from err
+    pids = _list_pids()
     found = (identity(pid, parent, plugin_root, matcher) for pid in pids)
     return [f for f in found if f is not None]
 
@@ -346,8 +568,8 @@ def _parse(argv: list[str]) -> tuple[str, dict[str, str]]:
 
 def main(argv: list[str]) -> int:
     try:
-        if sys.platform != "linux":
-            raise Refused(f"this step runs on Linux only, not on {sys.platform}")
+        if sys.platform not in PLATFORMS:
+            raise Refused(f"this step runs on Linux and macOS only, not on {sys.platform}")
         command, given = _parse(argv)
         home = given["--seat-home"]
         plugin_root = check_position(home, given["--mod-root"])

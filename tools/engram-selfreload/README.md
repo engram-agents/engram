@@ -12,7 +12,7 @@ One model-callable tool, `selfreload_step`, with one parameter `step`, a closed 
 |---|---|
 | `update` | `/plugin marketplace update engram-local` (the harness then reloads plugins by itself; see The record) |
 | `reload` | `/reload-plugins --force` |
-| `replace` | stops this session's own memory server, then `/mcp reconnect all`, then confirms a new server (Linux only; see Replace) |
+| `replace` | stops this session's own memory server, then `/mcp reconnect all`, then confirms a new server (Linux and macOS; on a Mac the person still types the reconnect until the first Mac live run is read; see Replace) |
 | `status` | nothing: reports `enabled`, the live step list `steps`, and what this mod ran this session |
 
 A call only fills ONE pending slot. When the turn ends (`turn.complete`) the mod consumes the slot first, runs the command with a timeout, writes a record row, and only then submits a fixed continuation so the agent wakes and sees the outcome:
@@ -38,18 +38,18 @@ Nothing is interpolated into that text: not the command's output, not an error m
 
 `replace` (#5326) queues like the others and runs at turn end: content check, preconditions, stop, confirm the exit, `/mcp reconnect all`, confirm a new server, rows, one wake line. The preconditions are also checked when the tool is called, so a refusal reaches the agent in words. The process work is `bin/selfreload_replace.py`, run by argument vector from the installed tree only (a plugin cache copy refuses, as for the content helper). It refuses, and nothing is signalled, unless all hold:
 
-- the platform is Linux;
+- the platform is Linux or macOS (the process table is read from `/proc` on Linux, and through libproc and `sysctl` on macOS, with the same identity rule and the argv parse shared with the pidfile reader, `engram_pidfile.procargs2_argv`, so a process with an empty argv[0] or an unrecognised buffer layout never matches);
 - this session has an `update` row with outcome `ok`, and `<home>/compact/last-checkpoint.json` is newer than the latest one, says `backup_ok: true`, and its snapshot queue status is `ok` or `set_aside`. "Saved" here means the store was checkpointed after this session's update, not necessarily by this session (on a shared home);
 - the snapshot queue itself, read with the installed tree's `engram_snapshot_backlog.read_backlog`, is readable and has no pending job (the record holds no count, so a young job shows only there). That reader skips a queue line that is not valid JSON, so such a line is not seen. A pending-job refusal says to wait a few seconds, then call `replace` again, and not to checkpoint again (a checkpoint normally queues a new job); a job that keeps failing can stay pending, so the refusal also says to stop retrying if it repeats after a few minutes and to use the typed reconnect command. The other refusals here say to checkpoint;
 - exactly one process has a two-element argv that passes `identity_ok` (of `tools/check_stale_processes.py`), names this home's `marketplace/plugins/engram/server.py` by real path, has the helper's uid, and is a child of the helper's own parent.
 
-The identity is read again immediately before the signal. TERM only, never KILL. Exit means the (pid, `/proc` start tick) pair is gone (a zombie counts); not seen within 10 s, no reconnect is issued and the row says `error`. After the reconnect the helper waits 30 s for a new server of the same identity with a later start tick; if none, one more reconnect and wait; still none, the outcome is `no_server`. The command's own result is not evidence.
+The identity is read again immediately before the signal. TERM only, never KILL. Exit means the (pid, start tick) pair is gone, and a zombie counts as gone. The tick is the `/proc` start tick on Linux and the start time in microseconds on macOS. Not seen within 10 s: no reconnect is issued and the row says `error`. After the reconnect the helper waits 30 s for a new server of the same identity with a later start tick; if none, one more reconnect and wait; still none, the outcome is `no_server`. The command's own result is not evidence.
 
 Rows: `server-stop` only after a confirmed exit, then `replace` with the outcome. `<home>/selfreload/last-replace.txt` holds one JSON object (`outcome`, `stopped_pid`, `new_pid`, `time`; no secrets; written by temp file and rename) on every run that signalled or tried to, so it can be read when no memory server exists.
 
-The stop and reconnect sequence was measured by hand and with a dummy server on a Linux terminal seat; the `replace` step itself has not been run on a live seat.
+The stop has been run live on Linux terminal installs, with the outcome file and the process listing read each time. It has NOT yet been run on a Mac: the macOS reader is built and tested against real processes, but the mod-issued reconnect and the time from TERM to exit are unmeasured there. Until the first Mac live run (one Mac terminal install, the person at the keyboard ready to type the reconnect, the outcome file and process listing read whole) is read and recorded, a Mac seat's person types the reconnect (`/mcp`, then `engram`, then Reconnect). On macOS the start tick is wall-clock time, so a clock stepped back by more than the old server's age between the stop and the confirm makes `confirm` report no new server; that fails closed.
 
-**A TERM can lose an in-flight call; whether a multi-commit call could be left half-applied is not measured.** Not measured either: macOS, the desktop app.
+**A TERM can lose an in-flight call; whether a multi-commit call could be left half-applied is not measured.** Not measured either: the `replace` step on macOS (the reader is built; the first live run is pending), the desktop app.
 
 ## The record
 
