@@ -1086,6 +1086,30 @@ The outcome of the latest replacement of the memory server. It names no session,
 - Written by: `tools/engram-selfreload/bin/selfreload_replace.py`
 - Shape: `json`; grows: fixed; can hold words from the work: no
 
+#### `model-read-hold`
+
+The values read after a model change did not pass: the draw folder, the decision and the time. Only the human removes it.
+
+- Where: `model-read-hold.json`
+- Written by: `tools/model_switch_read.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `model-read-used`
+
+One file for each planted set already drawn and one for each of its entries, so that neither is used twice.
+
+- Where: `model-read-used/<sha256>.json`
+- Written by: `tools/model_switch_read.py`
+- Shape: `json`; grows: can grow; can hold words from the work: no
+
+#### `model-read-cleared`
+
+One file for each held-out card text the human released: who, when and the screen's reason.
+
+- Where: `model-read-cleared/<text sha256>.json`
+- Written by: `tools/model_switch_read.py`
+- Shape: `json`; grows: can grow; can hold words from the work: no
+
 #### `antigravity-model-record`
 
 Which model made each new node in an Antigravity session, one line for each node. Every conversation adds to the one file, and each line names its conversation.
