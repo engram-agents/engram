@@ -1811,6 +1811,8 @@ def test_the_files_the_state_module_makes_are_covered(tmp_path):
     "state/minds/s1/other/mind-json.json",
     "state/minds/BAD ID/main/mind-json.json",
     "state/minds/unknown/main/mind-json.json",
+    "state/minds/" + "a" * 65 + "/main/mind-json.json",
+    "state/minds/s1/helper-" + "a" * 65 + "/mind-json.json",
     "state/minds/s1/helper-/mind-json.json",
     "state/minds/s1/helper-unknown/mind-json.json",
     "state/minds/s1/helper/mind-json.json",

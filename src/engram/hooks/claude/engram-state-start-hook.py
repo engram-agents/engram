@@ -6,7 +6,9 @@ At every SessionStart of a main session, whatever its source:
 1. write the `transcript-path` state of this mind when the payload has a usable path, also when the
    record already holds it: a session that is resumed after a long pause has an old folder and an old
    transcript, and until its first word another session's start could remove the folder. The write makes
-   the folder young. The path is not opened, statted or resolved;
+   the folder young. While another session's cleanup holds the folder the write is `busy`; it is tried
+   again for up to BUSY_WAIT_SECONDS, and makes a new folder if that cleanup removed the old one. The path
+   is not opened, statted or resolved;
 2. run the state module's cleanup once, with the starting session's id, also when step 1 failed.
 
 A helper's fire (a payload with an `agent_id` key) does nothing.
@@ -23,6 +25,7 @@ lines of its own.
 import json
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _hooklib import engram_home_or_exit, resolve_runtime_dir  # noqa: E402
@@ -30,6 +33,7 @@ from _hooklib import engram_home_or_exit, resolve_runtime_dir  # noqa: E402
 ENGRAM_HOME = str(engram_home_or_exit())
 
 TRANSCRIPT_STATE = "transcript-path"
+BUSY_WAIT_SECONDS = 1.0
 
 
 def _say(text):
@@ -43,7 +47,15 @@ def _record(state, mind, path):
     if not (isinstance(path, str) and os.path.isabs(path) and "\0" not in path):
         _say("no usable transcript path; no record written")
         return
-    state.write(TRANSCRIPT_STATE, mind, {"path": path})  # at every start, see the module text
+    until = time.monotonic() + BUSY_WAIT_SECONDS
+    while True:
+        try:
+            state.write(TRANSCRIPT_STATE, mind, {"path": path})  # at every start, see the module text
+            return
+        except state.StateNotWritten as exc:
+            if exc.status != "busy" or time.monotonic() >= until:
+                raise
+        time.sleep(0.02)
 
 
 def main():

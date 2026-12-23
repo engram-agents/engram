@@ -6,6 +6,7 @@ hook file.
 """
 
 import ast
+import concurrent.futures
 import fcntl
 import json
 import os
@@ -98,7 +99,7 @@ def stamp(path, days):
 
 
 def listing(top, skip=()):
-    """Every name below `top` with its bytes and mtime. A folder in `skip` and all in it is left out;
+    """Every name below `top` with its bytes, mode and mtime. A folder in `skip` and all in it is left out;
     for the folders above one, the mtime is left out too."""
     out = {}
     for base, dirs, files in os.walk(top):
@@ -107,7 +108,7 @@ def listing(top, skip=()):
             path = Path(base) / name
             holds_skipped = any(path in s.parents for s in skip)
             mtime = None if holds_skipped else path.stat().st_mtime_ns
-            out[str(path.relative_to(top))] = (path.read_bytes() if path.is_file() else None, mtime)
+            out[str(path.relative_to(top))] = (path.read_bytes() if path.is_file() else None, path.stat().st_mode, mtime)
     return out
 
 
@@ -141,13 +142,15 @@ def test_the_same_path_again_is_written_again_and_a_new_one_replaces_it(seat):
     assert json.loads(seat.record_file().read_text()) == {"path": str(second)}
 
 
-@pytest.mark.parametrize("form", ["link/t.jsonl", "transcripts/../transcripts/t.jsonl", "transcripts//./t.jsonl"],
-                         ids=["link", "dotdot", "double-slash"])
+@pytest.mark.parametrize("form", [
+    "link/t.jsonl", "transcripts/../transcripts/t.jsonl", "transcripts//./t.jsonl", "transcripts/t.jsonl ",
+    "$HOME/~/t.jsonl", "transcripts/caf" + "e\u0301" + ".jsonl", "transcripts/caf" + "\u00e9" + ".jsonl",
+    "no-such-folder/t.jsonl",
+], ids=["link", "dotdot", "double-slash", "space", "variable", "two-part-letter", "one-part-letter", "no-folder"])
 def test_the_path_is_kept_as_it_was_given(seat, form):
     seat.transcript("t.jsonl")
     (seat.tmp / "link").symlink_to(seat.transcripts)
     given = "%s/%s" % (seat.tmp, form)
-    assert os.path.exists(given)
     assert seat.run(good(given)) == []
     assert json.loads(seat.record_file().read_text()) == {"path": given}
 
@@ -353,6 +356,55 @@ def test_a_busy_record_write_still_lets_cleanup_run(seat):
     assert json.loads(seat.record_file().read_text()) != {"path": str(new)}
     assert not seat.folder("old-one").exists()
     assert any("StateNotWritten" in line for line in lines)
+
+
+# Tells the test, by a file, that the write has met `busy` once.
+_TELL_BUSY = """
+import pathlib
+real = engram_state.write
+def write(*a, **k):
+    try:
+        return real(*a, **k)
+    except engram_state.StateNotWritten as exc:
+        assert exc.status == 'busy'
+        pathlib.Path(%r).touch()
+        raise
+engram_state.write = write
+"""
+
+
+@pytest.mark.parametrize("removed", [False, True], ids=["kept", "removed"])
+def test_a_record_write_that_meets_another_cleanup_is_tried_again(seat, removed):
+    """Another session's cleanup holds the folder of a session that is just being resumed, and lets it
+    be or removes it."""
+    path = seat.transcript("long-trip.jsonl", days=20)
+    seat.plant(SID, path)
+    told = seat.tmp / "met-busy"
+    fd = os.open(seat.folder(), os.O_RDONLY | os.O_DIRECTORY)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            fire = pool.submit(seat.run, good(path, source="resume"), setup=_TELL_BUSY % str(told))
+            limit = time.monotonic() + 30
+            while not told.exists() and not fire.done() and time.monotonic() < limit:
+                time.sleep(0.005)
+            assert told.exists()
+            if removed:
+                shutil.rmtree(seat.folder())
+        finally:
+            os.close(fd)
+        assert fire.result() == []
+    assert json.loads(seat.record_file().read_text()) == {"path": str(path)}
+    assert time.time() - seat.record_file().stat().st_mtime < DAY
+
+
+def test_a_record_write_that_fails_for_another_reason_is_tried_once(seat):
+    count = seat.tmp / "count"
+    lines = seat.run(good(seat.transcript("t.jsonl")), setup=(
+        "def write(name, *a, **k):\n    open(%r, 'a').write('x')\n"
+        "    raise engram_state.StateNotWritten(name, 'unreadable')\nengram_state.write = write" % str(count)))
+    assert count.read_text() == "x"
+    assert len(lines) == 1 and "StateNotWritten" in lines[0]
 
 
 _RAISE = ("def boom(*a, **k):\n    raise RuntimeError('/MARKERWORD/secret')\n"
