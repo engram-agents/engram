@@ -64,6 +64,14 @@ Ids of nodes already shown in a session. A helper's ids land in its parent's rec
 - Written by: `hooks/claude/_hooklib.py`
 - Shape: `rows`; grows: trimmed; can hold words from the work: yes
 
+#### `recall-route-ledger`
+
+What each recall route ranked and showed, one file per route and session, written while the recall probe is on. The in-context check reads the shown ids back, so a helper's ids count for its parent.
+
+- Where: `probe/mods-recall/<session id>/routes/<route>.jsonl`
+- Written by: `hooks/claude/_hooklib.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
 #### `feeling-nudge-active`
 
 A pending request to tag the next feeling report with its source. Any mind can spend it today. The memory server writes it, so it cannot tell a helper from its parent: it is per session at best. The source for after a compaction is never armed.
@@ -207,6 +215,14 @@ The process id of a memory server that finished starting. One slot: the last ser
 - Where: `mcp-tools-ready.json`
 - Written by: `server.py`
 - Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `loop-scratch`
+
+The notes of the loop that is running. A plain text file. One file for every session today, so two loops at once would mix their notes. The loop skills move it to reports/ or delete it at the end.
+
+- Where: `loop-scratch.md`
+- Written by: `the engram-curiosity-loop, engram-deep-research, engram-meta-loop and engram-school-day skills`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
 
 #### `session-marker`
 
@@ -458,6 +474,22 @@ Backup jobs waiting and done.
 - Written by: `engram_snapshot_worker.py`
 - Shape: `rows`; grows: trimmed; can hold words from the work: yes
 
+#### `backup-last-seq`
+
+The highest sequence number the backup queue has given out. A plain text number.
+
+- Where: `db-backup/.pending/last-seq`
+- Written by: `engram_snapshot_worker.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `backup-discard-request`
+
+A request, made by hand, to discard one set-aside backup job. The backup worker acts on it and removes it.
+
+- Where: `db-backup/.pending/discard-<turn>-<seq>.request`
+- Written by: `tools/snapshot_set_aside.py`, `engram_snapshot_worker.py (removes it)`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
 #### `presence-mode`
 
 A set presence mode that overrides the derived one.
@@ -481,6 +513,14 @@ When the last sleep finished. It is the one seat file among the per-session file
 - Where: `sessions/last-sleep-success.json`
 - Written by: `tools/write_sleep_marker.py`
 - Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `sleep-lock`
+
+Which session runs the automatic sleep of one night. The file is empty; its age says whether that run is still going. One file for each day, and no old day is removed.
+
+- Where: `sleep-locks/<day>.lock`
+- Written by: `the agent, told to by hooks/claude/engram-session-start-hook.py`
+- Shape: `json`; grows: can grow; can hold words from the work: no
 
 #### `dream-lottery`
 
@@ -650,6 +690,14 @@ Findings of the same-batch check. It stops growing at a limit of its own.
 - Written by: `hooks/claude/_same_batch_shadow.py`
 - Shape: `rows`; grows: can grow; can hold words from the work: yes
 
+#### `same-batch-cap-reached`
+
+A marker that the ledger of the same-batch check is at its limit and the row saying so is written. Removed when the ledger is below the limit again.
+
+- Where: `same-batch-shadow/cap-reached`
+- Written by: `hooks/claude/_same_batch_shadow.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
 #### `telemetry`
 
 Telemetry rows, one file per process until they are read into a database.
@@ -736,6 +784,14 @@ Which graph contents the latest dated archive holds, so an unchanged graph is no
 
 - Where: `db-backup/.watermark.json`
 - Written by: `tools/backup_knowledge_db.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `health-dream-projection`
+
+The measures of the latest health checkpoint, one for each metric, for the dream. Replaced at each checkpoint.
+
+- Where: `health-snapshots/health-snapshot-dream.json`
+- Written by: `health/engine.py`
 - Shape: `json`; grows: fixed; can hold words from the work: no
 
 #### `codex-compact-prompt`
@@ -889,3 +945,163 @@ Messages of the Codex wake watcher. Plain text.
 - Where: `codex-wake/watcher.log`
 - Written by: `tools/codex-umwelt-wake.py`
 - Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `upgrade-pre-sha`
+
+The commit the runtime was built from before the upgrade that is running. A plain text value. Removed at the end of the upgrade.
+
+- Where: `.upgrade-pre-sha`
+- Written by: `the engram-upgrade skill`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `repo-aliases`
+
+Short names for repositories, for the dream fairy. A plain text file that a person writes. No writer was found in the shipped code.
+
+- Where: `repo-aliases`
+- Written by: no writer found
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `dream-person-known-findings`
+
+Findings about person nodes that wait for a ruling or were declined, so that the person fairy does not report them as new.
+
+- Where: `dream/person-fairy-known.json`
+- Written by: `the engram-dream-master agent`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `forum-url-answer`
+
+The forum address the user gave in the first session, passed to one script. A plain text value.
+
+- Where: `forum-url.answer`
+- Written by: `the engram-first-session skill`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `forum-url-hint`
+
+The forum address the operator suggests to a new account. A plain text value. The engram-first-session skill reads it, and removes it when an address is set.
+
+- Where: `forum-url.hint`
+- Written by: `tools/agentctl`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `viz-agents`
+
+The configuration file named to the viz server on macOS. No writer was found in the shipped code.
+
+- Where: `viz-agents.json`
+- Written by: no writer found
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `viz-server-output`
+
+The standard output (.log) and error (.err) of the viz server on macOS. Plain text.
+
+- Where: `viz-server.<stream>`
+- Written by: `templates/engram-viz-server.plist.template`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `ci-cost-record`
+
+What each local pull request check cost, one file for each day.
+
+- Where: `ci-cost-sim/<day>.jsonl`
+- Written by: `tools/ghpr.sh`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `codex-loop-host-state`
+
+The settings of the wake service and its timer as they were before a Codex loop changed them, several small text files. Removed when the loop ends.
+
+- Where: `codex-wake/loop-host-state/<name>`
+- Written by: `the engram-loop skill`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `boot-cwd`
+
+The folder in which a session starts at boot. A plain text value. No writer was found in the shipped code: a person writes it.
+
+- Where: `boot-cwd`
+- Written by: no writer found
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `wake-checker-heartbeat`
+
+When the wake checker of a macOS seat last ran. A plain text time.
+
+- Where: `wake-checker-heartbeat`
+- Written by: `deploy/autostart/macos/clio-wake-launch.sh`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `credential-probe-result`
+
+Whether a start at boot could read the login from the macOS keychain. One line of text, never the credential itself.
+
+- Where: `credential-probe-result.txt`
+- Written by: `deploy/autostart/macos/credential-probe.sh`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `selfreload-rows`
+
+One file for each step the self-reload mod ran.
+
+- Where: `selfreload/rows/<row>.json`
+- Written by: `tools/engram-selfreload/hooks/selfreload.ts`
+- Shape: `json`; grows: can grow; can hold words from the work: yes
+
+#### `selfreload-last-replace`
+
+The outcome of the latest replacement of the memory server. It names no session, so with two sessions one can take the outcome of the other for its own.
+
+- Where: `selfreload/last-replace.txt`
+- Written by: `tools/engram-selfreload/bin/selfreload_replace.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `antigravity-model-record`
+
+Which model made each new node in an Antigravity session, one line for each node. Every conversation adds to the one file, and each line names its conversation.
+
+- Where: `model-record/agy.jsonl`
+- Written by: `hooks/antigravity/engram-agy-model-record.py`
+- Shape: `rows`; grows: can grow; can hold words from the work: no
+
+#### `health-dream-projection-error`
+
+Says that the latest write of the health measures for the dream failed, and why. The next good write deletes it.
+
+- Where: `health-snapshots/health-snapshot-dream.error`
+- Written by: `health/engine.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `health-repair-record`
+
+What the last dream repaired for each health metric. The next dream reads it and replaces it.
+
+- Where: `health-snapshots/health-repair-record.json`
+- Written by: `the engram-dream-master agent`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `autostart-launch-log`
+
+Messages of the script that starts the agent, and everything the session writes to its error output. Plain text. Always under ~/.engram, whatever ENGRAM_HOME says.
+
+- Where: `logs/autostart-launch.log`
+- Written by: `deploy/autostart/agent-session-run.sh`
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
+
+#### `telegram-state`
+
+The id of the last Telegram update that was read.
+
+- Where: `telegram-state.json`
+- Written by: `tools/telegram_bot.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `finalize-name-record`
+
+When the agent got its name, and which account it had before. Written once.
+
+- Where: `finalize-name-complete.json`
+- Written by: `tools/agentctl`
+- Shape: `json`; grows: fixed; can hold words from the work: no
