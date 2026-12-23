@@ -25,8 +25,9 @@ STATES = [
         "name": "transcript-path",
         "scope": "mind",
         "about": "The path of one mind's transcript, as {\"path\": \"<absolute path>\"}. Cleanup stats it, "
-                 "never opens it, to see whether the mind is still in use. Nothing writes it yet.",
-        "writers": [],
+                 "never opens it, to see whether the mind is still in use. Written at session start, for the "
+                 "main mind only.",
+        "writers": ["hooks/claude/engram-state-start-hook.py"],
         "shape": "json",
         "where": "state/",
         "grows": "fixed",

@@ -359,7 +359,7 @@
     {
       "path": "engram_state.py",
       "tier": "essential",
-      "note": "engram#5368: the one module that reads and writes ENGRAM's internal state under <data dir>/state/, as engram_state_list.py declares it. Stdlib plus engram_config_io and engram_state_list at import; engram_home_resolver and engram_core are imported inside the calls that need them. Nothing calls it yet. Essential because hooks, the server and tools are to import it."
+      "note": "engram#5368: the one module that reads and writes ENGRAM's internal state under <data dir>/state/, as engram_state_list.py declares it. Stdlib plus engram_config_io and engram_state_list at import; engram_home_resolver and engram_core are imported inside the calls that need them. The SessionStart state hook (engram-state-start-hook.py) imports it. Essential because hooks, the server and tools are to import it."
     },
     {
       "path": "engram_state_list.py",
@@ -1253,6 +1253,11 @@
       "path": "hooks/claude/engram-stale-tree-pull-hook.py",
       "tier": "essential",
       "dest": "hooks/engram-stale-tree-pull-hook.py"
+    },
+    {
+      "path": "hooks/claude/engram-state-start-hook.py",
+      "tier": "essential",
+      "dest": "hooks/engram-state-start-hook.py"
     },
     {
       "path": "hooks/claude/engram-stale-tree-warn-hook.py",

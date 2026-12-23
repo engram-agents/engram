@@ -25,6 +25,11 @@
             "command": "{{PYTHON}} \"${CLAUDE_PLUGIN_ROOT}/hooks/engram-stale-tree-pull-hook.py\"",
             "timeout": 20,
             "statusMessage": "Checking watched repos for stale trees..."
+          },
+          {
+            "type": "command",
+            "command": "{{PYTHON}} \"${CLAUDE_PLUGIN_ROOT}/hooks/engram-state-start-hook.py\"",
+            "timeout": 10
           }
         ]
       }

@@ -1,0 +1,341 @@
+"""The SessionStart state hook (engram 5368, slice 2a): the main mind's transcript record, then cleanup.
+
+Every run of the hook is a real process with a temporary ENGRAM_HOME and HOME. Where a failure or a
+small budget has to be forced, a short driver patches the state module in that process and then runs the
+hook file.
+"""
+
+import ast
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+import engram_state
+from engram_state import Mind, StateStore
+
+REPO = Path(__file__).resolve().parents[1]
+SRC = REPO / "src" / "engram"
+HOOK_NAME = "engram-state-start-hook.py"
+HOOK = SRC / "hooks" / "claude" / HOOK_NAME
+TP = "transcript-path"
+DAY = 86400
+SID = "start-session"
+
+
+def _env(tmp_path, home):
+    env = {k: v for k, v in os.environ.items() if k not in ("ENGRAM_RUNTIME_DIR", "CLAUDE_PLUGIN_ROOT", "PYTHONPATH")}
+    env["ENGRAM_HOME"] = str(home)
+    env["HOME"] = str(tmp_path / "userhome")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+class Seat:
+    """A temporary ENGRAM_HOME with a folder of transcripts beside it."""
+
+    def __init__(self, tmp_path):
+        self.tmp = tmp_path
+        self.home = tmp_path / "data"
+        self.home.mkdir()
+        (tmp_path / "userhome").mkdir()
+        self.transcripts = tmp_path / "transcripts"
+        self.transcripts.mkdir()
+        self.store = StateStore(self.home)
+
+    def run(self, payload, hook=HOOK, setup=None):
+        """`payload` is a dict (sent as JSON) or the raw text. `setup` is code that patches
+        engram_state in the hook's process before the hook runs."""
+        env = _env(self.tmp, self.home)
+        assert env["ENGRAM_HOME"] == str(self.home)
+        if setup is None:
+            argv = [sys.executable, str(hook)]
+        else:
+            driver = ("import sys, runpy\nsys.path.insert(0, %r)\nimport engram_state\n%s\n"
+                      "runpy.run_path(%r, run_name='__main__')\n" % (str(SRC), setup, str(hook)))
+            argv = [sys.executable, "-c", driver]
+        text = payload if isinstance(payload, str) else json.dumps(payload)
+        done = subprocess.run(argv, input=text, capture_output=True, text=True, env=env, cwd=str(self.tmp),
+                              timeout=60)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout == ""
+        return done.stderr.splitlines()
+
+    def folder(self, sid=SID):
+        return self.home / "state" / "minds" / sid
+
+    def record_file(self, sid=SID):
+        return self.folder(sid) / "main" / (TP + ".json")
+
+    def transcript(self, name, days=0):
+        path = self.transcripts / name
+        path.write_text("words of " + name)
+        stamp(path, days)
+        return path
+
+    def plant(self, sid, transcript, days=20, agent=None):
+        """One leaf of `sid` with its record, and the whole session folder `days` old."""
+        self.store.write(TP, Mind(sid, agent), {"path": str(transcript)})
+        self.age(sid, days)
+
+    def age(self, sid, days):
+        top = self.folder(sid)
+        for base, dirs, files in os.walk(top):
+            for name in dirs + files:
+                stamp(Path(base) / name, days)
+        stamp(top, days)
+
+
+def stamp(path, days):
+    at = time.time() - days * DAY
+    os.utime(path, (at, at), follow_symlinks=False)
+
+
+def listing(top, skip=()):
+    """Every name below `top` with its bytes and mtime. A folder in `skip` and all in it is left out;
+    for the folders above one, the mtime is left out too."""
+    out = {}
+    for base, dirs, files in os.walk(top):
+        dirs[:] = [d for d in dirs if Path(base) / d not in skip]
+        for name in dirs + files:
+            path = Path(base) / name
+            holds_skipped = any(path in s.parents for s in skip)
+            mtime = None if holds_skipped else path.stat().st_mtime_ns
+            out[str(path.relative_to(top))] = (path.read_bytes() if path.is_file() else None, mtime)
+    return out
+
+
+@pytest.fixture
+def seat(tmp_path):
+    return Seat(tmp_path)
+
+
+def good(path, sid=SID, **extra):
+    return dict({"session_id": sid, "transcript_path": str(path), "source": "startup"}, **extra)
+
+
+# ---------------------------------------------------------------- the record
+
+def test_a_fresh_home_gets_the_record_and_nothing_else_of_the_mind(seat):
+    path = seat.transcripts / "not-there-yet.jsonl"
+    assert seat.run(good(path)) == []
+    assert json.loads(seat.record_file().read_text()) == {"path": str(path)}
+    assert sorted(os.listdir(seat.folder())) == ["main"]
+    assert sorted(os.listdir(seat.folder() / "main")) == [TP + ".json", TP + ".lock"]
+
+
+def test_the_same_path_again_writes_nothing_and_a_new_one_replaces_it(seat):
+    first, second = seat.transcript("one.jsonl"), seat.transcript("two.jsonl")
+    seat.run(good(first))
+    stamp(seat.record_file(), 3)
+    before = seat.record_file().stat()
+    assert seat.run(good(first)) == []
+    after = seat.record_file().stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert seat.run(good(second)) == []
+    assert json.loads(seat.record_file().read_text()) == {"path": str(second)}
+
+
+@pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact"])
+def test_every_source_gives_the_same_result(seat, source):
+    path = seat.transcript("t.jsonl")
+    seat.plant("old-one", seat.transcript("old.jsonl", days=20))
+    assert len(seat.run(good(path, source=source))) == 1  # the line of the removed folder
+    assert json.loads(seat.record_file().read_text()) == {"path": str(path)}
+    assert not seat.folder("old-one").exists()
+
+
+_UNUSABLE = [("absent", None), ("null", None), ("number", 4711), ("list", ["/MARKERWORD"]), ("empty", ""),
+             ("relative", "MARKERWORD/t.jsonl"), ("nul", "/tmp/MARKERWORD\x00t")]
+
+
+def _unusable(kind, value):
+    payload = {"session_id": SID}
+    if kind != "absent":
+        payload["transcript_path"] = value
+    return payload
+
+
+@pytest.mark.parametrize("kind,value", _UNUSABLE, ids=[k for k, _ in _UNUSABLE])
+def test_an_unusable_path_writes_nothing_and_is_not_shown(seat, kind, value):
+    lines = seat.run(_unusable(kind, value))
+    assert not (seat.home / "state").exists()
+    assert len(lines) == 1 and "no usable transcript path" in lines[0]
+    assert "MARKERWORD" not in lines[0] and "4711" not in lines[0]
+
+
+@pytest.mark.parametrize("kind,value", _UNUSABLE, ids=[k for k, _ in _UNUSABLE])
+def test_an_unusable_path_leaves_an_older_record(seat, kind, value):
+    seat.run(good(seat.transcript("t.jsonl")))
+    stamp(seat.record_file(), 3)
+    before = listing(seat.folder())
+    seat.run(_unusable(kind, value))
+    assert listing(seat.folder()) == before
+
+
+def test_an_unusable_path_does_not_stop_cleanup(seat):
+    seat.plant("old-one", seat.transcript("old.jsonl", days=20))
+    lines = seat.run({"session_id": SID, "transcript_path": "relative"})
+    assert not seat.folder("old-one").exists()
+    assert sum("no usable transcript path" in line for line in lines) == 1
+
+
+# ---------------------------------------------------------------- whose fire it is
+
+@pytest.mark.parametrize("agent", ["a1", "BAD ID", None], ids=["good", "bad", "null"])
+def test_a_helper_fire_does_nothing_at_all(seat, agent):
+    seat.plant("old-one", seat.transcript("old.jsonl", days=20))
+    path = seat.transcript("t.jsonl")
+    before = listing(seat.home)
+    assert seat.run(good(path, agent_id=agent)) == []
+    assert listing(seat.home) == before
+
+
+_BAD_INPUT = ["", "not json {", "[1]", '{"transcript_path": "/x"}', '{"session_id": "UPPER", "transcript_path": "/x"}',
+              '{"session_id": 5}', "[" * 100000]
+
+
+@pytest.mark.parametrize("text", _BAD_INPUT, ids=["empty", "not-json", "list", "no-id", "bad-id", "number-id", "deep"])
+def test_bad_input_makes_and_removes_nothing(seat, text):
+    seat.plant("old-one", seat.transcript("old.jsonl", days=20))
+    before = listing(seat.home)
+    lines = seat.run(text)
+    assert len(lines) == 1 and "no usable session" in lines[0]
+    assert listing(seat.home) == before
+
+
+# ---------------------------------------------------------------- what cleanup may remove
+
+def test_only_the_quiet_session_folder_goes_and_no_transcript_is_touched(seat):
+    seat.plant("due", seat.transcript("due.jsonl", days=20))
+    seat.plant("young-transcript", seat.transcript("young.jsonl"))
+    own = seat.transcript("own.jsonl", days=20)
+    seat.plant(SID, own)  # the starting session's own old folder
+    seat.store.write(TP, Mind("helpers", "a1"), {"path": str(seat.transcript("helper-old.jsonl", days=20))})
+    seat.plant("helpers", seat.transcript("helper-young.jsonl"), agent="a2")
+    (seat.home / "other").mkdir()
+    (seat.home / "other" / "kept.jsonl").write_text("kept")
+    (seat.home / "loose-file").write_text("kept")
+    for path in (seat.home / "other" / "kept.jsonl", seat.home / "other", seat.home / "loose-file"):
+        stamp(path, 400)
+
+    skip = (seat.folder("due"),)
+    before = listing(seat.tmp, skip)
+    assert seat.folder("due").is_dir()
+    # the same path as in the record: nothing is written, so only cleanup's own rule keeps the folder
+    seat.run(good(own))
+    assert not seat.folder("due").exists()
+    assert listing(seat.tmp, skip) == before
+
+
+def test_a_transcript_inside_the_folder_under_an_unknown_name_keeps_it(seat):
+    seat.store.write(TP, Mind("due"), {"path": "/nowhere"})
+    inside = seat.folder("due") / "main" / "conversation.jsonl"
+    inside.write_text("words")
+    stamp(inside, 400)
+    seat.store.write(TP, Mind("due"), {"path": str(inside)})
+    seat.age("due", 400)
+    seat.run(good(seat.transcript("t.jsonl")))
+    assert inside.read_text() == "words"
+
+
+def test_one_fire_stops_at_the_entry_budget(seat):
+    old = seat.transcript("old.jsonl", days=20)
+    for n in range(6):
+        seat.plant("due-%d" % n, old)  # four entries each: the folder, main, the record, its lock
+    seat.run(good(seat.transcript("t.jsonl")), setup="engram_state.CLEANUP_BUDGET = 9")
+    assert len([n for n in os.listdir(seat.home / "state" / "minds") if n.startswith("due-")]) == 3
+
+
+# ---------------------------------------------------------------- failures
+
+def test_a_busy_record_write_still_lets_cleanup_run(seat):
+    seat.run(good(seat.transcript("t.jsonl")))
+    seat.plant("old-one", seat.transcript("old.jsonl", days=20))
+    fd = os.open(seat.folder(), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        new = seat.transcript("new.jsonl")
+        lines = seat.run(good(new))
+    finally:
+        os.close(fd)
+    assert json.loads(seat.record_file().read_text()) != {"path": str(new)}
+    assert not seat.folder("old-one").exists()
+    assert any("StateNotWritten" in line for line in lines)
+
+
+_RAISE = ("def boom(*a, **k):\n    raise RuntimeError('/MARKERWORD/secret')\n"
+          "engram_state.%s = boom")
+
+
+@pytest.mark.parametrize("call", ["read", "write"])
+def test_an_error_in_the_record_step_shows_the_class_only(seat, call):
+    seat.plant("old-one", seat.transcript("old.jsonl", days=20))
+    lines = seat.run(good(seat.transcript("t.jsonl")), setup=_RAISE % call)
+    assert any("RuntimeError" in line for line in lines)
+    assert not any("MARKERWORD" in line or "Traceback" in line for line in lines)
+    assert not seat.folder("old-one").exists()
+
+
+def test_an_error_in_cleanup_shows_the_class_only(seat):
+    path = seat.transcript("t.jsonl")
+    lines = seat.run(good(path), setup=_RAISE % "cleanup")
+    assert len(lines) == 1 and "RuntimeError" in lines[0]
+    assert "MARKERWORD" not in lines[0]
+    assert json.loads(seat.record_file().read_text()) == {"path": str(path)}
+
+
+def test_a_relative_engram_home_does_nothing(tmp_path):
+    seat = Seat(tmp_path)
+    seat.home = Path("relative-home")
+    lines = seat.run(good(seat.transcript("t.jsonl")))
+    assert len(lines) == 1 and "ENGRAM_HOME" in lines[0]
+    assert not (tmp_path / "relative-home").exists()
+
+
+# ---------------------------------------------------------------- layout and registration
+
+def test_the_hook_runs_in_the_flattened_plugin_layout(seat):
+    plugin = seat.tmp / "plugin"
+    (plugin / "hooks").mkdir(parents=True)
+    for source in SRC.glob("*.py"):
+        shutil.copy2(source, plugin / source.name)
+    for source in (SRC / "hooks" / "claude").glob("*.py"):
+        shutil.copy2(source, plugin / "hooks" / source.name)
+    path = seat.transcript("t.jsonl")
+    assert seat.run(good(path), hook=plugin / "hooks" / HOOK_NAME) == []
+    assert json.loads(seat.record_file().read_text()) == {"path": str(path)}
+
+
+def test_hooks_json_registers_the_hook_once_and_last_under_session_start():
+    config = json.loads((SRC / "hooks" / "hooks.json").read_text())["hooks"]
+    found = [(event, hook) for event, groups in config.items() for group in groups for hook in group["hooks"]
+             if HOOK_NAME in hook["command"]]
+    assert [event for event, _ in found] == ["SessionStart"]
+    hook = found[0][1]
+    assert hook["timeout"] == 10
+    assert hook["command"] == '{{PYTHON}} "${CLAUDE_PLUGIN_ROOT}/hooks/%s"' % HOOK_NAME
+    assert config["SessionStart"][-1]["hooks"][-1] == hook
+
+
+def test_the_session_start_hook_does_not_import_the_state_module():
+    tree = ast.parse((SRC / "hooks" / "claude" / "engram-session-start-hook.py").read_text(encoding="utf-8"))
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names |= {a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            names.add(node.module)
+    assert "engram_state" not in names
+
+
+def test_the_list_names_the_hook_as_the_writer_of_the_record():
+    entry = next(e for e in engram_state.STATES if e["name"] == TP)
+    assert entry["writers"] == ["hooks/claude/" + HOOK_NAME]
+    assert "Nothing writes it" not in entry["about"]
