@@ -24,11 +24,13 @@ A directory or a path can also come through a function of the same file:
   starred argument no position is known;
 - a call of the function is what its `return` values are, with the arguments of that call.
 A bare `f(...)` means every function called `f` outside a class body, `x.f(...)` every method called
-`f`, whatever `x` is. When a parameter used as a part of the path gets its values only from calls on
-an `x` that may be no object of this file (not `self`, `cls`, `super()` or a class of the file), it is
-also `?<parameter>`, because those calls may mean another method. Inside a function each parameter takes the arguments of every call, so two
-parameters give every combination. Functions that call themselves or each other are followed a
-bounded number of times. A path that would still take too long to read fails with its line.
+`f`, whatever `x` is. A parameter used as a part of the path is also `?<parameter>` unless a call that
+surely means the function gives it a value: a bare `f(...)`, or `x.f(...)` where `x` is `self`, `cls`,
+`super()` or a class of the file. Another `x` may be no object of this file. A default value does not
+count, and a parameter that a caller only hands on counts when it does in the caller. Inside a
+function each parameter takes the arguments of every call, so two parameters give every combination.
+Functions that call themselves or each other are followed a bounded number of times. A path that
+would still take too long to read fails with its line.
 
 A part of the path, the name joined on, is read from a literal, an f-string (a hole is `*`), a name
 holding one of these, or a constant in capitals to which the modules that define it give one value.
@@ -177,9 +179,8 @@ PERCENT = re.compile(r"%(\([^)]*\))?[-#0 +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?([
 # How often one parameter is followed on one way: into its argument, and once more when that argument
 # leads back to it.
 DEPTH = 2
-# How many expressions may be read, and strings made, for one site. The work can double with each function in a chain, so
-# a guard without a limit could hang. The real source needed
-# 2023 at most when this was written.
+# How many expressions may be read, and strings made, for one site. The work can double with each function in a chain,
+# so a guard without a limit could hang. The real source needed 2023 at most when this was written.
 MAX_STEPS = 200000
 
 
@@ -332,6 +333,7 @@ def _chains(tree):
             own[id(value)] = {**own.get(id(value), {}), ("arg", id(value)): True}
 
     classes = {chain[-1].node.name for chain in scopes if isinstance(chain[-1].node, ast.ClassDef)}
+    handed = []  # (function, its parameter, the scope and name of the caller's parameter it is given)
     for chain in scopes:
         if isinstance(chain[-1].node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for name, value in _defaults(chain[-1].node.args).items():
@@ -341,7 +343,20 @@ def _chains(tree):
                 for name, value in _given(target[-1].node.args, call).items():
                     passed(target[-1], name, value, chain)
                     if _sure(call, classes):
-                        target[-1].sure.add(name)
+                        home = next((s for s in chain[::-1] if value.id in s.values), None) \
+                            if isinstance(value, ast.Name) else None
+                        if home and value.id in home.params:
+                            handed.append((target[-1], name, home, value.id))
+                        else:
+                            target[-1].sure.add(name)
+    # a parameter handed on is as sure as it is in the caller, so a method that calls itself proves nothing
+    changed = True
+    while changed:
+        changed = False
+        for function, name, home, source in handed:
+            if source in home.sure and name not in function.sure:
+                function.sure.add(name)
+                changed = True
     return chains, own, functions
 
 
@@ -476,8 +491,14 @@ class _Reader:
             out = longer
         return out | returns
 
+    @staticmethod
+    def unsure(name, scope, env):
+        """Is `name` a parameter that no call read here, and none that surely means this function, gives a value?"""
+        return name in scope.params and name not in scope.sure and (id(scope), name) not in env
+
     def rows(self, node, chain, used, env):
         """What `*node` can give: for each value of `node`, the strings of each of its elements."""
+        self.step()
         if isinstance(node, (ast.Tuple, ast.List)):
             return [[self.texts(element, chain, used, env) for element in node.elts]]
         name = _last(node)
@@ -486,7 +507,9 @@ class _Reader:
             out = []
             for value, where, below, frame in values:
                 out += self.rows(value, where, below, frame)
-            if out:
+            if out or (scope and (scope.values[name] or name in scope.params)):
+                if not out or self.unsure(name, scope, env):
+                    out.append([{"?*" + name}])
                 return out
         if name and name.isupper() and len(self.shared_rows.get(name, ())) == 1:
             return [[{text} for text in row] for row in self.shared_rows[name]]
@@ -510,7 +533,7 @@ class _Reader:
                 out |= {"?" + name if text.startswith("?") else text
                         for text in self.texts(value, where, below, frame)}
             if out or (scope and (scope.values[name] or name in scope.params)):
-                if name in scope.params and name not in scope.sure and (id(scope), name) not in env:
+                if self.unsure(name, scope, env):
                     out.add("?" + name)
                 return out or {"?" + name}
         if name and name.isupper() and len(self.shared.get(name, ())) == 1:
@@ -1161,6 +1184,28 @@ _GET = 'class C:\n    def get(self, name):\n        return ENGRAM_HOME / name\n'
     (_GET + '    @classmethod\n    def g(cls):\n        cls.get("a")', ["a"]),
     (_GET + 'class D(C):\n    def g(self):\n        super().get("a")', ["a"]),
     ('def f(name):\n    return ENGRAM_HOME / name\nf("a")', ["a"]),
+    # a default value is not a call
+    ('class C:\n    def get(self, name="z"):\n        return ENGRAM_HOME / name\ncfg.get("a")', ["?name", "a", "z"]),
+    # a parameter handed on is no value of its own: to the method itself, by an override, around a circle
+    ('class C:\n    def get(self, name):\n        self.get(name)\n        return ENGRAM_HOME / name\ncfg.get("a")',
+     ["?name", "a"]),
+    (_GET + 'class D(C):\n    def get(self, name):\n        return super().get(name)\ncfg.get("a")', ["?name", "a"]),
+    ('class C:\n    def get(self, name):\n        self.put(name)\n        return ENGRAM_HOME / name\n'
+     '    def put(self, name):\n        self.get(name)\ncfg.get("a")', ["?name", "a"]),
+    # handed on from a parameter that a sure call gives a value, through two functions in either order
+    (_GET + '    def h(self, m):\n        self.g(m)\n    def g(self, n):\n        self.get(n)\n'
+     'C().h("a")\ncfg.get("b")', ["a", "b"]),
+    (_GET + '    def g(self, n):\n        self.get(n)\n    def h(self, m):\n        self.g(m)\n'
+     'C().h("a")\ncfg.get("b")', ["a", "b"]),
+    # the caller's parameter is meant, not the name of the module that it hides
+    ('name = "x"\nclass C:\n    def get(self, name):\n        self.get(name)\n        return ENGRAM_HOME / name\n'
+     'cfg.get("a")', ["?name", "a"]),
+    # the same for a starred parameter
+    ('class C:\n    def get(self, parts):\n        return ENGRAM_HOME.joinpath(*parts)\ncfg.get(("a", "b"))',
+     ["?*parts", "a/b"]),
+    ('class C:\n    def get(self, parts):\n        return os.path.join(ENGRAM_HOME, *parts)\ncfg.get(("a", "b"))',
+     ["?*parts", "a/b"]),
+    ('class C:\n    def get(self, parts):\n        return ENGRAM_HOME.joinpath(*parts)\nC().get(("a", "b"))', ["a/b"]),
 ])
 def test_a_call_on_an_unknown_object_leaves_the_name_unknown(tmp_path, source, expected):
     assert sorted(set(_scan(tmp_path, source))) == expected
@@ -1176,6 +1221,10 @@ def test_a_call_on_an_unknown_object_leaves_the_name_unknown(tmp_path, source, e
     'w(ENGRAM_HOME, "a", "b")',
     # one short expression, 60 ** 6 strings
     'def f(n):\n    return ENGRAM_HOME / (n + n + n + n + n + n)\n' + "".join('f("%d-")\n' % i for i in range(60)),
+    # what a starred name holds, where every way ends at something that cannot be read
+    'def f0(p):\n    return ENGRAM_HOME.joinpath(*p)\n' + "".join(
+        "def f%d(p):\n" % i + "    f%d(p)\n" % (i - 1) * 4 for i in range(1, 14)) + 'f13(other)',
+    'a = other\nENGRAM_HOME.joinpath(*a)\n' + "a = a\n" * 28,
 ])
 def test_a_path_that_takes_too_long_fails_with_its_line(tmp_path, source):
     with _in_time():
@@ -1186,6 +1235,17 @@ def test_a_path_that_takes_too_long_fails_with_its_line(tmp_path, source):
 def test_a_parameter_is_not_read_as_the_constant_of_another_module(tmp_path):
     (tmp_path / "other.py").write_text('NAME = "shared"\n', encoding="utf-8")
     assert _scan(tmp_path, 'def f(NAME):\n    return ENGRAM_HOME / NAME') == ["?NAME"]
+
+
+def test_a_starred_parameter_is_not_read_as_the_constant_of_another_module(tmp_path):
+    (tmp_path / "other.py").write_text('PARTS = ("d", "a.json")\n', encoding="utf-8")
+    assert _scan(tmp_path, 'def f(PARTS):\n    return ENGRAM_HOME.joinpath(*PARTS)') == ["?*PARTS"]
+
+
+def test_a_starred_name_of_this_file_is_not_read_as_the_constant_of_another_module(tmp_path):
+    (tmp_path / "other.py").write_text('PARTS = ("d", "a.json")\n', encoding="utf-8")
+    source = 'def f():\n    PARTS = PARTS\n    return ENGRAM_HOME.joinpath(*PARTS)'
+    assert _scan(tmp_path, source) == ["?*PARTS"]
 
 
 def test_a_format_string_that_cannot_be_read_gives_nothing_readable(tmp_path):

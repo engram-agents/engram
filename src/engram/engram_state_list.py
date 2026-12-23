@@ -1338,7 +1338,7 @@ STATES = [
     {
         "name": "autostart-launch-log",
         "scope": "seat",
-        "about": "Messages of the script that starts the agent. Plain text.",
+        "about": "Messages of the script that starts the agent. Plain text. Always under ~/.engram, whatever ENGRAM_HOME says.",
         "writers": ["deploy/autostart/agent-session-run.sh"],
         "shape": "rows",
         "where": "logs/autostart-launch.log",
@@ -1348,7 +1348,7 @@ STATES = [
     {
         "name": "telegram-state",
         "scope": "seat",
-        "about": "The id of the last Telegram message that was read.",
+        "about": "The id of the last Telegram update that was read.",
         "writers": ["tools/telegram_bot.py"],
         "shape": "json",
         "where": "telegram-state.json",

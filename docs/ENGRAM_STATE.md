@@ -1084,7 +1084,7 @@ What the last dream repaired for each health metric. The next dream reads it and
 
 #### `autostart-launch-log`
 
-Messages of the script that starts the agent. Plain text.
+Messages of the script that starts the agent. Plain text. Always under ~/.engram, whatever ENGRAM_HOME says.
 
 - Where: `logs/autostart-launch.log`
 - Written by: `deploy/autostart/agent-session-run.sh`
@@ -1092,7 +1092,7 @@ Messages of the script that starts the agent. Plain text.
 
 #### `telegram-state`
 
-The id of the last Telegram message that was read.
+The id of the last Telegram update that was read.
 
 - Where: `telegram-state.json`
 - Written by: `tools/telegram_bot.py`
