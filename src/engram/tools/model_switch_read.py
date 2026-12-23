@@ -819,7 +819,11 @@ def main(argv=None) -> int:
     c.add_argument("--by", required=True, help="who decided")
     a = p.parse_args(argv)
     try:
-        return {"draw": cmd_draw, "unblind": cmd_unblind, "clear": cmd_clear}[a.cmd](a)
+        if a.cmd == "draw":
+            return cmd_draw(a)
+        if a.cmd == "unblind":
+            return cmd_unblind(a)
+        return cmd_clear(a)
     except Refusal as exc:
         print(f"model_switch_read: {exc}", file=sys.stderr)
         return 1

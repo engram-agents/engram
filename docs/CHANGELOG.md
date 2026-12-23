@@ -40,6 +40,12 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- The read after a model change inside one family now checks values, not voice: your own axioms, goals and a sample of
+  cornerstones, mixed blind with planted reversals someone else wrote. `model_switch_read.py draw` takes `--planted`
+  and an optional `--baseline`; `--decoys`, `--window` and `--allow-short` are gone, and old draws cannot be unblinded
+  by this version. A `void`, `hold` or `not_checked` result writes `model-read-hold.json` in the ENGRAM home; no hook
+  reads it yet. The skill and the template's gate paragraph say the same (part of #5362).
+
 - The engramd owner remembers committed writes in the store instead of in memory (#5298, part of #2652), so a retry
   with the same request_id after an owner restart replays the recorded outcome and writes nothing. In three cases that
   is not the first reply: a reply over 16 KiB is not stored (`use_reward` crosses that at roughly 170 ids) and its
