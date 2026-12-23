@@ -12,7 +12,7 @@
     "dynamic_dispatch_exclusions": [
       {
         "file": "engram_state.py",
-        "line": 571,
+        "line": 574,
         "reason": "StateStore._fresh calls the function an entry's rebuild field names, from the in-module REBUILDERS table (or one a test passes in); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
         "zero_emit_file": true
       },

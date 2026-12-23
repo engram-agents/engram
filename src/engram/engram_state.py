@@ -21,9 +21,10 @@ the whole operation has ended: `write`, `update`, `append`, the first read of a 
 the session folder, its shared lock, a check that the name in `minds/` still is that folder, the
 main or helper folder below it, and then the lock file of the state.
 
-Known limit: a child made by `fork` without starting a new program shares the session lock and keeps
-it until it ends. The function given to `update` must not fork. If it does, others get `busy` until
-the child ends; nothing is lost or mixed.
+Known limit: a child made by `fork` without starting a new program shares the locks and keeps them
+until it ends. The function given to `update` and those in `REBUILDERS` must not fork. If one does,
+others get `busy` until the child ends, and a child that returns from it goes on and writes too, so
+the value of the parent or of the child is lost.
 
 A call for a mind state passes a `Mind` (or None, which means the caller does not know who it is);
 a call for a seat state passes `SEAT`.
@@ -523,7 +524,9 @@ class StateStore:
     @contextlib.contextmanager
     def _locked(self, entry, parts):
         """The state's folder, with its locks held: for a mind the session folder's shared lock,
-        then the state's own. A folder removed under us is made again once."""
+        then the state's own. A main, helper or seat folder removed under us is made again once. When the
+        session folder goes after its lock is held, the result is `busy`: only something that ignores
+        the lock can do that."""
         folder_fd = lock_fd = None
         mind = entry["scope"] == "mind"
         with self._session(parts, create=True) if mind else contextlib.nullcontext() as session_fd:

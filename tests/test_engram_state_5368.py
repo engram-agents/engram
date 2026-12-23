@@ -1096,6 +1096,25 @@ def test_a_folder_removed_between_open_and_lock_is_made_again(store, data, monke
     assert store.read("recall", M).value == {"a": 2}
 
 
+def test_a_session_folder_removed_after_its_lock_gives_busy(store, data, monkeypatch):
+    store.write("recall", M, {"a": 1})
+    real = engram_state._take_lock
+    calls = []
+
+    def take_lock(folder_fd, name, deadline=None):
+        calls.append(1)
+        if len(calls) == 1:
+            shutil.rmtree(sdir(data))
+        return real(folder_fd, name, deadline)
+
+    monkeypatch.setattr(engram_state, "_take_lock", take_lock)
+    before = _fd_count()
+    assert store.write("recall", M, {"a": 2}, best_effort=True) == "busy"
+    assert _fd_count() == before
+    assert not sdir(data).exists()
+    assert store.write("recall", M, {"a": 3}) == "ok"
+
+
 def test_first_touch_looks_again_under_the_lock(store, data, monkeypatch):
     store.write("seat-pins", SEAT, {"from": "seat"})
     real = store._locked
@@ -2245,27 +2264,34 @@ FORK_LIMIT = ("a child made by fork without starting a new program shares the se
               "until it ends (see the docstring of engram_state.py)")
 
 
+FORKING_MODULES = ("os", "posix", "pty")
+
+
 def _fork_uses(source):
     """(line, what) for each way the source forks without starting a new program."""
     tree = ast.parse(source)
-    os_names = {"os"}
+    os_names = set(FORKING_MODULES)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            os_names |= {a.asname for a in node.names if a.name == "os" and a.asname}
+            os_names |= {a.asname for a in node.names if a.name in FORKING_MODULES and a.asname}
     found = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in ("fork", "forkpty"):
             if isinstance(node.value, ast.Name) and node.value.id in os_names:
-                found.append((node.lineno, "os." + node.attr))
+                found.append((node.lineno, node.value.id + "." + node.attr))
+        elif isinstance(node, ast.Attribute) and node.attr.startswith("Forking"):  # of socketserver
+            found.append((node.lineno, node.attr))
         elif isinstance(node, ast.Import):
             found += [(node.lineno, "import " + a.name) for a in node.names
                       if a.name.split(".")[0] == "multiprocessing"]
         elif isinstance(node, ast.ImportFrom) and node.level == 0:
             if node.module.split(".")[0] == "multiprocessing":
                 found.append((node.lineno, "from " + node.module))
-            elif node.module == "os":
-                found += [(node.lineno, "from os import " + a.name) for a in node.names
+            elif node.module in FORKING_MODULES:
+                found += [(node.lineno, "from %s import %s" % (node.module, a.name)) for a in node.names
                           if a.name in ("fork", "forkpty")]
+            elif node.module == "socketserver":
+                found += [(node.lineno, a.name) for a in node.names if a.name.startswith("Forking")]
     return found
 
 
@@ -2286,6 +2312,14 @@ def test_source_guard_nothing_forks_without_a_new_program():
     "from os import forkpty\n",
     "from os import fork as spawn\n",
     "from os import path, forkpty as spawn\n",
+    "import posix\nposix.fork()\n",
+    "import posix as p\np.fork()\n",
+    "from posix import fork\n",
+    "import pty\npty.fork()\n",
+    "from pty import fork\n",
+    "import socketserver\nclass S(socketserver.ForkingMixIn):\n    pass\n",
+    "import socketserver\nsocketserver.ForkingTCPServer(a, b)\n",
+    "from socketserver import ForkingTCPServer\n",
     "import multiprocessing\n",
     "import sys, multiprocessing as mp\n",
     "import multiprocessing.pool\n",
