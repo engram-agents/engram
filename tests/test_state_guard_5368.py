@@ -1183,6 +1183,19 @@ def test_a_path_that_takes_too_long_fails_with_its_line(tmp_path, source):
             _scan(tmp_path, source)
 
 
+def test_a_parameter_is_not_read_as_the_constant_of_another_module(tmp_path):
+    (tmp_path / "other.py").write_text('NAME = "shared"\n', encoding="utf-8")
+    assert _scan(tmp_path, 'def f(NAME):\n    return ENGRAM_HOME / NAME') == ["?NAME"]
+
+
+def test_a_format_string_that_cannot_be_read_gives_nothing_readable(tmp_path):
+    assert _scan(tmp_path, 'p = ENGRAM_HOME / (cfg["%s"] % "a")') == ["?cfg['%s'] % 'a'"]
+
+
+def test_a_keyword_does_not_reach_a_positional_only_parameter(tmp_path):
+    assert _scan(tmp_path, 'def f(d, /, **k):\n    return d / "n"\nf(1, d=ENGRAM_HOME)') == []
+
+
 def test_the_limit_holds_for_each_path_alone(tmp_path, monkeypatch):
     monkeypatch.setattr(sys.modules[__name__], "MAX_STEPS", 20)
     assert len(_scan(tmp_path, "".join('p = ENGRAM_HOME / "a%d"\n' % i for i in range(40)))) == 40
