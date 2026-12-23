@@ -3568,6 +3568,16 @@ def test_cl_the_same_date_counts_once_and_an_earlier_one_not_at_all(world):
     assert noted(world)["s1"][2:] == [0, int(world.now // DAY)]
 
 
+def test_cl_the_date_is_the_utc_date(world):
+    """Two looks one second apart, on both sides of midnight UTC, are two dates; two looks 23 hours
+    apart inside one UTC date are one."""
+    due(world, age=60)
+    midnight = (world.now // DAY) * DAY
+    for clock, count in ((midnight + 1, 0), (midnight + 82800, 0), (midnight + DAY - 1, 0), (midnight + DAY, 1)):
+        assert world.store.cleanup("zzzz", now=clock) == 0
+        assert noted(world)["s1"][2:] == [count, int(midnight // DAY) + count]
+
+
 def test_cl_a_first_look_in_the_future_is_a_first_look_again(world):
     due(world, age=60)
     world.once()
@@ -3636,6 +3646,11 @@ def _part_change(world, leaf, part):
         world.stamp(world.transcript, 999)
     elif part == "transcript-size":
         _keep_times(world.transcript, lambda: _grow(world.transcript))
+    elif part in ("file-time-by-a-microsecond", "transcript-time-by-a-microsecond"):
+        path = world.transcript if part.startswith("transcript") else leaf / "recall.json"
+        st = os.stat(path)
+        inside = st.st_mtime_ns % 10**9 < 5 * 10**8  # stay inside the same second
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + (1000 if inside else -1000)))
     elif part == "transcript-grew-while-its-time-went-back":
         _grow(world.transcript)
         world.stamp(world.transcript, 1030)
@@ -3643,7 +3658,8 @@ def _part_change(world, leaf, part):
 
 @pytest.mark.parametrize("part", [
     "nothing", "session-folder-time", "leaf-name", "leaf-time", "file-name", "file-time", "lock-file-time",
-    "file-size", "transcript-time", "transcript-size", "transcript-grew-while-its-time-went-back"])
+    "file-size", "transcript-time", "transcript-size", "file-time-by-a-microsecond",
+    "transcript-time-by-a-microsecond", "transcript-grew-while-its-time-went-back"])
 def test_cl_a_change_of_one_part_of_the_mark_starts_the_count_over(world, part):
     leaf = _marked_world(world)
     before = noted(world)["s1"]
