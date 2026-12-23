@@ -2581,6 +2581,20 @@ def test_cl_a_live_transcript_keeps_a_folder_that_has_a_gone_one(world, capsys):
     assert world.clean() == 0 and stderr_lines(capsys) == []
 
 
+@pytest.mark.parametrize("fresh", ["main", "helper"])
+def test_cl_one_fresh_transcript_of_two_keeps_the_folder(world, capsys, fresh):
+    """Both transcripts are there and only one is fresh. When that one is old too, the folder goes."""
+    other = world.tmp / "other.jsonl"
+    other.write_text("x")
+    world.stamp(other, 1)
+    world.record(path=str(other) if fresh == "main" else "there")
+    world.record(agent="a1", path=str(other) if fresh == "helper" else "there")
+    world.age(days=200)
+    assert world.clean() == 0 and stderr_lines(capsys) == [] and sdir(world.data).exists()
+    world.stamp(other, 15)
+    assert world.clean() == 1 and not sdir(world.data).exists()
+
+
 def test_cl_one_unclear_leaf_keeps_the_folder(world, capsys):
     world.record()
     world.record(agent="a1", path="/" + "a" * 5000)
@@ -3133,6 +3147,8 @@ def test_cl_the_random_place_is_any_place_and_no_other(store, monkeypatch):
         _random(monkeypatch, number)
         places.add(store._first(7))
     assert places == set(range(7))
+    _random(monkeypatch, 4999)  # a draw that stops at 255 would miss this place
+    assert store._first(5000) == 4999
 
 
 def test_cl_the_random_bytes_choose_the_first_folder(world, monkeypatch):

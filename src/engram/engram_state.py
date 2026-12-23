@@ -1138,7 +1138,8 @@ class StateStore:
         folder is too large to be judged.
 
         cleanup takes the exclusive lock on a session folder before it can know that the folder is young,
-        so a live session that writes a state at that moment gets `busy`.
+        so a live session gets `busy` if at that moment it writes a state, or reads one with `starts_from`
+        for the first time, which saves a copy.
 
         A quiet folder goes after CLEANUP_QUIET_DAYS when every leaf has a transcript that is there and
         unchanged that long. It goes after CLEANUP_NO_TRANSCRIPT_DAYS when a leaf has a transcript that
@@ -1315,14 +1316,16 @@ folder. The memory server sees neither the agent id nor any other sign of a help
   start must be in place before any state moves here.
 - A folder goes after 14 quiet days when every leaf has a `transcript-path` record of a transcript that
   is there and unchanged as long. It goes after 90 quiet days when a leaf has a transcript that is gone,
-  no record or a corrupt one, and every other leaf's transcript is unchanged for 14 days.
+  no record or a corrupt one, and every other leaf's transcript is unchanged for 14 days. A folder with
+  no leaf counts as one with no record.
 - It stays with no time limit for a bad or unknown name, a link in place of a folder, something that is
   not a file, another owner, a read error, an unreadable record, a transcript that cannot be checked or
   a time newer than the clock. The starting session's own folder always stays.
 - A run starts at a random place among the session folders. No number of runs is sure to reach a given
   folder.
 - Cleanup takes the exclusive lock on a session folder before it can know that the folder is young, so
-  a live session that writes a state at that moment gets `busy`.
+  a live session gets `busy` if at that moment it writes a state, or reads one with `starts_from` for
+  the first time, which saves a copy.
 - One run stops before the next folder once it has looked at 5000 entries. A folder with more entries
   than the list and the helper cap allow is kept.
 - The memory server cannot tell a helper, or a sub-agent echo, from its parent, so state it writes
