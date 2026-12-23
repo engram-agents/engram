@@ -350,9 +350,12 @@ def test_a_busy_record_write_still_lets_cleanup_run(seat):
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         new = seat.transcript("new.jsonl")
+        began = time.monotonic()
         lines = seat.run(good(new))
+        took = time.monotonic() - began
     finally:
         os.close(fd)
+    assert took < 5  # the hook is registered with 10 s, and cleanup still has to run in them
     assert json.loads(seat.record_file().read_text()) != {"path": str(new)}
     assert not seat.folder("old-one").exists()
     assert any("StateNotWritten" in line for line in lines)
@@ -389,6 +392,7 @@ def test_a_record_write_that_meets_another_cleanup_is_tried_again(seat, removed)
             while not told.exists() and not fire.done() and time.monotonic() < limit:
                 time.sleep(0.005)
             assert told.exists()
+            time.sleep(0.2)  # one more try, or a very short wait, is not enough
             if removed:
                 shutil.rmtree(seat.folder())
         finally:
@@ -398,11 +402,12 @@ def test_a_record_write_that_meets_another_cleanup_is_tried_again(seat, removed)
     assert time.time() - seat.record_file().stat().st_mtime < DAY
 
 
-def test_a_record_write_that_fails_for_another_reason_is_tried_once(seat):
+@pytest.mark.parametrize("status", ["unreadable", "corrupt"])
+def test_a_record_write_that_fails_for_another_reason_is_tried_once(seat, status):
     count = seat.tmp / "count"
     lines = seat.run(good(seat.transcript("t.jsonl")), setup=(
         "def write(name, *a, **k):\n    open(%r, 'a').write('x')\n"
-        "    raise engram_state.StateNotWritten(name, 'unreadable')\nengram_state.write = write" % str(count)))
+        "    raise engram_state.StateNotWritten(name, %r)\nengram_state.write = write" % (str(count), status)))
     assert count.read_text() == "x"
     assert len(lines) == 1 and "StateNotWritten" in lines[0]
 
