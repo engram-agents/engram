@@ -1,7 +1,7 @@
 """The declared list of ENGRAM's internal state (engram 5368).
 
-One entry per state. `engram_state.py` reads and writes the entries whose `where` is `state/`;
-no entry is there yet, so every entry below describes a file at its present path.
+One entry per state. `engram_state.py` reads and writes the entries whose `where` is `state/`.
+Only `transcript-path` is there; every other entry describes a file at its present path.
 
 Plain literals only: no import, no call, no f-string. A test parses the list without running it.
 
@@ -20,6 +20,19 @@ says; `about` says so. Its limits are set when it moves.
 """
 
 STATES = [
+    # New mind state, under state/
+    {
+        "name": "transcript-path",
+        "scope": "mind",
+        "about": "The path of one mind's transcript, as {\"path\": \"<absolute path>\"}. Cleanup stats it, "
+                 "never opens it, to see whether the mind is still in use. Nothing writes it yet.",
+        "writers": [],
+        "shape": "json",
+        "where": "state/",
+        "grows": "fixed",
+        "sensitive": True,
+        "on_compact": "keep",
+    },
     # Mind state that helpers reach (all shared or half shared today)
     {
         "name": "in-turn-recall-state",

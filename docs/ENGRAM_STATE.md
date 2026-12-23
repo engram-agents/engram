@@ -33,7 +33,16 @@ folder. The memory server sees neither the agent id nor any other sign of a help
 
 ## Limits
 
-- No cleanup exists yet; it must exist before any state moves here.
+- Cleanup removes the whole folder of a quiet session. Nothing calls it yet; a call at session
+  start must be in place before any state moves here.
+- A folder goes after 14 quiet days when every leaf has a `transcript-path` record of a transcript that
+  is there and unchanged as long. It goes after 90 quiet days when a leaf has a transcript that is gone,
+  no record or a corrupt one.
+- It stays with no time limit for a bad or unknown name, a link in place of a folder, something that is
+  not a file, another owner, a read error, an unreadable record, a transcript that cannot be checked or
+  a time newer than the clock. The starting session's own folder always stays.
+- One run stops before the next folder once it has looked at 5000 entries. A folder with more entries
+  than the list and the helper cap allow is kept.
 - The memory server cannot tell a helper, or a sub-agent echo, from its parent, so state it writes
   is kept apart per session only.
 - This is a known limit for the echo work, not settled for it: before any echo design relies on
@@ -47,6 +56,15 @@ Shape: `json` is one value, replaced whole; `rows` is lines added at the end. Fo
 not under `state/`, the file may use another format; its description says so.
 
 ### Mind state
+
+#### `transcript-path`
+
+The path of one mind's transcript, as {"path": "<absolute path>"}. Cleanup stats it, never opens it, to see whether the mind is still in use. Nothing writes it yet.
+
+- Where: `state/`
+- Written by: no writer found
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+- Limit: 65536 bytes; on compaction: keep; when corrupt: set_aside
 
 #### `in-turn-recall-state`
 

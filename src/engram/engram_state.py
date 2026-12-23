@@ -13,13 +13,16 @@ Layout under the data directory (folders 0700, files 0600)::
 Every folder is opened one level at a time, relative to its parent's descriptor, and no link is
 followed below the data directory. Writers hold a lock file per state. Readers take no lock, except
 the first read of a state with `starts_from`, which saves the copy it makes.
-No cleanup exists yet; it must exist before any state moves here.
+
+`cleanup` removes the folders of quiet sessions. `mind_state_health` counts the leaves without a usable
+transcript record or transcript, and the folders over their bound. Nothing calls them yet.
 
 For mind state, five paths also take a shared lock on the session folder itself and keep it until
 the whole operation has ended: `write`, `update`, `append`, the first read of a state with
 `starts_from`, and `on_compact`. A plain read and seat state do not take it. The order is always:
 the session folder, its shared lock, a check that the name in `minds/` still is that folder, the
-main or helper folder below it, and then the lock file of the state.
+main or helper folder below it, and then the lock file of the state. `cleanup` takes the exclusive
+lock on the session folder instead, and no lock file.
 
 Known limit: the function given to `update` and those in `REBUILDERS` must not fork. A child made by
 `fork` shares the locks that are held at that moment, and writers of that state get `busy` while it
@@ -33,6 +36,7 @@ Core module: it must not import from hooks/. `python3 engram_state.py --readme` 
 docs/ENGRAM_STATE.md.
 """
 
+import bisect
 import contextlib
 import errno
 import fcntl
@@ -52,6 +56,12 @@ STATUSES = ("ok", "missing", "trimmed", "no_mind", "unreadable", "corrupt", "too
 DEFAULT_MAX_BYTES = 64 * 1024
 MAX_HELPER_FOLDERS = 1000
 COMPACT_WAIT_SECONDS = 1.0
+
+CLEANUP_BUDGET = 5000  # entries for one run of cleanup, checked between session folders
+CLEANUP_QUIET_DAYS = 14  # when every leaf has a transcript that is there and unchanged that long
+CLEANUP_NO_TRANSCRIPT_DAYS = 90  # when a leaf has no usable transcript
+TRANSCRIPT_STATE = "transcript-path"
+_DAY = 86400
 
 # Functions named by an entry's `rebuild` field: fn(store, mind) -> value.
 REBUILDERS = {}
@@ -233,7 +243,11 @@ def _open_folder(parent_fd, name, create):
     return fd
 
 
-def _check_file(fd):
+def _ours(st):
+    return st.st_uid == os.geteuid()
+
+
+def _check_file(fd, narrow=True):
     """The open descriptor must be one regular file of ours; narrow its mode to 0600."""
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
@@ -243,7 +257,7 @@ def _check_file(fd):
         raise _Status("unreadable", errno.EPERM)
     if st.st_nlink > 1:  # 0 is a file that was replaced while we held it
         raise _Status("unreadable", errno.EMLINK)
-    if stat.S_IMODE(st.st_mode) != 0o600:
+    if narrow and stat.S_IMODE(st.st_mode) != 0o600:
         os.fchmod(fd, 0o600)
     return st
 
@@ -272,7 +286,7 @@ def _parse_rows(data):
     return rows, skipped
 
 
-def _read_file(folder_fd, entry):
+def _read_file(folder_fd, entry, narrow=True):
     """The bytes of the state's file, or None when there is none. Raises _Status."""
     try:
         fd = os.open(_file_name(entry), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
@@ -282,7 +296,7 @@ def _read_file(folder_fd, entry):
     except OSError as exc:
         raise _Status("unreadable", exc.errno) from None
     try:
-        _check_file(fd)
+        _check_file(fd, narrow)
         data = _read_at_most(fd, _max_bytes(entry) + 1)
     except OSError as exc:
         raise _Status("unreadable", exc.errno) from None
@@ -293,9 +307,9 @@ def _read_file(folder_fd, entry):
     return data
 
 
-def _load(folder_fd, entry):
+def _load(folder_fd, entry, narrow=True):
     """(status, value, skipped rows). Raises _Status for unreadable, corrupt and too_large."""
-    data = _read_file(folder_fd, entry)
+    data = _read_file(folder_fd, entry, narrow)
     if data is None:
         return "missing", None, 0
     if entry["shape"] == "rows":
@@ -405,6 +419,56 @@ def _put_file(folder_fd, entry, text):
         atomic_write_text(_file_name(entry), text, follow_symlinks=False, mode=0o600, dir_fd=folder_fd)
     except OSError as exc:
         raise _Status("unreadable", exc.errno) from None
+
+
+# ---------------------------------------------------------------- looking at folders, for cleanup
+
+class _Kept(Exception):
+    """Internal: a session folder stays, for the reason in the message."""
+
+
+def _unread(exc):
+    return "cannot be read (%s)" % errno.errorcode.get(exc.errno, "OSError")
+
+
+def _open_to_look(parent_fd, name):
+    """Open a folder below the data dir and change nothing: no link, and ours."""
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+    try:
+        if not _ours(os.fstat(fd)):
+            raise _Kept("another owner")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _entries(fd):
+    """The names in the folder open at `fd`, one at a time, so that a scan can stop early."""
+    with os.scandir(fd) as found:
+        for item in found:
+            yield item.name
+
+
+def _mark(st):
+    """What must not differ between the scan of a file and its removal."""
+    return (st.st_dev, st.st_ino, st.st_uid, stat.S_IFMT(st.st_mode), st.st_size, st.st_mtime_ns)
+
+
+class _Scan:
+    """What one session folder holds. `count` is its entries, itself included."""
+
+    def __init__(self, newest):
+        self.count = 1
+        self.newest = newest  # latest mtime of the folder, of each leaf listed and of its files
+        self.doubt = None  # the first reason to keep the folder with no time limit
+        self.over = False  # more entries than the bound; the scan stopped
+        self.failed = False  # a part of it could not be listed or opened
+        self.leaves = {}  # leaf name -> {file name: its lstat}, for the leaves listed to the end
+        self.leaf_newest = {}
+
+    def keep(self, why):
+        self.doubt = self.doubt or why
 
 
 # ---------------------------------------------------------------- the store
@@ -799,6 +863,360 @@ class StateStore:
             except OSError as exc:
                 raise _Status("unreadable", exc.errno) from None
 
+    # -- cleanup
+
+    def _transcript_entry(self):
+        """The declared transcript record, or None when the list has no usable one."""
+        entry = self.states.get(TRANSCRIPT_STATE)
+        if entry is None or (entry["scope"], entry["where"]) != ("mind", "state/"):
+            return None
+        return entry
+
+    def _mind_states(self):
+        return [e for e in self.states.values() if (e["scope"], e["where"]) == ("mind", "state/")]
+
+    def folder_bound(self):
+        """The most entries a session folder of lasting files can hold: in each of 1 +
+        MAX_HELPER_FOLDERS leaves three files for each mind state (data, lock, set-aside copy), then
+        the leaves, then the folder itself. Temp files left by killed writes are not in the bound, so a
+        folder with very many of them can be over it."""
+        leaves = 1 + MAX_HELPER_FOLDERS
+        return leaves * len(self._mind_states()) * 3 + leaves + 1
+
+    def _known_names(self):
+        """A test: is this a file name that the module itself makes in a leaf?"""
+        lasting, stems = set(), []
+        for entry in self._mind_states():
+            data, aside = _file_name(entry), entry["name"] + ".corrupt"
+            lasting |= {data, aside, entry["name"] + ".lock"}
+            stems += [data, aside]
+        # a killed atomic write leaves <file>.<16 hex>.tmp
+        temp = re.compile(r"(?:%s)\.[0-9a-f]{16}\.tmp" % "|".join(map(re.escape, stems)))
+        return lambda name: name in lasting or (bool(stems) and temp.fullmatch(name) is not None)
+
+    @contextlib.contextmanager
+    def _minds(self):
+        """The descriptor of state/minds, or None when it is absent. Changes nothing."""
+        fd = self._open_root()
+        try:
+            for part in ("state", "minds"):
+                try:
+                    nxt = _open_to_look(fd, part)
+                except FileNotFoundError:
+                    nxt = None
+                os.close(fd)
+                fd = nxt
+                if fd is None:
+                    break
+            yield fd
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def _scan(self, session_fd, known, bound):
+        """List one session folder, one leaf open at a time. Stops at bound + 1 entries."""
+        scan = _Scan(os.fstat(session_fd).st_mtime)
+        try:
+            for leaf in _entries(session_fd):
+                scan.count += 1
+                if scan.count > bound:
+                    scan.over = True
+                    break
+                st = os.stat(leaf, dir_fd=session_fd, follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode):
+                    scan.keep("a link in place of a folder")
+                elif not (stat.S_ISDIR(st.st_mode)
+                          and (leaf == "main" or leaf.startswith("helper-") and _good_id(leaf[7:]))):
+                    scan.keep("unknown file or folder")
+                else:
+                    self._scan_leaf(scan, session_fd, leaf, known, bound)
+                    if scan.over:
+                        break
+        except OSError as exc:
+            scan.failed = True
+            scan.keep(_unread(exc))
+        return scan
+
+    def _scan_leaf(self, scan, session_fd, leaf, known, bound):
+        try:
+            fd = _open_to_look(session_fd, leaf)
+            try:
+                newest = os.fstat(fd).st_mtime
+                files = {}
+                for name in _entries(fd):
+                    scan.count += 1
+                    if scan.count > bound:
+                        scan.over = True
+                        return
+                    st = files[name] = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    newest = max(newest, st.st_mtime)
+                    if not known(name):
+                        scan.keep("unknown file or folder")
+                    elif not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+                        scan.keep("not a file")
+                    elif not _ours(st):
+                        scan.keep("another owner")
+            finally:
+                os.close(fd)
+        except _Kept as why:
+            scan.failed = True
+            scan.keep(str(why))
+            return
+        except OSError as exc:
+            scan.failed = True
+            scan.keep(_unread(exc))
+            return
+        scan.leaves[leaf] = files
+        scan.leaf_newest[leaf] = newest
+        scan.newest = max(scan.newest, newest)
+
+    def _record(self, session_fd, leaf, entry):
+        """What the transcript record of one leaf leads to: (kind, mtime of the transcript). The kinds
+        are there, gone, missing, corrupt, unchecked and unreadable. The transcript is only statted."""
+        fd = _open_to_look(session_fd, leaf)
+        try:
+            status, value, _ = _load(fd, entry, narrow=False)
+        except _Status as stop:
+            return ("corrupt" if stop.status in ("corrupt", "too_large") else "unreadable"), None
+        finally:
+            os.close(fd)
+        if status == "missing":
+            return "missing", None
+        path = value.get("path")  # _load gives an ok value only as a dict
+        if not (isinstance(path, str) and os.path.isabs(path)):
+            return "corrupt", None
+        try:
+            return "there", os.stat(path).st_mtime
+        except (FileNotFoundError, NotADirectoryError):
+            return "gone", None
+        except OSError:
+            return "unchecked", None
+        except ValueError:  # a NUL; a lone surrogate raises UnicodeEncodeError, which is a ValueError
+            return "corrupt", None
+
+    def _judge(self, session_fd, scan, entry, now, bound):
+        """(may the folder go, the words for its line). The words are None for a recent folder.
+        Quiet time comes from mtime: of each file (of a link itself), of each leaf folder and of the
+        session folder. A write changes the file's; making, renaming or removing a file changes the
+        folder's. ctime is not used: narrowing a mode moves it."""
+        if scan.over:
+            return False, "over bound: %d entries seen, bound %d" % (scan.count, bound)
+        if scan.doubt:
+            return False, scan.doubt
+        if scan.newest > now:
+            return False, "an entry newer than the clock"
+        quiet = now - scan.newest
+        if quiet < CLEANUP_QUIET_DAYS * _DAY:
+            return False, None
+        records = [self._record(session_fd, leaf, entry) for leaf in sorted(scan.leaves)]
+        kinds = {kind for kind, _ in records}
+        if "unreadable" in kinds:
+            return False, "transcript record unreadable"
+        if "unchecked" in kinds:
+            return False, "transcript cannot be checked"
+        changed = [at for kind, at in records if kind == "there"]
+        if any(at > now for at in changed):
+            return False, "transcript newer than the clock"
+        if any(now - at < CLEANUP_QUIET_DAYS * _DAY for at in changed):
+            return False, None
+        days = CLEANUP_NO_TRANSCRIPT_DAYS
+        if "gone" in kinds:
+            why = "transcript gone"
+        elif "missing" in kinds:
+            why = "no transcript record"
+        elif "corrupt" in kinds:
+            why = "transcript record corrupt"
+        elif records:
+            why, days = "transcript unchanged", CLEANUP_QUIET_DAYS
+        else:
+            why = "no transcript record"  # no leaf at all, so no record
+        if quiet < days * _DAY:
+            return False, why
+        return True, "%s, quiet %d days" % (why, quiet // _DAY)
+
+    def _delete(self, minds_fd, session_fd, sid, scan, why):
+        """Remove what the scan saw, one leaf open at a time. True when the folder is gone."""
+        files = folders = 0
+        stopped = "changed since the scan"
+        try:
+            if set(os.listdir(session_fd)) == set(scan.leaves):
+                for leaf in sorted(scan.leaves):
+                    seen = scan.leaves[leaf]
+                    fd = _open_to_look(session_fd, leaf)
+                    try:
+                        if set(os.listdir(fd)) != set(seen):
+                            raise _Kept(stopped)
+                        for name in sorted(seen):
+                            self._before_unlink(fd, name)
+                            if _mark(os.stat(name, dir_fd=fd, follow_symlinks=False)) != _mark(seen[name]):
+                                raise _Kept(stopped)
+                            os.unlink(name, dir_fd=fd)
+                            files += 1
+                    finally:
+                        os.close(fd)
+                    os.rmdir(leaf, dir_fd=session_fd)
+                    folders += 1
+                os.rmdir(sid, dir_fd=minds_fd)
+                _say("cleanup: removed a session folder: %s (%d files)" % (why, files))
+                return True
+        except _Kept as kept:
+            stopped = str(kept)
+        except FileNotFoundError:
+            pass  # something the scan saw is gone: changed since the scan
+        except OSError as exc:
+            stopped = "cannot be removed (%s)" % errno.errorcode.get(exc.errno, "OSError")
+        if files or folders:
+            _say("cleanup: partly removed a session folder, %d files gone, %s" % (files, stopped))
+        else:
+            _say("cleanup: kept a session folder, %s (%d entries)" % (stopped, scan.count))
+        return False
+
+    def _after_scan(self):
+        """Test seam: after a folder was judged free to go, before anything of it is removed."""
+
+    def _before_unlink(self, folder_fd, name):
+        """Test seam: just before one file is checked again and removed."""
+
+    def _clean_one(self, minds_fd, sid, entry, now, known, bound):
+        """Judge one name in minds/ and remove it if it may go: (entries looked at, was it removed)."""
+        count = 1
+        try:
+            if not _good_id(sid):
+                raise _Kept("bad name")
+            st = os.stat(sid, dir_fd=minds_fd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                raise _Kept("a link in place of a folder")
+            if not stat.S_ISDIR(st.st_mode):
+                raise _Kept("unknown file or folder")
+            fd = _open_to_look(minds_fd, sid)
+            try:
+                try:
+                    _flock_by(fd, fcntl.LOCK_EX, None)
+                except _Status:
+                    raise _Kept("busy") from None
+                # The tie, once: from here on only a holder of this lock may remove the name.
+                if not _still_named(fd, minds_fd, sid):
+                    raise _Kept("replaced or gone before the lock")
+                scan = self._scan(fd, known, bound)
+                count = scan.count
+                go, why = self._judge(fd, scan, entry, now, bound)
+                if go:
+                    self._after_scan()
+                    return count, self._delete(minds_fd, fd, sid, scan, why)
+            finally:
+                os.close(fd)
+        except FileNotFoundError:
+            return count, False  # gone while we looked: nothing to keep or remove
+        except _Kept as kept:
+            why = str(kept)
+        except OSError as exc:
+            why = _unread(exc)
+        if why is not None:
+            _say("cleanup: kept a session folder, %s (%d entries)" % (why, count))
+        return count, False
+
+    def cleanup(self, starting_session_id, now=None):
+        """Remove the folders of quiet sessions. A folder is judged as a whole; only an error or a change
+        during the removal can leave a part of one. Returns how many folders are gone.
+
+        The names in minds/ are taken in sorted order, from the first one after the starting id and
+        round once. The starting session's own folder is not looked at. One run stops before the next
+        folder once it has looked at CLEANUP_BUDGET entries; a folder it began is judged whole.
+        `folder_bound` says when a folder is too large to be judged.
+
+        A quiet folder goes after CLEANUP_QUIET_DAYS when every leaf has a transcript that is there and
+        unchanged that long, and after CLEANUP_NO_TRANSCRIPT_DAYS when a leaf has a transcript that is
+        gone, or no record, or a corrupt one; a folder with no leaf counts as one with no record. It
+        stays however old for: a bad or unknown name, a link in place of a folder, something that is not
+        a file, another owner, a read error, an unreadable record, a transcript that cannot be checked,
+        a time newer than the clock, a lock that is not free, or more entries than the bound.
+        With no usable starting id, or a list without the transcript record, nothing is removed."""
+        if not _good_id(starting_session_id):
+            _say("cleanup: no usable starting session id; nothing removed")
+            return 0
+        entry = self._transcript_entry()
+        if entry is None:
+            _say("cleanup: no transcript record in the list; nothing removed")
+            return 0
+        now = time.time() if now is None else now
+        known, bound = self._known_names(), self.folder_bound()
+        removed = looked = 0
+        try:
+            with self._minds() as minds_fd:
+                if minds_fd is None:
+                    return 0
+                names = sorted(os.listdir(minds_fd))
+                start = bisect.bisect_right(names, starting_session_id)
+                for sid in names[start:] + names[:start]:
+                    if sid == starting_session_id:
+                        continue
+                    if looked >= CLEANUP_BUDGET:
+                        break
+                    count, gone = self._clean_one(minds_fd, sid, entry, now, known, bound)
+                    looked += count
+                    removed += gone
+        except _Status as stop:
+            _report("cleanup", stop.status, stop.err)
+        except _Kept as kept:
+            _say("cleanup: %s; nothing removed" % kept)
+        except OSError as exc:
+            _say("cleanup: %s" % _unread(exc))
+        return removed
+
+    def mind_state_health(self, now=None):
+        """Numbers about the mind folders, for a health check. It only reads, and takes no lock.
+
+        `declared`: does the list have the transcript record. `no_record`, `gone`, `corrupt`: how many
+        leaves have no record, a transcript that is gone, or a corrupt record, each with the whole days
+        since the oldest such leaf last changed. A leaf whose record is unreadable, or whose transcript
+        cannot be checked, is in none of the three. `over_bound`: folders over `folder_bound`; their
+        leaves are not counted. `not_read`: names in minds/ that are a bad name or no folder, or where
+        something raised an error or a leaf had another owner. A link is not followed. A count is None
+        when it is unknown: the three leaf counts without a declared record, and every count when
+        minds/ itself cannot be read.
+
+        It has no budget: it lists every session folder, up to the bound + 1 entries each, and for
+        each leaf reads the record and stats the transcript."""
+        now = time.time() if now is None else now
+        entry = self._transcript_entry()
+        kinds = {"missing": "no_record", "gone": "gone", "corrupt": "corrupt"}
+        out = {"declared": entry is not None, "over_bound": 0, "not_read": 0}
+        for key in kinds.values():
+            out[key] = None if entry is None else {"leaves": 0, "oldest_days": None}
+        known, bound = self._known_names(), self.folder_bound()
+        try:
+            with self._minds() as minds_fd:
+                for sid in [] if minds_fd is None else os.listdir(minds_fd):
+                    try:
+                        if not _good_id(sid):
+                            out["not_read"] += 1
+                            continue
+                        fd = _open_to_look(minds_fd, sid)
+                        try:
+                            scan = self._scan(fd, known, bound)
+                            if scan.over:
+                                out["over_bound"] += 1
+                                continue
+                            failed = scan.failed
+                            for leaf in scan.leaves if entry is not None else ():
+                                key = kinds.get(self._record(fd, leaf, entry)[0])
+                                if key is None:
+                                    continue
+                                days = int(max(0, now - scan.leaf_newest[leaf]) // _DAY)
+                                out[key]["leaves"] += 1
+                                out[key]["oldest_days"] = max(days, out[key]["oldest_days"] or 0)
+                            out["not_read"] += failed
+                        finally:
+                            os.close(fd)
+                    except FileNotFoundError:
+                        continue
+                    except (_Kept, OSError):
+                        out["not_read"] += 1
+        except (_Status, _Kept, OSError):
+            for key in ("over_bound", "not_read", *kinds.values()):
+                out[key] = None
+        return out
+
 
 # ---------------------------------------------------------------- module-level calls
 
@@ -826,6 +1244,14 @@ def append(name, mind, row, best_effort=False):
 
 def on_compact(mind):
     return _default_store().on_compact(mind)
+
+
+def cleanup(starting_session_id, now=None):
+    return _default_store().cleanup(starting_session_id, now)
+
+
+def mind_state_health(now=None):
+    return _default_store().mind_state_health(now)
 
 
 # ---------------------------------------------------------------- the README
@@ -865,7 +1291,16 @@ folder. The memory server sees neither the agent id nor any other sign of a help
 
 ## Limits
 
-- No cleanup exists yet; it must exist before any state moves here.
+- Cleanup removes the whole folder of a quiet session. Nothing calls it yet; a call at session
+  start must be in place before any state moves here.
+- A folder goes after 14 quiet days when every leaf has a `transcript-path` record of a transcript that
+  is there and unchanged as long. It goes after 90 quiet days when a leaf has a transcript that is gone,
+  no record or a corrupt one.
+- It stays with no time limit for a bad or unknown name, a link in place of a folder, something that is
+  not a file, another owner, a read error, an unreadable record, a transcript that cannot be checked or
+  a time newer than the clock. The starting session's own folder always stays.
+- One run stops before the next folder once it has looked at 5000 entries. A folder with more entries
+  than the list and the helper cap allow is kept.
 - The memory server cannot tell a helper, or a sub-agent echo, from its parent, so state it writes
   is kept apart per session only.
 - This is a known limit for the echo work, not settled for it: before any echo design relies on
