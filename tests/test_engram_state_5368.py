@@ -3228,7 +3228,11 @@ def test_cl_a_garbage_name_does_not_stop_the_walk(world):
     world.age("s1", days=20)
     minds = world.data / "state" / "minds"
     (minds / "A garbage name").write_text("x")
-    (minds / b"\xff".decode("utf-8", "surrogateescape")).mkdir()
+    try:
+        (minds / b"\xff".decode("utf-8", "surrogateescape")).mkdir()
+    except OSError as exc:
+        if exc.errno != errno.EILSEQ:  # the Mac file system takes no name that is not UTF-8
+            raise
     assert world.clean("0") == 1 and not sdir(world.data).exists()
 
 
