@@ -995,7 +995,8 @@ class StateStore:
             return "corrupt", None
 
     def _judge(self, session_fd, scan, entry, now, bound):
-        """(may the folder go, the words for its line). The words are None for a recent folder.
+        """(may the folder go, the words for its line). The words are None for a folder that
+        only waits for its 14 or 90 days: that is the ordinary case, and `mind_state_health` counts it.
         Quiet time comes from mtime: of each file (of a link itself), of each leaf folder and of the
         session folder. A write changes the file's; making, renaming or removing a file changes the
         folder's. ctime is not used: narrowing a mode moves it."""
@@ -1031,7 +1032,7 @@ class StateStore:
         else:
             why = "no transcript record"  # no leaf at all, so no record
         if quiet < days * _DAY:
-            return False, why
+            return False, None
         return True, "%s, quiet %d days" % (why, quiet // _DAY)
 
     def _delete(self, minds_fd, session_fd, sid, scan, why):

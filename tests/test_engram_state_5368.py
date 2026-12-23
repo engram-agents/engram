@@ -2464,7 +2464,7 @@ def test_cl_90_day_rows(world, capsys, row):
     world.age(days=89)
     capsys.readouterr()
     assert world.clean() == 0 and sdir(world.data).exists()
-    assert "kept a session folder, " + words in the_line(capsys)
+    assert stderr_lines(capsys) == []  # waiting is the ordinary case: a line each would be dozens at every start
     world.age(days=91)
     assert world.clean() == 1 and not sdir(world.data).exists()
     assert "removed a session folder: %s, quiet 91 days" % words in the_line(capsys)
@@ -2517,8 +2517,7 @@ def test_cl_one_leaf_in_a_90_day_case_makes_the_folder_wait(world, capsys, main,
     world.record(path=main)
     world.record(agent="a1", path=helper)
     world.age(days=20)
-    assert world.clean() == 0
-    assert "transcript gone" in the_line(capsys)
+    assert world.clean() == 0 and stderr_lines(capsys) == []
     world.age(days=91)
     assert world.clean() == 1
     assert "transcript gone, quiet 91 days" in the_line(capsys)
@@ -2531,10 +2530,10 @@ def test_cl_a_leaf_without_a_usable_record_makes_the_folder_wait(world, capsys, 
     world.record(agent="a1", **kw)
     world.age(days=20)
     capsys.readouterr()
-    assert world.clean() == 0
-    assert words in the_line(capsys)
+    assert world.clean() == 0 and stderr_lines(capsys) == []
     world.age(days=91)
     assert world.clean() == 1
+    assert words in the_line(capsys)
 
 
 @pytest.mark.parametrize("field", ["st_dev", "st_ino", "st_uid", "st_mode", "st_size", "st_mtime_ns"])
@@ -2580,7 +2579,7 @@ def test_cl_a_gone_transcript_and_an_unknown_file_stays(world, capsys):
 def test_cl_a_session_folder_with_no_leaf_waits_90_days(world, capsys):
     sdir(world.data).mkdir(parents=True)
     world.age(days=89)
-    assert world.clean() == 0 and "no transcript record" in the_line(capsys)
+    assert world.clean() == 0 and stderr_lines(capsys) == []
     world.age(days=91)
     assert world.clean() == 1
 
