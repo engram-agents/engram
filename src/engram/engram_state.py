@@ -1215,8 +1215,8 @@ class StateStore:
         one: the folder still needs its 14 or 90 quiet days by the right clock, but the wait after them can
         shrink to nothing, because a date counted by a wrong clock stays counted once the right clock is
         past it. (3) It was behind when a session was last used, and is right afterwards: the files look
-        older by that much, so that much of the 14 or 90 quiet days is skipped, and when it skips them all,
-        only the wait is left. (4) A session that is resumed only after eight dates on which it was found
+        older by that much, so up to that much of the 14 or 90 quiet days is skipped, and when it skips them
+        all, only the wait is left. (4) A session that is resumed only after eight dates on which it was found
         due has lost its folder.
 
         The note's lock is held from its read, over all folders, to its write, so two runs at one time
@@ -1428,8 +1428,8 @@ folder. The memory server sees neither the agent id nor any other sign of a help
   needs its 14 or 90 quiet days by the right clock, but the wait after them can shrink to nothing: a date
   counted by a wrong clock stays counted once the right clock is past it.
 - Limit: a clock that was behind when a session was last used, and is right afterwards. The files look older
-  by that much, so that much of the 14 or 90 quiet days is skipped. When it skips them all, only the wait
-  for 7 later dates is left.
+  by that much, so up to that much of the 14 or 90 quiet days is skipped. When it skips them all, only the
+  wait for 7 later dates is left.
 - Limit: a session that is resumed only after eight dates on which it was found due has lost its folder.
 - Each start of a main session that names a usable transcript path writes the record again. That makes the
   folder young, also when the session is resumed after a long pause. If the record is not written,
