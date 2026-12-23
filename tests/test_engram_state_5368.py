@@ -7,6 +7,7 @@ that belong to the guard PR and the S5 rows that belong to the cleanup PR) and t
 import ast
 import contextlib
 import errno
+import fcntl
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -477,6 +479,8 @@ def test_lock_removed_under_us_is_reopened_once(store, data, monkeypatch):
 
     def flock(fd, op, times=1):
         real(fd, op)
+        if op & fcntl.LOCK_SH:
+            return  # the session lock: this cell counts the state's lock file only
         calls.append(1)
         if len(calls) <= times:
             os.unlink(lock)
@@ -967,6 +971,8 @@ def test_a_lock_file_replaced_under_us_is_not_trusted(store, data, monkeypatch):
 
     def flock(fd, op):
         real(fd, op)
+        if op & fcntl.LOCK_SH:
+            return  # the session lock: this cell counts the state's lock file only
         calls.append(1)
         if len(calls) == 1:
             other = lock.with_name("other")
@@ -1740,3 +1746,558 @@ def test_update_on_a_corrupt_file_does_not_begin_from_the_seat_value(store, data
     seen = []
     assert store.update("pins", M, lambda v: seen.append(v) or {"a": 1}) == "ok"
     assert seen == [{}]
+
+
+# ---------------------------------------------------------------- S5: the session lock
+
+def sdir(data, sid="s1"):
+    return data / "state" / "minds" / sid
+
+
+@contextlib.contextmanager
+def held_session(data, sid="s1"):
+    """The exclusive lock a cleanup would take, held on the session folder's own descriptor."""
+    path = sdir(data, sid)
+    path.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def session_is_free(data, sid="s1"):
+    """Could a cleanup take its lock now?"""
+    try:
+        with held_session(data, sid):
+            return True
+    except BlockingIOError:
+        return False
+
+
+def _fd_count():
+    return len(os.listdir("/dev/fd"))
+
+
+# Every path that changes something. `first-read` and `append-update` need a seat value.
+CHANGING = {
+    "write": lambda s: s.write("recall", M, {"a": 2}, best_effort=True),
+    "update": lambda s: s.update("recall", M, lambda v: {"a": 2}, best_effort=True),
+    "append": lambda s: s.append("shown", M, {"i": 2}, best_effort=True),
+    "append-update": lambda s: s.append("log", M, {"i": 2}, best_effort=True),
+    "first-read": lambda s: s.read("pins", M).status,
+}
+SESSION_STATES = STATES + ROWS_COPY
+
+
+def _ready_store(data):
+    s = StateStore(data, states=SESSION_STATES, rebuilders=REBUILDERS)
+    s.write("seat-pins", SEAT, {"pins": [1]})
+    s.write("seat-log", SEAT, [{"i": 0}])
+    return s
+
+
+@pytest.mark.parametrize("leaf", ["there", "absent"])
+@pytest.mark.parametrize("call", CHANGING)
+def test_session_lock_held_by_another_gives_busy_and_changes_nothing(data, capsys, monkeypatch, call, leaf):
+    s = _ready_store(data)
+    if leaf == "there":
+        s.write("recall", M, {"a": 1})
+        s.append("shown", M, {"i": 1})
+    with held_session(data):
+        before = listing(data)
+        capsys.readouterr()
+
+        def no_wait(seconds):
+            raise AssertionError("the default is not to wait")
+
+        monkeypatch.setattr(engram_state, "time", SimpleNamespace(monotonic=time.monotonic, sleep=no_wait))
+        assert CHANGING[call](s) == "busy"
+        assert listing(data) == before
+    if call != "first-read":  # a read reports its status, as it does for a held state lock
+        assert stderr_lines(capsys) == []
+
+
+def test_session_lock_held_by_another_raises_busy(store, data):
+    with held_session(data):
+        with pytest.raises(StateNotWritten) as e:
+            store.write("recall", M, {"a": 1})
+    assert e.value.status == "busy"
+
+
+def test_on_compact_against_a_held_session_lock_names_every_state_and_clears_none(store, data, capsys):
+    store.write("recall", M, {"a": 1})
+    store.append("shown", M, {"a": 1})
+    store.write("third", M, {"a": 1})
+    capsys.readouterr()
+    with held_session(data):
+        before = listing(data)
+        start = time.monotonic()
+        got = store.on_compact(M)
+        took = time.monotonic() - start
+        assert listing(data) == before
+    assert got == {"recall": "busy", "shown": "busy", "third": "busy"}
+    assert 0.8 < took < 3
+    assert stderr_lines(capsys) == ["[engram state] %s: busy" % n for n in ("recall", "shown", "third")]
+
+
+def test_on_compact_clears_when_the_session_lock_becomes_free_in_time(store, data, monkeypatch):
+    store.write("recall", M, {"a": 1})
+    waited = []
+    with held_session(data) as fd:
+        def let_go(seconds):
+            waited.append(seconds)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+        monkeypatch.setattr(engram_state, "time", SimpleNamespace(monotonic=time.monotonic, sleep=let_go))
+        assert store.on_compact(M) == {"recall": "ok", "shown": "missing", "third": "missing"}
+    assert len(waited) == 1
+
+
+def test_on_compact_has_one_deadline_for_the_session_and_the_state_locks(store, data, monkeypatch):
+    store.write("recall", M, {"a": 1})
+    now = [0.0]
+    with held_session(data) as fd, Holder(mdir(data) / "recall.lock"):
+        def tick(seconds):
+            now[0] += 0.6
+            if now[0] > 0.5:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+        monkeypatch.setattr(engram_state, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=tick))
+        assert store.on_compact(M)["recall"] == "busy"
+    assert now[0] == pytest.approx(1.2), "one second for the whole call, not one for each lock"
+
+
+def test_on_compact_takes_the_session_lock_once(store, data, monkeypatch):
+    for name in ("recall", "third"):
+        store.write(name, M, {})
+    real = fcntl.flock
+    shared = []
+
+    def flock(fd, op):
+        real(fd, op)
+        if op & fcntl.LOCK_SH:
+            shared.append(1)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    assert store.on_compact(M)["third"] == "ok"
+    assert len(shared) == 1
+
+
+@pytest.mark.parametrize("path", ["write", "update", "append", "append-update", "first-read", "on_compact"])
+def test_the_session_lock_is_held_during_the_operation(data, monkeypatch, path):
+    s = _ready_store(data)
+    s.write("recall", M, {"a": 1})
+    free = []
+
+    def probe_then(real):
+        def wrapped(*args, **kw):
+            free.append(session_is_free(data))
+            return real(*args, **kw)
+        return wrapped
+
+    with monkeypatch.context() as m:
+        if path == "write":
+            m.setattr(engram_state, "atomic_write_text", probe_then(engram_state.atomic_write_text))
+            s.write("recall", M, {"a": 2})
+        elif path == "update":
+            s.update("recall", M, lambda v: free.append(session_is_free(data)) or v)
+        elif path == "append":
+            m.setattr(os, "write", probe_then(os.write))
+            s.append("shown", M, {"i": 1})
+        elif path == "append-update":
+            m.setattr(engram_state, "atomic_write_text", probe_then(engram_state.atomic_write_text))
+            s.append("log", M, {"i": 1})
+        elif path == "first-read":
+            m.setattr(engram_state, "atomic_write_text", probe_then(engram_state.atomic_write_text))
+            s.read("pins", M)
+        else:
+            m.setattr(os, "unlink", probe_then(os.unlink))
+            assert s.on_compact(M)["recall"] == "ok"
+    assert free and not any(free)
+    assert session_is_free(data), "let go after the call"
+
+
+def _at_the_session_lock(monkeypatch, action, times=1):
+    """Run `action` after the session folder is opened and before it is locked. Returns the calls."""
+    real = fcntl.flock
+    calls = []
+
+    def flock(fd, op):
+        if op & fcntl.LOCK_SH:
+            calls.append(1)
+            if len(calls) <= times:
+                action()
+        real(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    return calls
+
+
+REMOVE = "import shutil, sys\nshutil.rmtree(sys.argv[1])\n"
+REMOVE_AND_MAKE = "import os, shutil, sys\nshutil.rmtree(sys.argv[1])\nos.mkdir(sys.argv[1], 0o700)\n"
+MOVE_AND_MAKE = "import os, sys\nos.rename(sys.argv[1], sys.argv[2])\nos.mkdir(sys.argv[1], 0o700)\n"
+
+
+def _other_process(code, *args):
+    proc = child(code, *args)
+    proc.communicate(timeout=30)
+    assert proc.returncode == 0
+
+
+@pytest.mark.parametrize("code", [REMOVE, REMOVE_AND_MAKE, MOVE_AND_MAKE],
+                         ids=["removed", "made-again", "moved-and-made-again"])
+@pytest.mark.parametrize("call", ["write", "update", "append"])
+def test_a_session_folder_replaced_before_the_lock_is_seen_at_the_tie(data, tmp_path, monkeypatch, call, code):
+    s = _ready_store(data)
+    s.write("recall", M, {"a": 1})
+    old = tmp_path / "old"
+    calls = _at_the_session_lock(monkeypatch, lambda: _other_process(code, sdir(data), old))
+    assert CHANGING[call](s) == "ok"
+    assert len(calls) == 2
+    name = "shown.jsonl" if call == "append" else "recall.json"
+    assert b"2" in (mdir(data) / name).read_bytes(), "the value is in the folder at the name"
+    if old.exists():
+        assert (old / "main" / "recall.json").read_text() == '{"a": 1}'
+        assert not (old / "main" / "shown.jsonl").exists()
+
+
+def test_a_link_to_the_held_folder_is_not_its_name(store, data, tmp_path, monkeypatch):
+    store.write("recall", M, {"a": 1})
+    old = tmp_path / "old"
+
+    def move_and_link():
+        os.rename(sdir(data), old)
+        os.symlink(old, sdir(data))
+
+    _at_the_session_lock(monkeypatch, move_and_link)
+    assert store.write("recall", M, {"a": 2}, best_effort=True) == "unreadable"
+    assert (old / "main" / "recall.json").read_text() == '{"a": 1}'
+
+
+def test_on_compact_clears_below_the_folder_it_holds(store, data, tmp_path, monkeypatch):
+    """A folder that takes the name after the tie is not locked, so nothing in it is cleared."""
+    store.write("recall", M, {"a": 1})
+    new = tmp_path / "new"
+    real = engram_state._still_named
+
+    def then_replace(*args):
+        same = real(*args)
+        shutil.copytree(sdir(data), new)
+        os.rename(sdir(data), tmp_path / "held")
+        os.rename(new, sdir(data))
+        return same
+
+    monkeypatch.setattr(engram_state, "_still_named", then_replace)
+    assert store.on_compact(M)["recall"] == "ok"
+    assert not (tmp_path / "held" / "main" / "recall.json").exists()
+    assert (mdir(data) / "recall.json").exists()
+
+
+def test_a_session_folder_removed_before_it_is_opened_is_made_again(store, data, monkeypatch):
+    """Removed between the mkdir and the open: there is no descriptor to compare yet."""
+    real = engram_state._open_folder
+    calls = []
+
+    def open_folder(parent_fd, name, create):
+        if name == "s1":
+            calls.append(1)
+            if len(calls) == 1:
+                raise FileNotFoundError(errno.ENOENT, "gone")
+        return real(parent_fd, name, create)
+
+    monkeypatch.setattr(engram_state, "_open_folder", open_folder)
+    assert store.write("recall", M, {"a": 1}) == "ok"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("call", CHANGING)
+def test_a_session_folder_replaced_twice_gives_busy(data, monkeypatch, capsys, call):
+    s = _ready_store(data)
+    s.write("recall", M, {"a": 1})
+    capsys.readouterr()
+    calls = _at_the_session_lock(monkeypatch, lambda: shutil.rmtree(sdir(data)), times=99)
+    before = _fd_count()
+    assert CHANGING[call](s) == "busy"
+    assert len(calls) == 2
+    assert _fd_count() == before
+    if call != "first-read":
+        assert stderr_lines(capsys) == []
+
+
+@pytest.mark.parametrize("how", ["removed", "moved"])
+def test_on_compact_with_the_folder_gone_at_the_tie_says_missing(store, data, tmp_path, monkeypatch, how):
+    store.write("recall", M, {"a": 1})
+    old = tmp_path / "old"
+    gone = {"removed": lambda: shutil.rmtree(sdir(data)), "moved": lambda: os.rename(sdir(data), old)}
+    _at_the_session_lock(monkeypatch, gone[how])
+    assert store.on_compact(M) == {"recall": "missing", "shown": "missing", "third": "missing"}
+    assert not sdir(data).exists()
+    if how == "moved":
+        assert (old / "main" / "recall.json").exists(), "nothing is cleared in a folder that lost its name"
+
+
+def test_on_compact_with_the_folder_replaced_twice_says_busy(store, data, tmp_path, monkeypatch):
+    store.write("recall", M, {"a": 1})
+    moved = []
+
+    def replace():
+        moved.append(1)
+        os.rename(sdir(data), tmp_path / ("old%d" % len(moved)))
+        sdir(data).mkdir(mode=0o700)
+
+    _at_the_session_lock(monkeypatch, replace, times=99)
+    assert set(store.on_compact(M).values()) == {"busy"}
+    assert len(moved) == 2
+
+
+def test_on_compact_with_no_leaf_makes_no_leaf(store, data):
+    sdir(data).mkdir(parents=True)
+    assert set(store.on_compact(M).values()) == {"missing"}
+    assert os.listdir(sdir(data)) == []
+
+
+def test_two_updates_of_one_state_at_once_lose_nothing(store):
+    """The second writer arrives while the first is between its read and its write."""
+    second = []
+
+    def first(v):
+        second.append(store.update("counter", M, lambda w: {"n": w.get("n", 0) + 1}, best_effort=True))
+        return {"n": v.get("n", 0) + 1}
+
+    assert store.update("counter", M, first) == "ok"
+    assert second == ["busy"], "the state's own lock keeps the second writer out"
+    assert store.read("counter", M).value == {"n": 1}
+
+
+HOLD_DIR = """
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+fcntl.flock(fd, fcntl.LOCK_EX)
+print("held", flush=True)
+sys.stdin.read()
+"""
+
+
+@contextlib.contextmanager
+def dir_holder(path):
+    """Another process that holds a folder's exclusive lock until the block ends."""
+    proc = child(HOLD_DIR, path)
+    try:
+        assert proc.stdout.readline().strip() == "held"
+        yield proc
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_a_plain_read_works_under_an_exclusive_session_lock(store, data):
+    store.write("recall", M, {"a": 1})
+    with dir_holder(sdir(data)):
+        r = store.read("recall", M)
+        assert (r.status, r.value) == ("ok", {"a": 1})
+        assert store.read("counter", M).status == "missing"
+
+
+def test_seat_state_takes_no_folder_lock(store, data, monkeypatch):
+    real = fcntl.flock
+    folders = []
+
+    def flock(fd, op):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            folders.append(op)
+        real(fd, op)
+
+    with held_session(data):
+        monkeypatch.setattr(fcntl, "flock", flock)
+        assert store.write("seat-pins", SEAT, {"a": 1}) == "ok"
+        assert store.update("seat-pins", SEAT, lambda v: v) == "ok"
+        assert store.append("seat-log", SEAT, {"i": 1}) == "ok"
+        assert folders == []
+
+
+HOLD_UPDATE = """
+import sys
+import engram_state
+s = engram_state.StateStore(sys.argv[1], states=[{"name": "counter", "scope": "mind",
+    "about": "t", "writers": [], "shape": "json", "where": "state/", "grows": "fixed",
+    "sensitive": True}])
+def wait(v):
+    print("inside", flush=True)
+    sys.stdin.read()
+    return {"n": 1}
+print(s.update("counter", engram_state.Mind("s1"), wait, best_effort=True), flush=True)
+"""
+
+
+def test_two_writers_of_two_states_of_one_session_both_succeed(store, data):
+    proc = child(HOLD_UPDATE, data)
+    try:
+        assert proc.stdout.readline().strip() == "inside"
+        assert store.write("recall", M, {"a": 1}, best_effort=True) == "ok"
+        out, _ = proc.communicate(timeout=30)
+    finally:
+        proc.kill()
+        proc.wait()
+    assert out.strip() == "ok"
+
+
+def test_the_update_function_may_call_another_state_of_the_same_mind(store):
+    inner = []
+
+    def fn(v):
+        inner.append(store.write("counter", M, {"n": 1}, best_effort=True))
+        inner.append(store.update("third", M, lambda w: {"n": 2}, best_effort=True))
+        inner.append(store.read("pins", M).status)
+        return {"a": 1}
+
+    assert store.update("recall", M, fn) == "ok"
+    assert inner == ["ok", "ok", "missing"]
+
+
+class _Boom(Exception):
+    pass
+
+
+def _boom(v):
+    raise _Boom()
+
+
+@pytest.mark.parametrize("outcome", ["success", "busy-session", "busy-state", "mismatch", "mismatch-twice"])
+@pytest.mark.parametrize("call", list(CHANGING) + ["on_compact"])
+def test_no_descriptor_is_left_open(data, monkeypatch, call, outcome):
+    s = _ready_store(data)
+    s.write("recall", M, {"a": 1})
+    run = CHANGING.get(call, lambda store: store.on_compact(M))
+    lock = {"write": "recall", "update": "recall", "append": "shown", "append-update": "log",
+            "first-read": "pins", "on_compact": "recall"}[call]
+    guard = contextlib.nullcontext()
+    if outcome == "busy-session":
+        guard = held_session(data)
+    elif outcome == "busy-state":
+        guard = Holder(mdir(data) / (lock + ".lock"))
+    elif outcome.startswith("mismatch"):
+        _at_the_session_lock(monkeypatch, lambda: shutil.rmtree(sdir(data)),
+                             times=1 if outcome == "mismatch" else 99)
+    with guard:
+        before = _fd_count()
+        run(s)
+        assert _fd_count() == before
+
+
+def test_no_descriptor_is_left_open_when_the_update_function_raises(store, data):
+    before = _fd_count()
+    with pytest.raises(_Boom):
+        store.update("recall", M, _boom)
+    assert _fd_count() == before
+    assert session_is_free(data)
+
+
+def test_the_session_descriptor_is_not_inherited(store, monkeypatch):
+    real = fcntl.flock
+    session = []
+
+    def flock(fd, op):
+        if op & fcntl.LOCK_SH:
+            session.append(fd)
+        real(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    seen = []
+    store.update("recall", M, lambda v: seen.append(os.get_inheritable(session[-1])) or v)
+    assert seen == [False]
+
+
+@pytest.mark.parametrize("call", list(CHANGING) + ["on_compact"])
+def test_a_session_lock_that_fails_is_unreadable(data, monkeypatch, capsys, call):
+    s = _ready_store(data)
+    s.write("recall", M, {"a": 1})
+    real = fcntl.flock
+
+    def flock(fd, op):
+        if op & fcntl.LOCK_SH:
+            raise OSError(errno.ENOLCK, "no locks")
+        real(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    before, count = listing(data), _fd_count()
+    capsys.readouterr()
+    if call == "on_compact":
+        assert set(s.on_compact(M).values()) == {"unreadable"}
+        assert [line.endswith(": unreadable (ENOLCK)") for line in stderr_lines(capsys)] == [True] * 3
+    else:
+        assert CHANGING[call](s) == "unreadable"
+        assert "(ENOLCK)" in stderr_lines(capsys)[0]
+    assert listing(data) == before and _fd_count() == count
+
+
+def test_every_open_in_the_module_closes_on_exec():
+    opens = list(_calls(ast.parse(MODULE.read_text(encoding="utf-8")), "os.open"))
+    assert opens
+    for c in opens:
+        assert "O_CLOEXEC" in ast.unparse(c.args[1]), ast.unparse(c)
+
+
+# ---------------------------------------------------------------- the session lock's known limit
+
+FORK_LIMIT = ("a child made by fork without starting a new program shares the session lock and keeps it "
+              "until it ends (see the docstring of engram_state.py)")
+
+
+def _fork_uses(source):
+    """(line, what) for each way the source forks without starting a new program."""
+    tree = ast.parse(source)
+    os_names = {"os"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            os_names |= {a.asname for a in node.names if a.name == "os" and a.asname}
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in ("fork", "forkpty"):
+            if isinstance(node.value, ast.Name) and node.value.id in os_names:
+                found.append((node.lineno, "os." + node.attr))
+        elif isinstance(node, ast.Import):
+            found += [(node.lineno, "import " + a.name) for a in node.names
+                      if a.name.split(".")[0] == "multiprocessing"]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module.split(".")[0] == "multiprocessing":
+                found.append((node.lineno, "from " + node.module))
+            elif node.module == "os":
+                found += [(node.lineno, "from os import " + a.name) for a in node.names
+                          if a.name in ("fork", "forkpty")]
+    return found
+
+
+def test_source_guard_nothing_forks_without_a_new_program():
+    files = sorted(SRC.rglob("*.py"))
+    assert MODULE in files and len(files) > 50
+    bad = ["%s:%d %s" % (p.relative_to(REPO), line, what)
+           for p in files for line, what in _fork_uses(p.read_text(encoding="utf-8"))]
+    assert not bad, "%s: %s" % (FORK_LIMIT, bad)
+
+
+@pytest.mark.parametrize("source", [
+    "import os\nos.fork()\n",
+    "import os\npid, fd = os.forkpty()\n",
+    "import os as o\no.fork()\n",
+    "import os\nrun = os.fork\n",
+    "from os import fork\n",
+    "from os import forkpty\n",
+    "from os import fork as spawn\n",
+    "from os import path, forkpty as spawn\n",
+    "import multiprocessing\n",
+    "import sys, multiprocessing as mp\n",
+    "import multiprocessing.pool\n",
+    "from multiprocessing import Process\n",
+    "from multiprocessing.pool import ThreadPool\n",
+    "def f():\n    import multiprocessing\n",
+])
+def test_the_fork_guard_reports_each_form(source):
+    assert len(_fork_uses(source)) == 1
+
+
+def test_the_fork_guard_ignores_text():
+    assert _fork_uses('# os.fork() and import multiprocessing\n'
+                      'x = "os.forkpty() from os import fork"\n'
+                      '"""import multiprocessing"""\n') == []
