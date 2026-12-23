@@ -217,11 +217,12 @@ def test_a_corrupt_record_is_replaced(seat):
 
 def test_a_session_resumed_after_a_long_pause_keeps_its_folder(seat):
     """Folder and transcript are both 20 days old and the session has not written a word yet when
-    another session starts."""
+    another session starts. The seven earlier dates run after the resume: its own start takes the session
+    out of the note, so without them no start could remove the folder, whatever the hook wrote."""
     path = seat.transcript("long-trip.jsonl", days=OLD)
-    seat.plant("long-trip", path)
-    seat.seed()
+    seat.plant("long-trip", path, days=OLD)
     assert seat.run(good(path, sid="long-trip", source="resume")) == []
+    seat.seed()
     assert seat.run(good(seat.transcript("other.jsonl"), sid="other")) == []
     assert json.loads(seat.record_file("long-trip").read_text()) == {"path": str(path)}
 
@@ -238,8 +239,10 @@ def test_a_session_resumed_after_its_folder_went_starts_afresh(seat):
     assert seat.run(good(path, sid="long-trip", source="resume")) == []
     assert json.loads(seat.record_file("long-trip").read_text()) == {"path": str(path)}
     assert path.read_bytes() == words
-    # its transcript is still weeks old here; the new folder is young, so the next start keeps it
+    # its transcript is still weeks old here; the new folder is young, so eight more dates do not remove it
     seat.run(good(seat.transcript("third.jsonl"), sid="third"))
+    for later in range(DATES + 1):
+        assert seat.store.cleanup("third", now=time.time() + later * DAY) == 0
     assert seat.folder("long-trip").is_dir()
 
 
@@ -354,6 +357,7 @@ def test_a_transcript_inside_the_folder_under_an_unknown_name_keeps_it(seat):
     stamp(inside, 400)
     seat.store.write(TP, Mind("due"), {"path": str(inside)})
     seat.age("due", 400)
+    seat.seed()
     seat.run(good(seat.transcript("t.jsonl")))
     assert inside.read_text() == "words"
 

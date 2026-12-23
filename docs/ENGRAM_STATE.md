@@ -39,10 +39,13 @@ folder. The memory server sees neither the agent id nor any other sign of a help
   session. A helper's fire starts none, and no transcript record is written for a helper.
 - A folder is not removed when it is first found due. It is noted, and removed by the start that finds it
   due and unchanged on the 7th of 7 later dates (UTC): one start adds at most one, and a date counts
-  once. A change in the folder or its transcript starts the count over. On a seat that is used once a
-  week, the removal comes about seven weeks after the first look.
-- Two limits stay. A clock that stays far ahead for eight dates, with a start on each, can still remove
-  quiet sessions. A session that is resumed only after eight such dates is lost too.
+  once. A new name, time or size in the folder, or a new time or size of its transcript, starts the
+  count over. On a seat that is used once a week, the removal comes about seven weeks after the first look.
+- Two limits stay. Dates that were counted while the clock was far ahead stay counted when it is right
+  again and the next start is on a later date. So a clock that is ahead on some of the eight dates makes
+  a quiet folder go sooner, though not before it is due by the right clock. A clock that is ahead on all
+  eight can remove the folder of a session that was used recently. And a session that is resumed
+  only after eight dates on which it was found due has lost its folder.
 - Each start of a main session that names a usable transcript path writes the record again. That makes the
   folder young, also when the session is resumed after a long pause. If the record is not written,
   because the write fails or a cleanup holds the folder for longer than the hook's wait, the folder

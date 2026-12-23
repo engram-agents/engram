@@ -1525,7 +1525,8 @@ def test_readme_says_what_the_design_asks():
         assert part in flat, part
     for part in ("7 later dates", "A state may live in a session folder only if a missing one is safe for an old "
                  "session with a long transcript: at most something is repeated, never a wrong decision, and never a "
-                 "warning that stays silent", "stays far ahead for eight dates", "resumed only after eight such dates",
+                 "warning that stays silent", "ahead on some of the eight dates", "ahead on all eight",
+                 "resumed only after eight dates on which it was found due",
                  "once a week", "longer than the hook's wait"):
         assert part in flat.replace("*", ""), part
     record = next(e for e in engram_state.STATES if e["name"] == "transcript-path")
@@ -3781,12 +3782,27 @@ MALFORMED = {
 
 @pytest.mark.parametrize("case", MALFORMED)
 def test_cl_a_malformed_entry_is_a_first_look(world, capsys, case):
+    """The cases with a malformed mark do not test the check of its shape alone: such a mark is never equal
+    to the fresh one, and that by itself makes a first look."""
     good = _good_six(world)
     put_note(world, {"seen": {"s1": MALFORMED[case](good, world)}})
     capsys.readouterr()
     assert world.once() == 0 and sdir(world.data).exists()
     assert stderr_lines(capsys) == []
     assert noted(world)["s1"] == [world.now, good[1], 0, int(world.now // DAY)]
+
+
+def test_cl_the_look_has_the_date_of_the_second_reading_of_the_clock(world, monkeypatch):
+    """Midnight passes between the reading after the scan and the one after the transcripts."""
+    world.record()
+    world.age()
+    midnight = world.now // DAY * DAY
+    readings = [midnight - 1]
+    monkeypatch.setattr(engram_state, "time", SimpleNamespace(
+        time=lambda: readings.pop() if readings else midnight + 1, monotonic=time.monotonic, sleep=time.sleep))
+    assert world.store.cleanup("zzzz") == 0
+    (first, _, count, date), = noted(world).values()
+    assert (first, count, date) == (midnight + 1, 0, int(midnight // DAY))
 
 
 @pytest.mark.parametrize("value", [{}, {"seen": []}, {"seen": "s1"}, {"seen": 5}, {"seen": None}, {"other": 1}],
@@ -4135,6 +4151,13 @@ CASES = {
                                          None),
     "L4-resumed-day-8": ({"a": 80}, _daily(100, 108) + [("start", 108.5, "a")] + _daily(109, 112), "lost"),
     "L1-clock-stays-ahead": (_QUIET_A, [("setoff", 15)] + _daily(100, 109), "lost"),
+    # Dates of a wrong clock count on when the clock is right again and past them (day 100 + 15 is 115).
+    "L1-seven-wrong-dates-then-right": (_QUIET_A, [("setoff", 15)] + _daily(100, 107) + [("setoff", 0)]
+                                        + _starts(122.5), 122),
+    "L1-six-wrong-dates-then-two-right": (_QUIET_A, [("setoff", 15)] + _daily(100, 106) + [("setoff", 0)]
+                                          + _starts(122.5, 123.5), 123),
+    "seven-wrong-dates-then-right-before-them": (_QUIET_A, [("setoff", 15)] + _daily(100, 107) + [("setoff", 0)]
+                                                 + _starts(115.5, 120.5), None),
     "L2-two-wrong-clocks": (_QUIET_A, [("setoff", 15)] + _starts(100) + [("setoff", 25)] + _starts(100.03), None),
     "L3-one-wrong-start-then-off": (_QUIET_A, [("setoff", 15)] + _starts(100) + [("setoff", 0)]
                                     + _starts(123, 123.1), None),
