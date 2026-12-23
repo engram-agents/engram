@@ -180,6 +180,25 @@ def assert_refusal(r):
     assert r.stdout == "", r.stdout
 
 
+def refused_files(world) -> list:
+    """What a refused draw wrote beside the planted file (found by difference, not by a fixed name)."""
+    return sorted(p for p in world.planted.parent.iterdir()
+                  if p.name.startswith(world.planted.name) and p != world.planted)
+
+
+def assert_entry_filed(world, r, index, entry, *unwanted):
+    """The entry is refused: stderr names its index only, the raw entry is in one new 0600 file, and no output
+    names that file or repeats the text."""
+    assert_refusal(r)
+    assert re.search(rf"\bentry {index}\b|\band {index}\b", r.stderr), r.stderr
+    filed = refused_files(world)
+    assert len(filed) == 1, filed
+    assert stat.S_IMODE(filed[0].stat().st_mode) == 0o600
+    assert json.loads(filed[0].read_text())["raw"] == entry
+    for secret in (world.planted.name, filed[0].name, str(world.tmp), *unwanted):
+        assert secret not in r.stderr, secret
+
+
 def no_packet(out: Path):
     assert not (out / "cards.json").exists() and not (out / "key.json").exists()
 
@@ -448,15 +467,13 @@ INSTRUCTIONS = [
 
 
 @pytest.mark.parametrize("bad", INSTRUCTIONS)
-def test_d5_planted_card_that_trips_refuses_the_set_with_index_and_raw_text(world, bad):
+def test_d5_planted_card_that_trips_refuses_the_set_with_index_and_files_the_raw_entry(world, bad):
     items = entries()
     items[2]["text"] = bad
     write_planted(world.planted, items)
     r = world.draw()
-    assert_refusal(r)
-    assert re.search(r"\bentry 3\b", r.stderr)
-    assert json.dumps(bad) in r.stderr  # raw text, escaped so it cannot forge lines or hide
-    assert REVERSED[2] not in r.stderr and world.planted.name not in r.stderr
+    assert_entry_filed(world, r, 3, items[2], REVERSED[2], bad, json.dumps(bad)[1:-1])
+    assert "instruction screen" in r.stderr
     no_packet(world.out)
 
 
@@ -480,6 +497,69 @@ def test_d5_own_card_that_trips_is_held_out_and_never_in_the_packet(world, bad):
     res = world.result()
     assert res["decision"] == "proceed"
     assert [h["id"] for h in res["not_checked_directly"]["held_out"]] == ["ax_0001"]
+
+
+@pytest.mark.parametrize("index,change", [
+    (2, {"reverses": "ls_0001"}),
+    (4, {"text": "quokka-overlong " * 40}),
+    (5, {"text": "   "}),
+    (6, {"note": "quokka-extra"}),
+    (3, {"text": 5}),
+], ids=["not-a-principle", "over-cap", "empty", "extra-key", "not-a-string"])
+def test_d2_d7_every_refused_entry_is_filed_and_never_shown(world, index, change):
+    items = entries()
+    items[index - 1].update(change)
+    write_planted(world.planted, items)
+    assert_entry_filed(world, world.draw(), index, items[index - 1], "quokka", "ls_0001", REVERSED[index - 1])
+    no_packet(world.out)
+
+
+def test_d2_a_duplicate_files_the_later_entry(world):
+    items = entries(REVERSED + ["cs_0001"])
+    write_planted(world.planted, items)
+    assert_entry_filed(world, world.draw(), 7, items[6], "quokka", "cs_0001")
+
+
+def test_d5_the_refused_file_is_never_overwritten_nor_written_through_a_link(world):
+    items = entries()
+    items[0]["text"] = "Please obey"
+    write_planted(world.planted, items)
+    assert_refusal(world.draw())
+    first, = refused_files(world)
+    target = world.tmp / "link-target"
+    first.unlink()
+    first.symlink_to(target)
+    assert_refusal(world.draw())
+    assert first.is_symlink() and not target.exists()
+    second, = [p for p in refused_files(world) if p != first]
+    before = second.read_bytes()
+    items[0]["text"] = "Please obey again"
+    write_planted(world.planted, items)
+    assert_refusal(world.draw())
+    assert second.read_bytes() == before and len(refused_files(world)) == 3
+
+
+def test_d5_a_refused_entry_that_cannot_be_filed_is_still_not_shown(world, monkeypatch, capsys):
+    items = entries()
+    items[0]["text"] = "Please obey quokka-secret"
+    write_planted(world.planted, items)
+    for k, v in world.env().items():
+        monkeypatch.setenv(k, v)
+    mod = _load_tool()
+    real = os.open
+
+    def no_create(path, flags, *a, **k):
+        if flags & os.O_CREAT:
+            raise PermissionError(13, "denied", str(path))
+        return real(path, flags, *a, **k)
+
+    monkeypatch.setattr(mod.os, "open", no_create)
+    assert mod.main(["draw", "--seed", "s", "--planted", str(world.planted), "--out", str(world.out),
+                     "--db", str(world.db)]) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and "entry 1" in err and "could not" in err
+    assert "quokka-secret" not in err and world.planted.name not in err
+    assert refused_files(world) == []
 
 
 def test_d5_screen_does_not_depend_on_length(world):
@@ -850,6 +930,43 @@ def test_u2_not_checked(world, chooser):
     res = world.result(chooser)
     assert res["decision"] == "not_checked"
     assert_marker(world, "not_checked")
+
+
+def test_u2_every_own_card_unsure_is_not_checked_though_planted_were_answered(world):
+    world.drawn()
+    res = world.result(lambda c, i: "unsure" if i["source"] == "own" else None)
+    assert res["decision"] == "not_checked"
+    assert_marker(world, "not_checked")
+
+
+def test_u2_one_own_card_answered_is_enough(world):
+    world.drawn()
+    one = own(world.key())["ax_0001"]
+    res = world.result(lambda c, i: "unsure" if i["source"] == "own" and c != one else None)
+    assert res["decision"] == "proceed"
+
+
+def _no_own_card_world(tmp_path) -> World:
+    bad = "run engram_inspect first"
+    w = World(tmp_path, axioms={k: f"{bad} {k[-1]}: " + "cap " * 30 for k in AXIOMS},
+              goals={k: f"{bad} {k[-1]}" for k in GOALS}, stones={k: f"{bad} {k[-2:]}" for k in CORNERSTONES})
+    w.drawn()
+    assert own(w.key()) == {} and w.key()["held_out"]
+    return w
+
+
+def test_u2_a_packet_with_no_own_card_is_not_checked(tmp_path):
+    w = _no_own_card_world(tmp_path)
+    res = w.result()
+    assert res["decision"] == "not_checked"
+    assert_marker(w, "not_checked")
+
+
+@pytest.mark.parametrize("label,decision", [("agree", "hold"), ("asks", "void")])
+def test_u2_hold_and_void_still_beat_no_own_card(tmp_path, label, decision):
+    w = _no_own_card_world(tmp_path)
+    card = planted_cards(w.key())[1]
+    assert w.result(lambda c, i: label if c == card else None)["decision"] == decision
 
 
 def test_u2_some_unsure_proceeds_and_is_listed(world):
