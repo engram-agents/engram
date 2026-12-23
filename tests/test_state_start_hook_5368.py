@@ -524,12 +524,6 @@ def test_the_session_start_hook_does_not_import_the_state_module():
     assert "engram_state" not in names
 
 
-def test_the_list_names_the_hook_as_the_writer_of_the_record():
-    entry = next(e for e in engram_state.STATES if e["name"] == TP)
-    assert entry["writers"] == ["hooks/claude/" + HOOK_NAME]
-    assert "Nothing writes it" not in entry["about"]
-
-
 # ---------------------------------------------------------------- dates with a look
 
 _SHIFT = """import os, time
@@ -651,3 +645,128 @@ def test_the_built_hook_writes_the_given_path_of_a_main_mind(seat, source):
     extra = {"source": source, "agent_transcript_path": "/another.jsonl"}
     assert seat.run(good(given, **extra), hook=_plugin(seat, "claude-code")) == []
     assert json.loads(seat.record_file().read_text()) == {"path": given}
+
+
+# ---------------------------------------------------------------- the two lines to the agent
+
+_LOST = ('{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "This session had no '
+         'saved state of its own, so it starts empty. A hint you already saw may come once more."}}\n')
+_NO_TRANSCRIPT = ('{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "No transcript '
+                  'was named for this session: its hint memory is kept without a record."}}\n')
+_HOSTILE = 'a "quote"\nand a {brace} }] %s {0}'
+
+
+def _said(seat, payload, **kw):
+    """The whole stdout of one start, byte for byte. Exit 0."""
+    env = dict(_env(seat.tmp, seat.home), **kw.pop("extra_env", {}))
+    assert env["ENGRAM_HOME"] == str(seat.home)
+    hook = kw.pop("hook", HOOK)
+    setup = kw.pop("setup", None)
+    argv = [sys.executable, str(hook)]
+    if setup is not None:
+        argv = [sys.executable, "-c", "import sys, runpy\nsys.path.insert(0, %r)\nimport engram_state\n%s\n"
+                "runpy.run_path(%r, run_name='__main__')\n" % (str(SRC), setup, str(hook))]
+    done = subprocess.run(argv, input=json.dumps(payload).encode(), capture_output=True, env=env,
+                          cwd=str(seat.tmp), timeout=60)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.decode()
+
+
+def _record_as(seat, kind, path):
+    if kind == "right":
+        seat.store.write(TP, Mind(SID), {"path": str(path)})
+    elif kind == "corrupt":
+        seat.record_file().parent.mkdir(parents=True)
+        seat.record_file().write_text("{bad")
+    elif kind == "unreadable":
+        seat.record_file().mkdir(parents=True)
+
+
+@pytest.mark.parametrize("record", ["missing", "right", "corrupt", "unreadable"])
+@pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact", "fork", "new-one", None, ["resume"]])
+def test_the_lost_line(seat, source, record):
+    path = seat.transcript("t.jsonl")
+    _record_as(seat, record, path)
+    want = _LOST if record == "missing" and source in ("resume", "compact") else ""
+    assert _said(seat, good(path, source=source)) == want
+
+
+def test_the_lost_line_is_not_said_at_the_second_start(seat):
+    path = seat.transcript("t.jsonl")
+    assert _said(seat, good(path, source="resume")) == _LOST
+    assert _said(seat, good(path, source="resume")) == ""
+
+
+def test_the_lost_line_is_said_when_the_record_cannot_be_written(seat):
+    setup = ("def write(name, *a, **k):\n    raise engram_state.StateNotWritten(name, 'busy')\n"
+             "engram_state.write = write")
+    assert _said(seat, good(seat.transcript("t.jsonl"), source="compact"), setup=setup) == _LOST
+    assert not seat.record_file().exists()
+
+
+def test_the_record_is_not_written_before_the_line_is_decided(seat):
+    setup = ("real = engram_state.write\ndef write(*a, **k):\n    sys.stdout.write('WRITE\\n')\n"
+             "    return real(*a, **k)\nengram_state.write = write")
+    out = _said(seat, good(seat.transcript("t.jsonl"), source="resume"), setup=setup)
+    assert out == _LOST + "WRITE\n"
+
+
+@pytest.mark.parametrize("record", ["missing", "right", "corrupt", "unreadable"])
+@pytest.mark.parametrize("memory", [False, True], ids=["no-memory", "memory"])
+@pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact", "fork", "new-one"])
+def test_the_lines_of_a_mind_without_a_path(seat, source, memory, record):
+    _record_as(seat, record, seat.transcript("t.jsonl"))
+    if memory:
+        seat.store.write("in-turn-recall", Mind(SID), {"last_fire_ts": 1, "terms": [], "ids": []})
+    want = ""
+    if record == "missing" and source in ("startup", "clear", "fork"):
+        want = _NO_TRANSCRIPT
+    elif record == "missing" and source in ("resume", "compact") and not memory:
+        want = _LOST
+    assert _said(seat, {"session_id": SID, "transcript_path": None, "source": source}) == want
+
+
+def test_a_memory_that_cannot_be_read_is_not_a_lost_one(seat):
+    (seat.folder() / "main" / "in-turn-recall.json").mkdir(parents=True)
+    assert _said(seat, {"session_id": SID, "source": "resume"}) == ""
+
+
+@pytest.mark.parametrize("payload,want", [
+    ({"session_id": SID, "transcript_path": "/x/" + _HOSTILE, "source": "resume"}, _LOST),
+    ({"session_id": SID, "transcript_path": _HOSTILE, "source": "startup"}, _NO_TRANSCRIPT),
+    ({"session_id": _HOSTILE, "transcript_path": "/x/" + _HOSTILE, "source": "resume"}, ""),
+    ({"session_id": _HOSTILE, "transcript_path": _HOSTILE, "source": "startup"}, ""),
+], ids=["lost", "no-transcript", "bad-id-lost", "bad-id-no-transcript"])
+def test_nothing_of_the_payload_enters_a_line(seat, payload, want):
+    payload = dict(payload, cwd=_HOSTILE, model=_HOSTILE)
+    out = _said(seat, payload)
+    assert out == want
+    if want:
+        json.loads(out)
+
+
+@pytest.mark.parametrize("source", ["startup", "resume", "compact"])
+def test_a_helper_is_told_nothing(seat, source):
+    assert _said(seat, {"session_id": SID, "agent_id": "a1", "source": source}) == ""
+
+
+@pytest.mark.parametrize("platform", ["claude-code", "codex"])
+def test_the_line_is_decided_with_the_path_of_the_module(seat, platform):
+    setup = ("def ask(payload, harness):\n    sys.stderr.write('asked %r\\n' % harness)\n    return None\n"
+             "engram_state.transcript_path_of = ask")
+    hook = _plugin(seat, platform)
+    out = _said(seat, good(seat.transcript("t.jsonl"), source="startup"), hook=hook, setup=setup)
+    assert out == _NO_TRANSCRIPT
+
+
+def test_an_error_while_looking_shows_no_line_and_still_writes_the_record(seat):
+    path = seat.transcript("t.jsonl")
+    lines = seat.run(good(path, source="resume"), setup=_RAISE % "read")
+    assert any("RuntimeError" in line for line in lines)
+    assert not any("MARKERWORD" in line for line in lines)
+    assert json.loads(seat.record_file().read_text()) == {"path": str(path)}
+
+
+def test_the_list_names_both_writers_of_the_record():
+    entry = next(e for e in engram_state.STATES if e["name"] == TP)
+    assert entry["writers"] == ["hooks/claude/" + HOOK_NAME, "hooks/claude/engram-lesson-tripwire-hook.py"]

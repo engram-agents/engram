@@ -217,11 +217,17 @@ def test_list_is_literals_only():
     assert _literal_list() == engram_state.STATES
 
 
-def test_real_list_is_well_formed_and_nothing_has_moved():
-    """`transcript-path` and `cleanup-seen` are new states, not moved files: the entries under state/."""
+def test_real_list_is_well_formed_and_only_these_are_under_state():
+    """`transcript-path` and `cleanup-seen` are new states; the recall memory moved here and starts empty."""
     states = _literal_list()
     assert check_list(states, engram_state.REBUILDERS) == []
-    assert [e["name"] for e in states if e["where"] == "state/"] == ["transcript-path", "cleanup-seen"]
+    assert [e["name"] for e in states if e["where"] == "state/"] == [
+        "transcript-path", "cleanup-seen", "in-turn-recall"]
+    entry = next(e for e in states if e["name"] == "in-turn-recall")
+    assert (entry["scope"], entry["shape"], entry["grows"], entry["sensitive"], entry["on_compact"]) == (
+        "mind", "json", "trimmed", True, "keep")
+    assert [e["name"] for e in states if "without_record" in e] == ["in-turn-recall"]
+    assert "in-turn-recall-state" not in [e["name"] for e in states]
 
 
 def test_test_list_is_well_formed():
