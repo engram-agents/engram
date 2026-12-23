@@ -117,7 +117,7 @@ import fcntl, os, sys
 fds = []
 for p in sys.argv[1:]:
     fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)
-    fcntl.flock(fd, fcntl.LOCK_EX)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # a lock leaked by a test fails here at once
     fds.append(fd)
 print("held", flush=True)
 sys.stdin.read()
@@ -2093,7 +2093,7 @@ def test_two_updates_of_one_state_at_once_lose_nothing(store):
 HOLD_DIR = """
 import fcntl, os, sys
 fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
-fcntl.flock(fd, fcntl.LOCK_EX)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # a lock leaked by a test fails here at once
 print("held", flush=True)
 sys.stdin.read()
 """
@@ -2260,8 +2260,8 @@ def test_every_open_in_the_module_closes_on_exec():
 
 # ---------------------------------------------------------------- the session lock's known limit
 
-FORK_LIMIT = ("a child made by fork without starting a new program shares the session lock and keeps it "
-              "until it ends (see the docstring of engram_state.py)")
+FORK_LIMIT = ("a child made by fork without starting a new program shares the locks held at that moment "
+              "(see the docstring of engram_state.py)")
 
 
 FORKING_MODULES = ("os", "posix", "pty")
