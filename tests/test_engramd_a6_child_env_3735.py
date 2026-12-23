@@ -54,6 +54,13 @@ def tool():
     return _TOOL
 
 
+@pytest.fixture(autouse=True)
+def _no_outer_bytecode_flag(monkeypatch):
+    """Keep the run's own PYTHONDONTWRITEBYTECODE out of the owner env: `_is_hook_env` reads that variable to
+    tell the hook child from the owner child."""
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+
+
 def _rig(tool, tmp_path):
     home = tmp_path / "home"
     home.mkdir(parents=True, exist_ok=True)
@@ -61,7 +68,7 @@ def _rig(tool, tmp_path):
 
 
 def _is_hook_env(env):
-    return "PYTHONDONTWRITEBYTECODE" in env   # the rig's fixed env sets it; the owner's inherited env does not
+    return "PYTHONDONTWRITEBYTECODE" in env   # set by the rig's fixed env; absent from the owner's (see the fixture)
 
 
 def _fake_probe(tool, driver_python=None, driver_sqlite=None, **hook_over):
@@ -411,3 +418,18 @@ def test_c9_other_hooks_print_no_build_children_line(tool, hook):
         owner_child={"python": "3.12.7", "sqlite": "3.45.1"}))
     assert "Build children" not in table
     assert table.splitlines()[0].startswith(_HOST_PREFIX)
+
+
+# -- #5391: the run's own environment ----------------------------------------------------------------------
+
+def test_the_children_stay_apart_when_the_run_sets_the_bytecode_flag():
+    """#5391. The three cells that need the two children apart, run in a child pytest with the variable set.
+    Mutation: take the removal out of the autouse fixture (the three cells fail in the child, this cell red)."""
+    cells = (test_a_hook_child_with_another_sqlite_refuses_before_any_fire,
+             test_a_hook_child_with_another_python_refuses_too,
+             test_an_owner_child_with_another_sqlite_refuses)
+    p = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                        *(f"{__file__}::{c.__name__}" for c in cells)],
+                       env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTEST_ADDOPTS=""), cwd=REPO_ROOT,
+                       capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0 and "3 passed" in p.stdout, p.stdout + p.stderr
