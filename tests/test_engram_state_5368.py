@@ -4167,6 +4167,9 @@ CASES = {
                                      None),
     "N4-spoke-with-clock-30-behind": ({"a": 80}, _daily(100, 106) + [("setoff", -30), ("speak", 106.5, "a"),
                                       ("setoff", 0)] + _daily(107, 110), None),
+    # Used on day 100 by a clock 30 days behind: due at once, so only the wait is left.
+    "L5-used-with-clock-30-behind-then-right": ({"a": 80}, [("setoff", -30), ("speak", 100, "a"), ("setoff", 0)]
+                                                + _daily(100, 112), 107),
     "N5-clock-jumps": (_QUIET_A, _FLAP, None),
 }
 

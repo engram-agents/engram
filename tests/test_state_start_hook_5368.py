@@ -217,13 +217,14 @@ def test_a_corrupt_record_is_replaced(seat):
 
 def test_a_session_resumed_after_a_long_pause_keeps_its_folder(seat):
     """Folder and transcript are both 20 days old and the session has not written a word yet when
-    another session starts. The seven earlier dates run after the resume: its own start takes the session
-    out of the note, so without them no start could remove the folder, whatever the hook wrote."""
+    another session starts. One start removes nothing, so eight dates follow: they would remove the
+    folder if the resume had not made it young."""
     path = seat.transcript("long-trip.jsonl", days=OLD)
     seat.plant("long-trip", path, days=OLD)
     assert seat.run(good(path, sid="long-trip", source="resume")) == []
-    seat.seed()
     assert seat.run(good(seat.transcript("other.jsonl"), sid="other")) == []
+    for later in range(DATES + 1):
+        assert seat.store.cleanup("other", now=time.time() + later * DAY) == 0
     assert json.loads(seat.record_file("long-trip").read_text()) == {"path": str(path)}
 
 
@@ -344,7 +345,8 @@ def test_only_the_quiet_session_folder_goes_and_no_transcript_is_touched(seat):
 
 def test_the_starting_session_keeps_its_old_folder_when_no_record_is_written(seat):
     seat.plant(SID, seat.transcript("own.jsonl", days=OLD))
-    seat.seed()
+    seat.seed("someone-else")  # another session's starts, so the folder is noted and this start could remove it
+    assert SID in seat.noted()
     before = listing(seat.folder())
     seat.run({"session_id": SID, "transcript_path": "relative"})
     assert listing(seat.folder()) == before
