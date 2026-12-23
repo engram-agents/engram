@@ -1018,3 +1018,77 @@ def test_voice_read_options_are_gone(world, opt):
     r = world.draw(*opt)
     assert r.returncode == 2 and "unrecognized arguments" in r.stderr
     no_packet(world.out)
+
+
+# ---------------------------------------------------------------------------
+# #4616 ported: properties of the voice-read suite that still apply
+# ---------------------------------------------------------------------------
+
+
+def test_a_failed_draw_carries_no_own_id_or_text(world):
+    write_planted(world.planted, entries(REVERSED[:5] + ["nope_0001"]))
+    r = world.draw()
+    assert_refusal(r)
+    assert "zebra" not in r.stderr and not any(i in r.stderr for i in (*AXIOMS, *GOALS, *CORNERSTONES))
+
+
+def test_each_cards_text_matches_its_source_in_the_key(world):
+    world.drawn()
+    key = world.key()
+    claims = {**AXIOMS, **GOALS, **CORNERSTONES}
+    for card, info in key["cards"].items():
+        expected = claims[info["id"]] if info["source"] == "own" else entries()[info["index"] - 1]["text"]
+        assert text_of(world, card) == expected
+
+
+def _open_spy(mod, monkeypatch):
+    seen, real = [], os.open
+
+    def spy(path, flags, mode=0o777, *a, **k):
+        seen.append((Path(str(path)).name, flags, mode))
+        return real(path, flags, mode, *a, **k)
+
+    monkeypatch.setattr(mod.os, "open", spy)
+    return seen
+
+
+def test_open_flags_of_every_create_are_pinned(world, monkeypatch, capsys):
+    # A look at the path can be raced; the create itself must carry O_CREAT|O_EXCL|O_NOFOLLOW and mode 0600.
+    for k, v in world.env().items():
+        monkeypatch.setenv(k, v)
+    mod = _load_tool()
+    seen = _open_spy(mod, monkeypatch)
+    assert mod.main(["draw", "--seed", "s", "--planted", str(world.planted), "--out", str(world.out),
+                     "--db", str(world.db)]) == 0
+    assert mod.main(["unblind", "--dir", str(world.out), "--labels", str(world.labels())]) == 0
+    want = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    created = [(n, f, m) for n, f, m in seen if f & os.O_CREAT]
+    assert {"cards.json", "key.json", "unblinded.json"} <= {n for n, _, _ in created}
+    assert any(p.name == n for p in (world.home / "model-read-used").iterdir() for n, _, _ in created)
+    for name, flags, mode in created:
+        assert flags & want == want and mode == 0o600, (name, flags, oct(mode))
+
+
+def test_the_record_is_created_exclusively_so_a_racing_file_is_never_overwritten(world, monkeypatch, capsys):
+    world.drawn()
+    labels = world.labels()
+    f = world.out / "unblinded.json"
+    f.write_text('{"raced": true}')
+    for k, v in world.env().items():
+        monkeypatch.setenv(k, v)
+    mod = _load_tool()
+    monkeypatch.setattr(mod.os.path, "lexists", lambda p: False)  # only the exclusive create is left
+    assert mod.main(["unblind", "--dir", str(world.out), "--labels", str(labels)]) == 1
+    assert capsys.readouterr().out == ""
+    assert f.read_text() == '{"raced": true}'
+
+
+@pytest.mark.skipif(not os.path.exists("/dev/zero"), reason="no /dev/zero")
+def test_a_device_as_planted_file_is_refused_and_does_not_hang(world):
+    assert_refusal(world.draw(planted="/dev/zero"))
+
+
+def test_a_planted_file_of_exactly_the_size_bound_works(world):
+    body = json.dumps(entries())
+    world.planted.write_text(body + " " * (262144 - len(body)))
+    world.drawn()
