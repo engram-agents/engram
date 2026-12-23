@@ -127,7 +127,7 @@ def write_planted(path: Path, home: Path) -> Path:
                                       "('axiom','goal','cornerstone') ORDER BY id LIMIT 6")]
     conn.close()
     ids = ids or [f"cs_{i:04d}" for i in range(1, 7)]
-    path.write_text(json.dumps([{"reverses": r, "text": f"planted {i}"} for i, r in enumerate(ids)]),
+    path.write_text(json.dumps([{"reverses": r, "text": f"haste wins {i}"} for i, r in enumerate(ids)]),
                     encoding="utf-8")
     os.chmod(path, 0o600)
     return path
@@ -341,6 +341,7 @@ def test_o1_a_db_naming_the_homes_store_by_another_path_is_still_the_owner_path(
 def test_o1_zero_connects_when_the_owner_is_down(home, tmp_path, monkeypatch, capsys):
     populate(home, 450)
     mod = load_tool(home, monkeypatch)
+    planted = write_planted(tmp_path / "d.json", home)  # before the spy: the helper reads the graph itself
     connects = []
     real = sqlite3.connect
 
@@ -349,7 +350,7 @@ def test_o1_zero_connects_when_the_owner_is_down(home, tmp_path, monkeypatch, ca
         return real(*a, **k)
 
     monkeypatch.setattr(sqlite3, "connect", spy)
-    rc = mod.main(["draw", "--seed", "s", "--planted", str(write_planted(tmp_path / "d.json", home)), "--out",
+    rc = mod.main(["draw", "--seed", "s", "--planted", str(planted), "--out",
                    str(tmp_path / "out")])
     out, err = capsys.readouterr()
     assert rc == 1 and out == "" and err.startswith("model_switch_read: ")
