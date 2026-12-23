@@ -2432,6 +2432,15 @@ def test_cl_transcript_there_it_needs_14_unchanged_days_too(world, capsys, secon
     assert gone or stderr_lines(capsys) == []
 
 
+def test_cl_the_records_of_a_young_folder_are_not_judged(world, capsys):
+    """Under 14 quiet days nothing is said, also when the record could not be checked."""
+    world.record(path="/" + "a" * 5000)
+    world.age(days=14, seconds=-1)
+    assert world.clean() == 0 and stderr_lines(capsys) == []
+    world.age(days=14, seconds=1)
+    assert world.clean() == 0 and "transcript cannot be checked" in the_line(capsys)
+
+
 def test_cl_a_transcript_newer_than_the_clock_keeps(world, capsys):
     world.record()
     world.age(days=400)
