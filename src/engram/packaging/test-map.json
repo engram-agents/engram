@@ -218,6 +218,16 @@
       "note": "#1203 stale-tree tripwire, Layer 1 (SessionStart auto-pull, PREVENTION). Tests it dynamically via importlib.util (hyphenated filename, not a static import), so invisible to the layer-1 AST import graph -- needs this layer-2 mapping, same pattern as the other hyphenated hook files above. engram-alpha#2863 WS2 batch B: test_stale_tree_pull_hook_injection_bounds.py added -- exercises this hook's post-migration emit_context() call end-to-end (main()'s warnings/successes split + _assemble_response())."
     },
     {
+      "path_prefix_or_glob": "hooks/claude/engram-state-start-hook.py",
+      "test_globs": [
+        "tests/test_state_start_hook_5368.py",
+        "tests/test_state_guard_5368.py",
+        "tests/test_build_plugin_hooks_consistency.py",
+        "tests/test_hooks_json_stdout_audit.py"
+      ],
+      "note": "engram#5368 slice 2a: the SessionStart transcript record and cleanup. Its tests run it as a process (hyphenated filename), so it is invisible to the layer-1 AST import graph. The state guard runs every registered hook and refuses a file that is not declared."
+    },
+    {
       "path_prefix_or_glob": "hooks/claude/engram-stale-tree-warn-hook.py",
       "test_globs": [
         "tests/test_stale_tree_hooks.py",

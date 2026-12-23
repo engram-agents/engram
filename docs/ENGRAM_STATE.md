@@ -3,7 +3,8 @@
 This file is generated from `src/engram/engram_state_list.py` by `engram_state.py --readme`.
 Do not edit it by hand.
 
-No hook, server or tool uses the state module yet, and no state has moved (engram 5368).
+One hook uses the state module: at session start it writes the main mind's transcript record and then
+runs cleanup. That record is the only state under `state/`; no other state has moved (engram 5368).
 
 ## The question
 
@@ -33,8 +34,11 @@ folder. The memory server sees neither the agent id nor any other sign of a help
 
 ## Limits
 
-- Cleanup removes the whole folder of a quiet session. Nothing calls it yet; a call at session
-  start must be in place before any state moves here.
+- Cleanup removes the whole folder of a quiet session. It runs at each session start of a main
+  session. A helper's fire starts none, and no transcript record is written for a helper.
+- Each start of a main session that names a usable transcript path writes the record again. That makes the
+  folder young, also when the session is resumed after a long pause. If the write fails, the folder
+  stays as old as it was.
 - A folder goes after 14 quiet days when every leaf has a `transcript-path` record of a transcript that
   is there and unchanged as long. It goes after 90 quiet days when a leaf has a transcript that is gone,
   no record or a corrupt one, and every other leaf's transcript is unchanged for 14 days. A folder with
@@ -65,10 +69,10 @@ not under `state/`, the file may use another format; its description says so.
 
 #### `transcript-path`
 
-The path of one mind's transcript, as {"path": "<absolute path>"}. Cleanup stats it, never opens it, to see whether the mind is still in use. Nothing writes it yet.
+The path of one mind's transcript, as {"path": "<absolute path>"}. Cleanup stats it, never opens it, to see whether the mind is still in use. Written at session start, for the main mind only.
 
 - Where: `state/`
-- Written by: no writer found
+- Written by: `hooks/claude/engram-state-start-hook.py`
 - Shape: `json`; grows: fixed; can hold words from the work: yes
 - Limit: 65536 bytes; on compaction: keep; when corrupt: set_aside
 

@@ -1,8 +1,8 @@
 """Read and write ENGRAM's internal state: one home for the seat, one for each mind (engram 5368).
 
 The states are declared in `engram_state_list.py`. This module serves the entries whose `where` is
-`state/`; asking for a listed state that still lives at its old path raises `NotMoved`. Nothing in
-ENGRAM calls it yet.
+`state/`; asking for a listed state that still lives at its old path raises `NotMoved`. One hook uses
+it: `hooks/claude/engram-state-start-hook.py`, for the transcript record and `cleanup` at session start.
 
 Layout under the data directory (folders 0700, files 0600)::
 
@@ -16,7 +16,7 @@ the first read of a state with `starts_from`, which saves the copy it makes.
 
 `cleanup` removes the folders of quiet sessions. `mind_state_health` counts the leaves with no record, a
 transcript that is gone or a corrupt record, and the folders over their bound. It does not count an
-unreadable record or a transcript that cannot be checked. Nothing calls them yet.
+unreadable record or a transcript that cannot be checked. Nothing calls `mind_state_health` yet.
 
 For mind state, five paths also take a shared lock on the session folder itself and keep it until
 the whole operation has ended: `write`, `update`, `append`, the first read of a state with
@@ -1282,7 +1282,8 @@ _README_HEAD = """# ENGRAM internal state
 This file is generated from `src/engram/engram_state_list.py` by `engram_state.py --readme`.
 Do not edit it by hand.
 
-No hook, server or tool uses the state module yet, and no state has moved (engram 5368).
+One hook uses the state module: at session start it writes the main mind's transcript record and then
+runs cleanup. That record is the only state under `state/`; no other state has moved (engram 5368).
 
 ## The question
 
@@ -1312,8 +1313,11 @@ folder. The memory server sees neither the agent id nor any other sign of a help
 
 ## Limits
 
-- Cleanup removes the whole folder of a quiet session. Nothing calls it yet; a call at session
-  start must be in place before any state moves here.
+- Cleanup removes the whole folder of a quiet session. It runs at each session start of a main
+  session. A helper's fire starts none, and no transcript record is written for a helper.
+- Each start of a main session that names a usable transcript path writes the record again. That makes the
+  folder young, also when the session is resumed after a long pause. If the write fails, the folder
+  stays as old as it was.
 - A folder goes after 14 quiet days when every leaf has a `transcript-path` record of a transcript that
   is there and unchanged as long. It goes after 90 quiet days when a leaf has a transcript that is gone,
   no record or a corrupt one, and every other leaf's transcript is unchanged for 14 days. A folder with

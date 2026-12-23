@@ -3228,11 +3228,18 @@ def test_cl_a_garbage_name_does_not_stop_the_walk(world):
     world.age("s1", days=20)
     minds = world.data / "state" / "minds"
     (minds / "A garbage name").write_text("x")
+    assert world.clean("0") == 1 and not sdir(world.data).exists()
+
+
+def test_cl_a_name_that_is_not_utf8_does_not_stop_the_walk(world):
+    world.record("s1")
+    world.age("s1", days=20)
     try:
-        (minds / b"\xff".decode("utf-8", "surrogateescape")).mkdir()
+        (world.data / "state" / "minds" / b"\xff".decode("utf-8", "surrogateescape")).mkdir()
     except OSError as exc:
         if exc.errno != errno.EILSEQ:  # the Mac file system takes no name that is not UTF-8
             raise
+        pytest.skip("this file system takes no file name that is not UTF-8")
     assert world.clean("0") == 1 and not sdir(world.data).exists()
 
 
@@ -3430,7 +3437,8 @@ def test_cl_health_of_an_empty_and_of_an_unreadable_store(world, capsys):
 def test_cl_the_real_record_entry():
     entry = next(e for e in engram_state.STATES if e["name"] == TP)
     assert (entry["scope"], entry["shape"], entry["sensitive"], entry["where"], entry.get("on_compact", "keep"),
-            entry["writers"]) == ("mind", "json", True, "state/", "keep", [])
+            entry["writers"]) == ("mind", "json", True, "state/", "keep",
+                                  ["hooks/claude/engram-state-start-hook.py"])
 
 
 def test_cl_the_transcript_is_never_opened(world, monkeypatch):
