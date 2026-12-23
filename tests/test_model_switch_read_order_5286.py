@@ -1,6 +1,6 @@
 """engram#5286, ported to the values read (engram#5362): the packet order has its own key.
 
-The packet is ordered by `order_key(seed, token)`, a salt separate from `sha_key`, which samples the
+The packet is ordered by `order_key(seed, nonce, token)`, a salt separate from `sha_key`, which samples the
 cornerstones.  The bands below are deterministic facts: 400 FIXED seeds, no randomness.  Widening a band is
 a stop and a question, never an edit.  Own-first pair share must lie in [0.45, 0.55]; the share of packets
 that are one clean block (own-first or planted-first) must be under 0.05.
@@ -39,6 +39,7 @@ def packets(tmp_path_factory):
         mod = _load_tool()
         for n, seed in enumerate(SEEDS):
             mp.setenv("ENGRAM_HOME", str(d / f"h{n}"))  # a fresh home: a planted set is used once per home
+            mp.setattr(mod, "new_nonce", lambda n=n: f"{n:032x}", raising=False)  # fixed: the bands stay facts
             with contextlib.redirect_stdout(io.StringIO()):
                 assert mod.main(["draw", "--seed", seed, "--planted", str(planted), "--out", str(d / f"o{n}"),
                                  "--db", str(db)]) == 0
@@ -69,4 +70,4 @@ def test_band2_clean_one_block_is_rare(packets):
 
 
 def test_packet_shape_is_what_the_bands_assume(packets):
-    assert all(len(p) == 12 + 10 + 8 and p.count("own") == 22 for p in packets)
+    assert all(len(p) == 12 + 2 + 8 and p.count("own") == 14 for p in packets)  # 10 - 8 reversed stones

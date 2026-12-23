@@ -8,7 +8,7 @@ Contract (each cell written before the implementation):
       scan config names that root, and the production loader ADMITS it (a plain unit cell); T4 the page size is
       one number (PAGE_ROWS, the literal in the SQL, the registered JSON)
   G1  the tool holds no `sqlite3.connect(` of its own (the 2652 ledger's whole point)
-  D1  SAME DRAW BOTH WAYS: for one graph and one seed, `cards.json` and `key.json` are byte-identical between
+  D1  SAME DRAW BOTH WAYS: for one graph and one seed, the draw holds the same cards, key content and held-out list in
       (a) a direct read of a copy of the store (a --db that is not the seat's own store; no owner exists) and
       (b) the owner path (the default db of ENGRAM_HOME, through a fake owner AND through a REAL owner), over
       graphs of 0, 199, 200, 201 and 450 nodes (page boundaries)
@@ -176,6 +176,15 @@ def draw_owner(home: Path, tmp: Path, seed="seed-1"):
     return out, r
 
 
+def content(out: Path):
+    """A draw without its order: the two draws have different nonces."""
+    packet = json.loads((out / "cards.json").read_text())
+    key = json.loads((out / "key.json").read_text())
+    cards = sorted(key.pop("cards").values(), key=json.dumps)
+    del key["nonce"], key["cards_sha256"]
+    return packet["note"], sorted(c["text"] for c in packet["cards"]), cards, key, (out / "held-out.json").read_bytes()
+
+
 def load_tool(home: Path, monkeypatch, name="msr_4616"):
     monkeypatch.setenv("ENGRAM_HOME", str(home))
     monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
@@ -255,8 +264,7 @@ def test_d1_same_draw_through_a_fake_owner_and_a_direct_read(n, home, tmp_path):
     out_d, _ = draw_direct(home, tmp_path)
     with FakeOwner(home):
         out_o, _ = draw_owner(home, tmp_path)
-    assert (out_o / "cards.json").read_bytes() == (out_d / "cards.json").read_bytes()
-    assert (out_o / "key.json").read_bytes() == (out_d / "key.json").read_bytes()
+    assert content(out_o) == content(out_d)
     key = json.loads((out_o / "key.json").read_text())
     assert sum(1 for v in key["cards"].values() if v["source"] == "own") > 0
 
@@ -267,8 +275,7 @@ def test_d1_same_draw_through_a_REAL_owner_and_a_direct_read(home, tmp_path):
     out_d, _ = draw_direct(home, tmp_path)
     with real_owner(home):
         out_o, r = draw_owner(home, tmp_path)
-    assert (out_o / "cards.json").read_bytes() == (out_d / "cards.json").read_bytes()
-    assert (out_o / "key.json").read_bytes() == (out_d / "key.json").read_bytes()
+    assert content(out_o) == content(out_d)
     assert r.stderr == ""
 
 
@@ -277,9 +284,9 @@ def test_d1_the_key_maps_items_to_the_same_sources_both_ways_for_another_seed(ho
     out_d, _ = draw_direct(home, tmp_path, seed="another")
     with FakeOwner(home):
         out_o, _ = draw_owner(home, tmp_path, seed="another")
-    kd = json.loads((out_d / "key.json").read_text())["cards"]
-    ko = json.loads((out_o / "key.json").read_text())["cards"]
-    assert kd == ko and len(kd) == 6 + sum(1 for v in kd.values() if v["source"] == "own")
+    kd = content(out_d)[2]
+    ko = content(out_o)[2]
+    assert kd == ko and len(kd) == 6 + sum(1 for v in kd if v["source"] == "own")
 
 
 # ---- B1 / L1 -------------------------------------------------------------------------------------------
