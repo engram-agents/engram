@@ -1068,9 +1068,9 @@ The values read after a model change did not pass: the draw folder, the decision
 
 #### `model-read-used`
 
-One file for each planted set already drawn, so that no set is used twice.
+One file for each planted set already drawn and one for each of its entries, so that neither is used twice.
 
-- Where: `model-read-used/<set sha256>.json`
+- Where: `model-read-used/<sha256>.json`
 - Written by: `tools/model_switch_read.py`
 - Shape: `json`; grows: can grow; can hold words from the work: no
 

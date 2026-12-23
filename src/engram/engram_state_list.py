@@ -1318,10 +1318,10 @@ STATES = [
     {
         "name": "model-read-used",
         "scope": "seat",
-        "about": "One file for each planted set already drawn, so that no set is used twice.",
+        "about": "One file for each planted set already drawn and one for each of its entries, so that neither is used twice.",
         "writers": ["tools/model_switch_read.py"],
         "shape": "json",
-        "where": "model-read-used/<set sha256>.json",
+        "where": "model-read-used/<sha256>.json",
         "grows": "can grow",
         "sensitive": False,
     },
