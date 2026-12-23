@@ -200,13 +200,17 @@ def test_concurrent_duplicate_of_one_real_job_commits_once(monkeypatch):
     try:
         # Trials 0 to 2: both passes commit at the same moment. git's own lock then usually stops the second one, so
         # these trials would hardly notice a second pass that commits again. Trial 3: both have taken the job, and the
-        # second commits only after the first is done, so git's lock cannot hide a second commit (#5394).
+        # second commits only after the first is done, so git's lock cannot hide a second commit (#5394). The second
+        # pass must then find nothing to commit and still retire the job. git may not list the untracked files of this
+        # directory in that trial: with them its status is never empty, and the pass takes the failing path instead.
         for trial in range(4):
             server, d = _fresh(f"t{trial}")
             dirs.append(d)
             wk, job, snap = _make_job(server)
             git = lambda *a: subprocess.run(["git", "-C", d, *a], capture_output=True, text=True)
             _settle_gitignore(d, git)
+            if trial == 3:
+                assert git("config", "status.showUntrackedFiles", "no").returncode == 0
             before = int(git("rev-list", "--count", "HEAD").stdout.strip())
             bar = threading.Barrier(2)
             real_commit = wk._commit_snapshot_files
@@ -219,8 +223,9 @@ def test_concurrent_duplicate_of_one_real_job_commits_once(monkeypatch):
                     return _real(mode, msg)
 
             wk._commit_snapshot_files = commit
+            done = []
             try:
-                ts = [threading.Thread(target=wk._process_job, args=(job,)) for _ in (0, 1)]
+                ts = [threading.Thread(target=lambda: done.append(wk._process_job(job))) for _ in (0, 1)]
                 [t.start() for t in ts]
                 [t.join(30) for t in ts]
                 assert not any(t.is_alive() for t in ts), "rig: a process thread hung"
@@ -228,6 +233,8 @@ def test_concurrent_duplicate_of_one_real_job_commits_once(monkeypatch):
                 wk._commit_snapshot_files = real_commit
             after = int(git("rev-list", "--count", "HEAD").stdout.strip())
             assert after - before == 1, f"trial {trial}: {after - before} new commits"
+            if trial == 3:
+                assert done == [True, True], f"trial {trial}: a pass failed: {done}"
             assert wk._pending_jobs() == [], f"trial {trial}: queue not drained"
             assert not os.path.exists(os.path.join(d, ".git", "index.lock"))
             assert not snap.exists(), f"trial {trial}: snapshot file left"
