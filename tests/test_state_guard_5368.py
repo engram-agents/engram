@@ -65,6 +65,9 @@ The static guard promises nothing beyond those forms. Among what it does NOT see
 - `C.f(obj, x)`, a method called on its class with the object as an argument: the positions shift;
 - a starred argument that holds the directory itself (`os.path.join(*parts)`);
 - a file name returned by a function: the part is `?`, a finding that does not name the file;
+- a parameter's unknown name (`cfg.get("a")`, where `cfg` may be anything), once a sure call in the
+  file gives the parameter a value: `self.get("k")` in any class counts as sure, also when the
+  argument is built from the parameter itself (`self.get(name + ".bak")` inside `get`);
 - a directory held in an attribute (`self.dir`, also a property), an environment held in a name,
   and `a and b`;
 - a name given by unpacking, a loop, `with`, `:=`, `/=` or under `nonlocal`;
