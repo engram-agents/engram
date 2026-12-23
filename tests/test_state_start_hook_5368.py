@@ -150,6 +150,22 @@ def test_the_path_is_kept_as_it_was_given_and_not_resolved(seat):
     assert json.loads(seat.record_file().read_text()) == {"path": given}
 
 
+def test_a_session_resumed_after_its_folder_went_starts_afresh(seat):
+    """Quiet for long, removed at another session's start, then resumed: a new record, and the
+    transcript with its words is still there."""
+    path = seat.transcript("long-trip.jsonl", days=20)
+    seat.plant("long-trip", path)
+    words = path.read_bytes()
+    seat.run(good(seat.transcript("other.jsonl"), sid="other"))
+    assert not seat.folder("long-trip").exists()
+    assert seat.run(good(path, sid="long-trip", source="resume")) == []
+    assert json.loads(seat.record_file("long-trip").read_text()) == {"path": str(path)}
+    assert path.read_bytes() == words
+    # its transcript is still 20 days old here; the new folder is young, so the next start keeps it
+    seat.run(good(seat.transcript("third.jsonl"), sid="third"))
+    assert seat.folder("long-trip").is_dir()
+
+
 @pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact"])
 def test_every_source_gives_the_same_result(seat, source):
     path = seat.transcript("t.jsonl")
