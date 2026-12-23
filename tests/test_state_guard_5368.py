@@ -25,12 +25,17 @@ A directory or a path can also come through a function of the same file:
 - a call of the function is what its `return` values are, with the arguments of that call.
 A bare `f(...)` means every function called `f` outside a class body, `x.f(...)` every method called
 `f`, whatever `x` is. A parameter used as a part of the path is also `?<parameter>` unless a call that
-surely means the function gives it a value: a bare `f(...)`, or `x.f(...)` where `x` is `self`, `cls`,
-`super()` or a class of the file. Another `x` may be no object of this file. A default value does not
-count, and a parameter that a caller only hands on counts when it does in the caller. Inside a
-function each parameter takes the arguments of every call, so two parameters give every combination.
-Functions that call themselves or each other are followed a bounded number of times. A path that
-would still take too long to read fails with its line.
+surely means the function gives it a value. That is a bare `f(...)`, or `x.f(...)` where `x` is:
+- a class of the file, called or not, and `f` is a method of it or of a class above it;
+- `self` or `cls`, and `f` is a method of the class around the call, or of one above or below it;
+- `super()`, and `f` is a method of a class above the one around the call.
+A class is above another when the file says so by the names of the bases. Another `x` may be no
+object of this file. A default value does not count. A parameter that a caller only hands on stays
+unknown when it is unknown in the caller. A value made from the parameter itself, such as
+`self.get(name + ".bak")` inside `get`, does not count, also not through other names or methods.
+Inside a function each parameter takes the arguments of every call, so two parameters give every
+combination. Functions that call themselves or each other are followed a bounded number of times. A
+path that would still take too long to read fails with its line.
 
 A part of the path, the name joined on, is read from a literal, an f-string (a hole is `*`), a name
 holding one of these, or a constant in capitals to which the modules that define it give one value.
@@ -66,8 +71,7 @@ The static guard promises nothing beyond those forms. Among what it does NOT see
 - a starred argument that holds the directory itself (`os.path.join(*parts)`);
 - a file name returned by a function: the part is `?`, a finding that does not name the file;
 - a parameter's unknown name (`cfg.get("a")`, where `cfg` may be anything), once a sure call in the
-  file gives the parameter a value: `self.get("k")` in any class counts as sure, also when the
-  argument is built from the parameter itself (`self.get(name + ".bak")` inside `get`);
+  file gives the parameter a value. A method that another class overrides counts there too;
 - a directory held in an attribute (`self.dir`, also a property), an environment held in a name,
   and `a and b`;
 - a name given by unpacking, a loop, `with`, `:=`, `/=` or under `nonlocal`;
@@ -224,6 +228,7 @@ class _Scope:
 
     def __init__(self, node):
         self.node, self.values, self.params = node, {}, set()
+        self.owner = None  # the name of the class whose body this is in, however deep
         self.sure = set()  # parameters that a call which surely means this function gives a value
         self.globals, self.inner, assigned = set(), [], []
         self.calls, self.returns = [], []
@@ -291,15 +296,52 @@ def _targets(functions, call):
     return functions.get((kind, _last(call.func)), ())
 
 
-def _sure(call, classes):
-    """Does `call` surely mean a function of this file? `x.f(...)` can be a method of anything, so it
-    does only when `x` is `self`, `cls`, `super()` or a class of the file, called or not."""
+def _above(name, bases):
+    """The class `name` and every class of the file above it. `bases`: class name -> names of its bases."""
+    out, todo = set(), [name]
+    while todo:
+        name = todo.pop()
+        if name in bases and name not in out:
+            out.add(name)
+            todo.extend(bases[name])
+    return out
+
+
+def _sure(call, here, there, bases):
+    """Does `call`, made in the class `here`, surely mean a function of this file, when the function it
+    may mean is in the class `there`? `x.f(...)` can be a method of anything, so it does only when `x` is
+    a class of the file, called or not, and `there` is that class or above it. For `self` and `cls` the
+    class is `here`, and `there` may be below it too; for `super()` it is above `here`."""
     if not isinstance(call.func, ast.Attribute):
         return True
     owner = call.func.value
     if isinstance(owner, ast.Call):
         owner = owner.func
-    return isinstance(owner, ast.Name) and owner.id in classes | {"self", "cls", "super"}
+    if not isinstance(owner, ast.Name):
+        return False
+    if owner.id in ("self", "cls"):
+        return there in _above(here, bases) or here in _above(there, bases)
+    if owner.id == "super":
+        return there != here and there in _above(here, bases)
+    return there in _above(owner.id, bases)
+
+
+def _parameters(value, chain):
+    """(scope, name) of each parameter that `value` is built from, also through names assigned on the way."""
+    out, seen, todo = set(), set(), [(value, chain)]
+    while todo:
+        value, chain = todo.pop()
+        for node in ast.walk(value):
+            if not isinstance(node, ast.Name):
+                continue
+            home = next((s for s in chain[::-1] if node.id in s.values), None)
+            if home is None or (home, node.id) in seen:
+                continue
+            seen.add((home, node.id))
+            if node.id in home.params:
+                out.add((home, node.id))
+            todo.extend((v, where) for v, where, argument in home.values[node.id] if not argument)
+    return out
 
 
 def _chains(tree):
@@ -308,17 +350,18 @@ def _chains(tree):
     (is a method, name) -> the chain of each function of the file)."""
     chains, scopes, own, functions = {}, [], {}, {}
 
-    def build(node, outer, method):
+    def build(node, outer, method, owner):
         scope = _Scope(node)
+        scope.owner = owner = node.name if isinstance(node, ast.ClassDef) else owner
         chain = [s for s in outer if not isinstance(s.node, ast.ClassDef)] + [scope]
         chains[id(node)] = chain
         scopes.append(chain)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             functions.setdefault((method, node.name), []).append(chain)
         for child in scope.inner:
-            build(child, chain, isinstance(node, ast.ClassDef))
+            build(child, chain, isinstance(node, ast.ClassDef), owner)
 
-    build(tree, [], False)
+    build(tree, [], False, None)
     module = scopes[0][-1]
     for chain in scopes:
         scope = chain[-1]
@@ -335,31 +378,37 @@ def _chains(tree):
             function.values[name].append((value, chain, True))
             own[id(value)] = {**own.get(id(value), {}), ("arg", id(value)): True}
 
-    classes = {chain[-1].node.name for chain in scopes if isinstance(chain[-1].node, ast.ClassDef)}
-    handed = []  # (function, its parameter, the scope and name of the caller's parameter it is given)
+    bases = {}
+    for chain in scopes:
+        if isinstance(chain[-1].node, ast.ClassDef):
+            bases.setdefault(chain[-1].node.name, set()).update(map(_last, chain[-1].node.bases))
+    built = {}  # a parameter -> for each value a sure call gives it, the parameters this value is built from
     for chain in scopes:
         if isinstance(chain[-1].node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for name, value in _defaults(chain[-1].node.args).items():
                 passed(chain[-1], name, value, chain[:-1])
         for call in chain[-1].calls:
             for target in _targets(functions, call):
+                sure = _sure(call, chain[-1].owner, target[-1].owner, bases)
                 for name, value in _given(target[-1].node.args, call).items():
                     passed(target[-1], name, value, chain)
-                    if _sure(call, classes):
-                        home = next((s for s in chain[::-1] if value.id in s.values), None) \
-                            if isinstance(value, ast.Name) else None
-                        if home and value.id in home.params:
-                            handed.append((target[-1], name, home, value.id))
-                        else:
-                            target[-1].sure.add(name)
-    # a parameter handed on is as sure as it is in the caller, so a method that calls itself proves nothing
-    changed = True
-    while changed:
-        changed = False
-        for function, name, home, source in handed:
-            if source in home.sure and name not in function.sure:
-                function.sure.add(name)
-                changed = True
+                    if sure:
+                        built.setdefault((target[-1], name), []).append(_parameters(value, chain))
+    links = {parameter: set().union(*found) for parameter, found in built.items()}
+
+    def leads_to(sources, parameter):
+        seen, todo = set(), list(sources)
+        while todo:
+            source = todo.pop()
+            if source not in seen:
+                seen.add(source)
+                todo.extend(links.get(source, ()))
+        return parameter in seen
+
+    for parameter, found in built.items():
+        # a value made from the parameter itself, perhaps around a circle, proves nothing
+        if not all(leads_to(sources, parameter) for sources in found):
+            parameter[0].sure.add(parameter[1])
     return chains, own, functions
 
 
@@ -1200,9 +1249,49 @@ _GET = 'class C:\n    def get(self, name):\n        return ENGRAM_HOME / name\n'
      'C().h("a")\ncfg.get("b")', ["a", "b"]),
     (_GET + '    def g(self, n):\n        self.get(n)\n    def h(self, m):\n        self.g(m)\n'
      'C().h("a")\ncfg.get("b")', ["a", "b"]),
+    # handed on from a parameter that only an unknown object gives a value
+    (_GET + '    def g(self, n):\n        self.get(n)\ncfg.g("a")', ["?name", "a"]),
     # the caller's parameter is meant, not the name of the module that it hides
     ('name = "x"\nclass C:\n    def get(self, name):\n        self.get(name)\n        return ENGRAM_HOME / name\n'
      'cfg.get("a")', ["?name", "a"]),
+    # `self`, `cls` and `super()` of a class that has nothing to do with C, or of no class
+    (_GET + 'class D:\n    def g(self):\n        self.get("a")', ["?name", "a"]),
+    (_GET + 'class D:\n    @classmethod\n    def g(cls):\n        cls.get("a")', ["?name", "a"]),
+    (_GET + 'class D:\n    def g(self):\n        super().get("a")', ["?name", "a"]),
+    (_GET + '    def g(self):\n        super().get("a")', ["?name", "a"]),
+    (_GET + 'def g(self):\n    self.get("a")', ["?name", "a"]),
+    (_GET + 'class D:\n    pass\nD().get("a")', ["?name", "a"]),
+    # two classes with the same base are not above or below each other
+    ('class B:\n    pass\n' + _GET.replace("C:", "C(B):") + 'class D(B):\n    def g(self):\n        self.get("a")',
+     ["?name", "a"]),
+    # a class above, over one step and over two, and a base named through its module
+    (_GET + 'class D(C):\n    def g(self):\n        self.get("a")', ["a"]),
+    (_GET + 'class D(C):\n    pass\nclass E(D):\n    def g(self):\n        self.get("a")', ["a"]),
+    (_GET + 'class D(C):\n    pass\nD().get("a")', ["a"]),
+    (_GET + 'class D(m.C):\n    def g(self):\n        self.get("a")', ["a"]),
+    # a class below: `self` may be one of those, but a C made here is not
+    ('class B:\n    def g(self):\n        self.get("a")\n' + _GET.replace("C:", "C(B):"), ["a"]),
+    ('class B:\n    pass\n' + _GET.replace("C:", "C(B):") + 'B().get("a")', ["?name", "a"]),
+    # a function inside a method belongs to the class of the method, and an inner class to itself
+    (_GET + '    def g(self):\n        def h():\n            self.get("a")', ["a"]),
+    (_GET + '    class D:\n        def g(self):\n            self.get("a")', ["?name", "a"]),
+    # bases that go round end
+    (_GET.replace("C:", "C(D):") + 'class D(C):\n    pass\nD().get("a")', ["a"]),
+    # a value made from the parameter itself: at once, through a name, in an f-string, around a circle
+    (_GET.replace("return", 'self.get(name + ".b")\n        return') + 'cfg.get("a")',
+     ["*.b", "*.b.b", "?name", "a", "a.b", "a.b.b"]),
+    (_GET.replace("return", 'n = name + ".b"\n        self.get(n)\n        return') + 'cfg.get("a")',
+     ["*.b", "?name", "a", "a.b"]),
+    (_GET.replace("return", 'self.get(f"{name}.b")\n        return') + 'cfg.get("a")', ["*.b", "?name", "a"]),
+    (_GET.replace("return", 'self.put(name + ".b")\n        return')
+     + '    def put(self, n):\n        self.get(n)\ncfg.get("a")',
+     ["*.b", "?name", "a", "a.b"]),
+    # a value made from the parameter of another function is one more name, and it is seen
+    (_GET + '    def g(self, stem):\n        self.get(stem + ".b")\ncfg.get("a")', ["*.b", "a"]),
+    # one real value is enough beside one made from the parameter itself, in either order
+    (_GET.replace("return", 'self.get(name + ".b")\n        return')
+     + '    def g(self):\n        self.get("a")', ["a", "a.b", "a.b.b"]),
+    (_GET.replace("return", 'self.get(name + ".b")\n        return') + 'C().get("a")', ["a", "a.b", "a.b.b"]),
     # the same for a starred parameter
     ('class C:\n    def get(self, parts):\n        return ENGRAM_HOME.joinpath(*parts)\ncfg.get(("a", "b"))',
      ["?*parts", "a/b"]),

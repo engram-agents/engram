@@ -1052,7 +1052,7 @@ One file for each step the self-reload mod ran.
 
 #### `selfreload-last-replace`
 
-The outcome of the latest replacement of the memory server.
+The outcome of the latest replacement of the memory server. It names no session, so with two sessions one can take the outcome of the other for its own.
 
 - Where: `selfreload/last-replace.txt`
 - Written by: `tools/engram-selfreload/bin/selfreload_replace.py`
@@ -1084,11 +1084,11 @@ What the last dream repaired for each health metric. The next dream reads it and
 
 #### `autostart-launch-log`
 
-Messages of the script that starts the agent. Plain text. Always under ~/.engram, whatever ENGRAM_HOME says.
+Messages of the script that starts the agent, and everything the session writes to its error output. Plain text. Always under ~/.engram, whatever ENGRAM_HOME says.
 
 - Where: `logs/autostart-launch.log`
 - Written by: `deploy/autostart/agent-session-run.sh`
-- Shape: `rows`; grows: can grow; can hold words from the work: no
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
 
 #### `telegram-state`
 

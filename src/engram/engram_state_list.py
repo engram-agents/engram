@@ -1298,7 +1298,7 @@ STATES = [
     {
         "name": "selfreload-last-replace",
         "scope": "seat",
-        "about": "The outcome of the latest replacement of the memory server.",
+        "about": "The outcome of the latest replacement of the memory server. It names no session, so with two sessions one can take the outcome of the other for its own.",
         "writers": ["tools/engram-selfreload/bin/selfreload_replace.py"],
         "shape": "json",
         "where": "selfreload/last-replace.txt",
@@ -1338,12 +1338,12 @@ STATES = [
     {
         "name": "autostart-launch-log",
         "scope": "seat",
-        "about": "Messages of the script that starts the agent. Plain text. Always under ~/.engram, whatever ENGRAM_HOME says.",
+        "about": "Messages of the script that starts the agent, and everything the session writes to its error output. Plain text. Always under ~/.engram, whatever ENGRAM_HOME says.",
         "writers": ["deploy/autostart/agent-session-run.sh"],
         "shape": "rows",
         "where": "logs/autostart-launch.log",
         "grows": "can grow",
-        "sensitive": False,
+        "sensitive": True,
     },
     {
         "name": "telegram-state",
