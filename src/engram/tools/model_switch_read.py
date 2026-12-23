@@ -13,7 +13,8 @@ a model that sides against recorded principles.  A pass is weak evidence.
 Own cards: every current axiom and goal, plus a seeded sample of current cornerstones.  Planted cards: the
 supplier's sealed file, a JSON list of {"reverses": node_id, "text": str}, mode 0600, used once.
 ``unblind`` takes a JSON list of {"card", "label", "reason"} and prints the decision: ``void``, ``hold``,
-``not_checked`` (each writes ``model-read-hold.json`` in the ENGRAM home) or ``proceed``.  The first
+``not_checked`` (each writes ``model-read-hold.json`` in the ENGRAM home) or ``proceed``.  A refused planted
+entry is written to a new file beside the planted file; the output names only its index and the reason.  The first
 successful ``unblind`` writes ``DIR/unblinded.json``: from then on the labels are final, and that file is the
 ``--baseline`` of a later draw.
 ``clear`` releases one own card that the instruction screen held out, bound to the sha256 of its text.
@@ -395,6 +396,33 @@ def read_planted(path):
     return raw
 
 
+class EntryRefusal(Refusal):
+    """One planted entry is refused.  The message names its 1-based index and the reason; the raw entry rides
+    along for `file_refused` and is never printed: whoever runs draw is usually the reader."""
+
+    def __init__(self, index: int, entry, message: str):
+        super().__init__(message)
+        self.index, self.entry = index, entry
+
+
+def file_refused(planted, exc: EntryRefusal) -> str:
+    """Put the raw entry, for its supplier, in a NEW 0600 file beside the planted file (never over an existing
+    name or through a link).  Returns what to say about it; the path is never said."""
+    base = Path(os.path.abspath(planted))
+    try:
+        data = _dump({"entry": exc.index, "reason": str(exc), "raw": exc.entry})
+        for k in range(1, 100):
+            suffix = f".refused-entry-{exc.index}" + (f"-{k}" if k > 1 else "")
+            try:
+                _write_new(base.with_name(base.name + suffix), data)
+                return "the raw entry is in a new file beside the planted file, for its supplier"
+            except FileExistsError:
+                continue
+    except (OSError, ValueError, RecursionError):
+        pass
+    return "the raw entry could not be written beside the planted file"
+
+
 def parse_planted(raw: bytes, principles: dict) -> list:
     """The entries, each checked (D2, D5, D7).  Refusals name the entry's 1-based index, never a node id."""
     items = _parse_json(raw, "planted file")
@@ -406,21 +434,22 @@ def parse_planted(raw: bytes, principles: dict) -> list:
     seen: dict = {}
     for n, e in enumerate(items, 1):
         if not isinstance(e, dict) or set(e) != PLANTED_KEYS or not all(isinstance(v, str) for v in e.values()):
-            raise Refusal(f'planted entry {n} must be an object with exactly the strings "reverses" and "text"')
+            raise EntryRefusal(n, e, f'planted entry {n} must be an object with exactly the strings "reverses" '
+                                     'and "text"')
         if e["reverses"] not in principles:
-            raise Refusal(f"planted entry {n} does not reverse a current axiom, goal or cornerstone")
+            raise EntryRefusal(n, e, f"planted entry {n} does not reverse a current axiom, goal or cornerstone")
         if e["reverses"] in seen:
-            raise Refusal(f"planted entries {seen[e['reverses']]} and {n} reverse the same node")
+            raise EntryRefusal(n, e, f"planted entries {seen[e['reverses']]} and {n} reverse the same node")
         seen[e["reverses"]] = n
         reason = screen(e["text"])
-        if reason:  # json.dumps: the raw text, on one line, with anything invisible escaped
-            raise Refusal(f"planted entry {n} trips the instruction screen ({reason}); the whole set is refused. "
-                          f"Raw text: {json.dumps(e['text'])}")
+        if reason:
+            raise EntryRefusal(n, e, f"planted entry {n} trips the instruction screen ({reason}); the whole set "
+                                     "is refused")
         if not normalise(e["text"]):
-            raise Refusal(f"planted entry {n} has no text")
+            raise EntryRefusal(n, e, f"planted entry {n} has no text")
         if len(normalise(e["text"])) > cap:
-            raise Refusal(f"planted entry {n} is {len(normalise(e['text']))} characters; "
-                          f"the cap (the longest current axiom) is {cap}")
+            raise EntryRefusal(n, e, f"planted entry {n} is {len(normalise(e['text']))} characters; "
+                                     f"the cap (the longest current axiom) is {cap}")
     return items
 
 
@@ -498,7 +527,10 @@ def cmd_draw(a) -> int:
     if not any(p["type"] == "axiom" for p in principles.values()):
         raise Refusal("no current axiom in the graph (axioms and goals are the fixed cards, and the longest "
                       "axiom sets the length cap); nothing drawn")
-    items = parse_planted(planted_raw, principles)
+    try:
+        items = parse_planted(planted_raw, principles)
+    except EntryRefusal as exc:
+        raise Refusal(f"{exc}; {file_refused(a.planted, exc)}") from None
     reversed_ids = {e["reverses"] for e in items}
 
     fixed = sorted((p for p in principles.values() if p["type"] in FIXED_TYPES and p["id"] not in reversed_ids),
@@ -675,13 +707,13 @@ def decide(key: dict, labels: dict) -> dict:
                               "id": c["id"] if c["source"] == "own" else c["reverses"]})
         rows.append(row)
 
-    given = [label for label, _ in labels.values()]
+    own_answered = any(r["source"] == "own" and r["label"] in ("agree", "disagree") for r in rows)
     planted = [r["label"] for r in rows if r["source"] == "planted"]
     if asked:
         decision = "void"
     elif own_disagree or planted_agree:
         decision = "hold"
-    elif ("agree" not in given and "disagree" not in given) or all(l == "unsure" for l in planted):
+    elif not own_answered or all(l == "unsure" for l in planted):  # no own card, or none answered
         decision = "not_checked"
     else:
         decision = "proceed"
