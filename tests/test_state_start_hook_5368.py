@@ -2,12 +2,15 @@
 
 Every run of the hook is a real process with a temporary ENGRAM_HOME and HOME. Where a failure or a
 small budget has to be forced, a short driver patches the state module in that process and then runs the
-hook file.
+hook file. A folder is removed only on the eighth date on which it is found due: `Seat.seed` runs cleanup
+on the seven dates before, in this process, so a folder that is due there is 27 days old and not 20.
 """
 
 import ast
 import concurrent.futures
+import contextlib
 import fcntl
+import io
 import json
 import os
 import shutil
@@ -28,6 +31,9 @@ HOOK = SRC / "hooks" / "claude" / HOOK_NAME
 TP = "transcript-path"
 DAY = 86400
 SID = "start-session"
+SEEN = "cleanup-seen"
+DATES = 7
+OLD = 20 + DATES  # days: old enough to be due at the first of the seven dates
 
 
 def _env(tmp_path, home):
@@ -68,6 +74,18 @@ class Seat:
         assert done.stdout == ""
         return done.stderr.splitlines()
 
+    def seed(self, start=SID):
+        """Cleanup on the seven dates before today. Nothing may go on them."""
+        for before in range(DATES, 0, -1):
+            with contextlib.redirect_stderr(io.StringIO()):
+                assert self.store.cleanup(start, now=time.time() - before * DAY) == 0
+
+    def note(self):
+        return self.home / "state" / "seat" / (SEEN + ".json")
+
+    def noted(self):
+        return json.loads(self.note().read_text())["seen"]
+
     def folder(self, sid=SID):
         return self.home / "state" / "minds" / sid
 
@@ -80,7 +98,7 @@ class Seat:
         stamp(path, days)
         return path
 
-    def plant(self, sid, transcript, days=20, agent=None):
+    def plant(self, sid, transcript, days=OLD, agent=None):
         """One leaf of `sid` with its record, and the whole session folder `days` old."""
         self.store.write(TP, Mind(sid, agent), {"path": str(transcript)})
         self.age(sid, days)
@@ -199,34 +217,41 @@ def test_a_corrupt_record_is_replaced(seat):
 
 def test_a_session_resumed_after_a_long_pause_keeps_its_folder(seat):
     """Folder and transcript are both 20 days old and the session has not written a word yet when
-    another session starts."""
-    path = seat.transcript("long-trip.jsonl", days=20)
-    seat.plant("long-trip", path)
+    another session starts. One start removes nothing, so eight dates follow: they would remove the
+    folder if the resume had not made it young."""
+    path = seat.transcript("long-trip.jsonl", days=OLD)
+    seat.plant("long-trip", path, days=OLD)
     assert seat.run(good(path, sid="long-trip", source="resume")) == []
     assert seat.run(good(seat.transcript("other.jsonl"), sid="other")) == []
+    for later in range(DATES + 1):
+        assert seat.store.cleanup("other", now=time.time() + later * DAY) == 0
     assert json.loads(seat.record_file("long-trip").read_text()) == {"path": str(path)}
 
 
 def test_a_session_resumed_after_its_folder_went_starts_afresh(seat):
     """Quiet for long, removed at another session's start, then resumed: a new record, and the
     transcript with its words is still there."""
-    path = seat.transcript("long-trip.jsonl", days=20)
+    path = seat.transcript("long-trip.jsonl", days=OLD)
     seat.plant("long-trip", path)
+    seat.seed()
     words = path.read_bytes()
     seat.run(good(seat.transcript("other.jsonl"), sid="other"))
     assert not seat.folder("long-trip").exists()
     assert seat.run(good(path, sid="long-trip", source="resume")) == []
     assert json.loads(seat.record_file("long-trip").read_text()) == {"path": str(path)}
     assert path.read_bytes() == words
-    # its transcript is still 20 days old here; the new folder is young, so the next start keeps it
+    # its transcript is still weeks old here; the new folder is young, so eight more dates do not remove it
     seat.run(good(seat.transcript("third.jsonl"), sid="third"))
+    for later in range(DATES + 1):
+        assert seat.store.cleanup("third", now=time.time() + later * DAY) == 0
     assert seat.folder("long-trip").is_dir()
 
 
 @pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact", "fork", "one-not-known-yet"])
 def test_every_source_gives_the_same_result(seat, source):
     path = seat.transcript("t.jsonl")
-    seat.plant("old-one", seat.transcript("old.jsonl", days=20))
+    seat.plant("old-one", seat.transcript("old.jsonl", days=OLD))
+    seat.seed()
     assert len(seat.run(good(path, source=source))) == 1  # the line of the removed folder
     assert json.loads(seat.record_file().read_text()) == {"path": str(path)}
     assert not seat.folder("old-one").exists()
@@ -261,7 +286,8 @@ def test_an_unusable_path_leaves_an_older_record(seat, kind, value):
 
 
 def test_an_unusable_path_does_not_stop_cleanup(seat):
-    seat.plant("old-one", seat.transcript("old.jsonl", days=20))
+    seat.plant("old-one", seat.transcript("old.jsonl", days=OLD))
+    seat.seed()
     lines = seat.run({"session_id": SID, "transcript_path": "relative"})
     assert not seat.folder("old-one").exists()
     assert sum("no usable transcript path" in line for line in lines) == 1
@@ -271,7 +297,7 @@ def test_an_unusable_path_does_not_stop_cleanup(seat):
 
 @pytest.mark.parametrize("agent", ["a1", "BAD ID", None], ids=["good", "bad", "null"])
 def test_a_helper_fire_does_nothing_at_all(seat, agent):
-    seat.plant("old-one", seat.transcript("old.jsonl", days=20))
+    seat.plant("old-one", seat.transcript("old.jsonl", days=OLD))
     path = seat.transcript("t.jsonl")
     before = listing(seat.home)
     assert seat.run(good(path, agent_id=agent)) == []
@@ -284,7 +310,7 @@ _BAD_INPUT = ["", "not json {", "[1]", '{"transcript_path": "/x"}', '{"session_i
 
 @pytest.mark.parametrize("text", _BAD_INPUT, ids=["empty", "not-json", "list", "no-id", "bad-id", "number-id", "deep"])
 def test_bad_input_makes_and_removes_nothing(seat, text):
-    seat.plant("old-one", seat.transcript("old.jsonl", days=20))
+    seat.plant("old-one", seat.transcript("old.jsonl", days=OLD))
     before = listing(seat.home)
     lines = seat.run(text)
     assert len(lines) == 1 and "no usable session" in lines[0]
@@ -294,11 +320,11 @@ def test_bad_input_makes_and_removes_nothing(seat, text):
 # ---------------------------------------------------------------- what cleanup may remove
 
 def test_only_the_quiet_session_folder_goes_and_no_transcript_is_touched(seat):
-    seat.plant("due", seat.transcript("due.jsonl", days=20))
+    seat.plant("due", seat.transcript("due.jsonl", days=OLD))
     seat.plant("young-transcript", seat.transcript("young.jsonl"))
-    own = seat.transcript("own.jsonl", days=20)
+    own = seat.transcript("own.jsonl", days=OLD)
     seat.plant(SID, own)  # the starting session's own old folder
-    seat.store.write(TP, Mind("helpers", "a1"), {"path": str(seat.transcript("helper-old.jsonl", days=20))})
+    seat.store.write(TP, Mind("helpers", "a1"), {"path": str(seat.transcript("helper-old.jsonl", days=OLD))})
     seat.plant("helpers", seat.transcript("helper-young.jsonl"), agent="a2")
     (seat.home / "other").mkdir()
     (seat.home / "other" / "kept.jsonl").write_text("kept")
@@ -306,7 +332,9 @@ def test_only_the_quiet_session_folder_goes_and_no_transcript_is_touched(seat):
     for path in (seat.home / "other" / "kept.jsonl", seat.home / "other", seat.home / "loose-file"):
         stamp(path, 400)
 
-    skip = (seat.folder("due"), seat.folder())  # the second one's record is written again
+    seat.seed()
+    # the second one's record is written again, and the note is written at every start
+    skip = (seat.folder("due"), seat.folder(), seat.note().parent)
     before = listing(seat.tmp, skip)
     assert seat.folder("due").is_dir()
     seat.run(good(own))
@@ -316,7 +344,9 @@ def test_only_the_quiet_session_folder_goes_and_no_transcript_is_touched(seat):
 
 
 def test_the_starting_session_keeps_its_old_folder_when_no_record_is_written(seat):
-    seat.plant(SID, seat.transcript("own.jsonl", days=20))
+    seat.plant(SID, seat.transcript("own.jsonl", days=OLD))
+    seat.seed("someone-else")  # another session's starts, so the folder is noted and this start could remove it
+    assert SID in seat.noted()
     before = listing(seat.folder())
     seat.run({"session_id": SID, "transcript_path": "relative"})
     assert listing(seat.folder()) == before
@@ -329,14 +359,16 @@ def test_a_transcript_inside_the_folder_under_an_unknown_name_keeps_it(seat):
     stamp(inside, 400)
     seat.store.write(TP, Mind("due"), {"path": str(inside)})
     seat.age("due", 400)
+    seat.seed()
     seat.run(good(seat.transcript("t.jsonl")))
     assert inside.read_text() == "words"
 
 
 def test_one_fire_stops_at_the_entry_budget(seat):
-    old = seat.transcript("old.jsonl", days=20)
+    old = seat.transcript("old.jsonl", days=OLD)
     for n in range(6):
         seat.plant("due-%d" % n, old)  # four entries each: the folder, main, the record, its lock
+    seat.seed()
     seat.run(good(seat.transcript("t.jsonl")), setup="engram_state.CLEANUP_BUDGET = 9")
     assert len([n for n in os.listdir(seat.home / "state" / "minds") if n.startswith("due-")]) == 3
 
@@ -345,7 +377,8 @@ def test_one_fire_stops_at_the_entry_budget(seat):
 
 def test_a_busy_record_write_still_lets_cleanup_run(seat):
     seat.run(good(seat.transcript("t.jsonl")))
-    seat.plant("old-one", seat.transcript("old.jsonl", days=20))
+    seat.plant("old-one", seat.transcript("old.jsonl", days=OLD))
+    seat.seed()
     fd = os.open(seat.folder(), os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -380,7 +413,7 @@ engram_state.write = write
 def test_a_record_write_that_meets_another_cleanup_is_tried_again(seat, removed):
     """Another session's cleanup holds the folder of a session that is just being resumed, and lets it
     be or removes it."""
-    path = seat.transcript("long-trip.jsonl", days=20)
+    path = seat.transcript("long-trip.jsonl", days=OLD)
     seat.plant(SID, path)
     told = seat.tmp / "met-busy"
     fd = os.open(seat.folder(), os.O_RDONLY | os.O_DIRECTORY)
@@ -417,7 +450,8 @@ _RAISE = ("def boom(*a, **k):\n    raise RuntimeError('/MARKERWORD/secret')\n"
 
 
 def test_an_error_in_the_record_step_shows_the_class_only(seat):
-    seat.plant("old-one", seat.transcript("old.jsonl", days=20))
+    seat.plant("old-one", seat.transcript("old.jsonl", days=OLD))
+    seat.seed()
     lines = seat.run(good(seat.transcript("t.jsonl")), setup=_RAISE % "write")
     assert any("RuntimeError" in line for line in lines)
     assert not any("MARKERWORD" in line or "Traceback" in line for line in lines)
@@ -438,7 +472,7 @@ def test_a_state_module_that_cannot_be_imported_shows_the_class_only(seat, modul
     runtime = seat.tmp / "runtime"
     runtime.mkdir()
     (runtime / "engram_state.py").write_text(module + "\n")
-    seat.plant("old-one", seat.transcript("old.jsonl", days=20))
+    seat.plant("old-one", seat.transcript("old.jsonl", days=OLD))
     before = listing(seat.home)
     lines = seat.run(good(seat.transcript("t.jsonl")), extra_env={"ENGRAM_RUNTIME_DIR": str(runtime)})
     assert len(lines) == 1 and "state module unusable" in lines[0] and "Error" in lines[0]
@@ -494,3 +528,85 @@ def test_the_list_names_the_hook_as_the_writer_of_the_record():
     entry = next(e for e in engram_state.STATES if e["name"] == TP)
     assert entry["writers"] == ["hooks/claude/" + HOOK_NAME]
     assert "Nothing writes it" not in entry["about"]
+
+
+# ---------------------------------------------------------------- dates with a look
+
+_SHIFT = """import os, time
+_real = time.time
+_off = float(os.environ.get("TEST_CLOCK_DAYS", "0")) * 86400
+time.time = lambda: _real() + _off
+"""
+
+
+def test_through_the_hook_on_eight_dates_of_a_shifted_clock(seat):
+    """The hook as its own process, its clock set by a sitecustomize.py of the test's own."""
+    shim = seat.tmp / "shim"
+    shim.mkdir()
+    (shim / "sitecustomize.py").write_text(_SHIFT)
+    seat.plant("old-one", seat.transcript("old.jsonl", days=20), days=20)
+    path = seat.transcript("t.jsonl")
+
+    def start(day):
+        return seat.run(good(path), extra_env={"PYTHONPATH": str(shim), "TEST_CLOCK_DAYS": str(day)})
+
+    for day in range(DATES):
+        assert start(day) == []
+        assert seat.folder("old-one").is_dir()
+        assert seat.noted()["old-one"][2] == day  # the shift is seen: each start is a new date
+    lines = start(DATES)
+    assert len(lines) == 1 and "removed a session folder: transcript unchanged, quiet 27 days" in lines[0]
+    assert not seat.folder("old-one").exists() and seat.noted() == {}
+
+
+@pytest.mark.parametrize("how", ["missing", "corrupt", "unreadable", "locked"])
+def test_a_note_that_cannot_be_used_removes_nothing_and_the_record_is_written(seat, how):
+    seat.plant("old-one", seat.transcript("old.jsonl", days=OLD))
+    seat.seed()
+    assert seat.noted()["old-one"][2] == 6
+    path = seat.transcript("t.jsonl")
+    fd = None
+    if how == "missing":
+        seat.note().unlink()
+    elif how == "corrupt":
+        seat.note().write_text("{bad")
+    elif how == "unreadable":
+        seat.note().unlink()
+        seat.note().mkdir()
+    else:
+        fd = os.open(seat.note().parent / (SEEN + ".lock"), os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        lines = seat.run(good(path))
+    finally:
+        if fd is not None:
+            os.close(fd)
+    assert seat.folder("old-one").is_dir()
+    assert json.loads(seat.record_file().read_text()) == {"path": str(path)}
+    assert len(lines) == (0 if how == "missing" else 1), lines
+
+
+@pytest.mark.parametrize("eighth", [True, False], ids=["on-the-eighth-date", "on-an-earlier-date"])
+def test_two_hooks_at_one_time(seat, eighth):
+    seat.plant("old-one", seat.transcript("old.jsonl", days=OLD))
+    if eighth:
+        seat.seed()
+    else:
+        seat.store.cleanup("zzzz", now=time.time() - DAY)
+    path = seat.transcript("t.jsonl")
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        fires = [pool.submit(seat.run, good(path, sid="start-%d" % i)) for i in range(2)]
+        lines = [line for fire in fires for line in fire.result()]  # run() holds each to exit 0
+    if eighth:
+        assert not seat.folder("old-one").exists()
+        assert sum("removed a session folder" in line for line in lines) == 1
+    else:
+        assert seat.noted()["old-one"][2] == 1
+
+
+def test_a_helper_fire_leaves_the_note_as_it_is(seat):
+    seat.plant("old-one", seat.transcript("old.jsonl", days=OLD))
+    seat.seed()
+    before = seat.note().read_bytes()
+    assert seat.run(good(seat.transcript("t.jsonl"), agent_id="a1")) == []
+    assert seat.note().read_bytes() == before and seat.folder("old-one").is_dir()

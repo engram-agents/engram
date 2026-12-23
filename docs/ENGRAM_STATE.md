@@ -4,7 +4,8 @@ This file is generated from `src/engram/engram_state_list.py` by `engram_state.p
 Do not edit it by hand.
 
 One hook uses the state module: at session start it writes the main mind's transcript record and then
-runs cleanup. That record is the only state under `state/`; no other state has moved (engram 5368).
+runs cleanup. That record and the note of cleanup's looks (`cleanup-seen`) are the only states under
+`state/`; no other state has moved (engram 5368).
 
 ## The question
 
@@ -36,11 +37,25 @@ folder. The memory server sees neither the agent id nor any other sign of a help
 
 - Cleanup removes the whole folder of a quiet session. It runs at each session start of a main
   session. A helper's fire starts none, and no transcript record is written for a helper.
+- A folder is not removed when it is first found due. It is noted, and removed by the start that finds it
+  due and unchanged on the 7th of 7 later dates (UTC): one start adds at most one, and a date counts
+  once. A new name, time or size in the folder, or a new time or size of its transcript, starts the
+  count over. On a seat that is used once a week, the removal comes about seven weeks after the first look.
+- Limit: a clock that is far ahead on all eight dates with a look. The folder of a session that was used
+  recently can go.
+- Limit: a clock that is far ahead on some of the eight dates, and right on at least one. The folder still
+  needs its 14 or 90 quiet days by the right clock, but the wait after them can shrink to nothing: a date
+  counted by a wrong clock stays counted once the right clock is past it.
+- Limit: a clock that was behind when a session was last used, and is right afterwards. The files look older
+  by that much, so up to that much of the 14 or 90 quiet days is skipped. When it skips them all, only the
+  wait for 7 later dates is left.
+- Limit: a session that is resumed only after eight dates on which it was found due has lost its folder.
 - Each start of a main session that names a usable transcript path writes the record again. That makes the
-  folder young, also when the session is resumed after a long pause. If the write fails, the folder
+  folder young, also when the session is resumed after a long pause. If the record is not written,
+  because the write fails or a cleanup holds the folder for longer than the hook's wait, the folder
   stays as old as it was.
-- A folder goes after 14 quiet days when every leaf has a `transcript-path` record of a transcript that
-  is there and unchanged as long. It goes after 90 quiet days when a leaf has a transcript that is gone,
+- A folder is due after 14 quiet days when every leaf has a `transcript-path` record of a transcript that
+  is there and unchanged as long. It is due after 90 quiet days when a leaf has a transcript that is gone,
   no record or a corrupt one, and every other leaf's transcript is unchanged for 14 days. A folder with
   no leaf counts as one with no record.
 - It stays with no time limit for a bad or unknown name, a link in place of a folder, something that is
@@ -51,14 +66,24 @@ folder. The memory server sees neither the agent id nor any other sign of a help
 - Cleanup takes the exclusive lock on a session folder before it can know that the folder is young, so
   a live session gets `busy` if at that moment it writes a state, or reads one with `starts_from` for
   the first time, which saves a copy.
-- One run stops before the next folder once it has looked at 5000 entries. A folder with more entries
-  than the list and the helper cap allow is kept.
+- One run stops before the next folder once it has looked at 5000 entries. A folder it did not reach
+  gets no count in that run. A folder with more entries than the list and the helper cap allow is kept.
+- The note holds at most 5000 entries; a due folder above that stays until there is room. When the note
+  is missing or corrupt, every folder has its first look again. When it cannot be locked or read, that
+  start removes nothing.
 - The memory server cannot tell a helper, or a sub-agent echo, from its parent, so state it writes
   is kept apart per session only.
 - This is a known limit for the echo work, not settled for it: before any echo design relies on
   server-written state being per mind, it is reopened.
 - A helper gets no "already in my context" filter, because its compaction is not signalled, so its
   `on_compact: clear` states never clear.
+
+## A missing state
+
+*A state may live in a session folder only if a missing one is safe for an old session with a long
+transcript: at most something is repeated, never a wrong decision, and never a warning that stays
+silent.* Each mind state under `state/` says what is lost when the folder goes, and what its reader does
+when it is missing.
 
 ## The list
 
@@ -75,6 +100,8 @@ The path of one mind's transcript, as {"path": "<absolute path>"}. Cleanup stats
 - Written by: `hooks/claude/engram-state-start-hook.py`
 - Shape: `json`; grows: fixed; can hold words from the work: yes
 - Limit: 65536 bytes; on compaction: keep; when corrupt: set_aside
+- Lost when the folder goes: Nothing that the next start of the session does not write again.
+- When missing: Cleanup keeps the folder for 90 quiet days and not 14.
 
 #### `in-turn-recall-state`
 
@@ -349,6 +376,15 @@ The premise ids of a focused unblock, one set for each session, inside one file.
 - Shape: `json`; grows: trimmed; can hold words from the work: yes
 
 ### Seat state
+
+#### `cleanup-seen`
+
+What cleanup noted of the session folders it found due, as {"seen": {<session id>: [<clock at the first look>, <mark of what was seen>, <dates counted since>, <last counted UTC date>]}}. A folder goes when it has been found due and unchanged on 7 later dates. Missing or corrupt, every folder has its first look again.
+
+- Where: `state/`
+- Written by: `hooks/claude/engram-state-start-hook.py`
+- Shape: `json`; grows: can grow; can hold words from the work: no
+- Limit: 1048576 bytes; on compaction: keep; when corrupt: set_aside
 
 #### `principle-trigger-state`
 
