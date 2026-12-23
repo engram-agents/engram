@@ -201,8 +201,8 @@ def test_concurrent_duplicate_of_one_real_job_commits_once(monkeypatch):
         # Trials 0 to 2: both passes commit at the same moment. git's own lock then usually stops the second one, so
         # these trials would hardly notice a second pass that commits again. Trial 3: both have taken the job, and the
         # second commits only after the first is done, so git's lock cannot hide a second commit (#5394). The second
-        # pass must then find nothing to commit and still retire the job. git may not list the untracked files of this
-        # directory in that trial: with them its status is never empty, and the pass takes the failing path instead.
+        # pass must then find nothing to commit and still mark the job done. That trial turns off git's listing of
+        # untracked files: with them in the status it is never empty, and the pass takes the failing path instead.
         for trial in range(4):
             server, d = _fresh(f"t{trial}")
             dirs.append(d)
@@ -235,6 +235,8 @@ def test_concurrent_duplicate_of_one_real_job_commits_once(monkeypatch):
             assert after - before == 1, f"trial {trial}: {after - before} new commits"
             if trial == 3:
                 assert done == [True, True], f"trial {trial}: a pass failed: {done}"
+                marks = [e for e in wk._read_queue_lines() if e.get("type") == "done"]
+                assert len(marks) == 2, f"trial {trial}: done marks: {len(marks)}"
             assert wk._pending_jobs() == [], f"trial {trial}: queue not drained"
             assert not os.path.exists(os.path.join(d, ".git", "index.lock"))
             assert not snap.exists(), f"trial {trial}: snapshot file left"
