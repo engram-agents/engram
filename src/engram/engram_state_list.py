@@ -20,6 +20,10 @@ goes) and when_missing (what the reader does then). A state may live in a sessio
 missing one is safe for an old session with a long transcript: at most something is repeated, never a
 wrong decision, and never a warning that stays silent.
 
+A mind state under `state/` may also have without_record: a plain sentence that says why this state may live in
+a folder that has no transcript record. With it, `prepare` in engram_state.py gives the mind also when the
+payload names no transcript and there is no record.
+
 For an entry that is not under `state/` the file may use another format than its shape word
 says; `about` says so. Its limits are set when it moves.
 """

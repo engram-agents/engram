@@ -69,6 +69,7 @@ TRANSCRIPT_STATE = "transcript-path"
 CLEANUP_LOOK_DATES = 7  # later dates on which a due folder must be found unchanged before it goes
 CLEANUP_SEEN_STATE = "cleanup-seen"  # the seat state that notes those looks
 CLEANUP_SEEN_MAX = 5000  # entries in that note
+PREPARE_WAIT_SECONDS = 0.2  # how long `prepare` tries again while the transcript record is busy
 _DAY = 86400
 _MARK = re.compile(r"[0-9a-f]{64}")
 
@@ -160,6 +161,64 @@ class Mind:
         except Exception:
             return None
         return cls(sid) if _good_id(sid) else None
+
+
+def _usable(path):
+    """Is this a path that a transcript record can hold?"""
+    return isinstance(path, str) and os.path.isabs(path) and "\0" not in path
+
+
+def _resolved_below(path, base):
+    """`path` with its links resolved, when it then lies strictly below `base` with its links resolved;
+    else None. A string that no file system call takes (a NUL, a lone surrogate) gives None."""
+    try:
+        path, base = os.path.realpath(path), os.path.realpath(base)
+        if path != base and os.path.commonpath((path, base)) == base:  # by components
+            return path
+    except Exception:
+        pass
+    return None
+
+
+def transcript_path_of(payload, harness):
+    """The path of the transcript of the mind of a hook payload, or None. It opens and stats no file,
+    resolves links only to check an `agent_transcript_path`, and never raises for a payload. `harness`
+    is the caller's word for the harness; nothing is guessed from the payload.
+
+    A main mind (no `agent_id` key) has `transcript_path`. A helper needs a good session and agent id,
+    and has the first of these that fits:
+    (a) `agent_transcript_path`. On "claude-code" only when, with links resolved, it lies below the
+    folder that `transcript_path` names without its `.jsonl`; the resolved path is given. Elsewhere it
+    is given as it came.
+    (b) `<that folder>/subagents/agent-<agent id>.jsonl`, when `transcript_path` is named
+    `<session id>.jsonl`.
+    (c) `transcript_path`. On "claude-code" this says so on stderr."""
+    if not isinstance(payload, dict):
+        return None
+    given = payload.get("transcript_path")
+    if not _usable(given):
+        given = None
+    if "agent_id" not in payload:
+        return given
+    mind = Mind.from_hook(payload)
+    if mind is None:
+        return None
+    claude = harness == "claude-code"
+    own = payload.get("agent_transcript_path")
+    if _usable(own):
+        if not claude:
+            return own
+        if given is not None and given.endswith(".jsonl"):
+            found = _resolved_below(own, given[:-len(".jsonl")])
+            if found is not None:
+                return found
+    if given is None:
+        return None
+    if os.path.basename(given) == mind.session_id + ".jsonl":
+        return os.path.join(given[:-len(".jsonl")], "subagents", "agent-%s.jsonl" % mind.agent_id)
+    if claude:
+        _say("%s: a helper has no path of its own here; transcript_path is taken" % TRANSCRIPT_STATE)
+    return given
 
 
 class Result:
@@ -857,6 +916,48 @@ class StateStore:
             return status
         raise StateNotWritten(name, status)
 
+    # -- the transcript record
+
+    def prepare(self, payload, harness, name):
+        """For a hook that is going to write the mind state `name`, before its first write: the mind of
+        the payload, its transcript record in place; or None, and then nothing of the state is to be
+        written. A wrong `name` raises as in the other calls; a payload never does.
+
+        With a path (`transcript_path_of`) the record is written when it is missing, corrupt or holds
+        another path, and left alone when it is right. A record that is unreadable or cannot be written
+        gives None; `busy` is tried again for PREPARE_WAIT_SECONDS.
+
+        Without a path a record with a usable path gives the mind. With no such record the mind is given
+        only when the entry of `name` has `without_record`.
+
+        When the answer is None no record was written. A folder made for a write that then failed may
+        stay."""
+        entry = self._entry(name)
+        if entry["scope"] != "mind":
+            raise WrongScope("%s is seat state: prepare is for mind state" % name)
+        mind = Mind.from_hook(payload)
+        if mind is None:
+            return None
+        path = transcript_path_of(payload, harness)
+        until = time.monotonic() + PREPARE_WAIT_SECONDS
+        while True:
+            # read again after a wait: another writer may have put the right record there
+            found = self.read(TRANSCRIPT_STATE, mind)
+            recorded = found.value.get("path") if found.status == "ok" else None
+            if path is None:
+                return mind if _usable(recorded) or "without_record" in entry else None
+            if found.status == "unreadable":
+                return None
+            if recorded == path:
+                return mind
+            try:
+                self.write(TRANSCRIPT_STATE, mind, {"path": path})
+                return mind
+            except StateNotWritten as exc:
+                if exc.status != "busy" or time.monotonic() >= until:
+                    return None
+            time.sleep(0.01)
+
     # -- compaction
 
     def on_compact(self, mind):
@@ -1369,6 +1470,10 @@ def append(name, mind, row, best_effort=False):
     return _default_store().append(name, mind, row, best_effort)
 
 
+def prepare(payload, harness, name):
+    return _default_store().prepare(payload, harness, name)
+
+
 def on_compact(mind):
     return _default_store().on_compact(mind)
 
@@ -1498,7 +1603,8 @@ def render_readme(states):
             if e["where"] == "state/":
                 out.append("- Limit: %d bytes; on compaction: %s; when corrupt: %s\n"
                            % (_max_bytes(e), e.get("on_compact", "keep"), _on_corrupt(e)))
-            for field, label in (("lost", "Lost when the folder goes"), ("when_missing", "When missing")):
+            for field, label in (("lost", "Lost when the folder goes"), ("when_missing", "When missing"),
+                                 ("without_record", "Without a transcript record")):
                 if field in e:
                     out.append("- %s: %s\n" % (label, e[field]))
     return "".join(out)

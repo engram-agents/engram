@@ -29,6 +29,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _harness import detect_harness  # noqa: E402
 from _hooklib import engram_home_or_exit, resolve_runtime_dir  # noqa: E402
 
 ENGRAM_HOME = str(engram_home_or_exit())
@@ -79,7 +80,7 @@ def main():
         _say("no usable session in the payload; nothing done")
         return
     try:
-        _record(engram_state, mind, payload.get("transcript_path"))
+        _record(engram_state, mind, engram_state.transcript_path_of(payload, detect_harness()))
     except Exception as exc:
         _say("record step failed: %s" % type(exc).__name__)
     try:

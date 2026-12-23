@@ -4350,15 +4350,13 @@ def test_tp_a_transcript_path_without_the_ending_gives_no_base(project, capsys, 
 def test_tp_a_session_folder_reached_through_a_link_fits_and_is_resolved(project, data, linked):
     link = project.folder.parent / "link"
     link.symlink_to(project.folder)
-    at = project.own()
-    payload = project.payload("SubagentStop", PAID, at=at)
+    # a name of its own, so that the built path of the next step cannot pass for it
+    want = os.path.join(os.path.dirname(project.own()), "own-%s.jsonl" % PAID)
+    payload = project.payload("SubagentStop", PAID, at=want)
     if linked in ("transcript", "both"):
         payload["transcript_path"] = str(link / (PSID + ".jsonl"))
     if linked in ("agent", "both"):
-        payload["agent_transcript_path"] = at.replace(str(project.folder), str(link))
-    # a name of its own, so that the built path of the next step cannot pass for it
-    payload["agent_transcript_path"] = payload["agent_transcript_path"].replace("agent-", "own-")
-    want = at.replace("agent-", "own-")
+        payload["agent_transcript_path"] = want.replace(str(project.folder), str(link))
     assert path_of(payload) == want
     store = StateStore(data, states=P_STATES)
     record = mdir(data, PSID, "helper-" + PAID) / "transcript-path.json"
@@ -4563,11 +4561,50 @@ def test_pr_a_record_that_is_freed_in_time_gives_the_mind(project, data, pstore)
     assert json.loads(_rec(data).read_text()) == {"path": project.main}
 
 
+def test_pr_a_record_that_another_writer_made_right_is_left_alone(project, data, pstore):
+    lock = mdir(data, PSID) / "transcript-path.lock"
+    lock.parent.mkdir(parents=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    seen = []
+
+    def other_writer():
+        _rec(data).write_text(json.dumps({"path": project.main}))
+        _back(_rec(data))
+        seen.append(_rec(data).stat().st_mtime_ns)
+        os.close(fd)
+
+    timer = threading.Timer(0.06, other_writer)
+    timer.start()
+    try:
+        assert pstore.prepare(_start(project), CLAUDE, "plain") == Mind(PSID)
+    finally:
+        timer.join()
+    assert [_rec(data).stat().st_mtime_ns] == seen
+
+
 @pytest.mark.parametrize("name", ["plain", "may-lack"])
 def test_pr_an_unreadable_record_gives_nothing(project, data, pstore, name):
     _rec(data).mkdir(parents=True)
     assert pstore.prepare(_start(project), CLAUDE, name) is None
     assert _rec(data).is_dir()
+
+
+def test_pr_a_record_that_was_unreadable_is_not_written_over(project, data, pstore, monkeypatch):
+    """Only the first read fails, so a write after it would work: unreadable alone gives None."""
+    pstore.prepare(_start(project), CLAUDE, "plain")
+    _rec(data).write_text('{"path": "/another/path.jsonl"}')
+    real, calls = engram_state._read_file, []
+
+    def once(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise engram_state._Status("unreadable", errno.EIO)
+        return real(*a, **k)
+
+    monkeypatch.setattr(engram_state, "_read_file", once)
+    assert pstore.prepare(_start(project), CLAUDE, "plain") is None
+    assert json.loads(_rec(data).read_text()) == {"path": "/another/path.jsonl"}
 
 
 def test_pr_an_unreadable_record_is_no_good_record(data, pstore):

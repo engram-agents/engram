@@ -2068,6 +2068,12 @@ def test_other_entries_need_no_loss_fields():
 
 # ---------------------------------------------------------------- a mind state that may lack a record
 
+def without_record_problems(states):
+    """The entries whose `without_record` is not allowed: it is a sentence, on a mind state under `state/`."""
+    return ["%s: without_record" % e["name"] for e in states if "without_record" in e and not (
+        e["scope"] == "mind" and e["where"] == "state/"
+        and isinstance(e["without_record"], str) and e["without_record"].strip())]
+
 
 def test_without_record_is_only_on_mind_states_under_state():
     assert without_record_problems(load_states()) == []
