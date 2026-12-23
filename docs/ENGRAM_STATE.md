@@ -222,7 +222,7 @@ The notes of the loop that is running. A plain text file. One file for every ses
 
 - Where: `loop-scratch.md`
 - Written by: `the engram-curiosity-loop, engram-deep-research, engram-meta-loop and engram-school-day skills`
-- Shape: `json`; grows: can grow; can hold words from the work: yes
+- Shape: `rows`; grows: can grow; can hold words from the work: yes
 
 #### `session-marker`
 
@@ -1065,3 +1065,43 @@ Which model made each new node in an Antigravity session, one line for each node
 - Where: `model-record/agy.jsonl`
 - Written by: `hooks/antigravity/engram-agy-model-record.py`
 - Shape: `rows`; grows: can grow; can hold words from the work: no
+
+#### `health-dream-projection-error`
+
+Says that the latest write of the health measures for the dream failed, and why. The next good write deletes it.
+
+- Where: `health-snapshots/health-snapshot-dream.error`
+- Written by: `health/engine.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `health-repair-record`
+
+What the last dream repaired for each health metric. The next dream reads it and replaces it.
+
+- Where: `health-snapshots/health-repair-record.json`
+- Written by: `the engram-dream-master agent`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+
+#### `autostart-launch-log`
+
+Messages of the script that starts the agent. Plain text.
+
+- Where: `logs/autostart-launch.log`
+- Written by: `deploy/autostart/agent-session-run.sh`
+- Shape: `rows`; grows: can grow; can hold words from the work: no
+
+#### `telegram-state`
+
+The id of the last Telegram message that was read.
+
+- Where: `telegram-state.json`
+- Written by: `tools/telegram_bot.py`
+- Shape: `json`; grows: fixed; can hold words from the work: no
+
+#### `finalize-name-record`
+
+When the agent got its name, and which account it had before. Written once.
+
+- Where: `finalize-name-complete.json`
+- Written by: `tools/agentctl`
+- Shape: `json`; grows: fixed; can hold words from the work: no

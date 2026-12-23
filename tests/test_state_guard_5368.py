@@ -24,9 +24,11 @@ A directory or a path can also come through a function of the same file:
   starred argument no position is known;
 - a call of the function is what its `return` values are, with the arguments of that call.
 A bare `f(...)` means every function called `f` outside a class body, `x.f(...)` every method called
-`f`, whatever `x` is. Inside a function each parameter takes the arguments of every call, so two
+`f`, whatever `x` is. When a parameter used as a part of the path gets its values only from calls on
+an `x` that may be no object of this file (not `self`, `cls`, `super()` or a class of the file), it is
+also `?<parameter>`, because those calls may mean another method. Inside a function each parameter takes the arguments of every call, so two
 parameters give every combination. Functions that call themselves or each other are followed a
-bounded number of times.
+bounded number of times. A path that would still take too long to read fails with its line.
 
 A part of the path, the name joined on, is read from a literal, an f-string (a hole is `*`), a name
 holding one of these, or a constant in capitals to which the modules that define it give one value.
@@ -45,6 +47,7 @@ read, a line for one file and function for a path with a `?`.
 
 The static guard promises nothing beyond those forms. Among what it does NOT see:
 - shell scripts, skills and the TypeScript mods;
+- a directory made another way: `Path.home() / ".engram"`, `os.path.dirname(...)`;
 - `with_name`, `with_suffix`, `.parent`, and a subscript other than the environment
   (`cfg["data_dir"]`);
 - a directory put together with `+`, `%`, `.format` or an f-string that starts with the directory;
@@ -55,7 +58,8 @@ The static guard promises nothing beyond those forms. Among what it does NOT see
   files pass;
 - what a function yields, what `await` gives, the arguments of a constructor (`C(x)` does not reach
   `__init__`), of a lambda, or of a function handed over or called under another name (`run(f, x)`,
-  `g = f`), and the items of a starred argument;
+  `g = f`), and the items of a starred argument (`f(*x)`, `f(**x)`). Such a call leaves no finding
+  when another call gives the parameter a readable value;
 - `C.f(obj, x)`, a method called on its class with the object as an argument: the positions shift;
 - a starred argument that holds the directory itself (`os.path.join(*parts)`);
 - a file name returned by a function: the part is `?`, a finding that does not name the file;
@@ -67,6 +71,8 @@ The static guard promises nothing beyond those forms. Among what it does NOT see
   has no line number;
 - a new name that fits the pattern of a declared entry: `sessions/new.json` is taken for
   `sessions/<session id>.json`.
+It can also name a path that nobody writes: a function that saves both here and somewhere else gives
+every combination of its directories and names.
 The declared entries that no collected path fits are listed in UNSEEN below.
 
 The LIVE guard runs each hook registered in `hooks.json` in an empty temporary data directory, once
@@ -90,6 +96,7 @@ What the live guard does NOT see:
 
 import ast
 import concurrent.futures
+import contextlib
 import fnmatch
 import json
 import os
@@ -136,7 +143,7 @@ UNSEEN = {
     # the file name comes from a loop over names
     "compact-inflight", "boot-charge-override",
     # the name is made with with_name, or by adding to the whole path
-    "dream-lottery-history", "telemetry-done",
+    "dream-lottery-history", "telemetry-done", "health-dream-projection-error",
     # a part of the path cannot be read, so its site has a baseline line instead
     "recall-route-ledger",
     # under src/engram, only shell scripts build these names
@@ -146,7 +153,8 @@ UNSEEN = {
     "loop-scratch", "upgrade-pre-sha", "repo-aliases", "dream-person-known-findings", "forum-url-answer",
     "forum-url-hint", "viz-agents", "viz-server-output", "ci-cost-record", "codex-loop-host-state",
     "boot-cwd", "wake-checker-heartbeat", "credential-probe-result", "selfreload-rows",
-    "selfreload-last-replace",
+    "selfreload-last-replace", "health-repair-record", "autostart-launch-log", "telegram-state",
+    "finalize-name-record",
     # only the text of a prompt names it
     "sleep-lock",
 }
@@ -169,6 +177,14 @@ PERCENT = re.compile(r"%(\([^)]*\))?[-#0 +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?([
 # How often one parameter is followed on one way: into its argument, and once more when that argument
 # leads back to it.
 DEPTH = 2
+# How many expressions may be read, and strings made, for one site. The work can double with each function in a chain, so
+# a guard without a limit could hang. The real source needed
+# 2023 at most when this was written.
+MAX_STEPS = 200000
+
+
+class TooManySteps(Exception):
+    pass
 
 
 def _last(node):
@@ -204,6 +220,7 @@ class _Scope:
 
     def __init__(self, node):
         self.node, self.values, self.params = node, {}, set()
+        self.sure = set()  # parameters that a call which surely means this function gives a value
         self.globals, self.inner, assigned = set(), [], []
         self.calls, self.returns = [], []
         todo = list(ast.iter_child_nodes(node))
@@ -270,6 +287,17 @@ def _targets(functions, call):
     return functions.get((kind, _last(call.func)), ())
 
 
+def _sure(call, classes):
+    """Does `call` surely mean a function of this file? `x.f(...)` can be a method of anything, so it
+    does only when `x` is `self`, `cls`, `super()` or a class of the file, called or not."""
+    if not isinstance(call.func, ast.Attribute):
+        return True
+    owner = call.func.value
+    if isinstance(owner, ast.Call):
+        owner = owner.func
+    return isinstance(owner, ast.Name) and owner.id in classes | {"self", "cls", "super"}
+
+
 def _chains(tree):
     """(id(scope node) -> the scopes whose names it sees, the module first;
     id(value of a name) -> the `used` that holds inside that value;
@@ -303,6 +331,7 @@ def _chains(tree):
             function.values[name].append((value, chain, True))
             own[id(value)] = {**own.get(id(value), {}), ("arg", id(value)): True}
 
+    classes = {chain[-1].node.name for chain in scopes if isinstance(chain[-1].node, ast.ClassDef)}
     for chain in scopes:
         if isinstance(chain[-1].node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for name, value in _defaults(chain[-1].node.args).items():
@@ -311,6 +340,8 @@ def _chains(tree):
             for target in _targets(functions, call):
                 for name, value in _given(target[-1].node.args, call).items():
                     passed(target[-1], name, value, chain)
+                    if _sure(call, classes):
+                        target[-1].sure.add(name)
     return chains, own, functions
 
 
@@ -361,6 +392,12 @@ class _Reader:
 
     def __init__(self, shared, rows):
         self.shared, self.shared_rows, self.functions = shared, rows, {}
+        self.steps = 0  # taken for the present site
+
+    def step(self, count=1):
+        self.steps += count
+        if self.steps > MAX_STEPS:
+            raise TooManySteps
 
     def values(self, name, chain, used, env):
         """(the scope that binds `name` or None, [(value, its chain, the new `used`, its `env`)])."""
@@ -401,6 +438,7 @@ class _Reader:
 
     def paths(self, node, chain, used, env):
         """The paths below the data directory that `node` can be; "" is the directory itself."""
+        self.step()
         if isinstance(node, ast.Name):
             scope, values = self.values(node.id, chain, used, env)
             out = set()
@@ -432,6 +470,7 @@ class _Reader:
             for row in rows:
                 heads = out
                 for tails in row:
+                    self.step(len(heads) * len(tails))
                     heads = {(head + "/" if head else "") + tail for head in heads for tail in tails}
                 longer |= heads
             out = longer
@@ -455,6 +494,7 @@ class _Reader:
 
     def texts(self, node, chain, used, env):
         """The strings a part can be; `?<source>` for what cannot be read."""
+        self.step()
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             return {node.value}
         if isinstance(node, ast.JoinedStr):
@@ -470,6 +510,8 @@ class _Reader:
                 out |= {"?" + name if text.startswith("?") else text
                         for text in self.texts(value, where, below, frame)}
             if out or (scope and (scope.values[name] or name in scope.params)):
+                if name in scope.params and name not in scope.sure and (id(scope), name) not in env:
+                    out.add("?" + name)
                 return out or {"?" + name}
         if name and name.isupper() and len(self.shared.get(name, ())) == 1:
             return set(self.shared[name])
@@ -527,6 +569,7 @@ class _Reader:
         beside it; with no literal at all the whole expression is unreadable."""
         out = {("", False)}
         for piece in pieces:
+            self.step(len(out) * len(piece))
             out = {(head + ("*" if tail.startswith("?") else tail),
                     literal or (not tail.startswith("?") and bool(tail.strip("*"))))
                    for head, literal in out for tail in piece}
@@ -552,7 +595,14 @@ def collect(src):
             for child in ast.iter_child_nodes(node):
                 here = {**used, **own.get(id(child), {})}
                 if isinstance(child, (ast.BinOp, ast.Call)) and id(child) not in inner:
-                    found = sorted(reader.paths(child, chain, here, {}) - {""})
+                    reader.steps = 0
+                    try:
+                        found = sorted(reader.paths(child, chain, here, {}) - {""})
+                    except TooManySteps:
+                        raise AssertionError(
+                            "%s:%d: this path needs more than MAX_STEPS steps to read. Make the calls that lead "
+                            "to it simpler, or raise the limit." % (file.relative_to(src).as_posix(), child.lineno)
+                        ) from None
                     if found:
                         todo = list(_split(child)[0])
                         while todo:  # the shorter paths inside this one are not sites of their own
@@ -1016,21 +1066,28 @@ def test_functions_that_call_themselves_end(tmp_path, source, expected):
     assert expected in _scan(tmp_path, source)
 
 
+@contextlib.contextmanager
+def _in_time():
+    """A lost guard fails here instead of running for hours."""
+    def late(number, frame):
+        pytest.fail("the collector did not end in time")
+
+    before = signal.signal(signal.SIGALRM, late)
+    signal.alarm(20)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+
+
 def test_many_calls_of_a_function_of_itself_end_in_time(tmp_path):
     calls = "".join('    f(d / "c%d")\n' % i for i in range(12))
     returns = " or ".join('r(e / "c%d")' % i for i in range(12))
     source = 'def f(d):\n%s    return d / "n"\nf(ENGRAM_HOME)\ndef r(e):\n    return %s\np = r(ENGRAM_HOME)' \
              % (calls, returns)
-    def late(number, frame):
-        raise AssertionError("the collector did not end in time")
-
-    before = signal.signal(signal.SIGALRM, late)
-    signal.alarm(20)  # a lost guard fails here instead of running for hours
-    try:
+    with _in_time():
         assert "c0/n" in _scan(tmp_path, source)
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, before)
 
 
 @pytest.mark.parametrize("method,use", [
@@ -1053,6 +1110,18 @@ def test_a_method_of_the_file_does_not_hide_the_call_of_that_name(tmp_path, meth
     ('d = ENGRAM_HOME\ndef g(x=d):\n    return x\ndef h():\n    d = 1\n    return g() / "n"', ["n"]),
     ('async def f(d=ENGRAM_HOME):\n    return d / "n"', ["n"]),
     ('d = ENGRAM_HOME\ndef g(x=d):\n    d = 1\n    return x\np = g() / "n"', ["n"]),
+    ('d = ENGRAM_HOME\ndef f(x=d):\n    d = 1\n    return x / "n"', ["n"]),
+    ('def f(d=ENGRAM_HOME, /):\n    return d / "n"', ["n"]),
+    ('def f(*, d):\n    return d / "n"\nf(d=ENGRAM_HOME)', ["n"]),
+    # every return counts, the first and the last
+    ('def d(x):\n    if x:\n        return ENGRAM_HOME\n    return other\np = d(1) / "n"', ["n"]),
+    ('def d(x):\n    if x:\n        return other\n    return ENGRAM_HOME\np = d(1) / "n"', ["n"]),
+    # two definitions of one name both take the argument
+    ('if x:\n    def f(d):\n        (d / "a").touch()\nelse:\n    def f(d):\n        (d / "b").touch()\nf(ENGRAM_HOME)',
+     ["a", "b"]),
+    # a function inside another sees the arguments of this call, not those of every call
+    ('def outer(d):\n    def inner():\n        return d\n    return inner() / "n"\n'
+     'p = outer(ENGRAM_HOME / "a") / "z"\nq = outer(ENGRAM_HOME / "b")', ["a", "a/n", "a/n/z", "b", "b/n"]),
 ])
 def test_how_a_function_is_followed(tmp_path, source, expected):
     assert sorted(set(_scan(tmp_path, source))) == expected
@@ -1068,6 +1137,46 @@ def test_how_a_function_is_followed(tmp_path, source, expected):
 ])
 def test_which_operand_fills_which_field(tmp_path, part, expected):
     assert _scan(tmp_path, "p = ENGRAM_HOME / (%s)" % part) == [expected]
+
+
+@pytest.mark.parametrize("source,expected", [
+    ('def f():\n    p = ("a", "b")\n    return ENGRAM_HOME.joinpath(*p)', ["a/b"]),
+    ('P = ("a",)\nif x:\n    P = ("b",)\np = ENGRAM_HOME.joinpath(*P)', ["a", "b"]),
+])
+def test_a_starred_name_gives_each_of_its_values(tmp_path, source, expected):
+    assert sorted(_scan(tmp_path, source)) == expected
+
+
+_GET = 'class C:\n    def get(self, name):\n        return ENGRAM_HOME / name\n'
+
+
+@pytest.mark.parametrize("source,expected", [
+    # `cfg` may be a plain dict: its `get` must not hide that nobody knows the name
+    (_GET + 'cfg.get("a")', ["?name", "a"]),
+    (_GET + 'cfg.get("a")\nC().get("b")', ["a", "b"]),
+    (_GET + 'C.get("a")', ["a"]),
+    (_GET + '    def g(self):\n        self.get("a")', ["a"]),
+    (_GET + '    @classmethod\n    def g(cls):\n        cls.get("a")', ["a"]),
+    (_GET + 'class D(C):\n    def g(self):\n        super().get("a")', ["a"]),
+    ('def f(name):\n    return ENGRAM_HOME / name\nf("a")', ["a"]),
+])
+def test_a_call_on_an_unknown_object_leaves_the_name_unknown(tmp_path, source, expected):
+    assert sorted(set(_scan(tmp_path, source))) == expected
+
+
+@pytest.mark.parametrize("source", [
+    # each function calls the one below it four times: four times the work for each step
+    'def f0(d):\n    return d / "n"\n' + "".join(
+        "def f%d(d):\n" % i + "".join('    f%d(d / "c%d")\n' % (i - 1, j) for j in range(4)) for i in range(1, 12)
+    ) + "f11(ENGRAM_HOME)",
+    # few expressions, but the strings they make multiply
+    'def w(d, n, k):\n    w(d / n, k, n)\n    w(d / k, n, k)\n    w(d, n + k, k + n)\n    return d / n / k\n'
+    'w(ENGRAM_HOME, "a", "b")',
+])
+def test_a_path_that_takes_too_long_fails_with_its_line(tmp_path, source):
+    with _in_time():
+        with pytest.raises(AssertionError, match=r"planted\.py:2: this path needs more than MAX_STEPS"):
+            _scan(tmp_path, source)
 
 
 def test_a_starred_constant_with_two_values_is_not_read(tmp_path):
@@ -1100,6 +1209,9 @@ def test_a_constant_with_two_values_is_not_read(tmp_path):
 
 # One for each form the docstring names as not seen. Each source writes new-thing.txt in real Python.
 NOT_SEEN = {
+    "the home directory": 'p = Path.home() / ".engram" / "new-thing.txt"',
+    "dirname": 'p = os.path.join(os.path.dirname(ENGRAM_HOME / "a"), "new-thing.txt")',
+    "a starred argument beside a readable one": 'def f(n):\n    return ENGRAM_HOME / n\nf("a")\nf(*("new-thing.txt",))',
     "with_name": 'p = (ENGRAM_HOME / "a").with_name("new-thing.txt")',
     "with_suffix": 'p = (ENGRAM_HOME / "new-thing").with_suffix(".txt")',
     "string addition": 'p = str(ENGRAM_HOME) + "/new-thing.txt"',
