@@ -33,9 +33,10 @@ with an `-alpha` suffix during the alpha phase.
   record above. It is built and
   tested by the build tests, and has not yet been run inside Antigravity. The installer does not offer it yet.
 - A declared list of ENGRAM's internal state and one module that reads and writes it (`engram_state_list.py`,
-  `engram_state.py`, described in `docs/ENGRAM_STATE.md`). One hook uses it: at each session start a main session
-  records its transcript's path under `state/minds/<session id>/` in the ENGRAM home and then removes the state
-  folders of long-quiet sessions; transcripts are never touched. No other state has moved (part of #5368).
+  `engram_state.py`, described in `docs/ENGRAM_STATE.md`). One hook uses it, in the Claude Code and Codex
+  builds: at each session start a main session records its transcript's path under `state/minds/<session id>/`
+  in the ENGRAM home and then removes the state folders of long-quiet sessions; transcripts are never touched.
+  No other state has moved (part of #5368).
 - The engramd owner's `ping` reply may carry `build_stamp` and `build_commit`, the build it was started from, and the
   build records `build_commit` in its manifest (part of #5318). Nothing compares them at session start yet.
 

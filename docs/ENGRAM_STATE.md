@@ -36,6 +36,8 @@ folder. The memory server sees neither the agent id nor any other sign of a help
 
 - Cleanup removes the whole folder of a quiet session. It runs at each session start of a main
   session. A helper's fire starts none, and no transcript record is written for a helper.
+- Each start of a main session that names a usable transcript path writes the record again, so the folder is
+  young from that start on, also when the session is resumed after a long pause.
 - A folder goes after 14 quiet days when every leaf has a `transcript-path` record of a transcript that
   is there and unchanged as long. It goes after 90 quiet days when a leaf has a transcript that is gone,
   no record or a corrupt one, and every other leaf's transcript is unchanged for 14 days. A folder with

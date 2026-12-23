@@ -49,10 +49,10 @@ class Seat:
         self.transcripts.mkdir()
         self.store = StateStore(self.home)
 
-    def run(self, payload, hook=HOOK, setup=None):
+    def run(self, payload, hook=HOOK, setup=None, extra_env=None):
         """`payload` is a dict (sent as JSON) or the raw text. `setup` is code that patches
         engram_state in the hook's process before the hook runs."""
-        env = _env(self.tmp, self.home)
+        env = dict(_env(self.tmp, self.home), **(extra_env or {}))
         assert env["ENGRAM_HOME"] == str(self.home)
         if setup is None:
             argv = [sys.executable, str(hook)]
@@ -130,24 +130,78 @@ def test_a_fresh_home_gets_the_record_and_nothing_else_of_the_mind(seat):
     assert sorted(os.listdir(seat.folder() / "main")) == [TP + ".json", TP + ".lock"]
 
 
-def test_the_same_path_again_writes_nothing_and_a_new_one_replaces_it(seat):
+def test_the_same_path_again_is_written_again_and_a_new_one_replaces_it(seat):
     first, second = seat.transcript("one.jsonl"), seat.transcript("two.jsonl")
     seat.run(good(first))
-    stamp(seat.record_file(), 3)
-    before = seat.record_file().stat()
+    seat.age(SID, 3)
     assert seat.run(good(first)) == []
-    after = seat.record_file().stat()
-    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert json.loads(seat.record_file().read_text()) == {"path": str(first)}
+    assert time.time() - seat.record_file().stat().st_mtime < DAY
     assert seat.run(good(second)) == []
     assert json.loads(seat.record_file().read_text()) == {"path": str(second)}
 
 
-def test_the_path_is_kept_as_it_was_given_and_not_resolved(seat):
+@pytest.mark.parametrize("form", ["link/t.jsonl", "transcripts/../transcripts/t.jsonl", "transcripts//./t.jsonl"],
+                         ids=["link", "dotdot", "double-slash"])
+def test_the_path_is_kept_as_it_was_given(seat, form):
     seat.transcript("t.jsonl")
     (seat.tmp / "link").symlink_to(seat.transcripts)
-    given = str(seat.tmp / "link" / "t.jsonl")
+    given = "%s/%s" % (seat.tmp, form)
+    assert os.path.exists(given)
     assert seat.run(good(given)) == []
     assert json.loads(seat.record_file().read_text()) == {"path": given}
+
+
+# Cleanup is off here: it stats transcripts by design. The audit hook sees every way to open a file.
+_WATCH = """
+import os
+def seen(how, path):
+    if isinstance(path, (str, bytes, os.PathLike)) and os.fsdecode(path).endswith('watched.jsonl'):
+        sys.stderr.write('TOUCHED by %%s\\n' %% how)
+sys.addaudithook(lambda event, args: seen(event, args[0]) if event == 'open' else None)
+def watch(name, real):
+    def call(path, *a, **k):
+        seen(name, path)
+        return real(path, *a, **k)
+    return call
+for name in ('stat', 'lstat', 'access', 'readlink'):
+    setattr(os, name, watch(name, getattr(os, name)))
+engram_state.cleanup = lambda *a, **k: None
+%s
+"""
+
+
+def test_the_transcript_is_neither_opened_nor_statted(seat):
+    path = seat.transcript("watched.jsonl")
+    assert seat.run(good(path), setup=_WATCH % "") == []
+    assert json.loads(seat.record_file().read_text()) == {"path": str(path)}
+
+
+@pytest.mark.parametrize("touch", ["open(p, 'rb').close()", "os.close(os.open(p, os.O_RDONLY))", "os.stat(p)",
+                                   "os.path.exists(p)", "os.path.realpath(p)", "os.access(p, os.R_OK)"])
+def test_the_watch_of_the_test_above_sees_a_touch(seat, touch):
+    path = seat.transcript("watched.jsonl")
+    lines = seat.run(good(path), setup=_WATCH % ("p = %r\n%s" % (str(path), touch)))
+    assert lines and all(line.startswith("TOUCHED") for line in lines)
+
+
+def test_a_corrupt_record_is_replaced(seat):
+    path = seat.transcript("t.jsonl")
+    seat.run(good(path))
+    seat.record_file().write_text("{bad")
+    seat.run(good(path))
+    assert json.loads(seat.record_file().read_text()) == {"path": str(path)}
+    assert (seat.folder() / "main" / (TP + ".corrupt")).read_text() == "{bad"
+
+
+def test_a_session_resumed_after_a_long_pause_keeps_its_folder(seat):
+    """Folder and transcript are both 20 days old and the session has not written a word yet when
+    another session starts."""
+    path = seat.transcript("long-trip.jsonl", days=20)
+    seat.plant("long-trip", path)
+    assert seat.run(good(path, sid="long-trip", source="resume")) == []
+    assert seat.run(good(seat.transcript("other.jsonl"), sid="other")) == []
+    assert json.loads(seat.record_file("long-trip").read_text()) == {"path": str(path)}
 
 
 def test_a_session_resumed_after_its_folder_went_starts_afresh(seat):
@@ -166,7 +220,7 @@ def test_a_session_resumed_after_its_folder_went_starts_afresh(seat):
     assert seat.folder("long-trip").is_dir()
 
 
-@pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact"])
+@pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact", "fork", "one-not-known-yet"])
 def test_every_source_gives_the_same_result(seat, source):
     path = seat.transcript("t.jsonl")
     seat.plant("old-one", seat.transcript("old.jsonl", days=20))
@@ -249,13 +303,20 @@ def test_only_the_quiet_session_folder_goes_and_no_transcript_is_touched(seat):
     for path in (seat.home / "other" / "kept.jsonl", seat.home / "other", seat.home / "loose-file"):
         stamp(path, 400)
 
-    skip = (seat.folder("due"),)
+    skip = (seat.folder("due"), seat.folder())  # the second one's record is written again
     before = listing(seat.tmp, skip)
     assert seat.folder("due").is_dir()
-    # the same path as in the record: nothing is written, so only cleanup's own rule keeps the folder
     seat.run(good(own))
     assert not seat.folder("due").exists()
     assert listing(seat.tmp, skip) == before
+    assert json.loads(seat.record_file().read_text()) == {"path": str(own)}
+
+
+def test_the_starting_session_keeps_its_old_folder_when_no_record_is_written(seat):
+    seat.plant(SID, seat.transcript("own.jsonl", days=20))
+    before = listing(seat.folder())
+    seat.run({"session_id": SID, "transcript_path": "relative"})
+    assert listing(seat.folder()) == before
 
 
 def test_a_transcript_inside_the_folder_under_an_unknown_name_keeps_it(seat):
@@ -298,10 +359,9 @@ _RAISE = ("def boom(*a, **k):\n    raise RuntimeError('/MARKERWORD/secret')\n"
           "engram_state.%s = boom")
 
 
-@pytest.mark.parametrize("call", ["read", "write"])
-def test_an_error_in_the_record_step_shows_the_class_only(seat, call):
+def test_an_error_in_the_record_step_shows_the_class_only(seat):
     seat.plant("old-one", seat.transcript("old.jsonl", days=20))
-    lines = seat.run(good(seat.transcript("t.jsonl")), setup=_RAISE % call)
+    lines = seat.run(good(seat.transcript("t.jsonl")), setup=_RAISE % "write")
     assert any("RuntimeError" in line for line in lines)
     assert not any("MARKERWORD" in line or "Traceback" in line for line in lines)
     assert not seat.folder("old-one").exists()
@@ -313,6 +373,20 @@ def test_an_error_in_cleanup_shows_the_class_only(seat):
     assert len(lines) == 1 and "RuntimeError" in lines[0]
     assert "MARKERWORD" not in lines[0]
     assert json.loads(seat.record_file().read_text()) == {"path": str(path)}
+
+
+@pytest.mark.parametrize("module", ["raise RuntimeError('/MARKERWORD/secret')", "def broken(:  # MARKERWORD"],
+                         ids=["raises", "syntax"])
+def test_a_state_module_that_cannot_be_imported_shows_the_class_only(seat, module):
+    runtime = seat.tmp / "runtime"
+    runtime.mkdir()
+    (runtime / "engram_state.py").write_text(module + "\n")
+    seat.plant("old-one", seat.transcript("old.jsonl", days=20))
+    before = listing(seat.home)
+    lines = seat.run(good(seat.transcript("t.jsonl")), extra_env={"ENGRAM_RUNTIME_DIR": str(runtime)})
+    assert len(lines) == 1 and "state module unusable" in lines[0] and "Error" in lines[0]
+    assert "MARKERWORD" not in lines[0]
+    assert listing(seat.home) == before
 
 
 def test_a_relative_engram_home_does_nothing(tmp_path):

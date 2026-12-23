@@ -221,10 +221,11 @@
       "path_prefix_or_glob": "hooks/claude/engram-state-start-hook.py",
       "test_globs": [
         "tests/test_state_start_hook_5368.py",
+        "tests/test_state_guard_5368.py",
         "tests/test_build_plugin_hooks_consistency.py",
         "tests/test_hooks_json_stdout_audit.py"
       ],
-      "note": "engram#5368 slice 2a: the SessionStart transcript record and cleanup. Its tests run it as a process (hyphenated filename), so it is invisible to the layer-1 AST import graph."
+      "note": "engram#5368 slice 2a: the SessionStart transcript record and cleanup. Its tests run it as a process (hyphenated filename), so it is invisible to the layer-1 AST import graph. The state guard runs every registered hook and refuses a file that is not declared."
     },
     {
       "path_prefix_or_glob": "hooks/claude/engram-stale-tree-warn-hook.py",

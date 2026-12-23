@@ -1645,19 +1645,21 @@ def created_files(data):
     return sorted(p.relative_to(data).as_posix() for p in data.rglob("*") if not p.is_dir())
 
 
-def state_folder_patterns(entry, ending=None):
-    """The files of an entry whose `where` is `state/`, as the state module lays them out."""
+MIND_ID = r"(?!unknown/)[a-z0-9][a-z0-9_-]{0,63}"
+
+
+def in_state_folder(path, entry, ending=None):
+    """`path` is the file of an entry whose `where` is `state/`, as the state module lays it out."""
     if entry["where"] != "state/":
-        return []
+        return False
     name = "%s.%s" % (entry["name"], ending or {"json": "json", "rows": "jsonl"}[entry["shape"]])
-    if entry["scope"] == "seat":
-        return ["state/seat/" + name]
-    return ["state/minds/*/main/" + name, "state/minds/*/helper-*/" + name]
+    folder = "state/seat/" if entry["scope"] == "seat" else r"state/minds/%s/(main|helper-%s)/" % (MIND_ID, MIND_ID)
+    return re.fullmatch(folder + re.escape(name), path) is not None
 
 
 def covering_entry(path, states):
     for e in states:
-        if fits(path, e) or any(matches(path, pattern) for pattern in state_folder_patterns(e)):
+        if fits(path, e) or in_state_folder(path, e):
             return e
     return None
 
@@ -1679,9 +1681,7 @@ def companion_of_known(name, states, lines):
     """The file beside a known one: the lock of a declared state, or what SQLite puts beside a
     database. The scan never sees these names, so the baseline cannot list them."""
     if name.endswith(".lock"):
-        return any(fits(name[:-len(".lock")], e)
-                   or any(matches(name, pattern) for pattern in state_folder_patterns(e, "lock"))
-                   for e in states)
+        return any(fits(name[:-len(".lock")], e) or in_state_folder(name, e, "lock") for e in states)
     base = re.sub(r"-(wal|shm|journal)$", "", name)
     return base != name and any(
         matches(base, pattern) and kind.startswith("not-state: database")
@@ -1780,7 +1780,7 @@ LAYOUT_STATES = [{"name": "%s-%s" % (scope, shape), "scope": scope, "shape": sha
 
 
 def test_the_files_the_state_module_makes_are_covered(tmp_path):
-    """The layout is written a second time in `state_folder_patterns`; this holds it to the module."""
+    """The layout is written a second time in `in_state_folder`; this holds it to the module."""
     from engram_state import SEAT, Mind, StateStore
     store = StateStore(tmp_path, states=LAYOUT_STATES)
     for entry in LAYOUT_STATES:
@@ -1809,6 +1809,12 @@ def test_the_files_the_state_module_makes_are_covered(tmp_path):
     "state/minds/s1/main/seat-json.json",
     "state/minds/s1/main/deeper/mind-json.json",
     "state/minds/s1/other/mind-json.json",
+    "state/minds/BAD ID/main/mind-json.json",
+    "state/minds/unknown/main/mind-json.json",
+    "state/minds/s1/helper-/mind-json.json",
+    "state/minds/s1/helper-unknown/mind-json.json",
+    "state/minds/s1/helper/mind-json.json",
+    "state/minds/s1/helpers-a1/mind-json.json",
     "state/minds/s1/mind-json.json",
     "state/seat/mind-json.json",
     "state/seat/mind-json.lock",
