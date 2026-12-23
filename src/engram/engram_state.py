@@ -15,6 +15,17 @@ followed below the data directory. Writers hold a lock file per state. Readers t
 the first read of a state with `starts_from`, which saves the copy it makes.
 No cleanup exists yet; it must exist before any state moves here.
 
+For mind state, five paths also take a shared lock on the session folder itself and keep it until
+the whole operation has ended: `write`, `update`, `append`, the first read of a state with
+`starts_from`, and `on_compact`. A plain read and seat state do not take it. The order is always:
+the session folder, its shared lock, a check that the name in `minds/` still is that folder, the
+main or helper folder below it, and then the lock file of the state.
+
+Known limit: the function given to `update` and those in `REBUILDERS` must not fork. A child made by
+`fork` shares the locks that are held at that moment, and writers of that state get `busy` while it
+keeps them. A child that returns from the function goes on like the parent, so in a call that writes,
+the value of the parent or of the child is lost.
+
 A call for a mind state passes a `Mind` (or None, which means the caller does not know who it is);
 a call for a seat state passes `SEAT`.
 
@@ -301,6 +312,28 @@ def _load(folder_fd, entry):
     return "ok", value, 0
 
 
+def _flock_by(fd, how, deadline):
+    """Take the lock `how`. Without a deadline, do not wait. Raises _Status("busy")."""
+    while True:
+        try:
+            fcntl.flock(fd, how | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if deadline is None or time.monotonic() >= deadline:
+                raise _Status("busy") from None
+            time.sleep(0.01)
+
+
+def _still_named(fd, parent_fd, name):
+    """Is the folder open at `fd` still the one at `name`?"""
+    held = os.fstat(fd)
+    try:
+        now = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return (now.st_dev, now.st_ino) == (held.st_dev, held.st_ino)
+
+
 def _take_lock(folder_fd, name, deadline=None):
     """The held lock file of `name`. None when it was removed under us (try again)."""
     lock_name = name + ".lock"
@@ -308,14 +341,7 @@ def _take_lock(folder_fd, name, deadline=None):
                  dir_fd=folder_fd)
     try:
         held = _check_file(fd)
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if deadline is None or time.monotonic() >= deadline:
-                    raise _Status("busy") from None
-                time.sleep(0.01)
+        _flock_by(fd, fcntl.LOCK_EX, deadline)
         try:
             now = os.stat(lock_name, dir_fd=folder_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -429,9 +455,10 @@ class StateStore:
             raise _Status("unreadable") from None
 
     @contextlib.contextmanager
-    def _folder(self, parts, create):
-        """The descriptor of the last folder in `parts`, or None when it is absent and not made."""
-        fd = self._open_root()
+    def _folder(self, parts, create, under=None):
+        """The descriptor of the last folder in `parts`, or None when it is absent and not made.
+        `parts` start below `under`, a folder the caller holds, or below the data dir."""
+        fd = self._open_root() if under is None else under
         try:
             for part in parts:
                 try:
@@ -444,13 +471,14 @@ class StateStore:
                     nxt = None
                 except OSError as exc:
                     raise _Status("unreadable", exc.errno) from None
-                os.close(fd)
+                if fd != under:
+                    os.close(fd)
                 fd = nxt
                 if fd is None:
                     break
             yield fd
         finally:
-            if fd is not None:
+            if fd is not None and fd != under:
                 os.close(fd)
 
     def _check_helper_cap(self, session_fd, leaf):
@@ -461,28 +489,66 @@ class StateStore:
                 raise _Status("too_large") from None
 
     @contextlib.contextmanager
-    def _locked(self, entry, parts):
-        """The state's folder, with its lock held. A folder removed under us is made again once."""
-        folder_fd = lock_fd = None
+    def _session(self, parts, create, deadline=None):
+        """The session folder of the mind `parts`, open with its shared lock held until the block
+        ends; None when it is absent and `create` is false. One that is removed or replaced before
+        the lock is held is opened once more."""
+        held = None
         try:
             for _ in range(2):
                 try:
-                    with self._folder(parts, create=True) as fd:
-                        lock_fd = _take_lock(fd, entry["name"])
-                        if lock_fd is not None:
-                            folder_fd = os.dup(fd)
+                    with self._folder(parts[:2], create) as minds_fd:
+                        if minds_fd is None:
                             break
+                        fd = _open_folder(minds_fd, parts[2], create)
+                        try:
+                            _flock_by(fd, fcntl.LOCK_SH, deadline)
+                            if _still_named(fd, minds_fd, parts[2]):
+                                held, fd = fd, None
+                                break
+                        finally:
+                            if fd is not None:
+                                os.close(fd)
                 except FileNotFoundError:
-                    continue
+                    if not create:
+                        break
                 except OSError as exc:
                     raise _Status("unreadable", exc.errno) from None
             else:
                 raise _Status("busy")
-            yield folder_fd  # the body turns its own OSErrors into a status
+            yield held
         finally:
-            for held in (lock_fd, folder_fd):
-                if held is not None:
-                    os.close(held)
+            if held is not None:
+                os.close(held)
+
+    @contextlib.contextmanager
+    def _locked(self, entry, parts):
+        """The state's folder, with its locks held: for a mind the session folder's shared lock,
+        then the state's own. Until that one is held, a main, helper or seat folder removed under us is
+        made again once, and a removed session folder gives `busy`. A removal after that is not handled:
+        the result can be `unreadable`, or `ok` with the value lost."""
+        folder_fd = lock_fd = None
+        mind = entry["scope"] == "mind"
+        with self._session(parts, create=True) if mind else contextlib.nullcontext() as session_fd:
+            try:
+                for _ in range(2):
+                    try:
+                        with self._folder(parts[3:] if mind else parts, True, session_fd) as fd:
+                            lock_fd = _take_lock(fd, entry["name"])
+                            if lock_fd is not None:
+                                folder_fd = os.dup(fd)
+                                break
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        raise _Status("unreadable", exc.errno) from None
+                else:
+                    raise _Status("busy")
+                yield folder_fd  # the body turns its own OSErrors into a status
+            finally:
+                for held in (lock_fd, folder_fd):
+                    if held is not None:
+                        os.close(held)
 
     def _start_value(self, entry, mind):
         """(value a new file begins with, is it a copy of an existing seat value)."""
@@ -686,21 +752,29 @@ class StateStore:
         """Clear every `on_compact: clear` state of this mind. Returns {name: status}; "ok" is
         cleared, "missing" had nothing to clear. The whole call waits at most one second."""
         deadline = time.monotonic() + COMPACT_WAIT_SECONDS
-        out = {}
-        for name, entry in self.states.items():
-            if (entry["scope"], entry.get("on_compact"), entry["where"]) != ("mind", "clear", "state/"):
-                continue
-            err = None
+        clear = {name: entry for name, entry in self.states.items()
+                 if (entry["scope"], entry.get("on_compact"), entry["where"]) == ("mind", "clear", "state/")}
+        out, errs = {}, {}
+        if clear:
             try:
-                out[name] = self._clear(entry, mind, deadline)
-            except _Status as stop:
-                out[name], err = stop.status, stop.err
-            if out[name] not in ("ok", "missing", "no_mind"):
-                _report(name, out[name], err)
+                parts = self._parts(next(iter(clear.values())), mind)
+                with self._session(parts, create=False, deadline=deadline) as session_fd:
+                    for name, entry in clear.items():
+                        try:
+                            out[name] = ("missing" if session_fd is None
+                                         else self._clear(entry, parts[3:], session_fd, deadline))
+                        except _Status as stop:
+                            out[name], errs[name] = stop.status, stop.err
+            except _Status as stop:  # no mind, or no session lock: the same for every state
+                for name in clear:
+                    out[name], errs[name] = stop.status, stop.err
+        for name, status in out.items():
+            if status not in ("ok", "missing", "no_mind"):
+                _report(name, status, errs.get(name))
         return out
 
-    def _clear(self, entry, mind, deadline):
-        with self._folder(self._parts(entry, mind), create=False) as folder_fd:
+    def _clear(self, entry, leaf, session_fd, deadline):
+        with self._folder(leaf, False, session_fd) as folder_fd:
             if folder_fd is None:
                 return "missing"
             try:
