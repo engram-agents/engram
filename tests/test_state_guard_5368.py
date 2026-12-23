@@ -147,6 +147,7 @@ COVERING = ("record folder:", "archive:", "installed code:")
 UNSEEN = {
     # under state/: only the state module builds the path, from the entry's name
     "transcript-path",
+    "cleanup-seen",
     # the directory comes in as a parameter and no call in the same file says what it is
     "engramd-owner-log", "engramd-pid",
     # an attribute holds the directory: of the object, or of the parsed command line
@@ -2027,3 +2028,39 @@ def test_a_refresh_of_the_ignore_file_stays_quiet(tmp_path, capfd):
     assert _git(tmp_path, "init", "-q").returncode == 0
     engram_core._ensure_engram_gitignore(tmp_path)
     assert "git rm" not in capfd.readouterr().err
+
+
+# ---------------------------------------------------------------- a mind state says what a loss means
+
+LOSS_FIELDS = ("lost", "when_missing")
+
+
+def loss_problems(states):
+    """The mind states under `state/` that do not say what is lost when their folder goes, and what
+    the reader does then."""
+    return ["%s: %s" % (e["name"], field)
+            for e in states if e["scope"] == "mind" and e["where"] == "state/"
+            for field in LOSS_FIELDS if not (isinstance(e.get(field), str) and e[field].strip())]
+
+
+def test_every_mind_state_under_state_says_what_a_loss_means():
+    states = load_states()
+    assert any(e["scope"] == "mind" and e["where"] == "state/" for e in states)
+    assert loss_problems(states) == []
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", 5, ["words"]], ids=["absent", "empty", "blank", "number", "list"])
+@pytest.mark.parametrize("field", LOSS_FIELDS)
+def test_a_mind_state_without_a_loss_field_is_refused(field, value):
+    entry = {"name": "new-thing", "scope": "mind", "where": "state/", "lost": "words", "when_missing": "words"}
+    assert loss_problems([entry]) == []
+    if value is None:
+        del entry[field]
+    else:
+        entry[field] = value
+    assert loss_problems([entry]) == ["new-thing: %s" % field]
+
+
+def test_other_entries_need_no_loss_fields():
+    assert loss_problems([{"name": "a", "scope": "seat", "where": "state/"},
+                          {"name": "b", "scope": "mind", "where": "b.json"}]) == []

@@ -5,11 +5,12 @@ At every SessionStart of a main session, whatever its source:
 
 1. write the `transcript-path` state of this mind when the payload has a usable path, also when the
    record already holds it: a session that is resumed after a long pause has an old folder and an old
-   transcript, and until its first word another session's start could remove the folder. The write makes
-   the folder young. While another session's cleanup holds the folder the write is `busy`; it is tried
-   again for up to BUSY_WAIT_SECONDS, and makes a new folder if that cleanup removed the old one. The path
-   is not opened, statted or resolved;
-2. run the state module's cleanup once, with the starting session's id, also when step 1 failed.
+   transcript, and until its first word other sessions' starts could count that folder, and on a later
+   date remove it. The write makes the folder young. While another session's cleanup holds the folder
+   the write is `busy`; it is tried again for up to BUSY_WAIT_SECONDS, and makes a new folder if that
+   cleanup removed the old one. The path is not opened, statted or resolved;
+2. run the state module's cleanup once, with the starting session's id, also when step 1 failed. It
+   removes a folder only when starts on several dates have found it due and unchanged.
 
 A helper's fire (a payload with an `agent_id` key) does nothing.
 

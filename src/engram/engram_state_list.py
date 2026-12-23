@@ -15,6 +15,11 @@ set_aside for mind state and refuse for seat state), rebuild (the name of a func
 engram_state.py; not for rows, because append never calls it), why (needed when a mind state is
 not sensitive).
 
+A mind state under `state/` also needs, as plain sentences: lost (what is lost when its session folder
+goes) and when_missing (what the reader does then). A state may live in a session folder only if a
+missing one is safe for an old session with a long transcript: at most something is repeated, never a
+wrong decision, and never a warning that stays silent.
+
 For an entry that is not under `state/` the file may use another format than its shape word
 says; `about` says so. Its limits are set when it moves.
 """
@@ -33,6 +38,24 @@ STATES = [
         "grows": "fixed",
         "sensitive": True,
         "on_compact": "keep",
+        "lost": "Nothing that the next start of the session does not write again.",
+        "when_missing": "Cleanup keeps the folder for 90 quiet days and not 14.",
+    },
+    # New seat state, under state/
+    {
+        "name": "cleanup-seen",
+        "scope": "seat",
+        "about": "What cleanup noted of the session folders it found due, as {\"seen\": {<session id>: "
+                 "[<clock at the first look>, <mark of what was seen>, <dates counted since>, <last counted "
+                 "UTC date>]}}. A folder goes when it has been found due and unchanged on 7 later dates. "
+                 "Missing or corrupt, every folder has its first look again.",
+        "writers": ["hooks/claude/engram-state-start-hook.py"],
+        "shape": "json",
+        "where": "state/",
+        "grows": "can grow",
+        "sensitive": False,
+        "max_bytes": 1048576,
+        "on_corrupt": "set_aside",
     },
     # Mind state that helpers reach (all shared or half shared today)
     {

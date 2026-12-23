@@ -10,6 +10,8 @@ import builtins
 import contextlib
 import errno
 import fcntl
+import hashlib
+import io
 import json
 import os
 import shutil
@@ -152,7 +154,7 @@ def stderr_lines(capsys):
 # ---------------------------------------------------------------- the list
 
 ENTRY_REQUIRED = {"name", "scope", "about", "writers", "shape", "where", "grows", "sensitive"}
-ENTRY_OPTIONAL = {"max_bytes", "on_compact", "starts_from", "on_corrupt", "rebuild", "why"}
+ENTRY_OPTIONAL = {"max_bytes", "on_compact", "starts_from", "on_corrupt", "rebuild", "why", "lost", "when_missing"}
 
 
 def check_list(states, rebuilders):
@@ -215,10 +217,10 @@ def test_list_is_literals_only():
 
 
 def test_real_list_is_well_formed_and_nothing_has_moved():
-    """`transcript-path` is new state, not a moved file: it is the one entry under state/."""
+    """`transcript-path` and `cleanup-seen` are new states, not moved files: the entries under state/."""
     states = _literal_list()
     assert check_list(states, engram_state.REBUILDERS) == []
-    assert [e["name"] for e in states if e["where"] == "state/"] == ["transcript-path"]
+    assert [e["name"] for e in states if e["where"] == "state/"] == ["transcript-path", "cleanup-seen"]
 
 
 def test_test_list_is_well_formed():
@@ -1521,6 +1523,14 @@ def test_readme_says_what_the_design_asks():
                  "session echo", "sub-agent echo", "cannot tell a helper",
                  "reopened", "already in my context"):
         assert part in flat, part
+    for part in ("7 later dates", "A state may live in a session folder only if a missing one is safe for an old "
+                 "session with a long transcript: at most something is repeated, never a wrong decision, and never a "
+                 "warning that stays silent", "stays far ahead for eight dates", "resumed only after eight such dates",
+                 "once a week", "longer than the hook's wait"):
+        assert part in flat.replace("*", ""), part
+    record = next(e for e in engram_state.STATES if e["name"] == "transcript-path")
+    for words in (record["lost"], record["when_missing"]):
+        assert words in flat, words
     for e in engram_state.STATES:
         assert "`%s`" % e["name"] in text
 
@@ -2345,8 +2355,12 @@ def test_the_fork_guard_ignores_text():
 
 DAY = 86400
 TP = "transcript-path"
+SEEN = "cleanup-seen"
+DATES = 7  # the counted dates after the first look; written out, so that the tests hold the number
+NOTE = _entry(SEEN, scope="seat", max_bytes=1048576, on_corrupt="set_aside", sensitive=False)
 CL_STATES = [
     _entry(TP),
+    NOTE,
     _entry("recall", on_compact="clear"),
     _entry("shown", shape="rows"),
     _entry("pins", starts_from="seat-pins"),
@@ -2358,7 +2372,11 @@ HEX = "0123456789abcdef"
 
 class World:
     """A data directory, a transcript file that is there, and one fixed clock. A run of cleanup starts at
-    place 0, so that a test has a fixed order."""
+    place 0, so that a test has a fixed order.
+
+    `clean` is the run on the eighth date: it first runs cleanup on the seven dates before, in which
+    nothing may be removed. An age given to `stamp` or `age` is the age at the first of those dates, so
+    that a folder's limit is judged there as it was judged by one run before the dates were counted."""
 
     def __init__(self, tmp_path, states=CL_STATES):
         self.data = tmp_path / "data"
@@ -2367,12 +2385,13 @@ class World:
         self.store = StateStore(self.data, states=states)
         self.store._first = lambda count: 0
         self.now = time.time()
+        self.first = self.now - DATES * DAY  # the clock of the first of the eight runs
         self.transcript = tmp_path / "transcript.jsonl"
         self.transcript.write_text("x")
         self.stamp(self.transcript, 1000)
 
     def stamp(self, path, days, seconds=0):
-        t = self.now - days * DAY - seconds
+        t = self.first - days * DAY - seconds
         os.utime(path, (t, t), follow_symlinks=False)
 
     def age(self, sid="s1", days=1000, seconds=0):
@@ -2397,7 +2416,8 @@ class World:
             self.store.write(TP, mind, {"path": path})
         return leaf
 
-    def clean(self, start="zzzz", later=0, place=None):
+    def once(self, start="zzzz", later=0, place=None):
+        """One run of cleanup, `later` days after the clock of the eighth date."""
         usual = self.store._first
         if place is not None:
             self.store._first = lambda count: place
@@ -2405,6 +2425,16 @@ class World:
             return self.store.cleanup(start, now=self.now + later * DAY)
         finally:
             self.store._first = usual
+
+    def seed(self, start="zzzz", later=0, place=None):
+        """The runs on the seven dates before. Their lines are dropped."""
+        for before in range(DATES, 0, -1):
+            with contextlib.redirect_stderr(io.StringIO()):
+                assert self.once(start, later - before, place) == 0, "removed before the eighth date"
+
+    def clean(self, start="zzzz", later=0, place=None):
+        self.seed(start, later, place)
+        return self.once(start, later, place)
 
 
 @pytest.fixture
@@ -2425,7 +2455,7 @@ def test_cl_transcript_there_the_session_needs_14_quiet_days(world, capsys, seco
     assert world.clean() == gone
     assert sdir(world.data).exists() == (not gone)
     if gone:
-        assert "removed a session folder: transcript unchanged, quiet 14 days" in the_line(capsys)
+        assert "removed a session folder: transcript unchanged, quiet 21 days" in the_line(capsys)
     else:
         assert stderr_lines(capsys) == []
 
@@ -2447,7 +2477,7 @@ def test_cl_transcript_gone_the_session_needs_90_quiet_days(world, capsys, secon
     assert world.clean() == gone
     assert sdir(world.data).exists() == (not gone)
     if gone:
-        assert "removed a session folder: transcript gone, quiet 90 days" in the_line(capsys)
+        assert "removed a session folder: transcript gone, quiet 97 days" in the_line(capsys)
     else:
         assert stderr_lines(capsys) == []
 
@@ -2456,15 +2486,16 @@ def test_cl_the_records_of_a_young_folder_are_not_judged(world, capsys):
     """Under 14 quiet days nothing is said, also when the record could not be checked."""
     world.record(path="/" + "a" * 5000)
     world.age(days=14, seconds=-1)
-    assert world.clean() == 0 and stderr_lines(capsys) == []
+    assert world.once(later=-DATES) == 0 and stderr_lines(capsys) == []  # one run, at the age given
     world.age(days=14, seconds=1)
+    assert world.once(later=-DATES) == 0 and "transcript cannot be checked" in the_line(capsys)
     assert world.clean() == 0 and "transcript cannot be checked" in the_line(capsys)
 
 
 def test_cl_a_transcript_newer_than_the_clock_keeps(world, capsys):
     world.record()
     world.age(days=400)
-    world.stamp(world.transcript, -1)
+    world.stamp(world.transcript, -DATES - 1)
     assert world.clean() == 0
     assert "transcript newer than the clock" in the_line(capsys)
 
@@ -2496,7 +2527,7 @@ def test_cl_90_day_rows(world, capsys, row):
     assert stderr_lines(capsys) == []  # waiting is the ordinary case: a line each would be dozens at every start
     world.age(days=91)
     assert world.clean() == 1 and not sdir(world.data).exists()
-    assert "removed a session folder: %s, quiet 91 days" % words in the_line(capsys)
+    assert "removed a session folder: %s, quiet 98 days" % words in the_line(capsys)
 
 
 def _stat_fails(monkeypatch, path, code):
@@ -2549,7 +2580,7 @@ def test_cl_one_leaf_in_a_90_day_case_makes_the_folder_wait(world, capsys, main,
     assert world.clean() == 0 and stderr_lines(capsys) == []
     world.age(days=91)
     assert world.clean() == 1
-    assert "transcript gone, quiet 91 days" in the_line(capsys)
+    assert "transcript gone, quiet 98 days" in the_line(capsys)
 
 
 @pytest.mark.parametrize("kw, words", [(dict(path=None), "no transcript record"),
@@ -2718,22 +2749,23 @@ def test_cl_kept_with_no_time_limit(world, capsys, monkeypatch, case):
     else:
         world.stamp(top, 400)
     if case == "newer-than-clock":
-        world.stamp(leaf / (TP + ".lock"), -1)
+        world.stamp(leaf / (TP + ".lock"), -DATES - 1)
     if case.endswith("-owner"):
         _not_ours(monkeypatch, {"session-owner": top, "leaf-owner": leaf, "file-owner": leaf / (TP + ".lock")}[case])
     if case == "list-error":
         _listing_fails(monkeypatch, leaf)
-    before = listing(world.data)
+    minds = world.data / "state" / "minds"
+    before = listing(minds)
     capsys.readouterr()
     assert world.clean() == 0
-    assert listing(world.data) == before
+    assert listing(minds) == before
     assert NO_LIMIT[case] in the_line(capsys)
 
 
 def test_cl_now_earlier_than_a_file_keeps(world, capsys):
     world.record(path="gone")
     world.age(days=100)
-    assert world.clean(later=-101) == 0
+    assert world.clean(later=-101 - DATES) == 0
     assert "newer than the clock" in the_line(capsys)
 
 
@@ -2910,14 +2942,17 @@ def test_cl_a_writer_at_work_gives_busy(world, capsys, monkeypatch, path):
     world.store.write("recall", M, {"a": 1})
     world.store.write("seat-pins", SEAT, {"pins": [1]})
     world.age(days=400)
+    world.seed(later=400)
     real = engram_state._take_lock
-    seen = []
+    seen, inside = [], []
+    minds = world.data / "state" / "minds"
 
     def take(*a, **kw):
-        if not seen:
-            before = listing(world.data)
+        if not inside:  # cleanup takes the lock of its note through here too
+            inside.append(1)
+            before = listing(minds)
             capsys.readouterr()
-            seen.append((world.clean(later=400), listing(world.data) == before, stderr_lines(capsys)))
+            seen.append((world.once(later=400), listing(minds) == before, stderr_lines(capsys)))
         return real(*a, **kw)
 
     monkeypatch.setattr(engram_state, "_take_lock", take)
@@ -2929,17 +2964,20 @@ def test_cl_a_writer_at_work_gives_busy(world, capsys, monkeypatch, path):
 def test_cl_removed_under_a_writer_that_has_not_locked_yet(world, monkeypatch):
     world.record()
     world.age(days=20)
+    world.seed()
     removed = []
-    calls = _at_the_session_lock(monkeypatch, lambda: removed.append(world.clean()))
+    calls = _at_the_session_lock(monkeypatch, lambda: removed.append(world.once()))
     assert world.store.write("recall", M, {"a": 2}) == "ok"
     assert removed == [1] and len(calls) == 2
     assert world.store.read("recall", M).value == {"a": 2}
 
 
-def test_cl_two_cleanups_and_a_waking_writer_leave_the_new_folder(world, monkeypatch):
-    """B opens the folder, A removes it, the writer makes it again, B gets its lock."""
+def test_cl_two_cleanups_and_a_waking_writer_leave_the_new_folder(world, monkeypatch, capsys):
+    """B opens the folder, it is removed, the writer makes it again, B gets its lock. A cleanup that
+    starts while B walks gets `busy` on the note and removes nothing."""
     world.record()
     world.age(days=20)
+    world.seed(later=200)
     real = fcntl.flock
     started, paused, release = threading.Event(), threading.Event(), threading.Event()
     done = {}
@@ -2951,9 +2989,13 @@ def test_cl_two_cleanups_and_a_waking_writer_leave_the_new_folder(world, monkeyp
 
     def flock(fd, op):
         mine = threading.current_thread() is thread
-        if op & fcntl.LOCK_EX and not mine and not started.is_set():  # B, about to lock
+        folder = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if op & fcntl.LOCK_EX and folder and not mine and not started.is_set():  # B, about to lock it
             started.set()
-            done["a"] = world.clean(later=200)  # A
+            capsys.readouterr()
+            done["a"] = world.once(later=200)  # A
+            done["a-lines"] = stderr_lines(capsys)
+            shutil.rmtree(sdir(world.data))
             thread.start()
             assert paused.wait(30)
             done["ino"] = os.stat(sdir(world.data)).st_ino
@@ -2964,8 +3006,8 @@ def test_cl_two_cleanups_and_a_waking_writer_leave_the_new_folder(world, monkeyp
 
     monkeypatch.setattr(fcntl, "flock", flock)
     try:
-        assert world.clean(later=200) == 0
-        assert done["a"] == 1
+        assert world.once(later=200) == 0
+        assert done["a"] == 0 and len(done["a-lines"]) == 1 and "note is busy" in done["a-lines"][0]
         assert os.stat(sdir(world.data)).st_ino == done["ino"], "the new folder stayed"
     finally:
         release.set()
@@ -2993,7 +3035,10 @@ import engram_state
 resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
 states = [{"name": n, "scope": "mind", "about": "t", "writers": [], "shape": "json", "where": "state/",
            "grows": "fixed", "sensitive": True} for n in ("transcript-path", "recall", "third")]
-print(engram_state.StateStore(sys.argv[1], states=states).cleanup("zzzz", now=float(sys.argv[2])))
+states.append({"name": "cleanup-seen", "scope": "seat", "about": "t", "writers": [], "shape": "json",
+               "where": "state/", "grows": "can grow", "sensitive": False, "max_bytes": 1048576})
+store = engram_state.StateStore(sys.argv[1], states=states)
+print(*[store.cleanup("zzzz", now=float(sys.argv[2]) + (day - 7) * 86400) for day in range(8)])
 """
 
 
@@ -3002,7 +3047,7 @@ def test_cl_300_helpers_go_at_an_open_file_limit_of_256(world):
     world.age(days=20)
     proc = child(LIMITED, world.data, world.now, stderr=subprocess.PIPE)
     out, err = proc.communicate(timeout=60)
-    assert out.strip() == "1", err
+    assert out.split() == ["0"] * 7 + ["1"], err
     assert not sdir(world.data).exists()
 
 
@@ -3019,7 +3064,7 @@ def test_cl_the_bound_comes_from_the_list_and_the_helper_cap(world, monkeypatch)
 
 
 def test_cl_a_legal_folder_at_the_helper_cap_goes(tmp_path):
-    world = World(tmp_path, states=[_entry(TP)])
+    world = World(tmp_path, states=[_entry(TP), NOTE])
     _build_leaves(world.data, (TP,), engram_state.MAX_HELPER_FOLDERS, transcript=world.transcript)
     world.age(days=20)
     assert world.store.folder_bound() == 1 + 1001 + 3003  # the folder is exactly at its bound
@@ -3035,6 +3080,8 @@ def test_cl_an_over_bound_folder_stays_and_the_run_goes_on(world, capsys, monkey
     world.record("s2")
     world.age("s1", days=400)
     world.age("s2", days=400)
+    world.seed()
+    capsys.readouterr()
     big = os.stat(leaf).st_ino
     real = engram_state._entries
     yielded = []
@@ -3047,7 +3094,7 @@ def test_cl_an_over_bound_folder_stays_and_the_run_goes_on(world, capsys, monkey
             yield name
 
     monkeypatch.setattr(engram_state, "_entries", counted)
-    assert world.clean() == 1
+    assert world.once() == 1
     assert len(yielded) == bound - 1  # bound + 1 entries: the folder, its leaf, and these
     assert len(os.listdir(leaf)) == 3 * bound + 2 and not sdir(world.data, "s2").exists()
     first = stderr_lines(capsys)[0]
@@ -3081,11 +3128,11 @@ def test_cl_runs_that_start_across_a_store_over_the_budget_remove_its_quiet_fold
     _many(world, [n for n in names if n != quiet], [quiet])
     seen = _visits(world, monkeypatch)
     minds = world.data / "state" / "minds"
-    removed = [world.clean(place=sorted(os.listdir(minds)).index(first)) for first in ("s01", "s04", "s07", "s10")]
+    removed = [world.once(later=day - DATES, place=sorted(os.listdir(minds)).index(first))
+               for day in range(DATES + 1) for first in ("s01", "s04", "s07", "s10")]
     assert sum(removed) == 1 and not sdir(world.data, quiet).exists()
     assert set(seen) == set(names)
-    assert len(seen) == 12
-    assert seen[-3:] == ["s10", "s00", "s01"]
+    assert seen[:12][-3:] == ["s10", "s00", "s01"]
 
 
 def test_cl_where_a_run_starts(world, monkeypatch):
@@ -3096,7 +3143,7 @@ def test_cl_where_a_run_starts(world, monkeypatch):
     for start in ("a0", "s2x", "zzzz"):
         for place, order in enumerate(orders):
             del seen[:]
-            world.clean(start, place=place)
+            world.once(start, place=place)
             assert seen == order, (start, place)
 
 
@@ -3105,7 +3152,7 @@ def test_cl_the_starting_folder_takes_no_place(world, monkeypatch):
     seen = _visits(world, monkeypatch)
     counts = []
     world.store._first = lambda count: counts.append(count) or 1
-    world.clean("s2")
+    world.once("s2")
     assert counts == [2] and seen == ["s3", "s1"]
 
 
@@ -3159,7 +3206,7 @@ def test_cl_the_random_bytes_choose_the_first_folder(world, monkeypatch):
     for number in (0, 1, 2):
         _random(monkeypatch, number)
         del seen[:]
-        world.clean("zzzz")
+        world.once("zzzz")
         firsts.append(seen[0])
     assert firsts == ["s1", "s2", "s3"]
 
@@ -3185,6 +3232,7 @@ def test_cl_what_changes_after_the_run_began_is_young_and_not_newer_than_the_clo
         world, capsys, monkeypatch, what, before):
     leaf = world.record()
     world.age(days=20)
+    world.seed()  # the run below, on the real clock, is the eighth date
 
     def state():
         if before == "_scan":  # the lock is held: no writer of the module gets here
@@ -3208,7 +3256,7 @@ def test_cl_a_clock_that_is_passed_is_used_for_entries_and_transcripts(world, ca
     world.age(days=1)
     world.stamp(world.transcript, 0)
     assert world.clean(later=20) == 1
-    assert "transcript unchanged, quiet 21 days" in the_line(capsys)
+    assert "transcript unchanged, quiet 28 days" in the_line(capsys)
 
 
 def test_cl_a_folder_larger_than_the_rest_of_the_budget_is_finished_then_the_run_stops(world, monkeypatch):
@@ -3280,9 +3328,10 @@ def test_cl_nothing_to_look_at(world, tmp_path, capsys, monkeypatch):
 
 
 def test_cl_the_module_call_removes(tmp_path, monkeypatch):
-    world = World(tmp_path, states=[e for e in engram_state.STATES if e["name"] == TP])
+    world = World(tmp_path, states=[e for e in engram_state.STATES if e["name"] in (TP, SEEN)])
     world.record(path="gone")
     world.age(days=91)
+    world.seed()
     monkeypatch.setenv("ENGRAM_HOME", str(world.data))
     assert engram_state.cleanup("zzzz", now=world.now) == 1
 
@@ -3360,17 +3409,26 @@ def _times(data):
     return out
 
 
-def test_cl_nothing_outside_minds_changes(world):
+# Removed-test: tests/test_engram_state_5368.py::test_cl_nothing_outside_minds_changes — renamed to the
+# test below: cleanup now writes its note outside minds/.
+def test_cl_nothing_outside_minds_and_the_note_changes(world):
     world.record()
     world.store.write("seat-pins", SEAT, {"pins": [1]})
     (world.data / "config.json").write_text("{}")
     os.chmod(world.data / "state", 0o755)  # cleanup and the health call change no mode either
     os.chmod(world.data / "state" / "seat", 0o755)
     world.age(days=20)
+    world.seed()
+    for part in ("state", "state/seat"):
+        os.chmod(world.data / part, 0o755)  # the note is written as any state is: its folders are narrowed
+    assert list(noted(world)) == ["s1"]
     before = _times(world.data)
-    assert world.clean() == 1
+    assert world.once() == 1
     world.store.mind_state_health(now=world.now)
-    assert _times(world.data) == before
+    after = _times(world.data)
+    changed = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
+    assert changed <= {"state", "state/seat", "state/seat/cleanup-seen.json"}
+    assert noted(world) == {}  # the content, not the times: two writes in one clock tick can share them
 
 
 def test_cl_health_counts_leaves_and_changes_nothing(world, capsys, monkeypatch):
@@ -3388,7 +3446,7 @@ def test_cl_health_counts_leaves_and_changes_nothing(world, capsys, monkeypatch)
     monkeypatch.setattr(fcntl, "flock", lambda fd, op: locks.append(op) or real(fd, op))
     before = listing(world.data), stat.S_IMODE(os.stat(mdir(world.data, "s3") / (TP + ".json")).st_mode)
     capsys.readouterr()
-    assert world.store.mind_state_health(now=world.now) == {
+    assert world.store.mind_state_health(now=world.first) == {
         "declared": True,
         "no_record": {"leaves": 2, "oldest_days": 30},
         "gone": {"leaves": 1, "oldest_days": 30},
@@ -3409,11 +3467,11 @@ def test_cl_health_over_bound_not_read_and_undeclared(world, monkeypatch):
     (world.data / "state" / "minds" / "Bad.Name").mkdir()
     world.age("s2", days=3)
     none = {"leaves": 0, "oldest_days": None}
-    assert world.store.mind_state_health(now=world.now) == {
+    assert world.store.mind_state_health(now=world.first) == {
         "declared": True, "no_record": {"leaves": 1, "oldest_days": 3}, "gone": none, "corrupt": none,
         "over_bound": 1, "not_read": 1}
     other = StateStore(world.data, states=CL_STATES[1:])
-    assert other.mind_state_health(now=world.now) == {
+    assert other.mind_state_health(now=world.first) == {
         "declared": False, "no_record": None, "gone": None, "corrupt": None, "over_bound": 1, "not_read": 1}
 
 
@@ -3451,3 +3509,638 @@ def test_cl_the_transcript_is_never_opened(world, monkeypatch):
     world.store.mind_state_health(now=world.now)
     assert world.clean() == 1
     assert opened and not [p for p in opened if "transcript.jsonl" in str(p)]
+
+
+# ---------------------------------------------------------------- cleanup counts dates with a look
+
+def note_file(data):
+    return data / "state" / "seat" / (SEEN + ".json")
+
+
+def noted(world):
+    """The entries of the note, {session id: [first, mark, count, date]}."""
+    return json.loads(note_file(world.data).read_text())["seen"]
+
+
+def put_note(world, value):
+    note_file(world.data).write_text(json.dumps(value))
+
+
+def due(world, sid="s1", path="there", age=20):
+    """One session folder that is due at the first date and stays unchanged."""
+    leaf = world.record(sid, path=path)
+    world.age(sid, days=age)
+    return leaf
+
+
+def test_cl_the_note_is_a_declared_seat_state():
+    entry = next(e for e in engram_state.STATES if e["name"] == SEEN)
+    assert (entry["scope"], entry["where"], entry["shape"], entry["on_corrupt"], entry["sensitive"],
+            entry["max_bytes"]) == ("seat", "state/", "json", "set_aside", False, 1048576)
+    assert engram_state.CLEANUP_LOOK_DATES == DATES
+    assert engram_state.CLEANUP_SEEN_MAX == 5000
+
+
+def test_cl_the_folder_stays_seven_times_and_goes_on_the_eighth(world, capsys):
+    due(world)
+    for day in range(DATES):
+        assert world.once(later=day) == 0 and sdir(world.data).exists()
+        first, mark, count, date = noted(world)["s1"]
+        assert (first, count, date) == (world.now, day, int((world.now + day * DAY) // DAY))
+        assert len(mark) == 64 and set(mark) <= set("0123456789abcdef")
+        assert stderr_lines(capsys) == []  # a look prints no line
+    assert world.once(later=DATES) == 1 and not sdir(world.data).exists()
+    assert "removed a session folder: transcript unchanged, quiet" in the_line(capsys)
+    assert noted(world) == {}
+
+
+def test_cl_the_same_date_counts_once_and_an_earlier_one_not_at_all(world):
+    due(world, age=60)
+    world.once()
+    world.once(later=1)
+    entry = noted(world)["s1"]
+    assert entry[2] == 1
+    for later in (1, 1, 1, 0.999999, 1):
+        assert world.once(later=later) == 0
+    assert noted(world)["s1"] == entry
+    # an earlier date: the last counted date is now in the future, so this is a first look
+    assert world.once(later=0) == 0
+    assert noted(world)["s1"][2:] == [0, int(world.now // DAY)]
+
+
+def test_cl_a_first_look_in_the_future_is_a_first_look_again(world):
+    due(world, age=60)
+    world.once()
+    note = noted(world)["s1"]
+    put_note(world, {"seen": {"s1": [world.now + 1, note[1], 6, note[3] - 1]}})
+    assert world.once() == 0
+    assert noted(world)["s1"] == [world.now, note[1], 0, note[3]]
+
+
+def test_cl_one_start_adds_at_most_one(world):
+    due(world)
+    world.once()
+    assert world.once(later=300) == 0
+    assert noted(world)["s1"][2] == 1
+
+
+def test_cl_a_clock_that_jumps_between_two_wrong_dates_removes_nothing(world):
+    due(world)
+    for i in range(40):
+        assert world.once(later=25 if i % 2 else 15) == 0
+    assert sdir(world.data).exists()
+
+
+# -- the mark: a change of one part between two looks starts the count over
+
+def _keep_times(path, change):
+    """Run `change`, then give `path` the times it had."""
+    st = os.lstat(path)
+    change()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+
+
+def _marked_world(world):
+    """A due folder with a helper, a transcript of its own, and six counted dates."""
+    leaf = world.record()
+    world.store.write("recall", M, {"a": 1})
+    world.record(agent="a1")
+    world.age(days=200)
+    world.seed()
+    assert noted(world)["s1"][2] == 6
+    return leaf
+
+
+def _grow(path):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("more words")
+
+
+def _part_change(world, leaf, part):
+    record = leaf / (TP + ".json")
+    if part == "session-folder-time":
+        world.stamp(leaf.parent, 201)
+    elif part == "leaf-name":
+        _keep_times(leaf.parent, lambda: os.rename(leaf.parent / "helper-a1", leaf.parent / "helper-a2"))
+    elif part == "leaf-time":
+        world.stamp(leaf, 201)
+    elif part == "file-name":
+        _keep_times(leaf, lambda: os.rename(leaf / "recall.json", leaf / "recall.corrupt"))
+    elif part == "file-time":
+        world.stamp(leaf / "recall.json", 201)
+    elif part == "lock-file-time":
+        world.stamp(leaf / "recall.lock", 201)
+    elif part == "file-size":
+        _keep_times(leaf / "recall.json", lambda: (leaf / "recall.json").write_text('{"a": 1000000}'))
+    elif part == "transcript-time":
+        world.stamp(world.transcript, 999)
+    elif part == "transcript-size":
+        _keep_times(world.transcript, lambda: _grow(world.transcript))
+    elif part == "transcript-grew-while-its-time-went-back":
+        _grow(world.transcript)
+        world.stamp(world.transcript, 1030)
+
+
+@pytest.mark.parametrize("part", [
+    "nothing", "session-folder-time", "leaf-name", "leaf-time", "file-name", "file-time", "lock-file-time",
+    "file-size", "transcript-time", "transcript-size", "transcript-grew-while-its-time-went-back"])
+def test_cl_a_change_of_one_part_of_the_mark_starts_the_count_over(world, part):
+    leaf = _marked_world(world)
+    before = noted(world)["s1"]
+    _part_change(world, leaf, part)
+    if part == "nothing":
+        assert world.once() == 1
+        return
+    assert world.once() == 0 and sdir(world.data).exists()
+    after = noted(world)["s1"]
+    assert after[2] == 0 and after[1] != before[1]
+
+
+def test_cl_the_kind_of_the_transcript_record_is_in_the_mark(world):
+    """A record that leads nowhere and one that is corrupt, of the same size and time: no transcript
+    is statted for either, so only the kind differs."""
+    leaf = world.record(path="/nowhere-there")
+    record = leaf / (TP + ".json")
+    world.age(days=200)
+    world.seed()
+    size = record.stat().st_size
+    _keep_times(record, lambda: record.write_text(record.read_text().replace("/nowhere-there", "xnowhere-there")))
+    assert record.stat().st_size == size
+    assert world.once() == 0 and noted(world)["s1"][2] == 0
+
+
+def test_cl_two_different_folders_do_not_give_the_same_bytes():
+    st = SimpleNamespace(st_mtime_ns=1, st_size=2)
+
+    def mark(*names):
+        scan = SimpleNamespace(mtime_ns=1, leaf_mtime_ns={"main": 1}, leaves={"main": {n: st for n in names}},
+                               records={"main": ("missing", None)})
+        return engram_state._folder_mark(scan)
+
+    assert mark("a", "b") == mark("b", "a")  # sorted
+    assert mark('a", 1, 2], ["b') != mark("a", "b")
+    assert mark("a,1,2,b") != mark("a", "b")
+
+
+def test_cl_ten_looks_on_ten_dates_give_the_same_mark(world, monkeypatch):
+    """With the limit out of the way: neither the looks, nor the locks that cleanup and a reader take,
+    nor an access time changes the mark."""
+    monkeypatch.setattr(engram_state, "CLEANUP_LOOK_DATES", 100)
+    leaf = world.record()
+    world.store.write("recall", M, {"a": 1})
+    world.age(days=20)
+    marks = set()
+    for day in range(10):
+        assert world.store.read("recall", M).value == {"a": 1}
+        with held_session(world.data):
+            pass
+        for name in ("recall", TP):
+            fd = os.open(leaf, os.O_RDONLY)
+            os.close(engram_state._take_lock(fd, name))
+            os.close(fd)
+        for path in (leaf / "recall.json", world.transcript):
+            st = os.stat(path)
+            os.utime(path, ns=(st.st_atime_ns + 10**12, st.st_mtime_ns))
+        assert world.once(later=day) == 0
+        marks.add(noted(world)["s1"][1])
+    assert len(marks) == 1 and noted(world)["s1"][2] == 9
+
+
+# -- the note's entries
+
+def _good_six(world):
+    """A due folder whose entry has six counted dates and would go at the next run."""
+    due(world, age=60)
+    world.once()
+    mark = noted(world)["s1"][1]
+    today = int(world.now // DAY)
+    return [world.now - 10 * DAY, mark, 6, today - 1]
+
+
+def test_cl_a_well_formed_entry_with_six_dates_goes(world):
+    put_note(world, {"seen": {"s1": _good_six(world)}})
+    assert world.once() == 1
+
+
+def _with(index, value):
+    def change(entry, world):
+        out = list(entry)
+        out[index] = value(world) if callable(value) else value
+        return out
+    return change
+
+
+MALFORMED = {
+    "not-a-list": lambda e, w: {"first": e[0]},
+    "text": lambda e, w: "x",
+    "null": lambda e, w: None,
+    "too-few": lambda e, w: e[:3],
+    "too-many": lambda e, w: e + [1],
+    "first-text": _with(0, "1"),
+    "first-bool": _with(0, True),
+    "first-null": _with(0, None),
+    "first-nan": _with(0, float("nan")),
+    "first-inf": _with(0, float("inf")),
+    "first-minus-inf": _with(0, float("-inf")),
+    "first-in-the-future": _with(0, lambda w: w.now + 1),
+    "mark-number": _with(1, 5),
+    "mark-null": _with(1, None),
+    "mark-short": _with(1, "a" * 63),
+    "mark-other": _with(1, "a" * 64),
+    "count-bool": _with(2, True),
+    "count-float": _with(2, 6.0),
+    "count-text": _with(2, "6"),
+    "count-nan": _with(2, float("nan")),
+    "count-negative": _with(2, -1),
+    "count-seven": _with(2, 7),
+    "count-huge": _with(2, 10**30),
+    "date-bool": _with(3, False),
+    "date-text": _with(3, "1"),
+    "date-float": _with(3, 1.0),
+    "date-nan": _with(3, float("nan")),
+    "date-null": _with(3, None),
+    "date-in-the-future": _with(3, lambda w: int(w.now // DAY) + 1),
+}
+
+
+@pytest.mark.parametrize("case", MALFORMED)
+def test_cl_a_malformed_entry_is_a_first_look(world, capsys, case):
+    good = _good_six(world)
+    put_note(world, {"seen": {"s1": MALFORMED[case](good, world)}})
+    capsys.readouterr()
+    assert world.once() == 0 and sdir(world.data).exists()
+    assert stderr_lines(capsys) == []
+    assert noted(world)["s1"] == [world.now, good[1], 0, int(world.now // DAY)]
+
+
+@pytest.mark.parametrize("value", [{}, {"seen": []}, {"seen": "s1"}, {"seen": 5}, {"seen": None}, {"other": 1}],
+                         ids=["empty", "list", "text", "number", "null", "no-seen"])
+def test_cl_a_note_without_a_dict_of_entries_is_empty(world, value):
+    good = _good_six(world)
+    put_note(world, value)
+    assert world.once() == 0
+    assert noted(world)["s1"][2] == 0 and noted(world)["s1"][1] == good[1]
+
+
+@pytest.mark.parametrize("how", ["missing", "corrupt", "not-a-dict", "unreadable", "too-large", "locked"])
+def test_cl_a_note_that_cannot_be_used_removes_nothing(world, capsys, how):
+    good = _good_six(world)
+    put_note(world, {"seen": {"s1": good}})
+    note = note_file(world.data)
+    held = contextlib.nullcontext()
+    if how == "missing":
+        note.unlink()
+    elif how == "corrupt":
+        note.write_text("{")
+    elif how == "not-a-dict":
+        note.write_text("[1]")
+    elif how == "unreadable":
+        note.unlink()
+        note.mkdir()
+    elif how == "too-large":
+        note.write_text(json.dumps({"seen": {"s1": good}}) + " " * 1048576)
+    else:
+        held = Holder(note.parent / (SEEN + ".lock"))
+    capsys.readouterr()
+    with held:
+        assert world.once() == 0 and sdir(world.data).exists()
+    lines = stderr_lines(capsys)
+    if how == "missing":
+        assert lines == []
+    else:
+        words = {"corrupt": "corrupt", "not-a-dict": "corrupt", "unreadable": "unreadable",
+                 "too-large": "too_large", "locked": "note is busy"}[how]
+        assert len(lines) == 1 and words in lines[0], lines
+    if how in ("missing", "corrupt", "not-a-dict"):
+        assert noted(world)["s1"][2] == 0
+    if how in ("corrupt", "not-a-dict"):
+        assert (note.parent / (SEEN + ".corrupt")).exists()
+
+
+def test_cl_a_note_that_cannot_be_written_after_the_walk_says_one_line(world, capsys, monkeypatch):
+    due(world, "s1")
+    world.seed()
+    due(world, "s2")
+    real = engram_state._put_file
+
+    def put(fd, entry, text):
+        if entry["name"] == SEEN:
+            raise engram_state._Status("unreadable", errno.ENOSPC)
+        return real(fd, entry, text)
+
+    monkeypatch.setattr(engram_state, "_put_file", put)
+    before = note_file(world.data).read_bytes()
+    capsys.readouterr()
+    assert world.once() == 1  # what was removed had its dates
+    assert not sdir(world.data).exists() and sdir(world.data, "s2").exists()
+    lines = stderr_lines(capsys)
+    assert len(lines) == 2 and "removed a session folder" in lines[0] and "cleanup-seen: unreadable" in lines[1]
+    assert note_file(world.data).read_bytes() == before
+
+
+class _Stop(BaseException):
+    pass
+
+
+def test_cl_a_run_that_is_stopped_during_the_walk_leaves_the_note_as_it_was(world, monkeypatch):
+    """Counts are late, never early."""
+    due(world, "s1")
+    world.seed()
+    due(world, "s2")
+    before = note_file(world.data).read_bytes()
+
+    def stop():
+        raise _Stop
+
+    monkeypatch.setattr(world.store, "_after_scan", stop)
+    with pytest.raises(_Stop):
+        world.once()
+    assert note_file(world.data).read_bytes() == before
+
+
+KILLED_IN_THE_WALK = """
+import os, signal, sys
+import engram_state
+entry = lambda name, scope: {"name": name, "scope": scope, "about": "t", "writers": [], "shape": "json",
+                             "where": "state/", "grows": "fixed", "sensitive": True, "max_bytes": 1048576}
+store = engram_state.StateStore(sys.argv[1], states=[entry("transcript-path", "mind"), entry("cleanup-seen", "seat")])
+store._first = lambda count: 0
+store._after_scan = lambda: os.kill(os.getpid(), signal.SIGKILL)
+store.cleanup("zzzz", now=float(sys.argv[2]))
+"""
+
+
+def test_cl_a_killed_run_leaves_the_note_and_its_lock_free(tmp_path):
+    world = World(tmp_path, states=[_entry(TP), NOTE])
+    due(world, "s1")
+    world.seed()
+    due(world, "s0")  # looked at first, so it would be in a note written before the end
+    before = note_file(world.data).read_bytes()
+    proc = child(KILLED_IN_THE_WALK, world.data, world.now)
+    proc.communicate(timeout=30)
+    assert proc.returncode == -signal.SIGKILL
+    assert note_file(world.data).read_bytes() == before
+    assert world.once() == 1
+
+
+def test_cl_a_second_cleanup_during_the_walk_neither_counts_nor_removes(world, monkeypatch, capsys):
+    """Two starts at one time cannot both count: the note's lock is held over the walk."""
+    due(world, "s1")
+    world.seed()
+    other = StateStore(world.data, states=CL_STATES)
+    done = []
+    real = world.store._clean_one
+
+    def one(*a):
+        out = real(*a)
+        if not done:  # after the only folder, before the note is written
+            capsys.readouterr()
+            done.append((other.cleanup("zzzz", now=world.now + DAY), stderr_lines(capsys)))
+        return out
+
+    due(world, "s2")
+    monkeypatch.setattr(world.store, "_clean_one", one)
+    assert world.once() == 1
+    assert done[0][0] == 0 and len(done[0][1]) == 1 and "note is busy" in done[0][1][0]
+    assert sdir(world.data, "s2").exists()
+
+
+TWO_STARTS = """
+import sys, time
+import engram_state
+entry = lambda name, scope: {"name": name, "scope": scope, "about": "t", "writers": [], "shape": "json",
+                             "where": "state/", "grows": "fixed", "sensitive": True, "max_bytes": 1048576}
+store = engram_state.StateStore(sys.argv[1], states=[entry("transcript-path", "mind"), entry("cleanup-seen", "seat")])
+print("ready", flush=True)
+sys.stdin.readline()
+print(store.cleanup(sys.argv[2], now=float(sys.argv[3])))
+"""
+
+
+@pytest.mark.parametrize("eighth", [True, False], ids=["on-the-eighth-date", "on-an-earlier-date"])
+def test_cl_two_processes_at_one_time(tmp_path, eighth):
+    world = World(tmp_path, states=[_entry(TP), NOTE])
+    due(world)
+    for before in range(DATES, 0 if eighth else 4, -1):
+        world.once(later=-before)
+    count = noted(world)["s1"][2]
+    procs = [child(TWO_STARTS, world.data, "zzz%d" % i, world.now) for i in range(2)]
+    assert [p.stdout.readline().strip() for p in procs] == ["ready", "ready"]
+    for p in procs:
+        p.stdin.write("go\n")
+        p.stdin.flush()
+    removed = [int(p.communicate(timeout=30)[0]) for p in procs]
+    assert [p.returncode for p in procs] == [0, 0]
+    assert sum(removed) == (1 if eighth else 0)
+    if not eighth:
+        assert noted(world)["s1"][2] == count + 1
+
+
+def test_cl_a_folder_that_is_made_again_has_a_first_look(world):
+    due(world)
+    assert world.clean() == 1
+    due(world)
+    assert world.once(later=1) == 0
+    assert noted(world)["s1"][2] == 0
+
+
+@pytest.mark.parametrize("left", [0, 1], ids=["nothing-else", "with-a-young-folder"])
+def test_cl_an_id_whose_folder_is_gone_leaves_the_note(world, left):
+    due(world, "s1")
+    world.once()
+    shutil.rmtree(sdir(world.data))
+    if left:
+        world.record("s2")
+    assert world.once() == 0
+    assert noted(world) == {}
+
+
+@pytest.mark.parametrize("why", ["not-due", "young-transcript", "busy", "unknown-file", "a-link", "a-file",
+                                 "read-error", "the-starting-one"])
+def test_cl_an_entry_goes_when_its_folder_is_not_due_or_is_kept(world, monkeypatch, why):
+    leaf = due(world)
+    world.seed()
+    assert noted(world)["s1"][2] == 6
+    held = contextlib.nullcontext()
+    start = "zzzz"
+    top = sdir(world.data)
+    if why == "not-due":
+        world.stamp(leaf / (TP + ".lock"), -DATES)
+    elif why == "young-transcript":
+        world.stamp(world.transcript, -DATES)
+    elif why == "busy":
+        held = held_session(world.data)
+    elif why == "unknown-file":
+        (leaf / "notes").write_text("x")
+    elif why in ("a-link", "a-file"):
+        shutil.rmtree(top)
+        os.symlink(world.tmp, top) if why == "a-link" else top.write_text("x")
+    elif why == "read-error":
+        _listing_fails(monkeypatch, leaf)
+    else:
+        start = "s1"
+    with held:
+        assert world.once(start) == 0
+    assert noted(world) == {}
+
+
+def test_cl_entries_of_folders_that_the_budget_did_not_reach_stay(world, monkeypatch):
+    for sid in ("s1", "s2", "s3"):
+        due(world, sid)
+    world.once()
+    before = noted(world)
+    monkeypatch.setattr(engram_state, "CLEANUP_BUDGET", 4)  # one folder
+    assert world.once(later=1) == 0
+    after = noted(world)
+    assert after["s1"][2] == 1 and (after["s2"], after["s3"]) == (before["s2"], before["s3"])
+
+
+def test_cl_an_entry_goes_when_the_removal_is_stopped(world, monkeypatch, capsys):
+    due(world)
+    world.seed()
+
+    def before(fd, name):
+        raise OSError(errno.EPERM, "planted")
+
+    monkeypatch.setattr(world.store, "_before_unlink", before)
+    assert world.once() == 0 and sdir(world.data).exists()
+    assert noted(world) == {}
+    assert "kept a session folder, cannot be removed" in the_line(capsys)
+
+
+def test_cl_the_note_has_a_cap(world, monkeypatch):
+    monkeypatch.setattr(engram_state, "CLEANUP_SEEN_MAX", 2)
+    for sid in ("s1", "s2", "s3"):
+        due(world, sid)
+    assert world.once() == 0
+    assert sorted(noted(world)) == ["s1", "s2"]
+    for day in range(1, DATES):
+        assert world.once(later=day) == 0
+    assert noted(world)["s1"][2] == 6  # an entry that is there is still counted at the cap
+    # the two that go make room, and the third, looked at after them, has its first look in the same run
+    assert world.once(later=DATES) == 2 and sdir(world.data, "s3").exists()
+    assert list(noted(world)) == ["s3"] and noted(world)["s3"][2] == 0
+
+
+def test_cl_a_note_at_its_cap_with_the_longest_ids_fits(tmp_path):
+    entry = next(e for e in engram_state.STATES if e["name"] == SEEN)
+    store = StateStore(tmp_path)
+    longest = -1.7976931348623157e+308
+    value = {"seen": {"%064d" % i: [longest, "f" * 64, 6, 10**6] for i in range(engram_state.CLEANUP_SEEN_MAX)}}
+    assert store.write(SEEN, SEAT, value) == "ok"
+    assert (tmp_path / "state" / "seat" / (SEEN + ".json")).stat().st_size <= entry["max_bytes"]
+
+
+@pytest.mark.parametrize("record", [[_entry(TP)], [_entry(TP), _entry(SEEN)],
+                                    [_entry(TP), _entry(SEEN, scope="seat", where="old.json")],
+                                    [_entry(TP), _entry(SEEN, scope="seat", shape="rows")]],
+                         ids=["absent", "mind", "old-path", "rows"])
+def test_cl_a_list_without_the_note_removes_nothing(world, capsys, record):
+    due(world, age=400)
+    store = StateStore(world.data, states=record)
+    assert store.cleanup("zzzz", now=world.now) == 0 and sdir(world.data).exists()
+    assert "no note state in the list" in the_line(capsys)
+
+
+# -- the cases of the design, with real time and the seat's clock kept apart
+
+EPOCH_DAY = 19700
+
+
+class Days:
+    """A seat whose clock is off by `off` days. Time is in days; a folder is one state file with its
+    transcript. A start writes its session's record at the clock and then runs cleanup."""
+
+    def __init__(self, tmp_path, last):
+        self.world = World(tmp_path, states=[_entry(TP), NOTE])
+        self.off = 0.0
+        self.lost = {}
+        for sid, at in last.items():
+            self._record(sid, self._clock(at + .01))
+            self._stamp(self._transcript(sid), self._clock(at))
+
+    def _clock(self, day):
+        return (EPOCH_DAY + day) * DAY
+
+    def _transcript(self, sid):
+        return self.world.tmp / (sid + ".jsonl")
+
+    def _stamp(self, path, at):
+        os.utime(path, (at, at))
+
+    def _record(self, sid, clock):
+        path = self._transcript(sid)
+        _grow(path)
+        self._stamp(path, clock)
+        self.world.record(sid, path=str(path))
+        top = sdir(self.world.data, sid)
+        for base, dirs, files in os.walk(top):
+            for n in dirs + files:
+                self._stamp(os.path.join(base, n), clock)
+        self._stamp(top, clock)
+
+    def setoff(self, off):
+        self.off = off
+
+    def speak(self, real, sid):
+        """A new word in an open session: the transcript only."""
+        if sdir(self.world.data, sid).exists():
+            _grow(self._transcript(sid))
+            self._stamp(self._transcript(sid), self._clock(real + self.off))
+
+    def start(self, real, sid="x"):
+        clock = self._clock(real + self.off)
+        self._record(sid, clock)
+        there = set(os.listdir(self.world.data / "state" / "minds"))
+        self.world.store.cleanup(sid, now=clock)
+        for gone in there - set(os.listdir(self.world.data / "state" / "minds")):
+            self.lost.setdefault(gone, real)
+
+
+def _starts(*days):
+    return [("start", d) for d in days]
+
+
+def _daily(a, b):
+    return _starts(*[a + i + .3 for i in range(int(b - a))])
+
+
+_QUIET_A = {"a": 99.9}
+_FLAP = ([("setoff", 15)] + _starts(100)
+         + [z for i in range(8) for z in [("setoff", 25 if i % 2 == 0 else 15)] + _starts(100.01 + i / 100)])
+
+# (steps, the day on which `a` is removed, or None when it stays)
+CASES = {
+    "quiet-daily": ({"a": 80}, _daily(100, 112), 107),
+    "quiet-weekly": ({"a": 80}, _starts(*range(100, 170, 7)), 149),
+    "one-start-15-days-ahead": (_QUIET_A, [("setoff", 15)] + _starts(100) + [("setoff", 0)] + _starts(100.1)
+                                + [("speak", 101, "a")] + _daily(102, 110), None),
+    "back-after-20-days-resumed-day-3": ({"a": 80}, _daily(100, 103) + [("start", 103.5, "a")] + _daily(104, 112),
+                                         None),
+    "L4-resumed-day-8": ({"a": 80}, _daily(100, 108) + [("start", 108.5, "a")] + _daily(109, 112), "lost"),
+    "L1-clock-stays-ahead": (_QUIET_A, [("setoff", 15)] + _daily(100, 109), "lost"),
+    "L2-two-wrong-clocks": (_QUIET_A, [("setoff", 15)] + _starts(100) + [("setoff", 25)] + _starts(100.03), None),
+    "L3-one-wrong-start-then-off": (_QUIET_A, [("setoff", 15)] + _starts(100) + [("setoff", 0)]
+                                    + _starts(123, 123.1), None),
+    "N1-quiet-20-then-off-10": ({"a": 80}, _starts(100, 110), None),
+    "N2-one-start-a-week": ({"a": 85}, _starts(100, 107), None),
+    "N3-clock-8-behind-then-right": ({"a": 75}, [("setoff", -8)] + _starts(100) + [("setoff", 0)] + _starts(100.04),
+                                     None),
+    "N4-spoke-with-clock-30-behind": ({"a": 80}, _daily(100, 106) + [("setoff", -30), ("speak", 106.5, "a"),
+                                      ("setoff", 0)] + _daily(107, 110), None),
+    "N5-clock-jumps": (_QUIET_A, _FLAP, None),
+}
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_cl_the_cases_of_the_design(tmp_path, case):
+    last, steps, want = CASES[case]
+    seat = Days(tmp_path, last)
+    for step, *args in steps:
+        getattr(seat, step)(*args)
+    if want is None:
+        assert "a" not in seat.lost and sdir(seat.world.data, "a").exists()
+    elif want == "lost":  # a named limit
+        assert "a" in seat.lost
+    else:
+        assert int(seat.lost["a"]) == want

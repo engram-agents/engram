@@ -14,7 +14,9 @@ Every folder is opened one level at a time, relative to its parent's descriptor,
 followed below the data directory. Writers hold a lock file per state. Readers take no lock, except
 the first read of a state with `starts_from`, which saves the copy it makes.
 
-`cleanup` removes the folders of quiet sessions. `mind_state_health` counts the leaves with no record, a
+`cleanup` removes the folders of quiet sessions. It does not remove one when it first finds it due: it
+notes it in the seat state `cleanup-seen`, and removes it once it has found it due and unchanged on
+CLEANUP_LOOK_DATES later dates. `mind_state_health` counts the leaves with no record, a
 transcript that is gone or a corrupt record, and the folders over their bound. It does not count an
 unreadable record or a transcript that cannot be checked. Nothing calls `mind_state_health` yet.
 
@@ -23,7 +25,8 @@ the whole operation has ended: `write`, `update`, `append`, the first read of a 
 `starts_from`, and `on_compact`. A plain read and seat state do not take it. The order is always:
 the session folder, its shared lock, a check that the name in `minds/` still is that folder, the
 main or helper folder below it, and then the lock file of the state. `cleanup` takes the exclusive
-lock on the session folder instead, and no lock file.
+lock on the session folder instead, and no lock file of a mind state. It holds the lock of its own note
+over all folders: that lock is always taken first, and no holder of a folder lock asks for it.
 
 Known limit: the function given to `update` and those in `REBUILDERS` must not fork. A child made by
 `fork` shares the locks that are held at that moment, and writers of that state get `busy` while it
@@ -40,7 +43,9 @@ docs/ENGRAM_STATE.md.
 import contextlib
 import errno
 import fcntl
+import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -61,7 +66,11 @@ CLEANUP_BUDGET = 5000  # entries for one run of cleanup, checked between session
 CLEANUP_QUIET_DAYS = 14  # when every leaf has a transcript that is there and unchanged that long
 CLEANUP_NO_TRANSCRIPT_DAYS = 90  # when a leaf has no usable transcript and no other one is newer than 14 days
 TRANSCRIPT_STATE = "transcript-path"
+CLEANUP_LOOK_DATES = 7  # later dates on which a due folder must be found unchanged before it goes
+CLEANUP_SEEN_STATE = "cleanup-seen"  # the seat state that notes those looks
+CLEANUP_SEEN_MAX = 5000  # entries in that note
 _DAY = 86400
+_MARK = re.compile(r"[0-9a-f]{64}")
 
 # Functions named by an entry's `rebuild` field: fn(store, mind) -> value.
 REBUILDERS = {}
@@ -455,12 +464,50 @@ def _mark(st):
     return (st.st_dev, st.st_ino, st.st_uid, stat.S_IFMT(st.st_mode), st.st_size, st.st_mtime_ns)
 
 
+def _good_entry(value):
+    """Is this a note entry, [first, mark, count, date], of exactly that shape? A bool is no number."""
+    if not (isinstance(value, list) and len(value) == 4):
+        return False
+    first, mark, count, date = value
+    return ((type(first) is int or (type(first) is float and math.isfinite(first)))
+            and isinstance(mark, str) and _MARK.fullmatch(mark) is not None
+            and type(count) is int and 0 <= count < CLEANUP_LOOK_DATES
+            and type(date) is int)
+
+
+def _look(old, clock, mark):
+    """The note entry of a due folder after a look at `clock`. `old` is its entry before, or None."""
+    today = int(clock // _DAY)
+    if not _good_entry(old) or old[0] > clock or old[3] > today or old[1] != mark:
+        return [clock, mark, 0, today]
+    if today > old[3]:
+        return [old[0], mark, old[2] + 1, today]
+    return old
+
+
+def _folder_mark(scan):
+    """What must be the same at each counted look: a sha256 over the names, times and sizes of a judged
+    folder, and for each leaf the kind of its transcript record and the time and size of the transcript.
+    As JSON, so that no name can pass for a part of the structure."""
+    leaves = []
+    for leaf in sorted(scan.leaves):
+        kind, transcript = scan.records[leaf]
+        files = sorted([name, st.st_mtime_ns, st.st_size] for name, st in scan.leaves[leaf].items())
+        seen = None if transcript is None else [transcript.st_mtime_ns, transcript.st_size]
+        leaves.append([leaf, scan.leaf_mtime_ns[leaf], files, kind, seen])
+    return hashlib.sha256(json.dumps([scan.mtime_ns, leaves]).encode("ascii")).hexdigest()
+
+
 class _Scan:
     """What one session folder holds. `count` is its entries, itself included."""
 
-    def __init__(self, newest):
+    def __init__(self, st):
         self.count = 1
-        self.newest = newest  # latest mtime of the folder, of each leaf listed and of its files
+        self.newest = st.st_mtime  # latest mtime of the folder, of each leaf listed and of its files
+        self.mtime_ns = st.st_mtime_ns  # of the folder itself
+        self.leaf_mtime_ns = {}  # leaf name -> of the leaf folder itself
+        self.records = {}  # leaf name -> what `_record` gave, when the judge read the records
+        self.clock = None  # the reading of the clock that found the folder due
         self.doubt = None  # the first reason to keep the folder with no time limit
         self.over = False  # more entries than the bound; the scan stopped
         self.failed = False  # a part of it could not be listed or opened
@@ -915,7 +962,7 @@ class StateStore:
 
     def _scan(self, session_fd, known, bound):
         """List one session folder, one leaf open at a time. Stops at bound + 1 entries."""
-        scan = _Scan(os.fstat(session_fd).st_mtime)
+        scan = _Scan(os.fstat(session_fd))
         try:
             for leaf in _entries(session_fd):
                 scan.count += 1
@@ -941,7 +988,8 @@ class StateStore:
         try:
             fd = _open_to_look(session_fd, leaf)
             try:
-                newest = os.fstat(fd).st_mtime
+                folder = os.fstat(fd)
+                newest = folder.st_mtime
                 files = {}
                 for name in _entries(fd):
                     scan.count += 1
@@ -967,12 +1015,14 @@ class StateStore:
             scan.keep(_unread(exc))
             return
         scan.leaves[leaf] = files
+        scan.leaf_mtime_ns[leaf] = folder.st_mtime_ns
         scan.leaf_newest[leaf] = newest
         scan.newest = max(scan.newest, newest)
 
     def _record(self, session_fd, leaf, entry):
-        """What the transcript record of one leaf leads to: (kind, mtime of the transcript). The kinds
-        are there, gone, missing, corrupt, unchecked and unreadable. The transcript is only statted."""
+        """What the transcript record of one leaf leads to: (kind, stat of the transcript, or None when
+        the kind is not there). The kinds are there, gone, missing, corrupt, unchecked and unreadable. The
+        transcript is only statted."""
         fd = _open_to_look(session_fd, leaf)
         try:
             status, value, _ = _load(fd, entry, narrow=False)
@@ -986,7 +1036,7 @@ class StateStore:
         if not (isinstance(path, str) and os.path.isabs(path)):
             return "corrupt", None
         try:
-            return "there", os.stat(path).st_mtime
+            return "there", os.stat(path)
         except (FileNotFoundError, NotADirectoryError):
             return "gone", None
         except OSError:
@@ -995,7 +1045,9 @@ class StateStore:
             return "corrupt", None
 
     def _judge(self, session_fd, scan, entry, now, bound):
-        """(may the folder go, the words for its line). The words are None for a folder that only waits
+        """(is the folder due, the words for its line). A due folder is not removed for that alone, see
+        `cleanup`; `scan` gets the records and the clock that judged it. The words are None for a folder
+        that only waits
         for its 14 or 90 days: that is the ordinary case, and a waiting folder gives no line.
         `mind_state_health` counts only leaves with no record, a transcript that is gone or a corrupt
         record, so a waiting folder with a good transcript, or with no leaf, is in none of its counts.
@@ -1013,13 +1065,15 @@ class StateStore:
         quiet = clock - scan.newest
         if quiet < CLEANUP_QUIET_DAYS * _DAY:
             return False, None
-        records = [self._record(session_fd, leaf, entry) for leaf in sorted(scan.leaves)]
+        for leaf in sorted(scan.leaves):
+            scan.records[leaf] = self._record(session_fd, leaf, entry)
+        records = list(scan.records.values())
         kinds = {kind for kind, _ in records}
         if "unreadable" in kinds:
             return False, "transcript record unreadable"
         if "unchecked" in kinds:
             return False, "transcript cannot be checked"
-        changed = [at for kind, at in records if kind == "there"]
+        changed = [st.st_mtime for kind, st in records if kind == "there"]
         clock = time.time() if now is None else now
         if any(at > clock for at in changed):
             return False, "transcript newer than the clock"
@@ -1038,6 +1092,7 @@ class StateStore:
             why = "no transcript record"  # no leaf at all, so no record
         if quiet < days * _DAY:
             return False, None
+        scan.clock = clock
         return True, "%s, quiet %d days" % (why, quiet // _DAY)
 
     def _delete(self, minds_fd, session_fd, sid, scan, why):
@@ -1078,7 +1133,7 @@ class StateStore:
         return False
 
     def _after_scan(self):
-        """Test seam: after a folder was judged free to go, before anything of it is removed."""
+        """Test seam: after a folder was found due on enough dates, before anything of it is removed."""
 
     def _before_unlink(self, folder_fd, name):
         """Test seam: just before one file is checked again and removed."""
@@ -1087,8 +1142,11 @@ class StateStore:
         """The place where a run of cleanup begins, among `count` names; `count` is at least 1."""
         return int.from_bytes(os.urandom(8), "big") % count
 
-    def _clean_one(self, minds_fd, sid, entry, now, known, bound):
-        """Judge one name in minds/ and remove it if it may go: (entries looked at, was it removed)."""
+    def _clean_one(self, minds_fd, sid, entry, now, known, bound, seen):
+        """Judge one name in minds/, note the look or remove it: (entries looked at, was it removed).
+        `seen` is the note's entries. The entry of this name is taken out, and put back only for a folder
+        that is due and stays for its next date."""
+        old = seen.pop(sid, None)
         count = 1
         try:
             if not _good_id(sid):
@@ -1111,8 +1169,13 @@ class StateStore:
                 count = scan.count
                 go, why = self._judge(fd, scan, entry, now, bound)
                 if go:
-                    self._after_scan()
-                    return count, self._delete(minds_fd, fd, sid, scan, why)
+                    note = _look(old, scan.clock, _folder_mark(scan))
+                    if note[2] >= CLEANUP_LOOK_DATES:
+                        self._after_scan()
+                        return count, self._delete(minds_fd, fd, sid, scan, why)
+                    if old is not None or len(seen) < CLEANUP_SEEN_MAX:
+                        seen[sid] = note
+                    return count, False
             finally:
                 os.close(fd)
         except FileNotFoundError:
@@ -1130,6 +1193,30 @@ class StateStore:
         during the removal or a killed process can leave a part of one, and a killed process prints no
         line. Returns how many folders are gone.
 
+        A quiet folder is due after CLEANUP_QUIET_DAYS when every leaf has a transcript that is there and
+        unchanged that long. It is due after CLEANUP_NO_TRANSCRIPT_DAYS when a leaf has a transcript that
+        is gone, or no record, or a corrupt one, and every other leaf's transcript is unchanged for
+        CLEANUP_QUIET_DAYS; a folder with no leaf counts as one with no record. It stays however old for:
+        a bad or unknown name, a link in place of a folder, something that is not a file, another owner, a
+        read error, an unreadable record, a transcript that cannot be checked, a time newer than the
+        clock, a lock that is not free, or more entries than the bound.
+
+        A due folder is first only noted, in the seat state `cleanup-seen`: the clock, a mark of what was
+        seen, a count of 0 and the UTC date. Each later run that finds it due with the same mark adds 1,
+        only when its date is later than the last counted one. The run that makes the count
+        CLEANUP_LOOK_DATES removes it. An entry that is not of the exact shape, or with a time or a date
+        newer than the clock, is a first look. The entry goes when the folder is gone, or is looked at and
+        not due or kept, or its removal does not succeed, and for the starting session's own id; it stays
+        for a folder that the run did not reach. The note holds at most CLEANUP_SEEN_MAX entries; a folder
+        above that is not noted until there is room.
+
+        So two limits stay: a clock that is far ahead on eight dates, with a start on each, can remove
+        quiet sessions; and a session that is resumed only after eight such dates has lost its folder.
+
+        The note's lock is held from its read, over all folders, to its write, so two runs at one time
+        cannot both count. A run that cannot lock or read the note removes nothing. A run that is killed
+        leaves the note as it was.
+
         The starting session's own folder is taken out of the names in minds/ first and is not looked
         at. The other names are taken in sorted order, from a random place and round once. The starting
         id has no say in the place. In a run with N folders each one is the first with chance 1/N; no
@@ -1141,20 +1228,12 @@ class StateStore:
         so a live session gets `busy` if at that moment it writes a state, or reads one with `starts_from`
         for the first time, which saves a copy.
 
-        A quiet folder goes after CLEANUP_QUIET_DAYS when every leaf has a transcript that is there and
-        unchanged that long. It goes after CLEANUP_NO_TRANSCRIPT_DAYS when a leaf has a transcript that
-        is gone, or no record, or a corrupt one, and every other leaf's transcript is unchanged for
-        CLEANUP_QUIET_DAYS; a folder with no leaf counts as one with no record. It stays however old for:
-        a bad or unknown name, a link in place of a folder, something that is not a file, another owner, a
-        read error, an unreadable record, a transcript that cannot be checked, a time newer than the
-        clock, a lock that is not free, or more entries than the bound.
-
         A `now` that is passed is used everywhere. Without it the clock is read for each folder, after
-        its scan and again after its transcripts.
+        its scan and again after its transcripts; the second reading gives the date of the look.
 
-        With no usable starting id, or a list without the transcript record, nothing is removed. Such a
-        run does not start anywhere: without the id nothing would protect the starting session's own
-        folder."""
+        With no usable starting id, or a list without the transcript record or the note, nothing is
+        removed. Such a run does not start anywhere: without the id nothing would protect the starting
+        session's own folder."""
         if not _good_id(starting_session_id):
             _say("cleanup: no usable starting session id; nothing removed")
             return 0
@@ -1162,27 +1241,44 @@ class StateStore:
         if entry is None:
             _say("cleanup: no transcript record in the list; nothing removed")
             return 0
+        note = self.states.get(CLEANUP_SEEN_STATE)
+        if note is None or (note["scope"], note["where"], note["shape"]) != ("seat", "state/", "json"):
+            _say("cleanup: no note state in the list; nothing removed")
+            return 0
         known, bound = self._known_names(), self.folder_bound()
-        removed = looked = 0
+        removed = []
+
+        def visit(value):
+            names = sorted(name for name in os.listdir(minds_fd) if name != starting_session_id)
+            old = value.get("seen")
+            present = set(names)
+            # a folder that is gone leaves the note, and so does the starting session's own id
+            seen = {sid: e for sid, e in old.items() if sid in present} if isinstance(old, dict) else {}
+            start = self._first(len(names)) if names else 0
+            looked = 0
+            for sid in names[start:] + names[:start]:
+                if looked >= CLEANUP_BUDGET:
+                    break
+                count, gone = self._clean_one(minds_fd, sid, entry, now, known, bound, seen)
+                looked += count
+                if gone:
+                    removed.append(sid)
+            return {"seen": seen}
+
         try:
             with self._minds() as minds_fd:
                 if minds_fd is None:
                     return 0
-                names = sorted(name for name in os.listdir(minds_fd) if name != starting_session_id)
-                start = self._first(len(names)) if names else 0
-                for sid in names[start:] + names[:start]:
-                    if looked >= CLEANUP_BUDGET:
-                        break
-                    count, gone = self._clean_one(minds_fd, sid, entry, now, known, bound)
-                    looked += count
-                    removed += gone
+                # best_effort: a status, not an error. All but busy have had their line.
+                if self.update(CLEANUP_SEEN_STATE, SEAT, visit, best_effort=True) == "busy":
+                    _say("cleanup: the note is busy; nothing removed")
         except _Status as stop:
             _report("cleanup", stop.status, stop.err)
         except _Kept as kept:
             _say("cleanup: %s; nothing removed" % kept)
         except OSError as exc:
             _say("cleanup: %s" % _unread(exc))
-        return removed
+        return len(removed)
 
     def mind_state_health(self, now=None):
         """Numbers about the mind folders, for a health check. It only reads, and takes no lock.
@@ -1283,7 +1379,8 @@ This file is generated from `src/engram/engram_state_list.py` by `engram_state.p
 Do not edit it by hand.
 
 One hook uses the state module: at session start it writes the main mind's transcript record and then
-runs cleanup. That record is the only state under `state/`; no other state has moved (engram 5368).
+runs cleanup. That record and the note of cleanup's looks (`cleanup-seen`) are the only states under
+`state/`; no other state has moved (engram 5368).
 
 ## The question
 
@@ -1315,11 +1412,18 @@ folder. The memory server sees neither the agent id nor any other sign of a help
 
 - Cleanup removes the whole folder of a quiet session. It runs at each session start of a main
   session. A helper's fire starts none, and no transcript record is written for a helper.
+- A folder is not removed when it is first found due. It is noted, and removed by the start that finds it
+  due and unchanged on the 7th of 7 later dates (UTC): one start adds at most one, and a date counts
+  once. A change in the folder or its transcript starts the count over. On a seat that is used once a
+  week, the removal comes about seven weeks after the first look.
+- Two limits stay. A clock that stays far ahead for eight dates, with a start on each, can still remove
+  quiet sessions. A session that is resumed only after eight such dates is lost too.
 - Each start of a main session that names a usable transcript path writes the record again. That makes the
-  folder young, also when the session is resumed after a long pause. If the write fails, the folder
+  folder young, also when the session is resumed after a long pause. If the record is not written,
+  because the write fails or a cleanup holds the folder for longer than the hook's wait, the folder
   stays as old as it was.
-- A folder goes after 14 quiet days when every leaf has a `transcript-path` record of a transcript that
-  is there and unchanged as long. It goes after 90 quiet days when a leaf has a transcript that is gone,
+- A folder is due after 14 quiet days when every leaf has a `transcript-path` record of a transcript that
+  is there and unchanged as long. It is due after 90 quiet days when a leaf has a transcript that is gone,
   no record or a corrupt one, and every other leaf's transcript is unchanged for 14 days. A folder with
   no leaf counts as one with no record.
 - It stays with no time limit for a bad or unknown name, a link in place of a folder, something that is
@@ -1330,14 +1434,24 @@ folder. The memory server sees neither the agent id nor any other sign of a help
 - Cleanup takes the exclusive lock on a session folder before it can know that the folder is young, so
   a live session gets `busy` if at that moment it writes a state, or reads one with `starts_from` for
   the first time, which saves a copy.
-- One run stops before the next folder once it has looked at 5000 entries. A folder with more entries
-  than the list and the helper cap allow is kept.
+- One run stops before the next folder once it has looked at 5000 entries. A folder it did not reach
+  gets no count in that run. A folder with more entries than the list and the helper cap allow is kept.
+- The note holds at most 5000 entries; a due folder above that stays until there is room. When the note
+  is missing or corrupt, every folder has its first look again. When it cannot be locked or read, that
+  start removes nothing.
 - The memory server cannot tell a helper, or a sub-agent echo, from its parent, so state it writes
   is kept apart per session only.
 - This is a known limit for the echo work, not settled for it: before any echo design relies on
   server-written state being per mind, it is reopened.
 - A helper gets no "already in my context" filter, because its compaction is not signalled, so its
   `on_compact: clear` states never clear.
+
+## A missing state
+
+*A state may live in a session folder only if a missing one is safe for an old session with a long
+transcript: at most something is repeated, never a wrong decision, and never a warning that stays
+silent.* Each mind state under `state/` says what is lost when the folder goes, and what its reader does
+when it is missing.
 
 ## The list
 
@@ -1362,6 +1476,9 @@ def render_readme(states):
             if e["where"] == "state/":
                 out.append("- Limit: %d bytes; on compaction: %s; when corrupt: %s\n"
                            % (_max_bytes(e), e.get("on_compact", "keep"), _on_corrupt(e)))
+            for field, label in (("lost", "Lost when the folder goes"), ("when_missing", "When missing")):
+                if field in e:
+                    out.append("- %s: %s\n" % (label, e[field]))
     return "".join(out)
 
 
