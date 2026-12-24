@@ -176,6 +176,17 @@ def test_g_no_hold_is_unchanged(home):
     assert run(GATE, home).stdout == "proceed\n"
 
 
+def test_g_no_hold_and_a_presence_layer_that_cannot_import_stays_loud(home, tmp_path):
+    """Unchanged without the file: an import failure was never turned into "proceed"."""
+    d = tmp_path / "tools"
+    d.mkdir()
+    for name in ("engram-loop-gate.py", "_model_read_hold.py", "_owner_read.py"):
+        shutil.copy2(TOOLS / name, d / name)
+    (d / "_status_derive.py").write_text("raise RuntimeError('broken at import')\n")
+    done = run(d / "engram-loop-gate.py", home)
+    assert done.returncode != 0 and done.stdout == ""
+
+
 @pytest.mark.parametrize("content", [json.dumps(GOOD), "", "junk"])
 def test_g_a_hold_defers_an_hour(home, content):
     mark(home, content)

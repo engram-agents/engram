@@ -54,13 +54,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if _held():
+        loop_gate_decision = lambda: ("defer", HOLD_DEFER_SECONDS, "model-read-hold")  # noqa: E731
+    else:
+        # Imported here so that nothing wrong in the presence layer can come before the hold check.
+        from _status_derive import loop_gate_decision  # noqa: PLC0415
+
     try:
-        if _held():
-            decision, defer_seconds, reason = "defer", HOLD_DEFER_SECONDS, "model-read-hold"
-        else:
-            # Imported here so that nothing wrong in the presence layer can come before the hold check.
-            from _status_derive import loop_gate_decision  # noqa: PLC0415
-            decision, defer_seconds, reason = loop_gate_decision()
+        decision, defer_seconds, reason = loop_gate_decision()
     except Exception:
         # Fail-open at the CLI layer: any unhandled exception → proceed.
         if args.json:
