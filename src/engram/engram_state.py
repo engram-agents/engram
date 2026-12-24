@@ -242,7 +242,8 @@ class Result:
 
 def _say(text):
     try:
-        print("[engram state] " + text, file=sys.stderr)
+        # Not print(): with stderr closed sys.stderr is None, and print would write into a hook's response.
+        sys.stderr.write("[engram state] " + text + "\n")
     except Exception:
         pass
 

@@ -3159,8 +3159,9 @@ def _main_impl() -> None:
             recall = ""
             _pending_shown.clear()
             # Without a line, recall could be off for good (a module that cannot be loaded) with no trace.
+            # Not print(): with stderr closed sys.stderr is None, and print would write into the response.
             try:
-                print("in-turn-recall: no recall at this call: %s" % type(exc).__name__, file=sys.stderr)
+                sys.stderr.write("in-turn-recall: no recall at this call: %s\n" % type(exc).__name__)
             except Exception:
                 pass
         # #3665: and an owner failure at the recall site is only known after it ran.

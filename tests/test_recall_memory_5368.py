@@ -563,6 +563,10 @@ def test_a_state_module_that_does_not_work_is_said_once_a_call(seat, capsys, mod
     assert [x for x in capsys.readouterr().err.splitlines() if x.startswith("in-turn-recall:")] == [
         "in-turn-recall: no recall at this call: " + error]
     assert not (seat.home / "state").exists()
+    seat.mp.delitem(sys.modules, "engram_state", raising=False)
+    with seat.mp.context() as patch:
+        patch.setattr(sys, "stderr", None)  # what Python sets when the descriptor is closed
+        assert seat.fire("danger-cmd termalpha") == said
 
 
 # ---------------------------------------------------------------- two processes

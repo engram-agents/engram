@@ -436,6 +436,13 @@ def test_c5b_seat_state_refuses_by_default(store, data):
     assert (d / "seat-pins.json").read_bytes() == b"bad"
 
 
+def test_a_line_never_goes_to_stdout_when_stderr_is_closed(capsys, monkeypatch):
+    """With the descriptor closed Python sets sys.stderr to None; a hook's stdout is its response."""
+    monkeypatch.setattr(sys, "stderr", None)
+    engram_state._report("a-state", "unreadable", "EIO")
+    assert capsys.readouterr().out == ""
+
+
 def test_c6_oversize_json_keeps_the_old_value_and_says_so_each_time(store, data, capsys):
     store.write("recall", M, {"a": "old"})
     big = {"a": "x" * 500}
