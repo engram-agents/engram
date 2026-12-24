@@ -513,6 +513,21 @@ def test_an_old_session_with_no_memory_gets_one_repeated_hint_at_most(seat):
     assert seat.fire("termbeta") == ""  # ob_1 is remembered now
 
 
+@pytest.mark.parametrize("source", ["resume", "compact"])
+@pytest.mark.parametrize("command, told", [(None, True), ("nothing", True), ("termalpha", False)])
+def test_a_running_session_is_told_it_starts_empty_only_while_it_is_empty(seat, source, command, told):
+    """A session that saved a hint before its next compaction or resume has a memory, so the start hook
+    does not say that it starts empty. A call that showed nothing saves nothing and changes nothing."""
+    if command is not None:
+        assert (HINT in seat.fire(command)) is not told
+    payload = {"session_id": SID, "transcript_path": seat.path(), "source": source, "hook_event_name": "SessionStart"}
+    done = subprocess.run([sys.executable, str(HOOK.with_name("engram-state-start-hook.py"))], text=True,
+                          input=json.dumps(payload), capture_output=True, timeout=60)
+    assert (done.returncode, done.stderr) == (0, "")
+    assert ("so it starts empty" in done.stdout) is told
+    assert bool(done.stdout) is told
+
+
 # ---------------------------------------------------------------- two processes
 
 _CHILD = r"""

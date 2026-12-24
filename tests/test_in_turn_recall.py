@@ -428,8 +428,8 @@ def test_lock_contention_suppresses_not_blocks(tmp_path, monkeypatch):
 
 
 def test_without_fcntl_there_is_no_recall_and_the_tripwire_stays(tmp_path, monkeypatch, capsys):
-    """The state module cannot be imported without fcntl: no recall text, and the
-    tripwire part of the hook is as before."""
+    """The state module cannot be imported without fcntl: no recall text, one line on
+    stderr that says so, and the tripwire part of the hook is as before."""
     import io
 
     hook = _load_hook(str(tmp_path))
@@ -444,8 +444,11 @@ def test_without_fcntl_there_is_no_recall_and_the_tripwire_stays(tmp_path, monke
     with pytest.raises(SystemExit) as stop:
         hook.main()
     assert not stop.value.code
-    context = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+    said = capsys.readouterr()
+    context = json.loads(said.out)["hookSpecificOutput"]["additionalContext"]
     assert "Check the guard." in context and "ENGRAM in-turn recall" not in context
+    assert [x for x in said.err.splitlines() if x.startswith("in-turn-recall:")] == [
+        "in-turn-recall: off, engram_state cannot be loaded: ModuleNotFoundError"]
     assert not (Path(tmp_path) / "state").exists()
 
 
