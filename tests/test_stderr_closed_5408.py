@@ -208,10 +208,10 @@ report(raised=raised)
 def test_null_device_never_lands_on_0_or_1(tmp_path, closed):
     got, _ = _child(tmp_path, """
 import _hooklib
-state = [is_open(0), is_open(1), is_null(2), sys.stderr.fileno()]
+state = [is_open(0), is_open(1), is_null(2), sys.stderr.fileno(), os.get_inheritable(2)]
 report(state=state)
 """, closed=closed)
-    assert got["state"] == [0 not in closed, 1 not in closed, True, 2]
+    assert got["state"] == [0 not in closed, 1 not in closed, True, 2, True]
 
 
 def test_descriptor_2_in_use_with_0_and_1_closed(tmp_path):
