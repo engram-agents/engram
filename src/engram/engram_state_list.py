@@ -1,8 +1,8 @@
 """The declared list of ENGRAM's internal state (engram 5368).
 
 One entry per state. `engram_state.py` reads and writes the entries whose `where` is `state/`.
-`transcript-path`, `cleanup-seen` and `in-turn-recall` are there; every other entry describes a file at
-its present path.
+`transcript-path`, `cleanup-seen`, `in-turn-recall` and `shown` are there; every other entry describes a
+file at its present path.
 
 Plain literals only: no import, no call, no f-string. A test parses the list without running it.
 
@@ -36,9 +36,10 @@ STATES = [
         "scope": "mind",
         "about": "The path of one mind's transcript, as {\"path\": \"<absolute path>\"}. Cleanup stats it, "
                  "never opens it, to see whether the mind is still in use. Written at session start for the "
-                 "main mind, and by the in-turn recall hook before it writes the memory of a mind, main or "
-                 "helper.",
-        "writers": ["hooks/claude/engram-state-start-hook.py", "hooks/claude/engram-lesson-tripwire-hook.py"],
+                 "main mind, and by a recall hook before it writes the recall memory or the shown record of a "
+                 "mind, main or helper.",
+        "writers": ["hooks/claude/engram-state-start-hook.py", "hooks/claude/engram-lesson-tripwire-hook.py",
+                    "hooks/claude/_hooklib.py"],
         "shape": "json",
         "where": "state/",
         "grows": "fixed",
@@ -85,18 +86,29 @@ STATES = [
     {
         "name": "shown",
         "scope": "mind",
-        "about": "Ids of nodes already shown in a session. A helper's ids land in its parent's record today. The writer trims the file at its own limit.",
+        "about": "Ids of the nodes that recall showed one mind, one row for each hook fire that showed some: "
+                 "{\"ts\", \"route\", \"compaction_count\", \"ids\"}. The main agent counts the rows of its current "
+                 "context window, a helper every row of its own. A helper that is a fork starts with its parent's "
+                 "whole conversation, so it can be shown again some hints that it has. A helper that compacts "
+                 "loses its early hints and they stay dropped for the rest of its life. A known gap, #5418: the "
+                 "in-context check does not ask who made a node, so one that a helper made is dropped for the main "
+                 "agent, which never saw it. That check counts every pin as in context, also one that the start "
+                 "text cut.",
         "writers": ["hooks/claude/_hooklib.py"],
         "shape": "rows",
-        "where": "sessions/<session id>.shown.jsonl",
+        "where": "state/",
         "grows": "trimmed",
         "sensitive": True,
         "max_bytes": 262144,
+        "on_compact": "keep",
+        "lost": "The ids of the nodes that this mind was shown.",
+        "when_missing": "Nothing counts as shown, so a hint this mind already had can be shown once more.",
+        "without_record": "What is lost with such a folder is repeated hints.",
     },
     {
         "name": "recall-route-ledger",
         "scope": "mind",
-        "about": "What each recall route ranked and showed, one file per route and session, written while the recall probe is on. The in-context check reads the shown ids back, so a helper's ids count for its parent.",
+        "about": "What each recall route ranked and showed, one file per route and session, written while the recall probe is on. The in-context check reads the shown ids back, each mind from its own rows only: a helper's row carries its agent_id.",
         "writers": ["hooks/claude/_hooklib.py"],
         "shape": "rows",
         "where": "probe/mods-recall/<session id>/routes/<route>.jsonl",

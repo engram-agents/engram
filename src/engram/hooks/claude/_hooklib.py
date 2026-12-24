@@ -1859,7 +1859,7 @@ def _last_summary_ids(transcript_path) -> tuple:
         return set(), False
 
 
-def _earlier_shown_ids(routes_dir: Path, compaction_count=None) -> tuple:
+def _earlier_shown_ids(routes_dir: Path, compaction_count=None, agent_id=None) -> tuple:
     """(ids, readable): every id in the `shown` list of the lines already in
     `routes_dir/*.jsonl` (both routes) that were written in the CURRENT context
     window (#3556). `compaction_count` unknown (None) or 0: every earlier line
@@ -1870,7 +1870,10 @@ def _earlier_shown_ids(routes_dir: Path, compaction_count=None) -> tuple:
     skipped; a file that cannot be read makes `readable` False. A routes dir
     that does not exist yet is readable-and-empty (nothing has been shown).
     A missing, corrupt or count-less marker makes the count None, so every
-    earlier line counts again and `shown` can over-report in that case."""
+    earlier line counts again and `shown` can over-report in that case.
+
+    A line with an `agent_id` key is a helper's. `agent_id` None reads the lines
+    without the key, the main mind's; a helper's id reads the lines of that id."""
     windowed = isinstance(compaction_count, int) and compaction_count > 0
     ids: set = set()
     readable = True
@@ -1892,6 +1895,8 @@ def _earlier_shown_ids(routes_dir: Path, compaction_count=None) -> tuple:
                         continue
                     if not isinstance(row, dict):
                         continue
+                    if ("agent_id" in row) if agent_id is None else (row.get("agent_id") != agent_id):
+                        continue
                     if windowed and row.get("compaction_count") != compaction_count:
                         continue
                     shown = row.get("shown")
@@ -1905,169 +1910,91 @@ def _earlier_shown_ids(routes_dir: Path, compaction_count=None) -> tuple:
 # ---------------------------------------------------------------------------
 # Shown record (#3613 S1): what the two LIVE recall routes actually rendered
 # ---------------------------------------------------------------------------
-# Both hooks append ONE JSON line per fire to `<ENGRAM_HOME>/sessions/
-# <session_id>.shown.jsonl` -- OUTSIDE the probe dir, so it exists on every seat
-# (the probe ledger's `shown` is only written when the probe dir is live).
-# Line: {ts, route, compaction_count, prompt_index, ids}. `ids` are the own-graph
-# ids actually rendered (never the cap-cut ones). `prompt_index` is a per-session
-# monotonically increasing integer, shared by both routes (last line's + 1).
-# The in-context resolver reads this record as part of its `shown` source,
-# windowed by compaction_count exactly like `_earlier_shown_ids`.
-#
-# Bounds: at most SHOWN_RECORD_MAX_IDS ids per line (head kept) and at most
-# SHOWN_RECORD_MAX_BYTES per file. Past the byte bound the OLDEST lines are
-# dropped (the file is rewritten to about half the bound), which loses only
-# older context windows' lines. The write is fail-open: any error is silent
-# apart from at most one stderr line, and never changes a hook's output. It is
-# written whatever the exclusion kill switch says.
-#
-# Retention (#3622): `prune_shown_records` (called once per SessionStart) deletes
-# records whose mtime is older than SHOWN_RECORD_RETENTION_DAYS; an append
-# refreshes mtime, so a session written to within that window is never pruned.
-# No-follow: the append opens with O_NOFOLLOW, and the prune lstat()s -- a symlink
-# at a record path is neither written through nor unlinked-as-a-file.
+# The mind state `shown` (engram 5368, `engram_state_list.py`): one record for
+# each mind, so a helper and its parent never read each other's. A hook writes
+# one row per fire that rendered ids: {ts, route, compaction_count, ids}. `ids`
+# are the own-graph ids actually rendered (never the cap-cut ones). The row is
+# written whatever the exclusion kill switch says, and a failure never changes
+# what a hook prints.
 #
 # Final cut (#3621): the recall block is ONE atomic body item that emit_context
 # may still cut or truncate, so the surface hook records the fire's ids all-or-
 # nothing -- only if the block was rendered IN FULL (`emit_context(kept_out=)`),
-# else an EMPTY-ids line, after the response was printed. Under-record, never over.
+# after the response was printed. Under-record, never over.
+#
+# Records of the earlier layout, `sessions/<sid>.shown.jsonl`, are neither read
+# nor moved. `prune_shown_records` (#3622, once per SessionStart) removes them
+# once they are older than SHOWN_RECORD_RETENTION_DAYS; a symlink at such a
+# path is not followed.
 
+SHOWN_STATE = "shown"
 SHOWN_RECORD_MAX_IDS = 64
-SHOWN_RECORD_MAX_BYTES = 262144
+SHOWN_RECORD_WAIT_SECONDS = 0.2  # how long a row is tried again while the record is busy
 SHOWN_RECORD_RETENTION_DAYS = 14
 SHOWN_RECORD_PRUNE_MAX_ENTRIES = 5000
 
 
-def _safe_session_name(session_id):
-    """`session_id` when it is usable as ONE file-name component, else None
-    (the same guard `write_route_ledger` applies to its probe-dir key)."""
-    sid = session_id if isinstance(session_id, str) else ""
-    if (
-        not sid or sid == "unknown" or "/" in sid or "\\" in sid or ".." in sid
-        or sid in {".", ".."} or sid != Path(sid).name
-    ):
-        return None
-    return sid
+def _state_module():
+    """`engram_state`, imported when first needed: this layer loads without it."""
+    runtime_dir = resolve_runtime_dir(str(engram_home()), "engram_state.py")
+    if runtime_dir not in sys.path:
+        sys.path.insert(0, runtime_dir)
+    import engram_state
+    return engram_state
 
 
-def shown_record_path(session_id):
-    """`<ENGRAM_HOME>/sessions/<session_id>.shown.jsonl`, or None for an unsafe id."""
-    sid = _safe_session_name(session_id)
-    if sid is None:
-        return None
-    home = os.environ.get("ENGRAM_HOME") or str(Path.home() / ".engram")
-    return Path(home) / "sessions" / f"{sid}.shown.jsonl"
-
-
-def _shown_record_ids(session_id, compaction_count=None) -> tuple:
-    """(ids, readable) from the shown record, windowed exactly as
-    `_earlier_shown_ids` windows the probe ledger: count unknown/0 -> every line;
-    N > 0 -> only lines whose `compaction_count` == N. A missing record is
-    readable-and-empty; a record that cannot be read as a regular file makes
-    `readable` False."""
-    path = shown_record_path(session_id)
-    ids: set = set()
-    if path is None:
-        return ids, True
+def _shown_record_ids(session_id, compaction_count=None, agent_id=None) -> tuple:
+    """(ids, readable) from the shown record of one mind, windowed exactly as
+    `_earlier_shown_ids` windows the probe ledger: count unknown/0 -> every row;
+    N > 0 -> only rows whose `compaction_count` == N. A missing record is
+    readable-and-empty; one that cannot be read makes `readable` False."""
     try:
-        if not os.path.lexists(path):
-            return ids, True
-        fd = _open_regular_fd(path)
-        if fd is None:
-            return ids, False
+        state = _state_module()
+        found = state.StateStore(engram_home()).read(SHOWN_STATE, state.Mind(session_id, agent_id))
+        if found.status == "no_mind":
+            return set(), True  # nothing is ever written for such an id
         windowed = isinstance(compaction_count, int) and compaction_count > 0
-        with os.fdopen(fd, "r", encoding="utf-8") as f:
-            for raw in f:
-                try:
-                    row = json.loads(raw)
-                except ValueError:
-                    continue
-                if not isinstance(row, dict):
-                    continue
-                if windowed and row.get("compaction_count") != compaction_count:
-                    continue
-                rec = row.get("ids")
-                if isinstance(rec, list):
-                    ids.update(i for i in rec if isinstance(i, str))
+        ids: set = set()
+        for row in found.value:  # raises for a record that could not be read
+            if not isinstance(row, dict):
+                continue
+            if windowed and row.get("compaction_count") != compaction_count:
+                continue
+            rec = row.get("ids")
+            if isinstance(rec, list):
+                ids.update(i for i in rec if isinstance(i, str))
         return ids, True
     except Exception:
         return set(), False
 
 
-def append_shown_record(route: str, session_id, ids) -> None:
-    """Append this fire's line to the shown record (see the block comment).
-    Never raises; at most one stderr line. Call it AFTER the resolver for this
-    fire was built, so a node is never "already shown" by the fire being
-    written.
-
-    `prompt_index` is best-effort: it is read from the last parseable line + 1
-    with no lock, so it may duplicate under concurrent fires, or reset to 0 on
-    an unparseable file. Consumers must not treat it as a strict sequence."""
+def append_shown_record(route: str, payload, ids) -> None:
+    """Add this fire's row to the shown record of the mind of the hook payload
+    (see the block comment). Never raises. No ids, or a payload that names no
+    mind: nothing is written. Call it AFTER the resolver for this fire was
+    built, so a node is never "already shown" by the fire being written."""
     try:
-        path = shown_record_path(session_id)
-        if path is None or not path.parent.is_dir():
-            return  # no session dir: nothing to record into
-        marker = _read_session_marker(session_id)
         kept: list = []
         for i in ids or ():
             if isinstance(i, str) and i not in kept:
                 kept.append(i)
         kept = kept[:SHOWN_RECORD_MAX_IDS]
-        lines: list = []
-        fd = _open_regular_fd(path)
-        if fd is not None:
-            with os.fdopen(fd, "r", encoding="utf-8") as f:
-                lines = f.readlines()
-        elif os.path.lexists(path):
-            raise OSError(f"{path.name} is not a regular file")
-        last = -1
-        for raw in reversed(lines):
-            try:
-                row = json.loads(raw)
-            except ValueError:
-                continue
-            n = row.get("prompt_index") if isinstance(row, dict) else None
-            if isinstance(n, int) and not isinstance(n, bool):
-                last = n
-                break
-        line = {
+        if not kept:
+            return
+        from _harness import detect_harness
+        store = _state_module().StateStore(engram_home())
+        mind = store.prepare(payload, detect_harness(), SHOWN_STATE)
+        if mind is None:
+            return
+        row = {
             "ts": int(_time.time() * 1000), "route": route,
-            "compaction_count": _marker_compaction_count(marker),
-            "prompt_index": last + 1, "ids": kept,
+            "compaction_count": _marker_compaction_count(_read_session_marker(mind.session_id)),
+            "ids": kept,
         }
-        text = json.dumps(line) + "\n"
-        text_bytes = len(text.encode("utf-8"))
-        if sum(len(x.encode("utf-8")) for x in lines) + text_bytes > SHOWN_RECORD_MAX_BYTES:
-            keep: list = []
-            size = text_bytes
-            for raw in reversed(lines):
-                size += len(raw.encode("utf-8"))
-                if size > SHOWN_RECORD_MAX_BYTES // 2:
-                    break
-                keep.append(raw)
-            keep.reverse()
-            tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-            try:
-                os.unlink(tmp)  # a stale tmp (or a symlink planted there): remove, never follow
-            except FileNotFoundError:
-                pass
-            tfd = os.open(
-                tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            try:
-                os.write(tfd, "".join(keep).encode("utf-8"))
-            finally:
-                os.close(tfd)
-            os.replace(tmp, path)
-        # O_NONBLOCK: a write-open of a FIFO blocks until a reader appears.
-        # O_NOFOLLOW: a symlink planted at the record path is refused (ELOOP), never written through.
-        wfd = os.open(
-            path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600)
-        try:
-            if not stat.S_ISREG(os.fstat(wfd).st_mode):
-                return
-            os.write(wfd, text.encode("utf-8"))
-        finally:
-            os.close(wfd)
+        until = _time.monotonic() + SHOWN_RECORD_WAIT_SECONDS
+        while (store.append(SHOWN_STATE, mind, row, best_effort=True) == "busy"
+               and _time.monotonic() < until):
+            _time.sleep(0.01)
     except Exception as exc:  # fail-open
         try:
             msg = f"shown-record: {type(exc).__name__}: {exc}".replace("\r", " ").replace("\n", " ")
@@ -2213,8 +2140,15 @@ def _in_context_for(node_id, created_at, *, shown_ids, shown_ok, started,
     return False, None
 
 
+def _in_helper_context(node_id, created_at, *, shown_ids, shown_ok):
+    """`_in_context_for` for a helper: `shown` is its only source."""
+    if node_id in shown_ids:
+        return True, "shown"
+    return (False, None) if shown_ok else (None, None)
+
+
 def make_in_context_resolver(session_id, routes_dir: Path, marker=None, read_conn=None,
-                             on_failure=None):
+                             on_failure=None, agent_id=None):
     """Build `resolve(node_id, created_at) -> (in_context, why)` for ONE ledger
     write. Reads the sources once, so call it BEFORE appending the line
     being written (a node is never "already shown" by the very fire being
@@ -2232,7 +2166,24 @@ def make_in_context_resolver(session_id, routes_dir: Path, marker=None, read_con
     marker is written. A session that has not compacted (count 0 or unknown)
     never opens the transcript. `marker` is the already-read marker dict (read
     here when omitted). `read_conn` is passed to `_focused_ids` (the only
-    source that reads the store; see there); `on_failure` rides with it (only when given)."""
+    source that reads the store; see there); `on_failure` rides with it (only when given).
+
+    All of the above is the main mind (`agent_id` None). A helper has `shown`
+    only, from its own shown record and its own ledger rows, with no window: its
+    compaction is not signalled. The parent's marker, pins and summary say
+    nothing about what a helper has read.
+
+    Limits (engram 5368). A helper that is a fork starts with its parent's whole
+    conversation, so it can be shown again some hints that it has. A helper that
+    compacts loses its early hints and they stay dropped for the rest of its
+    life. A known gap, #5418: `created` does not ask who made a node, so a node
+    that a helper made is dropped for the main mind, which never saw it.
+    `focused` counts every pin as in context, also a pin that the start text cut."""
+    if agent_id is not None:
+        shown_ids, shown_ok = _earlier_shown_ids(routes_dir, agent_id=agent_id)
+        rec_ids, rec_ok = _shown_record_ids(session_id, agent_id=agent_id)
+        return functools.partial(_in_helper_context, shown_ids=shown_ids | rec_ids,
+                                 shown_ok=shown_ok and rec_ok)
     if marker is None:
         marker = _read_session_marker(session_id)
     count = _marker_compaction_count(marker)
@@ -2277,20 +2228,22 @@ def in_context_exclusion_enabled(engram_home=None) -> bool:
         return False
 
 
-def build_exclusion_resolver(session_id, read_conn=None, on_failure=None):
+def build_exclusion_resolver(payload, read_conn=None, on_failure=None):
     """`resolve(node_id, created_at) -> (in_context, why)` for the live
-    exclusion, or None when it cannot be built (fail-open: None = drop nothing).
-    Same resolver the probe ledger uses; the probe routes dir is read only when
-    the probe is live for this session. `read_conn`, `on_failure`: see `_focused_ids`."""
+    exclusion, for the mind of the hook payload, or None when it cannot be built
+    or the payload names no mind (fail-open: None = drop nothing). Same resolver
+    the probe ledger uses; the probe routes dir is read only when the probe is
+    live for this session. `read_conn`, `on_failure`: see `_focused_ids`."""
     try:
-        sid = _safe_session_name(session_id)
-        if sid is None:
+        mind = _state_module().Mind.from_hook(payload)
+        if mind is None:
             return None
+        sid = mind.session_id
         marker = _read_session_marker(sid)
         kw = {} if on_failure is None else {"on_failure": on_failure}
         return make_in_context_resolver(
             sid, route_probe_dir() / sid / "routes", marker=marker,
-            read_conn=read_conn, **kw)
+            read_conn=read_conn, agent_id=mind.agent_id, **kw)
     except Exception:
         return None
 
@@ -2385,11 +2338,15 @@ def write_route_ledger(
     extra: Optional[dict] = None,
     read_conn=None,
     on_failure=None,
+    payload=None,
 ) -> None:
     """Append one ledger line (see block comment). Never raises; at most one
     stderr line. `cut_reasons` maps id -> the route's own cut name; any
     candidate neither shown nor named gets `default_cut`. `read_conn`: passed
-    to the in-context resolver (see `_focused_ids`), `on_failure` likewise."""
+    to the in-context resolver (see `_focused_ids`), `on_failure` likewise.
+    `payload`: the hook payload. When it has an `agent_id` key the line carries
+    that value, and `in_context` is the helper's own; for a helper that cannot
+    be named it is unknown."""
     try:
         sid = session_id if isinstance(session_id, str) else ""
         # "unknown" is the hooks' own missing-session placeholder, and a
@@ -2407,8 +2364,19 @@ def write_route_ledger(
         # Read the in_context sources BEFORE this line is appended (C4).
         marker = _read_session_marker(sid)
         kw = {} if on_failure is None else {"on_failure": on_failure}
-        resolver = make_in_context_resolver(sid, session_dir / "routes", marker=marker,
-                                            read_conn=read_conn, **kw)
+        helper = isinstance(payload, dict) and "agent_id" in payload
+        mind = None
+        if helper:
+            try:
+                mind = _state_module().Mind.from_hook(payload)
+            except Exception:
+                pass  # no state module: the helper stays unnamed
+        if helper and mind is None:
+            resolver = functools.partial(_in_helper_context, shown_ids=frozenset(), shown_ok=False)
+        else:
+            resolver = make_in_context_resolver(
+                sid, session_dir / "routes", marker=marker, read_conn=read_conn,
+                agent_id=mind.agent_id if helper else None, **kw)
         candidates, missing = build_route_candidates(result, in_context=resolver)
         shown_set = set(shown)
         cut = {
@@ -2426,6 +2394,8 @@ def write_route_ledger(
         }
         if extra:
             line.update(extra)
+        if helper:
+            line["agent_id"] = payload.get("agent_id")
         line.update({
             "candidates": candidates,
             "missing_signals": missing,

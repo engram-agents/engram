@@ -5087,10 +5087,10 @@ def _main_impl():
                     _build, _rc = _focused_read_conn()
                     if _build:
                         _in_context_resolver = build_exclusion_resolver(
-                            hook_input.get("session_id"), read_conn=_rc,
+                            hook_input, read_conn=_rc,
                             on_failure=lambda _e: _record_owner_failure("_focused_ids", _e))
                 else:
-                    _in_context_resolver = build_exclusion_resolver(hook_input.get("session_id"))
+                    _in_context_resolver = build_exclusion_resolver(hook_input)
         except Exception:
             _in_context_resolver = None
         nudge = format_nudge(
@@ -5243,6 +5243,7 @@ def _main_impl():
                 recall_query, result, _route_out.get("shown", []), _route_out.get("cut_reasons", {}),
                 source="daemon" if used_daemon else "fallback",
                 extra={"embed_query": embed_query} if embed_query is not None else None,
+                payload=hook_input,
                 **_ledger_kw,
             )
         # #3613 S1 / #3621: the shown record is written below, after the response
@@ -5270,8 +5271,8 @@ def _main_impl():
     # #3621: the ALL-OR-NOTHING shown record, written only now that the response
     # was printed (a print that raised never reaches this). The fire's shown ids
     # are recorded only if the recall block (body index `_nudge_index`) was
-    # rendered IN FULL (`_kept_blocks`, from emit_context); otherwise an EMPTY-ids
-    # line still lands, so prompt_index and the compaction window stay continuous.
+    # rendered IN FULL (`_kept_blocks`, from emit_context); otherwise nothing is
+    # written.
     # Fail-open, same style as the probe-stamp handling below. (Inline, not a
     # helper: the read-scan root config lists every hook function.)
     if _record_shown:
@@ -5285,7 +5286,7 @@ def _main_impl():
                 if isinstance(_nudge_index, int) and _nudge_index in _kept_blocks
                 else []
             )
-            append_shown_record("prompt_surface", hook_input.get("session_id"), _shown_ids)
+            append_shown_record("prompt_surface", hook_input, _shown_ids)
         except Exception:
             pass
     if not response:

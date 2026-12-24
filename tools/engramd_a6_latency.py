@@ -880,7 +880,7 @@ class _TripwireFire:
         mod, sh = self.prepare(), self.shared
         for p in (self.memory_path(), mod.LEDGER_PATH, mod.PREVENTION_LEDGER_PATH,
                   self._local.probe / "routes" / "tool_recall.jsonl",
-                  sh.home / "sessions" / f"{self._local.sid}.shown.jsonl"):
+                  self.memory_path().with_name("shown.jsonl")):
             try:
                 p.unlink()
             except FileNotFoundError:

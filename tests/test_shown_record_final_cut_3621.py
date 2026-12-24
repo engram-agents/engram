@@ -2,9 +2,9 @@
 
 The surface hook renders ONE recall block among several body blocks, and
 `_hooklib.emit_context()` then drops whole tail blocks that do not fit the
-harness budget. The shown record (`sessions/<sid>.shown.jsonl`) must therefore
+harness budget. The shown record (`the mind state `shown``) must therefore
 list the fire's ids only when the recall block survived IN FULL; otherwise the
-fire still lands a line, with an EMPTY ids list (the fail direction is
+fire writes no line (the fail direction is
 under-recording: a repeated display is cheap, a recorded-but-unseen id is a
 recall loss once exclusion is on).
 
@@ -13,8 +13,7 @@ S1  emit_context(..., kept_out=[]) extends the list with the 0-based indices (in
     in it. The returned string is byte-identical with and without kept_out.
     A non-list kept_out is ignored; emit_context never raises because of it.
 S2  _assemble_response(head, body, kept_out=None) threads kept_out through.
-S3  main(): recall block index in kept_out -> full shown ids; else an EMPTY-ids
-    line (so prompt_index stays continuous).
+S3  main(): recall block index in kept_out -> full shown ids; else no line.
 S4  the record is appended only AFTER the response was printed; a print that
     raises records nothing.
 S5  the route ledger still gets the route's own `shown` (a different question).
@@ -243,7 +242,7 @@ def _marker(session=SESSION):
 
 
 def _record(session=SESSION):
-    p = _eh() / "sessions" / f"{session}.shown.jsonl"
+    p = _eh() / "state" / "minds" / session / "main" / "shown.jsonl"
     return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
 
 
@@ -316,28 +315,25 @@ def test_s3_recall_block_fits_records_full_ids(monkeypatch):
     assert len(rows) == 1 and rows[0]["ids"] == _shown_in(out) == _ids(1, 2, 3)
 
 
-def test_s3_recall_block_cut_records_empty_ids_but_the_line_lands(monkeypatch):
+def test_s3_recall_block_cut_records_nothing(monkeypatch):
     """Mutation: record full ids regardless of kept_out (red here)."""
     _marker()
     mod = _load_surface("s3b")
     out, _ = _run(mod, monkeypatch, _response(_ids(1, 2, 3)),
                   principle="P" * (BUDGET - 100))
     assert "[ENGRAM Recall" not in out  # the recall block really was cut
-    rows = _record()
-    assert len(rows) == 1 and rows[0]["ids"] == [] and rows[0]["route"] == "prompt_surface"
+    assert _record() == []
 
 
-def test_s3_prompt_index_stays_continuous_across_a_cut_fire(monkeypatch):
-    """Mutation: skip the append when cut (the cut fire leaves a hole: red here)."""
+def test_s3_a_cut_fire_between_two_kept_ones_adds_no_line(monkeypatch):
+    """Mutation: record the cut fire's ids anyway (a third line: red here)."""
     _marker()
     mod = _load_surface("s3c")
     _run(mod, monkeypatch, _response(_ids(1)), prompt="first prompt here")
     _run(mod, monkeypatch, _response(_ids(2)), principle="P" * (BUDGET - 100),
          prompt="second prompt here")
     _run(mod, monkeypatch, _response(_ids(3)), prompt="third prompt here")
-    rows = _record()
-    assert [r["prompt_index"] for r in rows] == [0, 1, 2]
-    assert [r["ids"] for r in rows] == [_ids(1), [], _ids(3)]
+    assert [r["ids"] for r in _record()] == [_ids(1), _ids(3)]
 
 
 def test_s3_recall_kept_while_a_later_block_is_cut_still_records_full_ids(monkeypatch):
@@ -350,13 +346,12 @@ def test_s3_recall_kept_while_a_later_block_is_cut_still_records_full_ids(monkey
     assert _record()[0]["ids"] == _ids(1, 2)
 
 
-def test_s3_no_recall_block_records_an_empty_line(monkeypatch):
-    """A fire where recall rendered nothing: the per-fire line still exists, empty."""
+def test_s3_no_recall_block_records_nothing(monkeypatch):
+    """A fire where recall rendered nothing writes no line."""
     _marker()
     mod = _load_surface("s3e")
     _run(mod, monkeypatch, None, principle="some principle block")
-    rows = _record()
-    assert len(rows) == 1 and rows[0]["ids"] == []
+    assert _record() == []
 
 
 def test_s3_the_nudge_index_follows_the_blocks_before_it(monkeypatch):
@@ -367,7 +362,7 @@ def test_s3_the_nudge_index_follows_the_blocks_before_it(monkeypatch):
     _run(mod, monkeypatch, _response(_ids(1)), principle="small", prompt="one prompt here")
     _run(mod, monkeypatch, _response(_ids(2)), principle="P" * (BUDGET - 100),
          prompt="two prompt here")
-    assert [r["ids"] for r in _record()] == [_ids(1), []]
+    assert [r["ids"] for r in _record()] == [_ids(1)]
 
 
 def test_s5_route_ledger_keeps_the_routes_own_shown_even_when_cut(monkeypatch):
@@ -378,7 +373,7 @@ def test_s5_route_ledger_keeps_the_routes_own_shown_even_when_cut(monkeypatch):
     _run(mod, monkeypatch, _response(_ids(1, 2)), principle="P" * (BUDGET - 100),
          ledger=ledger)
     assert len(ledger) == 1 and ledger[0][5] == _ids(1, 2)
-    assert _record()[0]["ids"] == []
+    assert _record() == []
 
 
 def test_s4_a_print_that_raises_records_nothing(monkeypatch):
@@ -538,12 +533,11 @@ def test_t2_loop_reaches_one_item_then_degrades_and_nothing_is_kept(_fixed_place
     assert with_ko == plain and ko == [] and items[0] not in with_ko
 
 
-def test_t3_lone_truncated_recall_block_still_lands_an_empty_ids_line(monkeypatch):
+def test_t3_lone_truncated_recall_block_records_nothing(monkeypatch):
     """Through main(): the recall block is the ONLY body block and is longer than
     the whole budget, so emit_context truncates it in-band (`_kept_blocks` is empty
-    although a body exists). The fire's line must STILL be appended, with EMPTY ids,
-    and the recall's shown ids must not be recorded; prompt_index stays continuous.
-    MUST REDDEN: skipping the append when `_kept_blocks` is empty."""
+    although a body exists). The recall's shown ids must not be recorded.
+    MUST REDDEN: recording the route's ids when `_kept_blocks` is empty."""
     _marker()
     mod = _load_surface("t3")
     real_format_nudge = mod.format_nudge
@@ -558,10 +552,8 @@ def test_t3_lone_truncated_recall_block_still_lands_an_empty_ids_line(monkeypatc
     assert raised is None
     ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
     assert "…[truncated" in ctx and "R" * (BUDGET + 500) not in ctx  # truncated in-band
-    rows = _record()
-    assert len(rows) == 1 and rows[0]["ids"] == [] and rows[0]["prompt_index"] == 0
-    # a following fire continues the index (no hole where the lone-truncated fire was)
+    assert _record() == []
+    # the next fire records as usual
     monkeypatch.setattr(mod, "format_nudge", real_format_nudge)
     _run(mod, monkeypatch, _response(_ids(4)), prompt="second prompt here")
-    assert [r["prompt_index"] for r in _record()] == [0, 1]
-    assert [r["ids"] for r in _record()] == [[], _ids(4)]
+    assert [r["ids"] for r in _record()] == [_ids(4)]

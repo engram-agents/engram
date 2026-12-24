@@ -806,11 +806,6 @@ _HELPER_DEFS = {
     # write_route_ledger: origin/dev's own already-hardened open (O_NONBLOCK +
     # fstat S_ISREG, silent return on a non-regular target); deliberately NOT
     # routed through the append helper, which would change its behaviour.
-    # append_shown_record (#3613): the shown record's own hardened opens -- the append
-    # open is O_NONBLOCK + fstat S_ISREG (a non-regular target is never written), the trim
-    # tmp is created O_EXCL|O_NOFOLLOW after an unlink (it cannot be a FIFO), and the file
-    # is 0o600. Like write_route_ledger it is deliberately NOT routed through the append /
-    # write helpers, which would change the mode and drop the no-follow create.
     # atomic_write_text (#4013): its one os.open is O_CREAT|O_EXCL on a fresh random temp name
     # beside the target, so it cannot be a FIFO; the target itself is only stat'd and replaced.
     # _open_single_regular (#4380): the strict open (O_NONBLOCK, O_NOFOLLOW, fstat) the write
@@ -819,7 +814,7 @@ _HELPER_DEFS = {
     # for a reader; no seat-owned path reaches it.
     "_hooklib.py": {"_open_regular_fd", "open_regular_text", "open_regular_text_write",
                     "open_regular_text_append", "_open_single_regular", "write_route_ledger",
-                    "append_shown_record", "atomic_write_text", "ensure_stderr"},
+                    "atomic_write_text", "ensure_stderr"},
     # _reply_gate_fd (#4193): the reply-gate log's own hardened open (O_NONBLOCK + fstat S_ISREG,
     # a non-regular target raises before anything is read or written).
     "engram-loop-arm-stop-hook.py": {"open_regular_text", "_reply_gate_fd"},

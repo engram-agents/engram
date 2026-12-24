@@ -144,7 +144,7 @@ class Seat:
         self.store.write(NAME, Mind(sid, agent), value)
 
     def shown(self, sid=SID):
-        path = self.home / "sessions" / (sid + ".shown.jsonl")
+        path = self.leaf(sid) / "shown.jsonl"
         return [i for line in path.read_text().splitlines() for i in json.loads(line)["ids"]] if path.exists() else []
 
     def fire_ledger(self):
@@ -180,7 +180,9 @@ def test_the_right_mind_name_and_harness_word_reach_prepare(seat, agent, harness
     seat.mp.setattr(StateStore, "prepare", spy)
     seat.mp.setattr(seat.mod, "detect_harness", lambda: harness)
     assert HINT in seat.fire(agent=agent)
-    assert asked == [(str(seat.home), SID, agent, harness, NAME, Mind(SID, agent))]
+    assert asked[0] == (str(seat.home), SID, agent, harness, NAME, Mind(SID, agent))
+    # the second call is the shown record, for the same mind
+    assert [(a[4], a[5]) for a in asked[1:]] == [("shown", Mind(SID, agent))]
 
 
 def test_the_memory_is_kept_in_the_folder_of_the_mind(seat):
@@ -341,7 +343,7 @@ def _nothing_left_the_function(seat, context):
 def test_a_busy_update_costs_that_call_its_hint_and_the_next_one_shows_it(seat):
     assert HINT in seat.fire("termfirst")
     (seat.home / "in-turn-recall-ledger.jsonl").unlink()
-    (seat.home / "sessions" / (SID + ".shown.jsonl")).unlink()
+    (seat.leaf() / "shown.jsonl").unlink()
     seat.probe()
     seat.answer = ["ob_2"]
     fd = os.open(seat.leaf() / (NAME + ".lock"), os.O_RDWR)
