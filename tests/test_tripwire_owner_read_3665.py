@@ -256,6 +256,14 @@ def _strip_times(obj):
     return obj
 
 
+def _recall_memory(value: dict) -> dict:
+    """What a mind has been shown, without the times: the same for the old seat-wide file and
+    for the memory of one mind (engram 5368)."""
+    if "recent_ids" in value or "recent_term_sets" in value:
+        return {"terms": value.get("recent_term_sets", []), "ids": value.get("recent_ids", [])}
+    return {"terms": [terms for _, terms in value["terms"]], "ids": [nid for _, nid in value["ids"]]}
+
+
 def snapshot(home: Path) -> dict:
     """Every state/ledger file under home (names and contents), time fields stripped."""
     snap = {}
@@ -263,6 +271,11 @@ def snapshot(home: Path) -> dict:
         rel = p.relative_to(home).as_posix()
         if not p.is_file() or rel.split("/")[0] in ("run", "logs", "telemetry") or rel in _KEEP \
                 or rel.startswith("knowledge.db") or rel.endswith(".lock"):  # logs/telemetry: #2652 fire records
+            continue
+        if rel == "in-turn-recall-state.json" or rel.endswith("/main/in-turn-recall.json"):
+            snap["recall-memory"] = _recall_memory(json.loads(p.read_text()))
+            continue
+        if rel.startswith("state/"):  # the rest of the state folder (engram 5368)
             continue
         text = p.read_text(errors="replace").replace(str(home), "<HOME>")
         key = re.sub(r"\d+-\d+\.txt$", "N-N.txt", rel)

@@ -234,44 +234,54 @@ def _c_in_turn_config(ctx):
             {"fifo": lambda r: r == 3, "regular": lambda r: r == 9})
 
 
-# check_in_turn_recall: stub the idf module so gate 3 stops at an ImportError
-# (returns "") and record what would be written to the state file.
+# check_in_turn_recall: the idf and the daemon are stubbed, so that a readable
+# memory and lock give a recall and a file that cannot be used gives none.
 _RECALL_PRELUDE = (
     "import sys, types\n"
-    "sys.modules['engram_idf'] = types.ModuleType('engram_idf')\n"
-    "WRITES = []\n"
-    "mod.atomic_write_json = lambda path, data, **k: WRITES.append(dict(data))\n")
+    "idf = types.ModuleType('engram_idf')\n"
+    "idf.extract_keywords = lambda *a, **k: [('termlfix', 7.5)]\n"
+    "idf.STOPWORDS = idf.JUNK_STOPLIST = frozenset()\n"
+    "sys.modules['engram_idf'] = idf\n"
+    "mod._in_turn_config = lambda: {'enabled': True, 'cooldown_seconds': 0, 'max_lines': 3,\n"
+    "                               'min_idf': 1.0, 'junk_stoplist': None}\n"
+    "mod._owner_active = lambda: False\n"
+    "mod.connect_regular_ro = lambda *a, **k: types.SimpleNamespace(close=lambda: None)\n"
+    "mod._query_recall_daemon = lambda *a, **k: {'match_count': 1, 'top_claims': [{'id': 'lfix-n'}]}\n")
+
+_LEAF = "state/minds/s/main/"
+_RECALL_CALL = "r = mod.check_in_turn_recall('lfix-cmd words here', {'session_id': 's'})\n"
+
+
+def _private_folders(ctx):
+    leaf = ctx.eh / _LEAF
+    leaf.mkdir(parents=True)
+    return leaf
 
 
 @cell("in_turn_recall_lock_open")
 def _c_lock(ctx):
-    # The lock file is opened O_CREAT|O_RDWR. Measured on macOS: that open
-    # returns at once on a FIFO and the following flock fails ENOTSUP, so the
-    # call suppresses (returns "") instead of hanging. The hook keeps that
-    # behaviour; this cell pins it (and the 0600 mode of a real lock file).
+    # The lock file is opened O_CREAT|O_RDWR|O_NONBLOCK and must be a regular
+    # file: a FIFO there is refused, with no recall and no hang.
+    leaf = _private_folders(ctx)
     if ctx.kind == "fifo":
-        os.mkfifo(ctx.eh / "in-turn-recall-state.json.lock")
-    return (_RECALL_PRELUDE + _STAT +
-            "r = mod.check_in_turn_recall('lfix-cmd words here', None)\n"
-            "p = P['eh'] + '/in-turn-recall-state.json.lock'\n"
-            "m = os.stat(p).st_mode\n"
-            "result = [r, WRITES, 'fifo' if stat.S_ISFIFO(m) else stat.S_IMODE(m) & 0o077]",
-            {"fifo": lambda r: r == ["", [], "fifo"],
+        os.mkfifo(leaf / "in-turn-recall.lock")
+    return (_RECALL_PRELUDE + _STAT + _RECALL_CALL +
+            "p = P['eh'] + '/" + _LEAF + "'\n"
+            "m = os.stat(p + 'in-turn-recall.lock').st_mode\n"
+            "result = [bool(r), os.path.isfile(p + 'in-turn-recall.json'),\n"
+            "          'fifo' if stat.S_ISFIFO(m) else stat.S_IMODE(m) & 0o077]",
+            {"fifo": lambda r: r == [False, False, "fifo"],
              # a real lock file: still the same file, created/kept without group/other bits
-             "regular": lambda r: r[0] == "" and r[1] == [] and r[2] == 0})
+             "regular": lambda r: r == [True, True, 0]})
 
 
-@cell("in_turn_recall_state_read", perm_file="in-turn-recall-state.json")
-def _c_state(ctx):
-    # A regular state file carrying a stale degrade flag makes the call write the
-    # cleared state back (eager flag-transition write); an unreadable one is the
-    # empty state, so nothing is written.
-    ctx.special(ctx.eh / "in-turn-recall-state.json",
-                json.dumps({"lock_degraded": True, "x": 1}))
-    return (_RECALL_PRELUDE + "r = mod.check_in_turn_recall('lfix-cmd words here', None)\n"
-            "result = [r, WRITES]",
-            {"fifo": lambda r: r == ["", []],
-             "regular": lambda r: r == ["", [{"x": 1}]]})
+@cell("in_turn_recall_memory_read", perm_file=_LEAF + "in-turn-recall.json")
+def _c_memory(ctx):
+    # An unreadable memory gives no recall; an empty one gives it.
+    _private_folders(ctx)
+    ctx.special(ctx.eh / (_LEAF + "in-turn-recall.json"), "{}")
+    return (_RECALL_PRELUDE + _RECALL_CALL + "result = bool(r)",
+            {"fifo": lambda r: r is False, "regular": lambda r: r is True})
 
 
 @pytest.mark.parametrize("kind", ["fifo", "regular"])
@@ -387,9 +397,9 @@ def test_whole_hook_ws4_fire_ledger(tmp_path, kind):
 
 @pytest.mark.parametrize("kind", ["fifo", "regular"])
 def test_whole_hook_in_turn_state(tmp_path, kind):
-    """A FIFO at the in-turn state file: output unchanged."""
+    """A FIFO at the in-turn memory file: output unchanged."""
     ctx = Ctx(tmp_path, kind)
-    ctx.special(ctx.eh / "in-turn-recall-state.json", "{}")
+    ctx.special(ctx.eh / "state/minds/s/main/in-turn-recall.json", "{}")
     r = _whole(ctx, "shadow", "result = [exit_code, 'LFIX-NUDGE' in OUT]")
     assert r == [0, True]
 
@@ -400,7 +410,8 @@ def test_whole_hook_in_turn_lock_file(tmp_path, kind):
     once on a FIFO): output unchanged."""
     ctx = Ctx(tmp_path, kind)
     if kind == "fifo":
-        os.mkfifo(ctx.eh / "in-turn-recall-state.json.lock")
+        (ctx.eh / "state/minds/s/main").mkdir(parents=True)
+        os.mkfifo(ctx.eh / "state/minds/s/main/in-turn-recall.lock")
     r = _whole(ctx, "shadow", "result = [exit_code, 'LFIX-NUDGE' in OUT]")
     assert r == [0, True]
 

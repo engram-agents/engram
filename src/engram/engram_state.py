@@ -1,8 +1,9 @@
 """Read and write ENGRAM's internal state: one home for the seat, one for each mind (engram 5368).
 
 The states are declared in `engram_state_list.py`. This module serves the entries whose `where` is
-`state/`; asking for a listed state that still lives at its old path raises `NotMoved`. One hook uses
-it: `hooks/claude/engram-state-start-hook.py`, for the transcript record and `cleanup` at session start.
+`state/`; asking for a listed state that still lives at its old path raises `NotMoved`. Two hooks use
+it: `hooks/claude/engram-state-start-hook.py`, for the transcript record and `cleanup` at session start,
+and `hooks/claude/engram-lesson-tripwire-hook.py`, for the in-turn recall memory of each mind.
 
 Layout under the data directory (folders 0700, files 0600)::
 
@@ -1495,9 +1496,10 @@ _README_HEAD = """# ENGRAM internal state
 This file is generated from `src/engram/engram_state_list.py` by `engram_state.py --readme`.
 Do not edit it by hand.
 
-One hook uses the state module: at session start it writes the main mind's transcript record and then
-runs cleanup. That record and the note of cleanup's looks (`cleanup-seen`) are the only states under
-`state/`; no other state has moved (engram 5368).
+Two hooks use the state module. At session start the main mind's transcript record is written and then
+cleanup runs. The in-turn recall hook keeps the memory of each mind (`in-turn-recall`) there and writes
+that mind's transcript record before it. Those two states and the note of cleanup's looks
+(`cleanup-seen`) are the only ones under `state/`; no other state has moved (engram 5368).
 
 ## The question
 

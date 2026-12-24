@@ -1932,17 +1932,67 @@ def build_match_target(hook_input: dict) -> str:
 #      zero cooldown since v0.3.0 — #1746, validated by the zero-cooldown
 #      ledger experiment; enabled=false is the per-install kill-switch)
 #   2. cooldown: ≥ cooldown_seconds since the last in-turn fire (cheap
-#      state-file check, runs before any DB work)
+#      check of this mind's memory, runs before any DB work)
 #   3. the pending tool call's args contain ≥1 high-IDF term not seen in
 #      any recent fire's term set (topic-shift detection)
 # On gate-pass: query the recall daemon with the novel terms, render up to
 # max_lines nodes not recently rendered by this channel.
 
-STATE_PATH = Path(ENGRAM_HOME) / "in-turn-recall-state.json"
 SOCKET_PATH = Path(ENGRAM_HOME) / "recall-daemon.sock"
 LEDGER_PATH = Path(ENGRAM_HOME) / "in-turn-recall-ledger.jsonl"
 _RECENT_TERM_SETS_KEPT = 10
 _RECENT_IDS_KEPT = 30
+# The recall memory (engram 5368): the state of this name, one for each mind, in the data directory
+# below. The directory has a name of its own so that the bench and latency tools can point it elsewhere.
+MEMORY_HOME = ENGRAM_HOME
+_MEMORY_STATE = "in-turn-recall"
+_MEMORY_MAX_AGE_SECONDS = 14 * 86400
+
+
+def _is_time(value) -> bool:
+    return type(value) in (int, float)
+
+
+def _memory_of(value) -> dict:
+    """The recall memory in a stored value: {"last_fire_ts": time, "terms": [[time, [term, ...]], ...],
+    "ids": [[time, id], ...]}. A value of any other shape is an empty memory."""
+    empty = {"last_fire_ts": 0, "terms": [], "ids": []}
+    try:
+        last, terms, ids = value["last_fire_ts"], value["terms"], value["ids"]
+    except (KeyError, TypeError):
+        return empty
+
+    def pairs(entries, good):
+        return isinstance(entries, list) and all(
+            isinstance(e, list) and len(e) == 2 and _is_time(e[0]) and good(e[1]) for e in entries)
+
+    if not (_is_time(last)
+            and pairs(terms, lambda ts: isinstance(ts, list) and all(isinstance(t, str) for t in ts))
+            and pairs(ids, lambda i: isinstance(i, str))):
+        return empty
+    return {"last_fire_ts": last, "terms": terms, "ids": ids}
+
+
+def _cooling(memory: dict, now: float, cooldown: int) -> bool:
+    return memory["last_fire_ts"] > now - cooldown
+
+
+def _novel_terms(memory: dict, terms: list) -> list:
+    seen = {t for _, ts in memory["terms"] for t in ts}
+    return [t for t in terms if t not in seen]
+
+
+def _remember(memory: dict, now: float, terms: list, ids: list) -> dict:
+    """The memory after a fire at `now`: entries older than the age limit, or later than now, are
+    dropped, and then the newest are kept."""
+    def fresh(entries):
+        return [e for e in entries if now - _MEMORY_MAX_AGE_SECONDS <= e[0] <= now]
+
+    return {
+        "last_fire_ts": now,
+        "terms": fresh(memory["terms"] + [[now, list(terms)]])[-_RECENT_TERM_SETS_KEPT:],
+        "ids": fresh(memory["ids"] + [[now, i] for i in ids if isinstance(i, str)])[-_RECENT_IDS_KEPT:],
+    }
 
 
 def _append_ledger(build_entry) -> None:
@@ -1952,13 +2002,14 @@ def _append_ledger(build_entry) -> None:
     the dict (e.g. a malformed hook_input) must be swallowed exactly like
     a write failure, never escape into the recall path (review round 2).
     Never-raises: a ledger failure must never suppress or delay the
-    tripwire/recall path. Call sites are inside the existing flock-guarded
-    region, so appends are already serialized here -- no new locking is
-    added."""
+    tripwire/recall path. The ledger is one file for the seat and no lock is
+    held over it: two minds can append at the same time. So the whole line goes
+    in ONE os.write on the O_APPEND descriptor."""
     try:
         entry = build_entry()
+        line = (json.dumps(entry) + "\n").encode("utf-8")
         with open_regular_text_append(LEDGER_PATH) as f:
-            f.write(json.dumps(entry) + "\n")
+            os.write(f.fileno(), line)
     except Exception:
         pass
 
@@ -2105,8 +2156,8 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
 
     hook_input (#1749): the raw PreToolUse payload, passed through from
     main() so the fire ledger can stamp session_id/transcript_path/tool_name
-    per entry. Optional -- existing callers/tests that don't pass it keep
-    working, with those fields recorded as null.
+    per entry. Its session and agent ids name the mind whose memory is used:
+    without them there is no recall.
 
     record_out (#3670): optional out-parameter for the shown record. When a
     dict is passed, a gate-passing fire stores the ids it rendered in
@@ -2131,263 +2182,116 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
     the fire-ledger row are written, so all of them list only the survivors (a
     cut id is shown again on a later fire). Cut ids carry the route-ledger cut
     name "tail_budget"; ``record_out["tail_cut_lines"]`` is how many id lines
-    were cut. If no id line survives the result is "" with outcome "budget_cut"."""
+    were cut. If no id line survives the result is "" with outcome "budget_cut".
+
+    The memory of what was shown is one state for each mind (engram 5368). A payload
+    that names no mind gets no recall. The recall text, ``record_out``, the route
+    ledger line and the fire ledger line leave this function only after the memory
+    was saved: a hint that cannot be remembered would come again at every call."""
     import time
 
     cfg = _in_turn_config()
     if not cfg["enabled"]:
         return ""
 
-    # Atomic cooldown claim (#1709) — non-blocking exclusive flock over the
-    # WHOLE check->record sequence below (cooldown read, novelty gate, daemon
-    # query, _record_fire/_write_state). Under concurrent PreToolUse
-    # invocations, exactly one caller wins the lock and proceeds; every
-    # contender returns "" immediately (suppress, never block — a lost race
-    # only risks a miss, which this T2 default-off channel already tolerates
-    # per _write_state's docstring). Locks a DEDICATED lockfile, never
-    # STATE_PATH itself (STATE_PATH is rewritten via os.replace, which would
-    # break the lock's file-descriptor association).
-    lock_fd = None
-    lock_acquired = False
-    lock_degraded = False
-    lock_degrade_reason = ""
+    runtime_dir = _resolve_runtime_dir()
+    if runtime_dir not in sys.path:
+        sys.path.insert(0, runtime_dir)
+    import engram_state  # it needs fcntl: without it there is no recall
+
+    # First look, without a lock. It creates nothing: a call that stops at a gate
+    # leaves no folder, no record and no write.
+    store = engram_state.StateStore(MEMORY_HOME)
+    first = store.read(_MEMORY_STATE, engram_state.Mind.from_hook(hook_input))
+    if first.status not in ("ok", "missing", "corrupt"):
+        return ""
+    # A corrupt memory is set aside by the update below and starts over.
+    memory = _memory_of(None if first.status == "corrupt" else first.value)
+
+    # Gate 2 — cooldown (the memory only; no DB touched).
+    if _cooling(memory, time.time(), cfg["cooldown_seconds"]):
+        return ""
+
+    # Gate 3 — high-IDF novel terms in the pending tool call.
+    # extract_keywords returns (token, idf_score) PAIRS — unwrap to tokens
+    # (#1696 reviewer-fairy blocker: the flat-string treatment TypeError'd
+    # against the real module and was masked by a wrong-contract test stub).
     try:
-        import fcntl
-        # O_NONBLOCK (#3628): defence in depth. Measured on macOS, O_CREAT|O_RDWR
-        # on a FIFO already returns at once and the flock below then fails
-        # ENOTSUP (-> suppress, "" -- unchanged); O_NONBLOCK keeps a platform
-        # where that open could wait from hanging. No effect on a regular file.
-        lock_fd = os.open(str(STATE_PATH) + ".lock",
-                          os.O_CREAT | os.O_RDWR | os.O_NONBLOCK, 0o600)
+        from engram_idf import extract_keywords, STOPWORDS, JUNK_STOPLIST
+        # Resolve the None sentinel from _in_turn_config() to the canonical
+        # shared list now that the import has succeeded (#1784). A
+        # config-supplied frozenset — including an empty one (filtering
+        # disabled) — passes through unchanged.
+        junk = cfg["junk_stoplist"] if cfg["junk_stoplist"] is not None else JUNK_STOPLIST
+        # #3665: with the owner flag ON the fire's shared shim stands in for the
+        # connection (the SQL strings below are registry templates, byte for byte).
+        owner = _owner_active()
+        conn = _owner_conn() if owner else connect_regular_ro(DB_PATH, timeout=1.0)
+        try:
+            # #3740: the current-node count, when this site computes it, is
+            # handed to extract_keywords so the COUNT runs once per fire.
+            n_docs = None
+            if cfg["min_idf"] is not None:
+                effective_min_idf = cfg["min_idf"]
+            else:
+                n_docs = conn.execute(
+                    "SELECT COUNT(*) FROM nodes WHERE is_current = 1"
+                ).fetchone()[0]
+                if n_docs == 0:
+                    return ""
+                effective_min_idf = cfg["min_idf_ratio"] * math.log(n_docs)
+            # rec-3 (#266) round 2 (colleague-review suggestion): exclude
+            # junk tokens BEFORE the top_k cut, so >=5 high-IDF junk tokens
+            # can't crowd a real lower-ranked term out of `pairs` entirely.
+            # MERGE with the built-in STOPWORDS -- never replace, which
+            # would drop common-English stopword filtering. The post-filter
+            # below stays as a backstop.
+            pairs = extract_keywords(
+                conn, match_target, min_idf=effective_min_idf, top_k=5,
+                stopwords=STOPWORDS | junk, n_docs=n_docs)
+        finally:
+            if not owner:
+                conn.close()
+        terms = [tok for tok, _score in pairs]
+        # rec-3 (#266): drop junk-class shell/code tokens BEFORE the
+        # novelty check + fire, so execution noise neither triggers recall
+        # nor pollutes the term-memory/ledger. Targeted, not a min_idf bump.
+        terms = _apply_junk_stoplist(terms, junk)
     except Exception as exc:
-        # fcntl unavailable (non-POSIX) or the lockfile couldn't be opened
-        # (e.g. permissions) — degrade to the unlocked path exactly as
-        # before this fix. The race is a perf issue, not a correctness one;
-        # disabling the feature over an environment limitation would be
-        # worse than accepting the (already-tolerated) race.
-        #
-        # #1737: this degrade was completely silent -- nothing distinguished
-        # "locked and suppressed correctly" from "running unlocked," which
-        # cost a full diagnosis round during PR #1733's review (a shared-/tmp
-        # lockfile collision made this fallback engage, and the only tell was
-        # stampede-shaped latency numbers downstream). Two cheap, never-
-        # block/never-raise tells: one stderr line now (hook stderr goes to
-        # hook logs, not the model -- safe on every call), and a state-file
-        # flag below wherever state ends up written this call, so any future
-        # bench/diagnostic can see it without re-deriving the cause.
-        lock_fd = None
-        lock_degraded = True
-        lock_degrade_reason = f"{type(exc).__name__}: {exc}"
-        try:
-            print(
-                f"[engram-lesson-tripwire-hook] in_turn_recall lock degraded to "
-                f"unlocked path: {lock_degrade_reason}",
-                file=sys.stderr,
-            )
-        except Exception:
-            pass
-    else:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            lock_acquired = True
-        except (BlockingIOError, OSError):
-            # Another caller currently holds the claim on this fire-window —
-            # suppress immediately rather than block.
-            try:
-                os.close(lock_fd)
-            except Exception:
-                pass
-            return ""
+        # #3665: an owner failure here is recorded for the loud notice (the site still
+        # returns ""); anything else is swallowed exactly as before.
+        _record_owner_failure("check_in_turn_recall", exc)
+        return ""
+    if not terms or not _novel_terms(memory, terms):
+        return ""
 
-    try:
-        # Gate 2 — cooldown (state-file read only; no DB touched). Broad
-        # except: any state-read failure (incl. PermissionError) must
-        # degrade to empty state, never block the tripwire path.
-        try:
-            with open_regular_text(STATE_PATH) as f:
-                state = json.load(f)
-            if not isinstance(state, dict):
-                state = {}
-        except Exception:
-            state = {}
-        # #1737: carry the degrade tell into the state file, EAGERLY
-        # persisted the moment the flag transitions -- independent of
-        # whatever the cooldown/novelty gates below decide to do. Reviewer-
-        # fairy catch on PR #1742's first review: piggybacking purely on
-        # record_fire/_write_state (which several early-return gates below
-        # skip entirely) meant the flag could go stale in BOTH directions
-        # under sustained cooldown-heavy traffic -- under-reporting an
-        # ongoing degrade (never written because every call keeps hitting
-        # the cooldown gate), or over-reporting a resolved one (a stale
-        # True surviving because no call has reached a write since
-        # recovery). Eagerly writing just the transition, here, before any
-        # gate can short-circuit, closes both gaps while still only paying
-        # the extra write on an actual True<->False flip (steady state,
-        # once clear, costs nothing).
-        prev_degraded = bool(state.get("lock_degraded"))
-        if lock_degraded:
-            state["lock_degraded"] = True
-            state["lock_degrade_reason"] = lock_degrade_reason
-            flag_changed = not prev_degraded
-        else:
-            flag_changed = prev_degraded
-            state.pop("lock_degraded", None)
-            state.pop("lock_degrade_reason", None)
-        if flag_changed:
-            try:
-                atomic_write_json(str(STATE_PATH), state)
-            except OSError:
-                pass
+    # Both gates pass on the first look: now this mind's folder and record are made.
+    mind = store.prepare(hook_input, detect_harness(), _MEMORY_STATE)
+    if mind is None:
+        return ""
+
+    # What the locked turn below shows. Used only when update() answers "ok".
+    turn: dict = {}
+
+    def _take_turn(value):
+        """Under this memory's lock: look at the gates again on the locked value, query the
+        daemon, render, and give the new value. A gate that says no gives the value back."""
+        memory = _memory_of(value)
         now = time.time()
-        last_fire = state.get("last_fire_ts", 0)
-        if isinstance(last_fire, (int, float)) and (now - last_fire) < cfg["cooldown_seconds"]:
-            return ""
-
-        # Gate 3 — high-IDF novel terms in the pending tool call.
-        # extract_keywords returns (token, idf_score) PAIRS — unwrap to tokens
-        # (#1696 reviewer-fairy blocker: the flat-string treatment TypeError'd
-        # against the real module and was masked by a wrong-contract test stub).
-        runtime_dir = _resolve_runtime_dir()
-        if runtime_dir not in sys.path:
-            sys.path.insert(0, runtime_dir)
-        try:
-            from engram_idf import extract_keywords, STOPWORDS, JUNK_STOPLIST
-            # Resolve the None sentinel from _in_turn_config() to the canonical
-            # shared list now that the import has succeeded (#1784). A
-            # config-supplied frozenset — including an empty one (filtering
-            # disabled) — passes through unchanged.
-            junk = cfg["junk_stoplist"] if cfg["junk_stoplist"] is not None else JUNK_STOPLIST
-            # #3665: with the owner flag ON the fire's shared shim stands in for the
-            # connection (the SQL strings below are registry templates, byte for byte).
-            owner = _owner_active()
-            conn = _owner_conn() if owner else connect_regular_ro(DB_PATH, timeout=1.0)
-            try:
-                # #3740: the current-node count, when this site computes it, is
-                # handed to extract_keywords so the COUNT runs once per fire.
-                n_docs = None
-                if cfg["min_idf"] is not None:
-                    effective_min_idf = cfg["min_idf"]
-                else:
-                    n_docs = conn.execute(
-                        "SELECT COUNT(*) FROM nodes WHERE is_current = 1"
-                    ).fetchone()[0]
-                    if n_docs == 0:
-                        return ""
-                    effective_min_idf = cfg["min_idf_ratio"] * math.log(n_docs)
-                # rec-3 (#266) round 2 (colleague-review suggestion): exclude
-                # junk tokens BEFORE the top_k cut, so >=5 high-IDF junk tokens
-                # can't crowd a real lower-ranked term out of `pairs` entirely.
-                # MERGE with the built-in STOPWORDS -- never replace, which
-                # would drop common-English stopword filtering. The post-filter
-                # below stays as a backstop.
-                pairs = extract_keywords(
-                    conn, match_target, min_idf=effective_min_idf, top_k=5,
-                    stopwords=STOPWORDS | junk, n_docs=n_docs)
-            finally:
-                if not owner:
-                    conn.close()
-            terms = [tok for tok, _score in pairs]
-            # rec-3 (#266): drop junk-class shell/code tokens BEFORE the
-            # novelty check + fire, so execution noise neither triggers recall
-            # nor pollutes the term-memory/ledger. Targeted, not a min_idf bump.
-            terms = _apply_junk_stoplist(terms, junk)
-        except Exception as exc:
-            # #3665: an owner failure here is recorded for the loud notice (the site still
-            # returns ""); anything else is swallowed exactly as before.
-            _record_owner_failure("check_in_turn_recall", exc)
-            return ""
-        if not terms:
-            return ""
-        seen_terms = {t for ts in state.get("recent_term_sets", []) if isinstance(ts, list) for t in ts}
-        novel = [t for t in terms if t not in seen_terms]
+        if _cooling(memory, now, cfg["cooldown_seconds"]):
+            return value
+        novel = _novel_terms(memory, terms)
         if not novel:
-            return ""
-
-        def _write_state() -> None:
-            """Best-effort atomic state write via _hooklib.atomic_write_json()
-            (tmp + os.replace so a concurrent reader never sees a truncated
-            file; a lost race only risks an early re-fire, which is
-            acceptable for this T2 channel)."""
-            try:
-                atomic_write_json(str(STATE_PATH), state)
-            except OSError:
-                pass
-
-        def _record_fire() -> None:
-            """Stamp cooldown + term-set memory. Runs on EVERY gate-pass — also
-            when nothing new rendered — so a near-miss (novel terms, daemon hits
-            all already-rendered) cannot re-trigger the daemon on every call
-            (#1696 reviewer-fairy: the render-only stamping bypassed gate 2)."""
-            state["last_fire_ts"] = now
-            term_sets = state.get("recent_term_sets", [])
-            if not isinstance(term_sets, list):
-                term_sets = []
-            term_sets.append(list(terms))
-            state["recent_term_sets"] = term_sets[-_RECENT_TERM_SETS_KEPT:]
-
-        def _ledger_entry(outcome: str, match_count: int, rendered_ids_: list, skipped_recent_: int) -> dict:
-            # #4395: main() passes the fields it read once; a legacy caller that
-            # passes only hook_input gets them derived from it (same helper).
-            _agent = agent_fields if agent_fields is not None else _agent_fields(hook_input)
-            return {
-                **_agent,
-                "ts": now,
-                "session_id": hook_input.get("session_id") if hook_input else None,
-                "transcript_path": hook_input.get("transcript_path") if hook_input else None,
-                "tool_name": hook_input.get("tool_name") if hook_input else None,
-                "novel_terms": novel,
-                "terms": terms,
-                "effective_min_idf": effective_min_idf,
-                "match_count": match_count,
-                "rendered_ids": rendered_ids_,
-                "skipped_recent": skipped_recent_,
-                "cooldown_seconds": cfg["cooldown_seconds"],
-                "outcome": outcome,
-            }
-
-        # Route ledger (#3458 A): one line per gate-passing fire when the
-        # probe is live for this session (opt-in by presence, fail-open --
-        # see _hooklib.write_route_ledger). Observation only. This route has
-        # no FTS fallback (daemon-only), so source is always "daemon"; a
-        # daemon that returned nothing records zero candidates.
-        recall_query = " ".join(novel)
-
-        def _route_ledger(result_, shown_: list, cut_: dict) -> None:
-            if not hook_input:
-                return
-            try:
-                _build, _rc = _focused_read_conn()
-                if not _build:
-                    return
-                write_route_ledger(
-                    "tool_recall", hook_input.get("session_id"),
-                    tool_fire_key(hook_input.get("tool_name"), hook_input.get("tool_input")),
-                    recall_query, result_, shown_, cut_,
-                    source="daemon", default_cut="not_in_pool",
-                    extra={"novel_terms": list(novel)},
-                    read_conn=_rc,
-                    on_failure=lambda _e: _record_owner_failure("focused_ids", _e),
-                )
-            except Exception as exc:  # e.g. an unserialisable tool_input: fail-open
-                print(f"route-ledger: {type(exc).__name__}: {exc}"[:300], file=sys.stderr)
-            # #3613 S1 / #3670: the shown record is NOT appended here (this runs
-            # before anything is printed). The pending ids are handed to main(),
-            # which appends once the response was written out, still after the
-            # ledger's resolver read its sources. Written whatever the
-            # exclusion kill switch says.
-            if record_out is not None:
-                record_out["ids"] = list(shown_)
+            return value
 
         # Gate passed — query the daemon with the novel terms.
-        result = _query_recall_daemon(recall_query)
+        result = _query_recall_daemon(" ".join(novel))
+        turn.update(now=now, novel=novel, result=result, ids=[], cut={}, skipped=0, text="")
         if not result or not result.get("match_count"):
-            _route_ledger(result, [], {})
-            _record_fire()
-            _write_state()
-            _append_ledger(lambda: _ledger_entry("no_matches", 0, [], 0))
-            return ""
+            turn["outcome"] = "no_matches"
+            return _remember(memory, now, terms, [])
 
-        recent_ids = set(state.get("recent_ids", []))
+        recent_ids = {i for _, i in memory["ids"]}
         lines = []
         rendered_ids = []
         skipped_recent = 0
@@ -2450,41 +2354,82 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
                 tail_cut = len(lines) - keep
                 lines = lines[:keep]
                 rendered_ids = rendered_ids[:keep]
+        turn.update(ids=rendered_ids, cut=_cut_names, skipped=skipped_recent, tail_cut=tail_cut)
+        if lines:
+            turn["outcome"] = "rendered"
+            turn["text"] = (
+                f"[ENGRAM in-turn recall — novel terms: {', '.join(novel)}]\n"
+                + "\n".join(lines)
+                + _RECALL_FOOTER
+            )
+        else:
+            turn["outcome"] = "budget_cut" if tail_cut else "all_suppressed"
+        return _remember(memory, now, terms, rendered_ids)
+
+    if store.update(_MEMORY_STATE, mind, _take_turn, best_effort=True) != "ok" or not turn:
+        return ""
+
+    # The memory is saved: from here the fire is recorded and its text may leave.
+    novel, result = turn["novel"], turn["result"]
+
+    def _ledger_entry() -> dict:
+        # #4395: main() passes the fields it read once; a legacy caller that
+        # passes only hook_input gets them derived from it (same helper).
+        _agent = agent_fields if agent_fields is not None else _agent_fields(hook_input)
+        return {
+            **_agent,
+            "ts": turn["now"],
+            "session_id": hook_input.get("session_id") if hook_input else None,
+            "transcript_path": hook_input.get("transcript_path") if hook_input else None,
+            "tool_name": hook_input.get("tool_name") if hook_input else None,
+            "novel_terms": novel,
+            "terms": terms,
+            "effective_min_idf": effective_min_idf,
+            "match_count": result.get("match_count", 0) if turn["outcome"] != "no_matches" else 0,
+            "rendered_ids": turn["ids"],
+            "skipped_recent": turn["skipped"],
+            "cooldown_seconds": cfg["cooldown_seconds"],
+            "outcome": turn["outcome"],
+        }
+
+    # Route ledger (#3458 A): one line per gate-passing fire when the
+    # probe is live for this session (opt-in by presence, fail-open --
+    # see _hooklib.write_route_ledger). Observation only. This route has
+    # no FTS fallback (daemon-only), so source is always "daemon"; a
+    # daemon that returned nothing records zero candidates.
+    recall_query = " ".join(novel)  # the query the daemon was asked
+
+    def _route_ledger(result_, shown_: list, cut_: dict) -> None:
+        if not hook_input:
+            return
+        try:
+            _build, _rc = _focused_read_conn()
+            if not _build:
+                return
+            write_route_ledger(
+                "tool_recall", hook_input.get("session_id"),
+                tool_fire_key(hook_input.get("tool_name"), hook_input.get("tool_input")),
+                recall_query, result_, shown_, cut_,
+                source="daemon", default_cut="not_in_pool",
+                extra={"novel_terms": list(novel)},
+                read_conn=_rc,
+                on_failure=lambda _e: _record_owner_failure("focused_ids", _e),
+            )
+        except Exception as exc:  # e.g. an unserialisable tool_input: fail-open
+            print(f"route-ledger: {type(exc).__name__}: {exc}"[:300], file=sys.stderr)
+        # #3613 S1 / #3670: the shown record is NOT appended here (this runs
+        # before anything is printed). The pending ids are handed to main(),
+        # which appends once the response was written out, still after the
+        # ledger's resolver read its sources. Written whatever the
+        # exclusion kill switch says.
         if record_out is not None:
-            record_out["tail_cut_lines"] = tail_cut
+            record_out["ids"] = list(shown_)
 
-        _route_ledger(result, rendered_ids, _cut_names)
-        _record_fire()
-        if not lines:
-            _write_state()
-            _outcome = "budget_cut" if tail_cut else "all_suppressed"
-            _append_ledger(lambda: _ledger_entry(_outcome, result.get("match_count", 0), [], skipped_recent))
-            return ""
-
-        ids = state.get("recent_ids", [])
-        if not isinstance(ids, list):
-            ids = []
-        ids.extend(rendered_ids)
-        state["recent_ids"] = ids[-_RECENT_IDS_KEPT:]
-        _write_state()
-        _append_ledger(lambda: _ledger_entry("rendered", result.get("match_count", 0), rendered_ids, skipped_recent))
-
-        return (
-            f"[ENGRAM in-turn recall — novel terms: {', '.join(novel)}]\n"
-            + "\n".join(lines)
-            + _RECALL_FOOTER
-        )
-    finally:
-        if lock_fd is not None and lock_acquired:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            except Exception:
-                pass
-        if lock_fd is not None:
-            try:
-                os.close(lock_fd)
-            except Exception:
-                pass
+    if "tail_cut" in turn and record_out is not None:  # not set on the no-matches path
+        record_out["tail_cut_lines"] = turn["tail_cut"]
+    _route_ledger(result, turn["ids"], turn["cut"])
+    _append_ledger(_ledger_entry)
+    return turn["text"]
 
 
 # ---------------------------------------------------------------------------

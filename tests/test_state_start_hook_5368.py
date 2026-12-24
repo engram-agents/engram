@@ -34,6 +34,10 @@ SID = "start-session"
 SEEN = "cleanup-seen"
 DATES = 7
 OLD = 20 + DATES  # days: old enough to be due at the first of the seven dates
+_LOST = ('{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "This session had no '
+         'saved state of its own, so it starts empty. A hint you already saw may come once more."}}\n')
+_NO_TRANSCRIPT = ('{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "No transcript '
+                  'was named for this session: its hint memory is kept without a record."}}\n')
 
 
 def _env(tmp_path, home):
@@ -56,9 +60,9 @@ class Seat:
         self.transcripts.mkdir()
         self.store = StateStore(self.home)
 
-    def run(self, payload, hook=HOOK, setup=None, extra_env=None):
+    def run(self, payload, hook=HOOK, setup=None, extra_env=None, out=""):
         """`payload` is a dict (sent as JSON) or the raw text. `setup` is code that patches
-        engram_state in the hook's process before the hook runs."""
+        engram_state in the hook's process before the hook runs. `out` is the whole stdout."""
         env = dict(_env(self.tmp, self.home), **(extra_env or {}))
         assert env["ENGRAM_HOME"] == str(self.home)
         if setup is None:
@@ -71,7 +75,7 @@ class Seat:
         done = subprocess.run(argv, input=text, capture_output=True, text=True, env=env, cwd=str(self.tmp),
                               timeout=60)
         assert done.returncode == 0, done.stderr
-        assert done.stdout == ""
+        assert done.stdout == out
         return done.stderr.splitlines()
 
     def seed(self, start=SID):
@@ -237,7 +241,7 @@ def test_a_session_resumed_after_its_folder_went_starts_afresh(seat):
     words = path.read_bytes()
     seat.run(good(seat.transcript("other.jsonl"), sid="other"))
     assert not seat.folder("long-trip").exists()
-    assert seat.run(good(path, sid="long-trip", source="resume")) == []
+    assert seat.run(good(path, sid="long-trip", source="resume"), out=_LOST) == []
     assert json.loads(seat.record_file("long-trip").read_text()) == {"path": str(path)}
     assert path.read_bytes() == words
     # its transcript is still weeks old here; the new folder is young, so eight more dates do not remove it
@@ -252,7 +256,8 @@ def test_every_source_gives_the_same_result(seat, source):
     path = seat.transcript("t.jsonl")
     seat.plant("old-one", seat.transcript("old.jsonl", days=OLD))
     seat.seed()
-    assert len(seat.run(good(path, source=source))) == 1  # the line of the removed folder
+    out = _LOST if source in ("resume", "compact") else ""
+    assert len(seat.run(good(path, source=source), out=out)) == 1  # the line of the removed folder
     assert json.loads(seat.record_file().read_text()) == {"path": str(path)}
     assert not seat.folder("old-one").exists()
 
@@ -643,16 +648,13 @@ def test_the_built_hook_writes_the_given_path_of_a_main_mind(seat, source):
     (seat.tmp / "link").symlink_to(seat.transcripts)
     given = str(seat.tmp / "link" / "t.jsonl")
     extra = {"source": source, "agent_transcript_path": "/another.jsonl"}
-    assert seat.run(good(given, **extra), hook=_plugin(seat, "claude-code")) == []
+    out = _LOST if source in ("resume", "compact") else ""
+    assert seat.run(good(given, **extra), hook=_plugin(seat, "claude-code"), out=out) == []
     assert json.loads(seat.record_file().read_text()) == {"path": given}
 
 
 # ---------------------------------------------------------------- the two lines to the agent
 
-_LOST = ('{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "This session had no '
-         'saved state of its own, so it starts empty. A hint you already saw may come once more."}}\n')
-_NO_TRANSCRIPT = ('{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "No transcript '
-                  'was named for this session: its hint memory is kept without a record."}}\n')
 _HOSTILE = 'a "quote"\nand a {brace} }] %s {0}'
 
 

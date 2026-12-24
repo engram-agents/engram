@@ -25,6 +25,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import re
 import sys
 import types
@@ -274,7 +275,7 @@ def _fire(mod, monkeypatch, response, tool_input=None, session=SESSION):
     monkeypatch.setattr(mod, "_query_recall_daemon", lambda q, top_k=5: response)
     hook_input = {"session_id": session, "transcript_path": "", "tool_name": "Bash",
                   "tool_input": tool_input or {"command": "ls"}}
-    Path(os.environ["ENGRAM_HOME"], "in-turn-recall-state.json").unlink(missing_ok=True)
+    shutil.rmtree(Path(os.environ["ENGRAM_HOME"], "state"), ignore_errors=True)  # no recall memory
     err = io.StringIO()
     with patch("sys.stderr", err):
         pending = {}

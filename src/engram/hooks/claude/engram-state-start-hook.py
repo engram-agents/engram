@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """engram-state-start-hook.py: SessionStart, the main mind's transcript record and then cleanup.
 
-At every SessionStart of a main session, whatever its source:
+At every SessionStart of a main session:
 
+0. say one of two fixed lines to the agent, or nothing. When the mind has no transcript record: at
+   `resume` or `compact`, that it starts empty (for a mind without a usable path only when its recall
+   memory is missing too); at `startup`, `clear` or `fork`, for a mind without a usable path, that no
+   transcript was named. This comes before step 1, which would hide that the record was missing;
 1. write the `transcript-path` state of this mind when the payload has a usable path, also when the
    record already holds it: a session that is resumed after a long pause has an old folder and an old
    transcript, and until its first word other sessions' starts could count that folder, and on a later
@@ -18,9 +22,9 @@ It is its own command and not a call in engram-session-start-hook.py: that hook 
 and its own comment puts its worst case near 4 s, so a slow cleanup there could cost a session its
 whole start context.
 
-It never prints on stdout and always exits 0. Each step of this hook that fails gives one stderr line
-with the exception's class name only, never its text, which can hold a path. The state module prints
-lines of its own.
+On stdout it prints one of those two lines or nothing, and it always exits 0. Each step of this hook
+that fails gives one stderr line with the exception's class name only, never its text, which can hold a
+path. The state module prints lines of its own.
 """
 
 import json
@@ -35,6 +39,12 @@ from _hooklib import engram_home_or_exit, resolve_runtime_dir  # noqa: E402
 ENGRAM_HOME = str(engram_home_or_exit())
 
 TRANSCRIPT_STATE = "transcript-path"
+MEMORY_STATE = "in-turn-recall"
+# The whole output lines: nothing from the payload, a state or a path enters them.
+LINE_LOST = ('{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "This session had no '
+             'saved state of its own, so it starts empty. A hint you already saw may come once more."}}')
+LINE_NO_TRANSCRIPT = ('{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "No transcript '
+                      'was named for this session: its hint memory is kept without a record."}}')
 BUSY_WAIT_SECONDS = 1.0
 
 
@@ -60,13 +70,27 @@ def _record(state, mind, path):
         time.sleep(0.02)
 
 
+def _tell(state, mind, source, path):
+    """One of the two lines or nothing. A record or memory that is there but cannot be read, or is
+    corrupt, is not a lost one."""
+    lost = source in ("resume", "compact")
+    if not (lost or (path is None and source in ("startup", "clear", "fork"))):
+        return
+    if state.read(TRANSCRIPT_STATE, mind).status != "missing":
+        return
+    if lost and path is None and state.read(MEMORY_STATE, mind).status != "missing":
+        return
+    sys.stdout.write((LINE_LOST if lost else LINE_NO_TRANSCRIPT) + "\n")
+    sys.stdout.flush()
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
     except Exception:
         payload = None
     if isinstance(payload, dict) and "agent_id" in payload:
-        return  # a helper's fire: its record is not made yet, and it starts no cleanup
+        return  # a helper's fire: it is told nothing, writes no record here and starts no cleanup
     try:
         runtime_dir = resolve_runtime_dir(ENGRAM_HOME, "engram_state.py")
         if runtime_dir not in sys.path:
@@ -80,7 +104,12 @@ def main():
         _say("no usable session in the payload; nothing done")
         return
     try:
-        _record(engram_state, mind, engram_state.transcript_path_of(payload, detect_harness()))
+        path = engram_state.transcript_path_of(payload, detect_harness())
+        try:
+            _tell(engram_state, mind, payload.get("source"), path)
+        except Exception as exc:
+            _say("line step failed: %s" % type(exc).__name__)
+        _record(engram_state, mind, path)
     except Exception as exc:
         _say("record step failed: %s" % type(exc).__name__)
     try:

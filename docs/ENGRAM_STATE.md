@@ -3,9 +3,10 @@
 This file is generated from `src/engram/engram_state_list.py` by `engram_state.py --readme`.
 Do not edit it by hand.
 
-One hook uses the state module: at session start it writes the main mind's transcript record and then
-runs cleanup. That record and the note of cleanup's looks (`cleanup-seen`) are the only states under
-`state/`; no other state has moved (engram 5368).
+Two hooks use the state module. At session start the main mind's transcript record is written and then
+cleanup runs. The in-turn recall hook keeps the memory of each mind (`in-turn-recall`) there and writes
+that mind's transcript record before it. Those two states and the note of cleanup's looks
+(`cleanup-seen`) are the only ones under `state/`; no other state has moved (engram 5368).
 
 ## The question
 
@@ -99,22 +100,26 @@ not under `state/`, the file may use another format; its description says so.
 
 #### `transcript-path`
 
-The path of one mind's transcript, as {"path": "<absolute path>"}. Cleanup stats it, never opens it, to see whether the mind is still in use. Written at session start, for the main mind only.
+The path of one mind's transcript, as {"path": "<absolute path>"}. Cleanup stats it, never opens it, to see whether the mind is still in use. Written at session start for the main mind, and by the in-turn recall hook before it writes the memory of a mind, main or helper.
 
 - Where: `state/`
-- Written by: `hooks/claude/engram-state-start-hook.py`
+- Written by: `hooks/claude/engram-state-start-hook.py`, `hooks/claude/engram-lesson-tripwire-hook.py`
 - Shape: `json`; grows: fixed; can hold words from the work: yes
 - Limit: 65536 bytes; on compaction: keep; when corrupt: set_aside
-- Lost when the folder goes: Nothing that the next start of the session does not write again.
+- Lost when the folder goes: Nothing that the next start of the session, or the next recall of the mind, does not write again.
 - When missing: Cleanup keeps the folder for 90 quiet days and not 14.
 
-#### `in-turn-recall-state`
+#### `in-turn-recall`
 
-Recent search terms and shown node ids of the in-turn recall hook. One list for every mind today.
+What the in-turn recall hook showed one mind lately, as {"last_fire_ts": <time>, "terms": [[<time>, [<term>, ...]], ...], "ids": [[<time>, <node id>], ...]}: the newest 10 term sets and 30 ids. Each write drops entries older than 14 days or later than now.
 
-- Where: `in-turn-recall-state.json`
+- Where: `state/`
 - Written by: `hooks/claude/engram-lesson-tripwire-hook.py`
 - Shape: `json`; grows: trimmed; can hold words from the work: yes
+- Limit: 65536 bytes; on compaction: keep; when corrupt: set_aside
+- Lost when the folder goes: The search terms and node ids that this mind was shown lately.
+- When missing: The hook starts with an empty memory, so a hint this mind already had can be shown once more.
+- Without a transcript record: What is lost with such a folder is one repeated hint.
 
 #### `shown`
 

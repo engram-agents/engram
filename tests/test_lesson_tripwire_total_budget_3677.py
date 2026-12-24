@@ -139,7 +139,9 @@ def flat(tmp_path_factory):
     for p in HOOK_SRC_DIR.glob("*.py"):
         shutil.copy(p, new / p.name)
     # the deployed layout ships the flag helper at the plugin root (#3665)
-    shutil.copy(PROJECT_ROOT / "src" / "engram" / "engramd_owner_flags.py", root / "engramd_owner_flags.py")
+    # and the runtime modules beside it: the flag helper (#3665), the state module (engram 5368)
+    for p in (PROJECT_ROOT / "src" / "engram").glob("*.py"):
+        shutil.copy(p, root / p.name)
     dev = root / "dev"
     shutil.copytree(new, dev)
     dev_error = None
@@ -211,8 +213,11 @@ class Run:
         return [json.loads(x) for x in p.read_text().splitlines() if x.strip()] if p.exists() else []
 
     def state(self):
-        p = self.home / "in-turn-recall-state.json"
+        p = self.home / "state" / "minds" / SESSION / "main" / "in-turn-recall.json"
         return json.loads(p.read_text()) if p.exists() else {}
+
+    def shown_ids_remembered(self):
+        return [i for _, i in self.state()["ids"]]
 
     def shown(self):
         return self.read_jsonl(f"sessions/{SESSION}.shown.jsonl")
@@ -367,13 +372,26 @@ def _scrub(obj):
     return obj
 
 
+def _memory_shown(r):
+    """What was remembered, without the times: the base hook keeps it in one seat-wide file, the
+    new hook in the memory of the mind (engram 5368). Both sides must remember the same."""
+    old = r.home / "in-turn-recall-state.json"
+    if old.exists():
+        value = json.loads(old.read_text())
+        return {"terms": value.get("recent_term_sets", []), "ids": value.get("recent_ids", [])}
+    value = r.state()
+    if not value:
+        return {}
+    return {"terms": [terms for _, terms in value["terms"]], "ids": [nid for _, nid in value["ids"]]}
+
+
 def _snapshot(r):
     ws4 = []
     for row in r.ws4():
         row = dict(row)
         row.pop("chain_cut", None)  # the one additive field (C9), asserted separately
         ws4.append(row)
-    return {"stdout": _norm(r.out["stdout"]), "rc": r.rc, "state": _scrub(r.state()),
+    return {"stdout": _norm(r.out["stdout"]), "rc": r.rc, "state": _scrub(_memory_shown(r)),
             "shown": _scrub(r.shown()), "routes": _scrub(r.routes()),
             "fires": _scrub(r.fires()), "ws4": _scrub(ws4)}
 
@@ -500,7 +518,7 @@ def test_c4_state_recent_ids_only_survivors_and_cut_id_shown_again(flat, tmp_pat
     r, nudge, lines, ids = _cut_scenario(flat, tmp_path, block_len=7000, line_len=900, sub="s")
     k = expected_keep(lines, B - 64 - (BLOCK_OVERHEAD + len(nudge)) - 1)
     assert 0 < k < 3
-    assert r.state()["recent_ids"] == ids[:k]
+    assert r.shown_ids_remembered() == ids[:k]
     # next fire (same ENGRAM_HOME, new terms, a small block => room): the cut ids come back
     base = tmp_path / "s"
     sp = base / "scen2.json"
@@ -546,8 +564,8 @@ def test_c4_all_cut_outcome_budget_cut_returns_empty_and_counts_the_fire(flat, t
     r, nudge, lines, ids = _cut_scenario(flat, tmp_path, block_len=B - 150, line_len=400, sub="ac")
     row = r.fires()[-1]
     assert row["outcome"] == "budget_cut" and row["rendered_ids"] == []
-    assert r.state()["last_fire_ts"] > 0 and r.state().get("recent_term_sets")
-    assert r.state().get("recent_ids", []) == []
+    assert r.state()["last_fire_ts"] > 0 and r.state()["terms"]
+    assert r.shown_ids_remembered() == []
     route = r.routes()[0]
     assert route["shown"] == [] and all(v == "tail_budget" for v in route["cut"].values())
     assert r.shown()[-1]["ids"] == []

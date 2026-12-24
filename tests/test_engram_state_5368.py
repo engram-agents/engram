@@ -3504,7 +3504,8 @@ def test_cl_the_real_record_entry():
     entry = next(e for e in engram_state.STATES if e["name"] == TP)
     assert (entry["scope"], entry["shape"], entry["sensitive"], entry["where"], entry.get("on_compact", "keep"),
             entry["writers"]) == ("mind", "json", True, "state/", "keep",
-                                  ["hooks/claude/engram-state-start-hook.py"])
+                                  ["hooks/claude/engram-state-start-hook.py",
+                                   "hooks/claude/engram-lesson-tripwire-hook.py"])
 
 
 def test_cl_the_transcript_is_never_opened(world, monkeypatch):

@@ -223,7 +223,7 @@ def _fake_tripwire(tool, tmp_path, monkeypatch, log):
     def main():
         m = fire.prepare()
         with open(log / f"{os.getpid()}.json", "w") as f:
-            json.dump({"pid": os.getpid(), "paths": [str(m.STATE_PATH), str(m.LEDGER_PATH),
+            json.dump({"pid": os.getpid(), "paths": [str(fire.memory_path()), str(m.LEDGER_PATH),
                                                      str(m.PREVENTION_LEDGER_PATH)],
                        "sid": fire._local.sid, "probe": str(fire._local.probe)}, f)
 
@@ -238,12 +238,12 @@ def _identity_of(log: Path):
 @isolated
 def test_c4_tripwire_children_have_process_unique_state_session_and_probe(tool, tmp_path, monkeypatch):
     """Mutation: build the child tag WITHOUT the pid (a constant per path) -> the children share
-    STATE/LEDGER/PREVENTION paths, session id and probe dir -> red."""
+    memory/LEDGER/PREVENTION paths, session id and probe dir -> red."""
     log = tmp_path / "log"
     log.mkdir()
     fire = _fake_tripwire(tool, tmp_path, monkeypatch, log)
     fire.prepare()   # the parent's own binding (the warm-up did this)
-    parent = {"paths": [str(fire.prepare().STATE_PATH), str(fire.prepare().LEDGER_PATH),
+    parent = {"paths": [str(fire.memory_path()), str(fire.prepare().LEDGER_PATH),
                         str(fire.prepare().PREVENTION_LEDGER_PATH)], "sid": fire._local.sid,
               "probe": str(fire._local.probe)}
     tool._contended_phase(fire, fire.reset, 2, 2)

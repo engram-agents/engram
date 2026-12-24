@@ -31,7 +31,9 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import sys
+import time
 import types
 from pathlib import Path
 from unittest.mock import patch
@@ -43,6 +45,7 @@ SRC_ENGRAM = PROJECT_ROOT / "src" / "engram"
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.append(str(SRC_ENGRAM))
 from engram_idf import JUNK_STOPLIST as _REAL_JUNK_STOPLIST  # noqa: E402
+from engram_state import Mind, StateStore  # noqa: E402
 
 HOOK_DIR = SRC_ENGRAM / "hooks" / "claude"
 TRIPWIRE_PATH = HOOK_DIR / "engram-lesson-tripwire-hook.py"
@@ -76,6 +79,11 @@ def _home(tmp_path, monkeypatch):
 
 def _eh() -> Path:
     return Path(os.environ["ENGRAM_HOME"])
+
+
+def _forget():
+    """Drop every mind's recall memory."""
+    shutil.rmtree(_eh() / "state", ignore_errors=True)
 
 
 def _record(session=SESSION):
@@ -142,11 +150,11 @@ def _hook_input(command="alphaterm betaterm", session=SESSION):
 def _main(mod, monkeypatch, response, *, stdout=None, recent=None, command="alphaterm betaterm"):
     """Run mod.main() in-process. Returns (stdout text, raised exception or None)."""
     monkeypatch.setattr(mod, "_query_recall_daemon", lambda q, top_k=5: response)
-    state = _eh() / "in-turn-recall-state.json"
-    if state.exists():
-        state.unlink()
+    _forget()
     if recent:
-        state.write_text(json.dumps({"recent_ids": list(recent)}))
+        now = time.time()
+        StateStore(_eh()).write("in-turn-recall", Mind(SESSION),
+                                {"last_fire_ts": 0, "terms": [], "ids": [[now, i] for i in recent]})
     out, err = (stdout if stdout is not None else io.StringIO()), io.StringIO()
     stdin = json.dumps(_hook_input(command))
     raised = None
@@ -361,18 +369,20 @@ def test_t6_other_callers_same_string_and_no_shown_record(tmp_path, monkeypatch,
     monkeypatch.setattr(mod, "_query_recall_daemon", lambda q, top_k=5: _response(_ids(1, 2)))
     hi = _hook_input() if with_input else None
     out = mod.check_in_turn_recall("Bash alphaterm betaterm", hi)
+    if not with_input:  # no payload names no mind: no recall at all
+        assert out == "" and _record() == []
+        return
     assert out.startswith("[ENGRAM in-turn recall") and "[ob_1]" in out and "[ob_2]" in out
     assert _record() == []
-    if with_input:
-        rows = _probe_lines(tmp_path, "tool_recall")
-        assert len(rows) == 1 and rows[0]["shown"] == _ids(1, 2)
+    rows = _probe_lines(tmp_path, "tool_recall")
+    assert len(rows) == 1 and rows[0]["shown"] == _ids(1, 2)
 
 
-def test_t6_one_positional_argument_still_works(monkeypatch):
-    """[GUARD] the perf bench calls check_in_turn_recall(target) only."""
+def test_t6_two_positional_arguments_still_work(monkeypatch):
+    """[GUARD] the perf bench calls check_in_turn_recall(target, hook_input) only."""
     mod = _load("t6c")
     monkeypatch.setattr(mod, "_query_recall_daemon", lambda q, top_k=5: _response(_ids(1)))
-    assert "[ob_1]" in mod.check_in_turn_recall("Bash alphaterm betaterm")
+    assert "[ob_1]" in mod.check_in_turn_recall("Bash alphaterm betaterm", _hook_input())
     assert _record() == []
 
 
@@ -497,8 +507,9 @@ def test_b4_small_recall_after_a_huge_block_still_records_empty(monkeypatch):
     _bypass_total_budget_pass(mod, monkeypatch)
     _budget(monkeypatch, mod, 1500)
     _with_lesson(mod, monkeypatch, 1400)
-    recall_len = len(mod.check_in_turn_recall("Bash alphaterm betaterm"))
-    assert recall_len < 1500  # the recall alone would fit
+    monkeypatch.setattr(mod, "_query_recall_daemon", lambda q, top_k=5: _response(_ids(1)))
+    recall_len = len(mod.check_in_turn_recall("Bash alphaterm betaterm", _hook_input()))
+    assert 0 < recall_len < 1500  # the recall alone would fit
     out, _ = _main(mod, monkeypatch, _response(_ids(1)))
     assert len(_ctx(out)) > 1500
     assert [r["ids"] for r in _record()] == [[]]

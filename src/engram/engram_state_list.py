@@ -1,7 +1,8 @@
 """The declared list of ENGRAM's internal state (engram 5368).
 
 One entry per state. `engram_state.py` reads and writes the entries whose `where` is `state/`.
-Only `transcript-path` is there; every other entry describes a file at its present path.
+`transcript-path`, `cleanup-seen` and `in-turn-recall` are there; every other entry describes a file at
+its present path.
 
 Plain literals only: no import, no call, no f-string. A test parses the list without running it.
 
@@ -34,15 +35,17 @@ STATES = [
         "name": "transcript-path",
         "scope": "mind",
         "about": "The path of one mind's transcript, as {\"path\": \"<absolute path>\"}. Cleanup stats it, "
-                 "never opens it, to see whether the mind is still in use. Written at session start, for the "
-                 "main mind only.",
-        "writers": ["hooks/claude/engram-state-start-hook.py"],
+                 "never opens it, to see whether the mind is still in use. Written at session start for the "
+                 "main mind, and by the in-turn recall hook before it writes the memory of a mind, main or "
+                 "helper.",
+        "writers": ["hooks/claude/engram-state-start-hook.py", "hooks/claude/engram-lesson-tripwire-hook.py"],
         "shape": "json",
         "where": "state/",
         "grows": "fixed",
         "sensitive": True,
         "on_compact": "keep",
-        "lost": "Nothing that the next start of the session does not write again.",
+        "lost": "Nothing that the next start of the session, or the next recall of the mind, does not write "
+                "again.",
         "when_missing": "Cleanup keeps the folder for 90 quiet days and not 14.",
     },
     # New seat state, under state/
@@ -63,14 +66,21 @@ STATES = [
     },
     # Mind state that helpers reach (all shared or half shared today)
     {
-        "name": "in-turn-recall-state",
+        "name": "in-turn-recall",
         "scope": "mind",
-        "about": "Recent search terms and shown node ids of the in-turn recall hook. One list for every mind today.",
+        "about": "What the in-turn recall hook showed one mind lately, as {\"last_fire_ts\": <time>, \"terms\": "
+                 "[[<time>, [<term>, ...]], ...], \"ids\": [[<time>, <node id>], ...]}: the newest 10 term sets "
+                 "and 30 ids. Each write drops entries older than 14 days or later than now.",
         "writers": ["hooks/claude/engram-lesson-tripwire-hook.py"],
         "shape": "json",
-        "where": "in-turn-recall-state.json",
+        "where": "state/",
         "grows": "trimmed",
         "sensitive": True,
+        "on_compact": "keep",
+        "lost": "The search terms and node ids that this mind was shown lately.",
+        "when_missing": "The hook starts with an empty memory, so a hint this mind already had can be shown once "
+                        "more.",
+        "without_record": "What is lost with such a folder is one repeated hint.",
     },
     {
         "name": "shown",

@@ -201,10 +201,23 @@ def test_malformed_agent_values_are_recorded_as_absent(tmp_path, monkeypatch, ba
     payload["agent_id"] = bad
     payload["agent_type"] = bad
     _, _, rows = _run(tmp_path, SUB, monkeypatch, payload_text=json.dumps(payload))
+    # A bad agent id names no mind, so there is no recall and no recall row (engram 5368).
+    assert rows["recall"] == []
+    for ledger in LEDGERS:
+        assert ledger == "recall" or rows[ledger]
+        for row in rows[ledger]:
+            assert "agent_id" not in row and "agent_type" not in row
+
+
+@pytest.mark.parametrize("bad", [None, "", 7, ["x"], {"a": 1}])
+def test_a_malformed_agent_type_alone_is_recorded_as_absent(tmp_path, monkeypatch, bad):
+    payload = json.loads((FIXTURES / SUB).read_text())
+    payload["agent_type"] = bad
+    _, _, rows = _run(tmp_path, SUB, monkeypatch, payload_text=json.dumps(payload))
     for ledger in LEDGERS:
         assert rows[ledger]
         for row in rows[ledger]:
-            assert "agent_id" not in row and "agent_type" not in row
+            assert row["agent_id"] == "a4091a71f52524e76" and "agent_type" not in row
 
 
 def test_only_agent_type_present_is_recorded_alone(tmp_path, monkeypatch):

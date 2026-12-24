@@ -148,6 +148,7 @@ UNSEEN = {
     # under state/: only the state module builds the path, from the entry's name
     "transcript-path",
     "cleanup-seen",
+    "in-turn-recall",
     # the directory comes in as a parameter and no call in the same file says what it is
     "engramd-owner-log", "engramd-pid",
     # an attribute holds the directory: of the object, or of the parsed command line
