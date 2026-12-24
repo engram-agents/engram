@@ -1974,7 +1974,8 @@ def _memory_of(value) -> dict:
 
 
 def _cooling(memory: dict, now: float, cooldown: int) -> bool:
-    return memory["last_fire_ts"] > now - cooldown
+    """A last fire later than now was written by a clock that was ahead: it holds nothing back."""
+    return now - cooldown < memory["last_fire_ts"] <= now
 
 
 def _novel_terms(memory: dict, terms: list) -> list:

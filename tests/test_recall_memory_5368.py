@@ -166,8 +166,9 @@ def seat(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------- what reaches prepare
 
+@pytest.mark.parametrize("harness", ["claude-code", "codex"])
 @pytest.mark.parametrize("agent", [None, "a1"])
-def test_the_right_mind_name_and_harness_word_reach_prepare(seat, agent):
+def test_the_right_mind_name_and_harness_word_reach_prepare(seat, agent, harness):
     asked = []
     real = StateStore.prepare
 
@@ -177,9 +178,9 @@ def test_the_right_mind_name_and_harness_word_reach_prepare(seat, agent):
         return mind
 
     seat.mp.setattr(StateStore, "prepare", spy)
-    seat.mp.setattr(seat.mod, "detect_harness", lambda: "claude-code")
+    seat.mp.setattr(seat.mod, "detect_harness", lambda: harness)
     assert HINT in seat.fire(agent=agent)
-    assert asked == [(str(seat.home), SID, agent, "claude-code", NAME, Mind(SID, agent))]
+    assert asked == [(str(seat.home), SID, agent, harness, NAME, Mind(SID, agent))]
 
 
 def test_the_memory_is_kept_in_the_folder_of_the_mind(seat):
@@ -445,6 +446,26 @@ def test_the_gates_are_looked_at_again_with_the_locked_value(seat, other, recall
     seat.probe()
     _nothing_left_the_function(seat, seat.fire("danger-cmd termalpha"))
     assert seat.queries == [] and seat.memory() == value
+    seat.memory_file().unlink()  # or the first look would stop the next call
+    # called directly: main() would hide an error
+    assert seat.mod.check_in_turn_recall("termalpha", seat.payload()) == ""
+
+
+def test_a_call_in_the_pause_after_a_hint_stops_before_any_work(seat, monkeypatch):
+    prepare_home(seat.home, cooldown_seconds=9999)
+    assert HINT in seat.fire()
+    done = []
+    monkeypatch.setattr(seat.mod, "connect_regular_ro", lambda *a, **k: done.append("database"))
+    monkeypatch.setattr(StateStore, "prepare", lambda *a, **k: done.append("prepare"))
+    assert seat.mod.check_in_turn_recall("termbeta", seat.payload("termbeta")) == ""
+    assert done == []
+
+
+def test_the_daemon_is_asked_for_the_new_terms_and_all_terms_are_remembered(seat):
+    seat.fire("termalpha")
+    seat.fire("termalpha termbeta")
+    assert seat.queries == ["termalpha", "termbeta"]
+    assert [ts for _, ts in seat.memory()["terms"]] == [["termalpha"], ["termalpha", "termbeta"]]
 
 
 # ---------------------------------------------------------------- age and shape
@@ -457,6 +478,15 @@ def test_entries_older_than_14_days_or_from_the_future_go_at_the_next_write(seat
     assert HINT in seat.fire()
     assert seat.terms() == ["termkept", "termalpha"]
     assert seat.ids() == ["id-kept", "ob_1"]
+
+
+@pytest.mark.parametrize("ahead", [60, 30 * DAY, float("inf")], ids=["a-minute", "30-days", "no-end"])
+@pytest.mark.parametrize("cooldown", [0, 60])
+def test_a_last_fire_from_the_future_holds_no_hint_back(seat, ahead, cooldown):
+    prepare_home(seat.home, cooldown_seconds=cooldown)
+    seat.plant({"last_fire_ts": time.time() + ahead, "terms": [], "ids": []})
+    assert HINT in seat.fire()
+    assert seat.memory()["last_fire_ts"] <= time.time()
 
 
 @pytest.mark.parametrize("value", [
