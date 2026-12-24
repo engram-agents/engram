@@ -3,10 +3,11 @@
 This file is generated from `src/engram/engram_state_list.py` by `engram_state.py --readme`.
 Do not edit it by hand.
 
-Two hooks use the state module. At session start the main mind's transcript record is written and then
-cleanup runs. The in-turn recall hook keeps the memory of each mind (`in-turn-recall`) there and writes
-that mind's transcript record before it. Those two states and the note of cleanup's looks
-(`cleanup-seen`) are the only ones under `state/`; no other state has moved (engram 5368).
+Three hooks use the state module. At session start the main mind's transcript record is written and then
+cleanup runs. The in-turn recall hook keeps the memory of each mind (`in-turn-recall`) there. That hook
+and the prompt hook keep the ids of the nodes that each mind was shown (`shown`). Both write that mind's
+transcript record first. Those three states and the note of cleanup's looks (`cleanup-seen`) are the
+only ones under `state/`; no other state has moved (engram 5368).
 
 ## The question
 

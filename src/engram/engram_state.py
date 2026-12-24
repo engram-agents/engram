@@ -1,9 +1,11 @@
 """Read and write ENGRAM's internal state: one home for the seat, one for each mind (engram 5368).
 
 The states are declared in `engram_state_list.py`. This module serves the entries whose `where` is
-`state/`; asking for a listed state that still lives at its old path raises `NotMoved`. Two hooks use
-it: `hooks/claude/engram-state-start-hook.py`, for the transcript record and `cleanup` at session start,
-and `hooks/claude/engram-lesson-tripwire-hook.py`, for the in-turn recall memory of each mind.
+`state/`; asking for a listed state that still lives at its old path raises `NotMoved`. Three hooks
+use it: `hooks/claude/engram-state-start-hook.py`, for the transcript record and `cleanup` at session
+start; `hooks/claude/engram-lesson-tripwire-hook.py`, for the in-turn recall memory of each mind; and
+that hook and `hooks/claude/engram-surface-hook.py`, through `hooks/claude/_hooklib.py`, for the record
+of the nodes that each mind was shown.
 
 Layout under the data directory (folders 0700, files 0600)::
 
@@ -1497,10 +1499,11 @@ _README_HEAD = """# ENGRAM internal state
 This file is generated from `src/engram/engram_state_list.py` by `engram_state.py --readme`.
 Do not edit it by hand.
 
-Two hooks use the state module. At session start the main mind's transcript record is written and then
-cleanup runs. The in-turn recall hook keeps the memory of each mind (`in-turn-recall`) there and writes
-that mind's transcript record before it. Those two states and the note of cleanup's looks
-(`cleanup-seen`) are the only ones under `state/`; no other state has moved (engram 5368).
+Three hooks use the state module. At session start the main mind's transcript record is written and then
+cleanup runs. The in-turn recall hook keeps the memory of each mind (`in-turn-recall`) there. That hook
+and the prompt hook keep the ids of the nodes that each mind was shown (`shown`). Both write that mind's
+transcript record first. Those three states and the note of cleanup's looks (`cleanup-seen`) are the
+only ones under `state/`; no other state has moved (engram 5368).
 
 ## The question
 

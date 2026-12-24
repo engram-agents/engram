@@ -553,3 +553,59 @@ def test_the_hook_library_loads_and_appends_without_the_state_module(seat):
     mod.append_shown_record("tool_recall", {"session_id": SID}, [X])
     assert mod.build_exclusion_resolver({"session_id": SID}) is None
     assert seat.records() == []
+
+
+# ---------------------------------------------------------------- one case for each claim of the text
+
+def _record_file(seat, agent=None):
+    leaf = seat.home / "state" / "minds" / SID / ("main" if agent is None else "helper-" + agent)
+    leaf.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return leaf / "shown.jsonl"
+
+
+def test_an_id_shown_twice_in_one_fire_is_kept_once(seat):
+    _hooklib.append_shown_record("tool_recall", {"session_id": SID}, [X, nid(2), X])
+    assert [r["ids"] for r in seat.record()] == [[X, nid(2)]]
+
+
+def test_a_row_or_an_id_of_the_wrong_kind_is_skipped_and_the_rest_counts(seat):
+    _record_file(seat).write_text('7\n["a"]\nnot json\n' + json.dumps({"ids": "text"}) + "\n"
+                                  + json.dumps({"ids": [["list"], 7, X]}) + "\n")
+    assert _hooklib._shown_record_ids(SID) == ({X}, True)
+
+
+def test_a_session_that_names_no_mind_has_an_empty_record_not_an_unknown_one(seat):
+    """No row is ever written for it, so the probe line can say `false`."""
+    assert _hooklib._shown_record_ids("Upper") == (set(), True)
+
+
+def test_a_helpers_unreadable_ledger_is_unknown(seat):
+    routes = seat.home / "probe" / "mods-recall" / SID / "routes"
+    (routes / "tool_recall.jsonl").mkdir(parents=True)
+    resolve = _hooklib.make_in_context_resolver(SID, routes, agent_id="h1")
+    assert resolve(X, OLD) == (None, None)
+
+
+def test_a_helper_counts_its_ledger_rows_of_every_window(seat):
+    seat.probe()
+    seat.marker(count=1)
+    assert seat.shown("prompt", agent="h1") == [X]
+    seat.forget_records()
+    seat.marker(count=2)
+    assert seat.shown("prompt", agent="h1") == []
+
+
+def test_a_record_below_the_limit_loses_no_row(seat):
+    row = json.dumps({"ts": 1, "route": "tool_recall", "compaction_count": 0, "ids": [nid(100)]}) + "\n"
+    count = (LIMIT - 1024) // len(row)
+    _record_file(seat).write_text(row * count)
+    _append(X)
+    assert len(seat.record()) == count + 1
+
+
+def test_a_compaction_keeps_the_record(seat):
+    """The rows carry the window, so the main agent needs no clearing; a helper needs its rows."""
+    import engram_state
+    _append(X)
+    engram_state.StateStore(seat.home).on_compact(engram_state.Mind(SID))
+    assert [r["ids"] for r in seat.record()] == [[X]]
