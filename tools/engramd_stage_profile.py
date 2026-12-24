@@ -692,8 +692,9 @@ def profile(n: int = N_FLOOR, home: Optional[Path] = None, *, warmup: int = 50,
         handle.stop()
     if len(records) < warmup + n:
         raise RuntimeError(f"expected {warmup + n} owner records, got {len(records)}")
-    # Requests are sequential, so the last N records are the measured calls, in order.
-    records = records[-n:]
+    # Requests are sequential, but each record is written after its reply, so two lines can
+    # stand in the other order in the file. By entry time, the last N are the measured calls.
+    records = sorted(records, key=lambda r: r["entry"])[-n:]
     for i, (call, rec) in enumerate(zip(calls, records)):
         # "entry" is stamped by the thread that serves this connection, before it replies.
         # So it lies inside the client's call, on the same monotonic clock.

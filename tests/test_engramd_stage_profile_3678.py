@@ -665,11 +665,13 @@ def test_a_late_ping_record_and_a_late_last_record_do_not_shift_the_pairing(tool
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("shift", [-100.0, 100.0], ids=["before-the-call", "after-the-call"])
-def test_a_record_that_does_not_belong_to_its_call_raises(tool, store, monkeypatch, shift):
-    """One record's own time is moved outside its call. It is not the first
-    measured call. Mutation: drop the ownership check, check only the first
-    call, or check only one end of [t0, t1] -> red."""
+@pytest.mark.parametrize("shift,named", [(-100.0, 0), (100.0, 2)], ids=["before-the-call", "after-the-call"])
+def test_a_record_that_does_not_belong_to_its_call_raises(tool, store, monkeypatch, shift, named):
+    """The own time of the record of measured call 2 is moved. Records are taken
+    by entry time, so a record moved back leaves call 0 with a warm-up record,
+    and one moved ahead leaves call 2 with the record of call 3. Mutation: drop
+    the ownership check, check only the first call, or check only one end of
+    [t0, t1] -> red."""
     n, warmup, bad = 5, 2, 2
 
     def show(read, lines):
@@ -686,8 +688,28 @@ def test_a_record_that_does_not_belong_to_its_call_raises(tool, store, monkeypat
         return out
 
     _serve_view(tool, monkeypatch, show)
-    with pytest.raises(RuntimeError, match=rf"record of call {bad} does not belong"):
+    with pytest.raises(RuntimeError, match=rf"record of call {named} does not belong"):
         tool.profile(n=n, home=store, warmup=warmup, unwrapped=False)
+
+
+@requires_linux_owner
+def test_two_records_written_in_the_other_order_are_paired_right(tool, store, monkeypatch):
+    """The lines of measured calls 1 and 2 stand swapped in the file.
+    Mutation: take the records in file order -> the ownership check raises -> red."""
+    n, warmup = 5, 2
+    swapped = []
+
+    def show(read, lines):
+        at = [i for i, x in enumerate(lines) if _is_read_line(x)]
+        if len(at) >= warmup + n:
+            a, b = at[warmup + 1], at[warmup + 2]
+            lines[a], lines[b] = lines[b], lines[a]
+            swapped.append(json.loads(lines[a])["entry"] > json.loads(lines[b])["entry"])
+        return lines
+
+    _serve_view(tool, monkeypatch, show)
+    assert tool.profile(n=n, home=store, warmup=warmup, unwrapped=False)["n"] == n
+    assert swapped and swapped[-1], "the two lines were not in the other order, so this test checked nothing"
 
 
 @requires_linux_owner
