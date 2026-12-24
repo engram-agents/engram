@@ -482,6 +482,7 @@ def test_p_the_fallback_holds_when_it_cannot_look(home, tmp_path, monkeypatch):
 
 @unsearchable
 def test_s_the_fallback_holds_when_it_cannot_look(home, tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "path", list(sys.path))
     d = _bundle(tmp_path, STOP.name)
     monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
     monkeypatch.setenv("ENGRAM_HOME", str(home))
