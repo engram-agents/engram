@@ -534,3 +534,22 @@ def test_an_unreadable_record_is_unknown_and_a_missing_one_means_nothing_was_sho
     (seat.home / "state" / "minds" / SID / "helper-h1" / "shown.jsonl").mkdir(parents=True, mode=0o700)
     resolve = _hooklib.build_exclusion_resolver({"session_id": SID, "agent_id": "h1"})
     assert resolve(X, OLD) == (None, None)
+
+
+def test_the_ledger_row_of_a_helper_says_what_the_helper_has_seen(seat):
+    seat.probe()
+    seat.marker(count=1, summary=[X])
+    assert seat.shown("prompt", agent="h1") == [X]
+    assert seat.shown("prompt", agent="h1") == []
+    assert [c["in_context_why"] for row in seat.ledger("prompt") for c in row["candidates"]] == [None, "shown"]
+
+
+def test_the_hook_library_loads_and_appends_without_the_state_module(seat):
+    """Imported when first needed, and a failure to import it raises nothing."""
+    _module_is_unusable(seat)
+    spec = importlib.util.spec_from_file_location("hooklib_bare_%s" % seat.tmp.name, HOOK_DIR / "_hooklib.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.append_shown_record("tool_recall", {"session_id": SID}, [X])
+    assert mod.build_exclusion_resolver({"session_id": SID}) is None
+    assert seat.records() == []
