@@ -249,6 +249,10 @@ decides whether you write the marker or check it:
     prompt, and stop. This is **defer-not-drop** — the marker stays, no work is lost,
     the wake just slides past the suppression window.
 
+  **One exception: `--json` reason `model-read-hold`.** The values read after a model change did not
+  pass (skill `engram-model-switch-read`). Do NOT run the loop body and do NOT re-arm; show the human the
+  hold. Only the human removes `model-read-hold.json`, and the seat never decides.
+
   **Surface *why* you deferred (suspended ≠ dead).** Read the `--json` `reason` and
   put it in your stop line, so a presence-suspended loop never reads as a stuck/dead
   one:

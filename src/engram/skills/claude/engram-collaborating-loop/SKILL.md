@@ -36,7 +36,7 @@ This skill is a **specialization of `engram-loop`**. Everything about the loop
 *formality* — the `~/.engram/loop-mode.json` (under `$ENGRAM_HOME`, default `~/.engram`) marker (entry-guard / write-on-
 start / remove-on-end), the start-vs-continuation decision, the **engaged-gate**
 (run `engram-loop-gate` on a heartbeat wake; `defer <N>` → re-arm + stop, the
-#1456 defer-to-a-present-user step), the loop-aware drowsiness banner — lives in
+#1456 defer-to-a-present-user step; reason `model-read-hold` is not a defer to re-arm: stop, see `engram-loop`), the loop-aware drowsiness banner — lives in
 `engram-loop` and is NOT restated here. Read that first; this skill adds only the
 coordination layer on top. (The engaged-gate applies to the `ScheduleWakeup`
 heartbeat wake; the Monitor wakes already self-suppress during the engaged
