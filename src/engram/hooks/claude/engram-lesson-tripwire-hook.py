@@ -2198,11 +2198,7 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
     runtime_dir = _resolve_runtime_dir()
     if runtime_dir not in sys.path:
         sys.path.insert(0, runtime_dir)
-    try:
-        import engram_state  # it needs fcntl: without it there is no recall
-    except Exception as exc:  # said on stderr, or recall would be off for good with no trace
-        print("in-turn-recall: off, engram_state cannot be loaded: %s" % type(exc).__name__, file=sys.stderr)
-        return ""
+    import engram_state  # it needs fcntl: without it there is no recall
 
     # First look, without a lock. It creates nothing: a call that stops at a gate
     # leaves no folder, no record and no write.
@@ -3159,9 +3155,14 @@ def _main_impl() -> None:
             else:
                 recall = check_in_turn_recall(_recall_text, hook_input, _pending_shown,
                                               agent_fields=agent_fields, **_recall_kw)
-        except Exception:
+        except Exception as exc:
             recall = ""
             _pending_shown.clear()
+            # Without a line, recall could be off for good (a module that cannot be loaded) with no trace.
+            try:
+                print("in-turn-recall: no recall at this call: %s" % type(exc).__name__, file=sys.stderr)
+            except Exception:
+                pass
         # #3665: and an owner failure at the recall site is only known after it ran.
         try:
             _late_owner_notice()

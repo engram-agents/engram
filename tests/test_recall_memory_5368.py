@@ -513,19 +513,56 @@ def test_an_old_session_with_no_memory_gets_one_repeated_hint_at_most(seat):
     assert seat.fire("termbeta") == ""  # ob_1 is remembered now
 
 
-@pytest.mark.parametrize("source", ["resume", "compact"])
-@pytest.mark.parametrize("command, told", [(None, True), ("nothing", True), ("termalpha", False)])
-def test_a_running_session_is_told_it_starts_empty_only_while_it_is_empty(seat, source, command, told):
-    """A session that saved a hint before its next compaction or resume has a memory, so the start hook
-    does not say that it starts empty. A call that showed nothing saves nothing and changes nothing."""
-    if command is not None:
-        assert (HINT in seat.fire(command)) is not told
+def _start(seat, source):
+    """The stdout of the start hook for the same session."""
     payload = {"session_id": SID, "transcript_path": seat.path(), "source": source, "hook_event_name": "SessionStart"}
     done = subprocess.run([sys.executable, str(HOOK.with_name("engram-state-start-hook.py"))], text=True,
                           input=json.dumps(payload), capture_output=True, timeout=60)
     assert (done.returncode, done.stderr) == (0, "")
-    assert ("so it starts empty" in done.stdout) is told
-    assert bool(done.stdout) is told
+    return done.stdout
+
+
+@pytest.mark.parametrize("source", ["resume", "compact"])
+@pytest.mark.parametrize("before, told", [("nothing at all", True), ("a call with no new term", True),
+                                          ("a search with no match", False), ("a hint", False),
+                                          ("a hint with no path named", False), ("a start", False)])
+def test_which_session_is_told_that_it_starts_empty(seat, source, before, told):
+    """The line is for a session that ran before the update (no start hook had run for it) and has made no
+    search since. A search saves a memory, also when it finds nothing; a start writes the record."""
+    if before == "a call with no new term":
+        assert seat.fire("nothing") == ""
+    elif before == "a search with no match":
+        seat.answer = []
+        assert seat.fire("termalpha") == "" and seat.queries == ["termalpha"]
+    elif before == "a hint":
+        assert HINT in seat.fire("termalpha")
+    elif before == "a hint with no path named":
+        assert HINT in seat.fire("termalpha", transcript_path=None)
+    elif before == "a start":
+        assert _start(seat, "startup") == ""
+    said = _start(seat, source)
+    assert ("so it starts empty" in said) is told and bool(said) is told
+    assert _start(seat, source) == ""
+
+
+@pytest.mark.parametrize("module, error", [
+    ("def broken(:\n", "SyntaxError"),
+    ("raise RuntimeError('/a/path')\n", "RuntimeError"),
+    ("class Mind:\n    from_hook = staticmethod(lambda payload: None)\n\n"
+     "class StateStore:\n    def __init__(self, home):\n        pass\n", "AttributeError"),
+], ids=["syntax", "raises", "older"])
+def test_a_state_module_that_does_not_work_is_said_once_a_call(seat, capsys, module, error):
+    """No recall, the lesson as before, and one stderr line with the class name only."""
+    broken = seat.tmp / "broken"
+    broken.mkdir()
+    (broken / "engram_state.py").write_text(module)
+    seat.mp.delitem(sys.modules, "engram_state")
+    seat.mp.setattr(seat.mod, "_resolve_runtime_dir", lambda: str(broken))
+    said = seat.fire("danger-cmd termalpha")
+    assert LESSON in said and HINT not in said
+    assert [x for x in capsys.readouterr().err.splitlines() if x.startswith("in-turn-recall:")] == [
+        "in-turn-recall: no recall at this call: " + error]
+    assert not (seat.home / "state").exists()
 
 
 # ---------------------------------------------------------------- two processes

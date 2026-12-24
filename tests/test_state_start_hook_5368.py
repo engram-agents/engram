@@ -685,11 +685,14 @@ def _record_as(seat, kind, path):
 
 
 @pytest.mark.parametrize("record", ["missing", "right", "corrupt", "unreadable"])
+@pytest.mark.parametrize("memory", [False, True], ids=["no-memory", "memory"])
 @pytest.mark.parametrize("source", ["startup", "resume", "clear", "compact", "fork", "new-one", None, ["resume"]])
-def test_the_lost_line(seat, source, record):
+def test_the_lost_line(seat, source, memory, record):
     path = seat.transcript("t.jsonl")
     _record_as(seat, record, path)
-    want = _LOST if record == "missing" and source in ("resume", "compact") else ""
+    if memory:  # it can be there without a record: no path was named when it was saved
+        seat.store.write("in-turn-recall", Mind(SID), {"last_fire_ts": 1, "terms": [], "ids": []})
+    want = _LOST if record == "missing" and not memory and source in ("resume", "compact") else ""
     assert _said(seat, good(path, source=source)) == want
 
 

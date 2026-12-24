@@ -4,8 +4,7 @@
 At every SessionStart of a main session:
 
 0. say one of two fixed lines to the agent, or nothing. When the mind has no transcript record: at
-   `resume` or `compact`, that it starts empty (for a mind without a usable path only when its recall
-   memory is missing too); at `startup`, `clear` or `fork`, for a mind without a usable path, that no
+   `resume` or `compact`, when its recall memory is missing too, that it starts empty; at `startup`, `clear` or `fork`, for a mind without a usable path, that no
    transcript was named. This comes before step 1, which would hide that the record was missing;
 1. write the `transcript-path` state of this mind when the payload has a usable path, also when the
    record already holds it: a session that is resumed after a long pause has an old folder and an old
@@ -78,7 +77,7 @@ def _tell(state, mind, source, path):
         return
     if state.read(TRANSCRIPT_STATE, mind).status != "missing":
         return
-    if lost and path is None and state.read(MEMORY_STATE, mind).status != "missing":
+    if lost and state.read(MEMORY_STATE, mind).status != "missing":
         return
     sys.stdout.write((LINE_LOST if lost else LINE_NO_TRANSCRIPT) + "\n")
     sys.stdout.flush()

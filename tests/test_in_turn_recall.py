@@ -448,12 +448,12 @@ def test_without_fcntl_there_is_no_recall_and_the_tripwire_stays(tmp_path, monke
     context = json.loads(said.out)["hookSpecificOutput"]["additionalContext"]
     assert "Check the guard." in context and "ENGRAM in-turn recall" not in context
     assert [x for x in said.err.splitlines() if x.startswith("in-turn-recall:")] == [
-        "in-turn-recall: off, engram_state cannot be loaded: ModuleNotFoundError"]
+        "in-turn-recall: no recall at this call: ModuleNotFoundError"]
     assert not (Path(tmp_path) / "state").exists()
 
 
-def test_a_lock_that_cannot_be_opened_gives_no_recall_until_it_can(tmp_path, monkeypatch):
-    """There is no unlocked path: the memory stays as it was, and nothing is
+def test_a_lock_that_cannot_be_opened_gives_no_recall_until_it_can(tmp_path, monkeypatch, capsys):
+    """There is no unlocked path: the memory stays as it was, stderr says why, and nothing is
     recorded. Once the lock can be opened the hint is shown."""
     hook = _load_hook(str(tmp_path))
     _enable(hook, str(tmp_path), cooldown_seconds=0)
@@ -466,7 +466,9 @@ def test_a_lock_that_cannot_be_opened_gives_no_recall_until_it_can(tmp_path, mon
     _memory_lock(hook).unlink()
     _memory_lock(hook).mkdir()
     record: dict = {}
+    capsys.readouterr()
     assert hook.check_in_turn_recall("omega call", PAYLOAD, record) == ""
+    assert "[engram state] in-turn-recall: unreadable" in capsys.readouterr().err
     assert record == {}
     assert (_leaf(hook) / "in-turn-recall.json").read_bytes() == before
     assert hook.LEDGER_PATH.read_text() == rows
