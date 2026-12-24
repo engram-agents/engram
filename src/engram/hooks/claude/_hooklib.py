@@ -61,6 +61,44 @@ import sys
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+
+def ensure_stderr() -> None:
+    """Give a process that was started with stderr closed a ``sys.stderr`` on the null device (#5408).
+
+    With ``sys.stderr`` None, ``print(x, file=sys.stderr)`` writes to STDOUT, which is a hook's response.
+    Descriptor 2 is used only when it is free. A file opened since the start may hold it: it is then left
+    alone and the null device sits on a higher descriptor. Descriptors 0 and 1 are never left holding the
+    null device. Never raises and writes nothing; if the null device cannot be opened, ``sys.stderr``
+    stays None. ``os.dup`` (lowest free descriptor) does the moving, so no platform-only module is needed.
+    """
+    if sys.stderr is not None:
+        return
+    held = []  # every descriptor opened here; all but the one kept are closed again
+    keep = None
+    try:
+        held.append(os.open(os.devnull, os.O_WRONLY))
+        while held[-1] < 2:
+            held.append(os.dup(held[-1]))
+        fd = held[-1]
+        os.set_inheritable(fd, fd == 2)
+        sys.stderr = os.fdopen(
+            fd, "w", buffering=1, encoding="utf-8", errors="backslashreplace", closefd=False
+        )
+        keep = fd
+    except Exception:
+        pass
+    finally:
+        for fd in held:
+            if fd != keep:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+# Before anything below (or in the importing hook) can print.
+ensure_stderr()
+
 # os.getxattr / os.setxattr / os.listxattr / os.removexattr exist on Linux and
 # FreeBSD only: macOS does not expose POSIX ACLs (or any file xattrs) through
 # them, and calling a missing attribute raises AttributeError, not OSError.
