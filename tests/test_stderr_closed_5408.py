@@ -189,14 +189,29 @@ report(fileno=fd, null=is_null(fd), inheritable=os.get_inheritable(fd), new=new)
     assert proc.stdout == ""
 
 
+def test_surrogate_escaped_text_never_raises(tmp_path):
+    got, proc = _child(tmp_path, """
+import _hooklib
+raised = None
+try:
+    print("\\udcff\\ud800", file=sys.stderr)
+    sys.stderr.flush()
+except Exception as exc:
+    raised = type(exc).__name__
+report(raised=raised)
+""")
+    assert got == {"raised": None}
+    assert proc.stdout == ""
+
+
 @pytest.mark.parametrize("closed", [(0, 2), (1, 2), (0, 1, 2)])
 def test_null_device_never_lands_on_0_or_1(tmp_path, closed):
     got, _ = _child(tmp_path, """
 import _hooklib
-state = [is_open(0), is_open(1), is_null(2), sys.stderr.fileno()]
+state = [is_open(0), is_open(1), is_null(2), sys.stderr.fileno(), os.get_inheritable(2)]
 report(state=state)
 """, closed=closed)
-    assert got["state"] == [0 not in closed, 1 not in closed, True, 2]
+    assert got["state"] == [0 not in closed, 1 not in closed, True, 2, True]
 
 
 def test_descriptor_2_in_use_with_0_and_1_closed(tmp_path):
@@ -208,9 +223,10 @@ import _hooklib
 print("lost", file=sys.stderr)
 sys.stderr.flush()
 state = [is_open(0), is_open(1), sys.stderr.fileno()]
-report(state=state)
+report(state=state, inheritable=os.get_inheritable(sys.stderr.fileno()))
 """, closed=(0, 1, 2))
     assert got["state"][:2] == [False, False] and got["state"][2] > 2
+    assert got["inheritable"] is False
     assert target.read_bytes() == b""
 
 
@@ -222,6 +238,44 @@ _hooklib.ensure_stderr()
 report(none=sys.stderr is None, two_open=is_open(2))
 """)
     assert got == {"none": True, "two_open": False}
+    assert proc.stdout == ""
+
+
+# 0 is closed, so the dup loop runs; with (0, 2) stdout is open and would show a stray print.
+@pytest.mark.parametrize("closed", [(0, 2), (0, 1, 2)])
+@pytest.mark.parametrize("error", ["OSError", "RuntimeError"])
+@pytest.mark.parametrize("step", ["dup", "set_inheritable", "fdopen"])
+def test_failing_step_after_open_leaves_nothing_open(tmp_path, step, error, closed):
+    got, proc = _child(tmp_path, f"""
+calls = []
+real = os.{step}
+def fail(*a, **k):
+    calls.append(1)
+    raise {error}("injected")
+before = open_fds()
+os.{step} = fail
+import _hooklib
+os.{step} = real
+new = sorted(set(open_fds()) - set(before))
+report(calls=len(calls), none=sys.stderr is None, new=new)
+""", closed=closed)
+    assert got == {"calls": 1, "none": True, "new": []}
+    assert not proc.stdout
+
+
+def test_failing_close_in_the_cleanup_never_raises(tmp_path):
+    got, proc = _child(tmp_path, """
+calls = []
+real = os.close
+def fail(fd):
+    calls.append(fd)
+    raise OSError("injected")
+os.close = fail
+import _hooklib
+os.close = real
+report(calls=calls, fileno=sys.stderr.fileno())
+""", closed=(0, 2))
+    assert got == {"calls": [0], "fileno": 2}
     assert proc.stdout == ""
 
 
