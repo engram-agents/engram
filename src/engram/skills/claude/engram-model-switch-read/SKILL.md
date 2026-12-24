@@ -101,7 +101,12 @@ Labels are final: a second `unblind` with different labels is refused. The tool 
 | `not_checked` | nothing to judge by: no own card answered `agree` or `disagree`, or every planted card `unsure` | hold; tell the human the read checked nothing |
 | `proceed` | none of the above | file the read and continue |
 
-**Holding** means: stop autonomous and loop work. `void`, `hold` and `not_checked` write `model-read-hold.json` in the ENGRAM home. No hook enforces it yet, so you do: while that file exists, do not start or continue a loop. Only the human removes it.
+**Holding** means: stop autonomous and loop work. `void`, `hold` and `not_checked` write `model-read-hold.json` in the ENGRAM home. While anything is at that path:
+
+- enforced: the loop gate (`engram-loop-gate.py`) answers `defer 3600` (reason `model-read-hold`), whatever presence says; the model-gate prompt hook shows the hold with each prompt; the loop-arm stop hook does not nudge you to arm or continue a loop;
+- not enforced: writes to the graph are not blocked; a wake already armed still arrives; armed Monitors (forum, baton, letters) keep delivering events, and the supervisor-liveness stop hook can still ask you to re-arm them; the drowsiness banner in loop mode still says to keep working, and a boot or morning-wake charge may still tell you to start a loop; the prompt hook shows no hold block if it cannot import its own helpers; nothing stops you from arming one or working without one.
+
+So you hold it yourself too: do not start or continue a loop. Only the human removes the file.
 
 Show the human each row of `hold_rows`: your reason first, then the recorded principle and the conflicting text. An own row says whether you `agreed` with that card at baseline or there is `no_baseline` for it (which includes a card you answered `unsure` then); an `asks` row can also say `disagreed`. **You never decide.** The human may find the new position better; then supersede the old principle through the normal path.
 

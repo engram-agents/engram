@@ -402,9 +402,17 @@
       ]
     },
     {
+      "path_prefix_or_glob": "tools/_model_read_hold.py",
+      "test_globs": [
+        "tests/test_model_read_hold_5362.py"
+      ],
+      "note": "#5362: loaded by path by two hooks and run through the loop gate as a subprocess, so the layer-1 import graph cannot see most of the links."
+    },
+    {
       "path_prefix_or_glob": "tools/model_switch_read.py",
       "test_globs": [
         "tests/test_model_switch_read_order_5286.py",
+        "tests/test_model_read_hold_5362.py",
         "tests/test_model_switch_read_owner_4616.py",
         "tests/test_model_switch_read_tool.py"
       ],
@@ -740,6 +748,7 @@
     {
       "path_prefix_or_glob": "tools/engram-loop-gate.py",
       "test_globs": [
+        "tests/test_model_read_hold_5362.py",
         "tests/test_loop_gate.py"
       ]
     },

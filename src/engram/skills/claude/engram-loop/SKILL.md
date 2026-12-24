@@ -247,7 +247,12 @@ decides whether you write the marker or check it:
   - **`defer <N>`** → the user is *here* (or has asked to be left focused). **Do NOT
     run the loop body.** Re-arm `ScheduleWakeup` for `<N>` seconds with the same loop
     prompt, and stop. This is **defer-not-drop** — the marker stays, no work is lost,
-    the wake just slides past the suppression window.
+    the wake just slides past the suppression window. **On any `defer`, first read `--json`: reason
+    `model-read-hold` is the exception below.**
+
+  **One exception: `--json` reason `model-read-hold`.** The values read after a model change did not
+  pass (skill `engram-model-switch-read`). Do NOT run the loop body and do NOT re-arm; show the human the
+  hold. Only the human removes `model-read-hold.json`, and the seat never decides.
 
   **Surface *why* you deferred (suspended ≠ dead).** Read the `--json` `reason` and
   put it in your stop line, so a presence-suspended loop never reads as a stuck/dead
