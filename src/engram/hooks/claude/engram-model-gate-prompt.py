@@ -135,7 +135,7 @@ def main():
     except Exception:  # noqa: BLE001
         payload = {}
     if _IMPORT_ERROR:
-        sys.stderr.write("engram model-gate: helper import failed (%s); the warning did not run\n" % _IMPORT_ERROR)
+        sys.stderr.write("engram model-gate: helper import failed (%s); the warning did not run, and no model-read hold is shown\n" % _IMPORT_ERROR)
         return 0
     try:
         home = _engram_home_or_exit()

@@ -452,3 +452,60 @@ def test_r_a_home_that_cannot_be_searched_is_a_hold(home):
     finally:
         os.chmod(home, 0o700)
     assert hold == {"decision": "unknown", "dir": "unknown", "time": "unknown"}
+
+
+def _bundle(tmp_path, *names):
+    """Hooks copied to a tree with no tools/_model_read_hold.py, so each takes its fallback."""
+    d = tmp_path / "bundle" / "hooks"
+    d.mkdir(parents=True)
+    for name in names:
+        shutil.copy2(HOOKS / name, d / name)
+    return d
+
+
+unsearchable = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="permissions do not bind")
+
+
+@unsearchable
+def test_p_the_fallback_holds_when_it_cannot_look(home, tmp_path, monkeypatch):
+    d = _bundle(tmp_path, PROMPT.name, "_model_gatelib.py", "_hooklib.py", "_harness.py")
+    monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
+    monkeypatch.syspath_prepend(str(d))
+    hook = _load(d / PROMPT.name, "prompt_fallback_eacces")
+    assert hook._read_hold(str(home)) is None
+    os.chmod(home, 0)
+    try:
+        assert hook._read_hold(str(home)) == UNKNOWN
+    finally:
+        os.chmod(home, 0o700)
+
+
+@unsearchable
+def test_s_the_fallback_holds_when_it_cannot_look(home, tmp_path, monkeypatch):
+    d = _bundle(tmp_path, STOP.name)
+    monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
+    monkeypatch.setenv("ENGRAM_HOME", str(home))
+    hook = _load(d / STOP.name, "stop_fallback_eacces")
+    assert hook._model_read_held() is False
+    os.chmod(home, 0)
+    try:
+        assert hook._model_read_held() is True
+    finally:
+        os.chmod(home, 0o700)
+
+
+def test_s_with_a_hold_the_offset_and_the_quiet_counter_still_advance(home, tmp_path):
+    t = loop_home(home, tmp_path)
+    mark(home)
+    t.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "<loop-wake> heartbeat"}}) + "\n")
+    assert stop(home, t) == ""
+    assert (home / ".loop-arm-nudge-last-fire.json").is_file()
+    assert (home / ".quiet-wake-counter.json").is_file()
+
+
+def test_g_a_relative_engram_home_never_says_proceed(tmp_path):
+    (tmp_path / "rel").mkdir()
+    (tmp_path / "rel" / MARKER).write_text("{}")
+    done = subprocess.run([sys.executable, str(GATE)], cwd=tmp_path, env=_env("rel"),
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode != 0 and "proceed" not in done.stdout

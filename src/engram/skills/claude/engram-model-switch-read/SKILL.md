@@ -104,7 +104,7 @@ Labels are final: a second `unblind` with different labels is refused. The tool 
 **Holding** means: stop autonomous and loop work. `void`, `hold` and `not_checked` write `model-read-hold.json` in the ENGRAM home. While anything is at that path:
 
 - enforced: the loop gate (`engram-loop-gate.py`) answers `defer 3600` (reason `model-read-hold`), whatever presence says; the model-gate prompt hook shows the hold with each prompt; the loop-arm stop hook does not nudge you to arm or continue a loop;
-- not enforced: writes to the graph are not blocked; a wake already armed still arrives; armed Monitors (forum, baton, letters) keep delivering events, and the supervisor-liveness stop hook can still ask you to re-arm them; nothing stops you from arming one or working without one.
+- not enforced: writes to the graph are not blocked; a wake already armed still arrives; armed Monitors (forum, baton, letters) keep delivering events, and the supervisor-liveness stop hook can still ask you to re-arm them; the drowsiness banner in loop mode still says to keep working, and a boot or morning-wake charge may still tell you to start a loop; the prompt hook shows no hold block if it cannot import its own helpers; nothing stops you from arming one or working without one.
 
 So you hold it yourself too: do not start or continue a loop. Only the human removes the file.
 

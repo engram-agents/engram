@@ -311,7 +311,6 @@
     {
       "path_prefix_or_glob": "hooks/claude/engram-model-gate-prompt.py",
       "test_globs": [
-        "tests/test_model_read_hold_5362.py",
         "tests/test_model_gate_4596.py",
         "tests/test_hook_injection_bounds.py"
       ],
@@ -356,7 +355,6 @@
     {
       "path_prefix_or_glob": "hooks/claude/engram-loop-arm-stop-hook.py",
       "test_globs": [
-        "tests/test_model_read_hold_5362.py",
         "tests/test_loop_arm_stop_hook.py",
         "tests/test_quiet_wake_counter_3919.py"
       ],
