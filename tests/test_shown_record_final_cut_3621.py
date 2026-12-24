@@ -2,7 +2,7 @@
 
 The surface hook renders ONE recall block among several body blocks, and
 `_hooklib.emit_context()` then drops whole tail blocks that do not fit the
-harness budget. The shown record (`the mind state `shown``) must therefore
+harness budget. The shown record (the mind state `shown`) must therefore
 list the fire's ids only when the recall block survived IN FULL; otherwise the
 fire writes no line (the fail direction is
 under-recording: a repeated display is cheap, a recorded-but-unseen id is a
