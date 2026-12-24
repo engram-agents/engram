@@ -2014,7 +2014,7 @@ def _shown_record_candidate_session(name):
         head, sep, pid = name[: -len(".tmp")].rpartition(suffix + ".")
         if sep and pid.isascii() and pid.isdigit():
             sid = head
-    # An empty session name is never ours: append cannot create one.
+    # An empty session name is never ours: no writer of that layout made one.
     return sid or None
 
 

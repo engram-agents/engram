@@ -162,7 +162,10 @@ export function fireKeyVariants(toolName: string, argText: string): string[] {
 
 // -------------------------------------------------------------------- ledger
 
-/** Tolerant: a malformed line, or one lacking the fields the join needs, is skipped. */
+/**
+ * Tolerant: a malformed line, or one lacking the fields the join needs, is skipped.
+ * So is a helper's line (it has an `agent_id`): the join is about the main agent's steps.
+ */
 export function parseLedger(text: string, route: RouteName): RouteLine[] {
   const out: RouteLine[] = []
   const lines = text.split('\n').filter(l => l.trim().length > 0)
@@ -170,6 +173,7 @@ export function parseLedger(text: string, route: RouteName): RouteLine[] {
     try {
       const o = JSON.parse(raw) as Record<string, unknown>
       if (o === null || typeof o !== 'object') continue
+      if ('agent_id' in o) continue
       if (typeof o.ts !== 'number' || typeof o.fire_key !== 'string') continue
       if (!Array.isArray(o.shown) || !o.shown.every(i => typeof i === 'string')) continue
       out.push({ ...o, route, ts: o.ts, fire_key: o.fire_key, shown: o.shown as string[] })

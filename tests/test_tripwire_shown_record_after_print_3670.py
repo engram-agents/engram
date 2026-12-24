@@ -10,10 +10,10 @@ Contract (main() drives `check_in_turn_recall(target, hook_input, record_out)`):
   T1  the append happens AFTER print(json.dumps(response)) (+ flush) succeeded;
       a print that raises records nothing.
   T2  recall rendered and printed: exactly ONE line, route "tool_recall", the
-      rendered ids; prompt_index continues the session's sequence.
-  T3  gate-passed fire with no matches / all candidates suppressed: an EMPTY-ids
-      line lands (prompt_index + compaction window stay continuous), even when
-      the hook then has nothing to print and takes the `if not parts` exit.
+      rendered ids.
+  T3  gate-passed fire with no matches / all candidates suppressed: no line
+      (engram 5368), also when the hook then has nothing to print and takes the
+      `if not parts` exit.
   T4  check_in_turn_recall RAISES after _route_ledger ran: the pending record
       is DISCARDED (the model saw no recall text).
   T5  gate not passed / disabled / empty ENGRAM marker: no line, as before.

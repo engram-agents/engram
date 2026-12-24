@@ -416,6 +416,26 @@ def test_cell7_a_bad_helper_does_not_read_the_parents_record(seat):
     assert seat.records() == before
 
 
+def test_cell7_an_agent_id_that_is_null_is_a_helper_nobody_can_name(seat):
+    """The key is there, so it is a helper: neither its record nor its ledger row is the parent's."""
+    routes = seat.home / "probe" / "mods-recall" / SID / "routes"
+    routes.parent.mkdir(parents=True)
+    assert seat.shown("prompt", agent_id=None) == [X]
+    assert seat.records() == []
+    rows = [json.loads(line) for path in routes.glob("*.jsonl") for line in path.read_text().splitlines()]
+    assert [(r["shown"], r.get("agent_id", "no key")) for r in rows] == [([X], None)]
+    assert seat.shown("prompt") == [X]  # that row does not count for the parent
+    assert seat.shown("prompt", agent_id=None) == [X]  # and the parent's record not for the helper
+
+
+def test_a_helper_keeps_its_own_record_when_the_owner_serves_the_reads(seat):
+    seat.mp.setattr(seat.surface, "_owner_active", lambda: True)
+    seat.mp.setattr(seat.surface, "_focused_read_conn", lambda: (True, None))
+    assert seat.shown("prompt", agent="h1") == [X]
+    assert seat.shown("prompt", agent="h1") == []
+    assert seat.shown("prompt", agent="h2") == [X]
+
+
 def test_cell7_a_payload_that_is_not_a_dict_writes_nothing(seat):
     for payload in (None, SID, [SID]):
         _hooklib.append_shown_record("tool_recall", payload, [X])
