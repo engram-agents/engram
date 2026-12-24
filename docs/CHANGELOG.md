@@ -47,7 +47,10 @@ with an `-alpha` suffix during the alpha phase.
   and an optional `--baseline`; `--decoys`, `--window` and `--allow-short` are gone, and old draws cannot be unblinded
   by this version. `principles --out` writes the principle list for that writer to a file, and `clear` releases a
   held-out card only with `--confirm`. A `void`, `hold` or `not_checked` result writes `model-read-hold.json` in the
-  ENGRAM home; no hook reads it yet. The skill and the template's gate paragraph say the same (part of #5362).
+  ENGRAM home. The skill and the template's gate paragraph say the same (part of #5362).
+- While `model-read-hold.json` exists, the loop gate answers `defer 3600`, the model-gate prompt hook shows the hold
+  with each prompt, and the loop-arm stop hook stops nudging. Writes to the graph are not blocked, an already armed
+  wake still arrives, and only the human removes the file (part of #5362).
 
 - The engramd owner remembers committed writes in the store instead of in memory (#5298, part of #2652), so a retry
   with the same request_id after an owner restart replays the recorded outcome and writes nothing. In three cases that

@@ -318,6 +318,10 @@ only an extra nudge). Both effects last one turn.
 The one path with no scan to record (the managed-Codex pacer nudge, which
 returns before any delta is read) still stats the transcript when it writes.
 
+Model read hold (engram#5362): while anything is at ``model-read-hold.json`` in the ENGRAM home, no nudge to
+arm or continue a loop is emitted (arm, Codex pacer and quiet-wake alike).  The reply-delivery gate is not
+about the loop and stays.
+
 Best-effort: any failure fails toward EMITTING the nudge (evidence, not
 testimony -- the absence of provable evidence is itself the trigger to
 nudge), except the top-level stdin-read/loop-marker-absent checks, which
@@ -339,6 +343,7 @@ crash the session.
 """
 
 import html
+import importlib.util
 import json
 import os
 import re
@@ -663,6 +668,23 @@ def _is_managed_codex_runtime() -> bool:
     if platform is not None:
         return platform == "codex"
     return bool(os.environ.get("CODEX_PLUGIN_ROOT", "").strip())
+
+
+def _model_read_held() -> bool:
+    """True when the model read holds (engram#5362).  Asks tools/_model_read_hold.py, found in this file's
+    own tree; a tree without it still holds on the marker's presence."""
+    try:
+        root = os.environ.get("CLAUDE_PLUGIN_ROOT", "").strip()
+        for d in ([Path(root)] if root else []) + _bounded_parents(Path(__file__).resolve()):
+            reader = d / "tools" / "_model_read_hold.py"
+            if reader.is_file():
+                spec = importlib.util.spec_from_file_location("_model_read_hold", reader)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod.read_hold(ENGRAM_HOME) is not None
+    except Exception:  # noqa: BLE001
+        pass
+    return os.path.lexists(os.path.join(ENGRAM_HOME, "model-read-hold.json"))
 
 
 _NUDGE_HEAD = (
@@ -1882,7 +1904,7 @@ def main() -> None:
     # pacer gate and provide only a concrete managed-bridge/systemd repair.
     pacer_is_schedule_wakeup = _pacer_is_schedule_wakeup(LOOP_MARKER_PATH)
     if _is_managed_codex_runtime():
-        if not pacer_is_schedule_wakeup:
+        if not pacer_is_schedule_wakeup or _model_read_held():
             return
         print(json.dumps({"decision": "block", "reason": _CODEX_PACER_NUDGE_TEXT}))
         if _STOPHOOKLIB_OK:
@@ -1939,6 +1961,13 @@ def main() -> None:
         if _STOPHOOKLIB_OK:
             _write_offset_state(_LOOP_ARM_STATE_FILE, transcript_path, offset=_SCANNED_SIZE)
         _emit_hook_fire(session_id, transcript_path, _t0)
+        return
+
+    # engram#5362: a model read hold ends every loop nudge. After the reply gate (a human still gets the reply).
+    if _model_read_held():
+        _quiet_wake_step(transcript_path, can_nudge=False)  # keep the counter honest
+        if _STOPHOOKLIB_OK:
+            _write_offset_state(_LOOP_ARM_STATE_FILE, transcript_path, offset=_SCANNED_SIZE)
         return
 
     # A human-answering turn whose reply rendered, with a wake still pending:

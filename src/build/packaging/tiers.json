@@ -1484,6 +1484,11 @@
       "dest": "skills/engram-model-switch-read"
     },
     {
+      "path": "tools/_model_read_hold.py",
+      "tier": "essential",
+      "note": "engram#5362: the one reader of model-read-hold.json. Essential because the essential model-gate prompt hook loads it (by path); the Convenience-tier loop gate and loop-arm stop hook use it too."
+    },
+    {
       "path": "tools/model_switch_read.py",
       "tier": "essential"
     },

@@ -13,7 +13,11 @@ row, unmapped id, mixed harness, unreadable transcript): print nothing.  The wri
 
 Known gap: the first wrong-family turn has nothing to read before it, so it gets no warning; the write block
 covers its writes.  The hook always exits 0.
+
+It also shows a model read hold (engram#5362): while anything is at ``model-read-hold.json`` in the ENGRAM home,
+a fixed, code-filled block is injected, whatever the config or the transcript say, ahead of the warning above.
 """
+import importlib.util
 import json
 import os
 import sys
@@ -71,6 +75,33 @@ def _load_runtime():
     return True
 
 
+def _read_hold(home):
+    """``tools/_model_read_hold.read_hold``, loaded by path (tools/ stays off sys.path, #4471).  A tree where
+    it cannot be loaded still holds on the marker's presence."""
+    try:
+        d = _gate.find_dir(__file__, "tools/_model_read_hold.py")
+        spec = importlib.util.spec_from_file_location("_model_read_hold",
+                                                      os.path.join(d, "tools", "_model_read_hold.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.read_hold(home)
+    except Exception:  # noqa: BLE001
+        if not os.path.lexists(os.path.join(home, "model-read-hold.json")):
+            return None
+        return {"decision": "unknown", "dir": "unknown", "time": "unknown"}
+
+
+def hold_text(home):
+    """The hold block, or None."""
+    hold = _read_hold(home)
+    if hold is None:
+        return None
+    return (f"ENGRAM model read hold: an ENGRAM model read holds autonomous and loop work. Decision: "
+            f"`{hold['decision']}`. Time: `{hold['time']}`. Read directory: `{hold['dir']}`. Do not start or "
+            f"continue a loop. Show the human the `hold_rows` from `unblinded.json` in the read directory. You "
+            f"never decide, and you never remove `model-read-hold.json`: only the human does.")
+
+
 def decide(payload, home):
     """The warning text, or None.  Never raises."""
     try:
@@ -103,8 +134,9 @@ def main():
         sys.stderr.write("engram model-gate: helper import failed (%s); the warning did not run\n" % _IMPORT_ERROR)
         return 0
     try:
-        text = decide(payload, _engram_home_or_exit())
-        if text is not None:
+        home = _engram_home_or_exit()
+        text = "\n\n".join(t for t in (hold_text(home), decide(payload, home)) if t)
+        if text:
             budget = get_harness_budgets(detect_harness())["budget"]
             block = _emit_context(text, [], budget=budget, target=budget)
             sys.stdout.write(json.dumps({"hookSpecificOutput": {
