@@ -194,7 +194,7 @@ def test_surrogate_escaped_text_never_raises(tmp_path):
 import _hooklib
 raised = None
 try:
-    print("\\udcff", file=sys.stderr)
+    print("\\udcff\\ud800", file=sys.stderr)
     sys.stderr.flush()
 except Exception as exc:
     raised = type(exc).__name__
@@ -241,23 +241,42 @@ report(none=sys.stderr is None, two_open=is_open(2))
     assert proc.stdout == ""
 
 
-# 0, 1 and 2 closed, so the dup loop runs and several descriptors are held when the step raises
+# 0 is closed, so the dup loop runs; with (0, 2) stdout is open and would show a stray print.
+@pytest.mark.parametrize("closed", [(0, 2), (0, 1, 2)])
+@pytest.mark.parametrize("error", ["OSError", "RuntimeError"])
 @pytest.mark.parametrize("step", ["dup", "set_inheritable", "fdopen"])
-def test_failing_step_after_open_leaves_nothing_open(tmp_path, step):
-    got, _ = _child(tmp_path, f"""
+def test_failing_step_after_open_leaves_nothing_open(tmp_path, step, error, closed):
+    got, proc = _child(tmp_path, f"""
 calls = []
 real = os.{step}
 def fail(*a, **k):
     calls.append(1)
-    raise OSError("injected")
+    raise {error}("injected")
 before = open_fds()
 os.{step} = fail
 import _hooklib
 os.{step} = real
 new = sorted(set(open_fds()) - set(before))
 report(calls=len(calls), none=sys.stderr is None, new=new)
-""", closed=(0, 1, 2))
+""", closed=closed)
     assert got == {"calls": 1, "none": True, "new": []}
+    assert not proc.stdout
+
+
+def test_failing_close_in_the_cleanup_never_raises(tmp_path):
+    got, proc = _child(tmp_path, """
+calls = []
+real = os.close
+def fail(fd):
+    calls.append(fd)
+    raise OSError("injected")
+os.close = fail
+import _hooklib
+os.close = real
+report(calls=calls, fileno=sys.stderr.fileno())
+""", closed=(0, 2))
+    assert got == {"calls": [0], "fileno": 2}
+    assert proc.stdout == ""
 
 
 # --------------------------------------------------------------------------
