@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -629,3 +630,49 @@ def test_a_compaction_keeps_the_record(seat):
     _append(X)
     engram_state.StateStore(seat.home).on_compact(engram_state.Mind(SID))
     assert [r["ids"] for r in seat.record()] == [[X]]
+
+
+# ---------------------------------------------------------------- the line "starts empty" after a recall hook ran
+
+def _start(seat, source, path):
+    """What the SessionStart state hook prints, run as its own process on this seat's data."""
+    env = {k: v for k, v in os.environ.items() if k not in ("ENGRAM_RUNTIME_DIR", "CLAUDE_PLUGIN_ROOT", "PYTHONPATH")}
+    assert env["ENGRAM_HOME"] == str(seat.home)
+    done = subprocess.run([sys.executable, str(HOOK_DIR / "engram-state-start-hook.py")],
+                          input=json.dumps({"session_id": SID, "transcript_path": path, "source": source}),
+                          capture_output=True, text=True, env=env, cwd=str(seat.tmp), timeout=60)
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+@pytest.mark.parametrize("exclusion", [False, True], ids=["exclusion-off", "exclusion-on"])
+@pytest.mark.parametrize("source", ["compact", "resume"])
+@pytest.mark.parametrize("before, agent, named, told", [
+    (None, None, True, True),       # no hook of this version ran in the session
+    (None, None, False, True),
+    ("prompt", None, True, False),  # shown a node: the prompt hook wrote the transcript record
+    ("prompt", None, False, True),  # shown a node, but there was no path to record
+    ("prompt", "h1", True, True),   # only a helper was shown one
+    ("tool", None, True, False),    # a hint search leaves the hint memory, with a path or without
+    ("tool", None, False, False),
+    ("tool", "h1", True, True),
+])
+@pytest.mark.parametrize("removed", [False, True], ids=["", "folder-removed-before"])
+def test_when_a_session_is_told_that_it_starts_empty(seat, removed, before, agent, named, told, source, exclusion):
+    """The release text says when the line comes. The session has no state of this version before the
+    recall hook runs, or cleanup removed its folder; then one recall hook runs, then the start hook."""
+    seat.config(exclusion=exclusion)
+    path = str(seat.tmp / "t.jsonl") if named else ""
+    main = seat.home / "state" / "minds" / SID / "main"
+    if removed:
+        seat.fire("tool", transcript_path=path)
+        assert (main / "in-turn-recall.json").exists()
+        shutil.rmtree(main.parent)
+    if before:
+        assert seat.shown(before, agent=agent, transcript_path=path) == [X]
+        own = main if agent is None else main.parent / ("helper-" + agent)
+        assert (own / "shown.jsonl").exists()
+        assert (own / "in-turn-recall.json").exists() == (before == "tool")
+    out = _start(seat, source, path)
+    assert ("it starts empty" in out) == told
+    assert told or out == ""
