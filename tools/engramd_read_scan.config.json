@@ -22,6 +22,7 @@
  "roots": [
   "hooks/claude/_harness.py:get_harness_budgets",
   "hooks/claude/_harness.py:detect_harness",
+  "hooks/claude/_hooklib.py:ensure_stderr",
   "hooks/claude/_hooklib.py:bounded_parents",
   "hooks/claude/_hooklib.py:resolve_tools_dir",
   "hooks/claude/_hooklib.py:pick_checkout",
