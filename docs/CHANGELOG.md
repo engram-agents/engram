@@ -89,9 +89,9 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
-- A Python hook started with stderr closed no longer writes its diagnostic lines into its response. It now sends
-  them to the null device, so the response stays valid JSON (#5408). The daemon, the server and the shell hooks are
-  not changed by this.
+- A Python hook started with stderr closed no longer writes its diagnostic lines into its response, so the response
+  stays valid JSON (#5408). The lines go to the null device. With a relative `ENGRAM_HOME` five hooks still end with
+  exit code 1 and no response, as before. The daemon, the server and the shell hooks are not changed by this.
 - The session-start calibration read now comes from a covering index, `idx_nodes_calibration`, so it no longer has to
   load whole node rows; on a large store that is what could push it past its time bound when the file was not in the
   page cache. The index is built by the usual start-up setup, once the store has a row it covers, and the schema

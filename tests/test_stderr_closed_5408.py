@@ -123,6 +123,8 @@ def is_open(fd):
         return True
     except OSError:
         return False
+def open_fds():
+    return [fd for fd in range(256) if is_open(fd)]
 def is_null(fd):
     return os.fstat(fd).st_rdev == os.stat(os.devnull).st_rdev
 def report(**kw):
@@ -154,12 +156,14 @@ report(same=sys.stderr is before and before is sys.__stderr__, opened_nothing=pr
 def test_free_descriptor_2_becomes_the_null_device(tmp_path):
     got, proc = _child(tmp_path, """
 assert sys.stderr is None and not is_open(2)
+before = open_fds()
 import _hooklib
+new = sorted(set(open_fds()) - set(before))
 print("lost", file=sys.stderr)
 sys.stderr.flush()
-report(null=is_null(2), fileno=sys.stderr.fileno(), inheritable=os.get_inheritable(2))
+report(null=is_null(2), fileno=sys.stderr.fileno(), inheritable=os.get_inheritable(2), new=new)
 """)
-    assert got == {"null": True, "fileno": 2, "inheritable": True}
+    assert got == {"null": True, "fileno": 2, "inheritable": True, "new": [2]}
     assert proc.stdout == ""
 
 
@@ -170,14 +174,18 @@ assert sys.stderr is None and not is_open(2)
 fd = os.open({str(target)!r}, os.O_WRONLY | os.O_CREAT, 0o600)
 assert fd == 2
 os.write(2, b"before;")
+before = open_fds()
 import _hooklib
+new = sorted(set(open_fds()) - set(before))
 print("lost", file=sys.stderr)
 sys.stderr.flush()
 os.write(2, b"after")
-report(fileno=sys.stderr.fileno(), null=is_null(sys.stderr.fileno()))
+fd = sys.stderr.fileno()
+report(fileno=fd, null=is_null(fd), inheritable=os.get_inheritable(fd), new=new)
 """)
     assert target.read_bytes() == b"before;after"
     assert got["fileno"] > 2 and got["null"] is True
+    assert got["inheritable"] is False and got["new"] == [got["fileno"]]
     assert proc.stdout == ""
 
 
