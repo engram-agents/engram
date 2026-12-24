@@ -189,6 +189,21 @@ report(fileno=fd, null=is_null(fd), inheritable=os.get_inheritable(fd), new=new)
     assert proc.stdout == ""
 
 
+def test_surrogate_escaped_text_never_raises(tmp_path):
+    got, proc = _child(tmp_path, """
+import _hooklib
+raised = None
+try:
+    print("\\udcff", file=sys.stderr)
+    sys.stderr.flush()
+except Exception as exc:
+    raised = type(exc).__name__
+report(raised=raised)
+""")
+    assert got == {"raised": None}
+    assert proc.stdout == ""
+
+
 @pytest.mark.parametrize("closed", [(0, 2), (1, 2), (0, 1, 2)])
 def test_null_device_never_lands_on_0_or_1(tmp_path, closed):
     got, _ = _child(tmp_path, """
@@ -208,9 +223,10 @@ import _hooklib
 print("lost", file=sys.stderr)
 sys.stderr.flush()
 state = [is_open(0), is_open(1), sys.stderr.fileno()]
-report(state=state)
+report(state=state, inheritable=os.get_inheritable(sys.stderr.fileno()))
 """, closed=(0, 1, 2))
     assert got["state"][:2] == [False, False] and got["state"][2] > 2
+    assert got["inheritable"] is False
     assert target.read_bytes() == b""
 
 
@@ -223,6 +239,25 @@ report(none=sys.stderr is None, two_open=is_open(2))
 """)
     assert got == {"none": True, "two_open": False}
     assert proc.stdout == ""
+
+
+# 0, 1 and 2 closed, so the dup loop runs and several descriptors are held when the step raises
+@pytest.mark.parametrize("step", ["dup", "set_inheritable", "fdopen"])
+def test_failing_step_after_open_leaves_nothing_open(tmp_path, step):
+    got, _ = _child(tmp_path, f"""
+calls = []
+real = os.{step}
+def fail(*a, **k):
+    calls.append(1)
+    raise OSError("injected")
+before = open_fds()
+os.{step} = fail
+import _hooklib
+os.{step} = real
+new = sorted(set(open_fds()) - set(before))
+report(calls=len(calls), none=sys.stderr is None, new=new)
+""", closed=(0, 1, 2))
+    assert got == {"calls": 1, "none": True, "new": []}
 
 
 # --------------------------------------------------------------------------
