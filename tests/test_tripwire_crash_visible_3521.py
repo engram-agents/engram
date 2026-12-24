@@ -106,8 +106,10 @@ def sandbox(tmp_path):
     for p in HOOKS_SRC.iterdir():
         if p.is_file() and p.suffix == ".py":
             shutil.copy2(p, hooks / p.name)
-    # the deployed layout ships the flag helper at the plugin root (#3665)
-    shutil.copy2(REPO_ROOT / "src" / "engram" / "engramd_owner_flags.py", tmp_path / "engramd_owner_flags.py")
+    # The deployed layout ships every top-level runtime module at the plugin root (#3665). Copy all of
+    # them: a partial root makes the hook truthfully report a module it cannot import on stderr.
+    for p in (REPO_ROOT / "src" / "engram").glob("*.py"):
+        shutil.copy2(p, tmp_path / p.name)
     home = tmp_path / "home"
     eh = home / ".engram"
     eh.mkdir(parents=True)
