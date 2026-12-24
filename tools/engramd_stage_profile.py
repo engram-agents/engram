@@ -616,12 +616,15 @@ def _row(ms: List[float], **extra) -> Dict:
 
 
 def _read_records(path: Path, want: int) -> List[Dict]:
+    """The owner's read records, once `want` of them are in the file or 10 s have passed.
+    Other requests, such as the ping, write records too. They do not count."""
     deadline = time.monotonic() + 10
     while True:
         # Only complete lines: the owner may be mid-write on the last one.
         lines = path.read_text(encoding="utf-8").split("\n")[:-1] if path.exists() else []
-        if len(lines) >= want or time.monotonic() > deadline:
-            return [json.loads(x) for x in lines]
+        records = [r for r in map(json.loads, lines) if any(x[0] == "read_handler" for x in r["records"])]
+        if len(records) >= want or time.monotonic() > deadline:
+            return records
         time.sleep(0.05)
 
 
@@ -664,7 +667,6 @@ def profile(n: int = N_FLOOR, home: Optional[Path] = None, *, warmup: int = 50,
     rows_equal = True
     try:
         timer.install()
-        before = len(_read_records(handle.records, 0))
         for i in range(warmup + n):
             timer.call = {}
             t0 = time.monotonic()
@@ -679,7 +681,7 @@ def profile(n: int = N_FLOOR, home: Optional[Path] = None, *, warmup: int = 50,
             if i >= warmup:
                 calls.append(dict(stamps=timer.call, t0=t0, t1=t1))
             timer.call = None
-        records = _read_records(handle.records, before + warmup + n)
+        records = _read_records(handle.records, warmup + n)
         owner_argv_seen = [x.decode() for x in Path(f"/proc/{handle.proc.pid}/cmdline").read_bytes().split(b"\0") if x] \
             if Path("/proc").is_dir() else []
     finally:
@@ -688,10 +690,16 @@ def profile(n: int = N_FLOOR, home: Optional[Path] = None, *, warmup: int = 50,
             setattr(holder, attr, real)
         owner_pid = handle.proc.pid
         handle.stop()
+    if len(records) < warmup + n:
+        raise RuntimeError(f"expected {warmup + n} owner records, got {len(records)}")
     # Requests are sequential, so the last N records are the measured calls, in order.
-    records = [r for r in records if any(x[0] == "read_handler" for x in r["records"])][-n:]
-    if len(records) != n:
-        raise RuntimeError(f"expected {n} owner records, got {len(records)}")
+    records = records[-n:]
+    for i, (call, rec) in enumerate(zip(calls, records)):
+        # "entry" is stamped by the thread that serves this connection, before it replies.
+        # So it lies inside the client's call, on the same monotonic clock.
+        if not call["t0"] <= rec["entry"] <= call["t1"]:
+            raise RuntimeError(f"owner record of call {i} does not belong to it: entry {rec['entry']:.6f} "
+                               f"is outside [{call['t0']:.6f}, {call['t1']:.6f}]")
 
     per_stage: Dict[str, List[float]] = {s: [] for s in STAGES}
     rest, e2e = [], []

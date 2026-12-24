@@ -28,8 +28,10 @@ Every test docstring names the mutation it must turn red under.
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -577,6 +579,129 @@ def test_an_unknown_injection_name_is_refused(tool, store):
     Mutation: ignore unknown names -> red."""
     with pytest.raises(ValueError):
         tool.profile(n=5, home=store, warmup=0, inject={"no_such_stage": INJECT_S})
+
+
+# --- pairing each call with its own owner record (#5421) ----------------------------------
+#
+# The owner writes a request's record AFTER it has answered. So a record can be
+# late, and the file can lack it when the client reads. These tests stand in for
+# the records file, so the lateness does not depend on machine load.
+
+def _is_read_line(line):
+    return any(x[0] == "read_handler" for x in json.loads(line)["records"])
+
+
+class _RecordsView:
+    """Stands in for the records path: `_read_records` sees what `show` returns,
+    given the number of this read (1-based) and the complete lines on disk."""
+
+    def __init__(self, path, show):
+        self.path, self.show, self.reads = path, show, 0
+
+    def exists(self):
+        return True
+
+    def read_text(self, encoding):
+        self.reads += 1
+        text = self.path.read_text(encoding=encoding) if self.path.exists() else ""
+        return "".join(line + "\n" for line in self.show(self.reads, text.split("\n")[:-1]))
+
+
+def _serve_view(tool, monkeypatch, show):
+    real = tool.launch_profiled_owner
+    views = []
+
+    def launch(*args, **kwargs):
+        handle = real(*args, **kwargs)
+        handle.records = _RecordsView(handle.records, show)
+        views.append(handle.records)
+        return handle
+    monkeypatch.setattr(tool, "launch_profiled_owner", launch)
+    return views
+
+
+@requires_linux_owner
+def test_a_late_ping_record_and_a_late_last_record_do_not_shift_the_pairing(tool, store, monkeypatch):
+    """The bad order: the ping's record is not there at the first read, and the
+    last read's record is not there when the line count first looks complete.
+    Mutation: count the lines present before the calls and wait for that many
+    more (`before + warmup + n`) -> every call is paired with the record of the
+    call before -> red."""
+    n, warmup = 5, 2
+    hidden = []
+
+    def show(read, lines):
+        if read == 1:
+            return []  # the ping's record is late
+        if read > 2:
+            return lines
+        # Second read: first let the owner write everything, then hold back the
+        # newest read record only.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            lines = views[0].path.read_text(encoding="utf-8").split("\n")[:-1]
+            if sum(map(_is_read_line, lines)) >= warmup + n and not all(map(_is_read_line, lines)):
+                break
+            time.sleep(0.01)
+        last = max((i for i, x in enumerate(lines) if _is_read_line(x)), default=None)
+        if last is None:
+            return lines
+        hidden.append(last)
+        return lines[:last] + lines[last + 1:]
+
+    views = _serve_view(tool, monkeypatch, show)
+    pairs = []
+    real_divide = tool._divide_call
+
+    def divide(stamps, rec, t0, t1):
+        pairs.append((t0, rec["entry"], t1))
+        return real_divide(stamps, rec, t0, t1)
+    monkeypatch.setattr(tool, "_divide_call", divide)
+    tool.profile(n=n, home=store, warmup=warmup, unwrapped=False)
+    assert hidden, "the last record was never held back, so this test checked nothing"
+    assert len(pairs) == n
+    wrong = [i for i, (t0, entry, t1) in enumerate(pairs) if not t0 <= entry <= t1]
+    assert not wrong, f"calls paired with another call's record: {wrong}"
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("shift", [-100.0, 100.0], ids=["before-the-call", "after-the-call"])
+def test_a_record_that_does_not_belong_to_its_call_raises(tool, store, monkeypatch, shift):
+    """One record's own time is moved outside its call. It is not the first
+    measured call. Mutation: drop the ownership check, check only the first
+    call, or check only one end of [t0, t1] -> red."""
+    n, warmup, bad = 5, 2, 2
+
+    def show(read, lines):
+        out, seen = [], 0
+        for line in lines:
+            if _is_read_line(line):
+                if seen == warmup + bad:
+                    rec = json.loads(line)
+                    rec["spawn"] += shift
+                    rec["entry"] += shift
+                    line = json.dumps(rec)
+                seen += 1
+            out.append(line)
+        return out
+
+    _serve_view(tool, monkeypatch, show)
+    with pytest.raises(RuntimeError, match=rf"record of call {bad} does not belong"):
+        tool.profile(n=n, home=store, warmup=warmup, unwrapped=False)
+
+
+@requires_linux_owner
+def test_a_record_that_never_arrives_is_reported_with_the_true_count(tool, store, monkeypatch):
+    """One warm-up record never reaches the file, so 6 of 7 arrive (this takes
+    the 10 second limit). Mutation: wait for lines of any kind and count only
+    the last n read records -> no "expected ... got" error -> red."""
+    def show(read, lines):
+        first = next((i for i, x in enumerate(lines) if _is_read_line(x)), None)
+        return lines if first is None else lines[:first] + lines[first + 1:]
+
+    _serve_view(tool, monkeypatch, show)
+    with pytest.raises(RuntimeError, match=r"expected 7 owner records, got 6"):
+        tool.profile(n=5, home=store, warmup=2, unwrapped=False)
 
 
 # --- safety -----------------------------------------------------------------------------
