@@ -86,8 +86,12 @@ def _read_hold(home):
         spec.loader.exec_module(mod)
         return mod.read_hold(home)
     except Exception:  # noqa: BLE001
-        if not os.path.lexists(os.path.join(home, "model-read-hold.json")):
+        try:
+            os.lstat(os.path.join(home, "model-read-hold.json"))
+        except (FileNotFoundError, NotADirectoryError):
             return None
+        except OSError:
+            pass
         return {"decision": "unknown", "dir": "unknown", "time": "unknown"}
 
 
@@ -98,7 +102,7 @@ def hold_text(home):
         return None
     return (f"ENGRAM model read hold: an ENGRAM model read holds autonomous and loop work. Decision: "
             f"`{hold['decision']}`. Time: `{hold['time']}`. Read directory: `{hold['dir']}`. Do not start or "
-            f"continue a loop. Show the human the `hold_rows` from `unblinded.json` in the read directory. You "
+            f"continue a loop. Show the human the `hold_rows` from `unblinded.json` in the read directory (the `dir` field of `model-read-hold.json`). You "
             f"never decide, and you never remove `model-read-hold.json`: only the human does.")
 
 

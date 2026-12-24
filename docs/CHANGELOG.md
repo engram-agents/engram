@@ -49,7 +49,7 @@ with an `-alpha` suffix during the alpha phase.
   held-out card only with `--confirm`. A `void`, `hold` or `not_checked` result writes `model-read-hold.json` in the
   ENGRAM home. The skill and the template's gate paragraph say the same (part of #5362).
 - While `model-read-hold.json` exists, the loop gate answers `defer 3600`, the model-gate prompt hook shows the hold
-  with each prompt, and the loop-arm stop hook stops nudging. Writes to the graph are not blocked, an already armed
+  with each prompt, and the loop-arm stop hook stops its arm and loop nudges. Writes to the graph are not blocked, an already armed
   wake still arrives, and only the human removes the file (part of #5362).
 
 - The engramd owner remembers committed writes in the store instead of in memory (#5298, part of #2652), so a retry

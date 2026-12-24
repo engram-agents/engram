@@ -18,7 +18,8 @@ DECISIONS = ("void", "hold", "not_checked")
 UNKNOWN = "unknown"
 MAX_BYTES = 65536
 _TIME_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})")
-# An absolute path of at most 400 characters, ASCII, with no white space: nothing that reads as prose.
+# An absolute path of at most 400 characters, ASCII, with no white space. It can
+# still spell words with hyphens or dots; the block prints it inside backticks, as a path.
 _DIR_RE = re.compile(r"/[A-Za-z0-9._+@~/-]{0,399}")
 
 
@@ -26,8 +27,12 @@ def read_hold(home):
     """None when nothing is at the marker path, else ``{"decision", "dir", "time"}``.  Never raises.  The path
     is never followed if it is a symlink, a FIFO never blocks, and no other file is opened."""
     path = os.path.join(os.fspath(home), MARKER_NAME)
-    if not os.path.lexists(path):
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
         return None
+    except OSError:  # cannot look: that is not the same as nothing there
+        pass
     hold = {"decision": UNKNOWN, "dir": UNKNOWN, "time": UNKNOWN}
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)

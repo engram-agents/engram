@@ -684,7 +684,13 @@ def _model_read_held() -> bool:
                 return mod.read_hold(ENGRAM_HOME) is not None
     except Exception:  # noqa: BLE001
         pass
-    return os.path.lexists(os.path.join(ENGRAM_HOME, "model-read-hold.json"))
+    try:
+        os.lstat(os.path.join(ENGRAM_HOME, "model-read-hold.json"))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
 
 
 _NUDGE_HEAD = (

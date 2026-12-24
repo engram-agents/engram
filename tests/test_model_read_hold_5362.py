@@ -441,3 +441,14 @@ def test_d_the_reader_is_essential_because_an_essential_hook_loads_it():
                 yield from entries(v)
 
     assert [e["tier"] for e in entries(tiers) if e["path"] == "tools/_model_read_hold.py"] == ["essential"]
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="permissions do not bind")
+def test_r_a_home_that_cannot_be_searched_is_a_hold(home):
+    """Not being able to look is not the same as nothing there."""
+    os.chmod(home, 0)
+    try:
+        hold = _load(SRC / "tools" / "_model_read_hold.py", "hold_eacces").read_hold(home)
+    finally:
+        os.chmod(home, 0o700)
+    assert hold == {"decision": "unknown", "dir": "unknown", "time": "unknown"}
