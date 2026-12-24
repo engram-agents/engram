@@ -250,7 +250,7 @@ site("tripwire_load_prevention_lessons", "engram-lesson-tripwire-hook.py",
      **_bad(lambda r: r == [[], 0]))
 
 site("tripwire_in_turn_recall", "engram-lesson-tripwire-hook.py",
-     "ret = mod.check_in_turn_recall('grep widget gadget', {})\n"
+     "ret = mod.check_in_turn_recall('grep widget gadget', {'session_id': 'fx-session'})\n"
      "result = [ret, len(CALLS)]",
      regular=lambda r: r[0] == "" and r[1] == 1,
      missing=lambda r: r == ["", 1], dangling=lambda r: r == ["", 1],

@@ -364,6 +364,20 @@ def _fire(mod, monkeypatch, response, tool_input, session=SESSION):
     return out, err.getvalue()
 
 
+def _forget():
+    """Drop every mind's recall memory."""
+    shutil.rmtree(Path(os.environ["ENGRAM_HOME"], "state"), ignore_errors=True)
+
+
+def _remembered(ids):
+    """The memory of the test's session, holding `ids` as shown just now."""
+    import time
+    from engram_state import Mind, StateStore
+    now = time.time()
+    StateStore(os.environ["ENGRAM_HOME"]).write(
+        "in-turn-recall", Mind(SESSION), {"last_fire_ts": 0, "terms": [], "ids": [[now, i] for i in ids]})
+
+
 def _tool_rendered_ids(out):
     return re.findall(r"^\s+- \[(ob_\d+)\]", out, flags=re.M)
 
@@ -403,8 +417,7 @@ def test_tool_dedup_and_max_lines_cuts_named(tmp_path, monkeypatch):
     _live(tmp_path)
     mod = _setup_tripwire(tmp_path, "c")
     ids = _ids(1, 2, 3, 4, 5, 6, 7)
-    st = {"recent_ids": [ids[0]]}
-    Path(os.environ["ENGRAM_HOME"], "in-turn-recall-state.json").write_text(json.dumps(st))
+    _remembered([ids[0]])
     out, _ = _fire(mod, monkeypatch, _tool_response(ids), {"command": "x"})
     row = _lines(tmp_path, "tool_recall")[0]
     assert row["cut"][ids[0]] == "dedup"
@@ -426,7 +439,7 @@ def test_tool_fire_key_stable_and_input_sensitive(tmp_path, monkeypatch):
     keys = []
     for i, ti in enumerate([{"command": "ls", "b": 1}, {"b": 1, "command": "ls"}, {"command": "pwd"}]):
         mod = _setup_tripwire(tmp_path, f"e{i}")
-        Path(os.environ["ENGRAM_HOME"], "in-turn-recall-state.json").unlink(missing_ok=True)
+        _forget()
         _fire(mod, monkeypatch, _tool_response(_ids(1)), ti)
         keys.append(_lines(tmp_path, "tool_recall")[-1]["fire_key"])
     assert keys[0] == keys[1]          # key order does not matter (sort_keys)
@@ -441,7 +454,7 @@ def test_tool_stdout_identical_and_unwritable_one_stderr_line(tmp_path, monkeypa
     with contextlib.redirect_stdout(cap1):
         base, _ = _fire(mod, monkeypatch, resp, {"command": "ls"})
     assert (live / "routes" / "tool_recall.jsonl").is_file()
-    Path(os.environ["ENGRAM_HOME"], "in-turn-recall-state.json").unlink(missing_ok=True)
+    _forget()
     shutil.rmtree(live / "routes")
     (live / "routes").write_text("blocker")
     mod2 = _setup_tripwire(tmp_path, "f2")
@@ -466,9 +479,15 @@ def test_tool_modes(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("bad", _BAD_SIDS)
 def test_tool_unsafe_session_id_never_writes(tmp_path, monkeypatch, bad):
+    """The hook names a mind from the same session id and gives a bad one no recall. The mind is
+    stood in here, so that the route ledger's own refusal is still what is tested."""
+    import engram_state
     _live(tmp_path)
     mod = _setup_tripwire(tmp_path, "m")
-    _fire(mod, monkeypatch, _tool_response(_ids(1)), {"command": "ls"}, session=bad)
+    monkeypatch.setattr(engram_state.Mind, "from_hook",
+                        classmethod(lambda cls, payload: cls("a-good-session")))
+    out, _ = _fire(mod, monkeypatch, _tool_response(_ids(1)), {"command": "ls"}, session=bad)
+    assert out  # the fire reached the route ledger
     assert not list(_probe_root(tmp_path).rglob("*.jsonl"))
     assert not (_probe_root(tmp_path) / "routes").exists()
 
@@ -477,8 +496,7 @@ def test_tool_skipped_recent_counts_dedup_before_cap_only(tmp_path, monkeypatch)
     _live(tmp_path)
     mod = _setup_tripwire(tmp_path, "h")
     ids = _ids(1, 2, 3, 4, 5, 6, 7)  # max_lines is 3: ids 5..7 are past the cap
-    st = {"recent_ids": [ids[0], ids[6]]}  # one dedup before the cap, one after
-    Path(os.environ["ENGRAM_HOME"], "in-turn-recall-state.json").write_text(json.dumps(st))
+    _remembered([ids[0], ids[6]])  # one dedup before the cap, one after
     _fire(mod, monkeypatch, _tool_response(ids), {"command": "x"})
     entries = [json.loads(x) for x in
                Path(os.environ["ENGRAM_HOME"], "in-turn-recall-ledger.jsonl").read_text().splitlines()]

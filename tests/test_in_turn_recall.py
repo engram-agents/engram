@@ -13,21 +13,19 @@ Coverage:
   9. concurrent invocations — atomic cooldown claim (#1709): only one caller
      fires under contention
   10. lock contention suppresses immediately, never blocks
-  11. missing/failed lock setup degrades to the unlocked path (never crashes)
+  11. without the state module's locks (no fcntl) there is no recall
   12. no explicit min_idf: effective threshold = min_idf_ratio * ln(n_docs) (#1734)
   13. explicit min_idf: passed through verbatim, ignoring graph size (#1734)
   14. n_docs == 0: silent, no extract_keywords/daemon call (#1734)
-  15. lock degrade stamps state["lock_degraded"]/reason + emits a stderr
-      tell (#1737) -- the silent fallback now has an observable trace
-  16. the degrade flag is cleared on the next call once the lock recovers
-      (#1737) -- a stale flag must not outlive the condition it reports
+  15. a lock that cannot be opened gives no recall: there is no unlocked path,
+      the memory stays as it was, and recall comes back with the lock
+  16. a call under cooldown writes nothing
   17. a rendered gate-passing fire appends one ledger line (#1749)
   18. a gate-pass with zero daemon matches appends outcome "no_matches" (#1749)
   19. a ledger write failure never breaks the recall return value (#1749)
-  20. hook_input=None (legacy call shape) still works; entry has null
-      session fields (#1749)
-  21. a ledger entry-CONSTRUCTION failure (truthy non-dict hook_input) never
-      breaks the recall return value — the guard covers the builder (#1749)
+  20. hook_input=None names no mind: no recall and nothing on disk
+  21. a ledger entry-CONSTRUCTION failure never breaks the recall return
+      value — the guard covers the builder (#1749)
 
 engram_idf and the daemon socket are stubbed: the gate logic is under test,
 not IDF extraction or the daemon (covered by their own tests).
@@ -138,26 +136,19 @@ def _enable(hook, tmp: str, **overrides):
     conn.close()
 
 
-def _broken_lockfile_open(real_open, *, error_cls=PermissionError):
-    """Build an os.open replacement that fails ONLY for the fcntl lockfile
-    (STATE_PATH + ".lock"), passing every other os.open call through to the
-    real implementation unchanged.
+PAYLOAD = {"session_id": "sess-1"}
 
-    gh#2035: the state write (_write_state) now goes through
-    _hooklib.atomic_write_json(), which -- unlike the old builtin-open()-based
-    write it replaced -- itself uses tempfile.mkstemp() and so calls
-    os.open() internally (CPython's builtin open() bypasses os.open at the C
-    level, but tempfile.mkstemp() is pure Python and calls os.open()
-    directly; verified empirically). A blanket monkeypatch of hook.os.open
-    (the pre-#2035 form of these tests) therefore now ALSO breaks the state
-    write it is supposed to leave functioning -- these tests exist precisely
-    to prove the degrade flag still reaches disk when the LOCK's os.open()
-    call fails, so the mock must be scoped to that one path."""
-    def _broken(path, *a, **kw):
-        if str(path).endswith(".lock"):
-            raise error_cls("simulated: lockfile open unavailable")
-        return real_open(path, *a, **kw)
-    return _broken
+
+def _leaf(hook) -> Path:
+    return Path(hook.ENGRAM_HOME) / "state" / "minds" / PAYLOAD["session_id"] / "main"
+
+
+def _memory(hook) -> dict:
+    return json.loads((_leaf(hook) / "in-turn-recall.json").read_text())
+
+
+def _seen_terms(hook) -> list:
+    return [t for _, ts in _memory(hook)["terms"] for t in ts]
 
 
 def _stub_idf_capture(terms):
@@ -221,13 +212,13 @@ def test_enabled_by_default_with_zero_cooldown(tmp_path):
 def test_disabled_via_kill_switch(tmp_path):
     hook = _load_hook(str(tmp_path))
     _enable(hook, str(tmp_path), enabled=False)
-    assert hook.check_in_turn_recall("engram_derive some novel thing") == ""
+    assert hook.check_in_turn_recall("engram_derive some novel thing", PAYLOAD) == ""
 
 
 def test_fails_safe_with_no_db(tmp_path):
     """Defaults-on with no knowledge.db: gate 3's ro-connect fails -> silent."""
     hook = _load_hook(str(tmp_path))
-    assert hook.check_in_turn_recall("engram_derive some novel thing") == ""
+    assert hook.check_in_turn_recall("engram_derive some novel thing", PAYLOAD) == ""
 
 
 def test_fires_and_updates_state(tmp_path, monkeypatch):
@@ -236,13 +227,13 @@ def test_fires_and_updates_state(tmp_path, monkeypatch):
     _stub_idf([["replay", "harness"]])
     monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_1", "ob_2"]))
 
-    out = hook.check_in_turn_recall("Bash python replay-bench harness run")
+    out = hook.check_in_turn_recall("Bash python replay-bench harness run", PAYLOAD)
     assert "ENGRAM in-turn recall" in out
     assert "replay" in out and "ob_1" in out and "ob_2" in out
 
-    state = json.load(open(hook.STATE_PATH))
-    assert state["recent_ids"] == ["ob_1", "ob_2"]
-    assert ["replay", "harness"] in state["recent_term_sets"]
+    state = _memory(hook)
+    assert [i for _, i in state["ids"]] == ["ob_1", "ob_2"]
+    assert ["replay", "harness"] in [ts for _, ts in state["terms"]]
     assert state["last_fire_ts"] > 0
 
 
@@ -252,9 +243,9 @@ def test_cooldown_suppresses_second_fire(tmp_path, monkeypatch):
     _stub_idf([["alpha"], ["beta"]])
     monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_1"]))
 
-    assert hook.check_in_turn_recall("first alpha call")
+    assert hook.check_in_turn_recall("first alpha call", PAYLOAD)
     # beta is novel, but the 60s cooldown blocks before IDF runs
-    assert hook.check_in_turn_recall("second beta call") == ""
+    assert hook.check_in_turn_recall("second beta call", PAYLOAD) == ""
 
 
 def test_no_novel_terms_is_silent(tmp_path, monkeypatch):
@@ -263,8 +254,8 @@ def test_no_novel_terms_is_silent(tmp_path, monkeypatch):
     _stub_idf([["gamma"], ["gamma"]])
     monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_1"]))
 
-    assert hook.check_in_turn_recall("gamma one")
-    assert hook.check_in_turn_recall("gamma again") == ""
+    assert hook.check_in_turn_recall("gamma one", PAYLOAD)
+    assert hook.check_in_turn_recall("gamma again", PAYLOAD) == ""
 
 
 def test_recent_ids_excluded(tmp_path, monkeypatch):
@@ -273,9 +264,9 @@ def test_recent_ids_excluded(tmp_path, monkeypatch):
     _stub_idf([["delta"], ["epsilon"]])
     monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_1", "ob_2"]))
 
-    first = hook.check_in_turn_recall("delta call")
+    first = hook.check_in_turn_recall("delta call", PAYLOAD)
     assert "ob_1" in first
-    second = hook.check_in_turn_recall("epsilon call")
+    second = hook.check_in_turn_recall("epsilon call", PAYLOAD)
     # ob_1/ob_2 were just rendered — excluded; nothing left → silence
     assert second == ""
 
@@ -285,7 +276,7 @@ def test_daemon_down_is_silent(tmp_path, monkeypatch):
     _enable(hook, str(tmp_path))
     _stub_idf([["zeta"]])
     monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: None)
-    assert hook.check_in_turn_recall("zeta call") == ""
+    assert hook.check_in_turn_recall("zeta call", PAYLOAD) == ""
 
 
 def test_tripwire_and_recall_compose(tmp_path, monkeypatch, capsys):
@@ -317,6 +308,7 @@ def test_tripwire_and_recall_compose(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
         "sys.stdin",
         io.StringIO(json.dumps({
+            "session_id": "sess-1",
             "tool_name": "Bash",
             "tool_input": {"command": "run danger-cmd now"},
         })),
@@ -350,15 +342,14 @@ def test_near_miss_still_stamps_cooldown(tmp_path, monkeypatch):
 
     monkeypatch.setattr(hook, "_query_recall_daemon", counting_daemon)
 
-    assert hook.check_in_turn_recall("theta call") == ""
+    assert hook.check_in_turn_recall("theta call", PAYLOAD) == ""
     assert daemon_calls["n"] == 1
-    state = json.load(open(hook.STATE_PATH))
-    assert state["last_fire_ts"] > 0, "near-miss did not stamp the cooldown"
-    assert [["theta", ]][0][0] in [t for ts in state["recent_term_sets"] for t in ts]
+    assert _memory(hook)["last_fire_ts"] > 0, "near-miss did not stamp the cooldown"
+    assert "theta" in _seen_terms(hook)
 
     # Second call with fresh novel terms: cooldown must block BEFORE the
     # daemon is queried again.
-    assert hook.check_in_turn_recall("iota call") == ""
+    assert hook.check_in_turn_recall("iota call", PAYLOAD) == ""
     assert daemon_calls["n"] == 1, "cooldown failed to throttle a near-miss retrigger"
 
 
@@ -390,7 +381,7 @@ def test_concurrent_calls_only_one_fires(tmp_path, monkeypatch):
 
     def worker(i):
         barrier.wait()  # maximize concurrent overlap
-        results[i] = hook.check_in_turn_recall("concurrent novelterm call")
+        results[i] = hook.check_in_turn_recall("concurrent novelterm call", PAYLOAD)
 
     threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_workers)]
     for t in threads:
@@ -404,8 +395,11 @@ def test_concurrent_calls_only_one_fires(tmp_path, monkeypatch):
     assert len(fired) == 1, f"expected exactly 1 winner, got {len(fired)}: {results}"
     assert len(suppressed) == n_workers - 1
 
-    state = json.load(open(hook.STATE_PATH))
-    assert state["last_fire_ts"] > 0
+    assert _memory(hook)["last_fire_ts"] > 0
+
+
+def _memory_lock(hook) -> Path:
+    return _leaf(hook) / "in-turn-recall.lock"
 
 
 def test_lock_contention_suppresses_not_blocks(tmp_path, monkeypatch):
@@ -416,15 +410,15 @@ def test_lock_contention_suppresses_not_blocks(tmp_path, monkeypatch):
 
     hook = _load_hook(str(tmp_path))
     _enable(hook, str(tmp_path), cooldown_seconds=0)
-    _stub_idf([["zeta"]])
-    monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_1"]))
+    _stub_idf([["alpha"], ["zeta"]])
+    monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_" + q[:1]]))
+    assert hook.check_in_turn_recall("alpha call", PAYLOAD)  # makes the folder and the lock
 
-    lockpath = str(hook.STATE_PATH) + ".lock"
-    fd = os.open(lockpath, os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(_memory_lock(hook), os.O_CREAT | os.O_RDWR, 0o600)
     fcntl.flock(fd, fcntl.LOCK_EX)
     try:
         start = time.monotonic()
-        result = hook.check_in_turn_recall("zeta call while locked")
+        result = hook.check_in_turn_recall("zeta call while locked", PAYLOAD)
         elapsed = time.monotonic() - start
         assert result == ""
         assert elapsed < 1.0, "check_in_turn_recall blocked instead of suppressing on contention"
@@ -433,129 +427,67 @@ def test_lock_contention_suppresses_not_blocks(tmp_path, monkeypatch):
         os.close(fd)
 
 
-def test_missing_fcntl_degrades_to_unlocked(tmp_path, monkeypatch):
-    """If lock setup fails entirely (fcntl unavailable / lockfile open
-    fails), the function must still run the normal (unlocked) path — never
-    crash, never silently disable the feature."""
+def test_without_fcntl_there_is_no_recall_and_the_tripwire_stays(tmp_path, monkeypatch, capsys):
+    """The state module cannot be imported without fcntl: no recall text, one line on
+    stderr that says so, and the tripwire part of the hook is as before."""
+    import io
+
     hook = _load_hook(str(tmp_path))
     _enable(hook, str(tmp_path), cooldown_seconds=0)
     _stub_idf([["omega"]])
     monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_1"]))
+    monkeypatch.setattr(hook, "load_tripwires", lambda *a, **k: [("danger-cmd", "Check the guard.", "lsn", "full")])
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    monkeypatch.delitem(sys.modules, "engram_state", raising=False)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(
+        dict(PAYLOAD, tool_name="Bash", tool_input={"command": "run danger-cmd now"}))))
+    with pytest.raises(SystemExit) as stop:
+        hook.main()
+    assert not stop.value.code
+    said = capsys.readouterr()
+    context = json.loads(said.out)["hookSpecificOutput"]["additionalContext"]
+    assert "Check the guard." in context and "ENGRAM in-turn recall" not in context
+    assert [x for x in said.err.splitlines() if x.startswith("in-turn-recall:")] == [
+        "in-turn-recall: no recall at this call: ModuleNotFoundError"]
+    assert not (Path(tmp_path) / "state").exists()
 
-    monkeypatch.setattr(hook.os, "open", _broken_lockfile_open(hook.os.open, error_cls=OSError))
 
-    out = hook.check_in_turn_recall("omega call")
-    assert "ENGRAM in-turn recall" in out
-    assert "ob_1" in out
-    state = json.load(open(hook.STATE_PATH))
-    assert state["last_fire_ts"] > 0
-
-
-def test_lock_degrade_stamps_state_and_emits_stderr_tell(tmp_path, monkeypatch, capsys):
-    """#1737: a lock-setup failure must leave an observable trace -- both a
-    stderr line (hook logs, never shown to the model) and a state-file flag
-    -- instead of the previously-silent fallback to unlocked."""
+def test_a_lock_that_cannot_be_opened_gives_no_recall_until_it_can(tmp_path, monkeypatch, capsys):
+    """There is no unlocked path: the memory stays as it was, stderr says why, and nothing is
+    recorded. Once the lock can be opened the hint is shown."""
     hook = _load_hook(str(tmp_path))
     _enable(hook, str(tmp_path), cooldown_seconds=0)
-    _stub_idf([["omega"]])
-    monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_1"]))
+    _stub_idf([["alpha"], ["omega"]])
+    monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_" + q[:1]]))
+    assert hook.check_in_turn_recall("alpha call", PAYLOAD)
+    before = (_leaf(hook) / "in-turn-recall.json").read_bytes()
+    rows = hook.LEDGER_PATH.read_text()
 
-    monkeypatch.setattr(hook.os, "open", _broken_lockfile_open(hook.os.open))
+    _memory_lock(hook).unlink()
+    _memory_lock(hook).mkdir()
+    record: dict = {}
+    capsys.readouterr()
+    assert hook.check_in_turn_recall("omega call", PAYLOAD, record) == ""
+    assert "[engram state] in-turn-recall: unreadable" in capsys.readouterr().err
+    assert record == {}
+    assert (_leaf(hook) / "in-turn-recall.json").read_bytes() == before
+    assert hook.LEDGER_PATH.read_text() == rows
 
-    out = hook.check_in_turn_recall("omega call")
-    assert "ENGRAM in-turn recall" in out, "degrade must still run the unlocked path, not go silent"
-
-    state = json.load(open(hook.STATE_PATH))
-    assert state["lock_degraded"] is True
-    assert "PermissionError" in state["lock_degrade_reason"]
-
-    captured = capsys.readouterr()
-    assert "lock degraded to unlocked path" in captured.err
-    assert "PermissionError" in captured.err
-
-
-def test_lock_degrade_flag_cleared_once_lock_recovers(tmp_path, monkeypatch):
-    """The lock_degraded flag reflects only the LATEST call -- a stale flag
-    from an earlier degrade must not persist once the lock is healthy
-    again, or a diagnostic reading the state file would misreport a
-    recovered install as still-degraded."""
-    hook = _load_hook(str(tmp_path))
-    _enable(hook, str(tmp_path), cooldown_seconds=0)
-    _stub_idf([["omega"], ["zeta"]])
-    monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_1"]))
-
-    real_open = hook.os.open
-
-    monkeypatch.setattr(hook.os, "open", _broken_lockfile_open(real_open))
-    hook.check_in_turn_recall("omega call")
-    state = json.load(open(hook.STATE_PATH))
-    assert state["lock_degraded"] is True
-
-    monkeypatch.setattr(hook.os, "open", real_open)
-    hook.check_in_turn_recall("zeta call")
-    state = json.load(open(hook.STATE_PATH))
-    assert "lock_degraded" not in state
-    assert "lock_degrade_reason" not in state
+    _memory_lock(hook).rmdir()
+    assert "ob_o" in hook.check_in_turn_recall("omega call", PAYLOAD)
 
 
-def test_lock_degrade_persists_even_when_cooldown_gate_short_circuits(tmp_path, monkeypatch):
-    """Reviewer-fairy catch (PR #1742 first review): a degraded call that
-    ALSO hits the cooldown gate must still persist the flag -- the original
-    implementation only stamped the in-memory state dict and relied on a
-    later _write_state() call that several early-return gates (cooldown
-    among them) skip entirely, so the flag could silently never reach disk
-    under sustained cooldown-heavy traffic."""
-    hook = _load_hook(str(tmp_path))
-    _enable(hook, str(tmp_path), cooldown_seconds=9999)
-    _stub_idf([["omega"]])
-    monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_1"]))
-
-    # Prime the cooldown with a normal (non-degraded) fire first.
-    hook.check_in_turn_recall("prime call")
-
-    monkeypatch.setattr(hook.os, "open", _broken_lockfile_open(hook.os.open))
-
-    # This call degrades AND immediately hits the just-primed cooldown gate
-    # (9999s) -- the old code returned "" here without ever calling
-    # _write_state(), so the flag never reached disk.
-    result = hook.check_in_turn_recall("degraded call under cooldown")
-    assert result == "", "sanity: cooldown gate should still suppress the render"
-
-    state = json.load(open(hook.STATE_PATH))
-    assert state["lock_degraded"] is True, (
-        "degrade flag must persist even when the cooldown gate short-circuits "
-        "the rest of the function"
-    )
-
-
-def test_lock_degrade_flag_clears_even_when_cooldown_gate_short_circuits(tmp_path, monkeypatch):
-    """Symmetric case: once the lock recovers, a call that ALSO hits the
-    cooldown gate must still clear a stale flag from an earlier degrade --
-    otherwise a recovered install can misreport as still-degraded for as
-    long as calls keep short-circuiting before a write."""
+def test_a_call_under_cooldown_writes_nothing(tmp_path, monkeypatch):
     hook = _load_hook(str(tmp_path))
     _enable(hook, str(tmp_path), cooldown_seconds=9999)
     _stub_idf([["omega"], ["zeta"]])
     monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_1"]))
 
-    real_open = hook.os.open
-
-    monkeypatch.setattr(hook.os, "open", _broken_lockfile_open(real_open))
-    hook.check_in_turn_recall("degraded prime call")
-    state = json.load(open(hook.STATE_PATH))
-    assert state["lock_degraded"] is True
-
-    monkeypatch.setattr(hook.os, "open", real_open)
-    # Lock is healthy again, but the just-primed cooldown (9999s) will
-    # short-circuit this call before it ever reaches _write_state().
-    result = hook.check_in_turn_recall("recovered call under cooldown")
-    assert result == "", "sanity: cooldown gate should still suppress the render"
-
-    state = json.load(open(hook.STATE_PATH))
-    assert "lock_degraded" not in state, (
-        "a recovered lock must clear the stale flag even when the cooldown "
-        "gate short-circuits the rest of the function"
-    )
+    assert hook.check_in_turn_recall("prime call", PAYLOAD)
+    path = _leaf(hook) / "in-turn-recall.json"
+    at = path.stat().st_mtime_ns
+    assert hook.check_in_turn_recall("call under cooldown", PAYLOAD) == ""
+    assert path.stat().st_mtime_ns == at
 
 
 # ---------------------------------------------------------------------------
@@ -574,7 +506,7 @@ def test_default_min_idf_is_ratio_of_ln_n_docs(tmp_path, monkeypatch):
     captured = _stub_idf_capture(["novelterm"])
     monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_1"]))
 
-    hook.check_in_turn_recall("some novel query")
+    hook.check_in_turn_recall("some novel query", PAYLOAD)
 
     expected = 0.7 * math.log(12)
     assert abs(captured["min_idf"] - expected) < 1e-6
@@ -590,7 +522,7 @@ def test_explicit_min_idf_passed_through_verbatim(tmp_path, monkeypatch):
     captured = _stub_idf_capture(["novelterm"])
     monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_1"]))
 
-    hook.check_in_turn_recall("some novel query")
+    hook.check_in_turn_recall("some novel query", PAYLOAD)
 
     assert captured["min_idf"] == 4.0
 
@@ -622,7 +554,7 @@ def test_zero_docs_is_silent_no_daemon_call(tmp_path, monkeypatch):
 
     monkeypatch.setattr(hook, "_query_recall_daemon", counting_daemon)
 
-    assert hook.check_in_turn_recall("some query") == ""
+    assert hook.check_in_turn_recall("some query", PAYLOAD) == ""
     assert daemon_calls["n"] == 0
 
 
@@ -669,7 +601,7 @@ def test_ledger_appends_no_matches_outcome(tmp_path, monkeypatch):
     _stub_idf([["zeta"]])
     monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: None)
 
-    assert hook.check_in_turn_recall("zeta call", {"session_id": "s"}) == ""
+    assert hook.check_in_turn_recall("zeta call", PAYLOAD) == ""
 
     entries = _read_ledger(hook)
     assert len(entries) == 1
@@ -694,26 +626,23 @@ def test_ledger_write_failure_does_not_break_recall(tmp_path, monkeypatch):
 
     monkeypatch.setattr(hook, "open_regular_text_append", broken_append)
 
-    out = hook.check_in_turn_recall("Bash python replay-bench harness run")
+    out = hook.check_in_turn_recall("Bash python replay-bench harness run", PAYLOAD)
     assert "ENGRAM in-turn recall" in out
     assert "ob_1" in out
     assert not hook.LEDGER_PATH.exists()
 
 
-def test_ledger_legacy_call_shape_null_session_fields(tmp_path, monkeypatch):
+def test_ledger_call_with_no_payload_gets_no_recall(tmp_path, monkeypatch):
+    """A call that names no mind has no memory: nothing is shown or written."""
     hook = _load_hook(str(tmp_path))
     _enable(hook, str(tmp_path))
     _stub_idf([["replay", "harness"]])
     monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_1"]))
 
-    out = hook.check_in_turn_recall("Bash python replay-bench harness run")
-    assert "ENGRAM in-turn recall" in out
-
-    entries = _read_ledger(hook)
-    assert len(entries) == 1
-    assert entries[0]["session_id"] is None
-    assert entries[0]["transcript_path"] is None
-    assert entries[0]["tool_name"] is None
+    assert hook.check_in_turn_recall("Bash python replay-bench harness run") == ""
+    assert hook.check_in_turn_recall("Bash python replay-bench harness run", "bogus") == ""
+    assert _read_ledger(hook) == []
+    assert not (Path(tmp_path) / "state").exists()
 
 
 def test_ledger_entry_construction_failure_does_not_break_recall(tmp_path, monkeypatch):
@@ -722,12 +651,15 @@ def test_ledger_entry_construction_failure_does_not_break_recall(tmp_path, monke
     _stub_idf([["replay", "harness"]])
     monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: _daemon_result(["ob_1"]))
 
-    # Truthy NON-DICT hook_input: `.get()` raises AttributeError while the
-    # entry is being CONSTRUCTED. Review round 2's blocker: construction ran
+    # The entry's construction raises. Review round 2's blocker: construction ran
     # outside the never-raises guard, so this escaped and silently discarded
     # the already-computed recall on the rendered path. The guard must
     # swallow it and still return the render; no ledger line is written.
-    out = hook.check_in_turn_recall("Bash python replay-bench harness run", "bogus")
+    def _boom(*a, **k):
+        raise AttributeError("no agent fields")
+
+    monkeypatch.setattr(hook, "_agent_fields", _boom)
+    out = hook.check_in_turn_recall("Bash python replay-bench harness run", PAYLOAD)
     assert "ENGRAM in-turn recall" in out
     assert "ob_1" in out
     assert _read_ledger(hook) == []
@@ -785,7 +717,7 @@ def test_all_junk_terms_produce_no_fire(tmp_path, monkeypatch):
     _stub_idf([["echo", "sed"]])  # both in the default stoplist
     monkeypatch.setattr(hook, "_query_recall_daemon",
                         lambda q, top_k=5: _daemon_result(["ob_1"]))
-    assert hook.check_in_turn_recall("Bash echo something | sed") == ""
+    assert hook.check_in_turn_recall("Bash echo something | sed", PAYLOAD) == ""
     assert _read_ledger(hook) == []
 
 
@@ -797,7 +729,7 @@ def test_empty_junk_stoplist_disables_filtering_e2e(tmp_path, monkeypatch):
     _stub_idf([["echo", "sed"]])  # both in the default stoplist
     monkeypatch.setattr(hook, "_query_recall_daemon",
                         lambda q, top_k=5: _daemon_result(["ob_1"]))
-    out = hook.check_in_turn_recall("Bash echo something | sed")
+    out = hook.check_in_turn_recall("Bash echo something | sed", PAYLOAD)
     assert "ENGRAM in-turn recall" in out
     assert len(_read_ledger(hook)) == 1
 
@@ -810,7 +742,7 @@ def test_mixed_terms_drop_junk_from_fire_and_ledger(tmp_path, monkeypatch):
     _stub_idf([["echo", "portfolio"]])  # echo junk, portfolio real
     monkeypatch.setattr(hook, "_query_recall_daemon",
                         lambda q, top_k=5: _daemon_result(["ob_1"]))
-    out = hook.check_in_turn_recall("Bash echo portfolio")
+    out = hook.check_in_turn_recall("Bash echo portfolio", PAYLOAD)
     assert "ENGRAM in-turn recall" in out
     ledger = _read_ledger(hook)
     assert len(ledger) == 1
@@ -828,5 +760,5 @@ def test_junk_stoplist_merged_with_builtin_stopwords_before_ranking(tmp_path, mo
     captured = _stub_idf_capture(["portfolio"])
     monkeypatch.setattr(hook, "_query_recall_daemon",
                         lambda q, top_k=5: _daemon_result(["ob_1"]))
-    hook.check_in_turn_recall("Bash zzjunk portfolio")
+    hook.check_in_turn_recall("Bash zzjunk portfolio", PAYLOAD)
     assert captured["stopwords"] == frozenset({"builtin_sw", "zzjunk"})

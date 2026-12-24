@@ -148,6 +148,7 @@ UNSEEN = {
     # under state/: only the state module builds the path, from the entry's name
     "transcript-path",
     "cleanup-seen",
+    "in-turn-recall",
     # the directory comes in as a parameter and no call in the same file says what it is
     "engramd-owner-log", "engramd-pid",
     # an attribute holds the directory: of the object, or of the parsed command line
@@ -2064,3 +2065,32 @@ def test_a_mind_state_without_a_loss_field_is_refused(field, value):
 def test_other_entries_need_no_loss_fields():
     assert loss_problems([{"name": "a", "scope": "seat", "where": "state/"},
                           {"name": "b", "scope": "mind", "where": "b.json"}]) == []
+
+
+# ---------------------------------------------------------------- a mind state that may lack a record
+
+def without_record_problems(states):
+    """The entries whose `without_record` is not allowed: it is a sentence, on a mind state under `state/`."""
+    return ["%s: without_record" % e["name"] for e in states if "without_record" in e and not (
+        e["scope"] == "mind" and e["where"] == "state/"
+        and isinstance(e["without_record"], str) and e["without_record"].strip())]
+
+
+def test_without_record_is_only_on_mind_states_under_state():
+    assert without_record_problems(load_states()) == []
+
+
+def _may_lack(**kw):
+    return dict({"name": "new-thing", "scope": "mind", "where": "state/", "without_record": "words"}, **kw)
+
+
+def test_a_mind_state_under_state_may_have_it():
+    assert without_record_problems([_may_lack(), {"name": "other", "scope": "seat", "where": "state/"}]) == []
+
+
+@pytest.mark.parametrize("change", [{"scope": "seat"}, {"where": "new-thing.json"}, {"without_record": ""},
+                                    {"without_record": "  "}, {"without_record": 5}, {"without_record": None},
+                                    {"without_record": ["words"]}],
+                         ids=["seat", "old-path", "empty", "blank", "number", "null", "list"])
+def test_a_wrong_without_record_is_refused(change):
+    assert without_record_problems([_may_lack(**change)]) == ["new-thing: without_record"]

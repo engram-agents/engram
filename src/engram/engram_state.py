@@ -1,8 +1,9 @@
 """Read and write ENGRAM's internal state: one home for the seat, one for each mind (engram 5368).
 
 The states are declared in `engram_state_list.py`. This module serves the entries whose `where` is
-`state/`; asking for a listed state that still lives at its old path raises `NotMoved`. One hook uses
-it: `hooks/claude/engram-state-start-hook.py`, for the transcript record and `cleanup` at session start.
+`state/`; asking for a listed state that still lives at its old path raises `NotMoved`. Two hooks use
+it: `hooks/claude/engram-state-start-hook.py`, for the transcript record and `cleanup` at session start,
+and `hooks/claude/engram-lesson-tripwire-hook.py`, for the in-turn recall memory of each mind.
 
 Layout under the data directory (folders 0700, files 0600)::
 
@@ -69,6 +70,7 @@ TRANSCRIPT_STATE = "transcript-path"
 CLEANUP_LOOK_DATES = 7  # later dates on which a due folder must be found unchanged before it goes
 CLEANUP_SEEN_STATE = "cleanup-seen"  # the seat state that notes those looks
 CLEANUP_SEEN_MAX = 5000  # entries in that note
+PREPARE_WAIT_SECONDS = 0.2  # how long `prepare` tries again while the transcript record is busy
 _DAY = 86400
 _MARK = re.compile(r"[0-9a-f]{64}")
 
@@ -162,6 +164,66 @@ class Mind:
         return cls(sid) if _good_id(sid) else None
 
 
+def _usable(path):
+    """Is this a path that a transcript record can hold?"""
+    return isinstance(path, str) and os.path.isabs(path) and "\0" not in path
+
+
+def _resolved_below(path, base):
+    """`path` with its links resolved, when it then lies strictly below `base` with its links resolved;
+    else None. A string that no file system call takes (a NUL, a lone surrogate) gives None."""
+    try:
+        path, base = os.path.realpath(path), os.path.realpath(base)
+        if path != base and os.path.commonpath((path, base)) == base:  # by components
+            return path
+    except Exception:
+        pass
+    return None
+
+
+def transcript_path_of(payload, harness):
+    """The path of the transcript of the mind of a hook payload, or None. It opens and stats no file,
+    resolves links only to check an `agent_transcript_path`, and never raises for a payload. `harness`
+    is the caller's word for the harness; nothing is guessed from the payload.
+
+    A main mind (no `agent_id` key) has `transcript_path`. A helper needs a good session and agent id,
+    and has the first of these that fits:
+    (a) `agent_transcript_path`. On "claude-code" only when, with links resolved, it lies below the
+    folder that `transcript_path` names without its `.jsonl`; the resolved path is given. Elsewhere it
+    is given as it came.
+    (b) `<that folder>/subagents/agent-<agent id>.jsonl`, when `transcript_path` is named
+    `<session id>.jsonl`.
+    (c) `transcript_path`. On "claude-code" this says so on stderr."""
+    if not isinstance(payload, dict):
+        return None
+    given = payload.get("transcript_path")
+    if not _usable(given):
+        given = None
+    if "agent_id" not in payload:
+        return given
+    mind = Mind.from_hook(payload)
+    if mind is None:
+        return None
+    claude = harness == "claude-code"
+    own = payload.get("agent_transcript_path")
+    if _usable(own):
+        if not claude:
+            return own
+        # a file name with nothing, "." or ".." before the ending names no folder of a session
+        if given is not None and given.endswith(".jsonl") and \
+                os.path.basename(given) not in (".jsonl", "..jsonl", "...jsonl"):
+            found = _resolved_below(own, given[:-len(".jsonl")])
+            if found is not None:
+                return found
+    if given is None:
+        return None
+    if os.path.basename(given) == mind.session_id + ".jsonl":
+        return os.path.join(given[:-len(".jsonl")], "subagents", "agent-%s.jsonl" % mind.agent_id)
+    if claude:
+        _say("%s: a helper has no path of its own here; transcript_path is taken" % TRANSCRIPT_STATE)
+    return given
+
+
 class Result:
     """What a read found. `value` exists only for ok, missing and trimmed."""
 
@@ -180,7 +242,8 @@ class Result:
 
 def _say(text):
     try:
-        print("[engram state] " + text, file=sys.stderr)
+        # Not print(): with stderr closed sys.stderr is None, and print would write into a hook's response.
+        sys.stderr.write("[engram state] " + text + "\n")
     except Exception:
         pass
 
@@ -857,6 +920,48 @@ class StateStore:
             return status
         raise StateNotWritten(name, status)
 
+    # -- the transcript record
+
+    def prepare(self, payload, harness, name):
+        """For a hook that is going to write the mind state `name`, before its first write: the mind of
+        the payload, its transcript record in place; or None, and then nothing of the state is to be
+        written. A wrong `name` raises as in the other calls; a payload never does.
+
+        With a path (`transcript_path_of`) the record is written when it is missing, corrupt or holds
+        another path, and left alone when it is right. A record that is unreadable or cannot be written
+        gives None; `busy` is tried again for PREPARE_WAIT_SECONDS.
+
+        Without a path a record with a usable path gives the mind. With no such record the mind is given
+        only when the entry of `name` has `without_record`.
+
+        When the answer is None no record was written. A folder made for a write that then failed may
+        stay."""
+        entry = self._entry(name)
+        if entry["scope"] != "mind":
+            raise WrongScope("%s is seat state: prepare is for mind state" % name)
+        mind = Mind.from_hook(payload)
+        if mind is None:
+            return None
+        path = transcript_path_of(payload, harness)
+        until = time.monotonic() + PREPARE_WAIT_SECONDS
+        while True:
+            # read again after a wait: another writer may have put the right record there
+            found = self.read(TRANSCRIPT_STATE, mind)
+            recorded = found.value.get("path") if found.status == "ok" else None
+            if path is None:
+                return mind if _usable(recorded) or "without_record" in entry else None
+            if found.status == "unreadable":
+                return None
+            if recorded == path:
+                return mind
+            try:
+                self.write(TRANSCRIPT_STATE, mind, {"path": path})
+                return mind
+            except StateNotWritten as exc:
+                if exc.status != "busy" or time.monotonic() >= until:
+                    return None
+            time.sleep(0.01)
+
     # -- compaction
 
     def on_compact(self, mind):
@@ -1211,13 +1316,15 @@ class StateStore:
         above that is not noted until there is room.
 
         So four limits stay. (1) The clock is far ahead on all eight dates with a look: the folder of a
-        session that was used recently can go. (2) It is far ahead on some of them, and right on at least
-        one: the folder still needs its 14 or 90 quiet days by the right clock, but the wait after them can
-        shrink to nothing, because a date counted by a wrong clock stays counted once the right clock is
-        past it. (3) It was behind when a session was last used, and is right afterwards: the files look
-        older by that much, so up to that much of the 14 or 90 quiet days is skipped, and when it skips them
-        all, only the wait is left. (4) A session that is resumed only after eight dates on which it was found
-        due has lost its folder.
+        session that was used recently can go. (2) It is wrong at some of those looks, ahead or behind, and
+        right at one or more: the folder still needs its 14 or 90 quiet days by the right clock, but the wait
+        after them can shrink to nothing, because a date counted by a wrong clock stays counted once the right
+        clock is past it. (3) It was behind when a session was last used, and is right afterwards: the files
+        look older by that much, so up to that much of the 14 or 90 quiet days is skipped, and when it skips
+        them all, only the wait is left. (4) A session that is resumed only after eight dates on which it was
+        found due has lost its folder. The same holds for a session that is left open and idle for so long,
+        because only a start renews the folder. Its next start writes a new record. Dates count also when only
+        automatic starts ran, on a computer that stays on.
 
         The note's lock is held from its read, over all folders, to its write, so two runs at one time
         cannot both count. A run that cannot lock or read the note removes nothing. A run that is killed
@@ -1228,7 +1335,9 @@ class StateStore:
         id has no say in the place. In a run with N folders each one is the first with chance 1/N; no
         number of runs is sure to reach a given folder. One run stops before the next folder once it has
         looked at CLEANUP_BUDGET entries; a folder it began is judged whole. `folder_bound` says when a
-        folder is too large to be judged.
+        folder is too large to be judged. A run that does not reach a folder leaves its count standing. So
+        with more folders than one run reaches, a right start in between does not always help against wrong
+        dates.
 
         cleanup takes the exclusive lock on a session folder before it can know that the folder is young,
         so a live session gets `busy` if at that moment it writes a state, or reads one with `starts_from`
@@ -1365,6 +1474,10 @@ def append(name, mind, row, best_effort=False):
     return _default_store().append(name, mind, row, best_effort)
 
 
+def prepare(payload, harness, name):
+    return _default_store().prepare(payload, harness, name)
+
+
 def on_compact(mind):
     return _default_store().on_compact(mind)
 
@@ -1384,9 +1497,10 @@ _README_HEAD = """# ENGRAM internal state
 This file is generated from `src/engram/engram_state_list.py` by `engram_state.py --readme`.
 Do not edit it by hand.
 
-One hook uses the state module: at session start it writes the main mind's transcript record and then
-runs cleanup. That record and the note of cleanup's looks (`cleanup-seen`) are the only states under
-`state/`; no other state has moved (engram 5368).
+Two hooks use the state module. At session start the main mind's transcript record is written and then
+cleanup runs. The in-turn recall hook keeps the memory of each mind (`in-turn-recall`) there and writes
+that mind's transcript record before it. Those two states and the note of cleanup's looks
+(`cleanup-seen`) are the only ones under `state/`; no other state has moved (engram 5368).
 
 ## The question
 
@@ -1424,13 +1538,16 @@ folder. The memory server sees neither the agent id nor any other sign of a help
   count over. On a seat that is used once a week, the removal comes about seven weeks after the first look.
 - Limit: a clock that is far ahead on all eight dates with a look. The folder of a session that was used
   recently can go.
-- Limit: a clock that is far ahead on some of the eight dates, and right on at least one. The folder still
-  needs its 14 or 90 quiet days by the right clock, but the wait after them can shrink to nothing: a date
-  counted by a wrong clock stays counted once the right clock is past it.
+- Limit: a clock that is wrong at some of the eight looks, ahead or behind, and right at one or more.
+  The folder still needs its 14 or 90 quiet days by the right clock, but the wait after them can shrink to
+  nothing: a date counted by a wrong clock stays counted once the right clock is past it.
 - Limit: a clock that was behind when a session was last used, and is right afterwards. The files look older
   by that much, so up to that much of the 14 or 90 quiet days is skipped. When it skips them all, only the
   wait for 7 later dates is left.
 - Limit: a session that is resumed only after eight dates on which it was found due has lost its folder.
+  The same holds for a session that is left open and idle for so long, because only a start renews the
+  folder. Its next start writes a new record. Dates count also when only automatic starts ran, on a
+  computer that stays on.
 - Each start of a main session that names a usable transcript path writes the record again. That makes the
   folder young, also when the session is resumed after a long pause. If the record is not written,
   because the write fails or a cleanup holds the folder for longer than the hook's wait, the folder
@@ -1448,7 +1565,9 @@ folder. The memory server sees neither the agent id nor any other sign of a help
   a live session gets `busy` if at that moment it writes a state, or reads one with `starts_from` for
   the first time, which saves a copy.
 - One run stops before the next folder once it has looked at 5000 entries. A folder it did not reach
-  gets no count in that run. A folder with more entries than the list and the helper cap allow is kept.
+  gets no count in that run, and its count is left standing. So with more folders than one run reaches, a
+  right start in between does not always help against wrong dates. A folder with more entries than the
+  list and the helper cap allow is kept.
 - The note holds at most 5000 entries; a due folder above that stays until there is room. When the note
   is missing or corrupt, every folder has its first look again. When it cannot be locked or read, that
   start removes nothing.
@@ -1489,7 +1608,8 @@ def render_readme(states):
             if e["where"] == "state/":
                 out.append("- Limit: %d bytes; on compaction: %s; when corrupt: %s\n"
                            % (_max_bytes(e), e.get("on_compact", "keep"), _on_corrupt(e)))
-            for field, label in (("lost", "Lost when the folder goes"), ("when_missing", "When missing")):
+            for field, label in (("lost", "Lost when the folder goes"), ("when_missing", "When missing"),
+                                 ("without_record", "Without a transcript record")):
                 if field in e:
                     out.append("- %s: %s\n" % (label, e[field]))
     return "".join(out)

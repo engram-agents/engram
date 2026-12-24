@@ -190,6 +190,9 @@ RUNTIME_FILES = {
     "engram_backup.py": "src/engram/engram_backup.py",
     "engram_confidence.py": "src/engram/engram_confidence.py",
     "engram_config_io.py": "src/engram/engram_config_io.py",
+    # engram#5368: the tripwire hook keeps the recall memory of each mind through the state module.
+    "engram_state.py": "src/engram/engram_state.py",
+    "engram_state_list.py": "src/engram/engram_state_list.py",
     "engram_pidfile.py": "src/engram/engram_pidfile.py",
     # #5100 slice 3: the one checkpoint-header parser; server.py and engramd_owner import it at module level.
     "engram_checkpoint_log.py": "src/engram/engram_checkpoint_log.py",
@@ -850,7 +853,7 @@ class _TripwireFire:
             mod = load_hook(sh.home, sh.hook_path, f"engram_tripwire_hook_a6_{tag}")
             mod.CONFIG_PATH = str(self.config_path)
             mod._query_recall_daemon = lambda query, top_k=5: STUB_DAEMON_RESULT
-            mod.STATE_PATH = sh.home / f"in-turn-recall-state-{tag}.json"
+            mod.MEMORY_HOME = str(sh.home)  # the recall memory of each mind is under this home
             mod.LEDGER_PATH = sh.home / f"in-turn-recall-ledger-{tag}.jsonl"
             mod.PREVENTION_LEDGER_PATH = sh.home / f"lesson-prevention-ledger-{tag}.jsonl"
             # one SESSION per (path, thread): concurrent fires of one session would read each
@@ -869,9 +872,13 @@ class _TripwireFire:
             self.modules.append(mod)
         return inst
 
+    def memory_path(self) -> Path:
+        """The recall memory of this fire's mind: the main agent of its own session."""
+        return self.shared.home / "state" / "minds" / self._local.sid / "main" / "in-turn-recall.json"
+
     def reset(self) -> None:
         mod, sh = self.prepare(), self.shared
-        for p in (mod.STATE_PATH, mod.LEDGER_PATH, mod.PREVENTION_LEDGER_PATH,
+        for p in (self.memory_path(), mod.LEDGER_PATH, mod.PREVENTION_LEDGER_PATH,
                   self._local.probe / "routes" / "tool_recall.jsonl",
                   sh.home / "sessions" / f"{self._local.sid}.shown.jsonl"):
             try:
@@ -1029,7 +1036,7 @@ def _bind_tripwire(home: Path, exclusion: bool, hook_path: Path, cleanups: List[
     call is replaced by a function returning STUB_DAEMON_RESULT, the same seam the repo's
     own tripwire cells use. It is honest because the daemon is not an owner read and sits on
     NEITHER path's store access: both paths get the identical canned answer, everything
-    after it (flock, state file, the exclusion resolver, route ledger, rendering) is the
+    after it (lock, memory file, the exclusion resolver, route ledger, rendering) is the
     hook's real code, and dropping a common cost only makes the owner/baseline ratio
     larger, i.e. harder on the owner, never easier."""
     # The hook under test brings its OWN sibling helpers (_hooklib, _harness): if a copy from

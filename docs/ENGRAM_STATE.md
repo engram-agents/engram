@@ -3,9 +3,10 @@
 This file is generated from `src/engram/engram_state_list.py` by `engram_state.py --readme`.
 Do not edit it by hand.
 
-One hook uses the state module: at session start it writes the main mind's transcript record and then
-runs cleanup. That record and the note of cleanup's looks (`cleanup-seen`) are the only states under
-`state/`; no other state has moved (engram 5368).
+Two hooks use the state module. At session start the main mind's transcript record is written and then
+cleanup runs. The in-turn recall hook keeps the memory of each mind (`in-turn-recall`) there and writes
+that mind's transcript record before it. Those two states and the note of cleanup's looks
+(`cleanup-seen`) are the only ones under `state/`; no other state has moved (engram 5368).
 
 ## The question
 
@@ -43,13 +44,16 @@ folder. The memory server sees neither the agent id nor any other sign of a help
   count over. On a seat that is used once a week, the removal comes about seven weeks after the first look.
 - Limit: a clock that is far ahead on all eight dates with a look. The folder of a session that was used
   recently can go.
-- Limit: a clock that is far ahead on some of the eight dates, and right on at least one. The folder still
-  needs its 14 or 90 quiet days by the right clock, but the wait after them can shrink to nothing: a date
-  counted by a wrong clock stays counted once the right clock is past it.
+- Limit: a clock that is wrong at some of the eight looks, ahead or behind, and right at one or more.
+  The folder still needs its 14 or 90 quiet days by the right clock, but the wait after them can shrink to
+  nothing: a date counted by a wrong clock stays counted once the right clock is past it.
 - Limit: a clock that was behind when a session was last used, and is right afterwards. The files look older
   by that much, so up to that much of the 14 or 90 quiet days is skipped. When it skips them all, only the
   wait for 7 later dates is left.
 - Limit: a session that is resumed only after eight dates on which it was found due has lost its folder.
+  The same holds for a session that is left open and idle for so long, because only a start renews the
+  folder. Its next start writes a new record. Dates count also when only automatic starts ran, on a
+  computer that stays on.
 - Each start of a main session that names a usable transcript path writes the record again. That makes the
   folder young, also when the session is resumed after a long pause. If the record is not written,
   because the write fails or a cleanup holds the folder for longer than the hook's wait, the folder
@@ -67,7 +71,9 @@ folder. The memory server sees neither the agent id nor any other sign of a help
   a live session gets `busy` if at that moment it writes a state, or reads one with `starts_from` for
   the first time, which saves a copy.
 - One run stops before the next folder once it has looked at 5000 entries. A folder it did not reach
-  gets no count in that run. A folder with more entries than the list and the helper cap allow is kept.
+  gets no count in that run, and its count is left standing. So with more folders than one run reaches, a
+  right start in between does not always help against wrong dates. A folder with more entries than the
+  list and the helper cap allow is kept.
 - The note holds at most 5000 entries; a due folder above that stays until there is room. When the note
   is missing or corrupt, every folder has its first look again. When it cannot be locked or read, that
   start removes nothing.
@@ -94,22 +100,26 @@ not under `state/`, the file may use another format; its description says so.
 
 #### `transcript-path`
 
-The path of one mind's transcript, as {"path": "<absolute path>"}. Cleanup stats it, never opens it, to see whether the mind is still in use. Written at session start, for the main mind only.
+The path of one mind's transcript, as {"path": "<absolute path>"}. Cleanup stats it, never opens it, to see whether the mind is still in use. Written at session start for the main mind, and by the in-turn recall hook before it writes the memory of a mind, main or helper.
 
 - Where: `state/`
-- Written by: `hooks/claude/engram-state-start-hook.py`
+- Written by: `hooks/claude/engram-state-start-hook.py`, `hooks/claude/engram-lesson-tripwire-hook.py`
 - Shape: `json`; grows: fixed; can hold words from the work: yes
 - Limit: 65536 bytes; on compaction: keep; when corrupt: set_aside
-- Lost when the folder goes: Nothing that the next start of the session does not write again.
+- Lost when the folder goes: Nothing that the next start of the session, or the next recall of the mind, does not write again.
 - When missing: Cleanup keeps the folder for 90 quiet days and not 14.
 
-#### `in-turn-recall-state`
+#### `in-turn-recall`
 
-Recent search terms and shown node ids of the in-turn recall hook. One list for every mind today.
+What the in-turn recall hook showed one mind lately, as {"last_fire_ts": <time>, "terms": [[<time>, [<term>, ...]], ...], "ids": [[<time>, <node id>], ...]}: the newest 10 term sets and 30 ids. Each write drops entries older than 14 days or later than now.
 
-- Where: `in-turn-recall-state.json`
+- Where: `state/`
 - Written by: `hooks/claude/engram-lesson-tripwire-hook.py`
 - Shape: `json`; grows: trimmed; can hold words from the work: yes
+- Limit: 65536 bytes; on compaction: keep; when corrupt: set_aside
+- Lost when the folder goes: The search terms and node ids that this mind was shown lately.
+- When missing: The hook starts with an empty memory, so a hint this mind already had can be shown once more.
+- Without a transcript record: What is lost with such a folder is one repeated hint.
 
 #### `shown`
 

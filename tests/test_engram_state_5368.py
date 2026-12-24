@@ -154,7 +154,8 @@ def stderr_lines(capsys):
 # ---------------------------------------------------------------- the list
 
 ENTRY_REQUIRED = {"name", "scope", "about", "writers", "shape", "where", "grows", "sensitive"}
-ENTRY_OPTIONAL = {"max_bytes", "on_compact", "starts_from", "on_corrupt", "rebuild", "why", "lost", "when_missing"}
+ENTRY_OPTIONAL = {"max_bytes", "on_compact", "starts_from", "on_corrupt", "rebuild", "why", "lost", "when_missing",
+                  "without_record"}
 
 
 def check_list(states, rebuilders):
@@ -216,11 +217,17 @@ def test_list_is_literals_only():
     assert _literal_list() == engram_state.STATES
 
 
-def test_real_list_is_well_formed_and_nothing_has_moved():
-    """`transcript-path` and `cleanup-seen` are new states, not moved files: the entries under state/."""
+def test_real_list_is_well_formed_and_only_these_are_under_state():
+    """`transcript-path` and `cleanup-seen` are new states; the recall memory moved here and starts empty."""
     states = _literal_list()
     assert check_list(states, engram_state.REBUILDERS) == []
-    assert [e["name"] for e in states if e["where"] == "state/"] == ["transcript-path", "cleanup-seen"]
+    assert [e["name"] for e in states if e["where"] == "state/"] == [
+        "transcript-path", "cleanup-seen", "in-turn-recall"]
+    entry = next(e for e in states if e["name"] == "in-turn-recall")
+    assert (entry["scope"], entry["shape"], entry["grows"], entry["sensitive"], entry["on_compact"]) == (
+        "mind", "json", "trimmed", True, "keep")
+    assert [e["name"] for e in states if "without_record" in e] == ["in-turn-recall"]
+    assert "in-turn-recall-state" not in [e["name"] for e in states]
 
 
 def test_test_list_is_well_formed():
@@ -427,6 +434,13 @@ def test_c5b_seat_state_refuses_by_default(store, data):
     (d / "seat-pins.json").write_bytes(b"bad")
     assert store.write("seat-pins", SEAT, {}, best_effort=True) == "corrupt"
     assert (d / "seat-pins.json").read_bytes() == b"bad"
+
+
+def test_a_line_never_goes_to_stdout_when_stderr_is_closed(capsys, monkeypatch):
+    """With the descriptor closed Python sets sys.stderr to None; a hook's stdout is its response."""
+    monkeypatch.setattr(sys, "stderr", None)
+    engram_state._report("a-state", "unreadable", "EIO")
+    assert capsys.readouterr().out == ""
 
 
 def test_c6_oversize_json_keeps_the_old_value_and_says_so_each_time(store, data, capsys):
@@ -1525,7 +1539,7 @@ def test_readme_says_what_the_design_asks():
         assert part in flat, part
     for part in ("7 later dates", "A state may live in a session folder only if a missing one is safe for an old "
                  "session with a long transcript: at most something is repeated, never a wrong decision, and never a "
-                 "warning that stays silent", "far ahead on all eight dates", "far ahead on some of the eight dates",
+                 "warning that stays silent", "far ahead on all eight dates", "wrong at some of the eight looks, ahead or behind",
                  "resumed only after eight dates on which it was found due",
                  "once a week", "longer than the hook's wait"):
         assert part in flat.replace("*", ""), part
@@ -3497,7 +3511,8 @@ def test_cl_the_real_record_entry():
     entry = next(e for e in engram_state.STATES if e["name"] == TP)
     assert (entry["scope"], entry["shape"], entry["sensitive"], entry["where"], entry.get("on_compact", "keep"),
             entry["writers"]) == ("mind", "json", True, "state/", "keep",
-                                  ["hooks/claude/engram-state-start-hook.py"])
+                                  ["hooks/claude/engram-state-start-hook.py",
+                                   "hooks/claude/engram-lesson-tripwire-hook.py"])
 
 
 def test_cl_the_transcript_is_never_opened(world, monkeypatch):
@@ -4165,8 +4180,9 @@ CASES = {
     "N2-one-start-a-week": ({"a": 85}, _starts(100, 107), None),
     "N3-clock-8-behind-then-right": ({"a": 75}, [("setoff", -8)] + _starts(100) + [("setoff", 0)] + _starts(100.04),
                                      None),
+    # The word changes the transcript, so the count starts over on day 107; removed 7 dates later.
     "N4-spoke-with-clock-30-behind": ({"a": 80}, _daily(100, 106) + [("setoff", -30), ("speak", 106.5, "a"),
-                                      ("setoff", 0)] + _daily(107, 110), None),
+                                      ("setoff", 0)] + _daily(107, 117), 114),
     # Used on day 100 by a clock 30 days behind: due at once, so only the wait is left.
     "L5-used-with-clock-30-behind-then-right": ({"a": 80}, [("setoff", -30), ("speak", 100, "a"), ("setoff", 0)]
                                                 + _daily(100, 112), 107),
@@ -4186,3 +4202,531 @@ def test_cl_the_cases_of_the_design(tmp_path, case):
         assert "a" in seat.lost
     else:
         assert int(seat.lost["a"]) == want
+
+
+# ---------------------------------------------------------------- the transcript path of any mind
+
+PSID, PAID, PAID2 = "0a1b2c3d-made-up-session", "a0123456789abcdef", "afedcba9876543210"
+CLAUDE, OTHERS = "claude-code", ["codex", None]
+
+
+class Project:
+    """A made-up project folder, laid out as the measured hook payloads have it. No file is made: the
+    function looks at no file."""
+
+    def __init__(self, root, sid=PSID):
+        self.sid = sid
+        self.folder = Path(os.path.realpath(root)) / "projects" / "a-project"
+        self.folder.mkdir(parents=True)
+        self.main = str(self.folder / (sid + ".jsonl"))
+        self.base = self.folder / sid
+
+    def own(self, aid=PAID):
+        return str(self.base / "subagents" / ("agent-%s.jsonl" % aid))
+
+    def payload(self, event, agent_id=None, at=None, **extra):
+        p = {"session_id": self.sid, "transcript_path": self.main, "hook_event_name": event}
+        if agent_id is not None:
+            p["agent_id"] = agent_id
+            p["agent_type"] = "inner"
+        if at is not None:
+            p["agent_transcript_path"] = at
+        p.update(extra)
+        return p
+
+
+@pytest.fixture
+def project(tmp_path):
+    return Project(tmp_path)
+
+
+def path_of(payload, harness=CLAUDE):
+    return engram_state.transcript_path_of(payload, harness)
+
+
+# (event, extra fields) of a main mind: a start of each measured source and the events around a helper
+MAIN_SHAPES = [("SessionStart", {"source": "startup"}), ("SessionStart", {"source": "resume"}),
+               ("SessionStart", {"source": "fork"}), ("PreToolUse", {"tool_name": "Agent"}),
+               ("PostToolUse", {"tool_name": "Agent"}), ("Stop", {})]
+
+
+@pytest.mark.parametrize("event,extra", MAIN_SHAPES)
+def test_tp_the_main_mind_gets_its_transcript_path(project, capsys, event, extra):
+    assert path_of(project.payload(event, **extra)) == project.main
+    assert stderr_lines(capsys) == []
+
+
+@pytest.mark.parametrize("event", ["SubagentStart", "PreToolUse", "PostToolUse"])
+@pytest.mark.parametrize("aid", [PAID, PAID2], ids=["outer-or-only", "nested-inner"])
+def test_tp_a_helper_before_it_stops_gets_its_built_path(project, capsys, event, aid):
+    got = path_of(project.payload(event, aid))
+    assert got == project.own(aid) and got != project.main
+    assert stderr_lines(capsys) == []
+
+
+@pytest.mark.parametrize("aid", [PAID, PAID2], ids=["outer-or-only", "nested-inner"])
+def test_tp_a_helper_at_its_stop_gets_its_own_path(project, capsys, aid):
+    got = path_of(project.payload("SubagentStop", aid, at=project.own(aid)))
+    assert got == project.own(aid) and got != project.main
+    assert stderr_lines(capsys) == []
+
+
+def test_tp_a_nested_helper_call_of_the_agent_tool_gets_the_outer_helpers_path(project):
+    assert path_of(project.payload("PreToolUse", PAID, tool_name="Agent")) == project.own(PAID)
+
+
+def test_tp_the_path_the_harness_gives_comes_before_the_built_one(project):
+    other = str(project.base / "subagents" / "elsewhere" / "other-name.jsonl")
+    assert path_of(project.payload("SubagentStop", PAID, at=other)) == other
+
+
+@pytest.mark.parametrize("harness", OTHERS)
+def test_tp_codex_shapes(tmp_path, capsys, harness):
+    parent = str(tmp_path / "rollout-2026-01-01T00-00-00-parent.jsonl")
+    own = str(tmp_path / "rollout-2026-01-01T00-00-01-helper.jsonl")
+    base = {"session_id": PSID, "agent_id": PAID}
+    for event in ("SubagentStart", "PreToolUse"):
+        payload = dict(base, hook_event_name=event, transcript_path=own)
+        assert path_of(payload, harness) == own
+        assert path_of(dict(payload, agent_transcript_path=None), harness) == own
+    stop = dict(base, hook_event_name="SubagentStop", transcript_path=parent, agent_transcript_path=own)
+    assert path_of(stop, harness) == own
+    assert path_of(dict(stop, transcript_path=None), harness) == own
+    # nothing of the helper's own is named here, so the rule's last step gives transcript_path
+    assert path_of(dict(stop, agent_transcript_path=None), harness) == parent
+    assert path_of(dict(stop, agent_transcript_path=None, transcript_path=None), harness) is None
+    assert stderr_lines(capsys) == []
+
+
+@pytest.mark.parametrize("harness", OTHERS)
+def test_tp_other_harnesses_get_the_agent_path_as_it_came(project, harness):
+    (project.folder.parent / "link").symlink_to(project.folder)
+    for at in (str(project.folder.parent / "link" / "x.jsonl"), "/somewhere/else/x.jsonl",
+               str(project.base / ".." / "x.jsonl")):
+        assert path_of(project.payload("SubagentStop", PAID, at=at), harness) == at
+
+
+def _not_below(project, case):
+    """An `agent_transcript_path` that does not lie strictly below the session's folder."""
+    name = "agent-%s.jsonl" % PAID
+    if case == "another-session":
+        return str(project.folder / "another-session" / "subagents" / name)
+    if case == "outside-the-project":
+        return str(project.folder.parent / "b-project" / project.sid / "subagents" / name)
+    if case == "a-name-that-only-begins-like-it":
+        return str(project.folder / (project.sid + "-more") / "subagents" / name)
+    if case == "the-base-itself":
+        return str(project.base)
+    if case == "dot-dot-out":
+        return str(project.base / "subagents" / ".." / ".." / name)
+    if case == "a-link-that-leads-out":
+        outside = project.folder.parent / "outside"
+        outside.mkdir()
+        (project.base / "subagents").mkdir(parents=True)
+        (project.base / "subagents" / "way-out").symlink_to(outside)
+        return str(project.base / "subagents" / "way-out" / name)
+    return {"relative": "a/" + name, "nul": str(project.base) + "/a\x00b", "number": 5, "empty": "",
+            "list": [name]}[case]
+
+
+@pytest.mark.parametrize("case", ["another-session", "outside-the-project", "a-name-that-only-begins-like-it",
+                                  "the-base-itself", "dot-dot-out", "a-link-that-leads-out", "relative", "nul",
+                                  "number", "empty", "list"])
+def test_tp_an_agent_path_that_does_not_fit_is_not_given(project, capsys, case):
+    at = _not_below(project, case)
+    assert path_of(project.payload("SubagentStop", PAID, at=at)) == project.own()
+    assert stderr_lines(capsys) == []
+
+
+@pytest.mark.parametrize("kind", ["relative", "nul", "missing", "number"])
+def test_tp_without_a_usable_transcript_path_a_helper_gets_nothing(project, capsys, kind):
+    payload = project.payload("SubagentStop", PAID, at=project.own())
+    if kind == "missing":
+        del payload["transcript_path"]
+    else:
+        payload["transcript_path"] = {"relative": "projects/%s.jsonl" % PSID, "number": 5,
+                                      "nul": str(project.folder) + "\x00/%s.jsonl" % PSID}[kind]
+    assert path_of(payload) is None
+    assert stderr_lines(capsys) == []
+
+
+@pytest.mark.parametrize("ending", ["", ".json", ".jsonl.bak", ".JSONL"])
+def test_tp_a_transcript_path_without_the_ending_gives_no_base(project, capsys, ending):
+    """(a) would fit a base made from this string, so (a) must be skipped. The name is not the session's
+    file name either, so the last step is left."""
+    tp = str(project.base) + ending
+    at = tp + "/subagents/mine.jsonl"
+    assert path_of(dict(project.payload("SubagentStop", PAID, at=at), transcript_path=tp)) == tp
+    assert len(stderr_lines(capsys)) == 1
+
+
+@pytest.mark.parametrize("name", [".jsonl", "..jsonl", "...jsonl"])
+def test_tp_a_transcript_name_with_no_session_in_it_gives_no_base(project, capsys, name):
+    """Without its ending the string names the project folder or the one above, not a session's folder."""
+    tp = str(project.folder / name)
+    at = str(project.folder / "another-session" / "subagents" / "mine.jsonl")
+    assert path_of(dict(project.payload("SubagentStop", PAID, at=at), transcript_path=tp)) == tp
+    assert len(stderr_lines(capsys)) == 1
+
+
+@pytest.mark.parametrize("harness", [CLAUDE] + OTHERS)
+def test_tp_a_main_mind_never_gets_an_agent_path(project, harness):
+    payload = project.payload("Stop", at=project.own())
+    assert path_of(payload, harness) == project.main
+    assert path_of(dict(payload, transcript_path=None), harness) is None
+
+
+@pytest.mark.parametrize("linked", ["transcript", "agent", "both"])
+def test_tp_a_session_folder_reached_through_a_link_fits_and_is_resolved(project, data, linked):
+    link = project.folder.parent / "link"
+    link.symlink_to(project.folder)
+    # a name of its own, so that the built path of the next step cannot pass for it
+    want = os.path.join(os.path.dirname(project.own()), "own-%s.jsonl" % PAID)
+    payload = project.payload("SubagentStop", PAID, at=want)
+    if linked in ("transcript", "both"):
+        payload["transcript_path"] = str(link / (PSID + ".jsonl"))
+    if linked in ("agent", "both"):
+        payload["agent_transcript_path"] = want.replace(str(project.folder), str(link))
+    assert path_of(payload) == want
+    store = StateStore(data, states=P_STATES)
+    record = mdir(data, PSID, "helper-" + PAID) / "transcript-path.json"
+    assert store.prepare(payload, CLAUDE, "plain") == Mind(PSID, PAID)
+    assert json.loads(record.read_text()) == {"path": want}
+    _back(record)
+    before = record.stat().st_mtime_ns
+    assert store.prepare(payload, CLAUDE, "plain") == Mind(PSID, PAID)
+    assert record.stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize("harness", [CLAUDE] + OTHERS)
+def test_tp_the_last_step_says_so_on_claude_code_only(tmp_path, capsys, harness):
+    tp = str(tmp_path / MARKER / "some-other-name.jsonl")
+    payload = {"session_id": PSID, "agent_id": PAID, "transcript_path": tp}
+    assert path_of(payload, harness) == tp
+    lines = stderr_lines(capsys)
+    if harness == CLAUDE:
+        assert len(lines) == 1 and lines[0].startswith("[engram state] ")
+        assert MARKER not in lines[0] and "some-other-name" not in lines[0] and str(tmp_path) not in lines[0]
+    else:
+        assert lines == []
+
+
+BAD_PAYLOADS = {
+    "bad-agent-id": {"session_id": PSID, "agent_id": "BAD ID"},
+    "null-agent-id": {"session_id": PSID, "agent_id": None},
+    "unknown-agent-id": {"session_id": PSID, "agent_id": "unknown"},
+    "bad-session-id": {"session_id": "../x", "agent_id": PAID},
+    "no-session-id": {"agent_id": PAID},
+    "none": None, "list": [1], "text": "agent_id", "number": 5,
+}
+
+
+@pytest.mark.parametrize("case", BAD_PAYLOADS)
+def test_tp_a_bad_id_or_no_dict_gives_nothing(project, data, case):
+    payload = BAD_PAYLOADS[case]
+    if isinstance(payload, dict):
+        payload = dict(payload, transcript_path=project.main, agent_transcript_path=project.own())
+    for harness in [CLAUDE] + OTHERS:
+        assert path_of(payload, harness) is None
+        assert StateStore(data, states=P_STATES).prepare(payload, harness, "may-lack") is None
+    assert os.listdir(data) == []
+
+
+LONE = "\ud800"
+
+
+@pytest.mark.parametrize("harness", [CLAUDE] + OTHERS)
+@pytest.mark.parametrize("who", ["main", "helper"])
+@pytest.mark.parametrize("field", ["transcript_path", "agent_transcript_path"])
+def test_tp_a_lone_surrogate_raises_nothing(project, data, field, who, harness):
+    payload = project.payload("SubagentStop", PAID if who == "helper" else None, at=project.own())
+    payload[field] = str(project.folder) + "/" + LONE + "/" + (PSID + ".jsonl")
+    got = path_of(payload, harness)
+    if who == "main":
+        assert got == payload["transcript_path"]
+    elif field == "transcript_path":
+        # (a) cannot be checked on Claude Code; the built path follows from the name
+        assert got == (payload[field][:-6] + "/subagents/agent-%s.jsonl" % PAID if harness == CLAUDE
+                       else project.own())
+    else:
+        assert got == (project.own() if harness == CLAUDE else payload[field])
+    store = StateStore(data, states=P_STATES)
+    mind = Mind(PSID, PAID if who == "helper" else None)
+    for _ in range(2):
+        assert store.prepare(payload, harness, "plain") == mind
+    record = mdir(data, PSID, "main" if who == "main" else "helper-" + PAID) / "transcript-path.json"
+    assert json.loads(record.read_text()) == {"path": got}
+
+
+# ---------------------------------------------------------------- prepare
+
+P_STATES = [_entry("transcript-path"), _entry("plain"), _entry("may-lack", without_record="It may."),
+            _entry("seat-one", scope="seat"), _entry("old-mind", where="old-mind.json")]
+
+
+@pytest.fixture
+def pstore(data):
+    return StateStore(data, states=P_STATES)
+
+
+def _back(path, days=3):
+    at = time.time() - days * 86400
+    os.utime(path, (at, at))
+
+
+def _rec(data, mind="main"):
+    return mdir(data, PSID, mind) / "transcript-path.json"
+
+
+def _start(project, **extra):
+    return project.payload("SessionStart", **extra)
+
+
+def _no_path():
+    return {"session_id": PSID}
+
+
+def test_pr_writes_the_record_of_a_main_mind(project, data, pstore, capsys):
+    assert pstore.prepare(_start(project), CLAUDE, "plain") == Mind(PSID)
+    assert json.loads(_rec(data).read_text()) == {"path": project.main}
+    assert not (mdir(data, PSID) / "plain.json").exists()
+    assert stderr_lines(capsys) == []
+
+
+def test_pr_writes_the_record_of_a_helper_in_its_own_folder(project, data, pstore):
+    payload = project.payload("SubagentStop", PAID, at="/somewhere/else/x.jsonl")
+    assert pstore.prepare(payload, CLAUDE, "plain") == Mind(PSID, PAID)
+    assert json.loads(_rec(data, "helper-" + PAID).read_text()) == {"path": project.own()}
+    assert not _rec(data).exists()
+
+
+def test_pr_the_harness_word_reaches_the_path(project, data, pstore):
+    payload = project.payload("SubagentStop", PAID, at="/somewhere/else/x.jsonl")
+    assert pstore.prepare(payload, "codex", "plain") == Mind(PSID, PAID)
+    assert json.loads(_rec(data, "helper-" + PAID).read_text()) == {"path": "/somewhere/else/x.jsonl"}
+
+
+def test_pr_a_right_record_keeps_its_time(project, data, pstore):
+    pstore.prepare(_start(project), CLAUDE, "plain")
+    _back(_rec(data))
+    before = (_rec(data).stat().st_mtime_ns, _rec(data).stat().st_ino)
+    assert pstore.prepare(_start(project), CLAUDE, "plain") == Mind(PSID)
+    assert (_rec(data).stat().st_mtime_ns, _rec(data).stat().st_ino) == before
+
+
+def test_pr_a_right_record_needs_no_lock(project, data, pstore):
+    pstore.prepare(_start(project), CLAUDE, "plain")
+    with Holder(mdir(data, PSID) / "transcript-path.lock"):
+        assert pstore.prepare(_start(project), CLAUDE, "plain") == Mind(PSID)
+
+
+@pytest.mark.parametrize("old", ['{"path": "/another/path.jsonl"}', "{bad", "[1]", "{}", '{"path": 5}',
+                                 '{"path": "relative"}', "x" * (70 * 1024)],
+                         ids=["other", "not-json", "list", "no-path", "number", "relative", "too-large"])
+def test_pr_a_different_or_corrupt_record_is_replaced(project, data, pstore, old):
+    pstore.prepare(_start(project), CLAUDE, "plain")
+    _rec(data).write_text(old)
+    assert pstore.prepare(_start(project), CLAUDE, "plain") == Mind(PSID)
+    assert json.loads(_rec(data).read_text()) == {"path": project.main}
+
+
+@pytest.mark.parametrize("name", ["plain", "may-lack"])
+def test_pr_a_good_record_stays_when_the_payload_has_no_path(project, data, pstore, name):
+    pstore.prepare(_start(project), CLAUDE, "plain")
+    _back(_rec(data))
+    before = listing(data)
+    mtime = _rec(data).stat().st_mtime_ns
+    assert pstore.prepare(_no_path(), CLAUDE, name) == Mind(PSID)
+    assert listing(data) == before and _rec(data).stat().st_mtime_ns == mtime
+
+
+def test_pr_no_path_and_no_record_gives_nothing_unless_the_state_may_lack_one(data, pstore):
+    assert pstore.prepare(_no_path(), CLAUDE, "plain") is None
+    assert os.listdir(data) == []
+    assert pstore.prepare(_no_path(), CLAUDE, "may-lack") == Mind(PSID)
+    assert os.listdir(data) == []
+
+
+@pytest.mark.parametrize("old", ["{bad", "{}", '{"path": "relative"}', '{"path": 5}'])
+def test_pr_no_path_and_a_bad_record(project, data, pstore, old):
+    pstore.prepare(_start(project), CLAUDE, "plain")
+    _rec(data).write_text(old)
+    assert pstore.prepare(_no_path(), CLAUDE, "plain") is None
+    assert pstore.prepare(_no_path(), CLAUDE, "may-lack") == Mind(PSID)
+    assert _rec(data).read_text() == old
+
+
+def _in_a_thread(fn, seconds=5):
+    """`fn()` with a limit: a call that does not end fails the test and does not hang it."""
+    out = []
+    thread = threading.Thread(target=lambda: out.append(fn()), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return (not thread.is_alive()), out
+
+
+@pytest.mark.parametrize("name", ["plain", "may-lack"])
+def test_pr_a_record_that_stays_busy_gives_nothing_after_a_short_wait(project, data, pstore, name):
+    lock = mdir(data, PSID) / "transcript-path.lock"
+    with Holder(lock):
+        started = time.monotonic()
+        ended, out = _in_a_thread(lambda: pstore.prepare(_start(project), CLAUDE, name))
+        took = time.monotonic() - started
+    assert ended and out == [None]
+    assert 0.18 <= took < 1.5
+    assert not _rec(data).exists()
+
+
+def test_pr_only_busy_is_tried_again(project, pstore, monkeypatch):
+    calls = []
+
+    def refuse(name, *a, **k):
+        calls.append(name)
+        raise engram_state.StateNotWritten(name, "too_large")
+
+    monkeypatch.setattr(pstore, "write", refuse)
+    assert pstore.prepare(_start(project), CLAUDE, "plain") is None
+    assert calls == ["transcript-path"]
+
+
+def test_pr_the_wait_is_short():
+    """A hook calls prepare inside a turn; the timing test above cannot tell 0.2 s from 1 s on a slow computer."""
+    assert engram_state.PREPARE_WAIT_SECONDS == 0.2
+
+
+def test_pr_a_record_that_is_freed_in_time_gives_the_mind(project, data, pstore):
+    lock = mdir(data, PSID) / "transcript-path.lock"
+    lock.parent.mkdir(parents=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    timer = threading.Timer(0.06, os.close, [fd])
+    timer.start()
+    try:
+        assert pstore.prepare(_start(project), CLAUDE, "plain") == Mind(PSID)
+    finally:
+        timer.join()
+    assert json.loads(_rec(data).read_text()) == {"path": project.main}
+
+
+def test_pr_a_record_that_another_writer_made_right_is_left_alone(project, data, pstore):
+    lock = mdir(data, PSID) / "transcript-path.lock"
+    lock.parent.mkdir(parents=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    seen = []
+
+    def other_writer():
+        _rec(data).write_text(json.dumps({"path": project.main}))
+        _back(_rec(data))
+        seen.append(_rec(data).stat().st_mtime_ns)
+        os.close(fd)
+
+    timer = threading.Timer(0.06, other_writer)
+    timer.start()
+    try:
+        assert pstore.prepare(_start(project), CLAUDE, "plain") == Mind(PSID)
+    finally:
+        timer.join()
+    assert [_rec(data).stat().st_mtime_ns] == seen
+
+
+@pytest.mark.parametrize("name", ["plain", "may-lack"])
+def test_pr_an_unreadable_record_gives_nothing(project, data, pstore, name):
+    _rec(data).mkdir(parents=True)
+    assert pstore.prepare(_start(project), CLAUDE, name) is None
+    assert _rec(data).is_dir()
+
+
+def test_pr_a_record_that_was_unreadable_is_not_written_over(project, data, pstore, monkeypatch):
+    """Only the first read fails, so a write after it would work: unreadable alone gives None."""
+    pstore.prepare(_start(project), CLAUDE, "plain")
+    _rec(data).write_text('{"path": "/another/path.jsonl"}')
+    real, calls = engram_state._read_file, []
+
+    def once(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise engram_state._Status("unreadable", errno.EIO)
+        return real(*a, **k)
+
+    monkeypatch.setattr(engram_state, "_read_file", once)
+    assert pstore.prepare(_start(project), CLAUDE, "plain") is None
+    assert json.loads(_rec(data).read_text()) == {"path": "/another/path.jsonl"}
+
+
+def test_pr_an_unreadable_record_is_no_good_record(data, pstore):
+    _rec(data).mkdir(parents=True)
+    assert pstore.prepare(_no_path(), CLAUDE, "plain") is None
+    assert pstore.prepare(_no_path(), CLAUDE, "may-lack") == Mind(PSID)
+
+
+@pytest.mark.parametrize("name", ["plain", "may-lack"])
+def test_pr_a_record_that_cannot_be_written_gives_nothing(project, data, pstore, monkeypatch, name):
+    _fail_writing(monkeypatch, ".json")
+    assert pstore.prepare(_start(project), CLAUDE, name) is None
+    assert not _rec(data).exists()
+
+
+@pytest.mark.parametrize("name,error", [("unlisted", UndeclaredState), ("seat-one", WrongScope),
+                                        ("old-mind", NotMoved)])
+def test_pr_a_wrong_name_raises(project, data, pstore, name, error):
+    for payload in (_start(project), _no_path(), None):
+        with pytest.raises(error):
+            pstore.prepare(payload, CLAUDE, name)
+    assert os.listdir(data) == []
+
+
+def test_pr_the_record_is_there_before_the_first_write_of_the_state(project, data, pstore, monkeypatch):
+    real, seen = engram_state.atomic_write_text, []
+
+    def look(name, text, **kw):
+        if name == "plain.json":
+            seen.append(_rec(data).is_file() and json.loads(_rec(data).read_text()))
+        return real(name, text, **kw)
+
+    monkeypatch.setattr(engram_state, "atomic_write_text", look)
+    mind = pstore.prepare(_start(project), CLAUDE, "plain")
+    pstore.write("plain", mind, {"v": 1})
+    assert seen == [{"path": project.main}]
+
+
+def test_pr_the_module_call_uses_the_seats_store(project, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("ENGRAM_HOME", str(home))
+    assert engram_state.prepare(_start(project), CLAUDE, "transcript-path") == Mind(PSID)
+    assert json.loads(_rec(home).read_text()) == {"path": project.main}
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ENGRAM_HOME", "relative-home")
+    assert engram_state.prepare(_start(project), CLAUDE, "transcript-path") is None
+    assert not (tmp_path / "relative-home").exists()
+
+
+def test_pr_a_helpers_built_path_that_names_no_file_waits_90_days(tmp_path):
+    seat = Days(tmp_path, {})
+    project = Project(tmp_path / "harness")
+    world = seat.world
+    assert world.store.prepare(project.payload("SubagentStart", PAID), CLAUDE, TP) == Mind(PSID, PAID)
+    assert not os.path.exists(project.own())
+    top = sdir(world.data, PSID)
+    for base, dirs, files in os.walk(top):
+        for n in dirs + files:
+            seat._stamp(os.path.join(base, n), seat._clock(100))
+    seat._stamp(top, seat._clock(100))
+    assert world.store.cleanup("x", now=seat._clock(100 + 89)) == 0
+    assert PSID not in noted(world)
+    assert world.store.cleanup("x", now=seat._clock(100 + 91)) == 0
+    assert PSID in noted(world)
+
+
+# ---------------------------------------------------------------- the field `without_record`
+
+def test_without_record_is_shown_in_the_document_like_lost():
+    text = engram_state.render_readme([_entry("a-state", lost="L.", without_record="Because of W.")])
+    assert "- Without a transcript record: Because of W.\n" in text
+    assert "Without a transcript record" not in engram_state.render_readme([_entry("a-state", lost="L.")])
+
+
+def test_without_record_is_named_by_the_list_module():
+    import engram_state_list
+    assert "without_record" in engram_state_list.__doc__
