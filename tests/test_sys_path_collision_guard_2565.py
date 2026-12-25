@@ -521,11 +521,13 @@ def _as_text(data: str | bytes | None) -> str:
 
 def _sweep(paths, cwd: Path, cap_s: float) -> list[tuple[str, str, str]]:
     """Run each path in its own pytest and return (name, reason, output tail)
-    for every file that tripped the guard or did not finish inside `cap_s`.
-    Every path is run. A file that fails for another reason is not reported."""
+    for every file that tripped the guard or was not checked: it did not finish
+    inside `cap_s`, or pytest exited with a code other than 0, 1 or 5.
+    Every path is run. Exit 1 (tests ran, some failed) and exit 5 (nothing
+    collected, such as a module-level importorskip) are not reported."""
     failures = []
     for path in paths:
-        unfinished = None
+        unchecked = None
         try:
             proc = subprocess.run(
                 [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", str(path)],
@@ -535,13 +537,15 @@ def _sweep(paths, cwd: Path, cap_s: float) -> list[tuple[str, str, str]]:
                 timeout=cap_s,
             )
             combined = proc.stdout + proc.stderr
+            if proc.returncode not in (0, 1, 5):
+                unchecked = f"pytest exit {proc.returncode}, so it was not checked"
         except subprocess.TimeoutExpired as exc:
             combined = _as_text(exc.stdout) + _as_text(exc.stderr)
-            unfinished = f"did not finish in {cap_s} s, so it was not checked"
+            unchecked = f"did not finish in {cap_s} s, so it was not checked"
         if "sys.path collision (#2565)" in combined or "INTERNALERROR" in combined:
             failures.append((path.name, "tripped the guard", combined[-2000:]))
-        elif unfinished:
-            failures.append((path.name, unfinished, combined[-2000:]))
+        elif unchecked:
+            failures.append((path.name, unchecked, combined[-2000:]))
     return failures
 
 
@@ -610,5 +614,23 @@ def test_sweep_searches_the_output_of_a_file_that_does_not_finish(tmp_path: Path
 def test_sweep_leaves_an_ordinary_failure_alone(tmp_path: Path):
     found = _sweep_scratch(tmp_path, {
         "test_fails.py": "def test_fails():\n    assert 1 == 2\n",
+    })
+    assert found == []
+
+
+def test_sweep_reports_a_file_that_never_ran(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_a_bad_import.py": "import no_such_module_for_the_sweep\n",
+        "test_b_clean.py": _SCRATCH_CLEAN,
+    })
+    assert found == [("test_a_bad_import.py", "pytest exit 2, so it was not checked")]
+
+
+def test_sweep_leaves_a_module_level_skip_alone(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_skipped.py": (
+            "import pytest\n\n"
+            "pytest.importorskip('no_such_module_for_the_sweep')\n"
+        ),
     })
     assert found == []
