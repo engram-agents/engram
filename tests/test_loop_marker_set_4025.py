@@ -231,6 +231,25 @@ def test_h3_non_finite_json_value_is_refused(tmp_path):
     assert _listing(home) == ["loop-mode.json"]
 
 
+@pytest.mark.parametrize("verb", [["state", '"x"'], ["start"]], ids=["set", "start"])
+def test_h6_a_write_that_fails_leaves_the_old_bytes_and_no_temporary_file(tmp_path, verb):
+    home = tmp_path / "eg"
+    marker = _seed(home)
+    before = marker.read_bytes()
+    code = ("import errno, os, runpy, sys\n"
+            "def replace(*a, **k):\n"
+            "    raise OSError(errno.EIO, 'replace failed')\n"
+            "os.replace = replace\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+    r = subprocess.run([sys.executable, "-I", "-c", code, str(HELPER), *verb], env=_env(home),
+                       input='{"kind": "loop"}', capture_output=True, text=True, timeout=60, cwd=str(home))
+    assert r.returncode == 1 and r.stdout == "", (r.stdout, r.stderr)
+    assert r.stderr.startswith("loop_marker_set: could not write ") and "replace failed" in r.stderr, r.stderr
+    assert marker.read_bytes() == before
+    assert _listing(home) == ["loop-mode.json"], "a temporary file was left behind"
+
+
 # --- H4: no jq -------------------------------------------------------------------------
 
 def test_h4_runs_with_no_jq_on_path(tmp_path):
@@ -746,7 +765,7 @@ def test_h12_guard_flags_the_old_recipe_shapes(line):
         'python3 "$ROOT/tools/loop_marker_set.py" cadence_seconds 3300',
     ],
 )
-def test_h12_replace_guard_passes_reads_removal_and_the_helper(line):
+def test_h12_guard_passes_reads_removal_and_the_helper(line):
     """This guard is about REPLACE recipes only.  A hand removal is not one, but it is no longer
     allowed either: test_loop_marker_owner_5368.py's write/remove guard flags it."""
     assert replace_recipe_hits(line) == []

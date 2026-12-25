@@ -507,6 +507,24 @@ def test_a_claim_made_while_another_writer_waits_is_not_lost(tmp_path, args):
     assert marker.read_bytes() == after_claim
 
 
+def test_a_claim_reads_the_marker_under_the_lock(tmp_path):
+    """A waits to claim; the lock's holder changes state and owner; A keeps the new state."""
+    home = _home(tmp_path)
+    marker = _seed(home, THEM)
+    fd = _hold(home)
+    try:
+        a = _spawn_waiter(tmp_path, home, "waiting", "claim", "--reason", "why")
+        _wait_for([a])
+        later = dict(BASE, state="written while A waited", owner_session="session-third-0003")
+        marker.write_text(json.dumps(later), encoding="utf-8")
+    finally:
+        os.close(fd)
+    _assert_ok(_finish(a[0]))
+    data = _data(home)
+    assert data["state"] == "written while A waited"
+    assert data["owner_session"] == ME and data["claimed"]["from"] == "session-third-0003"
+
+
 def test_two_starts_in_a_forced_order_have_one_winner(tmp_path):
     home = _home(tmp_path)
     fd = _hold(home)
@@ -642,7 +660,7 @@ def test_the_lock_directory_is_closed_to_others_under_a_default_acl(tmp_path):
     assert stat.S_IMODE((home / "loop-mode.lockdir").stat().st_mode) & 0o777 == 0o700
 
 
-@pytest.mark.parametrize("what", ["link", "file", "wide", "group-only"])
+@pytest.mark.parametrize("what", ["link", "file"])
 @pytest.mark.parametrize("args", WRITERS, ids=["set", "start", "claim", "remove"])
 def test_a_wrong_thing_at_the_lock_name_is_refused_not_repaired(tmp_path, what, args):
     home = _home(tmp_path)
@@ -650,20 +668,73 @@ def test_a_wrong_thing_at_the_lock_name_is_refused_not_repaired(tmp_path, what, 
     lockdir = home / "loop-mode.lockdir"
     target = tmp_path / "target"
     if what == "link":
-        target.mkdir(mode=0o700)
+        target.mkdir(mode=0o755)
+        os.chmod(target, 0o755)
         lockdir.symlink_to(target)
-    elif what == "file":
-        lockdir.write_text("")
-        os.chmod(lockdir, 0o700)
     else:
-        lockdir.mkdir()
-        os.chmod(lockdir, 0o755 if what == "wide" else 0o710)
+        lockdir.write_text("")
+        os.chmod(lockdir, 0o644)
     before, lock_before = _snapshot(home), lockdir.lstat()
     r = _run(home, *args, stdin=START_JSON)
     _assert_refusal(r)
     assert "loop-mode.lockdir" in r.stderr
     assert _snapshot(home) == before
     assert lockdir.lstat().st_mode == lock_before.st_mode
+    if what == "link":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o755, "the link's target is not touched"
+
+
+@pytest.mark.parametrize("mode", [0o755, 0o710, 0o500], ids=["0755", "0710", "0500"])
+@pytest.mark.parametrize("args", WRITERS, ids=["set", "start", "claim", "remove"])
+def test_our_own_lock_directory_with_another_mode_is_set_to_0700(tmp_path, mode, args):
+    home = _home(tmp_path)
+    _seed(home, None)
+    lockdir = home / "loop-mode.lockdir"
+    lockdir.mkdir()
+    os.chmod(lockdir, mode)
+    _assert_ok(_run(home, *args, stdin=START_JSON))
+    assert stat.S_IMODE(lockdir.stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("args", WRITERS, ids=["set", "start", "claim", "remove"])
+def test_a_recursive_grant_on_the_home_does_not_stop_the_tool(tmp_path, args):
+    """The session-start hook's viz grant, as it is: it widens the lock directory's mask."""
+    if shutil.which("setfacl") is None or shutil.which("getfacl") is None:
+        pytest.skip("setfacl / getfacl not installed")
+    home = _home(tmp_path)
+    _seed(home, None)
+    _assert_ok(_run(home, "--string", "state", "first"))  # the lock directory exists
+    other = str(os.getuid() + 1)
+    g = subprocess.run(["setfacl", "-R", "-m", f"u:{other}:rX,m::rX", str(home)], capture_output=True, text=True)
+    if g.returncode != 0:
+        pytest.skip(f"filesystem does not support ACLs: {g.stderr.strip()}")
+    lockdir = home / "loop-mode.lockdir"
+    assert lockdir.stat().st_mode & 0o070, "precondition: the grant shows as group bits"
+    _assert_ok(_run(home, *args, stdin=START_JSON))
+    acl = subprocess.run(["getfacl", "-n", "-p", str(lockdir)], capture_output=True, text=True, check=True).stdout
+    entry = [ln for ln in acl.splitlines() if ln.startswith(f"user:{other}:")]
+    assert len(entry) == 1 and entry[0].split()[1:] == ["#effective:---"], acl
+
+
+@pytest.mark.parametrize("fake", ["raise PermissionError(1, 'no')", "return None"], ids=["fails", "does-nothing"])
+def test_a_lock_directory_that_cannot_be_set_to_0700_is_refused(tmp_path, fake):
+    home = _home(tmp_path)
+    marker = _seed(home, None)
+    lockdir = home / "loop-mode.lockdir"
+    lockdir.mkdir()
+    os.chmod(lockdir, 0o755)
+    code = ("import os, runpy, sys\n"
+            "def fchmod(fd, mode):\n"
+            f"    {fake}\n"
+            "os.fchmod = fchmod\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+    before = marker.read_bytes()
+    r = subprocess.run([sys.executable, "-I", "-c", code, str(HELPER), "--string", "state", "x"],
+                       env=_env(home), capture_output=True, text=True, timeout=30)
+    _assert_refusal(r)
+    assert "loop-mode.lockdir" in r.stderr and "0o755" in r.stderr, r.stderr
+    assert marker.read_bytes() == before
 
 
 def test_a_foreign_owned_lock_directory_is_refused(tmp_path):
@@ -1059,6 +1130,18 @@ def test_the_school_day_check_recognises_what_its_setup_wrote(tmp_path, sid):
     assert "Wrong-loop" in _bash(check, env, tmp_path).stdout
 
 
+def test_the_school_day_check_does_not_pass_another_sessions_marker(tmp_path):
+    home, env = _recipe_env(tmp_path, ME)
+    check = _block("engram-school-day", "OK live school-day")
+    _seed(home, THEM, skill="school-day")
+    out = _bash(check, env, tmp_path).stdout
+    assert "OK live school-day" not in out and "Another session's marker" in out, out
+    # only the first line speaks of the owner: the same words inside the marker do not
+    _seed(home, ME, skill="school-day", state="the marker belongs to another session")
+    out = _bash(check, env, tmp_path).stdout
+    assert "OK live school-day" in out and "Another session" not in out, out
+
+
 @pytest.mark.parametrize("sid", [ME, None], ids=["with-id", "without-id"])
 @pytest.mark.parametrize("owner", [THEM, ME, None], ids=["theirs", "mine", "unowned"])
 def test_sleeps_block_removes_the_marker_whoever_owns_it(tmp_path, owner, sid):
@@ -1070,6 +1153,59 @@ def test_sleeps_block_removes_the_marker_whoever_owns_it(tmp_path, owner, sid):
     if owner == THEM:
         line = f"claimed from {THEM}; marker last written {OLD_STAMP}" if sid else f"owner {THEM}, last written {OLD_STAMP}"
         assert line in r.stdout, r.stdout
+
+
+@pytest.mark.parametrize("sid", [ME, None], ids=["with-id", "without-id"])
+@pytest.mark.parametrize("case", ["lock-held", "theirs-with-nan", "tool-missing"])
+def test_sleeps_block_removes_the_marker_when_the_tool_refuses(tmp_path, case, sid):
+    home, env = _recipe_env(tmp_path, sid)
+    fd = None
+    if case == "theirs-with-nan":
+        _seed(home, raw='{"owner_session": "%s", "x": NaN}' % THEM)
+    else:
+        _seed(home, THEM)
+    if case == "lock-held":
+        fd = _hold(home)
+    if case == "tool-missing":
+        env["CLAUDE_PLUGIN_ROOT"] = str(tmp_path / "no-plugin")
+    try:
+        r = _bash(_block("engram-sleep", 'loop_marker_set.py" claim'), env, tmp_path)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    assert r.returncode == 0, r.stderr
+    assert not (home / "loop-mode.json").exists(), r.stderr
+    if case == "lock-held":
+        assert "holds the marker lock" in r.stderr, r.stderr
+    elif case == "theirs-with-nan" and sid:
+        assert f"belongs to another session ({THEM})" in r.stderr, r.stderr
+
+
+def test_sleep_reports_a_refused_remove():
+    text = (SKILLS / "engram-sleep" / "SKILL.md").read_text(encoding="utf-8")
+    step = text[text.index("3. **Remove the marker**"):text.index("**Result:** the next session starts")]
+    assert "for any reason" in step and "the refusal line" in step
+    assert "today's history file" in step and "final line" in step
+
+
+def test_step_0_decides_each_first_line():
+    text = (SKILLS / "engram-loop" / "SKILL.md").read_text(encoding="utf-8")
+    step = text[text.index("## Step 0"):text.index("**Presence gate")]
+    other = step[step.index("- **another session's**"):step.index("- **cannot tell**")]
+    assert "<loop-wake>" in other and "one cadence" in other and "do not claim" in other
+    assert "this session's id is unknown" in step[step.index("- **cannot tell**"):]
+    lost = step[step.index("- **cannot be told (not a JSON object)**"):]
+    assert "state is lost" in lost and "`start`" in lost and "history file" in lost
+    item = text[text.index("b. **Rewrite the marker's `state`**"):text.index("c. **Arm at")]
+    assert "do not re-arm unless you claimed" in " ".join(item.split())
+
+
+@pytest.mark.parametrize("skill", ["engram-loop", "engram-school-day"])
+def test_the_loop_end_says_what_to_do_on_a_refusal_that_is_not_about_the_owner(skill):
+    text = (SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")
+    lines = [ln for ln in text.splitlines() if "not about the owner" in ln]
+    assert len(lines) == 1, lines
+    assert "try once more" in lines[0] and 'rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json' in lines[0]
 
 
 @pytest.mark.parametrize("skill", ["engram-loop", "engram-school-day"])
