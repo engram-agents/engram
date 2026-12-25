@@ -56,6 +56,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -64,6 +65,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
+from _skill_block_runner import install_marker_tool, with_marker_tool
 
 from _pinned_ref import require_ref
 
@@ -467,7 +469,7 @@ def block_where(rel, predicate):
 
 MARKER_BLOCKS = {
     "school-day printf JSON": (SCHOOL_SKILL, lambda b: "printf '%s\\n' '{\"FIRST_ACTION\"" in b),
-    "loop heredoc JSON": (LOOP_SKILL, lambda b: "/loop-mode.json <<JSON" in b),
+    "loop heredoc JSON": (LOOP_SKILL, lambda b: 'loop_marker_set.py" start <<JSON' in b),
 }
 # Edit an existing marker through tools/loop_marker_set.py (#4025; the recipes were mktemp + jq + mv).
 # The dict keys keep their old "jq" wording: they are parametrize ids, and renaming them would
@@ -523,7 +525,10 @@ def test_marker_block_writes_valid_json_with_the_real_absolute_path(tmp_path, na
     rel, pred = MARKER_BLOCKS[name]
     # the loop heredoc reads the cadence through loop_prompt.py --cadence, so it needs the tools tree
     extra = {"CLAUDE_PLUGIN_ROOT": str(REPO / SRC)} if rel == LOOP_SKILL else None
-    r, home = run_block(block_where(rel, pred), tmp_path, mode, extra_env=extra)
+    block = block_where(rel, pred)
+    if rel == SCHOOL_SKILL:  # its root is the block's own fallback, under the temp home
+        block = with_marker_tool(block)
+    r, home = run_block(block, tmp_path, mode, extra_env=extra)
     assert r.returncode == 0, r.stderr
     marker = home / "loop-mode.json"
     assert marker.is_file(), f"{name}: nothing written to {marker}"
@@ -564,7 +569,9 @@ def test_marker_block_cadence_lookup_failure_falls_back_loudly_to_valid_json(tmp
     rel, pred = MARKER_BLOCKS[name]
     body = _LOOKUP_FAILURES[failure]
     root = _old_plugin_root(tmp_path, body) if body is not None else tmp_path / "no-such-plugin"
-    r, home = run_block(block_where(rel, pred), tmp_path, mode, extra_env={"CLAUDE_PLUGIN_ROOT": str(root)})
+    # the marker tool ships with the skill text; only the cadence lookup is the older or missing part
+    block = install_marker_tool(shlex.quote(str(root))) + block_where(rel, pred)
+    r, home = run_block(block, tmp_path, mode, extra_env={"CLAUDE_PLUGIN_ROOT": str(root)})
     assert r.returncode == 0, r.stderr
     data = json.loads((home / "loop-mode.json").read_text(encoding="utf-8"))
     assert data["cadence_seconds"] == 900 and type(data["cadence_seconds"]) is int, data
@@ -597,7 +604,8 @@ def test_marker_edit_blocks_work_in_the_chosen_home(tmp_path, name, mode):
     assert r.returncode == 0, r.stderr
     data = json.loads((home / "loop-mode.json").read_text())
     assert data["cadence_seconds"] == 3300 or data["state"] == "<new state>", data
-    assert sorted(os.listdir(home)) == ["loop-mode.json"], os.listdir(home)  # no temp file left
+    # no temp file left; the tool's lock directory stays by design
+    assert sorted(os.listdir(home)) == ["loop-mode.json", "loop-mode.lockdir"], os.listdir(home)
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -617,7 +625,8 @@ def test_marker_edit_blocks_path_handling_with_a_passthrough_jq(tmp_path, name, 
     assert r.returncode == 0, r.stderr
     data = json.loads((home / "loop-mode.json").read_text())
     assert data["cadence_seconds"] == 3300 or data["state"] == "<new state>", data
-    assert sorted(os.listdir(home)) == ["loop-mode.json"], os.listdir(home)  # no temp file left
+    # no temp file left; the tool's lock directory stays by design
+    assert sorted(os.listdir(home)) == ["loop-mode.json", "loop-mode.lockdir"], os.listdir(home)
 
 
 @pytest.mark.parametrize("mode", MODES)

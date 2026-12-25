@@ -42,6 +42,11 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- The loop marker names the session that owns it (`owner_session`). `tools/loop_marker_set.py` has the verbs
+  `start`, `claim`, `remove` and `show`; setting a key, `start` and `remove` refuse another session's marker, and
+  every write happens under one lock, the directory `loop-mode.lockdir` beside it. The loop skills and the Claude
+  boot charges use these verbs, and sleep claims the marker before it removes it. No hook or other reader checks
+  the owner yet, so loop behaviour does not change [part of #5368].
 - The read after a model change inside one family now checks values, not voice: your own axioms, goals and a sample of
   cornerstones, mixed blind with planted reversals someone else wrote. `model_switch_read.py draw` takes `--planted`
   and an optional `--baseline`; `--decoys`, `--window` and `--allow-short` are gone, and old draws cannot be unblinded

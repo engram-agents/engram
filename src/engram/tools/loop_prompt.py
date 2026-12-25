@@ -187,9 +187,8 @@ def is_loop_wake(body: str) -> bool:
 # moment out before it could ever come due — the heartbeat never fired.
 #
 # The fix: a wake that is NOT the heartbeat re-arms for the REMAINING time to
-# the original due moment (`next_due_at`, stamped into the marker once and
-# preserved thereafter).  The helper below is the SINGLE WRITER of that field,
-# so no caller hand-types a timestamp.
+# the original due moment (`next_due_at`).  Since #4007 every wake re-arms at
+# the full cadence, and this module no longer writes that field.
 # ---------------------------------------------------------------------------
 
 # The marker's canonical UTC timestamp shape — the same convention the
@@ -313,7 +312,7 @@ class RearmDecision:
     ``delay_seconds`` is what to pass to ``ScheduleWakeup``.
     ``next_due_at`` is the ISO-8601 UTC due moment ("YYYY-MM-DDTHH:MM:SSZ") —
     preserved byte-identically when the deadline is kept.
-    ``write_next_due_at`` is True iff the helper must stamp the marker.
+    ``write_next_due_at`` is always False: this module does not write the marker.
     ``reason`` is ``"sliding_window"`` for all wakes (#4007).
     """
 
@@ -451,32 +450,8 @@ def _load_marker_file(path: str) -> dict:
     return data
 
 
-def _write_next_due_at(path: str, marker: dict, next_due_at: str) -> None:
-    """Patch ONLY ``next_due_at`` into the marker, atomically.
-
-    A temp file in the SAME directory + ``os.replace``, so a crash mid-write
-    never leaves a truncated marker.  Every other key (and its order) is
-    preserved — a wholesale rewrite would silently drop ``next_due_at`` and
-    reintroduce the #3005 defect.
-    """
-    payload = dict(marker)
-    payload["next_due_at"] = next_due_at
-    # The shared mode- and group-preserving writer (#4013).  Core modules sit at the package root
-    # in BOTH layouts (src/engram/ and the deployed plugin root); imported lazily, as in
-    # default_marker_path, so importing this module (the hooks do) never gains a failure point.
-    pkg_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-    if pkg_root not in sys.path:
-        sys.path.insert(0, pkg_root)
-    from engram_config_io import atomic_write_text
-
-    atomic_write_text(
-        path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
-        follow_symlinks=False,
-    )
-
-
 def _rearm_main(args: argparse.Namespace) -> int:
-    """The ``--rearm-delay`` path: print the delay, stamp the marker if needed."""
+    """The ``--rearm-delay`` path: print the delay. It reads the marker and never writes it."""
     marker_path = os.path.expanduser(args.marker or default_marker_path())
     marker = _load_marker_file(marker_path)
 

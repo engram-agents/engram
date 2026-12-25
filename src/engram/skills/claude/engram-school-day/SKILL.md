@@ -44,12 +44,19 @@ This is the Phase 1 hypothesis. Phase 2 tunes it based on accumulated data.
 
 ## Staleness check (every wake-up)
 
-See `engram-loop` SKILL.md Step 0 — On entry / stale-loop detection. That's the SSoT for the on-every-wake check (`cat "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`, absent → stale re-fire → stop, present → live).
+See `engram-loop` SKILL.md Step 0 — On entry / stale-loop detection. That's the SSoT for the on-every-wake check (`"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show`, no marker → stale re-fire → stop, present → live, another session's → run the check below before you claim).
 
 **School-day's additional check** on top of the generic one: after confirming the marker is present, also verify it names this skill:
 
 ```bash
-cat "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json | grep '"skill":"school-day"' && echo "OK live school-day" || echo "Wrong-loop marker — stop"
+MARKER="$("$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show)"
+if printf '%s\n' "$MARKER" | head -n 1 | grep -q '^loop_marker_set: this marker belongs to another session'; then
+  if printf '%s\n' "$MARKER" | grep -qE '"skill": ?"school-day"'; then echo "Another session's marker — decide by engram-loop Step 0"
+  else echo "Another session's loop of another kind — stop, do not claim"
+  fi
+elif printf '%s\n' "$MARKER" | grep -E '"skill": ?"school-day"'; then echo "OK live school-day"
+else echo "Wrong-loop marker — stop"
+fi
 ```
 
 - Generic stale-check (engram-loop Step 0): file absent → "Stale loop detected — loop-mode.json absent, skipping" → stop
@@ -63,14 +70,14 @@ Both checks must pass before proceeding to the iteration body.
 
 ### 1. Activate loop mode
 
-This is engram-loop's Step 1 marker write (see engram-loop SKILL.md). School-day extends the generic schema with skill-identification + per-iteration state:
+This is engram-loop's Step 1 marker write with `start` (see engram-loop SKILL.md, also for what to do if it refuses another session's marker). School-day extends the generic schema with skill-identification + per-iteration state:
 
 ```bash
 # Cadence FIRST, into a variable: a failed lookup (older plugin without --cadence, missing tool)
 # must never leave `"cadence_seconds": ,` in the marker -- it falls back to 900, loudly.
 CADENCE_SECONDS="$("$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_prompt.py" --cadence </dev/null)" || CADENCE_SECONDS=""
 case "$CADENCE_SECONDS" in ''|*[!0-9]*|0*) echo "loop_prompt.py --cadence failed or printed a non-positive-integer (${CADENCE_SECONDS:-nothing}) -- falling back to 900" >&2; CADENCE_SECONDS=900;; esac
-printf '%s\n' '{"FIRST_ACTION":"THE RE-ARM NOW HAPPENS LAST, NOT FIRST — see engram-loop SKILL.md Step 2 item 3 (arm-last ritual). Do the actual iteration work first, using the state and instructions fields already in this marker. At the END of the turn — the FINAL action, after the work is done AND the state field is rewritten to reflect it: ask the helper for this turn'"'"'s delay (\"'"${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}"'/tools/loop_prompt.py\" --rearm-delay --wake-kind heartbeat|other, see engram-loop SKILL.md Step 2 item 3c) and ScheduleWakeup at the integer it prints, unconditionally (no CronList-before-arm check — replacement is unconditional, so a redundant arm is free, never stacks). For the prompt COPY THIS FILE'"'"'S OWN loop_prompt FIELD VERBATIM — copy-paste it; never hand-type or paraphrase it, and note that the word '"'"'stub'"'"' invites paraphrasing, so don'"'"'t. Then CronList again and confirm the armed prompt actually LEADS with the <loop-wake> marker — an ABSENT marker, or one that is present but not leading, makes the wake self-stamp as user activity and the loop defers perpetually. An escaped &lt;loop-wake&gt; is fine: the classifiers HTML-unescape before matching, so a mangled marker still classifies correctly; absence and position are what they cannot rescue.","activated":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'","kind":"research","topic":"school-day Phase 1 curriculum","instructions":"7-iteration fixed rotation (aspiration, research ×3, consolidation, audit, debrief); baseline data collection","state":"Cycle 1, Iteration 1 — starting","cadence_seconds":'"$CADENCE_SECONDS"',"pacer":"scheduleWakeup","loop_prompt":"<loop-wake> school-day continuation. Read '"${ENGRAM_HOME:-$HOME/.engram}"'/loop-mode.json for cycle and iteration, then continue the rotation. At the END of this iteration, after the work is done and the state field is rewritten: ask the helper for this turn\u0027s delay (engram-loop Step 2 item 3c) and ScheduleWakeup at it with this same stub, then CronList to confirm it leads with <loop-wake> (see FIRST_ACTION / engram-loop Step 2 item 3).\n⟦ENGRAM⟧⟦/ENGRAM⟧","skill":"school-day","cycle":1,"iteration":1}' > "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json
+printf '%s\n' '{"FIRST_ACTION":"THE RE-ARM NOW HAPPENS LAST, NOT FIRST — see engram-loop SKILL.md Step 2 item 3 (arm-last ritual). Do the actual iteration work first, using the state and instructions fields already in this marker. At the END of the turn — the FINAL action, after the work is done AND the state field is rewritten to reflect it: ask the helper for this turn'"'"'s delay (\"'"${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}"'/tools/loop_prompt.py\" --rearm-delay --wake-kind heartbeat|other, see engram-loop SKILL.md Step 2 item 3c) and ScheduleWakeup at the integer it prints, unconditionally (no CronList-before-arm check — replacement is unconditional, so a redundant arm is free, never stacks). For the prompt COPY THIS FILE'"'"'S OWN loop_prompt FIELD VERBATIM — copy-paste it; never hand-type or paraphrase it, and note that the word '"'"'stub'"'"' invites paraphrasing, so don'"'"'t. Then CronList again and confirm the armed prompt actually LEADS with the <loop-wake> marker — an ABSENT marker, or one that is present but not leading, makes the wake self-stamp as user activity and the loop defers perpetually. An escaped &lt;loop-wake&gt; is fine: the classifiers HTML-unescape before matching, so a mangled marker still classifies correctly; absence and position are what they cannot rescue.","activated":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'","kind":"research","topic":"school-day Phase 1 curriculum","instructions":"7-iteration fixed rotation (aspiration, research ×3, consolidation, audit, debrief); baseline data collection","state":"Cycle 1, Iteration 1 — starting","cadence_seconds":'"$CADENCE_SECONDS"',"pacer":"scheduleWakeup","loop_prompt":"<loop-wake> school-day continuation. Read '"${ENGRAM_HOME:-$HOME/.engram}"'/loop-mode.json for cycle and iteration, then continue the rotation. At the END of this iteration, after the work is done and the state field is rewritten: ask the helper for this turn\u0027s delay (engram-loop Step 2 item 3c) and ScheduleWakeup at it with this same stub, then CronList to confirm it leads with <loop-wake> (see FIRST_ACTION / engram-loop Step 2 item 3).\n⟦ENGRAM⟧⟦/ENGRAM⟧","skill":"school-day","cycle":1,"iteration":1}' | "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" start
 ```
 
 The base fields (`FIRST_ACTION`, `activated`, `kind`, `topic`, `instructions`, `state`, `cadence_seconds`, `pacer`, `loop_prompt`) match engram-loop's Step 1 contract; `skill`, `cycle`, `iteration` are school-day extras that the Step 0 stale-check (above) keys off of.
@@ -293,8 +300,13 @@ Write to `~/.engram/reports/briefing_[YYYY-MM-DD]_[HHMMSS].md` (under `$ENGRAM_H
 
 This is engram-loop's Step 3 loop END — never leave the marker behind (a stranded marker makes the next non-loop session falsely read as in-loop and can cause a post-compaction self to re-execute a dead loop — the stale-marker misfire failure mode).
 
+If `remove` refuses because another session owns the marker, and that is the loop you
+ran (for example before `/clear`), `claim --reason TEXT` it first.
+
+A refusal that is not about the owner (the lock, a marker that cannot be read): say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs to another session, leave the marker; if it is the loop you ran, say that its marker stays behind. If `show` fails too, leave the marker and say so. Otherwise run `rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.
+
 ```bash
-rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json
+"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" remove
 mv "${ENGRAM_HOME:-$HOME/.engram}"/loop-scratch.md "${ENGRAM_HOME:-$HOME/.engram}"/reports/scratch_$(date +%Y-%m-%d_%H%M%S).md 2>/dev/null || true
 ```
 

@@ -408,8 +408,8 @@ STATES = [
     {
         "name": "loop-mode",
         "scope": "mind",
-        "about": "The loop marker. No reader checks which session wrote it, so it switches every session into loop behaviour today. The engram-loop skill creates it.",
-        "writers": ["the engram-loop skill", "tools/loop_marker_set.py", "tools/loop_prompt.py"],
+        "about": "The loop marker. It names its owner session (`owner_session`), but no reader checks that yet, so it switches every session into loop behaviour today. The engram-loop skill creates it with `tools/loop_marker_set.py start`.",
+        "writers": ["the engram-loop skill", "tools/loop_marker_set.py"],
         "shape": "json",
         "where": "loop-mode.json",
         "grows": "fixed",

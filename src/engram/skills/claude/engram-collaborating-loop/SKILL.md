@@ -161,7 +161,9 @@ making relaxation safe.
 ## Step 1 — Start the loop (inherit the formality)
 
 Follow `engram-loop` Step 0/1: decide START vs CONTINUATION and, on a fresh
-start, write `~/.engram/loop-mode.json` (under `$ENGRAM_HOME`, default `~/.engram`) with your cadence. Write your starting cadence here:
+start, create the marker `~/.engram/loop-mode.json` (under `$ENGRAM_HOME`, default `~/.engram`) with
+`"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" start`
+(engram-loop Step 1; the JSON goes on stdin). Put your starting cadence in that JSON. Part of it:
 
 ```json
 { "cadence_seconds": <the number `loop_prompt.py --cadence` prints>, "pacer": "scheduleWakeup", "kind": "work", "...": "..." }
@@ -270,8 +272,9 @@ call for it. Advance the read cursor as you go, then continue the loop body.
 
 ## Step 4 — End the loop
 
-`TaskStop` the Monitor and remove the `loop-mode.json` marker (per
-`engram-loop`'s remove-on-end ritual). A persistent Monitor left armed after the
+`TaskStop` the Monitor and remove the `loop-mode.json` marker with
+`"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" remove`
+(per `engram-loop` Step 3). A persistent Monitor left armed after the
 loop ends keeps polling for the rest of the session — stop it explicitly. If you
 armed a forum-mention Monitor (below), `TaskStop` that one too.
 
