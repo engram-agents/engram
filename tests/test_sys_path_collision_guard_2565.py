@@ -41,11 +41,14 @@ Coverage:
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
+
+import pytest
 
 _GUARD_CONFTEST = textwrap.dedent(
     """
@@ -534,6 +537,7 @@ def _sweep(paths, cwd: Path, cap_s: float) -> list[tuple[str, str, str]]:
                 cwd=str(cwd),
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=cap_s,
             )
             combined = proc.stdout + proc.stderr
@@ -573,7 +577,12 @@ def test_no_sibling_file_trips_the_guard_when_run_standalone():
 # the cap is far above a bare pytest start (about 0.12 s at load 13).
 _SCRATCH_CAP_S = 30
 
-_SCRATCH_WAITS = "import time\n\n\ndef test_waits():\n    time.sleep(600)\n"
+_SCRATCH_WAITS = (
+    "import os\nimport time\nfrom pathlib import Path\n\n\n"
+    "def test_waits():\n"
+    "    Path(__file__).with_name('waits.pid').write_text(str(os.getpid()))\n"
+    "    time.sleep(600)\n"
+)
 _SCRATCH_PRINTS_GUARD = (
     "import time\n\n\n"
     "def test_prints(capfd):\n"
@@ -602,6 +611,10 @@ def test_sweep_goes_on_past_a_file_that_does_not_finish(tmp_path: Path):
         ("test_a_waits.py", _NOT_FINISHED),
         ("test_b_guard.py", "tripped the guard"),
     ]
+    pid_file = tmp_path / "waits.pid"
+    assert pid_file.exists(), "the waiting file never got as far as its wait"
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)  # signal 0 only asks whether it exists
 
 
 def test_sweep_searches_the_output_of_a_file_that_does_not_finish(tmp_path: Path):
@@ -634,3 +647,38 @@ def test_sweep_leaves_a_module_level_skip_alone(tmp_path: Path):
         ),
     })
     assert found == []
+
+
+def test_sweep_goes_on_past_output_that_is_not_utf8(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_a_bytes.py": (
+            "import os\n\n\n"
+            "def test_writes(capfd):\n"
+            "    with capfd.disabled():\n"
+            "        os.write(1, b'\\xff\\xfe')\n"
+        ),
+        "test_b_guard.py": _SCRATCH_PRINTS_GUARD,
+    })
+    assert found == [("test_b_guard.py", "tripped the guard")]
+
+
+def test_sweep_reports_an_internalerror_from_a_file_that_passes(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_prints_internalerror.py": (
+            "def test_prints(capfd):\n"
+            "    with capfd.disabled():\n"
+            "        print('INTERNALERROR', flush=True)\n"
+        ),
+    })
+    assert found == [("test_prints_internalerror.py", "tripped the guard")]
+
+
+def test_sweep_reports_a_child_killed_by_a_signal(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_killed.py": (
+            "import os\nimport signal\n\n\n"
+            "def test_kills_itself():\n"
+            "    os.kill(os.getpid(), signal.SIGKILL)\n"
+        ),
+    })
+    assert found == [("test_killed.py", "pytest exit -9, so it was not checked")]
