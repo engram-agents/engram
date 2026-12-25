@@ -1247,7 +1247,8 @@ def test_step_0_decides_each_first_line():
         "taking the state from the history file. If you do not know that the loop is yours: do not remove the file, "
         "do not run the loop, and say so.",
         "- **`show` refuses with anything other than `no marker`** → say the line. Do not run the loop body, do not "
-        "arm a new wake, and leave the file.",
+        "arm a new wake, and leave the file. Only when the line itself offers `rm` and you know the loop is yours "
+        "and should go on: do as in the branch above.",
         "count more than 3600 as 3600",
     ):
         assert flat.count(sentence) == 1, sentence
@@ -1268,7 +1269,8 @@ def test_the_loop_end_says_what_to_do_on_a_refusal_that_is_not_about_the_owner(s
     assert lines[0].endswith(
         "say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs "
         "to another session, leave the marker; if it is the loop you ran, say that its marker stays behind. If `show` "
-        "fails too, leave the marker and say so. Otherwise run "
+        "fails too, leave the marker and say so. If its first line says that the owner cannot be told and you do not "
+        "know that the marker is your loop's, leave it and say so. Otherwise run "
         '`rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.')
 
 
@@ -1506,6 +1508,43 @@ def test_a_swap_after_the_look_is_still_not_followed(tmp_path, verb, swap):
     assert "nothing was read or changed" in r.stderr, r.stderr
     assert (marker.is_symlink() if swap == "link" else stat.S_ISFIFO(marker.lstat().st_mode))
     assert _state_of(target) == target_before
+
+
+@pytest.mark.parametrize("times", [1, 2, 10**6])
+@pytest.mark.parametrize("verb", list(VERB_ARGS))
+def test_a_marker_replaced_while_it_is_opened_is_looked_at_again(tmp_path, verb, times):
+    """Another writer puts a new marker in place between the open and the check: the opened file then
+    has no name left (0 hard links).  That is a good marker, not a planted one; `show` takes no lock."""
+    home = _home(tmp_path)
+    marker = _seed(home, owner=ME)
+    code = ("import json, os, runpy, sys\n"
+            f"m, left = {str(marker)!r}, [{times}]\n"
+            "real = os.open\n"
+            "def opened(p, *a, **k):\n"
+            "    fd = real(p, *a, **k)\n"
+            "    if p == m and left[0]:\n"
+            "        left[0] -= 1\n"
+            "        data = json.load(open(m)); data['fresh'] = data.get('fresh', 0) + 1\n"
+            "        with open(m + '.new', 'w') as f: json.dump(data, f)\n"
+            "        os.replace(m + '.new', m)\n"
+            "    return fd\n"
+            "os.open = opened\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+    r = subprocess.run([sys.executable, "-I", "-c", code, str(HELPER), *VERB_ARGS[verb]], env=_env(home),
+                       input=START_JSON, capture_output=True, text=True, timeout=15, cwd=str(home))
+    if times > 2:
+        _assert_refusal(r)
+        assert "keeps being replaced" in r.stderr and "nothing was read or changed" in r.stderr, r.stderr
+        assert _data(home)["owner_session"] == ME
+        return
+    assert r.returncode == 0 and r.stderr == "", r.stderr
+    if verb == "show":
+        assert json.loads(r.stdout.split("\n", 1)[1])["fresh"] == times
+    elif verb == "remove":
+        assert not marker.exists()
+    elif verb != "start":
+        assert _data(home)["fresh"] == times, "the change is made on the marker that is there now"
 
 
 @pytest.mark.parametrize("verb", list(VERB_ARGS))
