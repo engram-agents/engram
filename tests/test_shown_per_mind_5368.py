@@ -692,3 +692,16 @@ def test_a_session_start_that_names_a_transcript_ends_the_line(seat, first, late
     assert told(_start(seat, later, path)) == (not named)
     seat.fire("tool", transcript_path=path)
     assert not told(_start(seat, later, path))
+
+
+@pytest.mark.parametrize("later", ["compact", "resume"])
+@pytest.mark.parametrize("first", ["startup", "clear", "fork", "resume", "compact"])
+def test_the_line_comes_again_after_cleanup_removed_the_folder(seat, first, later):
+    """A session that this version recorded at its start and whose folder is gone really lost its state."""
+    path = str(seat.tmp / "t.jsonl")
+    _start(seat, first, path)
+    folder = seat.home / "state" / "minds" / SID
+    assert (folder / "main" / "transcript-path.json").exists()
+    shutil.rmtree(folder)
+    assert "it starts empty" in _start(seat, later, path)
+    assert _start(seat, later, path) == ""
