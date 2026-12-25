@@ -49,7 +49,11 @@ See `engram-loop` SKILL.md Step 0 — On entry / stale-loop detection. That's th
 **School-day's additional check** on top of the generic one: after confirming the marker is present, also verify it names this skill:
 
 ```bash
-"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show | grep -E '"skill": ?"school-day"' && echo "OK live school-day" || echo "Wrong-loop marker — stop"
+MARKER="$("$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show)"
+if printf '%s\n' "$MARKER" | head -n 1 | grep -q '^loop_marker_set: this marker belongs to another session'; then echo "Another session's marker — decide by engram-loop Step 0"
+elif printf '%s\n' "$MARKER" | grep -E '"skill": ?"school-day"'; then echo "OK live school-day"
+else echo "Wrong-loop marker — stop"
+fi
 ```
 
 - Generic stale-check (engram-loop Step 0): file absent → "Stale loop detected — loop-mode.json absent, skipping" → stop
@@ -295,6 +299,8 @@ This is engram-loop's Step 3 loop END — never leave the marker behind (a stran
 
 If `remove` refuses because another session owns the marker, and that is the loop you
 ran (for example before `/clear`), `claim --reason TEXT` it first.
+
+A refusal that is not about the owner (the lock, a marker that cannot be read): say the line, try once more, and if it still refuses run `rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.
 
 ```bash
 "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" remove

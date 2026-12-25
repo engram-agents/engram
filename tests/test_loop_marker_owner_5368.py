@@ -985,6 +985,7 @@ def _files():
 
 
 _LOOP = "src/engram/skills/claude/engram-loop/SKILL.md"
+_SCHOOL = "src/engram/skills/claude/engram-school-day/SKILL.md"
 ALLOW = {
     _LOOP: [
         ('mv "$pending" "$marker"',
@@ -994,6 +995,14 @@ ALLOW = {
         ('thread_dropin="$HOME/.config/systemd/user/$wake_unit.d/thread.conf"',
          "the Codex end-and-restore block, part of the same Codex transaction",
          ("rm of the marker",)),
+        ("try once more, and if it still refuses run",
+         "the loop's end when the tool refuses for another reason than the owner: the marker must not stay",
+         ("rm of the marker",)),
+    ],
+    _SCHOOL: [
+        ("try once more, and if it still refuses run",
+         "school-day's end, the same case as engram-loop Step 3",
+         ("rm of the marker",)),
     ],
     "deploy/autostart/macos/clio-wake-launch.sh": [
         ('mv "$LOOP_MARKER" "$stale_path"',
@@ -1002,7 +1011,7 @@ ALLOW = {
     ],
     "src/engram/skills/claude/engram-sleep/SKILL.md": [
         ('rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json',
-         "sleep's stated fallback for a missing tool: sleep must never leave the marker behind",
+         "sleep's fallback when remove fails for any reason: sleep must never leave the marker behind",
          ("rm of the marker",)),
     ],
 }

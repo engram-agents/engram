@@ -231,15 +231,25 @@ decides whether you write the marker or check it:
 
   The first line says whose the marker is. The marker itself follows.
 
-  - **another session's** (the first line says so) → this is not your loop. Do NOT run
-    the loop body and do NOT re-arm. Say that plainly. Claim it only if that loop is
-    really the one you continue, for example after `/clear`, which gives you a new
-    session id. Then go on as for your own:
+  - **another session's** (the first line says so) → it may still be your own loop.
+    `/clear` gives you a new session id, and wakes armed before it still arrive.
+    - A `<loop-wake>` prompt reached this session: compare the `last written` time in
+      the first line with now, against the marker's `cadence_seconds`.
+      - Written about one cadence ago or longer: claim it, then go on as for your own.
+      - Written clearly more recently: another session is running the loop. So do not claim,
+        do not run the loop body, and do not re-arm. Say so.
+    - No `<loop-wake>` prompt: claim it only if you know that loop is the one you
+      continue. If not, do not run the loop body and do not re-arm. Say so.
 
     ```bash
     "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" claim --reason "continuing this loop after /clear"
     ```
 
+  - **cannot tell** (the first line says this session's id is unknown) → go on as for
+    your own marker.
+  - **cannot be told (not a JSON object)** → the loop's state is lost. Do not run the
+    loop body from this marker. Say so. If the loop should go on, write a new marker
+    with `start` (Step 1), taking the state from the history file.
   - **present** (yours, or no owner) → the loop is live → run the **engaged-gate** (below) first, then continue the iteration via Step 1.5 (staleness sanity check) then Step 2 (loop body).
   - **absent** (`show` fails with `no marker`) → the loop already ended (the marker is removed at loop-end); this
     re-fire is a **MISFIRE** (stale-marker misfire failure mode). Do NOT run the loop body, and do NOT
@@ -610,7 +620,9 @@ cannot be stale.)*
       which falls back to the configured default. It prints `loop_marker_set: <KEY>
       set` on success. It refuses (exit 1, one stderr line) on a missing or
       unparseable marker, and on another session's marker. Only `start`
-      creates one.
+      creates one. If the write is refused because another session owns the
+      marker, Step 0's rule applies: decide there, and do not re-arm unless you
+      claimed.
 
    c. **Arm at `cadence_seconds` from the marker, batched with `CronList` in ONE parallel block.**
 
@@ -758,6 +770,8 @@ Remove the marker the moment the loop ends:
 It prints whose marker it removed and when it was last written. It refuses another
 session's marker: that loop is not yours, so leave it. If it is the loop you ran
 (for example before `/clear`), `claim` it first, then `remove`.
+
+A refusal that is not about the owner (the lock, a marker that cannot be read): say the line, try once more, and if it still refuses run `rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.
 
 **Triggers for removal:** the loop's work is genuinely done · the user takes
 the wheel back / says stop · a sleep cycle (engram-sleep removes it as part of

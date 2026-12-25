@@ -29,6 +29,7 @@ tool works as for the owner.  Only ``start`` and ``claim`` write ``owner_session
 Lock.  Each verb that writes or removes reads the marker, checks and writes while holding an
 exclusive flock on the directory ``loop-mode.lockdir`` beside the marker (for ``--marker PATH``: the
 name without ``.json``, plus ``.lockdir``), mode 0700, never deleted.  It waits 2 seconds at most.
+Our own lock directory with another mode is set back to 0700.
 
 Only ``start`` creates a marker.  A refusal is exit 1 and ONE stderr line starting
 ``loop_marker_set:``; the marker is untouched.  Success is exit 0 and one stdout line (``show`` also
@@ -241,8 +242,9 @@ def lock_path_for(marker_path: str) -> str:
 
 class _Lock:
     """The exclusive flock on the marker's lock directory.  A directory that only its owner can
-    open: no other account can hold the lock.  A link, a file, a foreign owner or a wider mode at
-    the name is refused, never repaired.  Never deleted."""
+    open: no other account can hold the lock.  A link, a file or a foreign owner at the name is
+    refused, never repaired.  Our own directory with a mode other than 0700 (a recursive ACL grant
+    on the home widens it) is set to 0700, and refused if that does not hold.  Never deleted."""
 
     def __init__(self, marker_path: str):
         self.path = lock_path_for(marker_path)
@@ -258,8 +260,15 @@ class _Lock:
             st = os.fstat(fd)
             if st.st_uid != os.geteuid():
                 raise OSError(f"is owned by uid {st.st_uid}, not the current uid {os.geteuid()}")
-            if st.st_mode & 0o077:
-                raise OSError(f"has mode {stat.S_IMODE(st.st_mode):#o}, wider than 0o700")
+            mode = stat.S_IMODE(st.st_mode)
+            if mode != 0o700:
+                # mkdir's mode is umask-filtered and ignored for an existing directory
+                try:
+                    os.fchmod(fd, 0o700)
+                except OSError as exc:
+                    raise OSError(f"has mode {mode:#o} and cannot be set to 0o700 ({_one_line(exc)})")
+                if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+                    raise OSError(f"has mode {mode:#o} and stays other than 0o700 after fchmod")
         except BaseException:
             os.close(fd)
             raise
