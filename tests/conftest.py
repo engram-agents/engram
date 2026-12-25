@@ -332,7 +332,10 @@ def _unignore_signals_for_children() -> None:
     ignored, and an ignored signal survives exec, so every child a test starts
     would be born deaf to it. A do-nothing handler keeps this process unmoved,
     and exec resets a handled signal to its default. Not SIG_DFL: a stray SIGINT
-    must not end a background run. A signal that is not ignored is left alone."""
+    must not end the pytest process of a background run. Its children now start
+    with the default, so a SIGINT or SIGQUIT sent to the whole process group ends
+    them, where before they ignored it. A signal that is not ignored is left
+    alone."""
     if threading.current_thread() is not threading.main_thread():
         return  # signal.signal raises ValueError off the main thread
     for signum in (signal.SIGINT, signal.SIGQUIT):

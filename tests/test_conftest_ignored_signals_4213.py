@@ -8,8 +8,8 @@ bash cannot trap the signal.
 Contract (at conftest import, for each of SIGINT and SIGQUIT):
   C1  ignored -> a do-nothing Python handler, so exec gives children the default.
   C2  not ignored -> untouched.
-  C3  never SIG_DFL / default_int_handler: a stray SIGINT must not end a
-      background run.
+  C3  never SIG_DFL / default_int_handler: a stray SIGINT or SIGQUIT must not
+      end the pytest process of a background run.
   C4  outside the main thread, leave the signal alone and do not raise.
 
 The signals are set by a launcher that then execs, never inferred from however
@@ -19,6 +19,7 @@ this suite happens to have been started.
 import importlib.util
 import os
 import signal
+import site
 import subprocess
 import sys
 import time
@@ -35,8 +36,12 @@ globals().update({{k: v for k, v in vars(_mod).items() if not k.startswith("__")
 """
 
 # argv: <"ignored"|"default"> <python args...>
+# Cores are disabled so that a SIGQUIT death leaves none.  A soft limit of 1,
+# not 0: Linux does not apply 0 to a core_pattern that pipes to a program.
 _LAUNCHER = """
-import os, signal, sys
+import os, resource, signal, sys
+hard = resource.getrlimit(resource.RLIMIT_CORE)[1]
+resource.setrlimit(resource.RLIMIT_CORE, (0 if hard == 0 else 1, hard))
 disposition = signal.SIG_IGN if sys.argv[1] == "ignored" else signal.SIG_DFL
 signal.signal(signal.SIGINT, disposition)
 signal.signal(signal.SIGQUIT, disposition)
@@ -59,7 +64,7 @@ def test_probe():
     assert proc.stdout.split() == ["True", "True"], (proc.stdout, proc.stderr)
 '''
 
-# Announces readiness, then waits until the outer test says the signal was sent.
+# Announces readiness, then waits until the outer test says the signals were sent.
 _PROBE_SURVIVES = """
 import os, time
 
@@ -114,6 +119,8 @@ def _env(tmp_path):
     env.update(HOME=str(home), ENGRAM_HOME=str(home / ".engram"),
                TMPDIR=str(tmp_path), PYTHONPATH=str(tmp_path),
                PYTHONDONTWRITEBYTECODE="1")
+    # A user-site pytest is found through HOME, which was just replaced.
+    env.setdefault("PYTHONUSERBASE", site.getuserbase())
     env.pop("PYTEST_ADDOPTS", None)
     return env
 
@@ -151,7 +158,7 @@ def test_t1_child_of_an_ignored_run_starts_with_the_defaults(tmp_path):
     assert rc == 0 and "1 passed" in out, f"rc={rc}\n{out}"
 
 
-def test_t2_an_ignored_run_still_takes_no_action_on_sigint(tmp_path):
+def test_t2_an_ignored_run_takes_no_action_on_sigint_or_sigquit(tmp_path):
     proc = _launch_pytest(tmp_path, "ignored", _PROBE_SURVIVES)
     try:
         ready = tmp_path / "ready"
@@ -162,6 +169,7 @@ def test_t2_an_ignored_run_still_takes_no_action_on_sigint(tmp_path):
         assert ready.exists(), "the inner pytest ended before it was ready"
         assert int(ready.read_text()) == proc.pid
         proc.send_signal(signal.SIGINT)
+        proc.send_signal(signal.SIGQUIT)
         (tmp_path / "sent").write_text("")
     except BaseException:
         proc.kill()
