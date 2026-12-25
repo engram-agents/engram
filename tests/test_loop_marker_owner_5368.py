@@ -1080,8 +1080,24 @@ def test_boot_charges_start_and_claim_through_the_tool(name):
     assert f"`{tool} start`" in step1
     assert f'`{tool} claim --reason "new session start"`' in step1
     assert "another session owns" in step1
+    assert f'`{tool} claim --reason "new session start"` and then `start` again.' in step1
     assert "write ~/.engram/loop-mode.json per" not in step1
     assert "\n" not in step1, "the sentences stay inside the charge's one long line"
+
+
+@pytest.mark.parametrize("name", ["default", "quiet"])
+def test_boot_charges_say_what_to_do_when_the_plugin_is_older_than_start(tmp_path, name):
+    """A charge can be newer than the installed tool, which then reads `start` as a KEY without a value."""
+    text = _text(f"deploy/autostart/boot-charge-{name}-claude.md")
+    step1 = text[text.index("Step 1 — the MARKER FILE"):text.index("Step 2 — ARM")]
+    answer = "expected KEY and a value"
+    assert (f"again. If the answer is `{answer}`, your plugin is older than `start`: create the file as Step 1 of "
+            "the installed engram-loop skill says, by hand if it says so.") in step1
+    # The same answer to a word that this tool does not know as a verb.
+    r = _run(_home(tmp_path), "no-such-verb")
+    _assert_refusal(r)
+    assert answer in r.stderr
+    assert "\n## Step 1 — " in (SKILLS / "engram-loop" / "SKILL.md").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("skill,needles", [
@@ -1212,6 +1228,8 @@ def test_sleep_reports_a_refused_remove():
     step = text[text.index("3. **Remove the marker**"):text.index("**Result:** the next session starts")]
     assert "for any reason" in step and "the refusal line" in step
     assert "today's history file" in step and "final line" in step
+    assert ("the marker was another session's. Name that id and time in today's history file (Step 4) and on "
+            "sleep's final line (Step 9.75).") in step
     assert ("If the first line of `show` names another session, name that session there too, and say that sleep "
             "cannot cancel its armed wakes.") in step
 
