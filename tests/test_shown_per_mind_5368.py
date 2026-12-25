@@ -676,3 +676,19 @@ def test_when_a_session_is_told_that_it_starts_empty(seat, removed, before, agen
     out = _start(seat, source, path)
     assert ("it starts empty" in out) == told
     assert told or out == ""
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["path", "no-path"])
+@pytest.mark.parametrize("later", ["compact", "resume"])
+@pytest.mark.parametrize("first", ["startup", "clear", "fork", "resume", "compact"])
+def test_a_session_start_that_names_a_transcript_ends_the_line(seat, first, later, named):
+    """The start hook writes the transcript record itself, so with a path the line comes at most once
+    and never to a session that started with this version. Without a path nothing records a start: the
+    line comes at each resume and compaction, until a hint search leaves the hint memory."""
+    path = str(seat.tmp / "t.jsonl") if named else ""
+    told = lambda out: "it starts empty" in out  # noqa: E731
+    assert told(_start(seat, first, path)) == (first in ("resume", "compact"))
+    assert told(_start(seat, later, path)) == (not named)
+    assert told(_start(seat, later, path)) == (not named)
+    seat.fire("tool", transcript_path=path)
+    assert not told(_start(seat, later, path))
