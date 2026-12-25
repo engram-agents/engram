@@ -1216,7 +1216,10 @@ def test_step_0_decides_each_first_line():
         "count more than 3600 as 3600",
     ):
         assert flat.count(sentence) == 1, sentence
-    assert flat.count("- A `<loop-wake>` prompt reached this session: compare the `last written` time") == 1
+    assert flat.count(
+        "it may still be your own loop. `/clear` gives you a new session id, and wakes armed before it still arrive. "
+        "- A `<loop-wake>` prompt reached this session: compare the `last written` time in the first line with now, "
+        "against the marker's `cadence_seconds` (") == 1
     item = text[text.index("b. **Rewrite the marker's `state`**"):text.index("c. **Arm at")]
     assert "do not re-arm unless you claimed" in " ".join(item.split())
 
