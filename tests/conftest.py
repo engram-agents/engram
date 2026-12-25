@@ -6,10 +6,12 @@ file uses when run as a script — keeping tests runnable both ways.
 """
 
 import os
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 # #3784 (b): pre-import so a sys.modules clear in another thread (patch.dict
 # exit) cannot break pytest's lazy `import tracemalloc` in thread_exception_hook,
@@ -319,6 +321,29 @@ def pytest_collectstart(collector) -> None:
         _assert_tools_package_is_repo_root()
     except RuntimeError as exc:
         pytest.exit(str(exc), returncode=1)
+
+
+def _ignore_in_this_process(signum, frame) -> None:
+    pass
+
+
+def _unignore_signals_for_children() -> None:
+    """#4213: a non-interactive shell's `cmd &` starts with SIGINT and SIGQUIT
+    ignored, and an ignored signal survives exec, so every child a test starts
+    would be born deaf to it. A do-nothing handler keeps this process unmoved,
+    and exec resets a handled signal to its default. Not SIG_DFL: a stray SIGINT
+    must not end the pytest process of a background run. Its children now start
+    with the default, so a SIGINT or SIGQUIT sent to the whole process group ends
+    them, where before they ignored it. A signal that is not ignored is left
+    alone."""
+    if threading.current_thread() is not threading.main_thread():
+        return  # signal.signal raises ValueError off the main thread
+    for signum in (signal.SIGINT, signal.SIGQUIT):
+        if signal.getsignal(signum) is signal.SIG_IGN:
+            signal.signal(signum, _ignore_in_this_process)
+
+
+_unignore_signals_for_children()
 
 
 # Test-mode bypass for the _get_db() fail-loud guards added with the plugin
