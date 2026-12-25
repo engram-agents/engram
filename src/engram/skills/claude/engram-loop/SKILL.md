@@ -255,7 +255,8 @@ decides whether you write the marker or check it:
     `start` (Step 1), taking the state from the history file. If you do not know that
     the loop is yours: do not remove the file, do not run the loop, and say so.
   - **`show` refuses with anything other than `no marker`** → say the line. Do not run
-    the loop body, do not arm a new wake, and leave the file.
+    the loop body, do not arm a new wake, and leave the file. Only when the line itself
+    offers `rm` and you know the loop is yours and should go on: do as in the branch above.
   - **present** (yours, or no owner) → the loop is live → run the **engaged-gate** (below) first, then continue the iteration via Step 1.5 (staleness sanity check) then Step 2 (loop body).
   - **absent** (`show` fails with `no marker`) → the loop already ended (the marker is removed at loop-end); this
     re-fire is a **MISFIRE** (stale-marker misfire failure mode). Do NOT run the loop body, and do NOT
@@ -777,7 +778,7 @@ It prints whose marker it removed and when it was last written. It refuses anoth
 session's marker: that loop is not yours, so leave it. If it is the loop you ran
 (for example before `/clear`), `claim` it first, then `remove`.
 
-A refusal that is not about the owner (the lock, a marker that cannot be read): say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs to another session, leave the marker; if it is the loop you ran, say that its marker stays behind. If `show` fails too, leave the marker and say so. Otherwise run `rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.
+A refusal that is not about the owner (the lock, a marker that cannot be read): say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs to another session, leave the marker; if it is the loop you ran, say that its marker stays behind. If `show` fails too, leave the marker and say so. If its first line says that the owner cannot be told and you do not know that the marker is your loop's, leave it and say so. Otherwise run `rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.
 
 **Triggers for removal:** the loop's work is genuinely done · the user takes
 the wheel back / says stop · a sleep cycle (engram-sleep removes it as part of

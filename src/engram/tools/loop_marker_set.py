@@ -32,7 +32,8 @@ What is at the marker path (#5431).  Only a marker that is absent, or one regula
 JSON object, is worked on.  A symbolic link (never followed), a file with more than one hard link,
 a FIFO, a directory or anything else that is not one regular file: every verb refuses, and nothing
 is read or changed.  A regular file that cannot be read: every verb refuses, for its owner cannot
-be told.  A file that is not UTF-8 JSON, or JSON that is not an object: set, claim, start and
+be told.  A marker that another process replaces while it is opened is looked at again, a few times.
+A file that is not UTF-8 JSON, or JSON that is not an object: set, claim, start and
 remove refuse; ``show`` says that the owner cannot be told and prints the bytes.  A link in a
 parent directory is followed as usual.
 
@@ -69,6 +70,7 @@ OWNER_KEY = "owner_session"
 CLAIM_KEY = "claimed"
 SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
 LOCK_WAIT_SECONDS = 2.0
+REPLACED_TRIES = 5
 REASON_MAX = 200
 ID_PRINT_MAX = 80
 
@@ -166,6 +168,16 @@ class _Marker:
 
     def __init__(self, path: str):
         self.path = path
+        for _ in range(REPLACED_TRIES):
+            if self._look():
+                return
+        self.kind = "special"
+        self.detail = f"{path} keeps being replaced by another process"
+
+    def _look(self) -> bool:
+        """Read the path once.  False: the file was replaced between the open and the check, so what
+        was opened has no name left (0 hard links); the marker that is there now is still to be read."""
+        path = self.path
         self.data = None
         self.raw = None
         self.mtime = None
@@ -174,7 +186,7 @@ class _Marker:
             st = os.lstat(path)
         except (FileNotFoundError, NotADirectoryError):
             self.kind = "absent"
-            return
+            return True
         except OSError as exc:
             raise Refusal(f"cannot look at the marker: {path} ({_one_line(exc)})")
         self.mtime = st.st_mtime  # of what is at the path, never of a link's target
@@ -189,23 +201,26 @@ class _Marker:
                 raise NotRegularFile(path, st.st_mode, st.st_nlink)
             self.raw = read_regular_bytes_strict(path)
         except NotRegularFile as exc:
+            if exc.nlink == 0:
+                return False
             self.kind = "special"
             self.detail = _one_line(exc)
-            return
+            return True
         except FileNotFoundError:
             self.kind = "absent"
-            return
+            return True
         except OSError as exc:
             self.kind = "unreadable"
             self.detail = _one_line(exc)
-            return
+            return True
         try:
             self.data = json.loads(self.raw.decode("utf-8"))
         except (ValueError, RecursionError) as exc:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
             self.kind = "badjson"
             self.detail = _one_line(exc)
-            return
+            return True
         self.kind = "ok" if isinstance(self.data, dict) else "notobj"
+        return True
 
     def refusal(self, removing: bool = False) -> Refusal:
         """The refusal for a marker that cannot be used as a JSON object.  ``removing``: the
