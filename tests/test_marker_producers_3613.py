@@ -129,7 +129,7 @@ def _school_day_written_marker(tmp_path, mode):
         lambda b: "printf '%s\\n' '{\"FIRST_ACTION\"" in b,
         label="school-day SKILL.md",
     )
-    r, home = _runner.run_block(script, tmp_path, mode)
+    r, home = _runner.run_block(_runner.with_marker_tool(script), tmp_path, mode)
     assert r.returncode == 0, r.stderr
     return json.loads((home / "loop-mode.json").read_text(encoding="utf-8")), home
 

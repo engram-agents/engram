@@ -14,8 +14,11 @@ that file's `run_block` has landed.
 from __future__ import annotations
 
 import os
+import pathlib
 import re
+import shlex
 import subprocess
+import sys
 import textwrap
 
 _FENCE = re.compile(r"^\s*(```|~~~)")
@@ -41,6 +44,26 @@ def block_where(text, predicate, label="text"):
     found = [b for _, b in fenced_blocks(text) if predicate(b)]
     assert len(found) == 1, f"{label}: {len(found)} fenced blocks match, expected 1"
     return found[0]
+
+
+# The marker-writing blocks go through tools/loop_marker_set.py, so a temp home needs the plugin tree
+# that the block's own fallback expression names.
+MARKER_TOOL_FILES = ("tools/loop_marker_set.py", "tools/__init__.py", "tools/_owner_read.py",
+                     "engram_config_io.py", "engram_regular_io.py")
+_SRC = pathlib.Path(__file__).resolve().parent.parent / "src" / "engram"
+
+
+def install_marker_tool(root_expr):
+    """Shell lines that copy the marker tool and what it imports under ``root_expr``."""
+    lines = [f'mkdir -p {root_expr}/tools']
+    lines += [f'cp {shlex.quote(str(_SRC / rel))} {root_expr}/{rel}' for rel in MARKER_TOOL_FILES]
+    return "\n".join(lines) + "\n"
+
+
+def with_marker_tool(script):
+    """``script`` behind a plugin tree in the temp home, on this interpreter (a temp HOME has no venv)."""
+    script = script.replace('"$HOME/.engram/venv/bin/python3"', shlex.quote(sys.executable))
+    return install_marker_tool('"${ENGRAM_HOME:-$HOME/.engram}"/marketplace/plugins/engram') + script
 
 
 def run_block(script, tmp_path, mode="default"):

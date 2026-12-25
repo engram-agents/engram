@@ -42,7 +42,7 @@ sequential, no branching:
   Step 1 — Walk the day's full cohort
   Step 2 — File missed nodes (this-turn content)
   Step 3 — Erase the warm-briefing "From this session" section (day is over)
-  Step 3.5 — Stop any active self-loop (clear loop-mode.json if present)
+  Step 3.5 — Stop any active self-loop (remove the loop marker if present)
   Step 4 — Reconcile today's history file (day arc lives here, not in warm-briefing)
 
 **Phase B — Consolidation orchestration (parent draws + dispatches + spawns + relays)**
@@ -279,7 +279,18 @@ Useful if a Monitor's teardown is ever in doubt, not a step to run every cycle.
    If the marker has no `kind`, leave `--loop-kind` out: nothing is then cancelled by the second row. That row is reached only by a cron pacer armed with the loop's kind in its loop-meta line; the usual `ScheduleWakeup` pacer is already stopped by step 1, and a cron pacer armed without a kind is kept and named, as the third row says.
 
    Never decide from the rest of the prompt's text, and never from "it is the only cron". If the tool is missing or fails (a tier-filtered build, an unreadable transcript), do NOT fall back to judging the truncated `CronList` lines: delete no cron here, and say on the sleep's final line that the loop's cron pacer, if it had one, was left armed. (Monitors are already stopped by (a) above, unconditionally.)
-3. **Remove the marker** (the load-bearing action):
+3. **Remove the marker** (the load-bearing action). Sleep is the day-end of the whole seat, so it removes the marker whoever owns it. Claim it first, so the old owner is printed:
+
+   ```bash
+   "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" claim --reason sleep
+   "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" remove
+   ```
+
+   - `claim` printed `claimed from <id>; marker last written <time>` → the marker was another session's. Name that id and time in today's history file (Step 4) and on sleep's final line (Step 9.75). Say there plainly that sleep cannot cancel that session's armed wakes.
+   - `claim` was refused because there is no session id → `remove` still works and prints the owner and the time. If it prints an owner, name it in the same two places, with the same sentence about its wakes.
+   - `already yours` or `claimed from no owner` → nothing to name.
+
+   Fallback, only when neither command can run (the tool is missing), so that sleep never leaves the marker behind:
 
    ```bash
    rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json
@@ -420,6 +431,8 @@ for repo in ${REPOS[@]+"${REPOS[@]}"} "${ENGRAM_HOME:-$HOME/.engram}"; do
   git -C "$repo" log --since="6am" --oneline 2>/dev/null
 done
 ```
+
+If Step 3.5(b) removed another session's loop marker, record that session and when it last wrote.
 
 For each commit, ensure today's history file reflects the shipment. Strike resolved items, fold mid-day "uncommitted" entries into end-of-day summaries.
 
@@ -1260,7 +1273,7 @@ The tool prints exactly one JSON object (`status`, `cron`, `prompt`, `fire_at`, 
 - no live recurring one, but a recurring one was deleted or has expired, or the live one is missing from `CronList`: print `MORNING WAKE NOT ARMED: <id> <deleted | expired after 7 days | not in CronList>` as the sleep's final line, so the user sees it before morning. Re-arm it only with its exact prompt as the transcript holds it (the CronCreate input of that id), never with a prompt written from memory;
 - no recurring morning-wake job ever created in this session: this seat does not wake by an in-session cron (its launcher starts a new session); nothing to check.
 
-Also name on the final line any job Step 3.5(b) kept because it was unidentified (`kept unidentified cron <id>`), so a stray wake tomorrow is expected rather than mysterious. If the tool did not run, say `MORNING WAKE UNCHECKED: tool did not run`.
+Also name on the final line any job Step 3.5(b) kept because it was unidentified (`kept unidentified cron <id>`), so a stray wake tomorrow is expected rather than mysterious. If Step 3.5(b) removed another session's loop marker, name it there too: `removed the loop marker of session <id>, last written <time>; sleep cannot cancel that session's armed wakes`. If the tool did not run, say `MORNING WAKE UNCHECKED: tool did not run`.
 
 **Why the prompt is the boot charge and not a loop-wake:** after sleep the loop marker is gone, so a markerless `<loop-wake>` would be read as a stale misfire, whereas the boot charge re-enters the loop and re-arms everything.
 

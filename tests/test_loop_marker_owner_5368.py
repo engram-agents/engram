@@ -733,8 +733,11 @@ def test_broken_marker(tmp_path, case):
     for args in (("state", '"x"'), ("claim", "--reason", "r")):
         _assert_refusal(_run(home, *args))
         assert _snapshot(home) == before
-    r = _run(home, "show")
-    assert r.returncode == 0 and "cannot be told" in r.stdout.split("\n")[0], r.stderr
+    r = subprocess.run([sys.executable, "-I", str(HELPER), "show"], env=_env(home), capture_output=True,
+                       timeout=30)  # bytes: show passes the file through as it is
+    assert r.returncode == 0, r.stderr
+    first, rest = r.stdout.split(b"\n", 1)
+    assert b"cannot be told" in first and rest == BROKEN[case]
     _assert_ok(_run(home, "start", stdin=START_JSON))
     assert _data(home)["owner_session"] == ME
     marker.write_bytes(BROKEN[case])
@@ -827,6 +830,10 @@ def test_start_replaces_a_dangling_link_without_creating_its_target(tmp_path):
 # --- 8: no shipped block writes or removes the marker by hand ---------------------------------
 
 _REMOVE = re.compile(r"(?<![\w-])(rm|unlink|shred|truncate|mv)\s+([^\n;&|`]*)")
+# A whole shell word, quoted and bare parts together: "$HOME"/loop-mode.json is ONE target.
+_WORD = r"""((?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s;&|"'`])+)"""
+_INTO = (re.compile(r"(?<![0-9&<>-])>>?\|?(?![&=])\s*" + _WORD),
+         re.compile(r"(?<![\w-])tee\s+(?:-\w+\s+)*" + _WORD))
 _PY_WRITE = re.compile(r"os\.(?:remove|unlink)\(|\.unlink\(|\.write_text\(|\.write_bytes\(|open\([^)\n]*['\"][wa]")
 
 
@@ -842,7 +849,7 @@ def hand_write_verbs(body):
         return "loop-mode.json" in token or any(scan._refs(n).search(token) for n in names)
 
     verbs = set(scan._replace_verbs(body))
-    for regex in (scan._REDIRECT_TARGET, scan._TEE_TARGET):
+    for regex in _INTO:
         if any(is_marker(m.group(1)) for m in regex.finditer(joined)):
             verbs.add("redirect into the marker")
     for m in _REMOVE.finditer(joined):
@@ -868,15 +875,16 @@ ALLOW = {
     _LOOP: [
         ('mv "$pending" "$marker"',
          "the Codex arming script: Codex sessions have no session id here and their block stays as it is",
-         ("jq output onto the marker", "mv of the marker", "mv onto the marker", "rm of the marker")),
-        ('rm -rf "$root"',
+         ("jq output onto the marker", "mv of the marker", "mv onto the marker", "redirect into the marker",
+          "rm of the marker")),
+        ('thread_dropin="$HOME/.config/systemd/user/$wake_unit.d/thread.conf"',
          "the Codex end-and-restore block, part of the same Codex transaction",
          ("rm of the marker",)),
     ],
     "deploy/autostart/macos/clio-wake-launch.sh": [
         ('mv "$LOOP_MARKER" "$stale_path"',
          "the Mac launcher moves a leftover marker aside only when no claude process lives",
-         ("mv of the marker",)),
+         ("mv of the marker", "mv onto the marker")),
     ],
     "src/engram/skills/claude/engram-sleep/SKILL.md": [
         ('rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json',
@@ -938,7 +946,7 @@ def test_boot_charges_start_and_claim_through_the_tool(name):
     assert f'`{tool} claim --reason "new session start"`' in step1
     assert "another session owns" in step1
     assert "write ~/.engram/loop-mode.json per" not in step1
-    assert len(text.rstrip("\n").split("\n")) == 1, "the charge stays one line"
+    assert "\n" not in step1, "the sentences stay inside the charge's one long line"
 
 
 @pytest.mark.parametrize("skill,needles", [
