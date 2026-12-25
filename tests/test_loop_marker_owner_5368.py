@@ -8,6 +8,7 @@ Contract of ``tools/loop_marker_set.py`` (each group of tests is one clause):
   5  the lock is a 0700 directory of its own; waiting is bounded; a dead holder blocks nobody.
   6  claim changes the owner and the record only.
   7  broken JSON, FIFO, directory and symlink, per verb.
+ 10  [engram 5431] one table: what is at the marker path, against every verb.
   8  no shipped block writes or removes the marker by hand (default-deny).
   9  the shipped blocks run as printed.
 """
@@ -856,35 +857,28 @@ def test_broken_marker(tmp_path, case):
     marker = home / "loop-mode.json"
     marker.write_bytes(BROKEN[case])
     before = _snapshot(home)
-    for args in (("state", '"x"'), ("claim", "--reason", "r")):
-        _assert_refusal(_run(home, *args))
+    changing = (("state", '"x"'), ("claim", "--reason", "r"), ("start",), ("remove",))
+    for args in changing:
+        _assert_refusal(_run(home, *args, stdin=START_JSON))
         assert _snapshot(home) == before
     r = subprocess.run([sys.executable, "-I", str(HELPER), "show"], env=_env(home), capture_output=True,
                        timeout=30)  # bytes: show passes the file through as it is
     assert r.returncode == 0, r.stderr
     first, rest = r.stdout.split(b"\n", 1)
     assert b"cannot be told" in first and rest == BROKEN[case]
-    _assert_ok(_run(home, "start", stdin=START_JSON))
-    assert _data(home)["owner_session"] == ME
-    marker.write_bytes(BROKEN[case])
-    r = _run(home, "remove")
-    _assert_ok(r)
-    assert "owner unknown" in r.stdout and not marker.exists()
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
 def test_unreadable_marker(tmp_path):
     home = _home(tmp_path)
     marker = _seed(home, THEM)
+    body = marker.read_bytes()
     marker.chmod(0)
-    for args in (("state", '"x"'), ("claim", "--reason", "r"), ("show",)):
-        _assert_refusal(_run(home, *args))
-    _assert_ok(_run(home, "start", stdin=START_JSON))
+    for args in (("state", '"x"'), ("claim", "--reason", "r"), ("show",), ("start",), ("remove",)):
+        _assert_refusal(_run(home, *args, stdin=START_JSON))
+        assert stat.S_IMODE(marker.lstat().st_mode) == 0
     marker.chmod(0o600)
-    assert _data(home)["owner_session"] == ME
-    marker.chmod(0)
-    _assert_ok(_run(home, "remove"))
-    assert not marker.exists()
+    assert marker.read_bytes() == body
 
 
 @pytest.mark.parametrize("what", ["fifo", "directory"])
@@ -911,15 +905,14 @@ def _link_to(tmp_path, home, owner):
 
 
 @pytest.mark.parametrize("args", WRITERS, ids=["set", "start", "claim", "remove"])
-def test_a_symlink_is_replaced_or_removed_and_the_target_is_untouched(tmp_path, args):
+def test_a_symlink_is_refused_by_every_changing_verb(tmp_path, args):
+    # Removed-test: tests/test_loop_marker_owner_5368.py::test_a_symlink_is_replaced_or_removed_and_the_target_is_untouched -- renamed to test_a_symlink_is_refused_by_every_changing_verb: a link is refused, not replaced or removed (#5431)
     home = _home(tmp_path)
     target = _link_to(tmp_path, home, None)
     before = target.read_bytes()
-    _assert_ok(_run(home, *args, stdin=START_JSON))
+    _assert_refusal(_run(home, *args, stdin=START_JSON))
     assert target.read_bytes() == before
-    marker = home / "loop-mode.json"
-    assert not marker.is_symlink()
-    assert marker.exists() is (args != ("remove",))
+    assert (home / "loop-mode.json").is_symlink()
 
 
 @pytest.mark.parametrize("args", [("state", '"x"'), ("start",), ("remove",)], ids=["set", "start", "remove"])
@@ -927,12 +920,15 @@ def test_a_symlink_to_another_sessions_marker_is_refused(tmp_path, args):
     home = _home(tmp_path)
     target = _link_to(tmp_path, home, THEM)
     before = target.read_bytes()
-    _assert_refusal(_run(home, *args, stdin=START_JSON))
+    r = _run(home, *args, stdin=START_JSON)
+    _assert_refusal(r)
+    assert THEM not in r.stderr and "another session" not in r.stderr, "the target is never read"
     assert (home / "loop-mode.json").is_symlink() and target.read_bytes() == before
 
 
 @pytest.mark.parametrize("where", ["dangling", "fifo", "directory"])
-def test_remove_takes_away_a_link_whatever_it_points_at(tmp_path, where):
+def test_remove_refuses_a_link_whatever_it_points_at(tmp_path, where):
+    # Removed-test: tests/test_loop_marker_owner_5368.py::test_remove_takes_away_a_link_whatever_it_points_at -- renamed to test_remove_refuses_a_link_whatever_it_points_at: remove refuses a link (#5431)
     home = _home(tmp_path)
     target = tmp_path / "t"
     if where == "fifo":
@@ -940,16 +936,17 @@ def test_remove_takes_away_a_link_whatever_it_points_at(tmp_path, where):
     elif where == "directory":
         target.mkdir()
     (home / "loop-mode.json").symlink_to(target)
-    _assert_ok(_run(home, "remove"))
-    assert not (home / "loop-mode.json").is_symlink()
+    _assert_refusal(_run(home, "remove", timeout=15))
+    assert (home / "loop-mode.json").is_symlink()
     assert os.path.lexists(target) is (where != "dangling")
 
 
-def test_start_replaces_a_dangling_link_without_creating_its_target(tmp_path):
+def test_start_refuses_a_dangling_link_without_creating_its_target(tmp_path):
+    # Removed-test: tests/test_loop_marker_owner_5368.py::test_start_replaces_a_dangling_link_without_creating_its_target -- renamed to test_start_refuses_a_dangling_link_without_creating_its_target: start refuses a link (#5431)
     home = _home(tmp_path)
     (home / "loop-mode.json").symlink_to(tmp_path / "nowhere")
-    _assert_ok(_run(home, "start", stdin=START_JSON))
-    assert not (home / "loop-mode.json").is_symlink()
+    _assert_refusal(_run(home, "start", stdin=START_JSON))
+    assert (home / "loop-mode.json").is_symlink()
     assert not (tmp_path / "nowhere").exists()
 
 
@@ -1000,6 +997,9 @@ _LOOP = "src/engram/skills/claude/engram-loop/SKILL.md"
 _SCHOOL = "src/engram/skills/claude/engram-school-day/SKILL.md"
 ALLOW = {
     _LOOP: [
+        ("**cannot be told (not a JSON object)**",
+         "Step 0: the tool refuses start on a marker it cannot read as an object, so its owner removes it first",
+         ("rm of the marker",)),
         ('mv "$pending" "$marker"',
          "the Codex arming script: Codex sessions have no session id here and their block stays as it is",
          ("jq output onto the marker", "mv of the marker", "mv onto the marker", "redirect into the marker",
@@ -1240,8 +1240,14 @@ def test_step_0_decides_each_first_line():
         '```bash "$HOME/.engram/venv/bin/python3"',
         "- **cannot tell** (the first line says this session's id is unknown) → go on as for your own marker.",
         "- **cannot be told (not a JSON object)** → the loop's state is lost. Do not run the loop body from this "
-        "marker. Say so. If the loop should go on, write a new marker with `start` (Step 1), taking the state "
-        "from the history file.",
+        "marker. Say so.",
+        # condition and action in one piece: the removal by hand is for a loop known to be one's own
+        "Only when you know the loop is yours and it should go on: remove the file by hand first "
+        '(`rm "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`), then write a new marker with `start` (Step 1), '
+        "taking the state from the history file. If you do not know that the loop is yours: do not remove the file, "
+        "do not run the loop, and say so.",
+        "- **`show` refuses with anything other than `no marker`** → say the line. Do not run the loop body, do not "
+        "arm a new wake, and leave the file.",
         "count more than 3600 as 3600",
     ):
         assert flat.count(sentence) == 1, sentence
@@ -1297,3 +1303,250 @@ def test_the_end_block_runs_as_printed(tmp_path, skill):
     r = _bash(_block(skill, 'loop_marker_set.py" remove'), env, tmp_path)
     assert r.returncode == 0, r.stderr
     assert not (home / "loop-mode.json").exists()
+
+
+# --- 10 [engram 5431]: what is at the marker path, against every verb -----------------------------
+
+VERB_ARGS = {"set": ("--string", "state", "x"), "claim": ("claim", "--reason", "r"), "start": ("start",),
+             "remove": ("remove",), "show": ("show",)}
+CHANGING = ["set", "claim", "start", "remove"]
+_ROOT_SKIP = pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
+# rows by what the tool knows about the marker
+NOT_ONE_FILE = ["link-mine", "link-theirs", "link-dangling", "link-fifo", "link-directory", "hard-link", "fifo",
+                "directory", "socket"]
+NO_OWNER_TOLD = ["mode-000", "bad-json", "not-utf8", "not-object", "deep"]
+
+
+def _rows(names):
+    return [pytest.param(n, marks=_ROOT_SKIP) if n == "mode-000" else n for n in names]
+
+
+def _build(tmp_path, home, row):
+    """Put ``row`` at the marker path; a target, where there is one, is ``tmp_path/target``."""
+    marker, target = home / "loop-mode.json", tmp_path / "target"
+    good = lambda owner: json.dumps(dict(BASE, owner_session=owner)).encode()
+    if row == "absent":
+        return
+    if row in ("link-mine", "link-theirs", "hard-link"):
+        target.write_bytes(good(THEM if row == "link-theirs" else ME))
+        os.chmod(target, 0o600)
+        if row == "hard-link":
+            os.link(target, marker)
+        else:
+            marker.symlink_to(target)
+    elif row.startswith("link-"):
+        if row == "link-fifo":
+            os.mkfifo(target)
+        elif row == "link-directory":
+            target.mkdir()
+        marker.symlink_to(target)
+    elif row == "fifo":
+        os.mkfifo(marker)
+    elif row == "directory":
+        marker.mkdir()
+    elif row == "socket":
+        import socket
+        with socket.socket(socket.AF_UNIX) as sock:
+            here = os.getcwd()
+            os.chdir(home)  # a socket address has a short length limit
+            try:
+                sock.bind("loop-mode.json")
+            finally:
+                os.chdir(here)
+    else:
+        marker.write_bytes(good(ME) if row in ("mode-000", "ok") else BROKEN[row])
+        os.chmod(marker, 0 if row == "mode-000" else 0o640)
+
+
+def _state_of(path):
+    """Inode, kind and mode, mtime, link text and bytes of ``path``; None when nothing is there."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    link = os.readlink(path) if stat.S_ISLNK(st.st_mode) else None
+    body = None
+    if stat.S_ISREG(st.st_mode):
+        mode = stat.S_IMODE(st.st_mode)
+        os.chmod(path, mode | 0o400)
+        body = Path(path).read_bytes()
+        os.chmod(path, mode)
+    return st.st_ino, st.st_mode, st.st_mtime_ns, link, body
+
+
+def _world(tmp_path, home):
+    names = sorted(n for n in os.listdir(home) if n != "loop-mode.lockdir")
+    return names, _state_of(home / "loop-mode.json"), _state_of(tmp_path / "target")
+
+
+def _words(tmp_path, r):
+    """The refusal without the paths, whose names hold the test's own words."""
+    return r.stderr.replace(str(tmp_path), "<T>")
+
+
+@pytest.mark.parametrize("verb", list(VERB_ARGS))
+@pytest.mark.parametrize("row", _rows(NOT_ONE_FILE))
+def test_what_is_not_one_regular_file_is_refused_unread(tmp_path, row, verb):
+    home = _home(tmp_path)
+    _build(tmp_path, home, row)
+    before = _world(tmp_path, home)
+    r = _run(home, *VERB_ARGS[verb], stdin=START_JSON, timeout=15)
+    _assert_refusal(r)
+    assert _world(tmp_path, home) == before
+    said = _words(tmp_path, r)
+    assert ("not a single regular file" if row == "hard-link" else "not a regular file") in said, said
+    assert "nothing was read or changed" in said, said
+    for word in (ME, THEM, "another session", "whose", "claim", "start", "remove", "rm "):
+        assert word not in said, (word, said)
+
+
+@pytest.mark.parametrize("verb", list(VERB_ARGS))
+@pytest.mark.parametrize("row", _rows(NO_OWNER_TOLD))
+def test_a_file_whose_owner_cannot_be_told(tmp_path, row, verb):
+    home = _home(tmp_path)
+    _build(tmp_path, home, row)
+    marker = home / "loop-mode.json"
+    before = _world(tmp_path, home)
+    if verb == "show" and row != "mode-000":  # bytes: show passes the file through as it is
+        r = subprocess.run([sys.executable, "-I", str(HELPER), "show"], env=_env(home), capture_output=True,
+                           timeout=30)
+        assert r.returncode == 0 and r.stderr == b"", r.stderr
+        first, rest = r.stdout.split(b"\n", 1)
+        assert b"whose this marker is cannot be told" in first and rest == BROKEN[row]
+        assert _world(tmp_path, home) == before
+        return
+    r = _run(home, *VERB_ARGS[verb], stdin=START_JSON, timeout=15)
+    _assert_refusal(r)
+    assert _world(tmp_path, home) == before
+    said = _words(tmp_path, r)
+    assert "cannot tell whose marker it is" in said and "if this loop is yours" in said, said
+    assert "nothing was read or changed" not in said and "claim" not in said, said
+    assert ("run start again" in said) is (verb != "remove"), said
+    if verb == "remove":
+        assert "start" not in said, said
+    # the way out, as printed, then the command it names: neither is refused
+    command = re.search(r"\((rm [^)]*)\)", r.stderr).group(1)
+    assert subprocess.run(["bash", "-c", command], timeout=30).returncode == 0
+    assert not os.path.lexists(marker)
+    _assert_ok(_run(home, *VERB_ARGS["remove" if verb == "remove" else "start"], stdin=START_JSON))
+
+
+@pytest.mark.parametrize("verb", list(VERB_ARGS))
+def test_the_table_row_for_no_marker(tmp_path, verb):
+    home = _home(tmp_path)
+    r = _run(home, *VERB_ARGS[verb], stdin=START_JSON)
+    if verb == "start":
+        _assert_ok(r)
+        assert _data(home)["owner_session"] == ME
+        return
+    if verb == "remove":
+        _assert_ok(r)
+        assert "nothing to remove" in r.stdout
+    else:
+        _assert_refusal(r)
+        assert ("no marker" if verb == "show" else "marker file not found") in r.stderr
+    assert not os.path.lexists(home / "loop-mode.json")
+
+
+@pytest.mark.parametrize("verb", list(VERB_ARGS))
+def test_the_table_row_for_a_json_object(tmp_path, verb):
+    home = _home(tmp_path)
+    _build(tmp_path, home, "ok")
+    r = _run(home, *VERB_ARGS[verb], stdin=START_JSON)
+    assert r.returncode == 0 and r.stderr == "", r.stderr
+
+
+@pytest.mark.parametrize("verb", CHANGING)
+def test_the_link_of_issue_5431_is_not_copied_into_a_readable_file(tmp_path, verb):
+    home = _home(tmp_path)
+    _build(tmp_path, home, "link-mine")
+    before = _world(tmp_path, home)
+    old = os.umask(0o022)
+    try:
+        _assert_refusal(_run(home, *VERB_ARGS[verb], stdin=START_JSON))
+    finally:
+        os.umask(old)
+    assert _world(tmp_path, home) == before
+    assert stat.S_IMODE((tmp_path / "target").stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("swap", ["link", "fifo"])
+@pytest.mark.parametrize("verb", list(VERB_ARGS))
+def test_a_swap_after_the_look_is_still_not_followed(tmp_path, verb, swap):
+    """The path is a regular file when looked at and something else when opened."""
+    home = _home(tmp_path)
+    _build(tmp_path, home, "ok")
+    marker, target = home / "loop-mode.json", tmp_path / "target"
+    target.write_bytes(marker.read_bytes())
+    target_before = _state_of(target)
+    put = f"os.symlink({str(target)!r}, m)" if swap == "link" else "os.mkfifo(m)"
+    code = ("import os, runpy, sys\n"
+            f"m = {str(marker)!r}\n"
+            "real = os.lstat\n"
+            "def lstat(p, *a, **k):\n"
+            "    st = real(p, *a, **k)\n"
+            "    if os.fspath(p) == m:\n"
+            "        os.lstat = real\n"
+            "        os.unlink(m)\n"
+            f"        {put}\n"
+            "    return st\n"
+            "os.lstat = lstat\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+    r = subprocess.run([sys.executable, "-I", "-c", code, str(HELPER), *VERB_ARGS[verb]], env=_env(home),
+                       input=START_JSON, capture_output=True, text=True, timeout=15, cwd=str(home))
+    _assert_refusal(r)
+    assert "nothing was read or changed" in r.stderr, r.stderr
+    assert (marker.is_symlink() if swap == "link" else stat.S_ISFIFO(marker.lstat().st_mode))
+    assert _state_of(target) == target_before
+
+
+@pytest.mark.parametrize("verb", list(VERB_ARGS))
+def test_a_link_in_a_parent_directory_still_works(tmp_path, verb):
+    real = _home(tmp_path, "real")
+    _build(tmp_path, real, "ok")
+    home = tmp_path / "via"
+    home.symlink_to(real)
+    r = _run(home, *VERB_ARGS[verb], stdin=START_JSON)
+    assert r.returncode == 0 and r.stderr == "", r.stderr
+    assert home.is_symlink()
+    assert (real / "loop-mode.json").exists() is (verb != "remove")
+
+
+def test_the_strict_byte_read_returns_the_bytes_and_refuses_the_rest(tmp_path):
+    sys.path.insert(0, str(SRC))
+    try:
+        from engram_regular_io import NotRegularFile, read_regular_bytes_strict
+    finally:
+        sys.path.remove(str(SRC))
+    plain = tmp_path / "plain"
+    plain.write_bytes(b"a\r\nb\xff")
+    assert read_regular_bytes_strict(plain) == b"a\r\nb\xff"
+    (tmp_path / "link").symlink_to(plain)
+    os.mkfifo(tmp_path / "fifo")
+    for name in ("link", "fifo"):
+        with pytest.raises(NotRegularFile):
+            read_regular_bytes_strict(tmp_path / name)
+    os.link(plain, tmp_path / "second")
+    with pytest.raises(NotRegularFile):
+        read_regular_bytes_strict(plain)
+    with pytest.raises(FileNotFoundError):
+        read_regular_bytes_strict(tmp_path / "absent")
+
+
+@pytest.mark.parametrize("row", _rows([n for n in NOT_ONE_FILE if n != "directory"] + NO_OWNER_TOLD))
+def test_sleeps_block_clears_every_row_that_rm_can(tmp_path, row):
+    home, env = _recipe_env(tmp_path, ME)
+    _build(tmp_path, home, row)
+    target_before = _state_of(tmp_path / "target")
+    r = _bash(_block("engram-sleep", 'loop_marker_set.py" claim'), env, tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert not os.path.lexists(home / "loop-mode.json"), r.stderr
+    if row != "hard-link":  # removing one of two names changes the other's link count only
+        assert _state_of(tmp_path / "target") == target_before
+
+
+def test_sleep_does_not_promise_a_first_line_from_a_marker_show_cannot_read():
+    text = (SKILLS / "engram-sleep" / "SKILL.md").read_text(encoding="utf-8")
+    assert text.count("Run `show` first: when it can read the marker, its first line says whose the marker is, "
+                      "also when the other two commands are refused.") == 1
