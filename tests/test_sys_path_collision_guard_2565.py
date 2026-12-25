@@ -509,6 +509,42 @@ def _files_with_insert0_src_engram_pattern() -> list[Path]:
     return matches
 
 
+_SWEEP_CAP_S = 900  # A guard against a hang, not a speed limit.
+
+
+def _as_text(data: str | bytes | None) -> str:
+    """TimeoutExpired carries bytes or None even when run() had text=True."""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data or ""
+
+
+def _sweep(paths, cwd: Path, cap_s: float) -> list[tuple[str, str, str]]:
+    """Run each path in its own pytest and return (name, reason, output tail)
+    for every file that tripped the guard or did not finish inside `cap_s`.
+    Every path is run. A file that fails for another reason is not reported."""
+    failures = []
+    for path in paths:
+        unfinished = None
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", str(path)],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=cap_s,
+            )
+            combined = proc.stdout + proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            combined = _as_text(exc.stdout) + _as_text(exc.stderr)
+            unfinished = f"did not finish in {cap_s} s, so it was not checked"
+        if "sys.path collision (#2565)" in combined or "INTERNALERROR" in combined:
+            failures.append((path.name, "tripped the guard", combined[-2000:]))
+        elif unfinished:
+            failures.append((path.name, unfinished, combined[-2000:]))
+    return failures
+
+
 def test_no_sibling_file_trips_the_guard_when_run_standalone():
     """Run every candidate file (see _files_with_insert0_src_engram_pattern)
     standalone and confirm none of them produce the guard's own "sys.path
@@ -523,18 +559,56 @@ def test_no_sibling_file_trips_the_guard_when_run_standalone():
         "this is genuinely zero, the regex itself may have drifted from "
         "the actual pattern in use"
     )
-    failures = []
-    for path in candidates:
-        proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", str(path)],
-            cwd=str(path.parent.parent),
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        combined = proc.stdout + proc.stderr
-        if "sys.path collision (#2565)" in combined or "INTERNALERROR" in combined:
-            failures.append((path.name, combined[-2000:]))
-    assert not failures, "sibling files still trip the #2565 guard when run standalone:\n\n" + "\n\n".join(
-        f"=== {name} ===\n{tail}" for name, tail in failures
+    failures = _sweep(candidates, Path(__file__).resolve().parent.parent, _SWEEP_CAP_S)
+    assert not failures, "sibling files tripped the #2565 guard, or were not checked, when run standalone:\n\n" + "\n\n".join(
+        f"=== {name}: {reason} ===\n{tail}" for name, reason, tail in failures
     )
+
+
+# The sweep itself, on scratch files. The waiting files sleep far past the cap;
+# the cap is far above a bare pytest start (about 0.12 s at load 13).
+_SCRATCH_CAP_S = 30
+
+_SCRATCH_WAITS = "import time\n\n\ndef test_waits():\n    time.sleep(600)\n"
+_SCRATCH_PRINTS_GUARD = (
+    "import time\n\n\n"
+    "def test_prints(capfd):\n"
+    "    with capfd.disabled():\n"
+    "        print('sys.path collision (#2565)', flush=True)\n"
+)
+_SCRATCH_CLEAN = "def test_clean():\n    assert True\n"
+_NOT_FINISHED = f"did not finish in {_SCRATCH_CAP_S} s, so it was not checked"
+
+
+def _sweep_scratch(root: Path, files: dict[str, str]) -> list[tuple[str, str]]:
+    paths = []
+    for name, source in files.items():
+        (root / name).write_text(source)
+        paths.append(root / name)
+    return [(name, reason) for name, reason, _ in _sweep(paths, root, _SCRATCH_CAP_S)]
+
+
+def test_sweep_goes_on_past_a_file_that_does_not_finish(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_a_waits.py": _SCRATCH_WAITS,
+        "test_b_guard.py": _SCRATCH_PRINTS_GUARD,
+        "test_c_clean.py": _SCRATCH_CLEAN,
+    })
+    assert found == [
+        ("test_a_waits.py", _NOT_FINISHED),
+        ("test_b_guard.py", "tripped the guard"),
+    ]
+
+
+def test_sweep_searches_the_output_of_a_file_that_does_not_finish(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_guard_then_waits.py": _SCRATCH_PRINTS_GUARD + "    time.sleep(600)\n",
+    })
+    assert found == [("test_guard_then_waits.py", "tripped the guard")]
+
+
+def test_sweep_leaves_an_ordinary_failure_alone(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_fails.py": "def test_fails():\n    assert 1 == 2\n",
+    })
+    assert found == []
