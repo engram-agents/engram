@@ -373,10 +373,13 @@ def start(marker_path: str, text: str) -> str:
         if marker.kind == "special":
             raise marker.refusal()
         _refuse_if_other(marker, caller)
+        replaced = _owner_of(marker.data) if caller is None and marker.kind == "ok" else None
         _write(marker_path, data, "the start input")
     said = "no owner: this session's id is unknown" if caller is None else "owner " + _clean(caller, ID_PRINT_MAX)
     if dropped:
         said += "; ignored from the input: " + ", ".join(dropped)
+    if replaced is not None:  # no id to compare with: nothing was refused, so say whose it was
+        said += f"; replaced the marker of {_clean(replaced, ID_PRINT_MAX)}, last written {marker.written()}"
     return f"marker written ({said})"
 
 

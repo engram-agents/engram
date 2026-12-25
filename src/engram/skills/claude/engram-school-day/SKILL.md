@@ -44,13 +44,16 @@ This is the Phase 1 hypothesis. Phase 2 tunes it based on accumulated data.
 
 ## Staleness check (every wake-up)
 
-See `engram-loop` SKILL.md Step 0 — On entry / stale-loop detection. That's the SSoT for the on-every-wake check (`"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show`, no marker → stale re-fire → stop, present → live, another session's → decide by engram-loop Step 0).
+See `engram-loop` SKILL.md Step 0 — On entry / stale-loop detection. That's the SSoT for the on-every-wake check (`"$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show`, no marker → stale re-fire → stop, present → live, another session's → run the check below before you claim).
 
 **School-day's additional check** on top of the generic one: after confirming the marker is present, also verify it names this skill:
 
 ```bash
 MARKER="$("$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show)"
-if printf '%s\n' "$MARKER" | head -n 1 | grep -q '^loop_marker_set: this marker belongs to another session'; then echo "Another session's marker — decide by engram-loop Step 0"
+if printf '%s\n' "$MARKER" | head -n 1 | grep -q '^loop_marker_set: this marker belongs to another session'; then
+  if printf '%s\n' "$MARKER" | grep -qE '"skill": ?"school-day"'; then echo "Another session's marker — decide by engram-loop Step 0"
+  else echo "Another session's loop of another kind — stop, do not claim"
+  fi
 elif printf '%s\n' "$MARKER" | grep -E '"skill": ?"school-day"'; then echo "OK live school-day"
 else echo "Wrong-loop marker — stop"
 fi
@@ -300,7 +303,7 @@ This is engram-loop's Step 3 loop END — never leave the marker behind (a stran
 If `remove` refuses because another session owns the marker, and that is the loop you
 ran (for example before `/clear`), `claim --reason TEXT` it first.
 
-A refusal that is not about the owner (the lock, a marker that cannot be read): say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs to another session, leave the marker. Otherwise run `rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.
+A refusal that is not about the owner (the lock, a marker that cannot be read): say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs to another session, leave the marker; if it is the loop you ran, say that its marker stays behind. If `show` fails too, leave the marker and say so. Otherwise run `rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.
 
 ```bash
 "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" remove

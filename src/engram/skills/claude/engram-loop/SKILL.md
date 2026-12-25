@@ -772,7 +772,7 @@ It prints whose marker it removed and when it was last written. It refuses anoth
 session's marker: that loop is not yours, so leave it. If it is the loop you ran
 (for example before `/clear`), `claim` it first, then `remove`.
 
-A refusal that is not about the owner (the lock, a marker that cannot be read): say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs to another session, leave the marker. Otherwise run `rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.
+A refusal that is not about the owner (the lock, a marker that cannot be read): say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs to another session, leave the marker; if it is the loop you ran, say that its marker stays behind. If `show` fails too, leave the marker and say so. Otherwise run `rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.
 
 **Triggers for removal:** the loop's work is genuinely done · the user takes
 the wheel back / says stop · a sleep cycle (engram-sleep removes it as part of

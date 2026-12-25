@@ -282,7 +282,7 @@ Useful if a Monitor's teardown is ever in doubt, not a step to run every cycle.
 3. **Remove the marker** (the load-bearing action). Sleep is the day-end of the whole seat, so it removes the marker whoever owns it. Run `show` first: its first line says whose the marker is, also when the other two commands are refused. Then claim it, so that `remove` works on another session's marker:
 
    ```bash
-   "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show | head -n 1
+   "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show | sed -n 1p
    "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" claim --reason sleep
    "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" remove \
      || rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json
