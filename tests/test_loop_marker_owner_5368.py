@@ -995,12 +995,12 @@ ALLOW = {
         ('thread_dropin="$HOME/.config/systemd/user/$wake_unit.d/thread.conf"',
          "the Codex end-and-restore block, part of the same Codex transaction",
          ("rm of the marker",)),
-        ("try once more, and if it still refuses run",
+        ("If it still refuses, run `show`",
          "the loop's end when the tool refuses for another reason than the owner: the marker must not stay",
          ("rm of the marker",)),
     ],
     _SCHOOL: [
-        ("try once more, and if it still refuses run",
+        ("If it still refuses, run `show`",
          "school-day's end, the same case as engram-loop Step 3",
          ("rm of the marker",)),
     ],
@@ -1186,6 +1186,7 @@ def test_sleeps_block_removes_the_marker_when_the_tool_refuses(tmp_path, case, s
     assert not (home / "loop-mode.json").exists(), r.stderr
     if case == "lock-held":
         assert "holds the marker lock" in r.stderr, r.stderr
+        assert THEM in r.stdout, "sleep must be able to name whose marker it removed"
     elif case == "theirs-with-nan" and sid:
         assert f"belongs to another session ({THEM})" in r.stderr, r.stderr
 
@@ -1200,11 +1201,22 @@ def test_sleep_reports_a_refused_remove():
 def test_step_0_decides_each_first_line():
     text = (SKILLS / "engram-loop" / "SKILL.md").read_text(encoding="utf-8")
     step = text[text.index("## Step 0"):text.index("**Presence gate")]
-    other = step[step.index("- **another session's**"):step.index("- **cannot tell**")]
-    assert "<loop-wake>" in other and "one cadence" in other and "do not claim" in other
-    assert "this session's id is unknown" in step[step.index("- **cannot tell**"):]
-    lost = step[step.index("- **cannot be told (not a JSON object)**"):]
-    assert "state is lost" in lost and "`start`" in lost and "history file" in lost
+    flat = " ".join(step.split())
+    # Each condition is held together with its action, so that neither can change alone.
+    for sentence in (
+        "- Written about one cadence ago or longer: claim it, then go on as for your own.",
+        "- Written clearly more recently: another session is running the loop. So do not claim, "
+        "do not run the loop body, and do not re-arm. Say so.",
+        "- No `<loop-wake>` prompt: claim it only if you know that loop is the one you continue. "
+        "If not, do not run the loop body and do not re-arm. Say so.",
+        "- **cannot tell** (the first line says this session's id is unknown) → go on as for your own marker.",
+        "- **cannot be told (not a JSON object)** → the loop's state is lost. Do not run the loop body from this "
+        "marker. Say so. If the loop should go on, write a new marker with `start` (Step 1), taking the state "
+        "from the history file.",
+        "count more than 3600 as 3600",
+    ):
+        assert flat.count(sentence) == 1, sentence
+    assert flat.count("- A `<loop-wake>` prompt reached this session: compare the `last written` time") == 1
     item = text[text.index("b. **Rewrite the marker's `state`**"):text.index("c. **Arm at")]
     assert "do not re-arm unless you claimed" in " ".join(item.split())
 
@@ -1214,7 +1226,35 @@ def test_the_loop_end_says_what_to_do_on_a_refusal_that_is_not_about_the_owner(s
     text = (SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")
     lines = [ln for ln in text.splitlines() if "not about the owner" in ln]
     assert len(lines) == 1, lines
-    assert "try once more" in lines[0] and 'rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json' in lines[0]
+    # The lock is taken before the owner is checked, so a lock refusal does not say whose the marker is.
+    assert lines[0].endswith(
+        "say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs "
+        "to another session, leave the marker. Otherwise run "
+        '`rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.')
+
+
+def test_the_loop_end_leaves_another_sessions_loop():
+    text = " ".join((SKILLS / "engram-loop" / "SKILL.md").read_text(encoding="utf-8").split())
+    assert text.count("It refuses another session's marker: that loop is not yours, so leave it.") == 1
+
+
+def test_school_day_sends_another_sessions_marker_to_step_0():
+    text = (SKILLS / "engram-school-day" / "SKILL.md").read_text(encoding="utf-8")
+    assert text.count("present → live, another session's → decide by engram-loop Step 0)") == 1
+    assert text.count("Another session's marker — decide by engram-loop Step 0") == 1
+
+
+def test_show_names_the_owner_while_the_lock_is_held(tmp_path):
+    """What the loop-end sentence rests on."""
+    home = _home(tmp_path)
+    _seed(home, THEM)
+    fd = _hold(home)
+    try:
+        r = _run(home, "show")
+    finally:
+        os.close(fd)
+    assert r.returncode == 0 and THEM in r.stdout.splitlines()[0]
+    assert "belongs to another session" in r.stdout.splitlines()[0]
 
 
 @pytest.mark.parametrize("skill", ["engram-loop", "engram-school-day"])
