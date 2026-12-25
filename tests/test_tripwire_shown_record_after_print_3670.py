@@ -10,10 +10,10 @@ Contract (main() drives `check_in_turn_recall(target, hook_input, record_out)`):
   T1  the append happens AFTER print(json.dumps(response)) (+ flush) succeeded;
       a print that raises records nothing.
   T2  recall rendered and printed: exactly ONE line, route "tool_recall", the
-      rendered ids; prompt_index continues the session's sequence.
-  T3  gate-passed fire with no matches / all candidates suppressed: an EMPTY-ids
-      line lands (prompt_index + compaction window stay continuous), even when
-      the hook then has nothing to print and takes the `if not parts` exit.
+      rendered ids.
+  T3  gate-passed fire with no matches / all candidates suppressed: no line
+      (engram 5368), also when the hook then has nothing to print and takes the
+      `if not parts` exit.
   T4  check_in_turn_recall RAISES after _route_ledger ran: the pending record
       is DISCARDED (the model saw no recall text).
   T5  gate not passed / disabled / empty ENGRAM marker: no line, as before.
@@ -31,7 +31,6 @@ import importlib.util
 import io
 import json
 import os
-import shutil
 import sys
 import time
 import types
@@ -83,18 +82,20 @@ def _eh() -> Path:
 
 def _forget():
     """Drop every mind's recall memory."""
-    shutil.rmtree(_eh() / "state", ignore_errors=True)
+    for old in _eh().glob("state/minds/*/*/in-turn-recall.json"):
+        old.unlink()
 
 
 def _record(session=SESSION):
-    p = _eh() / "sessions" / f"{session}.shown.jsonl"
+    p = _eh() / "state" / "minds" / session / "main" / "shown.jsonl"
     return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
 
 
-def _seed_record(ids, *, route="prompt_surface", idx=0, session=SESSION):
-    row = {"ts": 1, "route": route, "compaction_count": None, "prompt_index": idx,
-           "ids": list(ids)}
-    with open(_eh() / "sessions" / f"{session}.shown.jsonl", "a") as f:
+def _seed_record(ids, *, route="prompt_surface", session=SESSION):
+    row = {"ts": 1, "route": route, "compaction_count": None, "ids": list(ids)}
+    path = _eh() / "state" / "minds" / session / "main" / "shown.jsonl"
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with open(path, "a") as f:
         f.write(json.dumps(row) + "\n")
 
 
@@ -215,17 +216,16 @@ def test_t1_a_failed_flush_records_nothing(monkeypatch):
 # ----------------------------------------------------------------------- T2
 
 def test_t2_rendered_and_printed_lands_exactly_one_line(monkeypatch):
-    """[GUARD] one line, route tool_recall, the rendered ids; prompt_index
-    continues the sequence started by an earlier surface line."""
+    """[GUARD] one line, route tool_recall, the rendered ids, added after an
+    earlier surface line."""
     mod = _load("t2")
-    _seed_record(_ids(9), idx=0)
+    _seed_record(_ids(9))
     out, _ = _main(mod, monkeypatch, _response(_ids(1, 2)))
     assert "[ob_1]" in out and "[ob_2]" in out
     rows = _record()
     assert len(rows) == 2
     assert rows[1]["route"] == "tool_recall"
     assert rows[1]["ids"] == _ids(1, 2)
-    assert rows[1]["prompt_index"] == 1
 
 
 def test_t2_only_rendered_ids_not_cap_cut_ones(monkeypatch):
@@ -237,47 +237,42 @@ def test_t2_only_rendered_ids_not_cap_cut_ones(monkeypatch):
 
 # ----------------------------------------------------------------------- T3
 
-def test_t3_daemon_returned_nothing_lands_an_empty_line_though_nothing_printed(monkeypatch):
-    """[GUARD on base; the after-exit half is the new path] nothing is printed
-    (`if not parts` exit); the empty-ids line still lands.
-    Mutant: skip the record when nothing is printed -> red."""
+def test_t3_daemon_returned_nothing_records_nothing(monkeypatch):
+    """[GUARD] nothing is printed, nothing was shown: no line."""
     mod = _load("t3a")
     out, _ = _main(mod, monkeypatch, None)
     assert out == ""
-    rows = _record()
-    assert len(rows) == 1 and rows[0]["route"] == "tool_recall" and rows[0]["ids"] == []
+    assert _record() == []
 
 
-def test_t3_zero_match_count_lands_an_empty_line(monkeypatch):
+def test_t3_zero_match_count_records_nothing(monkeypatch):
     """[GUARD] match_count 0 -> same."""
     mod = _load("t3b")
     _main(mod, monkeypatch, {"match_count": 0, "special_nodes": [], "top_claims": []})
-    assert [r["ids"] for r in _record()] == [[]]
+    assert _record() == []
 
 
-def test_t3_all_candidates_suppressed_lands_an_empty_line(monkeypatch):
-    """[GUARD] every candidate deduped -> nothing rendered, empty line.
-    Mutant: skip the record when nothing is printed -> red."""
+def test_t3_all_candidates_suppressed_records_nothing(monkeypatch):
+    """[GUARD] every candidate deduped -> nothing rendered, no line."""
     mod = _load("t3c")
     out, _ = _main(mod, monkeypatch, _response(_ids(1, 2)), recent=_ids(1, 2))
     assert out == ""
-    assert [r["ids"] for r in _record()] == [[]]
+    assert _record() == []
 
 
-def test_t3_prompt_index_stays_continuous_across_an_empty_fire(monkeypatch):
-    """[GUARD] rendered, empty, rendered -> indexes 0, 1, 2."""
+def test_t3_an_empty_fire_between_two_rendered_ones_adds_no_line(monkeypatch):
+    """[GUARD] rendered, empty, rendered -> two lines."""
     mod = _load("t3d")
     _main(mod, monkeypatch, _response(_ids(1)))
     _main(mod, monkeypatch, None)
     _main(mod, monkeypatch, _response(_ids(3)))
-    rows = _record()
-    assert [r["prompt_index"] for r in rows] == [0, 1, 2]
-    assert [r["ids"] for r in rows] == [_ids(1), [], _ids(3)]
+    assert [r["ids"] for r in _record()] == [_ids(1), _ids(3)]
 
 
-def test_t3_empty_line_is_written_after_the_print_when_other_parts_print(monkeypatch):
+def test_t3_the_call_comes_after_the_print_when_other_parts_print(monkeypatch):
     """[RED-ON-BASE] a fire whose recall is empty but whose response still prints
-    (another part present): the empty line lands, after the print."""
+    (another part present): the record is asked for after the print, and writes
+    no line."""
     mod = _load("t3e")
     order = []
     real = mod.append_shown_record
@@ -298,7 +293,7 @@ def test_t3_empty_line_is_written_after_the_print_when_other_parts_print(monkeyp
     out, _ = _main(mod, monkeypatch, None, stdout=_Out())
     assert "additionalContext" in out and "load_tripwires failed" in out
     assert order == ["print", "append"]
-    assert [r["ids"] for r in _record()] == [[]]
+    assert _record() == []
 
 
 # ----------------------------------------------------------------------- T4
@@ -415,7 +410,7 @@ def test_t7_route_ledger_call_arguments_and_position_unchanged(monkeypatch):
 # The HARNESS cuts the TAIL of an oversized additionalContext, and the recall
 # block is appended LAST, outside emit_context's bound. main() therefore records
 # the recall ids only when the WHOLE joined string fits the harness budget;
-# otherwise it records an EMPTY-ids line (under-record, never over-record).
+# otherwise it records nothing (under-record, never over-record).
 
 def _ctx(out):
     return json.loads(out)["hookSpecificOutput"]["additionalContext"]
@@ -443,12 +438,12 @@ def _bypass_total_budget_pass(mod, monkeypatch):
     monkeypatch.setattr(mod, "_chain_fits", lambda parts, block, budget: True)
 
 
-def test_b1_near_budget_lesson_plus_recall_records_empty_ids(monkeypatch):
+def test_b1_near_budget_lesson_plus_recall_records_nothing(monkeypatch):
     """[RED-ON-BASE] the harness budget as detected here (the unmeasured floor,
     4000, when no harness env is set; 9500 on claude-code), one ~9,000-char lesson
     nudge through the real emit_context path (the lesson block alone already
     fills the budget, the recall appended after it pushes the joined string past
-    it). Printed, and an EMPTY line lands.
+    it). Printed, and no line is written.
     Mutant: record the pending ids regardless of size -> red.
     the total-budget pass (#3677) normally prevents this state; the pass is bypassed here to keep the #3674 guard pinned."""
     mod = _load("b1")
@@ -457,9 +452,7 @@ def test_b1_near_budget_lesson_plus_recall_records_empty_ids(monkeypatch):
     budget = mod.get_harness_budgets(mod.detect_harness())["budget"]
     out, _ = _main(mod, monkeypatch, _response(_ids(1, 2)))
     assert len(_ctx(out)) > budget  # precondition: the total really is over
-    rows = _record()
-    assert len(rows) == 1 and rows[0]["route"] == "tool_recall"
-    assert rows[0]["ids"] == []
+    assert _record() == []
 
 
 def test_b2_small_lesson_plus_recall_within_budget_records_full_ids(monkeypatch):
@@ -474,7 +467,7 @@ def test_b2_small_lesson_plus_recall_within_budget_records_full_ids(monkeypatch)
 
 
 def test_b3_boundary_exactly_budget_records_budget_plus_one_does_not(monkeypatch):
-    """Exactly the budget -> ids recorded [GUARD]; budget + 1 -> empty ids
+    """Exactly the budget -> ids recorded [GUARD]; budget + 1 -> nothing
     [RED-ON-BASE].  Mutant: `>=` instead of `>` -> the exactly-budget half red.
     the total-budget pass (#3677) normally prevents this state; the pass is bypassed here to keep the #3674 guard pinned."""
     mod = _load("b3")
@@ -484,7 +477,7 @@ def test_b3_boundary_exactly_budget_records_budget_plus_one_does_not(monkeypatch
     length = len(_ctx(out))
     assert [r["ids"] for r in _record()] == [_ids(1, 2)]
 
-    session_file = _eh() / "sessions" / f"{SESSION}.shown.jsonl"
+    session_file = _eh() / "state" / "minds" / SESSION / "main" / "shown.jsonl"
     session_file.unlink()
     _budget(monkeypatch, mod, length)  # exactly the budget
     out, _ = _main(mod, monkeypatch, _response(_ids(1, 2)))
@@ -495,10 +488,10 @@ def test_b3_boundary_exactly_budget_records_budget_plus_one_does_not(monkeypatch
     _budget(monkeypatch, mod, length - 1)  # one over
     out, _ = _main(mod, monkeypatch, _response(_ids(1, 2)))
     assert len(_ctx(out)) == length
-    assert [r["ids"] for r in _record()] == [[]]
+    assert _record() == []
 
 
-def test_b4_small_recall_after_a_huge_block_still_records_empty(monkeypatch):
+def test_b4_small_recall_after_a_huge_block_still_records_nothing(monkeypatch):
     """[RED-ON-BASE] the recall block alone is far under the budget, the TOTAL is
     over: compare the total.  Mutant: compare only the recall block's length to
     the budget -> red.
@@ -512,12 +505,12 @@ def test_b4_small_recall_after_a_huge_block_still_records_empty(monkeypatch):
     assert 0 < recall_len < 1500  # the recall alone would fit
     out, _ = _main(mod, monkeypatch, _response(_ids(1)))
     assert len(_ctx(out)) > 1500
-    assert [r["ids"] for r in _record()] == [[]]
+    assert _record() == []
 
 
-def test_b5_budget_computation_raising_fails_open_to_empty_ids(monkeypatch):
+def test_b5_budget_computation_raising_fails_open_to_no_record(monkeypatch):
     """[RED-ON-BASE] the budget lookup raises: the response is still printed,
-    nothing is raised, and an EMPTY line lands (under-record).
+    nothing is raised, and no line is written (under-record).
     Mutant: let the exception propagate, or record the full ids on failure -> red."""
     mod = _load("b5")
 
@@ -528,4 +521,4 @@ def test_b5_budget_computation_raising_fails_open_to_empty_ids(monkeypatch):
     out, raised = _main(mod, monkeypatch, _response(_ids(1, 2)))
     assert raised is None
     assert "[ob_1]" in _ctx(out)  # still printed
-    assert [r["ids"] for r in _record()] == [[]]
+    assert _record() == []

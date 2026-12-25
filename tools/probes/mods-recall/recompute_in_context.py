@@ -245,7 +245,8 @@ def first_seen(windows, records):
 
 
 def read_ledgers(routes_dir):
-    """-> ({route: [line dicts]}, truncated_count). Raises ToolError on a bad non-final line."""
+    """-> ({route: [line dicts]}, truncated_count). Raises ToolError on a bad non-final line.
+    A helper's row (it has an `agent_id`) is left out: the transcript is the main agent's."""
     lines_by_route, truncated = {}, 0
     for route in ROUTES:
         path = Path(routes_dir) / f"{route}.jsonl"
@@ -269,6 +270,8 @@ def read_ledgers(routes_dir):
             if not isinstance(row, dict) or isinstance(ts, bool) or not isinstance(ts, (int, float)) \
                     or not isinstance(row.get("candidates"), list):
                 raise ToolError(f"ledger line lacks a numeric ts or a candidates list in {path}: line {n}")
+            if "agent_id" in row:
+                continue
             rows.append(row)
         lines_by_route[route] = rows
     return lines_by_route, truncated

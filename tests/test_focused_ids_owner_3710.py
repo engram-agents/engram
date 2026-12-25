@@ -245,7 +245,7 @@ def test_e_no_connection_opens_knowledge_db_once_and_closes_it(home, monkeypatch
 # =========================================================================================
 
 def test_build_exclusion_resolver_passes_the_connection_through(home, tmp_path, monkeypatch):
-    """build_exclusion_resolver(session_id, read_conn=c) must hand `c` to _focused_ids.
+    """build_exclusion_resolver(payload, read_conn=c) must hand `c` to _focused_ids.
     Mutation: drop it at either hop (build_exclusion_resolver -> make_in_context_resolver
     -> _focused_ids) -> `got` is [None] -> red."""
     monkeypatch.setenv("ENGRAM_HOME", str(home))
@@ -254,7 +254,7 @@ def test_build_exclusion_resolver_passes_the_connection_through(home, tmp_path, 
     got = []
     monkeypatch.setattr(hl, "_focused_ids", lambda read_conn=None: (got.append(read_conn), (set(), True))[1])
     sentinel = object()
-    assert hl.build_exclusion_resolver(SESSION, read_conn=sentinel) is not None
+    assert hl.build_exclusion_resolver({"session_id": SESSION}, read_conn=sentinel) is not None
     assert got == [sentinel]
 
 
@@ -382,7 +382,7 @@ def test_g_on_failure_is_threaded_through_both_resolver_builders(home, tmp_path,
     hl = _hooklib()
     boom = ec.OwnerReadError("rejected")
     heard = []
-    assert hl.build_exclusion_resolver(SESSION, read_conn=_FailingConn(boom), on_failure=heard.append) is not None
+    assert hl.build_exclusion_resolver({"session_id": SESSION}, read_conn=_FailingConn(boom), on_failure=heard.append) is not None
     assert heard == [boom]
     hl.write_route_ledger("tool_recall", SESSION, "k", "q", DAEMON_RESULT, [], {}, source="daemon",
                           read_conn=_FailingConn(boom), on_failure=heard.append)
@@ -397,7 +397,7 @@ def test_g_without_on_failure_the_plumbing_passes_no_extra_kwarg(home, tmp_path,
     monkeypatch.setenv("HOME", str(tmp_path / "userhome"))
     hl = _hooklib()
     monkeypatch.setattr(hl, "_focused_ids", lambda read_conn=None: (set(), True))
-    assert hl.build_exclusion_resolver(SESSION, read_conn=object()) is not None
+    assert hl.build_exclusion_resolver({"session_id": SESSION}, read_conn=object()) is not None
 
 
 @pytest.mark.parametrize("probe_live", [False, True], ids=["no-probe", "probe-live"])

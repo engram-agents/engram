@@ -220,7 +220,7 @@ class Run:
         return [i for _, i in self.state()["ids"]]
 
     def shown(self):
-        return self.read_jsonl(f"sessions/{SESSION}.shown.jsonl")
+        return self.read_jsonl(f"state/minds/{SESSION}/main/shown.jsonl")
 
     def routes(self):
         p = self.home / "probe" / "mods-recall" / SESSION / "routes" / "tool_recall.jsonl"
@@ -392,7 +392,7 @@ def _snapshot(r):
         row.pop("chain_cut", None)  # the one additive field (C9), asserted separately
         ws4.append(row)
     return {"stdout": _norm(r.out["stdout"]), "rc": r.rc, "state": _scrub(_memory_shown(r)),
-            "shown": _scrub(r.shown()), "routes": _scrub(r.routes()),
+            "routes": _scrub(r.routes()),
             "fires": _scrub(r.fires()), "ws4": _scrub(ws4)}
 
 
@@ -439,6 +439,9 @@ def test_c2_differential_byte_identical_when_everything_fits(flat, tmp_path, i):
     else:
         assert n.out["stdout"] == d.out["stdout"], "stdout must be byte-identical"
     assert _snapshot(n) == _snapshot(d)
+    # The shown record: the base hook hands the current helper a session id, which names no mind, so its
+    # side keeps none (engram 5368). The new record holds what the base rendered, no line for no ids.
+    assert [row["ids"] for row in n.shown()] == [f["rendered_ids"] for f in d.fires() if f["rendered_ids"]]
     for row in n.ws4():
         assert row.get("chain_cut") is False
 
@@ -568,7 +571,7 @@ def test_c4_all_cut_outcome_budget_cut_returns_empty_and_counts_the_fire(flat, t
     assert r.shown_ids_remembered() == []
     route = r.routes()[0]
     assert route["shown"] == [] and all(v == "tail_budget" for v in route["cut"].values())
-    assert r.shown()[-1]["ids"] == []
+    assert r.shown() == []
 
 
 # ============================================================ C5: the marker

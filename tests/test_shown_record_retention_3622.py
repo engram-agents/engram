@@ -1,8 +1,9 @@
 """Contract-first tests: shown-record retention + no-follow append (#3622).
 
-`<ENGRAM_HOME>/sessions/<sid>.shown.jsonl` (#3613 S1) is bounded per file but was
-never deleted. `_hooklib.prune_shown_records` is the retention rule; the
-SessionStart hook calls it once per run. The append open must not follow a
+`<ENGRAM_HOME>/sessions/<sid>.shown.jsonl` (#3613 S1) is the earlier layout of
+the shown record; nothing writes it since the record became the mind state
+`shown` (engram 5368). `_hooklib.prune_shown_records` removes the files that are
+left; the SessionStart hook calls it once per run. The append must not follow a
 symlink planted at the record path.
 
 C1  candidates: direct `*.shown.jsonl` entries + stale `*.shown.jsonl.<digits>.tmp`
@@ -12,7 +13,6 @@ C2  deleted iff regular (lstat) AND older than max_age_days AND not keep_session
 C3  never raises; at most one stderr line; missing sessions dir -> 0.
 C4  returns the count actually deleted.
 C5  scans at most 5000 directory entries per call.
-C6  an actively written record stays (append refreshes mtime).
 A1  append writes nothing through a symlink at the record path.
 A2  existing behaviours unchanged (pinned by tests/test_in_context_exclusion_3613.py).
 H1  the SessionStart hook prunes once, keeping the current session, fail-open.
@@ -288,27 +288,23 @@ def test_c5_scan_bounded_to_5000_entries():
     assert len(list(_sessions().iterdir())) == 200
 
 
-# ---- C6 ---------------------------------------------------------------------
-
-def test_c6_active_record_survives_until_14_days_after_last_append():
-    _hooklib.append_shown_record("prompt", SESSION, ["ob_1"])
-    path = _hooklib.shown_record_path(SESSION)
-    assert path.exists()
-    t0 = time.time()
-    assert _hooklib.prune_shown_records(now=t0 + 13 * DAY) == 0
-    assert path.exists()
-    assert _hooklib.prune_shown_records(now=t0 + 15 * DAY) == 1
-    assert not path.exists()
-
-
 # ---- A1 ---------------------------------------------------------------------
+
+PAYLOAD = {"session_id": SESSION, "transcript_path": ""}
+
+
+def _record_path():
+    path = _sessions().parent / "state" / "minds" / SESSION / "main" / "shown.jsonl"
+    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    return path
+
 
 def test_a1_append_does_not_write_through_symlink_to_existing_file(tmp_path, capsys):
     target = tmp_path / "victim.txt"
     target.write_text("original\n")
-    path = _hooklib.shown_record_path(SESSION)
+    path = _record_path()
     os.symlink(target, path)
-    _hooklib.append_shown_record("prompt", SESSION, ["ob_1"])  # must not raise
+    _hooklib.append_shown_record("prompt", PAYLOAD, ["ob_1"])  # must not raise
     assert target.read_bytes() == b"original\n"
     assert os.path.islink(path)
     assert len(capsys.readouterr().err.strip().splitlines()) <= 1
@@ -316,15 +312,14 @@ def test_a1_append_does_not_write_through_symlink_to_existing_file(tmp_path, cap
 
 def test_a1_append_does_not_create_through_dangling_symlink(tmp_path):
     target = tmp_path / "not-yet.txt"
-    path = _hooklib.shown_record_path(SESSION)
-    os.symlink(target, path)
-    _hooklib.append_shown_record("prompt", SESSION, ["ob_1"])
+    os.symlink(target, _record_path())
+    _hooklib.append_shown_record("prompt", PAYLOAD, ["ob_1"])
     assert not target.exists()
 
 
 def test_a1_guard_regular_file_append_still_works():
-    _hooklib.append_shown_record("prompt", SESSION, ["ob_1"])
-    _hooklib.append_shown_record("tool", SESSION, ["ob_2"])
+    _hooklib.append_shown_record("prompt", PAYLOAD, ["ob_1"])
+    _hooklib.append_shown_record("tool", PAYLOAD, ["ob_2"])
     ids, readable = _hooklib._shown_record_ids(SESSION)
     assert readable and ids == {"ob_1", "ob_2"}
 

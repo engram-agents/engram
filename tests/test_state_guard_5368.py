@@ -149,6 +149,7 @@ UNSEEN = {
     "transcript-path",
     "cleanup-seen",
     "in-turn-recall",
+    "shown",
     # the directory comes in as a parameter and no call in the same file says what it is
     "engramd-owner-log", "engramd-pid",
     # an attribute holds the directory: of the object, or of the parsed command line

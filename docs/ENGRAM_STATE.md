@@ -3,10 +3,11 @@
 This file is generated from `src/engram/engram_state_list.py` by `engram_state.py --readme`.
 Do not edit it by hand.
 
-Two hooks use the state module. At session start the main mind's transcript record is written and then
-cleanup runs. The in-turn recall hook keeps the memory of each mind (`in-turn-recall`) there and writes
-that mind's transcript record before it. Those two states and the note of cleanup's looks
-(`cleanup-seen`) are the only ones under `state/`; no other state has moved (engram 5368).
+Three hooks use the state module. At session start the main mind's transcript record is written and then
+cleanup runs. The in-turn recall hook keeps the memory of each mind (`in-turn-recall`) there. That hook
+and the prompt hook keep the ids of the nodes that each mind was shown (`shown`). Both write that mind's
+transcript record first. Those three states and the note of cleanup's looks (`cleanup-seen`) are the
+only ones under `state/`; no other state has moved (engram 5368).
 
 ## The question
 
@@ -100,10 +101,10 @@ not under `state/`, the file may use another format; its description says so.
 
 #### `transcript-path`
 
-The path of one mind's transcript, as {"path": "<absolute path>"}. Cleanup stats it, never opens it, to see whether the mind is still in use. Written at session start for the main mind, and by the in-turn recall hook before it writes the memory of a mind, main or helper.
+The path of one mind's transcript, as {"path": "<absolute path>"}. Cleanup stats it, never opens it, to see whether the mind is still in use. Written at session start for the main mind, and by a recall hook before it writes the recall memory or the shown record of a mind, main or helper.
 
 - Where: `state/`
-- Written by: `hooks/claude/engram-state-start-hook.py`, `hooks/claude/engram-lesson-tripwire-hook.py`
+- Written by: `hooks/claude/engram-state-start-hook.py`, `hooks/claude/engram-lesson-tripwire-hook.py`, `hooks/claude/_hooklib.py`
 - Shape: `json`; grows: fixed; can hold words from the work: yes
 - Limit: 65536 bytes; on compaction: keep; when corrupt: set_aside
 - Lost when the folder goes: Nothing that the next start of the session, or the next recall of the mind, does not write again.
@@ -123,15 +124,19 @@ What the in-turn recall hook showed one mind lately, as {"last_fire_ts": <time>,
 
 #### `shown`
 
-Ids of nodes already shown in a session. A helper's ids land in its parent's record today. The writer trims the file at its own limit.
+Ids of the nodes that recall showed one mind, one row for each hook fire that showed some: {"ts", "route", "compaction_count", "ids"}. The main agent counts the rows of its current context window, a helper every row of its own. A helper that is a fork starts with its parent's whole conversation, so it can be shown again some hints that it has. A helper that compacts loses its early hints and they stay dropped for the rest of its life. A known gap, #5418: the in-context check does not ask who made a node, so one that a helper made is dropped for the main agent, which never saw it. That check counts every pin as in context, also one that the start text cut.
 
-- Where: `sessions/<session id>.shown.jsonl`
+- Where: `state/`
 - Written by: `hooks/claude/_hooklib.py`
 - Shape: `rows`; grows: trimmed; can hold words from the work: yes
+- Limit: 262144 bytes; on compaction: keep; when corrupt: set_aside
+- Lost when the folder goes: The ids of the nodes that this mind was shown.
+- When missing: Nothing counts as shown, so a hint this mind already had can be shown once more.
+- Without a transcript record: What is lost with such a folder is repeated hints.
 
 #### `recall-route-ledger`
 
-What each recall route ranked and showed, one file per route and session, written while the recall probe is on. The in-context check reads the shown ids back, so a helper's ids count for its parent.
+What each recall route ranked and showed, one file per route and session, written while the recall probe is on. The in-context check reads the shown ids back, each mind from its own rows only: a helper's row carries its agent_id.
 
 - Where: `probe/mods-recall/<session id>/routes/<route>.jsonl`
 - Written by: `hooks/claude/_hooklib.py`

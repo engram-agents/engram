@@ -380,6 +380,17 @@ def test_cell12_truncated_last_ledger_line_skipped_and_counted(tool, tmp_path):
     assert s["ledger_lines"] == 1 and s["truncated_ledger_lines"] == 1
 
 
+@pytest.mark.parametrize("agent", ["h1", "", None])
+def test_cell12d_a_helpers_ledger_line_is_left_out(tool, tmp_path, agent):
+    """engram 5368: its in_context is about the helper, the transcript is the main agent's."""
+    main = lline(10, [cand("ob_0031")])
+    helper = dict(lline(11, [cand("ob_0031")]), agent_id=agent)
+    rc, out = run(tool, tmp_path, [boundary(2), tl(3, "ob_0031")], {"prompt_surface": [helper, main, helper]})
+    assert rc == 0
+    assert [r["ts"] for r in rows(out)] == [main["ts"]]
+    assert json.loads((out / "summary.json").read_text())["ledger_lines"] == 1
+
+
 def test_cell12b_unparsable_middle_ledger_line_is_an_error_naming_the_line(tool, tmp_path, capsys):
     tr, routes, out = setup(tmp_path, [boundary(2)], {})
     good = json.dumps(lline(10, [cand("ob_0032")]))

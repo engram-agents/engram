@@ -28,6 +28,7 @@
 *::*::diary::not-state: record folder: diary entries
 *::*::engram-surface-daemon.py::not-state: installed code: the recall daemon script
 *::*::engram_idf.py::not-state: installed code: a module of the runtime
+*::*::engram_state.py::not-state: installed code: a module of the runtime
 *::*::engramd_owner_flags.py::not-state: installed code: a module of the runtime
 *::*::engramd_read_templates.json.not-found::not-state: not a path of its own: a name that is never written, given to the loader when the list is missing
 *::*::evidence-archive::not-state: archive: copies of evidence

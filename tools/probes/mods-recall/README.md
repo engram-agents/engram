@@ -317,7 +317,7 @@ recorded beside each candidate at fire time, because signals such as `utility` c
 on use and cannot be recovered from the graph later.
 
 At `turn.complete` the mod reads the ledger through `$.fs.read` and keeps the lines
-stamped since the previous turn ended. A `prompt_surface` line goes to the turn's first
+stamped since the previous turn ended, without those of a helper (they have an `agent_id`). A `prompt_surface` line goes to the turn's first
 rated step as letter R. A `tool_recall` line goes to the step whose tool call has the
 same `fire_key` (`tool_name:` + first 16 hex of sha256 over the tool_input JSON); a line
 matching no step goes to step 0 marked `unmatched`. An id an arm also showed on that
@@ -419,7 +419,7 @@ A ledger `ts` is milliseconds. If a row's `ts` lies outside [the transcript's ea
 put it in the far future): the tool prints one stderr warning per ledger file, counts the rows in
 `ledger_ts_implausible_rows`, and still processes them.
 
-Output: `<out>/<route>.in_context_offline.jsonl` (one row per ledger line, same order: `ts`, `route`,
+Output: `<out>/<route>.in_context_offline.jsonl` (one row per ledger line of the main agent, same order; a line with an `agent_id` is a helper's and is left out: `ts`, `route`,
 `fire_key`, `boundary_index`, `boundary_ts`, and per candidate `in_context_offline`,
 `in_context_offline_why`, `in_context_hook`, `in_context_hook_why`) and `<out>/summary.json`. Files are
 0600, the directory 0700, and a non-empty `--out` is refused. A truncated last ledger line is skipped

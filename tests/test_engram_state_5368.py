@@ -218,15 +218,19 @@ def test_list_is_literals_only():
 
 
 def test_real_list_is_well_formed_and_only_these_are_under_state():
-    """`transcript-path` and `cleanup-seen` are new states; the recall memory moved here and starts empty."""
+    """`transcript-path` and `cleanup-seen` are new states; the recall memory and the shown record moved here
+    and start empty."""
     states = _literal_list()
     assert check_list(states, engram_state.REBUILDERS) == []
     assert [e["name"] for e in states if e["where"] == "state/"] == [
-        "transcript-path", "cleanup-seen", "in-turn-recall"]
+        "transcript-path", "cleanup-seen", "in-turn-recall", "shown"]
     entry = next(e for e in states if e["name"] == "in-turn-recall")
     assert (entry["scope"], entry["shape"], entry["grows"], entry["sensitive"], entry["on_compact"]) == (
         "mind", "json", "trimmed", True, "keep")
-    assert [e["name"] for e in states if "without_record" in e] == ["in-turn-recall"]
+    shown = next(e for e in states if e["name"] == "shown")
+    assert (shown["scope"], shown["shape"], shown["grows"], shown["sensitive"], shown["on_compact"],
+            shown["max_bytes"]) == ("mind", "rows", "trimmed", True, "keep", 262144)
+    assert [e["name"] for e in states if "without_record" in e] == ["in-turn-recall", "shown"]
     assert "in-turn-recall-state" not in [e["name"] for e in states]
 
 
@@ -283,7 +287,7 @@ def test_module_level_calls_use_the_real_list(tmp_path, monkeypatch):
     with pytest.raises(UndeclaredState):
         engram_state.update("nope", M, lambda v: v)
     with pytest.raises(NotMoved):
-        engram_state.append("shown", M, {})
+        engram_state.append("recall-route-ledger", M, {})
     assert engram_state.on_compact(M) == {}
     assert os.listdir(tmp_path) == []
 
@@ -3512,7 +3516,8 @@ def test_cl_the_real_record_entry():
     assert (entry["scope"], entry["shape"], entry["sensitive"], entry["where"], entry.get("on_compact", "keep"),
             entry["writers"]) == ("mind", "json", True, "state/", "keep",
                                   ["hooks/claude/engram-state-start-hook.py",
-                                   "hooks/claude/engram-lesson-tripwire-hook.py"])
+                                   "hooks/claude/engram-lesson-tripwire-hook.py",
+                                   "hooks/claude/_hooklib.py"])
 
 
 def test_cl_the_transcript_is_never_opened(world, monkeypatch):

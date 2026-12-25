@@ -2308,7 +2308,7 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
             _build, _rc = _focused_read_conn() if in_context_exclusion_enabled(ENGRAM_HOME) else (False, None)
             if _build:
                 _resolver = build_exclusion_resolver(
-                    hook_input.get("session_id") if hook_input else None, read_conn=_rc,
+                    hook_input, read_conn=_rc,
                     on_failure=lambda _e: _record_owner_failure("focused_ids", _e))
                 _drop = in_context_drop_ids(
                     [n for n in pool if isinstance(n, dict)], _resolver,
@@ -2415,6 +2415,7 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
                 extra={"novel_terms": list(novel)},
                 read_conn=_rc,
                 on_failure=lambda _e: _record_owner_failure("focused_ids", _e),
+                payload=hook_input,
             )
         except Exception as exc:  # e.g. an unserialisable tool_input: fail-open
             print(f"route-ledger: {type(exc).__name__}: {exc}"[:300], file=sys.stderr)
@@ -3132,8 +3133,7 @@ def _main_impl() -> None:
         # #3670: the shown record is appended only AFTER the response was
         # written out. check_in_turn_recall leaves the pending ids in
         # _pending_shown; a call that raised discards them (the model saw no
-        # recall text), and a fire that passed the gate but rendered nothing
-        # leaves ids == [] so the per-fire line (prompt_index) stays continuous.
+        # recall text).
         _pending_shown: dict = {}
         # #3677: the room the recall may take, decided from what is already in
         # `parts`, so the recall is trimmed (and its state written) ONCE, for the
@@ -3209,14 +3209,7 @@ def _main_impl() -> None:
         while _ws4_rows:
             _append_ws4_fire_ledger(_ws4_rows.pop(0))
 
-        if not parts:
-            # Nothing is printed, nothing was shown: the empty-ids line is true.
-            if "ids" in _pending_shown:
-                try:
-                    append_shown_record("tool_recall", hook_input.get("session_id"),
-                                        _pending_shown["ids"])
-                except Exception:  # fail-open: a non-dict hook_input etc.
-                    pass
+        if not parts:  # nothing is printed, so nothing was shown
             sys.exit(0)
 
         additionalContext = "\n".join(parts)
@@ -3247,7 +3240,7 @@ def _main_impl() -> None:
         # #3670: the shown record is appended only once the response has been
         # written out AND flushed; a failed print/flush records nothing, so no
         # unseen id is ever recorded. A printed-but-oversized string (the
-        # harness may cut its tail, where the recall sits) records empty ids.
+        # harness may cut its tail, where the recall sits) records nothing.
         try:
             sys.stdout.flush()
         except Exception:
@@ -3256,8 +3249,7 @@ def _main_impl() -> None:
             # The recall block is appended LAST and has no emit_context cut of
             # its own, but the joined string is subject to the HARNESS tail cut:
             # when it exceeds the harness budget the recall may not have reached
-            # the model, so record EMPTY ids (the line still lands, keeping
-            # prompt_index continuous). Fail-open toward under-recording: a
+            # the model, so record nothing. Fail-open toward under-recording: a
             # budget lookup that raises is treated as over budget.
             # NOTE (Borges, #3674 review): get_harness_budgets()["budget"]
             # (9,500 on claude-code) sits a little UNDER the measured harness
@@ -3272,7 +3264,7 @@ def _main_impl() -> None:
             except Exception:
                 _fits = False
             try:
-                append_shown_record("tool_recall", hook_input.get("session_id"),
+                append_shown_record("tool_recall", hook_input,
                                     _pending_shown["ids"] if _fits else [])
             except Exception:  # fail-open: a non-dict hook_input etc.
                 pass

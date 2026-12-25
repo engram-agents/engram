@@ -772,6 +772,8 @@ def test_an_error_while_looking_shows_no_line_and_still_writes_the_record(seat):
     assert json.loads(seat.record_file().read_text()) == {"path": str(path)}
 
 
-def test_the_list_names_both_writers_of_the_record():
+def test_the_list_names_the_writers_of_the_record():
     entry = next(e for e in engram_state.STATES if e["name"] == TP)
-    assert entry["writers"] == ["hooks/claude/" + HOOK_NAME, "hooks/claude/engram-lesson-tripwire-hook.py"]
+    # _hooklib.py: the shown record of a mind asks `prepare` first (engram 5368)
+    assert entry["writers"] == ["hooks/claude/" + HOOK_NAME, "hooks/claude/engram-lesson-tripwire-hook.py",
+                                "hooks/claude/_hooklib.py"]

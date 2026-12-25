@@ -5,8 +5,8 @@ tool route (the in-turn recall in engram-lesson-tripwire-hook.py) -- drop a
 candidate whose id is already in the model's context window, BEFORE their count
 caps so the next candidates backfill.
 
-S1  both hooks append one JSONL line per fire to a per-session record OUTSIDE
-    the probe dir (`<ENGRAM_HOME>/sessions/<sid>.shown.jsonl`); the in-context
+S1  both hooks append one JSONL line, for each fire that showed ids, to the record
+    of the mind, OUTSIDE the probe dir (the mind state `shown`); the in-context
     resolver's `shown` set is the union of that record (windowed by
     compaction_count exactly as the probe-ledger reader is) and the probe ledger.
 C1  in_context True (any why) -> dropped.   C2  None / False -> kept.
@@ -25,7 +25,6 @@ import importlib.util
 import io
 import json
 import os
-import shutil
 import re
 import sys
 import types
@@ -86,7 +85,11 @@ def _marker(count=None, session=SESSION):
 
 
 def _record_path(session=SESSION) -> Path:
-    return _eh() / "sessions" / f"{session}.shown.jsonl"
+    return _eh() / "state" / "minds" / session / "main" / "shown.jsonl"
+
+
+def _payload(session=SESSION):
+    return {"session_id": session, "transcript_path": ""}
 
 
 def _record(session=SESSION):
@@ -94,9 +97,9 @@ def _record(session=SESSION):
     return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
 
 
-def _seed_record(ids, *, count=None, route="prompt_surface", idx=0, session=SESSION):
-    row = {"ts": 1, "route": route, "compaction_count": count, "prompt_index": idx,
-           "ids": list(ids)}
+def _seed_record(ids, *, count=None, route="prompt_surface", session=SESSION):
+    row = {"ts": 1, "route": route, "compaction_count": count, "ids": list(ids)}
+    _record_path(session).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with open(_record_path(session), "a") as f:
         f.write(json.dumps(row) + "\n")
 
@@ -275,13 +278,14 @@ def _fire(mod, monkeypatch, response, tool_input=None, session=SESSION):
     monkeypatch.setattr(mod, "_query_recall_daemon", lambda q, top_k=5: response)
     hook_input = {"session_id": session, "transcript_path": "", "tool_name": "Bash",
                   "tool_input": tool_input or {"command": "ls"}}
-    shutil.rmtree(Path(os.environ["ENGRAM_HOME"], "state"), ignore_errors=True)  # no recall memory
+    for old in Path(os.environ["ENGRAM_HOME"]).glob("state/minds/*/*/in-turn-recall.json"):
+        old.unlink()  # no recall memory
     err = io.StringIO()
     with patch("sys.stderr", err):
         pending = {}
         out = mod.check_in_turn_recall("Bash alphaterm betaterm", hook_input, pending)
         if "ids" in pending:
-            mod.append_shown_record("tool_recall", session, pending["ids"])
+            mod.append_shown_record("tool_recall", hook_input, pending["ids"])
     return out, err.getvalue()
 
 
@@ -300,11 +304,10 @@ def test_s1_surface_writes_record_without_probe(tmp_path, monkeypatch):
     rows = _record()
     assert len(rows) == 1 and not _probe_root(tmp_path).exists()
     row = rows[0]
-    assert set(row) == {"ts", "route", "compaction_count", "prompt_index", "ids"}
+    assert set(row) == {"ts", "route", "compaction_count", "ids"}
     assert row["route"] == "prompt_surface"
     assert isinstance(row["ts"], int) and row["ts"] > 10**12
     assert row["compaction_count"] == 2
-    assert isinstance(row["prompt_index"], int)
     assert row["ids"] == _surface_ids(out) and row["ids"]
 
 
@@ -319,17 +322,15 @@ def test_s1_tool_writes_record_without_probe(tmp_path, monkeypatch):
     assert rows[0]["ids"] == _tool_ids(out) == _ids(1, 2)
 
 
-def test_s1_prompt_index_strictly_increasing_across_routes(monkeypatch):
+def test_s1_both_routes_add_to_one_record_in_order(monkeypatch):
     _marker()
     sm = _load_surface("s1c")
     tm = _setup_tripwire("s1c")
     _run_surface(sm, monkeypatch, _surface_response(tops=_ids(1)), prompt="first prompt here")
     _fire(tm, monkeypatch, _tool_response(_ids(2)))
     _run_surface(sm, monkeypatch, _surface_response(tops=_ids(3)), prompt="third prompt here")
-    idx = [r["prompt_index"] for r in _record()]
     assert [r["route"] for r in _record()] == ["prompt_surface", "tool_recall", "prompt_surface"]
-    assert all(isinstance(i, int) for i in idx)
-    assert idx[0] < idx[1] < idx[2]
+    assert [r["ids"] for r in _record()] == [_ids(1), _ids(2), _ids(3)]
 
 
 def test_s1_only_rendered_ids_recorded_not_cap_cut_ones(monkeypatch):
@@ -342,7 +343,7 @@ def test_s1_only_rendered_ids_recorded_not_cap_cut_ones(monkeypatch):
     _cfg(extra={"recall_budget": {"total_chars": 1, "enabled": True}})
     sm = _load_surface("s1d")
     _run_surface(sm, monkeypatch, _surface_response(tops=_ids(11, 12)))
-    assert _record()[-1]["route"] == "prompt_surface" and _record()[-1]["ids"] == []
+    assert [r["route"] for r in _record()] == ["tool_recall"]
 
 
 @pytest.mark.parametrize("switch", [None, False, True])
@@ -375,54 +376,21 @@ def test_s1_failure_is_fail_open_one_stderr_line_output_unchanged(tmp_path, monk
     assert len([x for x in err2.splitlines() if x.strip()]) <= 1
 
 
-def test_s1_record_is_size_bounded_and_index_stays_monotonic():
+def test_s1_record_is_size_bounded_and_keeps_the_newest_lines():
     _marker()
     for i in range(6000):
-        _seed_record(_ids(i, i + 1, i + 2), idx=i)
-    _hooklib.append_shown_record("prompt_surface", SESSION, _ids(1))
-    assert _record_path().stat().st_size <= _hooklib.SHOWN_RECORD_MAX_BYTES
+        _seed_record(_ids(i, i + 1, i + 2))
+    assert _record_path().stat().st_size > 262144
+    _hooklib.append_shown_record("prompt_surface", _payload(), _ids(9001))
+    assert _record_path().stat().st_size <= 262144
     rows = _record()
-    assert rows[-1]["prompt_index"] > 5999               # continues past the trimmed lines
-    assert rows[-1]["ids"] == _ids(1)
-    ix = [r["prompt_index"] for r in rows]
-    assert ix == sorted(ix) and len(set(ix)) == len(ix)
-
-
-def _fill_record_to_trim():
-    for i in range(6000):
-        _seed_record(_ids(i, i + 1, i + 2), idx=i)
-
-
-def _trim_tmp_path() -> Path:
-    return _record_path().with_name(_record_path().name + f".{os.getpid()}.tmp")
-
-
-def test_s1_trim_survives_a_stale_tmp_file():
-    _marker()
-    _fill_record_to_trim()
-    _trim_tmp_path().write_text("stale garbage from a crashed trim\n")
-    _hooklib.append_shown_record("prompt_surface", SESSION, _ids(1))
-    assert _record_path().stat().st_size <= _hooklib.SHOWN_RECORD_MAX_BYTES
-    rows = _record()
-    assert rows[-1]["ids"] == _ids(1) and rows[-1]["prompt_index"] > 5999
-    assert not _trim_tmp_path().exists()
-
-
-def test_s1_trim_does_not_follow_a_symlinked_tmp(tmp_path):
-    _marker()
-    _fill_record_to_trim()
-    victim = tmp_path / "victim.txt"
-    victim.write_text("do not touch")
-    _trim_tmp_path().symlink_to(victim)
-    _hooklib.append_shown_record("prompt_surface", SESSION, _ids(1))
-    assert victim.read_text() == "do not touch"
-    assert _record_path().stat().st_size <= _hooklib.SHOWN_RECORD_MAX_BYTES
-    assert _record()[-1]["ids"] == _ids(1)
+    assert rows[-1]["ids"] == _ids(9001)
+    assert rows[-2]["ids"] == _ids(5999, 6000, 6001)
 
 
 def test_s1_ids_per_line_bounded():
     _marker()
-    _hooklib.append_shown_record("tool_recall", SESSION, _ids(*range(500)))
+    _hooklib.append_shown_record("tool_recall", _payload(), _ids(*range(500)))
     ids = _record()[0]["ids"]
     assert 0 < len(ids) <= _hooklib.SHOWN_RECORD_MAX_IDS < 500
     assert ids == _ids(*range(len(ids)))                 # the head is kept, in order
@@ -430,9 +398,9 @@ def test_s1_ids_per_line_bounded():
 
 @pytest.mark.parametrize("bad", ["unknown", "../escape", "a/b", "", ".", ".."])
 def test_s1_unsafe_session_id_never_writes(bad, tmp_path):
-    _hooklib.append_shown_record("prompt_surface", bad, _ids(1))
-    assert not list((_eh() / "sessions").glob("*.shown.jsonl"))
-    assert not list(tmp_path.rglob("*.shown.jsonl"))
+    _hooklib.append_shown_record("prompt_surface", _payload(bad), _ids(1))
+    assert not (_eh() / "state").exists()
+    assert not list(tmp_path.rglob("*shown.jsonl"))
 
 
 def _resolver(count_marker=None, routes=None):
@@ -481,7 +449,7 @@ def test_s1_resolver_unions_probe_ledger_and_record(tmp_path):
 
 def test_s1_unreadable_record_makes_unknown_not_false():
     _give_db_focused_column()       # every OTHER source readable: only the record can make it unknown
-    _record_path().mkdir()                               # unreadable as a regular file
+    _record_path().mkdir(parents=True)                   # unreadable as a regular file
     assert _resolver()(_ids(9)[0], OLD) == (None, None)
 
 
