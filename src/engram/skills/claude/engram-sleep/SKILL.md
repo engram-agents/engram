@@ -279,9 +279,10 @@ Useful if a Monitor's teardown is ever in doubt, not a step to run every cycle.
    If the marker has no `kind`, leave `--loop-kind` out: nothing is then cancelled by the second row. That row is reached only by a cron pacer armed with the loop's kind in its loop-meta line; the usual `ScheduleWakeup` pacer is already stopped by step 1, and a cron pacer armed without a kind is kept and named, as the third row says.
 
    Never decide from the rest of the prompt's text, and never from "it is the only cron". If the tool is missing or fails (a tier-filtered build, an unreadable transcript), do NOT fall back to judging the truncated `CronList` lines: delete no cron here, and say on the sleep's final line that the loop's cron pacer, if it had one, was left armed. (Monitors are already stopped by (a) above, unconditionally.)
-3. **Remove the marker** (the load-bearing action). Sleep is the day-end of the whole seat, so it removes the marker whoever owns it. Claim it first, so the old owner is printed:
+3. **Remove the marker** (the load-bearing action). Sleep is the day-end of the whole seat, so it removes the marker whoever owns it. Run `show` first: its first line says whose the marker is, also when the other two commands are refused. Then claim it, so that `remove` works on another session's marker:
 
    ```bash
+   "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show | head -n 1
    "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" claim --reason sleep
    "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" remove \
      || rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json
@@ -291,7 +292,7 @@ Useful if a Monitor's teardown is ever in doubt, not a step to run every cycle.
    - `claim` was refused because there is no session id → `remove` still works and prints the owner and the time. If it prints an owner, name it in the same two places, with the same sentence about its wakes.
    - `already yours` or `claimed from no owner` → nothing to name.
 
-   If `remove` fails for any reason (the tool is missing, the lock is refused, the marker cannot be read), the `rm -f` on the same command takes the marker away, so sleep never leaves it behind. Put the refusal line, the error `remove` printed, in today's history file (Step 4) and on sleep's final line (Step 9.75). If that line names another session, say there too that sleep cannot cancel that session's armed wakes.
+   If `remove` fails for any reason (the tool is missing, the lock is refused, the marker cannot be read), the `rm -f` on the same command takes the marker away, so sleep never leaves it behind. Put the refusal line, the error `remove` printed, in today's history file (Step 4) and on sleep's final line (Step 9.75). If the first line of `show` names another session, name that session there too, and say that sleep cannot cancel its armed wakes.
 
 **Result:** the next session starts with no marker and no Monitors armed by this session → the loop entry-guard correctly reads "loop ended," and a fresh loop is armed (by the user or the session-start auto-arm) with state derived from the now-consolidated graph + history — never from a stale pre-sleep snapshot, and never inheriting Monitors nobody remembers arming. This is the primary, structural fix; `engram-loop`'s Step 1.5 cross-boundary staleness guard is the belt-and-suspenders backstop for a missed or crashed sleep-stop. (This step's own visibility is scoped to what the transcript can see — see `enumerate_armed_monitors.py`'s docstring for what that excludes, e.g. an orphaned process from a different session or a pruned worktree.)
 

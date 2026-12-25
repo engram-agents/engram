@@ -29,7 +29,7 @@ tool works as for the owner.  Only ``start`` and ``claim`` write ``owner_session
 Lock.  Each verb that writes or removes reads the marker, checks and writes while holding an
 exclusive flock on the directory ``loop-mode.lockdir`` beside the marker (for ``--marker PATH``: the
 name without ``.json``, plus ``.lockdir``), mode 0700, never deleted.  It waits 2 seconds at most.
-Our own lock directory with another mode is set back to 0700.
+Our own lock directory with another mode is set back to 0700; one that we cannot open is refused.
 
 Only ``start`` creates a marker.  A refusal is exit 1 and ONE stderr line starting
 ``loop_marker_set:``; the marker is untouched.  Success is exit 0 and one stdout line (``show`` also
