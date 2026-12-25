@@ -386,6 +386,7 @@ class TestDNeverExecutes:
 # pinned, so adding a verb fails here and forces a review.
 PURE_INTERNAL_VERBS = {
     "__codex-managed-session", "__expand-session-args", "__session-prologue",
+    "__codex-resume-guard-pin",
     "__require-viz-operator", "__read-viz-operator-config",
     "__viz-operator-conf-provenance-ok", "__state-dir-ok",
     "__viz-operator-config-value-if-provenance-ok",
