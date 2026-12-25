@@ -41,11 +41,14 @@ Coverage:
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
+
+import pytest
 
 _GUARD_CONFTEST = textwrap.dedent(
     """
@@ -509,6 +512,47 @@ def _files_with_insert0_src_engram_pattern() -> list[Path]:
     return matches
 
 
+_SWEEP_CAP_S = 900  # A guard against a hang, not a speed limit.
+
+
+def _as_text(data: str | bytes | None) -> str:
+    """TimeoutExpired carries bytes or None even when run() had text=True."""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data or ""
+
+
+def _sweep(paths, cwd: Path, cap_s: float) -> list[tuple[str, str, str]]:
+    """Run each path in its own pytest and return (name, reason, output tail)
+    for every file that tripped the guard or was not checked: it did not finish
+    inside `cap_s`, or pytest exited with a code other than 0, 1 or 5.
+    Every path is run. Exit 1 (tests ran, some failed) and exit 5 (nothing
+    collected, such as a module-level importorskip) are not reported."""
+    failures = []
+    for path in paths:
+        unchecked = None
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", str(path)],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=cap_s,
+            )
+            combined = proc.stdout + proc.stderr
+            if proc.returncode not in (0, 1, 5):
+                unchecked = f"pytest exit {proc.returncode}, so it was not checked"
+        except subprocess.TimeoutExpired as exc:
+            combined = _as_text(exc.stdout) + _as_text(exc.stderr)
+            unchecked = f"did not finish in {cap_s} s, so it was not checked"
+        if "sys.path collision (#2565)" in combined or "INTERNALERROR" in combined:
+            failures.append((path.name, "tripped the guard", combined[-2000:]))
+        elif unchecked:
+            failures.append((path.name, unchecked, combined[-2000:]))
+    return failures
+
+
 def test_no_sibling_file_trips_the_guard_when_run_standalone():
     """Run every candidate file (see _files_with_insert0_src_engram_pattern)
     standalone and confirm none of them produce the guard's own "sys.path
@@ -523,18 +567,118 @@ def test_no_sibling_file_trips_the_guard_when_run_standalone():
         "this is genuinely zero, the regex itself may have drifted from "
         "the actual pattern in use"
     )
-    failures = []
-    for path in candidates:
-        proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", str(path)],
-            cwd=str(path.parent.parent),
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        combined = proc.stdout + proc.stderr
-        if "sys.path collision (#2565)" in combined or "INTERNALERROR" in combined:
-            failures.append((path.name, combined[-2000:]))
-    assert not failures, "sibling files still trip the #2565 guard when run standalone:\n\n" + "\n\n".join(
-        f"=== {name} ===\n{tail}" for name, tail in failures
+    failures = _sweep(candidates, Path(__file__).resolve().parent.parent, _SWEEP_CAP_S)
+    assert not failures, "sibling files tripped the #2565 guard, or were not checked, when run standalone:\n\n" + "\n\n".join(
+        f"=== {name}: {reason} ===\n{tail}" for name, reason, tail in failures
     )
+
+
+# The sweep itself, on scratch files. The waiting files sleep far past the cap;
+# the cap is far above a bare pytest start (about 0.12 s at load 13).
+_SCRATCH_CAP_S = 30
+
+_SCRATCH_WAITS = (
+    "import os\nimport time\nfrom pathlib import Path\n\n\n"
+    "def test_waits():\n"
+    "    Path(__file__).with_name('waits.pid').write_text(str(os.getpid()))\n"
+    "    time.sleep(600)\n"
+)
+_SCRATCH_PRINTS_GUARD = (
+    "import time\n\n\n"
+    "def test_prints(capfd):\n"
+    "    with capfd.disabled():\n"
+    "        print('sys.path collision (#2565)', flush=True)\n"
+)
+_SCRATCH_CLEAN = "def test_clean():\n    assert True\n"
+_NOT_FINISHED = f"did not finish in {_SCRATCH_CAP_S} s, so it was not checked"
+
+
+def _sweep_scratch(root: Path, files: dict[str, str]) -> list[tuple[str, str]]:
+    paths = []
+    for name, source in files.items():
+        (root / name).write_text(source)
+        paths.append(root / name)
+    return [(name, reason) for name, reason, _ in _sweep(paths, root, _SCRATCH_CAP_S)]
+
+
+def test_sweep_goes_on_past_a_file_that_does_not_finish(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_a_waits.py": _SCRATCH_WAITS,
+        "test_b_guard.py": _SCRATCH_PRINTS_GUARD,
+        "test_c_clean.py": _SCRATCH_CLEAN,
+    })
+    assert found == [
+        ("test_a_waits.py", _NOT_FINISHED),
+        ("test_b_guard.py", "tripped the guard"),
+    ]
+    pid_file = tmp_path / "waits.pid"
+    assert pid_file.exists(), "the waiting file never got as far as its wait"
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)  # signal 0 only asks whether it exists
+
+
+def test_sweep_searches_the_output_of_a_file_that_does_not_finish(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_guard_then_waits.py": _SCRATCH_PRINTS_GUARD + "    time.sleep(600)\n",
+    })
+    assert found == [("test_guard_then_waits.py", "tripped the guard")]
+
+
+def test_sweep_leaves_an_ordinary_failure_alone(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_fails.py": "def test_fails():\n    assert 1 == 2\n",
+    })
+    assert found == []
+
+
+def test_sweep_reports_a_file_that_never_ran(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_a_bad_import.py": "import no_such_module_for_the_sweep\n",
+        "test_b_clean.py": _SCRATCH_CLEAN,
+    })
+    assert found == [("test_a_bad_import.py", "pytest exit 2, so it was not checked")]
+
+
+def test_sweep_leaves_a_module_level_skip_alone(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_skipped.py": (
+            "import pytest\n\n"
+            "pytest.importorskip('no_such_module_for_the_sweep')\n"
+        ),
+    })
+    assert found == []
+
+
+def test_sweep_goes_on_past_output_that_is_not_utf8(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_a_bytes.py": (
+            "import os\n\n\n"
+            "def test_writes(capfd):\n"
+            "    with capfd.disabled():\n"
+            "        os.write(1, b'\\xff\\xfe')\n"
+        ),
+        "test_b_guard.py": _SCRATCH_PRINTS_GUARD,
+    })
+    assert found == [("test_b_guard.py", "tripped the guard")]
+
+
+def test_sweep_reports_an_internalerror_from_a_file_that_passes(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_prints_internalerror.py": (
+            "def test_prints(capfd):\n"
+            "    with capfd.disabled():\n"
+            "        print('INTERNALERROR', flush=True)\n"
+        ),
+    })
+    assert found == [("test_prints_internalerror.py", "tripped the guard")]
+
+
+def test_sweep_reports_a_child_killed_by_a_signal(tmp_path: Path):
+    found = _sweep_scratch(tmp_path, {
+        "test_killed.py": (
+            "import os\nimport signal\n\n\n"
+            "def test_kills_itself():\n"
+            "    os.kill(os.getpid(), signal.SIGKILL)\n"
+        ),
+    })
+    assert found == [("test_killed.py", "pytest exit -9, so it was not checked")]
