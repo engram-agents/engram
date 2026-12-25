@@ -1313,12 +1313,12 @@ CHANGING = ["set", "claim", "start", "remove"]
 _ROOT_SKIP = pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 file")
 # rows by what the tool knows about the marker
 NOT_ONE_FILE = ["link-mine", "link-theirs", "link-dangling", "link-fifo", "link-directory", "hard-link", "fifo",
-                "directory", "socket"]
+                "directory", "socket", "closed-fifo", "closed-directory", "closed-hard-link"]
 NO_OWNER_TOLD = ["mode-000", "bad-json", "not-utf8", "not-object", "deep"]
 
 
 def _rows(names):
-    return [pytest.param(n, marks=_ROOT_SKIP) if n == "mode-000" else n for n in names]
+    return [pytest.param(n, marks=_ROOT_SKIP) if n == "mode-000" or n.startswith("closed-") else n for n in names]
 
 
 def _build(tmp_path, home, row):
@@ -1326,6 +1326,10 @@ def _build(tmp_path, home, row):
     marker, target = home / "loop-mode.json", tmp_path / "target"
     good = lambda owner: json.dumps(dict(BASE, owner_session=owner)).encode()
     if row == "absent":
+        return
+    if row.startswith("closed-"):  # mode 000: still named as what it is, not as a file nobody can read
+        _build(tmp_path, home, row[len("closed-"):])
+        os.chmod(marker, 0)
         return
     if row in ("link-mine", "link-theirs", "hard-link"):
         target.write_bytes(good(THEM if row == "link-theirs" else ME))
@@ -1394,10 +1398,13 @@ def test_what_is_not_one_regular_file_is_refused_unread(tmp_path, row, verb):
     _assert_refusal(r)
     assert _world(tmp_path, home) == before
     said = _words(tmp_path, r)
-    assert ("not a single regular file" if row == "hard-link" else "not a regular file") in said, said
+    assert ("not a single regular file" if row.endswith("hard-link") else "not a regular file") in said, said
     assert "nothing was read or changed" in said, said
     for word in (ME, THEM, "another session", "whose", "claim", "start", "remove", "rm "):
         assert word not in said, (word, said)
+    if row == "closed-directory":
+        marker = home / "loop-mode.json"
+        os.chmod(marker, 0o700)  # so that the temporary tree can be cleared
 
 
 @pytest.mark.parametrize("verb", list(VERB_ARGS))
@@ -1534,7 +1541,8 @@ def test_the_strict_byte_read_returns_the_bytes_and_refuses_the_rest(tmp_path):
         read_regular_bytes_strict(tmp_path / "absent")
 
 
-@pytest.mark.parametrize("row", _rows([n for n in NOT_ONE_FILE if n != "directory"] + NO_OWNER_TOLD))
+@pytest.mark.parametrize("row", _rows([n for n in NOT_ONE_FILE if not n.endswith("directory") or n == "link-directory"]
+                                       + NO_OWNER_TOLD))
 def test_sleeps_block_clears_every_row_that_rm_can(tmp_path, row):
     home, env = _recipe_env(tmp_path, ME)
     _build(tmp_path, home, row)
@@ -1542,7 +1550,7 @@ def test_sleeps_block_clears_every_row_that_rm_can(tmp_path, row):
     r = _bash(_block("engram-sleep", 'loop_marker_set.py" claim'), env, tmp_path)
     assert r.returncode == 0, r.stderr
     assert not os.path.lexists(home / "loop-mode.json"), r.stderr
-    if row != "hard-link":  # removing one of two names changes the other's link count only
+    if not row.endswith("hard-link"):  # removing one of two names changes the other's link count only
         assert _state_of(tmp_path / "target") == target_before
 
 
