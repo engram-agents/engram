@@ -997,7 +997,7 @@ _LOOP = "src/engram/skills/claude/engram-loop/SKILL.md"
 _SCHOOL = "src/engram/skills/claude/engram-school-day/SKILL.md"
 ALLOW = {
     _LOOP: [
-        ("**cannot be told (not a JSON object)**",
+        ("then write a new marker with",
          "Step 0: the tool refuses start on a marker it cannot read as an object, so its owner removes it first",
          ("rm of the marker",)),
         ('mv "$pending" "$marker"',
@@ -1423,7 +1423,7 @@ def test_a_file_whose_owner_cannot_be_told(tmp_path, row, verb):
     assert "nothing was read or changed" not in said and "claim" not in said, said
     assert ("run start again" in said) is (verb != "remove"), said
     if verb == "remove":
-        assert "start" not in said, said
+        assert "run start" not in said, said  # a decoder's own words may hold "start"
     # the way out, as printed, then the command it names: neither is refused
     command = re.search(r"\((rm [^)]*)\)", r.stderr).group(1)
     assert subprocess.run(["bash", "-c", command], timeout=30).returncode == 0

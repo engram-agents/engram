@@ -249,8 +249,13 @@ decides whether you write the marker or check it:
   - **cannot tell** (the first line says this session's id is unknown) → go on as for
     your own marker.
   - **cannot be told (not a JSON object)** → the loop's state is lost. Do not run the
-    loop body from this marker. Say so. If the loop should go on, write a new marker
-    with `start` (Step 1), taking the state from the history file.
+    loop body from this marker. Say so. Only when you know the loop is yours and it
+    should go on: remove the file by hand first
+    (`rm "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`), then write a new marker with
+    `start` (Step 1), taking the state from the history file. If you do not know that
+    the loop is yours: do not remove the file, do not run the loop, and say so.
+  - **`show` refuses with anything other than `no marker`** → say the line. Do not run
+    the loop body, do not arm a new wake, and leave the file.
   - **present** (yours, or no owner) → the loop is live → run the **engaged-gate** (below) first, then continue the iteration via Step 1.5 (staleness sanity check) then Step 2 (loop body).
   - **absent** (`show` fails with `no marker`) → the loop already ended (the marker is removed at loop-end); this
     re-fire is a **MISFIRE** (stale-marker misfire failure mode). Do NOT run the loop body, and do NOT

@@ -115,8 +115,8 @@ def _open_single_regular(path, flags, mode=0o666):
     O_NOFOLLOW refuses a symlink (on a write the follow IS the truncation of
     its target); O_NONBLOCK makes a reader-less FIFO fail with ENXIO instead of
     waiting. `write_pidfile`, `append_regular_line`,
-    `write_regular_bytes_synced`, `read_regular_text_strict` and
-    `open_regular_append_strict` all go through here, so a refusal means the
+    `write_regular_bytes_synced`, `read_regular_text_strict`,
+    `read_regular_bytes_strict` and `open_regular_append_strict` all go through here, so a refusal means the
     same thing at every one of them."""
     try:
         fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, mode)
@@ -191,6 +191,20 @@ def read_regular_text_strict(path, encoding=None) -> str:
     fd = _open_single_regular(path, os.O_RDONLY)
     try:
         f = os.fdopen(fd, "r", encoding=encoding)
+    except BaseException:
+        os.close(fd)
+        raise
+    with f:
+        return f.read()
+
+
+def read_regular_bytes_strict(path) -> bytes:
+    """read_regular_text_strict for the bytes as they are (#5431): the same
+    strict open and the same refusals, with no decoding and no line-end
+    translation. For a caller that passes the file through unchanged."""
+    fd = _open_single_regular(path, os.O_RDONLY)
+    try:
+        f = os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)
         raise

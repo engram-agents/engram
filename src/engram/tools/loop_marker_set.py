@@ -4,7 +4,9 @@
 The marker is ``$ENGRAM_HOME/loop-mode.json``.  This helper is the one writer every recipe calls.
 It writes through ``engram_config_io.atomic_write_text`` (the shared mode- and group-preserving
 writer, #4013) with ``follow_symlinks=False``: the data directory may be group-writable, so a
-planted link must not redirect the write.  It needs no ``jq``.
+planted link must not redirect the write.  For the same reason it reads through the one strict
+open of ``engram_regular_io`` (#5431): a planted link must not be read and copied.  It needs no
+``jq``.
 
     loop_marker_set.py KEY JSON-VALUE       3300 stores a number, "3300" stores a string
     loop_marker_set.py --string KEY TEXT    stores TEXT literally (no JSON quoting needed)
@@ -26,6 +28,14 @@ Owner.  The marker's ``owner_session`` is compared with the environment variable
 remove refuse and the file stays as it is; ``claim`` takes the marker over.  In every other case the
 tool works as for the owner.  Only ``start`` and ``claim`` write ``owner_session`` and ``claimed``.
 
+What is at the marker path (#5431).  Only a marker that is absent, or one regular file holding a
+JSON object, is worked on.  A symbolic link (never followed), a file with more than one hard link,
+a FIFO, a directory or anything else that is not one regular file: every verb refuses, and nothing
+is read or changed.  A regular file that cannot be read: every verb refuses, for its owner cannot
+be told.  A file that is not UTF-8 JSON, or JSON that is not an object: set, claim, start and
+remove refuse; ``show`` says that the owner cannot be told and prints the bytes.  A link in a
+parent directory is followed as usual.
+
 Lock.  Each verb that writes or removes reads the marker, checks and writes while holding an
 exclusive flock on the directory ``loop-mode.lockdir`` beside the marker (for ``--marker PATH``: the
 name without ``.json``, plus ``.lockdir``), mode 0700, never deleted.  It waits 2 seconds at most.
@@ -44,6 +54,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
 import sys
 import time
@@ -151,14 +162,13 @@ def _one_line(exc) -> str:
 
 class _Marker:
     """What is at the marker path, read once.  ``kind``: absent | ok | badjson | notobj |
-    unreadable | special (something that is not a regular file)."""
+    unreadable | special (not one regular file: a link, a hard-linked file, a FIFO, a directory)."""
 
     def __init__(self, path: str):
         self.path = path
         self.data = None
         self.raw = None
         self.mtime = None
-        self.is_link = False
         self.detail = ""
         try:
             st = os.lstat(path)
@@ -167,24 +177,26 @@ class _Marker:
             return
         except OSError as exc:
             raise Refusal(f"cannot look at the marker: {path} ({_one_line(exc)})")
-        self.is_link = stat.S_ISLNK(st.st_mode)
-        target = st
-        if self.is_link:
-            try:
-                target = os.stat(path)
-            except OSError:
-                target = None
-        self.mtime = (target or st).st_mtime
-        special = target is not None and not stat.S_ISREG(target.st_mode)
+        self.mtime = st.st_mtime  # of what is at the path, never of a link's target
 
         _package_root()
-        from engram_regular_io import open_regular_text
+        from engram_regular_io import NotRegularFile, read_regular_bytes_strict
 
         try:
-            with open_regular_text(path, encoding="utf-8") as handle:
-                self.raw = handle.buffer.read()
-        except OSError as exc:  # a FIFO, a directory, a file we cannot read: not a content problem
-            self.kind = "special" if special else "unreadable"
+            # looked at first, so that a special file we may not open is still named as what it is;
+            # the strict open checks again, for a path that changed in between
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise NotRegularFile(path, st.st_mode, st.st_nlink)
+            self.raw = read_regular_bytes_strict(path)
+        except NotRegularFile as exc:
+            self.kind = "special"
+            self.detail = _one_line(exc)
+            return
+        except FileNotFoundError:
+            self.kind = "absent"
+            return
+        except OSError as exc:
+            self.kind = "unreadable"
             self.detail = _one_line(exc)
             return
         try:
@@ -195,19 +207,27 @@ class _Marker:
             return
         self.kind = "ok" if isinstance(self.data, dict) else "notobj"
 
-    def refusal(self) -> Refusal:
-        """The refusal for a marker that cannot be used as a JSON object."""
+    def refusal(self, removing: bool = False) -> Refusal:
+        """The refusal for a marker that cannot be used as a JSON object.  ``removing``: the
+        caller wants the marker gone, so the way out ends at the removal by hand."""
         if self.kind == "absent":
             return Refusal(f"marker file not found: {self.path} (only `start` creates one)")
+        if self.kind == "special":
+            return Refusal(
+                f"marker path is not a readable regular file: {self.detail}; nothing was read or changed"
+            )
         if self.kind == "badjson":
-            return Refusal(f"marker file is not valid JSON: {self.path} ({self.detail})")
-        if self.kind == "notobj":
-            return Refusal(f"marker file is not a JSON object: {self.path}")
-        return Refusal(f"marker path is not a readable regular file: {self.path} ({self.detail})")
+            what = f"marker file is not valid JSON: {self.path} ({self.detail})"
+        elif self.kind == "notobj":
+            what = f"marker file is not a JSON object: {self.path}"
+        else:
+            what = f"marker path is not a readable regular file: {self.path} ({self.detail})"
+        way_out = f"remove the file by hand (rm {shlex.quote(self.path)})"
+        if not removing:
+            way_out += " and run start again"
+        return Refusal(f"{what}; cannot tell whose marker it is; if this loop is yours, {way_out}")
 
     def owner_words(self) -> str:
-        if self.kind != "ok":
-            return "owner unknown"
         owner = _owner_of(self.data)
         return "no owner" if owner is None else "owner " + _clean(owner, ID_PRINT_MAX)
 
@@ -370,7 +390,7 @@ def start(marker_path: str, text: str) -> str:
         raise Refusal(f"could not write {marker_path} (its directory does not exist)")
     with _Lock(marker_path):
         marker = _Marker(marker_path)
-        if marker.kind == "special":
+        if marker.kind not in ("absent", "ok"):
             raise marker.refusal()
         _refuse_if_other(marker, caller)
         replaced = _owner_of(marker.data) if caller is None and marker.kind == "ok" else None
@@ -417,16 +437,16 @@ def remove(marker_path: str) -> str:
         marker = _Marker(marker_path)
         if marker.kind == "absent":
             return nothing
-        if marker.kind == "special" and not marker.is_link:
-            raise marker.refusal()
+        if marker.kind != "ok":
+            raise marker.refusal(removing=True)
         _refuse_if_other(marker, _caller_id())
         said = f"{marker.owner_words()}, last written {marker.written()}"
-        record = marker.data.get(CLAIM_KEY) if marker.kind == "ok" else None
+        record = marker.data.get(CLAIM_KEY)
         if isinstance(record, dict):
             old = record.get("from")
             said += ", claimed from " + ("no owner" if old is None else _clean(old, ID_PRINT_MAX))
         try:
-            os.unlink(marker_path)  # a link is removed itself, never its target
+            os.unlink(marker_path)
         except OSError as exc:
             raise Refusal(f"could not remove {marker_path} ({_one_line(exc)})")
     return f"marker removed ({said})"
