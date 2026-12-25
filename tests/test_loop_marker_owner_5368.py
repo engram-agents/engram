@@ -286,6 +286,24 @@ def test_claim_takes_a_reason_of_200_characters(tmp_path):
     assert _data(home)["claimed"]["reason"] == "x" * 200
 
 
+@pytest.mark.parametrize("name", ["CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION", "SESSION_ID", "CODEX_THREAD_ID"])
+def test_no_other_variable_names_the_caller(tmp_path, name):
+    home = _home(tmp_path)
+    _seed(home, THEM)
+    env = dict(_env(home, sid=None), **{name: ME})
+
+    def run(*args, stdin=""):
+        return subprocess.run([sys.executable, "-I", str(HELPER), *args], env=env, input=stdin,
+                              capture_output=True, text=True, timeout=30, cwd=str(home))
+
+    before = _snapshot(home)
+    _assert_refusal(run("claim", "--reason", "why"))
+    assert _snapshot(home) == before
+    _assert_ok(run("--string", "state", "x"))  # caller unknown: not "other"
+    _assert_ok(run("start", stdin=START_JSON))
+    assert "owner_session" not in _data(home)
+
+
 def test_claim_without_a_marker_is_refused_and_creates_none(tmp_path):
     home = _home(tmp_path)
     _assert_refusal(_run(home, "claim", "--reason", "why"))
@@ -542,6 +560,31 @@ def test_a_held_lock_is_refused_within_the_bound(tmp_path, args):
     _assert_refusal(r)
     assert "lock" in r.stderr
     assert 1.8 <= elapsed < 4, elapsed
+    assert _snapshot(home) == before
+
+
+@pytest.mark.parametrize("args", WRITERS, ids=["set", "start", "claim", "remove"])
+def test_a_waiter_does_not_go_on_under_a_lock_directory_that_was_replaced(tmp_path, args):
+    home = _home(tmp_path)
+    _seed(home, None)
+    before = _snapshot(home)
+    lockdir = home / "loop-mode.lockdir"
+    old_fd = _hold(home)
+    new_fd = None
+    try:
+        writer = _spawn_waiter(tmp_path, home, "waiting", *args, stdin=START_JSON)
+        _wait_for([writer])
+        lockdir.rename(tmp_path / "old.lockdir")
+        new_fd = _hold(home)  # a new 0700 directory at the name, locked
+        os.close(old_fd)  # the writer can now lock the directory it had opened
+        old_fd = None
+        r = _finish(writer[0])
+    finally:
+        for fd in (old_fd, new_fd):
+            if fd is not None:
+                os.close(fd)
+    _assert_refusal(r)
+    assert "holds the marker lock" in r.stderr, r.stderr
     assert _snapshot(home) == before
 
 
