@@ -83,7 +83,7 @@ def _flatten(dest: Path) -> Path:
     """A plugin-root-shaped tree: tools/ and the core modules side by side (the deployed layout)."""
     (dest / "tools").mkdir(parents=True)
     for rel in ("tools/loop_marker_set.py", "tools/__init__.py", "tools/_owner_read.py",
-                "engram_config_io.py", "engram_regular_io.py"):
+                "engram_config_io.py", "engram_regular_io.py", "engram_loop_marker.py"):
         shutil.copy(SRC / rel, dest / rel)
     return dest
 

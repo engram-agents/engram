@@ -71,7 +71,6 @@ OWNER_KEY = "owner_session"
 CLAIM_KEY = "claimed"
 SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
 LOCK_WAIT_SECONDS = 2.0
-REPLACED_TRIES = 5
 REASON_MAX = 200
 ID_PRINT_MAX = 80
 
@@ -80,17 +79,31 @@ class Refusal(Exception):
     """A named, expected refusal: printed as one line, exit 1."""
 
 
+_SHARED = None
+
+
+def _shared():
+    """``engram_loop_marker``, the read and the comparison the loop's readers use too.  Loaded from
+    the package root by its file, so that importing this tool edits no path."""
+    global _SHARED
+    if _SHARED is None:
+        try:
+            import importlib.util
+
+            root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+            spec = importlib.util.spec_from_file_location(
+                "engram_loop_marker", os.path.join(root, "engram_loop_marker.py"))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        except Exception as exc:  # noqa: BLE001 - a missing or broken module is a refusal, not a traceback
+            raise Refusal(f"cannot load engram_loop_marker ({_one_line(exc)}); nothing was read or changed")
+        _SHARED = module
+    return _SHARED
+
+
 def ownership(marker, session_id) -> str:
-    """Whose is ``marker`` for the session ``session_id``: ``"mine"`` (both ids are non-empty
-    strings, equal after strip), ``"other"`` (both are, and differ) or ``"unsure"`` (anything else).
-    A caller treats "unsure" as it treats its own marker."""
-    owner = marker.get(OWNER_KEY) if isinstance(marker, dict) else None
-    if not isinstance(owner, str) or not isinstance(session_id, str):
-        return "unsure"
-    owner, session_id = owner.strip(), session_id.strip()
-    if not owner or not session_id:
-        return "unsure"
-    return "mine" if owner == session_id else "other"
+    """``engram_loop_marker.ownership``: "mine", "other" or "unsure"."""
+    return _shared().ownership(marker, session_id)
 
 
 def _caller_id():
@@ -154,9 +167,7 @@ def _parse_args(argv):
 
 
 def _clean(text, limit=None) -> str:
-    """``text`` fit to print on one line: control, format and separator characters replaced."""
-    out = "".join("?" if unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") else c for c in str(text))
-    return out if limit is None else out[:limit]
+    return _shared().clean(text, limit)
 
 
 def _one_line(exc) -> str:
@@ -164,64 +175,16 @@ def _one_line(exc) -> str:
 
 
 class _Marker:
-    """What is at the marker path, read once.  ``kind``: absent | ok | badjson | notobj |
-    unreadable | special (not one regular file: a link, a hard-linked file, a FIFO, a directory) |
-    moving (replaced by another process at every look)."""
+    """What is at the marker path, read once: ``engram_loop_marker.Look``, with this tool's refusals."""
 
     def __init__(self, path: str):
-        self.path = path
-        for _ in range(REPLACED_TRIES):
-            if self._look():
-                return
-        self.kind = "moving"
-
-    def _look(self) -> bool:
-        """Read the path once.  False: the file was replaced between the open and the check, so what
-        was opened has no name left (0 hard links); the marker that is there now is still to be read."""
-        path = self.path
-        self.data = None
-        self.raw = None
-        self.mtime = None
-        self.detail = ""
-        try:
-            st = os.lstat(path)
-        except (FileNotFoundError, NotADirectoryError):
-            self.kind = "absent"
-            return True
-        except OSError as exc:
-            raise Refusal(f"cannot look at the marker: {path} ({_one_line(exc)})")
-
         _package_root()
-        from engram_regular_io import NotRegularFile, read_regular_bytes_strict
-
-        try:
-            # looked at first, so that a special file we may not open is still named as what it is;
-            # the strict open checks again, for a path that changed in between
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                raise NotRegularFile(path, st.st_mode, st.st_nlink)
-            self.raw, st = read_regular_bytes_strict(path)
-            self.mtime = st.st_mtime  # of the file these bytes came from, not of the one looked at
-        except NotRegularFile as exc:
-            if exc.nlink == 0:
-                return False
-            self.kind = "special"
-            self.detail = _one_line(exc)
-            return True
-        except FileNotFoundError:
-            self.kind = "absent"
-            return True
-        except OSError as exc:
-            self.kind = "unreadable"
-            self.detail = _one_line(exc)
-            return True
-        try:
-            self.data = json.loads(self.raw.decode("utf-8"))
-        except (ValueError, RecursionError) as exc:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
-            self.kind = "badjson"
-            self.detail = _one_line(exc)
-            return True
-        self.kind = "ok" if isinstance(self.data, dict) else "notobj"
-        return True
+        look = _shared().Look(path)
+        if look.kind == "unlookable":
+            raise Refusal(f"cannot look at the marker: {path} ({look.detail})")
+        self.path = path
+        self.kind, self.data, self.raw = look.kind, look.data, look.raw
+        self.mtime, self.detail = look.mtime, look.detail
 
     def refusal(self, removing: bool = False) -> Refusal:
         """The refusal for a marker that cannot be used as a JSON object.  ``removing``: the
@@ -255,15 +218,11 @@ class _Marker:
 
 
 def _owner_of(data):
-    owner = data.get(OWNER_KEY)
-    return owner if isinstance(owner, str) and owner.strip() else None
+    return _shared().owner_of(data)
 
 
 def _utc(seconds) -> str:
-    try:
-        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(seconds))
-    except (OverflowError, OSError, ValueError, TypeError):
-        return "unknown"
+    return _shared().utc(seconds)
 
 
 def _refuse_if_other(marker: _Marker, caller) -> None:
@@ -502,6 +461,7 @@ def main(argv=None) -> int:
     content = None
     try:
         override, verb, reason, as_string, rest = _parse_args(argv)
+        _shared()  # before the first action: without the module nothing is read or changed
         if verb is None:
             key, raw = rest
             if not key:

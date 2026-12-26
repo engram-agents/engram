@@ -535,6 +535,25 @@ def test_without_the_shared_module_every_reader_is_as_before(tmp_path, fault):
     assert "claim --reason" not in line_wake(_home(tmp_path, THEM, "wake"), ME, src=src)
 
 
+@pytest.mark.parametrize("fault", ["missing", "raising"])
+@pytest.mark.parametrize("args", [("show",), ("start",), ("remove",), ("--string", "state", "x")],
+                         ids=["show", "start", "remove", "set"])
+def test_the_tool_refuses_without_the_shared_module(tmp_path, args, fault):
+    src = tmp_path / "tree"
+    shutil.copytree(SRC, src, ignore=shutil.ignore_patterns("__pycache__", "skills", "viz", "forum"))
+    module = src / "engram_loop_marker.py"
+    if fault == "missing":
+        module.unlink()
+    else:
+        module.write_text("raise RuntimeError('broken')\n")
+    home = _home(tmp_path, ME)
+    before = sorted(os.listdir(home)), (home / "loop-mode.json").read_bytes()
+    r = _run(src / "tools" / "loop_marker_set.py", home, payload={}, args=args)
+    assert r.returncode == 1 and r.stdout == "" and r.stderr.count("\n") == 1, (r.stdout, r.stderr)
+    assert r.stderr.startswith("loop_marker_set: cannot load engram_loop_marker"), r.stderr
+    assert (sorted(os.listdir(home)), (home / "loop-mode.json").read_bytes()) == before
+
+
 # --- a test that was missing for merged code ----------------------------------------------------
 
 def test_the_strict_read_takes_the_time_of_the_opened_file(tmp_path, monkeypatch):
