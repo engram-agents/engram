@@ -620,12 +620,14 @@ def test_stale_pool_excludes_closed_nodes_only():
     """One closed and one open node per (type, closed status), equal in base and
     gap. The table is written out here so the test does not copy the code's map."""
     closed = {
-        "task": (("done", "abandoned"), "planned"),
+        "task": (("done",), "planned"),
         "question": (("resolved",), "open"),
         "contradiction": (("resolved",), "active"),
-        "prediction": (("confirmed", "refuted", "partially_refuted"), "open"),
+        "prediction": (("confirmed", "partially_confirmed", "refuted",
+                        "partially_refuted"), "open"),
         "conjecture": (("refuted",), "active"),
         "goal": (("achieved", "abandoned"), "open"),
+        "goal_tension": (("resolved",), "open"),
     }
     server = _pool_server()
     closed_ids, open_ids = [], []
@@ -639,6 +641,40 @@ def test_stale_pool_excludes_closed_nodes_only():
     ids = {c["id"] for c in _run_stale_scan(server)}
     assert not ids & set(closed_ids), sorted(ids & set(closed_ids))
     assert set(open_ids) <= ids, sorted(set(open_ids) - ids)
+
+
+def test_stale_pool_classifies_every_status_the_resolver_writes():
+    """Each (type, status) engram_resolve can write is either closed in the scan
+    or listed here as deliberately open. A new outcome or resolvable type fails
+    this until someone classifies it."""
+    fresh_server()
+    revision = sys.modules["engram_revision"]
+    query_mod = sys.modules["engram_query"]
+    outcomes = {
+        "prediction": revision.VALID_PREDICTION_OUTCOMES,
+        "conjecture": revision.VALID_CONJECTURE_OUTCOMES,
+    }
+    written = {
+        (ntype, status)
+        for ntype in revision.RESOLVABLE_TYPES
+        for status in outcomes.get(ntype, ("resolved", "partially_resolved"))
+    }
+    deliberately_open = {
+        ("conjecture", "supported"),
+        ("conjecture", "inconclusive"),
+        ("question", "partially_resolved"),
+        ("contradiction", "partially_resolved"),
+        ("goal_tension", "partially_resolved"),
+    }
+    closed = {
+        (ntype, status)
+        for ntype, statuses in query_mod._STALE_CLOSED_STATUSES.items()
+        for status in statuses
+    }
+
+    unclassified = written - closed - deliberately_open
+    assert not unclassified, sorted(unclassified)
+    assert not closed & deliberately_open, sorted(closed & deliberately_open)
 
 
 def test_stale_pool_keeps_null_and_unknown_statuses():

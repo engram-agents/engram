@@ -530,14 +530,19 @@ def _visible_protection_channels(
 # Category-3 pool (part of #5316). Types that can never be a finding, and, per
 # type, the statuses that close a node. A status not listed here (NULL included)
 # counts as open, so an unknown status is returned rather than hidden.
+# Open on purpose: a supported conjecture is a standing claim that can go stale
+# like a derivation; an inconclusive one and anything partially_resolved are
+# still unsettled.
 _STALE_EXCLUDED_TYPES = ("cornerstone", "feeling_report", "definition", "axiom")
 _STALE_CLOSED_STATUSES: dict[str, tuple[str, ...]] = {
-    "task": ("done", "abandoned"),
+    "task": ("done",),
     "question": ("resolved",),
     "contradiction": ("resolved",),
-    "prediction": ("confirmed", "refuted", "partially_refuted"),
+    "prediction": ("confirmed", "partially_confirmed", "refuted",
+                   "partially_refuted"),
     "conjecture": ("refuted",),
     "goal": ("achieved", "abandoned"),
+    "goal_tension": ("resolved",),
 }
 
 

@@ -97,6 +97,10 @@ VALID_ERROR_TYPES = {
 
 VALID_INITIATION_TYPES = frozenset({"user_prompted", "gate_prompted", "unprompted"})
 
+RESOLVABLE_TYPES = {"question", "contradiction", "prediction", "conjecture", "goal_tension"}
+VALID_PREDICTION_OUTCOMES = {"confirmed", "partially_confirmed", "refuted", "partially_refuted"}
+VALID_CONJECTURE_OUTCOMES = {"supported", "refuted", "inconclusive"}
+
 # #2613: the retraction replacement contract. A closed set, deliberately with
 # no free-text sibling (docs/internal/2613-retraction-replacement-contract.md §4) — the
 # set exists to be scanned ("which retractions had no replacement, and why?"),
@@ -3068,10 +3072,6 @@ def _resolve_impl(
         absent at 0) — on the idempotent
         ``no_op`` path too. Absent for every other resolve.
     """
-    RESOLVABLE_TYPES = {"question", "contradiction", "prediction", "conjecture", "goal_tension"}
-    VALID_PREDICTION_OUTCOMES = {"confirmed", "partially_confirmed", "refuted", "partially_refuted"}
-    VALID_CONJECTURE_OUTCOMES = {"supported", "refuted", "inconclusive"}
-
     if not target_id or not target_id.strip():
         return json.dumps({"error": "target_id is required and cannot be empty."})
     if not resolving_node_id or not resolving_node_id.strip():
