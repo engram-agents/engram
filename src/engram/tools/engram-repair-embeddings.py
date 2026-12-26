@@ -85,7 +85,7 @@ def _sha256(path: Path) -> str:
 def _sidecar_state(db: Path) -> dict[str, tuple[int, str]]:
     """Return sidecar size/digests so any source-side change is a refusal."""
     state: dict[str, tuple[int, str]] = {}
-    for suffix in ("-wal", "-shm"):
+    for suffix in ("-wal", "-shm", "-journal"):
         sidecar = Path(str(db) + suffix)
         try:
             st = os.lstat(sidecar)
@@ -158,8 +158,9 @@ def preview_snapshot(snapshot_path: Path | str, engram_home: Path | str) -> Prev
     before_hash = _sha256(snapshot)
     before_size = snapshot.stat().st_size
     before_sidecars = _sidecar_state(snapshot)
-    if before_sidecars.get("-wal", (0, ""))[0] > 0:
-        raise PreviewRefused("snapshot has a non-empty -wal; it is not an immutable complete copy")
+    for suffix in ("-wal", "-journal"):
+        if before_sidecars.get(suffix, (0, ""))[0] > 0:
+            raise PreviewRefused(f"snapshot has a non-empty {suffix}; it is not an immutable complete copy")
 
     conn: sqlite3.Connection | None = None
     failure: PreviewRefused | None = None
@@ -224,23 +225,23 @@ def _private_manifest_path(path: Path, snapshot: Path, home: Path) -> Path:
 
     destination = parent / path.name
     live = home / "knowledge.db"
-    store_dirs = (snapshot.parent.resolve(), live.parent.resolve())
     try:
+        store_dirs = (snapshot.parent, live.parent, live.resolve(strict=True).parent)
         for store_dir in store_dirs:
-            try:
-                parent.relative_to(store_dir)
-            except ValueError:
-                continue
-            raise PreviewRefused("manifest directory must be distinct from both snapshot and live-store directories")
-        protected = (snapshot, Path(str(snapshot) + "-wal"), Path(str(snapshot) + "-shm"),
-                     live, Path(str(live) + "-wal"), Path(str(live) + "-shm"))
+            for ancestor in (parent, *parent.parents):
+                if os.path.samefile(ancestor, store_dir):
+                    raise PreviewRefused("manifest directory must be distinct from both snapshot and live-store directories")
+        protected = (snapshot, Path(str(snapshot) + "-wal"), Path(str(snapshot) + "-shm"), Path(str(snapshot) + "-journal"),
+                     live, Path(str(live) + "-wal"), Path(str(live) + "-shm"), Path(str(live) + "-journal"))
         for source in protected:
             source_resolved = source.resolve(strict=False)
             if destination.resolve(strict=False) == source_resolved:
                 raise PreviewRefused("manifest path may not name a snapshot/live store or sidecar")
             if destination.exists() and source.exists() and os.path.samefile(destination, source):
                 raise PreviewRefused("manifest path may not name a snapshot/live store or sidecar")
-    except OSError as exc:
+    except PreviewRefused:
+        raise
+    except (OSError, RuntimeError) as exc:
         raise PreviewRefused(f"cannot validate manifest destination ({type(exc).__name__})") from exc
     return destination
 
