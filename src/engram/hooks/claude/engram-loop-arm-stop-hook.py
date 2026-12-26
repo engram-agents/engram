@@ -734,12 +734,41 @@ def _loop_prompt_helper_path() -> str:
     return _LOOP_PROMPT_FALLBACK_PATH
 
 
+def _load_loop_marker_json(loop_marker_path: str):
+    """The marker's parsed JSON, read through engram_loop_marker (#5368): one regular file only, a
+    link is never followed, a FIFO never blocks. Raises when there is no JSON object to give. When
+    the module cannot be imported, the read is the earlier one (non-blocking, follows a link)."""
+    look = None
+    try:
+        from _hooklib import load_loop_marker
+
+        look = load_loop_marker(ENGRAM_HOME).Look(loop_marker_path)
+    except Exception:  # noqa: BLE001
+        look = None
+    if look is None:
+        with open_regular_text(loop_marker_path, encoding="utf-8") as f:
+            return json.load(f)
+    if look.kind != "ok":
+        raise ValueError("no usable loop marker: " + look.kind)
+    return look.data
+
+
+def _another_sessions_loop(session_id: str | None) -> bool:
+    """True only when the loop marker is certainly another session's (#5368). ``session_id`` is the
+    payload's id or None, never a placeholder. Any failure: False."""
+    try:
+        from _hooklib import another_sessions_loop
+
+        return another_sessions_loop(ENGRAM_HOME, LOOP_MARKER_PATH, session_id) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _marker_has_loop_prompt(loop_marker_path: str) -> bool:
     """True iff the marker parses and carries a non-empty str `loop_prompt`.
     Unreadable / unparseable / non-dict marker -> False (never raises)."""
     try:
-        with open_regular_text(loop_marker_path, encoding="utf-8") as f:
-            marker = json.load(f)
+        marker = _load_loop_marker_json(loop_marker_path)
         lp = marker.get("loop_prompt")
         return isinstance(lp, str) and bool(lp)
     except Exception:  # noqa: BLE001
@@ -805,9 +834,10 @@ def _pacer_is_schedule_wakeup(loop_marker_path: str) -> bool:
     fail-toward-emitting policy.
     """
     try:
-        with open_regular_text(loop_marker_path, encoding="utf-8") as f:
-            marker = json.load(f)
+        marker = _load_loop_marker_json(loop_marker_path)
     except Exception:
+        return False
+    if not isinstance(marker, dict):
         return False
     pacer = marker.get("pacer")
     if not isinstance(pacer, str):
@@ -823,8 +853,7 @@ def _read_waiting_on(loop_marker_path: str) -> tuple[str, str] | None:
     as a future ISO-8601 timestamp. Any exception → None (never raises).
     """
     try:
-        with open_regular_text(loop_marker_path, encoding="utf-8") as f:
-            marker = json.load(f)
+        marker = _load_loop_marker_json(loop_marker_path)
         wo = marker.get("waiting_on")
         if not isinstance(wo, dict):
             return None
@@ -1860,6 +1889,7 @@ def main() -> None:
     _t0 = time.perf_counter()
 
     session_id = "unknown"
+    payload_session_id = None  # the payload's own id, or None: the placeholder above is never compared
     transcript_path = ""
     payload_text = None
     try:
@@ -1878,6 +1908,7 @@ def main() -> None:
             sid = payload.get("session_id")
             if isinstance(sid, str) and sid:
                 session_id = sid
+                payload_session_id = sid
             tp = payload.get("transcript_path")
             if isinstance(tp, str) and tp:
                 transcript_path = tp
@@ -1903,6 +1934,11 @@ def main() -> None:
     # discipline (crossing back into loop mode later leaves this hook's
     # own bookkeeping undisturbed).
     if not os.path.exists(LOOP_MARKER_PATH):
+        return
+    # #5368: a marker that is certainly another session's is no loop of this one. It returns where
+    # "no marker" returns: no state file is touched, and the reply gate is off too. The two-line
+    # order matters: presence first, so that a dangling link stays "no marker".
+    if _another_sessions_loop(payload_session_id):
         return
 
     # A stale scheduleWakeup marker is harmful on Codex: the normal nudge

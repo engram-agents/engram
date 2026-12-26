@@ -5215,7 +5215,11 @@ def _main_impl():
             session_id=hook_input.get("session_id"),
         )
         if usage:
-            nap_warning = format_drowsiness(usage)
+            # #5368: the banner asks whose loop the marker is, so it gets the payload's id. The
+            # id only matters when there is a marker.
+            nap_warning = format_drowsiness(usage, **(
+                {"session_id": hook_input.get("session_id")}
+                if os.path.exists(os.path.join(ENGRAM_HOME, "loop-mode.json")) else {}))
             if nap_warning:
                 body_blocks.append(nap_warning)
     except ImportError:
@@ -5250,6 +5254,21 @@ def _main_impl():
         # was printed, once we know whether the recall block survived emit_context's
         # final cut. (Still after the in-context resolver was built above.)
         _record_shown = True
+
+    # #5368: a loop wake in a session that is certainly not the marker's owner is told so, in the
+    # HEAD (the part the final cut keeps first). Also on the empty-marker path, which every real
+    # loop prompt takes. Presence first, so a dangling link stays "no marker". Fail-open.
+    try:
+        _loop_marker = os.path.join(ENGRAM_HOME, "loop-mode.json")
+        if os.path.exists(_loop_marker):
+            from _hooklib import another_sessions_loop
+            _found = another_sessions_loop(ENGRAM_HOME, _loop_marker, hook_input.get("session_id"))
+            if _found:
+                from tools.loop_prompt import is_loop_wake  # beside engram_loop_marker, on sys.path now
+                if is_loop_wake(prompt):
+                    head_blocks.insert(0, _found[0].other_session_line(_found[1], _found[2]))
+    except Exception:
+        pass
 
     # #3821: the owner-side line (a recorded owner failure, or a failed flag helper), at the head,
     # once per rate-limit window; the stamp is written below only after the response was printed.

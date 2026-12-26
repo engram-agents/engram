@@ -21,6 +21,7 @@ import html
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -421,8 +422,8 @@ def test_an_unusable_marker_is_never_anothers(tmp_path, kind):
 def test_arm_and_compact_and_rearm_and_status_on_an_unusable_marker(tmp_path, kind):
     home = _home(tmp_path, NO_MARKER, "odd")
     _put(home, kind)
-    # the arm hook cannot tell the pacer: silent (on a JSON list the base ends with a traceback, exit 1)
-    assert loop_arm(home, ME)[1:] == ("", False)
+    # the arm hook cannot tell the pacer: silent, exit 0, no state file (also on a JSON list)
+    assert loop_arm(home, ME) == (0, "", False)
     code, _, context, loop = compact(home, ME)
     assert code == 0 and loop is True and "loop marker: unreadable" in context
     assert not [word for word in SECRETS if word in context]
@@ -431,6 +432,50 @@ def test_arm_and_compact_and_rearm_and_status_on_an_unusable_marker(tmp_path, ki
     assert _status(home) is None
     # the stored prompt cannot be read, so the text counts as a person's
     assert _prompt_detector(home)[2] is True
+
+
+@pytest.mark.parametrize("stored,typed", [("zzPROMPTzz", True), ("<loop-wake>\nzzPROMPTzz", False)],
+                         ids=["no-machine-mark", "loop-wake"])
+def test_behind_a_link_only_the_marks_of_a_machine_prompt_count(tmp_path, stored, typed):
+    """The stored prompt is not read through a link; a prompt is still machine text by its own marks."""
+    home = _home(tmp_path, NO_MARKER)
+    target = tmp_path / "target.json"
+    target.write_text(json.dumps(_marker(loop_prompt=stored)))
+    (home / "loop-mode.json").symlink_to(target)
+    assert _prompt_detector(home, prompt=stored)[2] is typed
+    plain = _home(tmp_path, NO_MARKER, "plain")
+    (plain / "loop-mode.json").write_text(target.read_text())
+    assert _prompt_detector(plain, prompt=stored)[2] is False
+
+
+def test_the_wake_line_is_in_the_head(tmp_path):
+    """The head is the part the final cut keeps first."""
+    home = _home(tmp_path, THEM)
+    script = _hook(SRC, "engram-surface-hook.py")
+    code = ("import json, runpy, sys\n"
+            f"sys.path.insert(0, {str(script.parent)!r})\n"
+            "import _hooklib\n"
+            "real = _hooklib.emit_context\n"
+            "def spy(head, body, **k):\n"
+            "    sys.stderr.write('HEAD=' + json.dumps(head) + '\\n')\n"
+            "    return real(head, body, **k)\n"
+            "_hooklib.emit_context = spy\n"
+            f"runpy.run_path({str(script)!r}, run_name='__main__')\n")
+    r = subprocess.run([sys.executable, "-c", code], env=_env(home), capture_output=True, text=True, timeout=30,
+                       input=json.dumps(_payload(ME, prompt=_loop_prompt())), cwd=str(home.parent))
+    heads = [json.loads(ln[5:]) for ln in r.stderr.splitlines() if ln.startswith("HEAD=")]
+    assert len(heads) == 1 and "claim --reason" in heads[0], r.stderr
+
+
+def test_the_command_in_the_line_takes_the_marker_over(tmp_path):
+    home = _home(tmp_path, THEM)
+    line = _the_line(json.loads(line_start(home, ME))["hookSpecificOutput"]["additionalContext"])
+    command = line[line.index("python3 "):line.rindex("]")].replace("--reason TEXT", "--reason mine-now")
+    command = command.replace("python3", shlex.quote(sys.executable), 1)
+    r = subprocess.run(["bash", "-c", command], env=_env(home, CLAUDE_CODE_SESSION_ID=ME), capture_output=True,
+                       text=True, timeout=30, cwd=str(home.parent))
+    assert r.returncode == 0, r.stderr
+    assert line_start(home, ME) == "" and loop_arm(home, ME)[1]
 
 
 def test_a_dangling_link_reads_as_no_marker(tmp_path):
@@ -532,6 +577,13 @@ def test_without_the_shared_module_every_reader_is_as_before(tmp_path, fault):
         other = reader(_home(tmp_path, THEM, f"{name}-other"), ME, src=src)
         assert other == plain, name
     assert line_start(_home(tmp_path, THEM, "start"), ME, src=src) == ""
+    # the readers with no owner check read as before too: the earlier read follows a link
+    linked = _home(tmp_path, NO_MARKER, "linked")
+    _put(linked, "link")
+    assert _status(linked, src=src)["topic"] == "zzTOPICzz"
+    assert _prompt_detector(linked, src=src)[2] is False
+    assert _run(src / "tools" / "loop_prompt.py", linked, args=("--rearm-delay",)).returncode == 0
+    assert loop_arm(linked, ME, src=src)[1]
     assert "claim --reason" not in line_wake(_home(tmp_path, THEM, "wake"), ME, src=src)
 
 
