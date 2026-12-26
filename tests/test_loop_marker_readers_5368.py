@@ -600,6 +600,13 @@ def _tree(tmp_path):
     return src
 
 
+def _check_honoured(name, reader, got, tmp_path, src):
+    """``got`` shows the loop: a reader that drops every marker under the fault must not pass."""
+    assert got != reader(_home(tmp_path, NO_MARKER, f"{name}-none"), ME, src=src), name
+    if name == "compact":
+        assert got[0] == 0 and got[3] is True, got
+
+
 def test_the_sound_copy_finds_the_shared_module(tmp_path):
     src = _tree(tmp_path)
     for name, reader in READERS.items():
@@ -622,6 +629,7 @@ def test_without_the_shared_module_every_reader_is_as_before(tmp_path, fault):
         plain = reader(_home(tmp_path, ABSENT, f"{name}-plain"), ME, src=src)
         other = reader(_home(tmp_path, THEM, f"{name}-other"), ME, src=src)
         assert other == plain, name
+        _check_honoured(name, reader, plain, tmp_path, src)
     assert line_start(_home(tmp_path, THEM, "start"), ME, src=src) == ""
     # the readers with no owner check read as before too: the earlier read follows a link
     linked = _home(tmp_path, NO_MARKER, "linked")
@@ -645,6 +653,7 @@ def test_a_read_that_fails_inside_the_shared_module_honours_the_marker(tmp_path)
         plain = reader(_home(tmp_path, ABSENT, f"{name}-plain"), ME, src=src)
         other = reader(_home(tmp_path, THEM, f"{name}-other"), ME, src=src)
         assert other == plain, name
+        _check_honoured(name, reader, plain, tmp_path, src)
     assert line_start(_home(tmp_path, THEM, "start"), ME, src=src) == ""
     assert "claim --reason" not in line_wake(_home(tmp_path, THEM, "wake"), ME, src=src)
 
