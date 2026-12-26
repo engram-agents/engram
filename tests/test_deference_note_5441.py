@@ -481,3 +481,13 @@ def test_a_prompt_opens_nothing_in_the_others_folder(home):
     finally:
         folder.chmod(0o700)
     assert (got.stdout, got.stderr) == (want.stdout, "") and "zzBRAVOzz" in got.stdout
+
+
+# --- R6: the cooldown stays one for the seat --------------------------------------------------
+
+def test_the_cooldown_entry_is_seat_state_and_keeps_its_file():
+    spec = importlib.util.spec_from_file_location("state_list_5441", SRC / "engram_state_list.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    entry = next(e for e in module.STATES if e["name"] == "deference-cooldown-at")
+    assert (entry["scope"], entry["where"]) == ("seat", "deference-cooldown-at.txt")
