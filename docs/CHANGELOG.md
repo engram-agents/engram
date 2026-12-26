@@ -110,9 +110,9 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
-- `compact-request.py` took a mistyped `--session` (a shortened id, capitals, a placeholder) for another
-  session and then said that this session has no loop. Only a full session id can now show that the loop
-  marker is another session's. The deference prompt hook no longer ends with a traceback on a loop marker
+- `compact-request.py` now refuses a `--session` that is not a full session id (a shortened id, capitals, a
+  placeholder). Before, it could write a request that no session uses, and the nap backstop hook then took
+  the nap's compaction as already asked for. The deference prompt hook no longer ends with a traceback on a loop marker
   that holds no JSON object when the shared module cannot be loaded [part of #5441].
 - The `stale_load_bearing` pattern of `engram_query_pattern` ranked only the 200 current nodes with the highest
   `importance_base`, so on a large graph it could not return a derivation, and finished tasks and definitions took

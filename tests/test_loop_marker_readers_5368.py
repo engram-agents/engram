@@ -3,7 +3,8 @@
 Contract (each group of cells is one clause):
 
 * Only two known, different ids make a session "other".  A marker with no owner, a session with no
-  id, a marker that cannot be read: the marker is honoured as before.
+  id, a marker that cannot be read: the marker is honoured as before.  compact-request is given its
+  id by hand: it refuses a missing one, or one that is not a full id, before it looks at the marker.
 * "other": the drowsiness banner, the deference Stop hook and the loop-arm Stop hook behave as with
   no marker; compact-request refuses the marker as a wake and says that this session has no loop.
 * The session-start line and the loop-wake line say whose the marker is and how to take it over,
@@ -35,7 +36,7 @@ import pytest
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "engram"
 
-# full ids, in the form both harnesses give: compact-request compares a typed id only in that form
+# full ids: compact-request accepts only that form
 ME = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
 THEM = "f9e8d7c6-b5a4-4392-8170-6f5e4d3c2b1a"
 EMPTY_MARKER = "⟦ENGRAM⟧⟦/ENGRAM⟧"
@@ -180,9 +181,8 @@ READERS = {"banner-hook": banner_hook, "banner-surface": banner_surface, "defere
 
 # --- 1: the four answers, each reader as the real hook or tool -------------------------------
 
-@pytest.mark.parametrize("sid", [ME, None], ids=["id", "no-id"])
+@pytest.mark.parametrize("reader,sid", [(r, ME) for r in READERS] + [(r, None) for r in READERS if r != "compact"])
 @pytest.mark.parametrize("owner", ["", ME, "unknown-owner-none", 7], ids=["empty", "mine", "unowned", "number"])
-@pytest.mark.parametrize("reader", list(READERS))
 def test_a_marker_that_is_not_anothers_is_honoured(tmp_path, reader, owner, sid):
     if owner == "unknown-owner-none":
         owner = None
@@ -220,18 +220,32 @@ def test_anothers_marker_is_no_wake(tmp_path):
 
 
 NOT_FULL_IDS = {"shortened": ME[:8], "upper-case": ME.upper(), "placeholder": "<your session id>",
-                "spaces": f"  {ME}  ", "text-after-it": f"{ME}-x", "empty": ""}
+                "spaces": f"  {ME}  ", "text-after-it": f"{ME}-x", "empty": "", "newline": ME + "\n",
+                "36-characters": "a" * 36, "not-hex": "z" + ME[1:], "no-dashes": ME.replace("-", ""),
+                "groups-moved": "0a1b2c3-d4e5f-4a6b-8c7d-9e0f1a2b3c4d"}
 
 
+@pytest.mark.parametrize("wake", [False, True], ids=["no-flags", "flags"])
+@pytest.mark.parametrize("owner", [ABSENT, ME, THEM, NO_MARKER], ids=["unowned", "mine", "anothers", "no-marker"])
 @pytest.mark.parametrize("typed", list(NOT_FULL_IDS.values()), ids=list(NOT_FULL_IDS))
-def test_a_typed_id_that_is_not_a_full_one_keeps_the_marker(tmp_path, typed):
-    """``--session`` is typed by hand, so such a text does not show that the loop is another's."""
-    plain_home, other_home = _home(tmp_path, ABSENT, "plain"), _home(tmp_path, THEM, "other")
-    plain = compact(plain_home, typed)
-    assert plain[0] == 0 and plain[3] is True, plain
-    assert compact(other_home, typed) == plain
-    # only the owner check is affected: the request carries what was typed
-    assert json.loads((other_home / "compact" / "request.json").read_text())["session_id"] == typed
+def test_a_typed_id_that_is_not_a_full_one_is_refused(tmp_path, typed, owner, wake):
+    """``--session`` is typed by hand.  A request with such an id is never used, and once written it
+    would keep the nap backstop hook from asking with the real id."""
+    home = _home(tmp_path, owner)
+    code, err, context, _ = compact(home, typed, wake=wake)
+    assert code == 3 and "not a full session id" in err, err
+    assert len(err.strip().splitlines()) == 1 and len(err.strip()) <= 250, err
+    assert context == "" and not (home / "compact").exists()
+
+
+def test_a_full_id_of_another_version_is_compared_too(tmp_path):
+    """Ids that begin with the time (version 7) have the same form."""
+    mine, theirs = "019b5c3d-4e5f-7a6b-9c7d-9e0f1a2b3c4d", "019b5c3d-4e5f-7a6b-9c7d-9e0f1a2b3c4e"
+    home = _home(tmp_path, theirs)
+    code, err, _, _ = compact(home, mine)
+    assert code == 3 and "another session" in err, err
+    code, _, context, loop = compact(home, theirs)
+    assert code == 0 and loop is True and "loop marker: present" in context
 
 
 def test_with_wake_flags_the_context_says_no_loop_and_carries_no_text(tmp_path):
@@ -254,7 +268,7 @@ def _raw_context(home):
 
 @pytest.mark.parametrize("env_id", [None, THEM, ME], ids=["env-none", "env-another", "env-owner"])
 @pytest.mark.parametrize("owner", [THEM, "unknown"])
-@pytest.mark.parametrize("reader", list(READERS))
+@pytest.mark.parametrize("reader", [r for r in READERS if r != "compact"])
 def test_a_payload_without_an_id_keeps_the_marker(tmp_path, reader, owner, env_id):
     def env(home):
         return _env(home, **({} if env_id is None else {"CLAUDE_CODE_SESSION_ID": env_id}))
