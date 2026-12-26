@@ -587,6 +587,23 @@ def test_without_the_shared_module_every_reader_is_as_before(tmp_path, fault):
     assert "claim --reason" not in line_wake(_home(tmp_path, THEM, "wake"), ME, src=src)
 
 
+def test_a_read_that_fails_inside_the_shared_module_honours_the_marker(tmp_path):
+    """The module loads, but its read raises: a session is not told that the loop is another's."""
+    src = tmp_path / "tree"
+    shutil.copytree(SRC, src, ignore=shutil.ignore_patterns("__pycache__", "skills", "viz", "forum"))
+    module = src / "engram_loop_marker.py"
+    text = module.read_text(encoding="utf-8")
+    assert text.count("        path = self.path\n") == 1
+    module.write_text(text.replace("        path = self.path\n", "        raise RuntimeError('broken')\n"),
+                      encoding="utf-8")
+    for name, reader in READERS.items():
+        plain = reader(_home(tmp_path, ABSENT, f"{name}-plain"), ME, src=src)
+        other = reader(_home(tmp_path, THEM, f"{name}-other"), ME, src=src)
+        assert other == plain, name
+    assert line_start(_home(tmp_path, THEM, "start"), ME, src=src) == ""
+    assert "claim --reason" not in line_wake(_home(tmp_path, THEM, "wake"), ME, src=src)
+
+
 @pytest.mark.parametrize("fault", ["missing", "raising"])
 @pytest.mark.parametrize("args", [("show",), ("start",), ("remove",), ("--string", "state", "x")],
                          ids=["show", "start", "remove", "set"])
