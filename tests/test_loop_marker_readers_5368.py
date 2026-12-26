@@ -91,6 +91,7 @@ def _env(home, **extra):
 
 
 def _run(script, home, payload=None, args=(), env=None, cwd=None):
+    assert env is None or env.get("ENGRAM_HOME"), "without ENGRAM_HOME the script would use the seat's real data"
     return subprocess.run([sys.executable, str(script), *args], env=env or _env(home),
                           input="" if payload is None else json.dumps(payload),
                           capture_output=True, text=True, timeout=30, cwd=str(cwd or home.parent))
@@ -220,7 +221,8 @@ def test_anothers_marker_is_no_wake(tmp_path):
 
 
 NOT_FULL_IDS = {"shortened": ME[:8], "upper-case": ME.upper(), "placeholder": "<your session id>",
-                "spaces": f"  {ME}  ", "text-after-it": f"{ME}-x", "empty": "", "newline": ME + "\n",
+                "spaces": f"  {ME}  ", "last-one-missing": ME[:-1],
+                "text-after-it": f"{ME}-x", "empty": "", "newline": ME + "\n",
                 "36-characters": "a" * 36, "not-hex": "z" + ME[1:], "no-dashes": ME.replace("-", ""),
                 "groups-moved": "0a1b2c3-d4e5f-4a6b-8c7d-9e0f1a2b3c4d"}
 
@@ -236,6 +238,26 @@ def test_a_typed_id_that_is_not_a_full_one_is_refused(tmp_path, typed, owner, wa
     assert code == 3 and "not a full session id" in err, err
     assert len(err.strip().splitlines()) == 1 and len(err.strip()) <= 250, err
     assert context == "" and not (home / "compact").exists()
+
+
+def test_the_id_is_checked_after_the_old_request_is_gone_and_before_the_rest(tmp_path):
+    home = _home(tmp_path, NO_MARKER)
+    (home / "warm-briefing.md").write_text("no session section\n")
+    out = home / "compact"
+    out.mkdir()
+    (out / "request.json").write_text(json.dumps({"session_id": ME}))
+    r = _run(SRC / "tools" / "compact-request.py", home, args=["--session", ME[:8], "--backup-ok", "false"])
+    assert r.returncode == 3 and "not a full session id" in r.stderr, r.stderr
+    assert not (out / "request.json").exists()
+
+
+def test_the_id_is_the_typed_one_and_not_the_one_in_the_environment(tmp_path):
+    home = _home(tmp_path, ME)
+    code, err, _, _ = compact(home, ME, env=_env(home, CLAUDE_CODE_SESSION_ID=THEM))
+    assert code == 0, err
+    assert json.loads((home / "compact" / "request.json").read_text())["session_id"] == ME
+    code, err, _, _ = compact(home, ME[:8], env=_env(home, CLAUDE_CODE_SESSION_ID=ME))
+    assert code == 3 and "not a full session id" in err, err
 
 
 def test_a_full_id_of_another_version_is_compared_too(tmp_path):
