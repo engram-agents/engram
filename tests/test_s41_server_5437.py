@@ -1,0 +1,605 @@
+"""S-4.1 cells, part 2 (#5437): what the agent sees from the server, flag ON against flag OFF.
+
+Written BEFORE the implementation. A flag-ON cell first asserts that the owner was asked, so it cannot pass on a
+server that ignores the flag.
+"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from _owner_platform import requires_linux_owner
+from _s41_harness import (ABSENT, EXPECTED, LEDGER, NOOPS, PLANT, SCENARIOS, Env, FakeOwner, OpenSpy, all_keys,
+                          asked_owner, cache_bytes, leaf_paths, ledger_rows, metadata, normalised, query, execute, scenario,
+                          served, store_rows, tool_writes, without_before_write)
+
+pytestmark = requires_linux_owner
+
+WRITES = [(s.name, s.tool, s.payload) for s in SCENARIOS]
+
+
+@pytest.fixture(scope="module")
+def env():
+    e = Env()
+    try:
+        yield e
+    finally:
+        e.close()
+
+
+@pytest.fixture
+def fake(env):
+    made = []
+
+    def make(ping_result):
+        made.append(FakeOwner(env, ping_result))
+        return made[-1]
+
+    yield make
+    for f in made:
+        f.close()
+
+
+def on_call(env, owner, tool, text):
+    owner.seen.clear()
+    reply = env.call(tool, text)
+    asked_owner(owner, tool)
+    return reply
+
+
+# --- controls: flag OFF -----------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_control_flag_off_never_asks_the_owner(env, scen):
+    """CONTROL. Flag absent or false, an owner up: the body runs here, the owner is asked nothing, no ledger row
+    is written, and the two spellings of OFF give one reply."""
+    replies = []
+    for value in (ABSENT, False):
+        home = env.arm()
+        env.set_flag(value)
+        with env.owner() as o:
+            replies.append(normalised(env.call(scen.tool, env.text(scen.payload)), home))
+            assert served(o) == [], served(o)
+        assert ledger_rows(home, scen.tool) == []
+    assert replies[0] == replies[1] and "error" not in json.loads(replies[0]), replies[0]
+
+
+@pytest.mark.parametrize("name,tool,payload", WRITES + NOOPS, ids=[w[0] for w in WRITES + NOOPS])
+def test_control_two_flag_off_copies_end_equal_under_the_normalisation(env, name, tool, payload):
+    """CONTROL for cell 3a's instrument: the same call on two copies of the store, both flag OFF, is equal under
+    the normalisation, so a difference cell 3a finds comes from the path and not from the run."""
+    text, seen = env.text(payload), []
+    for _ in range(2):
+        home = env.arm()
+        env.set_flag(ABSENT)
+        reply = env.call(tool, text)
+        seen.append((normalised(reply, home), store_rows(home),
+                     {k: v and normalised(v.decode(), home) for k, v in cache_bytes(home).items()}))
+    assert seen[0] == seen[1]
+
+
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_control_the_other_payload_is_a_valid_call(env, scen):
+    """CONTROL: the second payload of each scenario is one the tool accepts."""
+    env.arm()
+    env.set_flag(ABSENT)
+    assert "error" not in json.loads(env.call(scen.tool, env.text(scen.other)))
+
+
+# --- 3a: old path and new path end equal ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name,tool,payload", WRITES + NOOPS, ids=[w[0] for w in WRITES + NOOPS])
+def test_3a_flag_off_and_flag_on_end_with_equal_stores_replies_and_caches(env, name, tool, payload):
+    """Cell 3a. Two copies of one store, one call each. Equal replies, stores and cache files under the written
+    normalisation (timestamps, the home path). Named differences: the ledger table (flag ON only).
+    Mutants: an echo filled from the raw payload where the body strips or splits it (the padded node ids,
+    description and alias string); a rebuild that runs on the pre-commit state."""
+    text = env.text(payload)
+    off_home = env.arm()
+    env.set_flag(ABSENT)
+    off = env.call(tool, text)
+    off_store, off_cache = store_rows(off_home), cache_bytes(off_home)
+    with env.on() as o:
+        home = env.home
+        on = on_call(env, o, tool, text)
+    assert normalised(on, home) == normalised(off, off_home)
+    assert store_rows(home) == off_store
+    assert {k: v and normalised(v.decode(), home) for k, v in cache_bytes(home).items()} == \
+           {k: v and normalised(v.decode(), off_home) for k, v in off_cache.items()}
+
+
+def test_3a_retype_failure_keeps_the_tools_own_error_text(env, monkeypatch):
+    """`retype_edge` has an error branch that calls rollback(); a lent connection raises there. The flag-ON
+    reply must still be the tool's own error, field by field, with nothing changed and no ledger row."""
+    import engram_revision
+
+    def boom(*a, **k):
+        raise RuntimeError("cell-boom")
+
+    monkeypatch.setattr(engram_revision, "_cascade_recompute_confidence_transitive", boom)
+    scen = scenario("retype_edge_confidence")
+    env.arm()
+    env.set_flag(ABSENT)
+    off = json.loads(env.call(scen.tool, env.text(scen.payload)))
+    assert "rolled back" in off["error"] and "cell-boom" in off["error"], off
+    with env.on() as o:
+        before = store_rows(env.home)
+        on = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+    assert on == off
+    assert store_rows(env.home) == before and ledger_rows(env.home, scen.tool) == []
+
+
+# --- request ids -------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_the_server_sends_exactly_payload_and_a_fresh_request_id(env, scen):
+    """One owner op per call, params exactly {payload_json, request_id}, the payload string passed through, and a
+    new id for a new agent call. Mutant: an id derived from the payload."""
+    text = env.text(scen.payload)
+    with env.on() as o:
+        ids = []
+        for _ in range(2):
+            on_call(env, o, scen.tool, text)
+            params = o.seen[-1][1]
+            assert set(params) == {"payload_json", "request_id"}, params
+            assert params["payload_json"] == text
+            assert isinstance(params["request_id"], str) and 0 < len(params["request_id"].encode()) <= 128
+            ids.append(params["request_id"])
+    assert ids[0] != ids[1]
+
+
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_a_lost_ack_is_retried_with_the_same_id_and_writes_once(env, scen):
+    """The first answer is lost after the owner committed. The server retries with the SAME id inside the call,
+    so the agent gets the success reply and the write happened once.
+    Mutant: a retry with a fresh id (an appending op writes twice, an edge op answers 'already exists')."""
+    text = env.text(scen.payload)
+    off_home = env.arm()
+    env.set_flag(ABSENT)
+    off = env.call(scen.tool, text)
+    off_store = store_rows(off_home)
+    with env.on() as o:
+        real, lost = env.ec.write, []
+
+        def lossy(method, params, **kw):
+            answer = real(method, params, **kw)
+            if lost:
+                return answer
+            lost.append(1)
+            return env.ec.Unavailable(str(o.socket_path), 1.0, ["a"], ["h"], request_id=kw.get("request_id"),
+                                      reason="timeout")
+
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(env.ec, "write", lossy)
+            reply = env.call(scen.tool, text)
+        ops = [p for meth, p in o.seen if meth == scen.tool]
+        assert ops, f"flag ON: the owner was not asked to run {scen.tool}; it served {served(o)}"
+        assert len(ops) == 2 and ops[0]["request_id"] == ops[1]["request_id"], served(o)
+        home = env.home
+    assert without_before_write(scen.tool, normalised(reply, home)) == \
+           without_before_write(scen.tool, normalised(off, off_home))
+    assert store_rows(home) == off_store
+    assert len(ledger_rows(home, scen.tool)) == 1
+
+
+# --- replay ----------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_0_a_replay_answers_the_same_reply_unmarked_and_changes_nothing(env, scen):
+    """Cell 0 (a, c, i) and security pin 8. Same id, same payload: the reply equals the fresh one (nothing changed
+    in between, so the store-read and rebuild parts agree too), carries no duplicate / replayed / verdict key at
+    any depth, and the store and ledger are untouched. Mutants: a partial strip that removes only a top-level key;
+    a replay that writes again. The before-write fields are left out of the comparison (undecided)."""
+    text = env.text(scen.payload)
+    with env.on() as o, env.pinned_request_id("cell-replay"):
+        home = env.home
+        fresh = on_call(env, o, scen.tool, text)
+        store, rows = store_rows(home), ledger_rows(home, scen.tool)
+        replay = on_call(env, o, scen.tool, text)
+    assert len(rows) == 1, rows
+    assert without_before_write(scen.tool, replay) == without_before_write(scen.tool, fresh)
+    for reply in (fresh, replay):
+        assert not all_keys(json.loads(reply)) & {"duplicate", "replayed", "verdict"}, reply
+    assert store_rows(home) == store and ledger_rows(home, scen.tool) == rows
+
+
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_pin2_the_ledger_row_holds_no_free_text_and_no_post_commit_key(env, scen):
+    """Security pins 2 and 8: after a committed write the stored row holds no free text (note, reason, claim,
+    nudge old or new, relation, alias, moment, name), no `cache_rebuild`, and its reply is under the cap.
+    Mutants: storing the whole reply; storing the text of a store-read or echo field."""
+    with env.on() as o:
+        home = env.home
+        on_call(env, o, scen.tool, env.text(scen.payload))
+    rows = ledger_rows(home, scen.tool)
+    assert len(rows) == 1, f"no ledger row for {scen.tool}"
+    row = repr(rows[0])
+    assert PLANT not in row, row
+    assert "cache_rebuild" not in row, row
+    assert rows[0]["reply"] is not None and len(rows[0]["reply"]) <= env.lg.LEDGER_REPLY_CAP_BYTES
+
+
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_pin2_the_digest_is_over_the_params_without_the_id(env, scen):
+    """Security pin 2: `params_digest` of {payload_json}, the free text inside it included."""
+    text = env.text(scen.payload)
+    with env.on() as o:
+        on_call(env, o, scen.tool, text)
+        home = env.home
+    assert [r["params_digest"] for r in ledger_rows(home, scen.tool)] == [env.lg.params_digest({"payload_json": text})]
+
+
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_d_the_same_id_with_other_params_is_request_id_reused_and_echoes_nothing(env, scen):
+    """Cell 0 (d) and the echo rule: a different payload under a used id is refused `request_id_reused`, carries
+    none of the stored or echoed text, and changes nothing. Mutant: replay on a digest mismatch."""
+    with env.on() as o, env.pinned_request_id("cell-reuse"):
+        home = env.home
+        on_call(env, o, scen.tool, env.text(scen.payload))
+        store, rows = store_rows(home), ledger_rows(home, scen.tool)
+        reply = json.loads(on_call(env, o, scen.tool, env.text(scen.other)))
+    assert reply["status"] == "rejected" and reply["reason"] == "request_id_reused", reply
+    assert PLANT not in json.dumps(reply), reply
+    assert store_rows(home) == store and ledger_rows(home, scen.tool) == rows
+
+
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_pin6_a_refusal_is_the_same_on_and_off_and_leaves_no_row(env, scen):
+    """Security pins 2 and 6: the tool's own refusal is equal on both paths, changes no store and no cache byte,
+    records nothing, and the SAME id with a corrected payload then succeeds (so the two trust-tier gates and every
+    other refusal behave alike). NAMED MUTANT 'insert the id, then write': the corrected retry is refused."""
+    off_home = env.arm()
+    env.set_flag(ABSENT)
+    off = env.call(scen.tool, env.text(scen.refused))
+    assert "error" in json.loads(off), off
+    with env.on() as o, env.pinned_request_id("cell-refused"):
+        home = env.home
+        store, caches = store_rows(home), cache_bytes(home)
+        on = on_call(env, o, scen.tool, env.text(scen.refused))
+        assert normalised(on, home) == normalised(off, off_home)
+        assert store_rows(home) == store and cache_bytes(home) == caches
+        assert ledger_rows(home, scen.tool) == []
+        retry = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+    assert "error" not in retry and retry.get("status") not in ("rejected", "unavailable"), retry
+    assert len(ledger_rows(home, scen.tool)) == 1
+
+
+# --- replies that carry text: the price of store-read ------------------------------------------------------------
+
+
+def test_price_a_replay_shows_the_current_task_description(env):
+    """A replay after a later change shows the CURRENT text in the store-read field, while ids, numbers, enums
+    and timestamps equal the original, and the row still carries no text. Mutant: the text stored in the row."""
+    scen = scenario("update_task")
+    with env.on() as o, env.pinned_request_id("cell-price-task"):
+        home = env.home
+        fresh = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+        execute(home, "UPDATE nodes SET claim = ? WHERE id = ?", (f"{PLANT}-later-claim", env.ids["task"]))
+        replay = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+    assert replay.pop("description") == f"{PLANT}-later-claim", replay
+    assert fresh.pop("description") == f"{PLANT}-task claim"
+    assert replay == fresh
+    assert PLANT not in repr(ledger_rows(home, scen.tool))
+
+
+def test_price_a_replay_shows_the_current_special_moments_list(env):
+    scen = scenario("add_special_moment")
+    with env.on() as o:
+        home = env.home
+        with env.pinned_request_id("cell-price-moment"):
+            fresh = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+        on_call(env, o, scen.tool, env.text(scen.other))
+        with env.pinned_request_id("cell-price-moment"):
+            replay = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+    assert [m["description"] for m in replay["special_moments"]] == [f"{PLANT}-moment", f"{PLANT}-other-moment"]
+    assert len(fresh["special_moments"]) == 1
+    assert len(metadata(home, env.ids["person"])["special_moments"]) == 2
+    assert PLANT not in repr(ledger_rows(home, scen.tool))
+
+
+def test_price_a_replay_shows_the_current_target_claim(env):
+    scen = scenario("register_exemplar")
+    with env.on() as o, env.pinned_request_id("cell-price-exemplar"):
+        home = env.home
+        fresh = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+        execute(home, "UPDATE nodes SET claim = ? WHERE id = ?", (f"{PLANT}-later-claim", env.ids["cornerstone"]))
+        replay = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+    assert replay["target_claim"] == f"{PLANT}-later-claim" != fresh["target_claim"], (fresh, replay)
+    assert PLANT not in repr(ledger_rows(home, scen.tool))
+
+
+def test_k_a_full_moment_list_still_replays(env):
+    """Cell 0 (k): the person's list at its cap is far over the reply cap; the stored row must not hold it, so
+    the replay is never `replayed_unreproducible`. Mutant: storing the whole reply."""
+    scen = scenario("add_special_moment")
+    with env.on() as o, env.pinned_request_id("cell-full"):
+        home, pn = env.home, env.ids["person"]
+        meta = metadata(home, pn)
+        meta["special_moments"] = [{"description": f"{PLANT}-{n} " + "x" * 400, "node_id": env.ids["o0"],
+                                    "added_at": "2026-01-01T00:00:00+00:00"} for n in range(99)]
+        execute(home, "UPDATE nodes SET metadata = ? WHERE id = ?", (json.dumps(meta), pn))
+        fresh = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+        replay = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+    assert fresh["status"] == "added" and replay == fresh, replay
+    assert fresh["slot_count"] == 100
+
+
+# --- post-commit parts -------------------------------------------------------------------------------------------
+
+
+REGISTRIES = ("error_incidents.json", "cornerstone_anchors.json", "principle_triggers.json")
+
+
+def _caches_written(env, scen) -> list:
+    """Measured with the flag OFF: which cache files does this call write?"""
+    home = env.arm()
+    env.set_flag(ABSENT)
+    for name in REGISTRIES:
+        (home / name).unlink(missing_ok=True)
+    env.call(scen.tool, env.text(scen.payload))
+    return [n for n in REGISTRIES if (home / n).exists()]
+
+
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_0c_a_replay_runs_the_rebuild_again_and_only_that(env, scen):
+    """A replay re-runs the post-commit part: the cache files the call writes, deleted after it, are rebuilt with
+    the same content, the reply's rebuild value is the fresh one, and the graph and ledger are untouched.
+    NAMED MUTANT: a replay that returns the stored reply and skips the rebuild."""
+    written = _caches_written(env, scen)
+    if not written:
+        pytest.skip("this call writes no cache file (measured, flag OFF)")
+    text = env.text(scen.payload)
+    with env.on() as o, env.pinned_request_id("cell-rebuild"):
+        home = env.home
+        fresh = on_call(env, o, scen.tool, text)
+        caches, store, rows = cache_bytes(home), store_rows(home), ledger_rows(home, scen.tool)
+        for name in written:
+            (home / name).unlink(missing_ok=True)
+        replay = on_call(env, o, scen.tool, text)
+    after = cache_bytes(home)
+    for name in written:
+        assert after[name] is not None, f"the replay did not rebuild {name}"
+        assert normalised(after[name].decode(), home) == normalised(caches[name].decode(), home), name
+    assert json.loads(replay).get("cache_rebuild") == json.loads(fresh).get("cache_rebuild")
+    assert store_rows(home) == store and ledger_rows(home, scen.tool) == rows
+
+
+def test_0c_a_replay_resets_the_enactment_count_again(env):
+    """`_reset_principle_enactments` writes a file, not the store; it is part of the post-commit part. Running it
+    again on a replay sets the count to 0 again, which is accepted. This cell says so."""
+    scen = scenario("register_exemplar")
+    cs = env.ids["cornerstone"]
+    with env.on() as o, env.pinned_request_id("cell-reset"):
+        home = env.home
+        state = home / "principle-trigger-state.json"
+        on_call(env, o, scen.tool, env.text(scen.payload))
+        assert json.loads(state.read_text())[cs]["enactments"] == 0
+        state.write_text(json.dumps({cs: {"last_fired_prompt": 1, "strength": 1.0, "enactments": 5, "fires": 1}}))
+        on_call(env, o, scen.tool, env.text(scen.payload))
+    assert json.loads(state.read_text())[cs]["enactments"] == 0
+
+
+@pytest.mark.parametrize("name", ["add_edge", "register_exemplar", "update_lesson"])
+def test_a_failed_rebuild_keeps_todays_value_and_the_write_stays(env, monkeypatch, name):
+    """A rebuild that fails never fails a committed write and never reaches the stored reply; a replay computes
+    it afresh."""
+    scen = scenario(name)
+
+    def broken(*a, **k):
+        raise OSError("cell: disk full")
+
+    with env.on() as o, env.pinned_request_id("cell-broken"):
+        home = env.home
+        before = store_rows(home)
+        with monkeypatch.context() as m:
+            m.setattr(env.core, "_write_json_cache_atomic", broken)
+            fresh = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+        assert fresh["status"] in ("created", "updated"), fresh
+        assert fresh["cache_rebuild"] == {"status": "error", "detail": "cell: disk full"}, fresh
+        assert store_rows(home) != before
+        assert "cache_rebuild" not in repr(ledger_rows(home, scen.tool))
+        replay = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+    assert replay["cache_rebuild"]["status"] == "rebuilt", replay
+
+
+# --- 3b / security pin 4: the server never opens the store -------------------------------------------------------
+
+
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_3b_zero_direct_opens_on_a_fresh_call_and_a_replay(env, monkeypatch, scen):
+    """Cell 3b and security pin 4, counted: with the flag ON the server thread opens knowledge.db (and asks
+    `core._get_db`) zero times, on the fresh call and on the replay; post-commit parts run in the owner.
+    Mutants: the server calling the rebuild itself; reading a store-read field itself."""
+    text = env.text(scen.payload)
+    env.arm()
+    env.set_flag(ABSENT)
+    env.call(scen.tool, env.text(scen.refused))  # the one-time bootstrap, outside the count
+    spy = OpenSpy(env, monkeypatch)
+    env.call(scen.tool, text)
+    assert spy.records, "the spy cannot see a flag-OFF open"
+    with env.on() as o, env.pinned_request_id("cell-opens"):
+        spy.records.clear()
+        on_call(env, o, scen.tool, text)
+        on_call(env, o, scen.tool, text)
+    assert spy.records == [], spy.records
+
+
+# --- 4: owner down ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_4_owner_down_is_unavailable_and_nothing_is_read_or_written(env, monkeypatch, scen):
+    """Cell 4. Flag ON, nothing listening: `unavailable` with both guidance fields, zero opens, store and cache
+    files unchanged. NAMED MUTANT 'fall back to direct when nothing is listening': red here, and only here."""
+    home = env.arm()
+    env.set_flag(True)
+    store, caches = store_rows(home), cache_bytes(home)
+    spy = OpenSpy(env, monkeypatch)
+    reply = json.loads(env.call(scen.tool, env.text(scen.payload)))
+    opened = list(spy.records)
+    assert reply.get("status") == "unavailable", reply
+    for key in ("agent_steps", "human_steps"):
+        assert reply.get(key) and all(isinstance(s, str) and s.strip() for s in reply[key]), (key, reply)
+    assert opened == [], opened
+    assert store_rows(home) == store and cache_bytes(home) == caches
+
+
+# --- 5 and 5b: reached and refusing, reached and silent, wrong store -----------------------------------------------
+
+
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_5_an_owner_that_refuses_is_rejected_with_its_reason(env, monkeypatch, scen):
+    """Cell 5. `rejected` with the owner's reason, a different type from `unavailable`; no direct open, no write."""
+    with env.on() as o:
+        home = env.home
+        store = store_rows(home)
+        o._methods[scen.tool] = lambda *a, **k: {
+            "status": "rejected", "reason": "cell_refusal", "detail": "the cell says no", "remedy": "none"}
+        spy = OpenSpy(env, monkeypatch)
+        reply = json.loads(env.call(scen.tool, env.text(scen.payload)))
+        opened = list(spy.records)
+    assert reply.get("status") == "rejected" and reply["reason"] == "cell_refusal", reply
+    assert "the cell says no" in json.dumps(reply) and "agent_steps" not in reply
+    assert opened == [] and store_rows(home) == store
+
+
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_5_an_owner_that_never_answers_the_op_is_unavailable(env, fake, monkeypatch, scen):
+    """Cell 5. The ping answers, the op gets no reply: `unavailable`, no direct open, no write; every attempt
+    carries the same id (a second id could write twice)."""
+    home = env.arm()
+    env.set_flag(True)
+    store = store_rows(home)
+    owner = fake({"contract_version": env.ec.CONTRACT_VERSION, "store_path": str(env.core.DB_PATH)})
+    spy = OpenSpy(env, monkeypatch)
+    reply = json.loads(env.call(scen.tool, env.text(scen.payload)))
+    opened = list(spy.records)
+    assert reply.get("status") == "unavailable", reply
+    ops = [r for r in owner.requests if r["method"] == scen.tool]
+    assert ops and len({r["params"]["request_id"] for r in ops}) == 1, owner.methods()
+    assert opened == [] and store_rows(home) == store
+
+
+@pytest.mark.parametrize("kind", ["another_store", "unnamed"])
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_pin5_an_owner_of_another_store_gets_no_op(env, fake, monkeypatch, scen, kind):
+    """Security pin 5 and cell 5b: before sending a write the server knows the owner serves this store. Another
+    store, or a ping naming none, is `rejected`; nothing but the ping is sent. NAMED MUTANT: the check
+    'DB_PATH == home/knowledge.db' alone."""
+    home = env.arm()
+    env.set_flag(True)
+    store = store_rows(home)
+    other = str(env.base / "elsewhere" / "knowledge.db")
+    ping = {"contract_version": env.ec.CONTRACT_VERSION}
+    if kind == "another_store":
+        ping["store_path"] = other
+    owner = fake(ping)
+    spy = OpenSpy(env, monkeypatch)
+    reply = json.loads(env.call(scen.tool, env.text(scen.payload)))
+    opened = list(spy.records)
+    assert reply.get("status") == "rejected", reply
+    assert str(env.core.DB_PATH) in json.dumps(reply), reply
+    if kind == "another_store":
+        assert other in json.dumps(reply), reply
+    assert owner.methods() == ["ping"], owner.methods()
+    assert opened == [] and store_rows(home) == store
+
+
+def test_pin5_the_store_identity_check_is_the_shared_helper(env, monkeypatch):
+    """The write transport asks `core._owner_store_identity`, not another inline comparison."""
+    calls = []
+    real = env.core._owner_store_identity
+
+    def spy(*a, **k):
+        calls.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(env.core, "_owner_store_identity", spy)
+    scen = scenario("update_task")
+    with env.on() as o:
+        on_call(env, o, scen.tool, env.text(scen.payload))
+    assert calls, "the write transport did not ask the shared helper"
+
+
+# --- the committed-but-unverified shapes (failure shape a, d; security pin 3) -----------------------------------
+
+CLASS_PHRASES = {
+    "refused_if_landed": ("first write landed",),
+    "converges": ("re-applying is safe",),
+    "appends": ("do not retry", "second entry"),
+}
+VERDICTS = {"indeterminate": "durability_indeterminate", "not_durable": "failed_not_durable"}
+
+
+def _force_verdict(env, monkeypatch, verdict):
+    """The owner's read-back hook: the ledger verdict of the committed write."""
+    monkeypatch.setattr(env.eo.EngramdOwner, "_ledger_verdict", lambda self, *a, **k: verdict)
+
+
+def _values(reply):
+    return {v.strip() if isinstance(v, str) else v for _, v in leaf_paths(reply)}
+
+
+@pytest.mark.parametrize("verdict", sorted(VERDICTS))
+@pytest.mark.parametrize("scen", SCENARIOS, ids=repr)
+def test_a_an_unverified_write_is_reported_field_by_field(env, monkeypatch, scen, verdict):
+    """Failure-shape cell a: status, the subject, the attempted values, `durability`, and an `error` holding the
+    remedy of the op's retry class and its read tool, with no request-id wording. Control d: one op given the
+    wrong class reddens only its own cells. Mutant: a mapping that passes the owner's remedy through."""
+    _force_verdict(env, monkeypatch, verdict)
+    with env.on() as o:
+        reply = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+    assert reply.get("status") == VERDICTS[verdict], reply
+    assert reply.get("durability"), reply
+    for key, value in scen.subject(env.ids).items():
+        if key.startswith("*"):
+            assert value in _values(reply), (value, reply)
+        else:
+            assert reply.get(key) == value, (key, reply)
+    for alternatives in scen.attempted:
+        assert any(a in _values(reply) for a in alternatives), (alternatives, reply)
+    tw = tool_writes()
+    error = reply["error"].lower()
+    for phrase in CLASS_PHRASES[tw.retry_class(scen.tool, scen.payload(env.ids))]:
+        assert phrase in error, (phrase, error)
+    assert tw.READ_TOOLS[scen.tool] in reply["error"], reply["error"]
+    text = json.dumps(reply).lower()
+    assert "request_id" not in text and "request id" not in text and "request-id" not in text, reply
+    assert not all_keys(reply) & {"duplicate", "replayed", "verdict"}
+
+
+def _entries(env, home, scen) -> int:
+    if scen.tool == "engram_update_task":
+        return len(metadata(home, env.ids["task"]).get("status_history", []))
+    return len(metadata(home, env.ids["person"]).get("special_moments", []))
+
+
+@pytest.mark.parametrize("name", ["update_task_note", "add_special_moment"])
+def test_pin3_an_unverified_append_replays_without_a_second_entry(env, monkeypatch, name):
+    """Security pin 3: force the unverified verdict after the commit, then replay. Exactly one history or moment
+    entry, the same reply, and a remedy that says not to retry and names the read tool."""
+    scen = scenario(name)
+    _force_verdict(env, monkeypatch, "indeterminate")
+    text = env.text(scen.payload)
+    with env.on() as o, env.pinned_request_id("cell-pin3"):
+        home = env.home
+        fresh = json.loads(on_call(env, o, scen.tool, text))
+        replay = json.loads(on_call(env, o, scen.tool, text))
+    assert fresh["status"] == "durability_indeterminate", fresh
+    assert replay == fresh
+    assert _entries(env, home, scen) == 1
+    assert len(ledger_rows(home, scen.tool)) == 1
+    assert "do not retry" in replay["error"].lower() and tool_writes().READ_TOOLS[scen.tool] in replay["error"]
+    assert not any(w in replay["error"].lower() for w in ("request_id", "request id", "request-id")), replay
+
+
+def test_control_the_write_ledger_table_exists(env):
+    """CONTROL: the fixture store has the ledger, so a missing row above is the op's doing."""
+    home = env.arm()
+    assert query(home, "SELECT name FROM sqlite_master WHERE name = ?", (LEDGER,))
+    assert {s.tool for s in SCENARIOS} == EXPECTED
