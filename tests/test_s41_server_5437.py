@@ -5,7 +5,9 @@ server that ignores the flag.
 """
 from __future__ import annotations
 
+import importlib
 import json
+import sqlite3
 
 import pytest
 
@@ -603,3 +605,205 @@ def test_control_the_write_ledger_table_exists(env):
     home = env.arm()
     assert query(home, "SELECT name FROM sqlite_master WHERE name = ?", (LEDGER,))
     assert {s.tool for s in SCENARIOS} == EXPECTED
+
+
+# --- the write lend and the failures inside it -------------------------------------------------------------------
+
+
+def _err(reply: dict) -> bool:
+    return reply.get("status") in ("rejected", "unavailable") or "error" in reply
+
+
+def test_savepoint_only_the_named_one_passes_the_write_lend(env):
+    """The write lend admits the restamp savepoint by name and no other savepoint; a plain and a read lend
+    refuse it too. The op's authorizer says the same. Mutant: a blanket SAVEPOINT allowance."""
+    env.arm()
+    home, core = env.home, env.core
+    name = env.eo.USE_REWARD_SAVEPOINT
+    conn = sqlite3.connect(str(home / "knowledge.db"))
+    try:
+        lent = core.LentConnection.for_write(conn, savepoints=(name,))
+        conn.execute("BEGIN")
+        for statement in (f"SAVEPOINT {name}", f"ROLLBACK TO SAVEPOINT {name}", f"RELEASE SAVEPOINT {name}"):
+            lent.execute(statement)
+        for statement in ("SAVEPOINT other", "RELEASE SAVEPOINT other", "ROLLBACK TO SAVEPOINT other", "ROLLBACK",
+                          f"SAVEPOINT {name} ", "COMMIT"):
+            with pytest.raises(Exception):
+                lent.execute(statement)
+        for other in (core.LentConnection(conn), core.LentConnection.for_read(sqlite3.connect(":memory:"))):
+            with pytest.raises(Exception):
+                other.execute(f"SAVEPOINT {name}")
+    finally:
+        conn.close()
+    allows = env.eo._tool_write_allows("engram_register_exemplar")
+    assert allows(sqlite3.SQLITE_SAVEPOINT, "BEGIN", name, None, None)
+    assert not allows(sqlite3.SQLITE_SAVEPOINT, "BEGIN", "other", None, None)
+    assert not env.eo._tool_write_allows("engram_add_edge")(sqlite3.SQLITE_SAVEPOINT, "BEGIN", name, None, None)
+
+
+def test_savepoint_an_error_inside_it_rolls_the_whole_op_back(env, monkeypatch):
+    """A restamp that fails inside its savepoint fails the whole owner write: no edge, no bump, no ledger row. The
+    direct path keeps the write and drops only the restamp. Mutant: the owner path absorbing it too."""
+    scen = scenario("register_exemplar")
+
+    def broken(*a, **k):
+        raise RuntimeError(f"{PLANT}-restamp")
+
+    restamp = importlib.import_module("engram_restamp")
+    monkeypatch.setattr(restamp, "restamp", broken)
+    home = env.arm()
+    env.set_flag(ABSENT)
+    assert json.loads(env.call(scen.tool, env.text(scen.payload)))["status"] == "created"
+    with env.on() as o:
+        home = env.home
+        before = store_rows(home)
+        reply = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+    assert _err(reply) and PLANT not in json.dumps(reply), reply
+    assert store_rows(home) == before and ledger_rows(home, scen.tool) == []
+
+
+@pytest.mark.parametrize("name", ["update_lesson", "update_person", "set_trust_tier", "add_special_moment",
+                                  "add_edge", "remove_edge", "retype_edge_confidence"])
+def test_a_failed_audit_insert_fails_the_owner_write_only(env, name):
+    """Under an owner write a failed edit_history insert rolls the op back and records nothing; with the flag OFF
+    the same failure is swallowed and the write succeeds (a named difference of cell 3a). Mutant: `_log_edit`
+    swallowing under an owner write."""
+    scen = scenario(name)
+    block = (f"CREATE TRIGGER cell_block_audit BEFORE INSERT ON edit_history "
+             f"BEGIN SELECT RAISE(ABORT, '{PLANT}-audit'); END")
+    home = env.arm()
+    env.set_flag(ABSENT)
+    execute(home, block)
+    assert "error" not in json.loads(env.call(scen.tool, env.text(scen.payload)))
+    with env.on() as o:
+        home = env.home
+        execute(home, block)
+        before = store_rows(home)
+        reply = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+    assert _err(reply) and PLANT not in json.dumps(reply), reply
+    assert store_rows(home) == before and ledger_rows(home, scen.tool) == []
+
+
+# --- what gets a ledger row ----------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name,tool,payload", NOOPS, ids=[n[0] for n in NOOPS])
+def test_a_call_that_wrote_nothing_gets_no_row_and_the_same_reply(env, name, tool, payload):
+    """No row for a call that changed nothing, and its reply is the flag-OFF one. So `request_id_reused` holds
+    for writing calls only: a no-op leaves nothing to compare a later call with the same id against."""
+    text = env.text(payload)
+    home = env.arm()
+    env.set_flag(ABSENT)
+    off = normalised(env.call(tool, text), home)
+    with env.on() as o:
+        home = env.home
+        on = normalised(on_call(env, o, tool, text), home)
+    assert on == off and ledger_rows(home, tool) == []
+
+
+def test_wrote_nothing_is_measured_not_read_from_the_status(env, monkeypatch):
+    """A planted body that writes a row and then answers "already exists" gets its ledger row, and the same id
+    replays without a second write. Mutant: deciding by the status word."""
+    tool, ids, tw = "engram_add_edge", env.ids, tool_writes()
+    calls = []
+
+    def planted(payload_json, finish):
+        calls.append(payload_json)
+        conn = env.core._get_db()
+        conn.execute("INSERT INTO edges (source_id, target_id, relation, created_at) VALUES (?, ?, 'about', ?)",
+                     (ids["o7"], ids["o6"], "2026-01-01T00:00:00+00:00"))
+        conn.commit()
+        return finish(json.dumps({"status": "no_op_already_exists", "source_id": ids["o7"]}))
+
+    monkeypatch.setattr(tw, "engram_add_edge", planted)
+    with env.on() as o, env.pinned_request_id("cell-measured"):
+        home = env.home
+        fresh = on_call(env, o, tool, "{}")
+        replay = on_call(env, o, tool, "{}")
+    assert len(ledger_rows(home, tool)) == 1 and len(calls) == 1
+    assert fresh == replay
+    assert len(query(home, "SELECT 1 FROM edges WHERE source_id=? AND target_id=? AND relation='about'",
+                     (ids["o7"], ids["o6"]))) == 1
+
+
+# --- text that must stay out of the row ----------------------------------------------------------------------------
+
+
+def test_lineage_an_unknown_model_id_is_echoed_not_stored(env):
+    scen = scenario("set_person_lineage")
+    text = json.dumps({"target_pn": env.ids["person"], "model_id": f"{PLANT}-model"})
+    with env.on() as o, env.pinned_request_id("cell-lineage"):
+        home = env.home
+        fresh = json.loads(on_call(env, o, scen.tool, text))
+        replay = json.loads(on_call(env, o, scen.tool, text))
+    assert fresh["model_family"] == f"{PLANT}-model" and replay == fresh, (fresh, replay)
+    assert PLANT not in repr(ledger_rows(home, scen.tool))
+
+
+def test_a_skip_reason_is_stored_as_a_code_and_rebuilt_from_the_store(env):
+    """One skip sentence carries the source node's quote_type as stored, which on an old row can be any string.
+    The row holds neither it nor the sentence; the fresh reply and the replay both carry it. Mutant: storing the
+    sentence."""
+    scen, ids = scenario("retype_edge_confidence"), env.ids
+    tool, text = scen.tool, env.text(scen.payload)
+    with env.on() as o, env.pinned_request_id("cell-skip"):
+        home = env.home
+        execute(home, "UPDATE nodes SET type = 'observation_factual', quote_type = ? WHERE id = ?",
+                (f"{PLANT}-quote-type", ids["derivation"]))
+        fresh = json.loads(on_call(env, o, tool, text))
+        replay = json.loads(on_call(env, o, tool, text))
+    reason = fresh["confidence_recompute"]["reason"]
+    assert f"{PLANT}-quote-type" in reason and replay == fresh, (fresh, replay)
+    row = repr(ledger_rows(home, tool))
+    assert PLANT not in row and "no usable quote_type" not in row, row
+
+
+def test_a_convergence_warning_is_a_fixed_sentence_with_numbers(env, monkeypatch):
+    """The warning is stored: it is fixed text with two numbers. The cell drives it and reads the row."""
+    scen = scenario("retype_edge_confidence")
+
+    def never_settles(conn, node_id):
+        return {"node_id": node_id, "disposition": "recomputed", "old": 0.5, "new": 0.5}
+
+    monkeypatch.setattr(env.core, "_recompute_node_confidence", never_settles)
+    with env.on() as o, env.pinned_request_id("cell-warning"):
+        home = env.home
+        fresh = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+        replay = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+    assert "did NOT converge" in fresh["confidence_recompute"]["convergence_warning"] and replay == fresh
+    assert PLANT not in repr(ledger_rows(home, scen.tool))
+
+
+# --- the failure shape of a trust tier, and a reply over the cap ---------------------------------------------------
+
+
+def test_an_unverified_trust_tier_names_the_requested_person_only(env, monkeypatch):
+    scen = scenario("set_trust_tier")
+    _force_verdict(env, monkeypatch, "not_durable")
+    with env.on() as o:
+        reply = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+    assert set(reply) == {"status", "target_pn", "attempted", "durability", "error"}, reply
+    assert reply["target_pn"] == env.ids["person"] and reply["attempted"] == {"tier": "known_external"}
+    assert reply["status"] == "failed_not_durable"
+
+
+@pytest.mark.parametrize("name", ["retype_edge_confidence", "retype_edge_rebuild"])
+def test_a_retype_reply_over_the_cap_replays_as_a_refusal_never_truncated(env, monkeypatch, name):
+    """`retype_edge` lists every node it changed, so its reply can grow past the cap. The row then holds no
+    reply, and a replay says the write is committed and cannot be reproduced; it neither writes again nor skips
+    the rebuild."""
+    scen = scenario(name)
+    written = _caches_written(env, scen)
+    monkeypatch.setattr(env.lg, "LEDGER_REPLY_CAP_BYTES", 16)
+    with env.on() as o, env.pinned_request_id("cell-over-cap"):
+        home = env.home
+        text = env.text(scen.payload)
+        assert json.loads(on_call(env, o, scen.tool, text))["status"] == "retyped"
+        store = store_rows(home)
+        for cache in written:
+            (home / cache).unlink(missing_ok=True)
+        replay = json.loads(on_call(env, o, scen.tool, text))
+    assert replay["status"] == "rejected" and replay["reason"] == "replayed_unreproducible", replay
+    assert "already committed" in replay["error"], replay
+    assert ledger_rows(home, scen.tool)[0]["reply"] is None and store_rows(home) == store
+    assert all((home / cache).exists() for cache in written)
