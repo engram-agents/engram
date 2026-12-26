@@ -42,6 +42,11 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- The loop marker tool now refuses a marker that is not one readable regular file holding a JSON object. It no
+  longer reads through a link at the marker's path, so another file's content is not copied into the marker.
+  With a link, a hard-linked file or a special file there, every command refuses and changes nothing. With a
+  file it cannot read or parse, `start` and `remove` refuse too, and the message says how to remove it by hand.
+  "Last written" is now always the time of the file whose content was read (#5431).
 - The loop marker names the session that owns it (`owner_session`). `tools/loop_marker_set.py` has the verbs
   `start`, `claim`, `remove` and `show`; setting a key, `start` and `remove` refuse another session's marker, and
   every write happens under one lock, the directory `loop-mode.lockdir` beside it. The loop skills and the Claude

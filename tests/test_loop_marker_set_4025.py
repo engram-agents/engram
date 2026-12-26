@@ -21,7 +21,7 @@ CONTRACT (each clause is a test below; written before the helper):
       it creates has the mode and ACL a ``cat >`` there would give).
   H7  runs from a flattened deployed tree (``CLAUDE_PLUGIN_ROOT`` unset, ``python3 -I``)
       and from the source layout.
-  H8  a symlinked marker is REPLACED, never followed.
+  H8  a symlinked marker is REFUSED, never read [engram 5431].
   H9  success prints exactly one stdout line ``loop_marker_set: <KEY> set``, exit 0.
   H10 a relative ENGRAM_HOME is refused with the resolver's error; marker untouched.
   H11 the SKILL.md recipes run AS PRINTED (only ``<new state>`` substituted).
@@ -342,9 +342,10 @@ def test_h7_helper_reached_through_a_symlink_still_finds_its_package_root(tmp_pa
     assert json.loads(marker.read_text())["state"] == "x"
 
 
-# --- H8: symlinked marker is replaced, not followed -----------------------------------
+# --- H8: symlinked marker is refused, never read --------------------------------------
 
-def test_h8_symlinked_marker_is_replaced_and_target_untouched(tmp_path):
+def test_h8_symlinked_marker_is_refused_and_target_untouched(tmp_path):
+    # Removed-test: tests/test_loop_marker_set_4025.py::test_h8_symlinked_marker_is_replaced_and_target_untouched -- renamed to test_h8_symlinked_marker_is_refused_and_target_untouched: the link is refused (#5431)
     home = tmp_path / "eg"
     home.mkdir()
     target = tmp_path / "victim.json"
@@ -352,27 +353,22 @@ def test_h8_symlinked_marker_is_replaced_and_target_untouched(tmp_path):
     original = target.read_bytes()
     (home / "loop-mode.json").symlink_to(target)
     r = _run(["state", '"x"'], home)
-    # The helper may refuse or replace; what it must never do is write through the link.
+    assert r.returncode == 1 and r.stderr.startswith("loop_marker_set:"), r.stderr
     assert target.read_bytes() == original
-    if r.returncode == 0:
-        marker = home / "loop-mode.json"
-        assert not marker.is_symlink()
-        assert json.loads(marker.read_text())["state"] == "x"
+    assert (home / "loop-mode.json").is_symlink()
 
 
-def test_h8_replaced_link_carries_the_targets_other_keys(tmp_path):
+def test_h8_a_link_is_not_read_so_no_copy_of_its_target_appears(tmp_path):
+    # Removed-test: tests/test_loop_marker_set_4025.py::test_h8_replaced_link_carries_the_targets_other_keys -- renamed to test_h8_a_link_is_not_read_so_no_copy_of_its_target_appears: copying the target was the defect (#5431)
     home = tmp_path / "eg"
     home.mkdir()
     target = tmp_path / "victim.json"
     target.write_text(json.dumps(SEED) + "\n", encoding="utf-8")
     (home / "loop-mode.json").symlink_to(target)
     r = _run(["state", '"x"'], home)
-    assert r.returncode == 0, r.stderr
-    marker = home / "loop-mode.json"
-    assert not marker.is_symlink() and marker.is_file()
-    expect = dict(SEED)
-    expect["state"] = "x"
-    assert json.loads(marker.read_text()) == expect
+    assert r.returncode == 1, r.stdout
+    assert _listing(home) == ["loop-mode.json"]
+    assert os.readlink(home / "loop-mode.json") == str(target)
 
 
 # --- H10: relative ENGRAM_HOME --------------------------------------------------------

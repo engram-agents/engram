@@ -249,8 +249,15 @@ decides whether you write the marker or check it:
   - **cannot tell** (the first line says this session's id is unknown) → go on as for
     your own marker.
   - **cannot be told (not a JSON object)** → the loop's state is lost. Do not run the
-    loop body from this marker. Say so. If the loop should go on, write a new marker
-    with `start` (Step 1), taking the state from the history file.
+    loop body from this marker. Say so. Only when you know the loop is yours and it
+    should go on: remove the file by hand first
+    (`rm "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`), then write a new marker with
+    `start` (Step 1), taking the state from the history file. If you do not know that
+    the loop is yours: do not remove the file, do not run the loop, and say so.
+  - **`show` refuses with anything other than `no marker`** → say the line and run `show`
+    once more. If it still refuses: do not run the loop body, do not arm a new wake, and
+    leave the file. Only when the line itself offers `rm` and you know the loop is yours
+    and should go on: do as in the branch above.
   - **present** (yours, or no owner) → the loop is live → run the **engaged-gate** (below) first, then continue the iteration via Step 1.5 (staleness sanity check) then Step 2 (loop body).
   - **absent** (`show` fails with `no marker`) → the loop already ended (the marker is removed at loop-end); this
     re-fire is a **MISFIRE** (stale-marker misfire failure mode). Do NOT run the loop body, and do NOT
@@ -349,6 +356,13 @@ pending-work — not just an "I'm looping" flag.
 Write it with `start`, which takes the JSON on stdin. `start` creates the marker and
 records your session as its owner. It refuses to replace another session's marker.
 If you mean to take that loop over, run `claim --reason TEXT` first, then `start`.
+
+If the line is about the JSON you passed (it names `start input`, or says `start needs
+one JSON object`), correct the JSON and run `start` again. If `start` refuses for any
+other reason, say the line and try once more. If it still refuses, the loop has not
+started: arm no wake. Only when the line itself offers `rm` and you know that the marker
+is your loop's: run that `rm`, then `start` again. Otherwise leave what is there and ask
+the user.
 
 ```bash
 # Cadence FIRST, into a variable: a failed lookup (older plugin without --cadence, missing tool)
@@ -621,9 +635,19 @@ cannot be stale.)*
       which falls back to the configured default. It prints `loop_marker_set: <KEY>
       set` on success. It refuses (exit 1, one stderr line) on a missing or
       unparseable marker, and on another session's marker. Only `start`
-      creates one. If the write is refused because another session owns the
-      marker, Step 0's rule applies: decide there, and do not re-arm unless you
-      claimed.
+      creates one.
+
+      If the write is refused, the work of this iteration is still done: do not
+      run the loop body again, also where Step 0 says to go on.
+      - Another session owns the marker: decide by Step 0's rule. If you claim
+        the marker, write the state again and arm as in c. If not, arm no wake.
+      - Any other reason: say the line and try once more. If it still refuses,
+        write the state to today's history file, say that the marker does not
+        hold it, and run `show`. When `show` says the marker is yours, has no
+        owner, or cannot tell because this session's id is unknown: arm as in c.
+        In every other case go by Step 0's branches. If you claim the marker or
+        write a new one there, write the state into it and arm as in c. If not,
+        arm no wake.
 
    c. **Arm at `cadence_seconds` from the marker, batched with `CronList` in ONE parallel block.**
 
@@ -772,7 +796,7 @@ It prints whose marker it removed and when it was last written. It refuses anoth
 session's marker: that loop is not yours, so leave it. If it is the loop you ran
 (for example before `/clear`), `claim` it first, then `remove`.
 
-A refusal that is not about the owner (the lock, a marker that cannot be read): say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs to another session, leave the marker; if it is the loop you ran, say that its marker stays behind. If `show` fails too, leave the marker and say so. Otherwise run `rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.
+A refusal that is not about the owner (the lock, a marker that cannot be read): say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs to another session, leave the marker; if it is the loop you ran, say that its marker stays behind. If `show` fails too, leave the marker and say so; only when its line offers `rm` and you know that the marker is your loop's, run that `rm`. If its first line says that the owner cannot be told and you do not know that the marker is your loop's, leave it and say so. Otherwise run `rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.
 
 **Triggers for removal:** the loop's work is genuinely done · the user takes
 the wheel back / says stop · a sleep cycle (engram-sleep removes it as part of
