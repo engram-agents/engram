@@ -279,7 +279,7 @@ Useful if a Monitor's teardown is ever in doubt, not a step to run every cycle.
    If the marker has no `kind`, leave `--loop-kind` out: nothing is then cancelled by the second row. That row is reached only by a cron pacer armed with the loop's kind in its loop-meta line; the usual `ScheduleWakeup` pacer is already stopped by step 1, and a cron pacer armed without a kind is kept and named, as the third row says.
 
    Never decide from the rest of the prompt's text, and never from "it is the only cron". If the tool is missing or fails (a tier-filtered build, an unreadable transcript), do NOT fall back to judging the truncated `CronList` lines: delete no cron here, and say on the sleep's final line that the loop's cron pacer, if it had one, was left armed. (Monitors are already stopped by (a) above, unconditionally.)
-3. **Remove the marker** (the load-bearing action). Sleep is the day-end of the whole seat, so it removes the marker whoever owns it. Run `show` first: its first line says whose the marker is, also when the other two commands are refused. Then claim it, so that `remove` works on another session's marker:
+3. **Remove the marker** (the load-bearing action). Sleep is the day-end of the whole seat, so it removes the marker whoever owns it. Run `show` first: when it can read the marker, its first line says whose the marker is, also when the other two commands are refused. Then claim it, so that `remove` works on another session's marker:
 
    ```bash
    "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show | sed -n 1p
