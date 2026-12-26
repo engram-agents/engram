@@ -279,6 +279,16 @@ def test_anothers_stop_leaves_the_loop_state_files(tmp_path):
         assert (home / name).read_text() == '{"of": "the loop session"}', name
 
 
+def test_anothers_marker_is_silent_on_managed_codex_too(tmp_path):
+    def run(owner, name):
+        home = _home(tmp_path, owner, name)
+        return loop_arm(home, ME, env=_env(home, CODEX_PLUGIN_ROOT="/nowhere"))
+
+    plain, other = run(ABSENT, "plain"), run(THEM, "other")
+    assert json.loads(plain[1])["decision"] == "block" and "Codex" in plain[1], plain
+    assert other == (0, "", False)
+
+
 # --- 6: the seat questions and the prompt detector do not ask who owns it ---------------------
 
 def _status(home, src=SRC):
@@ -286,7 +296,9 @@ def _status(home, src=SRC):
             f"sys.path.insert(0, {str(src / 'tools')!r})\n"
             "import _status_derive\n"
             "print(json.dumps(_status_derive._read_loop_mode()))\n")
-    r = subprocess.run([sys.executable, "-c", code], env=_env(home), capture_output=True, text=True, timeout=30)
+    # the id of a session is known to the process, so that an owner check here would show
+    r = subprocess.run([sys.executable, "-c", code], env=_env(home, CLAUDE_CODE_SESSION_ID=ME),
+                       capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
     data = json.loads(r.stdout)
     if data is not None:
@@ -380,6 +392,11 @@ def test_a_hostile_owner_id_is_cut_and_cleaned(tmp_path, line):
         out = json.loads(out)["hookSpecificOutput"]["additionalContext"]
     text = _the_line(out)
     assert "a?b??" + "c" * 75 in text and "c" * 76 not in text, text
+
+
+def test_a_hostile_owner_id_is_cut_and_cleaned_in_the_compact_context(tmp_path):
+    context = compact(_home(tmp_path, "a\nb\x1b\u202e" + "c" * 200), ME, wake=True)[2]
+    assert "(owner a?b??" + "c" * 75 + ", last written" in context, context
 
 
 # --- 8: what else can be at the path -----------------------------------------------------------
@@ -478,6 +495,18 @@ def test_the_command_in_the_line_takes_the_marker_over(tmp_path):
     assert line_start(home, ME) == "" and loop_arm(home, ME)[1]
 
 
+def test_the_line_in_the_plugin_layout_and_a_path_with_a_space(tmp_path):
+    """In a built plugin the hooks sit directly in hooks/, not in hooks/claude/."""
+    root = tmp_path / "a plugin"
+    shutil.copytree(SRC, root, ignore=shutil.ignore_patterns("__pycache__", "skills", "viz", "forum", "hooks"))
+    shutil.copytree(SRC / "hooks" / "claude", root / "hooks", ignore=shutil.ignore_patterns("__pycache__"))
+    home = _home(tmp_path, THEM)
+    r = _run(root / "hooks" / "engram-loop-owner-start-hook.py", home, _payload(ME, source="startup"))
+    line = _the_line(json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"])
+    words = shlex.split(line[line.index("python3 "):line.rindex("]")])
+    assert words == ["python3", str(root / "tools" / "loop_marker_set.py"), "claim", "--reason", "TEXT"]
+
+
 def test_a_dangling_link_reads_as_no_marker(tmp_path):
     home = _home(tmp_path, NO_MARKER, "odd")
     _put(home, "dangling")
@@ -563,10 +592,27 @@ def test_owner_and_time_in_a_line_come_from_one_file(tmp_path):
 
 # --- 9: the shared module missing or failing ---------------------------------------------------
 
+def _tree(tmp_path):
+    """A copy of the source to break.  Under src/engram, or the hooks do not find the shared module
+    even when it is sound, and a case about a broken one says nothing."""
+    src = tmp_path / "tree" / "src" / "engram"
+    shutil.copytree(SRC, src, ignore=shutil.ignore_patterns("__pycache__", "skills", "viz", "forum"))
+    return src
+
+
+def test_the_sound_copy_finds_the_shared_module(tmp_path):
+    src = _tree(tmp_path)
+    for name, reader in READERS.items():
+        plain = reader(_home(tmp_path, ABSENT, f"{name}-plain"), ME, src=src)
+        other = reader(_home(tmp_path, THEM, f"{name}-other"), ME, src=src)
+        assert other != plain, name
+    _check_line(_the_line(line_wake(_home(tmp_path, THEM, "wake"), ME, src=src)))
+    assert "claim --reason" in line_start(_home(tmp_path, THEM, "start"), ME, src=src)
+
+
 @pytest.mark.parametrize("fault", ["missing", "raising"])
 def test_without_the_shared_module_every_reader_is_as_before(tmp_path, fault):
-    src = tmp_path / "tree"
-    shutil.copytree(SRC, src, ignore=shutil.ignore_patterns("__pycache__", "skills", "viz", "forum"))
+    src = _tree(tmp_path)
     module = src / "engram_loop_marker.py"
     if fault == "missing":
         module.unlink(missing_ok=True)
@@ -589,8 +635,7 @@ def test_without_the_shared_module_every_reader_is_as_before(tmp_path, fault):
 
 def test_a_read_that_fails_inside_the_shared_module_honours_the_marker(tmp_path):
     """The module loads, but its read raises: a session is not told that the loop is another's."""
-    src = tmp_path / "tree"
-    shutil.copytree(SRC, src, ignore=shutil.ignore_patterns("__pycache__", "skills", "viz", "forum"))
+    src = _tree(tmp_path)
     module = src / "engram_loop_marker.py"
     text = module.read_text(encoding="utf-8")
     assert text.count("        path = self.path\n") == 1
@@ -608,8 +653,7 @@ def test_a_read_that_fails_inside_the_shared_module_honours_the_marker(tmp_path)
 @pytest.mark.parametrize("args", [("show",), ("start",), ("remove",), ("--string", "state", "x")],
                          ids=["show", "start", "remove", "set"])
 def test_the_tool_refuses_without_the_shared_module(tmp_path, args, fault):
-    src = tmp_path / "tree"
-    shutil.copytree(SRC, src, ignore=shutil.ignore_patterns("__pycache__", "skills", "viz", "forum"))
+    src = _tree(tmp_path)
     module = src / "engram_loop_marker.py"
     if fault == "missing":
         module.unlink()
@@ -625,8 +669,7 @@ def test_the_tool_refuses_without_the_shared_module(tmp_path, args, fault):
 
 def test_a_json_list_marker_is_silent_in_the_arm_hook_also_without_the_shared_module(tmp_path):
     """The earlier read is the fallback, and it can hand the pacer check a list."""
-    src = tmp_path / "tree"
-    shutil.copytree(SRC, src, ignore=shutil.ignore_patterns("__pycache__", "skills", "viz", "forum"))
+    src = _tree(tmp_path)
     (src / "engram_loop_marker.py").unlink()
     home = _home(tmp_path, NO_MARKER)
     _put(home, "list")
