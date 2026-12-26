@@ -306,6 +306,13 @@ class Env:
         self.home = home
         self.mp.setenv("ENGRAM_HOME", str(home))
         self.srv._configure_paths(str(home))
+        # The copy is a store that is already set up. Without this, the first direct open of each new path runs the
+        # one-time setup again (cache rebuilds, the embedding restore flag), which the flag-ON server never does,
+        # so the two arms would differ by the setup and not by the tool.
+        self.core._db_setup_done_paths.add(str((home / "knowledge.db").resolve()))
+        # Likewise the server's once-per-path schema bootstrap, which rebuilds principle_triggers.json on the first
+        # tool call on a path: without this every call on an armed copy looks like it writes a cache.
+        self.srv._schema_bootstrap_paths.add(str((home / "knowledge.db").resolve()))
         return home
 
     def close(self):
