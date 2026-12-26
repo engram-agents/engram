@@ -760,6 +760,30 @@ def test_stale_pool_doc_citation_does_not_fuse_across_surfaces():
     assert "ob_1999" in ids and "ob_1999" in second
 
 
+def test_stale_pool_doc_citation_counts_markdown_underscore_emphasis():
+    server = _pool_server()
+    cited = ["ob_1250", "cs_0043"]
+    text = "_ob_1250_ and __cs_0043__"
+
+    assert _cited_scan(server, cited + ["ob_1999"], text) == {"ob_1999"}
+
+
+def test_stale_pool_doc_citation_recognises_every_id_prefix():
+    """The prefixes come from engram_core, so a new node type is covered without
+    editing this test."""
+    server = _pool_server()
+    core = sys.modules["engram_core"]
+    query_mod = sys.modules["engram_query"]
+    ids = [f"{prefix}_{number}" for prefix in sorted(set(core.TYPE_PREFIX.values()))
+           for number in ("0007", "12345")]
+    _cite(server, " ".join(ids))
+
+    cited, _ = query_mod._load_protection_surfaces()
+    assert set(ids) <= cited, sorted(set(ids) - cited)
+
+    assert _cited_scan(server, ["ob_12345", "ob_19999"], "see ob_12345") == {"ob_19999"}
+
+
 def test_stale_pool_classifies_every_status_the_resolver_writes():
     """Each (type, status) pair built from the resolver's constants is either
     closed in the scan or listed here as deliberately open. A new outcome

@@ -8468,7 +8468,9 @@ def engram_query_pattern(payload_json: str) -> str:
                   for long (re-engagement candidates). Definitions, axioms,
                   cornerstones, feeling reports, closed nodes and paused
                   goals never enter; each type takes at most a third of the
-                  places unless places would stay empty.
+                  places unless places would stay empty. Protected nodes (a
+                  tripwire, a doc citation, or enough live edges) are left
+                  out too.
                 - cornerstone_candidate: high-importance observations/
                   derivations being cited recently (distinct current citers
                   gained in the preset's recent window, not lifetime;

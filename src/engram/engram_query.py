@@ -409,9 +409,12 @@ def _pattern_open_question_answerable(
 _PROTECTION_EDGE_DEGREE_FLOOR = 2
 
 
-# A node id cited in prose: two lowercase letters, "_", digits. No letter, digit
-# or underscore may come directly before it, and the digits are taken whole.
-_CITED_NODE_ID = re.compile(r"(?<![A-Za-z0-9_])[a-z]{2}_[0-9]+")
+# A node id cited in prose: two lowercase letters, "_", digits, taken whole. It
+# may not continue a longer token (a letter or digit, with or without one "_",
+# directly before it), so Markdown underscore emphasis still counts. Not
+# engram_ids.NODE_ID_RE: its word boundaries miss an id followed by a letter or
+# underscore, or wrapped in underscores.
+_CITED_NODE_ID = re.compile(r"(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)[a-z]{2}_[0-9]+")
 
 
 def _load_protection_surfaces() -> tuple[set[str], set[str]]:
