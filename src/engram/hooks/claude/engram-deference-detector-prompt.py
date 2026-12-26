@@ -215,9 +215,9 @@ def _is_cron_prompt(prompt: str, loop_marker_path: str) -> bool:
     try:
         marker = _load_loop_marker_json(loop_marker_path)
         stored = marker.get("loop_prompt", "")
-        if stored and stripped == stored.strip():
+        if isinstance(stored, str) and stored and stripped == stored.strip():
             return True
-    except (OSError, ValueError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         pass
     return False
 
@@ -454,7 +454,7 @@ def main() -> None:
     try:
         with open_regular_text(DEFERENCE_MARKER_PATH) as f:
             marker = json.load(f)
-    except (OSError, ValueError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         # Stale or corrupt marker — clean up and bail.
         try:
             os.remove(DEFERENCE_MARKER_PATH)
@@ -463,12 +463,12 @@ def main() -> None:
         _emit_hook_fire(session_id, transcript_path, int((time.perf_counter() - _t0) * 1000), 0)
         sys.exit(0)
 
-    if not marker.get("pending"):
+    if isinstance(marker, dict) and not marker.get("pending"):
         _emit_hook_fire(session_id, transcript_path, int((time.perf_counter() - _t0) * 1000), 0)
         sys.exit(0)
 
-    hits = marker.get("hits", [])
-    if not hits:
+    hits = marker.get("hits") if isinstance(marker, dict) else None
+    if not DeferenceNote.usable_hits(hits):
         try:
             os.remove(DEFERENCE_MARKER_PATH)
         except OSError:

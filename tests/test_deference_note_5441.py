@@ -459,6 +459,30 @@ def test_a_broken_own_note_is_emptied_and_never_shown(home, text):
     assert _note(own(home, A)) == {}
 
 
+DEEP = "[" * 100_000 + "]" * 100_000
+OLD_BROKEN = {k: v for k, v in BROKEN.items() if k not in ("too-large", "hits-a-number-not-pending")} | {"deep": DEEP}
+
+
+@pytest.mark.parametrize("text", list(OLD_BROKEN.values()), ids=list(OLD_BROKEN))
+def test_a_broken_old_file_is_deleted_and_never_shown(home, text):
+    old(home).write_text(text)
+    assert prompt(home, ABSENT) == ""
+    assert not old(home).exists()
+
+
+@pytest.mark.parametrize("module", [True, False], ids=["with-the-module", "without-it"])
+@pytest.mark.parametrize("marker", ['{"loop_prompt": 5}', '{"loop_prompt": ["x"]}', DEEP],
+                         ids=["number", "list", "deep"])
+def test_a_loop_prompt_that_is_no_text_is_no_loop_prompt(home, tmp_path, marker, module):
+    """The hook still reads the prompt as a person's: it writes the cooldown."""
+    src = SRC if module else _copy(tmp_path, "no-module")
+    if not module:
+        (src / "engram_loop_marker.py").unlink()
+    (home / "loop-mode.json").write_text(marker)
+    assert prompt(home, A, text="hello", src=src) == ""
+    assert (home / "deference-cooldown-at.txt").exists()
+
+
 def test_a_reply_without_a_match_empties_a_broken_note(home):
     _put_own(home, A, "{broken")
     stop(home, A, NO_MATCH)

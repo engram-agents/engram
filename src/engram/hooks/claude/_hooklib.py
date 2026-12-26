@@ -1970,6 +1970,12 @@ class DeferenceNote:
         except Exception:
             pass  # every call below then does nothing; the old file is not taken in its stead
 
+    @staticmethod
+    def usable_hits(hits) -> bool:
+        """True for a list the prompt hook can show: not empty, each entry an object with a text."""
+        return isinstance(hits, list) and bool(hits) and all(
+            isinstance(h, dict) and isinstance(h.get("snippet", ""), str) for h in hits)
+
     def save(self, note) -> None:
         """Replace the own note. A folder that is busy or a write that fails drops it."""
         try:
@@ -1994,8 +2000,7 @@ class DeferenceNote:
                 return None, True
             if not note.get("pending"):
                 return None, False
-            if not hits or not all(
-                    isinstance(h, dict) and isinstance(h.get("snippet", ""), str) for h in hits):
+            if not self.usable_hits(hits):
                 return None, True
             return note, True
         except Exception:
