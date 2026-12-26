@@ -20,6 +20,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 
 # Tools are run both from a source tree and from a flattened deployed plugin.
@@ -55,6 +56,7 @@ class Preview:
     """A public-safe description of one frozen snapshot's repair cohort."""
 
     eligible: tuple[tuple[str, str], ...]
+    excluded: tuple[tuple[str, str], ...]
     current_scanned: int
     historical: int
     empty_recipe: int
@@ -126,12 +128,15 @@ def _require_vector_bearing_schema(conn: sqlite3.Connection) -> None:
         vector_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vec_nodes'"
         ).fetchone()
+        nodes_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nodes'"
+        ).fetchone()
     except PreviewRefused:
         raise
     except sqlite3.DatabaseError as exc:
         raise PreviewRefused(f"snapshot schema or integrity check failed ({type(exc).__name__})") from exc
     required = {"id", "type", "claim", "source_title", "predicted_event", "recall_summary", "recall_keywords", "metadata", "embedding", "is_current"}
-    if not required.issubset(columns) or vector_table is None:
+    if not required.issubset(columns) or vector_table is None or nodes_table is None:
         raise PreviewRefused("snapshot lacks the required vector-bearing schema; do not use a stripped dump")
 
 
@@ -160,7 +165,7 @@ def preview_snapshot(snapshot_path: Path | str, engram_home: Path | str) -> Prev
     failure: PreviewRefused | None = None
     inventory: Inventory | None = None
     try:
-        conn = sqlite3.connect(snapshot.as_uri() + "?mode=ro&immutable=1", uri=True)
+        conn = sqlite3.connect(f'file:{quote(str(snapshot))}?mode=ro&immutable=1', uri=True)
         try:
             _require_vector_bearing_schema(conn)
             recipe = _canonical_recipe()
@@ -187,6 +192,7 @@ def preview_snapshot(snapshot_path: Path | str, engram_home: Path | str) -> Prev
 
     return Preview(
         eligible=inventory.eligible,
+        excluded=inventory.excluded,
         current_scanned=inventory.current_scanned,
         historical=inventory.historical,
         empty_recipe=inventory.empty_recipe,
@@ -204,7 +210,10 @@ def preview_snapshot(snapshot_path: Path | str, engram_home: Path | str) -> Prev
     )
 
 
-def _private_manifest_path(path: Path) -> Path:
+def _private_manifest_path(path: Path, snapshot: Path, home: Path) -> Path:
+    """Validate a new private artifact cannot overwrite or sit beside either store."""
+    if not path.is_absolute():
+        raise PreviewRefused("manifest path must be absolute")
     try:
         parent = path.parent.resolve(strict=True)
         mode = stat.S_IMODE(parent.stat().st_mode)
@@ -212,14 +221,35 @@ def _private_manifest_path(path: Path) -> Path:
         raise PreviewRefused(f"cannot use manifest directory ({type(exc).__name__})") from exc
     if not parent.is_dir() or mode & 0o077:
         raise PreviewRefused("manifest directory must already exist and be private to its owner")
-    if not path.is_absolute():
-        raise PreviewRefused("manifest path must be absolute")
-    return path
+
+    destination = parent / path.name
+    live = home / "knowledge.db"
+    store_dirs = (snapshot.parent.resolve(), live.parent.resolve())
+    try:
+        for store_dir in store_dirs:
+            try:
+                parent.relative_to(store_dir)
+            except ValueError:
+                continue
+            raise PreviewRefused("manifest directory must be distinct from both snapshot and live-store directories")
+        protected = (snapshot, Path(str(snapshot) + "-wal"), Path(str(snapshot) + "-shm"),
+                     live, Path(str(live) + "-wal"), Path(str(live) + "-shm"))
+        for source in protected:
+            source_resolved = source.resolve(strict=False)
+            if destination.resolve(strict=False) == source_resolved:
+                raise PreviewRefused("manifest path may not name a snapshot/live store or sidecar")
+            if destination.exists() and source.exists() and os.path.samefile(destination, source):
+                raise PreviewRefused("manifest path may not name a snapshot/live store or sidecar")
+    except OSError as exc:
+        raise PreviewRefused(f"cannot validate manifest destination ({type(exc).__name__})") from exc
+    return destination
 
 
-def write_private_manifest(preview: Preview, manifest_path: Path | str) -> Path:
+def write_private_manifest(preview: Preview, manifest_path: Path | str, engram_home: Path | str) -> Path:
     """Write a versioned, private ID/digest manifest; it contains no claim text or vectors."""
-    destination = _private_manifest_path(Path(manifest_path))
+    destination = _private_manifest_path(
+        Path(manifest_path), Path(preview.snapshot["path"]), Path(engram_home)
+    )
     record = {
         "version": 1,
         "description": preview.description,
@@ -237,6 +267,7 @@ def write_private_manifest(preview: Preview, manifest_path: Path | str) -> Path:
             )
         },
         "eligible": [{"id": node_id, "recipe_sha256": digest} for node_id, digest in preview.eligible],
+        "excluded": [{"id": node_id, "reason": reason} for node_id, reason in preview.excluded],
     }
     try:
         with destination.open("x", encoding="utf-8") as handle:
@@ -253,9 +284,13 @@ def write_private_manifest(preview: Preview, manifest_path: Path | str) -> Path:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", required=True, type=Path, help="operator-named frozen SQLite snapshot")
-    parser.add_argument("--engram-home", required=True, type=Path, help="home whose live store must be refused")
-    parser.add_argument("--manifest", required=True, type=Path, help="absolute path for a new private manifest")
-    return parser.parse_args(argv)
+    parser.add_argument("--dry-run", action="store_true", default=True, help="preview only (the default and only mode)")
+    parser.add_argument("--manifest", type=Path, help="absolute path for a new private manifest")
+    parser.add_argument("--apply", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    if args.apply:
+        parser.error("--apply is not available: this command is preview-only")
+    return args
 
 
 def _public_result(preview: Preview) -> dict[str, Any]:
@@ -278,13 +313,15 @@ def _public_result(preview: Preview) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        preview = preview_snapshot(args.snapshot, args.engram_home)
-        manifest = write_private_manifest(preview, args.manifest)
-    except PreviewRefused as exc:
+        home = owner_read.engram_home()
+        preview = preview_snapshot(args.snapshot, home)
+        manifest = None if args.manifest is None else write_private_manifest(preview, args.manifest, home)
+    except (PreviewRefused, ValueError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     result = _public_result(preview)
-    result["manifest"] = str(manifest)
+    if manifest is not None:
+        result["manifest"] = str(manifest)
     print(json.dumps(result, sort_keys=True))
     return 0
 

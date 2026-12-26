@@ -22,6 +22,7 @@ class Inventory:
     """A deterministic current-node census with no claim text or vectors."""
 
     eligible: tuple[tuple[str, str], ...]
+    excluded: tuple[tuple[str, str], ...]
     current_scanned: int
     historical: int
     empty_recipe: int
@@ -91,9 +92,12 @@ def build_inventory(conn: sqlite3.Connection, current_recipe: Recipe) -> Invento
 
     cursor = conn.cursor()
     cursor.row_factory = sqlite3.Row
-    historical = cursor.execute(
-        "SELECT COUNT(*) AS count FROM nodes WHERE is_current != 1 OR is_current IS NULL"
-    ).fetchone()["count"]
+    historical_rows = cursor.execute(
+        """SELECT id FROM nodes
+           WHERE is_current != 1 OR is_current IS NULL
+           ORDER BY id COLLATE BINARY"""
+    ).fetchall()
+    historical = len(historical_rows)
     rows = cursor.execute(
         """SELECT id,
                   embedding IS NULL AS embedding_is_null,
@@ -106,6 +110,7 @@ def build_inventory(conn: sqlite3.Connection, current_recipe: Recipe) -> Invento
     ).fetchall()
 
     eligible: list[tuple[str, str]] = []
+    excluded: list[tuple[str, str]] = [(row["id"], "historical") for row in historical_rows]
     empty_recipe = 0
     extraction_error = 0
     null_embedding = 0
@@ -131,13 +136,16 @@ def build_inventory(conn: sqlite3.Connection, current_recipe: Recipe) -> Invento
         recipe_digest = _recipe_digest(current_recipe, conn, row["id"])
         if recipe_digest is None:
             extraction_error += 1
+            excluded.append((row["id"], "extraction_error"))
         elif recipe_digest == "":
             empty_recipe += 1
+            excluded.append((row["id"], "empty_recipe"))
         else:
             eligible.append((row["id"], recipe_digest))
 
     return Inventory(
         eligible=tuple(eligible),
+        excluded=tuple(sorted(excluded)),
         current_scanned=len(rows),
         historical=historical,
         empty_recipe=empty_recipe,

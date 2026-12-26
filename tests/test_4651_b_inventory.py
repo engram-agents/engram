@@ -40,7 +40,7 @@ CREATE TABLE nodes (
     recall_keywords TEXT,
     metadata TEXT,
     embedding TEXT,
-    is_current INTEGER NOT NULL
+    is_current INTEGER
 )
 """
 
@@ -225,6 +225,41 @@ def test_inventory_keeps_later_valid_rows_after_blank_recipe_and_controlled_reci
     assert (result.current_scanned, result.empty_recipe, result.extraction_error) == (4, 1, 2)
     assert not hasattr(result, "text")
     assert "private extraction details" not in repr(result)
+
+
+def test_inventory_retains_sorted_reason_only_exclusions_including_null_historical_rows(tmp_path):
+    path = make_db(
+        tmp_path,
+        [
+            {"id": "old-null", "claim": "never extract", "is_current": None},
+            {"id": "valid", "claim": "usable"},
+            {"id": "blank", "claim": "ignored"},
+            {"id": "old-zero", "claim": "never extract", "is_current": 0},
+            {"id": "broken", "claim": "ignored"},
+        ],
+    )
+
+    def recipe(conn, node_id):
+        if node_id == "blank":
+            return "", digest("")
+        if node_id == "broken":
+            raise ValueError("raw extraction details must not be retained")
+        return simple_recipe(conn, node_id)
+
+    conn = open_read_only(path)
+    try:
+        result = build_inventory(conn, recipe)
+    finally:
+        conn.close()
+
+    assert result.excluded == (
+        ("blank", "empty_recipe"),
+        ("broken", "extraction_error"),
+        ("old-null", "historical"),
+        ("old-zero", "historical"),
+    )
+    assert len(result.excluded) == result.historical + result.empty_recipe + result.extraction_error
+    assert "raw extraction details" not in repr(result.excluded)
 
 
 def test_inventory_uses_read_only_connection_without_changing_connection_settings(tmp_path):

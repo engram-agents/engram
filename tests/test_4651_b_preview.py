@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import os
 import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -170,6 +172,37 @@ def test_preview_refuses_a_vectorless_dump_instead_of_calling_it_empty(tmp_path)
         tool.preview_snapshot(snapshot, home)
 
 
+def test_preview_refuses_missing_vec_nodes_on_an_otherwise_valid_nodes_schema(tmp_path):
+    tool = load_tool()
+    home = home_with_live_store(tmp_path)
+    snapshot = make_snapshot(tmp_path / "missing-vec.db", [("node", "text", 1)])
+    conn = sqlite3.connect(snapshot)
+    try:
+        conn.execute("DROP TABLE vec_nodes")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(tool.PreviewRefused, match="vector-bearing schema"):
+        tool.preview_snapshot(snapshot, home)
+
+
+def test_preview_refuses_a_nodes_view_with_the_required_column_names(tmp_path):
+    tool = load_tool()
+    home = home_with_live_store(tmp_path)
+    snapshot = tmp_path / "nodes-view.db"
+    conn = sqlite3.connect(snapshot)
+    try:
+        conn.executescript(SCHEMA.replace("CREATE TABLE nodes", "CREATE TABLE node_source", 1))
+        conn.execute("CREATE VIEW nodes AS SELECT * FROM node_source")
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(tool.PreviewRefused, match="vector-bearing schema"):
+        tool.preview_snapshot(snapshot, home)
+
+
 def test_preview_refuses_a_corrupt_snapshot_instead_of_calling_it_empty(tmp_path):
     tool = load_tool()
     home = home_with_live_store(tmp_path)
@@ -180,7 +213,7 @@ def test_preview_refuses_a_corrupt_snapshot_instead_of_calling_it_empty(tmp_path
         tool.preview_snapshot(snapshot, home)
 
 
-def test_apply_is_not_a_preview_argument(tmp_path):
+def test_apply_is_explicitly_refused_even_with_otherwise_complete_arguments(tmp_path):
     tool = load_tool()
     with pytest.raises(SystemExit):
         tool.parse_args(["--apply", "--snapshot", str(tmp_path / "x.db")])
@@ -190,10 +223,10 @@ def test_private_manifest_is_versioned_and_excludes_claim_text_and_vectors(tmp_p
     tool = load_tool()
     home = home_with_live_store(tmp_path)
     snapshot = make_snapshot(tmp_path / "release-copy.db", [("node", "private claim text", 1)])
-    private = tmp_path / "private"
+    private = tmp_path.parent / f"{tmp_path.name}-private"
     private.mkdir(mode=0o700)
 
-    manifest = tool.write_private_manifest(tool.preview_snapshot(snapshot, home), private / "preview.json")
+    manifest = tool.write_private_manifest(tool.preview_snapshot(snapshot, home), private / "preview.json", home)
 
     raw = manifest.read_text(encoding="utf-8")
     record = __import__("json").loads(raw)
@@ -204,3 +237,134 @@ def test_private_manifest_is_versioned_and_excludes_claim_text_and_vectors(tmp_p
     assert "private claim text" not in raw
     assert '"claim"' not in raw
     assert '"vector"' not in raw
+
+
+def test_manifest_retains_private_exclusion_ids_and_reasons_but_public_result_only_has_counts(tmp_path):
+    tool = load_tool()
+    home = home_with_live_store(tmp_path)
+    snapshot = make_snapshot(
+        tmp_path / "release-copy.db",
+        [("eligible-secret", "usable", 1), ("excluded-secret", "historical", 0)],
+    )
+    private = tmp_path.parent / f"{tmp_path.name}-private"
+    private.mkdir(mode=0o700)
+    preview = tool.preview_snapshot(snapshot, home)
+    manifest = tool.write_private_manifest(preview, private / "preview.json", home)
+
+    assert json.loads(manifest.read_text())["excluded"] == [{"id": "excluded-secret", "reason": "historical"}]
+    public = json.dumps(tool._public_result(preview), sort_keys=True)
+    assert "excluded-secret" not in public
+    assert "eligible-secret" not in public
+
+
+def test_manifest_refuses_snapshot_and_live_sidecars_and_store_directory_aliases(tmp_path):
+    tool = load_tool()
+    home = home_with_live_store(tmp_path)
+    snapshot = make_snapshot(tmp_path / "release-copy.db", [("node", "text", 1)])
+    preview = tool.preview_snapshot(snapshot, home)
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    snapshot_dir_alias = tmp_path / "snapshot-dir-alias"
+    snapshot_dir_alias.symlink_to(tmp_path, target_is_directory=True)
+    home_dir_alias = tmp_path / "home-dir-alias"
+    home_dir_alias.symlink_to(home, target_is_directory=True)
+
+    for destination in (
+        snapshot,
+        Path(str(snapshot) + "-wal"),
+        home / "knowledge.db",
+        Path(str(home / "knowledge.db") + "-shm"),
+        snapshot_dir_alias / "manifest.json",
+        home_dir_alias / "manifest.json",
+    ):
+        with pytest.raises(tool.PreviewRefused):
+            tool.write_private_manifest(preview, destination, home)
+
+
+def test_preview_refuses_when_snapshot_changes_during_the_read(tmp_path, monkeypatch):
+    tool = load_tool()
+    home = home_with_live_store(tmp_path)
+    snapshot = make_snapshot(tmp_path / "release-copy.db", [("node", "text", 1)])
+
+    def mutating_recipe():
+        def recipe(conn, node_id):
+            bytes_before = bytearray(snapshot.read_bytes())
+            bytes_before[-1] ^= 1
+            snapshot.write_bytes(bytes_before)
+            return "text", sha256_text("text")
+        return recipe
+
+    monkeypatch.setattr(tool, "_canonical_recipe", mutating_recipe)
+    before_hash = sha256(snapshot)
+    before_size = snapshot.stat().st_size
+    with pytest.raises(tool.PreviewRefused, match="changed while it was read"):
+        tool.preview_snapshot(snapshot, home)
+    assert snapshot.stat().st_size == before_size
+    assert sha256(snapshot) != before_hash
+
+
+def test_preview_accepts_a_real_vec0_snapshot(tmp_path):
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    tool = load_tool()
+    home = home_with_live_store(tmp_path)
+    snapshot = tmp_path / "real-vec0.db"
+    conn = sqlite3.connect(snapshot)
+    try:
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.executescript(
+            SCHEMA.replace(
+                "CREATE TABLE vec_nodes (node_id TEXT PRIMARY KEY, embedding BLOB);",
+                """CREATE VIRTUAL TABLE vec_nodes USING vec0(
+                    node_id TEXT PRIMARY KEY,
+                    embedding float[384] distance_metric=cosine
+                );""",
+            )
+        )
+        conn.execute(
+            "INSERT INTO nodes (id, type, claim, metadata, embedding, is_current) VALUES ('node', 'observation', 'text', '{}', NULL, 1)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert tool.preview_snapshot(snapshot, home).eligible == (("node", sha256_text("text")),)
+
+
+@pytest.mark.parametrize("extra", [[], ["--dry-run"]])
+def test_cli_default_and_explicit_dry_run_make_no_artifact_or_store_change(tmp_path, extra):
+    home = home_with_live_store(tmp_path)
+    snapshot = make_snapshot(tmp_path / "release-copy.db", [("node", "text", 1)])
+    snapshot_before = sha256(snapshot)
+    live_before = sha256(home / "knowledge.db")
+    home_entries_before = sorted(entry.name for entry in home.iterdir())
+    env = os.environ | {"ENGRAM_HOME": str(home)}
+    completed = subprocess.run(
+        [sys.executable, str(TOOL_PATH), "--snapshot", str(snapshot), *extra],
+        env=env, text=True, capture_output=True, check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert "manifest" not in json.loads(completed.stdout)
+    assert sha256(snapshot) == snapshot_before
+    assert sha256(home / "knowledge.db") == live_before
+    assert sorted(entry.name for entry in home.iterdir()) == home_entries_before
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["home", "release-copy.db"]
+
+
+def test_cli_has_no_engram_home_override_and_refuses_apply_before_writing(tmp_path):
+    home = home_with_live_store(tmp_path)
+    snapshot = make_snapshot(tmp_path / "release-copy.db", [("node", "text", 1)])
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    env = os.environ | {"ENGRAM_HOME": str(home)}
+    completed = subprocess.run(
+        [sys.executable, str(TOOL_PATH), "--apply", "--snapshot", str(snapshot), "--manifest", str(private / "preview.json")],
+        env=env, text=True, capture_output=True, check=False,
+    )
+
+    assert completed.returncode == 2
+    assert "--apply" in completed.stderr
+    assert not (private / "preview.json").exists()
+    with pytest.raises(SystemExit):
+        load_tool().parse_args(["--engram-home", str(home), "--snapshot", str(snapshot)])
