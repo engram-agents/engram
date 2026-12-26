@@ -237,7 +237,10 @@ def test_start_refuses_bad_input(tmp_path, text, seeded):
     if seeded:
         _seed(home, ME)
         before = _snapshot(home)
-    _assert_refusal(_run(home, "start", stdin=text))
+    r = _run(home, "start", stdin=text)
+    _assert_refusal(r)
+    # the words by which engram-loop Step 1 tells a wrong input from every other refusal
+    assert "start input" in r.stderr or "start needs one JSON object" in r.stderr, r.stderr
     if seeded:
         assert _snapshot(home) == before
     else:
@@ -1281,9 +1284,9 @@ def test_step_1_says_what_to_do_when_start_refuses_what_is_at_the_path():
     text = (SKILLS / "engram-loop" / "SKILL.md").read_text(encoding="utf-8")
     step = " ".join(text[text.index("## Step 1 "):text.index("## Step 1.5")].split())
     assert step.count(
-        "If the line says that the start input is wrong (it names `start input`), correct the JSON and run `start` "
-        "again. If `start` refuses for any other reason, say the line and try once more. If it still refuses, the loop has "
-        "not started: arm no wake. Only when the line itself offers `rm` and you know that the marker is your loop's: "
+        "If the line is about the JSON you passed (it names `start input`, or says `start needs one JSON object`), "
+        "correct the JSON and run `start` again. If `start` refuses for any other reason, say the line and try once "
+        "more. If it still refuses, the loop has not started: arm no wake. Only when the line itself offers `rm` and you know that the marker is your loop's: "
         "run that `rm`, then `start` again. Otherwise leave what is there and ask the user.") == 1
     school = (SKILLS / "engram-school-day" / "SKILL.md").read_text(encoding="utf-8")
     assert school.count("(see engram-loop SKILL.md, also for what to do if it refuses)") == 1

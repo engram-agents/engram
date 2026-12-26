@@ -357,11 +357,12 @@ Write it with `start`, which takes the JSON on stdin. `start` creates the marker
 records your session as its owner. It refuses to replace another session's marker.
 If you mean to take that loop over, run `claim --reason TEXT` first, then `start`.
 
-If the line says that the start input is wrong (it names `start input`), correct the
-JSON and run `start` again. If `start` refuses for any other reason, say the line and
-try once more. If it still refuses, the loop has not started: arm no wake. Only when
-the line itself offers `rm` and you know that the marker is your loop's: run that `rm`,
-then `start` again. Otherwise leave what is there and ask the user.
+If the line is about the JSON you passed (it names `start input`, or says `start needs
+one JSON object`), correct the JSON and run `start` again. If `start` refuses for any
+other reason, say the line and try once more. If it still refuses, the loop has not
+started: arm no wake. Only when the line itself offers `rm` and you know that the marker
+is your loop's: run that `rm`, then `start` again. Otherwise leave what is there and ask
+the user.
 
 ```bash
 # Cadence FIRST, into a variable: a failed lookup (older plugin without --cadence, missing tool)
