@@ -14,7 +14,12 @@ Rulings of the design seat that the cells pin:
     store, never degrades to a keyword-only answer, never retries, and embeds nothing after the refusal.
   * A `needs_vectors` reply whose `texts` is not a list of at most 200 strings is refused by the server BEFORE it
     embeds anything (typed `rejected`, reason `invalid_texts`), never truncated. A list within the bound whose
-    request is over the byte cap stays the client's `request_too_large`, passed on unchanged.
+    request is over the byte cap stays the client's `request_too_large`, passed on unchanged. The list rule holds
+    for EVERY `needs_vectors` reply, a reply without the `texts` key is out of bounds, and the refusal has the same
+    six keys as every refusal the agent sees.
+  * Inside a lend `embed_batch` obeys it as `embed` does: the lent vectors in the order asked; `embed`'s error for
+    a text that was not lent, with nothing embedded; today's unavailable answer (None) when available=False. It
+    never loads a model. Outside a lend it is unchanged.
 
 The names the cells rely on:
   * flag `engramd.embedding_reads_via_owner`, absent = OFF, read through the shared resolver;
@@ -603,6 +608,52 @@ def test_b2_an_unavailable_lend_answers_embed_as_todays_unavailable_embedder(fx,
     with core.lend_vectors({}, name, available=False):
         assert core._embedder.embed("x", name) == todays
     assert fx.model.encoded == [], fx.model.encoded
+
+
+def test_control_embed_batch_outside_a_lend_is_todays(fx):
+    """Control for the three cells below: outside a lend `embed_batch` loads the model once and embeds in order."""
+    name, loads = fx.model_name(), fx.model.loads
+    assert fx.core._embedder.embed_batch(["beta text", "alpha text"], name) == [standin("beta text"),
+                                                                               standin("alpha text")]
+    assert fx.model.encoded == ["beta text", "alpha text"] and fx.model.loads == loads + 1
+
+
+def test_b2_embed_batch_in_a_lend_returns_the_lent_vectors_in_the_order_asked(fx):
+    """B2. All texts lent, one of them asked twice: the lent vectors in the asked order, no model; another model
+    name is `LentVectorError`, as for `embed`. Mutant: `embed_batch` left as it is (it loads the model)."""
+    core, name, loads = fx.core, fx.model_name(), fx.model.loads
+    alpha, beta = [0.25] * DIM, [0.5] * DIM
+    with core.lend_vectors({"alpha text": alpha, "beta text": beta}, name):
+        assert core._embedder.embed_batch(["beta text", "alpha text", "beta text"], name) == [beta, alpha, beta]
+        with pytest.raises(core.LentVectorError):
+            core._embedder.embed_batch(["alpha text"], name + "-other")
+    assert fx.model.encoded == [] and fx.model.loads == loads, (fx.model.encoded, fx.model.loads - loads)
+
+
+def test_b2_embed_batch_in_a_lend_raises_for_a_text_that_was_not_lent(fx):
+    """B2. One unlent text among lent ones: `VectorNotLent` naming it, and nothing embedded. Mutant: leave the unlent
+    text out of the answer, or send it to the model."""
+    core, name, loads = fx.core, fx.model_name(), fx.model.loads
+    with core.lend_vectors({"alpha text": [0.25] * DIM, "beta text": [0.5] * DIM}, name):
+        with pytest.raises(core.VectorNotLent) as missing:
+            core._embedder.embed_batch(["alpha text", "never lent", "beta text"], name)
+    assert missing.value.text == "never lent"
+    assert fx.model.encoded == [] and fx.model.loads == loads, (fx.model.encoded, fx.model.loads - loads)
+
+
+def test_b2_embed_batch_in_an_unavailable_lend_answers_as_todays_unavailable_embedder(fx, monkeypatch):
+    """B2. `available=False`: what `embed_batch` answers today with embeddings disabled (None), no model. Mutant:
+    `embed_batch` asks only `is_available` of the real embedder, or raises there."""
+    core, name = fx.core, fx.model_name()
+    with monkeypatch.context() as mp:
+        mp.setenv("ENGRAM_NO_EMBEDDINGS", "1")
+        todays = core._embedder.embed_batch(["alpha text"], name)
+    assert todays is None
+    fx.model.encoded.clear()
+    loads = fx.model.loads
+    with core.lend_vectors({}, name, available=False):
+        assert core._embedder.embed_batch(["alpha text"], name) is None
+    assert fx.model.encoded == [] and fx.model.loads == loads, (fx.model.encoded, fx.model.loads - loads)
 
 
 def _marking_library(tmp_path, monkeypatch) -> Path:
@@ -1367,8 +1418,11 @@ def _assert_refusal(reply: dict, tool: str, refusal: dict):
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("reason", ["model_mismatch", "invalid_vectors"])
-@pytest.mark.parametrize("call", INDEX_CALLS, ids=INDEX_IDS)
+@pytest.mark.parametrize("call,reason", [
+    pytest.param(call, reason, id=f"{name}-{reason}")
+    for reason in ("model_mismatch", "invalid_vectors") for name, call in zip(INDEX_IDS, INDEX_CALLS)
+] + [pytest.param((PATTERN, pattern_payload("stale_load_bearing")), "model_mismatch",
+                  id="stale_load_bearing-model_mismatch")])  # a pattern that embeds nothing
 def test_c1_a_refusal_from_the_owner_reaches_the_agent_and_nothing_else_happens(fx, monkeypatch, call, reason):
     """C1. The owner answers the tool request `rejected`: the agent gets that refusal, after ONE tool request, with
     nothing embedded after it and no store open on the server's side. Mutant: on a rejection, run the direct body,
@@ -1504,23 +1558,57 @@ OUT_OF_BOUNDS_TEXTS = {
     "too_many": [f"wanted text {i}" for i in range(201)],
     "not_a_list": "amber basalt",
     "holds_a_non_string": ["amber basalt", 7],  # the good one first: check all before embedding any
+    "missing_key": ABSENT,  # a `needs_vectors` reply with no `texts` at all
 }
+
+
+def _needs_vectors(texts) -> dict:
+    return {"status": "needs_vectors"} if texts is ABSENT else {"status": "needs_vectors", "texts": texts}
+
+
+def _assert_invalid_texts(text: str, listed):
+    """The refusal in S-3a's six-key form; the wording of detail and remedy is free, no listed text is echoed."""
+    reply = json.loads(text)
+    assert set(reply) == {"status", "tool", "reason", "error", "detail", "remedy"}, sorted(reply)
+    assert (reply["status"], reply["reason"], reply["tool"]) == ("rejected", "invalid_texts", PATTERN), reply
+    assert "invalid_texts" in reply["error"], reply
+    assert all(isinstance(reply[k], str) and reply[k].strip() for k in ("detail", "remedy")), reply
+    items = [] if listed is ABSENT else [listed] if isinstance(listed, str) else listed
+    assert [t for t in items if isinstance(t, str) and t in text] == [], reply
 
 
 @requires_linux_owner
 @pytest.mark.parametrize("case", sorted(OUT_OF_BOUNDS_TEXTS))
 def test_c3_texts_out_of_bounds_are_refused_before_anything_is_embedded(fx, case):
-    """C3. A `needs_vectors` reply that lists 201 texts, is not a list, or holds a non-string: `rejected` /
-    `invalid_texts`, nothing embedded, no second request. Mutant: no bound, truncation to 200, or checking each text
-    as it is embedded."""
+    """C3. A `needs_vectors` reply that lists 201 texts, is not a list, holds a non-string or has no `texts`:
+    `rejected` / `invalid_texts`, nothing embedded, no second request. Mutant: no bound, truncation to 200, checking
+    each text as it is embedded, or reading a missing key as an empty list."""
+    listed = OUT_OF_BOUNDS_TEXTS[case]
     fx.set_flag(True)
     with fx.owner() as o:
-        _stub_tool_answers(o, lambda n: {"status": "needs_vectors", "texts": OUT_OF_BOUNDS_TEXTS[case]})
+        _stub_tool_answers(o, lambda n: _needs_vectors(listed))
         tap = Tap(o)
-        reply = json.loads(fx.call(PATTERN, pattern_payload("open_question_answerable")))
-    assert (reply.get("status"), reply.get("reason"), reply.get("tool")) == ("rejected", "invalid_texts", PATTERN), reply
+        text = fx.call(PATTERN, pattern_payload("open_question_answerable"))
+    _assert_invalid_texts(text, listed)
     assert tap.served == ["ping", PATTERN], tap.served
     assert fx.model.encoded == [], fx.model.encoded[:3]
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("case", sorted(OUT_OF_BOUNDS_TEXTS))
+def test_c3_texts_out_of_bounds_in_a_later_round_are_refused_too(fx, case):
+    """C3 (later round). The first reply lists two good texts, the second is out of bounds: the same refusal after
+    two tool requests, with only the first list embedded. Mutant: check the list of the first reply only."""
+    listed = OUT_OF_BOUNDS_TEXTS[case]
+    good = ["first good text", "second good text"]
+    fx.set_flag(True)
+    with fx.owner() as o:
+        _stub_tool_answers(o, lambda n: _needs_vectors(good if n == 1 else listed))
+        tap = Tap(o)
+        text = fx.call(PATTERN, pattern_payload("open_question_answerable"))
+    _assert_invalid_texts(text, listed)
+    assert tap.served == ["ping", PATTERN, PATTERN], tap.served
+    assert sorted(fx.model.encoded) == sorted(good), fx.model.encoded[:3]
 
 
 @requires_linux_owner
