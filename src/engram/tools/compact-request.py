@@ -23,7 +23,9 @@ A wake is DECLARED when ``$ENGRAM_HOME/loop-mode.json`` exists (readable or not:
 heartbeat is the wake and the two flags stay optional), or when BOTH ``--wake-armed-at`` and ``--wake-for``
 are given and non-empty (a one-shot wake the caller armed; no shape check beyond non-empty). A marker
 that is certainly another session's than ``--session`` (#5368) is not a wake, and the context then says
-that this session has no loop. Without a
+that this session has no loop. That holds only for a
+full session id (a lower-case UUID): ``--session`` is typed by hand, and any other text does not show whose the marker
+is, so the marker is honoured. Without a
 declared wake the tool refuses: a compaction that nothing wakes afterwards can leave the seat idle (part
 of #4426, interim until the compaction mod submits its own continuation).
 
@@ -78,6 +80,8 @@ _ANCHOR_RE = re.compile(r"^## From this session", re.MULTILINE)
 _CHECKPOINT_HEADER_RE = re.compile(r"^## (?:Nap \(turn \d+\)|Turn \d+) — (\S+)", re.MULTILINE)
 _LOOP_WAKE_RE = re.compile(r"loop[-_]?wake", re.IGNORECASE)
 _LOOP_FIELDS = ("kind", "pacer", "cadence_seconds", "activated")
+# Claude Code and Codex session ids both have this form.
+_FULL_SESSION_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 # The first stderr line is all a seat may ever see of this refusal (the nap backstop hook surfaces it once), so it
@@ -259,6 +263,9 @@ def _marker_module():
 def _another_sessions_loop(path: Path, session: str):
     """``(owner, written)`` when the marker is certainly another session's than ``session`` (the
     ``--session`` argument), else None. Any failure: None."""
+    # a shortened or mistyped id would differ from every owner: it proves nothing
+    if not _FULL_SESSION_ID_RE.fullmatch(session):
+        return None
     try:
         answer, owner, written = _marker_module().whose(path, session)
     except Exception:  # noqa: BLE001
