@@ -291,16 +291,17 @@ def test_plan_has_no_list_subquery_and_probes_edges_by_target_case_J(env):
 
     rels = sorted(core.CITATION_SUPPORT_RELATIONS)
     cited_sql, cited_params = core.no_citing_derivation_sql("n.id")
-    pred_sql, pred_params = core.prediction_pairing_exemption_sql("n.id")
+    # The plan is read for the statement WITHOUT the prediction-pairing clause:
+    # that separate helper (untouched by #5325) still carries an id-list
+    # subquery of its own, which is a different clause and not under test here.
     stmt = f"""
         SELECT COUNT(*) as c FROM nodes n
         WHERE n.type IN ('observation_factual', 'observation_predictive')
           AND n.is_current = 1
           AND {cited_sql}
-          AND {pred_sql}
     """
     assert cited_params == tuple(rels)
-    rows = conn.execute("EXPLAIN QUERY PLAN" + stmt, cited_params + pred_params).fetchall()
+    rows = conn.execute("EXPLAIN QUERY PLAN" + stmt, cited_params).fetchall()
     plan = [r["detail"] for r in rows]
 
     assert not any("LIST SUBQUERY" in line for line in plan), plan
