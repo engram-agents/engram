@@ -329,13 +329,17 @@ def test_every_band_of_anothers_banner_is_the_ordinary_one(tmp_path, tokens):
 
 @pytest.mark.parametrize("message", ["Done.", "Should I proceed?"])
 def test_anothers_turn_leaves_the_pending_deference_marker(tmp_path, message):
+    """Neither the own note (#5441) nor the old file: the Stop hook is out before it looks at them."""
     home = _home(tmp_path, THEM)
-    pending = home / "deference-detected.json"
-    pending.write_text('{"pending": true, "of": "the loop session"}')
-    before = pending.read_bytes()
+    own = home / "state" / "minds" / ME / "main" / "deference-detected.json"
+    own.parent.mkdir(parents=True)
+    old = home / "deference-detected.json"
+    for path in (own, old):
+        path.write_text('{"pending": true, "hits": [{"label": "x", "snippet": "of an earlier reply"}]}')
+    before = own.read_bytes(), old.read_bytes()
     r = _run(_hook(SRC, "engram-deference-detector-stop.py"), home,
-             _payload(ME, last_assistant_message=message))
-    assert r.returncode == 0 and pending.read_bytes() == before
+             _payload(ME, last_assistant_message=message, transcript_path=_transcript(home, 10)))
+    assert r.returncode == 0 and (own.read_bytes(), old.read_bytes()) == before
 
 
 def test_anothers_stop_leaves_the_loop_state_files(tmp_path):

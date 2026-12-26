@@ -196,6 +196,19 @@ STATES = [
         "when_missing": "The prompt hook shows nothing and makes no folder, so at most one hint is lost.",
     },
     {
+        "name": "deference-detected-shared",
+        "scope": "mind",
+        "about": "The old file of `deference-detected`. It names no session, so another session without a place of "
+                 "its own can be shown it. Used only by a session with no usable session id or with no state "
+                 "module. A session with its own place never shows it.",
+        "writers": ["hooks/claude/engram-deference-detector-stop.py",
+                    "hooks/claude/engram-deference-detector-prompt.py (removes it)"],
+        "shape": "json",
+        "where": "deference-detected.json",
+        "grows": "fixed",
+        "sensitive": True,
+    },
+    {
         "name": "deference-cooldown-at",
         "scope": "seat",
         "about": "When a person last typed, to quiet the deference detector. A plain text time, not JSON. Shared by every session.",
@@ -415,7 +428,7 @@ STATES = [
     {
         "name": "loop-mode",
         "scope": "mind",
-        "about": "The loop marker. It names its owner session (`owner_session`). The drowsiness banner, the deference Stop hook, the loop-arm Stop hook and compact-request treat a session that is certainly not the owner as not in a loop, and the session-start and loop-wake lines tell it so. No owner check: the deference prompt hook, which only asks whether a text is the stored loop prompt, loop_prompt.py, and the status derivation (forum.py and the forum prompt hook), which asks whether the seat is in a loop. The engram-loop skill creates it with `tools/loop_marker_set.py start`.",
+        "about": "The loop marker. It names its owner session (`owner_session`). The drowsiness banner, the deference Stop hook, the loop-arm Stop hook and compact-request treat a session that is certainly not the owner as not in a loop, and the session-start and loop-wake lines tell it so. The deference prompt hook shows a session's own note only when the loop is not certainly another session's. No owner check: that hook's question whether a text is the stored loop prompt, loop_prompt.py, and the status derivation (forum.py and the forum prompt hook), which asks whether the seat is in a loop. The engram-loop skill creates it with `tools/loop_marker_set.py start`.",
         "writers": ["the engram-loop skill", "tools/loop_marker_set.py"],
         "shape": "json",
         "where": "loop-mode.json",
