@@ -113,6 +113,10 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- The deference detector's note belongs to the session whose reply it describes. It is kept in that
+  session's state folder, so a second session on the same data directory is no longer shown it and no longer
+  uses it up. A session with no usable id, or without the state module, still uses the old shared file
+  `deference-detected.json`. A session with its own place deletes such a file unshown [part of #5441].
 - `compact-request.py` now refuses a `--session` that is not a full session id (a shortened id, capitals, a
   placeholder). Before, it could write a request that no session uses, and the nap backstop hook then took
   the nap's compaction as already asked for. The deference prompt hook no longer ends with a traceback on a loop marker

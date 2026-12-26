@@ -36,8 +36,8 @@ STATES = [
         "scope": "mind",
         "about": "The path of one mind's transcript, as {\"path\": \"<absolute path>\"}. Cleanup stats it, "
                  "never opens it, to see whether the mind is still in use. Written at session start for the "
-                 "main mind, and by a recall hook before it writes the recall memory or the shown record of a "
-                 "mind, main or helper.",
+                 "main mind, by a recall hook before it writes the recall memory or the shown record of a "
+                 "mind, main or helper, and by the deference Stop hook before it writes its note.",
         "writers": ["hooks/claude/engram-state-start-hook.py", "hooks/claude/engram-lesson-tripwire-hook.py",
                     "hooks/claude/_hooklib.py"],
         "shape": "json",
@@ -181,16 +181,23 @@ STATES = [
     {
         "name": "deference-detected",
         "scope": "mind",
-        "about": "A finding of the deference detector, waiting for the next prompt. It names no session, so another session can get it.",
-        "writers": ["hooks/claude/engram-deference-detector-stop.py"],
+        "about": "A finding of the deference detector, waiting for the next prompt of the same main session. "
+                 "A session with no usable session id, or with no state module, still uses the old file "
+                 "deference-detected.json in the data directory, which names no session. A session that has "
+                 "its own place deletes an old file unshown when it is in a loop. A helper has no such note.",
+        "writers": ["hooks/claude/engram-deference-detector-stop.py",
+                    "hooks/claude/engram-deference-detector-prompt.py"],
         "shape": "json",
-        "where": "deference-detected.json",
+        "where": "state/",
         "grows": "fixed",
         "sensitive": True,
+        "on_compact": "keep",
+        "lost": "A finding that no prompt has shown yet.",
+        "when_missing": "The prompt hook shows nothing and makes no folder, so at most one hint is lost.",
     },
     {
         "name": "deference-cooldown-at",
-        "scope": "mind",
+        "scope": "seat",
         "about": "When a person last typed, to quiet the deference detector. A plain text time, not JSON. Shared by every session.",
         "writers": ["hooks/claude/engram-deference-detector-prompt.py"],
         "shape": "json",
@@ -1079,8 +1086,10 @@ STATES = [
     {
         "name": "deference-detector-log",
         "scope": "seat",
-        "about": "One line for each scan of the deference detector. It names rules, not text. Plain text.",
-        "writers": ["hooks/claude/engram-deference-detector-stop.py"],
+        "about": "One line for each scan of the deference detector, and one when a leftover note is deleted "
+                 "unshown. It names rules and counts, not text. Plain text.",
+        "writers": ["hooks/claude/engram-deference-detector-stop.py",
+                    "hooks/claude/engram-deference-detector-prompt.py"],
         "shape": "rows",
         "where": "deference-detector.log",
         "grows": "can grow",

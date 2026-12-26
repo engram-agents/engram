@@ -251,8 +251,9 @@ def test_the_text_is_the_same_from_either_place(home):
 
 
 def _copy(tmp_path, name, fault=None):
-    """A copy of the source tree; `fault` is added to (or replaces) its state module."""
-    tree = tmp_path / name
+    """A copy of the source tree; `fault` is added to (or replaces) its state module. The copy keeps
+    the `src/engram` path, which is how the hooks of a checkout find their runtime modules."""
+    tree = tmp_path / name / "src" / "engram"
     shutil.copytree(SRC, tree, ignore=shutil.ignore_patterns("__pycache__", "node_modules"))
     if fault is not None:
         mode, text = fault
@@ -296,8 +297,6 @@ def test_a_failing_state_call_changes_no_output(home, tmp_path, fault):
     got = prompt(home, A, src=tree)
     # a note that can be read is shown as before, also when it cannot be emptied
     assert got == (shown if fault in ("write", "prepare") else "")
-    if fault == "store":
-        return  # no store: the hook takes the old place, where the leftover is this session's note
     assert not old(home).exists()
     assert stop(home, A, src=tree).stdout == ""
     assert not old(home).exists()
@@ -470,7 +469,6 @@ def test_a_reply_without_a_match_empties_a_broken_note(home):
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root opens a folder of mode 0000")
 def test_a_prompt_opens_nothing_in_the_others_folder(home):
-    _loop(home, B)
     stop(home, B, MATCH_B)
     stop(home, A)
     want = _run(PROMPT, home, _payload(home, B, prompt="<loop-wake> go"))

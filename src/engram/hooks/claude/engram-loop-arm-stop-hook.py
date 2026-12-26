@@ -381,7 +381,7 @@ LOOP_MARKER_PATH = os.path.join(ENGRAM_HOME, "loop-mode.json")
 
 # This hook's OWN byte-offset state file -- never shared with
 # engram-stop-hook.py's `.write-nudge-last-fire.json` or
-# engram-deference-detector-stop.py's `deference-detected.json`.
+# the note of engram-deference-detector-stop.py (state `deference-detected`).
 _LOOP_ARM_STATE_FILE = os.path.join(ENGRAM_HOME, ".loop-arm-nudge-last-fire.json")
 
 # #1855: the largest transcript size any delta scan in this invocation used
