@@ -1,7 +1,14 @@
 """Cells for #5438 (unit S-3b of #2652): the three embedding reads run in the owner on LENT vectors.
 
-Written BEFORE the implementation (contract-first). Cells B1 to B9 are red until the feature exists; the
-`test_control_*` cells are green before it and must stay green.
+Written BEFORE the implementation (contract-first). Cells B1 to B10 and the cells named `test_v2_*` are red
+until the feature exists; the `test_control_*` cells are green before it and must stay green.
+
+Three rulings of the design seat that the cells pin:
+  * "At most 3 times" means THREE owner calls of `engram_query_pattern` in all, not one call plus three retries.
+  * A request without a `vectors` block, with `vectors: null`, or with a block that is not an object, is refused
+    by the owner with `invalid_vectors`. The owner never falls back to an embedder of its own.
+  * Lent state belongs to the one call: it ends when the call ends, also by an exception, and no other thread
+    sees it.
 
 The names the cells rely on:
   * flag `engramd.embedding_reads_via_owner`, absent = OFF, read through the shared resolver;
@@ -32,6 +39,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import threading
 import time
 import types
 import uuid
@@ -40,7 +48,7 @@ from pathlib import Path
 import pytest
 
 from _owner_platform import requires_linux_owner
-from test_s3a_tool_reads_5297 import ABSENT, Env, FakeOwner, _guidance, real_owner_process
+from test_s3a_tool_reads_5297 import ABSENT, Env, FakeOwner, OpenSpy, _guidance, real_owner_process
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "engram"
 EMBED_FLAG = "embedding_reads_via_owner"
@@ -280,11 +288,14 @@ class EmbedEnv(Env):
         block.update(override)
         return block
 
-    def ask(self, owner, method, payload: str, vectors: dict) -> dict:
-        """One request straight into the owner's dispatch: the wire reply dict."""
+    def ask(self, owner, method, payload: str, vectors) -> dict:
+        """One request straight into the owner's dispatch: the wire reply dict. `vectors=ABSENT` sends none."""
+        params = {"payload_json": payload}
+        if vectors is not ABSENT:
+            params["vectors"] = vectors
         return owner._dispatch({
             "contract_version": self.ec.CONTRACT_VERSION, "method": method,
-            "params": {"payload_json": payload, "vectors": vectors}, "request_id": uuid.uuid4().hex,
+            "params": params, "request_id": uuid.uuid4().hex,
         }, time.monotonic() + 30)
 
 
@@ -413,7 +424,8 @@ def test_control_the_pattern_names_read_from_source_are_the_registry(fx):
 @requires_linux_owner
 def test_b1_surface_reply_is_equal_on_both_paths(fx):
     """B1. `engram_surface` through the owner equals the direct reply apart from elapsed-time fields, in one owner
-    call. Mutant: in the server, send the vector of `query` instead of `embed_query or query` (or drop the lent
+    call. The B1 cells are also v2 cell 6 (the same vector gives the same ranking on both paths): whole replies,
+    ranked ids included, are compared. Mutant: in the server, send the vector of `query` instead of `embed_query or query` (or drop the lent
     vector's use in the body): the embed_query payload turns this red."""
     off = [fx.call(SURFACE, p) for p in SURFACE_PAYLOADS]
     assert "query_embedding" in json.loads(off[2]) and json.loads(off[3]).get("match_count") == 0, off[2:]
@@ -508,11 +520,83 @@ def test_b2_lend_vectors_answers_only_what_was_lent(fx):
     assert core._embedder.embed("outside text", name) == before
 
 
-@requires_linux_owner
-def test_b2_a_real_owner_process_never_imports_the_model_library(fx, monkeypatch, tmp_path):
-    """B2. A separate owner process, with an importable stand-in `sentence_transformers` that leaves a marker when
-    imported, answers surface and both embedding patterns and never imports it. Mutant: in the owner, call the real
-    `is_available()` (which imports the library) or load the model while handling one of the three methods."""
+@pytest.mark.parametrize("available", [True, False], ids=["available", "unavailable"])
+def test_b2_a_lend_ends_when_its_block_raises(fx, available):
+    """B2. An exception inside `lend_vectors` ends the lend: `is_available` and `embed` are today's again.
+    Mutant: set the lent state, `yield`, clear it, without `try`/`finally` (or a token reset)."""
+    core, name = fx.core, fx.model_name()
+    before = core._embedder.embed("outside text", name), core._embedder.embed("lent text", name)
+    with pytest.raises(RuntimeError, match="raised inside the lend"):
+        with core.lend_vectors({"lent text": [0.25] * DIM}, name, available=available):
+            raise RuntimeError("raised inside the lend")
+    assert core._embedder.is_available() is True
+    assert (core._embedder.embed("outside text", name), core._embedder.embed("lent text", name)) == before
+
+
+@pytest.mark.parametrize("inner", ["returns", "raises", "unavailable"])
+def test_b2_when_a_nested_lend_ends_the_outer_one_is_back(fx, inner):
+    """B2. After an inner lend ends (by return, by exception, or one saying available=False), the outer one answers
+    again, and only with its own texts. Mutant: on exit, clear the lent state instead of restoring the one that
+    was set before."""
+    core, name = fx.core, fx.model_name()
+    outer_vector, inner_vector = [0.25] * DIM, [0.5] * DIM
+    with core.lend_vectors({"outer text": outer_vector}, name):
+        with contextlib.suppress(RuntimeError):
+            with core.lend_vectors({"inner text": inner_vector}, name, available=inner != "unavailable"):
+                if inner != "unavailable":
+                    assert core._embedder.embed("inner text", name) == inner_vector
+                if inner == "raises":
+                    raise RuntimeError("raised inside the inner lend")
+        assert core._embedder.is_available() is True
+        assert core._embedder.embed("outer text", name) == outer_vector
+        with pytest.raises(core.VectorNotLent):
+            core._embedder.embed("inner text", name)
+
+
+@pytest.mark.parametrize("available", [True, False], ids=["available", "unavailable"])
+def test_b2_a_lend_is_not_seen_by_another_thread(fx, available):
+    """B2. While one thread holds a lend, `is_available` and `embed` on a second thread answer as today, for the
+    lent text and for one that was not lent. Mutant: keep the lent state in a module or instance attribute."""
+    core, name = fx.core, fx.model_name()
+    lend = core.lend_vectors
+    lent = [0.25] * DIM
+    today = (True, core._embedder.embed("lent text", name), core._embedder.embed("never lent", name))
+    go, seen = threading.Event(), []
+
+    def other():
+        go.wait(10)
+        try:
+            seen.append((core._embedder.is_available(), core._embedder.embed("lent text", name),
+                         core._embedder.embed("never lent", name)))
+        except BaseException as exc:  # recorded, asserted on the lending thread
+            seen.append(exc)
+
+    thread = threading.Thread(target=other, daemon=True)
+    thread.start()
+    with lend({"lent text": lent} if available else {}, name, available=available):
+        go.set()
+        thread.join(10)
+        assert not thread.is_alive(), "the second thread is blocked by the lend"
+        assert core._embedder.is_available() is available, "the lend was not active while the other thread ran"
+    assert seen == [today], seen
+
+
+def test_b2_an_unavailable_lend_answers_embed_as_todays_unavailable_embedder(fx, monkeypatch):
+    """B2. Inside `lend_vectors({}, model, available=False)`, `embed` returns what today's disabled embedder returns
+    and never reaches the model. Mutant: `available=False` changes `is_available` only, or `embed` raises
+    `VectorNotLent` there."""
+    core, name = fx.core, fx.model_name()
+    with monkeypatch.context() as mp:
+        mp.setenv("ENGRAM_NO_EMBEDDINGS", "1")
+        todays = core._embedder.embed("x", name)
+    fx.model.encoded.clear()
+    with core.lend_vectors({}, name, available=False):
+        assert core._embedder.embed("x", name) == todays
+    assert fx.model.encoded == [], fx.model.encoded
+
+
+def _marking_library(tmp_path, monkeypatch) -> Path:
+    """Put a stand-in `sentence_transformers` on a child process's path; returns the marker it writes when imported."""
     marker = tmp_path / "imported"
     package = tmp_path / "lib" / "sentence_transformers"
     package.mkdir(parents=True)
@@ -525,6 +609,35 @@ def test_b2_a_real_owner_process_never_imports_the_model_library(fx, monkeypatch
     subprocess.run([sys.executable, "-c", "import sentence_transformers"], check=True)
     assert marker.exists(), "the marker mechanism must work, or its absence proves nothing"
     marker.unlink()
+    return marker
+
+
+@requires_linux_owner
+def test_b2_a_real_owner_process_refuses_a_request_without_vectors(fx, monkeypatch, tmp_path):
+    """B2. Asked of a separate owner process with no `vectors` block, or `vectors: null`, each method answers the
+    typed `invalid_vectors` rejection and the model library stays unimported; the same process then answers a
+    request that has one. Mutant: the owner treats a missing block as "nothing lent" and uses its own embedder."""
+    marker = _marking_library(tmp_path, monkeypatch)
+    calls = [(SURFACE, SURFACE_PAYLOADS[0]), (PATTERN, pattern_payload("open_question_answerable")),
+             (PATTERN, pattern_payload("stale_load_bearing")), (QUERY, QUERY_PAYLOADS[0])]
+    sock = fx.ec.socket_path_for_home(fx.home)
+    with real_owner_process(fx):
+        for method, payload in calls:
+            for params in ({"payload_json": payload}, {"payload_json": payload, "vectors": None}):
+                res = fx.ec.read(method, params, timeout=10.0, socket_path=sock)
+                assert isinstance(res, fx.ec.Rejected) and res.reason == "invalid_vectors", (method, params, res)
+        good = fx.ec.read(SURFACE, {"payload_json": SURFACE_PAYLOADS[0], "vectors": fx.vectors(QUERY_TEXT)},
+                          timeout=10.0, socket_path=sock)
+        assert isinstance(good, fx.ec.Ok), good
+    assert not marker.exists(), "the owner process imported the model library"
+
+
+@requires_linux_owner
+def test_b2_a_real_owner_process_never_imports_the_model_library(fx, monkeypatch, tmp_path):
+    """B2. A separate owner process, with an importable stand-in `sentence_transformers` that leaves a marker when
+    imported, answers surface and both embedding patterns and never imports it. Mutant: in the owner, call the real
+    `is_available()` (which imports the library) or load the model while handling one of the three methods."""
+    marker = _marking_library(tmp_path, monkeypatch)
     calls = [(SURFACE, SURFACE_PAYLOADS[0])] + [(PATTERN, pattern_payload(n)) for n in EMBEDDING_PATTERNS]
     off = [fx.call(*c) for c in calls]
     fx.set_flag(True)
@@ -637,7 +750,7 @@ def test_b4_a_question_added_at_every_round_is_refused_after_three(own_env):
 # ===================================================================================== B5: bad vectors
 
 
-def _bad_block(fx, case: str, text: str) -> dict:
+def _bad_block(fx, case: str, text: str):
     good = standin(text)
     block = fx.vectors(text)
     if case == "short":
@@ -654,6 +767,24 @@ def _bad_block(fx, case: str, text: str) -> dict:
         block["data"] = ["!!!not base64!!!"]
     elif case == "model":
         block["model"] = block["model"] + "-other"
+    elif case == "long":
+        block["data"] = [encode_vector(good + [0.0])]
+    elif case == "nan_last":
+        block["data"] = [encode_vector(good[:-1] + [float("nan")])]
+    elif case == "inf_last":
+        block["data"] = [encode_vector(good[:-1] + [float("inf")])]
+    elif case == "data_extra":
+        block["data"] = block["data"] * 2
+    elif case == "absent":
+        return ABSENT
+    elif case == "null":
+        return None
+    elif case == "non_dict":
+        return [block]
+    elif case == "model_missing":
+        del block["model"]
+    elif case == "model_not_str":
+        block["model"] = 7
     else:
         raise AssertionError(case)
     return block
@@ -661,11 +792,15 @@ def _bad_block(fx, case: str, text: str) -> dict:
 
 @requires_linux_owner
 @pytest.mark.parametrize("method", [SURFACE, PATTERN])
-@pytest.mark.parametrize("case", ["short", "nan", "inf", "zero", "count", "base64", "model"])
+@pytest.mark.parametrize("case", ["short", "nan", "inf", "zero", "count", "base64", "model", "long", "nan_last",
+                                  "inf_last", "data_extra", "absent", "null", "non_dict", "model_missing",
+                                  "model_not_str"])
 def test_b5_bad_vectors_are_refused_by_name_before_any_search(fx, monkeypatch, case, method):
-    """B5. A wrong length, a non-finite value, a zero vector, a count mismatch, bad base64 (all `invalid_vectors`)
-    or another model name (`model_mismatch`) is refused before any search runs, while the same request with good
-    vectors answers. Mutant: skip the model check (the `model` case), or validate after the search."""
+    """B5. A wrong length (either side), a non-finite value (first or last index), a zero vector, a count mismatch
+    (either side), bad base64, a block that is absent, null or not an object, a model that is missing or not a
+    string (all `invalid_vectors`) or another model name (`model_mismatch`) is refused before any search runs, while
+    the same request with good vectors answers. Mutant: skip the model check (the `model` case), check only
+    `len < 384` (`long`) or only the first value (`nan_last`, `inf_last`), or validate after the search."""
     text = QUERY_TEXT if method == SURFACE else Q_CLAY[0]
     payload = SURFACE_PAYLOADS[0] if method == SURFACE else pattern_payload("open_question_answerable")
     searched = []
@@ -684,6 +819,36 @@ def test_b5_bad_vectors_are_refused_by_name_before_any_search(fx, monkeypatch, c
             [fx.ask(o, method, payload, fx.vectors()).get("texts", [None])][0])
         good = fx.ask(o, method, payload, fx.vectors(*good_texts))
     assert good.get("status") == "ok" and searched, good
+
+
+def _zero_sum_vector() -> list:
+    """A unit float32 vector whose components sum to exactly zero."""
+    half = _to_float32([math.sqrt(0.5)] * DIM)[0]
+    return [half, -half] + [0.0] * (DIM - 2)
+
+
+def test_control_the_zero_sum_vector_is_a_valid_vector(fx, monkeypatch):
+    """Control for the B5 cell below: the vector has 384 finite float32 values, norm 1, component sum exactly 0, and
+    today's surface searches with it."""
+    vector = _zero_sum_vector()
+    assert len(vector) == DIM and all(math.isfinite(x) for x in vector) and _to_float32(vector) == vector
+    assert sum(vector) == 0.0 and abs(math.sqrt(sum(x * x for x in vector)) - 1.0) < 1e-6
+    monkeypatch.setattr(fx.core._embedder, "embed", lambda text, model: vector)
+    assert "error" not in json.loads(fx.call(SURFACE, SURFACE_PAYLOADS[0]))
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("method", [SURFACE, PATTERN])
+def test_b5_a_valid_vector_whose_components_sum_to_zero_is_accepted(fx, method):
+    """B5 (positive). Vectors that are unit length with a component sum of zero are answered. Mutant: test for the
+    zero vector with `sum(v) == 0`."""
+    payload = SURFACE_PAYLOADS[0] if method == SURFACE else pattern_payload("open_question_answerable")
+    with fx.owner() as o:
+        texts = [QUERY_TEXT] if method == SURFACE else fx.ask(o, method, payload, fx.vectors()).get("texts")
+        assert texts, "the owner named no texts to lend"
+        block = fx.vectors(*texts, data=[encode_vector(_zero_sum_vector())] * len(texts))
+        reply = fx.ask(o, method, payload, block)
+    assert reply.get("status") == "ok", reply
 
 
 # ===================================================================================== B6: embedder down
@@ -713,31 +878,116 @@ def test_b6_surface_with_the_embedder_down_equals_todays_keyword_only_reply(fx, 
     assert normalise(on) == normalise(off)
 
 
+@requires_linux_owner
+@pytest.mark.parametrize("name", PATTERNS)
+def test_b6_query_pattern_with_the_embedder_down_equals_todays_keyword_only_reply(fx, monkeypatch, name):
+    """B6. Every pattern, the server's embedder down: the owner path gives the direct keyword-only reply in ONE call
+    (no `needs_vectors` round) and every request carries a block that says available=false. While the owner handles a
+    request the disabling variable is removed, so only the block can tell it; no model is reached. Mutant: the
+    server says available=true (or sends no block), or the owner asks its own embedder whether it is available."""
+    payload = pattern_payload(name)
+    up = fx.call(PATTERN, payload)
+    monkeypatch.setenv("ENGRAM_NO_EMBEDDINGS", "1")
+    off = fx.call(PATTERN, payload)
+    assert (normalise(off) != normalise(up)) == (name in EMBEDDING_PATTERNS), (off, up)
+    fx.set_flag(True)
+    fx.model.encoded.clear()
+    with fx.owner() as o:
+        real = o._dispatch
+
+        def owner_side_embedder_up(request, deadline):
+            with pytest.MonkeyPatch.context() as mp:
+                mp.delenv("ENGRAM_NO_EMBEDDINGS", raising=False)
+                return real(request, deadline)
+
+        o._dispatch = owner_side_embedder_up
+        tap = Tap(o)
+        on = fx.call(PATTERN, payload)
+    assert tap.served == ["ping", PATTERN], (tap.served, on[:300])
+    blocks = [r["params"].get("vectors") for m, r, _ in tap.calls if m == PATTERN]
+    assert [b and b.get("available") for b in blocks] == [False], blocks
+    assert normalise(on) == normalise(off)
+    assert fx.model.encoded == [], fx.model.encoded
+
+
 # ===================================================================================== B7: query and its write
+
+
+PERSON_NAME = "Amber Basalt Cobalt Dune"  # the query's own words, so the person ranks among the summary results
+
+
+def _add_person_with_moments(env) -> str:
+    reply = json.loads(env.srv.engram_add_person(payload_json=json.dumps({"name": PERSON_NAME})))
+    pid = reply["person_id"]
+    for description in ("first moment", "second moment"):
+        env.tool("engram_add_special_moment", person_id=pid, description=description, node_id=env.ids[0])
+    env.embed_all()
+    return pid
+
+
+def _query_write_state(env, pid: str):
+    """(the person row, its metadata parsed, {node id: recall_count})."""
+    conn = sqlite3.connect(str(env.home / "knowledge.db"))
+    conn.row_factory = sqlite3.Row
+    try:
+        columns = [r[1] for r in conn.execute("PRAGMA table_info(nodes)") if r[1] != "embedding"]
+        row = dict(conn.execute(f"SELECT {','.join(columns)} FROM nodes WHERE id=?", (pid,)).fetchone())
+        counts = dict(conn.execute("SELECT id, COALESCE(recall_count,0) FROM nodes"))
+    finally:
+        conn.close()
+    meta = json.loads(row.pop("metadata"))
+    for moment in meta["special_moments"]:
+        moment.pop("added_at", None)
+    for stamp in ("created_at", "updated_at"):  # the two graphs were built at different instants
+        row.pop(stamp, None)
+    return row, meta, counts
+
+
+def _query_write_change(before, after) -> dict:
+    """What one call changed: person columns, person metadata keys, recall counts."""
+    def changed(a, b):
+        return {k: (a.get(k), b.get(k)) for k in set(a) | set(b) if a.get(k) != b.get(k)}
+
+    return {"row": changed(before[0], after[0]), "metadata": changed(before[1], after[1]),
+            "recall_counts": changed(before[2], after[2])}
 
 
 @requires_linux_owner
 def test_b7_query_with_the_flag_on_touches_once_and_the_owner_refuses_a_writing_query(own_env):
-    """B7. Flag ON: the server runs a default `engram_query` itself (the owner is not asked) and each result is
-    touched exactly once; the owner method answers refresh_recall=false as the direct path does and refuses the
-    default (writing) query with `tool_read_write_refused`, changing nothing. Mutant: route the default `query` to
-    the owner (refused there: the server assertions turn red)."""
-    env = own_env()
+    """B7. Flag ON: the server runs a default `engram_query` itself (the owner is not asked) and it writes what the
+    flag-OFF call writes on an equal graph, once: each result's recall touch and the person's special-moment cursor.
+    With refresh_recall=false the store is unchanged; the owner method answers that as the direct path does and
+    refuses the default (writing) query with `tool_read_write_refused`, changing nothing. Mutant: route the default
+    `query` to the owner, or add an owner-side or server-side step that touches or advances the cursor again (or
+    drops the cursor advance) with the flag ON."""
     default = json.dumps({"query": QUERY_TEXT})
 
-    def recall_counts(ids):
-        return {i: env._sql("SELECT COALESCE(recall_count,0) FROM nodes WHERE id=?", (i,))[0][0] for i in ids}
+    def one_default_call(env, pid):
+        before = _query_write_state(env, pid)
+        reply = json.loads(env.call(QUERY, default))
+        change = _query_write_change(before, _query_write_state(env, pid))
+        return reply, change
 
-    expected_ids = [r["id"] for r in json.loads(env.call(QUERY, QUERY_PAYLOADS[0]))["results"]]
-    assert expected_ids
-    before = recall_counts(expected_ids)
+    plain = own_env()
+    pid = _add_person_with_moments(plain)
+    direct_reply, direct_change = one_default_call(plain, pid)
+    expected_ids = [r["id"] for r in direct_reply["results"]]
+    assert pid in expected_ids, direct_reply
+    assert direct_change["metadata"] == {"special_moment_cursor": (None, 1)}, direct_change
+    assert direct_change["recall_counts"] == {i: (0, 1) for i in expected_ids}, direct_change
+
+    env = own_env()
+    assert _add_person_with_moments(env) == pid
     env.set_flag(True)
     with env.owner() as o:
         tap = Tap(o)
-        reply = json.loads(env.call(QUERY, default))
+        reply, change = one_default_call(env, pid)
         assert [r["id"] for r in reply.get("results", [])] == expected_ids, reply
         assert tap.served == [], tap.served
-        assert recall_counts(expected_ids) == {i: n + 1 for i, n in before.items()}
+        assert change == direct_change, (change, direct_change)
+        unchanged = env.digest()
+        assert "results" in json.loads(env.call(QUERY, QUERY_PAYLOADS[0]))
+        assert env.digest() == unchanged, "refresh_recall=false wrote with the flag ON"
         env.set_flag(ABSENT)
         direct = env.call(QUERY, QUERY_PAYLOADS[0])
         digest = env.digest()
@@ -805,11 +1055,13 @@ def test_b9_owner_down_is_unavailable_and_nothing_is_embedded(fx, call):
     a direct read, and the server embeds nothing. Mutant: embed before the ping, or fall back to the direct body."""
     fx.set_flag(True)
     fx.model.encoded.clear()
+    loads = fx.model.loads
     reply = json.loads(fx.call(*call))
     assert reply.get("status") == "unavailable" and reply.get("reason") == "down", reply
     assert reply["tool"] == call[0]
     _guidance(reply)
     assert fx.model.encoded == [], fx.model.encoded
+    assert fx.model.loads == loads, "the model was loaded for a call that asked the owner for nothing"
 
 
 @requires_linux_owner
@@ -823,9 +1075,231 @@ def test_b9_an_owner_serving_another_store_is_rejected_and_nothing_is_embedded(f
     try:
         fx.set_flag(True)
         fx.model.encoded.clear()
+        loads = fx.model.loads
         reply = json.loads(fx.call(*call))
     finally:
         owner.close()
     assert reply.get("status") == "rejected" and reply.get("reason") == "owner_store_mismatch", reply
     assert owner.ops == ["ping"], owner.ops
     assert fx.model.encoded == [], fx.model.encoded
+    assert fx.model.loads == loads, "the model was loaded before the store identity was checked"
+
+
+# ===================================================================================== B10: the vector index
+
+
+INDEX_CALLS = [(SURFACE, SURFACE_PAYLOADS[0])] + [(PATTERN, pattern_payload(n)) for n in EMBEDDING_PATTERNS]
+INDEX_IDS = ["surface", *EMBEDDING_PATTERNS]
+_INDEX_QUERY = re.compile(r"\bvec_nodes\b.*\bMATCH\b", re.S)
+
+
+class IndexTap:
+    """Traces every connection opened from now on and records (thread, connection) for each statement that queries
+    the vector table. A statement SQLite cannot prepare (extension not loaded) is never traced."""
+
+    def __init__(self, mp):
+        self.hits = []
+        real_connect = sqlite3.connect
+
+        def connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+
+            def trace(sql):
+                if _INDEX_QUERY.search(sql) and not sql.startswith("--"):
+                    self.hits.append((threading.get_ident(), conn))
+
+            conn.set_trace_callback(trace)
+            return conn
+
+        mp.setattr(sqlite3, "connect", connect)
+
+    def here(self):
+        return [c for t, c in self.hits if t == threading.get_ident()]
+
+    def elsewhere(self):
+        return [c for t, c in self.hits if t != threading.get_ident()]
+
+
+@pytest.mark.parametrize("call", INDEX_CALLS, ids=INDEX_IDS)
+def test_control_the_direct_path_queries_the_vector_index(fx, monkeypatch, call):
+    """Control for B10: the counter sees the index query of the direct path, so a zero on the owner path means
+    something."""
+    index = IndexTap(monkeypatch)
+    fx.call(*call)
+    assert index.here(), call
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("call", INDEX_CALLS, ids=INDEX_IDS)
+def test_b10_the_owner_path_queries_the_vector_index_as_the_direct_path_does(fx, monkeypatch, call):
+    """B10. Surface and both embedding patterns run at least one index query (`MATCH` on the vector table) on both
+    paths, counted on the real connections. Mutant: the owner does not load the extension on its read connection
+    (the search then falls back to the Python loop and the owner-side count is zero)."""
+    index = IndexTap(monkeypatch)
+    direct = fx.call(*call)
+    assert index.here(), "no index query on the direct path"
+    index.hits.clear()
+    fx.set_flag(True)
+    with fx.owner() as o:
+        tap = Tap(o)
+        on = fx.call(*call)
+    assert call[0] in tap.served, (tap.served, on[:300])
+    assert index.elsewhere(), "the owner ran no index query"
+    assert index.here() == [], "the server queried the index itself"
+    assert normalise(on) == normalise(direct)
+
+
+def test_control_extension_loading_left_on_is_what_lets_sql_load_an_extension():
+    """Control for the next cell: with loading switched on, `load_extension` through SQL works; switched off again it
+    is refused as "not authorized"."""
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.enable_load_extension(True)
+        conn.execute("SELECT load_extension(?)", (sqlite_vec.loadable_path(),)).fetchall()
+        conn.enable_load_extension(False)
+        with pytest.raises(sqlite3.OperationalError, match="not authorized"):
+            conn.execute("SELECT load_extension(?)", (sqlite_vec.loadable_path(),)).fetchall()
+    finally:
+        conn.close()
+
+
+@requires_linux_owner
+def test_b10_the_owner_read_connection_refuses_load_extension_after_opening(fx, monkeypatch):
+    """B10. On the owner connection that ran the index query, `load_extension` through SQL is refused. Mutant: load
+    the extension and leave extension loading switched on."""
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    index = IndexTap(monkeypatch)
+    fx.set_flag(True)
+    with fx.owner():
+        on = fx.call(*INDEX_CALLS[0])
+        owners = index.elsewhere()
+        assert owners, ("the owner ran no index query", on[:300])
+        with pytest.raises(sqlite3.OperationalError, match="not authorized"):
+            owners[0].execute("SELECT load_extension(?)", (sqlite_vec.loadable_path(),)).fetchall()
+
+
+def _break_vector_extension(mp, fx, sqlite_vec):
+    """Every later load of the extension fails, by either route (`sqlite_vec.load` or `load_extension(path)`)."""
+    missing = str(fx.base / "no-such-extension")
+    mp.setattr(sqlite_vec, "loadable_path", lambda: missing)
+    mp.setattr(fx.core, "_VEC_BACKEND_AVAILABLE", fx.core._VEC_BACKEND_AVAILABLE)  # restored at teardown
+
+
+def test_control_the_broken_extension_fails_to_load(fx, monkeypatch):
+    """Control for the next cell: the breakage really makes `sqlite_vec.load` fail."""
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    _break_vector_extension(monkeypatch, fx, sqlite_vec)
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.enable_load_extension(True)
+        with pytest.raises(sqlite3.OperationalError):
+            sqlite_vec.load(conn)
+    finally:
+        conn.close()
+
+
+def _answer(reply: dict):
+    """The part of a surface or pattern reply that says what was found."""
+    return [r["id"] for r in reply["results"]] if "results" in reply else reply["match_count"]
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("call", INDEX_CALLS, ids=INDEX_IDS)
+def test_b10_an_owner_that_cannot_load_the_extension_says_so_in_the_reply(fx, monkeypatch, call):
+    """B10. With loading made to fail in the owner, the tool still answers and its reply carries the top-level field
+    `vector_index` with the value `unavailable`. THIS CELL FIXES THAT NAME AND PLACE. Mutant: fall back to the Python
+    loop without saying so."""
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    direct = json.loads(fx.call(*call))
+    assert "vector_index" not in direct, direct
+    fx.set_flag(True)
+    _break_vector_extension(monkeypatch, fx, sqlite_vec)
+    with fx.owner() as o:
+        tap = Tap(o)
+        on = json.loads(fx.call(*call))
+    assert call[0] in tap.served, (tap.served, on)
+    assert on.get("vector_index") == "unavailable", on
+    assert _answer(on) == _answer(direct), (on, direct)
+
+
+# ===================================================================================== v2 3b: the server opens nothing
+
+
+OPEN_CALLS = [(SURFACE, SURFACE_PAYLOADS[0])] + [(PATTERN, pattern_payload(n)) for n in PATTERNS]
+OPEN_IDS = ["surface", *PATTERNS]
+
+
+@pytest.mark.parametrize("call", OPEN_CALLS, ids=OPEN_IDS)
+def test_control_the_open_counter_sees_the_flag_off_call(fx, monkeypatch, call):
+    """Control for v2 3b: with the flag OFF the same counter is above zero."""
+    fx.call(*call)  # one-time setup and schema bootstrap
+    spy = OpenSpy(fx, monkeypatch)
+    fx.call(*call)
+    assert spy.attributed, call
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("call", OPEN_CALLS, ids=OPEN_IDS)
+def test_v2_3b_with_the_flag_on_the_server_opens_the_store_zero_times(fx, monkeypatch, call):
+    """v2 3b. Flag ON: surface and every pattern open the store zero times on the server's side, counted at
+    `sqlite3.connect` with the store's path and at `_get_db` (the schema bootstrap is S-3a's named exception).
+    Mutant: the server opens the store to collect the pattern's texts, or runs any part of the body itself."""
+    fx.call(*call)
+    spy = OpenSpy(fx, monkeypatch)
+    fx.set_flag(True)
+    with fx.owner() as o:
+        tap = Tap(o)
+        spy.records.clear()  # the owner started on this thread: its start-up opens are not the server's
+        reply = fx.call(*call)
+        opens = [(kind, [n for _, n in stack][-4:]) for kind, _, stack in spy.attributed]
+    assert call[0] in tap.served, (tap.served, reply[:300])
+    assert opens == [], opens
+
+
+# ===================================================================================== v2 9 and 10
+
+
+@requires_linux_owner
+def test_v2_9_after_a_call_that_raised_the_next_one_on_the_thread_uses_its_own_vectors(fx, monkeypatch):
+    """v2 9. Two requests dispatched on ONE thread, the first raising inside the lent call. Nothing lent is left on
+    the thread, and the second sees its own vector and a read lender. Mutant: set the lent vectors or the
+    connection without restoring them on an exception, or keep the first call's vectors."""
+    core = fx.core
+    first, second = standin(QUERY_TEXT), standin("nickel opal pearl quartz")
+    assert first != second
+    real = fx.query_mod._search_nodes
+    seen = []
+
+    def probe(*args, **kwargs):
+        conn = core._get_db()
+        seen.append((core._embedder.embed(QUERY_TEXT, fx.model_name()), isinstance(conn, core.LentConnection)))
+        if len(seen) == 1:
+            raise RuntimeError("raised inside the lent call")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(fx.query_mod, "_search_nodes", probe)
+    with fx.owner() as o:
+        raised = fx.ask(o, SURFACE, SURFACE_PAYLOADS[0], fx.vectors(QUERY_TEXT, data=[encode_vector(first)]))
+        assert raised.get("reason") == "tool_read_body_failed", raised
+        assert core._LENT_PROVIDER.get() is None
+        assert core._embedder.embed("not lent to anyone", fx.model_name()) == standin("not lent to anyone")
+        reply = fx.ask(o, SURFACE, SURFACE_PAYLOADS[0], fx.vectors(QUERY_TEXT, data=[encode_vector(second)]))
+    assert reply.get("status") == "ok", reply
+    assert seen[0] == (first, True), seen[0][1]
+    assert seen[1:] and all(s == (second, True) for s in seen[1:]), [s[1] for s in seen]
+
+
+@requires_linux_owner
+def test_v2_10_a_writing_query_is_refused_at_its_write_statement(own_env):
+    """v2 10 (the `engram_query` arm; S-3a's own cell covers a generic body). A default `engram_query` asked of the
+    owner method issues its recall UPDATE on the read connection, is refused at that statement, and no row
+    changes. Mutant: give this method a writable connection."""
+    env = own_env()
+    with env.owner() as o:
+        digest = env.digest()
+        reply = env.ask(o, QUERY, json.dumps({"query": QUERY_TEXT}), env.vectors(QUERY_TEXT))
+        assert reply.get("status") == "rejected" and reply.get("reason") == "tool_read_write_refused", reply
+        refused = o._tool_read_lent.refused_writes
+        assert refused and refused[0][0].lstrip().upper().startswith("UPDATE"), refused
+    assert env.digest() == digest, "a row changed"
