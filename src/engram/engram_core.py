@@ -2410,6 +2410,57 @@ def prediction_pairing_exemption_sql(target_col: str = "n.id") -> "tuple[str, tu
     return sql, tuple(_PREDICTION_PAIRING_RELATIONS_SORTED)
 
 
+def no_citing_derivation_sql(target_col: str = "n.id") -> "tuple[str, tuple[str, ...]]":
+    """NOT-EXISTS SQL fragment + params: does no derivation or theory cite `target_col`? (#5325)
+
+    The one home of the "is this observation cited" test, shared by
+    engram_stats.py (``uncited_observations``) and engram_lifecycle.py (the
+    reflect list). The source node is reached with a JOIN on its primary key.
+    The earlier form, ``e.source_id IN (SELECT id FROM nodes WHERE type IN
+    (...))``, was planned as a correlated list walk and took seconds on a
+    store of tens of thousands of nodes; the join takes milliseconds and gives
+    the same answer. Do not rewrite it as ``NOT IN (SELECT e.target_id ...)``:
+    that form is NULL-unsafe.
+
+    Deliberately NO ``is_current`` test on the source node ``s``: a superseded
+    derivation that cites an observation still counts as citing it, as it did
+    in the earlier form. An edge whose source names no node never joins, so
+    it cites nothing.
+
+    The edge alias is ``e`` and the source alias is ``s``; the caller's own
+    query must not reuse them at the same level (the pairing helper above also
+    uses ``e``, which is fine: each lives in its own subquery).
+
+    Args:
+        target_col: the observation node's id column in the caller's query.
+            Guarded to a bare identifier or ``table.column`` for the same
+            reason as in ``prediction_pairing_exemption_sql``.
+
+    Returns:
+        (sql_fragment, params): an already-parenthesised ``NOT EXISTS (...)``
+        and the CITATION_SUPPORT_RELATIONS values, in sorted order, for its
+        placeholders. Embed the fragment with an f-string and put `params` in
+        the position the fragment appears.
+
+    Raises:
+        ValueError: if `target_col` is not a bare SQL identifier or
+            `table.column` reference.
+    """
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?", target_col):
+        raise ValueError(
+            f"target_col must be a bare SQL identifier or table.column, got {target_col!r}"
+        )
+    sql = (
+        "NOT EXISTS (\n"
+        "                  SELECT 1 FROM edges e JOIN nodes s ON s.id = e.source_id\n"
+        f"                  WHERE e.target_id = {target_col}"
+        f" AND e.relation IN ({_CITATION_SUPPORT_RELATION_PLACEHOLDERS})\n"
+        "                  AND s.type IN ('derivation', 'theory')\n"
+        "              )"
+    )
+    return sql, tuple(_CITATION_SUPPORT_RELATIONS_SORTED)
+
+
 # ── Edge tier taxonomy ───────────────────────────────────────────────────────
 #
 # Three-tier classification of edge relations per the agent's edge taxonomy
