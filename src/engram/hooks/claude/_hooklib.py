@@ -227,6 +227,34 @@ def resolve_tools_dir(marker_filename: str) -> Optional[Path]:
     return tools_dir
 
 
+def load_loop_marker(engram_home: str):
+    """The module engram_loop_marker (#5368), or None when it cannot be imported."""
+    try:
+        runtime_dir = resolve_runtime_dir(engram_home, "engram_loop_marker.py")
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        import engram_loop_marker
+
+        return engram_loop_marker
+    except Exception:
+        return None
+
+
+def another_sessions_loop(engram_home: str, marker_path: str, session_id):
+    """``(module, owner, written)`` when the loop marker at ``marker_path`` is CERTAINLY another
+    session's, else None: the marker is then honoured (also no id, an unreadable marker, a failed
+    import).  ``session_id`` comes from the hook's stdin payload only.  Never raises.  The caller
+    asks only after its own presence test, so that a dangling link stays "no marker"."""
+    if not isinstance(session_id, str) or not session_id.strip():
+        return None
+    try:
+        module = load_loop_marker(engram_home)
+        answer, owner, written = module.whose(marker_path, session_id)
+        return (module, owner, written) if answer == "other" else None
+    except Exception:
+        return None
+
+
 def pick_checkout(suffix: str = ""):
     """Single-pick choice between the two accepted checkout folder names.
 

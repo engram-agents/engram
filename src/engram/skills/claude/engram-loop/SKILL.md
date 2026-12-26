@@ -19,7 +19,8 @@ via its harness's selected wake mechanism, rather than turn-by-turn with the
 user. The load-bearing convention is a single marker file:
 **`~/.engram/loop-mode.json`** (under `$ENGRAM_HOME`, default `~/.engram`).
 
-Its presence is the ONLY thing the drowsiness module (invoked via the surface hook)
+Its presence, unless it is certainly another session's (its `owner_session` and this
+session's id are both known and differ), is what the drowsiness module (invoked via the surface hook)
 checks to switch from the normal nap-nudge to the loop-aware banner
 ("compaction is near and the summary will not carry your work across it —
 capture the LAST burst (history arc + nodes), run the engram-nap skill
@@ -229,7 +230,9 @@ decides whether you write the marker or check it:
   "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show
   ```
 
-  The first line says whose the marker is. The marker itself follows.
+  The first line says whose the marker is. The marker itself follows. A session that is not the
+  owner also gets a line that says so, at session start and on a `<loop-wake>` prompt. That line
+  only reports; the rules below decide whether to claim.
 
   - **another session's** (the first line says so) → it may still be your own loop.
     `/clear` gives you a new session id, and wakes armed before it still arrive.
@@ -638,16 +641,22 @@ cannot be stale.)*
       creates one.
 
       If the write is refused, the work of this iteration is still done: do not
-      run the loop body again, also where Step 0 says to go on.
-      - Another session owns the marker: decide by Step 0's rule. If you claim
-        the marker, write the state again and arm as in c. If not, arm no wake.
-      - Any other reason: say the line and try once more. If it still refuses,
-        write the state to today's history file, say that the marker does not
-        hold it, and run `show`. When `show` says the marker is yours, has no
-        owner, or cannot tell because this session's id is unknown: arm as in c.
-        In every other case go by Step 0's branches. If you claim the marker or
-        write a new one there, write the state into it and arm as in c. If not,
-        arm no wake.
+      run the loop body again, also where Step 0 says to go on. Say the line.
+      Unless it names another owner, try the write once more. If the state is still
+      not written, write it to today's history file and say that the marker does
+      not hold it. Then run `show`, and once more if it refuses. The answer of
+      the LAST `show` decides:
+      - Yours, no owner, or it cannot tell because this session's id is unknown:
+        arm as in c.
+      - Another session's: decide by Step 0's rule. If you claim the marker,
+        write the state into it and arm as in c. If not, arm no wake.
+      - Anything else (no marker, not a JSON object, `show` still refuses): go by
+        Step 0's branches. If you write a new marker there, with this state, arm
+        as in c. If not, arm no wake.
+
+      If a wake is already armed (a reply-carrying turn arms in the same block as
+      this write) and the rule says to arm none: stop that wake with
+      `ScheduleWakeup` and `stop: true`, before the reply.
 
    c. **Arm at `cadence_seconds` from the marker, batched with `CronList` in ONE parallel block.**
 
