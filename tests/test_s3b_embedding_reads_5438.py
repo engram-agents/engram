@@ -1012,7 +1012,11 @@ def _long_claim(i: int) -> str:
 def test_b8_two_hundred_long_questions_fit_under_the_request_cap(own_env, count):
     """B8. With 200 open questions of 1800-character claims the request that carries all the vectors is under the
     1 MiB cap and is answered; with 201 the pattern's own limit of 200 holds. Mutant: send the vectors as JSON
-    numbers (over the cap), or drop the LIMIT 200 from the pattern's list function (the 201 case)."""
+    numbers (over the cap), or drop the LIMIT 200 from the pattern's list function (the 201 case).
+
+    Size measured by this cell against a throwaway implementation: the vectors of 200 texts are 409,600 bytes of
+    base64 (about 400 KB), the full request with these longest claims 771,444 bytes (about 770 KB), under the
+    1 MiB cap (1,048,576)."""
     env = own_env(graph=False)
     env.tool("engram_ask", question=_long_claim(0))
     env.tool("engram_derive", claim="amber basalt cobalt dune ember flint", supporting_ids=env.ids[:2],
