@@ -606,6 +606,18 @@ def test_the_tool_refuses_without_the_shared_module(tmp_path, args, fault):
     assert (sorted(os.listdir(home)), (home / "loop-mode.json").read_bytes()) == before
 
 
+def test_a_json_list_marker_is_silent_in_the_arm_hook_also_without_the_shared_module(tmp_path):
+    """The earlier read is the fallback, and it can hand the pacer check a list."""
+    src = tmp_path / "tree"
+    shutil.copytree(SRC, src, ignore=shutil.ignore_patterns("__pycache__", "skills", "viz", "forum"))
+    (src / "engram_loop_marker.py").unlink()
+    home = _home(tmp_path, NO_MARKER)
+    _put(home, "list")
+    r = _run(_hook(src, "engram-loop-arm-stop-hook.py"), home, _payload(ME, transcript_path=_transcript(home, 10)))
+    assert (r.returncode, r.stdout, r.stderr) == (0, "", ""), r.stderr
+    assert not (home / ARM_STATE).exists()
+
+
 # --- a test that was missing for merged code ----------------------------------------------------
 
 def test_the_strict_read_takes_the_time_of_the_opened_file(tmp_path, monkeypatch):
