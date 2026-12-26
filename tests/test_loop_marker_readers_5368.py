@@ -703,6 +703,22 @@ def test_a_json_list_marker_is_silent_in_the_arm_hook_also_without_the_shared_mo
     assert not (home / ARM_STATE).exists()
 
 
+@pytest.mark.parametrize("text", ["[1]", '"x"', "7", "null"], ids=["list", "string", "number", "null"])
+def test_the_prompt_detector_reads_no_object_as_unreadable_also_without_the_shared_module(tmp_path, text):
+    """The earlier read is the fallback, and it can hand the prompt comparison something with no .get."""
+    def run(src, name):
+        home = _home(tmp_path, NO_MARKER, name)
+        (home / "loop-mode.json").write_text(text)
+        r = _run(_hook(src, "engram-deference-detector-prompt.py"), home, _payload(ME, prompt="zzPROMPTzz"))
+        return r.returncode, r.stdout, r.stderr, (home / "deference-cooldown-at.txt").exists()
+
+    src = _tree(tmp_path)
+    (src / "engram_loop_marker.py").unlink()
+    want = run(SRC, "with-module")
+    assert want == (0, "", "", True), want
+    assert run(src, "without-module") == want
+
+
 # --- a test that was missing for merged code ----------------------------------------------------
 
 def test_the_strict_read_takes_the_time_of_the_opened_file(tmp_path, monkeypatch):
