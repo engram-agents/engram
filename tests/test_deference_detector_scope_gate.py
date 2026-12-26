@@ -30,13 +30,13 @@ _VALID_MARKER = {
 
 _STOP_STDIN_WITH_HIT = json.dumps({
     "session_id": "test-session",
-    "transcript_path": "",
+    "transcript_path": "/nonexistent/test-session.jsonl",
     "last_assistant_message": "Should I proceed with this? Just let me know if you want me to.",
 })
 
 _STOP_STDIN_EMPTY = json.dumps({
     "session_id": "test-session",
-    "transcript_path": "",
+    "transcript_path": "/nonexistent/test-session.jsonl",
     "last_assistant_message": "Here is the result.",
 })
 
@@ -124,7 +124,7 @@ class TestStopHookSkipsMarkerWriteOutsideLoopMode:
 
     def test_no_marker_written(self):
         with tempfile.TemporaryDirectory() as tmp:
-            marker_path = Path(tmp) / "deference-detected.json"
+            marker_path = Path(tmp) / "state" / "minds" / "test-session" / "main" / "deference-detected.json"
 
             result = _run_hook(STOP_HOOK, {"ENGRAM_HOME": tmp}, stdin=_STOP_STDIN_WITH_HIT)
 
@@ -142,7 +142,7 @@ class TestStopHookWritesMarkerInsideLoopMode:
             # Touch loop-mode marker.
             (Path(tmp) / "loop-mode.json").write_text("{}")
 
-            marker_path = Path(tmp) / "deference-detected.json"
+            marker_path = Path(tmp) / "state" / "minds" / "test-session" / "main" / "deference-detected.json"
 
             result = _run_hook(STOP_HOOK, {"ENGRAM_HOME": tmp}, stdin=_STOP_STDIN_WITH_HIT)
 
@@ -158,7 +158,7 @@ class TestStopHookWritesMarkerInsideLoopMode:
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "loop-mode.json").write_text("{}")
 
-            marker_path = Path(tmp) / "deference-detected.json"
+            marker_path = Path(tmp) / "state" / "minds" / "test-session" / "main" / "deference-detected.json"
 
             result = _run_hook(STOP_HOOK, {"ENGRAM_HOME": tmp}, stdin=_STOP_STDIN_EMPTY)
 

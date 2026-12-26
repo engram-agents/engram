@@ -135,9 +135,11 @@ def banner_surface(home, sid, src=SRC, tokens=99_000, env=None):
 
 
 def deference(home, sid, src=SRC, message="Let me know if you want me to run it. Should I proceed?", env=None):
-    pending = home / "deference-detected.json"
+    # a session with an id keeps its note in its own folder (#5441), one without in the old file
+    pending = home / "state" / "minds" / sid / "main" / "deference-detected.json" if sid else \
+        home / "deference-detected.json"
     r = _run(_hook(src, "engram-deference-detector-stop.py"), home,
-             _payload(sid, last_assistant_message=message), env=env)
+             _payload(sid, last_assistant_message=message, transcript_path=_transcript(home, 10)), env=env)
     hits = json.loads(pending.read_text()).get("hit_count") if pending.exists() else None
     if pending.exists():
         pending.unlink()
