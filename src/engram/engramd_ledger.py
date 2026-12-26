@@ -84,7 +84,7 @@ def _tool_write_form(response: dict) -> dict:
     result = response["result"]
     return {"status": "ok", "result": {
         "tool": result["tool"],
-        "form": engram_tool_writes.minimal_form(result["tool"], result["reply"]),
+        "form": engram_tool_writes.minimal_form(result["tool"], result["reply"], result.get("trace_index")),
         "post": result["post"],
     }}
 

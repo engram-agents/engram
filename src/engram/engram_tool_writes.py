@@ -385,10 +385,11 @@ _REGISTER_FIELDS = _fields("status edge target_id exemplar_count support_lost_di
 REPLY_FIELDS = {
     "engram_update_task": _fields("status task_id old_status new_status importance_base importance_score",
                                   store_read="description scope"),
-    "engram_update_lesson": _fields("status node_id field_traces_delta prose_bypass_exercised", "updated_fields"),
+    "engram_update_lesson": _fields("status node_id field_traces_delta prose_bypass_exercised", "updated_fields",
+                                    "field_traces_delta.*.prior_value"),
     "engram_update_person": _fields(
         "status node_id field_traces_delta cascade_flagged_nodes cascade_flag_type trust_tier_elevated",
-        "updated_fields"),
+        "updated_fields", "field_traces_delta.*.prior_value"),
     "engram_set_trust_tier": _fields("status from_tier to_tier edit_history_id", "message"),
     "engram_set_person_lineage": _fields("status person_id", "model_provider model_family model_version"),
     "engram_add_special_moment": _fields("status person_id cap", store_read="special_moments slot_count"),
@@ -425,7 +426,18 @@ _REBUILD_KEY = "cache_rebuild"
 _STORED_REBUILD_KEY = "$rebuild"
 
 
-def minimal_form(tool: str, reply: dict) -> dict:
+def trace_indexes(conn, reply: dict) -> dict:
+    """{field: index} of the entry this call appended to the node's `field_traces`, for each field of the reply's
+    `field_traces_delta`. Read inside the write's transaction, so it is the last entry of each list."""
+    delta = reply.get("field_traces_delta")
+    if not delta:
+        return {}
+    node = _node(conn, reply.get("node_id"))
+    traces = core._metadata_dict(node[1]).get("field_traces", {})
+    return {field: len(traces[field]) - 1 for field in delta}
+
+
+def minimal_form(tool: str, reply: dict, indexes: "dict | None" = None) -> dict:
     """The stored form of a success reply: every `scalar` value as it is, every `echo` and `store_read` field
     present (so key order is kept) but empty, and the post-commit slot under its stored name. No free text."""
     declared = REPLY_FIELDS[tool]
@@ -438,7 +450,9 @@ def minimal_form(tool: str, reply: dict) -> dict:
         elif key == "edge" and isinstance(value, dict):
             form[key] = {k: (None if declared.get(f"edge.{k}") == _E else v) for k, v in value.items()}
         elif key == "field_traces_delta":
-            form[key] = {field: {"changed_at": entry.get("changed_at")} for field, entry in value.items()}
+            # The old value stays in the node: the row holds where to read it.
+            form[key] = {field: {"index": (indexes or {}).get(field), "changed_at": entry.get("changed_at")}
+                         for field, entry in value.items()}
         elif key == "confidence_recompute" and isinstance(value, dict):
             form[key] = {k: ({"code": _skip_code(v)} if k == "reason" else v) for k, v in value.items()}
         elif key == "old_status":
@@ -491,6 +505,8 @@ def store_values(conn, tool: str, form: dict) -> dict:
             moments = core._metadata_dict(node[1]).get("special_moments", [])
             out["special_moments"] = moments
             out["slot_count"] = len(moments)
+    elif tool in ("engram_update_person", "engram_update_lesson"):
+        out["field_traces_delta"] = _old_values(conn, form)
     elif tool == "engram_link_about" and "special_moment_suggestion" in form:
         person_id = form.get("person_id")
         node = _node(conn, person_id)
@@ -504,6 +520,25 @@ def store_values(conn, tool: str, form: dict) -> dict:
         node = _node(conn, form.get("source_id")) if code else None
         if node is not None:
             out["confidence_recompute.reason"] = core.confidence_skip_reason(code, node[2], node[3])
+    return out
+
+
+def _old_values(conn, form: dict) -> dict:
+    """{field: old value} from the node's own trace: the entry at the stored index, and only if it carries the
+    stored `changed_at`. A field with no such entry is left out (an old value of null is a value, and is kept)."""
+    node = _node(conn, form.get("node_id"))
+    traces = core._metadata_dict(node[1]).get("field_traces") if node is not None else None
+    out: dict = {}
+    for field, stored in form.get("field_traces_delta", {}).items():
+        entries = traces.get(field) if isinstance(traces, dict) else None
+        index = stored.get("index")
+        entry = entries[index] if isinstance(entries, list) and isinstance(index, int) \
+            and 0 <= index < len(entries) else None
+        if isinstance(entry, dict) and "prior_value" in entry and entry.get("changed_at") == stored.get("changed_at"):
+            out[field] = entry["prior_value"]
+        else:
+            _LOG.warning("%s: the old value of field %r is not in the node's trace; left out of the reply",
+                         form.get("node_id"), field)
     return out
 
 
@@ -524,6 +559,11 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
                 reply[key] = stored[key]
         elif key == "edge" and isinstance(value, dict):
             reply[key] = {k: echoed.get(f"edge.{k}", v) for k, v in value.items()}
+        elif key == "field_traces_delta":
+            old = stored.get("field_traces_delta", {})
+            reply[key] = {field: {**({"prior_value": old[field]} if field in old else {}),
+                                  "changed_at": entry["changed_at"]}
+                          for field, entry in value.items()}
         elif key == "confidence_recompute" and isinstance(value, dict):
             block = {}
             for k, v in value.items():

@@ -6742,7 +6742,8 @@ class EngramdOwner:
                         # own error text travels as the detail, and the server gives it to the agent unchanged.
                         return _df_rejection(TOOL_BODY_ROLLED_BACK, raw, "read the current state back before repeating")
                     return {"status": "ok", "result": {"raw": raw, "finished": bool(finished)}}
-                response = {"status": "ok", "result": {"tool": tool, "reply": reply, "post": post}}
+                response = {"status": "ok", "result": {"tool": tool, "reply": reply, "post": post,
+                                                       "trace_index": tw.trace_indexes(lent, reply)}}
                 ids = tw.mentioned_ids(json.loads(text), reply)
                 expected = tw.write_snapshot(conn, ids)
                 self._ledger_insert(conn, entry, response)
@@ -6800,7 +6801,8 @@ class EngramdOwner:
             return {"status": "ok", "result": {"reply": result["raw"], "banner": result["finished"],
                                                "duplicate": False, "verdict": None}}
         params = json.loads(text)
-        form = result["form"] if "form" in result else tw.minimal_form(tool, result["reply"])
+        form = (result["form"] if "form" in result
+                else tw.minimal_form(tool, result["reply"], result["trace_index"]))
 
         def build(conn):
             post_results = tw.run_post_commit(result["post"])

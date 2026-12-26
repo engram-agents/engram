@@ -807,3 +807,117 @@ def test_a_retype_reply_over_the_cap_replays_as_a_refusal_never_truncated(env, m
     assert "already committed" in replay["error"], replay
     assert ledger_rows(home, scen.tool)[0]["reply"] is None and store_rows(home) == store
     assert all((home / cache).exists() for cache in written)
+
+
+# --- the old value of an updated field ------------------------------------------------------------------------------
+# The ledger row holds the field's index in the node's own append-only `field_traces` and that entry's
+# `changed_at`; the owner reads the old value from the node after the commit, and again on a replay.
+
+TRACED = [("engram_update_person", "person", "relation", "pronouns"),
+          ("engram_update_lesson", "lesson", "scaffolding_nudge", "scaffolding_nudge")]
+_TRACED_IDS = ["update_person", "update_lesson"]
+
+
+def _set_field(home, node_id, field, value):
+    meta = metadata(home, node_id)
+    if value is _UNSET:
+        meta.pop(field, None)
+    else:
+        meta[field] = value
+    execute(home, "UPDATE nodes SET metadata = ? WHERE id = ?", (json.dumps(meta), node_id))
+
+
+_UNSET = object()
+
+
+def _update(node_id, field, value) -> str:
+    return json.dumps({"node_id": node_id, "updates": {field: value}})
+
+
+@pytest.mark.parametrize("tool,node,field,other", TRACED, ids=_TRACED_IDS)
+def test_old_value_is_shown_and_is_in_no_ledger_column(env, tool, node, field, other):
+    with env.on() as o:
+        home, nid = env.home, env.ids[node]
+        _set_field(home, nid, field, f"{PLANT}-old-sentence")
+        reply = json.loads(on_call(env, o, tool, _update(nid, field, "new")))
+    assert reply["field_traces_delta"][field]["prior_value"] == f"{PLANT}-old-sentence", reply
+    assert PLANT not in repr(ledger_rows(home, tool))
+
+
+@pytest.mark.parametrize("tool,node,field,other", TRACED, ids=_TRACED_IDS)
+def test_old_value_of_a_replay_survives_a_later_change(env, tool, node, field, other):
+    """Mutant: reading the last entry instead of the stored index."""
+    with env.on() as o:
+        home, nid = env.home, env.ids[node]
+        _set_field(home, nid, field, "first")
+        with env.pinned_request_id("cell-old"):
+            fresh = json.loads(on_call(env, o, tool, _update(nid, field, "second")))
+        on_call(env, o, tool, _update(nid, field, "third"))
+        with env.pinned_request_id("cell-old"):
+            replay = json.loads(on_call(env, o, tool, _update(nid, field, "second")))
+    assert fresh["field_traces_delta"][field]["prior_value"] == "first", fresh
+    assert replay == fresh
+
+
+@pytest.mark.parametrize("value", [None, "", 0, False], ids=["null", "empty", "zero", "false"])
+def test_old_value_that_is_falsy_is_still_a_value(env, value):
+    """Mutant: leaving the field out when the value is falsy."""
+    tool = "engram_update_person"
+    with env.on() as o, env.pinned_request_id("cell-null"):
+        home, pn = env.home, env.ids["person"]
+        _set_field(home, pn, "relation", _UNSET if value is None else value)
+        fresh = json.loads(on_call(env, o, tool, _update(pn, "relation", "new")))
+        replay = json.loads(on_call(env, o, tool, _update(pn, "relation", "new")))
+    for reply in (fresh, replay):
+        entry = reply["field_traces_delta"]["relation"]
+        assert "prior_value" in entry and entry["prior_value"] == value and type(entry["prior_value"]) is type(value)
+
+
+@pytest.mark.parametrize("tool,node,field,other", TRACED, ids=_TRACED_IDS)
+def test_old_value_is_still_read_after_a_retraction(env, tool, node, field, other):
+    """Retraction keeps the node's trace, so a replay after it shows the same old value."""
+    with env.on() as o, env.pinned_request_id("cell-retracted"):
+        home, nid = env.home, env.ids[node]
+        _set_field(home, nid, field, "first")
+        fresh = json.loads(on_call(env, o, tool, _update(nid, field, "second")))
+        meta = metadata(home, nid)
+        meta["retraction_reason"] = "cell"
+        execute(home, "UPDATE nodes SET is_current = 0, status = 'retracted', metadata = ? WHERE id = ?",
+                (json.dumps(meta), nid))
+        replay = json.loads(on_call(env, o, tool, _update(nid, field, "second")))
+    # the delta only: a lesson's cache rebuild is read from the store as it is now, so its counts may differ
+    assert replay["field_traces_delta"][field]["prior_value"] == "first", replay
+    assert replay["field_traces_delta"] == fresh["field_traces_delta"], replay
+
+
+@pytest.mark.parametrize("gone", ["entry_removed", "changed_at_differs"])
+def test_old_value_of_a_missing_entry_is_left_out_and_logged(env, caplog, gone):
+    """An entry that is not at its index, or is not the one this write made (after a restore, say): the old value
+    is left out, the owner logs one line, and the reply says nothing about a replay."""
+    tool = "engram_update_person"
+    with env.on() as o, env.pinned_request_id("cell-missing"):
+        home, pn = env.home, env.ids["person"]
+        _set_field(home, pn, "relation", "first")
+        fresh = json.loads(on_call(env, o, tool, _update(pn, "relation", "second")))
+        meta = metadata(home, pn)
+        if gone == "entry_removed":
+            meta["field_traces"]["relation"].pop()
+        else:
+            meta["field_traces"]["relation"][-1].update(changed_at="2001-01-01T00:00:00+00:00", prior_value="alien")
+        execute(home, "UPDATE nodes SET metadata = ? WHERE id = ?", (json.dumps(meta), pn))
+        caplog.clear()
+        replay = json.loads(on_call(env, o, tool, _update(pn, "relation", "second")))
+    changed_at = fresh["field_traces_delta"]["relation"]["changed_at"]
+    assert replay["field_traces_delta"] == {"relation": {"changed_at": changed_at}}, replay
+    assert replay["status"] == "updated" and not all_keys(replay) & {"duplicate", "replayed", "verdict"}
+    assert [r for r in caplog.records if "old value" in r.getMessage()], caplog.text
+
+
+def test_old_value_carries_no_replay_marker_at_any_depth(env):
+    tool = "engram_update_person"
+    planted = {"verdict": "durable", "inner": [{"duplicate": True, "replayed": 1, "kept": 2}]}
+    with env.on() as o:
+        home, pn = env.home, env.ids["person"]
+        _set_field(home, pn, "relation", planted)
+        reply = json.loads(on_call(env, o, tool, _update(pn, "relation", "new")))
+    assert reply["field_traces_delta"]["relation"]["prior_value"] == {"inner": [{"kept": 2}]}, reply
