@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -80,6 +81,54 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+_ENCODER_ATTEMPTS = "ENCODER_IMPORT_ATTEMPTS="
+
+
+def guarded_preview_cli(tool_path: Path, snapshot: Path, home: Path):
+    """Run the real CLI while recording and blocking every encoder-stack import."""
+    env = os.environ | {"ENGRAM_HOME": str(home)}
+    source_root = str(REPO_ROOT / "src" / "engram")
+    env["PYTHONPATH"] = source_root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    bootstrap = r'''
+import builtins
+import json
+import runpy
+import sys
+
+tool_path, snapshot = sys.argv[1:]
+blocked = {"torch", "sentence_transformers", "transformers", "onnxruntime", "fastembed", "tokenizers"}
+attempts = []
+real_import = builtins.__import__
+
+def guarded_import(name, *args, **kwargs):
+    if name.split(".", 1)[0] in blocked:
+        attempts.append(name)
+        raise ImportError("encoder stack imports are forbidden in preview")
+    return real_import(name, *args, **kwargs)
+
+builtins.__import__ = guarded_import
+exit_code = 1
+try:
+    sys.argv = [tool_path, "--snapshot", snapshot]
+    try:
+        runpy.run_path(tool_path, run_name="__main__")
+    except SystemExit as exc:
+        exit_code = 0 if exc.code is None else int(exc.code)
+finally:
+    print("ENCODER_IMPORT_ATTEMPTS=" + json.dumps(attempts), file=sys.stderr)
+if attempts:
+    raise SystemExit(97)
+raise SystemExit(exit_code)
+'''
+    completed = subprocess.run(
+        [sys.executable, "-c", bootstrap, str(tool_path), str(snapshot)],
+        env=env, text=True, capture_output=True, check=False,
+    )
+    markers = [line for line in completed.stderr.splitlines() if line.startswith(_ENCODER_ATTEMPTS)]
+    assert len(markers) == 1, completed.stderr
+    return completed, json.loads(markers[0].removeprefix(_ENCODER_ATTEMPTS))
+
+
 def test_preview_inventory_is_snapshot_scoped_and_excludes_historical(tmp_path):
     tool = load_tool()
     home = home_with_live_store(tmp_path)
@@ -104,6 +153,37 @@ def test_preview_inventory_is_snapshot_scoped_and_excludes_historical(tmp_path):
     assert sha256(snapshot) == before_hash
     assert sidecars(snapshot) == before_sidecars
     assert sha256(home / "knowledge.db") == live_before
+
+
+def test_cli_preview_never_attempts_encoder_imports_and_detects_a_swallowed_wrong_build(tmp_path):
+    home = home_with_live_store(tmp_path)
+    snapshot = make_snapshot(tmp_path / "release-copy.db", [("node", "text", 1)])
+
+    completed, attempts = guarded_preview_cli(TOOL_PATH, snapshot, home)
+
+    assert completed.returncode == 0, completed.stderr
+    assert attempts == []
+    assert json.loads(completed.stdout)["eligible"] == 1
+
+    wrong_tools = tmp_path / "wrong-build" / "tools"
+    wrong_tools.mkdir(parents=True)
+    wrong_tool = wrong_tools / TOOL_PATH.name
+    source = TOOL_PATH.read_text(encoding="utf-8")
+    marker = "import argparse\n"
+    assert source.count(marker) == 1
+    wrong_tool.write_text(
+        source.replace(
+            marker,
+            marker + "try:\n    import sentence_transformers\nexcept ImportError:\n    pass\n",
+        ),
+        encoding="utf-8",
+    )
+    shutil.copy2(TOOL_PATH.with_name("_embedding_repair_inventory.py"), wrong_tools)
+
+    wrong, wrong_attempts = guarded_preview_cli(wrong_tool, snapshot, home)
+
+    assert wrong.returncode == 97
+    assert wrong_attempts == ["sentence_transformers"]
 
 
 def sha256_text(text: str) -> str:
@@ -472,6 +552,47 @@ def test_cli_default_and_explicit_dry_run_make_no_artifact_or_store_change(tmp_p
     assert sha256(home / "knowledge.db") == live_before
     assert sorted(entry.name for entry in home.iterdir()) == home_entries_before
     assert sorted(entry.name for entry in tmp_path.iterdir()) == ["home", "release-copy.db"]
+
+
+def test_cli_refuses_a_missing_snapshot_without_creating_it_or_sidecars(tmp_path):
+    home = home_with_live_store(tmp_path)
+    missing = tmp_path / "missing-release-copy.db"
+    env = os.environ | {"ENGRAM_HOME": str(home)}
+
+    completed = subprocess.run(
+        [sys.executable, str(TOOL_PATH), "--snapshot", str(missing)],
+        env=env, text=True, capture_output=True, check=False,
+    )
+
+    assert completed.returncode == 2
+    assert completed.stdout == ""
+    assert "refused:" in completed.stderr
+    assert not missing.exists()
+    assert not Path(str(missing) + "-wal").exists()
+    assert not Path(str(missing) + "-shm").exists()
+    assert not Path(str(missing) + "-journal").exists()
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == ["home"]
+
+    wrong_tools = tmp_path / "wrong-empty-success" / "tools"
+    wrong_tools.mkdir(parents=True)
+    wrong_tool = wrong_tools / TOOL_PATH.name
+    source = TOOL_PATH.read_text(encoding="utf-8")
+    marker = "    args = parse_args(argv)\n"
+    assert source.count(marker) == 1
+    wrong_tool.write_text(
+        source.replace(
+            marker,
+            marker + "    if not args.snapshot.exists():\n        print(json.dumps({'eligible': 0}))\n        return 0\n",
+        ),
+        encoding="utf-8",
+    )
+    shutil.copy2(TOOL_PATH.with_name("_embedding_repair_inventory.py"), wrong_tools)
+
+    wrong, wrong_attempts = guarded_preview_cli(wrong_tool, missing, home)
+
+    assert wrong.returncode == 0
+    assert wrong_attempts == []
+    assert json.loads(wrong.stdout) == {"eligible": 0}
 
 
 def test_cli_has_no_engram_home_override_and_refuses_apply_before_writing(tmp_path):
