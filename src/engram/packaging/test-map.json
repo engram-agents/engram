@@ -634,6 +634,22 @@
       "note": "engram-alpha#3862, #3872, #3879, #2652 (tools-7), #5063 (B-2: engram_core's checkpoint calls snapshot() and reads the owner_reason tag). The shared owner-read helper for tools/: the tools that use it load by path (spec_from_file_location) in their cells, so the layer-1 import graph does not see it; a change here must rerun every consumer's cells. engram-alpha#5105: `sweep_stale_tmpdirs` is the one stale-temp-dir loop, shared by U15 (backup_knowledge_db) and the engram_backup CLI; tests/test_cli_owner_sweep_5105.py."
     },
     {
+      "path_prefix_or_glob": "tools/_embedding_repair_inventory.py",
+      "test_globs": [
+        "tests/test_4651_b_inventory.py",
+        "tests/test_4651_b_preview.py"
+      ],
+      "note": "#4651 B1/B6: deterministic frozen-snapshot census used by the snapshot-only repair preview."
+    },
+    {
+      "path_prefix_or_glob": "tools/engram-repair-embeddings.py",
+      "test_globs": [
+        "tests/test_4651_b_preview.py",
+        "tests/test_4651_b_inventory.py"
+      ],
+      "note": "#4651 B1/B6 snapshot-only preview: live-store alias refusal, immutable sidecar guard, schema integrity, and deterministic cohort inventory."
+    },
+    {
       "path_prefix_or_glob": "tools/backup_knowledge_db.py",
       "test_globs": [
         "tests/test_backup_knowledge_db.py",

@@ -627,6 +627,14 @@
       "tier": "essential"
     },
     {
+      "path": "tools/_embedding_repair_inventory.py",
+      "tier": "essential"
+    },
+    {
+      "path": "tools/engram-repair-embeddings.py",
+      "tier": "essential"
+    },
+    {
       "path": "tools/archive_transcripts.py",
       "tier": "essential"
     },

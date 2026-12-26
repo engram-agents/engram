@@ -85,6 +85,8 @@ PY_ALLOW = {
         "C: a fixed parents[3] constant (repo root of the test matrix)",
     "tools/run_touched_tests.py:_find_repo_root":
         "B: finds the repo root (pytest.ini + tests/), a dev tool",
+    "tools/engram-repair-embeddings.py:_private_manifest_path":
+        "C: directory containment requires checking every ancestor by identity against both store directories; no runtime file lookup",
     "viz/version_info.py:find_git_root":
         "B: finds the git root of a checkout",
 }
