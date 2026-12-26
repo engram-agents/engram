@@ -26,6 +26,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import time
 from collections import deque
@@ -408,12 +409,17 @@ def _pattern_open_question_answerable(
 _PROTECTION_EDGE_DEGREE_FLOOR = 2
 
 
-def _load_protection_surfaces() -> tuple[str, set[str]]:
+# A node id cited in prose: two lowercase letters, "_", digits. No letter, digit
+# or underscore may come directly before it, and the digits are taken whole.
+_CITED_NODE_ID = re.compile(r"(?<![A-Za-z0-9_])[a-z]{2}_[0-9]+")
+
+
+def _load_protection_surfaces() -> tuple[set[str], set[str]]:
     """Read the auto-load / external-doc protection surfaces ONCE per scan.
 
-    Returns (doc_text, registry_ids): the concatenated text of the read-time-load
-    surfaces a node id can be cited in (warm-briefing.md, CLAUDE.md, skill files
-    under the plugin bundle's skills/), and the set of principle ids registered in
+    Returns (cited_ids, registry_ids): the node ids cited in the read-time-load
+    surfaces (warm-briefing.md, CLAUDE.md, skill files under the plugin bundle's
+    skills/), matched as whole ids, and the set of principle ids registered in
     principle_triggers.json. Degrades gracefully — a missing file/dir contributes
     nothing rather than raising, matching principle_coverage's side-effect-free
     contract. Same surfaces engram_stats.principle_coverage consults, kept as a
@@ -463,11 +469,12 @@ def _load_protection_surfaces() -> tuple[str, set[str]]:
     except (FileNotFoundError, json.JSONDecodeError, AttributeError, TypeError):
         pass
 
-    return "".join(doc_text_parts), registry_ids
+    # Newline join: an id ending one file must not fuse with the next file.
+    return set(_CITED_NODE_ID.findall("\n".join(doc_text_parts))), registry_ids
 
 
 def _visible_protection_channels(
-    conn, node_id: str, meta: dict, doc_text: str, registry_ids: set[str]
+    conn, node_id: str, meta: dict, cited_ids: set[str], registry_ids: set[str]
 ) -> list[str]:
     """Which protection channels keep this node live, if any (forum #275).
 
@@ -484,9 +491,9 @@ def _visible_protection_channels(
         is load-bearing: a lesson's tripwire lives on the *lesson*, while an
         exemplar observation scanned separately would look unprotected without
         it — the exact tripwire-protected-lesson miss forum #275 documents.
-      - doc_cited: the node id appears in an auto-load surface (warm-briefing,
-        CLAUDE.md, skill files) or the principle_triggers registry — read-time
-        load-protected.
+      - doc_cited: the node id is cited, as a whole id, in an auto-load surface
+        (warm-briefing, CLAUDE.md, skill files) or is in the principle_triggers
+        registry — read-time load-protected.
       - edge_degree: live in+out edge-degree (to/from non-retracted nodes) at or
         above the floor — traversal-reachable via get_subgraph / derivation chains.
     """
@@ -495,7 +502,7 @@ def _visible_protection_channels(
         return ["situation_pattern"]
 
     # Channel 2 — auto-load / external-doc citation (in-memory, cheap).
-    if node_id in registry_ids or (doc_text and node_id in doc_text):
+    if node_id in registry_ids or node_id in cited_ids:
         return ["doc_cited"]
 
     # Channel 1b — owning-lesson situation_pattern (node -> lesson via
@@ -527,12 +534,13 @@ def _visible_protection_channels(
     return []
 
 
-# Category-3 pool (part of #5316). Types that can never be a finding, and, per
+# Category-3 pool (addresses #5316). Types that can never be a finding, and, per
 # type, the statuses that close a node. A status not listed here (NULL included)
 # counts as open, so an unknown status is returned rather than hidden.
 # Open on purpose: a supported conjecture is a standing claim that can go stale
 # like a derivation; an inconclusive one and anything partially_resolved are
-# still unsettled.
+# still unsettled. A paused goal is excluded too: its status stays open and the
+# pause is metadata.lifecycle_state.
 _STALE_EXCLUDED_TYPES = ("cornerstone", "feeling_report", "definition", "axiom")
 _STALE_CLOSED_STATUSES: dict[str, tuple[str, ...]] = {
     "task": ("done",),
@@ -557,8 +565,8 @@ def _pattern_stale_load_bearing(
     once important (high base) and haven't been re-recalled in many turns.
 
     Every current node above the importance floor is ranked by gap, except
-    the types in _STALE_EXCLUDED_TYPES and nodes closed per
-    _STALE_CLOSED_STATUSES.
+    the types in _STALE_EXCLUDED_TYPES, nodes closed per
+    _STALE_CLOSED_STATUSES and paused goals (metadata.lifecycle_state).
 
     Type share: no type takes more than ceil(top_k / 3) places while a node of
     another type is waiting. Places the shares leave empty are filled with the
@@ -584,7 +592,7 @@ def _pattern_stale_load_bearing(
     decay_base = mem.get("decay_base", 1.014)
 
     # Read the protection surfaces once for the whole scan (not per candidate).
-    doc_text, registry_ids = _load_protection_surfaces()
+    cited_ids, registry_ids = _load_protection_surfaces()
 
     sql = (
         "SELECT id, type, claim, importance_base, importance_score, recall_count, "
@@ -604,6 +612,10 @@ def _pattern_stale_load_bearing(
 
     ranked = []
     for row in conn.execute(sql, args).fetchall():
+        # engram_deactivate_goal leaves status alone; the pause is in metadata.
+        if (row[1] == "goal"
+                and core._metadata_dict(row[6]).get("lifecycle_state") == "paused"):
+            continue
         imp_base = row[3] or 0.0
         imp_score = row[4] or imp_base  # if never recalled, score equals base
         gap = imp_base * (decay_base ** current_turn) - imp_score
@@ -613,7 +625,7 @@ def _pattern_stale_load_bearing(
     def unprotected(row) -> bool:
         meta = core._metadata_dict(row[6])
         return not _visible_protection_channels(
-            conn, row[0], meta, doc_text, registry_ids)
+            conn, row[0], meta, cited_ids, registry_ids)
 
     selected: list = []
     taken: dict[str, int] = {}

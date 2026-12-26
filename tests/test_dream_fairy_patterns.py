@@ -8,7 +8,8 @@ Covers:
   5. cornerstone_candidate gates on importance_base floor (0.7); low-base nodes excluded
      even when heavily cited. High-base nodes with sufficient citations are included.
   6. stale_load_bearing candidate pool: excluded types and closed statuses, no cut
-     before the ranking, type shares with backfill, ordering, protected nodes, cost.
+     before the ranking, type shares with backfill, ordering, protected nodes, cost,
+     paused goals, whole-id doc citations.
 
 All tests call internal _pattern_* functions directly so score/field assertions are
 visible. Follows the fresh_server() pattern from test_query_pattern.py.
@@ -572,14 +573,15 @@ def _pool_server():
 
 
 def _insert(server, ntype: str, nid: str, gap: float, *, base: float = 2.0,
-            status="open", meta: dict | None = None):
+            status="open", meta: dict | None = None, raw_meta=...):
     conn = server._get_db()
     try:
         conn.execute(
             "INSERT INTO nodes (id, type, claim, created_at, status, metadata, "
             "importance_base, importance_score, recall_count) "
             "VALUES (?, ?, ?, '2026-01-01T00:00:00Z', ?, ?, ?, ?, 0)",
-            (nid, ntype, f"claim of {nid}", status, json.dumps(meta or {}),
+            (nid, ntype, f"claim of {nid}", status,
+             json.dumps(meta or {}) if raw_meta is ... else raw_meta,
              base, base - gap),
         )
         conn.commit()
@@ -643,10 +645,126 @@ def test_stale_pool_excludes_closed_nodes_only():
     assert set(open_ids) <= ids, sorted(set(open_ids) - ids)
 
 
+def test_stale_pool_closed_statuses_apply_to_their_own_type_only():
+    server = _pool_server()
+    expected = set()
+    for ntype, status in (("task", "resolved"), ("question", "done"),
+                          ("goal", "confirmed"), ("conjecture", "supported"),
+                          ("conjecture", "inconclusive"),
+                          ("question", "partially_resolved")):
+        nid = f"synth-{ntype}-{status}"
+        _insert(server, ntype, nid, 1.0, status=status)
+        expected.add(nid)
+
+    ids = {c["id"] for c in _run_stale_scan(server)}
+    assert ids == expected, sorted(expected - ids)
+
+
+def test_stale_pool_excludes_paused_goals_only():
+    server = _pool_server()
+    goal_id = json.loads(server.engram_add_goal(payload_json=json.dumps({
+        "claim": "A goal to set aside", "motivation": "test fixture",
+    })))["goal_id"]
+    _set_node_importance(server, goal_id, importance_base=2.0, importance_score=1.0)
+    server.engram_deactivate_goal(payload_json=json.dumps({"goal_id": goal_id}))
+    _insert(server, "goal", "synth-goal-paused", 1.0,
+            meta={"lifecycle_state": "paused"})
+    # The store refuses invalid JSON on write; a row from before that guard can
+    # still hold it, so drop the guard to build one.
+    conn = server._get_db()
+    try:
+        conn.execute("DROP TRIGGER nodes_metadata_json_guard_insert")
+        conn.commit()
+    finally:
+        conn.close()
+    expected = set()
+    for label, raw in (("active", '{"lifecycle_state": "active"}'),
+                       ("nokey", "{}"), ("null", None), ("badjson", "{paused"),
+                       ("list", '["paused"]'), ("string", '"paused"')):
+        nid = f"synth-goal-{label}"
+        _insert(server, "goal", nid, 1.0, raw_meta=raw)
+        expected.add(nid)
+    for ntype in ("task", "question", "observation_factual"):
+        nid = f"synth-{ntype}-paused"
+        _insert(server, ntype, nid, 1.0, meta={"lifecycle_state": "paused"})
+        expected.add(nid)
+
+    ids = {c["id"] for c in _run_stale_scan(server)}
+    assert ids == expected, (sorted(ids - expected), sorted(expected - ids))
+
+
+def test_stale_pool_paused_goal_takes_no_share_place():
+    server = _pool_server()
+    for i in range(2):
+        _insert(server, "goal", f"synth-paused-{i}", 1.5,
+                meta={"lifecycle_state": "paused"})
+    goals = _insert_many(server, "goal", 3, 0.9)
+    drv = _insert_many(server, "derivation", 3, 0.5)
+    qst = _insert_many(server, "question", 3, 0.4)
+    _insert_many(server, "conjecture", 3, 0.3, status="active")
+
+    result = _run_stale_scan(server, top_k=6)
+    assert [c["id"] for c in result] == goals[:2] + drv[:2] + qst[:2]
+
+
+# Doc citations. The ids below are made up.
+
+
+def _cite(server, warm_briefing: str, claude_md: str = ""):
+    """Write the two text surfaces the scan reads for citations."""
+    with open(os.path.join(TEST_DIR, "warm-briefing.md"), "w") as f:
+        f.write(warm_briefing)
+    path = os.path.join(TEST_DIR, "cited-claude.md")
+    with open(path, "w") as f:
+        f.write(claude_md)
+    os.environ["ENGRAM_CLAUDE_MD_PATH"] = path
+
+
+def _cited_scan(server, node_ids, warm_briefing: str, claude_md: str = ""):
+    for nid in node_ids:
+        _insert(server, "observation_factual", nid, 1.0)
+    _cite(server, warm_briefing, claude_md)
+    return {c["id"] for c in _run_stale_scan(server)}
+
+
+def test_stale_pool_doc_citation_counts_a_whole_id():
+    server = _pool_server()
+    cited = ["ob_1001", "ob_1002", "ob_1003", "cs_0043", "cs_0044", "ob_1250",
+             "ob_1004", "ob_1005", "ob_1006"]
+    text = ("ob_1001 starts the text; `ob_1002` [ob_1003] cs_0043/cs_0044 "
+            "see ob_1250. also ob_1004x, \u89c1ob_1005 and last ob_1006")
+
+    assert _cited_scan(server, cited + ["ob_1999"], text) == {"ob_1999"}
+
+
+def test_stale_pool_doc_citation_ignores_part_of_a_longer_token():
+    server = _pool_server()
+    uncited = ["ob_1250", "ob_1251", "ob_1252", "ob_1253", "ob_1254"]
+    text = "ob_12507 job_1251 foo_ob_1252 9ob_1253 Job_1254"
+
+    assert _cited_scan(server, uncited, text) == set(uncited)
+
+
+def test_stale_pool_doc_citation_does_not_fuse_across_surfaces():
+    server = _pool_server()
+    cited = ["ob_1250", "ob_1251"]
+
+    # One id ends the first surface before a digit, the other starts the second
+    # after a letter.
+    ids = _cited_scan(server, cited + ["ob_1999"], "see ob_1250", "9 lives")
+    _cite(server, "ends in a letter x", "ob_1251 is cited")
+    second = {c["id"] for c in _run_stale_scan(server)}
+
+    assert "ob_1250" not in ids, sorted(ids)
+    assert "ob_1251" not in second, sorted(second)
+    assert "ob_1999" in ids and "ob_1999" in second
+
+
 def test_stale_pool_classifies_every_status_the_resolver_writes():
-    """Each (type, status) engram_resolve can write is either closed in the scan
-    or listed here as deliberately open. A new outcome or resolvable type fails
-    this until someone classifies it."""
+    """Each (type, status) pair built from the resolver's constants is either
+    closed in the scan or listed here as deliberately open. A new outcome
+    constant value or resolvable type fails this until someone classifies it; a
+    new status literal written elsewhere in the resolver does not."""
     fresh_server()
     revision = sys.modules["engram_revision"]
     query_mod = sys.modules["engram_query"]

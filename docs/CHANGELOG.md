@@ -100,8 +100,9 @@ with an `-alpha` suffix during the alpha phase.
 - The `stale_load_bearing` pattern of `engram_query_pattern` ranked only the 200 current nodes with the highest
   `importance_base`, so on a large graph it could not return a derivation, and finished tasks and definitions took
   places. It now ranks every current node above the importance floor. Definitions, axioms, cornerstones, feeling
-  reports and closed nodes are excluded, and each type gets at most a third of the places unless places would stay
-  empty [part of #5316].
+  reports, closed nodes and paused goals are excluded, and each type gets at most a third of the places unless places
+  would stay empty. A node also counts as cited in a doc only when its whole id appears there, no longer when the id
+  is part of a longer one [addresses #5316].
 - A Python hook started with stderr closed no longer writes its diagnostic lines into its response, so the response
   stays valid JSON (#5408). The lines go to the null device. With a relative `ENGRAM_HOME` five hooks still end with
   exit code 1 and no response, as before. The daemon, the server and the shell hooks are not changed by this.
