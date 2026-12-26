@@ -3,12 +3,18 @@
 Written BEFORE the implementation (contract-first). Cells B1 to B10 and the cells named `test_v2_*` are red
 until the feature exists; the `test_control_*` cells are green before it and must stay green.
 
-Three rulings of the design seat that the cells pin:
+Rulings of the design seat that the cells pin:
   * "At most 3 times" means THREE owner calls of `engram_query_pattern` in all, not one call plus three retries.
   * A request without a `vectors` block, with `vectors: null`, or with a block that is not an object, is refused
     by the owner with `invalid_vectors`. The owner never falls back to an embedder of its own.
   * Lent state belongs to the one call: it ends when the call ends, also by an exception, and no other thread
     sees it.
+  * When the owner REJECTS a tool request (any reason, `invalid_vectors` and `model_mismatch` included), the server
+    returns that refusal in S-3a's form for a rejected owner reply. It never runs the direct body, never opens the
+    store, never degrades to a keyword-only answer, never retries, and embeds nothing after the refusal.
+  * A `needs_vectors` reply whose `texts` is not a list of at most 200 strings is refused by the server BEFORE it
+    embeds anything (typed `rejected`, reason `invalid_texts`), never truncated. A list within the bound whose
+    request is over the byte cap stays the client's `request_too_large`, passed on unchanged.
 
 The names the cells rely on:
   * flag `engramd.embedding_reads_via_owner`, absent = OFF, read through the shared resolver;
@@ -790,19 +796,23 @@ def _bad_block(fx, case: str, text: str):
     return block
 
 
+B5_CASES = ("short", "nan", "inf", "zero", "count", "base64", "model", "long", "nan_last", "inf_last", "data_extra",
+            "absent", "null", "non_dict", "model_missing", "model_not_str")
+B5_PARAMS = [(case, method) for case in B5_CASES for method in (SURFACE, PATTERN)]
+B5_PARAMS += [(case, QUERY) for case in ("short", "nan_last", "model", "data_extra")]  # the query method validates too
+
+
 @requires_linux_owner
-@pytest.mark.parametrize("method", [SURFACE, PATTERN])
-@pytest.mark.parametrize("case", ["short", "nan", "inf", "zero", "count", "base64", "model", "long", "nan_last",
-                                  "inf_last", "data_extra", "absent", "null", "non_dict", "model_missing",
-                                  "model_not_str"])
+@pytest.mark.parametrize("case,method", B5_PARAMS)
 def test_b5_bad_vectors_are_refused_by_name_before_any_search(fx, monkeypatch, case, method):
     """B5. A wrong length (either side), a non-finite value (first or last index), a zero vector, a count mismatch
     (either side), bad base64, a block that is absent, null or not an object, a model that is missing or not a
     string (all `invalid_vectors`) or another model name (`model_mismatch`) is refused before any search runs, while
     the same request with good vectors answers. Mutant: skip the model check (the `model` case), check only
     `len < 384` (`long`) or only the first value (`nan_last`, `inf_last`), or validate after the search."""
-    text = QUERY_TEXT if method == SURFACE else Q_CLAY[0]
-    payload = SURFACE_PAYLOADS[0] if method == SURFACE else pattern_payload("open_question_answerable")
+    text = Q_CLAY[0] if method == PATTERN else QUERY_TEXT
+    payload = {SURFACE: SURFACE_PAYLOADS[0], PATTERN: pattern_payload("open_question_answerable"),
+               QUERY: QUERY_PAYLOADS[0]}[method]
     searched = []
 
     def recording(real):
@@ -815,7 +825,7 @@ def test_b5_bad_vectors_are_refused_by_name_before_any_search(fx, monkeypatch, c
         assert searched == [], (case, reply)
         expected = "model_mismatch" if case == "model" else "invalid_vectors"
         assert reply.get("status") == "rejected" and reply.get("reason") == expected, (case, reply)
-        good_texts = [QUERY_TEXT] if method == SURFACE else _dedup(
+        good_texts = [QUERY_TEXT] if method != PATTERN else _dedup(
             [fx.ask(o, method, payload, fx.vectors()).get("texts", [None])][0])
         good = fx.ask(o, method, payload, fx.vectors(*good_texts))
     assert good.get("status") == "ok" and searched, good
@@ -870,12 +880,16 @@ def test_b6_surface_with_the_embedder_down_equals_todays_keyword_only_reply(fx, 
     else:
         assert parsed["match_count"] == 0, off
     fx.set_flag(True)
+    fx.model.encoded.clear()
     with fx.owner() as o:
         tap = Tap(o)
         on = fx.call(SURFACE, payload)
     assert tap.served == ["ping", SURFACE], (tap.served, on[:300])
-    assert tap.calls[1][1]["params"]["vectors"]["available"] is False
+    block = tap.calls[1][1]["params"]["vectors"]
+    assert block["available"] is False
+    assert block["texts"] == [] and block["data"] == [], block["texts"]
     assert normalise(on) == normalise(off)
+    assert fx.model.encoded == [], fx.model.encoded
 
 
 @requires_linux_owner
@@ -906,6 +920,7 @@ def test_b6_query_pattern_with_the_embedder_down_equals_todays_keyword_only_repl
     assert tap.served == ["ping", PATTERN], (tap.served, on[:300])
     blocks = [r["params"].get("vectors") for m, r, _ in tap.calls if m == PATTERN]
     assert [b and b.get("available") for b in blocks] == [False], blocks
+    assert blocks[0]["texts"] == [] and blocks[0]["data"] == [], blocks[0]["texts"]
     assert normalise(on) == normalise(off)
     assert fx.model.encoded == [], fx.model.encoded
 
@@ -1188,17 +1203,26 @@ def _break_vector_extension(mp, fx, sqlite_vec):
     missing = str(fx.base / "no-such-extension")
     mp.setattr(sqlite_vec, "loadable_path", lambda: missing)
     mp.setattr(fx.core, "_VEC_BACKEND_AVAILABLE", fx.core._VEC_BACKEND_AVAILABLE)  # restored at teardown
+    return missing
+
+
+# what a failed load says (the path as given, the loader's words, the exception's type)
+_LOAD_FAILURE_WORDS = ("no-such-extension", "cannot open shared object", "No such file", "OperationalError")
 
 
 def test_control_the_broken_extension_fails_to_load(fx, monkeypatch):
-    """Control for the next cell: the breakage really makes `sqlite_vec.load` fail."""
+    """Control for the next cell: the breakage really makes `sqlite_vec.load` fail, and its message holds the words
+    that cell looks for (the type name aside)."""
     sqlite_vec = pytest.importorskip("sqlite_vec")
-    _break_vector_extension(monkeypatch, fx, sqlite_vec)
+    missing = _break_vector_extension(monkeypatch, fx, sqlite_vec)
     conn = sqlite3.connect(":memory:")
     try:
         conn.enable_load_extension(True)
-        with pytest.raises(sqlite3.OperationalError):
+        with pytest.raises(sqlite3.OperationalError) as failed:
             sqlite_vec.load(conn)
+        said = str(failed.value)
+        if sys.platform.startswith("linux"):
+            assert missing in said and all(w in said for w in _LOAD_FAILURE_WORDS[:3]), said
     finally:
         conn.close()
 
@@ -1212,18 +1236,21 @@ def _answer(reply: dict):
 @pytest.mark.parametrize("call", INDEX_CALLS, ids=INDEX_IDS)
 def test_b10_an_owner_that_cannot_load_the_extension_says_so_in_the_reply(fx, monkeypatch, call):
     """B10. With loading made to fail in the owner, the tool still answers and its reply carries the top-level field
-    `vector_index` with the value `unavailable`. THIS CELL FIXES THAT NAME AND PLACE. Mutant: fall back to the Python
-    loop without saying so."""
+    `vector_index` with the value `unavailable`. THIS CELL FIXES THAT NAME AND PLACE. The reply holds nothing of the
+    failure itself: not the extension path, not the exception's words or type. Mutant: fall back to the Python loop
+    without saying so, or add the exception text to the reply."""
     sqlite_vec = pytest.importorskip("sqlite_vec")
     direct = json.loads(fx.call(*call))
     assert "vector_index" not in direct, direct
     fx.set_flag(True)
-    _break_vector_extension(monkeypatch, fx, sqlite_vec)
+    missing = _break_vector_extension(monkeypatch, fx, sqlite_vec)
     with fx.owner() as o:
         tap = Tap(o)
-        on = json.loads(fx.call(*call))
+        text = fx.call(*call)
+    on = json.loads(text)
     assert call[0] in tap.served, (tap.served, on)
     assert on.get("vector_index") == "unavailable", on
+    assert [w for w in (missing, *_LOAD_FAILURE_WORDS) if w in text] == [], text
     assert _answer(on) == _answer(direct), (on, direct)
 
 
@@ -1307,3 +1334,149 @@ def test_v2_10_a_writing_query_is_refused_at_its_write_statement(own_env):
         refused = o._tool_read_lent.refused_writes
         assert refused and refused[0][0].lstrip().upper().startswith("UPDATE"), refused
     assert env.digest() == digest, "a row changed"
+
+
+# ===================================================================================== C1: the owner refuses
+
+
+def _stub_tool_answers(owner, answer):
+    """The owner's ping stays real; its n-th tool request (from 1) is answered with `answer(n)`."""
+    real = owner._dispatch
+    count = []
+
+    def dispatch(request, deadline):
+        if request.get("method") == "ping":
+            return real(request, deadline)
+        count.append(1)
+        return answer(len(count))
+
+    owner._dispatch = dispatch
+
+
+def _assert_refusal(reply: dict, tool: str, refusal: dict):
+    """S-3a's form for a rejected owner reply, carrying the owner's reason, detail and remedy."""
+    assert set(reply) == {"status", "tool", "reason", "error", "detail", "remedy"}, reply
+    assert (reply["status"], reply["tool"]) == ("rejected", tool), reply
+    assert {k: reply[k] for k in ("reason", "detail", "remedy")} == {k: refusal[k] for k in
+                                                                    ("reason", "detail", "remedy")}, reply
+    assert refusal["reason"] in reply["error"], reply
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("reason", ["model_mismatch", "invalid_vectors"])
+@pytest.mark.parametrize("call", INDEX_CALLS, ids=INDEX_IDS)
+def test_c1_a_refusal_from_the_owner_reaches_the_agent_and_nothing_else_happens(fx, monkeypatch, call, reason):
+    """C1. The owner answers the tool request `rejected`: the agent gets that refusal, after ONE tool request, with
+    nothing embedded after it and no store open on the server's side. Mutant: on a rejection, run the direct body,
+    answer keyword-only, or ask again."""
+    refusal = {"status": "rejected", "reason": reason, "detail": "the owner's detail", "remedy": "the owner's remedy"}
+    spy = OpenSpy(fx, monkeypatch)
+    encoded_at_refusal = []
+
+    def refuse(_n):
+        encoded_at_refusal.append(len(fx.model.encoded))
+        return dict(refusal)
+
+    fx.set_flag(True)
+    with fx.owner() as o:
+        _stub_tool_answers(o, refuse)
+        tap = Tap(o)
+        spy.records.clear()  # the owner started on this thread
+        reply = json.loads(fx.call(*call))
+        opens = [(kind, [n for _, n in stack][-4:]) for kind, _, stack in spy.attributed]
+    _assert_refusal(reply, call[0], refusal)
+    assert tap.served == ["ping", call[0]], tap.served
+    assert encoded_at_refusal == [len(fx.model.encoded)], (encoded_at_refusal, fx.model.encoded)
+    assert opens == [], opens
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("call", INDEX_CALLS[:2], ids=INDEX_IDS[:2])
+def test_c1_an_owner_configured_for_another_model_is_reported_not_worked_around(fx, monkeypatch, call):
+    """C1 (real owner). A real in-process owner that reads another embedding model from `config.json` than the server
+    does (the file names the other model while the owner starts and while it handles a request) refuses with
+    `model_mismatch`, and the agent gets that refusal. Mutant: the server answers without the owner, or
+    keyword-only."""
+    config = fx.home / "config.json"
+    spy = OpenSpy(fx, monkeypatch)
+    fx.set_flag(True)
+    servers = config.read_bytes()
+    other = json.loads(servers)
+    other["embedding"] = {"model": fx.model_name() + "-other"}
+    owners = json.dumps(other).encode("utf-8")
+    encoded_at_answer = []
+    config.write_bytes(owners)
+    try:
+        with fx.owner() as o:
+            config.write_bytes(servers)
+            real = o._dispatch
+
+            def with_the_owners_config(request, deadline):
+                if request.get("method") == "ping":
+                    return real(request, deadline)
+                config.write_bytes(owners)
+                try:
+                    return real(request, deadline)
+                finally:
+                    config.write_bytes(servers)
+                    encoded_at_answer.append(len(fx.model.encoded))
+
+            o._dispatch = with_the_owners_config
+            tap = Tap(o)
+            spy.records.clear()
+            reply = json.loads(fx.call(*call))
+            opens = [(kind, [n for _, n in stack][-4:]) for kind, _, stack in spy.attributed]
+    finally:
+        config.write_bytes(servers)
+    assert tap.served == ["ping", call[0]], (tap.served, reply)
+    refusal = tap.calls[1][2]
+    assert (refusal["status"], refusal["reason"]) == ("rejected", "model_mismatch"), refusal
+    _assert_refusal(reply, call[0], refusal)
+    assert encoded_at_answer == [len(fx.model.encoded)], (encoded_at_answer, fx.model.encoded)
+    assert opens == [], opens
+
+
+# ===================================================================================== C3: what needs_vectors may ask
+
+
+OUT_OF_BOUNDS_TEXTS = {
+    "too_many": [f"wanted text {i}" for i in range(201)],
+    "not_a_list": "amber basalt",
+    "holds_a_non_string": ["amber basalt", 7],  # the good one first: check all before embedding any
+}
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("case", sorted(OUT_OF_BOUNDS_TEXTS))
+def test_c3_texts_out_of_bounds_are_refused_before_anything_is_embedded(fx, case):
+    """C3. A `needs_vectors` reply that lists 201 texts, is not a list, or holds a non-string: `rejected` /
+    `invalid_texts`, nothing embedded, no second request. Mutant: no bound, truncation to 200, or checking each text
+    as it is embedded."""
+    fx.set_flag(True)
+    with fx.owner() as o:
+        _stub_tool_answers(o, lambda n: {"status": "needs_vectors", "texts": OUT_OF_BOUNDS_TEXTS[case]})
+        tap = Tap(o)
+        reply = json.loads(fx.call(PATTERN, pattern_payload("open_question_answerable")))
+    assert (reply.get("status"), reply.get("reason"), reply.get("tool")) == ("rejected", "invalid_texts", PATTERN), reply
+    assert tap.served == ["ping", PATTERN], tap.served
+    assert fx.model.encoded == [], fx.model.encoded[:3]
+
+
+@requires_linux_owner
+def test_c3_exactly_two_hundred_texts_are_embedded_and_sent_on(fx):
+    """C3 (positive). 200 listed texts are each embedded once and all sent with their vectors in the next request.
+    Mutant: a bound of `< 200`, or sending only part of what was embedded."""
+    texts = [f"wanted text {i}" for i in range(200)]
+    canned = json.dumps({"canned": True})
+    fx.set_flag(True)
+    with fx.owner() as o:
+        _stub_tool_answers(o, lambda n: {"status": "needs_vectors", "texts": texts} if n == 1
+                           else {"status": "ok", "result": canned})
+        tap = Tap(o)
+        reply = fx.call(PATTERN, pattern_payload("open_question_answerable"))
+    assert reply == canned, reply
+    assert tap.served == ["ping", PATTERN, PATTERN], tap.served
+    assert sorted(fx.model.encoded) == sorted(texts), len(fx.model.encoded)
+    sent = tap.calls[2][1]["params"]["vectors"]
+    assert dict(zip(sent["texts"], sent["data"])) == {t: encode_vector(standin(t)) for t in texts}
+    assert len(sent["texts"]) == len(sent["data"]) == 200, len(sent["texts"])
