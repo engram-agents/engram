@@ -1935,15 +1935,15 @@ def main() -> None:
     # own bookkeeping undisturbed).
     if not os.path.exists(LOOP_MARKER_PATH):
         return
-    # #5368: a marker that is certainly another session's is no loop of this one. It returns where
-    # "no marker" returns: no state file is touched, and the reply gate is off too. The two-line
-    # order matters: presence first, so that a dangling link stays "no marker".
-    if _another_sessions_loop(payload_session_id):
-        return
 
     # A stale scheduleWakeup marker is harmful on Codex: the normal nudge
     # would demand a Claude-only tool. Detect the runtime before the regular
     # pacer gate and provide only a concrete managed-bridge/systemd repair.
+    # #5368: a marker that is certainly another session's is no loop of this one. It returns before
+    # the Codex branch and before any state file: the reply gate is off too. Asked only after the
+    # presence test above, so that a dangling link stays "no marker".
+    if _another_sessions_loop(payload_session_id):
+        return
     pacer_is_schedule_wakeup = _pacer_is_schedule_wakeup(LOOP_MARKER_PATH)
     if _is_managed_codex_runtime():
         if not pacer_is_schedule_wakeup or _model_read_held():

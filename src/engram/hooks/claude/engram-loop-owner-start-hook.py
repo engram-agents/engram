@@ -14,23 +14,33 @@ import json
 import os
 import sys
 
+try:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from _harness import detect_harness, get_harness_budgets
+    from _hooklib import another_sessions_loop, emit_context, engram_home_or_exit
+
+    ENGRAM_HOME = str(engram_home_or_exit())  # a relative ENGRAM_HOME: one stderr line, exit 0
+except Exception:  # noqa: BLE001 - a hook library that cannot load: say nothing
+    sys.exit(0)
+
 
 def main() -> None:
     payload = json.load(sys.stdin)
     session_id = payload.get("session_id")
     if not isinstance(session_id, str) or not session_id.strip():
         return
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from _hooklib import another_sessions_loop, engram_home_or_exit
-
-    home = str(engram_home_or_exit())
-    found = another_sessions_loop(home, os.path.join(home, "loop-mode.json"), session_id)
+    marker = os.path.join(ENGRAM_HOME, "loop-mode.json")
+    if not os.path.exists(marker):  # presence first: a dangling link is "no marker"
+        return
+    found = another_sessions_loop(ENGRAM_HOME, marker, session_id)
     if found is None:
         return
     module, owner, written = found
+    budget = get_harness_budgets(detect_harness())["budget"]
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "SessionStart",
-        "additionalContext": module.other_session_line(owner, written),
+        "additionalContext": emit_context("", [module.other_session_line(owner, written)],
+                                          budget=budget, target=budget),
     }}))
 
 
