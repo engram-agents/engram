@@ -5215,11 +5215,8 @@ def _main_impl():
             session_id=hook_input.get("session_id"),
         )
         if usage:
-            # #5368: the banner asks whose loop the marker is, so it gets the payload's id. The
-            # id only matters when there is a marker.
-            nap_warning = format_drowsiness(usage, **(
-                {"session_id": hook_input.get("session_id")}
-                if os.path.exists(os.path.join(ENGRAM_HOME, "loop-mode.json")) else {}))
+            # #5368: the banner asks whose loop the marker is, so it gets the payload's id.
+            nap_warning = format_drowsiness(usage, session_id=hook_input.get("session_id"))
             if nap_warning:
                 body_blocks.append(nap_warning)
     except ImportError:

@@ -119,7 +119,7 @@ Track every friction point: timestamp, what happened, severity (minor/moderate/m
 
 ### Step 1 — Identify position
 
-Read `loop-mode.json` to get current cycle and iteration number. The modality is determined by the iteration number within the cycle:
+Read `loop-mode.json` to get current cycle and iteration number. If the last entry of the scratch log names a later position, a write was refused: take the position from the log and set it in the marker first. The modality is determined by the iteration number within the cycle:
 
 | Iteration in cycle | Modality |
 |---|---|
@@ -186,6 +186,10 @@ After each iteration:
 # Update iteration counter in loop-mode.json
 # After iter 7 (debrief), advance cycle and reset iteration to 1
 ```
+
+If the write is refused, go by engram-loop SKILL.md Step 2 item 3b. The marker then still names the
+iteration you just finished, so the next wake would run the same modality again. Write the next cycle
+and iteration into the scratch log (Step 4).
 
 ### Step 4 — Log to scratch
 

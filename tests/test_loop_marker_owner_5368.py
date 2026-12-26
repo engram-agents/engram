@@ -1300,13 +1300,27 @@ def test_step_0_decides_each_first_line():
     item = text[text.index("b. **Rewrite the marker's `state`**"):text.index("c. **Arm at")]
     item = " ".join(item.split())
     assert item.count(
-        "If the write is refused, the work of this iteration is still done: do not run the loop body again, also where "
-        "Step 0 says to go on. - Another session owns the marker: decide by Step 0's rule. If you claim the marker, "
-        "write the state again and arm as in c. If not, arm no wake. - Any other reason: say the line and try once "
-        "more. If it still refuses, write the state to today's history file, say that the marker does not hold it, and "
-        "run `show`. When `show` says the marker is yours, has no owner, or cannot tell because this session's id is "
-        "unknown: arm as in c. In every other case go by Step 0's branches. If you claim the marker or write a new one "
-        "there, write the state into it and arm as in c. If not, arm no wake.") == 1
+        "If the write is refused, the work of this iteration is still done: do not run the loop body again, also "
+        "where Step 0 says to go on. Say the line. Unless it names another owner, try the write once more. If the "
+        "state is still not written, write it to today's history file and say that the marker does not hold it. "
+        "Then run `show`, and once more if it refuses. The answer of the LAST `show` decides: - Yours, no owner, or "
+        "it cannot tell because this session's id is unknown: arm as in c. - Another session's: decide by Step 0's "
+        "rule. If you claim the marker, write the state into it and arm as in c. If not, arm no wake. - Anything "
+        "else (no marker, not a JSON object, `show` still refuses): go by Step 0's branches. If you write a new "
+        "marker there, with this state, arm as in c. If not, arm no wake. If a wake is already armed (a "
+        "reply-carrying turn arms in the same block as this write) and the rule says to arm none: stop that wake "
+        "with `ScheduleWakeup` and `stop: true`, before the reply.") == 1
+
+
+def test_the_school_day_keeps_its_position_when_the_counter_write_is_refused():
+    flat = " ".join((SKILLS / "engram-school-day" / "SKILL.md").read_text(encoding="utf-8").split())
+    for sentence in (
+        "If the last entry of the scratch log names a later position, a write was refused: take the position from the "
+        "log and set it in the marker first.",
+        "If the write is refused, go by engram-loop SKILL.md Step 2 item 3b.",
+        "Write the next cycle and iteration into the scratch log (Step 4).",
+    ):
+        assert flat.count(sentence) == 1, sentence
 
 
 def test_step_1_says_what_to_do_when_start_refuses_what_is_at_the_path():

@@ -343,7 +343,7 @@ def _check_line(line, owner_shown=THEM):
     assert not [word for word in SECRETS if word in line], line
 
 
-@pytest.mark.parametrize("source", ["startup", "clear", "resume", "compact"])
+@pytest.mark.parametrize("source", ["startup", "clear", "fork", "resume", "compact"])
 def test_the_start_line_for_another_session(tmp_path, source):
     out = line_start(_home(tmp_path, THEM), ME, source)
     _check_line(_the_line(json.loads(out)["hookSpecificOutput"]["additionalContext"]))
