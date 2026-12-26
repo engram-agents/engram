@@ -35,8 +35,9 @@ import pytest
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "engram"
 
-ME = "session-me-0000"
-THEM = "session-them-1111"
+# full ids, in the form both harnesses give: compact-request compares a typed id only in that form
+ME = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+THEM = "f9e8d7c6-b5a4-4392-8170-6f5e4d3c2b1a"
 EMPTY_MARKER = "⟦ENGRAM⟧⟦/ENGRAM⟧"
 ABSENT = object()
 NO_MARKER = object()
@@ -216,6 +217,21 @@ def test_anothers_marker_is_no_wake(tmp_path):
     code, err, context, loop = compact(home, ME)
     assert code == 3 and context == "" and not (home / "compact" / "request.json").exists()
     assert "another session" in err, err
+
+
+NOT_FULL_IDS = {"shortened": ME[:8], "upper-case": ME.upper(), "placeholder": "<your session id>",
+                "spaces": f"  {ME}  ", "empty": ""}
+
+
+@pytest.mark.parametrize("typed", list(NOT_FULL_IDS.values()), ids=list(NOT_FULL_IDS))
+def test_a_typed_id_that_is_not_a_full_one_keeps_the_marker(tmp_path, typed):
+    """``--session`` is typed by hand, so such a text does not show that the loop is another's."""
+    plain_home, other_home = _home(tmp_path, ABSENT, "plain"), _home(tmp_path, THEM, "other")
+    plain = compact(plain_home, typed)
+    assert plain[0] == 0 and plain[3] is True, plain
+    assert compact(other_home, typed) == plain
+    # only the owner check is affected: the request carries what was typed
+    assert json.loads((other_home / "compact" / "request.json").read_text())["session_id"] == typed
 
 
 def test_with_wake_flags_the_context_says_no_loop_and_carries_no_text(tmp_path):
