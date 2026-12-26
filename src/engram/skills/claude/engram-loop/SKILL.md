@@ -357,10 +357,11 @@ Write it with `start`, which takes the JSON on stdin. `start` creates the marker
 records your session as its owner. It refuses to replace another session's marker.
 If you mean to take that loop over, run `claim --reason TEXT` first, then `start`.
 
-If `start` refuses for any other reason, say the line and try once more. If it still
-refuses, the loop has not started: arm no wake. Only when the line itself offers `rm`
-and you know that the marker is your loop's: run that `rm`, then `start` again.
-Otherwise leave what is there and ask the user.
+If the line says that the start input is wrong (it names `start input`), correct the
+JSON and run `start` again. If `start` refuses for any other reason, say the line and
+try once more. If it still refuses, the loop has not started: arm no wake. Only when
+the line itself offers `rm` and you know that the marker is your loop's: run that `rm`,
+then `start` again. Otherwise leave what is there and ask the user.
 
 ```bash
 # Cadence FIRST, into a variable: a failed lookup (older plugin without --cadence, missing tool)
@@ -636,7 +637,12 @@ cannot be stale.)*
       creates one. If the write is refused because another session owns the
       marker, Step 0's rule applies: decide there, and do not re-arm unless you
       claimed. If it is refused for any other reason, say the line and try once
-      more. If it still refuses, run `show` and go by Step 0's branches.
+      more. If it still refuses, run `show`. When `show` says the marker is
+      yours, has no owner, or cannot tell because this session's id is unknown:
+      do not run the loop body again. Say that the state was not saved, write
+      the state to today's history file, and arm as in c. In every other case go
+      by Step 0's branches, and arm no wake unless you claimed the marker or
+      wrote a new one there.
 
    c. **Arm at `cadence_seconds` from the marker, batched with `CronList` in ONE parallel block.**
 

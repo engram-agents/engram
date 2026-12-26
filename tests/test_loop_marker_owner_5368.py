@@ -1167,6 +1167,16 @@ def test_the_school_day_check_does_not_pass_another_sessions_marker(tmp_path):
     assert "OK live school-day" in out and "Another session" not in out, out
 
 
+@pytest.mark.parametrize("case", ["refused", "no-marker"])
+def test_the_school_day_check_does_not_call_a_refused_show_a_wrong_loop(tmp_path, case):
+    home, env = _recipe_env(tmp_path, ME)
+    if case == "refused":
+        (home / "loop-mode.json").mkdir()
+    r = _bash(_block("engram-school-day", "OK live school-day"), env, tmp_path)
+    assert r.stdout == "show refused — decide by engram-loop Step 0\n", (r.stdout, r.stderr)
+    assert r.stderr.startswith("loop_marker_set: "), r.stderr
+
+
 @pytest.mark.parametrize("sid", [ME, None], ids=["with-id", "without-id"])
 @pytest.mark.parametrize("owner", [THEM, ME, None], ids=["theirs", "mine", "unowned"])
 def test_sleeps_block_removes_the_marker_whoever_owns_it(tmp_path, owner, sid):
@@ -1259,15 +1269,20 @@ def test_step_0_decides_each_first_line():
     item = text[text.index("b. **Rewrite the marker's `state`**"):text.index("c. **Arm at")]
     item = " ".join(item.split())
     assert "do not re-arm unless you claimed" in item
-    assert item.count("If it is refused for any other reason, say the line and try once more. If it still refuses, "
-                      "run `show` and go by Step 0's branches.") == 1
+    assert item.count(
+        "If it is refused for any other reason, say the line and try once more. If it still refuses, run `show`. When "
+        "`show` says the marker is yours, has no owner, or cannot tell because this session's id is unknown: do not "
+        "run the loop body again. Say that the state was not saved, write the state to today's history file, and arm "
+        "as in c. In every other case go by Step 0's branches, and arm no wake unless you claimed the marker or wrote "
+        "a new one there.") == 1
 
 
 def test_step_1_says_what_to_do_when_start_refuses_what_is_at_the_path():
     text = (SKILLS / "engram-loop" / "SKILL.md").read_text(encoding="utf-8")
     step = " ".join(text[text.index("## Step 1 "):text.index("## Step 1.5")].split())
     assert step.count(
-        "If `start` refuses for any other reason, say the line and try once more. If it still refuses, the loop has "
+        "If the line says that the start input is wrong (it names `start input`), correct the JSON and run `start` "
+        "again. If `start` refuses for any other reason, say the line and try once more. If it still refuses, the loop has "
         "not started: arm no wake. Only when the line itself offers `rm` and you know that the marker is your loop's: "
         "run that `rm`, then `start` again. Otherwise leave what is there and ask the user.") == 1
     school = (SKILLS / "engram-school-day" / "SKILL.md").read_text(encoding="utf-8")
@@ -1564,6 +1579,48 @@ def test_a_marker_removed_after_the_look_is_absent(tmp_path, verb):
         _assert_refusal(r)
         assert ("no marker" if verb == "show" else "marker file not found") in r.stderr, r.stderr
     assert not marker.exists()
+
+
+def _failing(call):
+    """Lines that make ``os.<call>`` of the marker fail with an OSError, whoever runs the test."""
+    return (f"real = os.{call}\n"
+            "def fail(p, *a, **k):\n"
+            "    if os.fspath(p) == m:\n"
+            "        raise PermissionError(13, 'injected')\n"
+            "    return real(p, *a, **k)\n"
+            f"os.{call} = fail\n")
+
+
+def test_a_remove_that_cannot_unlink_says_so_and_leaves_the_marker(tmp_path):
+    home = _home(tmp_path)
+    _seed(home, owner=ME)
+    before = _snapshot(home)
+    r = _run_with(home, _failing("unlink"), "remove")
+    _assert_refusal(r)
+    assert "could not remove" in r.stderr and "injected" in r.stderr, r.stderr
+    assert "marker removed" not in r.stdout
+    assert _snapshot(home) == before
+
+
+@pytest.mark.parametrize("verb", ["show", "set"])
+def test_a_marker_that_cannot_be_looked_at_is_not_called_absent(tmp_path, verb):
+    home = _home(tmp_path)
+    _seed(home, owner=ME)
+    before = _snapshot(home)
+    r = _run_with(home, _failing("lstat"), verb)
+    _assert_refusal(r)
+    assert "cannot look at the marker" in r.stderr and "injected" in r.stderr, r.stderr
+    assert "no marker" not in r.stderr and "not found" not in r.stderr, r.stderr
+    assert _snapshot(home) == before
+
+
+def test_a_path_under_a_regular_file_reads_as_no_marker(tmp_path):
+    home = _home(tmp_path)
+    parent = home / "plain"
+    parent.write_text("a file", encoding="utf-8")
+    r = _run(home, "--marker", str(parent / "loop-mode.json"), "show")
+    _assert_refusal(r)
+    assert r.stderr.startswith("loop_marker_set: no marker: "), r.stderr
 
 
 def test_show_prints_the_time_of_the_marker_it_prints(tmp_path):

@@ -190,7 +190,6 @@ class _Marker:
             return True
         except OSError as exc:
             raise Refusal(f"cannot look at the marker: {path} ({_one_line(exc)})")
-        self.mtime = st.st_mtime  # of what is at the path, never of a link's target
 
         _package_root()
         from engram_regular_io import NotRegularFile, read_regular_bytes_strict

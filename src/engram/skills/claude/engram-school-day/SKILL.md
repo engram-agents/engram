@@ -49,8 +49,8 @@ See `engram-loop` SKILL.md Step 0 — On entry / stale-loop detection. That's th
 **School-day's additional check** on top of the generic one: after confirming the marker is present, also verify it names this skill:
 
 ```bash
-MARKER="$("$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show)"
-if printf '%s\n' "$MARKER" | head -n 1 | grep -q '^loop_marker_set: this marker belongs to another session'; then
+if ! MARKER="$("$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show)"; then echo "show refused — decide by engram-loop Step 0"
+elif printf '%s\n' "$MARKER" | head -n 1 | grep -q '^loop_marker_set: this marker belongs to another session'; then
   if printf '%s\n' "$MARKER" | grep -qE '"skill": ?"school-day"'; then echo "Another session's marker — decide by engram-loop Step 0"
   else echo "Another session's loop of another kind — stop, do not claim"
   fi
