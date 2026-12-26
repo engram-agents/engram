@@ -933,18 +933,16 @@ def _diagnose_impl() -> str:
         # here and in engram_lifecycle.py with a hardcoded 'supported_by'
         # literal before the pairing edge split to `predicted_by`.
         _pred_pairing_sql, _pred_pairing_params = core.prediction_pairing_exemption_sql("n.id")
+        # #5325: the "no derivation or theory cites it" test is one shared
+        # helper that joins the source node on its primary key, not an id list.
+        _cited_sql, _cited_params = core.no_citing_derivation_sql("n.id")
         uncited = conn.execute(f"""
             SELECT COUNT(*) as c FROM nodes n
             WHERE n.type IN ('observation_factual', 'observation_predictive')
               AND n.is_current = 1
-              AND NOT EXISTS (
-                  SELECT 1 FROM edges e
-                  WHERE e.target_id = n.id
-                    AND e.relation IN ({_CITATION_SUPPORT_PLACEHOLDERS})
-                    AND e.source_id IN (SELECT id FROM nodes WHERE type IN ('derivation', 'theory'))
-              )
+              AND {_cited_sql}
               AND {_pred_pairing_sql}
-        """, tuple(_CITATION_SUPPORT_RELATIONS_SORTED) + _pred_pairing_params).fetchone()["c"]
+        """, _cited_params + _pred_pairing_params).fetchone()["c"]
         epistemic["uncited_observations"] = uncited
 
         # Resolution rates
