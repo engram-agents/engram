@@ -199,6 +199,18 @@ def test_anothers_marker_reads_as_no_marker(tmp_path, reader):
     assert plain != none, "the case does not show that the marker changes anything"
 
 
+@pytest.mark.parametrize("owner", [ME + "-x", ME[:-2]], ids=["owner-is-longer", "owner-is-shorter"])
+@pytest.mark.parametrize("reader", list(READERS))
+def test_an_owner_id_that_only_begins_alike_is_anothers(tmp_path, reader, owner):
+    """Only the whole id counts.  The session keeps its full id in both cases: in the second one the
+    session's id is the owner plus a tail."""
+    plain = READERS[reader](_home(tmp_path, ABSENT, "plain"), ME)
+    near = READERS[reader](_home(tmp_path, owner, "near"), ME)
+    other = READERS[reader](_home(tmp_path, THEM, "other"), ME)
+    assert near == other
+    assert plain != other, "the case does not show that the marker changes anything"
+
+
 def test_anothers_marker_is_no_wake(tmp_path):
     home = _home(tmp_path, THEM)
     code, err, context, loop = compact(home, ME)
