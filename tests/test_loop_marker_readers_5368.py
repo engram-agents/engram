@@ -13,6 +13,10 @@ Contract (each group of cells is one clause):
 Every reader runs as the real hook or tool, in a subprocess, with a temporary HOME and ENGRAM_HOME.
 The expected output of a case is taken from a run of the same reader on the same marker without an
 owner (or with no marker), never from a copied text.
+
+The hooks reach the shared read through _hooklib.py, and the banner is made in context_tracker.py.  They
+are named here so that a change of either selects this file: an existing hook's row in the test map stays
+as it is (test_model_gate_4596.py).
 """
 
 from __future__ import annotations

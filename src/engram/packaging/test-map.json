@@ -6,8 +6,7 @@
       "path_prefix_or_glob": "hooks/claude/context_tracker.py",
       "test_globs": [
         "tests/test_drowsiness_display_levels.py",
-        "tests/test_per_session_marker.py",
-        "tests/test_loop_marker_readers_5368.py"
+        "tests/test_per_session_marker.py"
       ],
       "note": "context_tracker.py is imported by the session-start hook and tested via direct subprocess calls"
     },
@@ -28,8 +27,7 @@
         "tests/test_deference_detector_injection_bounds.py",
         "tests/test_forum_hook_injection_bounds.py",
         "tests/test_probe_unknown_state_3521.py",
-        "tests/test_forum_hook_unknown_state_3521.py",
-        "tests/test_loop_marker_readers_5368.py"
+        "tests/test_forum_hook_unknown_state_3521.py"
       ],
       "note": "gh#1657 SSoT for tools/-resolution shared by the baton/inter-agent/forum prompt hooks. Each hook dynamically imports it via a runtime sys.path insert (not a static `import` statement), so it is invisible to the layer-1 AST import-graph and needs this layer-2 convention mapping. Consumed by all three hooks as of slice 3 (baton, inter-agent, forum) -- gh#1657 complete. engram-alpha#2863 WS2 review round 1: test_surface_hook_injection_bounds.py added -- it drives engram-surface-hook.py's emit_context() call end-to-end (same dynamic-load invisibility as the other consumers here). engram-alpha#2863 WS2 batch B: test_stale_tree_pull_hook_injection_bounds.py added -- it drives engram-stale-tree-pull-hook.py's emit_context() call end-to-end, same dynamic-load invisibility. engram-alpha#2863 WS2 batch A: test_user_identity_hook_injection_bounds.py added -- it drives engram-user-identity-hook.py's own emit_context() call end-to-end, same dynamic-load invisibility. engram-alpha#2863 WS2 (lesson-tripwire fold): test_lesson_tripwire_injection_bounds.py added -- same reasoning, for engram-lesson-tripwire-hook.py's own emit_context() call site. engram-alpha#2863 WS2 batch C: test_toolcall_repair_injection_bounds.py and test_deference_detector_injection_bounds.py added -- they drive engram-toolcall-repair.py's and engram-deference-detector-prompt.py's own emit_context() calls end-to-end (same dynamic-load invisibility as the other consumers here). WS2 forum-hook migration: test_forum_hook_injection_bounds.py added -- same dynamic-load invisibility, driving engram-forum-prompt-hook.py's own emit_context() call end-to-end."
     },
@@ -131,16 +129,14 @@
       "test_globs": [
         "tests/test_deference_detector_scope_gate.py",
         "tests/test_engine_unit.py",
-        "tests/test_deference_detector_injection_bounds.py",
-        "tests/test_loop_marker_readers_5368.py"
+        "tests/test_deference_detector_injection_bounds.py"
       ],
       "note": "engram-alpha#2863 WS2 batch C: test_deference_detector_injection_bounds.py added -- drives this hook's new emit_context() migration end-to-end via importlib.util.spec_from_file_location (hyphenated filename, invisible to the layer-1 AST import graph, same reasoning as test_deference_detector_prompt.py's own existing pattern for this hook)."
     },
     {
       "path_prefix_or_glob": "hooks/claude/engram-deference-detector-stop.py",
       "test_globs": [
-        "tests/test_deference_detector_scope_gate.py",
-        "tests/test_loop_marker_readers_5368.py"
+        "tests/test_deference_detector_scope_gate.py"
       ]
     },
     {
@@ -299,8 +295,7 @@
         "tests/test_recall_injection_budget.py",
         "tests/test_principle_triggers_registry.py",
         "tests/test_surface_hook_injection_bounds.py",
-        "tests/test_probe_unknown_state_3521.py",
-        "tests/test_loop_marker_readers_5368.py"
+        "tests/test_probe_unknown_state_3521.py"
       ],
       "note": "test_principle_triggers_registry.py added #1731 -- its own docstring (Coverage §5) already documented covering this hook's unified check_principle_triggers consumer, but it was missing from this glob (found while fixing #1731, same completeness-gap class as this morning's tools/perf/*.py <-> test_in_turn_recall.py gap). engram-alpha#2863 WS2 review round 1: test_surface_hook_injection_bounds.py added -- reviewer-fairy found it exercises this hook's main() end-to-end but was invisible to run_touched_tests.py's selection (dynamic importlib load, same reasoning as the other entries here)."
     },
@@ -386,8 +381,7 @@
       "path_prefix_or_glob": "hooks/claude/engram-loop-arm-stop-hook.py",
       "test_globs": [
         "tests/test_loop_arm_stop_hook.py",
-        "tests/test_quiet_wake_counter_3919.py",
-        "tests/test_loop_marker_readers_5368.py"
+        "tests/test_quiet_wake_counter_3919.py"
       ],
       "note": "2026-07-31-loop-arm-nudge-SPEC.md PR-B: new Stop hook, tested via direct subprocess invocation (same _run_hook pattern as test_stop_hook_prose_gate.py), so it is invisible to the layer-1 AST import-graph and needs this layer-2 convention mapping. alpha #3919 M2: test_quiet_wake_counter_3919.py added -- the quiet-wake counter (classification, Bash read-only allowlist, counter/nudge interaction); the hook is loaded via importlib (hyphenated name) and run as a subprocess."
     },
@@ -1155,8 +1149,7 @@
     {
       "path_prefix_or_glob": "hooks/claude/context_tracker_hook.py",
       "test_globs": [
-        "tests/test_shell_engram_home_3863.py",
-        "tests/test_loop_marker_readers_5368.py"
+        "tests/test_shell_engram_home_3863.py"
       ],
       "note": "engram-alpha#3863 PR 3b: docstring/comment-only change; same guard. Convention mapping (the test reads the file by path, so the layer-1 import graph cannot see it)."
     },
