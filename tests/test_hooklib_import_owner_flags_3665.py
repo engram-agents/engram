@@ -87,6 +87,15 @@ def _call(home):
     return _hooklib.import_owner_flags(str(home))
 
 
+def test_the_cands_teardown_unloads_the_fake(home, cands, monkeypatch):
+    """The fixture's undo puts sys.modules back. Mutant: delitem of an absent key without the setitem."""
+    before = sys.modules.get("engramd_owner_flags")
+    cands(False, GOOD)
+    _call(home)
+    monkeypatch.undo()
+    assert sys.modules.get("engramd_owner_flags") is before
+
+
 def test_good_single_candidate(home, cands):
     """No explicit dir, one good resolved copy -> that module. Mutant: drop the resolved
     candidate -> ImportError."""
