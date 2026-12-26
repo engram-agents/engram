@@ -151,6 +151,9 @@ def test_5c_5_the_refusal_names_the_problem_in_words_and_holds_no_raw_path(
     assert WORDING in text
     stray = re.findall(r"(?<![\w<>])/[\w.\-]+(?:/[\w.\-]*)*", text)
     assert stray == [], f"path-shaped token(s) in the refusal: {stray}"
+    # `capped_for_agent` rewrites any path that reaches the text into `<home>` / `<path>`, so a pasted verdict detail
+    # would pass the check above; the fixed wording holds no path at all, so neither marker may appear.
+    assert "<path>" not in text and "<home>" not in text, f"a path reached the refusal text: {text}"
     for raw in (_OWNER_MARKER, "some-other-home-5297", str(core.DB_PATH), str(home)):
         assert raw not in text
 
