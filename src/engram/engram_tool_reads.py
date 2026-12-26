@@ -6,7 +6,10 @@ engram_surface, engram_sign (its body reads the CALLING process's environment an
 (it already asks the owner), engram_scan_emergence and engram_embedding_cluster (each a pure-Python pairwise cosine loop
 that the owner's statement deadline cannot stop, holding the single tool-read lock for its whole run; scan_emergence is
 tracked in issue 5323, embedding_cluster joins after its loop uses the one-pass similarity matrix) and engram_diagnose
-(it would hold that same lock for its whole run and make its neighbours' queued reads give up; issue 5325).
+(it is not a pure read of the store: its call tree starts a `git ls-files` subprocess when the data home is a git
+repository, and it reads inputs of the calling process, namely its HOME and its ENGRAM_HOME environment variable; ruled
+on 2026-12-26 on issue 5297 that it stays on the server. The speed reason for moving it ended with the join of issue
+5325; a split of its body, with the database part in the owner, is its own design if the end state needs it).
 
 Why a module of its own (design seat ruling B, three conditions):
 

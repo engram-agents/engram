@@ -379,8 +379,9 @@ NO_STORE_METHODS = frozenset({"ping"})
 # embed text and the owner has no embedder; it moves whole with S-3b), engram_surface, engram_sign, engram_cascade_frontier,
 # engram_scan_emergence, engram_embedding_cluster and engram_diagnose. The first two of those three are pure-Python
 # pairwise cosine loops that the owner's statement deadline cannot stop (scan_emergence: issue 5323; embedding_cluster
-# joins after its loop uses the one-pass similarity matrix); diagnose would hold the single tool-read lock for its whole
-# run (issue 5325).
+# joins after its loop uses the one-pass similarity matrix); diagnose is not a pure store read: it starts a `git ls-files`
+# subprocess when the data home is a git repository and reads the calling process's HOME and ENGRAM_HOME, so it stays on
+# the server (ruling of 2026-12-26, issue 5297).
 # This is the owner's own copy of `engram_tool_reads.TOOL_READS` (the owner cannot import that module at start-up: it
 # pulls in engram_core and the family modules); a cell pins the two equal.
 TOOL_READ_METHODS = {
