@@ -7754,7 +7754,7 @@ SETUP_VIA_OWNER_FLAG_KEY = "setup_via_owner"
 SETUP_OWNER_FAILING_CACHE_S = 30.0
 SETUP_OWNER_HOOK_PING_S = 1.0
 _setup_owner_failing_until: "dict[str, float]" = {}   # resolved DB path -> time.monotonic() expiry
-_setup_owner_failing_kind: "dict[str, str]" = {}      # resolved DB path -> "failing" | "permission" (#5164), for the message
+_setup_owner_failing_kind: "dict[str, str]" = {}      # resolved DB path -> "failing" | "permission" (#5164) | "other_store" (#5297), for the message
 _PROCESS_SETUP_WAIT: "str | None" = None
 
 
@@ -7799,8 +7799,9 @@ def _setup_owner_spec():
 def _classify_owner_for_setup(setup_wait: str = SETUP_WAIT_SERVER) -> str:
     """"live" (ping Ok), "down" (ping Unavailable with reason `down`: nothing is listening), "permission" (ping
     Unavailable with reason `permission`, #5164: this process cannot reach the owner's socket, so nothing is known about
-    the owner and it must NOT read as `down`) or "failing" (anything else, including a client that cannot be loaded or
-    that raises). The hook class pings with
+    the owner and it must NOT read as `down`), "other_store" (ping Ok, but `_owner_store_identity` does not say the
+    owner serves THIS process's store: another store, no `store_path`, or a path that cannot be compared; #5297) or
+    "failing" (anything else, including a client that cannot be loaded or that raises). The hook class pings with
     SETUP_OWNER_HOOK_PING_S (#5097); every other class with the spec's `per_call`."""
     try:
         from tools import _owner_read as owner_read
@@ -7811,7 +7812,9 @@ def _classify_owner_for_setup(setup_wait: str = SETUP_WAIT_SERVER) -> str:
             socket_path=client.socket_path_for_home(DATA_DIR),
         )
         if isinstance(pinged, client.Ok):
-            return "live"
+            # The verdict's `detail` holds raw paths and is deliberately dropped: the refusal text never carries it.
+            verdict, _detail = _owner_store_identity(pinged.result)
+            return "live" if verdict == "same" else "other_store"
         if isinstance(pinged, client.Unavailable) and pinged.reason == "down":
             return "down"
         if isinstance(pinged, client.Unavailable) and pinged.reason == "permission":
@@ -7827,9 +7830,11 @@ def _refuse_beside_owner(text: str) -> "OwnerSetupRefused":
 
 def _no_setup_beside_failing_owner(why: str, kind: str = "failing") -> None:
     """The owner is up but gave no usable answer (`kind` "failing"), or this process cannot reach the owner's socket
-    (`kind` "permission", #5164): this process does NO setup in either case; only the lead sentence, the "beside ..."
+    (`kind` "permission", #5164), or it serves a different store than this process's, or names none (`kind`
+    "other_store", #5297): this process does NO setup in any case; only the lead sentence, the "beside ..."
     clause and the remedy differ, because a permission failure says nothing about whether an owner is up and
-    restarting it cannot help. `PRAGMA user_version` is read through a
+    restarting it cannot help, and an owner of another store must be replaced by the right one, not restarted. The
+    `other_store` text carries no path (the identity verdict's detail is never used). `PRAGMA user_version` is read through a
     NEW read-only connection (`mode=ro`, deliberately NOT `immutable`: an immutable open of a file the owner is writing
     can read torn state). At or above LATEST_SCHEMA_VERSION returns (the caller proceeds, and does not mark the path
     done, so the next call decides again); below it raises, naming the owner's failure.
@@ -7846,6 +7851,10 @@ def _no_setup_beside_failing_owner(why: str, kind: str = "failing") -> None:
         lead = "this process cannot reach the engramd owner's socket (permission)"
         beside = "an owner it cannot reach"
         remedy = owner_read.PERMISSION_REMEDY + "."
+    elif kind == "other_store":
+        lead = "the engramd owner on this home's socket serves a different store, or names none"
+        beside = "an owner of another store"
+        remedy = "Stop that owner and start the owner of this home's store."
     else:
         lead = f"the engramd owner is up but did not answer ensure_setup ({why})"
         beside = "a live owner"
@@ -7911,6 +7920,10 @@ def _decide_setup_beside_owner(setup_wait: str) -> "tuple[str, dict | None]":
         return _failing("the owner's ping did not succeed")
     if state == "permission":
         return _failing("the owner's ping failed for permission", "permission")
+    if state == "other_store":
+        # #5297: the owner on this home's socket serves another store (or names none): ensure_setup would run on the
+        # wrong store and this one would never be set up or checked. The failing route, never `direct`, with its wording.
+        return _failing("the owner's ping did not name this store", "other_store")
     try:
         answer = owner_read.write(_setup_owner_spec(), "ensure_setup", {})
     except Exception as exc:

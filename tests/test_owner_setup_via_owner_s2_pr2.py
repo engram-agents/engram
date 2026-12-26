@@ -907,7 +907,9 @@ def _fake_client(ping):
     import types
 
     class Ok:
-        pass
+        def __init__(self):
+            # like the real owner's ping: it names the store it serves (#5297: setup routing checks it)
+            self.result = {"store_path": str(sys.modules["engram_core"].DB_PATH)}
 
     class Unavailable:
         def __init__(self, reason):
