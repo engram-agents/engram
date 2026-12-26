@@ -635,15 +635,19 @@ cannot be stale.)*
       which falls back to the configured default. It prints `loop_marker_set: <KEY>
       set` on success. It refuses (exit 1, one stderr line) on a missing or
       unparseable marker, and on another session's marker. Only `start`
-      creates one. If the write is refused because another session owns the
-      marker, Step 0's rule applies: decide there, and do not re-arm unless you
-      claimed. If it is refused for any other reason, say the line and try once
-      more. If it still refuses, run `show`. When `show` says the marker is
-      yours, has no owner, or cannot tell because this session's id is unknown:
-      do not run the loop body again. Say that the state was not saved, write
-      the state to today's history file, and arm as in c. In every other case go
-      by Step 0's branches, and arm no wake unless you claimed the marker or
-      wrote a new one there.
+      creates one.
+
+      If the write is refused, the work of this iteration is still done: do not
+      run the loop body again, also where Step 0 says to go on.
+      - Another session owns the marker: decide by Step 0's rule. If you claim
+        the marker, write the state again and arm as in c. If not, arm no wake.
+      - Any other reason: say the line and try once more. If it still refuses,
+        write the state to today's history file, say that the marker does not
+        hold it, and run `show`. When `show` says the marker is yours, has no
+        owner, or cannot tell because this session's id is unknown: arm as in c.
+        In every other case go by Step 0's branches. If you claim the marker or
+        write a new one there, write the state into it and arm as in c. If not,
+        arm no wake.
 
    c. **Arm at `cadence_seconds` from the marker, batched with `CronList` in ONE parallel block.**
 

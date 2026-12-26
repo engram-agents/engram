@@ -247,6 +247,16 @@ def test_start_refuses_bad_input(tmp_path, text, seeded):
         assert not (home / "loop-mode.json").exists()
 
 
+def test_start_input_that_is_not_utf8_is_refused_as_start_input(tmp_path):
+    home = _home(tmp_path)
+    r = subprocess.run([sys.executable, "-I", str(HELPER), "start"], env=_env(home, ME), input=b'{"a": "\xff"}',
+                       capture_output=True, timeout=30, cwd=str(home))
+    err = r.stderr.decode("utf-8")
+    assert r.returncode == 1 and r.stdout == b"", (r.returncode, r.stdout, err)
+    assert err.count("\n") == 1 and "cannot read the start input" in err, err
+    assert not (home / "loop-mode.json").exists()
+
+
 @pytest.mark.parametrize("name,owner,sid", [c for c in NOT_OTHER if c[2] and c[2].strip()])
 def test_claim_when_not_other(tmp_path, name, owner, sid):
     home = _home(tmp_path)
@@ -1271,13 +1281,14 @@ def test_step_0_decides_each_first_line():
         "against the marker's `cadence_seconds` (") == 1
     item = text[text.index("b. **Rewrite the marker's `state`**"):text.index("c. **Arm at")]
     item = " ".join(item.split())
-    assert "do not re-arm unless you claimed" in item
     assert item.count(
-        "If it is refused for any other reason, say the line and try once more. If it still refuses, run `show`. When "
-        "`show` says the marker is yours, has no owner, or cannot tell because this session's id is unknown: do not "
-        "run the loop body again. Say that the state was not saved, write the state to today's history file, and arm "
-        "as in c. In every other case go by Step 0's branches, and arm no wake unless you claimed the marker or wrote "
-        "a new one there.") == 1
+        "If the write is refused, the work of this iteration is still done: do not run the loop body again, also where "
+        "Step 0 says to go on. - Another session owns the marker: decide by Step 0's rule. If you claim the marker, "
+        "write the state again and arm as in c. If not, arm no wake. - Any other reason: say the line and try once "
+        "more. If it still refuses, write the state to today's history file, say that the marker does not hold it, and "
+        "run `show`. When `show` says the marker is yours, has no owner, or cannot tell because this session's id is "
+        "unknown: arm as in c. In every other case go by Step 0's branches. If you claim the marker or write a new one "
+        "there, write the state into it and arm as in c. If not, arm no wake.") == 1
 
 
 def test_step_1_says_what_to_do_when_start_refuses_what_is_at_the_path():
