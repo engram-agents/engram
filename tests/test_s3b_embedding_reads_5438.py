@@ -116,6 +116,10 @@ class FakeModel:
         self.full64 = False
 
     def encode(self, text, convert_to_numpy=True):
+        """One text, or a list of them (what `embed_batch` passes); `encoded` holds the texts either way."""
+        if isinstance(text, list):
+            self.encoded.extend(text)
+            return _Encoded([standin(t, self.full64) for t in text])
         self.encoded.append(text)
         return _Encoded(standin(text, self.full64))
 
@@ -1436,6 +1440,63 @@ def test_c1_an_owner_configured_for_another_model_is_reported_not_worked_around(
     assert opens == [], opens
 
 
+@requires_linux_owner
+@pytest.mark.parametrize("reason", ["model_mismatch", "invalid_vectors"])
+def test_c1_a_refusal_after_a_needs_vectors_round_reaches_the_agent(fx, monkeypatch, reason):
+    """C1 (later round). The owner asks for two texts, then refuses: the agent gets that refusal after exactly two
+    tool requests, the two texts embedded once each before the second and nothing after it, no store open on the
+    server's side. Mutant: a rejection is passed on only from the first request; a later one runs the direct body or
+    answers keyword-only."""
+    refusal = {"status": "rejected", "reason": reason, "detail": "the owner's detail", "remedy": "the owner's remedy"}
+    texts = ["first wanted text", "second wanted text"]
+    spy = OpenSpy(fx, monkeypatch)
+    encoded_at_refusal = []
+
+    def answer(n):
+        if n == 1:
+            return {"status": "needs_vectors", "texts": texts}
+        encoded_at_refusal.append(sorted(fx.model.encoded))
+        return dict(refusal)
+
+    fx.set_flag(True)
+    with fx.owner() as o:
+        _stub_tool_answers(o, answer)
+        tap = Tap(o)
+        spy.records.clear()
+        reply = json.loads(fx.call(PATTERN, pattern_payload("open_question_answerable")))
+        opens = [(kind, [n for _, n in stack][-4:]) for kind, _, stack in spy.attributed]
+    _assert_refusal(reply, PATTERN, refusal)
+    assert tap.served == ["ping", PATTERN, PATTERN], tap.served
+    assert encoded_at_refusal == [sorted(texts)], encoded_at_refusal
+    assert sorted(fx.model.encoded) == sorted(texts), fx.model.encoded
+    assert opens == [], opens
+
+
+@requires_linux_owner
+def test_c1_a_request_over_the_byte_cap_is_the_clients_refusal_passed_on(fx):
+    """C1. The owner lists 200 texts long enough that the request carrying them and their vectors is over the client's
+    byte cap: the agent gets the client's `request_too_large` in S-3a's form, and the owner sees no second tool
+    request. Mutant: swallow that refusal and answer keyword-only, or cut the list until the request fits."""
+    cap = fx.ec.MAX_REQUEST_BYTES
+    vector_bytes = len(encode_vector(standin("x")))
+    length = (cap - 200 * vector_bytes) // 200 + 100  # over the cap only together with the vectors
+    texts = [f"{i:03d}".ljust(length, "x") for i in range(200)]
+    assert sum(len(t) for t in texts) < cap < sum(len(t) for t in texts) + 200 * vector_bytes
+    # the client's own refusal of an over-cap request (it is refused before any socket is opened)
+    clients = fx.ec.read(PATTERN, {"padding": "x" * cap}, socket_path=fx.ec.socket_path_for_home(fx.home))
+    assert isinstance(clients, fx.ec.Rejected) and clients.reason == "request_too_large", clients
+    fx.set_flag(True)
+    with fx.owner() as o:
+        _stub_tool_answers(o, lambda n: {"status": "needs_vectors", "texts": texts} if n == 1
+                           else {"status": "ok", "result": json.dumps({"canned": True})})
+        tap = Tap(o)
+        reply = json.loads(fx.call(PATTERN, pattern_payload("open_question_answerable")))
+    said = re.fullmatch(rf"request is (\d+) bytes, over the {cap}-byte cap", str(reply.get("detail")))
+    assert said and int(said.group(1)) > cap, {k: str(v)[:200] for k, v in reply.items()}
+    _assert_refusal(reply, PATTERN, {"reason": clients.reason, "detail": said.group(0), "remedy": clients.remedy})
+    assert tap.served == ["ping", PATTERN], tap.served
+
+
 # ===================================================================================== C3: what needs_vectors may ask
 
 
@@ -1464,7 +1525,8 @@ def test_c3_texts_out_of_bounds_are_refused_before_anything_is_embedded(fx, case
 
 @requires_linux_owner
 def test_c3_exactly_two_hundred_texts_are_embedded_and_sent_on(fx):
-    """C3 (positive). 200 listed texts are each embedded once and all sent with their vectors in the next request.
+    """C3 (positive). 200 listed texts are each embedded once (one `embed` call each, or a batch) and all sent with
+    their vectors in the next request.
     Mutant: a bound of `< 200`, or sending only part of what was embedded."""
     texts = [f"wanted text {i}" for i in range(200)]
     canned = json.dumps({"canned": True})
