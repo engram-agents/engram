@@ -7,6 +7,8 @@ Covers:
   4. cornerstone_candidate filters feeling_report nodes.
   5. cornerstone_candidate gates on importance_base floor (0.7); low-base nodes excluded
      even when heavily cited. High-base nodes with sufficient citations are included.
+  6. stale_load_bearing candidate pool: excluded types and closed statuses, no cut
+     before the ranking, type shares with backfill, ordering, protected nodes, cost.
 
 All tests call internal _pattern_* functions directly so score/field assertions are
 visible. Follows the fresh_server() pattern from test_query_pattern.py.
@@ -554,6 +556,214 @@ def test_protection_skips_doc_cited_skill_file(monkeypatch):
         "A node cited in a skill file under CLAUDE_PLUGIN_ROOT/skills must be "
         "excluded (skill-file branch of doc_cited)."
     )
+
+
+# ── stale_load_bearing candidate pool: types, closed states, type shares ──────
+#
+# Nodes are inserted directly so type, status and gap are exact. The scan runs at
+# turn 0, where inflation_gap = importance_base - importance_score.
+
+
+def _pool_server():
+    server = fresh_server()
+    _hermetic_surfaces(server)
+    server._set_current_turn(0)
+    return server
+
+
+def _insert(server, ntype: str, nid: str, gap: float, *, base: float = 2.0,
+            status="open", meta: dict | None = None):
+    conn = server._get_db()
+    try:
+        conn.execute(
+            "INSERT INTO nodes (id, type, claim, created_at, status, metadata, "
+            "importance_base, importance_score, recall_count) "
+            "VALUES (?, ?, ?, '2026-01-01T00:00:00Z', ?, ?, ?, ?, 0)",
+            (nid, ntype, f"claim of {nid}", status, json.dumps(meta or {}),
+             base, base - gap),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _insert_many(server, ntype: str, count: int, gap: float, **kwargs):
+    """Insert `count` nodes of one type with one gap, highest id first so that an
+    id tie-break cannot come from insertion order."""
+    ids = [f"synth-{ntype}-{i:03d}" for i in range(count)]
+    for nid in reversed(ids):
+        _insert(server, ntype, nid, gap, **kwargs)
+    return ids
+
+
+def _by_type(candidates) -> dict:
+    out: dict = {}
+    for c in candidates:
+        out[c["type"]] = out.get(c["type"], 0) + 1
+    return out
+
+
+_PROTECTED = {"situation_pattern": "about to assert"}
+
+
+def test_stale_pool_excludes_structural_types():
+    server = _pool_server()
+    for ntype in ("cornerstone", "feeling_report", "definition", "axiom",
+                  "observation_factual"):
+        _insert(server, ntype, f"synth-{ntype}", 1.0)
+
+    ids = [c["id"] for c in _run_stale_scan(server)]
+    assert ids == ["synth-observation_factual"]
+
+
+def test_stale_pool_excludes_closed_nodes_only():
+    """One closed and one open node per (type, closed status), equal in base and
+    gap. The table is written out here so the test does not copy the code's map."""
+    closed = {
+        "task": (("done", "abandoned"), "planned"),
+        "question": (("resolved",), "open"),
+        "contradiction": (("resolved",), "active"),
+        "prediction": (("confirmed", "refuted", "partially_refuted"), "open"),
+        "conjecture": (("refuted",), "active"),
+        "goal": (("achieved", "abandoned"), "open"),
+    }
+    server = _pool_server()
+    closed_ids, open_ids = [], []
+    for ntype, (statuses, open_status) in closed.items():
+        open_ids.append(f"synth-{ntype}-open")
+        _insert(server, ntype, open_ids[-1], 1.0, status=open_status)
+        for status in statuses:
+            closed_ids.append(f"synth-{ntype}-{status}")
+            _insert(server, ntype, closed_ids[-1], 1.0, status=status)
+
+    ids = {c["id"] for c in _run_stale_scan(server)}
+    assert not ids & set(closed_ids), sorted(ids & set(closed_ids))
+    assert set(open_ids) <= ids, sorted(set(open_ids) - ids)
+
+
+def test_stale_pool_keeps_null_and_unknown_statuses():
+    server = _pool_server()
+    expected = set()
+    for ntype in ("task", "question", "contradiction", "prediction",
+                  "conjecture", "goal", "observation_factual"):
+        for label, status in (("null", None), ("unknown", "some-new-status")):
+            nid = f"synth-{ntype}-{label}"
+            _insert(server, ntype, nid, 1.0, status=status)
+            expected.add(nid)
+
+    ids = {c["id"] for c in _run_stale_scan(server)}
+    assert ids == expected, sorted(expected - ids)
+
+
+def test_stale_pool_has_no_cut_before_the_ranking():
+    server = _pool_server()
+    _insert_many(server, "observation_factual", 205, 0.05)
+    _insert(server, "derivation", "synth-derivation", 0.7, base=0.71)
+
+    result = _run_stale_scan(server, top_k=15)
+    assert result[0]["id"] == "synth-derivation"
+
+
+def test_stale_pool_type_share_holds_while_others_wait():
+    server = _pool_server()
+    _insert_many(server, "observation_factual", 20, 1.0)
+    _insert_many(server, "derivation", 5, 0.5)
+    _insert_many(server, "question", 5, 0.4)
+    _insert_many(server, "conjecture", 5, 0.3, status="active")
+
+    result = _run_stale_scan(server, top_k=9)
+    assert _by_type(result) == {
+        "observation_factual": 3, "derivation": 3, "question": 3}
+
+
+def test_stale_pool_share_rounds_up():
+    server = _pool_server()
+    _insert_many(server, "observation_factual", 10, 1.0)
+    _insert_many(server, "derivation", 10, 0.5)
+    _insert_many(server, "question", 10, 0.4)
+
+    result = _run_stale_scan(server, top_k=7)
+    assert _by_type(result) == {
+        "observation_factual": 3, "derivation": 3, "question": 1}
+
+
+def test_stale_pool_backfills_a_single_type():
+    server = _pool_server()
+    ids = _insert_many(server, "observation_factual", 20, 1.0)
+
+    result = _run_stale_scan(server, top_k=9)
+    assert [c["id"] for c in result] == ids[:9]
+
+
+def test_stale_pool_order_with_backfill_is_by_score_then_id():
+    server = _pool_server()
+    obs = _insert_many(server, "observation_factual", 20, 1.0)
+    drv = _insert_many(server, "derivation", 2, 0.1)
+
+    result = _run_stale_scan(server, top_k=9)
+    assert [c["id"] for c in result] == obs[:7] + drv
+    assert _run_stale_scan(server, top_k=9) == result
+
+
+def test_stale_pool_top_k_one_and_two():
+    server = _pool_server()
+    obs = _insert_many(server, "observation_factual", 3, 1.0)
+    drv = _insert_many(server, "derivation", 3, 0.5)
+
+    assert [c["id"] for c in _run_stale_scan(server, top_k=1)] == obs[:1]
+    assert [c["id"] for c in _run_stale_scan(server, top_k=2)] == [obs[0], drv[0]]
+    assert _run_stale_scan(server, top_k=0) == []
+
+
+def test_stale_pool_protected_node_takes_no_share_place():
+    server = _pool_server()
+    for i in range(2):
+        _insert(server, "observation_factual", f"synth-protected-{i}", 1.5,
+                meta=_PROTECTED)
+    obs = _insert_many(server, "observation_factual", 5, 0.9)
+    drv = _insert_many(server, "derivation", 5, 0.5)
+    qst = _insert_many(server, "question", 5, 0.4)
+    _insert_many(server, "conjecture", 5, 0.3, status="active")
+
+    result = _run_stale_scan(server, top_k=6)
+    assert [c["id"] for c in result] == obs[:2] + drv[:2] + qst[:2]
+
+
+def test_stale_pool_protected_node_never_backfills():
+    server = _pool_server()
+    obs = _insert_many(server, "observation_factual", 3, 0.5)
+    # Ranked after the share is full, so only the backfill pass can reach them.
+    for i in range(3):
+        _insert(server, "observation_factual", f"synth-protected-{i}", 0.4,
+                meta=_PROTECTED)
+    last = "synth-observation_factual-last"
+    _insert(server, "observation_factual", last, 0.3)
+
+    result = _run_stale_scan(server, top_k=6)
+    assert [c["id"] for c in result] == obs + [last]
+
+
+def test_stale_pool_checks_protection_only_as_far_as_needed():
+    server = _pool_server()
+    _insert_many(server, "observation_factual", 300, 1.0)
+    _insert_many(server, "derivation", 100, 0.5)
+
+    query_mod = sys.modules["engram_query"]
+    real = query_mod._visible_protection_channels
+    calls = []
+
+    def counting(conn, node_id, *args):
+        calls.append(node_id)
+        return real(conn, node_id, *args)
+
+    query_mod._visible_protection_channels = counting
+    try:
+        result = _run_stale_scan(server, top_k=9)
+    finally:
+        query_mod._visible_protection_channels = real
+
+    assert len(result) == 9
+    assert 9 <= len(calls) <= 18, len(calls)
 
 
 if __name__ == "__main__":
