@@ -198,10 +198,11 @@ def read_regular_text_strict(path, encoding=None) -> str:
         return f.read()
 
 
-def read_regular_bytes_strict(path) -> bytes:
+def read_regular_bytes_strict(path):
     """read_regular_text_strict for the bytes as they are (#5431): the same
     strict open and the same refusals, with no decoding and no line-end
-    translation. For a caller that passes the file through unchanged."""
+    translation. Returns `(data, st)`; `st` is the os.fstat of the opened file,
+    so its time belongs to these bytes even when the path is replaced meanwhile."""
     fd = _open_single_regular(path, os.O_RDONLY)
     try:
         f = os.fdopen(fd, "rb")
@@ -209,7 +210,8 @@ def read_regular_bytes_strict(path) -> bytes:
         os.close(fd)
         raise
     with f:
-        return f.read()
+        st = os.fstat(f.fileno())
+        return f.read(), st
 
 
 def open_regular_append_strict(path):

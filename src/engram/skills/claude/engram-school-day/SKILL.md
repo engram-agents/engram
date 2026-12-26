@@ -70,7 +70,7 @@ Both checks must pass before proceeding to the iteration body.
 
 ### 1. Activate loop mode
 
-This is engram-loop's Step 1 marker write with `start` (see engram-loop SKILL.md, also for what to do if it refuses another session's marker). School-day extends the generic schema with skill-identification + per-iteration state:
+This is engram-loop's Step 1 marker write with `start` (see engram-loop SKILL.md, also for what to do if it refuses). School-day extends the generic schema with skill-identification + per-iteration state:
 
 ```bash
 # Cadence FIRST, into a variable: a failed lookup (older plugin without --cadence, missing tool)
@@ -303,7 +303,7 @@ This is engram-loop's Step 3 loop END — never leave the marker behind (a stran
 If `remove` refuses because another session owns the marker, and that is the loop you
 ran (for example before `/clear`), `claim --reason TEXT` it first.
 
-A refusal that is not about the owner (the lock, a marker that cannot be read): say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs to another session, leave the marker; if it is the loop you ran, say that its marker stays behind. If `show` fails too, leave the marker and say so. If its first line says that the owner cannot be told and you do not know that the marker is your loop's, leave it and say so. Otherwise run `rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.
+A refusal that is not about the owner (the lock, a marker that cannot be read): say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs to another session, leave the marker; if it is the loop you ran, say that its marker stays behind. If `show` fails too, leave the marker and say so; only when its line offers `rm` and you know that the marker is your loop's, run that `rm`. If its first line says that the owner cannot be told and you do not know that the marker is your loop's, leave it and say so. Otherwise run `rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.
 
 ```bash
 "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" remove

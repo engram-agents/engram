@@ -1246,9 +1246,9 @@ def test_step_0_decides_each_first_line():
         '(`rm "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`), then write a new marker with `start` (Step 1), '
         "taking the state from the history file. If you do not know that the loop is yours: do not remove the file, "
         "do not run the loop, and say so.",
-        "- **`show` refuses with anything other than `no marker`** → say the line. Do not run the loop body, do not "
-        "arm a new wake, and leave the file. Only when the line itself offers `rm` and you know the loop is yours "
-        "and should go on: do as in the branch above.",
+        "- **`show` refuses with anything other than `no marker`** → say the line and run `show` once more. If it "
+        "still refuses: do not run the loop body, do not arm a new wake, and leave the file. Only when the line "
+        "itself offers `rm` and you know the loop is yours and should go on: do as in the branch above.",
         "count more than 3600 as 3600",
     ):
         assert flat.count(sentence) == 1, sentence
@@ -1257,7 +1257,21 @@ def test_step_0_decides_each_first_line():
         "- A `<loop-wake>` prompt reached this session: compare the `last written` time in the first line with now, "
         "against the marker's `cadence_seconds` (") == 1
     item = text[text.index("b. **Rewrite the marker's `state`**"):text.index("c. **Arm at")]
-    assert "do not re-arm unless you claimed" in " ".join(item.split())
+    item = " ".join(item.split())
+    assert "do not re-arm unless you claimed" in item
+    assert item.count("If it is refused for any other reason, say the line and try once more. If it still refuses, "
+                      "run `show` and go by Step 0's branches.") == 1
+
+
+def test_step_1_says_what_to_do_when_start_refuses_what_is_at_the_path():
+    text = (SKILLS / "engram-loop" / "SKILL.md").read_text(encoding="utf-8")
+    step = " ".join(text[text.index("## Step 1 "):text.index("## Step 1.5")].split())
+    assert step.count(
+        "If `start` refuses for any other reason, say the line and try once more. If it still refuses, the loop has "
+        "not started: arm no wake. Only when the line itself offers `rm` and you know that the marker is your loop's: "
+        "run that `rm`, then `start` again. Otherwise leave what is there and ask the user.") == 1
+    school = (SKILLS / "engram-school-day" / "SKILL.md").read_text(encoding="utf-8")
+    assert school.count("(see engram-loop SKILL.md, also for what to do if it refuses)") == 1
 
 
 @pytest.mark.parametrize("skill", ["engram-loop", "engram-school-day"])
@@ -1269,7 +1283,8 @@ def test_the_loop_end_says_what_to_do_on_a_refusal_that_is_not_about_the_owner(s
     assert lines[0].endswith(
         "say the line and try once more. If it still refuses, run `show`. If its first line says the marker belongs "
         "to another session, leave the marker; if it is the loop you ran, say that its marker stays behind. If `show` "
-        "fails too, leave the marker and say so. If its first line says that the owner cannot be told and you do not "
+        "fails too, leave the marker and say so; only when its line offers `rm` and you know that the marker is your "
+        "loop's, run that `rm`. If its first line says that the owner cannot be told and you do not "
         "know that the marker is your loop's, leave it and say so. Otherwise run "
         '`rm -f "${ENGRAM_HOME:-$HOME/.engram}"/loop-mode.json`.')
 
@@ -1510,6 +1525,102 @@ def test_a_swap_after_the_look_is_still_not_followed(tmp_path, verb, swap):
     assert _state_of(target) == target_before
 
 
+def _run_with(home, before, verb):
+    """One tool call with the lines ``before`` run first in its process."""
+    code = ("import json, os, runpy, sys\n"
+            f"sys.path.insert(0, {str(SRC)!r})\n"
+            f"m = {str(home / 'loop-mode.json')!r}\n" + before +
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+    return subprocess.run([sys.executable, "-I", "-c", code, str(HELPER), *VERB_ARGS[verb]], env=_env(home),
+                          input=START_JSON, capture_output=True, text=True, timeout=15, cwd=str(home))
+
+
+def _after_the_look(do):
+    """Lines that run ``do`` once, right after the first ``os.lstat`` of the marker."""
+    return ("real = os.lstat\n"
+            "def lstat(p, *a, **k):\n"
+            "    st = real(p, *a, **k)\n"
+            "    if os.fspath(p) == m:\n"
+            "        os.lstat = real\n"
+            f"        {do}\n"
+            "    return st\n"
+            "os.lstat = lstat\n")
+
+
+@pytest.mark.parametrize("verb", list(VERB_ARGS))
+def test_a_marker_removed_after_the_look_is_absent(tmp_path, verb):
+    home = _home(tmp_path)
+    marker = _seed(home, owner=ME)
+    r = _run_with(home, _after_the_look("os.unlink(m)"), verb)
+    if verb == "start":
+        _assert_ok(r)
+        assert _data(home)["owner_session"] == ME
+        return
+    if verb == "remove":
+        _assert_ok(r)
+        assert "nothing to remove" in r.stdout
+    else:
+        _assert_refusal(r)
+        assert ("no marker" if verb == "show" else "marker file not found") in r.stderr, r.stderr
+    assert not marker.exists()
+
+
+def test_show_prints_the_time_of_the_marker_it_prints(tmp_path):
+    """Another writer replaces an old marker between the look and the open: owner, state and time are
+    those of the new one.  Step 0 decides by that time whether another session's loop still runs."""
+    home = _home(tmp_path)
+    marker = _seed(home, owner=ME)
+    os.utime(marker, (OLD_MTIME, OLD_MTIME))
+    fresh = home / "fresh"
+    fresh.write_text(json.dumps(dict(BASE, owner_session=THEM)), encoding="utf-8")
+    newer = OLD_MTIME + 86400
+    os.utime(fresh, (newer, newer))
+    r = _run_with(home, _after_the_look(f"os.replace({str(fresh)!r}, m)"), "show")
+    assert r.returncode == 0, r.stderr
+    first = r.stdout.split("\n", 1)[0]
+    assert THEM in first
+    assert time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(newer)) in first, first
+
+
+@pytest.mark.parametrize("verb", ["set", "claim", "start"])
+def test_a_link_put_in_place_after_the_read_is_not_written_through(tmp_path, verb):
+    """The read refuses a link, so only this order reaches the write with one at the path."""
+    home = _home(tmp_path)
+    # claim writes nothing for a marker that is already ours
+    marker, target = _seed(home, owner=THEM if verb == "claim" else ME), tmp_path / "target"
+    target.write_text("another file\n", encoding="utf-8")
+    before = _state_of(target)
+    r = _run_with(home, "import engram_config_io as io\n"
+                        "real = io.atomic_write_text\n"
+                        "def write(p, *a, **k):\n"
+                        "    assert os.fspath(p) == m\n"
+                        "    os.unlink(m)\n"
+                        f"    os.symlink({str(target)!r}, m)\n"
+                        "    print('planted', file=sys.stderr)\n"
+                        "    return real(p, *a, **k)\n"
+                        "io.atomic_write_text = write\n", verb)
+    assert r.returncode == 0 and r.stderr == "planted\n", r.stderr
+    assert _state_of(target) == before
+    assert not marker.is_symlink() and _data(home)["owner_session"] == ME
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_the_offered_rm_works_for_a_home_with_shell_characters(tmp_path):
+    home = _home(tmp_path, "a b;c $(d) 'e'")
+    marker = home / "loop-mode.json"
+    marker.write_bytes(b"{not json")
+    bystander = tmp_path / "a"
+    bystander.write_text("stays", encoding="utf-8")
+    r = _run(home, "remove")
+    _assert_refusal(r)
+    offered = r.stderr[r.stderr.index("by hand (") + len("by hand ("):].rstrip("\n")
+    assert offered.startswith("rm ") and offered.endswith(")"), offered
+    done = subprocess.run(["bash", "-c", offered[:-1]], capture_output=True, text=True, timeout=30, cwd=str(tmp_path))
+    assert done.returncode == 0, done.stderr
+    assert not marker.exists() and bystander.exists()
+
+
 @pytest.mark.parametrize("times", [1, 2, 10**6])
 @pytest.mark.parametrize("verb", list(VERB_ARGS))
 def test_a_marker_replaced_while_it_is_opened_is_looked_at_again(tmp_path, verb, times):
@@ -1535,7 +1646,8 @@ def test_a_marker_replaced_while_it_is_opened_is_looked_at_again(tmp_path, verb,
                        input=START_JSON, capture_output=True, text=True, timeout=15, cwd=str(home))
     if times > 2:
         _assert_refusal(r)
-        assert "keeps being replaced" in r.stderr and "nothing was read or changed" in r.stderr, r.stderr
+        assert "keeps being replaced" in r.stderr and "nothing was changed; try again" in r.stderr, r.stderr
+        assert "regular file" not in r.stderr and "rm " not in r.stderr, r.stderr
         assert _data(home)["owner_session"] == ME
         return
     assert r.returncode == 0 and r.stderr == "", r.stderr
@@ -1567,7 +1679,9 @@ def test_the_strict_byte_read_returns_the_bytes_and_refuses_the_rest(tmp_path):
         sys.path.remove(str(SRC))
     plain = tmp_path / "plain"
     plain.write_bytes(b"a\r\nb\xff")
-    assert read_regular_bytes_strict(plain) == b"a\r\nb\xff"
+    body, st = read_regular_bytes_strict(plain)
+    assert body == b"a\r\nb\xff"
+    assert (st.st_ino, st.st_mtime_ns) == (plain.stat().st_ino, plain.stat().st_mtime_ns)
     (tmp_path / "link").symlink_to(plain)
     os.mkfifo(tmp_path / "fifo")
     for name in ("link", "fifo"):

@@ -32,7 +32,8 @@ What is at the marker path (#5431).  Only a marker that is absent, or one regula
 JSON object, is worked on.  A symbolic link (never followed), a file with more than one hard link,
 a FIFO, a directory or anything else that is not one regular file: every verb refuses, and nothing
 is read or changed.  A regular file that cannot be read: every verb refuses, for its owner cannot
-be told.  A marker that another process replaces while it is opened is looked at again, a few times.
+be told.  A marker that another process replaces while it is opened is looked at again, a few times,
+and then refused.  "Last written" is the time of the file whose content was read.
 A file that is not UTF-8 JSON, or JSON that is not an object: set, claim, start and
 remove refuse; ``show`` says that the owner cannot be told and prints the bytes.  A link in a
 parent directory is followed as usual.
@@ -164,15 +165,15 @@ def _one_line(exc) -> str:
 
 class _Marker:
     """What is at the marker path, read once.  ``kind``: absent | ok | badjson | notobj |
-    unreadable | special (not one regular file: a link, a hard-linked file, a FIFO, a directory)."""
+    unreadable | special (not one regular file: a link, a hard-linked file, a FIFO, a directory) |
+    moving (replaced by another process at every look)."""
 
     def __init__(self, path: str):
         self.path = path
         for _ in range(REPLACED_TRIES):
             if self._look():
                 return
-        self.kind = "special"
-        self.detail = f"{path} keeps being replaced by another process"
+        self.kind = "moving"
 
     def _look(self) -> bool:
         """Read the path once.  False: the file was replaced between the open and the check, so what
@@ -199,7 +200,8 @@ class _Marker:
             # the strict open checks again, for a path that changed in between
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 raise NotRegularFile(path, st.st_mode, st.st_nlink)
-            self.raw = read_regular_bytes_strict(path)
+            self.raw, st = read_regular_bytes_strict(path)
+            self.mtime = st.st_mtime  # of the file these bytes came from, not of the one looked at
         except NotRegularFile as exc:
             if exc.nlink == 0:
                 return False
@@ -227,6 +229,9 @@ class _Marker:
         caller wants the marker gone, so the way out ends at the removal by hand."""
         if self.kind == "absent":
             return Refusal(f"marker file not found: {self.path} (only `start` creates one)")
+        if self.kind == "moving":
+            return Refusal(f"the marker keeps being replaced by another process: {self.path}; "
+                           "nothing was changed; try again")
         if self.kind == "special":
             return Refusal(
                 f"marker path is not a readable regular file: {self.detail}; nothing was read or changed"
