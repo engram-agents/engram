@@ -19,7 +19,8 @@ via its harness's selected wake mechanism, rather than turn-by-turn with the
 user. The load-bearing convention is a single marker file:
 **`~/.engram/loop-mode.json`** (under `$ENGRAM_HOME`, default `~/.engram`).
 
-Its presence is the ONLY thing the drowsiness module (invoked via the surface hook)
+Its presence, unless it is certainly another session's (its `owner_session` and this
+session's id are both known and differ), is what the drowsiness module (invoked via the surface hook)
 checks to switch from the normal nap-nudge to the loop-aware banner
 ("compaction is near and the summary will not carry your work across it —
 capture the LAST burst (history arc + nodes), run the engram-nap skill
@@ -229,7 +230,9 @@ decides whether you write the marker or check it:
   "$HOME/.engram/venv/bin/python3" "${CLAUDE_PLUGIN_ROOT:-${ENGRAM_HOME:-$HOME/.engram}/marketplace/plugins/engram}/tools/loop_marker_set.py" show
   ```
 
-  The first line says whose the marker is. The marker itself follows.
+  The first line says whose the marker is. The marker itself follows. A session that is not the
+  owner also gets a line that says so, at session start and on a `<loop-wake>` prompt. That line
+  only reports; the rules below decide whether to claim.
 
   - **another session's** (the first line says so) → it may still be your own loop.
     `/clear` gives you a new session id, and wakes armed before it still arrive.

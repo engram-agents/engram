@@ -408,7 +408,7 @@ STATES = [
     {
         "name": "loop-mode",
         "scope": "mind",
-        "about": "The loop marker. It names its owner session (`owner_session`), but no reader checks that yet, so it switches every session into loop behaviour today. The engram-loop skill creates it with `tools/loop_marker_set.py start`.",
+        "about": "The loop marker. It names its owner session (`owner_session`). The drowsiness banner, the deference Stop hook, the loop-arm Stop hook and compact-request treat a session that is certainly not the owner as not in a loop, and the session-start and loop-wake lines tell it so. No owner check: the deference prompt hook, which only asks whether a text is the stored loop prompt, loop_prompt.py, and the status derivation (forum.py and the forum prompt hook), which asks whether the seat is in a loop. The engram-loop skill creates it with `tools/loop_marker_set.py start`.",
         "writers": ["the engram-loop skill", "tools/loop_marker_set.py"],
         "shape": "json",
         "where": "loop-mode.json",
