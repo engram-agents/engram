@@ -1280,6 +1280,20 @@ def test_sweep_no_body_obtains_a_connection_except_through_the_seam():
         assert not any(isinstance(n, ast.Attribute) and n.attr == "connect" for n in ast.walk(fn)), tool
 
 
+def test_the_module_text_and_the_owner_comment_say_why_diagnose_stays_on_the_server():
+    """The reason is written where a later reader looks for it: the shared module's text and the comment above the
+    owner's method table. Wrong build: the old text, which gave only the lock as the reason (the reason that ended
+    with the join of issue 5325) and would let a later change move the tool for that reason alone."""
+    module_text = (REPO / "src" / "engram" / "engram_tool_reads.py").read_text().split("Why a module of its own")[0]
+    owner = (REPO / "src" / "engram" / "engramd_owner.py").read_text()
+    owner_text = owner.split("TOOL_READ_METHODS = {")[0][-2500:]
+    for name, text in (("engram_tool_reads.py", module_text), ("engramd_owner.py", owner_text)):
+        assert "engram_diagnose" in text, name
+        for words in ("git ls-files", "subprocess", "ENGRAM_HOME", "5297"):
+            assert words in text, (name, words)
+        assert "make its neighbours' queued reads give up" not in text, name
+
+
 def test_the_ledger_carries_the_owner_connection_and_the_six_named_leftovers():
     """Ledger (e). The owner's new tool-read connection has its Section 2 row, and the six leftovers each have a
     row with an owner unit: (1) `engram_cascade_frontier`'s remaining store read stays on the server in S-3a;
@@ -1287,8 +1301,10 @@ def test_the_ledger_carries_the_owner_connection_and_the_six_named_leftovers():
     (two of its patterns embed text and the owner has no embedder) and moves with S-3b; (4) `engram_scan_emergence`
     stays on the server (its cosine loop cannot be interrupted by the owner's deadline; issue 5323) and joins the owner
     route in the unit after that issue; (5) `engram_embedding_cluster` stays on the server and joins in a later unit,
-    after its loop uses the one-pass similarity matrix (PR 5324); (6) `engram_diagnose` stays on the server and joins
-    in the follow-up unit of issue 5325 (lock scope or a per-tool deadline first)."""
+    after its loop uses the one-pass similarity matrix (PR 5324); (6) `engram_diagnose` stays on the server for good in
+    S-3a (ruling of 2026-12-26, issue 5297): its call tree runs a `git ls-files` subprocess when the data home is a
+    git repository and reads inputs of the calling process (HOME, the ENGRAM_HOME variable), so it is not a pure store
+    read; a split of its body is its own design, if the end state needs it."""
     text = (REPO / "docs" / "internal" / "2652-migration-ledger.md").read_text()
     rows = [line for line in text.splitlines() if line.startswith("|")]
     assert any("_tool_read_connection()" in r and "sqlite3.connect(" in r for r in rows)
@@ -1300,7 +1316,10 @@ def test_the_ledger_carries_the_owner_connection_and_the_six_named_leftovers():
     assert "engram_scan_emergence" in leftover["4"][0] and "5323" in leftover["4"][0] and "the unit after #5323" in leftover["4"][0]
     assert "engram_embedding_cluster" in leftover["5"][0] and "one-pass similarity matrix" in leftover["5"][0] \
         and "a later unit" in leftover["5"][0]
-    assert "engram_diagnose" in leftover["6"][0] and "5325" in leftover["6"][0] and "the follow-up unit of #5325" in leftover["6"][0]
+    assert "engram_diagnose" in leftover["6"][0] and "5325" in leftover["6"][0]
+    for words in ("git ls-files", "subprocess", "HOME", "ENGRAM_HOME", "2026-12-26", "none in S-3a"):
+        assert words in leftover["6"][0], words
+    assert "the follow-up unit of #5325" not in leftover["6"][0], "the old plan still stands in the ledger"
     s3a_text = " ".join(r for r in rows if "S-3a" in r)
     assert "seven" not in s3a_text and "six pure-read" not in s3a_text and "the six " not in s3a_text, "a stale tool count"
 
