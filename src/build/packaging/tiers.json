@@ -18,7 +18,7 @@
       },
       {
         "file": "engramd_ledger.py",
-        "line": 124,
+        "line": 147,
         "reason": "encode_reply picks a recording op's minimal reply form from the in-module MINIMAL_FORMS table (pure functions over a reply dict); this file contains zero emit()/emit_if_initialized() calls and is not on any site's backward-walk path.",
         "zero_emit_file": true
       },
@@ -295,6 +295,11 @@
       "path": "engram_tool_reads.py",
       "tier": "essential",
       "note": "engram-alpha#5297 (S-3a of #2652): the bodies of four pure-read MCP tools (engram_stats, engram_list_focused, engram_focus_sets, engram_list), moved byte for byte out of server.py, plus _parse_payload and the _LIST_FIELDS constant they use. Imported by server.py (essential) and, lazily, by engramd_owner.py, so the same tier as server.py. Imports neither server nor fastmcp (a cell asserts it in a fresh interpreter): the owner runs the bodies."
+    },
+    {
+      "path": "engram_tool_writes.py",
+      "tier": "essential",
+      "note": "engram-alpha#5437 (S-4.1 of #2652): the bodies of the fourteen in-place-update and edge tools, moved out of server.py's wrappers, plus the reply field classes, the one renderer and the post-commit calls of the owner path. Imported by server.py (essential) and, lazily, by engramd_owner.py and engramd_ledger.py, so the same tier. Imports neither server nor fastmcp."
     },
     {
       "path": "engram_unblock_run.py",

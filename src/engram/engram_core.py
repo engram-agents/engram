@@ -8006,6 +8006,45 @@ def lend_connection(provider):
         _LENT_PROVIDER.reset(token)
 
 
+# ---------------------------------------------------------------------------
+# The owner-write context (#5437, part of #2652)
+# ---------------------------------------------------------------------------
+# While the engramd owner runs a write tool's body, the body's one transaction is not committed yet. So the
+# effects a body has OUTSIDE the store (the cache rebuilds and the enactment reset) are only RECORDED here, and
+# the owner runs them after its COMMIT. The same context tells `_log_edit` and `_utility_reward` to fail the
+# write instead of swallowing a failure. With no context set, every function behaves as before.
+_OWNER_WRITE: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar(
+    "engram_owner_write_post_commit", default=None
+)
+POST_COMMIT_SLOT = "$post"
+
+
+@contextlib.contextmanager
+def owner_write():
+    """Mark this context as an owner write. Yields the list the deferred post-commit calls are appended to, each
+    as `[name, *args]`. Reset in `finally`, per call."""
+    calls: list = []
+    token = _OWNER_WRITE.set(calls)
+    try:
+        yield calls
+    finally:
+        _OWNER_WRITE.reset(token)
+
+
+def _defer_post_commit(name: str, *args) -> "Optional[dict]":
+    """Under an owner write, record the call and return the placeholder a reply carries in its place; else None."""
+    calls = _OWNER_WRITE.get()
+    if calls is None:
+        return None
+    calls.append([name, *args])
+    return {POST_COMMIT_SLOT: len(calls) - 1}
+
+
+class OwnerWriteFailed(RuntimeError):
+    """A step that is best-effort on the direct path failed under an owner write, which fails the whole write.
+    The message is a fixed string: it never carries the underlying exception's text."""
+
+
 class LentConnectionError(RuntimeError):
     """Base of the errors a `LentConnection` raises on purpose. Deliberately not a `sqlite3.Error`:
     a tool body's own `except sqlite3.Error` must not be able to swallow a refusal. (A body's
@@ -8185,11 +8224,14 @@ class LentConnection:
     read tool that writes by mistake, not against a body that goes looking; it is not a security
     boundary."""
 
-    _OWN = frozenset({"_conn", "_read_only", "commit_count", "rollback_attempts", "refused_writes"})
+    _OWN = frozenset({"_conn", "_read_only", "_savepoint_statements", "_cursor_row_factory", "commit_count",
+                      "rollback_attempts", "refused_writes"})
 
     def __init__(self, conn, *, read_only: bool = False):
         object.__setattr__(self, "_conn", conn)
         object.__setattr__(self, "_read_only", bool(read_only))
+        object.__setattr__(self, "_savepoint_statements", frozenset())
+        object.__setattr__(self, "_cursor_row_factory", None)
         object.__setattr__(self, "commit_count", 0)
         object.__setattr__(self, "rollback_attempts", 0)
         object.__setattr__(self, "refused_writes", [])
@@ -8202,6 +8244,25 @@ class LentConnection:
         conn.execute("PRAGMA query_only=ON")
         conn.set_authorizer(_lent_read_authorizer)
         return cls(conn, read_only=True)
+
+    @classmethod
+    def for_write(cls, conn, *, savepoints=(), row_factory=None) -> "LentConnection":
+        """The write lender (#5437): the owner holds the transaction, so every rule of the plain lender stands.
+        `savepoints` names the savepoints a body is allowed to open, release and roll back to; only those exact
+        three statements per name pass. Each name is a constant in the lender's code, never caller input.
+        `row_factory` is set on the cursors this lender hands out, leaving the lender's own connection as it is."""
+        lent = cls(conn)
+        allowed = frozenset(
+            statement for name in savepoints
+            for statement in (f"SAVEPOINT {name}", f"RELEASE SAVEPOINT {name}", f"ROLLBACK TO SAVEPOINT {name}"))
+        object.__setattr__(lent, "_savepoint_statements", allowed)
+        object.__setattr__(lent, "_cursor_row_factory", row_factory)
+        return lent
+
+    def _shaped(self, cursor):
+        if self._cursor_row_factory is not None:
+            cursor.row_factory = self._cursor_row_factory
+        return _LentCursor(self, cursor)
 
     # -- statement checks ---------------------------------------------------
     def _refusal(self, sql, why) -> "LentConnectionWriteRefused":
@@ -8226,6 +8287,8 @@ class LentConnection:
             self._refuse(what, f"{what}() is refused on a read-only lent connection")
 
     def _check_statement(self, sql) -> None:
+        if isinstance(sql, str) and sql in self._savepoint_statements:
+            return
         verb = _lent_first_keyword(sql)
         if verb == "ROLLBACK":
             self.rollback()  # raises
@@ -8243,17 +8306,17 @@ class LentConnection:
     # -- the statement surface ----------------------------------------------
     def execute(self, sql, *args, **kwargs):
         self._check_statement(sql)
-        return _LentCursor(self, self._run(self._conn.execute, sql, *args, **kwargs))
+        return self._shaped(self._run(self._conn.execute, sql, *args, **kwargs))
 
     def executemany(self, sql, *args, **kwargs):
         self._check_statement(sql)
-        return _LentCursor(self, self._run(self._conn.executemany, sql, *args, **kwargs))
+        return self._shaped(self._run(self._conn.executemany, sql, *args, **kwargs))
 
     def executescript(self, sql_script):
         self._refuse(sql_script, "executescript commits first, then runs: refused on a lent connection")
 
     def cursor(self, *args, **kwargs):
-        return _LentCursor(self, self._conn.cursor(*args, **kwargs))
+        return self._shaped(self._conn.cursor(*args, **kwargs))
 
     # -- the transaction surface --------------------------------------------
     def close(self):
@@ -8666,7 +8729,9 @@ def changed_concurrently_refusal(conn, kind: str, node_id: str, *,
     in more than the kind (requote names its own racing writers) passes the
     full text as `message`, used verbatim.
     """
-    conn.rollback()
+    # A lent connection raises here and records the attempt; its lender rolls the whole call back.
+    with contextlib.suppress(LentConnectionRollback):
+        conn.rollback()
     return json.dumps({
         "error": message if message is not None else (
             f"{kind} '{node_id}' changed while this call was running "
@@ -9415,6 +9480,10 @@ def _utility_reward(conn: sqlite3.Connection, node_ids: list[str], action: str) 
         conn, node_ids, action, memory_config=_get_memory_config
     )
     if result.restamp_error:
+        # #5437: under an owner write an error inside the restamp savepoint fails the whole write. A config that
+        # cannot be read fails before the savepoint opens and stays a warning, as on the direct path.
+        if _OWNER_WRITE.get() is not None and result.restamp_error.startswith("restamp:"):
+            raise OwnerWriteFailed("the recall restamp failed inside its savepoint")
         logging.getLogger(__name__).warning(
             "recall_turn restamp not applied for action=%s (%d node(s)): %s",
             action, result.bumped, result.restamp_error,
@@ -9492,7 +9561,8 @@ def _insert_context_edge(conn: sqlite3.Connection, source_id: str, target_id: st
 
 def _log_edit(conn: sqlite3.Connection, action: str, node_id: str,
               node_type: str, details: dict | None = None):
-    """Append an entry to the edit_history audit trail. Best-effort, never raises."""
+    """Append an entry to the edit_history audit trail. Best-effort, never raises, except under an owner write
+    (#5437), where a failed insert raises `OwnerWriteFailed` so the whole write rolls back."""
     try:
         conn.execute(
             """INSERT INTO edit_history (timestamp, turn, action, node_id, node_type, details)
@@ -9500,8 +9570,10 @@ def _log_edit(conn: sqlite3.Connection, action: str, node_id: str,
             (_now(), _get_current_turn(), action, node_id, node_type,
              json.dumps(details or {})),
         )
-    except Exception:
-        pass  # Never block a mutation for logging failure
+    except Exception as exc:
+        if _OWNER_WRITE.get() is not None:
+            raise OwnerWriteFailed("the audit-log insert failed") from exc
+        # direct path: never block a mutation for logging failure
 
 
 def _backfill_edit_history(conn: sqlite3.Connection):
@@ -11332,8 +11404,9 @@ def verify_write_durability(
     return DURABILITY_INDETERMINATE, detail
 
 
-def durability_failure_response(verdict: str, detail: dict, id_field: str,
-                                node_id: str, refs: str) -> dict:
+def durability_failure_response(verdict: str, detail: dict, id_field: str = "",
+                                node_id: str = "", refs: str = "", *,
+                                subject: "Optional[dict]" = None, remedy: str = "") -> dict:
     """Build the caller-facing dict for a non-durable verdict.
 
     Extracted in review of alpha#2236: the three-way branch and its two long
@@ -11343,8 +11416,19 @@ def durability_failure_response(verdict: str, detail: dict, id_field: str,
     duplicated surface from a one-line boolean check to a full branch, which
     is where the next wording tweak would silently drift one copy from the
     other.
+
+    A tool that changes an existing node or edge creates no id to report (#5437): it passes `subject` (the
+    fields that name what it changed, and the values it tried to write) and `remedy` (the text of its retry
+    class, naming its read tool) instead of `id_field`, `node_id` and `refs`.
     """
     indeterminate = verdict == DURABILITY_INDETERMINATE
+    status = "durability_indeterminate" if indeterminate else "failed_not_durable"
+    if subject is not None:
+        lead = (
+            "Write COMMITTED but its durability cannot be confirmed: the read-back after commit does not settle "
+            "whether the change is there." if indeterminate else
+            "Write did not verify as durable on read-back after commit: neither connection shows the change.")
+        return {**subject, "status": status, "durability": detail, "error": f"{lead} {remedy}"}
     if indeterminate:
         error = (
             "Write COMMITTED but its durability cannot be confirmed: the "
@@ -11363,7 +11447,7 @@ def durability_failure_response(verdict: str, detail: dict, id_field: str,
             f"after a partial commit risks a double-write. See alpha#1947, {refs}."
         )
     return {
-        "status": "durability_indeterminate" if indeterminate else "failed_not_durable",
+        "status": status,
         id_field: node_id,
         "durability": detail,
         "error": error,
@@ -13704,6 +13788,27 @@ def _recompute_premise_ids(conn: sqlite3.Connection, node_id: str) -> list:
     ]
 
 
+#: The reasons a recompute skips a node, by code. Two of them carry a value as stored in the row.
+CONFIDENCE_SKIP_CODES = ("no_formula", "no_quote_type", "no_premises", "no_premise_confidence")
+
+
+def confidence_skip_reason(code: str, ntype=None, quote_type=None) -> str:
+    """The sentence for one skip code. The ONE place the sentences are written (#5437: the owner stores the code
+    and rebuilds the sentence with the values read from the store)."""
+    if code == "no_formula":
+        return (f"type '{ntype}' has no runtime creation-time confidence formula "
+                f"to recompute from (see CONFIDENCE_RECOMPUTABLE_TYPES)")
+    if code == "no_quote_type":
+        return (f"observation has no usable quote_type "
+                f"({quote_type!r}) — nothing to recompute from")
+    if code == "no_premises":
+        return "derivation has no derives_from premises"
+    if code == "no_premise_confidence":
+        return ("no derives_from premise carries a confidence — "
+                "_compute_confidence would answer from its bare default")
+    raise KeyError(code)
+
+
 def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
                                *, write: bool = True) -> dict:
     """Recompute one existing node's confidence from its own stored formula
@@ -13750,10 +13855,7 @@ def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
                 "changed": False, "disposition": "skipped", "reason": reason}
 
     if ntype not in CONFIDENCE_RECOMPUTABLE_TYPES:
-        return _skip(
-            f"type '{ntype}' has no runtime creation-time confidence formula "
-            f"to recompute from (see CONFIDENCE_RECOMPUTABLE_TYPES)"
-        )
+        return _skip(confidence_skip_reason("no_formula", ntype))
 
     meta = _metadata_dict(row["metadata"])
 
@@ -13767,10 +13869,7 @@ def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
             # unrecognised, and would then answer from the supporting_ids
             # branch (or the bare 0.5 default) — a derivation-shaped number
             # silently stamped on an observation.
-            return _skip(
-                f"observation has no usable quote_type "
-                f"({qt!r}) — nothing to recompute from"
-            )
+            return _skip(confidence_skip_reason("no_quote_type", quote_type=qt))
         new = _compute_confidence(
             conn, ntype,
             quote_type=qt,
@@ -13792,7 +13891,7 @@ def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
         # while the edge was deferred (0.833 -> 0.833, changed: []).
         premise_ids = _recompute_premise_ids(conn, node_id)
         if not premise_ids:
-            return _skip("derivation has no derives_from premises")
+            return _skip(confidence_skip_reason("no_premises"))
         have_conf = conn.execute(
             "SELECT COUNT(*) AS c FROM nodes "
             f"WHERE confidence IS NOT NULL AND id IN "
@@ -13800,10 +13899,7 @@ def _recompute_node_confidence(conn: sqlite3.Connection, node_id: str,
             tuple(premise_ids),
         ).fetchone()["c"]
         if not have_conf:
-            return _skip(
-                "no derives_from premise carries a confidence — "
-                "_compute_confidence would answer from its bare default"
-            )
+            return _skip(confidence_skip_reason("no_premise_confidence"))
         new = _compute_confidence(
             conn, ntype,
             supporting_ids=premise_ids,
@@ -13930,6 +14026,9 @@ def _rebuild_incidents_cache() -> dict:
     budget raises IncidentIndexLockTimeout, an unusable lock directory raises
     IncidentIndexLockUnusable, as the cache's other write errors do.
     """
+    deferred = _defer_post_commit("incidents")
+    if deferred is not None:
+        return deferred
     conn = _get_db()
     try:
         rows = conn.execute(
@@ -13985,6 +14084,9 @@ def _rebuild_cornerstone_anchors_cache() -> dict:
 
     Idempotent; returns a summary dict with counts.
     """
+    deferred = _defer_post_commit("anchors")
+    if deferred is not None:
+        return deferred
     conn = _get_db()
     try:
         rows = conn.execute(
@@ -14068,6 +14170,9 @@ def _rebuild_principle_triggers() -> dict:
     Idempotent full rewrite; returns a summary dict; never raises past the
     connection (callers wrap best-effort).
     """
+    deferred = _defer_post_commit("triggers")
+    if deferred is not None:
+        return deferred
     conn = _get_db()
     try:
         index: dict[str, list[dict]] = {}
@@ -14275,6 +14380,8 @@ def _reset_principle_enactments(principle_id: str) -> None:
     use #1709's shape (this call site is not on the render-decision path, so
     blocking briefly here is safe).
     """
+    if _defer_post_commit("reset", principle_id) is not None:
+        return
     path = os.path.join(DATA_DIR, "principle-trigger-state.json")
     lock_path = path + ".lock"
 

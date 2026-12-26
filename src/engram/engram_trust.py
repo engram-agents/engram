@@ -340,6 +340,17 @@ _PERSON_IMMUTABLE_FIELDS = frozenset({
 _SPECIAL_MOMENTS_CAP = 100
 
 
+def _person_field_value(field: str, new_value):
+    """The value `engram_update_person` stores and echoes for `field`: `aliases` accepts a list or a CSV string
+    and is normalised to a list; every other value is taken as given. Also the owner path's echo (#5437)."""
+    if field == "aliases":
+        if isinstance(new_value, list):
+            return [str(a).strip() for a in new_value if str(a).strip()]
+        if isinstance(new_value, str):
+            return [s.strip() for s in new_value.split(",") if s.strip()]
+    return new_value
+
+
 def _update_person_impl(
     node_id: str = "",
     updates: dict = None,
@@ -467,15 +478,8 @@ def _update_person_impl(
 
             # Apply the new value. trust_tier can never reach here — refused
             # above, before this loop, so no trust_tier branch exists (alpha#1825).
-            if field == "aliases":
-                # Accept list or CSV string — normalize to list.
-                if isinstance(new_value, list):
-                    new_value = [str(a).strip() for a in new_value if str(a).strip()]
-                elif isinstance(new_value, str):
-                    new_value = [s.strip() for s in new_value.split(",") if s.strip()]
-                meta["aliases"] = new_value
-            else:
-                meta[field] = new_value
+            new_value = _person_field_value(field, new_value)
+            meta[field] = new_value
 
             updated_fields[field] = new_value
 
