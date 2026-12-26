@@ -220,7 +220,7 @@ def test_anothers_marker_is_no_wake(tmp_path):
 
 
 NOT_FULL_IDS = {"shortened": ME[:8], "upper-case": ME.upper(), "placeholder": "<your session id>",
-                "spaces": f"  {ME}  ", "empty": ""}
+                "spaces": f"  {ME}  ", "text-after-it": f"{ME}-x", "empty": ""}
 
 
 @pytest.mark.parametrize("typed", list(NOT_FULL_IDS.values()), ids=list(NOT_FULL_IDS))
