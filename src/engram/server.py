@@ -8464,8 +8464,13 @@ def engram_query_pattern(payload_json: str) -> str:
                   unambiguous the obsolescence signal is.
                 - open_question_answerable: open questions with a derivation
                   chain nearby (semantic) that may resolve them.
-                - stale_load_bearing: high-importance + low-recall non-
-                  cornerstone nodes (re-engagement candidates).
+                - stale_load_bearing: high-importance nodes not recalled
+                  for long (re-engagement candidates). Definitions, axioms,
+                  cornerstones, feeling reports, closed nodes and paused
+                  goals never enter; each type takes at most a third of the
+                  places unless places would stay empty. Protected nodes (a
+                  tripwire, a doc citation, or enough live edges) are left
+                  out too.
                 - cornerstone_candidate: high-importance observations/
                   derivations being cited recently (distinct current citers
                   gained in the preset's recent window, not lifetime;

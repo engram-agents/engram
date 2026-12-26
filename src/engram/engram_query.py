@@ -26,6 +26,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import time
 from collections import deque
@@ -408,12 +409,20 @@ def _pattern_open_question_answerable(
 _PROTECTION_EDGE_DEGREE_FLOOR = 2
 
 
-def _load_protection_surfaces() -> tuple[str, set[str]]:
+# A node id cited in prose: two lowercase letters, "_", digits, taken whole. It
+# may not continue a longer token (a letter or digit, with or without one "_",
+# directly before it), so Markdown underscore emphasis still counts. Not
+# engram_ids.NODE_ID_RE: its word boundaries miss an id followed by a letter or
+# underscore, or wrapped in underscores.
+_CITED_NODE_ID = re.compile(r"(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)[a-z]{2}_[0-9]+")
+
+
+def _load_protection_surfaces() -> tuple[set[str], set[str]]:
     """Read the auto-load / external-doc protection surfaces ONCE per scan.
 
-    Returns (doc_text, registry_ids): the concatenated text of the read-time-load
-    surfaces a node id can be cited in (warm-briefing.md, CLAUDE.md, skill files
-    under the plugin bundle's skills/), and the set of principle ids registered in
+    Returns (cited_ids, registry_ids): the node ids cited in the read-time-load
+    surfaces (warm-briefing.md, CLAUDE.md, skill files under the plugin bundle's
+    skills/), matched as whole ids, and the set of principle ids registered in
     principle_triggers.json. Degrades gracefully — a missing file/dir contributes
     nothing rather than raising, matching principle_coverage's side-effect-free
     contract. Same surfaces engram_stats.principle_coverage consults, kept as a
@@ -463,11 +472,12 @@ def _load_protection_surfaces() -> tuple[str, set[str]]:
     except (FileNotFoundError, json.JSONDecodeError, AttributeError, TypeError):
         pass
 
-    return "".join(doc_text_parts), registry_ids
+    # Newline join: an id ending one file must not fuse with the next file.
+    return set(_CITED_NODE_ID.findall("\n".join(doc_text_parts))), registry_ids
 
 
 def _visible_protection_channels(
-    conn, node_id: str, meta: dict, doc_text: str, registry_ids: set[str]
+    conn, node_id: str, meta: dict, cited_ids: set[str], registry_ids: set[str]
 ) -> list[str]:
     """Which protection channels keep this node live, if any (forum #275).
 
@@ -484,9 +494,9 @@ def _visible_protection_channels(
         is load-bearing: a lesson's tripwire lives on the *lesson*, while an
         exemplar observation scanned separately would look unprotected without
         it — the exact tripwire-protected-lesson miss forum #275 documents.
-      - doc_cited: the node id appears in an auto-load surface (warm-briefing,
-        CLAUDE.md, skill files) or the principle_triggers registry — read-time
-        load-protected.
+      - doc_cited: the node id is cited, as a whole id, in an auto-load surface
+        (warm-briefing, CLAUDE.md, skill files) or is in the principle_triggers
+        registry — read-time load-protected.
       - edge_degree: live in+out edge-degree (to/from non-retracted nodes) at or
         above the floor — traversal-reachable via get_subgraph / derivation chains.
     """
@@ -495,7 +505,7 @@ def _visible_protection_channels(
         return ["situation_pattern"]
 
     # Channel 2 — auto-load / external-doc citation (in-memory, cheap).
-    if node_id in registry_ids or (doc_text and node_id in doc_text):
+    if node_id in registry_ids or node_id in cited_ids:
         return ["doc_cited"]
 
     # Channel 1b — owning-lesson situation_pattern (node -> lesson via
@@ -527,16 +537,43 @@ def _visible_protection_channels(
     return []
 
 
+# Category-3 pool (addresses #5316). Types that can never be a finding, and, per
+# type, the statuses that close a node. A status not listed here (NULL included)
+# counts as open, so an unknown status is returned rather than hidden.
+# Open on purpose: a supported conjecture is a standing claim that can go stale
+# like a derivation; an inconclusive one and anything partially_resolved are
+# still unsettled. A paused goal is excluded too: its status stays open and the
+# pause is metadata.lifecycle_state.
+_STALE_EXCLUDED_TYPES = ("cornerstone", "feeling_report", "definition", "axiom")
+_STALE_CLOSED_STATUSES: dict[str, tuple[str, ...]] = {
+    "task": ("done",),
+    "question": ("resolved",),
+    "contradiction": ("resolved",),
+    "prediction": ("confirmed", "partially_confirmed", "refuted",
+                   "partially_refuted"),
+    "conjecture": ("refuted",),
+    "goal": ("achieved", "abandoned"),
+    "goal_tension": ("resolved",),
+}
+
+
 def _pattern_stale_load_bearing(
     conn, preset_params: dict, **_filters
 ) -> list[dict]:
-    """High-importance, low-recall non-cornerstone nodes — re-engagement candidates.
+    """High-importance, low-recall live nodes — re-engagement candidates.
 
     Heuristic score: inflation_gap = importance_base * decay_base^current_turn
     - importance_score. This measures how far behind the decay curve a node is
     — i.e., how long since it was last recalled. Nodes with a large gap were
     once important (high base) and haven't been re-recalled in many turns.
-    Cornerstones and feeling_reports are excluded.
+
+    Every current node above the importance floor is ranked by gap, except
+    the types in _STALE_EXCLUDED_TYPES, nodes closed per
+    _STALE_CLOSED_STATUSES and paused goals (metadata.lifecycle_state).
+
+    Type share: no type takes more than ceil(top_k / 3) places while a node of
+    another type is waiting. Places the shares leave empty are filled with the
+    best remaining candidates of any type.
 
     Protection-channel floor (forum #275): a high-gap node is only a genuine
     erosion candidate if it has NO visible protection channel
@@ -544,13 +581,13 @@ def _pattern_stale_load_bearing(
     citation, or edge-traversal has a large gap for a benign reason — its
     importance_score never inflated because those channels don't count as
     deliberate recall — so flagging it is a false alarm (forum #275). Protected
-    nodes are filtered out BEFORE the top_k cut so they don't crowd out real
-    candidates.
+    nodes take no place, and only nodes about to take one are checked.
 
     Returns: list of {id, type, claim, score, importance_base, inflation_gap,
-    recall_count, suggested_action}.
+    recall_count, suggested_action}, by score descending, then id.
     """
     top_k = int(preset_params.get("top_k", 15))
+    share = math.ceil(top_k / 3)
     importance_floor = 0.7  # gates on importance_base (time-invariant)
 
     mem = core._get_memory_config()
@@ -558,58 +595,82 @@ def _pattern_stale_load_bearing(
     decay_base = mem.get("decay_base", 1.014)
 
     # Read the protection surfaces once for the whole scan (not per candidate).
-    doc_text, registry_ids = _load_protection_surfaces()
+    cited_ids, registry_ids = _load_protection_surfaces()
 
-    # Pre-sort heuristic: fetch top 200 by importance_base DESC, then re-sort
-    # by inflation_gap. A node with lower base but very old recall_turn could
-    # have a larger gap and be cut here — accepted as approximation cost since
-    # the final ranking is by gap and the pool is wide enough (200) to catch
-    # typical cases. If empirical signal shows misses, raise the limit.
-    rows = conn.execute(
-        "SELECT id, type, claim, importance_base, importance_score, recall_count, metadata, "
-        "predicted_event "
+    sql = (
+        "SELECT id, type, claim, importance_base, importance_score, recall_count, "
+        "metadata, predicted_event "
         "FROM nodes "
         "WHERE is_current=1 "
-        "AND type NOT IN ('cornerstone', 'feeling_report') "
+        f"AND type NOT IN ({','.join('?' * len(_STALE_EXCLUDED_TYPES))}) "
         "AND COALESCE(importance_base, 0) > ? "
-        "ORDER BY importance_base DESC LIMIT 200",
-        (importance_floor,),
-    ).fetchall()
+    )
+    args: list = [*_STALE_EXCLUDED_TYPES, importance_floor]
+    for ntype, statuses in _STALE_CLOSED_STATUSES.items():
+        # COALESCE: a bare `status IN (...)` is NULL for a NULL status, and
+        # NOT NULL would drop the row.
+        marks = ",".join("?" * len(statuses))
+        sql += f"AND NOT (type = ? AND COALESCE(status, '') IN ({marks})) "
+        args += [ntype, *statuses]
+
+    ranked = []
+    for row in conn.execute(sql, args).fetchall():
+        # engram_deactivate_goal leaves status alone; the pause is in metadata.
+        if (row[1] == "goal"
+                and core._metadata_dict(row[6]).get("lifecycle_state") == "paused"):
+            continue
+        imp_base = row[3] or 0.0
+        imp_score = row[4] or imp_base  # if never recalled, score equals base
+        gap = imp_base * (decay_base ** current_turn) - imp_score
+        ranked.append((round(gap, 3), row[0], row))
+    ranked.sort(key=lambda r: (-r[0], r[1]))
+
+    def unprotected(row) -> bool:
+        meta = core._metadata_dict(row[6])
+        return not _visible_protection_channels(
+            conn, row[0], meta, cited_ids, registry_ids)
+
+    selected: list = []
+    taken: dict[str, int] = {}
+    waiting: list = []  # over their type's share; protection not yet checked
+    for entry in ranked:
+        if len(selected) >= top_k:
+            break
+        row = entry[2]
+        if taken.get(row[1], 0) >= share:
+            waiting.append(entry)
+        elif unprotected(row):
+            selected.append(entry)
+            taken[row[1]] = taken.get(row[1], 0) + 1
+    for entry in waiting:
+        if len(selected) >= top_k:
+            break
+        if unprotected(entry[2]):
+            selected.append(entry)
+    selected.sort(key=lambda r: (-r[0], r[1]))
 
     candidates: list[dict] = []
-    for nid, ntype, claim, imp_base, imp_score, recalls, meta_json, predicted_event in rows:
+    for score, nid, row in selected:
+        _, ntype, claim, imp_base, _, recalls, _, predicted_event = row
         # A prediction keeps its text in predicted_event (claim is NULL, #2328/#4793).
         claim = _tier1_fallback_text(
             {"type": ntype, "claim": claim, "predicted_event": predicted_event}
         ) or claim
-        meta = core._metadata_dict(meta_json)
-        # Protection-channel floor: skip nodes kept live by any channel other
-        # than deliberate recall — their inflation gap is benign, not erosion.
-        if _visible_protection_channels(conn, nid, meta, doc_text, registry_ids):
-            continue
-
-        recalls = recalls or 0
-        imp_base = imp_base or 0.0
-        imp_score = imp_score or imp_base  # if never recalled, score equals base
-        imp_if_now = imp_base * (decay_base ** current_turn)
-        gap = imp_if_now - imp_score  # how far behind the inflation curve
-        score = gap
         candidates.append({
             "id": nid,
             "type": ntype,
             "claim": (claim[:160] + "...") if claim and len(claim) > 160 else claim,
-            "score": round(score, 3),
-            "importance_base": round(imp_base, 3),
-            "inflation_gap": round(gap, 3),
-            "recall_count": recalls,
+            "score": score,
+            "importance_base": round(imp_base or 0.0, 3),
+            "inflation_gap": score,
+            "recall_count": recalls or 0,
             "suggested_action": (
                 f"Re-engage with {nid} (engram_inspect) or supersede if outdated. "
                 f"High importance_base + large inflation gap suggests load-bearing-but-cold."
             ),
         })
 
-    candidates.sort(key=lambda c: c["score"], reverse=True)
-    return candidates[:top_k]
+    return candidates
 
 
 # Outgoing-anchor rule of _pattern_cornerstone_candidate (#3912, #4194, #3806):
