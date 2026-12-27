@@ -33,6 +33,10 @@ with an `-alpha` suffix during the alpha phase.
   keywords alone. With the flag on, the text that is embedded (`embed_query` if given, else `query`) is sent a second
   time in the same request, and a request over the client's 1 MiB cap is refused as `request_too_large`; the direct
   path has no such limit.
+- `engramd.updates_via_owner` in `config.json` (default off): with it on, the fourteen tools that change an existing
+  node or an edge (the task, lesson, person, trust-tier, lineage, special-moment, goal, about-link, edge and
+  exemplar tools) run inside the engramd owner, in one transaction each, recorded in the owner's write ledger.
+  With it off they behave as before [part of #5437].
 - `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
   row or file with the reason (part of #5354).
 - In the Antigravity bundle, a PostToolUse hook records which model made each newly created node, in
@@ -100,6 +104,7 @@ with an `-alpha` suffix during the alpha phase.
   remove a record that much early. Each of these replies now carries the read-back verdict, and a
   write that a fresh connection cannot confirm is answered `readback_mismatch`, not `ok`. A store without the table
   refuses these writes as `ledger_unavailable`. The two unblock-run writes can now also answer `busy`.
+- The fairy-orchestration skill says how to notice and recover a helper that stalls without any notice (part of #5446).
 
 ### Added
 
@@ -128,6 +133,7 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- `engram_focus_swap` refuses a repeat of a swap that already landed (the `load` set is already active and a set named `save_as` exists): it returns an error and writes nothing. Before, the repeat returned `ok` and saved the loaded set's nodes under `save_as`, losing that set. A repeat made after the focus list changed is not caught. Nor is one made after the active set name was cleared by open issue #5410, where a superseded node left pinned lets a no-op focus call clear it. (part of #5449)
 - The deference detector's note belongs to the session whose reply it describes. It is kept in that
   session's state folder, so a second session on the same data directory is no longer shown it and no longer
   uses it up. A session with no usable id, or without the state module, still uses the old shared file

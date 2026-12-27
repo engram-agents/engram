@@ -52,6 +52,7 @@ import engram_core  # noqa: E402
 import engramd_client as ec  # noqa: E402
 import engramd_ledger as lg
 import engramd_owner as eo  # noqa: E402
+from _s41_harness import EXPECTED as TOOL_WRITE_NAMES  # the fourteen tool writes (#5437), by name
 
 MODEL = "all-MiniLM-L6-v2"
 DIM = 384
@@ -332,7 +333,7 @@ def test_the_dimension_constant_is_the_one_the_server_stores():
 
 def test_the_closed_write_set_is_exactly_the_four_ops():
     assert eo.WRITE_METHODS == frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen",
-                                          "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"})  # #4421; #4651
+                                          "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"}) | TOOL_WRITE_NAMES  # #4421; #4651
 
 
 @requires_linux_owner

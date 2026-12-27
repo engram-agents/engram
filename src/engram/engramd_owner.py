@@ -1923,6 +1923,16 @@ def _engram_tool_reads(home):
     return engram_tool_reads
 
 
+def _engram_tool_writes(home):
+    """Import `engram_tool_writes` (the moved bodies of the fourteen in-place-update and edge tools, #5437) LAZILY,
+    on the first such request, after pointing `engram_core` at `home`. Like `_engram_tool_reads`, it imports neither
+    `server` nor `fastmcp`. ImportError propagates to the handler, which names it."""
+    _engram_core(home)
+    import engram_tool_writes
+
+    return engram_tool_writes
+
+
 def _tool_read_param_refusal(name: str, takes_payload: bool, params) -> "dict | None":
     """Validate the wire params of a tool-read method; None = valid. Exactly `{"payload_json": <str>}` for a tool that
     takes one, exactly `{}` for one that takes none; anything else is a named `invalid_params`, and nothing runs."""
@@ -2538,6 +2548,9 @@ PUBLISH_PREPARED_EMBEDDINGS = "publish_prepared_embeddings"
 # the 8th: S-2 PR2 (#2652; `ensure_setup`: the owner re-runs the store's one-time setup on its own connection)
 WRITE_METHODS = frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen",
                            "cascade_unblock_start", "cascade_unblock_end", PUBLISH_PREPARED_EMBEDDINGS, "ensure_setup"})
+# #5437: and one write per in-place-update or edge tool, named for the tool. Each takes exactly {payload_json,
+# request_id}; `_handle_tool_write` serves all of them.
+WRITE_METHODS = WRITE_METHODS | lg.TOOL_WRITE_OPS
 # Writes whose handler also receives the WIRE envelope's `request_id` (as a third argument): their params are a
 # closed key set that cannot carry one (`fill_embeddings`: exactly {model, items}). use_reward carries its own
 # request_id inside params and is not in this set.
@@ -2599,6 +2612,83 @@ def _use_reward_allows(action_code, arg1, arg2, db_name, trigger_or_view) -> boo
     return False
 
 
+# --- the tool writes (#5437): which rows each body may change ------------------------------------------------
+# Per tool, the (verb, table, column) shapes its body writes; reads are open (the bodies read what they like).
+# ("savepoint", name) admits that one named savepoint. Nothing else is admitted: no PRAGMA, DDL or ATTACH.
+_NODE_METADATA = (("update", "nodes", "metadata"),)
+_AUDIT = (("insert", "edit_history", None),)
+_ADD_EDGE = (("insert", "edges", None),)
+_EXEMPLAR = _ADD_EDGE + _AUDIT + _NODE_METADATA + (
+    ("update", "nodes", "utility_score"), ("update", "nodes", "importance_score"), ("update", "nodes", "recall_turn"),
+    ("savepoint", USE_REWARD_SAVEPOINT, None))
+TOOL_WRITE_ALLOWS = {
+    "engram_update_task": _NODE_METADATA + _AUDIT + (
+        ("update", "nodes", "status"), ("update", "nodes", "importance_base"), ("update", "nodes", "importance_score")),
+    "engram_update_lesson": _NODE_METADATA + _AUDIT,
+    "engram_update_person": _NODE_METADATA + _AUDIT,
+    "engram_set_trust_tier": _AUDIT + (("update", "nodes", "trust_tier"),),
+    "engram_set_person_lineage": _NODE_METADATA,
+    "engram_add_special_moment": _NODE_METADATA + _AUDIT,
+    "engram_activate_goal": _NODE_METADATA,
+    "engram_deactivate_goal": _NODE_METADATA,
+    "engram_link_about": _ADD_EDGE,
+    "engram_add_edge": _ADD_EDGE + _AUDIT,
+    "engram_remove_edge": _AUDIT + (("delete", "edges", None),),
+    "engram_retype_edge": _AUDIT + (("update", "edges", "relation"), ("update", "nodes", "confidence")),
+    "engram_lesson_register_incident": _EXEMPLAR,
+    "engram_register_exemplar": _EXEMPLAR,
+}
+
+
+def _tool_write_allows(tool: str):
+    """The op-scoped allowlist of one tool write (pure)."""
+    shapes = frozenset(TOOL_WRITE_ALLOWS[tool])
+    verbs = {sqlite3.SQLITE_INSERT: "insert", sqlite3.SQLITE_DELETE: "delete", sqlite3.SQLITE_UPDATE: "update"}
+
+    def allows(action_code, arg1, arg2, db_name, trigger_or_view) -> bool:
+        if action_code in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
+                           sqlite3.SQLITE_RECURSIVE):
+            return True
+        if action_code == sqlite3.SQLITE_TRANSACTION:
+            return arg1 in ("BEGIN", "COMMIT", "ROLLBACK")
+        if action_code == sqlite3.SQLITE_SAVEPOINT:
+            return arg1 in ("BEGIN", "RELEASE", "ROLLBACK") and ("savepoint", arg2, None) in shapes
+        if tool == "engram_update_task":
+            # A status change compiles the retract trigger on `nodes`, which writes the text index; the index
+            # reads data_version (a read-only pragma). Admitted from that one named trigger only.
+            if action_code == sqlite3.SQLITE_PRAGMA:
+                return arg1 == "data_version" and arg2 is None
+            if (action_code == sqlite3.SQLITE_INSERT and arg1 == "nodes_fts"
+                    and trigger_or_view == "nodes_retract_remove_from_fts"):
+                return True
+        verb = verbs.get(action_code)
+        if verb is None or db_name != "main":
+            return False
+        return (verb, arg1, arg2 if verb == "update" else None) in shapes
+
+    return allows
+
+
+#: The longest a tool write waits, after its commit, for the locks of its post-commit step; then the step is
+#: skipped and the reply says so.
+TOOL_POST_COMMIT_WAIT_SECONDS = 2.0
+#: What that wait leaves of the request deadline for building and sending the reply.
+TOOL_POST_COMMIT_REPLY_RESERVE = 0.5
+
+#: The rejection whose `detail` is the reply of a tool body that rolled itself back (#5437).
+TOOL_BODY_ROLLED_BACK = "tool_body_rolled_back"
+
+
+def _tool_write_param_refusal(tool: str, params) -> "dict | None":
+    """None = valid: exactly {payload_json: str, request_id}. Nothing the caller sent is echoed."""
+    if (not isinstance(params, dict) or set(params) != {"payload_json", "request_id"}
+            or not isinstance(params["payload_json"], str)):
+        return _df_rejection(
+            "invalid_params", f"{tool} takes exactly two parameters, payload_json (a string) and request_id",
+            'send {"payload_json": "<the tool\'s argument string>", "request_id": "<a fresh id>"}')
+    return _fill_request_id_refusal(params["request_id"])
+
+
 class _UseRewardGuard:
     """Per-op state for the authorizer: the denials seen, and the two phases in which a transaction COMMIT /
     ROLLBACK is the handler's own (a COMMIT issued from inside the shared function would be a partial commit)."""
@@ -2617,6 +2707,7 @@ class _UseRewardGuard:
         self.allow_commit = False
         self.allow_rollback = False
         self.allow_busy_pragma = False  # the handler's own busy_timeout restore, even if the permissive restore failed
+        self.allow_fk_pragma = False  # a tool write's own foreign_keys switch, outside its transaction (#5437)
 
     def reset(self) -> None:
         """A fresh attempt (after a busy rollback): no denials carried over, the handler's phases closed."""
@@ -2626,6 +2717,8 @@ class _UseRewardGuard:
 
     def authorizer(self, action_code, arg1, arg2, db_name, trigger_or_view):
         if self.allow_busy_pragma and action_code == sqlite3.SQLITE_PRAGMA and arg1 == "busy_timeout":
+            return sqlite3.SQLITE_OK
+        if self.allow_fk_pragma and action_code == sqlite3.SQLITE_PRAGMA and arg1 == "foreign_keys":
             return sqlite3.SQLITE_OK
         if action_code == sqlite3.SQLITE_TRANSACTION and (
             (arg1 == "COMMIT" and not self.allow_commit) or (arg1 == "ROLLBACK" and not self.allow_rollback)
@@ -4126,6 +4219,14 @@ class EngramdOwner:
             self._methods[_tool_name] = (
                 lambda params, deadline, _name=_tool_name: self._handle_tool_read(_name, params, deadline))
             self._method_kinds[_tool_name] = "read"
+        # #5437: the in-place-update and edge tools. Each is a `write`; `_tool_post_commit_lock` serialises what
+        # runs after their commits (rebuilds and the enactment reset, with the reply's store reads). A call with
+        # nothing to run does not take it, and no call waits for it without a limit.
+        self._tool_post_commit_lock = threading.Lock()
+        for _tool_name in sorted(lg.TOOL_WRITE_OPS):
+            self._methods[_tool_name] = (
+                lambda params, deadline, _name=_tool_name: self._handle_tool_write(_name, params, deadline))
+            self._method_kinds[_tool_name] = "write"
         # #4421: the unblock run. `_unblock_lock` serialises every read-modify-write of the run file (taken BEFORE
         # `_owner_lock` by the two writes, never after it). `_unblock_now` is an instance attribute so a test drives
         # the clock.
@@ -6651,6 +6752,213 @@ class EngramdOwner:
             if marks is not None:
                 marks.lock_released()
             self._owner_lock.release()
+
+    # -- the in-place-update and edge tools (#5437) ------------------------------
+
+    def _handle_tool_write(self, tool: str, params: dict, deadline: float) -> dict:
+        """One of `lg.TOOL_WRITE_OPS` (kind `write`): run the tool's own body in ONE transaction, record it in the
+        write ledger, commit; then, outside the write lock's transaction, run what the body deferred and build the
+        reply. Wire: params exactly {payload_json, request_id}. The ack's `result.reply` is the tool's reply
+        string; `result.banner` says whether the server attaches its degraded-store banner to it.
+
+        Only a call that changed at least one row is committed and recorded: a refusal or an "already there"
+        answer is rolled back, leaves no row, and is answered with the body's own reply."""
+        refusal = _tool_write_param_refusal(tool, params)
+        if refusal is not None:
+            return refusal
+        text, request_id = params["payload_json"], params["request_id"]
+        entry = lg.Entry(tool, request_id, lg.params_digest({"payload_json": text}))
+        try:
+            tw = _engram_tool_writes(self.engram_home)
+        except Exception as exc:  # noqa: BLE001 -- named, never a half-run
+            logging.getLogger("engramd_owner").warning("%s: engram_tool_writes could not be imported: %s", tool, exc)
+            return _df_rejection(
+                "tool_write_runtime_unavailable", "the owner could not import the tool's body",
+                "the owner's runtime is incomplete (engram_tool_writes.py and the family modules must sit beside "
+                "engramd_owner.py); reinstall the plugin and restart the owner")
+
+        def reused() -> dict:
+            return _df_rejection(
+                "request_id_reused", "this request_id was already used for a different payload",
+                "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
+
+        answer = self._owner_write(
+            tool, deadline,
+            lambda: _UseRewardGuard(allows=_tool_write_allows(tool), records=True),
+            lambda conn, guard: self._tool_write_execute(conn, guard, tw, entry, text),
+            intercept=lambda: self._ledger_lookup(entry, reused),
+            busy_remedy="retry with the SAME request_id (nothing was written, so the retry runs fresh)")
+        return self._tool_write_finish(tw, entry, text, answer, deadline)
+
+    def _tool_write_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", tw, entry, text: str) -> dict:
+        """The transaction of one tool write; runs with the tool's allowlist installed and `_owner_lock` held."""
+        tool = entry.method
+        core = tw.core
+        finished = []
+
+        def finish(reply: str) -> str:
+            finished.append(True)
+            return reply
+
+        def failed(exc: BaseException) -> dict:
+            _write_abort(conn, guard, tool)
+            if guard.denials:
+                return _write_denied(guard, "tool body")
+            remedy = "retry with the SAME request_id; if it persists see the owner log"
+            if isinstance(exc, sqlite3.Error):
+                return _write_sqlite_error(
+                    exc, tool, "retry with the SAME request_id (nothing was written, so the retry runs fresh)", remedy)
+            return _df_rejection(f"{tool}_write_failed",
+                                 f"the write failed ({type(exc).__name__}); the op was rolled back", remedy)
+
+        try:
+            try:
+                # As `_get_db` sets it on the direct path. A PRAGMA has no effect inside a transaction, so it runs
+                # first; the guard admits this one statement only while the flag is open.
+                self._tool_write_foreign_keys(conn, guard, True)
+                conn.execute("BEGIN IMMEDIATE")
+                before = conn.total_changes
+                # the bodies read columns by name, as on the direct path
+                lent = core.LentConnection.for_write(conn, savepoints=(USE_REWARD_SAVEPOINT,), row_factory=sqlite3.Row)
+                with core.lend_connection(lambda: lent), core.owner_write() as post:
+                    raw = tw.run_body(tool, text, finish)
+                if guard.denials:
+                    _write_abort(conn, guard, tool)
+                    return _write_denied(guard, "tool body")
+                reply = json.loads(raw)
+                # Measured, never read off the status word. A body that asked for a rollback, or that changed rows
+                # and never asked for a commit, keeps nothing on the direct path either.
+                wrote = (conn.total_changes != before and lent.commit_count > 0 and not lent.rollback_attempts)
+                if not wrote:
+                    _write_abort(conn, guard, tool)
+                    if lent.rollback_attempts and isinstance(reply, dict) and "error" in reply:
+                        # The body caught a failure and asked for a rollback: a failed write, not an answer. Its
+                        # own error text travels as the detail, and the server gives it to the agent unchanged.
+                        return _df_rejection(TOOL_BODY_ROLLED_BACK, raw, "read the current state back before repeating")
+                    return {"status": "ok", "result": {"raw": raw, "finished": bool(finished)}}
+                response = {"status": "ok", "result": {"tool": tool, "reply": reply, "post": post,
+                                                       "trace_index": tw.trace_indexes(lent, reply)}}
+                ids = tw.mentioned_ids(json.loads(text), reply)
+                expected = tw.write_snapshot(conn, ids)
+                self._ledger_insert(conn, entry, response)
+                if guard.denials:
+                    _write_abort(conn, guard, tool)
+                    return _write_denied(guard, "tool body")
+                guard.allow_commit = True
+                conn.commit()
+                guard.allow_commit = False
+            except BaseException as exc:
+                guard.allow_commit = False
+                if not isinstance(exc, Exception):
+                    _write_abort(conn, guard, tool)
+                    raise
+                return failed(exc)
+
+            def holds_it(connection) -> bool:
+                return tw.write_snapshot(connection, ids) == expected
+
+            try:
+                same = holds_it(conn)
+            except Exception:  # noqa: BLE001 -- the commit is done; an unreadable read-back is indeterminate
+                same = False
+            verdict = self._ledger_verdict(conn, entry, same, holds_it)
+            self._ledger_settle(conn, guard, entry, response, verdict)
+            return {**response, "verdict": verdict}
+        finally:
+            try:
+                if conn.in_transaction:
+                    _write_abort(conn, guard, tool)
+                self._tool_write_foreign_keys(conn, guard, False)
+            except sqlite3.Error:
+                logging.getLogger("engramd_owner").error("%s foreign_keys restore failed", tool, exc_info=True)
+
+    def _tool_write_foreign_keys(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", on: bool) -> None:
+        guard.allow_fk_pragma = True
+        try:
+            conn.execute(f"PRAGMA foreign_keys = {'ON' if on else 'OFF'}")
+        finally:
+            guard.allow_fk_pragma = False
+
+    @contextlib.contextmanager
+    def _tool_post_commit_turn(self, until: float):
+        """Yields True with `_tool_post_commit_lock` held, or False if it was not free by `until`."""
+        held = self._tool_post_commit_lock.acquire(timeout=max(0.0, until - time.monotonic()))
+        try:
+            yield held
+        finally:
+            if held:
+                self._tool_post_commit_lock.release()
+
+    def _tool_write_finish(self, tw, entry, text: str, answer: dict, deadline: "float | None" = None) -> dict:
+        """After the write (fresh or replayed), outside its transaction: run the deferred post-commit calls, read
+        the reply's store-read fields, and render the reply. The server's ack carries no store access of its own.
+        Once the write has committed, no answer from here may lose that fact: what raises is logged, and the answer
+        carries `commit`."""
+        tool = entry.method
+        until = time.monotonic() + TOOL_POST_COMMIT_WAIT_SECONDS
+        if deadline is not None:
+            until = min(until, deadline - TOOL_POST_COMMIT_REPLY_RESERVE)
+        if answer.get("status") != "ok":
+            # A committed write whose reply cannot be given still owes its rebuilds.
+            if tool in tw.POST_COMMIT_TOOLS and answer.get("commit") in ("committed", "committed_unverified"):
+                try:
+                    with self._tool_post_commit_turn(until) as held:
+                        if held:
+                            self._tool_write_reading(
+                                tw, lambda conn: tw.run_post_commit(tw.ALL_REBUILDS, lock_deadline=until))
+                        else:
+                            logging.getLogger("engramd_owner").error(
+                                "%s: the rebuilds of a committed write did not run (lock not free in time)", tool)
+                            return {**answer, "detail": f"{answer.get('detail', '')}; the write is committed, and "
+                                                        "its cache rebuilds were skipped (lock not free in time)"}
+                except Exception as exc:  # noqa: BLE001 -- the committed refusal is the answer either way
+                    logging.getLogger("engramd_owner").error(
+                        "%s: the rebuilds of a committed write did not run (%s)", tool, type(exc).__name__,
+                        exc_info=True)
+            return answer
+        result, verdict = answer["result"], answer.get("verdict")
+        duplicate = bool(result.get("duplicate"))
+        if "raw" in result:
+            return {"status": "ok", "result": {"reply": result["raw"], "banner": result["finished"],
+                                               "duplicate": False, "verdict": None}}
+        try:
+            params = json.loads(text)
+            form = (result["form"] if "form" in result
+                    else tw.minimal_form(tool, result["reply"], result["trace_index"]))
+
+            def build(conn, run: bool):
+                post_results = (tw.run_post_commit(result["post"], lock_deadline=until) if run
+                                else [tw.skipped_step(call) for call in result["post"]])
+                stored = lg.agent_payload(tw.store_values(conn, tool, form))
+                return tw.render(tool, form, params, post_results, stored)
+
+            if result["post"]:
+                with self._tool_post_commit_turn(until) as held:
+                    reply = self._tool_write_reading(tw, lambda conn: build(conn, held))
+            else:
+                reply = self._tool_write_reading(tw, lambda conn: build(conn, True))
+            rendered = json.dumps(reply)
+        except Exception as exc:  # noqa: BLE001 -- committed: never the generic `internal_error`, which has no `commit`
+            logging.getLogger("engramd_owner").error(
+                "%s: the reply of a committed write could not be built (%s)", tool, type(exc).__name__, exc_info=True)
+            return {**_df_rejection(
+                "committed_reply_unbuildable",
+                f"the write committed, but its reply could not be built ({type(exc).__name__})",
+                "the change is committed: read the current state back, do not repeat the call"),
+                "commit": "committed" if verdict == LEDGER_DURABLE else "committed_unverified", "verdict": verdict}
+        return {"status": "ok", "verdict": verdict,
+                "result": {"reply": rendered, "banner": True, "duplicate": duplicate, "verdict": verdict}}
+
+    def _tool_write_reading(self, tw, fn):
+        """`fn(conn)` with a fresh read-only connection that is also the one `_get_db` lends."""
+        conn = self._ledger_fresh_connection()
+        try:
+            conn.row_factory = sqlite3.Row
+            lent = tw.core.LentConnection.for_read(conn)
+            with tw.core.lend_connection(lambda: lent):
+                return fn(lent)
+        finally:
+            conn.close()
 
     def _use_reward_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", node_ids: list, action: str,
                             entry) -> dict:

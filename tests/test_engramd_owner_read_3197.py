@@ -216,7 +216,9 @@ def test_o4_method_table_has_read_and_no_registration_verb(real_owner):
     entry -> red (the existing test_08 pair stays the primary control)."""
     import re
     assert "read" in real_owner._methods
-    assert not [m for m in real_owner._methods if re.search(r"regist", m, re.I)]
+    # #5437: two tool writes are named for their tools and are no registration verb; these two names only
+    assert not [m for m in real_owner._methods if re.search(r"regist", m, re.I)
+                and m not in ("engram_register_exemplar", "engram_lesson_register_incident")]
     tree = ast.parse(Path(eo.__file__).read_text(encoding="utf-8"))
     for fn_name in ("_dispatch", "_handle_read"):
         fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == fn_name)

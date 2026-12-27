@@ -209,6 +209,8 @@ RUNTIME_FILES = {
     # #5297 (S-3a): the bodies of four pure-read tools. server.py imports it at module level, and the session-start
     # calibration block's EngramClient loads server.py, so a fire in the installed layout loads it.
     "engram_tool_reads.py": "src/engram/engram_tool_reads.py",
+    # #5437 (S-4.1): the bodies of the fourteen in-place-update and edge tools, imported by server.py the same way.
+    "engram_tool_writes.py": "src/engram/engram_tool_writes.py",
     "engram_search_rules.py": "src/engram/engram_search_rules.py",
     "tools/__init__.py": "src/engram/tools/__init__.py",
     "tools/recall_summary_validator.py": "src/engram/tools/recall_summary_validator.py",
