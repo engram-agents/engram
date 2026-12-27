@@ -3,11 +3,13 @@
 This file is generated from `src/engram/engram_state_list.py` by `engram_state.py --readme`.
 Do not edit it by hand.
 
-Three hooks use the state module. At session start the main mind's transcript record is written and then
+Five hooks use the state module. At session start the main mind's transcript record is written and then
 cleanup runs. The in-turn recall hook keeps the memory of each mind (`in-turn-recall`) there. That hook
 and the prompt hook keep the ids of the nodes that each mind was shown (`shown`). Both write that mind's
-transcript record first. Those three states and the note of cleanup's looks (`cleanup-seen`) are the
-only ones under `state/`; no other state has moved (engram 5368).
+transcript record first. The deference detector's two hooks keep the note of each main mind
+(`deference-detected`) there; its Stop hook writes the transcript record first. Those four states and the
+note of cleanup's looks (`cleanup-seen`) are the only ones under `state/`; no other state has moved
+(engram 5368).
 
 ## The question
 
@@ -101,7 +103,7 @@ not under `state/`, the file may use another format; its description says so.
 
 #### `transcript-path`
 
-The path of one mind's transcript, as {"path": "<absolute path>"}. Cleanup stats it, never opens it, to see whether the mind is still in use. Written at session start for the main mind, and by a recall hook before it writes the recall memory or the shown record of a mind, main or helper.
+The path of one mind's transcript, as {"path": "<absolute path>"}. Cleanup stats it, never opens it, to see whether the mind is still in use. Written at session start for the main mind, by a recall hook before it writes the recall memory or the shown record of a mind, main or helper, and by the deference Stop hook before it writes its note.
 
 - Where: `state/`
 - Written by: `hooks/claude/engram-state-start-hook.py`, `hooks/claude/engram-lesson-tripwire-hook.py`, `hooks/claude/_hooklib.py`
@@ -192,18 +194,21 @@ A count of quiet loop wakes and the transcript it belongs to. The last writer wi
 
 #### `deference-detected`
 
-A finding of the deference detector, waiting for the next prompt. It names no session, so another session can get it.
+A finding of the deference detector, waiting for the next prompt of the same main session. A session with no usable session id, or with no state module, still uses the old file deference-detected.json in the data directory, which names no session. A session that has its own place deletes an old file unshown, unless the loop is another session's. A helper has no such note.
+
+- Where: `state/`
+- Written by: `hooks/claude/engram-deference-detector-stop.py`, `hooks/claude/engram-deference-detector-prompt.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
+- Limit: 65536 bytes; on compaction: keep; when corrupt: set_aside
+- Lost when the folder goes: A finding that no prompt has shown yet.
+- When missing: The prompt hook shows nothing and makes no folder, so at most one hint is lost.
+
+#### `deference-detected-shared`
+
+The old file of `deference-detected`. It names no session, so another session without a place of its own can be shown it. Used only by a session with no usable session id or with no state module. A session with its own place never shows it.
 
 - Where: `deference-detected.json`
-- Written by: `hooks/claude/engram-deference-detector-stop.py`
-- Shape: `json`; grows: fixed; can hold words from the work: yes
-
-#### `deference-cooldown-at`
-
-When a person last typed, to quiet the deference detector. A plain text time, not JSON. Shared by every session.
-
-- Where: `deference-cooldown-at.txt`
-- Written by: `hooks/claude/engram-deference-detector-prompt.py`
+- Written by: `hooks/claude/engram-deference-detector-stop.py`, `hooks/claude/engram-deference-detector-prompt.py (removes it)`
 - Shape: `json`; grows: fixed; can hold words from the work: yes
 
 #### `current_user`
@@ -352,7 +357,7 @@ Log events of one session. Hooks and the memory server write them. The server ca
 
 #### `loop-mode`
 
-The loop marker. It names its owner session (`owner_session`). The drowsiness banner, the deference Stop hook, the loop-arm Stop hook and compact-request treat a session that is certainly not the owner as not in a loop, and the session-start and loop-wake lines tell it so. No owner check: the deference prompt hook, which only asks whether a text is the stored loop prompt, loop_prompt.py, and the status derivation (forum.py and the forum prompt hook), which asks whether the seat is in a loop. The engram-loop skill creates it with `tools/loop_marker_set.py start`.
+The loop marker. It names its owner session (`owner_session`). The drowsiness banner, the deference Stop hook, the loop-arm Stop hook and compact-request treat a session that is certainly not the owner as not in a loop, and the session-start and loop-wake lines tell it so. The deference prompt hook shows a session's own note only when the loop is not certainly another session's. No owner check: that hook's question whether a text is the stored loop prompt, its show of the old file on the path of a session without its own place, loop_prompt.py, and the status derivation (forum.py and the forum prompt hook), which asks whether the seat is in a loop. The engram-loop skill creates it with `tools/loop_marker_set.py start`.
 
 - Where: `loop-mode.json`
 - Written by: `the engram-loop skill`, `tools/loop_marker_set.py`
@@ -400,6 +405,14 @@ What cleanup noted of the session folders it found due, as {"seen": {<session id
 - Written by: `hooks/claude/engram-state-start-hook.py`
 - Shape: `json`; grows: can grow; can hold words from the work: no
 - Limit: 1048576 bytes; on compaction: keep; when corrupt: set_aside
+
+#### `deference-cooldown-at`
+
+When a person last typed, to quiet the deference detector. A plain text time, not JSON. Shared by every session.
+
+- Where: `deference-cooldown-at.txt`
+- Written by: `hooks/claude/engram-deference-detector-prompt.py`
+- Shape: `json`; grows: fixed; can hold words from the work: yes
 
 #### `principle-trigger-state`
 
@@ -907,10 +920,10 @@ One line for each observation write, with the hard facts its quote does not carr
 
 #### `deference-detector-log`
 
-One line for each scan of the deference detector. It names rules, not text. Plain text.
+One line for each scan of the deference detector, and one when a leftover note is deleted unshown. It names rules and counts, not text. Plain text.
 
 - Where: `deference-detector.log`
-- Written by: `hooks/claude/engram-deference-detector-stop.py`
+- Written by: `hooks/claude/engram-deference-detector-stop.py`, `hooks/claude/engram-deference-detector-prompt.py`
 - Shape: `rows`; grows: can grow; can hold words from the work: no
 
 #### `loop-arm-reply-gate-log`

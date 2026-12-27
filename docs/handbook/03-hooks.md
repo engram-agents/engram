@@ -149,13 +149,14 @@ Based on tracked file inventory (`git ls-files hooks/claude/`, 19 tracked files)
 
 ### **3.4 engram-deference-detector-prompt.py**
 
-**what** — UserPromptSubmit companion to engram-deference-detector-stop.py. Reads deference-detected.json marker written by the Stop hook and surfaces a one-turn alert with hit examples (up to 5 unique patterns de-duped). Clears the marker after surfacing so the alert fires only once per detection. **LOOP_MARKER GATE: intentionally off in interactive sessions** — the hook only operates when `~/.engram/loop-mode.json` exists (loop/autonomous mode). In interactive mode it no-ops immediately after telemetry (lines 73–79 clear any stale marker and exit). Design rationale (#287): deference is RLHF-baked and not correctable via prompt injection in interactive context; the hook only adds value in autonomous loops. Confirmed INTENTIONALLY GATED (not silently broken) by live probe 2026-06-09.
+**what** — UserPromptSubmit companion to engram-deference-detector-stop.py. Reads the note written by the Stop hook and surfaces a one-turn alert with hit examples (up to 5 unique patterns de-duped). Empties the note after surfacing so the alert fires only once per detection. **The note belongs to one session** (#5441): a session with a usable id and the state module keeps it in `state/minds/<session id>/main/deference-detected.json` and reads no other session's. It shows the note only in a loop that is not certainly another session's; outside one it empties the note. A session without a usable id, or without the state module, uses the old file `deference-detected.json`, which names no session. A session with its own place deletes an old file unshown, unless the loop is another session's (when there is a loop, with one line in `deference-detector.log`: the count of hits, no text). A payload with an `agent_id` (a helper) touches neither. **LOOP_MARKER GATE: intentionally off in interactive sessions** — the hook only operates when `~/.engram/loop-mode.json` exists (loop/autonomous mode). In interactive mode it clears any stale note and exits. Design rationale (#287): deference is RLHF-baked and not correctable via prompt injection in interactive context; the hook only adds value in autonomous loops. Confirmed INTENTIONALLY GATED (not silently broken) by live probe 2026-06-09.
 
 **how** — Entry point: main() (50–156). Key operations:
-- LOOP_MARKER gate: lines 73–83 check LOOP_MARKER_PATH; interactive → clear stale marker + sys.exit(0).
-- Marker read: DEFERENCE_MARKER_PATH (line 88–101) checks pending=true, extracts hits array.
+- Place of the note: `_hooklib.DeferenceNote(payload)`, the one implementation for both hooks.
+- LOOP_MARKER gate: checks LOOP_MARKER_PATH; interactive → clear stale note + sys.exit(0).
+- Note read: checks pending=true, extracts the hits list; a broken own note is emptied and not shown.
 - Output: hookSpecificOutput/UserPromptSubmit/additionalContext (133–139) with hit-count summary + snippet lines (lines 114–129).
-- Marker cleanup: removes DEFERENCE_MARKER_PATH after surfacing (143–145).
+- Cleanup of the note: the own note is emptied to `{}`, the old file is removed, after surfacing.
 - Event logging: engram.hook.fire emitted (148–152).
 - Silent exit on missing/stale marker (101–103).
 
@@ -163,7 +164,7 @@ Based on tracked file inventory (`git ls-files hooks/claude/`, 19 tracked files)
 
 **files** — engram-deference-detector-prompt.py.
 
-**key constants** — DEFERENCE_MARKER_PATH (~/.engram/deference-detected.json), LOOP_MARKER_PATH (~/.engram/loop-mode.json).
+**key constants** — DEFERENCE_MARKER_PATH (the old file, ~/.engram/deference-detected.json), LOG_PATH, LOOP_MARKER_PATH (~/.engram/loop-mode.json).
 
 **tests** — test_hooks_json_stdout_audit.py (parametrized UserPromptSubmit/engram-deference-detector-prompt.py).
 
@@ -302,7 +303,7 @@ Based on tracked file inventory (`git ls-files hooks/claude/`, 19 tracked files)
 
 ### **4.2 engram-deference-detector-stop.py**
 
-**what** — Stop hook companion to engram-deference-detector-prompt.py. Scans the last assistant message for deference phrasing ("should I...", "let me know if you want me to...", "do you want me to...") and intent-without-execution patterns ("I could", "I can" without commitment). Two-layer detection: phrase-rules (whole message) + intent-rules (last paragraph of text-ending messages). Writes deference-detected.json marker (pending=true, hit list) so next-turn prompt hook surfaces it. DATA SOURCE (ob_1540 race FIXED 2026-05-07): stdin's `last_assistant_message` is primary source (synchronous at hook fire time); JSONL fallback retained for malformed stdin only. **LOOP_MARKER GATE: intentionally suppressed in interactive sessions** (lines 318–323 call sys.exit(0) after telemetry only; #287 design decision). Fires only in autonomous loop mode (loop-mode.json present). **Design gap**: no cooldown after real user message — hook fires on every Stop in loop mode regardless of whether the turn was cron-prompted or user-prompted; a mid-loop Lei message gets the same detection pass as an autonomous turn. Lei confirmed (2026-06-09) loops ARE used and the hook remains relevant for loop-mode deference detection.
+**what** — Stop hook companion to engram-deference-detector-prompt.py. Scans the last assistant message for deference phrasing ("should I...", "let me know if you want me to...", "do you want me to...") and intent-without-execution patterns ("I could", "I can" without commitment). Two-layer detection: phrase-rules (whole message) + intent-rules (last paragraph of text-ending messages). Writes a note (pending=true, hit list) so that the next prompt of the same session surfaces it: in the session's own state folder, or in the old file `deference-detected.json` for a session without one (see 3.4). A reply without a match empties the own note. A helper's payload writes no note; the scan still adds its line to the log. DATA SOURCE (ob_1540 race FIXED 2026-05-07): stdin's `last_assistant_message` is primary source (synchronous at hook fire time); JSONL fallback retained for malformed stdin only. **LOOP_MARKER GATE: intentionally suppressed in interactive sessions** (lines 318–323 call sys.exit(0) after telemetry only; #287 design decision). Fires only in autonomous loop mode (loop-mode.json present). After a person's own message the hook stays quiet for the cooldown time (`deference-cooldown-at.txt`, written by the prompt hook). Lei confirmed (2026-06-09) loops ARE used and the hook remains relevant for loop-mode deference detection.
 
 **how** — Entry point: main() (298–396). Key operations:
 - Stdin path: read last_assistant_message directly (line 265).
@@ -310,7 +311,7 @@ Based on tracked file inventory (`git ls-files hooks/claude/`, 19 tracked files)
 - Phrase-rules: _PHRASE_RULES (65–77, 7 patterns: "let-me-know-if", "should-i-q", "do-you-want-me", etc.).
 - Intent-rules: _INTENT_RULES (78–87, 3 patterns: "i could", "i would if", "i'll be happy" without execution).
 - De-duplication: by label (370–377), cap surfaced examples to 5 (384).
-- Marker write: lines 379–391.
+- Note write: `_hooklib.DeferenceNote(payload).save()`, or the old file (mode 0600).
 - Logging: _log() (197–200) appends to deference-detector.log with hit count + unique labels.
 - Event logging: engram.hook.fire (emitted via _emit_hook_fire, lines 245–270, success logged even on no-hits).
 

@@ -96,9 +96,15 @@ _BASE_PAYLOAD = {
 }
 
 
+def _note_path(engram_home: Path) -> Path:
+    return engram_home / "state" / "minds" / _BASE_PAYLOAD["session_id"] / "main" / "deference-detected.json"
+
+
 def _seed_loop_and_marker(engram_home: Path, marker: dict) -> None:
     (engram_home / "loop-mode.json").write_text("{}")
-    (engram_home / "deference-detected.json").write_text(json.dumps(marker))
+    note = _note_path(engram_home)
+    note.parent.mkdir(parents=True)
+    note.write_text(json.dumps(marker))
 
 
 class TestWorstCaseManyHits:
@@ -169,7 +175,7 @@ class TestWorstCaseManyHits:
         )
 
         # Marker must still be cleared after surfacing, worst-case or not.
-        assert not (engram_home / "deference-detected.json").exists()
+        assert json.loads(_note_path(engram_home).read_text()) == {}
 
 
 class TestCommonCaseSanity:
@@ -208,7 +214,7 @@ class TestCommonCaseSanity:
         assert "checking-before-executing" in ctx
         assert "want me to proceed?" in ctx
 
-        assert not (engram_home / "deference-detected.json").exists()
+        assert json.loads(_note_path(engram_home).read_text()) == {}
 
 
 class TestNothingFires:
