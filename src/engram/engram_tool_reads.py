@@ -56,7 +56,7 @@ TOOL_READS = {
 
 
 def run_body(tool, *args):
-    """Run the body of one of these tools by name: `server.py`'s wrapper (flag OFF) and the owner's tool-read
+    """Run the body of one of the four pure-read tools by name: `server.py`'s wrapper (flag OFF) and the owner's tool-read
     methods (flag ON) both come through here, so the two arms call the very same function. KeyError for any other name.
 
     STATIC calls, one per tool (no `getattr`, no table of functions): the telemetry gate of tests/test_tiers_manifest.py
@@ -70,10 +70,17 @@ def run_body(tool, *args):
         return engram_focus_sets(*args)
     if tool == "engram_list":
         return engram_list(*args)
+    raise KeyError(tool)
+
+
+def run_embedding_body(tool, payload_json):
+    """The owner's dispatch for the two bodies that embed their query (#5438). Not part of `run_body`, and `server.py`
+    calls the two bodies directly: the telemetry gate follows static calls, and a server wrapper that reached a
+    dispatcher holding `engram_query` would count as reaching that tool's telemetry site."""
     if tool == "engram_surface":
-        return engram_surface(*args)
+        return engram_surface(payload_json)
     if tool == "engram_query":
-        return engram_query(*args)
+        return engram_query(payload_json)
     raise KeyError(tool)
 
 

@@ -1776,12 +1776,12 @@ def _surface_vectors(payload_json: str) -> dict:
     return {"model": model, "available": available, "texts": texts, "data": data}
 
 
-def _embedding_read(tool: str, payload_json: str) -> str:
+def _surface_read(payload_json: str) -> str:
     """Run `engram_surface`: in this process (flag OFF), or in the owner on a lent vector (flag ON)."""
     if not _embedding_reads_flag_on():
-        return _tool_reads.run_body(tool, payload_json)
+        return _tool_reads.engram_surface(payload_json)
     return _tool_read_via_owner(
-        tool, lambda: {"payload_json": payload_json, "vectors": _surface_vectors(payload_json)},
+        "engram_surface", lambda: {"payload_json": payload_json, "vectors": _surface_vectors(payload_json)},
         EMBEDDING_READ_FLAG_KEY)
 
 
@@ -2403,7 +2403,7 @@ def engram_surface(payload_json: str) -> str:
     See _surface_impl for full semantics — kept callable with named kwargs for
     in-server callers.
     """
-    return _embedding_read("engram_surface", payload_json)
+    return _surface_read(payload_json)
 
 
 
@@ -2675,7 +2675,7 @@ def engram_query(payload_json: str) -> str:
     # alpha #2574 WS5: `reached` -- see engram_add_observation above for the
     # full rationale.
     write_telemetry_record(manifest_id="server.py:engram_query", event_type="engram.telemetry.reached", fields={})
-    return _tool_reads.run_body("engram_query", payload_json)
+    return _tool_reads.engram_query(payload_json)
 
 
 # DESIGN INTENT — engram_get_subgraph

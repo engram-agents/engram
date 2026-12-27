@@ -7727,7 +7727,10 @@ class EngramdOwner:
         try:
             with core.lend_connection(lambda: lent), \
                     (contextlib.nullcontext() if lending is None else core.lend_vectors(*lending)) as vectors:
-                result = tool_reads.run_body(name, *args)
+                if name in EMBEDDING_READ_METHODS:
+                    result = tool_reads.run_embedding_body(name, *args)
+                else:
+                    result = tool_reads.run_body(name, *args)
                 used_lent_vector = vectors is not None and vectors.used
         except core.LentConnectionError:
             rejection = self._tool_read_write_refused(name, lent.refused_writes[refused_before:])
