@@ -441,7 +441,11 @@ def test_4_owner_down_is_unavailable_and_nothing_is_read_or_written(env, monkeyp
         assert reply.get(key) and all(isinstance(s, str) and s.strip() for s in reply[key]), (key, reply)
     assert opened == [], opened
     assert store_rows(home) == store
-    assert f"engramd.{'focus_via_owner'}" in json.dumps(reply), "the steps must name THIS unit's key"
+    human = " ".join(reply["human_steps"])
+    assert "engramd.focus_via_owner" in reply["error"], reply["error"]
+    assert "engramd.focus_via_owner" in human, human
+    assert "updates_via_owner" not in reply["error"], reply["error"]
+    assert "updates_via_owner" not in human, human
 
 
 @pytest.mark.parametrize("scen", SCENARIOS, ids=repr)

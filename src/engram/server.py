@@ -8028,8 +8028,8 @@ def engram_focus_swap(payload_json: str) -> str:
     load-other, swapping one workstream's working knowledge out for another's
     whole. The canonical pivot op.
 
-    Both halves in one transaction: if the load target doesn't exist, the
-    save rolls back too. save_as == load is a no-op (returns already_active).
+    Both halves in one transaction: if the load target doesn't exist, nothing
+    is saved. save_as == load is a no-op (returns already_active).
 
     Refused with status "error", nothing written, when load is non-empty and
     differs from save_as, load is already the active set, and a set named

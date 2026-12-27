@@ -677,7 +677,22 @@ UNDONE = [
     ("save_overwrite", "UPDATE focus_sets SET description = 'other' WHERE name = 'alpha'"),
     ("save_overwrite", "UPDATE focus_sets SET created_at = 'other' WHERE name = 'alpha'"),
     ("load_already_active", "UPDATE focus_sets SET last_loaded_at = 'other' WHERE name = 'gamma'"),
+    # The reason of a focused node the call does not name.
+    ("focus_new", "UPDATE nodes SET focus_reason = NULL WHERE id = :o5"),
 ]
+
+
+def test_the_store_is_not_read_for_a_reply_with_no_set_name(env):
+    """A reply with no active set name takes nothing from the store, though a set is active there. The render hides
+    a stored value for such a reply anyway, so this pins only that nothing is read or stored for it."""
+    env.arm()
+    conn = env.core._get_db()
+    try:
+        assert tool_writes().store_values(conn, "engram_focus", {"active_set_name": True}) == {
+            "active_set_name": "gamma"}
+        assert tool_writes().store_values(conn, "engram_focus", {"active_set_name": False}) == {}
+    finally:
+        conn.close()
 
 
 @requires_linux_owner
