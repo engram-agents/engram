@@ -1707,9 +1707,13 @@ EMBEDDING_READ_FLAG_KEY = "embedding_reads_via_owner"
 # owner's own request deadline (engramd_owner.DEFAULT_REQUEST_DEADLINE, 5 s), so that the owner's typed answer
 # (deadline_exceeded, a refusal) arrives before this side gives up and reports an outage. A cell pins the inequality.
 TOOL_READ_OWNER_TIMEOUT_S = 8.0
+
+
 def _tool_read_flag_off_step(flag_key: str) -> str:
     return (f"To go back to the direct-read path meanwhile, set engramd.{flag_key} to false in "
             "$ENGRAM_HOME/config.json.")
+
+
 _TOOL_READ_NEVER_DIRECT_STEP = (
     "Do NOT read knowledge.db directly to work around this; tell the human what is shown here."
 )
@@ -1851,7 +1855,8 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
                     tool, "owner_store_mismatch", sentence,
                     "start the owner of THIS home (a second owner on the same host must not answer for this store), "
                     f"or set engramd.{flag_key} to false in $ENGRAM_HOME/config.json")
-            answer = ec.read(tool, params() if callable(params) else params, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+            params = params() if callable(params) else params
+            answer = ec.read(tool, params, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
         else:
             answer = pinged
     except Exception as exc:  # `ec.read` does not raise by contract; belt

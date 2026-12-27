@@ -18,7 +18,7 @@ Why a module of its own (design seat ruling B, three conditions):
   1. The bodies are moved, not rewritten: every function below carries the statements of the body it had in
      `server.py`, character for character (tests/test_s3a_tool_reads_5297.py pins their sha256 against dev's), and the
      module supplies the names they use under the aliases they had there: `_query_mod`
-     (engram_query), `_stats_mod`, `_focus_mod`, `_parse_payload`, the `_LIST_FIELDS`
+     (engram_query), `_stats_mod`, `_focus_mod`, `_parse_payload`, the
      constants `_LIST_FIELDS`, `_SURFACE_FIELDS`, `_QUERY_FIELDS`, and the forwarders `_list_impl`,
      `_surface_impl`, `_query_impl`, `_walguard_degraded_banner`. `server.py` imports
      `_parse_payload` and the constants back from here.
