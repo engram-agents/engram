@@ -629,6 +629,7 @@
   "hooks/claude/engram-surface-hook.py:_import_generalization_chain",
   "hooks/claude/engram-surface-hook.py:_render_triggered_principles_section",
   "hooks/claude/engram-surface-hook.py:_get_attached_packs",
+  "hooks/claude/engram-surface-hook.py:_packs_only_block",
   "hooks/claude/engram-surface-hook.py:_query_attached_packs",
   "hooks/claude/engram-surface-hook.py:_read_prev_assistant_tail",
   "hooks/claude/engram-surface-hook.py:_strip_loop_meta_lines",
