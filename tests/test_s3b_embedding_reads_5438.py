@@ -2039,12 +2039,12 @@ def test_f_a_request_with_other_shapes_is_refused(fx, case):
 # ===================================================================================== preparing the vectors fails
 
 
-@requires_linux_owner
 def _unavailable_error(headline: str, flag: str = EMBED_FLAG) -> str:
     return (f"[ENGRAM UNAVAILABLE: {headline}. "
             f"engramd.{flag} is ON, so this server never reads the store directly.]")
 
 
+@requires_linux_owner
 @pytest.mark.parametrize("broken,error_type", [("_get_embedding_config", RuntimeError), ("is_available", KeyError)])
 def test_f_a_failure_while_preparing_the_vector_is_not_reported_as_a_client_bug(fx, monkeypatch, capsys, broken,
                                                                               error_type):
