@@ -1019,12 +1019,12 @@ def test_import_weight_the_owner_tool_read_path_loads_neither_server_nor_fastmcp
 
 
 def test_method_table_the_four_are_registered_as_reads_and_the_seven_controls_are_not(fx, tmp_path):
-    """Method table. Each of the four, and `engram_surface` and `engram_query` since #5438, is in `_methods` and
-    `_method_kinds` as `read` and NOT in `NO_STORE_METHODS` (so the displacement guard covers it);
-    `engram_query_pattern`, `engram_sign`, `engram_cascade_frontier`, `engram_scan_emergence`, `engram_embedding_cluster` and
+    """Method table. Each of the four, and `engram_surface`, `engram_query` and `engram_query_pattern` since #5438, is
+    in `_methods` and `_method_kinds` as `read` and NOT in `NO_STORE_METHODS` (so the displacement guard covers it);
+    `engram_sign`, `engram_cascade_frontier`, `engram_scan_emergence`, `engram_embedding_cluster` and
     `engram_diagnose` are registered NOWHERE (m7)."""
     o = fx.eo.EngramdOwner(tmp_path / "h")
-    embedding = {"engram_surface": True, "engram_query": True}  # #5438
+    embedding = {"engram_surface": True, "engram_query": True, "engram_query_pattern": True}  # #5438
     for tool in [*TOOLS, *embedding]:
         assert tool in o._methods, tool
         assert o._method_kinds.get(tool) == "read", tool
