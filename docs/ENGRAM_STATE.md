@@ -194,7 +194,7 @@ A count of quiet loop wakes and the transcript it belongs to. The last writer wi
 
 #### `deference-detected`
 
-A finding of the deference detector, waiting for the next prompt of the same main session. A session with no usable session id, or with no state module, still uses the old file deference-detected.json in the data directory, which names no session. A session that has its own place deletes an old file unshown when it is in a loop. A helper has no such note.
+A finding of the deference detector, waiting for the next prompt of the same main session. A session with no usable session id, or with no state module, still uses the old file deference-detected.json in the data directory, which names no session. A session that has its own place deletes an old file unshown, unless the loop is another session's. A helper has no such note.
 
 - Where: `state/`
 - Written by: `hooks/claude/engram-deference-detector-stop.py`, `hooks/claude/engram-deference-detector-prompt.py`

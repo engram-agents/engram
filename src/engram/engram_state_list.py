@@ -184,7 +184,8 @@ STATES = [
         "about": "A finding of the deference detector, waiting for the next prompt of the same main session. "
                  "A session with no usable session id, or with no state module, still uses the old file "
                  "deference-detected.json in the data directory, which names no session. A session that has "
-                 "its own place deletes an old file unshown when it is in a loop. A helper has no such note.",
+                 "its own place deletes an old file unshown, unless the loop is another session's. A helper "
+                 "has no such note.",
         "writers": ["hooks/claude/engram-deference-detector-stop.py",
                     "hooks/claude/engram-deference-detector-prompt.py"],
         "shape": "json",
