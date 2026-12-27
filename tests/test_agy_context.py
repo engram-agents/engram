@@ -11,6 +11,7 @@ use a really built bundle.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -285,10 +286,82 @@ def test_session_start_runs_without_a_root_id(fake):
 # ---------------------------------------------------------------------------
 
 
+SESSION_HOOK = "engram-session-start-hook.py"
+BUDGET_KEY = "engram_context_budget"
+
+
+def _adapter_value(expression: str, adapter: str = str(ADAPTER)):
+    """``expression`` over the adapter module ``m``, its shared library ``lib`` imported from the source."""
+    code = ("import importlib.util, json, sys\n"
+            "sys.path.insert(0, sys.argv[2])\n"
+            "import _hooklib as lib\n"
+            "s = importlib.util.spec_from_file_location('a', sys.argv[1])\n"
+            "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+            "print(json.dumps(eval(sys.argv[3])))\n")
+    out = subprocess.run([sys.executable, "-B", "-c", code, adapter, str(HOOKLIB.parent), expression],
+                         capture_output=True, text=True, check=True, timeout=60).stdout
+    return json.loads(out)
+
+
+def _space_left(*earlier: str) -> int:
+    front = [SESSION_FRAME] + NOT_YET + list(earlier)
+    return 4000 - sum(len(t) + 1 for t in front) - _adapter_value("m.BUDGET_RESERVE")
+
+
+def _state_lines() -> list[str]:
+    """The lines engram-state-start-hook.py can print, read from its source."""
+    tree = ast.parse((HOOKS / "claude" / "engram-state-start-hook.py").read_text())
+    return [json.loads(ast.literal_eval(node.value))["hookSpecificOutput"]["additionalContext"]
+            for node in tree.body
+            if isinstance(node, ast.Assign) and node.targets[0].id.startswith("LINE_")]
+
+
+def test_the_reserve_covers_what_the_adapter_adds():
+    state = _state_lines()
+    assert len(state) == 2
+    needed = _adapter_value(
+        "[len(lib._build_context_trailer(m.TEXT_LIMIT, 0)),"
+        " len(m.MISSING_LINE.format(', '.join(j[0] for j in m.JOBS['SessionStart'])))]")
+    needed = sum(n + 1 for n in needed + [max(map(len, state))])
+    reserve = _adapter_value("m.BUDGET_RESERVE")
+    assert needed <= reserve <= needed + 40, (needed, reserve)
+
+
+def test_the_session_hook_is_given_the_space_left(fake):
+    daemon, owner = "one\ntwo longer line", "n" * 1177
+    fake.behave({SESSION_JOBS[0]: {"text": daemon + "\n"}, SESSION_JOBS[1]: {"text": owner}})
+    text_of(fake.run("SessionStart", turn()))
+    text_of(fake.run("PreInvocation", turn()))
+    got = {s["name"]: json.loads(s["stdin"]) for s in fake.starts()}
+    assert set(got) == set(ALL_JOBS)
+    assert got[SESSION_HOOK][BUDGET_KEY] == _space_left(daemon, owner)
+    assert type(got[SESSION_HOOK][BUDGET_KEY]) is int
+    assert [n for n in got if BUDGET_KEY in got[n]] == [SESSION_HOOK]
+
+
+def test_an_earlier_job_without_text_takes_no_space(fake):
+    fake.behave({SESSION_JOBS[0]: {"exit": 1}, SESSION_JOBS[1]: {"text": None}})
+    text_of(fake.run("SessionStart", turn()))
+    got = {s["name"]: json.loads(s["stdin"]) for s in fake.starts()}
+    assert got[SESSION_HOOK][BUDGET_KEY] == _space_left()
+
+
+@pytest.mark.parametrize("event", ["SessionStart", "PreInvocation"])
+def test_a_payload_key_of_the_budgets_name_reaches_no_job(fake, event):
+    seen = []
+    for payload in (turn(), turn(**{BUDGET_KEY: 7})):
+        fake.clear()
+        text_of(fake.run(event, payload))
+        seen.append([(s["name"], s["stdin"]) for s in fake.starts()])
+    assert seen[0] == seen[1]
+    assert [n for n, _ in seen[1]] == EVENT_JOBS[event]
+
+
 def test_job_stdin_is_claude_shaped(fake):
     text_of(fake.run("SessionStart", turn()))
     text_of(fake.run("PreInvocation", turn()))
     got = {s["name"]: json.loads(s["stdin"]) for s in fake.starts()}
+    assert got[SESSION_HOOK].pop(BUDGET_KEY) > 0
     for name in SESSION_JOBS:
         assert got[name] == {
             "session_id": "conv-1", "hook_event_name": "SessionStart", "cwd": "/workspace/project",
@@ -785,6 +858,7 @@ def built(tmp_path_factory):
         "convenience": _build(str(base / "convenience")),
         "essential": _build(str(base / "essential"), tier="essential"),
         "claude-code": _build(str(base / "cc"), target="claude-code"),
+        "codex": _build(str(base / "codex"), target="codex"),
     }
 
 
@@ -882,3 +956,122 @@ def test_reading_list_line_changes_only_on_antigravity(built, tmp_path, where):
         env["ENGRAM_HOME"], "warm-briefing.md")
     assert (new if where == "antigravity" else old) in text.split("\n")
     assert (old if where == "antigravity" else new) not in text
+
+
+# ---------------------------------------------------------------------------
+# the space the session hook is given, against really built bundles
+# ---------------------------------------------------------------------------
+
+
+CLAIMS = ["focus claim %02d: %s" % (i, "long words " * 60) for i in range(14)]
+
+
+def _focus_seat(tmp_path: Path, bundle: str) -> dict:
+    """``_seat`` with a real store that holds 14 focused nodes with long claims."""
+    env = _seat(tmp_path)
+    code = ("import json, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import engram_core\n"
+            "db = engram_core._get_db()\n"
+            "for i, claim in enumerate(json.loads(sys.argv[2])):\n"
+            "    db.execute(\"INSERT INTO nodes (id, type, claim, created_at, focused_at, is_current) \"\n"
+            "               \"VALUES (?, 'observation_factual', ?, datetime('now'), "
+            "strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now'), 1)\",\n"
+            "               ('node-%02d' % i, claim))\n"
+            "db.commit()\n")
+    subprocess.run([sys.executable, "-B", "-c", code, bundle, json.dumps(CLAIMS)], check=True, timeout=60,
+                   capture_output=True, env=dict(env, ENGRAM_NO_DB_GUARDS="1"))
+    (Path(env["ENGRAM_HOME"]) / "config.json").write_text("{}")
+    # The first run on a new store sets it up and takes several seconds, close to the adapter's limit for this
+    # hook.  A seat in use is past that.
+    subprocess.run([sys.executable, "-B", os.path.join(bundle, "hooks", SESSION_HOOK)], check=True, timeout=60,
+                   input=json.dumps({"session_id": "warm-up", "source": "startup", "cwd": str(tmp_path)}),
+                   capture_output=True, text=True, env=env, cwd=str(tmp_path))
+    return env
+
+
+def _hook_runner(tmp_path: Path, bundle: str, hooks: str):
+    """Run the session hook by hand, each time on the same seat in the same state.  Returns its stdout,
+    with the one thing that differs between two equal runs (the overflow file's name) replaced."""
+    seat = tmp_path / "seat"
+    seat.mkdir()
+    env = _focus_seat(seat, bundle)
+    saved = tmp_path / "saved"
+    shutil.copytree(seat, saved, symlinks=True)
+
+    def run(**extra) -> str:
+        shutil.rmtree(seat)
+        shutil.copytree(saved, seat, symlinks=True)
+        proc = subprocess.run(
+            [sys.executable, "-B", os.path.join(hooks, SESSION_HOOK)],
+            input=json.dumps(dict({"session_id": "conv-1", "source": "startup", "cwd": str(tmp_path)}, **extra)),
+            capture_output=True, text=True, env=env, cwd=str(tmp_path), timeout=60)
+        assert proc.returncode == 0, proc.stderr
+        return re.sub(r"\d{8}T\d{6}Z-\d+\.md", "OVERFLOW.md", proc.stdout)
+
+    return run
+
+
+def _context(stdout: str) -> str:
+    return json.loads(stdout)["hookSpecificOutput"]["additionalContext"]
+
+
+@pytest.mark.parametrize("where", ["claude-code", "codex", "source"])
+def test_the_budget_key_is_ignored_off_antigravity(built, tmp_path, where):
+    bundle = str(REPO / "src" / "engram") if where == "source" else built[where]
+    hooks = str(HOOKS / "claude") if where == "source" else os.path.join(bundle, "hooks")
+    run = _hook_runner(tmp_path, built["claude-code"] if where == "source" else bundle, hooks)
+    without = run()
+    assert "focus claim 00" in _context(without) and len(_context(without)) > 2000
+    for value in (600, 2000):
+        assert run(**{BUDGET_KEY: value}) == without, value
+
+
+def test_the_budget_key_on_antigravity(built, tmp_path):
+    bundle = built["convenience"]
+    run = _hook_runner(tmp_path, bundle, os.path.join(bundle, "hooks"))
+    without = run()
+    assert 3000 < len(_context(without)) <= 4000
+    for bad in (True, "3000", 0, -5, 99999, 4001, 3000.0, None, [3000]):
+        assert run(**{BUDGET_KEY: bad}) == without, bad
+    assert run(**{BUDGET_KEY: 4000}) == without
+    for good in (3000, 1800, 600):
+        assert len(_context(run(**{BUDGET_KEY: good}))) <= good
+
+
+@pytest.mark.parametrize("notice", ["own", "longest"])
+def test_end_to_end_the_session_text_is_cut_once(built, tmp_path, notice):
+    root = built["convenience"]
+    if notice == "longest":
+        root = str(tmp_path / "bundle")
+        shutil.copytree(built["convenience"], root)
+        helper = os.path.join(root, "hooks", "_engramd_owner_hook_io.py")
+        if not os.path.isfile(helper):
+            helper = os.path.join(root, "_engramd_owner_hook_io.py")
+        assert os.path.isfile(helper)
+        Path(root, "hooks", "start-engramd-owner.sh").write_text(
+            'exec "$HOME/.engram/venv/bin/python3" -B %s report "$ENGRAM_HOME" %s\n'
+            % (shlex.quote(helper), "x" * 5000))
+    env = _focus_seat(tmp_path, root)
+    handler = _registered_command(root, "SessionStart")
+    proc = subprocess.run(["sh", "-c", handler["command"]], input=json.dumps(turn(cwd=str(tmp_path))),
+                          capture_output=True, text=True, cwd=root, env=env, timeout=handler["timeout"])
+    text = text_of(proc, "engram-session-start")
+    lines = text.split("\n")
+    assert len(text) <= 4000
+    assert re.fullmatch("\u25b8 [0-9]+ shown \u00b7 0 cut", lines[0]), lines[0]
+    assert "missing this time" not in text
+    (count,) = [line for line in lines[1:] if re.match("\u25b8 [0-9]+ shown .* see ", line)]
+    overflow = Path(count.split(" see ", 1)[1])
+    assert overflow.is_file()
+    for claim in CLAIMS:
+        assert claim.strip() in overflow.read_text(encoding="utf-8")
+    assert any(line.startswith("[Session start reading ") for line in lines)
+    assert any(line.startswith("[Active session: conv-1 ") for line in lines)
+    assert any(line.endswith("ENGRAM substrate health:") for line in lines)
+    for start in ("[Coder fairy policy: ", "[Reviewer fairy policy: "):
+        assert any(line.startswith(start) for line in lines), start
+    if notice == "longest":
+        (at,) = [i for i, line in enumerate(lines) if "xxxx" in line]
+        owner = lines[at - 1] + "\n" + lines[at]
+        assert len(owner) == 1177 and owner.startswith("\u25b8 ") and owner.endswith("xxxx"), len(owner)

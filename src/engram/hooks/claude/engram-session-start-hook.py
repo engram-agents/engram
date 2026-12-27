@@ -4762,6 +4762,12 @@ def _main_impl() -> None:
 
     _harness_name = detect_harness()
     _budgets = get_harness_budgets(_harness_name)
+    if _runtime_platform() == "antigravity":
+        # #3074: there the adapter puts its own lines and other hooks' lines around this text and names
+        # the space that is left.  Only ever smaller; anything else is ignored.
+        _left = hook_input.get("engram_context_budget")
+        if type(_left) is int and 1 <= _left <= _budgets["budget"]:
+            _budgets = {**_budgets, "budget": _left, "head_budget": min(_budgets["head_budget"], _left)}
 
     # `head` -- a short tl;dr naming the session id and every _P_HEALTH
     # warning line (the "what was cut" half of the tl;dr is the trailer's

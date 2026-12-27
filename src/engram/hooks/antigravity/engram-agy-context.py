@@ -30,6 +30,13 @@ JOB_OUTPUT_MAX_BYTES = 4 * 1024 * 1024
 TEXT_LIMIT = 4000
 
 TIME_BAR = "engram-time-bar-hook.py"
+SESSION_HOOK = "engram-session-start-hook.py"
+# The session hook cuts its own text and records what it cut in an overflow file.  It is given the space that
+# is left for it, so that its text is not cut a second time here, where nothing is recorded.
+BUDGET_KEY = "engram_context_budget"
+# Kept free for what the space below cannot count yet, each with its newline: this file's count line (21),
+# the longest missing-job line (134), the longest line of engram-state-start-hook.py (107); and a margin.
+BUDGET_RESERVE = 280
 
 # (file name beside this one, its limit in seconds, optional).  An optional job whose FILE is absent is
 # skipped and not named as missing: the time bar does not ship in an essential bundle.
@@ -210,9 +217,25 @@ def _context_of(out):
     return context if isinstance(context, str) else ""
 
 
+def _lines(text):
+    """A job's text as lines.  Split on "\\n" only: splitlines() also splits on U+2028, \\f and others, so
+    that node text could start a line that the job kept on one.  A final "\\n" ends the last line and adds
+    none."""
+    return (text[:-1] if text.endswith("\n") else text).split("\n")
+
+
+def _space_left(texts):
+    """What the session hook's text may take of TEXT_LIMIT, after the fixed head and the earlier jobs' texts."""
+    lines = [FRAME["SessionStart"], *NOT_HERE_YET]
+    for _, text in texts:
+        lines.extend(_lines(text))
+    return TEXT_LIMIT - sum(len(line) + 1 for line in lines) - BUDGET_RESERVE
+
+
 def _run_jobs(event, payload, here, began):
     """``([(job name, text)], [missing job names])``."""
-    data = json.dumps(_job_payload(event, payload)).encode("ascii")
+    job_payload = _job_payload(event, payload)
+    data = json.dumps(job_payload).encode("ascii")
     env = _job_env(os.path.dirname(here))
     deadline = began + DEADLINES[event]
     texts, missing = [], []
@@ -226,7 +249,10 @@ def _run_jobs(event, payload, here, began):
         now = time.monotonic()
         if now < deadline:
             try:
-                out = _run(path, data, env, min(now + limit, deadline))
+                job_data = data
+                if event == "SessionStart" and name == SESSION_HOOK:
+                    job_data = json.dumps({**job_payload, BUDGET_KEY: _space_left(texts)}).encode("ascii")
+                out = _run(path, job_data, env, min(now + limit, deadline))
                 if out is not None:
                     context = _context_of(out)
             except Exception:  # noqa: BLE001 - any failure of a job is the same answer: missing
@@ -261,12 +287,7 @@ def _text(event, payload, began):
         head.extend(NOT_HERE_YET)
     head.extend(text for name, text in texts if name == TIME_BAR)
     # LINES, not blocks: a block that does not fit is dropped whole.
-    # Split on "\n" only: splitlines() also splits on U+2028, \f and others, so that node text could start a
-    # line that the job kept on one.  A final "\n" ends the last line and adds none.
-    body = [
-        line for name, text in texts if name != TIME_BAR
-        for line in (text[:-1] if text.endswith("\n") else text).split("\n")
-    ]
+    body = [line for name, text in texts if name != TIME_BAR for line in _lines(text)]
     return emit_context("\n".join(head), body, budget=TEXT_LIMIT, target=TEXT_LIMIT)
 
 
