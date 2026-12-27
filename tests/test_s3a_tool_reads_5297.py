@@ -1019,21 +1019,23 @@ def test_import_weight_the_owner_tool_read_path_loads_neither_server_nor_fastmcp
 
 
 def test_method_table_the_four_are_registered_as_reads_and_the_seven_controls_are_not(fx, tmp_path):
-    """Method table. Each of the four is in `_methods` and `_method_kinds` as `read` and NOT in
-    `NO_STORE_METHODS` (so the displacement guard covers it); `engram_query_pattern`, `engram_surface`,
-    `engram_sign`, `engram_cascade_frontier`, `engram_scan_emergence`, `engram_embedding_cluster` and
+    """Method table. Each of the four, and `engram_surface` and `engram_query` since #5438, is in `_methods` and
+    `_method_kinds` as `read` and NOT in `NO_STORE_METHODS` (so the displacement guard covers it);
+    `engram_query_pattern`, `engram_sign`, `engram_cascade_frontier`, `engram_scan_emergence`, `engram_embedding_cluster` and
     `engram_diagnose` are registered NOWHERE (m7)."""
     o = fx.eo.EngramdOwner(tmp_path / "h")
-    for tool in TOOLS:
+    embedding = {"engram_surface": True, "engram_query": True}  # #5438
+    for tool in [*TOOLS, *embedding]:
         assert tool in o._methods, tool
         assert o._method_kinds.get(tool) == "read", tool
         assert tool not in fx.eo.NO_STORE_METHODS, tool
-    for tool in CONTROLS:
+    for tool in [t for t in CONTROLS if t not in embedding]:
         assert tool not in o._methods and tool not in o._method_kinds, tool
         assert tool not in fx.eo.NO_STORE_METHODS
     assert len(TOOLS) == 4 and len(CONTROLS) == 7
-    assert dict(fx.eo.TOOL_READ_METHODS) == TOOLS
-    assert dict(fx.tool_reads().TOOL_READS) == TOOLS
+    assert dict(fx.eo.TOOL_READ_METHODS) == {**TOOLS, **embedding}
+    assert set(fx.eo.EMBEDDING_READ_METHODS) == set(embedding)
+    assert dict(fx.tool_reads().TOOL_READS) == {**TOOLS, **embedding}
 
 
 # ===================================================================================================== the wire

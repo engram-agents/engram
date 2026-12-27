@@ -1,8 +1,13 @@
-"""The BODIES of four pure-read MCP tools, moved byte for byte out of `server.py` (#5297, unit S-3a of #2652).
+"""The BODIES of the MCP tools the engramd owner can run, moved byte for byte out of `server.py`: four pure-read tools
+(#5297, unit S-3a of #2652) and two that embed their query (#5438, unit S-3b).
 
-The four: engram_stats, engram_list_focused, engram_focus_sets, engram_list. NOT here (they stay on the server):
-engram_query_pattern (two of its patterns embed text and the owner has no embedder; it moves whole with S-3b),
-engram_surface, engram_sign (its body reads the CALLING process's environment and plugin root), engram_cascade_frontier
+The four: engram_stats, engram_list_focused, engram_focus_sets, engram_list. The two: engram_surface and engram_query.
+The owner has no embedding model: for the two, the caller computes the vectors and LENDS them
+(`engram_core.lend_vectors`). The server routes `engram_surface` there (flag `engramd.embedding_reads_via_owner`);
+`engram_query` has an owner method the server does not route (it writes on every hit).
+NOT here (they stay on the server):
+engram_query_pattern (two of its patterns embed text; a later step of S-3b),
+engram_sign (its body reads the CALLING process's environment and plugin root), engram_cascade_frontier
 (it already asks the owner), engram_scan_emergence and engram_embedding_cluster (each a pure-Python pairwise cosine loop
 that the owner's statement deadline cannot stop, holding the single tool-read lock for its whole run; scan_emergence is
 tracked in issue 5323, embedding_cluster joins after its loop uses the one-pass similarity matrix) and engram_diagnose
@@ -16,12 +21,14 @@ Why a module of its own (design seat ruling B, three conditions):
   1. The bodies are moved, not rewritten: every function below carries the statements of the body it had in
      `server.py`, character for character (tests/test_s3a_tool_reads_5297.py pins their sha256 against dev's), and the
      module supplies the names they use under the aliases they had there: `_query_mod`
-     (engram_query), `_stats_mod`, `_focus_mod`, `_parse_payload`, the `_LIST_FIELDS`
-     constant, and the `_list_impl` forwarder. `server.py` imports
-     `_parse_payload` and the constant back from here.
+     (engram_query), `_stats_mod`, `_focus_mod`, `_parse_payload`, the
+     constants `_LIST_FIELDS`, `_SURFACE_FIELDS`, `_QUERY_FIELDS`, and the forwarders `_list_impl`,
+     `_surface_impl`, `_query_impl`, `_walguard_degraded_banner`. `server.py` imports
+     `_parse_payload` and the constants back from here.
   2. The decorated wrappers stay in `server.py` with the SAME name, signature and docstring (the tool schema the agent
-     sees is built from them). The wrapper runs the body here in this process (flag `engramd.tool_reads_via_owner` OFF,
-     the default) or asks the engramd owner to run it (flag ON).
+     sees is built from them). The wrapper runs the body here in this process (the tool's flag,
+     `engramd.tool_reads_via_owner` or `engramd.embedding_reads_via_owner`, OFF, the default) or asks the engramd
+     owner to run it (flag ON).
   3. The connection seam is `engram_core._get_db`: a caller that LENDS a connection (`engram_core.lend_connection`)
      makes every `_get_db()` in a body return it. In the owner that is a `LentConnection.for_read` over a dedicated
      `query_only` connection, so the same body that opens the store directly in `server` reads on the owner's connection
@@ -33,6 +40,7 @@ owner runs the bare body and the wrapper in `server` records the timing around t
 """
 import json
 
+import engram_core as _core
 import engram_focus as _focus_mod
 import engram_query as _query_mod
 import engram_stats as _stats_mod
@@ -45,11 +53,13 @@ TOOL_READS = {
     "engram_list_focused": False,
     "engram_focus_sets": False,
     "engram_list": True,
+    "engram_surface": True,
+    "engram_query": True,
 }
 
 
 def run_body(tool, *args):
-    """Run the body of one of the four tools by name: `server.py`'s wrapper (flag OFF) and the owner's tool-read
+    """Run the body of one of the four pure-read tools by name: `server.py`'s wrapper (flag OFF) and the owner's tool-read
     methods (flag ON) both come through here, so the two arms call the very same function. KeyError for any other name.
 
     STATIC calls, one per tool (no `getattr`, no table of functions): the telemetry gate of tests/test_tiers_manifest.py
@@ -66,9 +76,32 @@ def run_body(tool, *args):
     raise KeyError(tool)
 
 
+def run_embedding_body(tool, payload_json):
+    """The owner's dispatch for the two bodies that embed their query (#5438). Not part of `run_body`, and `server.py`
+    calls the two bodies directly: the telemetry gate follows static calls, and a server wrapper that reached a
+    dispatcher holding `engram_query` would count as reaching that tool's telemetry site."""
+    if tool == "engram_surface":
+        return engram_surface(payload_json)
+    if tool == "engram_query":
+        return engram_query(payload_json)
+    raise KeyError(tool)
+
+
 # The compat forwarders `server.py` has under the same names (so the moved bodies read the same here).
 def _list_impl(*args, **kwargs):
     return _query_mod._list_impl(*args, **kwargs)
+
+
+def _surface_impl(*args, **kwargs):
+    return _query_mod._surface_impl(*args, **kwargs)
+
+
+def _query_impl(*args, **kwargs):
+    return _query_mod._query_impl(*args, **kwargs)
+
+
+def _walguard_degraded_banner():
+    return _core._walguard_degraded_banner()
 
 
 def _parse_payload(payload_json):
@@ -104,6 +137,15 @@ def _parse_payload(payload_json):
 _LIST_FIELDS = frozenset({
     "node_type", "status", "sort_by", "sort_order", "limit", "filters_json",
     "fields_json", "unlimited", "include_superseded",
+})
+
+_SURFACE_FIELDS = frozenset({
+    "query", "top_k", "semantic", "embed_query", "include_query_embedding",
+})
+
+_QUERY_FIELDS = frozenset({
+    "query", "types", "min_confidence", "include_superseded",
+    "top_k", "return_debug", "summary_top_k", "refresh_recall",
 })
 
 
@@ -172,3 +214,46 @@ def engram_list(payload_json: str = "{}") -> str:
                      f"Allowed: {sorted(_LIST_FIELDS)}"
         })
     return _list_impl(**params)
+
+
+def engram_surface(payload_json: str) -> str:
+    """The body of the `engram_surface` tool (the shallow recall nudge), moved from server.py unchanged (#5438).
+
+    The decorated wrapper in `server.py` keeps the tool's name, signature and docstring.
+    """
+    params, err = _parse_payload(payload_json)
+    if err:
+        return err
+    unknown = set(params.keys()) - _SURFACE_FIELDS
+    if unknown:
+        return json.dumps({
+            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
+                     f"Allowed: {sorted(_SURFACE_FIELDS)}"
+        })
+    if "query" not in params:
+        return json.dumps({"error": "payload_json must include required field 'query'"})
+    result_dict = json.loads(_surface_impl(**params))
+    banner = _walguard_degraded_banner()
+    if banner:
+        result_dict["_walguard_warning"] = banner
+    return json.dumps(result_dict)
+
+
+def engram_query(payload_json: str) -> str:
+    """The body of the `engram_query` tool (the deliberate search), moved from server.py unchanged (#5438), without the
+    `engram.telemetry.reached` record, which the decorated wrapper in `server.py` writes before calling this.
+
+    The wrapper keeps the tool's name, signature and docstring.
+    """
+    params, err = _parse_payload(payload_json)
+    if err:
+        return err
+    unknown = set(params.keys()) - _QUERY_FIELDS
+    if unknown:
+        return json.dumps({
+            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
+                     f"Allowed: {sorted(_QUERY_FIELDS)}"
+        })
+    if "query" not in params:
+        return json.dumps({"error": "payload_json must include required field 'query'"})
+    return _query_impl(**params)
