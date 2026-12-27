@@ -1896,17 +1896,18 @@ def _tool_write_rejected(tool: str, reason: str, detail: str, remedy: str, commi
     })
 
 
-def _tool_write_resend_refused(tool: str, reason: str, detail: str) -> str:
-    """The `rejected` reply to a RESEND that was refused without a `commit`: the refusal speaks for the resend only,
-    so what the first send did is not known. The owner's remedy is not passed on."""
+def _tool_write_unknown(tool: str, reason: str, what: str, detail: str, who: str = "the write",
+                        remedy_prefix: str = "") -> str:
+    """The `rejected` reply when the write was sent and the answer does not say what was done: the outcome is unknown.
+    An owner's `detail` loses the clauses that say one attempt wrote nothing."""
     return json.dumps({
         "status": "rejected",
         "tool": tool,
         "reason": reason,
-        "error": (f"[ENGRAM: the reply to {tool} was lost and the resend was refused (reason: {reason}). The outcome is "
-                  "unknown: the first send may have committed. This server did not write the store directly.]"),
-        "detail": f"the resend's answer: {_TOOL_WRITE_NOTHING_CLAUSES.sub('', str(detail))}",
-        "remedy": _TOOL_WRITE_UNKNOWN_STEP,
+        "error": (f"[ENGRAM: {what} (reason: {reason}). The outcome is unknown: {who} may have committed. This server "
+                  "did not write the store directly.]"),
+        "detail": _TOOL_WRITE_NOTHING_CLAUSES.sub("", str(detail)),
+        "remedy": f"{remedy_prefix}Read the current state back before repeating the call: {who} may have committed.",
     })
 
 
@@ -1924,7 +1925,7 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
             ["Do not retry in a loop: the owner client itself failed to load."],
             ["This is an install problem: reinstall the plugin and report the Detail line."],
         )
-    resent = False
+    sent = resent = False
     try:
         sock = ec.socket_path_for_home(Path(core.DATA_DIR))
         answer = ec.read("ping", {}, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
@@ -1944,6 +1945,7 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
                     f"or set engramd.{TOOL_WRITE_FLAG_KEY} to false in $ENGRAM_HOME/config.json")
             request_id = str(_uuid.uuid4())
             params = {"payload_json": payload_json, "request_id": request_id}
+            sent = True
             answer = ec.write(tool, params, request_id=request_id, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
             if isinstance(answer, ec.Unavailable) and answer.reason in ("timeout", "protocol"):
                 resent = True
@@ -1967,7 +1969,13 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
             return _attach_walguard_banner(json.dumps(
                 _tool_writes.failure_reply(tool, params or {}, None, core.DURABILITY_INDETERMINATE)))
         if resent and answer.commit != "committed":  # before the body's own text, which says it was rolled back
-            return _tool_write_resend_refused(tool, answer.reason, answer.detail)
+            return _tool_write_unknown(
+                tool, answer.reason, f"the reply to {tool} was lost and the resend was refused",
+                f"the resend's answer: {answer.detail}", who="the first send")
+        # The owner's catch-all carries no `commit`, whether it failed before the commit or after it.
+        if sent and answer.reason == "internal_error" and answer.commit != "committed":
+            return _tool_write_unknown(tool, answer.reason, f"the engramd owner failed while handling {tool}",
+                                       answer.detail)
         if answer.reason == "tool_body_rolled_back":  # engramd_owner.TOOL_BODY_ROLLED_BACK
             return _attach_walguard_banner(answer.detail)
         remedy = answer.remedy
@@ -1975,18 +1983,21 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
             remedy = (f"the running owner predates this tool write: restart the owner on the current build, or set "
                       f"engramd.{TOOL_WRITE_FLAG_KEY} to false in $ENGRAM_HOME/config.json")
         return _tool_write_rejected(tool, answer.reason, answer.detail, remedy, committed=answer.commit == "committed")
-    return _tool_write_rejected(
-        tool, "owner_answer_unusable", f"the owner client answered a {type(answer).__name__}",
-        f"report this; set engramd.{TOOL_WRITE_FLAG_KEY} to false in $ENGRAM_HOME/config.json")
+    detail = f"the owner client answered a {type(answer).__name__}"
+    remedy = f"report this; set engramd.{TOOL_WRITE_FLAG_KEY} to false in $ENGRAM_HOME/config.json"
+    if sent:
+        return _tool_write_unknown(tool, "owner_answer_unusable", f"the answer to {tool} could not be used", detail,
+                                   remedy_prefix=remedy + ". ")
+    return _tool_write_rejected(tool, "owner_answer_unusable", detail, remedy)
 
 
 def _tool_write_reply(tool: str, payload_json: str, result) -> str:
     """The agent's reply from the owner's ack `{reply, banner, duplicate, verdict}`. A write that committed but did
     not read back as durable answers with the failure shape, never a success reply."""
     if not isinstance(result, dict) or not isinstance(result.get("reply"), str):
-        return _tool_write_rejected(
-            tool, "owner_answer_malformed", "the owner's ack carries no reply string",
-            f"report this; read the current state back before repeating the call")
+        return _tool_write_unknown(
+            tool, "owner_answer_malformed", f"the engramd owner answered ok to {tool} with no reply string",
+            "the owner's ack carries no reply string", remedy_prefix="report this. ")
     reply = result["reply"]
     if result.get("verdict") not in (None, "durable"):
         params, _ = _parse_payload(payload_json)

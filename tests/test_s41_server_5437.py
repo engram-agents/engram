@@ -1288,3 +1288,93 @@ def test_control_a_committed_refusal_on_resend_keeps_todays_text(env, monkeypatc
             _lost_then(env, o, m, scen, committed)
             reply = json.loads(env.call(scen.tool, env.text(scen.payload)))
     assert "the write is already committed" in reply["error"] and reply["remedy"] == "read it", reply
+
+
+# --- an answer after the send that does not say what was done (#5437) --------------------------------------------
+
+#: `ok` answers that carry no reply string.
+MALFORMED = {
+    "no_result": None, "result_text": "done", "result_list": ["done"], "no_reply": {"banner": True},
+    "reply_not_text": {"reply": {"status": "created"}}, "reply_null": {"reply": None},
+}
+
+
+def _assert_unknown(raw, reply):
+    assert "unknown" in reply["error"] and "may have committed" in reply["error"], reply
+    assert "read the current state back before repeating" in reply["remedy"].lower(), reply
+    assert not [p for p in NOT_WRITTEN if p in raw.lower()], raw
+
+
+@pytest.mark.parametrize("resend", [False, True], ids=["first_send", "resend"])
+@pytest.mark.parametrize("shape", sorted(MALFORMED))
+def test_an_ok_answer_with_no_reply_string_says_the_outcome_is_unknown(env, monkeypatch, shape, resend):
+    scen = scenario("add_special_moment")
+    text = env.text(scen.payload)
+
+    def malformed(env, o, tool, m):
+        handler = o._methods[tool]
+
+        def answer(*a, **k):
+            handler(*a, **k)  # the write is done (or replayed); only the answer is wrong
+            return {"status": "ok", "result": MALFORMED[shape]}
+
+        m.setitem(o._methods, tool, answer)
+
+    with env.on() as o:
+        home = env.home
+        with monkeypatch.context() as m:
+            if resend:
+                sent = _lost_then(env, o, m, scen, malformed)
+            else:
+                malformed(env, o, scen.tool, m)
+            raw = env.call(scen.tool, text)
+    if resend:
+        assert len(sent) == 2, sent
+    assert _times_written(env, home, scen) == 1
+    reply = json.loads(raw)
+    assert (reply["status"], reply["tool"], reply["reason"]) == ("rejected", scen.tool, "owner_answer_malformed"), reply
+    _assert_unknown(raw, reply)
+
+
+@pytest.mark.parametrize("name", UNBUILDABLE)
+def test_an_internal_error_after_the_commit_on_the_first_send_says_the_outcome_is_unknown(env, monkeypatch, name):
+    scen = scenario(name)
+    with env.on() as o:
+        home = env.home
+        handler = o._methods[scen.tool]
+
+        def then_raise(*a, **k):
+            handler(*a, **k)
+            raise RuntimeError("cell-after-commit")
+
+        with monkeypatch.context() as m:
+            m.setitem(o._methods, scen.tool, then_raise)
+            raw = on_call(env, o, scen.tool, env.text(scen.payload))
+    assert _times_written(env, home, scen) == 1
+    reply = json.loads(raw)
+    assert reply["status"] == "rejected" and reply["reason"] == "internal_error", reply
+    assert "cell-after-commit" in reply["detail"], reply
+    _assert_unknown(raw, reply)
+
+
+def test_a_client_answer_of_no_known_type_after_a_send_says_the_outcome_is_unknown(env, monkeypatch):
+    scen = scenario("add_edge")
+    with env.on():
+        with monkeypatch.context() as m:
+            m.setattr(env.ec, "write", lambda *a, **k: object())
+            raw = env.call(scen.tool, env.text(scen.payload))
+    reply = json.loads(raw)
+    assert reply["status"] == "rejected" and reply["reason"] == "owner_answer_unusable", reply
+    _assert_unknown(raw, reply)
+
+
+@pytest.mark.parametrize("answer", ["unusable", "internal_error"])
+def test_control_the_same_answers_to_the_ping_say_nothing_was_written(env, monkeypatch, answer):
+    """No write was sent, so today's text is true."""
+    scen = scenario("add_edge")
+    with env.on():
+        got = object() if answer == "unusable" else env.ec.Rejected("internal_error", "d", "r", request_id="x")
+        with monkeypatch.context() as m:
+            m.setattr(env.ec, "read", lambda *a, **k: got)
+            reply = json.loads(env.call(scen.tool, env.text(scen.payload)))
+    assert "nothing was written" in reply["error"], reply
