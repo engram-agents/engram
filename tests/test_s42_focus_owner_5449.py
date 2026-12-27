@@ -581,6 +581,77 @@ def test_the_authorizer_admits_only_what_a_focus_body_writes(env, monkeypatch, s
     assert store_rows(home) == before and ledger_rows(home, "engram_focus") == []
 
 
+_NODE_FOCUS = {("update", "nodes", "focused_at"), ("update", "nodes", "focus_reason")}
+_ACTIVE = {("update", "focus_state", "active_set_name")}
+_EDITS = {("insert", "edit_history", None), ("update", "nodes", "utility_score")}
+_STAMP = {("update", "nodes", "importance_score"), ("update", "nodes", "recall_turn"), ("savepoint", "BEGIN", None)}
+_SAVED = {("insert", "focus_sets", None), ("update", "focus_sets", "node_ids"),
+          ("update", "focus_sets", "description"), ("update", "focus_sets", "created_at")}
+_LOADED = {("update", "focus_sets", "last_loaded_at"), ("update", "focus_sets", "load_count")}
+#: What each body writes, by hand. ("savepoint", "BEGIN", None) is the restamp's own savepoint.
+BODY_WRITES = {
+    "engram_focus": _NODE_FOCUS | _ACTIVE | _EDITS | _STAMP,
+    "engram_unfocus": _NODE_FOCUS | _ACTIVE | _EDITS,
+    "engram_focus_save": _SAVED | _ACTIVE,
+    "engram_focus_load": _NODE_FOCUS | _ACTIVE | _EDITS | _STAMP | _LOADED,
+    "engram_focus_swap": _NODE_FOCUS | _ACTIVE | _EDITS | _STAMP | _SAVED | _LOADED,
+    "engram_focus_delete_set": {("delete", "focus_sets", None)} | _ACTIVE,
+}
+
+
+@pytest.mark.parametrize("tool", sorted(EXPECTED))
+def test_each_focus_op_is_admitted_to_write_only_what_its_own_body_writes(env, tool):
+    """The owner's authorizer for each op, asked about every insert, delete and column update the store's schema
+    allows. Mutant: any one row (or the function over the rows) widened or narrowed."""
+    allows = env.eo._tool_write_allows(tool)
+    env.arm()
+    conn = env.core._get_db()  # it loads the vector extension, so the virtual tables can be described
+    try:
+        tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        columns = {}
+        for table in tables:
+            columns[table] = [r[1] for r in conn.execute("SELECT * FROM pragma_table_info(?)", (table,))]
+    finally:
+        conn.close()
+    assert {"nodes", "edges", "focus_sets", "focus_state", "edit_history"} <= set(tables)
+    admitted = set()
+    for table in tables:
+        for verb, code in (("insert", sqlite3.SQLITE_INSERT), ("delete", sqlite3.SQLITE_DELETE)):
+            if allows(code, table, None, "main", None):
+                admitted.add((verb, table, None))
+        admitted |= {("update", table, c) for c in columns[table]
+                     if allows(sqlite3.SQLITE_UPDATE, table, c, "main", None)}
+    if allows(sqlite3.SQLITE_SAVEPOINT, "BEGIN", env.eo.USE_REWARD_SAVEPOINT, None, None):
+        admitted.add(("savepoint", "BEGIN", None))
+    assert admitted == BODY_WRITES[tool]
+    for code in (sqlite3.SQLITE_PRAGMA, sqlite3.SQLITE_DROP_TABLE, sqlite3.SQLITE_CREATE_TABLE,
+                 sqlite3.SQLITE_ATTACH):
+        assert not allows(code, "focus_sets", None, "main", None), code
+    assert not allows(sqlite3.SQLITE_SAVEPOINT, "BEGIN", "another", None, None)
+
+
+@requires_linux_owner
+def test_a_body_that_closes_the_lent_connection_keeps_the_write_and_the_owner(env, monkeypatch):
+    """`close()` on the lent connection, before and after the body's writes. Mutant: a `close` that closes, or
+    rolls back, the owner's connection."""
+    real = tool_writes().engram_focus_delete_set
+
+    def closing(payload_json, finish):
+        env.core._get_db().close()
+        raw = real(payload_json, finish)
+        env.core._get_db().close()
+        return raw
+
+    monkeypatch.setattr(tool_writes(), "engram_focus_delete_set", closing)
+    home = env.arm()
+    with env.owner() as o:
+        first = send(env, o, scenario("delete_inactive"), "cell-close-1")
+        second = send(env, o, scenario("delete_active"), "cell-close-2")
+    assert first["status"] == "ok" and first.get("verdict") == "durable", first
+    assert second["status"] == "ok" and second.get("verdict") == "durable", second
+    assert set(focus_state(home)["sets"]) == {"alpha", "delta"}
+
+
 def test_control_the_template_has_no_ledger_row_for_a_focus_op(env):
     """CONTROL: the fixture's own focus calls were direct, so a row a cell sees comes from that cell."""
     home = env.arm()
@@ -599,6 +670,9 @@ UNDONE = [
     ("delete_inactive", "INSERT INTO focus_sets (name, node_ids, created_at) VALUES ('beta', '[]', 'then')"),
     # A node neither the request nor the reply names: only the read of the whole focus list can see it.
     ("load_other", "UPDATE nodes SET focused_at = '2026-01-01T00:00:00+00:00' WHERE id = :o6"),
+    # One column each: the members of an overwritten set, and the reason of a refreshed focus.
+    ("save_overwrite", "UPDATE focus_sets SET node_ids = '[]' WHERE name = 'alpha'"),
+    ("focus_refresh", "UPDATE nodes SET focus_reason = 'other' WHERE id = :o4"),
 ]
 
 

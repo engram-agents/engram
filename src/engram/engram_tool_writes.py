@@ -656,7 +656,8 @@ def _focus_render(tool: str, form: dict, params: dict, stored: dict) -> dict:
 def focus_snapshot(conn, names_and_ids) -> list:
     """The read-back of a focus write: the active set name, every focused node, and each of `names_and_ids` as a node
     (its focus columns) and as a saved set (its whole row). A cleared node shows up by being focused again, a
-    deleted set by being there again."""
+    deleted set by being there again.
+    A write by another process between the commit and the read-back reads as not durable."""
     snapshot: list = [tuple(row) for row in conn.execute(
         "SELECT active_set_name FROM focus_state WHERE singleton_key = 1").fetchall()]
     snapshot.extend(tuple(row) for row in conn.execute(

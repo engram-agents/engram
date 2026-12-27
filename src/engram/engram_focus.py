@@ -729,7 +729,7 @@ def _focus_swap_impl(save_as: str, load: str = "", description: str = "") -> str
                     "status": "error",
                     "error": (
                         f"Load target set '{load}' does not exist. "
-                        "No changes made (save rolled back)."
+                        "No changes made."
                     ),
                 })
 

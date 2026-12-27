@@ -145,7 +145,7 @@ def test_swap_with_a_missing_target_writes_nothing_and_answers_as_today(env, fla
     save half committed."""
     text = json.dumps({"save_as": "epsilon", "load": "nope"})
     expected = {"status": "error",
-                "error": "Load target set 'nope' does not exist. No changes made (save rolled back)."}
+                "error": "Load target set 'nope' does not exist. No changes made."}
     home = env.arm()
     env.set_flag(flag)
     before = store_rows(home)
