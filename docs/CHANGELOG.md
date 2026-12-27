@@ -85,6 +85,7 @@ with an `-alpha` suffix during the alpha phase.
   remove a record that much early. Each of these replies now carries the read-back verdict, and a
   write that a fresh connection cannot confirm is answered `readback_mismatch`, not `ok`. A store without the table
   refuses these writes as `ledger_unavailable`. The two unblock-run writes can now also answer `busy`.
+- The fairy-orchestration skill says how to notice and recover a helper that stalls without any notice (part of #5446).
 
 ### Added
 
