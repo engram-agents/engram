@@ -329,7 +329,8 @@ def _payload_from_stdin() -> dict | None:
       session_id, transcript_path, cwd, permission_mode, hook_event_name,
       stop_hook_active, last_assistant_message
 
-    Returns the parsed dict, or None if stdin is empty/malformed.
+    Returns the parsed dict, or None if stdin is empty, malformed, or JSON
+    that is not an object (#5451).
     Stdin can only be read once, so the caller pulls every needed field
     from the same dict — last_assistant_message for the primary scan
     path, transcript_path for the JSONL fallback's path resolution
@@ -342,9 +343,10 @@ def _payload_from_stdin() -> dict | None:
     if not raw:
         return None
     try:
-        return json.loads(raw)
-    except (ValueError, json.JSONDecodeError):
+        data = json.loads(raw)
+    except (ValueError, RecursionError):  # bad JSON, absurd nesting
         return None
+    return data if isinstance(data, dict) else None
 
 
 _HOOK_FIRE_SITE = "deference-detector-stop.hook_fire"

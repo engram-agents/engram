@@ -523,3 +523,22 @@ def test_the_cooldown_entry_is_seat_state_and_keeps_its_file():
     spec.loader.exec_module(module)
     entry = next(e for e in module.STATES if e["name"] == "deference-cooldown-at")
     assert (entry["scope"], entry["where"]) == ("seat", "deference-cooldown-at.txt")
+
+
+# --- a payload that is not an object (#5451) ----------------------------------------------------
+
+NOT_OBJECTS = {"list": "[1]", "number": "5", "text": '"x"', "null": "null",
+               "deep": "[" * 200_000 + "]" * 200_000}
+
+
+@pytest.mark.parametrize("in_loop", [True, False], ids=["loop", "no-loop"])
+@pytest.mark.parametrize("raw", list(NOT_OBJECTS.values()), ids=list(NOT_OBJECTS))
+def test_the_stop_hook_ends_quietly_on_json_that_is_no_object(home, raw, in_loop):
+    if not in_loop:
+        _no_loop(home)
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home.parent),
+           "ENGRAM_HOME": str(home), "TMPDIR": str(home.parent), "PYTHONDONTWRITEBYTECODE": "1"}
+    done = subprocess.run([sys.executable, str(SRC / "hooks" / "claude" / STOP)], env=env, input=raw,
+                          capture_output=True, text=True, timeout=30, cwd=str(home.parent))
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+    assert not old(home).exists()
