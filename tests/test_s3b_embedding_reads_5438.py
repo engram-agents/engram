@@ -77,14 +77,6 @@ def _registry_names() -> list:
 
 
 PATTERNS = _registry_names()
-# The file covers the two PRs of S-3b. What needs `engram_query_pattern` in the owner, `PATTERN_TEXTS` or
-# `needs_vectors` is marked here; the second PR removes the marks.
-PR2 = pytest.mark.xfail(strict=True, reason="S-3b PR 2")
-
-
-def _pattern_marked(calls):
-    """(method, payload) parameters, the `engram_query_pattern` ones marked for PR 2."""
-    return [pytest.param(c, marks=PR2) if c[0] == PATTERN else c for c in calls]
 EMBEDDING_PATTERNS = ("open_question_answerable", "recent_resolution_echo")  # the two the fixture graph feeds
 
 
@@ -462,7 +454,6 @@ def test_b1_surface_reply_is_equal_on_both_paths(fx):
 
 @requires_linux_owner
 @pytest.mark.parametrize("name", PATTERNS)
-@PR2
 def test_b1_query_pattern_reply_is_equal_on_both_paths(fx, name):
     """B1. Every pattern through the owner equals the direct reply; the two embedding patterns take two calls
     (ask for texts, then answer), the others one. Mutant: in the OWNER path only (e.g. when vectors are lent),
@@ -495,7 +486,6 @@ def test_b1_query_without_refresh_is_equal_on_the_owner_method(fx):
 
 
 @requires_linux_owner
-@PR2
 def test_b1_float32_wire_vectors_rank_as_todays_values_on_the_python_fallback(fx, monkeypatch):
     """B1 (float32). With sqlite-vec off (pure-Python cosine) and a model whose values do not fit float32, the owner
     path (float32 wire vectors) gives the direct path's replies (float64 query vectors). Mutant: pack the wire
@@ -687,7 +677,7 @@ def _marking_library(tmp_path, monkeypatch) -> Path:
 @pytest.mark.parametrize("calls", [
     pytest.param([(SURFACE, SURFACE_PAYLOADS[0]), (QUERY, QUERY_PAYLOADS[0])], id="surface-query"),
     pytest.param([(PATTERN, pattern_payload("open_question_answerable")),
-                  (PATTERN, pattern_payload("stale_load_bearing"))], id="pattern", marks=PR2),
+                  (PATTERN, pattern_payload("stale_load_bearing"))], id="pattern"),
 ])
 def test_b2_a_real_owner_process_refuses_a_request_without_vectors(fx, monkeypatch, tmp_path, calls):
     """B2. Asked of a separate owner process with no `vectors` block, or `vectors: null`, each method answers the
@@ -707,7 +697,6 @@ def test_b2_a_real_owner_process_refuses_a_request_without_vectors(fx, monkeypat
 
 
 @requires_linux_owner
-@PR2
 def test_b2_a_real_owner_process_never_imports_the_model_library(fx, monkeypatch, tmp_path):
     """B2. A separate owner process, with an importable stand-in `sentence_transformers` that leaves a marker when
     imported, answers surface and both embedding patterns and never imports it. Mutant: in the owner, call the real
@@ -781,7 +770,6 @@ def _dedup(items):
 
 @requires_linux_owner
 @pytest.mark.parametrize("name", PATTERNS)
-@PR2
 def test_b3_needs_vectors_names_exactly_the_texts_the_body_embeds(fx, name, monkeypatch):
     """B3. For every registered pattern: the texts the body passes to `embed` on the direct path equal (order,
     no repeats) what `PATTERN_TEXTS[name]` lists and what the owner asks for; a pattern that embeds nothing has
@@ -816,7 +804,6 @@ def test_b3_needs_vectors_names_exactly_the_texts_the_body_embeds(fx, name, monk
 
 
 @requires_linux_owner
-@PR2
 def test_b4_a_question_added_between_the_calls_is_asked_for_and_answered(own_env):
     """B4. A question added after the first `needs_vectors` makes the second reply ask for that claim alone, and
     the third call answers, equal to the direct path. Mutant: the server sends on the second call only the newest
@@ -843,7 +830,6 @@ def test_b4_a_question_added_between_the_calls_is_asked_for_and_answered(own_env
 
 
 @requires_linux_owner
-@PR2
 def test_b4_a_question_added_at_every_round_is_refused_after_three(own_env):
     """B4. When every round finds a new text, the server stops after 3 `needs_vectors` answers with the typed
     `rejected` / `vectors_unstable` reply and no results. Mutant: loop without a bound, raise the bound, or return
@@ -910,8 +896,7 @@ def _bad_block(fx, case: str, text: str):
 
 B5_CASES = ("short", "nan", "inf", "zero", "count", "base64", "model", "long", "nan_last", "inf_last", "data_extra",
             "absent", "null", "non_dict", "model_missing", "model_not_str")
-B5_PARAMS = [pytest.param(case, method, marks=PR2) if method == PATTERN else (case, method)
-             for case in B5_CASES for method in (SURFACE, PATTERN)]
+B5_PARAMS = [(case, method) for case in B5_CASES for method in (SURFACE, PATTERN)]
 B5_PARAMS += [(case, QUERY) for case in ("short", "nan_last", "model", "data_extra")]  # the query method validates too
 
 
@@ -961,7 +946,7 @@ def test_control_the_zero_sum_vector_is_a_valid_vector(fx, monkeypatch):
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("method", [SURFACE, pytest.param(PATTERN, marks=PR2)])
+@pytest.mark.parametrize("method", [SURFACE, PATTERN])
 def test_b5_a_valid_vector_whose_components_sum_to_zero_is_accepted(fx, method):
     """B5 (positive). Vectors that are unit length with a component sum of zero are answered. Mutant: test for the
     zero vector with `sum(v) == 0`."""
@@ -1007,7 +992,6 @@ def test_b6_surface_with_the_embedder_down_equals_todays_keyword_only_reply(fx, 
 
 @requires_linux_owner
 @pytest.mark.parametrize("name", PATTERNS)
-@PR2
 def test_b6_query_pattern_with_the_embedder_down_equals_todays_keyword_only_reply(fx, monkeypatch, name):
     """B6. Every pattern, the server's embedder down: the owner path gives the direct keyword-only reply in ONE call
     (no `needs_vectors` round) and every request carries a block that says available=false. While the owner handles a
@@ -1138,7 +1122,6 @@ def _long_claim(i: int) -> str:
 
 @requires_linux_owner
 @pytest.mark.parametrize("count", [200, 201])
-@PR2
 def test_b8_two_hundred_long_questions_fit_under_the_request_cap(own_env, count):
     """B8. With 200 open questions of 1800-character claims the request that carries all the vectors is under the
     1 MiB cap and is answered; with 201 the pattern's own limit of 200 holds. Mutant: send the vectors as JSON
@@ -1178,8 +1161,8 @@ def test_b8_two_hundred_long_questions_fit_under_the_request_cap(own_env, count)
 # ===================================================================================== B9: no owner, wrong owner
 
 
-B9_CALLS = _pattern_marked([(SURFACE, SURFACE_PAYLOADS[0]), (PATTERN, pattern_payload("open_question_answerable")),
-                            (PATTERN, pattern_payload("stale_load_bearing"))])
+B9_CALLS = [(SURFACE, SURFACE_PAYLOADS[0]), (PATTERN, pattern_payload("open_question_answerable")),
+            (PATTERN, pattern_payload("stale_load_bearing"))]
 
 
 @requires_linux_owner
@@ -1264,7 +1247,7 @@ def test_control_the_direct_path_queries_the_vector_index(fx, monkeypatch, call)
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("call", _pattern_marked(INDEX_CALLS), ids=INDEX_IDS)
+@pytest.mark.parametrize("call", INDEX_CALLS, ids=INDEX_IDS)
 def test_b10_the_owner_path_queries_the_vector_index_as_the_direct_path_does(fx, monkeypatch, call):
     """B10. Surface and both embedding patterns run at least one index query (`MATCH` on the vector table) on both
     paths, counted on the real connections. Mutant: the owner does not load the extension on its read connection
@@ -1348,7 +1331,7 @@ def _answer(reply: dict):
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("call", _pattern_marked(INDEX_CALLS), ids=INDEX_IDS)
+@pytest.mark.parametrize("call", INDEX_CALLS, ids=INDEX_IDS)
 def test_b10_an_owner_that_cannot_load_the_extension_says_so_in_the_reply(fx, monkeypatch, call):
     """B10. With loading made to fail in the owner, the tool still answers and its reply carries the top-level field
     `vector_index` with the value `unavailable`. THIS CELL FIXES THAT NAME AND PLACE. The reply holds nothing of the
@@ -1386,7 +1369,7 @@ def test_control_the_open_counter_sees_the_flag_off_call(fx, monkeypatch, call):
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("call", _pattern_marked(OPEN_CALLS), ids=OPEN_IDS)
+@pytest.mark.parametrize("call", OPEN_CALLS, ids=OPEN_IDS)
 def test_v2_3b_with_the_flag_on_the_server_opens_the_store_zero_times(fx, monkeypatch, call):
     """v2 3b. Flag ON: surface and every pattern open the store zero times on the server's side, counted at
     `sqlite3.connect` with the store's path and at `_get_db` (the schema bootstrap is S-3a's named exception).
@@ -1479,10 +1462,10 @@ def _assert_refusal(reply: dict, tool: str, refusal: dict):
 
 @requires_linux_owner
 @pytest.mark.parametrize("call,reason", [
-    pytest.param(call, reason, id=f"{name}-{reason}", marks=[PR2] if call[0] == PATTERN else [])
+    pytest.param(call, reason, id=f"{name}-{reason}")
     for reason in ("model_mismatch", "invalid_vectors") for name, call in zip(INDEX_IDS, INDEX_CALLS)
 ] + [pytest.param((PATTERN, pattern_payload("stale_load_bearing")), "model_mismatch",
-                  id="stale_load_bearing-model_mismatch", marks=PR2)])  # a pattern that embeds nothing
+                  id="stale_load_bearing-model_mismatch")])  # a pattern that embeds nothing
 def test_c1_a_refusal_from_the_owner_reaches_the_agent_and_nothing_else_happens(fx, monkeypatch, call, reason):
     """C1. The owner answers the tool request `rejected`: the agent gets that refusal, after ONE tool request, with
     nothing embedded after it and no store open on the server's side. Mutant: on a rejection, run the direct body,
@@ -1509,7 +1492,7 @@ def test_c1_a_refusal_from_the_owner_reaches_the_agent_and_nothing_else_happens(
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("call", _pattern_marked(INDEX_CALLS[:2]), ids=INDEX_IDS[:2])
+@pytest.mark.parametrize("call", INDEX_CALLS[:2], ids=INDEX_IDS[:2])
 def test_c1_an_owner_configured_for_another_model_is_reported_not_worked_around(fx, monkeypatch, call):
     """C1 (real owner). A real in-process owner that reads another embedding model from `config.json` than the server
     does (the file names the other model while the owner starts and while it handles a request) refuses with
@@ -1556,7 +1539,6 @@ def test_c1_an_owner_configured_for_another_model_is_reported_not_worked_around(
 
 @requires_linux_owner
 @pytest.mark.parametrize("reason", ["model_mismatch", "invalid_vectors"])
-@PR2
 def test_c1_a_refusal_after_a_needs_vectors_round_reaches_the_agent(fx, monkeypatch, reason):
     """C1 (later round). The owner asks for two texts, then refuses: the agent gets that refusal after exactly two
     tool requests, the two texts embedded once each before the second and nothing after it, no store open on the
@@ -1588,7 +1570,6 @@ def test_c1_a_refusal_after_a_needs_vectors_round_reaches_the_agent(fx, monkeypa
 
 
 @requires_linux_owner
-@PR2
 def test_c1_a_request_over_the_byte_cap_is_the_clients_refusal_passed_on(fx):
     """C1. The owner lists 200 texts long enough that the request carrying them and their vectors is over the client's
     byte cap: the agent gets the client's `request_too_large` in S-3a's form, and the owner sees no second tool
@@ -1641,7 +1622,6 @@ def _assert_invalid_texts(text: str, listed):
 
 @requires_linux_owner
 @pytest.mark.parametrize("case", sorted(OUT_OF_BOUNDS_TEXTS))
-@PR2
 def test_c3_texts_out_of_bounds_are_refused_before_anything_is_embedded(fx, case):
     """C3. A `needs_vectors` reply that lists 201 texts, is not a list, holds a non-string or has no `texts`:
     `rejected` / `invalid_texts`, nothing embedded, no second request. Mutant: no bound, truncation to 200, checking
@@ -1659,7 +1639,6 @@ def test_c3_texts_out_of_bounds_are_refused_before_anything_is_embedded(fx, case
 
 @requires_linux_owner
 @pytest.mark.parametrize("case", sorted(OUT_OF_BOUNDS_TEXTS))
-@PR2
 def test_c3_texts_out_of_bounds_in_a_later_round_are_refused_too(fx, case):
     """C3 (later round). The first reply lists two good texts, the second is out of bounds: the same refusal after
     two tool requests, with only the first list embedded. Mutant: check the list of the first reply only."""
@@ -1676,7 +1655,6 @@ def test_c3_texts_out_of_bounds_in_a_later_round_are_refused_too(fx, case):
 
 
 @requires_linux_owner
-@PR2
 def test_c3_exactly_two_hundred_texts_are_embedded_and_sent_on(fx):
     """C3 (positive). 200 listed texts are each embedded once (one `embed` call each, or a batch) and all sent with
     their vectors in the next request.

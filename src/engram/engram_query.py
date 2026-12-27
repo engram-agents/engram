@@ -22,6 +22,9 @@ with _query_pattern_impl, not to family H).
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import functools
 import json
 import logging
 import math
@@ -315,6 +318,22 @@ def _pattern_contradiction_obsolescence_ready(
     return candidates[:top_k]
 
 
+def _open_question_rows(conn) -> list:
+    """(id, claim) of the questions `open_question_answerable` searches from, in its order."""
+    # #1860: widened from status='open' alone -- a partially_resolved question
+    # already has some evidence landed, making it the MOST likely to have a
+    # derivation chain nearby, not less. The prior open-only filter silently
+    # admitted a near-empty candidate set on graphs where most live questions
+    # sit at partially_resolved, and the fairy reported that as "clean" rather
+    # than "out of scope" -- see #1860 for the false-completeness failure mode.
+    return conn.execute(
+        "SELECT id, claim FROM nodes "
+        "WHERE type='question' AND is_current=1 "
+        "AND status IN ('open', 'partially_resolved') "
+        "ORDER BY id DESC LIMIT 200"
+    ).fetchall()
+
+
 def _pattern_open_question_answerable(
     conn, preset_params: dict, **_filters
 ) -> list[dict]:
@@ -332,18 +351,7 @@ def _pattern_open_question_answerable(
     top_k = int(preset_params.get("top_k", 15))
     min_conf = float(preset_params.get("min_confidence", 0.0))
 
-    # #1860: widened from status='open' alone -- a partially_resolved question
-    # already has some evidence landed, making it the MOST likely to have a
-    # derivation chain nearby, not less. The prior open-only filter silently
-    # admitted a near-empty candidate set on graphs where most live questions
-    # sit at partially_resolved, and the fairy reported that as "clean" rather
-    # than "out of scope" -- see #1860 for the false-completeness failure mode.
-    questions = conn.execute(
-        "SELECT id, claim FROM nodes "
-        "WHERE type='question' AND is_current=1 "
-        "AND status IN ('open', 'partially_resolved') "
-        "ORDER BY id DESC LIMIT 200"
-    ).fetchall()
+    questions = _open_question_rows(conn)
 
     candidates: list[dict] = []
     for q_id, q_claim in questions:
@@ -930,6 +938,17 @@ def _pattern_tainted_still_valid(
     return candidates[:top_k]
 
 
+def _recent_resolution_rows(conn) -> list:
+    """(resolver_id, resolved_id, resolver claim) of the resolutions `recent_resolution_echo` searches from, in
+    its order."""
+    return conn.execute(
+        "SELECT e.source_id, e.target_id, n.claim "
+        "FROM edges e JOIN nodes n ON n.id = e.source_id "
+        "WHERE e.relation='resolves' AND n.is_current=1 "
+        "ORDER BY n.created_at DESC LIMIT 30"
+    ).fetchall()
+
+
 def _pattern_recent_resolution_echo(
     conn, preset_params: dict, **_filters
 ) -> list[dict]:
@@ -948,12 +967,7 @@ def _pattern_recent_resolution_echo(
     threshold = float(preset_params.get("cosine_threshold", 0.50))
     top_k = int(preset_params.get("top_k", 15))
 
-    recent_resolutions = conn.execute(
-        "SELECT e.source_id, e.target_id, n.claim "
-        "FROM edges e JOIN nodes n ON n.id = e.source_id "
-        "WHERE e.relation='resolves' AND n.is_current=1 "
-        "ORDER BY n.created_at DESC LIMIT 30"
-    ).fetchall()
+    recent_resolutions = _recent_resolution_rows(conn)
 
     candidates: list[dict] = []
     seen_questions: set[str] = set()
@@ -1008,6 +1022,40 @@ PATTERN_QUERY_REGISTRY: dict[str, callable] = {
     "tainted_still_valid":               _pattern_tainted_still_valid,
     "recent_resolution_echo":            _pattern_recent_resolution_echo,
 }
+
+
+def _texts_open_question_answerable(conn, params: dict) -> list[str]:
+    return [claim for _, claim in _open_question_rows(conn) if claim]
+
+
+def _texts_recent_resolution_echo(conn, params: dict) -> list[str]:
+    return [claim for _, _, claim in _recent_resolution_rows(conn) if claim]
+
+
+# #5438: what each pattern that embeds will ask the embedder for, in the body's order. The owner has no model, so it
+# names these to its caller. The two lists read the rows through the helper the body reads them through.
+PATTERN_TEXTS: dict[str, callable] = {
+    "open_question_answerable": _texts_open_question_answerable,
+    "recent_resolution_echo":   _texts_recent_resolution_echo,
+}
+
+
+# #5438: inside the owner the calibration line waits until the owner knows the call is answered (the searches swallow
+# the deadline's interrupt, so a body that will be refused can run to its end).
+_HELD_TELEMETRY: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar(
+    "engram_held_pattern_telemetry", default=None
+)
+
+
+@contextlib.contextmanager
+def hold_pattern_telemetry(into: list):
+    """Inside this block `_query_pattern_impl` appends the write of its calibration line to `into` instead of doing
+    it; the caller runs the writes of a call it answers."""
+    token = _HELD_TELEMETRY.set(into)
+    try:
+        yield
+    finally:
+        _HELD_TELEMETRY.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -3983,26 +4031,13 @@ def _list_impl(
     return json.dumps(core._strip_agent_facing(response))
 
 
-def _query_pattern_impl(
-    pattern_name: str,
-    preset: str = "balanced",
+def _pattern_params(
+    preset: str,
     cosine_threshold_override: float = -1.0,
     top_k_override: int = -1,
     min_confidence_override: float = -1.0,
-    summary_top_k: int = 3,
-) -> str:
-    """Impl for engram_query_pattern — callable with named kwargs for in-server callers."""
-    if pattern_name not in PATTERN_QUERY_REGISTRY:
-        return json.dumps({
-            "error": f"Unknown pattern_name '{pattern_name}'. "
-                     f"Registered: {sorted(PATTERN_QUERY_REGISTRY.keys())}.",
-        })
-    if preset not in PATTERN_QUERY_PRESETS:
-        return json.dumps({
-            "error": f"Unknown preset '{preset}'. "
-                     f"Available: {sorted(PATTERN_QUERY_PRESETS.keys())}.",
-        })
-
+) -> dict:
+    """The effective parameters of a pattern call: the preset's, with the overrides that are >= 0."""
     params = dict(PATTERN_QUERY_PRESETS[preset])
     if cosine_threshold_override >= 0:
         params["cosine_threshold"] = cosine_threshold_override
@@ -4010,19 +4045,27 @@ def _query_pattern_impl(
         params["top_k"] = top_k_override
     if min_confidence_override >= 0:
         params["min_confidence"] = min_confidence_override
+    return params
 
-    conn = core._get_db()
-    try:
-        impl = PATTERN_QUERY_REGISTRY[pattern_name]
-        candidates = impl(conn, params)
-    finally:
-        conn.close()
 
-    # Telemetry log: internal eval surface — preserved verbatim (the KnowQL-inspired design discipline).
-    # The tier transformation applies to the agent-facing return shape only.
-    _pattern_telemetry_log(pattern_name, preset,
-                            {"params_used": params}, candidates)
+def _pattern_texts(
+    conn,
+    pattern_name: str,
+    preset: str = "balanced",
+    cosine_threshold_override: float = -1.0,
+    top_k_override: int = -1,
+    min_confidence_override: float = -1.0,
+    summary_top_k: int = 3,
+) -> list[str]:
+    """`PATTERN_TEXTS[pattern_name]` under the effective parameters of the same named arguments that
+    `_query_pattern_impl` takes. KeyError for a pattern without a list."""
+    params = _pattern_params(preset, cosine_threshold_override, top_k_override, min_confidence_override)
+    return PATTERN_TEXTS[pattern_name](conn, params)
 
+
+def _emit_pattern_usage_event(pattern_name: str, preset: str, result_count: int) -> None:
+    """The one `engram.tool.engram_call` event and outcome record of an `engram_query_pattern` call. Called by
+    `_query_pattern_impl`, or by the server when the body ran in the owner."""
     # --- engram.tool.engram_call event (DESIGN.md §4.2) ---
     # engram_query_pattern has no free-text query; query_text_len is the
     # pattern_name length as a proxy. source_class_filter and type_filter
@@ -4040,7 +4083,7 @@ def _query_pattern_impl(
             data={
                 "tool_name": "engram_query_pattern",
                 "query_text_len": len(pattern_name),
-                "result_count": len(candidates),
+                "result_count": result_count,
                 "type_filter": None,
                 "source_class_filter": None,
                 "pattern_name": pattern_name,
@@ -4068,6 +4111,50 @@ def _query_pattern_impl(
             )
         except Exception:
             pass
+
+
+def _query_pattern_impl(
+    pattern_name: str,
+    preset: str = "balanced",
+    cosine_threshold_override: float = -1.0,
+    top_k_override: int = -1,
+    min_confidence_override: float = -1.0,
+    summary_top_k: int = 3,
+) -> str:
+    """Impl for engram_query_pattern — callable with named kwargs for in-server callers."""
+    if pattern_name not in PATTERN_QUERY_REGISTRY:
+        return json.dumps({
+            "error": f"Unknown pattern_name '{pattern_name}'. "
+                     f"Registered: {sorted(PATTERN_QUERY_REGISTRY.keys())}.",
+        })
+    if preset not in PATTERN_QUERY_PRESETS:
+        return json.dumps({
+            "error": f"Unknown preset '{preset}'. "
+                     f"Available: {sorted(PATTERN_QUERY_PRESETS.keys())}.",
+        })
+
+    params = _pattern_params(preset, cosine_threshold_override, top_k_override, min_confidence_override)
+
+    conn = core._get_db()
+    try:
+        impl = PATTERN_QUERY_REGISTRY[pattern_name]
+        candidates = impl(conn, params)
+    finally:
+        conn.close()
+
+    # Telemetry log: internal eval surface — preserved verbatim (the KnowQL-inspired design discipline).
+    # The tier transformation applies to the agent-facing return shape only.
+    log = functools.partial(_pattern_telemetry_log, pattern_name, preset,
+                            {"params_used": params}, candidates)
+    held = _HELD_TELEMETRY.get()
+    if held is None:
+        log()
+    else:
+        held.append(log)
+
+    # In the owner (vectors lent) the server emits the event: only the server process runs the emitter.
+    if not core.vectors_lent():
+        _emit_pattern_usage_event(pattern_name, preset, len(candidates))
 
     # Apply tiered render after pattern-internal ranking is complete.
     # Clamp summary_top_k to [0, len(candidates)].

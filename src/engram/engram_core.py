@@ -8134,6 +8134,11 @@ def lend_vectors(vectors, model: str, available: bool = True):
         _LENT_VECTORS.reset(token)
 
 
+def vectors_lent() -> bool:
+    """True inside `lend_vectors`: the body runs on another process's embedder (the owner's case)."""
+    return _LENT_VECTORS.get() is not None
+
+
 class LentConnectionError(RuntimeError):
     """Base of the errors a `LentConnection` raises on purpose. Deliberately not a `sqlite3.Error`:
     a tool body's own `except sqlite3.Error` must not be able to swallow a refusal. (A body's

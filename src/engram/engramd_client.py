@@ -348,7 +348,23 @@ class Rejected(_Reply):
         )
 
 
-EngramdResult = Ok | Unavailable | Rejected
+class NeedsVectors(_Reply):
+    """The owner can answer once the caller lends it the vectors of `texts` (#5438). `texts` is what the owner sent,
+    unchecked (None if the key was missing): the caller validates it. Only the methods of `NEEDS_VECTORS_METHODS`
+    receive this type."""
+
+    __slots__ = ("texts", "request_id")
+    _FIELDS = __slots__
+
+    def __init__(self, texts: Any, request_id: str | None = None) -> None:
+        self._set(texts, request_id)
+
+
+# The methods whose owner handler can answer `needs_vectors`. For any other method that status is unrecognized.
+NEEDS_VECTORS_METHODS = frozenset({"engram_query_pattern"})
+
+
+EngramdResult = Ok | Unavailable | Rejected | NeedsVectors
 
 
 # ---------------------------------------------------------------------------
@@ -793,7 +809,8 @@ def _call(
     or a `timeout` that is not a finite number, maps to Rejected
     (request_not_serializable / invalid_timeout) before any socket exists; every
     owner-sent {"status":"rejected",...} maps to Rejected; every
-    {"status":"ok",...} maps to Ok. This is the ONLY function with `except`
+    {"status":"ok",...} maps to Ok; a {"status":"needs_vectors",...} answer to a
+    method of NEEDS_VECTORS_METHODS maps to NeedsVectors. This is the ONLY function with `except`
     clauses around socket I/O in this module.
 
     The bound, enumerated by EXCEPTION per statement (Python docs for each call),
@@ -1127,6 +1144,8 @@ def _call_mapped(
             request_id=request_id,
             commit=response.get("commit"),
         )
+    if status == "needs_vectors" and method in NEEDS_VECTORS_METHODS:
+        return NeedsVectors(texts=response.get("texts"), request_id=request_id)
     return _unavailable(
         socket_path=sp,
         bound=timeout,
