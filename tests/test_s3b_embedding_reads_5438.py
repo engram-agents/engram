@@ -1750,9 +1750,11 @@ def test_d_surface_stopped_inside_the_semantic_search_is_the_deadline_rejection(
     real = env.core._semantic_search
     answered = []
 
-    def late(*args, **kwargs):
+    def late(conn, *args, **kwargs):
         time.sleep(1.2)
-        answered.append(real(*args, **kwargs))
+        answered.append(real(conn, *args, **kwargs))
+        # No later statement may be stopped too, or its interrupt would leave the body and hide the swallowed one.
+        conn.set_progress_handler(None, 0)
         return answered[-1]
 
     monkeypatch.setattr(env.core, "_semantic_search", late)
