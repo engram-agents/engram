@@ -904,21 +904,38 @@ def _emit_codex_agent_toml(
 ANTIGRAVITY_SCHEMA = "https://antigravity.google/schemas/v1/plugin.json"
 
 ANTIGRAVITY_RECORD_HOOK = "engram-agy-model-record.py"
+ANTIGRAVITY_CONTEXT_HOOK = "engram-agy-context.py"
 
 
-def antigravity_record_command(engram_home: str | None) -> str:
-    """The model record hook's command.
+def antigravity_hook_command(script: str, engram_home: str | None, *args: str) -> str:
+    """One Antigravity hook's command.
 
     The vendor runs a hook command through ``sh`` from the plugin root, so the
     script path is relative.  ``-B`` because the plugin folder is read-only.
     The vendor promises ``env`` to MCP servers only, so a custom home is put in
-    the command too, or the hook would record in another home than the one the
-    server writes to.
+    the command too, or a hook would use another home than the one the server
+    writes to.  ``args`` are fixed words of this build, not quoted.
     """
-    command = f'"{PYTHON_SUBSTITUTION_VALUE}" -B ./hooks/{ANTIGRAVITY_RECORD_HOOK}'
+    command = " ".join([f'"{PYTHON_SUBSTITUTION_VALUE}" -B ./hooks/{script}', *args])
     if engram_home is not None:
         command = f"ENGRAM_HOME={shlex.quote(engram_home)} {command}"
     return command
+
+
+def _antigravity_context_hooks(engram_home: str | None) -> dict[str, Any]:
+    """The two context events.  Their handlers sit directly under the event key:
+    the vendor ignores a matcher there.  Each timeout is above the adapter's own
+    deadline for the event."""
+    return {
+        event: [
+            {
+                "type": "command",
+                "command": antigravity_hook_command(ANTIGRAVITY_CONTEXT_HOOK, engram_home, event),
+                "timeout": timeout,
+            }
+        ]
+        for event, timeout in (("SessionStart", 55), ("PreInvocation", 20))
+    }
 
 
 def check_pinned_home(engram_home: str | None) -> None:
@@ -1067,13 +1084,16 @@ def _emit_antigravity_target(
                         "hooks": [
                             {
                                 "type": "command",
-                                "command": antigravity_record_command(engram_home),
+                                "command": antigravity_hook_command(
+                                    ANTIGRAVITY_RECORD_HOOK, engram_home
+                                ),
                                 "timeout": 10,
                             }
                         ],
                     }
                 ]
-            }
+            },
+            "engram-context": _antigravity_context_hooks(engram_home),
         },
     )
     return [manifest_rel, mcp_rel, hooks_rel]
