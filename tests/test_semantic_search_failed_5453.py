@@ -239,7 +239,7 @@ def test_an_explicit_empty_embed_query_answers_the_keyword_hits_and_no_field(env
     assert "semantic_search" not in reply, reply
 
 
-# ===================================================================================== NOT AVAILABLE: the base's bytes
+# ===================================================================================== NOT AVAILABLE: the base's text
 
 _TIMES = (
     (re.compile(r'("(?:created_at|newest_ago|oldest_ago|created_ago|neighbor_created_at|neighbor_created_ago)": )"[^"]*"'), r'\1"T"'),
@@ -248,10 +248,15 @@ _TIMES = (
 )
 
 
+_LONG_FLOAT = re.compile(r"-?\d+\.\d{10,}(?:[eE][+-]?\d+)?")
+
+
 def timeless(text: str) -> str:
+    """The reply text with its times masked and every float of more than 9 decimals rounded to 9: the last digits
+    come from SQLite's log() and Python's math, which can differ between platforms."""
     for pattern, repl in _TIMES:
         text = pattern.sub(repl, text)
-    return text
+    return _LONG_FLOAT.sub(lambda m: repr(round(float(m.group()), 9)), text)
 
 
 PINNED_CALLS = {
@@ -260,7 +265,7 @@ PINNED_CALLS = {
     "query": (QUERY, {"query": WORDS, "refresh_recall": False}),
     "query_debug": (QUERY, {"query": WORDS, "refresh_recall": False, "return_debug": True}),
 }
-# Replies of the base commit (119f60c5) on this fixture, times masked by `timeless`.
+# Replies of the base commit (119f60c5) on this fixture, times masked and floats rounded by `timeless`.
 PINNED: dict = {
     "query": (
         '{"results": [{"id": "ob_0009", "confidence": 0.7, "summary": "walrus lantern harbor meadow"}, {"id":'
@@ -273,54 +278,53 @@ PINNED: dict = {
         'ntern harbor meadow", "interpretation": "Test interpretation.", "quote_type": "attributed_analysis",'
         ' "status": "active", "confidence": 0.7, "is_current": 1, "importance_base": 0.7, "importance_score":'
         ' 0.7, "recall_turn": 0, "recall_count": 0, "memory_status": "active", "utility_score": 0.0, "needs_t'
-        'ightening": 0, "summary_missing": 1, "rank": -4.385346510532344, "match_type": "keyword", "composite'
-        '_score": 0.8184655748339413, "ranked": true, "neighbors": [{"relation": "cites", "direction": "outgo'
-        'ing", "neighbor_id": "ev_0009", "neighbor_type": "evidence", "neighbor_claim": null, "neighbor_confi'
-        'dence": null, "neighbor_created_at": "T", "neighbor_created_ago": "T"}]}, {"id": "ob_0010", "type": '
-        '"observation_factual", "claim": "walrus lantern orchard meadow", "created_at": "T", "evidence_id": "'
-        'ev_0010", "quoted_text": "walrus lantern orchard meadow", "interpretation": "Test interpretation.", '
-        '"quote_type": "attributed_analysis", "status": "active", "confidence": 0.7, "is_current": 1, "import'
-        'ance_base": 0.7, "importance_score": 0.7, "recall_turn": 0, "recall_count": 0, "memory_status": "act'
-        'ive", "utility_score": 0.0, "needs_tightening": 0, "summary_missing": 1, "rank": -4.385346510532344,'
-        ' "match_type": "keyword", "composite_score": 0.8184655748339413, "ranked": true, "neighbors": [{"rel'
-        'ation": "cites", "direction": "outgoing", "neighbor_id": "ev_0010", "neighbor_type": "evidence", "ne'
-        'ighbor_claim": null, "neighbor_confidence": null, "neighbor_created_at": "T", "neighbor_created_ago"'
-        ': "T"}]}], "count": 2, "search_methods": {"keyword_matches": 2, "semantic_matches": 0, "semantic_ava'
-        'ilable": false}, "message": "Found 2 matching node(s).", "debug": {"extracted_keywords": [], "fts_qu'
-        'ery_string": "\\"walrus\\" \\"lantern\\"", "fts_candidate_count": 2, "semantic_candidate_count": 0, "fts'
-        '_cap_applied": null, "embed_query_used": "walrus lantern", "embed_query_overridden": false, "per_res'
-        'ult": [{"id": "ob_0009", "match_type": "keyword", "bm25_raw": -4.385346510532344, "relevance_normali'
-        'zed": 0.8143109272459518, "similarity": null, "composite_score": 0.8184655748339413, "utility_score"'
-        ': 0.0, "importance_score": 0.7, "importance_base": 0.7, "confidence": 0.7, "surprise_score": null, "'
-        'recall_turn": 0, "util_amp": 1.0, "imp_amp": 1.0051020408163265, "imp_norm_factor": 1.45772594752186'
-        '58}, {"id": "ob_0010", "match_type": "keyword", "bm25_raw": -4.385346510532344, "relevance_normalize'
-        'd": 0.8143109272459518, "similarity": null, "composite_score": 0.8184655748339413, "utility_score": '
-        '0.0, "importance_score": 0.7, "importance_base": 0.7, "confidence": 0.7, "surprise_score": null, "re'
-        'call_turn": 0, "util_amp": 1.0, "imp_amp": 1.0051020408163265, "imp_norm_factor": 1.4577259475218658'
-        '}], "snapshot_turn": 0}, "refresh_recall": false}'
+        'ightening": 0, "summary_missing": 1, "rank": -4.385346511, "match_type": "keyword", "composite_score'
+        '": 0.818465575, "ranked": true, "neighbors": [{"relation": "cites", "direction": "outgoing", "neighb'
+        'or_id": "ev_0009", "neighbor_type": "evidence", "neighbor_claim": null, "neighbor_confidence": null,'
+        ' "neighbor_created_at": "T", "neighbor_created_ago": "T"}]}, {"id": "ob_0010", "type": "observation_'
+        'factual", "claim": "walrus lantern orchard meadow", "created_at": "T", "evidence_id": "ev_0010", "qu'
+        'oted_text": "walrus lantern orchard meadow", "interpretation": "Test interpretation.", "quote_type":'
+        ' "attributed_analysis", "status": "active", "confidence": 0.7, "is_current": 1, "importance_base": 0'
+        '.7, "importance_score": 0.7, "recall_turn": 0, "recall_count": 0, "memory_status": "active", "utilit'
+        'y_score": 0.0, "needs_tightening": 0, "summary_missing": 1, "rank": -4.385346511, "match_type": "key'
+        'word", "composite_score": 0.818465575, "ranked": true, "neighbors": [{"relation": "cites", "directio'
+        'n": "outgoing", "neighbor_id": "ev_0010", "neighbor_type": "evidence", "neighbor_claim": null, "neig'
+        'hbor_confidence": null, "neighbor_created_at": "T", "neighbor_created_ago": "T"}]}], "count": 2, "se'
+        'arch_methods": {"keyword_matches": 2, "semantic_matches": 0, "semantic_available": false}, "message"'
+        ': "Found 2 matching node(s).", "debug": {"extracted_keywords": [], "fts_query_string": "\\"walrus\\" \\'
+        '"lantern\\"", "fts_candidate_count": 2, "semantic_candidate_count": 0, "fts_cap_applied": null, "embe'
+        'd_query_used": "walrus lantern", "embed_query_overridden": false, "per_result": [{"id": "ob_0009", "'
+        'match_type": "keyword", "bm25_raw": -4.385346511, "relevance_normalized": 0.814310927, "similarity":'
+        ' null, "composite_score": 0.818465575, "utility_score": 0.0, "importance_score": 0.7, "importance_ba'
+        'se": 0.7, "confidence": 0.7, "surprise_score": null, "recall_turn": 0, "util_amp": 1.0, "imp_amp": 1'
+        '.005102041, "imp_norm_factor": 1.457725948}, {"id": "ob_0010", "match_type": "keyword", "bm25_raw": '
+        '-4.385346511, "relevance_normalized": 0.814310927, "similarity": null, "composite_score": 0.81846557'
+        '5, "utility_score": 0.0, "importance_score": 0.7, "importance_base": 0.7, "confidence": 0.7, "surpri'
+        'se_score": null, "recall_turn": 0, "util_amp": 1.0, "imp_amp": 1.005102041, "imp_norm_factor": 1.457'
+        '725948}], "snapshot_turn": 0}, "refresh_recall": false}'
     ),
     "surface": (
         '{"query": "walrus lantern", "match_count": 2, "type_counts": {"observation_factual": 2}, "special_no'
         'des": [], "top_claims": [{"id": "ob_0009", "type": "observation_factual", "claim": "walrus lantern h'
         'arbor meadow", "confidence": 0.7, "created_at": "T", "created_ago": "T", "created_minutes_ago": 0, "'
         'recall_summary": null, "recall_keywords": null, "signals": {"similarity": null, "importance_score": '
-        '0.7, "utility": 0.0, "composite_score": 0.8184655748339413, "match_type": "keyword", "recall_turn": '
-        '0, "ranked": true}}, {"id": "ob_0010", "type": "observation_factual", "claim": "walrus lantern orcha'
-        'rd meadow", "confidence": 0.7, "created_at": "T", "created_ago": "T", "created_minutes_ago": 0, "rec'
-        'all_summary": null, "recall_keywords": null, "signals": {"similarity": null, "importance_score": 0.7'
-        ', "utility": 0.0, "composite_score": 0.8184655748339413, "match_type": "keyword", "recall_turn": 0, '
-        '"ranked": true}}], "age": {"current_turn": 0, "recall_turn_range": [0, 0], "wall_clock_range": {"new'
-        'est_ago": "T", "oldest_ago": "T"}, "not_recalled_recently": []}, "issues": {}, "matched_ids": ["ob_0'
-        '009", "ob_0010"], "matched_meta": [{"id": "ob_0009", "type": "observation_factual", "recall_keywords'
-        '": null, "created_at": "T", "created_minutes_ago": 0, "signals": {"similarity": null, "importance_sc'
-        'ore": 0.7, "utility": 0.0, "composite_score": 0.8184655748339413, "match_type": "keyword", "recall_t'
-        'urn": 0, "ranked": true}}, {"id": "ob_0010", "type": "observation_factual", "recall_keywords": null,'
-        ' "created_at": "T", "created_minutes_ago": 0, "signals": {"similarity": null, "importance_score": 0.'
-        '7, "utility": 0.0, "composite_score": 0.8184655748339413, "match_type": "keyword", "recall_turn": 0,'
-        ' "ranked": true}}], "signals_present": ["importance_score", "utility", "composite_score", "match_typ'
-        'e", "recall_turn", "ranked"], "search_methods": {"keyword_matches": 2, "semantic_matches": 0, "seman'
-        'tic_available": false}, "hint": "Use engram_inspect(node_id) for full detail on a specific node, or '
-        'engram_get_subgraph(node_id) for full evidence chain."}'
+        '0.7, "utility": 0.0, "composite_score": 0.818465575, "match_type": "keyword", "recall_turn": 0, "ran'
+        'ked": true}}, {"id": "ob_0010", "type": "observation_factual", "claim": "walrus lantern orchard mead'
+        'ow", "confidence": 0.7, "created_at": "T", "created_ago": "T", "created_minutes_ago": 0, "recall_sum'
+        'mary": null, "recall_keywords": null, "signals": {"similarity": null, "importance_score": 0.7, "util'
+        'ity": 0.0, "composite_score": 0.818465575, "match_type": "keyword", "recall_turn": 0, "ranked": true'
+        '}}], "age": {"current_turn": 0, "recall_turn_range": [0, 0], "wall_clock_range": {"newest_ago": "T",'
+        ' "oldest_ago": "T"}, "not_recalled_recently": []}, "issues": {}, "matched_ids": ["ob_0009", "ob_0010'
+        '"], "matched_meta": [{"id": "ob_0009", "type": "observation_factual", "recall_keywords": null, "crea'
+        'ted_at": "T", "created_minutes_ago": 0, "signals": {"similarity": null, "importance_score": 0.7, "ut'
+        'ility": 0.0, "composite_score": 0.818465575, "match_type": "keyword", "recall_turn": 0, "ranked": tr'
+        'ue}}, {"id": "ob_0010", "type": "observation_factual", "recall_keywords": null, "created_at": "T", "'
+        'created_minutes_ago": 0, "signals": {"similarity": null, "importance_score": 0.7, "utility": 0.0, "c'
+        'omposite_score": 0.818465575, "match_type": "keyword", "recall_turn": 0, "ranked": true}}], "signals'
+        '_present": ["importance_score", "utility", "composite_score", "match_type", "recall_turn", "ranked"]'
+        ', "search_methods": {"keyword_matches": 2, "semantic_matches": 0, "semantic_available": false}, "hin'
+        't": "Use engram_inspect(node_id) for full detail on a specific node, or engram_get_subgraph(node_id)'
+        ' for full evidence chain."}'
     ),
     "surface_no_match": (
         '{"query": "xylophone vortex", "match_count": 0, "message": "No matching nodes found in the knowledge'
@@ -330,7 +334,7 @@ PINNED: dict = {
 
 
 @pytest.mark.parametrize("key", sorted(PINNED_CALLS))
-def test_not_available_replies_are_byte_equal_to_the_base_commit(fresh, key):
+def test_not_available_replies_equal_the_base_text_with_times_masked_and_floats_rounded(fresh, key):
     tool, payload = PINNED_CALLS[key]
     with mode(fresh, "not_available"):
         text = timeless(fresh.call(tool, json.dumps(payload)))
