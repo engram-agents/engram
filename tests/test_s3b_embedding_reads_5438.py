@@ -2015,3 +2015,384 @@ def test_f_a_request_with_other_shapes_is_refused(fx, case):
     reason = "invalid_params" if case == "extra_param" else "invalid_vectors"
     assert (reply.get("status"), reply.get("reason")) == ("rejected", reason), reply
     assert QUERY_TEXT not in json.dumps(reply), reply
+
+
+# ===================================================================================== G: engram_query_pattern
+
+
+OQA, ECHO, STALE = "open_question_answerable", "recent_resolution_echo", "stale_load_bearing"
+
+
+def _refused(reply: dict, reason: str) -> bool:
+    return (reply.get("status"), reply.get("reason")) == ("rejected", reason)
+
+
+def _calibration_lines(env) -> list:
+    path = Path(env.core.DATA_DIR) / "pattern_query_telemetry.jsonl"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("listed", [[], ["some other text"]], ids=["empty", "lacks_the_asked_text"])
+def test_g_a_list_that_disagrees_with_the_body_is_a_body_failure(fx, monkeypatch, caplog, listed):
+    """G (contract 2). The body asks for a text that the pattern's list does not give: `tool_read_body_failed`,
+    logged, never a `needs_vectors`. Mutant: answer `needs_vectors` with whatever the list gave."""
+    monkeypatch.setitem(fx.query_mod.PATTERN_TEXTS, OQA, lambda conn, params: list(listed))
+    with caplog.at_level("WARNING", logger="engramd_owner"), fx.owner() as o:
+        reply = fx.ask(o, PATTERN, pattern_payload(OQA), fx.vectors())
+    assert _refused(reply, "tool_read_body_failed"), reply
+    assert "texts" not in reply, reply
+    assert [r for r in caplog.records if "the body raised" in r.getMessage()], caplog.text
+
+
+PATTERN_REFUSED = ["not json", "[1]", json.dumps({"preset": "balanced"}),
+                   json.dumps({"pattern_name": OQA, "bogus": 1}), json.dumps({"pattern_name": "nope"}),
+                   json.dumps({"pattern_name": OQA, "preset": "nope"})]
+
+
+@requires_linux_owner
+def test_g_a_pattern_payload_the_body_refuses_gets_the_same_reply_in_one_call(fx):
+    """G (contract 2). Bad JSON, an unknown field, pattern or preset: the flag-ON reply is the flag-OFF reply, in one
+    tool call, and nothing is embedded. Mutant: ask for the texts before running the body."""
+    off = [fx.call(PATTERN, p) for p in PATTERN_REFUSED]
+    assert all("error" in json.loads(r) for r in off), off
+    fx.set_flag(True)
+    fx.model.encoded.clear()
+    with fx.owner() as o:
+        tap = Tap(o)
+        for payload, direct in zip(PATTERN_REFUSED, off):
+            assert fx.call(PATTERN, payload) == direct, payload
+    assert tap.served == ["ping", PATTERN] * len(PATTERN_REFUSED), tap.served
+    assert fx.model.encoded == [], fx.model.encoded
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("ending", ["raises", "swallows"])
+def test_g_the_deadline_covers_the_list_query(fx, monkeypatch, ending):
+    """G (contract 3). A request stopped in the pattern's list query is the deadline rejection. Mutant: run the list
+    query outside the armed connection (after the handler is cleared)."""
+    stopped = []
+    real = fx.query_mod.PATTERN_TEXTS[OQA]
+
+    def late(conn, params):
+        time.sleep(1.2)
+        try:
+            conn.execute(_SLOW_SQL).fetchall()
+        except sqlite3.OperationalError as exc:
+            stopped.append(str(exc))
+            if ending == "raises":
+                raise
+        return real(conn, params)
+
+    monkeypatch.setitem(fx.query_mod.PATTERN_TEXTS, OQA, late)
+    with fx.owner() as o:
+        reply = _ask_with_deadline(
+            fx, o, PATTERN, {"payload_json": pattern_payload(OQA), "vectors": fx.vectors()}, 1.0)
+    assert stopped == ["interrupted"], stopped
+    assert _refused(reply, "deadline_exceeded"), reply
+
+
+@requires_linux_owner
+def test_g_a_needs_vectors_reply_obeys_the_byte_limit_of_an_answer(fx, monkeypatch):
+    """G (contract 4). At the limit the reply goes out; one byte over it is the typed `result_too_large`. Mutant: the
+    limit is applied to answers only."""
+    with fx.owner() as o:
+        reply = fx.ask(o, PATTERN, pattern_payload(OQA), fx.vectors())
+        assert reply.get("status") == "needs_vectors", reply
+        size = len(json.dumps(reply).encode("utf-8"))
+        monkeypatch.setattr(fx.eo, "MAX_READ_RESPONSE_BYTES", size)
+        at = fx.ask(o, PATTERN, pattern_payload(OQA), fx.vectors())
+        monkeypatch.setattr(fx.eo, "MAX_READ_RESPONSE_BYTES", size - 1)
+        over = fx.ask(o, PATTERN, pattern_payload(OQA), fx.vectors())
+    assert at == reply, at
+    assert _refused(over, "result_too_large") and "texts" not in over, over
+
+
+@requires_linux_owner
+def test_g_only_the_pattern_method_can_receive_needs_vectors(fx):
+    """G (contract 5). The client types `needs_vectors` for `engram_query_pattern` alone; for any other method it is
+    an unrecognized status, `Unavailable(protocol)`. Mutant: type the status whatever the method."""
+    sock = fx.ec.socket_path_for_home(fx.home)
+    with fx.owner() as o:
+        _stub_tool_answers(o, lambda n: {"status": "needs_vectors", "texts": ["wanted"]})
+        pattern = fx.ec.read(PATTERN, {}, timeout=10.0, socket_path=sock)
+        others = [fx.ec.read(m, {}, timeout=10.0, socket_path=sock) for m in (SURFACE, QUERY, "engram_list")]
+        fx.set_flag(True)
+        surface = json.loads(fx.call(SURFACE, SURFACE_PAYLOADS[0]))
+    assert isinstance(pattern, fx.ec.NeedsVectors) and pattern.texts == ["wanted"], pattern
+    for other in others:
+        assert isinstance(other, fx.ec.Unavailable) and other.reason == "protocol", other
+        assert "unrecognized status" in other.detail, other
+    assert (surface.get("status"), surface.get("reason")) == ("unavailable", "protocol"), surface
+
+
+@requires_linux_owner
+def test_g_a_model_that_fails_between_the_calls_asks_once_more_without_vectors(fx, monkeypatch):
+    """G (contract 7). `embed_batch` returns None: one more call with `available: false` and empty lists, and that
+    keyword-only reply is passed on, equal to the direct one with the model down. Mutant: send `available: true` with
+    nothing lent, or refuse."""
+    with monkeypatch.context() as mp:
+        mp.setenv("ENGRAM_NO_EMBEDDINGS", "1")
+        direct = fx.call(PATTERN, pattern_payload(OQA))
+    fx.set_flag(True)
+    monkeypatch.setattr(fx.core._embedder, "embed_batch", lambda texts, model: None)
+    with fx.owner() as o:
+        tap = Tap(o)
+        on = fx.call(PATTERN, pattern_payload(OQA))
+    assert tap.served == ["ping", PATTERN, PATTERN], (tap.served, on[:300])
+    block = tap.calls[2][1]["params"]["vectors"]
+    assert (block["available"], block["texts"], block["data"]) == (False, [], []), block
+    assert normalise(on) == normalise(direct)
+
+
+@requires_linux_owner
+def test_g_the_retry_without_vectors_is_inside_the_bound_of_three(fx, monkeypatch):
+    """G (contract 7). An owner that keeps asking after the model failed is called three times in all and the model
+    is asked once. Mutant: the retry is not counted, or the model is asked again every round."""
+    batches = []
+    fx.set_flag(True)
+    monkeypatch.setattr(fx.core._embedder, "embed_batch", lambda texts, model: batches.append(texts))
+    with fx.owner() as o:
+        _stub_tool_answers(o, lambda n: {"status": "needs_vectors", "texts": [f"round {n}"]})
+        tap = Tap(o)
+        reply = json.loads(fx.call(PATTERN, pattern_payload(OQA)))
+    assert _refused(reply, "vectors_unstable"), reply
+    assert tap.served == ["ping"] + [PATTERN] * 3, tap.served
+    assert batches == [["round 1"]], batches
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("count", [1, 3], ids=["fewer", "more"])
+def test_g_a_wrong_number_of_vectors_is_refused(fx, monkeypatch, count):
+    """G (contract 7). `embed_batch` returns another number of vectors than texts: a typed refusal and no further
+    request. Mutant: zip the two, which drops the rest."""
+    fx.set_flag(True)
+    monkeypatch.setattr(fx.core._embedder, "embed_batch", lambda texts, model: [standin("x")] * count)
+    with fx.owner() as o:
+        _stub_tool_answers(o, lambda n: {"status": "needs_vectors", "texts": ["one", "two"]})
+        tap = Tap(o)
+        reply = json.loads(fx.call(PATTERN, pattern_payload(OQA)))
+    assert _refused(reply, "vector_count_mismatch"), reply
+    assert set(reply) == {"status", "tool", "reason", "error", "detail", "remedy"}, reply
+    assert tap.served == ["ping", PATTERN], tap.served
+
+
+def _usage_spy(fx, mp):
+    """(usage events, outcome records, `reached` records), each with the thread that wrote it."""
+    events, outcomes, reached = [], [], []
+
+    def emit(**kw):
+        events.append((threading.get_ident(), kw))
+        return "uid"
+
+    def outcome(**kw):
+        if kw.get("event_type") == "engram.tool.engram_call":
+            outcomes.append((threading.get_ident(), kw))
+        return True
+
+    mp.setattr(fx.query_mod, "emit_if_initialized", emit)
+    mp.setattr(fx.query_mod, "write_telemetry_record", outcome)
+    mp.setattr(fx.srv, "write_telemetry_record", lambda **kw: reached.append(kw))
+    return events, outcomes, reached
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("name", [OQA, ECHO, STALE])
+def test_g_one_usage_event_per_call_from_the_server_with_the_same_fields(fx, monkeypatch, name):
+    """G (contracts 8 and 10). Direct and owner path: one `engram_call` event, one outcome record and one `reached`
+    record per agent call, written on the caller's thread, with equal fields. Mutant: leave the event in the body
+    (the owner emits it, or nobody does), or emit once per owner call."""
+    events, outcomes, reached = _usage_spy(fx, monkeypatch)
+    payload = pattern_payload(name)
+    direct = json.loads(fx.call(PATTERN, payload))
+    off = [list(events), list(outcomes), list(reached)]
+    for log in (events, outcomes, reached):
+        log.clear()
+    fx.set_flag(True)
+    with fx.owner() as o:
+        tap = Tap(o)
+        fx.call(PATTERN, payload)
+    assert len(tap.served) == (3 if name in EMBEDDING_PATTERNS else 2), tap.served
+    assert [len(x) for x in off] == [1, 1, 1], off
+    assert [events, outcomes, reached] == off
+    assert events[0][0] == threading.get_ident()
+    assert events[0][1]["data"]["result_count"] == direct["total_matches"]
+
+
+@requires_linux_owner
+def test_g_no_usage_event_after_a_refusal_or_an_error_reply(fx, monkeypatch):
+    """G (contract 8). A reply that holds `error` emits nothing: owner down, `vectors_unstable`, a refused payload.
+    Mutant: emit after every owner exchange."""
+    events, outcomes, _ = _usage_spy(fx, monkeypatch)
+    fx.set_flag(True)
+    down = json.loads(fx.call(PATTERN, pattern_payload(OQA)))
+    with fx.owner() as o:
+        bad = json.loads(fx.call(PATTERN, json.dumps({"pattern_name": OQA, "preset": "nope"})))
+        _stub_tool_answers(o, lambda n: {"status": "needs_vectors", "texts": [f"round {n}"]})
+        unstable = json.loads(fx.call(PATTERN, pattern_payload(OQA)))
+    assert down["status"] == "unavailable" and "error" in bad and unstable["reason"] == "vectors_unstable"
+    assert (events, outcomes) == ([], [])
+
+
+@requires_linux_owner
+def test_g_the_calibration_file_gains_one_line_per_answered_call_from_the_owner(fx, monkeypatch):
+    """G (contract 9). The line is written by the owner, in the same data directory and with the same fields as on the
+    direct path; a `needs_vectors` round writes none. Mutant: write a line in the round that asks for texts, or
+    write it from the server."""
+    writers = []
+    real = fx.query_mod._pattern_telemetry_log
+    monkeypatch.setattr(fx.query_mod, "_pattern_telemetry_log",
+                        lambda *a: writers.append(threading.get_ident()) or real(*a))
+
+    def entry(line):
+        return {k: v for k, v in json.loads(line).items() if k != "timestamp"}
+
+    base = len(_calibration_lines(fx))
+    fx.call(PATTERN, pattern_payload(OQA))
+    direct = _calibration_lines(fx)[base:]
+    writers.clear()
+    fx.set_flag(True)
+    with fx.owner() as o:
+        asked = fx.ask(o, PATTERN, pattern_payload(OQA), fx.vectors())
+        assert asked.get("status") == "needs_vectors" and len(_calibration_lines(fx)) == base + 1, asked
+        fx.call(PATTERN, pattern_payload(OQA))
+    new = _calibration_lines(fx)[base + 1:]
+    assert len(direct) == len(new) == 1 and entry(new[0]) == entry(direct[0]), (direct, new)
+    assert len(writers) == 1 and writers[0] != threading.get_ident(), writers
+
+
+@requires_linux_owner
+def test_g_a_call_the_deadline_refused_leaves_no_calibration_line(fx, monkeypatch):
+    """G (contract 9, "one line per ANSWERED call"). The searches are stopped and swallow it, so the body runs to its
+    end and logs; the owner refuses the call. Mutant: write the line as soon as the body logs it."""
+    real_arm = fx.eo._arm_read_deadline
+    real = fx.core._semantic_search
+    answered = []
+
+    def late(conn, *args, **kwargs):
+        if not answered:
+            time.sleep(1.2)
+        answered.append(real(conn, *args, **kwargs))
+        return answered[-1]
+
+    with fx.owner() as o:
+        texts = fx.ask(o, PATTERN, pattern_payload(OQA), fx.vectors())["texts"]
+        monkeypatch.setattr(fx.eo, "_arm_read_deadline",
+                            lambda conn, dl, **kw: real_arm(conn, dl, **{**kw, "n": 1}))
+        monkeypatch.setattr(fx.core, "_semantic_search", late)
+        base = len(_calibration_lines(fx))
+        reply = _ask_with_deadline(
+            fx, o, PATTERN, {"payload_json": pattern_payload(OQA), "vectors": fx.vectors(*texts)}, 1.0)
+    assert answered and all(a == [] for a in answered), answered
+    assert _refused(reply, "deadline_exceeded"), reply
+    assert len(_calibration_lines(fx)) == base
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("value", [ABSENT, False], ids=["absent", "false"])
+def test_g_flag_absent_or_false_takes_the_direct_path(fx, value):
+    """G (contract 11, control). The owner is asked nothing, this process embeds, the reply is what the tool's body
+    gives, and the refusals are byte for byte the ones the tool gave before it had an owner route. Mutant: route
+    when the key is written at all."""
+    fx.set_flag(value)
+    with fx.owner() as o:
+        tap = Tap(o)
+        for name in PATTERNS:
+            body = fx.query_mod._query_pattern_impl(pattern_name=name)
+            assert normalise(fx.call(PATTERN, pattern_payload(name))) == normalise(body), name
+        unknown = fx.call(PATTERN, json.dumps({"pattern_name": OQA, "bogus": 1}))
+        missing = fx.call(PATTERN, "{}")
+    assert unknown == json.dumps({"error": "Unknown fields in payload_json: ['bogus']. Allowed: "
+                                           "['cosine_threshold_override', 'min_confidence_override', 'pattern_name', "
+                                           "'preset', 'summary_top_k', 'top_k_override']"}), unknown
+    assert missing == json.dumps({"error": "payload_json must include required field 'pattern_name'"}), missing
+    assert tap.served == [] and fx.model.encoded, (tap.served, fx.model.encoded)
+
+
+@requires_linux_owner
+def test_g_nothing_but_the_written_boolean_turns_the_route_on(fx, monkeypatch):
+    """G (contract 12, control). Neither a value that is not the boolean `true`, nor every other owner setting, nor an
+    environment variable routes the call. Mutant: read the key as truthy, or let another setting imply it."""
+    path = fx.home / "config.json"
+    before = path.read_bytes()
+    named = set()
+    for source in SRC.rglob("*.py"):
+        named |= set(re.findall(r"\b\w+_via_owner\b", source.read_text(encoding="utf-8")))
+    others = {k: True for k in named - {EMBED_FLAG} if not k.startswith("_")}
+    assert "tool_reads_via_owner" in others, others
+    for env_name in ("ENGRAM_EMBEDDING_READS_VIA_OWNER", "ENGRAMD_EMBEDDING_READS_VIA_OWNER",
+                     "ENGRAM_ENGRAMD_EMBEDDING_READS_VIA_OWNER", "EMBEDDING_READS_VIA_OWNER"):
+        monkeypatch.setenv(env_name, "1")
+    try:
+        with fx.owner() as o:
+            tap = Tap(o)
+            for value in (ABSENT, "true", 1, "yes", [True], {"on": True}, None):
+                cfg = json.loads(before)
+                cfg["engramd"] = {**cfg.get("engramd", {}), **others}
+                if value is not ABSENT:
+                    cfg["engramd"][EMBED_FLAG] = value
+                path.write_text(json.dumps(cfg), encoding="utf-8")
+                assert "results" in json.loads(fx.call(PATTERN, pattern_payload(OQA))), value
+    finally:
+        path.write_bytes(before)
+    assert PATTERN not in tap.served, tap.served
+
+
+def test_g_no_shipped_step_writes_or_defaults_the_setting():
+    """G (contract 12, control). Only the server, the owner and the tool-body module name the setting, and it is not
+    on the default-ON list: no install or upgrade step, template or script can turn it on by name. Mutant: an
+    installer or upgrade step that writes it, or a `DEFAULT_ON` entry."""
+    repo = SRC.parent.parent
+    listed = subprocess.run(["git", "ls-files", "-z"], cwd=repo, capture_output=True, check=True).stdout
+    naming = []
+    for rel in listed.decode("utf-8").split("\0"):
+        if not rel or rel.startswith(("tests/", "docs/")) or not (repo / rel).is_file():
+            continue
+        if EMBED_FLAG.encode() in (repo / rel).read_bytes():
+            naming.append(rel)
+    assert sorted(naming) == ["src/engram/engram_tool_reads.py", "src/engram/engramd_owner.py",
+                              "src/engram/server.py"], naming
+    sys.path.insert(0, str(SRC))
+    try:
+        import engramd_owner_flags
+    finally:
+        sys.path.remove(str(SRC))
+    assert EMBED_FLAG not in engramd_owner_flags.DEFAULT_ON
+
+
+@requires_linux_owner
+def test_g_an_owner_without_the_vector_index_says_so_only_where_a_lent_vector_was_used(fx, monkeypatch):
+    """G (contract 18). The `needs_vectors` reply holds its status and texts alone, the answer of an embedding pattern
+    says `vector_index: unavailable`, and a pattern that embeds nothing says nothing. Mutant: add the field to every
+    pattern reply of such an owner, or to none."""
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    fx.set_flag(True)
+    _break_vector_extension(monkeypatch, fx, sqlite_vec)
+    with fx.owner() as o:
+        tap = Tap(o)
+        embedding = json.loads(fx.call(PATTERN, pattern_payload(ECHO)))
+        plain = json.loads(fx.call(PATTERN, pattern_payload(STALE)))
+    asked = [r for m, _, r in tap.calls if m == PATTERN][0]
+    assert set(asked) == {"status", "texts"}, asked
+    assert embedding.get("vector_index") == "unavailable", embedding
+    assert "vector_index" not in plain and "results" in plain, plain
+
+
+@requires_linux_owner
+def test_g_a_request_that_the_stores_texts_push_over_the_cap_is_refused_before_it_is_sent(own_env):
+    """G (contract 20). 200 open questions too long to be lent in one request: the client's `request_too_large`
+    reaches the agent after one tool request; nothing is split or dropped. Mutant: cut the texts to fit."""
+    env = own_env(graph=False)
+    env.tool("engram_ask", question=_long_claim(0))
+    for i in range(1, 200):
+        env.add_question(f"longquestion{i:03d} " + "amber basalt " * 310)
+    env.embed_all()
+    assert "results" in json.loads(env.call(PATTERN, pattern_payload(OQA)))
+    env.set_flag(True)
+    env.model.encoded.clear()
+    with env.owner() as o:
+        tap = Tap(o)
+        reply = json.loads(env.call(PATTERN, pattern_payload(OQA)))
+    assert _refused(reply, "request_too_large"), {k: str(v)[:200] for k, v in reply.items()}
+    assert tap.served == ["ping", PATTERN], tap.served
+    assert len(env.model.encoded) == 200, len(env.model.encoded)
