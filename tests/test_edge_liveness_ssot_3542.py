@@ -161,7 +161,7 @@ ALLOW_LIST: dict = {
     ('engram_query.py', '_get_neighbors_enriched'): (1, _D),
     ('engram_query.py', '_list_impl'): (2, 'bears_on roll-up counts for list ordering (bears_on is not an acyclicity relation)'),
     ('engram_query.py', '_pattern_cornerstone_candidate'): (1, 'surfacing pattern: one-hop cite counts; not a cycle judge or a walk'),
-    ('engram_query.py', '_pattern_recent_resolution_echo'): (1, 'surfacing pattern over the resolves relation (not an acyclicity relation)'),
+    ('engram_query.py', '_recent_resolution_rows'): (1, 'surfacing pattern over the resolves relation (not an acyclicity relation)'),
     ('engram_query.py', '_visible_protection_channels'): (2, _N),
     ('engram_revision.py', '_bears_on_replacement_hints'): (1, 'one-hop read over bears_on (not an acyclicity relation)'),
     ('engram_revision.py', '_bears_on_resolve_fields'): (1, 'one-hop read over bears_on (not an acyclicity relation)'),
