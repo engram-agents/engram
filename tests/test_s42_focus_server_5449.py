@@ -269,8 +269,6 @@ def test_control_a_second_swap_after_a_list_change_does_overwrite_the_saved_set(
     assert focus_state(home)["sets"]["epsilon"][0] == sorted([i["o0"], i["o1"], i["o6"]])
 
 
-@pytest.mark.xfail(strict=True, reason="WAITING on the separate dev PR that refuses a repeated two-name swap "
-                                       "(issue #5449, comment 8123548941); drop this mark when it is on this branch")
 @pytest.mark.parametrize("flag", [False, True], ids=["off", "on"])
 def test_an_immediate_repeat_of_a_two_name_swap_is_refused(env, flag):
     """What makes the two-name swap refused-if-landed. Its failure text relies on this."""
