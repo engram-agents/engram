@@ -1205,7 +1205,10 @@ RESEND_REFUSALS = {
 }
 
 
-def _lost_then(env, o, m, scen, arrange):
+LOST = ["timeout", "protocol"]  # the two answers after which the server sends again
+
+
+def _lost_then(env, o, m, scen, arrange, lost="timeout"):
     """The first send runs and its answer is lost; `arrange` sets up what the resend meets."""
     real, sent, undo = env.ec.write, [], []
 
@@ -1215,7 +1218,7 @@ def _lost_then(env, o, m, scen, arrange):
             real(method, params, **kw)
             undo.append(arrange(env, o, scen.tool, m))
             return env.ec._unavailable(socket_path=str(o.socket_path), bound=1.0, detail="lost",
-                                       request_id=kw.get("request_id"), reason="timeout")
+                                       request_id=kw.get("request_id"), reason=lost)
         try:
             return real(method, params, **kw)
         finally:
@@ -1228,14 +1231,15 @@ def _lost_then(env, o, m, scen, arrange):
 
 @pytest.mark.parametrize("case", sorted(RESEND_REFUSALS))
 @pytest.mark.parametrize("name", UNBUILDABLE)
-def test_a_refused_resend_says_the_outcome_is_unknown(env, monkeypatch, name, case):
+@pytest.mark.parametrize("lost", LOST)
+def test_a_refused_resend_says_the_outcome_is_unknown(env, monkeypatch, name, case, lost):
     scen = scenario(name)
     arrange, reason, kept = RESEND_REFUSALS[case]
     text = env.text(scen.payload)
     with env.on() as o:
         home = env.home
         with monkeypatch.context() as m:
-            sent = _lost_then(env, o, m, scen, arrange)
+            sent = _lost_then(env, o, m, scen, arrange, lost)
             raw = env.call(scen.tool, text)
     assert len(sent) == 2 and sent[0] == sent[1], sent
     assert _times_written(env, home, scen) == 1 and len(ledger_rows(home, scen.tool)) == 1  # the first send committed
@@ -1248,12 +1252,13 @@ def test_a_refused_resend_says_the_outcome_is_unknown(env, monkeypatch, name, ca
 
 
 @pytest.mark.parametrize("reason", ["timeout", "protocol", "down"])
-def test_an_unavailable_resend_says_the_outcome_is_unknown_and_not_to_just_retry(env, monkeypatch, reason):
+@pytest.mark.parametrize("lost", LOST)
+def test_an_unavailable_resend_says_the_outcome_is_unknown_and_not_to_just_retry(env, monkeypatch, reason, lost):
     scen = scenario("add_special_moment")
     with env.on() as o:
         with monkeypatch.context() as m:
             answers = [env.ec._unavailable(socket_path=str(o.socket_path), bound=1.0, detail="lost",
-                                           request_id="r", reason=r) for r in ("timeout", reason)]
+                                           request_id="r", reason=r) for r in (lost, reason)]
             m.setattr(env.ec, "write", lambda *a, **k: answers.pop(0))
             raw = env.call(scen.tool, env.text(scen.payload))
     reply = json.loads(raw)
@@ -1378,3 +1383,26 @@ def test_control_the_same_answers_to_the_ping_say_nothing_was_written(env, monke
             m.setattr(env.ec, "read", lambda *a, **k: got)
             reply = json.loads(env.call(scen.tool, env.text(scen.payload)))
     assert "nothing was written" in reply["error"], reply
+
+
+# --- a reply that renders but cannot be serialised (#5437) -------------------------------------------------------
+
+
+@pytest.mark.parametrize("replayed", [False, True], ids=["fresh", "replayed"])
+def test_a_rendered_reply_that_cannot_be_serialised_says_it_is_committed(env, monkeypatch, replayed):
+    scen = scenario("add_special_moment")
+    text = env.text(scen.payload)
+    with env.on() as o, env.pinned_request_id("cell-unserialisable"):
+        home = env.home
+        if replayed:
+            assert "error" not in json.loads(on_call(env, o, scen.tool, text))
+        with monkeypatch.context() as m:
+            m.setattr(tool_writes(), "render", lambda *a, **k: {"status": {f"{PLANT}-a set"}})
+            got = _answers(env, m)
+            raw = on_call(env, o, scen.tool, text)
+    reply = json.loads(raw)
+    assert reply["status"] == "rejected" and reply["reason"] == "committed_reply_unbuildable", reply
+    assert got[-1].commit == "committed", got[-1]
+    assert "already committed" in reply["error"] and "TypeError" in reply["detail"], reply
+    assert PLANT not in raw and not [p for p in NOT_WRITTEN if p in raw.lower()], raw
+    assert _times_written(env, home, scen) == 1 and len(ledger_rows(home, scen.tool)) == 1
