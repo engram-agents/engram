@@ -5,17 +5,19 @@ verdict); the shape of `result` is the owner's own.
 """
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 
 import pytest
 
 from _owner_platform import requires_linux_owner
-from _s41_harness import (SCENARIOS, SRC, Env, cache_bytes, integrity_ok, ledger_rows, metadata, query, scenario,
-                          store_rows, wire)
+from _s41_harness import (NOOPS, SCENARIOS, SRC, Env, cache_bytes, integrity_ok, ledger_rows, metadata, query,
+                          scenario, store_rows, tool_writes, wire)
 
 pytestmark = requires_linux_owner
 
@@ -294,3 +296,97 @@ def test_the_edge_is_there_once(env):
     assert query(home, "SELECT COUNT(*) FROM edges WHERE source_id = ? AND target_id = ?",
                  (env.ids["o1"], env.ids["lesson"])) == [(1,)]
     assert "status_history" not in metadata(home, env.ids["task"])
+
+
+# --- foreign keys: ON for the body, as on the direct path; OFF again on the owner's connection afterwards ---------
+
+
+def _fk(conn) -> int:
+    return conn.execute("PRAGMA foreign_keys").fetchone()[0]
+
+
+def _orphan_edge(env):
+    """A body that inserts an edge whose source is no node: refused only with foreign keys ON."""
+    def body(payload_json, finish):
+        conn = env.core._get_db()
+        conn.execute("INSERT INTO edges (source_id, target_id, relation, created_at) VALUES (?, ?, 'about', ?)",
+                     ("no-such-node", env.ids["o6"], "2026-01-01T00:00:00+00:00"))
+        conn.commit()
+        return finish(json.dumps({"status": "created"}))
+
+    return body
+
+
+def test_control_the_direct_path_runs_a_write_with_foreign_keys_on(env):
+    env.arm()
+    conn = env.core._get_db()
+    try:
+        assert _fk(conn) == 1
+    finally:
+        conn.close()
+
+
+def test_a_tool_write_runs_with_foreign_keys_on(env, monkeypatch):
+    """Mutant: the owner not switching foreign keys on before the transaction."""
+    monkeypatch.setattr(tool_writes(), "engram_add_edge", _orphan_edge(env))
+    env.arm()
+    with env.owner() as o:
+        home = env.home
+        before = store_rows(home)
+        reply = wire(o, "engram_add_edge", {"payload_json": "{}", "request_id": "cell-orphan"}, "cell-orphan")
+    assert reply["status"] != "ok", reply
+    assert store_rows(home) == before and ledger_rows(home, "engram_add_edge") == []
+
+
+@pytest.mark.parametrize("exit_path", ["success", "replayed_id", "nothing_written", "guard_refusal",
+                                       "guard_refusal_swallowed", "body_rollback", "body_raises"])
+def test_foreign_keys_are_off_again_after_every_exit(env, monkeypatch, exit_path):
+    """Read from the connection that did the write. Mutant: the owner not switching foreign keys off again."""
+    tw = tool_writes()
+    scen = scenario("retype_edge_confidence" if exit_path == "body_rollback" else "add_edge")
+    ran = []
+
+    def planted(payload_json, finish):
+        ran.append(True)
+        conn = env.core._get_db()
+        if exit_path == "body_raises":
+            raise RuntimeError("cell-boom")
+        try:
+            conn.execute("DROP TABLE nodes")
+        except sqlite3.Error:
+            if exit_path == "guard_refusal":
+                raise
+        return finish(json.dumps({"status": "answered"}))
+
+    if exit_path in ("guard_refusal", "guard_refusal_swallowed", "body_raises"):
+        monkeypatch.setattr(tw, "engram_add_edge", planted)
+    elif exit_path == "body_rollback":
+        def boom(*a, **k):
+            ran.append(True)
+            raise RuntimeError("cell-boom")
+
+        monkeypatch.setattr(importlib.import_module("engram_revision"),
+                            "_cascade_recompute_confidence_transitive", boom)
+    env.arm()
+    text = env.text(next(n[2] for n in NOOPS if n[0] == "add_edge_exists")
+                    if exit_path == "nothing_written" else scen.payload)
+    p = {"payload_json": text, "request_id": "cell-fk"}
+    with env.owner() as o:
+        home, conn = env.home, o._owner_conn
+        assert _fk(conn) == 0
+        before = store_rows(home)
+        reply = wire(o, scen.tool, p, "cell-fk")
+        assert o._owner_conn is conn and _fk(conn) == 0, reply
+        if exit_path == "replayed_id":
+            reply = wire(o, scen.tool, p, "cell-fk")
+            assert reply["result"]["duplicate"] is True and _fk(conn) == 0, reply
+
+    # each exit was the one named
+    if exit_path in ("success", "replayed_id"):
+        assert reply["status"] == "ok" and len(ledger_rows(home, scen.tool)) == 1, reply
+        return
+    assert store_rows(home) == before and ledger_rows(home, scen.tool) == [], reply
+    if exit_path == "nothing_written":
+        assert reply["status"] == "ok", reply
+    else:
+        assert reply["status"] != "ok" and ran, reply

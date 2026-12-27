@@ -921,3 +921,72 @@ def test_old_value_carries_no_replay_marker_at_any_depth(env):
         _set_field(home, pn, "relation", planted)
         reply = json.loads(on_call(env, o, tool, _update(pn, "relation", "new")))
     assert reply["field_traces_delta"]["relation"]["prior_value"] == {"inner": [{"kept": 2}]}, reply
+
+
+# --- the two old values that come from a column: kept only inside their closed set ------------------------------------
+
+STATUSES = ["planned", "active", "done", "blocked"]
+TIERS = ["self", "primary_user", "user_family", "our_side", "known_external", "unknown", "suspect"]
+OUTSIDE = [f"{PLANT}-free text, not a member", "", "Done ", "Our_Side", 7, None]
+
+
+@pytest.mark.parametrize("tool,key", [("engram_update_task", "old_status"), ("engram_set_trust_tier", "from_tier")],
+                         ids=["old_status", "from_tier"])
+def test_the_stored_form_keeps_an_old_value_only_from_its_closed_set(env, tool, key):
+    """Mutant: storing the value as it is."""
+    tw = tool_writes()
+    members = STATUSES if key == "old_status" else sorted(importlib.import_module("engram_trust").TIER_RANK)
+    assert members
+    for value in members:
+        assert tw.minimal_form(tool, {key: value}) == {key: value}
+    for value in OUTSIDE:
+        assert tw.minimal_form(tool, {key: value}) == {key: None}, value
+
+
+def _old_value_case(env, key):
+    """(tool, node id, column, payload for a given old value) of the call that reports `key`."""
+    if key == "old_status":
+        nid = env.ids["task"]
+        return "engram_update_task", nid, "status", lambda old: json.dumps(
+            {"task_id": nid, "new_status": "done" if old != "done" else "active"})
+    nid = env.ids["person"]
+    return "engram_set_trust_tier", nid, "trust_tier", lambda old: json.dumps(
+        {"target_pn": nid, "tier": "known_external" if old != "known_external" else "suspect"})
+
+
+@pytest.mark.parametrize("key", ["old_status", "from_tier"])
+def test_free_text_in_an_old_value_column_reaches_no_ledger_column(env, key):
+    """Mutant: storing the column's value in the row."""
+    free = f"{PLANT}-free text in an old column"
+    with env.on() as o, env.pinned_request_id("cell-outside"):
+        home = env.home
+        tool, nid, column, payload = _old_value_case(env, key)
+        execute(home, f"UPDATE nodes SET {column} = ? WHERE id = ?", (free, nid))
+        fresh = json.loads(on_call(env, o, tool, payload(free)))
+        replay = json.loads(on_call(env, o, tool, payload(free)))
+    assert "error" not in fresh and replay == fresh, (fresh, replay)
+    rows = ledger_rows(home, tool)
+    assert len(rows) == 1 and PLANT not in repr(rows), rows
+
+
+@pytest.mark.parametrize("key,old", [("old_status", s) for s in STATUSES] +
+                         [("from_tier", t) for t in TIERS])
+def test_an_in_set_old_value_is_kept_and_the_rebuilt_reply_equals_the_direct_one(env, key, old):
+    """Mutant: a set that lacks a member."""
+    if key == "from_tier":
+        assert set(TIERS) == set(importlib.import_module("engram_trust").TIER_RANK)
+    replies = []
+    for flag in (False, True):
+        home = env.arm()
+        env.set_flag(flag)
+        tool, nid, column, payload = _old_value_case(env, key)
+        execute(home, f"UPDATE nodes SET {column} = ? WHERE id = ?", (old, nid))
+        if not flag:
+            reply = json.loads(env.call(tool, payload(old)))
+        else:
+            with env.owner() as o, env.pinned_request_id("cell-inside"):
+                reply = json.loads(on_call(env, o, tool, payload(old)))
+                assert json.loads(on_call(env, o, tool, payload(old))) == reply
+        reply.pop("edit_history_id", None)
+        replies.append(reply)
+    assert replies[0][key] == old and replies[1] == replies[0], replies
