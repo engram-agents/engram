@@ -14,6 +14,8 @@ Without flags, prints overall + by-category + by-label + by-day breakdowns.
 Log format (two line shapes):
   Hit fires:    [TS] Detected N hit(s) (M unique): [labels]
   No-hit fires: [TS] Scanned: 0 hits  (also: descriptive variants)
+The prompt hook writes to the same log a line of a third shape, "[TS] Leftover note
+deleted unshown: ...", which is no Stop fire and is not counted here.
 
 The no-hit "heartbeat" form was added 2026-05-07 alongside the stdin-based
 JSONL-flush-race fix in the hook (ob_NNNN / ls_NNNN). Entries logged BEFORE

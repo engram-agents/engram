@@ -9,6 +9,9 @@ trained-deference reflex firing. The companion UserPromptSubmit hook
 surfaces it as additional context on my next turn — so I see the catch
 in real-time, in the same shape as antml-repair and feeling-nudge.
 
+The marker, "the note", belongs to the session whose reply it describes
+(#5441): _hooklib.DeferenceNote says where it lies.
+
 DATA SOURCE (2026-05-07 fix per ob_NNNN / ls_NNNN): use Claude Code's
 stdin JSON payload as the primary source of truth — it carries
 `last_assistant_message` directly and synchronously at hook fire time.
@@ -79,8 +82,9 @@ _this_dir = str(Path(__file__).resolve().parent)
 if _this_dir not in sys.path:
     sys.path.insert(0, _this_dir)
 from _hooklib import atomic_write_json, resolve_runtime_dir
+from _hooklib import DeferenceNote, append_deference_log
 # #3628: every read and the log append are non-blocking and regular-file-only.
-from _hooklib import open_regular_text, open_regular_text_append, read_regular_text
+from _hooklib import open_regular_text, read_regular_text
 try:
     from _stophooklib import (
         resolve_transcript_path as _resolve_transcript_path,
@@ -313,11 +317,7 @@ def _scan(text: str, rules: list = None) -> list[dict]:
 
 
 def _log(msg: str) -> None:
-    try:
-        with open_regular_text_append(LOG_PATH) as f:
-            f.write(f"[{datetime.now(timezone.utc).isoformat()}] {msg}\n")
-    except Exception:
-        pass
+    append_deference_log(LOG_PATH, msg)
 
 
 def _payload_from_stdin() -> dict | None:
@@ -479,16 +479,21 @@ def main() -> None:
     if last_paragraph:
         intent_hits = _scan(last_paragraph, _INTENT_RULES)
     hits = phrase_hits + intent_hits
+    note = DeferenceNote(payload)  # #5441: this session's place, the old file, or none
 
     if not hits:
         # No deference phrases — make sure no stale marker lingers, and
         # log the no-hit heartbeat so downstream analysis (deference_baseline.py)
         # can compute true per-fire rates.
-        try:
-            if os.path.exists(DEFERENCE_MARKER_PATH):
-                os.remove(DEFERENCE_MARKER_PATH)
-        except OSError:
-            pass
+        if note.place == "own":
+            if note.look()[1]:
+                note.empty()
+        elif note.place == "old":
+            try:
+                if os.path.exists(DEFERENCE_MARKER_PATH):
+                    os.remove(DEFERENCE_MARKER_PATH)
+            except OSError:
+                pass
         _log("Scanned: 0 hits")
         _emit_hook_fire(session_id, transcript_path, int((time.perf_counter() - _t0) * 1000))
         sys.exit(0)
@@ -509,11 +514,14 @@ def main() -> None:
         "unique_labels": len(deduped),
         "hits": deduped[:5],  # cap surfaced examples to keep next-turn context tight
     }
-    try:
-        Path(DEFERENCE_MARKER_PATH).parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(DEFERENCE_MARKER_PATH, marker)
-    except OSError:
-        pass
+    if note.place == "own":
+        note.save(marker)
+    elif note.place == "old":
+        try:
+            Path(DEFERENCE_MARKER_PATH).parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(DEFERENCE_MARKER_PATH, marker, mode=0o600)
+        except OSError:
+            pass
 
     _log(f"Detected {len(hits)} hit(s) ({len(deduped)} unique): {[h['label'] for h in deduped]}")
 

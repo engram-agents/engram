@@ -1936,6 +1936,95 @@ def _earlier_shown_ids(routes_dir: Path, compaction_count=None, agent_id=None) -
 
 
 # ---------------------------------------------------------------------------
+# The deference note (#5441): one for each main session
+# ---------------------------------------------------------------------------
+# The stop hook writes it, the prompt hook shows it. It is the mind state
+# `deference-detected`, so no session reads what another one said. The place is
+# decided from the hook PAYLOAD alone:
+#   "own"  the state module loads and the payload names a main mind
+#   "old"  no state module, or no usable session id: the hooks use the file
+#          deference-detected.json in the data directory, which names no session
+#   "none" the payload has an `agent_id` key (a helper): nothing is written,
+#          read or deleted, in either place
+# No call here raises: a failure drops a hint and changes nothing a hook prints.
+
+DEFERENCE_STATE = "deference-detected"
+
+
+class DeferenceNote:
+    def __init__(self, payload):
+        self.place, self._payload, self._store, self._mind = "none", payload, None, None
+        if isinstance(payload, dict) and "agent_id" in payload:
+            return
+        self.place = "old"
+        try:
+            state = _state_module()
+            mind = state.Mind.from_hook(payload)
+            if mind is None:
+                return
+        except Exception:
+            return
+        self.place, self._mind = "own", mind
+        try:
+            self._store = state.StateStore(engram_home())
+        except Exception:
+            pass  # every call below then does nothing; the old file is not taken in its stead
+
+    @staticmethod
+    def usable_hits(hits) -> bool:
+        """True for a list the prompt hook can show: not empty, each entry an object whose snippet, if any, is a text."""
+        return isinstance(hits, list) and bool(hits) and all(
+            isinstance(h, dict) and isinstance(h.get("snippet", ""), str) for h in hits)
+
+    def save(self, note) -> None:
+        """Replace the own note. A folder that is busy or a write that fails drops it."""
+        try:
+            from _harness import detect_harness
+            mind = self._store.prepare(self._payload, detect_harness(), DEFERENCE_STATE)
+            if mind is not None:
+                self._store.write(DEFERENCE_STATE, mind, note, best_effort=True)
+        except Exception:
+            pass
+
+    def look(self):
+        """(the own note that can be shown, or None; is there something to empty). Creates nothing."""
+        try:
+            found = self._store.read(DEFERENCE_STATE, self._mind)
+            if found.status in ("corrupt", "too_large"):
+                return None, True
+            if found.status != "ok":
+                return None, False
+            note = found.value
+            hits = note.get("hits")
+            if "hits" in note and not isinstance(hits, list):
+                return None, True
+            if not note.get("pending"):
+                return None, False
+            if not self.usable_hits(hits):
+                return None, True
+            return note, True
+        except Exception:
+            return None, False
+
+    def empty(self) -> None:
+        """Write the empty value. Call it only when `look` said there is something to empty."""
+        try:
+            self._store.write(DEFERENCE_STATE, self._mind, {}, best_effort=True)
+        except Exception:
+            pass
+
+
+def append_deference_log(path, msg: str) -> None:
+    """One `[time] text` line of the detector's log. Never raises."""
+    try:
+        from datetime import datetime, timezone
+        with open_regular_text_append(path) as f:
+            f.write(f"[{datetime.now(timezone.utc).isoformat()}] {msg}\n")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
 # Shown record (#3613 S1): what the two LIVE recall routes actually rendered
 # ---------------------------------------------------------------------------
 # The mind state `shown` (engram 5368, `engram_state_list.py`): one record for
