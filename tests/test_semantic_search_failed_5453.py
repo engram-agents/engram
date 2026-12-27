@@ -24,6 +24,9 @@ from _owner_platform import requires_linux_owner
 from test_engram_surface_hook_critical_warning import (
     PROJECT_ROOT, _context_of, _load_hook_module, _make_hook_input,
 )
+from test_in_turn_recall import (  # noqa: F401 -- _clean_stub_idf is an autouse fixture
+    PAYLOAD, _clean_stub_idf, _daemon_result, _enable, _load_hook, _read_ledger, _stub_idf,
+)
 from test_s3b_embedding_reads_5438 import QUERY, SURFACE, EmbedEnv, standin
 
 WORDS = "walrus lantern"
@@ -522,3 +525,74 @@ def test_the_daemon_passes_the_field_on(env, tmp_path, monkeypatch):
         with here.makefile("r", encoding="utf-8") as fh:
             response = json.loads(fh.readline())
     assert response["result"]["semantic_search"] == NOTE, response
+
+
+# ===================================================================================== recall during tool use
+
+TOOL_TERMS = ["replay", "harness"]
+PLAIN_HEADING = "[ENGRAM in-turn recall \u2014 novel terms: replay, harness]\n"
+MARKED_HEADING = ("[ENGRAM in-turn recall \u2014 novel terms: replay, harness; "
+                  "semantic search failed, only keywords were searched]\n")
+TOOL_LINES = "  - [ob_1] `kw` \u2014 summary of ob_1\n  - [ob_2] `kw` \u2014 summary of ob_2"
+TOOL_FOOTER = "\n  (ambient action-moment recall; engram_inspect(id) for detail)"
+
+
+def _failed(ids_: list) -> dict:
+    return {**_daemon_result(ids_), "semantic_search": NOTE}
+
+
+def _in_turn(tmp_path, monkeypatch, daemon_reply, **kw):
+    """One gate-passing fire on a fresh mind: (what it shows, its one ledger entry without the time)."""
+    hook = _load_hook(str(tmp_path))
+    _enable(hook, str(tmp_path))
+    _stub_idf([TOOL_TERMS])
+    monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: daemon_reply)
+    shown = hook.check_in_turn_recall("Bash replay harness run", PAYLOAD, **kw)
+    (entry,) = _read_ledger(hook)
+    entry.pop("ts")
+    return shown, entry
+
+
+def _entry(outcome: str, match_count: int, rendered: list) -> str:
+    """The ledger line of a fire that says nothing about semantic search, as text (key order counts)."""
+    return json.dumps({
+        "session_id": "sess-1", "transcript_path": None, "tool_name": None, "novel_terms": TOOL_TERMS,
+        "terms": TOOL_TERMS, "effective_min_idf": 0.0, "match_count": match_count, "rendered_ids": rendered,
+        "skipped_recent": 0, "cooldown_seconds": 0, "outcome": outcome})
+
+
+@pytest.mark.usefixtures("isolate_hook_loads")
+def test_tool_recall_heading_says_the_search_failed(tmp_path, monkeypatch):
+    shown, entry = _in_turn(tmp_path, monkeypatch, _failed(["ob_1", "ob_2"]))
+    assert shown == MARKED_HEADING + TOOL_LINES + TOOL_FOOTER
+    assert entry["semantic_search_failed"] is True and entry["outcome"] == "rendered"
+
+
+@pytest.mark.usefixtures("isolate_hook_loads")
+def test_tool_recall_records_a_failed_search_that_matched_nothing_and_shows_nothing(tmp_path, monkeypatch):
+    shown, entry = _in_turn(tmp_path, monkeypatch, _failed([]))
+    assert shown == ""
+    assert entry["semantic_search_failed"] is True and entry["outcome"] == "no_matches"
+
+
+@pytest.mark.usefixtures("isolate_hook_loads")
+@pytest.mark.parametrize("daemon_reply, shown, outcome, match_count, rendered", [
+    (_daemon_result(["ob_1", "ob_2"]), PLAIN_HEADING + TOOL_LINES + TOOL_FOOTER, "rendered", 2, ["ob_1", "ob_2"]),
+    (_daemon_result([]), "", "no_matches", 0, []),
+    (None, "", "no_matches", 0, []),
+], ids=["rendered", "no-matches", "no-reply"])
+def test_tool_recall_without_the_field_is_as_it_was(tmp_path, monkeypatch, daemon_reply, shown, outcome,
+                                                    match_count, rendered):
+    got_shown, entry = _in_turn(tmp_path, monkeypatch, daemon_reply)
+    assert got_shown == shown
+    assert json.dumps(entry) == _entry(outcome, match_count, rendered)
+
+
+@pytest.mark.usefixtures("isolate_hook_loads")
+@pytest.mark.parametrize("short_by, kept", [(0, ["ob_1", "ob_2"]), (1, ["ob_1"])], ids=["at-limit", "one-under"])
+def test_tool_recall_budget_measures_the_marked_heading(tmp_path, monkeypatch, short_by, kept):
+    limit = len(MARKED_HEADING + TOOL_LINES + TOOL_FOOTER) - short_by
+    shown, entry = _in_turn(tmp_path, monkeypatch, _failed(["ob_1", "ob_2"]), max_chars=limit)
+    assert len(shown) <= limit, shown
+    assert shown.startswith(MARKED_HEADING)
+    assert entry["rendered_ids"] == kept
