@@ -45,6 +45,9 @@ with an `-alpha` suffix during the alpha phase.
 - Counting uncited observations is faster. `engram_diagnose` and `engram_reflect` now look up the citing
   derivation or theory with a join, which took seconds on a store of about 20,000 nodes and now takes
   milliseconds. The counts and the reflect list are identical to before (part of #5325).
+- With `engramd.setup_via_owner` on, the server no longer sends `ensure_setup` to an owner on this home's socket
+  that serves a different store or names none. It sets nothing up beside that owner, reads the schema version
+  read-only, and refuses with its own message if the store is behind (part of #5297).
 - The loop marker tool now refuses a marker that is not one readable regular file holding a JSON object. It no
   longer reads through a link at the marker's path, so another file's content is not copied into the marker.
   With a link, a hard-linked file or a special file there, every command refuses and changes nothing. With a
