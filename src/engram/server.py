@@ -8049,6 +8049,13 @@ def engram_focus_swap(payload_json: str) -> str:
     Both halves in one transaction: if the load target doesn't exist, the
     save rolls back too. save_as == load is a no-op (returns already_active).
 
+    Refused with status "error", nothing written, when load is non-empty and
+    differs from save_as, load is already the active set, and a set named
+    save_as exists. This is what a repeat of a landed swap looks like: if you
+    are repeating a call, the first one succeeded, so do not work around the
+    refusal. To save the current list over save_as, use engram_focus_save
+    with overwrite.
+
     Args:
         payload_json: JSON object (as a string) with these fields:
             save_as (str, required): Name to save current active list under.

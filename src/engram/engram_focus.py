@@ -679,6 +679,9 @@ def _focus_load_impl(name: str, if_active: str = "error") -> str:
 # save_as == load is a no-op: saves current under the same name + returns
 # already_active. Safe defensively callable.
 #
+# A repeat of a landed swap is refused and writes nothing: load (other than
+# save_as) is already active and a set named save_as exists.
+#
 # Use case: "I'm switching from paper-sprint to dream-cost investigation."
 # engram_focus_swap(save_as="paper_sprint", load="dream_cost") — paper-sprint
 # anchors captured, dream-cost anchors active, all atomic.
@@ -719,6 +722,25 @@ def _focus_swap_impl(save_as: str, load: str = "", description: str = "") -> str
             "SELECT name FROM focus_sets WHERE name = ?",
             (save_as,),
         ).fetchone()
+
+        # Refuse a repeat of a swap that already landed (#5449): saving now
+        # would put the loaded set's members under save_as. Must stay ahead of
+        # the save half.
+        if load and load != save_as and existing_save:
+            state = conn.execute(
+                "SELECT active_set_name FROM focus_state WHERE singleton_key = 1"
+            ).fetchone()
+            if state and state["active_set_name"] == load:
+                return json.dumps({
+                    "status": "error",
+                    "error": (
+                        f"'{load}' is already the active set, so nothing was changed. "
+                        "If you are repeating a call, the first one landed. To save "
+                        f"the current list over '{save_as}', use `engram_focus_save` "
+                        "with `overwrite`."
+                    ),
+                })
+
         if existing_save:
             conn.execute(
                 "UPDATE focus_sets SET node_ids = ?, description = ?, created_at = ? "

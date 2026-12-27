@@ -304,7 +304,7 @@ Each entry: **contract** (payload_json fields), **guards** (named blocking check
 ### Focus Management
 
 **31–38. engram_focus / engram_unfocus / engram_list_focused / engram_focus_save / engram_focus_load / engram_focus_swap / engram_focus_sets / engram_focus_delete_set**
-- **contracts**: focus `{node_ids, reason}` (cap 15); unfocus `{node_ids}` (idempotent); list_focused `{}`; focus_save `{name, [description, overwrite]}`; focus_load `{name, [if_active: error|overwrite|ignore]}` (destructive); focus_swap `{save_as, [load, description]}` (atomic, destructive); focus_sets `{}`; focus_delete_set `{name}` (destructive, idempotent)
+- **contracts**: focus `{node_ids, reason}` (cap 15); unfocus `{node_ids}` (idempotent); list_focused `{}`; focus_save `{name, [description, overwrite]}`; focus_load `{name, [if_active: error|overwrite|ignore]}` (destructive); focus_swap `{save_as, [load, description]}` (atomic, destructive; refuses a repeat of a landed swap); focus_sets `{}`; focus_delete_set `{name}` (destructive, idempotent)
 - **readOnlyHint**: list_focused + focus_sets True; rest False (load/swap/delete_set destructiveHint=True)
 - **status-candidate**: PROD-VERIFIED (focus list is the deterministic pre/post-compaction channel — live-used daily)
 - **tests**: *(unverified)*
