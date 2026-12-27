@@ -339,6 +339,22 @@ def test_the_session_hook_is_given_the_space_left(fake):
     assert [n for n in got if BUDGET_KEY in got[n]] == [SESSION_HOOK]
 
 
+def test_the_reserve_holds_a_full_session_text_a_missing_job_and_a_state_line(fake):
+    # The real hook drops whole blocks and leaves slack; this stand-in fills exactly what it is handed.
+    (fake.hooks / SESSION_HOOK).write_text(
+        "import json, sys\n"
+        "n = json.load(sys.stdin)[%r]\n"
+        "text = ('s' * 99 + '\\n') * (n // 100) + 's' * (n %% 100)\n"
+        "print(json.dumps({'hookSpecificOutput': {'additionalContext': text}}))\n" % BUDGET_KEY)
+    state = max(_state_lines(), key=len)
+    fake.behave({SESSION_JOBS[0]: {"exit": 1}, SESSION_JOBS[1]: {"exit": 1}, SESSION_JOBS[3]: {"text": state}})
+    text = text_of(fake.run("SessionStart", turn()))
+    lines = text.split("\n")
+    assert re.fullmatch("\u25b8 [0-9]+ shown \u00b7 0 cut", lines[0]), lines[0]
+    assert 3900 < len(text) <= 4000, len(text)
+    assert lines[1] == missing_line(*SESSION_JOBS[:2]) and lines[-1] == state
+
+
 def test_an_earlier_job_without_text_takes_no_space(fake):
     fake.behave({SESSION_JOBS[0]: {"exit": 1}, SESSION_JOBS[1]: {"text": None}})
     text_of(fake.run("SessionStart", turn()))
@@ -1075,8 +1091,44 @@ def test_end_to_end_the_session_text_is_cut_once(built, tmp_path, notice):
         (at,) = [i for i, line in enumerate(lines) if "xxxx" in line]
         owner = lines[at - 1] + "\n" + lines[at]
         assert len(owner) == 1177 and owner.startswith("\u25b8 ") and owner.endswith("xxxx"), len(owner)
-    # The reader learns that nodes are pinned, also when there is no room for one of them.
+    assert FIRST_LINE_PLACE not in text
+    # The reader learns that nodes are pinned, also when there is no room for one of them.  These two lines
+    # show with the default settings and a path as long as this test's.  With less room (other settings, a
+    # long home path) they may be cut; the overflow file holds them then.
     assert any(line.startswith("\U0001F4CC Focused nodes ") for line in lines), text
     assert any(re.search("\\(\\+[0-9]+ more focused nodes cut", line) for line in lines), text
     if notice == "own":
         assert any(line.startswith("  - [") and "focus claim " in line for line in lines), text
+
+
+FIRST_LINE_PLACE = "named on the first line"
+COUNT_LINE_PLACE = "named on this text's own count line, the one with a path"
+# The three lines of the session hook that say where the overflow file is named.
+PLACE_LINES = (
+    "more focused nodes cut \u2014 full focus list is in the overflow file {})",
+    "one-line purposes for each are in the overflow file {}): ",
+    "or, if that block was cut, in the overflow file {}.]",
+)
+
+
+@pytest.mark.parametrize("where", ["antigravity", "claude-code", "codex", "source"])
+def test_where_the_overflow_file_is_named(built, tmp_path, where):
+    bundle = {"antigravity": built["convenience"], "source": built["claude-code"]}.get(where) or built[where]
+    hooks = str(HOOKS / "claude") if where == "source" else os.path.join(bundle, "hooks")
+    env = _focus_seat(tmp_path, bundle)
+    (Path(env["ENGRAM_HOME"]) / "config.json").write_text(json.dumps({"cadence": {"auto_sleep_enabled": True}}))
+    proc = subprocess.run(
+        [sys.executable, "-B", os.path.join(hooks, SESSION_HOOK)],
+        input=json.dumps({"session_id": "conv-1", "source": "startup", "cwd": str(tmp_path)}),
+        capture_output=True, text=True, env=env, cwd=str(tmp_path), timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    text = _context(proc.stdout)
+    # a line that did not fit is in the overflow file
+    path = text.split("\n")[0].split(" see ", 1)[1]
+    everything = text + "\n" + Path(path).read_text(encoding="utf-8")
+    right, wrong = FIRST_LINE_PLACE, COUNT_LINE_PLACE
+    if where == "antigravity":
+        right, wrong = wrong, right
+    for line in PLACE_LINES:
+        assert line.format(right) in everything, line
+    assert wrong not in everything

@@ -473,6 +473,7 @@
   "hooks/claude/engram-session-start-hook.py:_humanize_age_days",
   "hooks/claude/engram-session-start-hook.py:focus_block",
   "hooks/claude/engram-session-start-hook.py:_focus_cut_marker",
+  "hooks/claude/engram-session-start-hook.py:_overflow_file_place",
   "hooks/claude/engram-session-start-hook.py:_truncate_focus_block",
   "hooks/claude/engram-session-start-hook.py:saved_focus_sets_block",
   "hooks/claude/engram-session-start-hook.py:_liveness_tag",
