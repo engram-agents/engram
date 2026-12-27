@@ -110,7 +110,7 @@ with an `-alpha` suffix during the alpha phase.
   on the server: `engram_scan_emergence` (a pure-Python loop that the owner's statement deadline cannot stop; its
   loop is bounded on dev now, and the tool joins the owner route in its own unit, tracked in #5323),
   `engram_embedding_cluster` (the same kind of loop; it joins after its loop uses the one-pass similarity matrix) and
-  `engram_diagnose` (it would hold the owner's single tool-read lock for its whole run; tracked in #5325). Because the setting name
+  `engram_diagnose` (it is not a pure store read: it starts a `git ls-files` subprocess when the data home is a git repository, and reads inputs of the calling process; issue 5297). Because the setting name
   ends in `_via_owner`, the SessionStart owner launcher starts an owner when it is on.
 - A person named in a prompt (by name, or by an alias of 3 or more characters, or of 2 Chinese, Japanese or Korean characters, that is not an everyday word) now gets
   a one-line card in auto-recall with their pronouns and relation, whether or not the search matched their node
@@ -123,6 +123,10 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- `compact-request.py` now refuses a `--session` that is not a full session id (a shortened id, capitals, a
+  placeholder). Before, it could write a request that no session uses, and the nap backstop hook then took
+  the nap's compaction as already asked for. The deference prompt hook no longer ends with a traceback on a loop marker
+  that holds no JSON object when the shared module cannot be loaded [part of #5441].
 - The `stale_load_bearing` pattern of `engram_query_pattern` ranked only the 200 current nodes with the highest
   `importance_base`, so on a large graph it could not return a derivation, and finished tasks and definitions took
   places. It now ranks every current node above the importance floor. Definitions, axioms, cornerstones, feeling

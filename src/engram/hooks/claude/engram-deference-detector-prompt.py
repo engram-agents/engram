@@ -228,7 +228,11 @@ def _load_loop_marker_json(loop_marker_path: str):
         look = None
     if look is None:
         with open_regular_text(loop_marker_path) as f:
-            return json.load(f)
+            data = json.load(f)
+        # the caller uses .get: any other JSON value counts as an unreadable marker
+        if not isinstance(data, dict):
+            raise ValueError("no usable loop marker: notobj")
+        return data
     if look.kind != "ok":
         raise ValueError("no usable loop marker: " + look.kind)
     return look.data
