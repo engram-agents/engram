@@ -2129,16 +2129,25 @@ def test_g_only_the_pattern_method_can_receive_needs_vectors(fx):
     assert (surface.get("status"), surface.get("reason")) == ("unavailable", "protocol"), surface
 
 
+def _batch_returns_none(texts, model):
+    return None
+
+
+def _batch_raises(texts, model):
+    raise RuntimeError("the model broke on zzmarkerword")
+
+
 @requires_linux_owner
-def test_g_a_model_that_fails_between_the_calls_asks_once_more_without_vectors(fx, monkeypatch):
-    """G (contract 7). `embed_batch` returns None: one more call with `available: false` and empty lists, and that
-    keyword-only reply is passed on, equal to the direct one with the model down. Mutant: send `available: true` with
-    nothing lent, or refuse."""
+@pytest.mark.parametrize("batch", [_batch_returns_none, _batch_raises], ids=["returns_none", "raises"])
+def test_g_a_model_that_fails_between_the_calls_asks_once_more_without_vectors(fx, monkeypatch, batch):
+    """G (contract 7). `embed_batch` returns None or raises: one more call with `available: false` and empty lists, and
+    that reply is passed on, equal to the direct one with the model down, without the error's text. Mutant: send
+    `available: true` with nothing lent, refuse, or remove the handler around `embed_batch`."""
     with monkeypatch.context() as mp:
         mp.setenv("ENGRAM_NO_EMBEDDINGS", "1")
         direct = fx.call(PATTERN, pattern_payload(OQA))
     fx.set_flag(True)
-    monkeypatch.setattr(fx.core._embedder, "embed_batch", lambda texts, model: None)
+    monkeypatch.setattr(fx.core._embedder, "embed_batch", batch)
     with fx.owner() as o:
         tap = Tap(o)
         on = fx.call(PATTERN, pattern_payload(OQA))
@@ -2146,6 +2155,7 @@ def test_g_a_model_that_fails_between_the_calls_asks_once_more_without_vectors(f
     block = tap.calls[2][1]["params"]["vectors"]
     assert (block["available"], block["texts"], block["data"]) == (False, [], []), block
     assert normalise(on) == normalise(direct)
+    assert "zzmarkerword" not in on, on
 
 
 @requires_linux_owner
@@ -2449,7 +2459,7 @@ def test_f_a_failure_while_preparing_the_vector_is_not_reported_as_a_client_bug(
     assert "could not be prepared in this server" in reply["error"], reply
     assert "did not answer" not in reply["error"], reply
     assert reply["error"] == _unavailable_error(
-        f"the vector for {SURFACE} could not be prepared in this server, so nothing was read"), reply
+        f"the vectors for {SURFACE} could not be prepared in this server, so nothing was read"), reply
     assert reply["human_steps"][0] == ("Report the Detail line and the '[engram tool-reads]' line in the MCP "
                                        "server's stderr."), reply
     lines = [line for line in err.splitlines() if "preparing the vectors failed" in line]
@@ -2652,18 +2662,24 @@ def test_g_an_owner_started_without_the_plugin_root_protects_what_the_server_doe
 # ===================================================================================== G: preparing the vectors fails
 
 
-def _assert_not_prepared(text: str, detail: str):
+def _assert_not_prepared(text: str, detail: str, ending: str, err: str, type_name: str):
     reply = json.loads(text)
     assert (reply.get("status"), reply.get("reason")) == ("unavailable", "vectors_not_prepared"), reply
     assert reply["tool"] == PATTERN, reply
     assert reply["detail"] == detail, reply
+    assert reply["error"] == _unavailable_error(
+        f"the vectors for {PATTERN} could not be prepared in this server, so {ending}"), reply
+    lines = [line for line in err.splitlines() if "preparing the vectors failed" in line]
+    assert len(lines) == 1 and lines[0].startswith(
+        f"[engram tool-reads] preparing the vectors failed: {type_name} at "), err
+    assert "zzmarkerword" not in err, err
     assert reply["agent_steps"][0] == "Do not retry in a loop: the failure is in this server, not in the owner.", reply
     assert "zzmarkerword" not in text, text
     assert f"engramd.{EMBED_FLAG}" in text and "tool_reads_via_owner" not in text, text
 
 
 @requires_linux_owner
-def test_g_a_failure_before_the_first_pattern_call_says_the_owner_was_not_asked(fx, monkeypatch):
+def test_g_a_failure_before_the_first_pattern_call_says_the_owner_was_not_asked(fx, monkeypatch, capsys):
     """G (contract 3). `is_available` raises: `vectors_not_prepared`, never `client_raised`, and no tool request.
     Mutant: leave the step before the loop outside `_preparing_vectors`."""
     def boom(*args, **kwargs):
@@ -2673,9 +2689,11 @@ def test_g_a_failure_before_the_first_pattern_call_says_the_owner_was_not_asked(
     fx.set_flag(True)
     with fx.owner() as o:
         tap = Tap(o)
+        capsys.readouterr()  # the owner's start
         text = fx.call(PATTERN, pattern_payload(OQA))
+        err = capsys.readouterr().err
     _assert_not_prepared(text, "preparing the vectors for this request failed in this server process (RuntimeError); "
-                               "the owner was not asked")
+                               "the owner was not asked", "nothing was read", err, "RuntimeError")
     assert tap.served == ["ping"], tap.served
 
 
@@ -2689,14 +2707,17 @@ class _UnreadableVector(list):
     pytest.param(["zzmarkerword"], "error", id="holds_a_string"),
     pytest.param(_UnreadableVector([0.0]), "RuntimeError", id="cannot_be_read"),
 ])
-def test_g_a_failure_in_a_later_round_says_the_owner_had_asked(fx, monkeypatch, vector, type_name):
+def test_g_a_failure_in_a_later_round_says_the_owner_had_asked(fx, monkeypatch, capsys, vector, type_name):
     """G (contract 3). The packing fails after a `needs_vectors` answer: the same reason, and the detail says the
     owner had asked; one tool request in all. Mutant: the later round uses the default (not asked)."""
     monkeypatch.setattr(fx.core._embedder, "embed_batch", lambda texts, model: [vector] * len(texts))
     fx.set_flag(True)
     with fx.owner() as o:
         tap = Tap(o)
+        capsys.readouterr()  # the owner's start
         text = fx.call(PATTERN, pattern_payload(OQA))
+        err = capsys.readouterr().err
     _assert_not_prepared(text, f"preparing the vectors for this request failed in this server process ({type_name}); "
-                               "the owner had asked for them, and no further request was sent")
+                               "the owner had asked for them, and no further request was sent",
+                         "there is no answer", err, type_name)
     assert tap.served == ["ping", PATTERN], tap.served

@@ -1898,7 +1898,7 @@ def _tool_read(tool: str, *args) -> str:
 
 def _tool_read_unavailable(tool: str, reason: str, detail: str, agent_steps, human_steps, socket_path: str = "",
                            flag_key: str = TOOL_READ_FLAG_KEY, headline: str = "") -> str:
-    """The `unavailable` reply: nothing was read. `agent_steps` is what the agent can try itself, `human_steps` what
+    """The `unavailable` reply: there is no answer. `agent_steps` is what the agent can try itself, `human_steps` what
     only the user can do (both lists of strings, from the client's own `Unavailable` or the caller, plus the two lines
     every refusal of this transport carries). `headline` says what happened when the owner was not the one that failed
     to answer; empty, the reply says the owner did not answer."""
@@ -1982,7 +1982,8 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
             ["Do not retry in a loop: the failure is in this server, not in the owner."],
             ["Report the Detail line and the '[engram tool-reads]' line in the MCP server's stderr."],
             flag_key=flag_key,
-            headline=f"the vector for {tool} could not be prepared in this server, so nothing was read",
+            headline=(f"the vectors for {tool} could not be prepared in this server, so "
+                      f"{'there is no answer' if owner_asked else 'nothing was read'}"),
         )
     except Exception as exc:  # `ec.read` does not raise by contract; belt
         return _tool_read_unavailable(
