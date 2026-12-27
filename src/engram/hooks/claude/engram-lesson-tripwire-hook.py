@@ -121,6 +121,7 @@ _this_dir = os.path.dirname(os.path.abspath(__file__))
 if _this_dir not in sys.path:
     sys.path.insert(0, _this_dir)
 from _hooklib import atomic_write_json, resolve_runtime_dir, emit_context, write_route_ledger, tool_fire_key
+from _hooklib import DaemonRefusal, read_daemon_reply  # #5463
 from _hooklib import import_owner_flags as _hooklib_import_owner_flags
 from _hooklib import pick_checkout
 # #3628: this hook runs on EVERY tool call. Every file open goes through these
@@ -2121,7 +2122,7 @@ def _resolve_runtime_dir() -> str:
     return pick_checkout("/src/engram") or os.path.expanduser("~/engram/src/engram")  # last-ditch
 
 
-def _query_recall_daemon(query: str, top_k: int = 5) -> dict | None:
+def _query_recall_daemon(query: str, top_k: int = 5) -> "dict | DaemonRefusal | None":
     """Minimal daemon socket query (same protocol as engram-surface-hook)."""
     import socket as _socket
     try:
@@ -2138,10 +2139,8 @@ def _query_recall_daemon(query: str, top_k: int = 5) -> dict | None:
             if b"\n" in data:
                 break
         sock.close()
-        response = json.loads(data.decode("utf-8").strip())
-        if response.get("status") == "ok":
-            return response.get("result", {})
-        return None
+        result, refusal = read_daemon_reply(json.loads(data.decode("utf-8").strip()))
+        return result if refusal is None else refusal
     except Exception:
         return None
 
@@ -2287,9 +2286,13 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
 
         # Gate passed — query the daemon with the novel terms.
         result = _query_recall_daemon(" ".join(novel))
+        # #5463: a refusal spends the novelty budget as a missing answer does, under its own outcome name.
+        refused = isinstance(result, DaemonRefusal)
+        if refused:
+            result = None
         turn.update(now=now, novel=novel, result=result, ids=[], cut={}, skipped=0, text="")
         if not result or not result.get("match_count"):
-            turn["outcome"] = "no_matches"
+            turn["outcome"] = "daemon_refused" if refused else "no_matches"
             return _remember(memory, now, terms, [])
 
         recent_ids = {i for _, i in memory["ids"]}
@@ -2386,7 +2389,7 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
             "novel_terms": novel,
             "terms": terms,
             "effective_min_idf": effective_min_idf,
-            "match_count": result.get("match_count", 0) if turn["outcome"] != "no_matches" else 0,
+            "match_count": result.get("match_count", 0) if result else 0,
             "rendered_ids": turn["ids"],
             "skipped_recent": turn["skipped"],
             "cooldown_seconds": cfg["cooldown_seconds"],

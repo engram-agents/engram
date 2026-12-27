@@ -43,6 +43,7 @@ os.environ.setdefault("ENGRAM_HOME", ENGRAM_HOME)
 if HOOK_DIR not in sys.path:
     sys.path.insert(0, HOOK_DIR)
 from _hooklib import resolve_runtime_dir, emit_context, write_route_ledger, prompt_fire_key
+from _hooklib import DaemonRefusal, read_daemon_reply  # #5463
 from _hooklib import (
     append_shown_record, build_exclusion_resolver, in_context_drop_ids,
     in_context_exclusion_enabled,
@@ -2578,8 +2579,9 @@ def _should_prepend(prompt: str, conn: sqlite3.Connection, cfg: dict) -> bool:
         return len(scored_prompt) < cfg["short_prompt_threshold_chars"]
 
 
-def query_daemon(prompt: str, top_k: int = 10, embed_query: str | None = None) -> dict | None:
-    """Send query to the daemon via Unix socket. Returns result dict or None.
+def query_daemon(prompt: str, top_k: int = 10, embed_query: str | None = None) -> "dict | DaemonRefusal | None":
+    """Send query to the daemon via Unix socket. Returns the result dict, a DaemonRefusal (#5463), or None when
+    there was no answer.
 
     embed_query: optional separate semantic-search string. When provided,
     semantic search uses it while FTS still uses prompt. Used for short-
@@ -2607,10 +2609,8 @@ def query_daemon(prompt: str, top_k: int = 10, embed_query: str | None = None) -
 
         sock.close()
 
-        response = json.loads(data.decode("utf-8").strip())
-        if response.get("status") == "ok":
-            return response.get("result", {})
-        return None
+        result, refusal = read_daemon_reply(json.loads(data.decode("utf-8").strip()))
+        return result if refusal is None else refusal
 
     except (socket.error, json.JSONDecodeError, OSError):
         return None
@@ -2628,7 +2628,8 @@ def query_fts_fallback(prompt: str, top_k: int = 10) -> dict | None:
         # waiting minutes; the except below degrades to None (no surface this
         # prompt), the same as every other failure here.
         client = EngramClient(setup_wait="hook")
-        return client.call("engram_surface", {"query": prompt, "top_k": top_k, "semantic": False})
+        reply = client.call("engram_surface", {"query": prompt, "top_k": top_k, "semantic": False})
+        return read_daemon_reply({"status": "ok", "result": reply})[0]  # #5463: a refusal is None
     except Exception:
         return None
 
@@ -4681,8 +4682,18 @@ def _main_impl():
     # `used_daemon` False, but the daemon-down warning below is gated on
     # `_recall_skipped` so this is not misreported as an outage.
     result = None if _recall_skipped else query_daemon(recall_query, embed_query=embed_query)
+    # #5463: the daemon answered that the recall was refused (or failed). That is not an answer about the graph.
+    refusal, _fallback_ran = None, False
+    if isinstance(result, DaemonRefusal):
+        refusal, result = result, None
     if _recall_skipped:
         pass
+    elif refusal is not None:
+        # The server has just refused this read, and the fallback would ask through the same route. A failed
+        # call (kind `error`) follows the rule of a missing answer.
+        if refusal.kind == "error" and not _owner_active():
+            _fallback_ran = True
+            result = query_fts_fallback(recall_query)
     elif result is not None:
         used_daemon = True
     else:
@@ -4730,20 +4741,24 @@ def _main_impl():
 
     if _emitter is not None and not _recall_skipped:
         _surface_matched = result.get("matched_ids", []) if result else []
+        _data = {
+            "prompt_len_chars": len(prompt),
+            "matched_ids": _surface_matched[:10],
+            "matched_ids_count": len(_surface_matched),
+            "daemon_latency_ms": _daemon_latency_ms,
+            "fallback_to_fts": (not used_daemon),
+            "daemon_returned_none": (result is None),
+            # Richer scoring intermediates (candidates_considered_count,
+            # composite scores, etc.) require server.py-side instrumentation
+            # — Phase 3 fairy F1 scope per DESIGN.md §4.1.
+        }
+        if refusal is not None:  # #5463
+            _data.update(fallback_to_fts=_fallback_ran, daemon_returned_none=False,
+                         recall_refused=f"{refusal.kind}:{refusal.reason}")
         _uid = _emitter.emit(
             event_type="engram.surface.fire",
             level=1,
-            data={
-                "prompt_len_chars": len(prompt),
-                "matched_ids": _surface_matched[:10],
-                "matched_ids_count": len(_surface_matched),
-                "daemon_latency_ms": _daemon_latency_ms,
-                "fallback_to_fts": (not used_daemon),
-                "daemon_returned_none": (result is None),
-                # Richer scoring intermediates (candidates_considered_count,
-                # composite scores, etc.) require server.py-side instrumentation
-                # — Phase 3 fairy F1 scope per DESIGN.md §4.1.
-            },
+            data=_data,
             site="surface-hook.surface_fire",
         )
         write_telemetry_record(
@@ -4844,7 +4859,15 @@ def _main_impl():
     # genuinely-down daemon. The daemon writes its PID + binds its socket
     # only AFTER the ~7s model load, so during warmup neither exists; the
     # start script stamps daemon-launch-attempt at launch, before warmup.
-    if not used_daemon and not _recall_skipped:
+    if refusal is not None:
+        # #5463: the daemon is healthy, so no warm-up line, no relaunch and no "did not answer".
+        _verb = "failed" if refusal.kind == "error" else "was refused"
+        head_blocks.append(
+            f"[ENGRAM: recall {_verb} for this prompt (reason: {refusal.reason}). This does NOT mean the graph "
+            f"has nothing on it: call engram_query yourself later if it matters. The recall daemon answered, "
+            f"so do not relaunch it.]"
+        )
+    elif not used_daemon and not _recall_skipped:
         user_name = get_user_name()
         # Resolve the daemon script path relative to this hook's own location.
         # Works for both install paths:
@@ -5242,7 +5265,8 @@ def _main_impl():
             write_route_ledger(
                 "prompt_surface", hook_input.get("session_id"), prompt_fire_key(prompt),
                 recall_query, result, _route_out.get("shown", []), _route_out.get("cut_reasons", {}),
-                source="daemon" if used_daemon else "fallback",
+                source=("daemon" if used_daemon
+                        else "refused" if refusal is not None and not _fallback_ran else "fallback"),
                 extra={"embed_query": embed_query} if embed_query is not None else None,
                 payload=hook_input,
                 **_ledger_kw,

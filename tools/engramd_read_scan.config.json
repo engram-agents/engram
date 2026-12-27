@@ -23,6 +23,8 @@
   "hooks/claude/_harness.py:get_harness_budgets",
   "hooks/claude/_harness.py:detect_harness",
   "hooks/claude/_hooklib.py:another_sessions_loop",
+  "hooks/claude/_hooklib.py:_refusal",
+  "hooks/claude/_hooklib.py:read_daemon_reply",
   "hooks/claude/_hooklib.py:ensure_stderr",
   "hooks/claude/_hooklib.py:bounded_parents",
   "hooks/claude/_hooklib.py:load_loop_marker",
