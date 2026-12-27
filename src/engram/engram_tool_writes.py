@@ -1,0 +1,686 @@
+"""The bodies and registries of the fourteen in-place-update and edge tools (#5437, unit S-4.1 of #2652).
+
+The decorated wrappers stay in `server.py` with the same name, signature and docstring. Each calls `run_body` here
+(flag `engramd.updates_via_owner` OFF, the default) or asks the engramd owner to run it (flag ON). The owner calls
+the same `run_body` on a write `LentConnection`, inside one transaction, so both arms run the same statements.
+
+Around the bodies, this module holds what the owner path needs and nothing else may restate:
+
+  * RETRY_CLASSES / READ_TOOLS: what a committed-but-unverified reply tells the agent (`failure_reply`).
+  * REPLY_FIELDS: one class per reply field. `scalar` is stored in the write ledger (ids, numbers, enums,
+    timestamps); `echo` is refilled from the call's own params; `store_read` is read from the store after the
+    commit, and read again on replay. `minimal_form` builds the stored form and `render` builds the reply from
+    it, for the fresh answer and the replay alike.
+  * POST_COMMIT_TOOLS / `run_post_commit`: the cache rebuilds and the enactment reset, run after the commit.
+
+This module must import NEITHER `server` NOR `fastmcp`: the owner imports it lazily.
+"""
+import json
+import logging
+
+import engram_core as core
+import engram_cornerstone as _cornerstone_mod
+import engram_epistemic as _epistemic_mod
+import engram_tasks as _tasks_mod
+import engram_trust as _trust_mod
+from engram_tool_reads import _parse_payload
+from engramd_ledger import TOOL_WRITE_OPS
+
+_LOG = logging.getLogger("engramd_owner")
+
+#: The fourteen tools.
+TOOL_WRITES = TOOL_WRITE_OPS
+
+_DEACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
+_ACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
+_UPDATE_PERSON_FIELDS = frozenset({"node_id", "updates", "reason"})
+_ADD_SPECIAL_MOMENT_FIELDS = frozenset({"person_id", "description", "node_id"})
+_SET_TRUST_TIER_FIELDS = frozenset({"target_pn", "tier", "justification_obs_id", "primary_user_approval_obtained"})
+_SET_PERSON_LINEAGE_FIELDS = frozenset({"target_pn", "model_id"})
+_LINK_ABOUT_FIELDS = frozenset({"node_id", "person_id"})
+_REMOVE_EDGE_FIELDS = frozenset({"source_id", "target_id", "relation"})
+_ADD_EDGE_FIELDS = frozenset({"source_id", "target_id", "relation"})
+_RETYPE_EDGE_FIELDS = frozenset({"source_id", "target_id", "relation", "new_relation", "reason"})
+_LESSON_REGISTER_INCIDENT_FIELDS = frozenset({"lesson_id", "incident_id", "note"})
+_UPDATE_LESSON_FIELDS = frozenset({"node_id", "updates", "reason", "bypass_prose_check"})
+_REGISTER_EXEMPLAR_FIELDS = frozenset({"target_id", "exemplar_id", "note"})
+_UPDATE_TASK_FIELDS = frozenset({"task_id", "new_status", "note"})
+
+
+# --- the bodies -------------------------------------------------------------------------------------------
+# `finish` is applied to a reply where the tool attaches the degraded-store banner (`server` passes
+# `_attach_walguard_banner`); the parse and unknown-field refusals are returned without it.
+
+
+def _checked(payload_json, fields):
+    """(params, None), or (None, <the refusal reply>)."""
+    params, err = _parse_payload(payload_json)
+    if err:
+        return None, err
+    unknown = set(params.keys()) - fields
+    if unknown:
+        return None, json.dumps({
+            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
+                     f"Allowed: {sorted(fields)}"
+        })
+    return params, None
+
+
+def _updates_not_a_dict(params):
+    """Ensure updates is a dict, not a string or list."""
+    if "updates" in params and not isinstance(params["updates"], dict):
+        return json.dumps({
+            "error": (
+                f"'updates' must be a JSON object (dict of field → value), "
+                f"got {type(params['updates']).__name__}."
+            )
+        })
+    return None
+
+
+def engram_deactivate_goal(payload_json, finish):
+    params, err = _checked(payload_json, _DEACTIVATE_GOAL_FIELDS)
+    if err:
+        return err
+    return finish(_tasks_mod._deactivate_goal_impl(**params))
+
+
+def engram_activate_goal(payload_json, finish):
+    params, err = _checked(payload_json, _ACTIVATE_GOAL_FIELDS)
+    if err:
+        return err
+    return finish(_tasks_mod._activate_goal_impl(**params))
+
+
+def engram_update_person(payload_json, finish):
+    params, err = _checked(payload_json, _UPDATE_PERSON_FIELDS)
+    if err:
+        return err
+    err = _updates_not_a_dict(params)
+    if err:
+        return err
+    return finish(_trust_mod._update_person_impl(
+        node_id=params.get("node_id", ""),
+        updates=params.get("updates", {}),
+        reason=params.get("reason", ""),
+    ))
+
+
+def engram_add_special_moment(payload_json, finish):
+    params, err = _checked(payload_json, _ADD_SPECIAL_MOMENT_FIELDS)
+    if err:
+        return err
+    return finish(_trust_mod._add_special_moment_impl(**params))
+
+
+def engram_set_trust_tier(payload_json, finish):
+    params, err = _parse_payload(payload_json)
+    if err:
+        return err
+    unknown = set(params.keys()) - _SET_TRUST_TIER_FIELDS
+    if unknown:
+        return json.dumps({
+            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
+                     f"Allowed: {sorted(_SET_TRUST_TIER_FIELDS - {'primary_user_approval_obtained'})}"
+        })
+    target_pn = params.get("target_pn", "")
+    tier = params.get("tier", "")
+    justification_obs_id = params.get("justification_obs_id", "") or ""
+    approval_flag = params.get("primary_user_approval_obtained", False)
+    return finish(_trust_mod._set_trust_tier_impl(
+        target_pn=target_pn,
+        tier=tier,
+        justification_obs_id=justification_obs_id,
+        primary_user_approval_obtained=approval_flag,
+    ))
+
+
+def engram_set_person_lineage(payload_json, finish):
+    params, err = _checked(payload_json, _SET_PERSON_LINEAGE_FIELDS)
+    if err:
+        return err
+    return finish(_trust_mod._set_person_lineage_impl(
+        target_pn=params.get("target_pn", ""),
+        model_id=params.get("model_id", ""),
+    ))
+
+
+def engram_link_about(payload_json, finish):
+    params, err = _checked(payload_json, _LINK_ABOUT_FIELDS)
+    if err:
+        return err
+    return finish(_cornerstone_mod._link_about_impl(**params))
+
+
+def engram_remove_edge(payload_json, finish):
+    params, err = _checked(payload_json, _REMOVE_EDGE_FIELDS)
+    if err:
+        return err
+    return finish(_cornerstone_mod._remove_edge_impl(**params))
+
+
+def engram_add_edge(payload_json, finish):
+    params, err = _checked(payload_json, _ADD_EDGE_FIELDS)
+    if err:
+        return err
+    return finish(_cornerstone_mod._add_edge_impl(**params))
+
+
+def engram_retype_edge(payload_json, finish):
+    params, err = _checked(payload_json, _RETYPE_EDGE_FIELDS)
+    if err:
+        return err
+    return finish(_cornerstone_mod._retype_edge_impl(**params))
+
+
+def engram_lesson_register_incident(payload_json, finish):
+    params, err = _checked(payload_json, _LESSON_REGISTER_INCIDENT_FIELDS)
+    if err:
+        return err
+
+    # Validate required fields using alias field names for backward-compat
+    # error messages that callers may depend on.
+    if "lesson_id" not in params or not (params.get("lesson_id") or "").strip():
+        return json.dumps({"error": "lesson_id is required and cannot be empty."})
+    if "incident_id" not in params or not (params.get("incident_id") or "").strip():
+        return json.dumps({"error": "incident_id is required and cannot be empty."})
+
+    # Field translation: lesson_id → target_id, incident_id → exemplar_id
+    unified_params: dict = {
+        "target_id": params["lesson_id"],
+        "exemplar_id": params["incident_id"],
+    }
+    if "note" in params:
+        unified_params["note"] = params["note"]
+
+    raw = _epistemic_mod._register_exemplar_impl(**unified_params)
+    # Backward-compat: translate "already_exists" → "noop" for lesson callers
+    # that depend on the original lesson-tool idempotency contract.
+    try:
+        result = json.loads(raw)
+        if isinstance(result, dict) and result.get("status") == "already_exists":
+            result["status"] = "noop"
+            result["reason"] = "edge already exists"
+            raw = json.dumps(result)
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return finish(raw)
+
+
+def engram_update_lesson(payload_json, finish):
+    params, err = _checked(payload_json, _UPDATE_LESSON_FIELDS)
+    if err:
+        return err
+    err = _updates_not_a_dict(params)
+    if err:
+        return err
+    return finish(_epistemic_mod._update_lesson_impl(
+        node_id=params.get("node_id", ""),
+        updates=params.get("updates", {}),
+        reason=params.get("reason", ""),
+        bypass_prose_check=params.get("bypass_prose_check", False),
+    ))
+
+
+def engram_register_exemplar(payload_json, finish):
+    params, err = _checked(payload_json, _REGISTER_EXEMPLAR_FIELDS)
+    if err:
+        return err
+    return finish(_epistemic_mod._register_exemplar_impl(**params))
+
+
+def engram_update_task(payload_json, finish):
+    params, err = _checked(payload_json, _UPDATE_TASK_FIELDS)
+    if err:
+        return err
+    return finish(_tasks_mod._update_task_impl(**params))
+
+
+def run_body(tool: str, payload_json: str, finish=None) -> str:
+    """Run the body of one of the fourteen tools by name. KeyError for any other name.
+
+    STATIC calls, one per tool (no `getattr`, no table of functions): the telemetry gate of
+    tests/test_tiers_manifest.py refuses an undeclared dynamic dispatch."""
+    finish = finish or (lambda reply: reply)
+    if tool == "engram_update_task":
+        return engram_update_task(payload_json, finish)
+    if tool == "engram_update_lesson":
+        return engram_update_lesson(payload_json, finish)
+    if tool == "engram_update_person":
+        return engram_update_person(payload_json, finish)
+    if tool == "engram_set_trust_tier":
+        return engram_set_trust_tier(payload_json, finish)
+    if tool == "engram_set_person_lineage":
+        return engram_set_person_lineage(payload_json, finish)
+    if tool == "engram_add_special_moment":
+        return engram_add_special_moment(payload_json, finish)
+    if tool == "engram_activate_goal":
+        return engram_activate_goal(payload_json, finish)
+    if tool == "engram_deactivate_goal":
+        return engram_deactivate_goal(payload_json, finish)
+    if tool == "engram_link_about":
+        return engram_link_about(payload_json, finish)
+    if tool == "engram_add_edge":
+        return engram_add_edge(payload_json, finish)
+    if tool == "engram_remove_edge":
+        return engram_remove_edge(payload_json, finish)
+    if tool == "engram_retype_edge":
+        return engram_retype_edge(payload_json, finish)
+    if tool == "engram_lesson_register_incident":
+        return engram_lesson_register_incident(payload_json, finish)
+    if tool == "engram_register_exemplar":
+        return engram_register_exemplar(payload_json, finish)
+    raise KeyError(tool)
+
+
+# --- retry classes and the committed-but-unverified reply -------------------------------------------------
+# Declared from what each body writes. `appends`: a second run adds a second entry. `refused_if_landed`: a
+# second run is refused, or answers that there is nothing to do, because the change is there. `converges`:
+# a second run leaves the same content.
+
+RETRY_CLASSES = {
+    "engram_update_task": "appends_with_note",  # a note appends a status_history entry
+    "engram_update_lesson": "converges",  # sets fields; the trace gains a true record of the second call
+    "engram_update_person": "converges",  # sets fields; the trace and the citing nodes' flags record the second call
+    "engram_set_trust_tier": "converges",
+    "engram_set_person_lineage": "converges",
+    "engram_add_special_moment": "appends",
+    "engram_activate_goal": "refused_if_landed",
+    "engram_deactivate_goal": "refused_if_landed",
+    "engram_link_about": "converges",
+    "engram_add_edge": "refused_if_landed",
+    "engram_remove_edge": "refused_if_landed",
+    "engram_retype_edge": "refused_if_landed",
+    "engram_lesson_register_incident": "converges",
+    "engram_register_exemplar": "converges",
+}
+
+READ_TOOLS = {tool: "engram_inspect" for tool in RETRY_CLASSES}
+
+
+def retry_class(tool: str, params: dict) -> str:
+    """"refused_if_landed", "converges" or "appends" for this call."""
+    declared = RETRY_CLASSES[tool]
+    if declared == "appends_with_note":
+        return "appends" if params.get("note") else "converges"
+    return declared
+
+
+def retry_remedy(tool: str, params: dict) -> str:
+    read_tool = READ_TOOLS[tool]
+    kind = retry_class(tool, params)
+    if kind == "appends":
+        return f"Do NOT retry; read it back with {read_tool}; a retry adds a second entry."
+    if kind == "converges":
+        return f"Read it back with {read_tool}; re-applying is safe."
+    return (f"Read it back with {read_tool}. A retry that reports the change is already there (the edge already "
+            "exists, there is no such edge to remove or retype, or the goal is already in that state) means the "
+            "first write landed; that refusal is the confirmation.")
+
+
+def _text(value) -> "str | None":
+    return value.strip() if isinstance(value, str) else value
+
+
+def _subject(tool: str, params: dict, reply: dict) -> dict:
+    """The fields that name what the call changed, and the values it tried to write. Ids come from the request;
+    `reply` (the committed reply, {} when there is none) only supplies an id the request left to the default."""
+    def given(*keys):
+        return {key: params[key] for key in keys if key in params}
+
+    if tool == "engram_update_task":
+        return {"task_id": _text(params.get("task_id")), "attempted": given("new_status", "note")}
+    if tool in ("engram_activate_goal", "engram_deactivate_goal"):
+        state = "active" if tool == "engram_activate_goal" else "paused"
+        return {"node_id": _text(params.get("goal_id")), "attempted": {"lifecycle_state": state}}
+    if tool in ("engram_update_person", "engram_update_lesson"):
+        return {"node_id": _text(params.get("node_id")), "attempted": given("updates")}
+    if tool == "engram_set_trust_tier":
+        return {"target_pn": _text(params.get("target_pn")), "attempted": given("tier")}
+    if tool == "engram_set_person_lineage":
+        return {"person_id": _text(params.get("target_pn")) or reply.get("person_id"),
+                "attempted": given("model_id")}
+    if tool == "engram_add_special_moment":
+        return {"person_id": _text(params.get("person_id")), "attempted": given("node_id", "description")}
+    if tool == "engram_link_about":
+        return {"node_id": params.get("node_id"), "person_id": params.get("person_id") or reply.get("person_id"),
+                "relation": "about"}
+    if tool in ("engram_add_edge", "engram_remove_edge"):
+        return given("source_id", "target_id", "relation")
+    if tool == "engram_retype_edge":
+        return given("source_id", "target_id", "relation", "new_relation")
+    if tool == "engram_register_exemplar":
+        return {**given("target_id", "exemplar_id"), "attempted": given("note")}
+    if tool == "engram_lesson_register_incident":
+        return {"target_id": params.get("lesson_id"), "exemplar_id": params.get("incident_id"),
+                "attempted": given("note")}
+    raise KeyError(tool)
+
+
+def failure_reply(tool: str, params: dict, reply: "dict | None", verdict: str) -> dict:
+    """The reply for a write that committed but did not read back as durable (`verdict`)."""
+    detail = {"readback": verdict, "commit": "committed_unverified"}
+    return core.durability_failure_response(
+        verdict, detail, subject=_subject(tool, params, reply or {}), remedy=retry_remedy(tool, params))
+
+
+# --- reply field classes ------------------------------------------------------------------------------------
+# A reply path is dot-joined keys; a list level adds nothing. A declared path covers its whole subtree and the
+# longest declared path wins.
+
+_S, _E, _R = "scalar", "echo", "store_read"
+
+
+def _fields(scalar="", echo="", store_read="") -> dict:
+    out = {path: _S for path in scalar.split()}
+    out.update({path: _E for path in echo.split()})
+    out.update({path: _R for path in store_read.split()})
+    return out
+
+
+_GOAL_FIELDS = _fields("status node_id lifecycle_state")
+_REGISTER_FIELDS = _fields("status edge target_id exemplar_count support_lost_discharge", "edge.note",
+                           "target_claim")
+
+REPLY_FIELDS = {
+    "engram_update_task": _fields("status task_id old_status new_status importance_base importance_score",
+                                  store_read="description scope"),
+    "engram_update_lesson": _fields("status node_id field_traces_delta prose_bypass_exercised", "updated_fields",
+                                    "field_traces_delta.*.prior_value"),
+    "engram_update_person": _fields(
+        "status node_id field_traces_delta cascade_flagged_nodes cascade_flag_type trust_tier_elevated",
+        "updated_fields", "field_traces_delta.*.prior_value"),
+    "engram_set_trust_tier": _fields("status from_tier to_tier edit_history_id", "message"),
+    "engram_set_person_lineage": _fields("status person_id", "model_provider model_family model_version"),
+    "engram_add_special_moment": _fields("status person_id cap", store_read="special_moments slot_count"),
+    "engram_activate_goal": _GOAL_FIELDS,
+    "engram_deactivate_goal": _GOAL_FIELDS,
+    "engram_link_about": _fields("status node_id person_id relation", store_read="special_moment_suggestion"),
+    "engram_add_edge": _fields("status source_id target_id relation created_at", "message"),
+    "engram_remove_edge": _fields("status source_id target_id relation", "message"),
+    "engram_retype_edge": _fields("status source_id target_id old_relation new_relation confidence_recompute",
+                                  "reason", "confidence_recompute.reason"),
+    "engram_lesson_register_incident": {**_REGISTER_FIELDS, "reason": _S},
+    "engram_register_exemplar": _REGISTER_FIELDS,
+}
+
+# Values the row holds only when they are one of these: each comes from a column or a metadata blob that an
+# old row could fill with anything.
+_TASK_STATUSES = frozenset({"planned", "active", "done", "blocked"})
+
+
+def _skip_code(reason) -> "str | None":
+    """The code of a confidence-recompute skip sentence, or None for a sentence this build does not know."""
+    for code in core.CONFIDENCE_SKIP_CODES:
+        sentence = core.confidence_skip_reason(code)
+        fixed = sentence.split("'")[0] if code == "no_formula" else sentence.split("(")[0]
+        if code in ("no_formula", "no_quote_type"):
+            if str(reason).startswith(fixed):
+                return code
+        elif reason == sentence:
+            return code
+    return None
+
+
+_REBUILD_KEY = "cache_rebuild"
+_STORED_REBUILD_KEY = "$rebuild"
+
+
+def trace_indexes(conn, reply: dict) -> dict:
+    """{field: index} of the entry this call appended to the node's `field_traces`, for each field of the reply's
+    `field_traces_delta`. Read inside the write's transaction, so it is the last entry of each list."""
+    delta = reply.get("field_traces_delta")
+    if not delta:
+        return {}
+    node = _node(conn, reply.get("node_id"))
+    traces = core._metadata_dict(node[1]).get("field_traces", {})
+    return {field: len(traces[field]) - 1 for field in delta}
+
+
+def minimal_form(tool: str, reply: dict, indexes: "dict | None" = None) -> dict:
+    """The stored form of a success reply: every `scalar` value as it is, every `echo` and `store_read` field
+    present (so key order is kept) but empty, and the post-commit slot under its stored name. No free text: a key
+    with no declared class raises ValueError, inside the write's transaction."""
+    declared = REPLY_FIELDS[tool]
+    form: dict = {}
+    for key, value in reply.items():
+        if key == _REBUILD_KEY:
+            form[_STORED_REBUILD_KEY] = value[core.POST_COMMIT_SLOT]
+        elif key not in declared:  # before every by-name branch below: they are not declarations
+            raise ValueError(f"{tool}: the reply key {key!r} has no declared field class")
+        elif declared[key] in (_E, _R):
+            form[key] = None
+        elif key == "edge" and isinstance(value, dict):
+            form[key] = {k: (None if declared.get(f"edge.{k}") == _E else v) for k, v in value.items()}
+        elif key == "field_traces_delta":
+            # The old value stays in the node: the row holds where to read it.
+            form[key] = {field: {"index": (indexes or {}).get(field), "changed_at": entry.get("changed_at")}
+                         for field, entry in value.items()}
+        elif key == "confidence_recompute" and isinstance(value, dict):
+            form[key] = {k: ({"code": _skip_code(v)} if k == "reason" else v) for k, v in value.items()}
+        elif key == "old_status":
+            form[key] = value if value in _TASK_STATUSES else None
+        elif key == "from_tier":
+            form[key] = value if value in _trust_mod.TIER_RANK else None
+        else:
+            form[key] = value
+    return form
+
+
+def echo_values(tool: str, params: dict) -> dict:
+    """The `echo` fields of this call's reply, from its own params (and the body's own normalisation)."""
+    if tool == "engram_update_person":
+        updates = params.get("updates") or {}
+        return {"updated_fields": {f: _trust_mod._person_field_value(f, v) for f, v in updates.items()}}
+    if tool == "engram_update_lesson":
+        return {"updated_fields": dict(params.get("updates") or {})}
+    if tool == "engram_set_person_lineage":
+        parsed = _trust_mod._parse_model_id(str(params.get("model_id", "")).strip())
+        return {f"model_{k}": v for k, v in parsed.items()}
+    if tool == "engram_retype_edge":
+        return {"reason": params.get("reason", "")}
+    if tool in ("engram_register_exemplar", "engram_lesson_register_incident"):
+        return {"edge.note": params.get("note") or None}
+    return {}
+
+
+def _node(conn, node_id) -> "tuple | None":
+    row = conn.execute("SELECT claim, metadata, type, quote_type FROM nodes WHERE id = ?", (node_id,)).fetchone()
+    return None if row is None else (row[0], row[1], row[2], row[3])
+
+
+def store_values(conn, tool: str, form: dict) -> dict:
+    """The `store_read` fields of the reply `form` describes, read from the committed store. A field whose node
+    is no longer there is left out."""
+    out: dict = {}
+    if tool == "engram_update_task":
+        node = _node(conn, form.get("task_id"))
+        if node is not None:
+            out["description"] = node[0]
+            out["scope"] = core._metadata_dict(node[1]).get("scope", "routine")
+    elif tool in ("engram_register_exemplar", "engram_lesson_register_incident"):
+        node = _node(conn, form.get("target_id"))
+        if node is not None:
+            out["target_claim"] = node[0]
+    elif tool == "engram_add_special_moment":
+        node = _node(conn, form.get("person_id"))
+        if node is not None:
+            moments = core._metadata_dict(node[1]).get("special_moments", [])
+            out["special_moments"] = moments
+            out["slot_count"] = len(moments)
+    elif tool in ("engram_update_person", "engram_update_lesson"):
+        out["field_traces_delta"] = _old_values(conn, form)
+    elif tool == "engram_link_about" and "special_moment_suggestion" in form:
+        person_id = form.get("person_id")
+        node = _node(conn, person_id)
+        if node is not None:
+            name = core._metadata_dict(node[1]).get("name", person_id)
+            out["special_moment_suggestion"] = _cornerstone_mod._special_moment_suggestion(
+                person_id, name, form.get("node_id"))
+    elif tool == "engram_retype_edge":
+        recompute = form.get("confidence_recompute") or {}
+        code = (recompute.get("reason") or {}).get("code")
+        node = _node(conn, form.get("source_id")) if code else None
+        if node is not None:
+            out["confidence_recompute.reason"] = core.confidence_skip_reason(code, node[2], node[3])
+    return out
+
+
+def _old_values(conn, form: dict) -> dict:
+    """{field: old value} from the node's own trace: the entry at the stored index, and only if it carries the
+    stored `changed_at`. A field with no such entry is left out (an old value of null is a value, and is kept)."""
+    node = _node(conn, form.get("node_id"))
+    traces = core._metadata_dict(node[1]).get("field_traces") if node is not None else None
+    out: dict = {}
+    for field, stored in form.get("field_traces_delta", {}).items():
+        entries = traces.get(field) if isinstance(traces, dict) else None
+        index = stored.get("index")
+        entry = entries[index] if isinstance(entries, list) and isinstance(index, int) \
+            and 0 <= index < len(entries) else None
+        if isinstance(entry, dict) and "prior_value" in entry and entry.get("changed_at") == stored.get("changed_at"):
+            out[field] = entry["prior_value"]
+        else:
+            _LOG.warning("%s: the old value of field %r is not in the node's trace; left out of the reply",
+                         form.get("node_id"), field)
+    return out
+
+
+def render(tool: str, form: dict, params: dict, post_results: list, stored: dict) -> dict:
+    """The agent's reply from the stored form, the call's params, the post-commit results and the values read
+    from the store (`stored`, from `store_values`). The fresh answer and a replay both come through here."""
+    declared = REPLY_FIELDS[tool]
+    echoed = echo_values(tool, params)
+    reply: dict = {}
+    for key, value in form.items():
+        if key == _STORED_REBUILD_KEY:
+            if value < len(post_results):
+                reply[_REBUILD_KEY] = post_results[value]
+        elif declared.get(key) == _E:
+            reply[key] = echoed.get(key)
+        elif declared.get(key) == _R:
+            if key in stored:
+                reply[key] = stored[key]
+        elif key == "edge" and isinstance(value, dict):
+            reply[key] = {k: echoed.get(f"edge.{k}", v) for k, v in value.items()}
+        elif key == "field_traces_delta":
+            old = stored.get("field_traces_delta", {})
+            reply[key] = {field: {**({"prior_value": old[field]} if field in old else {}),
+                                  "changed_at": entry["changed_at"]}
+                          for field, entry in value.items()}
+        elif key == "confidence_recompute" and isinstance(value, dict):
+            block = {}
+            for k, v in value.items():
+                if k != "reason":
+                    block[k] = v
+                elif "confidence_recompute.reason" in stored:
+                    block[k] = stored["confidence_recompute.reason"]
+            reply[key] = block
+        else:
+            reply[key] = value
+    skipped = [r["detail"] for r in post_results if isinstance(r, dict) and r.get("status") == _SKIPPED]
+    if skipped:
+        reply["post_commit"] = {
+            "status": _SKIPPED,
+            "detail": "The write committed; do not repeat the call. Skipped after the commit: " + "; ".join(skipped),
+        }
+    return reply
+
+
+# --- the post-commit part -----------------------------------------------------------------------------------
+
+#: The tools whose body reaches a cache rebuild or the enactment reset. A cell measures this against the bodies.
+POST_COMMIT_TOOLS = frozenset({
+    "engram_add_edge", "engram_remove_edge", "engram_retype_edge", "engram_update_lesson",
+    "engram_lesson_register_incident", "engram_register_exemplar",
+})
+
+#: Run when a committed write's own list of post-commit calls cannot be recovered (its reply was too large to
+#: store). Rebuilds are derived from the store, so running all of them is safe.
+ALL_REBUILDS = (["incidents"], ["anchors"], ["triggers"])
+
+
+_SKIPPED = "skipped"
+
+
+def skipped_step(call) -> dict:
+    """The result of a post-commit call that did not run because a lock it needs was not free in time."""
+    name, *args = call
+    if name == "reset":
+        what = (f"the enactment count of {args[0]} was not reset; it stays as it was until the next exemplar or "
+                "incident registered against it")
+    else:
+        what = f"the {name} cache was not rebuilt; the next write that rebuilds it brings it up to date"
+    return {"status": _SKIPPED, "detail": f"a lock was not free in time, so {what}"}
+
+
+def run_post_commit(calls, lock_deadline: "float | None" = None) -> list:
+    """Run the deferred calls in order, after the commit, with a connection lent to `_get_db`. A failure is the
+    call's own result, never the write's: the bodies keep `{"status": "error", ...}` for a failed rebuild. With
+    `lock_deadline` (time.monotonic()) the enactment reset gives up on its file lock then, and says it was
+    skipped."""
+    results = []
+    for name, *args in calls:
+        try:
+            if name == "incidents":
+                result = core._rebuild_incidents_cache()
+            elif name == "anchors":
+                result = core._rebuild_cornerstone_anchors_cache()
+            elif name == "triggers":
+                result = core._rebuild_principle_triggers()
+            elif name == "reset":
+                result = core._reset_principle_enactments(*args, lock_deadline=lock_deadline)
+            else:
+                raise KeyError(name)
+        except core.PostCommitLockBusy:
+            _LOG.warning("post-commit %s skipped: its lock was not free in time", name)
+            result = skipped_step((name, *args))
+        except Exception as exc:  # noqa: BLE001 -- best-effort, as in the bodies
+            _LOG.warning("post-commit %s failed (%s)", name, type(exc).__name__)
+            result = {"status": "error", "detail": str(exc)}
+        results.append(result)
+    return results
+
+
+# --- read-back ----------------------------------------------------------------------------------------------
+
+
+def _bindable(text: str) -> bool:
+    """False for a string SQLite cannot encode (a lone surrogate): no node has it as its id."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def mentioned_ids(*values) -> list:
+    """Every short string in the params and the reply: the candidates for the read-back. They are only ever
+    bound as parameters; one that names no node matches no row, and one that cannot be bound is left out."""
+    found: set = set()
+    pending = list(values)
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str) and 0 < len(value.strip()) <= 256 and _bindable(value):
+            found.add(value.strip())
+    return sorted(found)
+
+
+def write_snapshot(conn, ids) -> list:
+    """The columns a write of this unit sets, for each of `ids` that is a node, and the edges leaving it. The
+    columns a read also restamps (utility, recall, importance score) are left out."""
+    snapshot: list = []
+    for node_id in ids:
+        row = conn.execute(
+            "SELECT id, status, is_current, metadata, trust_tier, importance_base, confidence "
+            "FROM nodes WHERE id = ?", (node_id,)).fetchone()
+        if row is None:
+            continue
+        snapshot.append(tuple(row))
+        snapshot.extend(tuple(edge) for edge in conn.execute(
+            "SELECT source_id, target_id, relation, metadata FROM edges WHERE source_id = ? "
+            "ORDER BY target_id, relation", (node_id,)).fetchall())
+    return snapshot

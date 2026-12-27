@@ -45,6 +45,7 @@ import pytest
 
 from _owner_platform import requires_linux_owner
 from _owner_store import stamp_current_schema
+from _s41_harness import EXPECTED as TOOL_WRITE_NAMES  # the fourteen tool writes (#5437), by name
 
 _SRC_ENGRAM = str(Path(__file__).resolve().parent.parent / "src" / "engram")
 if _SRC_ENGRAM not in sys.path:
@@ -677,8 +678,10 @@ def test_chain_is_in_the_method_table_displacement_guarded_with_no_registration_
     -> red. No registration verb exists on the dispatch surface."""
     assert "chain" in chain_owner._methods
     assert "chain" not in eo.NO_STORE_METHODS
-    assert {"ping", "snapshot", "read", "df", "chain", "confidence_by_type", "user_version", "store_class", "use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen", "cascade_unblock_start", "cascade_unblock_end", "cascade_unblock_get", "publish_prepared_embeddings", "ensure_setup"} | set(eo.TOOL_READ_METHODS) == set(chain_owner._methods)  # the four pure-read tool methods: #5297; store_class: #5098; user_version: #2652 row 43; publish_prepared_embeddings: #4651; use_reward: #3822; advance_moment_cursor: #3856; fill_embeddings / finish_embedding_regen: #3879; cascade_unblock_*: #4421
-    assert not [m for m in chain_owner._methods if re.search(r"regist", m, re.I)]
+    assert {"ping", "snapshot", "read", "df", "chain", "confidence_by_type", "user_version", "store_class", "use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen", "cascade_unblock_start", "cascade_unblock_end", "cascade_unblock_get", "publish_prepared_embeddings", "ensure_setup"} | set(eo.TOOL_READ_METHODS) | TOOL_WRITE_NAMES == set(chain_owner._methods)  # the four pure-read tool methods: #5297; store_class: #5098; user_version: #2652 row 43; publish_prepared_embeddings: #4651; use_reward: #3822; advance_moment_cursor: #3856; fill_embeddings / finish_embedding_regen: #3879; cascade_unblock_*: #4421
+    # #5437: two tool writes are named for their tools and are no registration verb; these two names only
+    assert not [m for m in chain_owner._methods if re.search(r"regist", m, re.I)
+                and m not in ("engram_register_exemplar", "engram_lesson_register_incident")]
     tree = ast.parse(Path(eo.__file__).read_text(encoding="utf-8"))
     fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_dispatch")
     lits = [n.value for n in ast.walk(fn) if isinstance(n, ast.Constant) and isinstance(n.value, str)]

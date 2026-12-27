@@ -40,6 +40,7 @@ import test_4651_a2_owner_op as pp  # noqa: E402
 import test_engramd_fill_embeddings_3879 as fe  # noqa: E402
 import test_engramd_use_reward_3822 as ur  # noqa: E402
 from test_4651_a2_owner_op import _pin_modules  # noqa: E402,F401  (autouse: the publish op's module pinning)
+from _s41_harness import EXPECTED as TOOL_WRITE_NAMES  # the fourteen tool writes (#5437), by name
 
 pytestmark = requires_linux_owner
 
@@ -651,7 +652,8 @@ def test_h_every_write_method_is_classified_exactly_once():
     assert lg.RECORDING_OPS | set(lg.OFF_LEDGER_OPS) == eo.WRITE_METHODS
     assert not lg.RECORDING_OPS & set(lg.OFF_LEDGER_OPS)
     assert all(isinstance(reason, str) and reason for reason in lg.OFF_LEDGER_OPS.values())
-    assert lg.RECORDING_OPS == set(RECORDING), "a new recording op needs a case in this file"
+    # the fourteen tool writes have their ledger cases in the test_s41_*_5437.py files
+    assert lg.RECORDING_OPS == set(RECORDING) | TOOL_WRITE_NAMES, "a new recording op needs a case in this file"
 
 
 def test_h_every_recording_ops_guard_admits_the_ledger_and_writes_one_row(case):
