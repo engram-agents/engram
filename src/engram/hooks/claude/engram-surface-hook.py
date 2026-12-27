@@ -4893,7 +4893,7 @@ def _main_impl():
         if refusal.kind != "error":
             _advice = "The recall daemon answered, so do not relaunch it."
         else:
-            _advice = "The recall daemon's log has the error."
+            _advice = "The recall daemon's log may name the error."
             if result is not None:  # only the keyword fallback can have filled it
                 _advice = ("A keyword-only search was used instead; it can miss what recall would find. "
                            + _advice)

@@ -529,10 +529,10 @@ def _refused_line(reason):
 
 
 ERROR_LINE = (f"[ENGRAM: recall failed for this prompt (reason: error). {_HEAD_TEXT} "
-              "The recall daemon's log has the error.]")
+              "The recall daemon's log may name the error.]")
 ERROR_LINE_KEYWORDS = (f"[ENGRAM: recall failed for this prompt (reason: error). {_HEAD_TEXT} "
                        "A keyword-only search was used instead; it can miss what recall would find. "
-                       "The recall daemon's log has the error.]")
+                       "The recall daemon's log may name the error.]")
 
 
 @pytest.mark.parametrize("kind", ["rejected", "unavailable"])

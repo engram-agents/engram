@@ -282,7 +282,7 @@ def handle_client(conn, client):
             _, refusal = read_daemon_reply(response)
             if refusal is not None:
                 response = {"status": "refused", **refusal._asdict()}
-                try:  # the only trace of the error's text; never the query
+                try:  # the only trace of the error's text; the query itself is not logged
                     print(
                         f"[engram-daemon] recall refused: kind={refusal.kind} reason={refusal.reason} "
                         f"detail={refusal.detail}",
