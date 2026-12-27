@@ -2416,8 +2416,8 @@ def test_f_a_failure_while_preparing_the_vector_is_not_reported_as_a_client_bug(
     reply = json.loads(text)
     assert (reply.get("status"), reply.get("reason")) == ("unavailable", "vectors_not_prepared"), reply
     assert reply["tool"] == SURFACE, reply
-    assert reply["detail"] == ("preparing the query's vector failed in this server process (RuntimeError); "
-                               "the owner was not asked"), reply
+    assert reply["detail"] == ("preparing the vectors for this request failed in this server process "
+                               "(RuntimeError); the owner was not asked"), reply
     assert marker not in text, text
     assert f"engramd.{EMBED_FLAG}" in text and "tool_reads_via_owner" not in text, text
     assert tap.served == ["ping"], tap.served
@@ -2580,3 +2580,56 @@ def test_g_an_owner_started_without_the_plugin_root_protects_what_the_server_doe
         monkeypatch.setattr(env.ec, "read", real_read)
     assert asked == ["ping", PATTERN], asked
     assert normalise(owned) == normalise(direct)
+
+
+# ===================================================================================== G: preparing the vectors fails
+
+
+def _assert_not_prepared(text: str, detail: str):
+    reply = json.loads(text)
+    assert (reply.get("status"), reply.get("reason")) == ("unavailable", "vectors_not_prepared"), reply
+    assert reply["tool"] == PATTERN, reply
+    assert reply["detail"] == detail, reply
+    assert reply["agent_steps"][0] == "Do not retry in a loop: the failure is in this server, not in the owner.", reply
+    assert "zzmarkerword" not in text, text
+    assert f"engramd.{EMBED_FLAG}" in text and "tool_reads_via_owner" not in text, text
+
+
+@requires_linux_owner
+def test_g_a_failure_before_the_first_pattern_call_says_the_owner_was_not_asked(fx, monkeypatch):
+    """G (contract 3). `is_available` raises: `vectors_not_prepared`, never `client_raised`, and no tool request.
+    Mutant: leave the step before the loop outside `_preparing_vectors`."""
+    def boom(*args, **kwargs):
+        raise RuntimeError("broken while preparing zzmarkerword")
+
+    monkeypatch.setattr(fx.core._embedder, "is_available", boom)
+    fx.set_flag(True)
+    with fx.owner() as o:
+        tap = Tap(o)
+        text = fx.call(PATTERN, pattern_payload(OQA))
+    _assert_not_prepared(text, "preparing the vectors for this request failed in this server process (RuntimeError); "
+                               "the owner was not asked")
+    assert tap.served == ["ping"], tap.served
+
+
+class _UnreadableVector(list):
+    def __iter__(self):
+        raise RuntimeError("broken while packing zzmarkerword")
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("vector,type_name", [
+    pytest.param(["zzmarkerword"], "error", id="holds_a_string"),
+    pytest.param(_UnreadableVector([0.0]), "RuntimeError", id="cannot_be_read"),
+])
+def test_g_a_failure_in_a_later_round_says_the_owner_had_asked(fx, monkeypatch, vector, type_name):
+    """G (contract 3). The packing fails after a `needs_vectors` answer: the same reason, and the detail says the
+    owner had asked; one tool request in all. Mutant: the later round uses the default (not asked)."""
+    monkeypatch.setattr(fx.core._embedder, "embed_batch", lambda texts, model: [vector] * len(texts))
+    fx.set_flag(True)
+    with fx.owner() as o:
+        tap = Tap(o)
+        text = fx.call(PATTERN, pattern_payload(OQA))
+    _assert_not_prepared(text, f"preparing the vectors for this request failed in this server process ({type_name}); "
+                               "the owner had asked for them, and no further request was sent")
+    assert tap.served == ["ping", PATTERN], tap.served

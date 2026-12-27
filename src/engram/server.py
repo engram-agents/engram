@@ -1780,17 +1780,18 @@ def _surface_vectors(payload_json: str) -> dict:
 
 
 class _VectorsNotPrepared(Exception):
-    """Preparing a request's vectors failed in this process. The one argument is the original error's type NAME."""
+    """Preparing a request's vectors failed in this process. The arguments are the original error's type NAME and
+    whether the owner had already been asked for this tool's answer."""
 
 
 @contextlib.contextmanager
-def _preparing_vectors():
+def _preparing_vectors(owner_asked: bool = False):
     """Any `Exception` raised inside the block leaves it as `_VectorsNotPrepared`, without the original's text (which
     may hold a query text)."""
     try:
         yield
     except Exception as exc:
-        raise _VectorsNotPrepared(type(exc).__name__) from None
+        raise _VectorsNotPrepared(type(exc).__name__, owner_asked) from None
 
 
 def _surface_read(payload_json: str) -> str:
@@ -1812,8 +1813,9 @@ def _pattern_read_exchange(ec, sock, payload_json: str):
     owner answers `needs_vectors`, the new texts are embedded and every vector obtained so far is sent again. Returns
     the owner client's last answer, or a refusal string made here."""
     tool = "engram_query_pattern"
-    model = core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL)
-    available = core._embedder.is_available()
+    with _preparing_vectors():
+        model = core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL)
+        available = core._embedder.is_available()
     lent: dict = {}  # text -> its vector as sent
     calls = 0
     while True:
@@ -1845,13 +1847,15 @@ def _pattern_read_exchange(ec, sock, payload_json: str):
         if vectors is None:
             available, lent = False, {}
             continue
-        if len(vectors) != len(new):
-            return _tool_read_rejected(
-                tool, "vector_count_mismatch",
-                f"the embedder returned {len(vectors)} vectors for {len(new)} texts",
-                "report this; set engramd.embedding_reads_via_owner to false in $ENGRAM_HOME/config.json meanwhile")
-        for text, vector in zip(new, vectors):
-            lent[text] = base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
+        with _preparing_vectors(owner_asked=True):
+            if len(vectors) != len(new):
+                return _tool_read_rejected(
+                    tool, "vector_count_mismatch",
+                    f"the embedder returned {len(vectors)} vectors for {len(new)} texts",
+                    "report this; set engramd.embedding_reads_via_owner to false in $ENGRAM_HOME/config.json "
+                    "meanwhile")
+            for text, vector in zip(new, vectors):
+                lent[text] = base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
 
 
 def _query_pattern_read(payload_json: str) -> str:
@@ -1950,10 +1954,13 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
         else:
             answer = pinged
     except _VectorsNotPrepared as exc:
+        type_name, owner_asked = exc.args
+        went = "the owner had asked for them, and no further request was sent" if owner_asked else \
+            "the owner was not asked"
         return _tool_read_unavailable(
             tool, "vectors_not_prepared",
-            f"preparing the query's vector failed in this server process ({exc}); the owner was not asked",
-            ["Do not retry in a loop: the failure is in this server, before the owner was asked."],
+            f"preparing the vectors for this request failed in this server process ({type_name}); {went}",
+            ["Do not retry in a loop: the failure is in this server, not in the owner."],
             ["Report the Detail line; the MCP server's stderr may say more."], flag_key=flag_key,
         )
     except Exception as exc:  # `ec.read` does not raise by contract; belt
