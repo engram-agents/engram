@@ -2286,13 +2286,16 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
 
         # Gate passed — query the daemon with the novel terms.
         result = _query_recall_daemon(" ".join(novel))
-        # #5463: a refusal spends the novelty budget as a missing answer does, under its own outcome name.
-        refused = isinstance(result, DaemonRefusal)
-        if refused:
-            result = None
-        turn.update(now=now, novel=novel, result=result, ids=[], cut={}, skipped=0, text="")
+        # #5463: a refusal and no answer each spend the novelty budget as an empty answer does, under their
+        # own outcome names; only an answer is recorded as "no_matches". `source` is for the route ledger.
+        source = "daemon"
+        if isinstance(result, DaemonRefusal):
+            source, result = "refused", None
+        elif result is None:
+            source = "no_answer"
+        turn.update(now=now, novel=novel, result=result, source=source, ids=[], cut={}, skipped=0, text="")
         if not result or not result.get("match_count"):
-            turn["outcome"] = "daemon_refused" if refused else "no_matches"
+            turn["outcome"] = {"refused": "daemon_refused", "no_answer": "no_answer"}.get(source, "no_matches")
             return _remember(memory, now, terms, [])
 
         recent_ids = {i for _, i in memory["ids"]}
@@ -2399,8 +2402,8 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
     # Route ledger (#3458 A): one line per gate-passing fire when the
     # probe is live for this session (opt-in by presence, fail-open --
     # see _hooklib.write_route_ledger). Observation only. This route has
-    # no FTS fallback (daemon-only), so source is always "daemon"; a
-    # daemon that returned nothing records zero candidates.
+    # no FTS fallback (daemon-only), so source is "daemon" (an answer),
+    # "refused" or "no_answer" (#5463); the last two record zero candidates.
     recall_query = " ".join(novel)  # the query the daemon was asked
 
     def _route_ledger(result_, shown_: list, cut_: dict) -> None:
@@ -2414,7 +2417,7 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
                 "tool_recall", hook_input.get("session_id"),
                 tool_fire_key(hook_input.get("tool_name"), hook_input.get("tool_input")),
                 recall_query, result_, shown_, cut_,
-                source="daemon", default_cut="not_in_pool",
+                source=turn["source"], default_cut="not_in_pool",
                 extra={"novel_terms": list(novel)},
                 read_conn=_rc,
                 on_failure=lambda _e: _record_owner_failure("focused_ids", _e),
