@@ -625,3 +625,18 @@ def test_a_focus_write_that_does_not_read_back_is_not_durable(env, monkeypatch, 
     with env.owner() as o:
         reply = send(env, o, scen, "cell-readback")
     assert undone and reply["status"] == "ok" and reply["verdict"] == "indeterminate", (undone, reply)
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("name", ["focus_new", "load_other", "swap_two"])
+def test_a_failed_recall_restamp_fails_the_whole_call(env, name):
+    """The restamp runs in its own savepoint, which the direct path lets fail quietly. Under the owner write it rolls
+    the call back. Mutant: the owner path absorbing it too (the fault-at-each-statement cell skips the savepoint)."""
+    scen = scenario(name)
+    home = env.arm()
+    before = store_rows(home)
+    with env.owner() as o:
+        proxy, answer = _faulted(env, o, scen.tool, env.text(scen.payload), text="SET importance_score")
+    assert proxy.fired, "the call never restamped"
+    assert answer["status"] != "ok", answer
+    assert store_rows(home) == before and ledger_rows(home, scen.tool) == []
