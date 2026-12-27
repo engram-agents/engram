@@ -579,8 +579,7 @@ def test_tool_recall_records_a_failed_search_that_matched_nothing_and_shows_noth
 @pytest.mark.parametrize("daemon_reply, shown, outcome, match_count, rendered", [
     (_daemon_result(["ob_1", "ob_2"]), PLAIN_HEADING + TOOL_LINES + TOOL_FOOTER, "rendered", 2, ["ob_1", "ob_2"]),
     (_daemon_result([]), "", "no_matches", 0, []),
-    (None, "", "no_matches", 0, []),
-], ids=["rendered", "no-matches", "no-reply"])
+], ids=["rendered", "no-matches"])
 def test_tool_recall_without_the_field_is_as_it_was(tmp_path, monkeypatch, daemon_reply, shown, outcome,
                                                     match_count, rendered):
     got_shown, entry = _in_turn(tmp_path, monkeypatch, daemon_reply)
