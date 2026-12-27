@@ -28,8 +28,8 @@ with an `-alpha` suffix during the alpha phase.
   `engram_query_pattern` is not part of this change. For every tool read the owner runs, a request whose deadline
   stopped a database statement is now answered with the deadline refusal, also when the tool code had caught the
   interruption and would have reported nothing found. With the flag on, a `query` or `embed_query` that is not a
-  string is refused. Only an embedding model with 384-value vectors works with the flag on. When the embedding model
-  cannot be loaded, the owner path answers from keywords alone.
+  string is refused when it would be embedded. Only an embedding model with 384-value vectors works with the flag on.
+  When the embedding model cannot be loaded, the owner path answers from keywords alone.
 - `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
   row or file with the reason (part of #5354).
 - In the Antigravity bundle, a PostToolUse hook records which model made each newly created node, in
