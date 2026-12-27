@@ -673,6 +673,10 @@ UNDONE = [
     # One column each: the members of an overwritten set, and the reason of a refreshed focus.
     ("save_overwrite", "UPDATE focus_sets SET node_ids = '[]' WHERE name = 'alpha'"),
     ("focus_refresh", "UPDATE nodes SET focus_reason = 'other' WHERE id = :o4"),
+    # The other columns of a saved set that a save or a load writes.
+    ("save_overwrite", "UPDATE focus_sets SET description = 'other' WHERE name = 'alpha'"),
+    ("save_overwrite", "UPDATE focus_sets SET created_at = 'other' WHERE name = 'alpha'"),
+    ("load_already_active", "UPDATE focus_sets SET last_loaded_at = 'other' WHERE name = 'gamma'"),
 ]
 
 
