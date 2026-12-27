@@ -2374,3 +2374,85 @@ def test_g_a_request_that_the_stores_texts_push_over_the_cap_is_refused_before_i
     assert _refused(reply, "request_too_large"), {k: str(v)[:200] for k, v in reply.items()}
     assert tap.served == ["ping", PATTERN], tap.served
     assert len(env.model.encoded) == 200, len(env.model.encoded)
+
+
+# ===================================================================================== preparing the vectors fails
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("broken", ["_get_embedding_config", "is_available"])
+def test_f_a_failure_while_preparing_the_vector_is_not_reported_as_a_client_bug(fx, monkeypatch, broken):
+    """An error raised while the request's vectors are prepared in this process: `unavailable` /
+    `vectors_not_prepared`, naming the error's type and this call's flag, never its text, with no tool request sent to
+    the owner and no store open here. Mutant: leave `params()` under the `client_raised` handler, or put the message
+    into the detail."""
+    marker = "zzmarkerword"
+
+    def boom(*args, **kwargs):
+        raise RuntimeError(f"broken while preparing {marker}")
+
+    real = fx.srv._surface_vectors
+
+    def prepare(payload_json):
+        with monkeypatch.context() as mp:  # broken only while the vectors are prepared
+            target = fx.core if broken == "_get_embedding_config" else fx.core._embedder
+            mp.setattr(target, broken, boom)
+            return real(payload_json)
+
+    monkeypatch.setattr(fx.srv, "_surface_vectors", prepare)
+    spy = OpenSpy(fx, monkeypatch)
+    fx.set_flag(True)
+    with fx.owner() as o:
+        tap = Tap(o)
+        spy.records.clear()  # the owner started on this thread
+        text = fx.call(SURFACE, SURFACE_PAYLOADS[0])
+        opens = [(kind, [n for _, n in stack][-4:]) for kind, _, stack in spy.attributed]
+    reply = json.loads(text)
+    assert (reply.get("status"), reply.get("reason")) == ("unavailable", "vectors_not_prepared"), reply
+    assert reply["tool"] == SURFACE, reply
+    assert reply["detail"] == ("preparing the query's vector failed in this server process (RuntimeError); "
+                               "the owner was not asked"), reply
+    assert marker not in text, text
+    assert f"engramd.{EMBED_FLAG}" in text and "tool_reads_via_owner" not in text, text
+    assert tap.served == ["ping"], tap.served
+    assert opens == [], opens
+    assert fx.model.encoded == [], fx.model.encoded
+
+
+@requires_linux_owner
+def test_control_the_owner_client_raising_on_the_tool_call_is_client_raised(fx, monkeypatch):
+    """Control. The vectors are prepared and then `ec.read` itself raises on the tool request: still `client_raised`.
+    Mutant: widen the preparation's handler to cover the tool request."""
+    real = fx.ec.read
+
+    def read(method, *args, **kwargs):
+        if method == "ping":
+            return real(method, *args, **kwargs)
+        raise RuntimeError("the client broke")
+
+    fx.set_flag(True)
+    with fx.owner():
+        monkeypatch.setattr(fx.ec, "read", read)
+        reply = json.loads(fx.call(SURFACE, SURFACE_PAYLOADS[0]))
+    assert (reply.get("status"), reply.get("reason")) == ("unavailable", "client_raised"), reply
+    assert reply["detail"] == "the owner client raised RuntimeError", reply
+
+
+@requires_linux_owner
+def test_b10_an_owner_that_cannot_load_the_extension_says_nothing_when_no_vector_was_used(fx, monkeypatch):
+    """B10. Loading fails in the owner, but the call searches by keywords only (`semantic: false`), so no lent vector
+    is used: no `vector_index` key, and the reply is the direct path's. Mutant: add the token whenever vectors were
+    lent."""
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    payload = json.dumps({"query": QUERY_TEXT, "semantic": False})
+    direct = fx.call(SURFACE, payload)
+    assert json.loads(direct)["match_count"] >= 1, direct
+    fx.set_flag(True)
+    _break_vector_extension(monkeypatch, fx, sqlite_vec)
+    with fx.owner() as o:
+        tap = Tap(o)
+        on = fx.call(SURFACE, payload)
+        assert o._tool_read_vec_failed is True, "the owner never tried to load the extension"
+    assert tap.served == ["ping", SURFACE], tap.served
+    assert "vector_index" not in json.loads(on), on
+    assert normalise(on) == normalise(direct), (on, direct)

@@ -28,7 +28,7 @@ STOP_HOOK   = REPO_ROOT / "src" / "engram" / "hooks" / "claude" / "engram-defere
 
 _STOP_STDIN_WITH_HIT = json.dumps({
     "session_id": "test-session",
-    "transcript_path": "",
+    "transcript_path": "/nonexistent/test-session.jsonl",
     "last_assistant_message": "Should I proceed with this? Just let me know if you want me to.",
 })
 
@@ -82,13 +82,14 @@ class TestStopHookCooldown:
             _write_cooldown(tmp, minutes_ago=1)
             _write_config(tmp, cooldown_minutes=10)
 
-            marker_path = Path(tmp) / "deference-detected.json"
+            marker_path = Path(tmp) / "state" / "minds" / "test-session" / "main" / "deference-detected.json"
             result = _run_hook(STOP_HOOK, {"ENGRAM_HOME": tmp}, stdin=_STOP_STDIN_WITH_HIT)
 
             assert result.returncode == 0
             assert not marker_path.exists(), (
                 "Stop hook wrote deference marker during cooldown window — should be suppressed"
             )
+            assert not (Path(tmp) / "deference-detected.json").exists()
             # Log should mention cooldown
             log_path = Path(tmp) / "deference-detector.log"
             if log_path.exists():
@@ -104,7 +105,7 @@ class TestStopHookCooldown:
             _write_cooldown(tmp, minutes_ago=15)
             _write_config(tmp, cooldown_minutes=10)
 
-            marker_path = Path(tmp) / "deference-detected.json"
+            marker_path = Path(tmp) / "state" / "minds" / "test-session" / "main" / "deference-detected.json"
             result = _run_hook(STOP_HOOK, {"ENGRAM_HOME": tmp}, stdin=_STOP_STDIN_WITH_HIT)
 
             assert result.returncode == 0
@@ -121,7 +122,7 @@ class TestStopHookCooldown:
             _write_config(tmp, cooldown_minutes=10)
             # Deliberately do NOT write deference-cooldown-at.txt
 
-            marker_path = Path(tmp) / "deference-detected.json"
+            marker_path = Path(tmp) / "state" / "minds" / "test-session" / "main" / "deference-detected.json"
             result = _run_hook(STOP_HOOK, {"ENGRAM_HOME": tmp}, stdin=_STOP_STDIN_WITH_HIT)
 
             assert result.returncode == 0
@@ -138,7 +139,7 @@ class TestStopHookCooldown:
             _write_cooldown(tmp, minutes_ago=1)
             _write_config(tmp, cooldown_minutes=0)
 
-            marker_path = Path(tmp) / "deference-detected.json"
+            marker_path = Path(tmp) / "state" / "minds" / "test-session" / "main" / "deference-detected.json"
             result = _run_hook(STOP_HOOK, {"ENGRAM_HOME": tmp}, stdin=_STOP_STDIN_WITH_HIT)
 
             assert result.returncode == 0

@@ -28,7 +28,9 @@ with an `-alpha` suffix during the alpha phase.
   stopped a database statement is now answered with the deadline refusal, also when the tool code had caught the
   interruption and would have reported nothing found. With the flag on, a `query` or `embed_query` that is not a
   string is refused when it would be embedded. Only an embedding model with 384-value vectors works with the flag on.
-  When the embedding model cannot be loaded, the owner path answers from keywords alone.
+  When the embedding model cannot be loaded, or embedding the query raises an error, the owner path answers from
+  keywords alone. With the flag on the query text is sent twice in one request, so a `query` that brings the request
+  over the client's 1 MiB cap is refused as `request_too_large`; the direct path has no such limit.
 - With `engramd.embedding_reads_via_owner` on, `engram_query_pattern` runs in the engramd owner too (second part of
   unit S-3b of #2652, part of #5438). The setting stays off unless written as `true`. For the two patterns that search
   by embedding, the owner names the texts it needs, the server embeds them and calls again, in at most three tool
@@ -133,6 +135,12 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- The deference detector's note belongs to the session whose reply it describes. It is kept in that
+  session's state folder, so a second session on the same data directory is no longer shown it and no longer
+  uses it up. A session with no usable id, or without the state module, still uses the old shared file
+  `deference-detected.json`. A session with its own place deletes such a file unshown, unless the loop is
+  another session's. The prompt hook also no longer ends with a traceback on a note or a stored loop prompt of
+  the wrong form [part of #5441].
 - `compact-request.py` now refuses a `--session` that is not a full session id (a shortened id, capitals, a
   placeholder). Before, it could write a request that no session uses, and the nap backstop hook then took
   the nap's compaction as already asked for. The deference prompt hook no longer ends with a traceback on a loop marker
