@@ -19,6 +19,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 from unittest.mock import patch
@@ -113,6 +114,7 @@ def test_an_answer_passes_unchanged(home, result):
     (_answer_with({"status": "unavailable", "reason": "no_socket", "error": "e", "detail": "d"}),
      "unavailable", "no_socket"),
     (_answer_with({"error": "bad payload"}), "error", "error"),
+    (_answer_with({"error": ""}), "error", "error"),
     ({"status": "refused", "kind": "rejected", "reason": "deadline_exceeded", "detail": "d"},
      "rejected", "deadline_exceeded"),
     ({"status": "refused", "kind": "error", "reason": "error", "detail": "d"}, "error", "error"),
@@ -292,10 +294,11 @@ class _Run:
     """One main() of the real prompt hook, with spies on the relaunch, the fallback, telemetry and ledger."""
 
     def __init__(self, monkeypatch, sock, *, fallback=None, config=None, home=None, real_fallback=False,
-                 prompt=PROMPT):
+                 prompt=PROMPT, packs=None, spawn_error=False, patches=None):
         if config is not None:
             (home / "config.json").write_text(json.dumps(config))
         self.relaunches, self.fallbacks, self.events, self.ledger = [], [], [], []
+        self.ledger_results = []
         run = self
 
         class _Emitter:
@@ -312,9 +315,22 @@ class _Run:
         monkeypatch.setitem(sys.modules, "engram_log_emitter", emitter)
         mod = _load(SURFACE_PATH, "surface_5463")
         mod.SOCKET_PATH = sock
-        monkeypatch.setattr(mod, "_spawn_daemon_relaunch", lambda script: run.relaunches.append(script))
+        def relaunch(script):
+            if spawn_error:
+                raise OSError("no spawn")
+            run.relaunches.append(script)
+
+        monkeypatch.setattr(mod, "_spawn_daemon_relaunch", relaunch)
+        if packs is not None:
+            monkeypatch.setattr(mod, "_query_attached_packs", lambda query, *a, **kw: [dict(p) for p in packs])
+        for name, value in (patches or {}).items():
+            monkeypatch.setattr(mod, name, value)
         monkeypatch.setattr(mod, "detect_harness", lambda: "claude-code")
-        monkeypatch.setattr(mod, "write_route_ledger", lambda *a, **kw: run.ledger.append(kw))
+        def ledger(*a, **kw):
+            run.ledger.append(kw)
+            run.ledger_results.append(a[4])
+
+        monkeypatch.setattr(mod, "write_route_ledger", ledger)
         real = mod.query_fts_fallback
 
         def spy(query, *a, **kw):
@@ -349,7 +365,8 @@ def _assert_refusal_line(run, kind):
     verb = "failed" if kind == "error" else "refused"
     assert f"recall {verb} for this prompt" in line.replace("was ", "")
     assert ("refused" in line) == (kind != "error")
-    assert REASONS[kind] in line and "engram_query" in line and "do not relaunch" in line
+    assert REASONS[kind] in line and "engram_query" in line
+    assert ("do not relaunch" in line) == (kind != "error")
     assert len(line) <= 400 and "zebrafish5463" not in line
     for absent in ("did not answer this prompt", "warming up", "surface daemon offline", "[ENGRAM Recall"):
         assert absent not in run.context
@@ -458,7 +475,216 @@ def test_a_fallback_that_is_itself_refused_shows_nothing(home, monkeypatch, kind
     assert "[ENGRAM Recall" not in run.context and len(run.refusal_lines()) == 1
     assert run.fire_data()["matched_ids"] == []
     mod = _load(SURFACE_PATH, "surface_5463_fts")
-    assert mod.query_fts_fallback("q") is None
+    got = mod.query_fts_fallback("q")
+    assert isinstance(got, mod.DaemonRefusal) and (got.kind, got.reason) == (kind, REASONS[kind])
+
+
+# ---------------------------------------------------------------- attached packs ---
+
+PACK = {"pack_id": "pk5463", "id": "x1", "type": "observation", "claim": "c", "confidence": 0.8,
+        "recall_summary": "pack5463 summary", "recall_keywords": ["kw"]}
+UNAVAILABLE_HEAD = "[ENGRAM Recall: own-graph unavailable; attached libraries:"
+ZERO_HEAD = "[ENGRAM Recall: 0 own-graph nodes match; attached libraries:"
+EMPTY = {"match_count": 0, "matched_ids": []}
+
+
+def _assert_pack_block(run, head, other):
+    lines = run.context.splitlines()
+    at = lines.index(head)
+    assert other not in run.context
+    assert lines[at + 1] == "  From attached libraries (read-only \u2014 cite, never import):"
+    assert "pk5463:x1" in lines[at + 2] and "pack5463 summary" in lines[at + 2]
+    assert lines[at + 3] == ("  Deep-read pack nodes: engram-pkg --pkg <pack-path> inspect <node-id> "
+                             "(pack-scoped recall lands in a later slice).]")
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_refusal_with_pack_hits_keeps_its_line_and_says_own_graph_unavailable(home, monkeypatch, kind):
+    with _serving(_real_daemon(_reply(kind))) as sock:
+        run = _Run(monkeypatch, sock, fallback=EMPTY, packs=[PACK])
+    assert len(run.refusal_lines()) == 1, run.context
+    _assert_pack_block(run, UNAVAILABLE_HEAD, "0 own-graph nodes match")
+
+
+def test_answer_with_no_match_and_pack_hits_is_unchanged(home, monkeypatch):
+    with _serving(_real_daemon(EMPTY)) as sock:
+        run = _Run(monkeypatch, sock, packs=[PACK])
+    _assert_pack_block(run, ZERO_HEAD, "own-graph unavailable")
+
+
+def test_no_answer_with_an_empty_fallback_and_pack_hits_is_unchanged(home, monkeypatch):
+    run = _Run(monkeypatch, str(home / "no-such.sock"), fallback=EMPTY, packs=[PACK])
+    _assert_pack_block(run, ZERO_HEAD, "own-graph unavailable")
+
+
+# ---------------------------------------------------------------- the line itself ---
+
+_HEAD_TEXT = ("This does NOT mean the graph has nothing on it: "
+              "call engram_query yourself later if it matters.")
+
+
+def _refused_line(reason):
+    return (f"[ENGRAM: recall was refused for this prompt (reason: {reason}). {_HEAD_TEXT} "
+            "The recall daemon answered, so do not relaunch it.]")
+
+
+ERROR_LINE = (f"[ENGRAM: recall failed for this prompt (reason: error). {_HEAD_TEXT} "
+              "The recall daemon's log has the error.]")
+ERROR_LINE_KEYWORDS = (f"[ENGRAM: recall failed for this prompt (reason: error). {_HEAD_TEXT} "
+                       "A keyword-only search was used instead; it can miss what recall would find. "
+                       "The recall daemon's log has the error.]")
+
+
+@pytest.mark.parametrize("kind", ["rejected", "unavailable"])
+def test_the_line_for_a_typed_refusal_is_unchanged(home, monkeypatch, kind):
+    with _serving(_real_daemon(_reply(kind))) as sock:
+        run = _Run(monkeypatch, sock, fallback=FALLBACK_ANSWER)
+    assert run.refusal_lines() == [_refused_line(REASONS[kind])]
+
+
+@pytest.mark.parametrize("fallback, config, line", [
+    (FALLBACK_ANSWER, None, ERROR_LINE_KEYWORDS),
+    (EMPTY, None, ERROR_LINE_KEYWORDS),
+    ({}, None, ERROR_LINE_KEYWORDS),
+    (None, None, ERROR_LINE),
+    (FALLBACK_ANSWER, OWNER_ON, ERROR_LINE),
+])
+def test_the_line_for_a_failed_recall(home, monkeypatch, fallback, config, line):
+    with _serving(_real_daemon(_reply("error"))) as sock:
+        run = _Run(monkeypatch, sock, fallback=fallback, config=config, home=home)
+    assert run.refusal_lines() == [line]
+    assert run.relaunches == []
+
+
+def test_the_refusal_line_comes_before_the_health_blocks(home, monkeypatch):
+    with _serving(_real_daemon(_reply("rejected"))) as sock:
+        run = _Run(monkeypatch, sock, patches={"_check_db_liveness": lambda path: (False, "boom5463")})
+    assert run.context.index(NOT_EMPTY) < run.context.index("DB liveness: FAILED (boom5463)")
+
+
+# ---------------------------------------------------------------- the fallback's query ---
+
+@pytest.mark.parametrize("how", ["failed_recall", "no_answer"])
+def test_the_fallback_is_given_the_recall_query_not_embed_query(home, monkeypatch, how):
+    patches = {
+        "_get_auto_surface_config": lambda: {
+            "idf_gate_enabled": False, "short_prompt_threshold_chars": 10_000,
+            "prev_response_tail_chars": 200},
+        "_read_prev_assistant_tail": lambda *a, **kw: "tail5463",
+    }
+    if how == "failed_recall":
+        with _serving(_real_daemon(_reply("error"))) as sock:
+            run = _Run(monkeypatch, sock, patches=patches)
+    else:
+        run = _Run(monkeypatch, str(home / "no-such.sock"), patches=patches)
+    assert [kw["extra"] for kw in run.ledger] == [{"embed_query": f"tail5463\n\n{PROMPT}"}]
+    assert run.fallbacks == [PROMPT]
+
+
+# ---------------------------------------------------------------- a fallback refused after no answer ---
+
+def _fake_client(monkeypatch, reply):
+    fake = types.ModuleType("engram_client")
+    fake.EngramClient = lambda **kw: _Client(reply)
+    monkeypatch.setitem(sys.modules, "engram_client", fake)
+    monkeypatch.setenv("ENGRAM_NO_EMBEDDINGS", "1")  # query_fts_fallback sets it; restored here
+
+
+@pytest.mark.parametrize("state, marker", [
+    ("relaunched", "did not answer this prompt"),
+    ("warming", "surface daemon warming up"),
+    ("critical", "ENGRAM CRITICAL"),
+])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_refused_fallback_after_no_answer_is_named(home, monkeypatch, kind, state, marker):
+    _fake_client(monkeypatch, _reply(kind))
+    if state == "warming":
+        (home / "daemon-launch-attempt").write_text(str(int(time.time())))
+    run = _Run(monkeypatch, str(home / "no-such.sock"), real_fallback=True, packs=[PACK],
+               spawn_error=state == "critical")
+    verb = "failed" if kind == "error" else "was refused"
+    line = (f"[ENGRAM: the keyword search used in its place {verb} too (reason: {REASONS[kind]}). "
+            "This does NOT mean the graph has nothing on it.]")
+    assert run.refusal_lines()[-1] == line and run.context.count(line) == 1
+    before = run.context.split("\n\n" + line)[0]
+    assert marker in before.split("\n\n")[-1], run.context  # right after the daemon line
+    _assert_pack_block(run, UNAVAILABLE_HEAD, "0 own-graph nodes match")
+    data = run.fire_data()
+    assert data["fallback_refused"] == f"{kind}:{REASONS[kind]}"
+    assert "recall_refused" not in data
+    assert data["matched_ids"] == [] and data["daemon_returned_none"] is True
+    assert data["fallback_to_fts"] is True
+    assert run.ledger_results == [None]
+    assert [kw["source"] for kw in run.ledger] == ["fallback"]
+
+
+def test_a_refused_fallback_after_no_answer_without_packs(home, monkeypatch):
+    _fake_client(monkeypatch, _reply("rejected"))
+    run = _Run(monkeypatch, str(home / "no-such.sock"), real_fallback=True)
+    assert "the keyword search used in its place was refused too" in run.context
+    assert "[ENGRAM Recall" not in run.context
+
+
+@pytest.mark.parametrize("reply", [{"match_count": 0}, RuntimeError("boom")], ids=["answered", "raised"])
+def test_a_fallback_that_is_not_refused_adds_no_line(home, monkeypatch, reply):
+    _fake_client(monkeypatch, reply)
+    run = _Run(monkeypatch, str(home / "no-such.sock"), real_fallback=True)
+    assert "did not answer this prompt" in run.context
+    assert "used in its place" not in run.context and run.refusal_lines() == []
+    assert "fallback_refused" not in run.fire_data()
+
+
+def test_a_refused_fallback_after_a_failed_recall_is_not_recorded_apart(home, monkeypatch):
+    _fake_client(monkeypatch, _reply("rejected"))
+    with _serving(_real_daemon(_reply("error"))) as sock:
+        run = _Run(monkeypatch, sock, real_fallback=True)
+    assert run.refusal_lines() == [ERROR_LINE]
+    assert "used in its place" not in run.context
+    data = run.fire_data()
+    assert "fallback_refused" not in data and data["recall_refused"] == "error:error"
+    assert run.ledger_results == [None]
+
+
+# ---------------------------------------------------------------- the daemon's log ---
+
+SECRET = "secretquery5463"
+
+
+def _refusal_log(err):
+    return [ln for ln in err.splitlines() if "recall refused" in ln]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_refusal_leaves_one_daemon_log_line(home, capsys, kind):
+    daemon = _daemon(_reply(kind))
+    body = json.loads(_daemon_bytes(daemon, {"query": SECRET}))
+    err = capsys.readouterr().err
+    assert _refusal_log(err) == [
+        f"[engram-daemon] recall refused: kind={kind} reason={REASONS[kind]} detail={body['detail']}"]
+    assert SECRET not in err
+
+
+@pytest.mark.parametrize("reply", [{}, {"match_count": 0}, RuntimeError("boom")])
+def test_an_answer_leaves_no_refusal_log_line(home, capsys, reply):
+    _daemon_bytes(_daemon(reply), {"query": SECRET})
+    assert _refusal_log(capsys.readouterr().err) == []
+
+
+def test_a_failing_stderr_does_not_change_the_reply(home, monkeypatch):
+    daemon = _daemon(_reply("rejected"))
+    wanted = _daemon_bytes(daemon, {"query": "q"})
+
+    class _Broken:
+        def write(self, text):
+            raise OSError("stderr is gone")
+
+        def flush(self):
+            raise OSError("stderr is gone")
+
+    monkeypatch.setattr(sys, "stderr", _Broken())
+    sent = _daemon_bytes(daemon, {"query": "q"})
+    monkeypatch.undo()
+    assert sent == wanted and json.loads(sent)["status"] == "refused"
 
 
 # ---------------------------------------------------------------- 8. the tool-time hook ---
@@ -500,13 +726,71 @@ def test_tool_hook_shows_nothing_and_names_the_refusal(home, monkeypatch, kind, 
         assert _outcomes(mod) == ["daemon_refused"]
 
 
-@pytest.mark.parametrize("how", ["empty_answer", "daemon_exception", "dead_socket"])
-def test_tool_hook_outcome_without_a_refusal_is_unchanged(home, monkeypatch, how):
-    reply = RuntimeError("boom") if how == "daemon_exception" else {"match_count": 0}
+def _route_spy(mod, monkeypatch):
+    written = []
+    monkeypatch.setattr(mod, "write_route_ledger",
+                        lambda *a, **kw: written.append((kw["source"], a[4], list(a[5]))))
+    return written
+
+
+@pytest.mark.parametrize("how, outcome, source", [
+    ("empty_answer", "no_matches", "daemon"),
+    ("empty_object", "no_matches", "daemon"),
+    ("daemon_exception", "no_answer", "no_answer"),
+    ("dead_socket", "no_answer", "no_answer"),
+])
+def test_tool_hook_outcome_without_a_refusal(home, monkeypatch, how, outcome, source):
+    reply = {"empty_answer": {"match_count": 0}, "empty_object": {},
+             "daemon_exception": RuntimeError("boom"), "dead_socket": {}}[how]
     with _serving(_real_daemon(reply)) as sock:
         mod = _tripwire(home, monkeypatch, str(home / "no-such.sock") if how == "dead_socket" else sock)
+        written = _route_spy(mod, monkeypatch)
         assert mod.check_in_turn_recall("replay5463", PAYLOAD) == ""
-    assert _outcomes(mod) == ["no_matches"]
+        assert _outcomes(mod) == [outcome]
+        # the novelty budget is spent in all three cases
+        assert mod.check_in_turn_recall("replay5463", PAYLOAD) == ""
+        assert _outcomes(mod) == [outcome]
+    assert [w[0] for w in written] == [source]
+    assert written[0][2] == []
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_tool_hook_route_ledger_names_a_refusal(home, monkeypatch, kind):
+    with _serving(_real_daemon(_reply(kind))) as sock:
+        mod = _tripwire(home, monkeypatch, sock)
+        written = _route_spy(mod, monkeypatch)
+        assert mod.check_in_turn_recall("replay5463", PAYLOAD) == ""
+    assert written == [("refused", None, [])]
+
+
+def test_tool_hook_refusal_later_than_the_socket_timeout_is_no_answer(home, monkeypatch):
+    asked = []
+
+    class _Short(socket.socket):
+        def settimeout(self, value):
+            if value == 2:  # the tool-time hook's own wait, made short for the cell
+                asked.append(value)
+                value = 0.05
+            super().settimeout(value)
+
+    body = (json.dumps({"status": "refused", "kind": "rejected", "reason": "deadline_exceeded",
+                        "detail": "d"}) + "\n").encode("utf-8")
+
+    def late(conn):
+        with conn:
+            conn.recv(65536)
+            time.sleep(0.3)
+            with contextlib.suppress(OSError):
+                conn.sendall(body)
+
+    with _serving(late) as sock:
+        mod = _tripwire(home, monkeypatch, sock)
+        written = _route_spy(mod, monkeypatch)
+        monkeypatch.setattr(socket, "socket", _Short)
+        assert mod.check_in_turn_recall("replay5463", PAYLOAD) == ""
+    assert asked == [2]
+    assert _outcomes(mod) == ["no_answer"]
+    assert [w[0] for w in written] == ["no_answer"]
 
 
 # ---------------------------------------------------------------- 9. the guard ---
