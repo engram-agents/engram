@@ -2645,6 +2645,8 @@ def engram_surface(payload_json: str) -> str:
     Returns:
         JSON with compact summary: type counts, special nodes, top claims,
         age range, stale/tainted counts, and matched node IDs for follow-up.
+        `semantic_search` is present, with or without matches, only when the
+        semantic search failed and only keywords were searched.
         On payload-parsing failure, returns {"error": "..."}.
 
     See _surface_impl for full semantics — kept callable with named kwargs for
@@ -2914,6 +2916,8 @@ def engram_query(payload_json: str) -> str:
             Per-result debug entries include: id, match_type, bm25_raw, relevance_normalized,
             similarity, composite_score, utility_score, importance_score, importance_base,
             confidence, surprise_score, recall_turn, util_amp, imp_amp, imp_norm_factor.
+        Both shapes carry a top-level `semantic_search` only when the semantic
+            search failed and only keywords were searched.
         On payload-parsing failure, returns {"error": "..."}.
 
     See _query_impl for full semantics — kept callable with named kwargs for
