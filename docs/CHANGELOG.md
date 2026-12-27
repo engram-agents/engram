@@ -37,9 +37,10 @@ with an `-alpha` suffix during the alpha phase.
   calls; if the owner still asks after the third, the call is refused as `vectors_unstable`. A request over the
   client's 1 MiB cap is refused as `request_too_large`; nothing is split or dropped. The server still records the usage
   event once per answered call. The owner writes the calibration line in `pattern_query_telemetry.jsonl`, for the calls
-  it answers. `stale_load_bearing` looks for the `CLAUDE.md` and skill files that protect a node under the owner
-  process's `HOME` and `CLAUDE_PLUGIN_ROOT`, so an owner started without them can list nodes that the server path
-  leaves out. How long the owner path takes on a large store is not measured.
+  it answers. `stale_load_bearing` reads the skill files that protect a node from `$CLAUDE_PLUGIN_ROOT/skills`, or,
+  when that is not a directory, from the `skills` folder beside its own code, so an owner started without the variable
+  reads the installed skill files too. The `CLAUDE.md` it reads is still found through the owner process's own `HOME`
+  and `ENGRAM_CLAUDE_MD_PATH`. How long the owner path takes on a large store is not measured.
 - `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
   row or file with the reason (part of #5354).
 - In the Antigravity bundle, a PostToolUse hook records which model made each newly created node, in

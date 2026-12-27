@@ -425,6 +425,16 @@ _PROTECTION_EDGE_DEGREE_FLOOR = 2
 _CITED_NODE_ID = re.compile(r"(?<![A-Za-z0-9])(?<![A-Za-z0-9]_)[a-z]{2}_[0-9]+")
 
 
+def _skills_root() -> Path:
+    """The plugin's skill files: `$CLAUDE_PLUGIN_ROOT/skills` when that is a directory, else `skills/` beside this
+    module (the plugin root when installed, `src/engram` in a source checkout). The second holds in the engramd
+    owner, whose service environment does not set the variable."""
+    plugin_root = os.environ.get("CLAUDE_PLUGIN_ROOT", "")
+    if plugin_root and (Path(plugin_root) / "skills").is_dir():
+        return Path(plugin_root) / "skills"
+    return Path(__file__).resolve().parent / "skills"
+
+
 def _load_protection_surfaces() -> tuple[set[str], set[str]]:
     """Read the auto-load / external-doc protection surfaces ONCE per scan.
 
@@ -453,15 +463,13 @@ def _load_protection_surfaces() -> tuple[set[str], set[str]]:
     except Exception:
         pass
     try:
-        plugin_root = os.environ.get("CLAUDE_PLUGIN_ROOT", "")
-        if plugin_root:
-            skills_root = Path(plugin_root) / "skills"
-            if skills_root.is_dir():
-                for md in skills_root.rglob("*.md"):
-                    try:
-                        doc_text_parts.append(md.read_text(errors="replace"))
-                    except Exception:
-                        continue
+        skills_root = _skills_root()
+        if skills_root.is_dir():
+            for md in skills_root.rglob("*.md"):
+                try:
+                    doc_text_parts.append(md.read_text(errors="replace"))
+                except Exception:
+                    continue
     except Exception:
         pass
 

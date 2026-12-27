@@ -45,8 +45,10 @@ import contextlib
 import hashlib
 import json
 import math
+import os
 import random
 import re
+import shutil
 import sqlite3
 import struct
 import subprocess
@@ -59,6 +61,7 @@ from pathlib import Path
 
 import pytest
 
+import test_s3a_tool_reads_5297
 from _owner_platform import requires_linux_owner
 from test_s3a_tool_reads_5297 import ABSENT, Env, FakeOwner, OpenSpy, _guidance, real_owner_process
 
@@ -2481,4 +2484,99 @@ def test_g_the_patterns_with_a_list_are_the_patterns_that_embed(fx, monkeypatch)
     assert embed and listed == embed, (sorted(listed), sorted(embed))
 
 
-# ========
+# ===================================================================================== G: the skills folder
+
+# Built, not written out: no node id appears in a committed file.
+CITED_BESIDE, CITED_BY_VARIABLE = "ob" + "_900001", "ob" + "_900002"
+
+
+def _skill_file(root: Path, text: str) -> Path:
+    path = root / "skills" / "some-skill" / "SKILL.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _flat_plugin(tmp_path, cited: str) -> Path:
+    """The modules laid out as in the installed plugin (at its root, `skills/` beside them), with one skill file."""
+    root = tmp_path / "plugin"
+    shutil.copytree(SRC, root, ignore=shutil.ignore_patterns("skills", "__pycache__"))
+    _skill_file(root, f"See `{cited}`.\n")
+    return root
+
+
+def _cited_in_a_fresh_process(root: Path, tmp_path, plugin_root=None) -> list:
+    """The ids the protection scan reads as cited, by the copy of `engram_query` in `root`."""
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    environ = {k: v for k, v in os.environ.items() if k != "CLAUDE_PLUGIN_ROOT"}
+    environ.update(HOME=str(home), ENGRAM_HOME=str(home / "data"), ENGRAM_CLAUDE_MD_PATH=str(home / "none.md"))
+    if plugin_root is not None:
+        environ["CLAUDE_PLUGIN_ROOT"] = str(plugin_root)
+    code = ("import json, engram_query as q; "
+            "print(json.dumps([q.__file__, sorted(q._load_protection_surfaces()[0])]))")
+    out = subprocess.run([sys.executable, "-c", code], cwd=root, env=environ, capture_output=True, text=True,
+                         timeout=60)
+    assert out.returncode == 0, out.stderr
+    loaded, cited = json.loads(out.stdout.splitlines()[-1])
+    assert Path(loaded).resolve().parent == root.resolve(), loaded
+    return cited
+
+
+def test_g_without_the_plugin_root_variable_the_skills_beside_the_module_protect(tmp_path):
+    """G (contract 2a). Installed layout, `CLAUDE_PLUGIN_ROOT` unset: an id named in a skill file is cited. Mutant:
+    read the skills only under the variable."""
+    root = _flat_plugin(tmp_path, CITED_BESIDE)
+    assert _cited_in_a_fresh_process(root, tmp_path) == [CITED_BESIDE]
+
+
+def test_g_the_plugin_root_variables_skills_folder_wins(tmp_path):
+    """G (contract 2b, control). The variable names a root with a `skills` folder: that folder is read, and the one
+    beside the module is not. Mutant: prefer the folder beside the module, or read both."""
+    root = _flat_plugin(tmp_path, CITED_BESIDE)
+    other = tmp_path / "other"
+    _skill_file(other, f"See `{CITED_BY_VARIABLE}`.\n")
+    assert _cited_in_a_fresh_process(root, tmp_path, plugin_root=other) == [CITED_BY_VARIABLE]
+
+
+def test_g_a_plugin_root_without_a_skills_folder_leaves_the_folder_beside_the_module(tmp_path):
+    """G (contract 2). The variable is set but holds no `skills` directory: the folder beside the module is read.
+    Mutant: take the variable's path whenever the variable is set."""
+    root = _flat_plugin(tmp_path, CITED_BESIDE)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert _cited_in_a_fresh_process(root, tmp_path, plugin_root=empty) == [CITED_BESIDE]
+
+
+@requires_linux_owner
+def test_g_an_owner_started_without_the_plugin_root_protects_what_the_server_does(own_env, monkeypatch, tmp_path):
+    """G (contract 2c). A real owner process started WITHOUT `CLAUDE_PLUGIN_ROOT` and a direct call WITH it give the
+    same `stale_load_bearing` reply, on a store where a skill file protects one node. Mutant: the owner reads no skill
+    file without the variable."""
+    env = own_env()
+    monkeypatch.setenv("ENGRAM_CLAUDE_MD_PATH", str(tmp_path / "none.md"))
+    root = _flat_plugin(tmp_path, "nothing")
+    payload = pattern_payload(STALE)
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(root))
+    unprotected = [r["id"] for r in json.loads(env.call(PATTERN, payload))["results"]]
+    assert unprotected, "the store must give the pattern something to protect"
+    cited = unprotected[0]
+    _skill_file(root, f"See `{cited}`.\n")
+    direct = env.call(PATTERN, payload)
+    assert cited not in [r["id"] for r in json.loads(direct)["results"]], direct
+    monkeypatch.delenv("CLAUDE_PLUGIN_ROOT")
+    env.set_flag(True)
+    monkeypatch.setattr(test_s3a_tool_reads_5297, "SRC", root)  # the owner process runs the installed layout
+    asked = []
+    real_read = env.ec.read
+
+    def spy_read(method, *a, **k):
+        asked.append(method)
+        return real_read(method, *a, **k)
+
+    with real_owner_process(env):
+        monkeypatch.setattr(env.ec, "read", spy_read)
+        owned = env.call(PATTERN, payload)
+        monkeypatch.setattr(env.ec, "read", real_read)
+    assert asked == ["ping", PATTERN], asked
+    assert normalise(owned) == normalise(direct)
