@@ -439,13 +439,16 @@ def trace_indexes(conn, reply: dict) -> dict:
 
 def minimal_form(tool: str, reply: dict, indexes: "dict | None" = None) -> dict:
     """The stored form of a success reply: every `scalar` value as it is, every `echo` and `store_read` field
-    present (so key order is kept) but empty, and the post-commit slot under its stored name. No free text."""
+    present (so key order is kept) but empty, and the post-commit slot under its stored name. No free text: a key
+    with no declared class raises ValueError, inside the write's transaction."""
     declared = REPLY_FIELDS[tool]
     form: dict = {}
     for key, value in reply.items():
         if key == _REBUILD_KEY:
             form[_STORED_REBUILD_KEY] = value[core.POST_COMMIT_SLOT]
-        elif declared.get(key) in (_E, _R):
+        elif key not in declared:  # before every by-name branch below: they are not declarations
+            raise ValueError(f"{tool}: the reply key {key!r} has no declared field class")
+        elif declared[key] in (_E, _R):
             form[key] = None
         elif key == "edge" and isinstance(value, dict):
             form[key] = {k: (None if declared.get(f"edge.{k}") == _E else v) for k, v in value.items()}

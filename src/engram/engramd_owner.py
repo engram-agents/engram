@@ -6787,32 +6787,49 @@ class EngramdOwner:
 
     def _tool_write_finish(self, tw, entry, text: str, answer: dict) -> dict:
         """After the write (fresh or replayed), outside its transaction: run the deferred post-commit calls, read
-        the reply's store-read fields, and render the reply. The server's ack carries no store access of its own."""
+        the reply's store-read fields, and render the reply. The server's ack carries no store access of its own.
+        Once the write has committed, no answer from here may lose that fact: what raises is logged, and the answer
+        carries `commit`."""
         tool = entry.method
         if answer.get("status") != "ok":
             # A committed write whose reply cannot be given still owes its rebuilds.
             if tool in tw.POST_COMMIT_TOOLS and answer.get("commit") in ("committed", "committed_unverified"):
-                with self._tool_post_commit_lock:
-                    self._tool_write_reading(tw, lambda conn: tw.run_post_commit(tw.ALL_REBUILDS))
+                try:
+                    with self._tool_post_commit_lock:
+                        self._tool_write_reading(tw, lambda conn: tw.run_post_commit(tw.ALL_REBUILDS))
+                except Exception as exc:  # noqa: BLE001 -- the committed refusal is the answer either way
+                    logging.getLogger("engramd_owner").error(
+                        "%s: the rebuilds of a committed write did not run (%s)", tool, type(exc).__name__,
+                        exc_info=True)
             return answer
         result, verdict = answer["result"], answer.get("verdict")
         duplicate = bool(result.get("duplicate"))
         if "raw" in result:
             return {"status": "ok", "result": {"reply": result["raw"], "banner": result["finished"],
                                                "duplicate": False, "verdict": None}}
-        params = json.loads(text)
-        form = (result["form"] if "form" in result
-                else tw.minimal_form(tool, result["reply"], result["trace_index"]))
+        try:
+            params = json.loads(text)
+            form = (result["form"] if "form" in result
+                    else tw.minimal_form(tool, result["reply"], result["trace_index"]))
 
-        def build(conn):
-            post_results = tw.run_post_commit(result["post"])
-            stored = lg.agent_payload(tw.store_values(conn, tool, form))
-            return tw.render(tool, form, params, post_results, stored)
+            def build(conn):
+                post_results = tw.run_post_commit(result["post"])
+                stored = lg.agent_payload(tw.store_values(conn, tool, form))
+                return tw.render(tool, form, params, post_results, stored)
 
-        with self._tool_post_commit_lock:
-            reply = self._tool_write_reading(tw, build)
+            with self._tool_post_commit_lock:
+                reply = self._tool_write_reading(tw, build)
+            rendered = json.dumps(reply)
+        except Exception as exc:  # noqa: BLE001 -- committed: never the generic `internal_error`, which has no `commit`
+            logging.getLogger("engramd_owner").error(
+                "%s: the reply of a committed write could not be built (%s)", tool, type(exc).__name__, exc_info=True)
+            return {**_df_rejection(
+                "committed_reply_unbuildable",
+                f"the write committed, but its reply could not be built ({type(exc).__name__})",
+                "the change is committed: read the current state back, do not repeat the call"),
+                "commit": "committed" if verdict == LEDGER_DURABLE else "committed_unverified", "verdict": verdict}
         return {"status": "ok", "verdict": verdict,
-                "result": {"reply": json.dumps(reply), "banner": True, "duplicate": duplicate, "verdict": verdict}}
+                "result": {"reply": rendered, "banner": True, "duplicate": duplicate, "verdict": verdict}}
 
     def _tool_write_reading(self, tw, fn):
         """`fn(conn)` with a fresh read-only connection that is also the one `_get_db` lends."""

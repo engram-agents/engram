@@ -990,3 +990,165 @@ def test_an_in_set_old_value_is_kept_and_the_rebuilt_reply_equals_the_direct_one
         reply.pop("edit_history_id", None)
         replies.append(reply)
     assert replies[0][key] == old and replies[1] == replies[0], replies
+
+
+# --- a committed write whose reply cannot be built (#5437) -------------------------------------------------------
+
+#: one append, one refused-if-landed with a rebuild, one update.
+UNBUILDABLE = ["add_edge", "add_special_moment", "update_task_note"]
+BREAKS = {  # the three calls made after the commit
+    "store_read": ("store_values", sqlite3.OperationalError("database is locked")),
+    "run_post_commit": ("run_post_commit", RuntimeError(f"{PLANT}-post-commit text")),
+    "render": ("render", KeyError(f"{PLANT}-render text")),
+}
+
+
+def _break(m, point):
+    name, exc = BREAKS[point]
+
+    def raiser(*a, **k):
+        raise exc
+
+    m.setattr(tool_writes(), name, raiser)
+    return exc
+
+
+def _answers(env, m) -> list:
+    """What the owner answered to each write the server sent."""
+    got: list = []
+    real = env.ec.write
+
+    def write(method, params, **kw):
+        got.append(real(method, params, **kw))
+        return got[-1]
+
+    m.setattr(env.ec, "write", write)
+    return got
+
+
+def _times_written(env, home, scen) -> int:
+    if scen.tool == "engram_add_edge":
+        p = scen.payload(env.ids)
+        return len(query(home, "SELECT 1 FROM edges WHERE source_id=? AND target_id=? AND relation=?",
+                         (p["source_id"], p["target_id"], p["relation"])))
+    return _entries(env, home, scen)
+
+
+@pytest.mark.parametrize("replayed", [False, True], ids=["fresh", "replayed"])
+@pytest.mark.parametrize("point", sorted(BREAKS))
+@pytest.mark.parametrize("name", UNBUILDABLE)
+def test_a_committed_write_whose_reply_cannot_be_built_says_it_is_committed(env, monkeypatch, caplog, name, point,
+                                                                            replayed):
+    scen = scenario(name)
+    text = env.text(scen.payload)
+    with env.on() as o, env.pinned_request_id("cell-unbuildable"):
+        home = env.home
+        if replayed:
+            assert "error" not in json.loads(on_call(env, o, scen.tool, text))
+        with monkeypatch.context() as m:
+            exc = _break(m, point)
+            got = _answers(env, m)
+            caplog.clear()
+            raw = on_call(env, o, scen.tool, text)
+        written = store_rows(home)
+        assert "error" not in json.loads(on_call(env, o, scen.tool, text))  # the replay, unbroken
+        assert store_rows(home) == written
+    reply = json.loads(raw)
+    assert reply["status"] == "rejected" and reply["reason"] == "committed_reply_unbuildable", reply
+    assert got[-1].commit == "committed", got[-1]
+    assert "nothing was written" not in raw and "already committed" in reply["error"], reply
+    assert "do not repeat" in reply["remedy"].lower(), reply
+    assert type(exc).__name__ in reply["detail"], reply
+    assert PLANT not in raw and "database is locked" not in raw, reply
+    assert _times_written(env, home, scen) == 1 and len(ledger_rows(home, scen.tool)) == 1
+    logged = [r for r in caplog.records if r.name == "engramd_owner" and r.exc_info and r.exc_info[1] is exc]
+    assert logged, caplog.records
+
+
+@pytest.mark.parametrize("replayed", [False, True], ids=["fresh", "replayed"])
+@pytest.mark.parametrize("verdict", sorted(VERDICTS))
+@pytest.mark.parametrize("name", UNBUILDABLE)
+def test_an_unverified_write_whose_reply_cannot_be_built_is_committed_unverified(env, monkeypatch, name, verdict,
+                                                                                 replayed):
+    scen = scenario(name)
+    text = env.text(scen.payload)
+    _force_verdict(env, monkeypatch, verdict)
+    with env.on() as o, env.pinned_request_id("cell-unbuildable-unverified"):
+        home = env.home
+        if replayed:
+            on_call(env, o, scen.tool, text)
+        with monkeypatch.context() as m:
+            _break(m, "store_read")
+            got = _answers(env, m)
+            raw = on_call(env, o, scen.tool, text)
+    assert got[-1].commit == "committed_unverified", got[-1]
+    reply = json.loads(raw)
+    assert "nothing was written" not in raw and "COMMITTED" in reply["error"], reply
+    for phrase in CLASS_PHRASES[tool_writes().retry_class(scen.tool, scen.payload(env.ids))]:
+        assert phrase in reply["error"].lower(), reply
+    assert _times_written(env, home, scen) == 1 and len(ledger_rows(home, scen.tool)) == 1
+
+
+@pytest.mark.parametrize("name", ["add_edge", "update_lesson"])
+def test_a_committed_refusal_stays_as_it_was_when_its_rebuilds_raise(env, monkeypatch, caplog, name):
+    """The reply was too large to store, so the replay is a committed refusal; the rebuilds it still owes raise."""
+    scen = scenario(name)
+    text = env.text(scen.payload)
+    monkeypatch.setattr(env.lg, "LEDGER_REPLY_CAP_BYTES", 1)
+    with env.on() as o, env.pinned_request_id("cell-refusal-rebuild"):
+        home = env.home
+        on_call(env, o, scen.tool, text)
+        usual = on_call(env, o, scen.tool, text)
+        written = store_rows(home)
+        with monkeypatch.context() as m:
+            exc = _break(m, "run_post_commit")
+            got = _answers(env, m)
+            caplog.clear()
+            raw = on_call(env, o, scen.tool, text)
+        assert store_rows(home) == written
+    assert raw == usual and json.loads(raw)["reason"] == "replayed_unreproducible", raw
+    assert got[-1].commit == "committed" and "nothing was written" not in raw, got[-1]
+    assert [r for r in caplog.records if r.name == "engramd_owner" and r.exc_info and r.exc_info[1] is exc]
+
+
+def test_control_a_call_that_wrote_nothing_is_answered_without_the_broken_calls(env, monkeypatch):
+    _, tool, payload = NOOPS[0]
+    text = env.text(payload)
+    with env.on() as o:
+        usual = on_call(env, o, tool, text)
+        with monkeypatch.context() as m:
+            for point in BREAKS:
+                _break(m, point)
+            assert on_call(env, o, tool, text) == usual
+
+
+# --- the minimal ledger form holds only declared keys (#5437) ----------------------------------------------------
+
+#: (scenario, an undeclared key). The second and third are names `minimal_form` treats specially for other tools.
+UNDECLARED = [(s.name, "extra_note") for s in SCENARIOS] + [("add_edge", "edge"), ("add_edge", "old_status")]
+
+
+@pytest.mark.parametrize("name,key", UNDECLARED, ids=[f"{n}-{k}" for n, k in UNDECLARED])
+def test_an_undeclared_reply_key_rolls_the_write_back(env, monkeypatch, name, key):
+    scen = scenario(name)
+    text = env.text(scen.payload)
+    with env.on() as o:
+        home = env.home
+        before, caches = store_rows(home), cache_bytes(home)
+        with monkeypatch.context() as m:
+            tw = tool_writes()
+            real = tw.run_body
+
+            def run_body(tool, payload_json, finish=None):
+                reply = json.loads(real(tool, payload_json, finish))
+                free = f"{PLANT}-free text"
+                reply[key] = {"note": free} if key == "edge" else free  # `edge` is only special as a dict
+                return json.dumps(reply)
+
+            m.setattr(tw, "run_body", run_body)
+            got = _answers(env, m)
+            raw = on_call(env, o, scen.tool, text)
+    assert got[-1].reason == f"{scen.tool}_write_failed" and got[-1].commit is None, got[-1]
+    assert json.loads(raw)["status"] == "rejected" and PLANT not in raw, raw
+    assert store_rows(home) == before and cache_bytes(home) == caches
+    assert ledger_rows(home, scen.tool) == []
