@@ -58,7 +58,7 @@ REPO = Path(__file__).resolve().parent.parent
 TOOL_PATH = REPO / "src" / "engram" / "tools" / "compact-request.py"
 LINK_PATH = REPO / "tools" / "compact-request.py"
 
-SESSION = "sess-aaaa"
+SESSION = "3640aaaa-1b2c-4d3e-8f40-5a6b7c8d9e0f"
 CHECKPOINT = "2020-01-01T00:00:00"
 FOCUS_ID = "ob_" + "9001"  # built, never spelled: the no-shipped-node-ids gate is for tools/, kept here by habit
 FOCUS_CLAIM = "Focus-render claim for the compaction cell."
@@ -652,7 +652,7 @@ def test_p11_any_run_removes_another_sessions_request(tool, monkeypatch, tmp_pat
     home = _make_home(tmp_path, anchors=0)  # the rider fails, so the run is refused
     d = _seed_compact_dir(home)
     (d / "request.json").write_text(json.dumps({"session_id": "sess-A"}), encoding="utf-8")
-    assert _run(tool, monkeypatch, home, session="sess-B") == 3
+    assert _run(tool, monkeypatch, home, session="b" * 8 + SESSION[8:]) == 3
     assert not (d / "request.json").exists()
 
 

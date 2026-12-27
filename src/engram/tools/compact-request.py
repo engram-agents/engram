@@ -32,12 +32,14 @@ of #4426, interim until the compaction mod submits its own continuation).
 when its ``checkpoint_at`` is the same instant as the latest session_log.md nap header.
 
 Refusals (exit 3, one stderr line naming the check, nothing written):
+    * --session is not a full session id (a lower-case UUID; checked first). It is typed by hand, and the mod
+      ignores a request with any other id, while the nap backstop hook takes a written request as done.
     * --backup-ok false, or a record saying the backup failed (the checkpoint's backup verdict)
     * --backup-ok omitted and no record for the latest checkpoint
     * --backup-ok given and disagreeing with a record for the latest checkpoint
     * the warm briefing fails any of: exactly one ``^## From this session`` anchor,
       a non-empty arc below it, a file mtime at or after the last checkpoint
-    * no wake declared: no loop marker of this session, and not both wake flags (checked after the two above)
+    * no wake declared: no loop marker of this session, and not both wake flags (checked last)
 Exit codes: 0 written (or cleared, with --clear), 2 usage, 3 refused, 4 could not remove a file
 (any run: the old request; with --clear: also inflight/context.md/context.sha256; stderr names it) or
 could not assemble or write (nothing written).
@@ -78,6 +80,8 @@ _ANCHOR_RE = re.compile(r"^## From this session", re.MULTILINE)
 _CHECKPOINT_HEADER_RE = re.compile(r"^## (?:Nap \(turn \d+\)|Turn \d+) — (\S+)", re.MULTILINE)
 _LOOP_WAKE_RE = re.compile(r"loop[-_]?wake", re.IGNORECASE)
 _LOOP_FIELDS = ("kind", "pacer", "cadence_seconds", "activated")
+# Claude Code and Codex session ids both have this form.
+_FULL_SESSION_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
 # The first stderr line is all a seat may ever see of this refusal (the nap backstop hook surfaces it once), so it
@@ -85,6 +89,12 @@ _LOOP_FIELDS = ("kind", "pacer", "cadence_seconds", "activated")
 NO_WAKE_REASON = (
     "no wake declared, so a compaction now could leave the seat idle: arm a one-shot wake and pass "
     "both --wake-armed-at HH:MMZ --wake-for HH:MMZ"
+)
+
+
+NOT_A_FULL_ID_REASON = (
+    "--session is not a full session id (a lower-case UUID), and a request with any other id is never used: "
+    "pass the id given at session start"
 )
 
 
@@ -405,6 +415,8 @@ def main(argv: list[str] | None = None) -> int:
 
     tmps: list[Path] = []
     try:
+        if not _FULL_SESSION_ID_RE.fullmatch(args.session):
+            raise Refused(NOT_A_FULL_ID_REASON)
         if not _backup_verdict(home, args.backup_ok, args.checkpoint_at):
             raise Refused("the checkpoint's backup is not ok")
         arc = check_warm_briefing(home, args.checkpoint_at)

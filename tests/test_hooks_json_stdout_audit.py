@@ -84,7 +84,7 @@ def _seed_nap_backstop_home(engram_home: Path) -> None:
     (engram_home / "loop-mode.json").write_text('{"kind": "loop"}', encoding="utf-8")
     (engram_home / "compact").mkdir()
     (engram_home / "compact" / "last-checkpoint.json").write_text(
-        json.dumps({"checkpoint_at": header, "session_id": "codex-json-sweep-test", "backup_ok": True}), encoding="utf-8")
+        json.dumps({"checkpoint_at": header, "session_id": "0c0de000-1b2c-4d3e-8f40-5a6b7c8d9e0f", "backup_ok": True}), encoding="utf-8")
 
 
 def _seed_lesson_tripwire_db(engram_home: Path) -> None:
@@ -121,7 +121,7 @@ def _seed_lesson_tripwire_db(engram_home: Path) -> None:
 
 def _payload_for(event_name: str, script_name: str, transcript_path: Path) -> dict:
     base = {
-        "session_id": "codex-json-sweep-test",
+        "session_id": "0c0de000-1b2c-4d3e-8f40-5a6b7c8d9e0f",
         "transcript_path": str(transcript_path),
     }
     if event_name == "UserPromptSubmit":
