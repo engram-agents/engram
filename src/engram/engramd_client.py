@@ -39,19 +39,21 @@ Request (client -> owner), one JSON object per line::
 `contract_version` is sent on every request (not a separate handshake step).
 `request_id` is null/omitted for reads, always a non-null string for writes.
 
-Response (owner -> client), one JSON object per line -- only two wire-level
+Response (owner -> client), one JSON object per line -- two wire-level
 states, because "unavailable" is never something the owner sends (if it can
 respond at all, it is by definition not unavailable -- that state is purely
-the CLIENT's own conclusion from a transport failure or timeout)::
+the CLIENT's own conclusion from a transport failure or timeout). The one
+method of NEEDS_VECTORS_METHODS can also be answered `needs_vectors`::
 
     {"status": "ok", "result": <any-json-value>}
     {"status": "rejected", "reason": "<short-code>", "detail": "<human-readable>", "remedy": "<what-to-do>"}
+    {"status": "needs_vectors", "texts": ["<text to embed>", ...]}
 
 ## Result types
 
 Three states, distinct at the TYPE level -- `Ok` / `Unavailable` /
 `Rejected` -- never collapsed into one error class with a discriminator
-field. `Unavailable` and `Rejected` have opposite remedies (restart the
+field (and `NeedsVectors`, which only a method of NEEDS_VECTORS_METHODS receives). `Unavailable` and `Rejected` have opposite remedies (restart the
 owner vs. fix the call); a caller that cannot tell them apart at the type
 level will retry a permanent rejection forever.
 """
@@ -348,7 +350,23 @@ class Rejected(_Reply):
         )
 
 
-EngramdResult = Ok | Unavailable | Rejected
+class NeedsVectors(_Reply):
+    """The owner can answer once the caller lends it the vectors of `texts` (#5438). `texts` is what the owner sent,
+    unchecked (None if the key was missing): the caller validates it. Only the methods of `NEEDS_VECTORS_METHODS`
+    receive this type."""
+
+    __slots__ = ("texts", "request_id")
+    _FIELDS = __slots__
+
+    def __init__(self, texts: Any, request_id: str | None = None) -> None:
+        self._set(texts, request_id)
+
+
+# The methods whose owner handler can answer `needs_vectors`. For any other method that status is unrecognized.
+NEEDS_VECTORS_METHODS = frozenset({"engram_query_pattern"})
+
+
+EngramdResult = Ok | Unavailable | Rejected | NeedsVectors
 
 
 # ---------------------------------------------------------------------------
@@ -793,7 +811,8 @@ def _call(
     or a `timeout` that is not a finite number, maps to Rejected
     (request_not_serializable / invalid_timeout) before any socket exists; every
     owner-sent {"status":"rejected",...} maps to Rejected; every
-    {"status":"ok",...} maps to Ok. This is the ONLY function with `except`
+    {"status":"ok",...} maps to Ok; a {"status":"needs_vectors",...} answer to a
+    method of NEEDS_VECTORS_METHODS maps to NeedsVectors. This is the ONLY function with `except`
     clauses around socket I/O in this module.
 
     The bound, enumerated by EXCEPTION per statement (Python docs for each call),
@@ -1127,6 +1146,8 @@ def _call_mapped(
             request_id=request_id,
             commit=response.get("commit"),
         )
+    if status == "needs_vectors" and method in NEEDS_VECTORS_METHODS:
+        return NeedsVectors(texts=response.get("texts"), request_id=request_id)
     return _unavailable(
         socket_path=sp,
         bound=timeout,

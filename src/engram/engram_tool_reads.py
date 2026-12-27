@@ -1,12 +1,12 @@
 """The BODIES of the MCP tools the engramd owner can run, moved byte for byte out of `server.py`: four pure-read tools
-(#5297, unit S-3a of #2652) and two that embed their query (#5438, unit S-3b).
+(#5297, unit S-3a of #2652) and three that embed text (#5438, unit S-3b).
 
-The four: engram_stats, engram_list_focused, engram_focus_sets, engram_list. The two: engram_surface and engram_query.
-The owner has no embedding model: for the two, the caller computes the vectors and LENDS them
-(`engram_core.lend_vectors`). The server routes `engram_surface` there (flag `engramd.embedding_reads_via_owner`);
-`engram_query` has an owner method the server does not route (it writes on every hit).
+The four: engram_stats, engram_list_focused, engram_focus_sets, engram_list. The three: engram_surface, engram_query
+and engram_query_pattern. The owner has no embedding model: for the three, the caller computes the vectors and LENDS
+them (`engram_core.lend_vectors`). The server routes `engram_surface` and `engram_query_pattern` there (flag
+`engramd.embedding_reads_via_owner`); `engram_query` has an owner method the server does not route (it writes on every
+hit). A query_pattern call cannot know its texts in advance: `pattern_texts` names them for the owner.
 NOT here (they stay on the server):
-engram_query_pattern (two of its patterns embed text; a later step of S-3b),
 engram_sign (its body reads the CALLING process's environment and plugin root), engram_cascade_frontier
 (it already asks the owner), engram_scan_emergence and engram_embedding_cluster (each a pure-Python pairwise cosine loop
 that the owner's statement deadline cannot stop, holding the single tool-read lock for its whole run; scan_emergence is
@@ -23,7 +23,7 @@ Why a module of its own (design seat ruling B, three conditions):
      module supplies the names they use under the aliases they had there: `_query_mod`
      (engram_query), `_stats_mod`, `_focus_mod`, `_parse_payload`, the
      constants `_LIST_FIELDS`, `_SURFACE_FIELDS`, `_QUERY_FIELDS`, and the forwarders `_list_impl`,
-     `_surface_impl`, `_query_impl`, `_walguard_degraded_banner`. `server.py` imports
+     `_surface_impl`, `_query_impl`, `_query_pattern_impl`, `_walguard_degraded_banner`. `server.py` imports
      `_parse_payload` and the constants back from here.
   2. The decorated wrappers stay in `server.py` with the SAME name, signature and docstring (the tool schema the agent
      sees is built from them). The wrapper runs the body here in this process (the tool's flag,
@@ -55,6 +55,7 @@ TOOL_READS = {
     "engram_list": True,
     "engram_surface": True,
     "engram_query": True,
+    "engram_query_pattern": True,
 }
 
 
@@ -77,14 +78,28 @@ def run_body(tool, *args):
 
 
 def run_embedding_body(tool, payload_json):
-    """The owner's dispatch for the two bodies that embed their query (#5438). Not part of `run_body`, and `server.py`
-    calls the two bodies directly: the telemetry gate follows static calls, and a server wrapper that reached a
+    """The owner's dispatch for the bodies that embed text (#5438). Not part of `run_body`, and `server.py`
+    calls these bodies directly: the telemetry gate follows static calls, and a server wrapper that reached a
     dispatcher holding `engram_query` would count as reaching that tool's telemetry site."""
     if tool == "engram_surface":
         return engram_surface(payload_json)
     if tool == "engram_query":
         return engram_query(payload_json)
+    if tool == "engram_query_pattern":
+        return engram_query_pattern(payload_json)
     raise KeyError(tool)
+
+
+def pattern_texts(conn, payload_json):
+    """The texts the `engram_query_pattern` body would embed for this payload, on `conn`. For a payload whose body
+    has just asked for a text that was not lent, so it parsed and named a known pattern."""
+    params, _ = _parse_payload(payload_json)
+    return _query_mod._pattern_texts(conn, **params)
+
+
+def hold_pattern_telemetry(into):
+    """`engram_query.hold_pattern_telemetry`, for the owner."""
+    return _query_mod.hold_pattern_telemetry(into)
 
 
 # The compat forwarders `server.py` has under the same names (so the moved bodies read the same here).
@@ -98,6 +113,10 @@ def _surface_impl(*args, **kwargs):
 
 def _query_impl(*args, **kwargs):
     return _query_mod._query_impl(*args, **kwargs)
+
+
+def _query_pattern_impl(*args, **kwargs):
+    return _query_mod._query_pattern_impl(*args, **kwargs)
 
 
 def _walguard_degraded_banner():
@@ -146,6 +165,11 @@ _SURFACE_FIELDS = frozenset({
 _QUERY_FIELDS = frozenset({
     "query", "types", "min_confidence", "include_superseded",
     "top_k", "return_debug", "summary_top_k", "refresh_recall",
+})
+
+_QUERY_PATTERN_FIELDS = frozenset({
+    "pattern_name", "preset", "cosine_threshold_override",
+    "top_k_override", "min_confidence_override", "summary_top_k",
 })
 
 
@@ -257,3 +281,23 @@ def engram_query(payload_json: str) -> str:
     if "query" not in params:
         return json.dumps({"error": "payload_json must include required field 'query'"})
     return _query_impl(**params)
+
+
+def engram_query_pattern(payload_json: str) -> str:
+    """The body of the `engram_query_pattern` tool (the named graph-pattern scans), moved from server.py unchanged
+    (#5438), without the `engram.telemetry.reached` record, which the decorated wrapper in `server.py` writes.
+
+    The wrapper keeps the tool's name, signature and docstring.
+    """
+    params, err = _parse_payload(payload_json)
+    if err:
+        return err
+    unknown = set(params.keys()) - _QUERY_PATTERN_FIELDS
+    if unknown:
+        return json.dumps({
+            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
+                     f"Allowed: {sorted(_QUERY_PATTERN_FIELDS)}"
+        })
+    if "pattern_name" not in params:
+        return json.dumps({"error": "payload_json must include required field 'pattern_name'"})
+    return _query_pattern_impl(**params)

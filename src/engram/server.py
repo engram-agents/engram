@@ -1701,12 +1701,14 @@ mcp.tool = _timing_mcp_tool
 #     included. The schema bootstrap of that wrapper (`_ensure_schema_bootstrap`) is NOT moved: it is the one named
 #     exception to "this process opens knowledge.db zero times", and it runs at most once per store path.
 TOOL_READ_FLAG_KEY = "tool_reads_via_owner"
-# #5438 (S-3b): the same route for `engram_surface`, whose body embeds its query. Flag ON: the ping and the store
-# identity check come first, then this process computes the vector the body will ask for (it has the model; the owner
-# does not) and sends it with the ONE tool op. Independent of the flag above; same refusal forms, naming this flag.
+# #5438 (S-3b): the same route for `engram_surface` and `engram_query_pattern`, whose bodies embed text. Flag ON: the
+# ping and the store identity check come first, then this process computes the vectors (it has the model; the owner does
+# not) and lends them: with the ONE tool op for surface, and for query_pattern on the next call after the owner names the
+# texts (`_pattern_read_exchange`). Independent of the flag above; same refusal forms, naming this flag.
 EMBEDDING_READ_FLAG_KEY = "embedding_reads_via_owner"
-# What EACH of the two owner calls (the identity ping, then the tool op) may take, so a flag-ON tool call can wait twice
-# this long in the worst case. A JUDGEMENT, not a measurement: it must exceed the
+# What EACH owner call may take: the identity ping, then one tool op, or for engram_query_pattern up to three of them.
+# So a flag-ON tool call can wait twice this long in the worst case, and a query_pattern call four times (plus the time
+# this process takes to embed, which this does not bound). A JUDGEMENT, not a measurement: it must exceed the
 # owner's own request deadline (engramd_owner.DEFAULT_REQUEST_DEADLINE, 5 s), so that the owner's typed answer
 # (deadline_exceeded, a refusal) arrives before this side gives up and reports an outage. A cell pins the inequality.
 TOOL_READ_OWNER_TIMEOUT_S = 8.0
@@ -1780,11 +1782,16 @@ def _surface_vectors(payload_json: str) -> dict:
 
 
 class _VectorsNotPrepared(Exception):
-    """Preparing a request's vectors failed in this process. The one argument is the original error's type NAME."""
+    """Preparing a request's vectors failed in this process. The arguments are the original error's type NAME and
+    whether the owner had already been asked for this tool's answer."""
+
+
+class EmbedderReturnedNothing(Exception):
+    """`embed_batch` answered None for texts the owner named."""
 
 
 @contextlib.contextmanager
-def _preparing_vectors():
+def _preparing_vectors(owner_asked: bool = False):
     """Any `Exception` raised inside the block leaves it as `_VectorsNotPrepared`, without the original's text (which
     may hold a query text). One stderr line names the error's type and the innermost frame it was raised in."""
     try:
@@ -1805,7 +1812,7 @@ def _preparing_vectors():
             print(f"[engram tool-reads] preparing the vectors failed: {name}{where}", file=_sys.stderr)
         except Exception:
             pass  # a stderr that cannot be written must not replace the error being raised
-        raise _VectorsNotPrepared(name) from None
+        raise _VectorsNotPrepared(name, owner_asked) from None
 
 
 def _surface_read(payload_json: str) -> str:
@@ -1817,6 +1824,71 @@ def _surface_read(payload_json: str) -> str:
         EMBEDDING_READ_FLAG_KEY)
 
 
+# engram_query_pattern on the owner: how many tool calls one agent call may make, and how many texts one reply may name.
+_PATTERN_MAX_CALLS = 3
+_PATTERN_MAX_TEXTS = 200
+
+
+def _pattern_read_exchange(ec, sock, payload_json: str):
+    """The tool calls of one `engram_query_pattern` call, after the identity check. The first lends nothing; while the
+    owner answers `needs_vectors`, the new texts are embedded and every vector obtained so far is sent again. Returns
+    the owner client's last answer, or a refusal string made here."""
+    tool = "engram_query_pattern"
+    with _preparing_vectors():
+        model = core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL)
+        available = core._embedder.is_available()
+    lent: dict = {}  # text -> its vector as sent
+    calls = 0
+    while True:
+        block = {"model": model, "available": available, "texts": list(lent), "data": list(lent.values())}
+        answer = ec.read(tool, {"payload_json": payload_json, "vectors": block},
+                         timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+        calls += 1
+        if not isinstance(answer, ec.NeedsVectors):
+            return answer
+        texts = answer.texts
+        if not (isinstance(texts, list) and len(texts) <= _PATTERN_MAX_TEXTS and all(isinstance(t, str) for t in texts)):
+            return _tool_read_rejected(
+                tool, "invalid_texts", f"the owner did not name a list of at most {_PATTERN_MAX_TEXTS} strings",
+                "report this; set engramd.embedding_reads_via_owner to false in $ENGRAM_HOME/config.json meanwhile")
+        if calls >= _PATTERN_MAX_CALLS:
+            return _tool_read_rejected(
+                tool, "vectors_unstable",
+                f"the owner still asked for vectors after {calls} calls; the texts keep changing", "retry the call")
+        new = [t for t in dict.fromkeys(texts) if t not in lent]
+        if not available or not new:
+            continue
+        # A failure here is a refusal: an answer without these vectors would read as "no such nodes".
+        with _preparing_vectors(owner_asked=True):
+            vectors = core._embedder.embed_batch(new, model)
+            if vectors is None:
+                raise EmbedderReturnedNothing
+            if len(vectors) != len(new):
+                return _tool_read_rejected(
+                    tool, "vector_count_mismatch",
+                    f"the embedder returned {len(vectors)} vectors for {len(new)} texts",
+                    "report this; set engramd.embedding_reads_via_owner to false in $ENGRAM_HOME/config.json "
+                    "meanwhile")
+            for text, vector in zip(new, vectors):
+                lent[text] = base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")
+
+
+def _query_pattern_read(payload_json: str) -> str:
+    """Run `engram_query_pattern`: in this process (flag OFF), or in the owner on lent vectors (flag ON). The usage
+    event of an owner-answered call is emitted here, once: the emitter runs only in this process."""
+    if not _embedding_reads_flag_on():
+        return _tool_reads.engram_query_pattern(payload_json)
+    reply = _tool_read_via_owner("engram_query_pattern", {"payload_json": payload_json}, EMBEDDING_READ_FLAG_KEY)
+    try:
+        answered = json.loads(reply)
+        if "error" not in answered:
+            _query_mod._emit_pattern_usage_event(
+                answered["pattern_name"], answered["preset"], answered["total_matches"])
+    except (ValueError, TypeError, KeyError):
+        pass  # not the body's reply shape: nothing to count, and the reply still goes to the agent
+    return reply
+
+
 def _tool_read(tool: str, *args) -> str:
     """Run one of the four tool bodies: in this process (flag OFF), or in the owner (flag ON)."""
     if not _tool_reads_flag_on():
@@ -1826,7 +1898,7 @@ def _tool_read(tool: str, *args) -> str:
 
 def _tool_read_unavailable(tool: str, reason: str, detail: str, agent_steps, human_steps, socket_path: str = "",
                            flag_key: str = TOOL_READ_FLAG_KEY, headline: str = "") -> str:
-    """The `unavailable` reply: nothing was read. `agent_steps` is what the agent can try itself, `human_steps` what
+    """The `unavailable` reply: there is no answer. `agent_steps` is what the agent can try itself, `human_steps` what
     only the user can do (both lists of strings, from the client's own `Unavailable` or the caller, plus the two lines
     every refusal of this transport carries). `headline` says what happened when the owner was not the one that failed
     to answer; empty, the reply says the owner did not answer."""
@@ -1834,7 +1906,7 @@ def _tool_read_unavailable(tool: str, reason: str, detail: str, agent_steps, hum
         "status": "unavailable",
         "tool": tool,
         "reason": reason,
-        "error": (f"[ENGRAM UNAVAILABLE: {headline or f'the engramd owner did not answer {tool}, so nothing was read'}. "
+        "error": (f"[ENGRAM UNAVAILABLE: {headline or f'the engramd owner did not answer {tool}'}. "
                   f"engramd.{flag_key} is ON, so this server never reads the store directly.]"),
         "detail": detail,
         "socket_path": socket_path,
@@ -1850,8 +1922,8 @@ def _tool_read_rejected(tool: str, reason: str, detail: str, remedy: str) -> str
         "status": "rejected",
         "tool": tool,
         "reason": reason,
-        "error": (f"[ENGRAM: the request for {tool} to the engramd owner was REFUSED (reason: {reason}); nothing was "
-                  f"read and the store was not read directly.]"),
+        "error": (f"[ENGRAM: the request for {tool} to the engramd owner was REFUSED (reason: {reason}); there is no "
+                  f"answer and the store was not read directly.]"),
         "detail": detail,
         "remedy": remedy,
     })
@@ -1860,7 +1932,8 @@ def _tool_read_rejected(tool: str, reason: str, detail: str, remedy: str) -> str
 def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) -> str:
     """Flag ON: ask the owner for `tool`. Order: (1) the ping, whose `store_path` must be this process's store
     (`core._owner_store_identity`; an owner that serves another store, or names none, is `rejected` naming both
-    paths, and no tool op is sent); (2) ONE tool op; (3) its answer must be the body's return string. Every failure
+    paths, and no tool op is sent); (2) ONE tool op, or for `engram_query_pattern` the up to three of
+    `_pattern_read_exchange`; (3) its answer must be the body's return string. Every failure
     is a typed reply, never an exception and never a direct read. `params` is the wire params, or a zero-argument
     callable that builds them, called only after the identity check passed (so nothing is embedded before it).
     `flag_key` is the flag the replies name."""
@@ -1893,25 +1966,34 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
                     f"or set engramd.{flag_key} to false in $ENGRAM_HOME/config.json")
             with _preparing_vectors():
                 params = params() if callable(params) else params
-            answer = ec.read(tool, params, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+            if tool == "engram_query_pattern":
+                answer = _pattern_read_exchange(ec, sock, params["payload_json"])
+            else:
+                answer = ec.read(tool, params, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
         else:
             answer = pinged
     except _VectorsNotPrepared as exc:
+        type_name, owner_asked = exc.args
+        went = "the owner had asked for them, and no further request was sent" if owner_asked else \
+            "the owner was not asked"
         return _tool_read_unavailable(
             tool, "vectors_not_prepared",
-            f"preparing the query's vector failed in this server process ({exc}); the owner was not asked",
-            ["Do not retry in a loop: the failure is in this server, before the owner was asked."],
+            f"preparing the vectors for this request failed in this server process ({type_name}); {went}",
+            ["Do not retry in a loop: the failure is in this server, not in the owner."],
             ["Report the Detail line and the '[engram tool-reads]' line in the MCP server's stderr."],
             flag_key=flag_key,
-            headline=f"the vector for {tool} could not be prepared in this server, so nothing was read",
+            headline=(f"the vectors for {tool} could not be prepared in this server, so "
+                      f"{'there is no answer' if owner_asked else 'nothing was read'}"),
         )
     except Exception as exc:  # `ec.read` does not raise by contract; belt
         return _tool_read_unavailable(
             tool, "client_raised", f"the owner client raised {type(exc).__name__}",
             ["Do not retry in a loop: the client raised rather than reporting the owner down."],
             ["This is a client-side bug: report the Detail line."], flag_key=flag_key,
-            headline=f"the engramd owner's client failed in this server during {tool}, so nothing was read",
+            headline=f"the engramd owner's client failed in this server during {tool}, so there is no answer",
         )
+    if isinstance(answer, str):  # a refusal the exchange made in this process
+        return answer
     if isinstance(answer, ec.Ok):
         if isinstance(answer.result, str):
             return answer.result
@@ -1928,6 +2010,13 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
         if answer.reason == "unknown_operation":
             remedy = (f"the running owner predates this tool read: restart the owner on the current build, or set "
                       f"engramd.{flag_key} to false in $ENGRAM_HOME/config.json")
+        elif tool == "engram_query_pattern" and answer.reason == "request_too_large":
+            remedy = ("no argument of this tool makes the request smaller: the texts come from the store; set "
+                      f"engramd.{flag_key} to false in $ENGRAM_HOME/config.json to run it in the server process")
+        elif tool == "engram_query_pattern" and answer.reason == "deadline_exceeded":
+            remedy = ("the call did not finish inside the owner's deadline: this pattern is slow on this store, or it "
+                      f"waited behind another read. Retry once; if it is refused again, set engramd.{flag_key} to "
+                      "false in $ENGRAM_HOME/config.json to run it in the server process")
         return _tool_read_rejected(tool, answer.reason, answer.detail, remedy)
     return _tool_read_rejected(
         tool, "owner_answer_unusable", f"the owner client answered a {type(answer).__name__}",
@@ -8448,7 +8537,8 @@ def engram_list(payload_json: str = "{}") -> str:
 # The _query_pattern_impl compat forwarder at the top of this file delegates
 # through _query_mod to the canonical copy.
 #
-# The wrapper below stays in server.py (MCP registration point).
+# The wrapper below stays in server.py (MCP registration point) and calls
+# `_query_pattern_read`, not the forwarder.
 
 
 # DESIGN INTENT — engram_query_pattern
@@ -8468,10 +8558,7 @@ def engram_list(payload_json: str = "{}") -> str:
 # Registered patterns are dream-fairy scan primitives — each implements one of
 # the six dream-cycle categories. Calibration of preset thresholds is empirical
 # (the telemetry log is the data source).
-_QUERY_PATTERN_FIELDS = frozenset({
-    "pattern_name", "preset", "cosine_threshold_override",
-    "top_k_override", "min_confidence_override", "summary_top_k",
-})
+_QUERY_PATTERN_FIELDS = _tool_reads._QUERY_PATTERN_FIELDS  # defined in engram_tool_reads.py (#5438)
 
 
 @mcp.tool(
@@ -8547,18 +8634,7 @@ def engram_query_pattern(payload_json: str) -> str:
     # alpha #2574 WS5: `reached` -- see engram_add_observation above for the
     # full rationale.
     write_telemetry_record(manifest_id="server.py:engram_query_pattern", event_type="engram.telemetry.reached", fields={})
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _QUERY_PATTERN_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_QUERY_PATTERN_FIELDS)}"
-        })
-    if "pattern_name" not in params:
-        return json.dumps({"error": "payload_json must include required field 'pattern_name'"})
-    return _query_pattern_impl(**params)
+    return _query_pattern_read(payload_json)
 
 
 # ---------------------------------------------------------------------------

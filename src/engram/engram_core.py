@@ -8134,6 +8134,11 @@ def lend_vectors(vectors, model: str, available: bool = True):
         _LENT_VECTORS.reset(token)
 
 
+def vectors_lent() -> bool:
+    """True inside `lend_vectors`: the body runs on another process's embedder (the owner's case)."""
+    return _LENT_VECTORS.get() is not None
+
+
 # ---------------------------------------------------------------------------
 # The owner-write context (#5437, part of #2652)
 # ---------------------------------------------------------------------------
