@@ -20,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -1055,8 +1056,21 @@ def test_the_budget_key_on_antigravity(built, tmp_path):
         assert len(_context(run(**{BUDGET_KEY: good}))) <= good
 
 
+@pytest.fixture
+def seat_folder():
+    """A folder whose path is 110 characters long on every machine.  The session text holds the home path
+    several times, so what fits in it depends on that length; pytest's own folder differs per machine."""
+    top = os.path.realpath(tempfile.mkdtemp(prefix="agy-", dir="/tmp"))
+    folder = Path(top, "p" * (110 - len(top) - 1))
+    folder.mkdir()
+    yield folder
+    shutil.rmtree(top, ignore_errors=True)
+
+
 @pytest.mark.parametrize("notice", ["own", "longest"])
-def test_end_to_end_the_session_text_is_cut_once(built, tmp_path, notice):
+def test_end_to_end_the_session_text_is_cut_once(built, seat_folder, notice):
+    tmp_path = seat_folder
+    assert len(str(tmp_path)) == 110
     root = built["convenience"]
     if notice == "longest":
         root = str(tmp_path / "bundle")
@@ -1092,11 +1106,8 @@ def test_end_to_end_the_session_text_is_cut_once(built, tmp_path, notice):
         owner = lines[at - 1] + "\n" + lines[at]
         assert len(owner) == 1177 and owner.startswith("\u25b8 ") and owner.endswith("xxxx"), len(owner)
     assert FIRST_LINE_PLACE not in text
-    # The reader learns that nodes are pinned, also when there is no room for one of them.  The text holds the
-    # home path several times: with a very long one, or other settings, these lines may be cut, and the
-    # overflow file holds them then.  So they are checked for a home path of usual length only.
-    if len(str(tmp_path)) > 110:
-        return
+    # The reader learns that nodes are pinned, also when there is no room for one of them.  With a longer home
+    # path, or other settings, these lines may be cut; the overflow file holds them then.
     assert any(line.startswith("\U0001F4CC Focused nodes ") for line in lines), text
     assert any(re.search("\\(\\+[0-9]+ more focused nodes cut", line) for line in lines), text
     if notice == "own":
