@@ -136,6 +136,7 @@ _ALLOWLIST = {
     "test_engramd_owner_schema_gate_3753.py": "the gate's own file; controls the store version itself",
     "test_snapshot_stats_5100.py": "constructs owners and drives _publish_tick/_publish_build on an injected connection to a fixture store; never calls start()",
     "test_owner_launchd_3709.py": "its only EngramdOwner( is inside a CHILD-process code string (K6 shared-predicate cell); the in-process owner is never started here",
+    "test_s41_owner_5437.py": "its stores are copies of the _s41_harness template, built by the real server tools and so at latest; its child-process owners pass the real gate",
 }
 
 

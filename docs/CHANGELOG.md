@@ -18,6 +18,10 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
+- `engramd.updates_via_owner` in `config.json` (default off): with it on, the fourteen tools that change an existing
+  node or an edge (the task, lesson, person, trust-tier, lineage, special-moment, goal, about-link, edge and
+  exemplar tools) run inside the engramd owner, in one transaction each, recorded in the owner's write ledger.
+  With it off they behave as before [part of #5437].
 - `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
   row or file with the reason (part of #5354).
 - In the Antigravity bundle, a PostToolUse hook records which model made each newly created node, in

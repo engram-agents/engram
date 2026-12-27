@@ -1911,7 +1911,8 @@ def _register_exemplar_impl(
                 (json.dumps(target_meta), target_id, target_row["metadata"]),
             )
             if _guarded.rowcount != 1:
-                conn.rollback()
+                # Nothing to undo: the UPDATE matched no row, and close() ends its transaction. No rollback()
+                # here, which would also undo the edge under the owner's one transaction (#5437).
                 discharge_skipped = True
             else:
                 core._log_edit(conn, "support_lost_cleared", target_id,

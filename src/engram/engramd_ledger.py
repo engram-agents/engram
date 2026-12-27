@@ -49,10 +49,18 @@ LEDGER_ROWS_WARN = 100_000  # an alarm on disk growth; nothing is ever evicted f
 LEDGER_SETTLE_WAIT_SECONDS = 0.5  # how long the verdict update waits for a competing writer
 PENDING = "pending"  # committed, no read-back verdict recorded yet
 
+#: The in-place-update and edge tools the owner runs (#5437). Each op is named for its tool.
+TOOL_WRITE_OPS = frozenset({
+    "engram_update_task", "engram_update_lesson", "engram_update_person", "engram_set_trust_tier",
+    "engram_set_person_lineage", "engram_add_special_moment", "engram_activate_goal", "engram_deactivate_goal",
+    "engram_link_about", "engram_add_edge", "engram_remove_edge", "engram_retype_edge",
+    "engram_lesson_register_incident", "engram_register_exemplar",
+})
+
 #: Every op in the owner's WRITE_METHODS is in exactly one of these two.
 RECORDING_OPS = frozenset({
     "use_reward", "fill_embeddings", "publish_prepared_embeddings", "cascade_unblock_start", "cascade_unblock_end",
-})
+}) | TOOL_WRITE_OPS
 OFF_LEDGER_OPS = {
     "advance_moment_cursor": "a compare-and-set: a retry reads the cursor and decides",
     "finish_embedding_regen": "idempotent: a rebuild and a flag write",
@@ -67,6 +75,21 @@ def _whole_reply(response: dict) -> dict:
 #: Each recording op's minimal replayable form. Today's ops replay their whole reply (it carries ids, counts
 #: and scores, no node text); an op whose reply carries free text declares a narrower form here.
 MINIMAL_FORMS = {op: _whole_reply for op in RECORDING_OPS}
+
+
+def _tool_write_form(response: dict) -> dict:
+    """A tool write's stored form: its reply without any free text (`engram_tool_writes.minimal_form`), and the
+    names of the post-commit calls to run again on a replay."""
+    import engram_tool_writes  # lazy: that module imports this one
+    result = response["result"]
+    return {"status": "ok", "result": {
+        "tool": result["tool"],
+        "form": engram_tool_writes.minimal_form(result["tool"], result["reply"], result.get("trace_index")),
+        "post": result["post"],
+    }}
+
+
+MINIMAL_FORMS.update({op: _tool_write_form for op in TOOL_WRITE_OPS})
 
 # --- the statements. The ledger columns a guarded op may touch are exactly the ones these name. ------------
 
