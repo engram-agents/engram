@@ -89,6 +89,7 @@ class TestStopHookCooldown:
             assert not marker_path.exists(), (
                 "Stop hook wrote deference marker during cooldown window — should be suppressed"
             )
+            assert not (Path(tmp) / "deference-detected.json").exists()
             # Log should mention cooldown
             log_path = Path(tmp) / "deference-detector.log"
             if log_path.exists():

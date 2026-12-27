@@ -329,6 +329,14 @@ def test_a_broken_leftover_leaves_no_word_in_the_log(home, content):
     assert _log(home)[-1].endswith("] Leftover note deleted unshown: ? hit(s)"), _log(home)
 
 
+def test_a_leftover_that_cannot_be_deleted_is_not_logged_as_deleted(home):
+    stop(home, A)
+    old(home).mkdir()
+    before = _log(home)
+    assert "zzALPHAzz" in prompt(home, A)
+    assert old(home).is_dir() and _log(home) == before
+
+
 def test_a_log_that_cannot_be_written_changes_nothing(home):
     stop(home, A, NO_MATCH)
     (home / "deference-detector.log").unlink()

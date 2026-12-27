@@ -132,6 +132,7 @@ class TestStopHookSkipsMarkerWriteOutsideLoopMode:
             assert not marker_path.exists(), (
                 "Stop hook wrote deference-detected.json outside loop mode — should skip"
             )
+            assert not (Path(tmp) / "deference-detected.json").exists()
 
 
 class TestStopHookWritesMarkerInsideLoopMode:

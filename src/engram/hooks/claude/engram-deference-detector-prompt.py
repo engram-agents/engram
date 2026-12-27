@@ -413,7 +413,8 @@ def main() -> None:
     note = DeferenceNote(payload)  # #5441: this session's place, the old file, or none
 
     # This gate asks for presence only. A session with its own note place also asks whose the
-    # marker is, below; the old file is handled without that question.
+    # marker is, below, for the old file too. Without a marker, and on the path that uses the old
+    # file, nobody asks whose the loop is.
     if not os.path.exists(LOOP_MARKER_PATH):
         # Interactive mode: deference reflex is RLHF-baked and not
         # prompt-correctable in this context (#287). Hook no-ops.
