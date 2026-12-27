@@ -7,8 +7,9 @@ patterns embed text and the owner has no embedder; it moves with S-3b), engram_s
 engram_cascade_frontier, and three tools the design seat and the merge seat took out of S-3a on 12-18:
 engram_scan_emergence and engram_embedding_cluster (each a pure-Python pairwise cosine loop that the owner's
 statement deadline cannot stop, holding the single tool-read lock for its whole run; scan_emergence is issue 5323,
-embedding_cluster joins after its loop uses the one-pass similarity matrix) and engram_diagnose (it would hold that
-same lock for its whole run; issue 5325). One parametrised exclusion guard pins the three.
+embedding_cluster joins after its loop uses the one-pass similarity matrix) and engram_diagnose (not a pure store
+read: it starts a git subprocess and reads the calling process's inputs; issue 5297 ruling). One parametrised
+exclusion guard pins the three.
 
 The contract (design seat ruling B, three conditions; design note v2 decisions D1-D3):
   * The four bodies live, byte for byte, in `engram_tool_reads` (a module that imports neither `server`
@@ -78,8 +79,8 @@ TOOLS = {
 # Registered nowhere in the owner (asserted absent from its method table). engram_query_pattern leaves S-3a
 # whole (two patterns embed text); engram_sign and engram_cascade_frontier read the calling process's environment or
 # ask the owner. The EXCLUDED three stay server-side, exactly as on dev: scan_emergence and embedding_cluster are
-# pure-Python cosine loops the owner's statement deadline cannot stop, diagnose would hold the single tool-read lock
-# for its whole run. All of them are untouched controls.
+# pure-Python cosine loops the owner's statement deadline cannot stop, diagnose is not a pure store read (it starts a
+# git subprocess and reads the calling process's inputs). All of them are untouched controls.
 EXCLUDED = ("engram_scan_emergence", "engram_embedding_cluster", "engram_diagnose")
 CONTROLS = ("engram_query_pattern", "engram_surface", "engram_sign", "engram_cascade_frontier") + EXCLUDED
 
@@ -480,7 +481,7 @@ def _same_reply(tool, a, b):
 def test_3a_exclusion_guard_an_excluded_tool_is_served_server_side_and_never_reaches_the_owner(fx, monkeypatch, tool):
     """Cell 3a (EXCLUSION GUARD, design seat rulings 12-18; merge seat's ruling on diagnose). `engram_scan_emergence`,
     `engram_embedding_cluster` and `engram_diagnose` are NOT S-3a tools: the first two are pure-Python cosine loops
-    the owner's statement deadline cannot stop, diagnose would hold the single tool-read lock for its whole run. With
+    the owner's statement deadline cannot stop, diagnose is not a pure store read (a git subprocess, the calling process's inputs). With
     the flag ON and an owner up, a call to any of them
       (a) runs dev's body IN THIS PROCESS (a spy on the dev body path sees exactly one call) and the reply equals the
           flag-OFF reply (under `normalise` for diagnose's one volatile field) and is real work, not an error;
@@ -1280,6 +1281,20 @@ def test_sweep_no_body_obtains_a_connection_except_through_the_seam():
         assert not any(isinstance(n, ast.Attribute) and n.attr == "connect" for n in ast.walk(fn)), tool
 
 
+def test_the_module_text_and_the_owner_comment_say_why_diagnose_stays_on_the_server():
+    """The reason is written where a later reader looks for it: the shared module's text and the comment above the
+    owner's method table. Wrong build: the old text, which gave only the lock as the reason (the reason that ended
+    with the join of issue 5325) and would let a later change move the tool for that reason alone."""
+    module_text = (REPO / "src" / "engram" / "engram_tool_reads.py").read_text().split("Why a module of its own")[0]
+    owner = (REPO / "src" / "engram" / "engramd_owner.py").read_text()
+    owner_text = owner.split("TOOL_READ_METHODS = {")[0][-2500:]
+    for name, text in (("engram_tool_reads.py", module_text), ("engramd_owner.py", owner_text)):
+        assert "engram_diagnose" in text, name
+        for words in ("git ls-files", "subprocess", "ENGRAM_HOME", "5297"):
+            assert words in text, (name, words)
+        assert "make its neighbours' queued reads give up" not in text, name
+
+
 def test_the_ledger_carries_the_owner_connection_and_the_six_named_leftovers():
     """Ledger (e). The owner's new tool-read connection has its Section 2 row, and the six leftovers each have a
     row with an owner unit: (1) `engram_cascade_frontier`'s remaining store read stays on the server in S-3a;
@@ -1287,8 +1302,10 @@ def test_the_ledger_carries_the_owner_connection_and_the_six_named_leftovers():
     (two of its patterns embed text and the owner has no embedder) and moves with S-3b; (4) `engram_scan_emergence`
     stays on the server (its cosine loop cannot be interrupted by the owner's deadline; issue 5323) and joins the owner
     route in the unit after that issue; (5) `engram_embedding_cluster` stays on the server and joins in a later unit,
-    after its loop uses the one-pass similarity matrix (PR 5324); (6) `engram_diagnose` stays on the server and joins
-    in the follow-up unit of issue 5325 (lock scope or a per-tool deadline first)."""
+    after its loop uses the one-pass similarity matrix (PR 5324); (6) `engram_diagnose` stays on the server for good in
+    S-3a (ruling of 2026-12-26, issue 5297): its call tree runs a `git ls-files` subprocess when the data home is a
+    git repository and reads inputs of the calling process (HOME, the ENGRAM_HOME variable), so it is not a pure store
+    read; a split of its body is its own design, if the end state needs it."""
     text = (REPO / "docs" / "internal" / "2652-migration-ledger.md").read_text()
     rows = [line for line in text.splitlines() if line.startswith("|")]
     assert any("_tool_read_connection()" in r and "sqlite3.connect(" in r for r in rows)
@@ -1300,7 +1317,10 @@ def test_the_ledger_carries_the_owner_connection_and_the_six_named_leftovers():
     assert "engram_scan_emergence" in leftover["4"][0] and "5323" in leftover["4"][0] and "the unit after #5323" in leftover["4"][0]
     assert "engram_embedding_cluster" in leftover["5"][0] and "one-pass similarity matrix" in leftover["5"][0] \
         and "a later unit" in leftover["5"][0]
-    assert "engram_diagnose" in leftover["6"][0] and "5325" in leftover["6"][0] and "the follow-up unit of #5325" in leftover["6"][0]
+    assert "engram_diagnose" in leftover["6"][0] and "5325" in leftover["6"][0]
+    for words in ("git ls-files", "subprocess", "HOME", "ENGRAM_HOME", "2026-12-26", "none in S-3a"):
+        assert words in leftover["6"][0], words
+    assert "the follow-up unit of #5325" not in leftover["6"][0], "the old plan still stands in the ledger"
     s3a_text = " ".join(r for r in rows if "S-3a" in r)
     assert "seven" not in s3a_text and "six pure-read" not in s3a_text and "the six " not in s3a_text, "a stale tool count"
 
