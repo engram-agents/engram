@@ -11,6 +11,7 @@ query (query, get_subgraph), version control (checkpoint, diff).
 """
 
 import base64
+import contextlib
 import functools
 import hashlib
 import json
@@ -1776,6 +1777,20 @@ def _surface_vectors(payload_json: str) -> dict:
     return {"model": model, "available": available, "texts": texts, "data": data}
 
 
+class _VectorsNotPrepared(Exception):
+    """Preparing a request's vectors failed in this process. The one argument is the original error's type NAME."""
+
+
+@contextlib.contextmanager
+def _preparing_vectors():
+    """Any `Exception` raised inside the block leaves it as `_VectorsNotPrepared`, without the original's text (which
+    may hold a query text)."""
+    try:
+        yield
+    except Exception as exc:
+        raise _VectorsNotPrepared(type(exc).__name__) from None
+
+
 def _surface_read(payload_json: str) -> str:
     """Run `engram_surface`: in this process (flag OFF), or in the owner on a lent vector (flag ON)."""
     if not _embedding_reads_flag_on():
@@ -1855,10 +1870,18 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
                     tool, "owner_store_mismatch", sentence,
                     "start the owner of THIS home (a second owner on the same host must not answer for this store), "
                     f"or set engramd.{flag_key} to false in $ENGRAM_HOME/config.json")
-            params = params() if callable(params) else params
+            with _preparing_vectors():
+                params = params() if callable(params) else params
             answer = ec.read(tool, params, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
         else:
             answer = pinged
+    except _VectorsNotPrepared as exc:
+        return _tool_read_unavailable(
+            tool, "vectors_not_prepared",
+            f"preparing the query's vector failed in this server process ({exc}); the owner was not asked",
+            ["Do not retry in a loop: the failure is in this server, before the owner was asked."],
+            ["Report the Detail line; the MCP server's stderr may say more."], flag_key=flag_key,
+        )
     except Exception as exc:  # `ec.read` does not raise by contract; belt
         return _tool_read_unavailable(
             tool, "client_raised", f"the owner client raised {type(exc).__name__}",
