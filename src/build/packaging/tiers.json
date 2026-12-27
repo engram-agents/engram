@@ -362,6 +362,11 @@
       "note": "Non-blocking, regular-file-only text opens (open_regular_text / read_regular_text / open_regular_text_write / open_regular_text_append; #3591, #3628): a FIFO at a config/marker/log path raises OSError instead of hanging a hook under its 5 s timeout. Stdlib-only. Also holds the shared pidfile write (write_pidfile, NotRegularFile, describe_file_kind, kind_of_path; #3773). Essential because engram_config_io and engram_log_emitter import it (hard dependencies), as does engramd_owner.py, and so do the Convenience-tier tools monitor-supervisor.py and codex-umwelt-wake.py (hard dependencies; they refuse with a named error if it is missing) (hooks/_hooklib.py keeps its own identical copy, pinned by tests/test_regular_io_parity_3628.py). Layering: hooks import core, never the reverse."
     },
     {
+      "path": "engram_loop_marker.py",
+      "tier": "essential",
+      "note": "engram#5368: the one read of the loop marker and the one comparison of its owner session. Stdlib-only at import; engram_regular_io is imported inside the read. tools/loop_marker_set.py needs it (it refuses without it); the hooks and tools that read the marker are fail-soft and honour the marker without it. Essential because hooks/context_tracker.py (essential) uses it."
+    },
+    {
       "path": "engram_state.py",
       "tier": "essential",
       "note": "engram#5368: the one module that reads and writes ENGRAM's internal state under <data dir>/state/, as engram_state_list.py declares it. Stdlib plus engram_config_io and engram_state_list at import; engram_home_resolver and engram_core are imported inside the calls that need them. The SessionStart state hook (engram-state-start-hook.py) imports it. Essential because hooks, the server and tools are to import it."
@@ -1400,6 +1405,11 @@
       "telemetry": [
         {"site": "loop-arm-stop-hook.hook_fire", "trigger": "Stop hook main()"}
       ]
+    },
+    {
+      "path": "hooks/claude/engram-loop-owner-start-hook.py",
+      "tier": "convenience",
+      "dest": "hooks/engram-loop-owner-start-hook.py"
     },
     {
       "path": "hooks/claude/engram-nap-compact-backstop-stop.py",

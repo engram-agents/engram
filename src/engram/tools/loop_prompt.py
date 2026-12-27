@@ -426,6 +426,29 @@ def compute_rearm(
 # CLI entrypoint — compose as: echo "core msg" | python -m engram.tools.loop_prompt
 # ---------------------------------------------------------------------------
 
+def _read_marker_json(path: str):
+    """The marker's parsed JSON through engram_loop_marker's one read (#5368): a link is never
+    followed and a FIFO never blocks. NO owner check, on purpose: this reads cadence and prompt for
+    whoever asks. The import is here, not at the top: hooks import this module for its constants.
+    Without the shared module: the earlier read."""
+    look = None
+    try:
+        pkg_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        if pkg_root not in sys.path:
+            sys.path.append(pkg_root)
+        import engram_loop_marker
+
+        look = engram_loop_marker.Look(path)
+    except Exception:  # noqa: BLE001
+        look = None
+    if look is None:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    if look.kind in ("ok", "notobj"):
+        return look.data
+    raise ValueError(look.detail or "the marker is " + look.kind)
+
+
 def _load_marker_file(path: str) -> dict:
     """Read and parse the marker file, or exit 2 with a named message.
 
@@ -437,9 +460,8 @@ def _load_marker_file(path: str) -> dict:
         sys.stderr.write(f"loop_prompt: marker file not found: {path}\n")
         sys.exit(2)
     try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
+        data = _read_marker_json(path)
+    except (ValueError, OSError) as exc:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
         sys.stderr.write(
             f"loop_prompt: marker file is not valid JSON: {path} ({exc})\n"
         )

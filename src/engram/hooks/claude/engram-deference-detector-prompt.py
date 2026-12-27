@@ -204,15 +204,34 @@ def _is_cron_prompt(prompt: str, loop_marker_path: str) -> bool:
     # with the updated engram-loop skill that writes loop_prompt to the marker).
     # Kept separate on purpose: this is an equality test against a value read from
     # disk, not a vocabulary member, so no tuple can express it.
+    # NO owner check, on purpose (#5368): the question is whether this text is the stored loop
+    # prompt, which is machine text whoever owns the marker. A link at the path is not followed.
     try:
-        with open_regular_text(loop_marker_path) as f:
-            marker = json.load(f)
+        marker = _load_loop_marker_json(loop_marker_path)
         stored = marker.get("loop_prompt", "")
         if stored and stripped == stored.strip():
             return True
     except (OSError, ValueError, json.JSONDecodeError):
         pass
     return False
+
+
+def _load_loop_marker_json(loop_marker_path: str):
+    """The marker's parsed JSON through engram_loop_marker's one read (#5368). Raises ValueError when
+    there is no JSON object to give. Without the module: the earlier read."""
+    look = None
+    try:
+        from _hooklib import load_loop_marker
+
+        look = load_loop_marker(ENGRAM_HOME).Look(loop_marker_path)
+    except Exception:  # noqa: BLE001
+        look = None
+    if look is None:
+        with open_regular_text(loop_marker_path) as f:
+            return json.load(f)
+    if look.kind != "ok":
+        raise ValueError("no usable loop marker: " + look.kind)
+    return look.data
 
 
 _HOOK_FIRE_SITE = "deference-detector-prompt.hook_fire"
@@ -290,6 +309,7 @@ def main() -> None:
     except Exception:
         pass
 
+    # NO owner check, on purpose (#5368): this gate only clears or surfaces the pending marker.
     if not os.path.exists(LOOP_MARKER_PATH):
         # Interactive mode: deference reflex is RLHF-baked and not
         # prompt-correctable in this context (#287). Hook no-ops.

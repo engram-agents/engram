@@ -218,6 +218,31 @@
       "note": "#1203 stale-tree tripwire, Layer 1 (SessionStart auto-pull, PREVENTION). Tests it dynamically via importlib.util (hyphenated filename, not a static import), so invisible to the layer-1 AST import graph -- needs this layer-2 mapping, same pattern as the other hyphenated hook files above. engram-alpha#2863 WS2 batch B: test_stale_tree_pull_hook_injection_bounds.py added -- exercises this hook's post-migration emit_context() call end-to-end (main()'s warnings/successes split + _assemble_response())."
     },
     {
+      "path_prefix_or_glob": "hooks/claude/engram-loop-owner-start-hook.py",
+      "test_globs": [
+        "tests/test_loop_marker_readers_5368.py",
+        "tests/test_build_plugin_hooks_consistency.py",
+        "tests/test_hooks_json_stdout_audit.py"
+      ],
+      "note": "engram#5368: the SessionStart line for a session that does not own the loop marker. Its tests run it as a process (hyphenated filename), so it is invisible to the layer-1 AST import graph."
+    },
+    {
+      "path_prefix_or_glob": "engram_loop_marker.py",
+      "test_globs": [
+        "tests/test_loop_marker_readers_5368.py",
+        "tests/test_loop_marker_set_4025.py",
+        "tests/test_loop_marker_owner_5368.py"
+      ],
+      "note": "engram#5368: test_loop_marker_readers_5368.py runs the readers of the loop marker as processes, so the layer-1 AST import graph does not see that it covers this file."
+    },
+    {
+      "path_prefix_or_glob": "engram_regular_io.py",
+      "test_globs": [
+        "tests/test_loop_marker_readers_5368.py"
+      ],
+      "note": "engram#5368: test_loop_marker_readers_5368.py runs the readers of the loop marker as processes, so the layer-1 AST import graph does not see that it covers this file."
+    },
+    {
       "path_prefix_or_glob": "hooks/claude/engram-state-start-hook.py",
       "test_globs": [
         "tests/test_state_start_hook_5368.py",
@@ -773,7 +798,8 @@
       "test_globs": [
         "tests/test_loop_prompt.py",
         "tests/test_loop_rearm_3005.py",
-        "tests/test_tools_engram_home_3863.py"
+        "tests/test_tools_engram_home_3863.py",
+        "tests/test_loop_marker_readers_5368.py"
       ],
       "note": "engram-alpha#3005: the loop wake-prompt builder and, from round 1, the --rearm-delay helper (the single writer of next_due_at). It had no entry before round 2 (pre-existing gap). It is a tools/ file with no repo-root symlink yet, so _shipped_path_candidates de-prefixes a change to src/engram/tools/loop_prompt.py to this bare path."
     },
@@ -781,7 +807,8 @@
       "path_prefix_or_glob": "tools/loop_marker_set.py",
       "test_globs": [
         "tests/test_loop_marker_set_4025.py",
-        "tests/test_prose_home_sweep_3863.py"
+        "tests/test_prose_home_sweep_3863.py",
+        "tests/test_loop_marker_readers_5368.py"
       ],
       "note": "engram-alpha#4025: the one writer of a loop-marker key (the engram-loop skill's cadence and state recipes call it), built on engram_config_io.atomic_write_text so the marker keeps its mode and group. test_prose_home_sweep_3863.py runs the skill's recipes as printed against it. It is a tools/ file with no repo-root symlink yet, so _shipped_path_candidates de-prefixes a change to src/engram/tools/loop_marker_set.py to this bare path."
     },
@@ -789,7 +816,8 @@
       "path_prefix_or_glob": "tools/_status_derive.py",
       "test_globs": [
         "tests/test_loop_gate.py",
-        "tests/test_status_derive.py"
+        "tests/test_status_derive.py",
+        "tests/test_loop_marker_readers_5368.py"
       ],
       "note": "loop_gate_decision and derive_own_status tested here; loop-suspend-enactment added dedicated coverage in test_loop_gate.py"
     },
@@ -944,7 +972,8 @@
       "path_prefix_or_glob": "tools/compact-request.py",
       "test_globs": [
         "tests/test_compact_request_3640.py",
-        "tests/test_nap_compact_backstop_4012.py"
+        "tests/test_nap_compact_backstop_4012.py",
+        "tests/test_loop_marker_readers_5368.py"
       ],
       "note": "Request half of agent-decided compaction (#3640): rider, atomic write order, size cap, no wake token, hook lookup in both layouts."
     },

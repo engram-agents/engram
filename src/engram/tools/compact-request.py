@@ -21,7 +21,9 @@ Usage:
 
 A wake is DECLARED when ``$ENGRAM_HOME/loop-mode.json`` exists (readable or not: under a loop marker the
 heartbeat is the wake and the two flags stay optional), or when BOTH ``--wake-armed-at`` and ``--wake-for``
-are given and non-empty (a one-shot wake the caller armed; no shape check beyond non-empty). Without a
+are given and non-empty (a one-shot wake the caller armed; no shape check beyond non-empty). A marker
+that is certainly another session's than ``--session`` (#5368) is not a wake, and the context then says
+that this session has no loop. Without a
 declared wake the tool refuses: a compaction that nothing wakes afterwards can leave the seat idle (part
 of #4426, interim until the compaction mod submits its own continuation).
 
@@ -35,7 +37,7 @@ Refusals (exit 3, one stderr line naming the check, nothing written):
     * --backup-ok given and disagreeing with a record for the latest checkpoint
     * the warm briefing fails any of: exactly one ``^## From this session`` anchor,
       a non-empty arc below it, a file mtime at or after the last checkpoint
-    * no wake declared: no loop marker, and not both wake flags (checked after the two above)
+    * no wake declared: no loop marker of this session, and not both wake flags (checked after the two above)
 Exit codes: 0 written (or cleared, with --clear), 2 usage, 3 refused, 4 could not remove a file
 (any run: the old request; with --clear: also inflight/context.md/context.sha256; stderr names it) or
 could not assemble or write (nothing written).
@@ -243,22 +245,71 @@ def check_warm_briefing(home: Path, checkpoint_override: str | None) -> str:
     return arc
 
 
-def _wake_declared(home: Path, armed_at: str | None, armed_for: str | None) -> bool:
-    """True when a loop marker exists (readable or not) or BOTH wake flags are non-empty."""
-    return (home / "loop-mode.json").exists() or bool(armed_at and armed_for)
+def _marker_module():
+    """``engram_loop_marker`` (#5368), or None when it cannot be imported: the marker is then
+    read and honoured as before."""
+    try:
+        import engram_loop_marker
+
+        return engram_loop_marker
+    except Exception:  # noqa: BLE001
+        return None
 
 
-def _loop_section(home: Path, armed_at: str | None, armed_for: str | None) -> tuple[str, bool]:
+def _another_sessions_loop(path: Path, session: str):
+    """``(owner, written)`` when the marker is certainly another session's than ``session`` (the
+    ``--session`` argument), else None. Any failure: None."""
+    try:
+        answer, owner, written = _marker_module().whose(path, session)
+    except Exception:  # noqa: BLE001
+        return None
+    return (owner, written) if answer == "other" else None
+
+
+def _wake_declared(home: Path, armed_at: str | None, armed_for: str | None, session: str = "") -> bool:
+    """True when a loop marker of this session exists (readable or not) or BOTH wake flags are
+    non-empty. A marker that is certainly another session's is not a wake."""
     path = home / "loop-mode.json"
+    return bool(armed_at and armed_for) or (path.exists() and _another_sessions_loop(path, session) is None)
+
+
+def _read_marker(path: Path) -> dict:
+    """The marker's JSON object, or ValueError/OSError. Read through engram_loop_marker: a link is
+    never followed and a FIFO never blocks. Without the module: the earlier read."""
+    module = _marker_module()
+    if module is not None:
+        try:
+            look = module.Look(os.fspath(path))
+        except Exception:  # noqa: BLE001 - e.g. engram_regular_io cannot be imported
+            look = None
+        if look is not None:
+            if look.kind != "ok":
+                raise ValueError("no usable loop marker: " + look.kind)
+            return look.data
+    marker = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(marker, dict):
+        raise ValueError("not an object")
+    return marker
+
+
+def _loop_section(home: Path, armed_at: str | None, armed_for: str | None, session: str = "") -> tuple[str, bool]:
+    path = home / "loop-mode.json"
+    other = _another_sessions_loop(path, session) if path.exists() else None
+    if other is not None:
+        # none of the marker's fields: they are another session's loop
+        module = _marker_module()
+        text = (f"loop marker: this session has no loop; a loop marker of another session exists (owner "
+                f"{module.clean(other[0], module.ID_PRINT_MAX)}, last written {other[1]})")
+        if armed_at and armed_for:
+            text += f"\na one-shot wake was armed at {armed_at} for {armed_for}"
+        return text, False
     if not path.exists():
         text = "loop marker: none (not in loop mode)"
         if armed_at and armed_for:
             text += f"\na one-shot wake was armed at {armed_at} for {armed_for}"
         return text, False
     try:
-        marker = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(marker, dict):
-            raise ValueError("not an object")
+        marker = _read_marker(path)
     except (OSError, ValueError):
         return "loop marker: unreadable", True
     lines = ["loop marker: present"]
@@ -282,7 +333,7 @@ def assemble(home: Path, arc: str, session: str, armed_at: str | None, armed_for
 
     focus = block(builders.focus_block).strip("\n")
     history = block(builders.history_arc_block).strip("\n")
-    loop_text, in_loop = _loop_section(home, armed_at, armed_for)
+    loop_text, in_loop = _loop_section(home, armed_at, armed_for, session)
     parts = [
         f"# Post-compaction context (assembled by compact-request at {_utc_now_iso()}, session {session})",
         "The nap just persisted everything below; this is the state to resume from.",
@@ -357,8 +408,11 @@ def main(argv: list[str] | None = None) -> int:
         if not _backup_verdict(home, args.backup_ok, args.checkpoint_at):
             raise Refused("the checkpoint's backup is not ok")
         arc = check_warm_briefing(home, args.checkpoint_at)
-        if not _wake_declared(home, args.wake_armed_at, args.wake_for):
-            raise Refused(NO_WAKE_REASON)
+        if not _wake_declared(home, args.wake_armed_at, args.wake_for, args.session):
+            reason = NO_WAKE_REASON
+            if (home / "loop-mode.json").exists():  # only another session's marker gets here
+                reason += " (the loop marker belongs to another session)"
+            raise Refused(reason)
         context, in_loop = assemble(home, arc, args.session, args.wake_armed_at, args.wake_for)
         raw = context.encode("utf-8")
         if len(raw) > MAX_CONTEXT_BYTES:

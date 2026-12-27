@@ -392,6 +392,16 @@ def _emit_hook_fire(session_id: str | None, transcript_path: str | None, duratio
     )
 
 
+def _another_sessions_loop(session_id: str | None) -> bool:
+    """True only when the loop marker is certainly another session's. Any failure: False."""
+    try:
+        from _hooklib import another_sessions_loop
+
+        return another_sessions_loop(ENGRAM_HOME, LOOP_MARKER_PATH, session_id) is not None
+    except Exception:
+        return False
+
+
 def main() -> None:
     # alpha #2574 WS3: `reached` -- unconditional, before any guard/early
     # return in this function.
@@ -416,7 +426,9 @@ def main() -> None:
         if isinstance(sid, str) and sid:
             session_id = sid
 
-    if not os.path.exists(LOOP_MARKER_PATH):
+    # #5368: a marker that is certainly another session's is no loop of this one. Presence is
+    # tested first, so a dangling link stays "no marker".
+    if not os.path.exists(LOOP_MARKER_PATH) or _another_sessions_loop(session_id):
         # Interactive mode: deference reflex is RLHF-baked and not
         # prompt-correctable in this context (#287). Skip detection
         # entirely — no marker write, no disk I/O beyond this check.

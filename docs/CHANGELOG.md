@@ -46,16 +46,24 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- Counting uncited observations is faster. `engram_diagnose` and `engram_reflect` now look up the citing
+  derivation or theory with a join, which took seconds on a store of about 20,000 nodes and now takes
+  milliseconds. The counts and the reflect list are identical to before (part of #5325).
 - The loop marker tool now refuses a marker that is not one readable regular file holding a JSON object. It no
   longer reads through a link at the marker's path, so another file's content is not copied into the marker.
   With a link, a hard-linked file or a special file there, every command refuses and changes nothing. With a
   file it cannot read or parse, `start` and `remove` refuse too, and the message says how to remove it by hand.
   "Last written" is now always the time of the file whose content was read (#5431).
+- A session that is certainly not the owner of the loop marker (both ids known and different) is no longer treated
+  as in a loop: no loop-mode drowsiness banner, no arm reminder and no reply check from the loop-arm Stop hook, no
+  deference detection, and `compact-request.py` does not take the marker as a wake. It is told so in one line at
+  session start and on a loop-wake prompt, with the `claim` command. With no owner, or no known session id, the
+  marker is honoured as before. No reader follows a link at the marker's path or blocks on a FIFO there, and the
+  loop-arm hook no longer ends with a traceback on a marker that is not a JSON object [part of #5368].
 - The loop marker names the session that owns it (`owner_session`). `tools/loop_marker_set.py` has the verbs
   `start`, `claim`, `remove` and `show`; setting a key, `start` and `remove` refuse another session's marker, and
   every write happens under one lock, the directory `loop-mode.lockdir` beside it. The loop skills and the Claude
-  boot charges use these verbs, and sleep claims the marker before it removes it. No hook or other reader checks
-  the owner yet, so loop behaviour does not change [part of #5368].
+  boot charges use these verbs, and sleep claims the marker before it removes it. [part of #5368].
 - The read after a model change inside one family now checks values, not voice: your own axioms, goals and a sample of
   cornerstones, mixed blind with planted reversals someone else wrote. `model_switch_read.py draw` takes `--planted`
   and an optional `--baseline`; `--decoys`, `--window` and `--allow-short` are gone, and old draws cannot be unblinded

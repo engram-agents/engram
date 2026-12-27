@@ -49,7 +49,7 @@ def block_where(text, predicate, label="text"):
 # The marker-writing blocks go through tools/loop_marker_set.py, so a temp home needs the plugin tree
 # that the block's own fallback expression names.
 MARKER_TOOL_FILES = ("tools/loop_marker_set.py", "tools/__init__.py", "tools/_owner_read.py",
-                     "engram_config_io.py", "engram_regular_io.py")
+                     "engram_config_io.py", "engram_regular_io.py", "engram_loop_marker.py")
 _SRC = pathlib.Path(__file__).resolve().parent.parent / "src" / "engram"
 
 
