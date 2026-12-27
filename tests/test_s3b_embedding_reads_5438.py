@@ -863,6 +863,23 @@ def test_b4_a_question_added_at_every_round_is_refused_after_three(own_env):
     assert [r["status"] for m, _, r in tap.calls if m == PATTERN] == ["needs_vectors"] * 3
 
 
+@requires_linux_owner
+@pytest.mark.parametrize("available", [True, False], ids=["embedder_available", "embedder_unavailable"])
+def test_b4_the_same_text_asked_for_at_every_round_is_refused_after_three(fx, monkeypatch, available):
+    """B4. An owner that keeps asking for one text, although it was lent (or nothing can be embedded), is called
+    exactly 3 times and the reply is `vectors_unstable`. The stub answers `ok` from the eighth call on, so that a
+    wrong build fails and does not hang. Mutant: check the bound only when there is a new text to embed."""
+    monkeypatch.setattr(fx.core._embedder, "is_available", lambda: available)
+    fx.set_flag(True)
+    with fx.owner() as o:
+        _stub_tool_answers(o, lambda n: _needs_vectors(["the same text"]) if n < 8
+                           else {"status": "ok", "result": json.dumps({"canned": True})})
+        tap = Tap(o)
+        reply = json.loads(fx.call(PATTERN, pattern_payload("open_question_answerable")))
+    assert reply.get("status") == "rejected" and reply.get("reason") == "vectors_unstable", reply
+    assert tap.served == ["ping"] + [PATTERN] * 3, tap.served
+
+
 # ===================================================================================== B5: bad vectors
 
 
@@ -2168,9 +2185,10 @@ _OWN_REMEDY = {
     "request_too_large": ("no argument of this tool makes the request smaller: the texts come from the store; set "
                           f"engramd.{EMBED_FLAG} to false in $ENGRAM_HOME/config.json to run it in the server "
                           "process"),
-    "deadline_exceeded": ("retry once; if it is refused again, this pattern is too slow for the owner's deadline on "
-                          f"this store: set engramd.{EMBED_FLAG} to false in $ENGRAM_HOME/config.json to run it in "
-                          "the server process"),
+    "deadline_exceeded": ("the call did not finish inside the owner's deadline: this pattern is slow on this store, "
+                          "or it waited behind another read. Retry once; if it is refused again, set "
+                          f"engramd.{EMBED_FLAG} to false in $ENGRAM_HOME/config.json to run it in the server "
+                          "process"),
 }
 
 

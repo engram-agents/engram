@@ -2014,9 +2014,9 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
             remedy = ("no argument of this tool makes the request smaller: the texts come from the store; set "
                       f"engramd.{flag_key} to false in $ENGRAM_HOME/config.json to run it in the server process")
         elif tool == "engram_query_pattern" and answer.reason == "deadline_exceeded":
-            remedy = ("retry once; if it is refused again, this pattern is too slow for the owner's deadline on this "
-                      f"store: set engramd.{flag_key} to false in $ENGRAM_HOME/config.json to run it in the server "
-                      "process")
+            remedy = ("the call did not finish inside the owner's deadline: this pattern is slow on this store, or it "
+                      f"waited behind another read. Retry once; if it is refused again, set engramd.{flag_key} to "
+                      "false in $ENGRAM_HOME/config.json to run it in the server process")
         return _tool_read_rejected(tool, answer.reason, answer.detail, remedy)
     return _tool_read_rejected(
         tool, "owner_answer_unusable", f"the owner client answered a {type(answer).__name__}",
