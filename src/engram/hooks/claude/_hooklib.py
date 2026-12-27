@@ -1972,7 +1972,7 @@ class DeferenceNote:
 
     @staticmethod
     def usable_hits(hits) -> bool:
-        """True for a list the prompt hook can show: not empty, each entry an object with a text."""
+        """True for a list the prompt hook can show: not empty, each entry an object whose snippet, if any, is a text."""
         return isinstance(hits, list) and bool(hits) and all(
             isinstance(h, dict) and isinstance(h.get("snippet", ""), str) for h in hits)
 
