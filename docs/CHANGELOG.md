@@ -30,8 +30,9 @@ with an `-alpha` suffix during the alpha phase.
   interruption and would have reported nothing found. With the flag on, a `query` or `embed_query` that is not a
   string is refused when it would be embedded. Only an embedding model with 384-value vectors works with the flag on.
   When the embedding model cannot be loaded, or embedding the query raises an error, the owner path answers from
-  keywords alone. With the flag on the query text is sent twice in one request, so a `query` that brings the request
-  over the client's 1 MiB cap is refused as `request_too_large`; the direct path has no such limit.
+  keywords alone. With the flag on, the text that is embedded (`embed_query` if given, else `query`) is sent a second
+  time in the same request, and a request over the client's 1 MiB cap is refused as `request_too_large`; the direct
+  path has no such limit.
 - `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
   row or file with the reason (part of #5354).
 - In the Antigravity bundle, a PostToolUse hook records which model made each newly created node, in

@@ -1610,7 +1610,26 @@ def test_c1_a_request_over_the_byte_cap_is_the_clients_refusal_passed_on(fx):
     said = re.fullmatch(rf"request is (\d+) bytes, over the {cap}-byte cap", str(reply.get("detail")))
     assert said and int(said.group(1)) > cap, {k: str(v)[:200] for k, v in reply.items()}
     _assert_refusal(reply, PATTERN, {"reason": clients.reason, "detail": said.group(0), "remedy": clients.remedy})
+    assert "owner REFUSED" not in reply["error"], reply  # the client refused it; the owner never saw it
+    assert reply["error"] == (f"[ENGRAM: the request for {PATTERN} to the engramd owner was REFUSED (reason: "
+                              "request_too_large); nothing was read and the store was not read directly.]"), reply
     assert tap.served == ["ping", PATTERN], tap.served
+
+
+@requires_linux_owner
+def test_f_a_surface_request_over_the_byte_cap_is_not_said_to_be_refused_by_the_owner(fx):
+    """`engram_surface` sends the embedded text twice, so a long enough query is over the client's byte cap. The client
+    refuses before anything is sent, and the text does not say the owner refused. Mutant: keep "the owner REFUSED"."""
+    query = "x" * (fx.ec.MAX_REQUEST_BYTES // 2)
+    fx.set_flag(True)
+    with fx.owner() as o:
+        tap = Tap(o)
+        reply = json.loads(fx.call(SURFACE, json.dumps({"query": query})))
+    assert (reply.get("status"), reply.get("reason")) == ("rejected", "request_too_large"), str(reply)[:500]
+    assert "owner REFUSED" not in reply["error"], reply["error"]
+    assert reply["error"] == (f"[ENGRAM: the request for {SURFACE} to the engramd owner was REFUSED (reason: "
+                              "request_too_large); nothing was read and the store was not read directly.]")
+    assert tap.served == ["ping"], tap.served
 
 
 # ===================================================================================== C3: what needs_vectors may ask
@@ -2021,16 +2040,23 @@ def test_f_a_request_with_other_shapes_is_refused(fx, case):
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("broken", ["_get_embedding_config", "is_available"])
-def test_f_a_failure_while_preparing_the_vector_is_not_reported_as_a_client_bug(fx, monkeypatch, broken):
+def _unavailable_error(headline: str, flag: str = EMBED_FLAG) -> str:
+    return (f"[ENGRAM UNAVAILABLE: {headline}. "
+            f"engramd.{flag} is ON, so this server never reads the store directly.]")
+
+
+@pytest.mark.parametrize("broken,error_type", [("_get_embedding_config", RuntimeError), ("is_available", KeyError)])
+def test_f_a_failure_while_preparing_the_vector_is_not_reported_as_a_client_bug(fx, monkeypatch, capsys, broken,
+                                                                              error_type):
     """An error raised while the request's vectors are prepared in this process: `unavailable` /
     `vectors_not_prepared`, naming the error's type and this call's flag, never its text, with no tool request sent to
-    the owner and no store open here. Mutant: leave `params()` under the `client_raised` handler, or put the message
-    into the detail."""
+    the owner and no store open here. The headline does not blame the owner, and stderr gets one line with the type
+    and the innermost frame. Mutant: leave `params()` under the `client_raised` handler, or put the message
+    into the detail or the stderr line, or narrow the handler to one error type."""
     marker = "zzmarkerword"
 
     def boom(*args, **kwargs):
-        raise RuntimeError(f"broken while preparing {marker}")
+        raise error_type(f"broken while preparing {marker}")
 
     real = fx.srv._surface_vectors
 
@@ -2046,13 +2072,25 @@ def test_f_a_failure_while_preparing_the_vector_is_not_reported_as_a_client_bug(
     with fx.owner() as o:
         tap = Tap(o)
         spy.records.clear()  # the owner started on this thread
+        capsys.readouterr()
         text = fx.call(SURFACE, SURFACE_PAYLOADS[0])
+        err = capsys.readouterr().err
         opens = [(kind, [n for _, n in stack][-4:]) for kind, _, stack in spy.attributed]
     reply = json.loads(text)
     assert (reply.get("status"), reply.get("reason")) == ("unavailable", "vectors_not_prepared"), reply
     assert reply["tool"] == SURFACE, reply
-    assert reply["detail"] == ("preparing the query's vector failed in this server process (RuntimeError); "
+    assert reply["detail"] == (f"preparing the query's vector failed in this server process ({error_type.__name__}); "
                                "the owner was not asked"), reply
+    assert "could not be prepared in this server" in reply["error"], reply
+    assert "did not answer" not in reply["error"], reply
+    assert reply["error"] == _unavailable_error(
+        f"the vector for {SURFACE} could not be prepared in this server, so nothing was read"), reply
+    assert reply["human_steps"][0] == ("Report the Detail line and the '[engram tool-reads]' line in the MCP "
+                                       "server's stderr."), reply
+    lines = [line for line in err.splitlines() if "preparing the vectors failed" in line]
+    where = f"{Path(__file__).name}:{boom.__code__.co_firstlineno + 1} in boom"
+    assert lines == [f"[engram tool-reads] preparing the vectors failed: {error_type.__name__} at {where}"], err
+    assert marker not in err and json.loads(SURFACE_PAYLOADS[0])["query"] not in err, err
     assert marker not in text, text
     assert f"engramd.{EMBED_FLAG}" in text and "tool_reads_via_owner" not in text, text
     assert tap.served == ["ping"], tap.served
@@ -2077,6 +2115,35 @@ def test_control_the_owner_client_raising_on_the_tool_call_is_client_raised(fx, 
         reply = json.loads(fx.call(SURFACE, SURFACE_PAYLOADS[0]))
     assert (reply.get("status"), reply.get("reason")) == ("unavailable", "client_raised"), reply
     assert reply["detail"] == "the owner client raised RuntimeError", reply
+    assert "did not answer" not in reply["error"], reply
+    assert reply["error"] == _unavailable_error(
+        f"the engramd owner's client failed in this server during {SURFACE}, so nothing was read"), reply
+
+
+@requires_linux_owner
+def test_f_a_client_that_cannot_be_loaded_is_not_reported_as_an_owner_that_did_not_answer(fx, monkeypatch):
+    """The client's import fails: `unavailable` / `client_unavailable`, and the headline says the owner was not asked.
+    Mutant: keep the owner-did-not-answer headline."""
+    fx.set_flag(True)
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "engramd_client", None)  # `import engramd_client` raises
+        reply = json.loads(fx.call(SURFACE, SURFACE_PAYLOADS[0]))
+    assert (reply.get("status"), reply.get("reason")) == ("unavailable", "client_unavailable"), reply
+    assert "did not answer" not in reply["error"], reply
+    assert reply["error"] == _unavailable_error(
+        f"the engramd owner's client could not be loaded in this server, so {SURFACE} was not asked for and "
+        "nothing was read"), reply
+
+
+@requires_linux_owner
+def test_control_an_owner_that_is_down_keeps_the_owner_did_not_answer_headline(fx):
+    """Control. Nothing listening: the headline is the one that blames the owner, whole. Mutant: use a new headline
+    for every `unavailable` reply."""
+    fx.set_flag(True)
+    reply = json.loads(fx.call(SURFACE, SURFACE_PAYLOADS[0]))
+    assert (reply.get("status"), reply.get("reason")) == ("unavailable", "down"), reply
+    assert reply["error"] == _unavailable_error(
+        f"the engramd owner did not answer {SURFACE}, so nothing was read"), reply
 
 
 @requires_linux_owner
