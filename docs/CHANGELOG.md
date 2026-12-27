@@ -36,15 +36,18 @@ with an `-alpha` suffix during the alpha phase.
   unit S-3b of #2652, part of #5438). The setting stays off unless written as `true`. For the two patterns that search
   by embedding, the owner names the texts it needs, the server embeds them and calls again, in at most three tool
   calls; if the owner still asks after the third, the call is refused as `vectors_unstable`. A request over the
-  client's 1 MiB cap is refused as `request_too_large`; nothing is split or dropped. If embedding those texts
-  returns nothing or raises an error, the server calls once more without vectors, and the reply is the one the direct
-  path gives with the embedding model down: the two patterns that search by embedding then find nothing. Any other
-  error while the server prepares vectors is answered `vectors_not_prepared`. The server still records the usage
-  event once per answered call. The owner writes the calibration line in `pattern_query_telemetry.jsonl`, for the calls
-  it answers. `stale_load_bearing` reads the skill files that protect a node from `$CLAUDE_PLUGIN_ROOT/skills`, or,
-  when that is not a directory, from the `skills` folder beside its own code, so an owner started without the variable
-  reads the installed skill files too. The `CLAUDE.md` it reads is still found through the owner process's own `HOME`
-  and `ENGRAM_CLAUDE_MD_PATH`. How long the owner path takes on a large store is not measured.
+  client's 1 MiB cap is refused as `request_too_large`; nothing is split or dropped. If embedding those texts returns
+  nothing or raises an error, the server calls once more without vectors, and the reply is the one the direct path
+  gives with the embedding model down: the two patterns that search by embedding then find nothing. Any other error
+  while the server prepares vectors is answered `vectors_not_prepared`. The server still records the usage event once
+  per answered call. The owner writes the calibration line in `pattern_query_telemetry.jsonl`, for the calls it
+  answers. With the setting on or off, `stale_load_bearing` reads the skill files that protect a node from
+  `$CLAUDE_PLUGIN_ROOT/skills`, or, when that is not a directory, from the `skills` folder beside its own code, so an
+  owner started without the variable reads the installed skill files too. The `CLAUDE.md` it reads is still found
+  through the owner process's own `HOME` and `ENGRAM_CLAUDE_MD_PATH`. Measured on a copy of a store with 19,343
+  current nodes, without the owner's deadline: `open_question_answerable` holds the owner's read lock for up to 1.98 s
+  with the vector index loaded and 42.4 s without it, `recent_resolution_echo` for up to 0.87 s and 3.46 s, and the
+  other four patterns for under 0.15 s, though two of those four had nothing to examine there.
 - `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
   row or file with the reason (part of #5354).
 - In the Antigravity bundle, a PostToolUse hook records which model made each newly created node, in
