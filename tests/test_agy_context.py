@@ -440,7 +440,7 @@ def test_the_adapter_deadline_ends_the_running_job(fake):
     fake.behave({"start-engramd-owner.sh": {"sleep": 60}})
     began = time.monotonic()
     text = text_of(fake.run("SessionStart", turn(), overrides={"deadlines": {"SessionStart": 2}}))
-    assert time.monotonic() - began < 30
+    assert time.monotonic() - began < 12  # the job's own limit is 15 seconds
     # what was there is printed; the hung job and the ones never started are named
     assert text.split("\n")[1] == missing_line(*SESSION_JOBS[1:])
     assert "text of " + SESSION_JOBS[0] in text.split("\n")
@@ -513,6 +513,19 @@ def test_a_large_prompt_and_a_job_that_never_reads_it(fake):
     (fake.hooks / RECALL).write_text("print('{}')\n")
     text = text_of(fake.run("PreInvocation", turn(lastUserInput="x" * 2_000_000)))
     assert "missing this time" not in text
+
+
+def test_a_job_with_too_much_output_is_missing(fake):
+    fake.behave({RECALL: {"text": "MARKER" + "x" * (5 * 1024 * 1024)}})  # the cap is 4 MiB
+    text = text_of(fake.run("PreInvocation", turn()))
+    assert text.split("\n")[1:] == [missing_line(RECALL), TURN_FRAME, "text of " + TIME_BAR]
+
+
+def test_half_an_emoji_from_a_job_is_replaced(fake):
+    fake.behave({RECALL: {"text": "before \ud83d after"}})
+    text = text_of(fake.run("PreInvocation", turn()))
+    assert text.split("\n")[-1] == "before ? after"
+    text.encode("utf-8")
 
 
 # ---------------------------------------------------------------------------
