@@ -1908,7 +1908,7 @@ def _tool_read_unavailable(tool: str, reason: str, detail: str, agent_steps, hum
         "status": "unavailable",
         "tool": tool,
         "reason": reason,
-        "error": (f"[ENGRAM UNAVAILABLE: {headline or f'the engramd owner did not answer {tool}, so nothing was read'}. "
+        "error": (f"[ENGRAM UNAVAILABLE: {headline or f'the engramd owner did not answer {tool}'}. "
                   f"engramd.{flag_key} is ON, so this server never reads the store directly.]"),
         "detail": detail,
         "socket_path": socket_path,
@@ -1924,8 +1924,8 @@ def _tool_read_rejected(tool: str, reason: str, detail: str, remedy: str) -> str
         "status": "rejected",
         "tool": tool,
         "reason": reason,
-        "error": (f"[ENGRAM: the request for {tool} to the engramd owner was REFUSED (reason: {reason}); nothing was "
-                  f"read and the store was not read directly.]"),
+        "error": (f"[ENGRAM: the request for {tool} to the engramd owner was REFUSED (reason: {reason}); there is no "
+                  f"answer and the store was not read directly.]"),
         "detail": detail,
         "remedy": remedy,
     })
@@ -1992,7 +1992,7 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
             tool, "client_raised", f"the owner client raised {type(exc).__name__}",
             ["Do not retry in a loop: the client raised rather than reporting the owner down."],
             ["This is a client-side bug: report the Detail line."], flag_key=flag_key,
-            headline=f"the engramd owner's client failed in this server during {tool}, so nothing was read",
+            headline=f"the engramd owner's client failed in this server during {tool}, so there is no answer",
         )
     if isinstance(answer, str):  # a refusal the exchange made in this process
         return answer

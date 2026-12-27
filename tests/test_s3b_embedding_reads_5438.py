@@ -854,8 +854,10 @@ def test_b4_a_question_added_at_every_round_is_refused_after_three(own_env):
                 added.append(env.add_question(f"moving target number {len(added)}"))
 
         tap = Tap(o, after=add_every_time)
-        reply = json.loads(env.call(PATTERN, pattern_payload("open_question_answerable")))
+        text = env.call(PATTERN, pattern_payload("open_question_answerable"))
+    reply = json.loads(text)
     assert reply.get("status") == "rejected" and reply.get("reason") == "vectors_unstable", reply
+    assert "nothing was read" not in text, text  # the owner has already read the store
     assert "results" not in reply, reply
     assert tap.served == ["ping"] + [PATTERN] * 3, tap.served
     assert [r["status"] for m, _, r in tap.calls if m == PATTERN] == ["needs_vectors"] * 3
@@ -1599,7 +1601,7 @@ def test_c1_a_request_over_the_byte_cap_is_the_clients_refusal_passed_on(fx):
     _assert_refusal(reply, PATTERN, {"reason": clients.reason, "detail": said.group(0), "remedy": clients.remedy})
     assert "owner REFUSED" not in reply["error"], reply  # the client refused it; the owner never saw it
     assert reply["error"] == (f"[ENGRAM: the request for {PATTERN} to the engramd owner was REFUSED (reason: "
-                              "request_too_large); nothing was read and the store was not read directly.]"), reply
+                              "request_too_large); there is no answer and the store was not read directly.]"), reply
     assert tap.served == ["ping", PATTERN], tap.served
 
 
@@ -1615,7 +1617,7 @@ def test_f_a_surface_request_over_the_byte_cap_is_not_said_to_be_refused_by_the_
     assert (reply.get("status"), reply.get("reason")) == ("rejected", "request_too_large"), str(reply)[:500]
     assert "owner REFUSED" not in reply["error"], reply["error"]
     assert reply["error"] == (f"[ENGRAM: the request for {SURFACE} to the engramd owner was REFUSED (reason: "
-                              "request_too_large); nothing was read and the store was not read directly.]")
+                              "request_too_large); there is no answer and the store was not read directly.]")
     assert tap.served == ["ping"], tap.served
 
 
@@ -1640,6 +1642,7 @@ def _assert_invalid_texts(text: str, listed):
     assert set(reply) == {"status", "tool", "reason", "error", "detail", "remedy"}, sorted(reply)
     assert (reply["status"], reply["reason"], reply["tool"]) == ("rejected", "invalid_texts", PATTERN), reply
     assert "invalid_texts" in reply["error"], reply
+    assert "nothing was read" not in text, text  # the owner has already read the store
     assert all(isinstance(reply[k], str) and reply[k].strip() for k in ("detail", "remedy")), reply
     items = [] if listed is ABSENT else [listed] if isinstance(listed, str) else listed
     assert [t for t in items if isinstance(t, str) and t in text] == [], reply
@@ -2184,8 +2187,10 @@ def test_g_a_wrong_number_of_vectors_is_refused(fx, monkeypatch, count):
     with fx.owner() as o:
         _stub_tool_answers(o, lambda n: {"status": "needs_vectors", "texts": ["one", "two"]})
         tap = Tap(o)
-        reply = json.loads(fx.call(PATTERN, pattern_payload(OQA)))
+        text = fx.call(PATTERN, pattern_payload(OQA))
+    reply = json.loads(text)
     assert _refused(reply, "vector_count_mismatch"), reply
+    assert reply["status"] == "rejected" and "nothing was read" not in text, text
     assert set(reply) == {"status", "tool", "reason", "error", "detail", "remedy"}, reply
     assert tap.served == ["ping", PATTERN], tap.served
 
@@ -2492,7 +2497,7 @@ def test_control_the_owner_client_raising_on_the_tool_call_is_client_raised(fx, 
     assert reply["detail"] == "the owner client raised RuntimeError", reply
     assert "did not answer" not in reply["error"], reply
     assert reply["error"] == _unavailable_error(
-        f"the engramd owner's client failed in this server during {SURFACE}, so nothing was read"), reply
+        f"the engramd owner's client failed in this server during {SURFACE}, so there is no answer"), reply
 
 
 @requires_linux_owner
@@ -2518,7 +2523,61 @@ def test_control_an_owner_that_is_down_keeps_the_owner_did_not_answer_headline(f
     reply = json.loads(fx.call(SURFACE, SURFACE_PAYLOADS[0]))
     assert (reply.get("status"), reply.get("reason")) == ("unavailable", "down"), reply
     assert reply["error"] == _unavailable_error(
-        f"the engramd owner did not answer {SURFACE}, so nothing was read"), reply
+        f"the engramd owner did not answer {SURFACE}"), reply
+
+
+@requires_linux_owner
+def test_an_owner_that_does_not_answer_the_second_call_is_not_said_to_have_read_nothing(fx, monkeypatch):
+    """The owner answers the first tool request with `needs_vectors` and never answers the second: `unavailable` /
+    `timeout`. It has read the store by then, so the reply does not say that nothing was read. Mutant: keep
+    "so nothing was read" in the default headline."""
+    released, asked = threading.Event(), []
+
+    def answer(n):
+        asked.append(n)
+        if n == 1:
+            return _needs_vectors(["one", "two"])
+        released.wait(30)
+        return {"status": "ok", "result": "{}"}
+
+    monkeypatch.setattr(fx.srv, "TOOL_READ_OWNER_TIMEOUT_S", 3.0)
+    fx.set_flag(True)
+    with fx.owner() as o:
+        _stub_tool_answers(o, answer)
+        try:
+            text = fx.call(PATTERN, pattern_payload(OQA))
+        finally:
+            released.set()
+    reply = json.loads(text)
+    assert asked == [1, 2], asked
+    assert (reply.get("status"), reply.get("reason")) == ("unavailable", "timeout"), reply
+    assert "nothing was read" not in text, text
+
+
+@requires_linux_owner
+def test_the_client_raising_on_the_second_call_is_not_said_to_have_read_nothing(fx, monkeypatch):
+    """The first tool request is answered by the owner (`needs_vectors`) and `ec.read` raises on the second:
+    `unavailable` / `client_raised`, and no claim that nothing was read. Mutant: keep "so nothing was read" in the
+    `client_raised` headline."""
+    real = fx.ec.read
+    answers = []
+
+    def read(method, *args, **kwargs):
+        if method != "ping" and answers:
+            raise RuntimeError("the client broke")
+        answer = real(method, *args, **kwargs)
+        if method != "ping":
+            answers.append(answer)
+        return answer
+
+    fx.set_flag(True)
+    with fx.owner():
+        monkeypatch.setattr(fx.ec, "read", read)
+        text = fx.call(PATTERN, pattern_payload(OQA))
+    reply = json.loads(text)
+    assert len(answers) == 1 and isinstance(answers[0], fx.ec.NeedsVectors), answers
+    assert (reply.get("status"), reply.get("reason")) == ("unavailable", "client_raised"), reply
+    assert "nothing was read" not in text, text
 
 
 @requires_linux_owner
