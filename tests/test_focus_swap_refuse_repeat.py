@@ -193,6 +193,19 @@ def test_swap_from_unsaved_list_over_existing_set_still_works():
     assert set(_members(server, "a")) == {n1, n3}
 
 
+def test_ad_hoc_pin_of_loads_members_is_not_a_repeat():
+    """Same nodes focused as b holds, but b is not the active set: proceed."""
+    server, n1, n2, _ = _setup()
+    _unfocus(server, n1)
+    _focus(server, n2)
+    assert _focused(server) == set(_members(server, "b"))
+    assert _active_name(server) != "b"
+    r = _call(server, "engram_focus_swap", save_as="a", load="b")
+    assert r["status"] == "ok", r
+    assert _members(server, "a") == [n2]
+    assert _active_name(server) == "b"
+
+
 def test_same_name_stays_a_no_op():
     server, n1, *_ = _setup()
     r = _call(server, "engram_focus_swap", save_as="a", load="a")
