@@ -1786,6 +1786,10 @@ class _VectorsNotPrepared(Exception):
     whether the owner had already been asked for this tool's answer."""
 
 
+class EmbedderReturnedNothing(Exception):
+    """`embed_batch` answered None for texts the owner named."""
+
+
 @contextlib.contextmanager
 def _preparing_vectors(owner_asked: bool = False):
     """Any `Exception` raised inside the block leaves it as `_VectorsNotPrepared`, without the original's text (which
@@ -1854,17 +1858,11 @@ def _pattern_read_exchange(ec, sock, payload_json: str):
         new = [t for t in dict.fromkeys(texts) if t not in lent]
         if not available or not new:
             continue
-        try:
-            vectors = core._embedder.embed_batch(new, model)
-        except Exception as exc:  # the direct body swallows it too
-            import sys as _sys
-            print(f"[engram tool-reads] {tool}: embedding failed ({type(exc).__name__}); "
-                  "sending an unavailable block", file=_sys.stderr)
-            vectors = None
-        if vectors is None:
-            available, lent = False, {}
-            continue
+        # A failure here is a refusal: an answer without these vectors would read as "no such nodes".
         with _preparing_vectors(owner_asked=True):
+            vectors = core._embedder.embed_batch(new, model)
+            if vectors is None:
+                raise EmbedderReturnedNothing
             if len(vectors) != len(new):
                 return _tool_read_rejected(
                     tool, "vector_count_mismatch",
@@ -2012,6 +2010,13 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
         if answer.reason == "unknown_operation":
             remedy = (f"the running owner predates this tool read: restart the owner on the current build, or set "
                       f"engramd.{flag_key} to false in $ENGRAM_HOME/config.json")
+        elif tool == "engram_query_pattern" and answer.reason == "request_too_large":
+            remedy = ("no argument of this tool makes the request smaller: the texts come from the store; set "
+                      f"engramd.{flag_key} to false in $ENGRAM_HOME/config.json to run it in the server process")
+        elif tool == "engram_query_pattern" and answer.reason == "deadline_exceeded":
+            remedy = ("retry once; if it is refused again, this pattern is too slow for the owner's deadline on this "
+                      f"store: set engramd.{flag_key} to false in $ENGRAM_HOME/config.json to run it in the server "
+                      "process")
         return _tool_read_rejected(tool, answer.reason, answer.detail, remedy)
     return _tool_read_rejected(
         tool, "owner_answer_unusable", f"the owner client answered a {type(answer).__name__}",
@@ -8532,7 +8537,8 @@ def engram_list(payload_json: str = "{}") -> str:
 # The _query_pattern_impl compat forwarder at the top of this file delegates
 # through _query_mod to the canonical copy.
 #
-# The wrapper below stays in server.py (MCP registration point).
+# The wrapper below stays in server.py (MCP registration point) and calls
+# `_query_pattern_read`, not the forwarder.
 
 
 # DESIGN INTENT — engram_query_pattern

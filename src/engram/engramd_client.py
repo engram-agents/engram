@@ -40,9 +40,10 @@ Request (client -> owner), one JSON object per line::
 `request_id` is null/omitted for reads, always a non-null string for writes.
 
 Response (owner -> client), one JSON object per line -- two wire-level
-states (and, from the one method of NEEDS_VECTORS_METHODS, `needs_vectors`), because "unavailable" is never something the owner sends (if it can
+states, because "unavailable" is never something the owner sends (if it can
 respond at all, it is by definition not unavailable -- that state is purely
-the CLIENT's own conclusion from a transport failure or timeout)::
+the CLIENT's own conclusion from a transport failure or timeout). The one
+method of NEEDS_VECTORS_METHODS can also be answered `needs_vectors`::
 
     {"status": "ok", "result": <any-json-value>}
     {"status": "rejected", "reason": "<short-code>", "detail": "<human-readable>", "remedy": "<what-to-do>"}

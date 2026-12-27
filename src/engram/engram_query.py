@@ -1036,11 +1036,11 @@ PATTERN_QUERY_REGISTRY: dict[str, callable] = {
 # names these to its caller (`_pattern_texts`). Each list reads the rows through the helper its body reads them through.
 
 
-def _texts_open_question_answerable(conn, params: dict) -> list[str]:
+def _texts_open_question_answerable(conn) -> list[str]:
     return [claim for _, claim in _open_question_rows(conn) if claim]
 
 
-def _texts_recent_resolution_echo(conn, params: dict) -> list[str]:
+def _texts_recent_resolution_echo(conn) -> list[str]:
     return [claim for _, _, claim in _recent_resolution_rows(conn) if claim]
 
 
@@ -4061,14 +4061,13 @@ def _pattern_texts(
     min_confidence_override: float = -1.0,
     summary_top_k: int = 3,
 ) -> list[str]:
-    """The texts the body of `pattern_name` asks the embedder for, under the effective parameters of the same named
-    arguments that `_query_pattern_impl` takes. KeyError for a pattern without a list."""
-    params = _pattern_params(preset, cosine_threshold_override, top_k_override, min_confidence_override)
+    """The texts the body of `pattern_name` asks the embedder for. Takes the named arguments of
+    `_query_pattern_impl`; no list depends on them but the name. KeyError for a pattern without a list."""
     # Each list is called by name: the telemetry gate follows a call by name, and cannot follow one through a table.
     if pattern_name == "open_question_answerable":
-        return _texts_open_question_answerable(conn, params)
+        return _texts_open_question_answerable(conn)
     if pattern_name == "recent_resolution_echo":
-        return _texts_recent_resolution_echo(conn, params)
+        return _texts_recent_resolution_echo(conn)
     raise KeyError(pattern_name)
 
 

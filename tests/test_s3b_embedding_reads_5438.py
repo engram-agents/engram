@@ -14,8 +14,8 @@ Rulings of the design seat that the cells pin:
     store, never degrades to a keyword-only answer, never retries, and embeds nothing after the refusal.
   * A `needs_vectors` reply whose `texts` is not a list of at most 200 strings is refused by the server BEFORE it
     embeds anything (typed `rejected`, reason `invalid_texts`), never truncated. A list within the bound whose
-    request is over the byte cap stays the client's `request_too_large`, passed on unchanged. The list rule holds
-    for EVERY `needs_vectors` reply, a reply without the `texts` key is out of bounds, and the refusal has the same
+    request is over the byte cap stays the client's `request_too_large`, passed on with this tool's remedy. The
+    list rule holds for EVERY `needs_vectors` reply, a reply without the `texts` key is out of bounds, and the refusal has the same
     six keys as every refusal the agent sees.
   * Inside a lend `embed_batch` obeys it as `embed` does: the lent vectors in the order asked; `embed`'s error for
     a text that was not lent, with nothing embedded; today's unavailable answer (None) when available=False. It
@@ -31,7 +31,7 @@ The names the cells rely on:
   * reply {"status": "needs_vectors", "texts": [...]} (body order, no duplicates); after 3 of them the
     server answers `rejected` / `vectors_unstable`; vector refusals are `invalid_vectors` / `model_mismatch`;
   * `engram_query._pattern_texts(conn, pattern)` -> [texts], embedding patterns only (KeyError for the others),
-    through `_texts_<pattern>(conn, params)`.
+    through `_texts_<pattern>(conn)`.
 
 No real embedding model is ever loaded: a deterministic bag-of-words stand-in (each word a hashed 384-float
 vector, the text's vector their normalised sum) sits BELOW `EmbeddingManager.embed` / `is_available` (at
@@ -1580,8 +1580,8 @@ def test_c1_a_refusal_after_a_needs_vectors_round_reaches_the_agent(fx, monkeypa
 @requires_linux_owner
 def test_c1_a_request_over_the_byte_cap_is_the_clients_refusal_passed_on(fx):
     """C1. The owner lists 200 texts long enough that the request carrying them and their vectors is over the client's
-    byte cap: the agent gets the client's `request_too_large` in S-3a's form, and the owner sees no second tool
-    request. Mutant: swallow that refusal and answer keyword-only, or cut the list until the request fits."""
+    byte cap: the agent gets the client's `request_too_large` in S-3a's form, with this tool's remedy, and the owner
+    sees no second tool request. Mutant: swallow that refusal and answer keyword-only, or cut the list until the request fits."""
     cap = fx.ec.MAX_REQUEST_BYTES
     vector_bytes = len(encode_vector(standin("x")))
     length = (cap - 200 * vector_bytes) // 200 + 100  # over the cap only together with the vectors
@@ -1598,7 +1598,8 @@ def test_c1_a_request_over_the_byte_cap_is_the_clients_refusal_passed_on(fx):
         reply = json.loads(fx.call(PATTERN, pattern_payload("open_question_answerable")))
     said = re.fullmatch(rf"request is (\d+) bytes, over the {cap}-byte cap", str(reply.get("detail")))
     assert said and int(said.group(1)) > cap, {k: str(v)[:200] for k, v in reply.items()}
-    _assert_refusal(reply, PATTERN, {"reason": clients.reason, "detail": said.group(0), "remedy": clients.remedy})
+    _assert_refusal(reply, PATTERN, {"reason": clients.reason, "detail": said.group(0),
+                                     "remedy": _OWN_REMEDY["request_too_large"]})
     assert "owner REFUSED" not in reply["error"], reply  # the client refused it; the owner never saw it
     assert reply["error"] == (f"[ENGRAM: the request for {PATTERN} to the engramd owner was REFUSED (reason: "
                               "request_too_large); there is no answer and the store was not read directly.]"), reply
@@ -2043,7 +2044,7 @@ def _calibration_lines(env) -> list:
 def test_g_a_list_that_disagrees_with_the_body_is_a_body_failure(fx, monkeypatch, caplog, listed):
     """G (contract 2). The body asks for a text that the pattern's list does not give: `tool_read_body_failed`,
     logged, never a `needs_vectors`. Mutant: answer `needs_vectors` with whatever the list gave."""
-    monkeypatch.setattr(fx.query_mod, "_texts_open_question_answerable", lambda conn, params: list(listed))
+    monkeypatch.setattr(fx.query_mod, "_texts_open_question_answerable", lambda conn: list(listed))
     with caplog.at_level("WARNING", logger="engramd_owner"), fx.owner() as o:
         reply = fx.ask(o, PATTERN, pattern_payload(OQA), fx.vectors())
     assert _refused(reply, "tool_read_body_failed"), reply
@@ -2080,7 +2081,7 @@ def test_g_the_deadline_covers_the_list_query(fx, monkeypatch, ending):
     stopped = []
     real = fx.query_mod._texts_open_question_answerable
 
-    def late(conn, params):
+    def late(conn):
         time.sleep(1.2)
         try:
             conn.execute(_SLOW_SQL).fetchall()
@@ -2088,7 +2089,7 @@ def test_g_the_deadline_covers_the_list_query(fx, monkeypatch, ending):
             stopped.append(str(exc))
             if ending == "raises":
                 raise
-        return real(conn, params)
+        return real(conn)
 
     monkeypatch.setattr(fx.query_mod, "_texts_open_question_answerable", late)
     with fx.owner() as o:
@@ -2141,40 +2142,53 @@ def _batch_raises(texts, model):
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("batch", [_batch_returns_none, _batch_raises], ids=["returns_none", "raises"])
-def test_g_a_model_that_fails_between_the_calls_asks_once_more_without_vectors(fx, monkeypatch, batch):
-    """G (contract 7). `embed_batch` returns None or raises: one more call with `available: false` and empty lists, and
-    that reply is passed on, equal to the direct one with the model down, without the error's text. Mutant: send
-    `available: true` with nothing lent, refuse, or remove the handler around `embed_batch`."""
-    with monkeypatch.context() as mp:
-        mp.setenv("ENGRAM_NO_EMBEDDINGS", "1")
-        direct = fx.call(PATTERN, pattern_payload(OQA))
+@pytest.mark.parametrize("batch,type_name", [(_batch_returns_none, "EmbedderReturnedNothing"),
+                                             (_batch_raises, "RuntimeError")], ids=["returns_none", "raises"])
+def test_g_a_model_that_fails_between_the_calls_is_refused_and_asks_no_more(fx, monkeypatch, capsys, batch,
+                                                                            type_name):
+    """G (contract 7). `embed_batch` returns None or raises after the owner named its texts: `unavailable` /
+    `vectors_not_prepared`, one tool request in all, no usage event, without the error's text. Mutant: ask once more
+    without vectors (an empty result reads as "no such nodes"), treat None as an empty list, or count the call."""
+    events, outcomes, _ = _usage_spy(fx, monkeypatch)
     fx.set_flag(True)
     monkeypatch.setattr(fx.core._embedder, "embed_batch", batch)
     with fx.owner() as o:
         tap = Tap(o)
-        on = fx.call(PATTERN, pattern_payload(OQA))
-    assert tap.served == ["ping", PATTERN, PATTERN], (tap.served, on[:300])
-    block = tap.calls[2][1]["params"]["vectors"]
-    assert (block["available"], block["texts"], block["data"]) == (False, [], []), block
-    assert normalise(on) == normalise(direct)
-    assert "zzmarkerword" not in on, on
+        capsys.readouterr()  # the owner's start
+        text = fx.call(PATTERN, pattern_payload(OQA))
+        err = capsys.readouterr().err
+    _assert_not_prepared(text, f"preparing the vectors for this request failed in this server process ({type_name}); "
+                               "the owner had asked for them, and no further request was sent",
+                         "there is no answer", err, type_name)
+    assert tap.served == ["ping", PATTERN], (tap.served, text[:300])
+    assert (events, outcomes) == ([], [])
+
+
+_OWN_REMEDY = {
+    "request_too_large": ("no argument of this tool makes the request smaller: the texts come from the store; set "
+                          f"engramd.{EMBED_FLAG} to false in $ENGRAM_HOME/config.json to run it in the server "
+                          "process"),
+    "deadline_exceeded": ("retry once; if it is refused again, this pattern is too slow for the owner's deadline on "
+                          f"this store: set engramd.{EMBED_FLAG} to false in $ENGRAM_HOME/config.json to run it in "
+                          "the server process"),
+}
 
 
 @requires_linux_owner
-def test_g_the_retry_without_vectors_is_inside_the_bound_of_three(fx, monkeypatch):
-    """G (contract 7). An owner that keeps asking after the model failed is called three times in all and the model
-    is asked once. Mutant: the retry is not counted, or the model is asked again every round."""
-    batches = []
+@pytest.mark.parametrize("call", [INDEX_CALLS[1], INDEX_CALLS[0]], ids=["query_pattern", "surface"])
+@pytest.mark.parametrize("reason", sorted(_OWN_REMEDY))
+def test_g_the_pattern_tool_names_a_remedy_its_caller_can_use(fx, reason, call):
+    """G. A `request_too_large` or `deadline_exceeded` refusal of `engram_query_pattern` carries a remedy that names
+    the setting; reason and detail are the refusal's. `engram_surface` (control) keeps the refusal's own remedy.
+    Mutant: replace the remedy for every tool, or for neither reason."""
+    tool = call[0]
+    refusal = {"status": "rejected", "reason": reason, "detail": "the owner's detail", "remedy": "the owner's remedy"}
     fx.set_flag(True)
-    monkeypatch.setattr(fx.core._embedder, "embed_batch", lambda texts, model: batches.append(texts))
     with fx.owner() as o:
-        _stub_tool_answers(o, lambda n: {"status": "needs_vectors", "texts": [f"round {n}"]})
-        tap = Tap(o)
-        reply = json.loads(fx.call(PATTERN, pattern_payload(OQA)))
-    assert _refused(reply, "vectors_unstable"), reply
-    assert tap.served == ["ping"] + [PATTERN] * 3, tap.served
-    assert batches == [["round 1"]], batches
+        _stub_tool_answers(o, lambda n: dict(refusal))
+        reply = json.loads(fx.call(*call))
+    expected = dict(refusal, remedy=_OWN_REMEDY[reason]) if tool == PATTERN else refusal
+    _assert_refusal(reply, tool, expected)
 
 
 @requires_linux_owner
