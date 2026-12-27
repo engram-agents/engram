@@ -1898,6 +1898,44 @@ def test_f_surface_embeds_only_what_the_body_will_need(fx, payload, embedded):
     assert tap.served == ["ping", SURFACE], tap.served
 
 
+NOT_A_STRING = [
+    pytest.param({"query": QUERY_TEXT, "embed_query": 5}, id="embed_query-int"),
+    pytest.param({"query": QUERY_TEXT, "embed_query": ["a"]}, id="embed_query-list"),
+    pytest.param({"query": QUERY_TEXT, "embed_query": {"a": 1}}, id="embed_query-dict"),
+    pytest.param({"query": 5}, id="query-int"),
+    pytest.param({"query": ["a"]}, id="query-list"),
+]
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("payload", NOT_A_STRING)
+def test_f_a_text_that_is_not_a_string_is_refused_and_nothing_is_embedded(fx, payload):
+    """F. A truthy `query` or `embed_query` that is not a string is never answered as an empty search: the owner's
+    body fails and nothing is embedded. Mutant: drop the type check of the lent seam (a list or dict then raises
+    TypeError, which `_semantic_search` answers with [])."""
+    fx.set_flag(True)
+    with fx.owner() as o:
+        tap = Tap(o)
+        reply = fx.call(SURFACE, json.dumps(payload))
+    parsed = json.loads(reply)
+    assert (parsed.get("status"), parsed.get("reason")) == ("rejected", "tool_read_body_failed"), reply
+    assert EMBED_FLAG in reply, reply
+    assert fx.model.encoded == [], fx.model.encoded
+    assert tap.served == ["ping", SURFACE], tap.served
+
+
+def test_f_a_lend_refuses_a_text_that_is_not_a_string(fx):
+    """F. Inside a lend, `embed` and every item of `embed_batch` must be strings: LentVectorError, never the
+    TypeError of an unhashable lookup. Mutant: as above."""
+    core = fx.core
+    name = fx.model_name()
+    with core.lend_vectors({"lent": [0.25] * DIM}, name):
+        with pytest.raises(core.LentVectorError):
+            core._embedder.embed(["a"], name)
+        with pytest.raises(core.LentVectorError):
+            core._embedder.embed_batch(["lent", ["a"]], name)
+
+
 @requires_linux_owner
 def test_f_a_model_that_fails_to_load_lends_an_unavailable_block(fx, monkeypatch):
     """F (contract 6). `embed` returns None for a non-empty text: the block says available=false with empty lists.
@@ -1908,6 +1946,7 @@ def test_f_a_model_that_fails_to_load_lends_an_unavailable_block(fx, monkeypatch
         tap = Tap(o)
         reply = json.loads(fx.call(SURFACE, SURFACE_PAYLOADS[0]))
     assert "match_count" in reply, reply
+    assert reply["match_count"] >= 1, reply  # the keyword hits are answered
     block = tap.calls[1][1]["params"]["vectors"]
     assert (block["available"], block["texts"], block["data"]) == (False, [], []), block
 

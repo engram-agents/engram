@@ -8098,7 +8098,7 @@ class VectorNotLent(RuntimeError):
 
 
 class LentVectorError(RuntimeError):
-    """The lent vectors cannot answer the request (they are of another model)."""
+    """The lent vectors cannot answer the request (another model, or a text that is not a string)."""
 
 
 class _LentVectors:
@@ -8113,6 +8113,8 @@ class _LentVectors:
         if model_name != self.model:
             raise LentVectorError("the lent vectors are of another embedding model than the one asked for")
         for text in texts:
+            if not isinstance(text, str):  # before the lookup: an unhashable value must not become a TypeError
+                raise LentVectorError("a text asked to be embedded is not a string")
             if text not in self.vectors:
                 raise VectorNotLent(text)
         self.used = True
