@@ -89,11 +89,15 @@ def _call(home):
 
 def test_the_cands_teardown_unloads_the_fake(home, cands, monkeypatch):
     """The fixture's undo puts sys.modules back. Mutant: delitem of an absent key without the setitem."""
-    before = sys.modules.get("engramd_owner_flags")
-    cands(False, GOOD)
-    _call(home)
-    monkeypatch.undo()
-    assert sys.modules.get("engramd_owner_flags") is before
+    saved = sys.modules.pop("engramd_owner_flags", None)  # loaded by an earlier file, it would hide the mutant
+    try:
+        cands(False, GOOD)
+        _call(home)
+        monkeypatch.undo()
+        assert "engramd_owner_flags" not in sys.modules
+    finally:
+        if saved is not None:
+            sys.modules["engramd_owner_flags"] = saved
 
 
 def test_good_single_candidate(home, cands):
