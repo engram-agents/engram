@@ -597,6 +597,8 @@ UNDONE = [
     ("load_already_active", "UPDATE focus_sets SET load_count = load_count - 1 WHERE name = 'gamma'"),
     ("swap_two", "UPDATE focus_state SET active_set_name = 'gamma'"),
     ("delete_inactive", "INSERT INTO focus_sets (name, node_ids, created_at) VALUES ('beta', '[]', 'then')"),
+    # A node neither the request nor the reply names: only the read of the whole focus list can see it.
+    ("load_other", "UPDATE nodes SET focused_at = '2026-01-01T00:00:00+00:00' WHERE id = :o6"),
 ]
 
 
