@@ -66,7 +66,9 @@ NOT_YET = [
 ]
 UNUSABLE = "[ENGRAM: the memory hooks could not run this time.]"
 BUS_NAMES = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
-ENV_ALLOWED = {"HOME", "PATH", "LANG", "ENGRAM_HOME", "ENGRAM_RUNTIME_DIR", *BUS_NAMES, "CLAUDE_PLUGIN_ROOT"}
+MODEL_NAMES = ("HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE")
+ENV_ALLOWED = {"HOME", "PATH", "LANG", "ENGRAM_HOME", "ENGRAM_RUNTIME_DIR", *BUS_NAMES, *MODEL_NAMES,
+               "CLAUDE_PLUGIN_ROOT"}
 
 # ---------------------------------------------------------------------------
 # the fake bundle
@@ -440,7 +442,8 @@ def test_prompt_is_in_no_argument_list_and_no_output(fake):
 def test_jobs_get_only_the_listed_environment(fake, event):
     extra = {"ENGRAM_RUNTIME_DIR": str(fake.root), "SECRET_TOKEN": "MARKER-SECRET",
              "CLAUDE_PLUGIN_ROOT": "/somewhere/else", "ENGRAM_SESSION_ROLE": "x", "PYTHONPATH": "/nowhere",
-             "XDG_RUNTIME_DIR": "/run/user/nobody", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nowhere/bus"}
+             "XDG_RUNTIME_DIR": "/run/user/nobody", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nowhere/bus",
+             "HF_HOME": "/nowhere/models", "HF_HUB_CACHE": "/nowhere/cache", "HF_HUB_OFFLINE": "1"}
     text_of(fake.run(event, turn(), env=extra))
     assert fake.started() == EVENT_JOBS[event]
     for start in fake.starts():
@@ -450,8 +453,14 @@ def test_jobs_get_only_the_listed_environment(fake, event):
         assert env["CLAUDE_PLUGIN_ROOT"] == str(fake.root)
         for name in ("HOME", "LANG", "ENGRAM_HOME"):
             assert env[name] == fake.env[name]
-        for name in ("ENGRAM_RUNTIME_DIR",) + BUS_NAMES:
+        for name in ("ENGRAM_RUNTIME_DIR",) + BUS_NAMES + MODEL_NAMES:
             assert env[name] == extra[name]
+
+
+def test_the_environment_list_has_no_other_name():
+    """The case above sees only names it sets itself.  A name added to the list has to be added here too."""
+    names = _adapter_value("list(m.ENV_NAMES)")
+    assert sorted(names) == sorted(ENV_ALLOWED - {"CLAUDE_PLUGIN_ROOT"})
 
 
 def test_unset_names_stay_unset(fake):
@@ -459,7 +468,7 @@ def test_unset_names_stay_unset(fake):
     text_of(fake.run("PreInvocation", turn()))
     assert "ENGRAM_HOME" not in fake.starts()[0]["env"]
     assert "ENGRAM_RUNTIME_DIR" not in fake.starts()[0]["env"]
-    for name in BUS_NAMES:
+    for name in BUS_NAMES + MODEL_NAMES:
         assert name not in fake.starts()[0]["env"]
 
 

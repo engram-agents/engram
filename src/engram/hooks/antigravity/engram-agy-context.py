@@ -61,6 +61,7 @@ SOURCE = {"SessionStart": "engram-session-start", "PreInvocation": "engram-recal
 ENV_NAMES = (
     "HOME", "PATH", "LANG", "ENGRAM_HOME", "ENGRAM_RUNTIME_DIR",
     "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",  # the start scripts ask the user's service manager
+    "HF_HOME", "HF_HUB_CACHE", "HF_HUB_OFFLINE",  # where the recall service, started from here, finds its model
 )
 
 FRAME = {
