@@ -13240,6 +13240,10 @@ _KNN_MAX_ROUNDS = 4
 _KNN_MAX_K = 4096
 
 
+# #5453: the value of the `semantic_search` reply field, the one copy every reply shape uses.
+SEMANTIC_SEARCH_FAILED_NOTE = "failed; only keywords were searched"
+
+
 class SemanticSearchNotRun(RuntimeError):
     """A strict `_semantic_search` did not run to its end. `.reason` is one of `embedder_unavailable`,
     `nothing_to_embed`, `no_query_vector`, `search_failed`; neither it nor the message holds the query text or

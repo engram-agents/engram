@@ -1750,11 +1750,13 @@ def _embedding_reads_flag_on() -> bool:
         return False
 
 
-def _surface_vectors(payload_json: str) -> dict:
+def _surface_vectors(payload_json: str, no_vector: list | None = None) -> dict:
     """The `vectors` block of an `engram_surface` owner request: the vector of the ONE text the body will ask the
     embedder for (`embed_query` if given, else `query`), if it will ask at all. A payload the body would refuse embeds
     nothing (the owner's body then answers it). An embedder that is down, or that answers no vector for a non-empty
-    text, sends `available: false` with empty lists."""
+    text, sends `available: false` with empty lists. In that last case, if the payload also asked for semantic search,
+    `no_vector` (if given) gets an entry: the owner sees only an unavailable embedder, so this process must say that the
+    search failed (#5453)."""
     model = core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL)
     available = core._embedder.is_available()
     texts, data = [], []
@@ -1776,6 +1778,8 @@ def _surface_vectors(payload_json: str) -> dict:
                 data = [base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")]
             else:
                 available = False
+                if no_vector is not None and params.get("semantic", True):
+                    no_vector.append(True)
     return {"model": model, "available": available, "texts": texts, "data": data}
 
 
@@ -1812,9 +1816,25 @@ def _surface_read(payload_json: str) -> str:
     """Run `engram_surface`: in this process (flag OFF), or in the owner on a lent vector (flag ON)."""
     if not _embedding_reads_flag_on():
         return _tool_reads.engram_surface(payload_json)
-    return _tool_read_via_owner(
-        "engram_surface", lambda: {"payload_json": payload_json, "vectors": _surface_vectors(payload_json)},
+    no_vector: list = []
+    reply = _tool_read_via_owner(
+        "engram_surface",
+        lambda: {"payload_json": payload_json, "vectors": _surface_vectors(payload_json, no_vector)},
         EMBEDDING_READ_FLAG_KEY)
+    return _with_failed_search_note(reply) if no_vector else reply
+
+
+def _with_failed_search_note(reply: str) -> str:
+    """Add `semantic_search` (#5453) to the body's surface reply (it has `match_count`). Anything else, a typed
+    refusal or an error envelope included, is returned unchanged."""
+    try:
+        parsed = json.loads(reply)
+    except ValueError:
+        return reply
+    if not isinstance(parsed, dict) or "match_count" not in parsed:
+        return reply
+    parsed["semantic_search"] = core.SEMANTIC_SEARCH_FAILED_NOTE
+    return json.dumps(parsed)
 
 
 def _tool_read(tool: str, *args) -> str:

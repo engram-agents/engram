@@ -2065,7 +2065,7 @@ def test_f_a_failure_while_preparing_the_vector_is_not_reported_as_a_client_bug(
 
     real = fx.srv._surface_vectors
 
-    def prepare(payload_json):
+    def prepare(payload_json, no_vector=None):
         with monkeypatch.context() as mp:  # broken only while the vectors are prepared
             target = fx.core if broken == "_get_embedding_config" else fx.core._embedder
             mp.setattr(target, broken, boom)

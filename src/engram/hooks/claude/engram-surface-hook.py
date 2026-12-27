@@ -4839,6 +4839,10 @@ def _main_impl():
                     fields={"outcome": "delivered" if _uid is not None else "dropped"},
                 )
 
+    # #5453: the daemon answered, but the semantic search behind its answer failed.
+    if used_daemon and "semantic_search" in result:
+        head_blocks.append("\u26a0\ufe0f Semantic search failed for this prompt; only keywords were searched.")
+
     # Warn if daemon is down (semantic search degraded).
     # Distinguish a cold-start warmup (recent launch attempt) from a
     # genuinely-down daemon. The daemon writes its PID + binds its socket

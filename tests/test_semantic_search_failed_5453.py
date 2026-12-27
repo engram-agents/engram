@@ -9,19 +9,29 @@ No real embedding model is loaded: the stand-in of the S-3b cells sits below `Em
 from __future__ import annotations
 
 import contextlib
+import importlib.util
+import io
 import json
 import logging
 import re
+import socket
 import sqlite3
 import sys
 
 import pytest
 
+from _owner_platform import requires_linux_owner
+from test_engram_surface_hook_critical_warning import (
+    PROJECT_ROOT, _context_of, _load_hook_module, _make_hook_input,
+)
 from test_s3b_embedding_reads_5438 import QUERY, SURFACE, EmbedEnv, standin
 
 WORDS = "walrus lantern"
 CLAIMS = ("walrus lantern harbor meadow", "walrus lantern orchard meadow")
 SECRET = "zzsecretmarker"
+NOTE = "failed; only keywords were searched"
+HOOK_LINE = "\u26a0\ufe0f Semantic search failed for this prompt; only keywords were searched."
+NO_MATCH = "xylophone vortex"
 
 
 class Env(EmbedEnv):
@@ -204,6 +214,7 @@ def test_a_search_that_ran_and_found_nothing_still_drops_the_keyword_hits(env, t
     assert _search(env, strict=True) == []
     reply = ask(env, tool)
     assert ids(tool, reply) == set(), reply
+    assert "semantic_search" not in reply, reply
     if tool == SURFACE:
         assert reply["message"] == "No matching nodes found in the knowledge graph.", reply
 
@@ -324,3 +335,184 @@ def test_not_available_replies_are_byte_equal_to_the_base_commit(fresh, key):
     with mode(fresh, "not_available"):
         text = timeless(fresh.call(tool, json.dumps(payload)))
     assert text == PINNED[key]
+
+
+# ===================================================================================== point 6: the field
+
+
+SHAPES = {
+    "surface": (SURFACE, {"query": WORDS}),
+    "surface_no_match": (SURFACE, {"query": NO_MATCH}),
+    "query_tiered": (QUERY, {"query": WORDS, "refresh_recall": False}),
+    "query_tiered_empty": (QUERY, {"query": NO_MATCH, "refresh_recall": False}),
+    "query_debug": (QUERY, {"query": WORDS, "refresh_recall": False, "return_debug": True}),
+    "query_debug_empty": (QUERY, {"query": NO_MATCH, "refresh_recall": False, "return_debug": True}),
+}
+
+
+def _reply(env, shape: str, name: str, **extra) -> dict:
+    tool, payload = SHAPES[shape]
+    with mode(env, name):
+        return json.loads(timeless(env.call(tool, json.dumps({**payload, **extra}))))
+
+
+@pytest.mark.parametrize("name", FAILED_MODES)
+@pytest.mark.parametrize("shape", sorted(SHAPES))
+def test_a_failed_search_is_said_in_every_reply_shape_and_nothing_else_changes(env, shape, name):
+    """The failed reply is the not-available reply plus the one field: same ranking, same texts, no reason code."""
+    failed = _reply(env, shape, name)
+    assert failed.pop("semantic_search", None) == NOTE, failed
+    assert failed == _reply(env, shape, "not_available")
+
+
+def test_the_note_is_the_one_constant_of_engram_core(env):
+    assert env.core.SEMANTIC_SEARCH_FAILED_NOTE == NOTE
+
+
+@pytest.mark.parametrize("name", ("works", "not_available"))
+@pytest.mark.parametrize("shape", sorted(SHAPES))
+def test_no_field_when_the_search_ran_or_is_switched_off(env, shape, name):
+    assert "semantic_search" not in _reply(env, shape, name)
+
+
+# ===================================================================================== point 7: the owner path
+
+
+def _both_paths(env, payload: dict, name: str):
+    """-> (direct reply, owner reply), parsed, times masked."""
+    replies = []
+    for flag in (False, True):
+        env.set_flag(flag)
+        with env.owner() if flag else contextlib.nullcontext(), mode(env, name):
+            replies.append(json.loads(timeless(env.call(SURFACE, json.dumps(payload)))))
+    return replies
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("payload", [{"query": WORDS}, {"query": NO_MATCH}, {"query": WORDS, "semantic": True}])
+@pytest.mark.parametrize("name", ("embed_none", "embed_raises"))
+def test_owner_path_says_the_search_failed_as_the_direct_path_does(fresh, name, payload):
+    direct, owned = _both_paths(fresh, payload, name)
+    assert owned.get("semantic_search") == NOTE, owned
+    assert owned == direct
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("name", ("works", "not_available"))
+def test_owner_path_adds_no_field_when_nothing_failed(fresh, name):
+    direct, owned = _both_paths(fresh, {"query": WORDS}, name)
+    assert "semantic_search" not in owned and "semantic_search" not in direct, (direct, owned)
+    assert set(fresh.hits) <= set(owned["matched_ids"]), owned
+
+
+@requires_linux_owner
+def test_owner_path_semantic_false_with_a_failing_embedder_has_no_field(fresh):
+    payload = {"query": WORDS, "semantic": False, "include_query_embedding": True}
+    direct, owned = _both_paths(fresh, payload, "embed_raises")
+    assert "semantic_search" not in owned and "semantic_search" not in direct, (direct, owned)
+
+
+@requires_linux_owner
+def test_owner_path_a_search_that_fails_inside_the_owner_is_said(fresh, monkeypatch):
+    """The vector arrives, the owner's search raises: the body itself says so."""
+    def boom(*args, **kwargs):
+        raise RuntimeError(SECRET)
+
+    monkeypatch.setattr(fresh.core._embedder, "cosine_similarity", boom)
+    if fresh.core._sqlite_vec is not None:
+        monkeypatch.setattr(fresh.core._sqlite_vec, "serialize_float32", boom)
+    fresh.set_flag(True)
+    with fresh.owner():
+        reply = ask(fresh, SURFACE)
+    assert reply.get("semantic_search") == NOTE, reply
+    assert reply["search_methods"]["semantic_available"] is False, reply
+
+
+@requires_linux_owner
+def test_owner_path_a_refused_request_is_returned_unchanged(fresh, monkeypatch):
+    def refused(payload_json):
+        raise ValueError("body failed")
+
+    monkeypatch.setattr(sys.modules["engram_tool_reads"], "engram_surface", refused)
+    fresh.set_flag(True)
+    with fresh.owner(), mode(fresh, "embed_none"):
+        reply = ask(fresh, SURFACE)
+    assert reply["status"] == "rejected", reply
+    assert "semantic_search" not in reply, reply
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("answer", ['{"error": "a body error"}', "not json"])
+def test_owner_path_an_answer_that_is_not_the_surface_reply_is_returned_unchanged(fresh, monkeypatch, answer):
+    monkeypatch.setattr(sys.modules["engram_tool_reads"], "engram_surface", lambda payload_json: answer)
+    fresh.set_flag(True)
+    with fresh.owner(), mode(fresh, "embed_none"):
+        text = fresh.call(SURFACE, json.dumps({"query": WORDS}))
+    assert text == answer
+
+
+# ===================================================================================== point 8: hook and daemon
+
+
+def _hook_context(tmp_path, monkeypatch, daemon_result, fallback=None) -> str:
+    monkeypatch.setenv("ENGRAM_HOME", str(tmp_path))
+    hook = _load_hook_module(str(tmp_path))
+    if daemon_result is None:
+        monkeypatch.setattr(hook, "query_fts_fallback", lambda *a, **k: fallback)
+        monkeypatch.setattr(hook, "_spawn_daemon_relaunch", lambda script: None)
+        monkeypatch.setattr(hook, "query_daemon", lambda *a, **k: None)
+    else:
+        monkeypatch.setattr(hook, "query_daemon", lambda *a, **k: daemon_result)
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(_make_hook_input("walrus lantern question")))
+    monkeypatch.setattr(sys, "stdout", out)
+    with contextlib.suppress(SystemExit):
+        hook.main()
+    monkeypatch.undo()
+    return _context_of(out.getvalue()) if out.getvalue().strip() not in ("", "{}") else ""
+
+
+def _zero_matches(**extra):
+    return {"query": "q", "match_count": 0, "message": "No matching nodes found in the knowledge graph.", **extra}
+
+
+@pytest.mark.usefixtures("isolate_hook_loads")
+@pytest.mark.parametrize("result", [
+    _zero_matches(semantic_search=NOTE),
+    {"match_count": 1, "matched_ids": ["x"], "semantic_search": NOTE},
+], ids=["zero_matches", "with_matches"])
+def test_hook_says_the_search_failed(tmp_path, monkeypatch, result):
+    assert HOOK_LINE in _hook_context(tmp_path, monkeypatch, result).splitlines()
+
+
+@pytest.mark.usefixtures("isolate_hook_loads")
+def test_hook_says_nothing_without_the_field(tmp_path, monkeypatch):
+    assert "Semantic search failed" not in _hook_context(tmp_path, monkeypatch, _zero_matches())
+
+
+@pytest.mark.usefixtures("isolate_hook_loads")
+def test_hook_says_nothing_when_the_daemon_did_not_answer(tmp_path, monkeypatch):
+    context = _hook_context(tmp_path, monkeypatch, None, fallback=_zero_matches(semantic_search=NOTE))
+    assert "Semantic search failed" not in context
+
+
+def test_the_daemon_passes_the_field_on(env, tmp_path, monkeypatch):
+    monkeypatch.setenv("ENGRAM_HOME", str(tmp_path))
+    path = PROJECT_ROOT / "src" / "engram" / "hooks" / "claude" / "engram-surface-daemon.py"
+    spec = importlib.util.spec_from_file_location("surface_daemon_5453", path)
+    daemon = importlib.util.module_from_spec(spec)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    spec.loader.exec_module(daemon)
+
+    class Client:
+        def call(self, tool, args):
+            return json.loads(env.call(tool, json.dumps(args)))
+
+    monkeypatch.setattr(daemon, "_client", Client(), raising=False)
+    here, there = socket.socketpair()
+    with here, mode(env, "embed_none"):
+        here.sendall((json.dumps({"query": WORDS}) + "\n").encode())
+        daemon.handle_client(there, None)
+        with here.makefile("r", encoding="utf-8") as fh:
+            response = json.loads(fh.readline())
+    assert response["result"]["semantic_search"] == NOTE, response
