@@ -577,6 +577,12 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
             reply[key] = block
         else:
             reply[key] = value
+    skipped = [r["detail"] for r in post_results if isinstance(r, dict) and r.get("status") == _SKIPPED]
+    if skipped:
+        reply["post_commit"] = {
+            "status": _SKIPPED,
+            "detail": "The write committed; do not repeat the call. Skipped after the commit: " + "; ".join(skipped),
+        }
     return reply
 
 
@@ -593,9 +599,25 @@ POST_COMMIT_TOOLS = frozenset({
 ALL_REBUILDS = (["incidents"], ["anchors"], ["triggers"])
 
 
-def run_post_commit(calls) -> list:
+_SKIPPED = "skipped"
+
+
+def skipped_step(call) -> dict:
+    """The result of a post-commit call that did not run because a lock it needs was not free in time."""
+    name, *args = call
+    if name == "reset":
+        what = (f"the enactment count of {args[0]} was not reset; it stays as it was until the next exemplar or "
+                "incident registered against it")
+    else:
+        what = f"the {name} cache was not rebuilt; the next write that rebuilds it brings it up to date"
+    return {"status": _SKIPPED, "detail": f"a lock was not free in time, so {what}"}
+
+
+def run_post_commit(calls, lock_deadline: "float | None" = None) -> list:
     """Run the deferred calls in order, after the commit, with a connection lent to `_get_db`. A failure is the
-    call's own result, never the write's: the bodies keep `{"status": "error", ...}` for a failed rebuild."""
+    call's own result, never the write's: the bodies keep `{"status": "error", ...}` for a failed rebuild. With
+    `lock_deadline` (time.monotonic()) the enactment reset gives up on its file lock then, and says it was
+    skipped."""
     results = []
     for name, *args in calls:
         try:
@@ -606,9 +628,12 @@ def run_post_commit(calls) -> list:
             elif name == "triggers":
                 result = core._rebuild_principle_triggers()
             elif name == "reset":
-                result = core._reset_principle_enactments(*args)
+                result = core._reset_principle_enactments(*args, lock_deadline=lock_deadline)
             else:
                 raise KeyError(name)
+        except core.PostCommitLockBusy:
+            _LOG.warning("post-commit %s skipped: its lock was not free in time", name)
+            result = skipped_step((name, *args))
         except Exception as exc:  # noqa: BLE001 -- best-effort, as in the bodies
             _LOG.warning("post-commit %s failed (%s)", name, type(exc).__name__)
             result = {"status": "error", "detail": str(exc)}
@@ -619,9 +644,18 @@ def run_post_commit(calls) -> list:
 # --- read-back ----------------------------------------------------------------------------------------------
 
 
+def _bindable(text: str) -> bool:
+    """False for a string SQLite cannot encode (a lone surrogate): no node has it as its id."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def mentioned_ids(*values) -> list:
     """Every short string in the params and the reply: the candidates for the read-back. They are only ever
-    bound as parameters; one that names no node matches no row."""
+    bound as parameters; one that names no node matches no row, and one that cannot be bound is left out."""
     found: set = set()
     pending = list(values)
     while pending:
@@ -630,7 +664,7 @@ def mentioned_ids(*values) -> list:
             pending.extend(value.values())
         elif isinstance(value, list):
             pending.extend(value)
-        elif isinstance(value, str) and 0 < len(value.strip()) <= 256:
+        elif isinstance(value, str) and 0 < len(value.strip()) <= 256 and _bindable(value):
             found.add(value.strip())
     return sorted(found)
 

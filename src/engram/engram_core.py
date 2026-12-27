@@ -8096,6 +8096,10 @@ class OwnerWriteFailed(RuntimeError):
     The message is a fixed string: it never carries the underlying exception's text."""
 
 
+class PostCommitLockBusy(RuntimeError):
+    """A file lock a post-commit step needs was still held when the step's wait ran out; the step did not run."""
+
+
 class LentConnectionError(RuntimeError):
     """Base of the errors a `LentConnection` raises on purpose. Deliberately not a `sqlite3.Error`:
     a tool body's own `except sqlite3.Error` must not be able to swallow a refusal. (A body's
@@ -14401,7 +14405,35 @@ def _with_state_lock(lock_path, fn):
             pass
 
 
-def _reset_principle_enactments(principle_id: str) -> None:
+def _with_state_lock_until(lock_path, fn, until: float):
+    """`_with_state_lock` with a bounded wait, for the owner's post-commit reset (#5437): if the lock is still
+    held at `until` (time.monotonic()), `fn` is not run and PostCommitLockBusy is raised. A lock that cannot be
+    set up degrades to running `fn` unlocked, as there."""
+    fd = None
+    try:
+        try:
+            import fcntl
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= until:
+                        raise PostCommitLockBusy(f"{lock_path} is held") from None
+                    time.sleep(0.02)
+        except PostCommitLockBusy:
+            raise
+        except Exception as exc:
+            print(f"[engram _with_state_lock_until] flock degraded to UNLOCKED ({lock_path}): "
+                  f"{type(exc).__name__}", file=sys.stderr)
+        return fn()
+    finally:
+        if fd is not None:
+            os.close(fd)  # closing the descriptor releases the flock
+
+
+def _reset_principle_enactments(principle_id: str, *, lock_deadline: "Optional[float]" = None) -> None:
     """Reset enactments to 0 for principle_id in principle-trigger-state.json
     (#1698 slice 3 §3 — "registering a NEW exemplar/incident against the
     principle resets enactments to 0 (full strength)").
@@ -14470,7 +14502,10 @@ def _reset_principle_enactments(principle_id: str) -> None:
         except OSError:
             pass
 
-    _with_state_lock(lock_path, _do_reset)
+    if lock_deadline is None:
+        _with_state_lock(lock_path, _do_reset)
+    else:
+        _with_state_lock_until(lock_path, _do_reset, lock_deadline)
 
 
 # ---------------------------------------------------------------------------

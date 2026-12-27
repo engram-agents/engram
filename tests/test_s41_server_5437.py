@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import sqlite3
+import threading
+import time
 
 import pytest
 
@@ -1406,3 +1409,170 @@ def test_a_rendered_reply_that_cannot_be_serialised_says_it_is_committed(env, mo
     assert "already committed" in reply["error"] and "TypeError" in reply["detail"], reply
     assert PLANT not in raw and not [p for p in NOT_WRITTEN if p in raw.lower()], raw
     assert _times_written(env, home, scen) == 1 and len(ledger_rows(home, scen.tool)) == 1
+
+
+# --- a text that SQLite cannot encode -----------------------------------------------------------------------
+
+#: What a cut-off emoji leaves in JSON: a high surrogate with no low one.
+CUT = "cut off \ud83d"
+
+CUT_TEXTS = [
+    ("update_task_note", "engram_update_task",
+     lambda i: {"task_id": i["task"], "new_status": "active", "note": CUT}),
+    ("retype_edge_reason", "engram_retype_edge",
+     lambda i: {**scenario("retype_edge_confidence").payload(i), "reason": CUT}),
+    ("register_exemplar_note", "engram_register_exemplar",
+     lambda i: {**scenario("register_exemplar").payload(i), "note": CUT}),
+    ("update_lesson_nudge", "engram_update_lesson",
+     lambda i: {"node_id": i["lesson"], "updates": {"scaffolding_nudge": CUT}}),
+    ("update_lesson_reason", "engram_update_lesson",
+     lambda i: {**scenario("update_lesson").payload(i), "reason": CUT}),
+    ("lesson_incident_note", "engram_lesson_register_incident",
+     lambda i: {**scenario("lesson_register_incident").payload(i), "note": CUT}),
+    ("update_person_relation", "engram_update_person",
+     lambda i: {"node_id": i["person"], "updates": {"relation": CUT}, "reason": CUT}),
+    ("special_moment_description", "engram_add_special_moment",
+     lambda i: {**scenario("add_special_moment").payload(i), "description": CUT}),
+    ("deactivate_goal_reason", "engram_deactivate_goal", lambda i: {"goal_id": i["goal"], "reason": CUT}),
+    ("activate_goal_reason", "engram_activate_goal", lambda i: {"goal_id": i["goal_paused"], "reason": CUT}),
+]
+
+
+@pytest.mark.parametrize("name,tool,payload", CUT_TEXTS, ids=[c[0] for c in CUT_TEXTS])
+def test_a_text_ending_in_a_lone_surrogate_is_written_as_with_the_key_off(env, name, tool, payload):
+    text = env.text(payload)
+    assert "\\ud83d" in text
+    home = env.arm()
+    env.set_flag(False)
+    off = json.loads(env.call(tool, text))
+    assert "error" not in off, off
+    off_rows = store_rows(home)
+    with env.on() as o:
+        on = json.loads(on_call(env, o, tool, text))
+        assert on.get("status") == off.get("status") and "error" not in on, (off, on)
+        assert store_rows(env.home) == off_rows
+
+
+# --- the post-commit lock -----------------------------------------------------------------------------------
+
+#: The owner drops a reply composed after its request deadline (5 s), so every answer must come before it.
+ANSWER_WITHIN_S = 4.5
+
+
+def _timed(env, tool, payload) -> "tuple[dict, float]":
+    started = time.monotonic()
+    reply = json.loads(env.call(tool, env.text(payload)))
+    return reply, time.monotonic() - started
+
+
+def test_a_call_with_nothing_to_run_after_commit_does_not_wait_for_the_lock(env):
+    with env.on() as o:
+        with o._tool_post_commit_lock:
+            reply, took = _timed(env, "engram_update_task", scenario("update_task_note").payload)
+        assert reply.get("status") == "updated" and "post_commit" not in reply, reply
+        assert took < 1.0, took
+
+
+def test_a_held_post_commit_lock_skips_the_step_and_says_the_write_committed(env):
+    with env.on() as o:
+        before = cache_bytes(env.home)
+        with o._tool_post_commit_lock:
+            reply, took = _timed(env, "engram_add_edge", scenario("add_edge").payload)
+        assert reply.get("status") not in (None, "unavailable", "rejected") and "error" not in reply, reply
+        assert reply["post_commit"]["status"] == "skipped", reply
+        assert "write committed" in reply["post_commit"]["detail"], reply
+        assert reply["cache_rebuild"]["status"] == "skipped", reply
+        assert took < ANSWER_WITHIN_S, took
+        assert cache_bytes(env.home) == before
+        assert query(env.home, "SELECT 1 FROM edges WHERE source_id=? AND relation='exemplifies'",
+                     (env.ids["o6"],))
+
+
+def test_a_lock_freed_in_time_still_runs_the_step(env):
+    with env.on() as o:
+        o._tool_post_commit_lock.acquire()
+        timer = threading.Timer(0.3, o._tool_post_commit_lock.release)
+        timer.start()
+        try:
+            reply, _ = _timed(env, "engram_add_edge", scenario("add_edge").payload)
+        finally:
+            timer.join()
+        assert "post_commit" not in reply and reply["cache_rebuild"].get("status") != "skipped", reply
+
+
+def test_a_held_enactment_state_lock_stalls_neither_that_call_nor_the_next(env):
+    fcntl = pytest.importorskip("fcntl")
+    with env.on() as o:
+        state = env.home / "principle-trigger-state.json"
+        state.write_text(json.dumps({env.ids["cornerstone"]: {"enactments": 3}}), encoding="utf-8")
+        fd = os.open(str(state) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            first, took_first = _timed(env, "engram_register_exemplar", scenario("register_exemplar").payload)
+            second, took_second = _timed(env, "engram_update_task", scenario("update_task_note").payload)
+        finally:
+            os.close(fd)
+        assert first.get("status") == "created", first
+        assert first["post_commit"]["status"] == "skipped", first
+        assert "write committed" in first["post_commit"]["detail"], first
+        assert "enactment" in first["post_commit"]["detail"], first
+        assert second.get("status") == "updated", second
+        assert took_first < ANSWER_WITHIN_S and took_second < 1.0, (took_first, took_second)
+        assert json.loads(state.read_text())[env.ids["cornerstone"]]["enactments"] == 3
+
+
+def test_the_rebuilds_of_a_committed_refusal_do_not_wait_forever(env, caplog):
+    refused = {"status": "rejected", "reason": "replayed_unreproducible", "detail": "d", "commit": "committed"}
+    with env.on() as o:
+        tw = tool_writes()
+        done: list = []
+        with o._tool_post_commit_lock:
+            worker = threading.Thread(target=lambda: done.append(o._tool_write_finish(
+                tw, env.lg.Entry("engram_add_edge", "rid", "d"), "{}", dict(refused))), daemon=True)
+            worker.start()
+            worker.join(ANSWER_WITHIN_S)
+            assert done and not worker.is_alive()
+        assert done[0]["commit"] == "committed" and done[0]["reason"] == refused["reason"], done
+        assert "did not run" in caplog.text
+
+
+# --- the read-back compares ---------------------------------------------------------------------------------
+
+
+class ChangedAfterCommit:
+    """The owner connection; after its first COMMIT another writer runs `sql` on the store."""
+
+    def __init__(self, real, home, sql, args):
+        self._real, self._home, self._sql, self._args, self.changed = real, home, sql, args, False
+
+    def commit(self):
+        self._real.commit()
+        if not self.changed:
+            self.changed = True
+            other = sqlite3.connect(str(self._home / "knowledge.db"))
+            try:
+                assert other.execute(self._sql, self._args).rowcount == 1
+                other.commit()
+            finally:
+                other.close()
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+@pytest.mark.parametrize("name,sql,key", [
+    ("update_task_note", "UPDATE nodes SET metadata = '{}' WHERE id = ?", "task"),
+    ("add_edge", "DELETE FROM edges WHERE source_id = ? AND relation = 'exemplifies'", "o6"),
+])
+def test_a_store_that_differs_after_the_commit_is_not_durable(env, name, sql, key):
+    scen = scenario(name)
+    with env.on() as o:
+        proxy = ChangedAfterCommit(o._owner_conn, env.home, sql, (env.ids[key],))
+        o._owner_conn = proxy
+        try:
+            reply = json.loads(on_call(env, o, scen.tool, env.text(scen.payload)))
+        finally:
+            o._owner_conn = proxy._real
+        assert proxy.changed
+        assert reply.get("status") == VERDICTS["not_durable"], reply
+        assert [r["verdict"] for r in ledger_rows(env.home, scen.tool)] == ["not_durable"]

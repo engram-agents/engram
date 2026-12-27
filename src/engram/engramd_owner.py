@@ -244,6 +244,7 @@ timer or module constant in its place.
 from __future__ import annotations
 
 import bisect
+import contextlib
 import copy
 import errno
 import hashlib
@@ -2583,6 +2584,12 @@ def _tool_write_allows(tool: str):
     return allows
 
 
+#: The longest a tool write waits, after its commit, for the locks of its post-commit step; then the step is
+#: skipped and the reply says so.
+TOOL_POST_COMMIT_WAIT_SECONDS = 2.0
+#: What that wait leaves of the request deadline for building and sending the reply.
+TOOL_POST_COMMIT_REPLY_RESERVE = 0.5
+
 #: The rejection whose `detail` is the reply of a tool body that rolled itself back (#5437).
 TOOL_BODY_ROLLED_BACK = "tool_body_rolled_back"
 
@@ -4127,7 +4134,8 @@ class EngramdOwner:
                 lambda params, deadline, _name=_tool_name: self._handle_tool_read(_name, params, deadline))
             self._method_kinds[_tool_name] = "read"
         # #5437: the in-place-update and edge tools. Each is a `write`; `_tool_post_commit_lock` serialises what
-        # runs after their commits (rebuilds, the enactment reset, the reply's store reads).
+        # runs after their commits (rebuilds and the enactment reset, with the reply's store reads). A call with
+        # nothing to run does not take it, and no call waits for it without a limit.
         self._tool_post_commit_lock = threading.Lock()
         for _tool_name in sorted(lg.TOOL_WRITE_OPS):
             self._methods[_tool_name] = (
@@ -6694,7 +6702,7 @@ class EngramdOwner:
             lambda conn, guard: self._tool_write_execute(conn, guard, tw, entry, text),
             intercept=lambda: self._ledger_lookup(entry, reused),
             busy_remedy="retry with the SAME request_id (nothing was written, so the retry runs fresh)")
-        return self._tool_write_finish(tw, entry, text, answer)
+        return self._tool_write_finish(tw, entry, text, answer, deadline)
 
     def _tool_write_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", tw, entry, text: str) -> dict:
         """The transaction of one tool write; runs with the tool's allowlist installed and `_owner_lock` held."""
@@ -6785,18 +6793,38 @@ class EngramdOwner:
         finally:
             guard.allow_fk_pragma = False
 
-    def _tool_write_finish(self, tw, entry, text: str, answer: dict) -> dict:
+    @contextlib.contextmanager
+    def _tool_post_commit_turn(self, until: float):
+        """Yields True with `_tool_post_commit_lock` held, or False if it was not free by `until`."""
+        held = self._tool_post_commit_lock.acquire(timeout=max(0.0, until - time.monotonic()))
+        try:
+            yield held
+        finally:
+            if held:
+                self._tool_post_commit_lock.release()
+
+    def _tool_write_finish(self, tw, entry, text: str, answer: dict, deadline: "float | None" = None) -> dict:
         """After the write (fresh or replayed), outside its transaction: run the deferred post-commit calls, read
         the reply's store-read fields, and render the reply. The server's ack carries no store access of its own.
         Once the write has committed, no answer from here may lose that fact: what raises is logged, and the answer
         carries `commit`."""
         tool = entry.method
+        until = time.monotonic() + TOOL_POST_COMMIT_WAIT_SECONDS
+        if deadline is not None:
+            until = min(until, deadline - TOOL_POST_COMMIT_REPLY_RESERVE)
         if answer.get("status") != "ok":
             # A committed write whose reply cannot be given still owes its rebuilds.
             if tool in tw.POST_COMMIT_TOOLS and answer.get("commit") in ("committed", "committed_unverified"):
                 try:
-                    with self._tool_post_commit_lock:
-                        self._tool_write_reading(tw, lambda conn: tw.run_post_commit(tw.ALL_REBUILDS))
+                    with self._tool_post_commit_turn(until) as held:
+                        if held:
+                            self._tool_write_reading(
+                                tw, lambda conn: tw.run_post_commit(tw.ALL_REBUILDS, lock_deadline=until))
+                        else:
+                            logging.getLogger("engramd_owner").error(
+                                "%s: the rebuilds of a committed write did not run (lock not free in time)", tool)
+                            return {**answer, "detail": f"{answer.get('detail', '')}; the write is committed, and "
+                                                        "its cache rebuilds were skipped (lock not free in time)"}
                 except Exception as exc:  # noqa: BLE001 -- the committed refusal is the answer either way
                     logging.getLogger("engramd_owner").error(
                         "%s: the rebuilds of a committed write did not run (%s)", tool, type(exc).__name__,
@@ -6812,13 +6840,17 @@ class EngramdOwner:
             form = (result["form"] if "form" in result
                     else tw.minimal_form(tool, result["reply"], result["trace_index"]))
 
-            def build(conn):
-                post_results = tw.run_post_commit(result["post"])
+            def build(conn, run: bool):
+                post_results = (tw.run_post_commit(result["post"], lock_deadline=until) if run
+                                else [tw.skipped_step(call) for call in result["post"]])
                 stored = lg.agent_payload(tw.store_values(conn, tool, form))
                 return tw.render(tool, form, params, post_results, stored)
 
-            with self._tool_post_commit_lock:
-                reply = self._tool_write_reading(tw, build)
+            if result["post"]:
+                with self._tool_post_commit_turn(until) as held:
+                    reply = self._tool_write_reading(tw, lambda conn: build(conn, held))
+            else:
+                reply = self._tool_write_reading(tw, lambda conn: build(conn, True))
             rendered = json.dumps(reply)
         except Exception as exc:  # noqa: BLE001 -- committed: never the generic `internal_error`, which has no `commit`
             logging.getLogger("engramd_owner").error(
