@@ -44,7 +44,7 @@ JOBS = {
     "SessionStart": (
         ("start-engram-daemon.sh", 15, False),
         ("start-engramd-owner.sh", 15, False),
-        # 10, not 5: its first run on a new store sets the store up and has taken 4.7 s.
+        # 10, not 5: its first run on a store whose nodes lack embeddings has taken 4.7 s.
         ("engram-session-start-hook.py", 10, False),
         ("engram-state-start-hook.py", 10, False),
     ),

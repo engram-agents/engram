@@ -982,8 +982,8 @@ def _focus_seat(tmp_path: Path, bundle: str) -> dict:
     subprocess.run([sys.executable, "-B", "-c", code, bundle, json.dumps(CLAIMS)], check=True, timeout=60,
                    capture_output=True, env=dict(env, ENGRAM_NO_DB_GUARDS="1"))
     (Path(env["ENGRAM_HOME"]) / "config.json").write_text("{}")
-    # The first run on a new store sets it up and takes several seconds, close to the adapter's limit for this
-    # hook.  A seat in use is past that.
+    # The first run on a store whose nodes lack embeddings takes several seconds (an empty store: under 1 s).
+    # A seat in use is past that.
     subprocess.run([sys.executable, "-B", os.path.join(bundle, "hooks", SESSION_HOOK)], check=True, timeout=60,
                    input=json.dumps({"session_id": "warm-up", "source": "startup", "cwd": str(tmp_path)}),
                    capture_output=True, text=True, env=env, cwd=str(tmp_path))
