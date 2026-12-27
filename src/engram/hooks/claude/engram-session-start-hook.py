@@ -4762,15 +4762,14 @@ def _main_impl() -> None:
 
     _harness_name = detect_harness()
     _budgets = get_harness_budgets(_harness_name)
-    _focus_floor = FOCUS_FLOOR
+    _handed_budget = False
     if _runtime_platform() == "antigravity":
         # #3074: there the adapter puts its own lines and other hooks' lines around this text and names
         # the space that is left.  Only ever smaller; anything else is ignored.
         _left = hook_input.get("engram_context_budget")
         if type(_left) is int and 1 <= _left <= _budgets["budget"]:
             _budgets = {**_budgets, "budget": _left, "head_budget": min(_budgets["head_budget"], _left)}
-            # A floor-sized focus block that does not fit is dropped whole, its "+K more" line with it.
-            _focus_floor = 0
+            _handed_budget = True
 
     # `head` -- a short tl;dr naming the session id and every _P_HEALTH
     # warning line (the "what was cut" half of the tl;dr is the trailer's
@@ -4844,6 +4843,13 @@ def _main_impl() -> None:
     if len(_blocks) > 1:
         _reserve += len(_blocks) - 1
 
+    _focus_floor = FOCUS_FLOOR
+    if _handed_budget:
+        # #3074: a handed budget is small. Focus goes before the other blocks, so room is kept for the
+        # health and must-keep blocks only. No floor: a focus block that does not fit is dropped
+        # whole, its "+K more" line with it.
+        _reserve = sum(len(_text) + 1 for _class, _text in _blocks if _class <= _P_MUST)
+        _focus_floor = 0
     _focus_cap = _budgets["budget"] - len(_head_text) - _reserve - TRAILER_RESERVE
     _focus_cap = max(_focus_cap, _focus_floor)
 

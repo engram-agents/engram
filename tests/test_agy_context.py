@@ -1034,8 +1034,8 @@ def test_the_budget_key_on_antigravity(built, tmp_path):
     assert 3000 < len(_context(without)) <= 4000
     for bad in (True, "3000", 0, -5, 99999, 4001, 3000.0, None, [3000]):
         assert run(**{BUDGET_KEY: bad}) == without, bad
-    assert run(**{BUDGET_KEY: 4000}) == without
-    for good in (3000, 1800, 600):
+    # 4000, the hook's own budget, is a usable value: the focus block is then sized as for any handed one.
+    for good in (4000, 3000, 1800, 600):
         assert len(_context(run(**{BUDGET_KEY: good}))) <= good
 
 
@@ -1076,4 +1076,7 @@ def test_end_to_end_the_session_text_is_cut_once(built, tmp_path, notice):
         owner = lines[at - 1] + "\n" + lines[at]
         assert len(owner) == 1177 and owner.startswith("\u25b8 ") and owner.endswith("xxxx"), len(owner)
     # The reader learns that nodes are pinned, also when there is no room for one of them.
+    assert any(line.startswith("\U0001F4CC Focused nodes ") for line in lines), text
     assert any(re.search("\\(\\+[0-9]+ more focused nodes cut", line) for line in lines), text
+    if notice == "own":
+        assert any(line.startswith("  - [") and "focus claim " in line for line in lines), text
