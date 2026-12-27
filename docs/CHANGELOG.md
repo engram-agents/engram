@@ -137,8 +137,12 @@ with an `-alpha` suffix during the alpha phase.
   non-empty text, or the search ends in an error), the reply no longer drops the keyword hits and reads as if nothing
   matched: it ranks them by keywords and carries `"semantic_search": "failed; only keywords were searched"`, also when
   `engramd.embedding_reads_via_owner` is on. The recall hook then adds a warning line. A search that is switched off, or
-  that ran and found nothing, answers as before. `engram_query_pattern` and the similar-entry hints on writes are not
-  changed (part of #5453).
+  that ran and found nothing, answers as before. An empty text to embed is not a failed search and gets no such field:
+  with `embed_query: ""` beside a real `query`, `engram_surface` used to drop the keyword hits, and now ranks them by
+  keywords and reports `semantic_available: false`. An empty `query` finds nothing, as before (only `engram_query` with
+  `return_debug` now reports `semantic_available: false` for it). Recall during tool use marks a failed search too, in
+  the heading of what it shows and in its fire ledger. `engram_query_pattern` and the similar-entry hints on writes are
+  not changed (part of #5453).
 - `engram_focus_swap` refuses a repeat of a swap that already landed (the `load` set is already active and a set named `save_as` exists): it returns an error and writes nothing. Before, the repeat returned `ok` and saved the loaded set's nodes under `save_as`, losing that set. A repeat made after the focus list changed is not caught. Nor is one made after the active set name was cleared by open issue #5410, where a superseded node left pinned lets a no-op focus call clear it. (part of #5449)
 - The deference detector's note belongs to the session whose reply it describes. It is kept in that
   session's state folder, so a second session on the same data directory is no longer shown it and no longer
