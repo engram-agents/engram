@@ -679,6 +679,8 @@ UNDONE = [
     ("load_already_active", "UPDATE focus_sets SET last_loaded_at = 'other' WHERE name = 'gamma'"),
     # The reason of a focused node the call does not name.
     ("focus_new", "UPDATE nodes SET focus_reason = NULL WHERE id = :o5"),
+    # The focus time of such a node, its reason untouched. Still focused, so only the value shows it.
+    ("focus_new", "UPDATE nodes SET focused_at = '2026-01-01T00:00:00+00:00' WHERE id = :o5"),
 ]
 
 
