@@ -1024,20 +1024,16 @@ PATTERN_QUERY_REGISTRY: dict[str, callable] = {
 }
 
 
+# #5438: what each pattern that embeds will ask the embedder for, in the body's order. The owner has no model, so it
+# names these to its caller (`_pattern_texts`). Each list reads the rows through the helper its body reads them through.
+
+
 def _texts_open_question_answerable(conn, params: dict) -> list[str]:
     return [claim for _, claim in _open_question_rows(conn) if claim]
 
 
 def _texts_recent_resolution_echo(conn, params: dict) -> list[str]:
     return [claim for _, _, claim in _recent_resolution_rows(conn) if claim]
-
-
-# #5438: what each pattern that embeds will ask the embedder for, in the body's order. The owner has no model, so it
-# names these to its caller. The two lists read the rows through the helper the body reads them through.
-PATTERN_TEXTS: dict[str, callable] = {
-    "open_question_answerable": _texts_open_question_answerable,
-    "recent_resolution_echo":   _texts_recent_resolution_echo,
-}
 
 
 # #5438: inside the owner the calibration line waits until the owner knows the call is answered (the searches swallow
@@ -4057,10 +4053,15 @@ def _pattern_texts(
     min_confidence_override: float = -1.0,
     summary_top_k: int = 3,
 ) -> list[str]:
-    """`PATTERN_TEXTS[pattern_name]` under the effective parameters of the same named arguments that
-    `_query_pattern_impl` takes. KeyError for a pattern without a list."""
+    """The texts the body of `pattern_name` asks the embedder for, under the effective parameters of the same named
+    arguments that `_query_pattern_impl` takes. KeyError for a pattern without a list."""
     params = _pattern_params(preset, cosine_threshold_override, top_k_override, min_confidence_override)
-    return PATTERN_TEXTS[pattern_name](conn, params)
+    # Each list is called by name: the telemetry gate follows a call by name, and cannot follow one through a table.
+    if pattern_name == "open_question_answerable":
+        return _texts_open_question_answerable(conn, params)
+    if pattern_name == "recent_resolution_echo":
+        return _texts_recent_resolution_echo(conn, params)
+    raise KeyError(pattern_name)
 
 
 def _emit_pattern_usage_event(pattern_name: str, preset: str, result_count: int) -> None:

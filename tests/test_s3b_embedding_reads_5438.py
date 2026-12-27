@@ -30,7 +30,8 @@ The names the cells rely on:
     {"payload_json": str, "vectors": {"model", "available", "texts", "data": [base64 of 384 LE float32]}};
   * reply {"status": "needs_vectors", "texts": [...]} (body order, no duplicates); after 3 of them the
     server answers `rejected` / `vectors_unstable`; vector refusals are `invalid_vectors` / `model_mismatch`;
-  * `engram_query.PATTERN_TEXTS` = {pattern: function(conn, params) -> [texts]}, embedding patterns only.
+  * `engram_query._pattern_texts(conn, pattern)` -> [texts], embedding patterns only (KeyError for the others),
+    through `_texts_<pattern>(conn, params)`.
 
 No real embedding model is ever loaded: a deterministic bag-of-words stand-in (each word a hashed 384-float
 vector, the text's vector their normalised sum) sits BELOW `EmbeddingManager.embed` / `is_available` (at
@@ -768,11 +769,22 @@ def _dedup(items):
     return list(dict.fromkeys(items))
 
 
+def _listed_texts(env, name: str):
+    """What the pattern's list gives under the balanced preset, or None for a pattern without a list."""
+    conn = env.core._get_db()
+    try:
+        return env.query_mod._pattern_texts(conn, name)
+    except KeyError:
+        return None
+    finally:
+        conn.close()
+
+
 @requires_linux_owner
 @pytest.mark.parametrize("name", PATTERNS)
 def test_b3_needs_vectors_names_exactly_the_texts_the_body_embeds(fx, name, monkeypatch):
     """B3. For every registered pattern: the texts the body passes to `embed` on the direct path equal (order,
-    no repeats) what `PATTERN_TEXTS[name]` lists and what the owner asks for; a pattern that embeds nothing has
+    no repeats) what `_pattern_texts` lists for `name` and what the owner asks for; a pattern that embeds nothing has
     no list and answers at once. Mutant: change one list function (another ORDER BY), drop the de-duplication
     in the reply, or add a pattern that embeds without a list."""
     asked = []
@@ -783,14 +795,9 @@ def test_b3_needs_vectors_names_exactly_the_texts_the_body_embeds(fx, name, monk
     body_texts = _dedup(asked)
     assert bool(body_texts) == (name in EMBEDDING_PATTERNS), (
         f"{name}: the fixture graph does not match the pattern's embedding use", body_texts)
-    lists = fx.query_mod.PATTERN_TEXTS
-    assert (name in lists) == bool(body_texts), (name, sorted(lists))
-    if name in lists:
-        conn = fx.core._get_db()
-        try:
-            listed = lists[name](conn, dict(fx.query_mod.PATTERN_QUERY_PRESETS["balanced"]))
-        finally:
-            conn.close()
+    listed = _listed_texts(fx, name)
+    assert (listed is not None) == bool(body_texts), (name, listed)
+    if listed is not None:
         assert _dedup(listed) == body_texts, name
     with fx.owner() as o:
         reply = fx.ask(o, PATTERN, pattern_payload(name), fx.vectors())
@@ -1150,11 +1157,7 @@ def test_b8_two_hundred_long_questions_fit_under_the_request_cap(own_env, count)
     size = len(json.dumps(requests[-1]).encode("utf-8")) + 1
     assert 700_000 < size < env.ec.MAX_REQUEST_BYTES, size
     assert normalise(on) == normalise(off)
-    conn = env.core._get_db()
-    try:
-        listed = env.query_mod.PATTERN_TEXTS[name](conn, dict(env.query_mod.PATTERN_QUERY_PRESETS["balanced"]))
-    finally:
-        conn.close()
+    listed = _listed_texts(env, name)
     assert len(listed) == 200, len(listed)
 
 
@@ -2015,7 +2018,7 @@ def _calibration_lines(env) -> list:
 def test_g_a_list_that_disagrees_with_the_body_is_a_body_failure(fx, monkeypatch, caplog, listed):
     """G (contract 2). The body asks for a text that the pattern's list does not give: `tool_read_body_failed`,
     logged, never a `needs_vectors`. Mutant: answer `needs_vectors` with whatever the list gave."""
-    monkeypatch.setitem(fx.query_mod.PATTERN_TEXTS, OQA, lambda conn, params: list(listed))
+    monkeypatch.setattr(fx.query_mod, "_texts_open_question_answerable", lambda conn, params: list(listed))
     with caplog.at_level("WARNING", logger="engramd_owner"), fx.owner() as o:
         reply = fx.ask(o, PATTERN, pattern_payload(OQA), fx.vectors())
     assert _refused(reply, "tool_read_body_failed"), reply
@@ -2050,7 +2053,7 @@ def test_g_the_deadline_covers_the_list_query(fx, monkeypatch, ending):
     """G (contract 3). A request stopped in the pattern's list query is the deadline rejection. Mutant: run the list
     query outside the armed connection (after the handler is cleared)."""
     stopped = []
-    real = fx.query_mod.PATTERN_TEXTS[OQA]
+    real = fx.query_mod._texts_open_question_answerable
 
     def late(conn, params):
         time.sleep(1.2)
@@ -2062,7 +2065,7 @@ def test_g_the_deadline_covers_the_list_query(fx, monkeypatch, ending):
                 raise
         return real(conn, params)
 
-    monkeypatch.setitem(fx.query_mod.PATTERN_TEXTS, OQA, late)
+    monkeypatch.setattr(fx.query_mod, "_texts_open_question_answerable", late)
     with fx.owner() as o:
         reply = _ask_with_deadline(
             fx, o, PATTERN, {"payload_json": pattern_payload(OQA), "vectors": fx.vectors()}, 1.0)
@@ -2456,3 +2459,26 @@ def test_b10_an_owner_that_cannot_load_the_extension_says_nothing_when_no_vector
     assert tap.served == ["ping", SURFACE], tap.served
     assert "vector_index" not in json.loads(on), on
     assert normalise(on) == normalise(direct), (on, direct)
+
+
+# ===================================================================================== G: the lists, by pattern
+
+
+def test_g_the_patterns_with_a_list_are_the_patterns_that_embed(fx, monkeypatch):
+    """G (contract 1). The names `_pattern_texts` answers for are the names whose body asks the embedder for a text.
+    Mutant: drop one branch, or add a pattern that embeds without one."""
+    real = fx.core._embedder.embed
+    embed, listed = set(), set()
+    for name in PATTERNS:
+        asked = []
+        with monkeypatch.context() as mp:
+            mp.setattr(fx.core._embedder, "embed", lambda text, model: asked.append(text) or real(text, model))
+            fx.call(PATTERN, pattern_payload(name))
+        if asked:
+            embed.add(name)
+        if _listed_texts(fx, name) is not None:
+            listed.add(name)
+    assert embed and listed == embed, (sorted(listed), sorted(embed))
+
+
+# ========
