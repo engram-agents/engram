@@ -379,8 +379,8 @@ NO_STORE_METHODS = frozenset({"ping"})
 # string argument>} for True and {} for False (the RAW string, not a parsed dict, so the body's own error replies are
 # byte-equal on both paths). The tools in EMBEDDING_READ_METHODS also carry a `vectors` block (the owner has no
 # embedding model: the caller computes the vectors and lends them). `engram_query` has its method here but the server
-# does not route it. NOT here, and registered nowhere in the owner: engram_query_pattern (two of its patterns embed
-# text; a later step of S-3b), engram_sign, engram_cascade_frontier, engram_scan_emergence, engram_embedding_cluster and
+# does not route it. `engram_query_pattern` may answer `needs_vectors`, naming the texts to lend on the next call.
+# NOT here, and registered nowhere in the owner: engram_sign, engram_cascade_frontier, engram_scan_emergence, engram_embedding_cluster and
 # engram_diagnose. engram_scan_emergence and engram_embedding_cluster are pure-Python pairwise cosine loops that the
 # owner's statement deadline cannot stop (scan_emergence: issue 5323; embedding_cluster joins after its loop uses the
 # one-pass similarity matrix); diagnose is not a pure store read: it starts a `git ls-files`
@@ -395,9 +395,10 @@ TOOL_READ_METHODS = {
     "engram_list": True,
     "engram_surface": True,
     "engram_query": True,
+    "engram_query_pattern": True,
 }
 # The tools of TOOL_READ_METHODS whose body embeds text: their wire params also carry `vectors` (#5438).
-EMBEDDING_READ_METHODS = frozenset({"engram_surface", "engram_query"})
+EMBEDDING_READ_METHODS = frozenset({"engram_surface", "engram_query", "engram_query_pattern"})
 LENT_VECTOR_DIM = 384
 _VECTOR_BLOCK_KEYS = frozenset({"model", "available", "texts", "data"})
 # How long stop() waits for a tool body still running on the dedicated tool-read connection before it parks the
@@ -2549,8 +2550,8 @@ PUBLISH_PREPARED_EMBEDDINGS = "publish_prepared_embeddings"
 WRITE_METHODS = frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen",
                            "cascade_unblock_start", "cascade_unblock_end", PUBLISH_PREPARED_EMBEDDINGS, "ensure_setup"})
 # #5437: and one write per in-place-update or edge tool, named for the tool. Each takes exactly {payload_json,
-# request_id}; `_handle_tool_write` serves all of them.
-WRITE_METHODS = WRITE_METHODS | lg.TOOL_WRITE_OPS
+# request_id}; `_handle_tool_write` serves all of them. #5449: the six focus tools are served the same way.
+WRITE_METHODS = WRITE_METHODS | lg.TOOL_WRITE_OPS | lg.FOCUS_WRITE_OPS
 # Writes whose handler also receives the WIRE envelope's `request_id` (as a third argument): their params are a
 # closed key set that cannot carry one (`fill_embeddings`: exactly {model, items}). use_reward carries its own
 # request_id inside params and is not in this set.
@@ -2621,7 +2622,22 @@ _ADD_EDGE = (("insert", "edges", None),)
 _EXEMPLAR = _ADD_EDGE + _AUDIT + _NODE_METADATA + (
     ("update", "nodes", "utility_score"), ("update", "nodes", "importance_score"), ("update", "nodes", "recall_turn"),
     ("savepoint", USE_REWARD_SAVEPOINT, None))
+_SET_ACTIVE = (("update", "focus_state", "active_set_name"),)
+_FOCUS_NODES = (("update", "nodes", "focused_at"), ("update", "nodes", "focus_reason"))
+_CREDIT = (("update", "nodes", "utility_score"),)
+_RESTAMP = (("update", "nodes", "importance_score"), ("update", "nodes", "recall_turn"),
+            ("savepoint", USE_REWARD_SAVEPOINT, None))
+_SAVE_SET = (("insert", "focus_sets", None), ("update", "focus_sets", "node_ids"),
+             ("update", "focus_sets", "description"), ("update", "focus_sets", "created_at"))
+_COUNT_LOAD = (("update", "focus_sets", "last_loaded_at"), ("update", "focus_sets", "load_count"))
+_FOCUS = _FOCUS_NODES + _AUDIT + _SET_ACTIVE + _CREDIT
 TOOL_WRITE_ALLOWS = {
+    "engram_focus": _FOCUS + _RESTAMP,
+    "engram_unfocus": _FOCUS,
+    "engram_focus_save": _SAVE_SET + _SET_ACTIVE,
+    "engram_focus_load": _FOCUS + _RESTAMP + _COUNT_LOAD,
+    "engram_focus_swap": _FOCUS + _RESTAMP + _SAVE_SET + _COUNT_LOAD,
+    "engram_focus_delete_set": (("delete", "focus_sets", None),) + _SET_ACTIVE,
     "engram_update_task": _NODE_METADATA + _AUDIT + (
         ("update", "nodes", "status"), ("update", "nodes", "importance_base"), ("update", "nodes", "importance_score")),
     "engram_update_lesson": _NODE_METADATA + _AUDIT,
@@ -4223,7 +4239,7 @@ class EngramdOwner:
         # runs after their commits (rebuilds and the enactment reset, with the reply's store reads). A call with
         # nothing to run does not take it, and no call waits for it without a limit.
         self._tool_post_commit_lock = threading.Lock()
-        for _tool_name in sorted(lg.TOOL_WRITE_OPS):
+        for _tool_name in sorted(lg.TOOL_WRITE_OPS | lg.FOCUS_WRITE_OPS):
             self._methods[_tool_name] = (
                 lambda params, deadline, _name=_tool_name: self._handle_tool_write(_name, params, deadline))
             self._method_kinds[_tool_name] = "write"
@@ -6756,7 +6772,7 @@ class EngramdOwner:
     # -- the in-place-update and edge tools (#5437) ------------------------------
 
     def _handle_tool_write(self, tool: str, params: dict, deadline: float) -> dict:
-        """One of `lg.TOOL_WRITE_OPS` (kind `write`): run the tool's own body in ONE transaction, record it in the
+        """One of `lg.TOOL_WRITE_OPS` or `lg.FOCUS_WRITE_OPS` (kind `write`): run the tool's own body in ONE transaction, record it in the
         write ledger, commit; then, outside the write lock's transaction, run what the body deferred and build the
         reply. Wire: params exactly {payload_json, request_id}. The ack's `result.reply` is the tool's reply
         string; `result.banner` says whether the server attaches its degraded-store banner to it.
@@ -6836,10 +6852,15 @@ class EngramdOwner:
                         # own error text travels as the detail, and the server gives it to the agent unchanged.
                         return _df_rejection(TOOL_BODY_ROLLED_BACK, raw, "read the current state back before repeating")
                     return {"status": "ok", "result": {"raw": raw, "finished": bool(finished)}}
-                response = {"status": "ok", "result": {"tool": tool, "reply": reply, "post": post,
-                                                       "trace_index": tw.trace_indexes(lent, reply)}}
+                focus = tool in tw.FOCUS_WRITES
+                response = {"status": "ok", "result": {
+                    "tool": tool, "reply": reply, "post": post,
+                    # what the stored form needs and only the transaction can give
+                    "trace_index": (tw.id_codes(tool, json.loads(text), reply) if focus
+                                    else tw.trace_indexes(lent, reply))}}
                 ids = tw.mentioned_ids(json.loads(text), reply)
-                expected = tw.write_snapshot(conn, ids)
+                snapshot = tw.focus_snapshot if focus else tw.write_snapshot
+                expected = snapshot(conn, ids)
                 self._ledger_insert(conn, entry, response)
                 if guard.denials:
                     _write_abort(conn, guard, tool)
@@ -6855,7 +6876,7 @@ class EngramdOwner:
                 return failed(exc)
 
             def holds_it(connection) -> bool:
-                return tw.write_snapshot(connection, ids) == expected
+                return snapshot(connection, ids) == expected
 
             try:
                 same = holds_it(conn)
@@ -8013,10 +8034,22 @@ class EngramdOwner:
             self._tool_read_vec_failed = not vec_loaded
         return self._tool_read_conn, self._tool_read_lent
 
-    def _run_tool_read_body(self, tool_reads, name: str, args: tuple, execution_deadline: float, lending=None):
+    def _missing_pattern_texts(self, tool_reads, lent, payload_json: str, vectors: dict, asked: str) -> list:
+        """The texts an `engram_query_pattern` body needs and was not lent, in its order, once each. Raises when the
+        pattern's list does not hold `asked`, the text the body stopped at: list and body disagree."""
+        listed = tool_reads.pattern_texts(lent, payload_json)
+        missing = [text for text in dict.fromkeys(listed) if text not in vectors]
+        if asked not in missing:
+            raise RuntimeError("the pattern's text list does not hold the text its body asked to embed")
+        return missing
+
+    def _run_tool_read_body(self, tool_reads, name: str, args: tuple, execution_deadline: float, lending=None,
+                            held=None):
         """Run ONE body on the tool-read connection, under the request deadline; called with `_tool_read_lock`
-        held. -> ("ok", <the body's return value>) or ("rejected", <a wire rejection dict>). `lending` is None, or
-        (vectors, model, available) to lend the embedder for the call. If the deadline stopped ANY statement of the
+        held. -> ("ok", <the body's return value>), ("rejected", <a wire rejection dict>) or, for
+        `engram_query_pattern` alone, ("needs_vectors", <the texts to lend>). `lending` is None, or
+        (vectors, model, available) to lend the embedder for the call. `held` is None, or a list that takes the
+        body's calibration write (`hold_pattern_telemetry`), for the caller to run if it answers. If the deadline stopped ANY statement of the
         body, the reply is the deadline rejection, whatever the body returned or raised (a body may swallow the
         interrupt and answer as if it had found nothing)."""
         core = sys.modules["engram_core"]
@@ -8033,15 +8066,23 @@ class EngramdOwner:
         used_lent_vector = False
         rejection = None
         result = None
+        needed = None
         _arm_read_deadline(conn, execution_deadline, stopped=stopped)
         try:
             with core.lend_connection(lambda: lent), \
-                    (contextlib.nullcontext() if lending is None else core.lend_vectors(*lending)) as vectors:
-                if name in EMBEDDING_READ_METHODS:
-                    result = tool_reads.run_embedding_body(name, *args)
-                else:
-                    result = tool_reads.run_body(name, *args)
-                used_lent_vector = vectors is not None and vectors.used
+                    (contextlib.nullcontext() if lending is None else core.lend_vectors(*lending)) as vectors, \
+                    (contextlib.nullcontext() if held is None else tool_reads.hold_pattern_telemetry(held)):
+                try:
+                    if name in EMBEDDING_READ_METHODS:
+                        result = tool_reads.run_embedding_body(name, *args)
+                    else:
+                        result = tool_reads.run_body(name, *args)
+                    used_lent_vector = vectors is not None and vectors.used
+                except core.VectorNotLent as exc:
+                    if name != "engram_query_pattern":
+                        raise
+                    # still on the lent connection and under the armed deadline
+                    needed = self._missing_pattern_texts(tool_reads, lent, args[0], lending[0], exc.text)
         except core.LentConnectionError:
             rejection = self._tool_read_write_refused(name, lent.refused_writes[refused_before:])
         except sqlite3.OperationalError as exc:
@@ -8060,6 +8101,8 @@ class EngramdOwner:
         if len(lent.refused_writes) > refused_before:
             # the body swallowed the refusal and went on: the lender saw it all the same
             return "rejected", self._tool_read_write_refused(name, lent.refused_writes[refused_before:])
+        if needed is not None:
+            return "needs_vectors", needed
         if used_lent_vector and self._tool_read_vec_failed and isinstance(result, str):
             # the search ran without the vector index: say so, with this one token and nothing of the failure
             reply = json.loads(result)
@@ -8076,7 +8119,8 @@ class EngramdOwner:
         engram_list) and {} for the two that take none
         (engram_list_focused, engram_focus_sets); anything else is a named `invalid_params` and nothing
         runs. The RAW string, not a parsed dict, so the body's own error replies are byte-equal on both paths. Reply `ok`
-        carries `result` = the body's return string. The tools in EMBEDDING_READ_METHODS also take `vectors`
+        carries `result` = the body's return string; `engram_query_pattern` may instead reply `needs_vectors` with
+        `texts`, under the same byte limit. The tools in EMBEDDING_READ_METHODS also take `vectors`
         (`_decode_lent_vectors`: `invalid_vectors` / `model_mismatch`, before any lock or search), which are lent to the
         embedder for the call.
 
@@ -8117,8 +8161,10 @@ class EngramdOwner:
                 return refusal
             lending = (vectors, model, available)
 
+        held = [] if name == "engram_query_pattern" else None
+
         def run(execution_deadline: float):
-            return self._run_tool_read_body(tool_reads, name, args, execution_deadline, lending)
+            return self._run_tool_read_body(tool_reads, name, args, execution_deadline, lending, held)
 
         try:
             failure, outcome = self._run_client_read(
@@ -8130,6 +8176,10 @@ class EngramdOwner:
         kind, outcome = outcome
         if kind == "rejected":
             return outcome  # a rejection built above
+        if kind == "needs_vectors":
+            reply = {"status": "needs_vectors", "texts": outcome}
+            wire_bytes = len(json.dumps(reply).encode("utf-8"))
+            return self._tool_read_too_large(wire_bytes) if wire_bytes > MAX_READ_RESPONSE_BYTES else reply
         if not isinstance(outcome, str):
             logging.getLogger("engramd_owner").warning(
                 "tool read %s: the body returned a %s, not a string; refusing, not coercing", name, type(outcome).__name__)
@@ -8138,13 +8188,18 @@ class EngramdOwner:
                 "this is a defect in the tool body; see the owner log")
         wire_bytes = len(outcome.encode("utf-8", "surrogatepass"))
         if wire_bytes > MAX_READ_RESPONSE_BYTES:
-            return {
-                "status": "rejected",
-                "reason": "result_too_large",
-                "detail": f"the result is {wire_bytes} bytes; the maximum is {MAX_READ_RESPONSE_BYTES}; nothing was sent",
-                "remedy": "narrow the request (a smaller limit or filter); do NOT restart the owner, the answer cannot be served through it as asked",
-            }
+            return self._tool_read_too_large(wire_bytes)
+        for write in held or ():
+            write()  # the calibration line of an answered call
         return {"status": "ok", "result": outcome}
+
+    def _tool_read_too_large(self, wire_bytes: int) -> dict:
+        return {
+            "status": "rejected",
+            "reason": "result_too_large",
+            "detail": f"the result is {wire_bytes} bytes; the maximum is {MAX_READ_RESPONSE_BYTES}; nothing was sent",
+            "remedy": "narrow the request (a smaller limit or filter); do NOT restart the owner, the answer cannot be served through it as asked",
+        }
 
     def _retire_tool_read_conn(self, park: bool) -> None:
         """Shutdown of the tool-read connection (#5297): the one place it is closed or parked. Takes `_tool_read_lock`

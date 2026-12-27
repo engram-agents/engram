@@ -43,6 +43,7 @@ os.environ.setdefault("ENGRAM_HOME", ENGRAM_HOME)
 if HOOK_DIR not in sys.path:
     sys.path.insert(0, HOOK_DIR)
 from _hooklib import resolve_runtime_dir, emit_context, write_route_ledger, prompt_fire_key
+from _hooklib import DaemonRefusal, read_daemon_reply  # #5463
 from _hooklib import (
     append_shown_record, build_exclusion_resolver, in_context_drop_ids,
     in_context_exclusion_enabled,
@@ -2312,6 +2313,23 @@ def _get_attached_packs() -> list[dict]:
         return []
 
 
+def _packs_only_block(own_graph: str, pack_results: list) -> str:
+    """The recall block for attached-library hits with no own-graph nodes; `own_graph` says why there are none."""
+    pack_lines = [f"[ENGRAM Recall: {own_graph}; attached libraries:"]
+    pack_lines.append("  From attached libraries (read-only — cite, never import):")
+    for pr in pack_results:
+        pack_id = pr.get("pack_id", "?")
+        node_id = pr.get("id", "?")
+        namespaced_entry = dict(pr)
+        namespaced_entry["id"] = f"{pack_id}:{node_id}"
+        line = render_one_node_line(namespaced_entry, conf_prefix=True, type_tag=True)
+        pack_lines.append(f"    {line}")
+    pack_lines.append(
+        "  Deep-read pack nodes: engram-pkg --pkg <pack-path> inspect <node-id> (pack-scoped recall lands in a later slice).]"
+    )
+    return "\n".join(pack_lines)
+
+
 def _query_attached_packs(prompt: str, quota: int = _PACK_SURFACE_QUOTA) -> list[dict]:
     """Query attached external packs for FTS matches.
 
@@ -2578,8 +2596,9 @@ def _should_prepend(prompt: str, conn: sqlite3.Connection, cfg: dict) -> bool:
         return len(scored_prompt) < cfg["short_prompt_threshold_chars"]
 
 
-def query_daemon(prompt: str, top_k: int = 10, embed_query: str | None = None) -> dict | None:
-    """Send query to the daemon via Unix socket. Returns result dict or None.
+def query_daemon(prompt: str, top_k: int = 10, embed_query: str | None = None) -> "dict | DaemonRefusal | None":
+    """Send query to the daemon via Unix socket. Returns the result dict, a DaemonRefusal (#5463), or None when
+    there was no answer.
 
     embed_query: optional separate semantic-search string. When provided,
     semantic search uses it while FTS still uses prompt. Used for short-
@@ -2607,17 +2626,17 @@ def query_daemon(prompt: str, top_k: int = 10, embed_query: str | None = None) -
 
         sock.close()
 
-        response = json.loads(data.decode("utf-8").strip())
-        if response.get("status") == "ok":
-            return response.get("result", {})
-        return None
+        result, refusal = read_daemon_reply(json.loads(data.decode("utf-8").strip()))
+        return result if refusal is None else refusal
 
     except (socket.error, json.JSONDecodeError, OSError):
         return None
 
 
-def query_fts_fallback(prompt: str, top_k: int = 10) -> dict | None:
-    """Fallback: direct engram_surface with FTS-only (no semantic)."""
+def query_fts_fallback(prompt: str, top_k: int = 10) -> "dict | DaemonRefusal | None":
+    """Fallback: direct engram_surface with FTS-only (no semantic). Returns the result dict, a DaemonRefusal
+    (#5463) when the read was refused or failed, or None when the call raised.
+    """
     try:
         os.environ["ENGRAM_NO_EMBEDDINGS"] = "1"
         if PROJECT_DIR not in sys.path:
@@ -2628,7 +2647,9 @@ def query_fts_fallback(prompt: str, top_k: int = 10) -> dict | None:
         # waiting minutes; the except below degrades to None (no surface this
         # prompt), the same as every other failure here.
         client = EngramClient(setup_wait="hook")
-        return client.call("engram_surface", {"query": prompt, "top_k": top_k, "semantic": False})
+        reply = client.call("engram_surface", {"query": prompt, "top_k": top_k, "semantic": False})
+        result, refusal = read_daemon_reply({"status": "ok", "result": reply})  # #5463
+        return result if refusal is None else refusal
     except Exception:
         return None
 
@@ -4681,8 +4702,21 @@ def _main_impl():
     # `used_daemon` False, but the daemon-down warning below is gated on
     # `_recall_skipped` so this is not misreported as an outage.
     result = None if _recall_skipped else query_daemon(recall_query, embed_query=embed_query)
+    # #5463: the daemon answered that the recall was refused (or failed). That is not an answer about the graph.
+    # A fallback that is refused too leaves `result` None; only after NO answer is it named (fallback_refusal).
+    refusal, _fallback_ran, fallback_refusal = None, False, None
+    if isinstance(result, DaemonRefusal):
+        refusal, result = result, None
     if _recall_skipped:
         pass
+    elif refusal is not None:
+        # The server has just refused this read, and the fallback would ask through the same route. A failed
+        # call (kind `error`) follows the rule of a missing answer.
+        if refusal.kind == "error" and not _owner_active():
+            _fallback_ran = True
+            result = query_fts_fallback(recall_query)
+            if isinstance(result, DaemonRefusal):
+                result = None  # the first refusal's line stands
     elif result is not None:
         used_daemon = True
     else:
@@ -4702,6 +4736,8 @@ def _main_impl():
         # stay byte-identical.)
         if not _owner_active():
             result = query_fts_fallback(recall_query)
+            if isinstance(result, DaemonRefusal):
+                fallback_refusal, result = result, None
     _daemon_latency_ms = int((time.perf_counter() - _daemon_t0) * 1000)
 
     # Emit engram.surface.fire event for the structured event log.
@@ -4730,20 +4766,26 @@ def _main_impl():
 
     if _emitter is not None and not _recall_skipped:
         _surface_matched = result.get("matched_ids", []) if result else []
+        _data = {
+            "prompt_len_chars": len(prompt),
+            "matched_ids": _surface_matched[:10],
+            "matched_ids_count": len(_surface_matched),
+            "daemon_latency_ms": _daemon_latency_ms,
+            "fallback_to_fts": (not used_daemon),
+            "daemon_returned_none": (result is None),
+            # Richer scoring intermediates (candidates_considered_count,
+            # composite scores, etc.) require server.py-side instrumentation
+            # — Phase 3 fairy F1 scope per DESIGN.md §4.1.
+        }
+        if refusal is not None:  # #5463
+            _data.update(fallback_to_fts=_fallback_ran, daemon_returned_none=False,
+                         recall_refused=f"{refusal.kind}:{refusal.reason}")
+        elif fallback_refusal is not None:  # #5463: the daemon gave no answer, so no `recall_refused`
+            _data["fallback_refused"] = f"{fallback_refusal.kind}:{fallback_refusal.reason}"
         _uid = _emitter.emit(
             event_type="engram.surface.fire",
             level=1,
-            data={
-                "prompt_len_chars": len(prompt),
-                "matched_ids": _surface_matched[:10],
-                "matched_ids_count": len(_surface_matched),
-                "daemon_latency_ms": _daemon_latency_ms,
-                "fallback_to_fts": (not used_daemon),
-                "daemon_returned_none": (result is None),
-                # Richer scoring intermediates (candidates_considered_count,
-                # composite scores, etc.) require server.py-side instrumentation
-                # — Phase 3 fairy F1 scope per DESIGN.md §4.1.
-            },
+            data=_data,
             site="surface-hook.surface_fire",
         )
         write_telemetry_record(
@@ -4848,7 +4890,22 @@ def _main_impl():
     # genuinely-down daemon. The daemon writes its PID + binds its socket
     # only AFTER the ~7s model load, so during warmup neither exists; the
     # start script stamps daemon-launch-attempt at launch, before warmup.
-    if not used_daemon and not _recall_skipped:
+    if refusal is not None:
+        # #5463: the daemon replied, so no warm-up line, no relaunch and no "did not answer". A typed refusal
+        # comes from a healthy daemon; for a failed call that is not known, so no advice against a restart.
+        _verb = "failed" if refusal.kind == "error" else "was refused"
+        if refusal.kind != "error":
+            _advice = "The recall daemon answered, so do not relaunch it."
+        else:
+            _advice = "The recall daemon's log may name the error."
+            if result is not None:  # only the keyword fallback can have filled it
+                _advice = ("A keyword-only search was used instead; it can miss what recall would find. "
+                           + _advice)
+        head_blocks.append(
+            f"[ENGRAM: recall {_verb} for this prompt (reason: {refusal.reason}). This does NOT mean the graph "
+            f"has nothing on it: call engram_query yourself later if it matters. {_advice}]"
+        )
+    elif not used_daemon and not _recall_skipped:
         user_name = get_user_name()
         # Resolve the daemon script path relative to this hook's own location.
         # Works for both install paths:
@@ -4937,6 +4994,12 @@ def _main_impl():
                     f"limits) — investigate the root cause before continuing, don't "
                     f"just re-launch. Automatic relaunch failed: {_spawn_error}.]"
                 )
+        if fallback_refusal is not None:  # #5463: the lines above say "lexical-only", and none ran
+            _verb = "failed" if fallback_refusal.kind == "error" else "was refused"
+            head_blocks.append(
+                f"[ENGRAM: the keyword search used in its place {_verb} too (reason: {fallback_refusal.reason}). "
+                f"This does NOT mean the graph has nothing on it.]"
+            )
 
     # MCP write-tool liveness check — deferred from SessionStart to here
     # (UserPromptSubmit) because SessionStart fires before the new server writes
@@ -5110,35 +5173,13 @@ def _main_impl():
             body_blocks.append(nudge)
         elif pack_results:
             # Own-graph returned 0 matches (match_count=0) but we have pack hits
-            # — surface them as a standalone mini-nudge.
-            pack_lines = ["[ENGRAM Recall: 0 own-graph nodes match; attached libraries:"]
-            pack_lines.append("  From attached libraries (read-only — cite, never import):")
-            for pr in pack_results:
-                pack_id = pr.get("pack_id", "?")
-                node_id = pr.get("id", "?")
-                namespaced_entry = dict(pr)
-                namespaced_entry["id"] = f"{pack_id}:{node_id}"
-                line = render_one_node_line(namespaced_entry, conf_prefix=True, type_tag=True)
-                pack_lines.append(f"    {line}")
-            pack_lines.append(
-                "  Deep-read pack nodes: engram-pkg --pkg <pack-path> inspect <node-id> (pack-scoped recall lands in a later slice).]"
-            )
-            body_blocks.append("\n".join(pack_lines))
+            # — surface them as a standalone mini-nudge. #5463: a recall that was refused
+            # or failed did not return 0 matches, whatever the fallback found.
+            body_blocks.append(_packs_only_block(
+                "own-graph unavailable" if refusal is not None else "0 own-graph nodes match", pack_results))
     elif pack_results:
         # Own-graph query failed entirely (result is None) but we have pack hits.
-        pack_lines = ["[ENGRAM Recall: own-graph unavailable; attached libraries:"]
-        pack_lines.append("  From attached libraries (read-only — cite, never import):")
-        for pr in pack_results:
-            pack_id = pr.get("pack_id", "?")
-            node_id = pr.get("id", "?")
-            namespaced_entry = dict(pr)
-            namespaced_entry["id"] = f"{pack_id}:{node_id}"
-            line = render_one_node_line(namespaced_entry, conf_prefix=True, type_tag=True)
-            pack_lines.append(f"    {line}")
-        pack_lines.append(
-            "  Deep-read pack nodes: engram-pkg --pkg <pack-path> inspect <node-id> (pack-scoped recall lands in a later slice).]"
-        )
-        body_blocks.append("\n".join(pack_lines))
+        body_blocks.append(_packs_only_block("own-graph unavailable", pack_results))
 
     # Emit engram.surface.render_size event for the structured event log
     # (recall-triggering blueprint §3-P4, issue #1692). Mirrors the
@@ -5246,7 +5287,8 @@ def _main_impl():
             write_route_ledger(
                 "prompt_surface", hook_input.get("session_id"), prompt_fire_key(prompt),
                 recall_query, result, _route_out.get("shown", []), _route_out.get("cut_reasons", {}),
-                source="daemon" if used_daemon else "fallback",
+                source=("daemon" if used_daemon
+                        else "refused" if refusal is not None and not _fallback_ran else "fallback"),
                 extra={"embed_query": embed_query} if embed_query is not None else None,
                 payload=hook_input,
                 **_ledger_kw,

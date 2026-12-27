@@ -317,7 +317,7 @@ def test_swap_rolls_back_on_missing_load_target():
     before = client.call("engram_focus_sets")
     names_before = {s["name"] for s in before["sets"]}
     r = client.call("engram_focus_swap", {"save_as": "s1", "load": "ghost"})
-    assert r["status"] == "error" and "rolled back" in r["error"]
+    assert r["status"] == "error" and "No changes made" in r["error"]
     after = client.call("engram_focus_sets")
     names_after = {s["name"] for s in after["sets"]}
     assert names_before == names_after, "s1 should NOT have been saved"

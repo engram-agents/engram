@@ -24,8 +24,7 @@ with an `-alpha` suffix during the alpha phase.
   store, computes the query's vector with its own model, and the owner runs the search with it (the owner loads no
   model). An owner that is down, slow or refuses gives the same kind of reply as for the four read tools below, never a
   direct read or a keyword-only answer. If the owner cannot load the sqlite-vec extension the reply carries
-  `"vector_index": "unavailable"`. `engram_query` has an owner method that the server does not use yet, and
-  `engram_query_pattern` is not part of this change. For every tool read the owner runs, a request whose deadline
+  `"vector_index": "unavailable"`. `engram_query` has an owner method that the server does not use yet. For every tool read the owner runs, a request whose deadline
   stopped a database statement is now answered with the deadline refusal, also when the tool code had caught the
   interruption and would have reported nothing found. With the flag on, a `query` or `embed_query` that is not a
   string is refused when it would be embedded. Only an embedding model with 384-value vectors works with the flag on.
@@ -33,10 +32,32 @@ with an `-alpha` suffix during the alpha phase.
   keywords alone. With the flag on, the text that is embedded (`embed_query` if given, else `query`) is sent a second
   time in the same request, and a request over the client's 1 MiB cap is refused as `request_too_large`; the direct
   path has no such limit.
+- With `engramd.embedding_reads_via_owner` on, `engram_query_pattern` runs in the engramd owner too (second part of
+  unit S-3b of #2652, part of #5438). The setting stays off unless written as `true`. For the two patterns that search
+  by embedding, the owner names the texts it needs, the server embeds them and calls again, in at most three tool
+  calls; if the owner still asks after the third, the call is refused as `vectors_unstable`. A request over the
+  client's 1 MiB cap is refused as `request_too_large`; nothing is split or dropped. An error, or no result, while the
+  server prepares the vectors is answered `vectors_not_prepared`; with embeddings switched off or not installed the
+  reply is the direct path's. Three refusal texts that all tool reads run by the owner share no longer say that
+  nothing was read (a refused request and a failed owner client say "there is no answer"; an owner that did not answer
+  is named without that clause), so those replies of `engram_surface` and the four read tools change too when their
+  own setting is on. The server still records the usage event once per answered call. The owner writes the calibration
+  line in `pattern_query_telemetry.jsonl`, for the calls it answers. With the setting on or off, `stale_load_bearing`
+  reads the skill files that protect a node from `$CLAUDE_PLUGIN_ROOT/skills`, or, when that is not a directory, from
+  the `skills` folder beside its own code, so an owner started without the variable reads the installed skill files
+  too. The `CLAUDE.md` it reads is still found through the owner process's own `HOME` and `ENGRAM_CLAUDE_MD_PATH`.
+  Measured on a copy of a store with 19,343 current nodes, without the owner's deadline: `open_question_answerable`
+  holds the owner's read lock for up to 1.98 s with the vector index loaded and 42.4 s without it,
+  `recent_resolution_echo` for up to 0.87 s and 3.46 s, and the other four patterns for under 0.15 s, though two of
+  those four had nothing to examine there.
 - `engramd.updates_via_owner` in `config.json` (default off): with it on, the fourteen tools that change an existing
   node or an edge (the task, lesson, person, trust-tier, lineage, special-moment, goal, about-link, edge and
   exemplar tools) run inside the engramd owner, in one transaction each, recorded in the owner's write ledger.
   With it off they behave as before [part of #5437].
+- `engramd.focus_via_owner` in `config.json` (default off): with it on, the six tools that change the focus list or
+  the saved focus sets (focus, unfocus, save, load, swap, delete set) run inside the engramd owner, in one
+  transaction each, recorded in the owner's write ledger. With it off they behave as before [part of #2652]
+  [addresses #5449].
 - `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
   row or file with the reason (part of #5354).
 - In the Antigravity bundle, a PostToolUse hook records which model made each newly created node, in
@@ -143,6 +164,14 @@ with an `-alpha` suffix during the alpha phase.
   `return_debug` now reports `semantic_available: false` for it). Recall during tool use marks a failed search too, in
   the heading of what it shows and in its fire ledger. `engram_query_pattern` and the similar-entry hints on writes are
   not changed (part of #5453).
+- A recall that is refused or fails is no longer shown as "nothing matched" (#5463). With
+  `engramd.embedding_reads_via_owner` on, a refusal by the engramd owner reached both hooks that read the recall
+  daemon as an answer with no matches. The daemon now sends it as `refused`, and the hooks also recognise the old
+  wrapped form. The prompt hook prints one line with the reason and does not ask for a daemon relaunch. It takes the
+  keyword fallback only for a failed call, and only when the owner read setting is off. The tool-time hook shows
+  nothing and records `daemon_refused`.
+  A tool-time recall with no answer (a timeout, for one) records `no_answer`, not `no_matches`. A failed recall says
+  when keywords were used instead, the daemon logs each refusal, and a refused keyword search after no answer is named.
 - `engram_focus_swap` refuses a repeat of a swap that already landed (the `load` set is already active and a set named `save_as` exists): it returns an error and writes nothing. Before, the repeat returned `ok` and saved the loaded set's nodes under `save_as`, losing that set. A repeat made after the focus list changed is not caught. Nor is one made after the active set name was cleared by open issue #5410, where a superseded node left pinned lets a no-op focus call clear it. (part of #5449)
 - The deference detector's note belongs to the session whose reply it describes. It is kept in that
   session's state folder, so a second session on the same data directory is no longer shown it and no longer
@@ -173,6 +202,8 @@ with an `-alpha` suffix during the alpha phase.
   source's cards together in a block (#5286). The order now uses its own key, in both the default and the `--window`
   draw, and `key.json` records `"order": "order-key-v1"`. A draw with a given seed therefore gives the same items as
   before in a different order.
+- The deference Stop hook ends quietly when its input is JSON but not an object, or is nested too deeply to parse.
+  Before, it ended with a traceback and exit code 1. No harness is known to send such input (#5451).
 
 ## [v0.5.8] - 2026-12-12
 

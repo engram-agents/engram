@@ -121,6 +121,7 @@ _this_dir = os.path.dirname(os.path.abspath(__file__))
 if _this_dir not in sys.path:
     sys.path.insert(0, _this_dir)
 from _hooklib import atomic_write_json, resolve_runtime_dir, emit_context, write_route_ledger, tool_fire_key
+from _hooklib import DaemonRefusal, read_daemon_reply  # #5463
 from _hooklib import import_owner_flags as _hooklib_import_owner_flags
 from _hooklib import pick_checkout
 # #3628: this hook runs on EVERY tool call. Every file open goes through these
@@ -2121,7 +2122,7 @@ def _resolve_runtime_dir() -> str:
     return pick_checkout("/src/engram") or os.path.expanduser("~/engram/src/engram")  # last-ditch
 
 
-def _query_recall_daemon(query: str, top_k: int = 5) -> dict | None:
+def _query_recall_daemon(query: str, top_k: int = 5) -> "dict | DaemonRefusal | None":
     """Minimal daemon socket query (same protocol as engram-surface-hook)."""
     import socket as _socket
     try:
@@ -2138,10 +2139,8 @@ def _query_recall_daemon(query: str, top_k: int = 5) -> dict | None:
             if b"\n" in data:
                 break
         sock.close()
-        response = json.loads(data.decode("utf-8").strip())
-        if response.get("status") == "ok":
-            return response.get("result", {})
-        return None
+        result, refusal = read_daemon_reply(json.loads(data.decode("utf-8").strip()))
+        return result if refusal is None else refusal
     except Exception:
         return None
 
@@ -2287,9 +2286,16 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
 
         # Gate passed — query the daemon with the novel terms.
         result = _query_recall_daemon(" ".join(novel))
-        turn.update(now=now, novel=novel, result=result, ids=[], cut={}, skipped=0, text="")
+        # #5463: a refusal and no answer each spend the novelty budget as an empty answer does, under their
+        # own outcome names; only an answer is recorded as "no_matches". `source` is for the route ledger.
+        source = "daemon"
+        if isinstance(result, DaemonRefusal):
+            source, result = "refused", None
+        elif result is None:
+            source = "no_answer"
+        turn.update(now=now, novel=novel, result=result, source=source, ids=[], cut={}, skipped=0, text="")
         if not result or not result.get("match_count"):
-            turn["outcome"] = "no_matches"
+            turn["outcome"] = {"refused": "daemon_refused", "no_answer": "no_answer"}.get(source, "no_matches")
             return _remember(memory, now, terms, [])
 
         recent_ids = {i for _, i in memory["ids"]}
@@ -2386,7 +2392,7 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
             "novel_terms": novel,
             "terms": terms,
             "effective_min_idf": effective_min_idf,
-            "match_count": result.get("match_count", 0) if turn["outcome"] != "no_matches" else 0,
+            "match_count": result.get("match_count", 0) if result else 0,
             "rendered_ids": turn["ids"],
             "skipped_recent": turn["skipped"],
             "cooldown_seconds": cfg["cooldown_seconds"],
@@ -2399,8 +2405,8 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
     # Route ledger (#3458 A): one line per gate-passing fire when the
     # probe is live for this session (opt-in by presence, fail-open --
     # see _hooklib.write_route_ledger). Observation only. This route has
-    # no FTS fallback (daemon-only), so source is always "daemon"; a
-    # daemon that returned nothing records zero candidates.
+    # no FTS fallback (daemon-only), so source is "daemon" (an answer),
+    # "refused" or "no_answer" (#5463); the last two record zero candidates.
     recall_query = " ".join(novel)  # the query the daemon was asked
 
     def _route_ledger(result_, shown_: list, cut_: dict) -> None:
@@ -2414,7 +2420,7 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
                 "tool_recall", hook_input.get("session_id"),
                 tool_fire_key(hook_input.get("tool_name"), hook_input.get("tool_input")),
                 recall_query, result_, shown_, cut_,
-                source="daemon", default_cut="not_in_pool",
+                source=turn["source"], default_cut="not_in_pool",
                 extra={"novel_terms": list(novel)},
                 read_conn=_rc,
                 on_failure=lambda _e: _record_owner_failure("focused_ids", _e),

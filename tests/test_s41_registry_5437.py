@@ -15,6 +15,7 @@ import pytest
 from _owner_platform import requires_linux_owner
 from _s41_harness import (ABSENT, BEFORE_WRITE_PATHS, EXPECTED, FIELD_CLASS_NAMES, FLAG_KEY, NOOPS,
                           RETRY_CLASS_NAMES, SCENARIOS, SRC, TESTS, Env, leaf_paths, path_matches, tool_writes)
+from _s42_harness import EXPECTED as FOCUS_WRITE_NAMES  # the six focus writes (#5449), by name
 
 SCHEMA_PINS = TESTS / "fixtures" / "s41_tool_schema_5437.json"
 
@@ -105,7 +106,7 @@ def test_the_registries_cover_the_recording_ops_of_this_unit(env):
     registry, so an op added to one and not the other fails. (Today's write methods are not tool names.)"""
     named = {m for m in env.eo.WRITE_METHODS if m.startswith("engram_")}
     assert named, "no tool op is in the owner's WRITE_METHODS"
-    assert named == set(tool_writes().TOOL_WRITES)
+    assert named == set(tool_writes().TOOL_WRITES) | FOCUS_WRITE_NAMES
 
 
 # --- retry classes (failure shape b, c, d) ----------------------------------------------------------------------
