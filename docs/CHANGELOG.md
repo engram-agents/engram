@@ -24,12 +24,20 @@ with an `-alpha` suffix during the alpha phase.
   store, computes the query's vector with its own model, and the owner runs the search with it (the owner loads no
   model). An owner that is down, slow or refuses gives the same kind of reply as for the four read tools below, never a
   direct read or a keyword-only answer. If the owner cannot load the sqlite-vec extension the reply carries
-  `"vector_index": "unavailable"`. `engram_query` has an owner method that the server does not use yet, and
-  `engram_query_pattern` is not part of this change. For every tool read the owner runs, a request whose deadline
+  `"vector_index": "unavailable"`. `engram_query` has an owner method that the server does not use yet. For every tool read the owner runs, a request whose deadline
   stopped a database statement is now answered with the deadline refusal, also when the tool code had caught the
   interruption and would have reported nothing found. With the flag on, a `query` or `embed_query` that is not a
   string is refused when it would be embedded. Only an embedding model with 384-value vectors works with the flag on.
   When the embedding model cannot be loaded, the owner path answers from keywords alone.
+- With `engramd.embedding_reads_via_owner` on, `engram_query_pattern` runs in the engramd owner too (second part of
+  unit S-3b of #2652, part of #5438). The setting stays off unless written as `true`. For the two patterns that search
+  by embedding, the owner names the texts it needs, the server embeds them and calls again, in at most three tool
+  calls; if the owner still asks after the third, the call is refused as `vectors_unstable`. A request over the
+  client's 1 MiB cap is refused as `request_too_large`; nothing is split or dropped. The server still records the usage
+  event once per answered call. The owner writes the calibration line in `pattern_query_telemetry.jsonl`, for the calls
+  it answers. `stale_load_bearing` looks for the `CLAUDE.md` and skill files that protect a node under the owner
+  process's `HOME` and `CLAUDE_PLUGIN_ROOT`, so an owner started without them can list nodes that the server path
+  leaves out. How long the owner path takes on a large store is not measured.
 - `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
   row or file with the reason (part of #5354).
 - In the Antigravity bundle, a PostToolUse hook records which model made each newly created node, in

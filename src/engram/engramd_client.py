@@ -39,19 +39,20 @@ Request (client -> owner), one JSON object per line::
 `contract_version` is sent on every request (not a separate handshake step).
 `request_id` is null/omitted for reads, always a non-null string for writes.
 
-Response (owner -> client), one JSON object per line -- only two wire-level
-states, because "unavailable" is never something the owner sends (if it can
+Response (owner -> client), one JSON object per line -- two wire-level
+states (and, from the one method of NEEDS_VECTORS_METHODS, `needs_vectors`), because "unavailable" is never something the owner sends (if it can
 respond at all, it is by definition not unavailable -- that state is purely
 the CLIENT's own conclusion from a transport failure or timeout)::
 
     {"status": "ok", "result": <any-json-value>}
     {"status": "rejected", "reason": "<short-code>", "detail": "<human-readable>", "remedy": "<what-to-do>"}
+    {"status": "needs_vectors", "texts": ["<text to embed>", ...]}
 
 ## Result types
 
 Three states, distinct at the TYPE level -- `Ok` / `Unavailable` /
 `Rejected` -- never collapsed into one error class with a discriminator
-field. `Unavailable` and `Rejected` have opposite remedies (restart the
+field (and `NeedsVectors`, which only a method of NEEDS_VECTORS_METHODS receives). `Unavailable` and `Rejected` have opposite remedies (restart the
 owner vs. fix the call); a caller that cannot tell them apart at the type
 level will retry a permanent rejection forever.
 """
