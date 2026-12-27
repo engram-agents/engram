@@ -77,6 +77,14 @@ def _registry_names() -> list:
 
 
 PATTERNS = _registry_names()
+# The file covers the two PRs of S-3b. What needs `engram_query_pattern` in the owner, `PATTERN_TEXTS` or
+# `needs_vectors` is marked here; the second PR removes the marks.
+PR2 = pytest.mark.xfail(strict=True, reason="S-3b PR 2")
+
+
+def _pattern_marked(calls):
+    """(method, payload) parameters, the `engram_query_pattern` ones marked for PR 2."""
+    return [pytest.param(c, marks=PR2) if c[0] == PATTERN else c for c in calls]
 EMBEDDING_PATTERNS = ("open_question_answerable", "recent_resolution_echo")  # the two the fixture graph feeds
 
 
@@ -454,6 +462,7 @@ def test_b1_surface_reply_is_equal_on_both_paths(fx):
 
 @requires_linux_owner
 @pytest.mark.parametrize("name", PATTERNS)
+@PR2
 def test_b1_query_pattern_reply_is_equal_on_both_paths(fx, name):
     """B1. Every pattern through the owner equals the direct reply; the two embedding patterns take two calls
     (ask for texts, then answer), the others one. Mutant: in the OWNER path only (e.g. when vectors are lent),
@@ -486,6 +495,7 @@ def test_b1_query_without_refresh_is_equal_on_the_owner_method(fx):
 
 
 @requires_linux_owner
+@PR2
 def test_b1_float32_wire_vectors_rank_as_todays_values_on_the_python_fallback(fx, monkeypatch):
     """B1 (float32). With sqlite-vec off (pure-Python cosine) and a model whose values do not fit float32, the owner
     path (float32 wire vectors) gives the direct path's replies (float64 query vectors). Mutant: pack the wire
@@ -674,13 +684,16 @@ def _marking_library(tmp_path, monkeypatch) -> Path:
 
 
 @requires_linux_owner
-def test_b2_a_real_owner_process_refuses_a_request_without_vectors(fx, monkeypatch, tmp_path):
+@pytest.mark.parametrize("calls", [
+    pytest.param([(SURFACE, SURFACE_PAYLOADS[0]), (QUERY, QUERY_PAYLOADS[0])], id="surface-query"),
+    pytest.param([(PATTERN, pattern_payload("open_question_answerable")),
+                  (PATTERN, pattern_payload("stale_load_bearing"))], id="pattern", marks=PR2),
+])
+def test_b2_a_real_owner_process_refuses_a_request_without_vectors(fx, monkeypatch, tmp_path, calls):
     """B2. Asked of a separate owner process with no `vectors` block, or `vectors: null`, each method answers the
     typed `invalid_vectors` rejection and the model library stays unimported; the same process then answers a
     request that has one. Mutant: the owner treats a missing block as "nothing lent" and uses its own embedder."""
     marker = _marking_library(tmp_path, monkeypatch)
-    calls = [(SURFACE, SURFACE_PAYLOADS[0]), (PATTERN, pattern_payload("open_question_answerable")),
-             (PATTERN, pattern_payload("stale_load_bearing")), (QUERY, QUERY_PAYLOADS[0])]
     sock = fx.ec.socket_path_for_home(fx.home)
     with real_owner_process(fx):
         for method, payload in calls:
@@ -694,6 +707,7 @@ def test_b2_a_real_owner_process_refuses_a_request_without_vectors(fx, monkeypat
 
 
 @requires_linux_owner
+@PR2
 def test_b2_a_real_owner_process_never_imports_the_model_library(fx, monkeypatch, tmp_path):
     """B2. A separate owner process, with an importable stand-in `sentence_transformers` that leaves a marker when
     imported, answers surface and both embedding patterns and never imports it. Mutant: in the owner, call the real
@@ -718,6 +732,46 @@ def test_b2_a_real_owner_process_never_imports_the_model_library(fx, monkeypatch
     assert not marker.exists(), "the owner process imported the model library"
 
 
+@requires_linux_owner
+def test_b2_a_real_owner_process_answers_surface_without_the_model_library(fx, monkeypatch, tmp_path):
+    """The surface arm of the cell above, which also needs the patterns (PR 2). Mutant: as there."""
+    marker = _marking_library(tmp_path, monkeypatch)
+    direct = fx.call(SURFACE, SURFACE_PAYLOADS[0])
+    fx.set_flag(True)
+    asked = []
+    real_read = fx.ec.read
+
+    def spy_read(method, *a, **k):
+        asked.append(method)
+        return real_read(method, *a, **k)
+
+    with real_owner_process(fx):
+        monkeypatch.setattr(fx.ec, "read", spy_read)
+        assert normalise(fx.call(SURFACE, SURFACE_PAYLOADS[0])) == normalise(direct)
+        monkeypatch.setattr(fx.ec, "read", real_read)
+    assert SURFACE in asked, asked
+    assert not marker.exists(), "the owner process imported the model library"
+
+
+@requires_linux_owner
+def test_b1_float32_surface_and_query_rank_as_todays_values_on_the_python_fallback(fx, monkeypatch):
+    """The surface and query arms of the float32 cell above, which also needs the patterns (PR 2). Mutant: as
+    there."""
+    monkeypatch.setattr(fx.core, "_VEC_BACKEND_AVAILABLE", False)
+    fx.model.full64 = True
+    routed = [(SURFACE, SURFACE_PAYLOADS[0]), (SURFACE, SURFACE_PAYLOADS[1])]
+    off = [fx.call(*c) for c in routed]
+    q_off = fx.call(QUERY, QUERY_PAYLOADS[1])
+    fx.set_flag(True)
+    with fx.owner() as o:
+        tap = Tap(o)
+        for call, direct in zip(routed, off):
+            assert normalise(fx.call(*call)) == normalise(direct), call
+        assert SURFACE in tap.served, tap.served
+        reply = fx.ask(o, QUERY, QUERY_PAYLOADS[1], fx.vectors(QUERY_TEXT))
+    assert reply.get("status") == "ok" and normalise(reply["result"]) == normalise(q_off), reply
+
+
 # ===================================================================================== B3: the text lists
 
 
@@ -727,6 +781,7 @@ def _dedup(items):
 
 @requires_linux_owner
 @pytest.mark.parametrize("name", PATTERNS)
+@PR2
 def test_b3_needs_vectors_names_exactly_the_texts_the_body_embeds(fx, name, monkeypatch):
     """B3. For every registered pattern: the texts the body passes to `embed` on the direct path equal (order,
     no repeats) what `PATTERN_TEXTS[name]` lists and what the owner asks for; a pattern that embeds nothing has
@@ -761,6 +816,7 @@ def test_b3_needs_vectors_names_exactly_the_texts_the_body_embeds(fx, name, monk
 
 
 @requires_linux_owner
+@PR2
 def test_b4_a_question_added_between_the_calls_is_asked_for_and_answered(own_env):
     """B4. A question added after the first `needs_vectors` makes the second reply ask for that claim alone, and
     the third call answers, equal to the direct path. Mutant: the server sends on the second call only the newest
@@ -787,6 +843,7 @@ def test_b4_a_question_added_between_the_calls_is_asked_for_and_answered(own_env
 
 
 @requires_linux_owner
+@PR2
 def test_b4_a_question_added_at_every_round_is_refused_after_three(own_env):
     """B4. When every round finds a new text, the server stops after 3 `needs_vectors` answers with the typed
     `rejected` / `vectors_unstable` reply and no results. Mutant: loop without a bound, raise the bound, or return
@@ -853,7 +910,8 @@ def _bad_block(fx, case: str, text: str):
 
 B5_CASES = ("short", "nan", "inf", "zero", "count", "base64", "model", "long", "nan_last", "inf_last", "data_extra",
             "absent", "null", "non_dict", "model_missing", "model_not_str")
-B5_PARAMS = [(case, method) for case in B5_CASES for method in (SURFACE, PATTERN)]
+B5_PARAMS = [pytest.param(case, method, marks=PR2) if method == PATTERN else (case, method)
+             for case in B5_CASES for method in (SURFACE, PATTERN)]
 B5_PARAMS += [(case, QUERY) for case in ("short", "nan_last", "model", "data_extra")]  # the query method validates too
 
 
@@ -903,7 +961,7 @@ def test_control_the_zero_sum_vector_is_a_valid_vector(fx, monkeypatch):
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("method", [SURFACE, PATTERN])
+@pytest.mark.parametrize("method", [SURFACE, pytest.param(PATTERN, marks=PR2)])
 def test_b5_a_valid_vector_whose_components_sum_to_zero_is_accepted(fx, method):
     """B5 (positive). Vectors that are unit length with a component sum of zero are answered. Mutant: test for the
     zero vector with `sum(v) == 0`."""
@@ -949,6 +1007,7 @@ def test_b6_surface_with_the_embedder_down_equals_todays_keyword_only_reply(fx, 
 
 @requires_linux_owner
 @pytest.mark.parametrize("name", PATTERNS)
+@PR2
 def test_b6_query_pattern_with_the_embedder_down_equals_todays_keyword_only_reply(fx, monkeypatch, name):
     """B6. Every pattern, the server's embedder down: the owner path gives the direct keyword-only reply in ONE call
     (no `needs_vectors` round) and every request carries a block that says available=false. While the owner handles a
@@ -1079,6 +1138,7 @@ def _long_claim(i: int) -> str:
 
 @requires_linux_owner
 @pytest.mark.parametrize("count", [200, 201])
+@PR2
 def test_b8_two_hundred_long_questions_fit_under_the_request_cap(own_env, count):
     """B8. With 200 open questions of 1800-character claims the request that carries all the vectors is under the
     1 MiB cap and is answered; with 201 the pattern's own limit of 200 holds. Mutant: send the vectors as JSON
@@ -1118,8 +1178,8 @@ def test_b8_two_hundred_long_questions_fit_under_the_request_cap(own_env, count)
 # ===================================================================================== B9: no owner, wrong owner
 
 
-B9_CALLS = [(SURFACE, SURFACE_PAYLOADS[0]), (PATTERN, pattern_payload("open_question_answerable")),
-            (PATTERN, pattern_payload("stale_load_bearing"))]
+B9_CALLS = _pattern_marked([(SURFACE, SURFACE_PAYLOADS[0]), (PATTERN, pattern_payload("open_question_answerable")),
+                            (PATTERN, pattern_payload("stale_load_bearing"))])
 
 
 @requires_linux_owner
@@ -1204,7 +1264,7 @@ def test_control_the_direct_path_queries_the_vector_index(fx, monkeypatch, call)
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("call", INDEX_CALLS, ids=INDEX_IDS)
+@pytest.mark.parametrize("call", _pattern_marked(INDEX_CALLS), ids=INDEX_IDS)
 def test_b10_the_owner_path_queries_the_vector_index_as_the_direct_path_does(fx, monkeypatch, call):
     """B10. Surface and both embedding patterns run at least one index query (`MATCH` on the vector table) on both
     paths, counted on the real connections. Mutant: the owner does not load the extension on its read connection
@@ -1288,7 +1348,7 @@ def _answer(reply: dict):
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("call", INDEX_CALLS, ids=INDEX_IDS)
+@pytest.mark.parametrize("call", _pattern_marked(INDEX_CALLS), ids=INDEX_IDS)
 def test_b10_an_owner_that_cannot_load_the_extension_says_so_in_the_reply(fx, monkeypatch, call):
     """B10. With loading made to fail in the owner, the tool still answers and its reply carries the top-level field
     `vector_index` with the value `unavailable`. THIS CELL FIXES THAT NAME AND PLACE. The reply holds nothing of the
@@ -1326,7 +1386,7 @@ def test_control_the_open_counter_sees_the_flag_off_call(fx, monkeypatch, call):
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("call", OPEN_CALLS, ids=OPEN_IDS)
+@pytest.mark.parametrize("call", _pattern_marked(OPEN_CALLS), ids=OPEN_IDS)
 def test_v2_3b_with_the_flag_on_the_server_opens_the_store_zero_times(fx, monkeypatch, call):
     """v2 3b. Flag ON: surface and every pattern open the store zero times on the server's side, counted at
     `sqlite3.connect` with the store's path and at `_get_db` (the schema bootstrap is S-3a's named exception).
@@ -1419,10 +1479,10 @@ def _assert_refusal(reply: dict, tool: str, refusal: dict):
 
 @requires_linux_owner
 @pytest.mark.parametrize("call,reason", [
-    pytest.param(call, reason, id=f"{name}-{reason}")
+    pytest.param(call, reason, id=f"{name}-{reason}", marks=[PR2] if call[0] == PATTERN else [])
     for reason in ("model_mismatch", "invalid_vectors") for name, call in zip(INDEX_IDS, INDEX_CALLS)
 ] + [pytest.param((PATTERN, pattern_payload("stale_load_bearing")), "model_mismatch",
-                  id="stale_load_bearing-model_mismatch")])  # a pattern that embeds nothing
+                  id="stale_load_bearing-model_mismatch", marks=PR2)])  # a pattern that embeds nothing
 def test_c1_a_refusal_from_the_owner_reaches_the_agent_and_nothing_else_happens(fx, monkeypatch, call, reason):
     """C1. The owner answers the tool request `rejected`: the agent gets that refusal, after ONE tool request, with
     nothing embedded after it and no store open on the server's side. Mutant: on a rejection, run the direct body,
@@ -1449,7 +1509,7 @@ def test_c1_a_refusal_from_the_owner_reaches_the_agent_and_nothing_else_happens(
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("call", INDEX_CALLS[:2], ids=INDEX_IDS[:2])
+@pytest.mark.parametrize("call", _pattern_marked(INDEX_CALLS[:2]), ids=INDEX_IDS[:2])
 def test_c1_an_owner_configured_for_another_model_is_reported_not_worked_around(fx, monkeypatch, call):
     """C1 (real owner). A real in-process owner that reads another embedding model from `config.json` than the server
     does (the file names the other model while the owner starts and while it handles a request) refuses with
@@ -1496,6 +1556,7 @@ def test_c1_an_owner_configured_for_another_model_is_reported_not_worked_around(
 
 @requires_linux_owner
 @pytest.mark.parametrize("reason", ["model_mismatch", "invalid_vectors"])
+@PR2
 def test_c1_a_refusal_after_a_needs_vectors_round_reaches_the_agent(fx, monkeypatch, reason):
     """C1 (later round). The owner asks for two texts, then refuses: the agent gets that refusal after exactly two
     tool requests, the two texts embedded once each before the second and nothing after it, no store open on the
@@ -1527,6 +1588,7 @@ def test_c1_a_refusal_after_a_needs_vectors_round_reaches_the_agent(fx, monkeypa
 
 
 @requires_linux_owner
+@PR2
 def test_c1_a_request_over_the_byte_cap_is_the_clients_refusal_passed_on(fx):
     """C1. The owner lists 200 texts long enough that the request carrying them and their vectors is over the client's
     byte cap: the agent gets the client's `request_too_large` in S-3a's form, and the owner sees no second tool
@@ -1579,6 +1641,7 @@ def _assert_invalid_texts(text: str, listed):
 
 @requires_linux_owner
 @pytest.mark.parametrize("case", sorted(OUT_OF_BOUNDS_TEXTS))
+@PR2
 def test_c3_texts_out_of_bounds_are_refused_before_anything_is_embedded(fx, case):
     """C3. A `needs_vectors` reply that lists 201 texts, is not a list, holds a non-string or has no `texts`:
     `rejected` / `invalid_texts`, nothing embedded, no second request. Mutant: no bound, truncation to 200, checking
@@ -1596,6 +1659,7 @@ def test_c3_texts_out_of_bounds_are_refused_before_anything_is_embedded(fx, case
 
 @requires_linux_owner
 @pytest.mark.parametrize("case", sorted(OUT_OF_BOUNDS_TEXTS))
+@PR2
 def test_c3_texts_out_of_bounds_in_a_later_round_are_refused_too(fx, case):
     """C3 (later round). The first reply lists two good texts, the second is out of bounds: the same refusal after
     two tool requests, with only the first list embedded. Mutant: check the list of the first reply only."""
@@ -1612,6 +1676,7 @@ def test_c3_texts_out_of_bounds_in_a_later_round_are_refused_too(fx, case):
 
 
 @requires_linux_owner
+@PR2
 def test_c3_exactly_two_hundred_texts_are_embedded_and_sent_on(fx):
     """C3 (positive). 200 listed texts are each embedded once (one `embed` call each, or a batch) and all sent with
     their vectors in the next request.
@@ -1630,3 +1695,282 @@ def test_c3_exactly_two_hundred_texts_are_embedded_and_sent_on(fx):
     sent = tap.calls[2][1]["params"]["vectors"]
     assert dict(zip(sent["texts"], sent["data"])) == {t: encode_vector(standin(t)) for t in texts}
     assert len(sent["texts"]) == len(sent["data"]) == 200, len(sent["texts"])
+
+
+# ===================================================================================== D: the request deadline
+
+
+_SLOW_SQL = ("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<200000) "
+             "SELECT COUNT(*) FROM c")
+
+
+def _ask_with_deadline(env, owner, method, params, seconds: float) -> dict:
+    """One request whose EXECUTION deadline is `seconds` from now."""
+    return owner._dispatch({
+        "contract_version": env.ec.CONTRACT_VERSION, "method": method,
+        "params": params, "request_id": uuid.uuid4().hex,
+    }, time.monotonic() + env.eo.READ_RESPONSE_RESERVE + seconds)
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("ending", ["returns", "raises"])
+def test_d_a_body_that_swallows_the_interrupt_is_answered_with_the_deadline_rejection(own_env, monkeypatch, ending):
+    """D(a). A body whose statement the deadline stopped, and which swallowed the interrupt, gets the deadline
+    rejection, whether it then returns a normal string or raises something else. Mutant: decide from the exception
+    that reaches the owner (today's code), or only when the body returned."""
+    env = own_env(graph=False)
+    tool_reads = sys.modules["engram_tool_reads"]
+    interrupted = []
+
+    def swallower(payload_json="{}"):
+        conn = env.core._get_db()
+        time.sleep(1.2)
+        try:
+            conn.execute(_SLOW_SQL).fetchall()
+        except sqlite3.OperationalError as exc:
+            interrupted.append(str(exc))
+        if ending == "raises":
+            raise ValueError("after the swallowed interrupt")
+        return json.dumps({"nothing": "found"})
+
+    monkeypatch.setattr(tool_reads, "engram_list", swallower)
+    with env.owner() as o:
+        reply = _ask_with_deadline(env, o, "engram_list", {"payload_json": "{}"}, 1.0)
+    assert interrupted == ["interrupted"], interrupted
+    assert (reply.get("status"), reply.get("reason")) == ("rejected", "deadline_exceeded"), reply
+
+
+@requires_linux_owner
+def test_d_surface_stopped_inside_the_semantic_search_is_the_deadline_rejection(own_env, monkeypatch):
+    """D(b). `engram_surface` through the real body, the deadline passing inside `_semantic_search`, which catches
+    the interrupt and answers []: the reply is the deadline rejection, not "nothing found". Mutant: as D(a)."""
+    env = own_env(graph=False)
+    real_arm = env.eo._arm_read_deadline
+    monkeypatch.setattr(env.eo, "_arm_read_deadline", lambda conn, dl, **kw: real_arm(conn, dl, **{**kw, "n": 1}))
+    real = env.core._semantic_search
+    answered = []
+
+    def late(*args, **kwargs):
+        time.sleep(1.2)
+        answered.append(real(*args, **kwargs))
+        return answered[-1]
+
+    monkeypatch.setattr(env.core, "_semantic_search", late)
+    with env.owner() as o:
+        reply = _ask_with_deadline(
+            env, o, SURFACE, {"payload_json": SURFACE_PAYLOADS[0], "vectors": env.vectors(QUERY_TEXT)}, 1.0)
+    assert answered == [[]], "the search must have been stopped and have swallowed it"
+    assert (reply.get("status"), reply.get("reason")) == ("rejected", "deadline_exceeded"), reply
+
+
+@requires_linux_owner
+def test_d_control_a_body_inside_the_deadline_is_unaffected_and_so_is_the_next_call(own_env, monkeypatch):
+    """D(c). A body that ends before the deadline answers normally, and after a call that was cut off the next one
+    on the same connection answers normally too. Mutant: the "was stopped" mark is kept on the connection."""
+    env = own_env(graph=False)
+    tool_reads = sys.modules["engram_tool_reads"]
+    real = tool_reads.engram_list
+
+    def cut_off(payload_json="{}"):
+        time.sleep(1.2)
+        with contextlib.suppress(sqlite3.OperationalError):
+            env.core._get_db().execute(_SLOW_SQL).fetchall()
+        return "{}"
+
+    params = {"payload_json": "{}"}
+    with env.owner() as o:
+        before = _ask_with_deadline(env, o, "engram_list", params, 20.0)
+        conn = o._tool_read_conn
+        monkeypatch.setattr(tool_reads, "engram_list", cut_off)
+        _ask_with_deadline(env, o, "engram_list", params, 1.0)
+        monkeypatch.setattr(tool_reads, "engram_list", real)
+        after = _ask_with_deadline(env, o, "engram_list", params, 20.0)
+        assert o._tool_read_conn is conn
+    assert before.get("status") == "ok" and after == before, (before, after)
+
+
+# ===================================================================================== E: a failed vector load
+
+
+@requires_linux_owner
+def test_e_a_failed_load_leaves_the_global_alone_is_logged_once_and_is_remembered(own_env, monkeypatch, caplog):
+    """E (contract 5). After the owner's load of sqlite-vec failed, `_VEC_BACKEND_AVAILABLE` is what it was (embedding
+    writes keep mirroring), one log line was written for two calls, each reply says so, and an S-3a tool still
+    answers. Mutant: load with `engram_core._load_vec_extension`."""
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    env = own_env(graph=False)
+    _break_vector_extension(monkeypatch, env, sqlite_vec)
+    assert env.core._VEC_BACKEND_AVAILABLE is True
+    params = {"payload_json": SURFACE_PAYLOADS[0], "vectors": env.vectors(QUERY_TEXT)}
+    with caplog.at_level("WARNING", logger="engramd_owner"), env.owner() as o:
+        first = env.ask(o, SURFACE, params["payload_json"], params["vectors"])
+        second = env.ask(o, SURFACE, params["payload_json"], params["vectors"])
+        other = _ask_with_deadline(env, o, "engram_list", {"payload_json": "{}"}, 20.0)
+    assert env.core._VEC_BACKEND_AVAILABLE is True
+    assert [json.loads(r["result"]).get("vector_index") for r in (first, second)] == ["unavailable"] * 2
+    assert other.get("status") == "ok" and "vector_index" not in json.loads(other["result"]), other
+    assert len([r for r in caplog.records if "sqlite-vec" in r.getMessage()]) == 1, caplog.text
+
+
+# ===================================================================================== F: the other contract points
+
+
+@pytest.mark.parametrize("what", ["unlent", "other_model"])
+def test_f_a_vector_error_is_not_answered_as_an_empty_search(fx, monkeypatch, what):
+    """F (contract 2). `VectorNotLent` and `LentVectorError` pass the catch-all of `_semantic_search`; any other
+    error there still answers []. Mutant: leave the catch-all as it was."""
+    core = fx.core
+    name = fx.model_name() if what == "unlent" else fx.model_name() + "-other"
+    expected = core.VectorNotLent if what == "unlent" else core.LentVectorError
+    conn = core._get_db()
+    try:
+        with core.lend_vectors({"lent": [0.25] * DIM}, name):
+            with pytest.raises(expected):
+                core._semantic_search(conn, "never lent")
+        monkeypatch.setattr(core._embedder, "embed", lambda text, model: 1 / 0)
+        assert core._semantic_search(conn, "never lent") == []
+    finally:
+        conn.close()
+
+
+def test_f_the_second_embed_of_surface_passes_a_vector_error_through(fx, monkeypatch):
+    """F (contract 2). The query-embedding call of `_surface_impl` does not turn `VectorNotLent` into None; another
+    error there still does. Mutant: leave its `except Exception` as it was."""
+    core = fx.core
+    errors = [core.VectorNotLent("x")]
+
+    def raising(text, model):
+        raise errors[0]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(core, "_semantic_search", lambda *a, **k: [])
+        mp.setattr(fx.query_mod, "_search_nodes", lambda *a, **k: {
+            "results": [{"id": fx.ids[0], "type": "observation_factual"}], "keyword_matches": 1,
+            "semantic_matches": 0, "semantic_available": True})
+        mp.setattr(core._embedder, "embed", raising)
+        with pytest.raises(core.VectorNotLent):
+            fx.query_mod._surface_impl(query="q", include_query_embedding=True)
+        errors[0] = RuntimeError("other")
+        reply = json.loads(fx.query_mod._surface_impl(query="q", include_query_embedding=True))
+    assert reply["query_embedding"] is None, reply
+
+
+BAD_PAYLOADS = ["not json", "[1]", json.dumps({"query": "q", "bogus": 1}), json.dumps({"top_k": 3})]
+
+
+@requires_linux_owner
+def test_f_a_payload_the_body_refuses_gets_the_same_reply_and_nothing_is_embedded(fx):
+    """F (contract 6). Bad JSON, a non-object, an unknown field, no `query`: the flag-ON reply is
+    the flag-OFF reply and no text is embedded. Mutant: embed before looking at the payload."""
+    off = [fx.call(SURFACE, p) for p in BAD_PAYLOADS]
+    assert all("error" in json.loads(r) for r in off), off
+    fx.set_flag(True)
+    fx.model.encoded.clear()
+    with fx.owner() as o:
+        tap = Tap(o)
+        for payload, direct in zip(BAD_PAYLOADS, off):
+            assert fx.call(SURFACE, payload) == direct, payload
+    assert fx.model.encoded == [], fx.model.encoded
+    assert SURFACE in tap.served
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("payload,embedded", [
+    ({"query": QUERY_TEXT, "semantic": False}, []),
+    ({"query": QUERY_TEXT, "semantic": False, "include_query_embedding": True}, [QUERY_TEXT]),
+    ({"query": QUERY_TEXT, "embed_query": "nickel opal"}, ["nickel opal"]),
+    ({"query": ""}, []),
+])
+def test_f_surface_embeds_only_what_the_body_will_need(fx, payload, embedded):
+    """F (contract 6). The server embeds `embed_query` if given else `query`, and only if `semantic` or
+    `include_query_embedding` is truthy; the reply equals the direct one. Mutant: always embed `query`."""
+    text = json.dumps(payload)
+    direct = fx.call(SURFACE, text)
+    fx.set_flag(True)
+    fx.model.encoded.clear()
+    with fx.owner() as o:
+        tap = Tap(o)
+        on = fx.call(SURFACE, text)
+    assert normalise(on) == normalise(direct), (on, direct)
+    assert fx.model.encoded == embedded, fx.model.encoded
+    assert tap.served == ["ping", SURFACE], tap.served
+
+
+@requires_linux_owner
+def test_f_a_model_that_fails_to_load_lends_an_unavailable_block(fx, monkeypatch):
+    """F (contract 6). `embed` returns None for a non-empty text: the block says available=false with empty lists.
+    Mutant: send available=true with an empty list (the owner then refuses the unlent text)."""
+    fx.set_flag(True)
+    monkeypatch.setattr(fx.core._embedder, "embed", lambda text, model: None)
+    with fx.owner() as o:
+        tap = Tap(o)
+        reply = json.loads(fx.call(SURFACE, SURFACE_PAYLOADS[0]))
+    assert "match_count" in reply, reply
+    block = tap.calls[1][1]["params"]["vectors"]
+    assert (block["available"], block["texts"], block["data"]) == (False, [], []), block
+
+
+@requires_linux_owner
+def test_f_the_refusals_of_the_new_tools_name_their_own_flag(fx, monkeypatch):
+    """F (contract 8). The `unavailable` reply, the unknown-operation remedy and the owner's body-failed remedy of
+    `engram_surface` name `engramd.embedding_reads_via_owner`; those of an S-3a tool still name its flag. Mutant:
+    reuse S-3a's texts unchanged."""
+    fx.set_flag(True)
+    down = fx.call(SURFACE, SURFACE_PAYLOADS[0])
+    assert EMBED_FLAG in down and "tool_reads_via_owner" not in down, down
+    monkeypatch.setattr(fx.query_mod, "_search_nodes", lambda *a, **k: 1 / 0)
+    with fx.owner() as o:
+        failed = fx.call(SURFACE, SURFACE_PAYLOADS[0])
+        assert json.loads(failed)["reason"] == "tool_read_body_failed", failed
+        assert EMBED_FLAG in failed and "tool_reads_via_owner" not in failed, failed
+        del o._methods[SURFACE]
+        unknown = fx.call(SURFACE, SURFACE_PAYLOADS[0])
+    assert json.loads(unknown)["reason"] == "unknown_operation", unknown
+    assert EMBED_FLAG in unknown and "tool_reads_via_owner" not in unknown, unknown
+    old = fx.srv._tool_read_unavailable("engram_stats", "down", "d", [], [])
+    assert "engramd.tool_reads_via_owner" in old and EMBED_FLAG not in old, old
+
+
+@requires_linux_owner
+def test_f_the_two_flags_are_independent(fx):
+    """F (contract 9). With only S-3a's flag ON, surface runs in this process; with only the new flag ON, an S-3a
+    tool does. Mutant: one reader for both."""
+    fx.set_flag(True)
+    with fx.owner() as o:
+        tap = Tap(o)
+        fx.call("engram_stats", "{}")
+        assert tap.served == [], tap.served
+        fx.set_flag(ABSENT)
+        cfg_path = fx.home / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg.setdefault("engramd", {})["tool_reads_via_owner"] = True
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        try:
+            fx.call(SURFACE, SURFACE_PAYLOADS[0])
+            assert tap.served == [], tap.served
+        finally:
+            del cfg["engramd"]["tool_reads_via_owner"]
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("case", ["extra_param", "extra_block_key", "duplicate_texts", "available_not_bool"])
+def test_f_a_request_with_other_shapes_is_refused(fx, case):
+    """F (contract 4). Params are exactly the two names and the block exactly its four keys. Mutant: ignore extras."""
+    block = fx.vectors(QUERY_TEXT)
+    params = {"payload_json": SURFACE_PAYLOADS[0], "vectors": block}
+    if case == "extra_param":
+        params["extra"] = 1
+    elif case == "extra_block_key":
+        block["extra"] = 1
+    elif case == "duplicate_texts":
+        block["texts"] = block["texts"] * 2
+        block["data"] = block["data"] * 2
+    else:
+        block["available"] = 1
+    with fx.owner() as o:
+        reply = o._dispatch({"contract_version": fx.ec.CONTRACT_VERSION, "method": SURFACE, "params": params,
+                             "request_id": uuid.uuid4().hex}, time.monotonic() + 30)
+    reason = "invalid_params" if case == "extra_param" else "invalid_vectors"
+    assert (reply.get("status"), reply.get("reason")) == ("rejected", reason), reply
+    assert QUERY_TEXT not in json.dumps(reply), reply

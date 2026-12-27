@@ -18,6 +18,16 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
+- `engram_surface` can now run in the engramd owner (first part of unit S-3b of #2652, part of #5438). The setting is
+  `engramd.embedding_reads_via_owner` in `config.json`; it is off unless the value is the boolean `true`, and it is
+  independent of `engramd.tool_reads_via_owner`. With it on, the server checks that the owner serves this home's
+  store, computes the query's vector with its own model, and the owner runs the search with it (the owner loads no
+  model). An owner that is down, slow or refuses gives the same kind of reply as for the four read tools below, never a
+  direct read or a keyword-only answer. If the owner cannot load the sqlite-vec extension the reply carries
+  `"vector_index": "unavailable"`. `engram_query` has an owner method that the server does not use yet, and
+  `engram_query_pattern` is not part of this change. For every tool read the owner runs, a request whose deadline
+  stopped a database statement is now answered with the deadline refusal, also when the tool code had caught the
+  interruption and would have reported nothing found.
 - `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
   row or file with the reason (part of #5354).
 - In the Antigravity bundle, a PostToolUse hook records which model made each newly created node, in

@@ -243,7 +243,9 @@ timer or module constant in its place.
 
 from __future__ import annotations
 
+import base64
 import bisect
+import contextlib
 import copy
 import errno
 import hashlib
@@ -372,15 +374,16 @@ SETUP_VIA_OWNER_FLAG_KEY = "setup_via_owner"
 # default (a new store method that forgets the guard fails safe).
 NO_STORE_METHODS = frozenset({"ping"})
 
-# #5297 (S-3a of #2652): the four pure-read tools the owner runs for the server, each a `read` method named exactly
+# #5297 (S-3a of #2652) and #5438 (S-3b): the tools the owner runs for the server, each a `read` method named exactly
 # like the tool. tool -> does it take a `payload_json` string. The wire params are {"payload_json": <the tool's raw
 # string argument>} for True and {} for False (the RAW string, not a parsed dict, so the body's own error replies are
-# byte-equal on both paths). NOT here, and registered nowhere in the owner: engram_query_pattern (two of its patterns
-# embed text and the owner has no embedder; it moves whole with S-3b), engram_surface, engram_sign, engram_cascade_frontier,
-# engram_scan_emergence, engram_embedding_cluster and engram_diagnose. The first two of those three are pure-Python
-# pairwise cosine loops that the owner's statement deadline cannot stop (scan_emergence: issue 5323; embedding_cluster
-# joins after its loop uses the one-pass similarity matrix); diagnose would hold the single tool-read lock for its whole
-# run (issue 5325).
+# byte-equal on both paths). The tools in EMBEDDING_READ_METHODS also carry a `vectors` block (the owner has no
+# embedding model: the caller computes the vectors and lends them). `engram_query` has its method here but the server
+# does not route it. NOT here, and registered nowhere in the owner: engram_query_pattern (two of its patterns embed
+# text; a later step of S-3b), engram_sign, engram_cascade_frontier, engram_scan_emergence, engram_embedding_cluster and
+# engram_diagnose. The last two but one are pure-Python pairwise cosine loops that the owner's statement deadline cannot
+# stop (scan_emergence: issue 5323; embedding_cluster joins after its loop uses the one-pass similarity matrix);
+# diagnose would hold the single tool-read lock for its whole run (issue 5325).
 # This is the owner's own copy of `engram_tool_reads.TOOL_READS` (the owner cannot import that module at start-up: it
 # pulls in engram_core and the family modules); a cell pins the two equal.
 TOOL_READ_METHODS = {
@@ -388,7 +391,13 @@ TOOL_READ_METHODS = {
     "engram_list_focused": False,
     "engram_focus_sets": False,
     "engram_list": True,
+    "engram_surface": True,
+    "engram_query": True,
 }
+# The tools of TOOL_READ_METHODS whose body embeds text: their wire params also carry `vectors` (#5438).
+EMBEDDING_READ_METHODS = frozenset({"engram_surface", "engram_query"})
+LENT_VECTOR_DIM = 384
+_VECTOR_BLOCK_KEYS = frozenset({"model", "available", "texts", "data"})
 # How long stop() waits for a tool body still running on the dedicated tool-read connection before it parks the
 # connection instead of closing it (a body never has its connection closed under it).
 TOOL_READ_CLOSE_WAIT_S = 2.0
@@ -1584,6 +1593,7 @@ def _arm_read_deadline(
     deadline: float,
     *,
     n: int = PROGRESS_HANDLER_INSTRUCTION_COUNT,
+    stopped: "list | None" = None,
 ) -> None:
     """Install a progress_handler on `conn` that aborts (SQLite treats any
     truthy return from the callback as an interrupt request, raising
@@ -1600,10 +1610,17 @@ def _arm_read_deadline(
     this build (no operation in `_dispatch()` reaches `_client_read_conn`
     at all), so this build's own tests call this helper directly with an
     explicit deadline rather than going through the socket.
+
+    `stopped`, if given, gets an entry each time the handler interrupts a statement, so a caller can tell even when the
+    code running the statement swallowed the error (#5438).
     """
 
     def _check() -> int:
-        return 1 if time.monotonic() >= deadline else 0
+        if time.monotonic() < deadline:
+            return 0
+        if stopped is not None and not stopped:
+            stopped.append(True)
+        return 1
 
     conn.set_progress_handler(_check, n)
 
@@ -1894,7 +1911,7 @@ def _engram_core(home):
 
 
 def _engram_tool_reads(home):
-    """Import `engram_tool_reads` (the moved bodies of the four pure-read tools, #5297) LAZILY, on the first tool-read
+    """Import `engram_tool_reads` (the moved bodies of the tool reads, #5297, #5438) LAZILY, on the first tool-read
     request, after pointing `engram_core` at `home` (`_engram_core`). It imports the family modules but NEITHER `server`
     NOR `fastmcp` (a cell asserts it in a fresh interpreter): the owner must stay free of the MCP stack. ImportError
     propagates to the handler, which names it."""
@@ -1918,6 +1935,73 @@ def _tool_read_param_refusal(name: str, takes_payload: bool, params) -> "dict | 
         return _df_rejection(
             "invalid_params", f"{name} takes no parameters; got: " + ", ".join(keys), "send an empty params object")
     return None
+
+
+def _embedding_read_param_refusal(name: str, params) -> "dict | None":
+    """Validate the two parameter NAMES of an embedding tool read; None = valid. The `vectors` block itself is checked
+    by `_decode_lent_vectors`, which names it `invalid_vectors` (a missing one too: the owner has no embedder to fall
+    back to)."""
+    if isinstance(params, dict) and set(params) <= {"payload_json", "vectors"} \
+            and isinstance(params.get("payload_json"), str):
+        return None
+    return _df_rejection(
+        "invalid_params", f"{name} takes exactly two parameters: payload_json, a string, and vectors, an object",
+        'send {"payload_json": "<the tool\'s argument string>", "vectors": {...}}')
+
+
+def _invalid_vectors(detail: str) -> dict:
+    return _df_rejection(
+        "invalid_vectors", detail,
+        'send "vectors": {"model", "available", "texts", "data": [base64 of 384 little-endian float32]}')
+
+
+def _decode_lent_vectors(block, model: str) -> "tuple[dict | None, dict, bool]":
+    """The `vectors` block of an embedding tool read -> (refusal, {text: vector}, available). `model` is the model this
+    owner's config names. A refusal never repeats a text or a vector."""
+    if not isinstance(block, dict) or set(block) != _VECTOR_BLOCK_KEYS:
+        return _invalid_vectors("vectors must be an object with exactly model, available, texts and data"), {}, False
+    name, available, texts, data = block["model"], block["available"], block["texts"], block["data"]
+    if not isinstance(name, str) or not isinstance(available, bool):
+        return _invalid_vectors("model must be a string and available a boolean"), {}, False
+    if not isinstance(texts, list) or not isinstance(data, list) or len(texts) != len(data):
+        return _invalid_vectors("texts and data must be lists of the same length"), {}, False
+    if not all(isinstance(t, str) for t in texts) or len(set(texts)) != len(texts):
+        return _invalid_vectors("texts must be distinct strings"), {}, False
+    vectors = {}
+    for index, (text, item) in enumerate(zip(texts, data)):
+        try:
+            raw = base64.b64decode(item, validate=True)
+        except (TypeError, ValueError):
+            return _invalid_vectors(f"data[{index}] is not base64"), {}, False
+        if len(raw) != 4 * LENT_VECTOR_DIM:
+            return _invalid_vectors(f"data[{index}] is not {LENT_VECTOR_DIM} float32 values"), {}, False
+        vector = list(struct.unpack(f"<{LENT_VECTOR_DIM}f", raw))
+        if not all(math.isfinite(x) for x in vector) or not any(vector):
+            return _invalid_vectors(f"data[{index}] is not a finite, non-zero vector"), {}, False
+        vectors[text] = vector
+    if name != model:
+        return _df_rejection(
+            "model_mismatch", "the vectors were computed by another embedding model than the owner's configuration names",
+            "give the server and the owner the same embedding.model in config.json, then retry"), {}, False
+    return None, vectors, available
+
+
+def _load_tool_read_vec(core, conn: sqlite3.Connection) -> bool:
+    """Load sqlite-vec on the tool-read connection; False (logged) if it cannot be loaded. NOT
+    `core._load_vec_extension`: that one turns off the process-wide `_VEC_BACKEND_AVAILABLE` on failure, which would
+    also stop this owner mirroring embedding writes."""
+    try:
+        conn.enable_load_extension(True)
+        try:
+            core._sqlite_vec.load(conn)
+        finally:
+            conn.enable_load_extension(False)
+        return True
+    except Exception as exc:  # noqa: BLE001 -- a search without the index still answers, and says so
+        logging.getLogger("engramd_owner").warning(
+            "tool read: sqlite-vec could not be loaded on the read connection (%s: %s); searches there run without the "
+            "vector index", type(exc).__name__, exc)
+        return False
 
 
 class _ClientReadGate:
@@ -3928,7 +4012,7 @@ class EngramdOwner:
         # `_owner_lock`: a long snapshot holds that one, and a read must not
         # queue behind it (nor may a read ever take the owner-internal path).
         self._client_read_lock = threading.Lock()
-        # #5297 (S-3a): the dedicated connection the four pure-read TOOL methods run their bodies on, opened LAZILY on
+        # #5297 (S-3a): the dedicated connection the TOOL-read methods run their bodies on, opened LAZILY on
         # the first tool read (a seat that never turns the flag on never pays for it), as `check_same_thread=False`.
         # It is its own object: never `_owner_conn` (the permissive owner-internal connection: a body must not hold
         # a handle that can write) and never `_client_read_conn` (its authorizer floor denies the dynamic SQL the
@@ -3939,6 +4023,7 @@ class EngramdOwner:
         # is set, under that lock, by the shutdown, so no request opens a connection nothing would close.
         self._tool_read_conn: sqlite3.Connection | None = None
         self._tool_read_lent = None
+        self._tool_read_vec_failed = False  # #5438: the extension did not load on `_tool_read_conn`
         self._tool_read_lock = threading.Lock()
         self._tool_read_closed = False
         # #4234: per-day read-lock wait counters; the file I/O happens on a background thread, never here.
@@ -4033,7 +4118,7 @@ class EngramdOwner:
             "cascade_unblock_start": "write", "cascade_unblock_end": "write", "cascade_unblock_get": "read",
             "ensure_setup": "write",
         }
-        # #5297 (S-3a): the four pure-read tool methods. Each is a `read`, and none is in NO_STORE_METHODS, so the
+        # #5297 (S-3a), #5438 (S-3b): the tool-read methods. Each is a `read`, and none is in NO_STORE_METHODS, so the
         # displacement guard in `_dispatch` covers them. Late-bound through `self`, like every entry above.
         for _tool_name in TOOL_READ_METHODS:
             self._methods[_tool_name] = (
@@ -7518,7 +7603,7 @@ class EngramdOwner:
     ) -> "tuple[dict | None, object]":
         """The lock / deadline / error tail shared by seven methods:
         `read`, `df`, `chain`, `confidence_by_type`, `user_version`, `store_class` and (#5297, with `lock` and
-        `record_lockwait=False`) the four pure-read tool methods, which wait on their own `_tool_read_lock`
+        `record_lockwait=False`) the tool-read methods, which wait on their own `_tool_read_lock`
         and are not counted in the client-read lock-wait rollups.
         -> (failure_reply, outcome): `failure_reply` is a rejection dict (no time
         left, deadline abort, or a SQLite error) and `outcome` is then None;
@@ -7565,7 +7650,7 @@ class EngramdOwner:
             # no I/O: near-zero cost on the request path, not zero.
             record(family, "acquired", wait_ms)
 
-    # -- the four pure-read tool methods (#5297, S-3a of #2652) -----------------------------------------
+    # -- the tool-read methods (#5297, S-3a; #5438, S-3b of #2652) -----------------------------------------
 
     def _tool_read_runtime_unavailable(self, exc: Exception) -> dict:
         logging.getLogger("engramd_owner").warning("tool read: engram_tool_reads could not be imported: %s", exc)
@@ -7585,7 +7670,9 @@ class EngramdOwner:
             "status": "rejected",
             "reason": "tool_read_body_failed",
             "detail": f"{type(exc).__name__}: the tool body raised; the detail is in the owner log",
-            "remedy": "see the owner log; set engramd.tool_reads_via_owner to false in config.json to run the tool in the server process meanwhile",
+            "remedy": "see the owner log; set engramd."
+                      + ("embedding_reads_via_owner" if name in EMBEDDING_READ_METHODS else "tool_reads_via_owner")
+                      + " to false in config.json to run the tool in the server process meanwhile",
         }
 
     def _tool_read_write_refused(self, name: str, refused) -> dict:
@@ -7607,16 +7694,21 @@ class EngramdOwner:
             conn = sqlite3.connect(str(self.store_path), check_same_thread=False)
             try:
                 conn.row_factory = sqlite3.Row  # the bodies read columns by name, as `_get_db()`'s connection does
+                vec_loaded = _load_tool_read_vec(core, conn)  # before the authorizer goes on
                 lent = core.LentConnection.for_read(conn)  # query_only=ON, the authorizer allowlist, the verb check
             except BaseException:
                 conn.close()
                 raise
             self._tool_read_conn, self._tool_read_lent = conn, lent
+            self._tool_read_vec_failed = not vec_loaded
         return self._tool_read_conn, self._tool_read_lent
 
-    def _run_tool_read_body(self, tool_reads, name: str, args: tuple, execution_deadline: float):
+    def _run_tool_read_body(self, tool_reads, name: str, args: tuple, execution_deadline: float, lending=None):
         """Run ONE body on the tool-read connection, under the request deadline; called with `_tool_read_lock`
-        held. -> ("ok", <the body's return value>) or ("rejected", <a wire rejection dict>)."""
+        held. -> ("ok", <the body's return value>) or ("rejected", <a wire rejection dict>). `lending` is None, or
+        (vectors, model, available) to lend the embedder for the call. If the deadline stopped ANY statement of the
+        body, the reply is the deadline rejection, whatever the body returned or raised (a body may swallow the
+        interrupt and answer as if it had found nothing)."""
         core = sys.modules["engram_core"]
         if self._tool_read_closed:
             return "rejected", {
@@ -7627,28 +7719,43 @@ class EngramdOwner:
             }
         conn, lent = self._tool_read_connection(core)
         refused_before = len(lent.refused_writes)
-        _arm_read_deadline(conn, execution_deadline)
+        stopped: list = []
+        used_lent_vector = False
+        rejection = None
+        result = None
+        _arm_read_deadline(conn, execution_deadline, stopped=stopped)
         try:
-            with core.lend_connection(lambda: lent):
+            with core.lend_connection(lambda: lent), \
+                    (contextlib.nullcontext() if lending is None else core.lend_vectors(*lending)) as vectors:
                 result = tool_reads.run_body(name, *args)
+                used_lent_vector = vectors is not None and vectors.used
         except core.LentConnectionError:
-            return "rejected", self._tool_read_write_refused(name, lent.refused_writes[refused_before:])
+            rejection = self._tool_read_write_refused(name, lent.refused_writes[refused_before:])
         except sqlite3.OperationalError as exc:
             if getattr(exc, "sqlite_errorcode", None) == getattr(sqlite3, "SQLITE_INTERRUPT", 9) \
                     or str(exc) == "interrupted":
                 raise  # `_run_client_read` maps it to the deadline rejection
-            return "rejected", self._tool_read_body_failed(name, exc)
+            rejection = self._tool_read_body_failed(name, exc)
         except Exception as exc:  # noqa: BLE001 -- a body's failure is a typed rejection, never a dropped connection
-            return "rejected", self._tool_read_body_failed(name, exc)
+            rejection = self._tool_read_body_failed(name, exc)
         finally:
             conn.set_progress_handler(None, 0)  # no stale deadline for the next call
+        if stopped:
+            return "rejected", self._read_deadline_rejection("the read was aborted at the request deadline")
+        if rejection is not None:
+            return "rejected", rejection
         if len(lent.refused_writes) > refused_before:
             # the body swallowed the refusal and went on: the lender saw it all the same
             return "rejected", self._tool_read_write_refused(name, lent.refused_writes[refused_before:])
+        if used_lent_vector and self._tool_read_vec_failed and isinstance(result, str):
+            # the search ran without the vector index: say so, with this one token and nothing of the failure
+            reply = json.loads(result)
+            reply["vector_index"] = "unavailable"
+            result = json.dumps(reply)
         return "ok", result
 
     def _handle_tool_read(self, name: str, params: dict, deadline: float) -> dict:
-        """One of the four pure-read tool methods (#5297, S-3a of #2652): the tool's BARE body, moved byte for byte to
+        """One of the tool-read methods (#5297, S-3a of #2652; #5438, S-3b): the tool's BARE body, moved byte for byte to
         `engram_tool_reads`, run on this owner's dedicated read connection through the connection seam
         (`engram_core.lend_connection`) with a read `LentConnection` over it.
 
@@ -7656,7 +7763,9 @@ class EngramdOwner:
         engram_list) and {} for the two that take none
         (engram_list_focused, engram_focus_sets); anything else is a named `invalid_params` and nothing
         runs. The RAW string, not a parsed dict, so the body's own error replies are byte-equal on both paths. Reply `ok`
-        carries `result` = the body's return string.
+        carries `result` = the body's return string. The tools in EMBEDDING_READ_METHODS also take `vectors`
+        (`_decode_lent_vectors`: `invalid_vectors` / `model_mismatch`, before any lock or search), which are lent to the
+        embedder for the call.
 
         Order: (1) validate; (2) the read path must be open (`owner_stopping`); (3) the lazy runtime import, after
         validation and BEFORE the lock (a cold import must not hold it); (4) the shared lock / deadline / error tail
@@ -7667,8 +7776,11 @@ class EngramdOwner:
 
         `tool_timing` stays server-side: the wrapper in `server` times the whole call, this hop included.
         The owner has no
-        embedder: no body reaches one (a cell traps `is_available` and `embed` so that one that did would fail loudly)."""
-        refusal = _tool_read_param_refusal(name, TOOL_READ_METHODS[name], params)
+        embedding model: the four pure-read bodies never reach the embedder (a cell traps it), and the embedding bodies
+        reach only the vectors lent to them."""
+        embeds = name in EMBEDDING_READ_METHODS
+        refusal = (_embedding_read_param_refusal(name, params) if embeds
+                   else _tool_read_param_refusal(name, TOOL_READ_METHODS[name], params))
         if refusal is not None:
             return refusal
         if self._client_read_gate is None or self._tool_read_closed:
@@ -7683,9 +7795,17 @@ class EngramdOwner:
         except ImportError as exc:
             return self._tool_read_runtime_unavailable(exc)
         args = (params["payload_json"],) if TOOL_READ_METHODS[name] else ()
+        lending = None
+        if embeds:
+            core = sys.modules["engram_core"]
+            model = core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL)
+            refusal, vectors, available = _decode_lent_vectors(params.get("vectors"), model)
+            if refusal is not None:
+                return refusal
+            lending = (vectors, model, available)
 
         def run(execution_deadline: float):
-            return self._run_tool_read_body(tool_reads, name, args, execution_deadline)
+            return self._run_tool_read_body(tool_reads, name, args, execution_deadline, lending)
 
         try:
             failure, outcome = self._run_client_read(

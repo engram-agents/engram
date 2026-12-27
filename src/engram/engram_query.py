@@ -2790,6 +2790,8 @@ def _surface_impl(
                 model_name = core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL)
                 effective_embed_query = embed_query if embed_query is not None else query
                 query_embedding = core._embedder.embed(effective_embed_query, model_name)
+            except (core.VectorNotLent, core.LentVectorError):
+                raise  # #5438
             except Exception:
                 query_embedding = None
 

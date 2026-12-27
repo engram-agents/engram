@@ -501,6 +501,9 @@ class EmbeddingManager:
 
     def is_available(self) -> bool:
         """Check if sentence-transformers is installed."""
+        lent = _LENT_VECTORS.get()
+        if lent is not None:  # #5438: inside `lend_vectors` the lender says, never this process
+            return lent.available
         if os.environ.get("ENGRAM_NO_EMBEDDINGS"):
             return False
         try:
@@ -513,6 +516,9 @@ class EmbeddingManager:
         """Compute embedding for a text string. Returns None if unavailable."""
         if not text or not self.is_available():
             return None
+        lent = _LENT_VECTORS.get()
+        if lent is not None:
+            return lent.take([text], model_name)[0]
         self._load_model(model_name)
         if self._model is None:
             return None
@@ -529,6 +535,9 @@ class EmbeddingManager:
         """Compute embeddings for multiple texts. Returns None if unavailable."""
         if not texts or not self.is_available():
             return None
+        lent = _LENT_VECTORS.get()
+        if lent is not None:
+            return lent.take(texts, model_name)
         self._load_model(model_name)
         if self._model is None:
             return None
@@ -8070,6 +8079,59 @@ def lend_connection(provider):
         _LENT_PROVIDER.reset(token)
 
 
+# #5438 (S-3b): the same kind of seam for the EMBEDDER. A process with no model (the owner) runs a body
+# on vectors its caller computed: `lend_vectors` sets them for ONE call, and `EmbeddingManager`
+# (`is_available`, `embed`, `embed_batch`) answers from them without loading anything. Same ContextVar
+# rules as `lend_connection`: token reset in `finally`, nests, not inherited by another thread.
+_LENT_VECTORS: "contextvars.ContextVar[Optional[_LentVectors]]" = contextvars.ContextVar(
+    "engram_lent_vectors", default=None
+)
+
+
+class VectorNotLent(RuntimeError):
+    """A body asked for the embedding of a text that was not lent. `.text` is that text; the message
+    does not repeat it."""
+
+    def __init__(self, text):
+        super().__init__("no vector was lent for a text the body asked to embed")
+        self.text = text
+
+
+class LentVectorError(RuntimeError):
+    """The lent vectors cannot answer the request (they are of another model)."""
+
+
+class _LentVectors:
+    def __init__(self, vectors, model: str, available: bool):
+        self.vectors = dict(vectors)
+        self.model = model
+        self.available = bool(available)
+        self.used = False  # True once a lent vector was handed to the body
+
+    def take(self, texts, model_name: str) -> list:
+        """The lent vectors of `texts`, in order; nothing is handed out unless all are there."""
+        if model_name != self.model:
+            raise LentVectorError("the lent vectors are of another embedding model than the one asked for")
+        for text in texts:
+            if text not in self.vectors:
+                raise VectorNotLent(text)
+        self.used = True
+        return [list(self.vectors[text]) for text in texts]
+
+
+@contextlib.contextmanager
+def lend_vectors(vectors, model: str, available: bool = True):
+    """Lend `{text: vector}` of `model` to the embedder for the duration of the `with` block, in this
+    context only. `available=False`: the embedder answers as one that is not there. Yields the lent
+    state; its `used` says whether a lent vector was taken."""
+    lent = _LentVectors(vectors, model, available)
+    token = _LENT_VECTORS.set(lent)
+    try:
+        yield lent
+    finally:
+        _LENT_VECTORS.reset(token)
+
+
 class LentConnectionError(RuntimeError):
     """Base of the errors a `LentConnection` raises on purpose. Deliberately not a `sqlite3.Error`:
     a tool body's own `except sqlite3.Error` must not be able to swallow a refusal. (A body's
@@ -13262,6 +13324,8 @@ def _semantic_search(
 
         scored.sort(key=lambda x: x["similarity"], reverse=True)
         return scored[:top_k]
+    except (VectorNotLent, LentVectorError):
+        raise  # #5438: a missing lent vector is not an empty search result
     except Exception as e:
         logging.warning("_semantic_search failed: %s", e)
         return []

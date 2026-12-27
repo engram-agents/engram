@@ -10,6 +10,7 @@ MVP tools: ingestion (add_evidence, add_observation),
 query (query, get_subgraph), version control (checkpoint, diff).
 """
 
+import base64
 import functools
 import hashlib
 import json
@@ -19,6 +20,7 @@ import os
 import re
 import socket
 import sqlite3
+import struct
 import subprocess
 import textwrap
 import threading
@@ -578,11 +580,11 @@ import engram_stats as _stats_mod
 import engram_query as _query_mod
 # ---- end #872 wave-8 family imports ----------------------------------
 
-# ---- #5297 (S-3a of #2652): the bodies of four pure-read tools -------------------------------------
+# ---- #5297 (S-3a), #5438 (S-3b) of #2652: the tool bodies the engramd owner can run ----------------
 # The bodies live in engram_tool_reads.py (it must NOT import this module: the engramd owner runs them). The decorated
-# wrappers below keep their name, signature and docstring; each calls `_tool_read`. `_parse_payload` and the three
-# `_LIST_FIELDS` constant of those tools is defined there and imported back (as an alias, at the place it
-# was defined before), so every bare name here keeps resolving.
+# wrappers below keep their name, signature and docstring. `_parse_payload` and the constants `_LIST_FIELDS`,
+# `_SURFACE_FIELDS` and `_QUERY_FIELDS` are defined there and imported back (as aliases, at the places they
+# were defined before), so every bare name here keeps resolving.
 import engram_tool_reads as _tool_reads
 from engram_tool_reads import _parse_payload  # noqa: F401  (every other tool in this file uses it)
 # ---- end #5297 tool-read imports -------------------------------------------------------------------
@@ -1676,7 +1678,7 @@ mcp.tool = _timing_mcp_tool
 
 
 # ---------------------------------------------------------------------------
-# The four pure-read tools: run here, or in the engramd owner (#5297, S-3a of #2652)
+# Tools run here, or in the engramd owner (#5297, S-3a; #5438, S-3b of #2652)
 # ---------------------------------------------------------------------------
 # engram_stats, engram_list_focused, engram_focus_sets and engram_list.
 # Their bodies are in engram_tool_reads.py; each wrapper below calls `_tool_read`. engram_scan_emergence,
@@ -1696,15 +1698,18 @@ mcp.tool = _timing_mcp_tool
 #     included. The schema bootstrap of that wrapper (`_ensure_schema_bootstrap`) is NOT moved: it is the one named
 #     exception to "this process opens knowledge.db zero times", and it runs at most once per store path.
 TOOL_READ_FLAG_KEY = "tool_reads_via_owner"
+# #5438 (S-3b): the same route for `engram_surface`, whose body embeds its query. Flag ON: the ping and the store
+# identity check come first, then this process computes the vector the body will ask for (it has the model; the owner
+# does not) and sends it with the ONE tool op. Independent of the flag above; same refusal forms, naming this flag.
+EMBEDDING_READ_FLAG_KEY = "embedding_reads_via_owner"
 # What EACH of the two owner calls (the identity ping, then the tool op) may take, so a flag-ON tool call can wait twice
 # this long in the worst case. A JUDGEMENT, not a measurement: it must exceed the
 # owner's own request deadline (engramd_owner.DEFAULT_REQUEST_DEADLINE, 5 s), so that the owner's typed answer
 # (deadline_exceeded, a refusal) arrives before this side gives up and reports an outage. A cell pins the inequality.
 TOOL_READ_OWNER_TIMEOUT_S = 8.0
-_TOOL_READ_FLAG_OFF_STEP = (
-    f"To go back to the direct-read path meanwhile, set engramd.{TOOL_READ_FLAG_KEY} to false in "
-    "$ENGRAM_HOME/config.json."
-)
+def _tool_read_flag_off_step(flag_key: str) -> str:
+    return (f"To go back to the direct-read path meanwhile, set engramd.{flag_key} to false in "
+            "$ENGRAM_HOME/config.json.")
 _TOOL_READ_NEVER_DIRECT_STEP = (
     "Do NOT read knowledge.db directly to work around this; tell the human what is shown here."
 )
@@ -1725,6 +1730,57 @@ def _tool_reads_flag_on() -> bool:
         return False
 
 
+def _embedding_reads_flag_on() -> bool:
+    """True iff `engramd.embedding_reads_via_owner` is ON for this home's config; the ONE reader of that key, with the
+    rules of `_tool_reads_flag_on`."""
+    try:
+        import engramd_owner_flags
+        return engramd_owner_flags.flag_on(EMBEDDING_READ_FLAG_KEY, core.CONFIG_PATH) is True
+    except (Exception, SystemExit) as exc:
+        import sys as _sys
+        print(f"[engram tool-reads] engramd.{EMBEDDING_READ_FLAG_KEY}: flag resolver unavailable "
+              f"({type(exc).__name__}); reading as OFF", file=_sys.stderr)
+        return False
+
+
+def _surface_vectors(payload_json: str) -> dict:
+    """The `vectors` block of an `engram_surface` owner request: the vector of the ONE text the body will ask the
+    embedder for (`embed_query` if given, else `query`), if it will ask at all. A payload the body would refuse embeds
+    nothing (the owner's body then answers it). An embedder that is down, or that answers no vector for a non-empty
+    text, sends `available: false` with empty lists."""
+    model = core._get_embedding_config().get("model", core.DEFAULT_EMBEDDING_MODEL)
+    available = core._embedder.is_available()
+    texts, data = [], []
+    params, err = _parse_payload(payload_json)
+    if (available and not err and not set(params) - _SURFACE_FIELDS and isinstance(params.get("query"), str)
+            and isinstance(params.get("embed_query"), (str, type(None)))
+            and (params.get("semantic", True) or params.get("include_query_embedding", False))):
+        text = params["query"] if params.get("embed_query") is None else params["embed_query"]
+        if text:
+            try:
+                vector = core._embedder.embed(text, model)
+            except Exception as exc:  # the direct body swallows it too
+                import sys as _sys
+                print(f"[engram tool-reads] engram_surface: embedding failed ({type(exc).__name__}); "
+                      "sending an unavailable block", file=_sys.stderr)
+                vector = None
+            if vector:
+                texts = [text]
+                data = [base64.b64encode(struct.pack(f"<{len(vector)}f", *vector)).decode("ascii")]
+            else:
+                available = False
+    return {"model": model, "available": available, "texts": texts, "data": data}
+
+
+def _embedding_read(tool: str, payload_json: str) -> str:
+    """Run `engram_surface`: in this process (flag OFF), or in the owner on a lent vector (flag ON)."""
+    if not _embedding_reads_flag_on():
+        return _tool_reads.run_body(tool, payload_json)
+    return _tool_read_via_owner(
+        tool, lambda: {"payload_json": payload_json, "vectors": _surface_vectors(payload_json)},
+        EMBEDDING_READ_FLAG_KEY)
+
+
 def _tool_read(tool: str, *args) -> str:
     """Run one of the four tool bodies: in this process (flag OFF), or in the owner (flag ON)."""
     if not _tool_reads_flag_on():
@@ -1732,7 +1788,8 @@ def _tool_read(tool: str, *args) -> str:
     return _tool_read_via_owner(tool, {"payload_json": args[0]} if args else {})
 
 
-def _tool_read_unavailable(tool: str, reason: str, detail: str, agent_steps, human_steps, socket_path: str = "") -> str:
+def _tool_read_unavailable(tool: str, reason: str, detail: str, agent_steps, human_steps, socket_path: str = "",
+                           flag_key: str = TOOL_READ_FLAG_KEY) -> str:
     """The `unavailable` reply: the owner could not be reached or did not answer in time. `agent_steps` is what the
     agent can try itself, `human_steps` what only the user can do (both lists of strings, from the client's own
     `Unavailable`, plus the two lines every refusal of this transport carries)."""
@@ -1741,11 +1798,11 @@ def _tool_read_unavailable(tool: str, reason: str, detail: str, agent_steps, hum
         "tool": tool,
         "reason": reason,
         "error": (f"[ENGRAM UNAVAILABLE: the engramd owner did not answer {tool}, so nothing was read. "
-                  f"engramd.{TOOL_READ_FLAG_KEY} is ON, so this server never reads the store directly.]"),
+                  f"engramd.{flag_key} is ON, so this server never reads the store directly.]"),
         "detail": detail,
         "socket_path": socket_path,
         "agent_steps": list(agent_steps) + [_TOOL_READ_NEVER_DIRECT_STEP],
-        "human_steps": list(human_steps) + [_TOOL_READ_FLAG_OFF_STEP],
+        "human_steps": list(human_steps) + [_tool_read_flag_off_step(flag_key)],
     })
 
 
@@ -1762,18 +1819,20 @@ def _tool_read_rejected(tool: str, reason: str, detail: str, remedy: str) -> str
     })
 
 
-def _tool_read_via_owner(tool: str, params: dict) -> str:
+def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) -> str:
     """Flag ON: ask the owner for `tool`. Order: (1) the ping, whose `store_path` must be this process's store
     (`core._owner_store_identity`; an owner that serves another store, or names none, is `rejected` naming both
     paths, and no tool op is sent); (2) ONE tool op; (3) its answer must be the body's return string. Every failure
-    is a typed reply, never an exception and never a direct read."""
+    is a typed reply, never an exception and never a direct read. `params` is the wire params, or a zero-argument
+    callable that builds them, called only after the identity check passed (so nothing is embedded before it).
+    `flag_key` is the flag the replies name."""
     try:
         import engramd_client as ec
     except Exception as exc:  # a build without the client reads as an owner that cannot be reached, never a crash
         return _tool_read_unavailable(
             tool, "client_unavailable", f"engramd_client could not be loaded ({type(exc).__name__})",
             ["Do not retry in a loop: the owner client itself failed to load."],
-            ["This is an install problem: reinstall the plugin and report the Detail line."],
+            ["This is an install problem: reinstall the plugin and report the Detail line."], flag_key=flag_key,
         )
     try:
         sock = ec.socket_path_for_home(Path(core.DATA_DIR))
@@ -1791,15 +1850,15 @@ def _tool_read_via_owner(tool: str, params: dict) -> str:
                 return _tool_read_rejected(
                     tool, "owner_store_mismatch", sentence,
                     "start the owner of THIS home (a second owner on the same host must not answer for this store), "
-                    f"or set engramd.{TOOL_READ_FLAG_KEY} to false in $ENGRAM_HOME/config.json")
-            answer = ec.read(tool, params, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+                    f"or set engramd.{flag_key} to false in $ENGRAM_HOME/config.json")
+            answer = ec.read(tool, params() if callable(params) else params, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
         else:
             answer = pinged
     except Exception as exc:  # `ec.read` does not raise by contract; belt
         return _tool_read_unavailable(
             tool, "client_raised", f"the owner client raised {type(exc).__name__}",
             ["Do not retry in a loop: the client raised rather than reporting the owner down."],
-            ["This is a client-side bug: report the Detail line."],
+            ["This is a client-side bug: report the Detail line."], flag_key=flag_key,
         )
     if isinstance(answer, ec.Ok):
         if isinstance(answer.result, str):
@@ -1807,20 +1866,20 @@ def _tool_read_via_owner(tool: str, params: dict) -> str:
         return _tool_read_rejected(
             tool, "owner_answer_malformed",
             f"the owner answered a {type(answer.result).__name__}, not the tool's reply string",
-            f"report this; set engramd.{TOOL_READ_FLAG_KEY} to false in $ENGRAM_HOME/config.json to read directly")
+            f"report this; set engramd.{flag_key} to false in $ENGRAM_HOME/config.json to read directly")
     if isinstance(answer, ec.Unavailable):
         return _tool_read_unavailable(
             tool, answer.reason or "unavailable", answer.detail or "", answer.agent_steps, answer.human_steps,
-            str(answer.socket_path or ""))
+            str(answer.socket_path or ""), flag_key=flag_key)
     if isinstance(answer, ec.Rejected):
         remedy = answer.remedy
         if answer.reason == "unknown_operation":
             remedy = (f"the running owner predates this tool read: restart the owner on the current build, or set "
-                      f"engramd.{TOOL_READ_FLAG_KEY} to false in $ENGRAM_HOME/config.json")
+                      f"engramd.{flag_key} to false in $ENGRAM_HOME/config.json")
         return _tool_read_rejected(tool, answer.reason, answer.detail, remedy)
     return _tool_read_rejected(
         tool, "owner_answer_unusable", f"the owner client answered a {type(answer).__name__}",
-        f"report this; set engramd.{TOOL_READ_FLAG_KEY} to false in $ENGRAM_HOME/config.json to read directly")
+        f"report this; set engramd.{flag_key} to false in $ENGRAM_HOME/config.json to read directly")
 
 
 # ---- Ingestion tools ----
@@ -2288,9 +2347,7 @@ def engram_add_observation_batch(payload_json: str) -> str:
 #
 # semantic=False is the fast keyword-only path — useful in latency-sensitive
 # hooks. Default semantic=True for full recall quality.
-_SURFACE_FIELDS = frozenset({
-    "query", "top_k", "semantic", "embed_query", "include_query_embedding",
-})
+_SURFACE_FIELDS = _tool_reads._SURFACE_FIELDS  # defined in engram_tool_reads.py (#5438)
 
 
 @mcp.tool(
@@ -2341,22 +2398,7 @@ def engram_surface(payload_json: str) -> str:
     See _surface_impl for full semantics — kept callable with named kwargs for
     in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _SURFACE_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_SURFACE_FIELDS)}"
-        })
-    if "query" not in params:
-        return json.dumps({"error": "payload_json must include required field 'query'"})
-    result_dict = json.loads(_surface_impl(**params))
-    banner = _walguard_degraded_banner()
-    if banner:
-        result_dict["_walguard_warning"] = banner
-    return json.dumps(result_dict)
+    return _embedding_read("engram_surface", payload_json)
 
 
 
@@ -2526,10 +2568,7 @@ def engram_inspect(payload_json: str) -> str:
 
 
 # Set of legitimate field names for the engram_query payload.
-_QUERY_FIELDS = frozenset({
-    "query", "types", "min_confidence", "include_superseded",
-    "top_k", "return_debug", "summary_top_k", "refresh_recall",
-})
+_QUERY_FIELDS = _tool_reads._QUERY_FIELDS  # defined in engram_tool_reads.py (#5438)
 
 
 # DESIGN INTENT — engram_query
@@ -2631,18 +2670,7 @@ def engram_query(payload_json: str) -> str:
     # alpha #2574 WS5: `reached` -- see engram_add_observation above for the
     # full rationale.
     write_telemetry_record(manifest_id="server.py:engram_query", event_type="engram.telemetry.reached", fields={})
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _QUERY_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_QUERY_FIELDS)}"
-        })
-    if "query" not in params:
-        return json.dumps({"error": "payload_json must include required field 'query'"})
-    return _query_impl(**params)
+    return _tool_reads.run_body("engram_query", payload_json)
 
 
 # DESIGN INTENT — engram_get_subgraph
