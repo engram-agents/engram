@@ -39,6 +39,10 @@ with an `-alpha` suffix during the alpha phase.
   With it off they behave as before [part of #5437].
 - `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
   row or file with the reason (part of #5354).
+- In the Antigravity bundle, the session-start text and the recall hints for each user turn are injected by a
+  SessionStart and a PreInvocation hook, and the session-start line names the warm briefing instead of CLAUDE.md there
+  [part of #3074]. The end-of-turn write reminder, the credit for used memories and the speaker switch do not run there
+  yet. It is built from the vendor's documentation; no model has seen it.
 - In the Antigravity bundle, a PostToolUse hook records which model made each newly created node, in
   `model-record/agy.jsonl` under the ENGRAM home, and `engram-model-record-report.py` reports from it [part of #3074].
   It is built from the vendor's documentation and has not been run inside Antigravity. It is a record after the write,

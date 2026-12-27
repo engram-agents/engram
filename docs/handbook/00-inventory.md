@@ -150,6 +150,7 @@
 |---|---|---|---|---|
 | `hooks/hooks.json` | UNMAPPED ⚠ | — | _?_ | _unswept_ |
 | `hooks/antigravity/engram-agy-model-record.py` | shipped | essential (antigravity bundle only) | model record hook | _unswept_ |
+| `hooks/antigravity/engram-agy-context.py` | shipped | essential (antigravity bundle only) | session start and recall hook | _unswept_ |
 
 ## hooks/claude (20 files)
 

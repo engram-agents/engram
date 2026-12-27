@@ -1441,6 +1441,13 @@
       "note": "engram-alpha#3074: PostToolUse hook for the Antigravity harness. Appends one line per newly created node to <ENGRAM_HOME>/model-record/agy.jsonl saying which model made the call. Wired by the root hooks.json the build writes for that target; ships in no other bundle. Essential: the record cannot be made afterwards."
     },
     {
+      "path": "hooks/antigravity/engram-agy-context.py",
+      "tier": "essential",
+      "dest": "hooks/engram-agy-context.py",
+      "targets": ["antigravity"],
+      "note": "engram-alpha#3074: SessionStart and PreInvocation hook for the Antigravity harness. Runs a fixed list of shared hooks and injects their text as one system message. Wired by the root hooks.json the build writes for that target; ships in no other bundle. Essential: without it no memory comes up by itself there."
+    },
+    {
       "path": "tools/engram-model-record-report.py",
       "tier": "essential",
       "targets": ["antigravity"],

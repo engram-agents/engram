@@ -4056,11 +4056,15 @@ def _main_impl() -> None:
             f"transcript at {marker['transcript_path']}]"
         )))
     if source == "startup":
+        if _runtime_platform() == "antigravity":
+            # #3074: that harness reads no CLAUDE.md, so the line names the files.
+            _reading = f"read {WARM_BRIEFING_PATH}, then the newest history file"
+        else:
+            _reading = "follow your Session Start Reading list in ~/.claude/CLAUDE.md"
         _blocks.append((_P_MUST, (
             "[Session start reading — before responding to the first task "
-            "(even if a user task is already waiting), follow your Session "
-            "Start Reading list in ~/.claude/CLAUDE.md. Read first, respond "
-            "second.]"
+            f"(even if a user task is already waiting), {_reading}. Read first, "
+            "respond second.]"
         )))
     else:
         _blocks.append((_P_MUST, (

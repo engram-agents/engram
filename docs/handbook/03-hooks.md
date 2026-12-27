@@ -493,6 +493,20 @@ documentation; not run inside Antigravity (#3074). Tests: test_agy_model_record.
 
 ---
 
+## **9c. Antigravity SessionStart and PreInvocation Hook — engram-agy-context.py**
+
+Ships only in the `antigravity` bundle, wired by the root `hooks.json` the build writes (group `engram-context`); it is
+not in `hooks/hooks.json`. It runs a fixed list of shared hooks from its own folder, one after the other, and hands
+their text to the harness as one `systemMessage` of at most 4,000 characters, under a fixed frame. At SessionStart it
+runs the two start scripts, the session-start hook and the state hook. At PreInvocation it runs the time bar and the
+recall hook, only for the first model call of a user turn in a top-level conversation. It prints one JSON object and
+exits 0 on every path, names a job that did not answer, and writes no file. The Stop hooks do not run there yet, nor
+does the speaker-identity hook. A new SessionStart, UserPromptSubmit or Stop hook must be added to its job table or to
+the left-out list in the tests. Built from the vendor's documentation; no model has seen it (#3074). Tests:
+test_agy_context.py.
+
+---
+
 ## **10. Coverage Summary** *(dispatcher-normalized counts; recount during accuracy pass)*
 
 ### **Hook Inventory by Event Type**
