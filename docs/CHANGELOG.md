@@ -163,6 +163,8 @@ with an `-alpha` suffix during the alpha phase.
   source's cards together in a block (#5286). The order now uses its own key, in both the default and the `--window`
   draw, and `key.json` records `"order": "order-key-v1"`. A draw with a given seed therefore gives the same items as
   before in a different order.
+- The deference Stop hook ends quietly when its input is JSON but not an object, or is nested too deeply to parse.
+  Before, it ended with a traceback and exit code 1. No harness is known to send such input (#5451).
 
 ## [v0.5.8] - 2026-12-12
 
