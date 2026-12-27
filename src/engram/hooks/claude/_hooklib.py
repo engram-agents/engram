@@ -59,7 +59,7 @@ import secrets
 import stat
 import sys
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Callable, Iterable, NamedTuple, Optional
 
 
 def ensure_stderr() -> None:
@@ -2819,3 +2819,59 @@ def owner_bound_elapsed_text(result, elapsed_ms, budget_s) -> str:
     except Exception:
         return ""
     return text
+
+
+# ---------------------------------------------------------------------------
+# The recall daemon's reply: an answer, a refusal, or no answer (#5463)
+# ---------------------------------------------------------------------------
+_REFUSAL_KINDS = ("rejected", "unavailable", "error")
+_REFUSAL_REASON_LIMIT = 60
+_REFUSAL_DETAIL_LIMIT = 200
+
+
+class DaemonRefusal(NamedTuple):
+    """A recall that was refused or failed: it says nothing about what the graph holds."""
+
+    kind: str  # `rejected`, `unavailable` or `error`
+    reason: str  # a short token; `error` for kind `error`
+    detail: str  # one line, at most 200 characters
+
+
+def _refusal(kind, reason=None, detail=None) -> DaemonRefusal:
+    if kind not in _REFUSAL_KINDS:
+        kind = "error"
+    if kind == "error":
+        reason = "error"
+    else:
+        reason = re.sub(r"[^A-Za-z0-9_.:-]", "_", reason if isinstance(reason, str) else "")
+        reason = reason[:_REFUSAL_REASON_LIMIT] or "unspecified"
+    detail = detail[:_REFUSAL_DETAIL_LIMIT] if isinstance(detail, str) else ""
+    return DaemonRefusal(kind, reason, "".join(c if c.isprintable() else " " for c in detail))
+
+
+def read_daemon_reply(response) -> tuple:
+    """`(result, refusal)` for one decoded reply of the recall daemon. The daemon and both hooks that read its
+    socket use this one rule. It never raises.
+
+    At most one of the two is not None:
+    - an ANSWER is `(result, None)`: `status` "ok" and a dict `result` with no `error` key and no `status` of
+      `rejected` / `unavailable` (`{}` is an answer). `result` is the same object.
+    - `(None, None)` is NO ANSWER, for the one reply `{"status": "error"}` (the daemon caught an exception): the
+      caller treats it as it treats a daemon that did not answer.
+    - everything else is `(None, DaemonRefusal)`, including the daemon's own `{"status": "refused"}` form.
+    """
+    if not isinstance(response, dict):
+        return None, _refusal("error", detail="the reply is not an object")
+    status = response.get("status")
+    if status == "error":
+        return None, None
+    if status == "refused":
+        return None, _refusal(response.get("kind"), response.get("reason"), response.get("detail"))
+    result = response.get("result")
+    if status != "ok" or not isinstance(result, dict):
+        return None, _refusal("error", detail="the reply is not an answer")
+    if result.get("status") in ("rejected", "unavailable"):
+        return None, _refusal(result["status"], result.get("reason"), result.get("detail"))
+    if "error" in result:
+        return None, _refusal("error", detail=result["error"])
+    return result, None

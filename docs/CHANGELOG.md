@@ -154,6 +154,14 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- A recall that is refused or fails is no longer shown as "nothing matched" (#5463). With
+  `engramd.embedding_reads_via_owner` on, a refusal by the engramd owner reached both hooks that read the recall
+  daemon as an answer with no matches. The daemon now sends it as `refused`, and the hooks also recognise the old
+  wrapped form. The prompt hook prints one line with the reason and does not ask for a daemon relaunch. It takes the
+  keyword fallback only for a failed call, and only when the owner read setting is off. The tool-time hook shows
+  nothing and records `daemon_refused`.
+  A tool-time recall with no answer (a timeout, for one) records `no_answer`, not `no_matches`. A failed recall says
+  when keywords were used instead, the daemon logs each refusal, and a refused keyword search after no answer is named.
 - `engram_focus_swap` refuses a repeat of a swap that already landed (the `load` set is already active and a set named `save_as` exists): it returns an error and writes nothing. Before, the repeat returned `ok` and saved the loaded set's nodes under `save_as`, losing that set. A repeat made after the focus list changed is not caught. Nor is one made after the active set name was cleared by open issue #5410, where a superseded node left pinned lets a no-op focus call clear it. (part of #5449)
 - The deference detector's note belongs to the session whose reply it describes. It is kept in that
   session's state folder, so a second session on the same data directory is no longer shown it and no longer
