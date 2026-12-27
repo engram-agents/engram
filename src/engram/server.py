@@ -1787,11 +1787,26 @@ class _VectorsNotPrepared(Exception):
 @contextlib.contextmanager
 def _preparing_vectors(owner_asked: bool = False):
     """Any `Exception` raised inside the block leaves it as `_VectorsNotPrepared`, without the original's text (which
-    may hold a query text)."""
+    may hold a query text). One stderr line names the error's type and the innermost frame it was raised in."""
     try:
         yield
     except Exception as exc:
-        raise _VectorsNotPrepared(type(exc).__name__, owner_asked) from None
+        name = type(exc).__name__
+        where = ""
+        try:
+            tb = exc.__traceback__
+            while tb.tb_next is not None:
+                tb = tb.tb_next
+            code = tb.tb_frame.f_code
+            where = f" at {os.path.basename(code.co_filename)}:{tb.tb_lineno} in {code.co_name}"
+        except Exception:
+            pass  # the type name alone
+        try:
+            import sys as _sys
+            print(f"[engram tool-reads] preparing the vectors failed: {name}{where}", file=_sys.stderr)
+        except Exception:
+            pass  # a stderr that cannot be written must not replace the error being raised
+        raise _VectorsNotPrepared(name, owner_asked) from None
 
 
 def _surface_read(payload_json: str) -> str:
@@ -1882,15 +1897,16 @@ def _tool_read(tool: str, *args) -> str:
 
 
 def _tool_read_unavailable(tool: str, reason: str, detail: str, agent_steps, human_steps, socket_path: str = "",
-                           flag_key: str = TOOL_READ_FLAG_KEY) -> str:
-    """The `unavailable` reply: the owner could not be reached or did not answer in time. `agent_steps` is what the
-    agent can try itself, `human_steps` what only the user can do (both lists of strings, from the client's own
-    `Unavailable`, plus the two lines every refusal of this transport carries)."""
+                           flag_key: str = TOOL_READ_FLAG_KEY, headline: str = "") -> str:
+    """The `unavailable` reply: nothing was read. `agent_steps` is what the agent can try itself, `human_steps` what
+    only the user can do (both lists of strings, from the client's own `Unavailable` or the caller, plus the two lines
+    every refusal of this transport carries). `headline` says what happened when the owner was not the one that failed
+    to answer; empty, the reply says the owner did not answer."""
     return json.dumps({
         "status": "unavailable",
         "tool": tool,
         "reason": reason,
-        "error": (f"[ENGRAM UNAVAILABLE: the engramd owner did not answer {tool}, so nothing was read. "
+        "error": (f"[ENGRAM UNAVAILABLE: {headline or f'the engramd owner did not answer {tool}, so nothing was read'}. "
                   f"engramd.{flag_key} is ON, so this server never reads the store directly.]"),
         "detail": detail,
         "socket_path": socket_path,
@@ -1900,13 +1916,14 @@ def _tool_read_unavailable(tool: str, reason: str, detail: str, agent_steps, hum
 
 
 def _tool_read_rejected(tool: str, reason: str, detail: str, remedy: str) -> str:
-    """The `rejected` reply: the owner was reached and refused (or is not the owner of this store)."""
+    """The `rejected` reply: the request was refused, by the owner or by the client before sending it, or the owner is
+    not the owner of this store or answered something unusable."""
     return json.dumps({
         "status": "rejected",
         "tool": tool,
         "reason": reason,
-        "error": (f"[ENGRAM: the engramd owner REFUSED {tool} (reason: {reason}); nothing was read and the store "
-                  f"was not read directly.]"),
+        "error": (f"[ENGRAM: the request for {tool} to the engramd owner was REFUSED (reason: {reason}); nothing was "
+                  f"read and the store was not read directly.]"),
         "detail": detail,
         "remedy": remedy,
     })
@@ -1927,6 +1944,8 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
             tool, "client_unavailable", f"engramd_client could not be loaded ({type(exc).__name__})",
             ["Do not retry in a loop: the owner client itself failed to load."],
             ["This is an install problem: reinstall the plugin and report the Detail line."], flag_key=flag_key,
+            headline=(f"the engramd owner's client could not be loaded in this server, so {tool} was not asked for "
+                      "and nothing was read"),
         )
     try:
         sock = ec.socket_path_for_home(Path(core.DATA_DIR))
@@ -1961,13 +1980,16 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
             tool, "vectors_not_prepared",
             f"preparing the vectors for this request failed in this server process ({type_name}); {went}",
             ["Do not retry in a loop: the failure is in this server, not in the owner."],
-            ["Report the Detail line; the MCP server's stderr may say more."], flag_key=flag_key,
+            ["Report the Detail line and the '[engram tool-reads]' line in the MCP server's stderr."],
+            flag_key=flag_key,
+            headline=f"the vector for {tool} could not be prepared in this server, so nothing was read",
         )
     except Exception as exc:  # `ec.read` does not raise by contract; belt
         return _tool_read_unavailable(
             tool, "client_raised", f"the owner client raised {type(exc).__name__}",
             ["Do not retry in a loop: the client raised rather than reporting the owner down."],
             ["This is a client-side bug: report the Detail line."], flag_key=flag_key,
+            headline=f"the engramd owner's client failed in this server during {tool}, so nothing was read",
         )
     if isinstance(answer, str):  # a refusal the exchange made in this process
         return answer
