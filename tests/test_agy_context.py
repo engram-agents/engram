@@ -836,7 +836,7 @@ def test_every_shared_hook_is_run_or_left_out_with_a_reason():
 def test_job_table():
     assert _adapter_job_names() == {
         "SessionStart": [["start-engram-daemon.sh", 15, False], ["start-engramd-owner.sh", 15, False],
-                         ["engram-session-start-hook.py", 5, False], ["engram-state-start-hook.py", 10, False]],
+                         ["engram-session-start-hook.py", 10, False], ["engram-state-start-hook.py", 10, False]],
         "PreInvocation": [[TIME_BAR, 3, True], [RECALL, 10, False]],
     }
 
@@ -1075,3 +1075,5 @@ def test_end_to_end_the_session_text_is_cut_once(built, tmp_path, notice):
         (at,) = [i for i, line in enumerate(lines) if "xxxx" in line]
         owner = lines[at - 1] + "\n" + lines[at]
         assert len(owner) == 1177 and owner.startswith("\u25b8 ") and owner.endswith("xxxx"), len(owner)
+    # The reader learns that nodes are pinned, also when there is no room for one of them.
+    assert any(re.search("\\(\\+[0-9]+ more focused nodes cut", line) for line in lines), text
