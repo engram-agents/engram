@@ -585,3 +585,43 @@ def test_control_the_template_has_no_ledger_row_for_a_focus_op(env):
     """CONTROL: the fixture's own focus calls were direct, so a row a cell sees comes from that cell."""
     home = env.arm()
     assert query(home, "SELECT COUNT(*) FROM owner_write_ledger WHERE method LIKE 'engram_%focus%'") == [(0,)]
+
+
+# --- the read-back looks at what a focus write changes ----------------------------------------------------------
+
+#: (scenario, statement that undoes part of its write before the fresh connection looks)
+UNDONE = [
+    ("focus_new", "UPDATE nodes SET focused_at = NULL, focus_reason = NULL WHERE id = :o6"),
+    ("unfocus", "UPDATE nodes SET focused_at = '2026-01-01T00:00:00+00:00' WHERE id = :o4"),
+    ("save_new", "DELETE FROM focus_sets WHERE name = 'epsilon'"),
+    ("load_already_active", "UPDATE focus_sets SET load_count = load_count - 1 WHERE name = 'gamma'"),
+    ("swap_two", "UPDATE focus_state SET active_set_name = 'gamma'"),
+    ("delete_inactive", "INSERT INTO focus_sets (name, node_ids, created_at) VALUES ('beta', '[]', 'then')"),
+]
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("name,statement", UNDONE, ids=[row[0] for row in UNDONE])
+def test_a_focus_write_that_does_not_read_back_is_not_durable(env, monkeypatch, name, statement):
+    """The fresh connection sees one piece of the write gone. Mutant: the read-back of the in-place-update tools,
+    which compares node columns and edges, no focus column and no focus table."""
+    scen = scenario(name)
+    home = env.arm()
+    real = env.eo.EngramdOwner._ledger_fresh_connection
+    undone = []
+
+    def tampered(self):
+        if not undone:
+            conn = sqlite3.connect(str(home / "knowledge.db"))
+            try:
+                conn.execute(statement, {k: v for k, v in env.ids.items() if f":{k}" in statement})
+                conn.commit()
+            finally:
+                conn.close()
+            undone.append(statement)
+        return real(self)
+
+    monkeypatch.setattr(env.eo.EngramdOwner, "_ledger_fresh_connection", tampered)
+    with env.owner() as o:
+        reply = send(env, o, scen, "cell-readback")
+    assert undone and reply["status"] == "ok" and reply["verdict"] == "indeterminate", (undone, reply)

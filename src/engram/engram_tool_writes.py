@@ -1,4 +1,5 @@
-"""The bodies and registries of the fourteen in-place-update and edge tools (#5437, unit S-4.1 of #2652).
+"""The bodies and registries of the fourteen in-place-update and edge tools (#5437, unit S-4.1 of #2652) and of
+the six focus tools that write (#5449, unit S-4.2; flag `engramd.focus_via_owner`).
 
 The decorated wrappers stay in `server.py` with the same name, signature and docstring. Each calls `run_body` here
 (flag `engramd.updates_via_owner` OFF, the default) or asks the engramd owner to run it (flag ON). The owner calls
@@ -21,15 +22,18 @@ import logging
 import engram_core as core
 import engram_cornerstone as _cornerstone_mod
 import engram_epistemic as _epistemic_mod
+import engram_focus as _focus_mod
 import engram_tasks as _tasks_mod
 import engram_trust as _trust_mod
 from engram_tool_reads import _parse_payload
-from engramd_ledger import TOOL_WRITE_OPS
+from engramd_ledger import FOCUS_WRITE_OPS, TOOL_WRITE_OPS
 
 _LOG = logging.getLogger("engramd_owner")
 
 #: The fourteen tools.
 TOOL_WRITES = TOOL_WRITE_OPS
+#: The six focus tools.
+FOCUS_WRITES = FOCUS_WRITE_OPS
 
 _DEACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
 _ACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
@@ -45,6 +49,12 @@ _LESSON_REGISTER_INCIDENT_FIELDS = frozenset({"lesson_id", "incident_id", "note"
 _UPDATE_LESSON_FIELDS = frozenset({"node_id", "updates", "reason", "bypass_prose_check"})
 _REGISTER_EXEMPLAR_FIELDS = frozenset({"target_id", "exemplar_id", "note"})
 _UPDATE_TASK_FIELDS = frozenset({"task_id", "new_status", "note"})
+_FOCUS_FIELDS = frozenset({"node_ids", "reason"})
+_UNFOCUS_FIELDS = frozenset({"node_ids"})
+_FOCUS_SAVE_FIELDS = frozenset({"name", "description", "overwrite"})
+_FOCUS_LOAD_FIELDS = frozenset({"name", "if_active"})
+_FOCUS_SWAP_FIELDS = frozenset({"save_as", "load", "description"})
+_FOCUS_DELETE_SET_FIELDS = frozenset({"name"})
 
 
 # --- the bodies -------------------------------------------------------------------------------------------
@@ -236,8 +246,61 @@ def engram_update_task(payload_json, finish):
     return finish(_tasks_mod._update_task_impl(**params))
 
 
+def _checked_required(payload_json, fields, *required):
+    """`_checked`, then the focus tools' required-field refusals, in order."""
+    params, err = _checked(payload_json, fields)
+    if err:
+        return None, err
+    for field in required:
+        if field not in params:
+            return None, json.dumps({"error": f"payload_json must include required field '{field}'"})
+    return params, None
+
+
+def engram_focus(payload_json, finish):
+    params, err = _checked_required(payload_json, _FOCUS_FIELDS, "node_ids", "reason")
+    if err:
+        return err
+    return finish(_focus_mod._focus_impl(**params))
+
+
+def engram_unfocus(payload_json, finish):
+    params, err = _checked_required(payload_json, _UNFOCUS_FIELDS, "node_ids")
+    if err:
+        return err
+    return finish(_focus_mod._unfocus_impl(**params))
+
+
+def engram_focus_save(payload_json, finish):
+    params, err = _checked_required(payload_json, _FOCUS_SAVE_FIELDS, "name")
+    if err:
+        return err
+    return finish(_focus_mod._focus_save_impl(**params))
+
+
+def engram_focus_load(payload_json, finish):
+    params, err = _checked_required(payload_json, _FOCUS_LOAD_FIELDS, "name")
+    if err:
+        return err
+    return finish(_focus_mod._focus_load_impl(**params))
+
+
+def engram_focus_swap(payload_json, finish):
+    params, err = _checked_required(payload_json, _FOCUS_SWAP_FIELDS, "save_as")
+    if err:
+        return err
+    return finish(_focus_mod._focus_swap_impl(**params))
+
+
+def engram_focus_delete_set(payload_json, finish):
+    params, err = _checked_required(payload_json, _FOCUS_DELETE_SET_FIELDS, "name")
+    if err:
+        return err
+    return finish(_focus_mod._focus_delete_set_impl(**params))
+
+
 def run_body(tool: str, payload_json: str, finish=None) -> str:
-    """Run the body of one of the fourteen tools by name. KeyError for any other name.
+    """Run the body of one of the fourteen tools or the six focus tools by name. KeyError for any other name.
 
     STATIC calls, one per tool (no `getattr`, no table of functions): the telemetry gate of
     tests/test_tiers_manifest.py refuses an undeclared dynamic dispatch."""
@@ -270,6 +333,18 @@ def run_body(tool: str, payload_json: str, finish=None) -> str:
         return engram_lesson_register_incident(payload_json, finish)
     if tool == "engram_register_exemplar":
         return engram_register_exemplar(payload_json, finish)
+    if tool == "engram_focus":
+        return engram_focus(payload_json, finish)
+    if tool == "engram_unfocus":
+        return engram_unfocus(payload_json, finish)
+    if tool == "engram_focus_save":
+        return engram_focus_save(payload_json, finish)
+    if tool == "engram_focus_load":
+        return engram_focus_load(payload_json, finish)
+    if tool == "engram_focus_swap":
+        return engram_focus_swap(payload_json, finish)
+    if tool == "engram_focus_delete_set":
+        return engram_focus_delete_set(payload_json, finish)
     raise KeyError(tool)
 
 
@@ -293,9 +368,24 @@ RETRY_CLASSES = {
     "engram_retype_edge": "refused_if_landed",
     "engram_lesson_register_incident": "converges",
     "engram_register_exemplar": "converges",
+    "engram_focus": "converges",
+    "engram_unfocus": "converges",
+    "engram_focus_save": "converges_with_overwrite",  # without it, a second run is refused: the name exists
+    "engram_focus_load": "converges",
+    "engram_focus_swap": "by_set_names",  # two different names: a repeat of a landed swap is refused
+    "engram_focus_delete_set": "refused_if_landed",
 }
 
-READ_TOOLS = {tool: "engram_inspect" for tool in RETRY_CLASSES}
+_LIST_FOCUSED, _FOCUS_SETS = "engram_list_focused", "engram_focus_sets"
+READ_TOOLS = {
+    **{tool: "engram_inspect" for tool in RETRY_CLASSES},
+    "engram_focus": _LIST_FOCUSED,
+    "engram_unfocus": _LIST_FOCUSED,
+    "engram_focus_save": _FOCUS_SETS,
+    "engram_focus_load": _LIST_FOCUSED,
+    "engram_focus_swap": _FOCUS_SETS,
+    "engram_focus_delete_set": _FOCUS_SETS,
+}
 
 
 def retry_class(tool: str, params: dict) -> str:
@@ -303,10 +393,17 @@ def retry_class(tool: str, params: dict) -> str:
     declared = RETRY_CLASSES[tool]
     if declared == "appends_with_note":
         return "appends" if params.get("note") else "converges"
+    if declared == "converges_with_overwrite":
+        return "converges" if params.get("overwrite") else "refused_if_landed"
+    if declared == "by_set_names":
+        load = _text(params.get("load"))
+        return "refused_if_landed" if load and load != _text(params.get("save_as")) else "converges"
     return declared
 
 
 def retry_remedy(tool: str, params: dict) -> str:
+    if tool in FOCUS_WRITES:
+        return _focus_remedy(tool, params)
     read_tool = READ_TOOLS[tool]
     kind = retry_class(tool, params)
     if kind == "appends":
@@ -318,8 +415,40 @@ def retry_remedy(tool: str, params: dict) -> str:
             "first write landed; that refusal is the confirmation.")
 
 
+def _focus_remedy(tool: str, params: dict) -> str:
+    read_tool = READ_TOOLS[tool]
+    if retry_class(tool, params) == "refused_if_landed":
+        if tool == "engram_focus_swap":
+            return (f"A retry that reports the set to load is already the active one means the first write landed; "
+                    f"that refusal is the confirmation. Retry before you change the focus list; otherwise read it "
+                    f"back first with {_FOCUS_SETS} and {_LIST_FOCUSED}.")
+        already = ("the set already exists" if tool == "engram_focus_save" else "there is no focus set with that name")
+        return (f"Read it back with {read_tool}. A retry that reports {already} means the first write landed; "
+                "that refusal is the confirmation.")
+    # These save or load whatever is there at the time, so they converge only if nothing changed in between.
+    if (tool == "engram_focus_swap" or (tool == "engram_focus_save" and params.get("overwrite"))
+            or (tool == "engram_focus_load" and params.get("if_active") == "overwrite")):
+        return (f"Read it back first with {read_tool}: a repeat gives the same result only if nothing changed in "
+                "between.")
+    return f"Read it back with {read_tool}; re-applying is safe."
+
+
 def _text(value) -> "str | None":
     return value.strip() if isinstance(value, str) else value
+
+
+def _focus_subject(tool: str, params: dict) -> dict:
+    """`_subject` for a focus write. `attempted` is left out when the call passed no value of its own."""
+    if tool in ("engram_focus", "engram_unfocus"):
+        subject, keys = {"node_ids": _focus_ids(params)}, ("reason",)
+    elif tool == "engram_focus_swap":
+        subject = {key: _text(params[key]) for key in ("save_as", "load") if key in params}
+        keys = ("description",)
+    else:
+        subject = {"name": _text(params.get("name"))}
+        keys = {"engram_focus_save": ("description", "overwrite"), "engram_focus_load": ("if_active",)}.get(tool, ())
+    attempted = {key: params[key] for key in keys if key in params}
+    return {**subject, "attempted": attempted} if attempted else subject
 
 
 def _subject(tool: str, params: dict, reply: dict) -> dict:
@@ -328,6 +457,8 @@ def _subject(tool: str, params: dict, reply: dict) -> dict:
     def given(*keys):
         return {key: params[key] for key in keys if key in params}
 
+    if tool in FOCUS_WRITES:
+        return _focus_subject(tool, params)
     if tool == "engram_update_task":
         return {"task_id": _text(params.get("task_id")), "attempted": given("new_status", "note")}
     if tool in ("engram_activate_goal", "engram_deactivate_goal"):
@@ -402,7 +533,141 @@ REPLY_FIELDS = {
                                   "reason", "confidence_recompute.reason"),
     "engram_lesson_register_incident": {**_REGISTER_FIELDS, "reason": _S},
     "engram_register_exemplar": _REGISTER_FIELDS,
+    "engram_focus": _fields("status focus_list_size cap", "reason focused refreshed missing", "active_set_name"),
+    "engram_unfocus": _fields("status focus_list_size", "released already_unfocused missing", "active_set_name"),
+    "engram_focus_save": _fields("status action node_count node_ids", "name active_set_name"),
+    "engram_focus_load": _fields(
+        "status loaded auto_followed_supersede dropped_retracted dropped_missing focus_list_size focused",
+        "name active_set_name"),
+    "engram_focus_swap": _fields(
+        "status saved saved.node_count saved.node_ids loaded loaded.node_count loaded.loaded_ids "
+        "loaded.auto_followed_supersede loaded.dropped_retracted loaded.dropped_missing",
+        "saved.name loaded.name active_set_name"),
+    "engram_focus_delete_set": _fields("status node_count was_active", "deleted", "active_set_name"),
 }
+
+# --- the focus replies ------------------------------------------------------------------------------------
+# A set name, a reason and a description never reach the row. `focus` and `unfocus` split the ids the call
+# named into lists, and an id that names no node is whatever the caller typed: the row holds ONE letter per
+# id, by position, and the lists are rebuilt from the call's own params.
+_ID_LISTS = {
+    "engram_focus": {"focused": "f", "refreshed": "r", "missing": "m"},
+    "engram_unfocus": {"released": "r", "already_unfocused": "a", "missing": "m"},
+}
+_STORED_CODES_KEY = "$ids"
+
+
+def _focus_ids(params: dict) -> list:
+    """The ids of a `focus` / `unfocus` call, split as the bodies split them."""
+    return [s.strip() for s in core._as_csv(params.get("node_ids")).split(",") if s.strip()]
+
+
+def id_codes(tool: str, params: dict, reply: dict) -> str:
+    """The position letters of a `focus` / `unfocus` reply ("" for the other focus tools). Every id of the call is in
+    exactly one list; lists that the letters would not rebuild fail the write."""
+    lists = _ID_LISTS.get(tool)
+    if not lists:
+        return ""
+    letter_of = {node_id: letter for key, letter in lists.items() for node_id in reply[key]}
+    ids = _focus_ids(params)
+    codes = "".join(letter_of[node_id] for node_id in ids)
+    if any(_at(ids, codes, letter) != reply[key] for key, letter in lists.items()):
+        raise ValueError(f"{tool}: the reply's id lists are not those of the call")
+    return codes
+
+
+def _at(ids: list, codes: str, letter: str) -> list:
+    return [node_id for node_id, code in zip(ids, codes) if code == letter]
+
+
+def _focus_minimal_form(tool: str, reply: dict, codes: str) -> dict:
+    declared = REPLY_FIELDS[tool]
+    lists = _ID_LISTS.get(tool, {})
+    form: dict = {}
+    for key, value in reply.items():
+        if key not in declared:
+            raise ValueError(f"{tool}: the reply key {key!r} has no declared field class")
+        if key in lists:
+            form[key] = None
+        elif declared[key] == _E:
+            form[key] = None
+        elif declared[key] == _R:
+            form[key] = value is not None  # only `active_set_name`: whether there is a name to read
+        elif isinstance(value, dict):
+            nested = {}
+            for k, v in value.items():
+                path = f"{key}.{k}"
+                if path not in declared:
+                    raise ValueError(f"{tool}: the reply key {path!r} has no declared field class")
+                nested[k] = None if declared[path] == _E else v
+            form[key] = nested
+        else:
+            form[key] = value
+    if lists:
+        form[_STORED_CODES_KEY] = codes
+    return form
+
+
+def _focus_echo_values(tool: str, params: dict) -> dict:
+    """The `echo` fields that are not id lists, normalised as the bodies normalise them."""
+    if tool == "engram_focus":
+        return {"reason": _text(params.get("reason"))}
+    if tool in ("engram_focus_save", "engram_focus_load"):
+        name = _text(params.get("name"))
+        return {"name": name, "active_set_name": name}
+    if tool == "engram_focus_swap":
+        save_as, load = _text(params.get("save_as")), _text(params.get("load")) or ""
+        return {"saved.name": save_as, "loaded.name": load, "active_set_name": load or save_as}
+    if tool == "engram_focus_delete_set":
+        return {"deleted": _text(params.get("name"))}
+    return {}
+
+
+def _focus_store_values(conn, form: dict) -> dict:
+    """The one `store_read` field of a focus reply: the active set's name, when the reply had one."""
+    if not form.get("active_set_name"):
+        return {}
+    row = conn.execute("SELECT active_set_name FROM focus_state WHERE singleton_key = 1").fetchone()
+    return {"active_set_name": row[0] if row else None}
+
+
+def _focus_render(tool: str, form: dict, params: dict, stored: dict) -> dict:
+    declared = REPLY_FIELDS[tool]
+    lists = _ID_LISTS.get(tool, {})
+    echoed = _focus_echo_values(tool, params)
+    ids = _focus_ids(params) if lists else []
+    reply: dict = {}
+    for key, value in form.items():
+        if key == _STORED_CODES_KEY:
+            continue
+        if key in lists:
+            reply[key] = _at(ids, form[_STORED_CODES_KEY], lists[key])
+        elif declared[key] == _E:
+            reply[key] = echoed[key]
+        elif declared[key] == _R:
+            reply[key] = stored.get(key) if value else None
+        elif isinstance(value, dict):
+            reply[key] = {k: echoed.get(f"{key}.{k}", v) for k, v in value.items()}
+        else:
+            reply[key] = value
+    return reply
+
+
+def focus_snapshot(conn, names_and_ids) -> list:
+    """The read-back of a focus write: the active set name, every focused node, and each of `names_and_ids` as a node
+    (its focus columns) and as a saved set (its whole row). A cleared node shows up by being focused again, a
+    deleted set by being there again."""
+    snapshot: list = [tuple(row) for row in conn.execute(
+        "SELECT active_set_name FROM focus_state WHERE singleton_key = 1").fetchall()]
+    snapshot.extend(tuple(row) for row in conn.execute(
+        "SELECT id, focused_at, focus_reason FROM nodes WHERE focused_at IS NOT NULL ORDER BY id").fetchall())
+    for value in names_and_ids:
+        snapshot.extend(tuple(row) for row in conn.execute(
+            "SELECT id, focused_at, focus_reason FROM nodes WHERE id = ?", (value,)).fetchall())
+        snapshot.extend(tuple(row) for row in conn.execute(
+            "SELECT name, node_ids, description, created_at, last_loaded_at, load_count FROM focus_sets "
+            "WHERE name = ?", (value,)).fetchall())
+    return snapshot
 
 # Values the row holds only when they are one of these: each comes from a column or a metadata blob that an
 # old row could fill with anything.
@@ -441,6 +706,8 @@ def minimal_form(tool: str, reply: dict, indexes: "dict | None" = None) -> dict:
     """The stored form of a success reply: every `scalar` value as it is, every `echo` and `store_read` field
     present (so key order is kept) but empty, and the post-commit slot under its stored name. No free text: a key
     with no declared class raises ValueError, inside the write's transaction."""
+    if tool in FOCUS_WRITES:
+        return _focus_minimal_form(tool, reply, indexes)
     declared = REPLY_FIELDS[tool]
     form: dict = {}
     for key, value in reply.items():
@@ -492,6 +759,8 @@ def _node(conn, node_id) -> "tuple | None":
 def store_values(conn, tool: str, form: dict) -> dict:
     """The `store_read` fields of the reply `form` describes, read from the committed store. A field whose node
     is no longer there is left out."""
+    if tool in FOCUS_WRITES:
+        return _focus_store_values(conn, form)
     out: dict = {}
     if tool == "engram_update_task":
         node = _node(conn, form.get("task_id"))
@@ -548,6 +817,8 @@ def _old_values(conn, form: dict) -> dict:
 def render(tool: str, form: dict, params: dict, post_results: list, stored: dict) -> dict:
     """The agent's reply from the stored form, the call's params, the post-commit results and the values read
     from the store (`stored`, from `store_values`). The fresh answer and a replay both come through here."""
+    if tool in FOCUS_WRITES:
+        return _focus_render(tool, form, params, stored)
     declared = REPLY_FIELDS[tool]
     echoed = echo_values(tool, params)
     reply: dict = {}

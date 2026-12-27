@@ -1934,31 +1934,36 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
         f"report this; set engramd.{flag_key} to false in $ENGRAM_HOME/config.json to read directly")
 
 
-# ---- The in-place-update and edge tools, in the owner (#5437) ----
+# ---- The in-place-update and edge tools (#5437) and the focus tools (#5449), in the owner ----
 
 TOOL_WRITE_FLAG_KEY = "updates_via_owner"
+FOCUS_WRITE_FLAG_KEY = "focus_via_owner"
 _TOOL_WRITE_NEVER_DIRECT_STEP = "Do NOT write knowledge.db directly to work around this; tell the human what is shown here."
-_TOOL_WRITE_FLAG_OFF_STEP = (f"To run these tools in the server process meanwhile, set engramd.{TOOL_WRITE_FLAG_KEY} to "
-                             "false in $ENGRAM_HOME/config.json.")
 
 
-def _tool_writes_flag_on() -> bool:
-    """True iff `engramd.updates_via_owner` is ON for this home's config, read through the shared resolver: only the
+def _tool_write_flag_key(tool: str) -> str:
+    """The `engramd` key that moves `tool` into the owner."""
+    return FOCUS_WRITE_FLAG_KEY if tool in _tool_writes.FOCUS_WRITES else TOOL_WRITE_FLAG_KEY
+
+
+def _tool_writes_flag_on(key: str) -> bool:
+    """True iff `engramd.<key>` is ON for this home's config, read through the shared resolver: only the
     JSON boolean `true` is ON, an unwritten key is OFF (the key is not in DEFAULT_ON). A resolver that cannot be
     loaded reads as OFF, but not silently."""
     try:
         import engramd_owner_flags
-        return engramd_owner_flags.flag_on(TOOL_WRITE_FLAG_KEY, core.CONFIG_PATH) is True
+        return engramd_owner_flags.flag_on(key, core.CONFIG_PATH) is True
     except (Exception, SystemExit) as exc:
         import sys as _sys
-        print(f"[engram tool-writes] engramd.{TOOL_WRITE_FLAG_KEY}: flag resolver unavailable "
+        print(f"[engram tool-writes] engramd.{key}: flag resolver unavailable "
               f"({type(exc).__name__}); reading as OFF", file=_sys.stderr)
         return False
 
 
 def _tool_write(tool: str, payload_json: str) -> str:
-    """Run one of the fourteen tool bodies: in this process (flag OFF), or in the owner (flag ON)."""
-    if not _tool_writes_flag_on():
+    """Run one of the fourteen or the six focus tool bodies: in this process (the tool's flag OFF), or in the owner
+    (flag ON)."""
+    if not _tool_writes_flag_on(_tool_write_flag_key(tool)):
         return _tool_writes.run_body(tool, payload_json, _attach_walguard_banner)
     return _tool_write_via_owner(tool, payload_json)
 
@@ -1982,12 +1987,14 @@ def _tool_write_unavailable(tool: str, reason: str, detail: str, agent_steps, hu
         "tool": tool,
         "reason": reason,
         "error": (f"[ENGRAM UNAVAILABLE: the engramd owner did not answer {tool}.{unknown} This server did not write "
-                  f"the store itself (engramd.{TOOL_WRITE_FLAG_KEY} is ON). Read the current state back before repeating "
+                  f"the store itself (engramd.{_tool_write_flag_key(tool)} is ON). Read the current state back before repeating "
                   "the call.]"),
         "detail": detail,
         "socket_path": socket_path,
         "agent_steps": list(agent_steps) + [_TOOL_WRITE_NEVER_DIRECT_STEP],
-        "human_steps": list(human_steps) + [_TOOL_WRITE_FLAG_OFF_STEP],
+        "human_steps": list(human_steps) + [
+            f"To run these tools in the server process meanwhile, set engramd.{_tool_write_flag_key(tool)} to "
+            "false in $ENGRAM_HOME/config.json."],
     })
 
 
@@ -2051,7 +2058,7 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
                 return _tool_write_rejected(
                     tool, "owner_store_mismatch", sentence,
                     "start the owner of THIS home (a second owner on the same host must not answer for this store), "
-                    f"or set engramd.{TOOL_WRITE_FLAG_KEY} to false in $ENGRAM_HOME/config.json")
+                    f"or set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
             request_id = str(_uuid.uuid4())
             params = {"payload_json": payload_json, "request_id": request_id}
             sent = True
@@ -2090,10 +2097,10 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
         remedy = answer.remedy
         if answer.reason == "unknown_operation":
             remedy = (f"the running owner predates this tool write: restart the owner on the current build, or set "
-                      f"engramd.{TOOL_WRITE_FLAG_KEY} to false in $ENGRAM_HOME/config.json")
+                      f"engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
         return _tool_write_rejected(tool, answer.reason, answer.detail, remedy, committed=answer.commit == "committed")
     detail = f"the owner client answered a {type(answer).__name__}"
-    remedy = f"report this; set engramd.{TOOL_WRITE_FLAG_KEY} to false in $ENGRAM_HOME/config.json"
+    remedy = f"report this; set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json"
     if sent:
         return _tool_write_unknown(tool, "owner_answer_unusable", f"the answer to {tool} could not be used", detail,
                                    remedy_prefix=remedy + ". ")
@@ -7780,9 +7787,7 @@ def engram_retract(payload_json: str) -> str:
 # MCP wrappers (@mcp.tool) remain here and delegate via engram_focus.<impl>.
 
 
-_FOCUS_FIELDS = frozenset({
-    "node_ids", "reason",
-})
+_FOCUS_FIELDS = _tool_writes._FOCUS_FIELDS  # defined in engram_tool_writes.py (#5449)
 
 
 @mcp.tool(
@@ -7831,25 +7836,10 @@ def engram_focus(payload_json: str) -> str:
     See _focus_impl for full semantics — kept callable with named kwargs for
     in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _FOCUS_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_FOCUS_FIELDS)}"
-        })
-    if "node_ids" not in params:
-        return json.dumps({"error": "payload_json must include required field 'node_ids'"})
-    if "reason" not in params:
-        return json.dumps({"error": "payload_json must include required field 'reason'"})
-    return _attach_walguard_banner(_focus_mod._focus_impl(**params))
+    return _tool_write("engram_focus", payload_json)
 
 
-_UNFOCUS_FIELDS = frozenset({
-    "node_ids",
-})
+_UNFOCUS_FIELDS = _tool_writes._UNFOCUS_FIELDS  # defined in engram_tool_writes.py (#5449)
 
 
 @mcp.tool(
@@ -7886,18 +7876,7 @@ def engram_unfocus(payload_json: str) -> str:
     See _unfocus_impl for full semantics — kept callable with named kwargs for
     in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _UNFOCUS_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_UNFOCUS_FIELDS)}"
-        })
-    if "node_ids" not in params:
-        return json.dumps({"error": "payload_json must include required field 'node_ids'"})
-    return _attach_walguard_banner(_focus_mod._unfocus_impl(**params))
+    return _tool_write("engram_unfocus", payload_json)
 
 
 @mcp.tool(
@@ -7929,9 +7908,7 @@ def engram_list_focused() -> str:
     return _tool_read("engram_list_focused")
 
 
-_FOCUS_SAVE_FIELDS = frozenset({
-    "name", "description", "overwrite",
-})
+_FOCUS_SAVE_FIELDS = _tool_writes._FOCUS_SAVE_FIELDS  # defined in engram_tool_writes.py (#5449)
 
 
 @mcp.tool(
@@ -7980,23 +7957,10 @@ def engram_focus_save(payload_json: str) -> str:
     See _focus_save_impl for full semantics — kept callable with named kwargs
     for in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _FOCUS_SAVE_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_FOCUS_SAVE_FIELDS)}"
-        })
-    if "name" not in params:
-        return json.dumps({"error": "payload_json must include required field 'name'"})
-    return _attach_walguard_banner(_focus_mod._focus_save_impl(**params))
+    return _tool_write("engram_focus_save", payload_json)
 
 
-_FOCUS_LOAD_FIELDS = frozenset({
-    "name", "if_active",
-})
+_FOCUS_LOAD_FIELDS = _tool_writes._FOCUS_LOAD_FIELDS  # defined in engram_tool_writes.py (#5449)
 
 
 @mcp.tool(
@@ -8038,23 +8002,10 @@ def engram_focus_load(payload_json: str) -> str:
     See _focus_load_impl for full semantics — kept callable with named kwargs
     for in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _FOCUS_LOAD_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_FOCUS_LOAD_FIELDS)}"
-        })
-    if "name" not in params:
-        return json.dumps({"error": "payload_json must include required field 'name'"})
-    return _attach_walguard_banner(_focus_mod._focus_load_impl(**params))
+    return _tool_write("engram_focus_load", payload_json)
 
 
-_FOCUS_SWAP_FIELDS = frozenset({
-    "save_as", "load", "description",
-})
+_FOCUS_SWAP_FIELDS = _tool_writes._FOCUS_SWAP_FIELDS  # defined in engram_tool_writes.py (#5449)
 
 
 @mcp.tool(
@@ -8102,18 +8053,7 @@ def engram_focus_swap(payload_json: str) -> str:
     See _focus_swap_impl for full semantics — kept callable with named kwargs
     for in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _FOCUS_SWAP_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_FOCUS_SWAP_FIELDS)}"
-        })
-    if "save_as" not in params:
-        return json.dumps({"error": "payload_json must include required field 'save_as'"})
-    return _attach_walguard_banner(_focus_mod._focus_swap_impl(**params))
+    return _tool_write("engram_focus_swap", payload_json)
 
 
 @mcp.tool(
@@ -8143,9 +8083,7 @@ def engram_focus_sets() -> str:
     return _tool_read("engram_focus_sets")
 
 
-_FOCUS_DELETE_SET_FIELDS = frozenset({
-    "name",
-})
+_FOCUS_DELETE_SET_FIELDS = _tool_writes._FOCUS_DELETE_SET_FIELDS  # defined in engram_tool_writes.py (#5449)
 
 
 @mcp.tool(
@@ -8180,18 +8118,7 @@ def engram_focus_delete_set(payload_json: str) -> str:
     See _focus_delete_set_impl for full semantics — kept callable with named
     kwargs for in-server callers.
     """
-    params, err = _parse_payload(payload_json)
-    if err:
-        return err
-    unknown = set(params.keys()) - _FOCUS_DELETE_SET_FIELDS
-    if unknown:
-        return json.dumps({
-            "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
-                     f"Allowed: {sorted(_FOCUS_DELETE_SET_FIELDS)}"
-        })
-    if "name" not in params:
-        return json.dumps({"error": "payload_json must include required field 'name'"})
-    return _attach_walguard_banner(_focus_mod._focus_delete_set_impl(**params))
+    return _tool_write("engram_focus_delete_set", payload_json)
 
 
 # ---------------------------------------------------------------------------

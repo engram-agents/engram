@@ -673,8 +673,8 @@ def _focus_load_impl(name: str, if_active: str = "error") -> str:
 # switch projects without manually composing save + unfocus + load
 # (which is racy across compaction if mid-step).
 #
-# Both halves in ONE transaction: if the load target doesn't exist, the save
-# rolls back too — never leaves the focus state half-broken.
+# Both halves in ONE transaction, and a load target that does not exist is refused
+# before the save half writes — never leaves the focus state half-broken.
 #
 # save_as == load is a no-op: saves current under the same name + returns
 # already_active. Safe defensively callable.
@@ -714,6 +714,24 @@ def _focus_swap_impl(save_as: str, load: str = "", description: str = "") -> str
             })
         active_ids = [r["id"] for r in active_rows]
         active_type_map = {r["id"]: r["type"] for r in active_rows}
+
+        # The load target is checked before the save half writes anything, so a missing one needs no rollback
+        # (a connection the engramd owner lends refuses `rollback()`). Saving `save_as` cannot create `load`:
+        # this runs only for two different names.
+        load_row = None
+        if load and load != save_as:
+            load_row = conn.execute(
+                "SELECT name, node_ids, description FROM focus_sets WHERE name = ?",
+                (load,),
+            ).fetchone()
+            if load_row is None:
+                return json.dumps({
+                    "status": "error",
+                    "error": (
+                        f"Load target set '{load}' does not exist. "
+                        "No changes made (save rolled back)."
+                    ),
+                })
 
         now = core._now()
 
@@ -784,21 +802,6 @@ def _focus_swap_impl(save_as: str, load: str = "", description: str = "") -> str
                 "saved": {"name": save_as, "node_count": len(active_ids)},
                 "loaded": {"name": save_as, "node_count": len(active_ids)},
                 "active_set_name": save_as,
-            })
-
-        # Load target validation — rollback save if missing
-        load_row = conn.execute(
-            "SELECT name, node_ids, description FROM focus_sets WHERE name = ?",
-            (load,),
-        ).fetchone()
-        if load_row is None:
-            conn.rollback()
-            return json.dumps({
-                "status": "error",
-                "error": (
-                    f"Load target set '{load}' does not exist. "
-                    "No changes made (save rolled back)."
-                ),
             })
 
         # Clear active
