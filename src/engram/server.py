@@ -1854,14 +1854,26 @@ def _tool_write(tool: str, payload_json: str) -> str:
     return _tool_write_via_owner(tool, payload_json)
 
 
-def _tool_write_unavailable(tool: str, reason: str, detail: str, agent_steps, human_steps, socket_path: str = "") -> str:
-    """The `unavailable` reply: the owner could not be reached or did not answer in time."""
+_TOOL_WRITE_UNKNOWN_STEP = "Read the current state back before repeating the call: the first send may have committed."
+#: The clauses in an owner's `detail` that speak of one attempt as having written nothing.
+_TOOL_WRITE_NOTHING_CLAUSES = re.compile(
+    r"\s*(?:[;,.]\s*)?\b(?:(?:so|and) )?(?:this request wrote nothing|nothing (?:was|has been) (?:written|committed|changed|bound)"
+    r"|(?:(?:the (?:whole )?op|it) )?was rolled back)", re.IGNORECASE)
+
+
+def _tool_write_unavailable(tool: str, reason: str, detail: str, agent_steps, human_steps, socket_path: str = "",
+                            resent: bool = False) -> str:
+    """The `unavailable` reply: the owner could not be reached or did not answer in time. `resent`: the call went out
+    twice, so the first send may have committed, and the client's own "retry" steps are not given to the agent."""
+    unknown = " The outcome is unknown: the first send may have committed." if resent else ""
+    if resent:
+        agent_steps = [_TOOL_WRITE_UNKNOWN_STEP]
     return json.dumps({
         "status": "unavailable",
         "tool": tool,
         "reason": reason,
-        "error": (f"[ENGRAM UNAVAILABLE: the engramd owner did not answer {tool}. This server did not write the "
-                  f"store itself (engramd.{TOOL_WRITE_FLAG_KEY} is ON). Read the current state back before repeating "
+        "error": (f"[ENGRAM UNAVAILABLE: the engramd owner did not answer {tool}.{unknown} This server did not write "
+                  f"the store itself (engramd.{TOOL_WRITE_FLAG_KEY} is ON). Read the current state back before repeating "
                   "the call.]"),
         "detail": detail,
         "socket_path": socket_path,
@@ -1884,11 +1896,26 @@ def _tool_write_rejected(tool: str, reason: str, detail: str, remedy: str, commi
     })
 
 
+def _tool_write_resend_refused(tool: str, reason: str, detail: str) -> str:
+    """The `rejected` reply to a RESEND that was refused without a `commit`: the refusal speaks for the resend only,
+    so what the first send did is not known. The owner's remedy is not passed on."""
+    return json.dumps({
+        "status": "rejected",
+        "tool": tool,
+        "reason": reason,
+        "error": (f"[ENGRAM: the reply to {tool} was lost and the resend was refused (reason: {reason}). The outcome is "
+                  "unknown: the first send may have committed. This server did not write the store directly.]"),
+        "detail": f"the resend's answer: {_TOOL_WRITE_NOTHING_CLAUSES.sub('', str(detail))}",
+        "remedy": _TOOL_WRITE_UNKNOWN_STEP,
+    })
+
+
 def _tool_write_via_owner(tool: str, payload_json: str) -> str:
     """Flag ON: ask the owner to run `tool`. Order: (1) the ping, whose `store_path` must be this process's store;
     (2) ONE tool op with a fresh request_id, sent once more with the SAME id when its ack was lost (the owner's
     ledger replays a write that had committed). Every failure is a typed reply, never an exception, and this process
-    never opens the store."""
+    never opens the store. A resend that is refused or unanswered leaves the first send's outcome unknown, and the
+    reply says so."""
     try:
         import engramd_client as ec
     except Exception as exc:
@@ -1897,6 +1924,7 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
             ["Do not retry in a loop: the owner client itself failed to load."],
             ["This is an install problem: reinstall the plugin and report the Detail line."],
         )
+    resent = False
     try:
         sock = ec.socket_path_for_home(Path(core.DATA_DIR))
         answer = ec.read("ping", {}, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
@@ -1918,6 +1946,7 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
             params = {"payload_json": payload_json, "request_id": request_id}
             answer = ec.write(tool, params, request_id=request_id, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
             if isinstance(answer, ec.Unavailable) and answer.reason in ("timeout", "protocol"):
+                resent = True
                 answer = ec.write(tool, params, request_id=request_id, timeout=TOOL_READ_OWNER_TIMEOUT_S,
                                   socket_path=sock)
     except Exception as exc:  # the client does not raise by contract; belt
@@ -1931,12 +1960,14 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
     if isinstance(answer, ec.Unavailable):
         return _tool_write_unavailable(
             tool, answer.reason or "unavailable", answer.detail or "", answer.agent_steps, answer.human_steps,
-            str(answer.socket_path or ""))
+            str(answer.socket_path or ""), resent=resent)
     if isinstance(answer, ec.Rejected):
         if answer.commit == "committed_unverified":
             params, _ = _parse_payload(payload_json)
             return _attach_walguard_banner(json.dumps(
                 _tool_writes.failure_reply(tool, params or {}, None, core.DURABILITY_INDETERMINATE)))
+        if resent and answer.commit != "committed":  # before the body's own text, which says it was rolled back
+            return _tool_write_resend_refused(tool, answer.reason, answer.detail)
         if answer.reason == "tool_body_rolled_back":  # engramd_owner.TOOL_BODY_ROLLED_BACK
             return _attach_walguard_banner(answer.detail)
         remedy = answer.remedy

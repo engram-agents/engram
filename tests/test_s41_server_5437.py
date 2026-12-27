@@ -1152,3 +1152,139 @@ def test_an_undeclared_reply_key_rolls_the_write_back(env, monkeypatch, name, ke
     assert json.loads(raw)["status"] == "rejected" and PLANT not in raw, raw
     assert store_rows(home) == before and cache_bytes(home) == caches
     assert ledger_rows(home, scen.tool) == []
+
+
+# --- the reply was lost and the call was sent again (#5437) ------------------------------------------------------
+
+#: what no reply may say when the first send's outcome is not known.
+NOT_WRITTEN = ("nothing was written", "nothing was committed", "nothing was changed", "wrote nothing", "rolled back")
+_BODY_TEXT = json.dumps({"error": "engram_retype_edge failed and was rolled back: RuntimeError('x')"})
+
+
+def _refusal(reason, detail):
+    return {"status": "rejected", "reason": reason, "detail": detail, "remedy": "nothing was written, retry"}
+
+
+def _resend_busy(env, o, tool, m):
+    """The real `busy`: another writer holds the owner's write lock."""
+    assert o._owner_lock.acquire(timeout=5)
+    return o._owner_lock.release
+
+
+def _resend_stopping(env, o, tool, m):
+    """The real stopping refusal: the store handle is gone."""
+    conn, o._owner_conn = o._owner_conn, None
+    return lambda: setattr(o, "_owner_conn", conn)
+
+
+def _resend_internal_error(env, o, tool, m):
+    def raiser(*a, **k):
+        raise RuntimeError("cell-internal")
+
+    m.setitem(o._methods, tool, raiser)
+
+
+def _forced(reason, detail):
+    def arrange(env, o, tool, m):
+        m.setitem(o._methods, tool, lambda *a, **k: _refusal(reason, detail))
+
+    return arrange
+
+
+#: name -> (arrange the owner before the resend, the reason, a part of the owner's detail that must survive)
+RESEND_REFUSALS = {
+    "busy": (_resend_busy, "busy", "write lock was not free"),
+    "owner_stopping": (_resend_stopping, "_owner_stopping", "store handle is gone"),
+    "internal_error": (_resend_internal_error, "internal_error", "cell-internal"),
+    "lookup_busy": (_forced("busy", "the write ledger could not be read; this request wrote nothing"),
+                    "busy", "could not be read"),
+    "write_failed": (_forced("x_write_failed", "the write failed (OSError); the op was rolled back"),
+                     "x_write_failed", "the write failed (OSError)"),
+    "tool_body_rolled_back": (_forced("tool_body_rolled_back", _BODY_TEXT), "tool_body_rolled_back",
+                              "RuntimeError('x')"),
+}
+
+
+def _lost_then(env, o, m, scen, arrange):
+    """The first send runs and its answer is lost; `arrange` sets up what the resend meets."""
+    real, sent, undo = env.ec.write, [], []
+
+    def write(method, params, **kw):
+        sent.append(params["request_id"])
+        if len(sent) == 1:
+            real(method, params, **kw)
+            undo.append(arrange(env, o, scen.tool, m))
+            return env.ec._unavailable(socket_path=str(o.socket_path), bound=1.0, detail="lost",
+                                       request_id=kw.get("request_id"), reason="timeout")
+        try:
+            return real(method, params, **kw)
+        finally:
+            if undo[0]:
+                undo[0]()
+
+    m.setattr(env.ec, "write", write)
+    return sent
+
+
+@pytest.mark.parametrize("case", sorted(RESEND_REFUSALS))
+@pytest.mark.parametrize("name", UNBUILDABLE)
+def test_a_refused_resend_says_the_outcome_is_unknown(env, monkeypatch, name, case):
+    scen = scenario(name)
+    arrange, reason, kept = RESEND_REFUSALS[case]
+    text = env.text(scen.payload)
+    with env.on() as o:
+        home = env.home
+        with monkeypatch.context() as m:
+            sent = _lost_then(env, o, m, scen, arrange)
+            raw = env.call(scen.tool, text)
+    assert len(sent) == 2 and sent[0] == sent[1], sent
+    assert _times_written(env, home, scen) == 1 and len(ledger_rows(home, scen.tool)) == 1  # the first send committed
+    reply = json.loads(raw)
+    assert reply["status"] == "rejected" and reply["reason"].endswith(reason), reply
+    assert kept in reply["detail"], reply
+    assert "unknown" in reply["error"] and "may have committed" in reply["error"], reply
+    assert "read the current state back before repeating" in reply["remedy"].lower(), reply
+    assert not [p for p in NOT_WRITTEN if p in raw.lower()], raw
+
+
+@pytest.mark.parametrize("reason", ["timeout", "protocol", "down"])
+def test_an_unavailable_resend_says_the_outcome_is_unknown_and_not_to_just_retry(env, monkeypatch, reason):
+    scen = scenario("add_special_moment")
+    with env.on() as o:
+        with monkeypatch.context() as m:
+            answers = [env.ec._unavailable(socket_path=str(o.socket_path), bound=1.0, detail="lost",
+                                           request_id="r", reason=r) for r in ("timeout", reason)]
+            m.setattr(env.ec, "write", lambda *a, **k: answers.pop(0))
+            raw = env.call(scen.tool, env.text(scen.payload))
+    reply = json.loads(raw)
+    assert reply["status"] == "unavailable" and reply["reason"] == reason and reply["detail"] == "lost", reply
+    assert "unknown" in reply["error"] and "may have committed" in reply["error"], reply
+    steps = " ".join(reply["agent_steps"]).lower()
+    assert "read the current state back before repeating" in steps and "retry" not in steps, reply
+    assert reply["human_steps"] and not [p for p in NOT_WRITTEN if p in raw.lower()], reply
+
+
+def test_control_a_first_send_refusal_keeps_todays_text(env, monkeypatch):
+    scen = scenario("add_edge")
+    with env.on() as o:
+        monkeypatch.setitem(o._methods, scen.tool, lambda *a, **k: _refusal("cell_refusal", "d; wrote nothing"))
+        reply = json.loads(env.call(scen.tool, env.text(scen.payload)))
+    assert reply == {
+        "status": "rejected", "tool": scen.tool, "reason": "cell_refusal",
+        "error": (f"[ENGRAM: the engramd owner REFUSED {scen.tool} (reason: cell_refusal); nothing was written and "
+                  "the store was not written directly.]"),
+        "detail": "d; wrote nothing", "remedy": "nothing was written, retry"}, reply
+
+
+def test_control_a_committed_refusal_on_resend_keeps_todays_text(env, monkeypatch):
+    scen = scenario("add_edge")
+
+    def committed(env, o, tool, m):
+        m.setitem(o._methods, tool, lambda *a, **k: {**_refusal("cell_refusal", "d"), "remedy": "read it",
+                                             "commit": "committed"})
+
+    with env.on() as o:
+        with monkeypatch.context() as m:
+            _lost_then(env, o, m, scen, committed)
+            reply = json.loads(env.call(scen.tool, env.text(scen.payload)))
+    assert "the write is already committed" in reply["error"] and reply["remedy"] == "read it", reply
