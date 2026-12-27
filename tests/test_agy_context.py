@@ -1092,9 +1092,11 @@ def test_end_to_end_the_session_text_is_cut_once(built, tmp_path, notice):
         owner = lines[at - 1] + "\n" + lines[at]
         assert len(owner) == 1177 and owner.startswith("\u25b8 ") and owner.endswith("xxxx"), len(owner)
     assert FIRST_LINE_PLACE not in text
-    # The reader learns that nodes are pinned, also when there is no room for one of them.  These two lines
-    # show with the default settings and a path as long as this test's.  With less room (other settings, a
-    # long home path) they may be cut; the overflow file holds them then.
+    # The reader learns that nodes are pinned, also when there is no room for one of them.  The text holds the
+    # home path several times: with a very long one, or other settings, these lines may be cut, and the
+    # overflow file holds them then.  So they are checked for a home path of usual length only.
+    if len(str(tmp_path)) > 110:
+        return
     assert any(line.startswith("\U0001F4CC Focused nodes ") for line in lines), text
     assert any(re.search("\\(\\+[0-9]+ more focused nodes cut", line) for line in lines), text
     if notice == "own":
@@ -1102,7 +1104,7 @@ def test_end_to_end_the_session_text_is_cut_once(built, tmp_path, notice):
 
 
 FIRST_LINE_PLACE = "named on the first line"
-COUNT_LINE_PLACE = "named on this text's own count line, the one with a path"
+COUNT_LINE_PLACE = "named after 'cut \u2014 see'"
 # The three lines of the session hook that say where the overflow file is named.
 PLACE_LINES = (
     "more focused nodes cut \u2014 full focus list is in the overflow file {})",
@@ -1124,6 +1126,7 @@ def test_where_the_overflow_file_is_named(built, tmp_path, where):
     assert proc.returncode == 0, proc.stderr
     text = _context(proc.stdout)
     # a line that did not fit is in the overflow file
+    assert text.count(" cut \u2014 see ") == 1 and len(COUNT_LINE_PLACE) <= len(FIRST_LINE_PLACE)
     path = text.split("\n")[0].split(" see ", 1)[1]
     everything = text + "\n" + Path(path).read_text(encoding="utf-8")
     right, wrong = FIRST_LINE_PLACE, COUNT_LINE_PLACE

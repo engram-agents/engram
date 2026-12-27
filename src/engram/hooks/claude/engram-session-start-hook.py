@@ -2823,8 +2823,9 @@ TOOL_SHORT_BLOCK_MAX = 1200
 def _overflow_file_place() -> str:
     """How a line of this text says where the overflow file's path is."""
     if _runtime_platform() == "antigravity":
-        # #3074: there the first line is the adapter's count, which names no file.
-        return "named on this text's own count line, the one with a path"
+        # #3074: there the first line is the adapter's count, which names no file. This text's own count
+        # line reads "... cut — see <path>". Not longer than the other phrase: room is short there.
+        return "named after 'cut — see'"
     return "named on the first line"
 
 
