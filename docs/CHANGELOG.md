@@ -113,6 +113,7 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- `engram_focus_swap` refuses a repeat of a swap that already landed (the `load` set is already active and a set named `save_as` exists): it returns an error and writes nothing. Before, the repeat returned `ok` and saved the loaded set's nodes under `save_as`, losing that set. A repeat made after the focus list changed is not caught. (part of #5449)
 - `compact-request.py` now refuses a `--session` that is not a full session id (a shortened id, capitals, a
   placeholder). Before, it could write a request that no session uses, and the nap backstop hook then took
   the nap's compaction as already asked for. The deference prompt hook no longer ends with a traceback on a loop marker
