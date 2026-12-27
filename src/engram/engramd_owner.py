@@ -2550,8 +2550,8 @@ PUBLISH_PREPARED_EMBEDDINGS = "publish_prepared_embeddings"
 WRITE_METHODS = frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen",
                            "cascade_unblock_start", "cascade_unblock_end", PUBLISH_PREPARED_EMBEDDINGS, "ensure_setup"})
 # #5437: and one write per in-place-update or edge tool, named for the tool. Each takes exactly {payload_json,
-# request_id}; `_handle_tool_write` serves all of them.
-WRITE_METHODS = WRITE_METHODS | lg.TOOL_WRITE_OPS
+# request_id}; `_handle_tool_write` serves all of them. #5449: the six focus tools are served the same way.
+WRITE_METHODS = WRITE_METHODS | lg.TOOL_WRITE_OPS | lg.FOCUS_WRITE_OPS
 # Writes whose handler also receives the WIRE envelope's `request_id` (as a third argument): their params are a
 # closed key set that cannot carry one (`fill_embeddings`: exactly {model, items}). use_reward carries its own
 # request_id inside params and is not in this set.
@@ -2622,7 +2622,22 @@ _ADD_EDGE = (("insert", "edges", None),)
 _EXEMPLAR = _ADD_EDGE + _AUDIT + _NODE_METADATA + (
     ("update", "nodes", "utility_score"), ("update", "nodes", "importance_score"), ("update", "nodes", "recall_turn"),
     ("savepoint", USE_REWARD_SAVEPOINT, None))
+_SET_ACTIVE = (("update", "focus_state", "active_set_name"),)
+_FOCUS_NODES = (("update", "nodes", "focused_at"), ("update", "nodes", "focus_reason"))
+_CREDIT = (("update", "nodes", "utility_score"),)
+_RESTAMP = (("update", "nodes", "importance_score"), ("update", "nodes", "recall_turn"),
+            ("savepoint", USE_REWARD_SAVEPOINT, None))
+_SAVE_SET = (("insert", "focus_sets", None), ("update", "focus_sets", "node_ids"),
+             ("update", "focus_sets", "description"), ("update", "focus_sets", "created_at"))
+_COUNT_LOAD = (("update", "focus_sets", "last_loaded_at"), ("update", "focus_sets", "load_count"))
+_FOCUS = _FOCUS_NODES + _AUDIT + _SET_ACTIVE + _CREDIT
 TOOL_WRITE_ALLOWS = {
+    "engram_focus": _FOCUS + _RESTAMP,
+    "engram_unfocus": _FOCUS,
+    "engram_focus_save": _SAVE_SET + _SET_ACTIVE,
+    "engram_focus_load": _FOCUS + _RESTAMP + _COUNT_LOAD,
+    "engram_focus_swap": _FOCUS + _RESTAMP + _SAVE_SET + _COUNT_LOAD,
+    "engram_focus_delete_set": (("delete", "focus_sets", None),) + _SET_ACTIVE,
     "engram_update_task": _NODE_METADATA + _AUDIT + (
         ("update", "nodes", "status"), ("update", "nodes", "importance_base"), ("update", "nodes", "importance_score")),
     "engram_update_lesson": _NODE_METADATA + _AUDIT,
@@ -4224,7 +4239,7 @@ class EngramdOwner:
         # runs after their commits (rebuilds and the enactment reset, with the reply's store reads). A call with
         # nothing to run does not take it, and no call waits for it without a limit.
         self._tool_post_commit_lock = threading.Lock()
-        for _tool_name in sorted(lg.TOOL_WRITE_OPS):
+        for _tool_name in sorted(lg.TOOL_WRITE_OPS | lg.FOCUS_WRITE_OPS):
             self._methods[_tool_name] = (
                 lambda params, deadline, _name=_tool_name: self._handle_tool_write(_name, params, deadline))
             self._method_kinds[_tool_name] = "write"
@@ -6757,7 +6772,7 @@ class EngramdOwner:
     # -- the in-place-update and edge tools (#5437) ------------------------------
 
     def _handle_tool_write(self, tool: str, params: dict, deadline: float) -> dict:
-        """One of `lg.TOOL_WRITE_OPS` (kind `write`): run the tool's own body in ONE transaction, record it in the
+        """One of `lg.TOOL_WRITE_OPS` or `lg.FOCUS_WRITE_OPS` (kind `write`): run the tool's own body in ONE transaction, record it in the
         write ledger, commit; then, outside the write lock's transaction, run what the body deferred and build the
         reply. Wire: params exactly {payload_json, request_id}. The ack's `result.reply` is the tool's reply
         string; `result.banner` says whether the server attaches its degraded-store banner to it.
@@ -6837,10 +6852,15 @@ class EngramdOwner:
                         # own error text travels as the detail, and the server gives it to the agent unchanged.
                         return _df_rejection(TOOL_BODY_ROLLED_BACK, raw, "read the current state back before repeating")
                     return {"status": "ok", "result": {"raw": raw, "finished": bool(finished)}}
-                response = {"status": "ok", "result": {"tool": tool, "reply": reply, "post": post,
-                                                       "trace_index": tw.trace_indexes(lent, reply)}}
+                focus = tool in tw.FOCUS_WRITES
+                response = {"status": "ok", "result": {
+                    "tool": tool, "reply": reply, "post": post,
+                    # what the stored form needs and only the transaction can give
+                    "trace_index": (tw.id_codes(tool, json.loads(text), reply) if focus
+                                    else tw.trace_indexes(lent, reply))}}
                 ids = tw.mentioned_ids(json.loads(text), reply)
-                expected = tw.write_snapshot(conn, ids)
+                snapshot = tw.focus_snapshot if focus else tw.write_snapshot
+                expected = snapshot(conn, ids)
                 self._ledger_insert(conn, entry, response)
                 if guard.denials:
                     _write_abort(conn, guard, tool)
@@ -6856,7 +6876,7 @@ class EngramdOwner:
                 return failed(exc)
 
             def holds_it(connection) -> bool:
-                return tw.write_snapshot(connection, ids) == expected
+                return snapshot(connection, ids) == expected
 
             try:
                 same = holds_it(conn)

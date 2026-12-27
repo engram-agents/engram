@@ -40,6 +40,7 @@ from pathlib import Path
 
 import pytest
 from _s41_harness import EXPECTED as TOOL_WRITE_NAMES  # the fourteen tool writes (#5437), by name
+from _s42_harness import EXPECTED as FOCUS_WRITE_NAMES  # the six focus writes (#5449), by name
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOL_PATH = Path(os.environ.get("BATCH_A_ACCEPTANCE_PATH") or REPO_ROOT / "tools" / "engramd_batch_a_acceptance.py")
@@ -354,8 +355,8 @@ def test_the_real_owners_other_six_write_methods_are_the_uncovered_ones(script):
     assert {"use_reward", "advance_moment_cursor"} <= set(wm)
     assert script.uncovered_write_methods(wm) == sorted(set(wm) - {"use_reward", "advance_moment_cursor"})
     assert "ensure_setup" in script.uncovered_write_methods(wm)
-    assert TOOL_WRITE_NAMES <= set(script.uncovered_write_methods(wm))  # #5437: none of them has a rule yet
-    assert len(set(script.uncovered_write_methods(wm)) - TOOL_WRITE_NAMES) == 6
+    assert TOOL_WRITE_NAMES | FOCUS_WRITE_NAMES <= set(script.uncovered_write_methods(wm))  # #5437/#5449: no rule yet
+    assert len(set(script.uncovered_write_methods(wm)) - TOOL_WRITE_NAMES - FOCUS_WRITE_NAMES) == 6
 
 
 def test_an_op_without_a_rule_is_refused_naming_it(script):

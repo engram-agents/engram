@@ -53,6 +53,7 @@ from test_engramd_use_reward_3822 import (  # noqa: E402
     _FLAT_MODULES, _hold_write_lock, _release, _release_later, norm,
 )
 from _s41_harness import EXPECTED as TOOL_WRITE_NAMES  # the fourteen tool writes (#5437), by name
+from _s42_harness import EXPECTED as FOCUS_WRITE_NAMES  # the six focus writes (#5449), by name
 
 LO, HI = -(2 ** 53), 2 ** 53  # [LO, HI)
 MOMENTS = [{"description": f"Moment {i}."} for i in range(3)]
@@ -127,7 +128,7 @@ def cursor_of(db, nid):
 
 
 def test_write_set_is_exactly_the_two_ops_and_the_version_is_1_3():  # name kept for a stable test id; the set is now the four ops
-    assert eo.WRITE_METHODS == frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen", "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"}) | TOOL_WRITE_NAMES  # #4651: publish_prepared_embeddings; fill_embeddings / finish_embedding_regen: #3879; cascade_unblock_*: #4421
+    assert eo.WRITE_METHODS == frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen", "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"}) | TOOL_WRITE_NAMES | FOCUS_WRITE_NAMES  # #4651: publish_prepared_embeddings; fill_embeddings / finish_embedding_regen: #3879; cascade_unblock_*: #4421
     assert ec.CONTRACT_VERSION == "1.6"
     assert eo.METHOD_KINDS == frozenset({"read", "write"})
 
