@@ -72,7 +72,10 @@ def cands(home, monkeypatch):
             monkeypatch.delenv("ENGRAM_RUNTIME_DIR", raising=False)
         else:
             monkeypatch.setenv("ENGRAM_RUNTIME_DIR", str(exp))
-        monkeypatch.delitem(sys.modules, "engramd_owner_flags", raising=False)
+        # setitem first: a delitem of an absent key records nothing to undo, and the fake
+        # module imported by the test would then stay loaded for every later test file.
+        monkeypatch.setitem(sys.modules, "engramd_owner_flags", None)
+        monkeypatch.delitem(sys.modules, "engramd_owner_flags")
         real = os.path.realpath(_SRC_ENGRAM)
         monkeypatch.setattr(sys, "path", [p for p in sys.path if os.path.realpath(p) != real])
         monkeypatch.setattr(_hooklib, "resolve_runtime_dir", lambda h, s: str(res))
@@ -82,6 +85,19 @@ def cands(home, monkeypatch):
 
 def _call(home):
     return _hooklib.import_owner_flags(str(home))
+
+
+def test_the_cands_teardown_unloads_the_fake(home, cands, monkeypatch):
+    """The fixture's undo puts sys.modules back. Mutant: delitem of an absent key without the setitem."""
+    saved = sys.modules.pop("engramd_owner_flags", None)  # loaded by an earlier file, it would hide the mutant
+    try:
+        cands(False, GOOD)
+        _call(home)
+        monkeypatch.undo()
+        assert "engramd_owner_flags" not in sys.modules
+    finally:
+        if saved is not None:
+            sys.modules["engramd_owner_flags"] = saved
 
 
 def test_good_single_candidate(home, cands):
