@@ -14,13 +14,13 @@ import threading
 import pytest
 
 from _owner_platform import requires_linux_owner
-from _s41_harness import (ABSENT, FakeOwner, OpenSpy, all_keys, asked_owner, cache_bytes, ledger_rows, normalised,
-                          served, store_rows, tool_writes)
-from _s43_harness import (BLOCK_EPOCH, BLOCK_SHA, BLOCK_SKIPPED, BLOCK_VECTOR, DIMENSION, FLAG_KEY, PARAM_BLOCK,
-                          PAYLOADS, PLANT, REACHED_EVENT, REASON_DIMENSION, REASON_EPOCH, REASON_NON_FINITE,
-                          REASON_TEXT, REFUSALS, TEXT_BUILDER, TOOL, block_vector_store, edges_from, env, fake_vector,
-                          flag_row, full, leftover_flag, other, plain, questions, refused_missing, sha, utility,
-                          vec_rows)
+from _s41_harness import (ABSENT, FakeOwner, OpenSpy, all_keys, asked_owner, cache_bytes, execute, ledger_rows,
+                          normalised, served, store_rows, tool_writes)
+from _s43_harness import (BLOCK_EPOCH, BLOCK_SHA, BLOCK_SKIPPED, BLOCK_VECTOR, CITE_SENTENCE, DIMENSION, FLAG_KEY,
+                          PARAM_BLOCK, PAYLOADS, PLANT, REACHED_EVENT, REASON_DIMENSION, REASON_EPOCH,
+                          REASON_NON_FINITE, REASON_TEXT, REFUSALS, SEARCH_TOOL, TEXT_BUILDER, TOOL,
+                          block_vector_store, edges_from, env, fake_vector, flag_row, full, leftover_flag, other,
+                          plain, questions, refused_missing, sha, utility, vec_rows)
 
 __all__ = ["env"]
 
@@ -536,10 +536,110 @@ def test_a_an_unverified_create_is_reported_field_by_field(env, monkeypatch, ver
     error = fresh["error"].lower()
     for phrase in ("do not retry", "second", tool_writes().READ_TOOLS[TOOL]):
         assert phrase in error, (phrase, error)
+    assert CITE_SENTENCE in fresh["error"], fresh["error"]
     said = json.dumps(fresh).lower()
     assert "request_id" not in said and "request id" not in said and "request-id" not in said, fresh
     assert not all_keys(fresh) & {"duplicate", "replayed", "verdict"}
     assert replay == fresh and len(ledger_rows(env.home, TOOL)) == 1
+
+
+# --- a create whose id the agent never got (design read, cell A) ----------------------------------------------------
+
+
+def _answers(env, mp, *replacements):
+    """Every op still reaches the owner and runs. The n-th answer the server gets is `replacements[n]` (a function of
+    the request id) instead of the owner's own; a None, and every later answer, is the owner's own."""
+    real, count = env.ec.write, []
+
+    def patched(method, params, **kw):
+        answer = real(method, params, **kw)
+        n = len(count)
+        count.append(method)
+        if n < len(replacements) and replacements[n] is not None:
+            return replacements[n](kw.get("request_id"))
+        return answer
+
+    mp.setattr(env.ec, "write", patched)
+
+
+def _lost(env, owner):
+    return lambda rid: env.ec.Unavailable(str(owner.socket_path), 1.0, ["a"], ["h"], request_id=rid, reason="timeout")
+
+
+def test_a_a_resend_that_finds_a_pending_row_still_gives_the_created_id(env, monkeypatch):
+    """(i) The row's verdict never got written and the first answer is lost. The resend's reply names the one node.
+    Mutant: today's text, built from the params alone, which says to inspect an id it does not give."""
+    env.embedder(monkeypatch)
+    monkeypatch.setattr(env.eo.EngramdOwner, "_ledger_settle", lambda self, *a, **k: None)
+    with env.on() as o:
+        _answers(env, monkeypatch, _lost(env, o))
+        o.seen.clear()
+        reply = json.loads(env.call(TOOL, env.text(plain)))
+        ops = [p for method, p in o.seen if method == TOOL]
+        assert len(ops) == 2 and ops[0] == ops[1], served(o)
+    [(node_id, _claim, _emb)] = questions(env.home)
+    assert [r["verdict"] for r in ledger_rows(env.home, TOOL)] == ["pending"]
+    assert reply["status"] == "durability_indeterminate" and reply.get("question_id") == node_id, reply
+    assert CITE_SENTENCE in reply["error"] and "do not retry" in reply["error"].lower(), reply
+
+
+UNKNOWN_OUTCOMES = {
+    "both_sends_unanswered": lambda env, o: (_lost(env, o), _lost(env, o)),
+    "resend_refused": lambda env, o: (_lost(env, o), lambda rid: env.ec.Rejected(
+        "busy", "the owner was busy", "try later", request_id=rid)),
+    "unusable_answer": lambda env, o: (lambda rid: object(),),
+    "ack_with_no_reply": lambda env, o: (lambda rid: env.ec.Ok({}, rid),),
+    "internal_error": lambda env, o: (lambda rid: env.ec.Rejected(
+        "internal_error", "the owner failed", "none", request_id=rid),),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(UNKNOWN_OUTCOMES))
+def test_a_an_unknown_outcome_of_a_create_names_the_search(env, monkeypatch, kind):
+    """(ii) The server committed nothing it can name: no id to give, so the reply names the search tool. Mutant:
+    today's "read the current state back", or `engram_inspect` with no id."""
+    env.embedder(monkeypatch)
+    with env.on() as o:
+        _answers(env, monkeypatch, *UNKNOWN_OUTCOMES[kind](env, o))
+        o.seen.clear()
+        reply = json.loads(env.call(TOOL, env.text(plain)))
+        assert TOOL in served(o), served(o)
+    assert reply["status"] in ("unavailable", "rejected") and "question_id" not in reply, reply
+    said = json.dumps(reply)
+    assert SEARCH_TOOL in said, said
+    assert "nothing was written" not in said, said
+    assert len(questions(env.home)) == 1
+
+
+def test_a_a_replay_that_cannot_be_reproduced_names_the_search(env, monkeypatch):
+    """(ii) The stored reply is over the cap and the first answer is lost: no id to give."""
+    env.embedder(monkeypatch)
+    monkeypatch.setattr(env.lg, "LEDGER_REPLY_CAP_BYTES", 16)
+    with env.on() as o:
+        _answers(env, monkeypatch, _lost(env, o))
+        reply = json.loads(env.call(TOOL, env.text(plain)))
+    assert reply["status"] == "rejected" and reply["reason"] == "replayed_unreproducible", reply
+    said = json.dumps(reply)
+    assert SEARCH_TOOL in said and "nothing was written" not in said, said
+    assert len(questions(env.home)) == 1
+
+
+# --- a replay tells what happened then (design read, cell C) --------------------------------------------------------
+
+
+def test_c_a_replay_after_the_vector_was_filled_in_answers_as_the_first(env, monkeypatch):
+    """The vector's store step failed, the vector is filled in later, the call is replayed: the same reply. Mutant:
+    the replay looks at the node's embedding to decide whether anything failed."""
+    env.embedder(monkeypatch)
+    with env.on() as o, env.pinned_request_id("cell-filled"):
+        block_vector_store(env.home)
+        fresh = on_call(env, o, env.text(plain))
+        assert "store" in json.loads(fresh)["embedding_failure"]["message"], fresh
+        execute(env.home, "DROP TRIGGER cell_block_vector")
+        execute(env.home, "UPDATE nodes SET embedding = ? WHERE type = 'question'",
+                (json.dumps(fake_vector(plain(env.ids)["question"])),))
+        replay = on_call(env, o, env.text(plain))
+    assert replay == fresh
 
 
 # --- the server never opens the store (pin 4) -------------------------------------------------------------------

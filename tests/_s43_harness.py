@@ -34,6 +34,11 @@ REASON_EPOCH = "epoch_changed"  # the publish primitive's own name for another m
 REASON_DIMENSION = "bad_dimension"  # the owner's existing parameter-refusal class
 REASON_NON_FINITE = "non_finite"  # the owner's existing parameter-refusal class
 
+#: Fixed by the design read (comment 8133666409 on #5473): the search a reply names when it can give no id, and the
+#: sentence a committed-but-unverified create keeps.
+SEARCH_TOOL = "engram_query"
+CITE_SENTENCE = "Do NOT cite it until re-verified"
+
 PLANT = "PLANT"
 DIMENSION = 384
 REACHED_EVENT = "engram.telemetry.reached"  # the wrapper-level event; C6 excludes it by name

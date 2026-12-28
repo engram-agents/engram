@@ -141,6 +141,10 @@ def test_c6_ask_has_no_post_commit_part(env):
 # --- parameters (pin 2, pin 7, pin-now 4 and 9) -------------------------------------------------------------
 
 
+def _failure_with(**changes) -> dict:
+    return {BLOCK_FAILURE: {**failure_block()[BLOCK_FAILURE], **changes}}
+
+
 BAD_PARAMS = {
     "extra_key": lambda p: p.update(caller="someone"),
     "session_field": lambda p: p.update(session_id="cell-session"),
@@ -153,6 +157,12 @@ BAD_PARAMS = {
     "block_empty": lambda p: p.update({PARAM_BLOCK: {}}),
     "block_two_kinds": lambda p: p.update({PARAM_BLOCK: {**p[PARAM_BLOCK], BLOCK_SKIPPED: True}}),
     "block_session_field": lambda p: p.update({PARAM_BLOCK: {**p[PARAM_BLOCK], "session_id": "cell-session"}}),
+    "failure_not_a_dict": lambda p: p.update({PARAM_BLOCK: {BLOCK_FAILURE: f"{PLANT}-down"}}),
+    "failure_unknown_key": lambda p: p.update({PARAM_BLOCK: _failure_with(session_id="cell-session")}),
+    "failure_detail_not_str": lambda p: p.update({PARAM_BLOCK: _failure_with(detail={"text": f"{PLANT}-down"})}),
+    "failure_revive_result_not_str": lambda p: p.update({PARAM_BLOCK: _failure_with(revive_result=7)}),
+    "failure_attempted_at_not_str": lambda p: p.update({PARAM_BLOCK: _failure_with(revive_attempted_at=[PLANT])}),
+    "failure_not_before_not_str": lambda p: p.update({PARAM_BLOCK: _failure_with(next_revive_not_before={})}),
 }
 
 
@@ -526,6 +536,29 @@ def test_c9_a_replay_after_the_stores_model_changed_is_replayed(env):
     assert len(questions(env.home)) == 1
 
 
+@requires_linux_owner
+def test_c_a_resend_with_a_good_vector_still_reports_the_failed_embedder(env):
+    """The first call came with a failed embedder, the resend carries a good vector (a direct caller can). Nothing
+    is written and the reply still says the embedding failed; the exception's text, not stored, may be left out.
+    Mutant: the outcome taken from the resent block."""
+    env.arm()
+    payload = full(env.ids)
+    with env.owner() as o:
+        fresh = reply_of(send(env, o, payload, "cell-then-good", block=failure_block()))
+        stored = store_rows(env.home)
+        answer = send(env, o, payload, "cell-then-good")
+    assert answer["status"] == "ok" and answer["result"]["duplicate"] is True, answer
+    replay = reply_of(answer)
+    was, now = fresh.pop("embedding_failure"), replay.pop("embedding_failure", None)
+    assert now is not None, "the replay dropped the embedding failure"
+    for key in ("status", "revive_attempted_at", "revive_result", "next_revive_not_before", "message"):
+        assert now.get(key) == was[key], (key, now)
+    assert replay == fresh
+    assert store_rows(env.home) == stored and len(ledger_rows(env.home, TOOL)) == 1
+    [(_node, _claim, vector)] = questions(env.home)
+    assert vector is None
+
+
 CHANGES = {
     "question": lambda p: {**p, "question": p["question"] + " "},
     "context_ids": lambda p: {**p, "context_ids": p["context_ids"].replace(" ", "")},
@@ -681,10 +714,10 @@ UNDONE = {
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("name", ["node_gone", "bears_on_gone", "context_gone"])
+@pytest.mark.parametrize("name", sorted(UNDONE))
 def test_1_a_write_that_does_not_read_back_is_not_durable(env, monkeypatch, name):
     """The fresh connection sees one piece of the write gone. Mutant: no fresh-connection read, or one that looks
-    at nothing the call created."""
+    at nothing the call created, or only for the row (`claim_blank`: today's check catches an empty claim)."""
     env.arm()
     real = env.eo.EngramdOwner._ledger_fresh_connection
     undone = []
