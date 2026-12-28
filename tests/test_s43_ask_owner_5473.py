@@ -243,6 +243,22 @@ def test_c11_a_refused_call_with_a_failed_embedder_writes_no_flag(env):
         _nothing_written(env, before)
 
 
+@requires_linux_owner
+@pytest.mark.parametrize("key", ["revive_result", "revive_attempted_at", "next_revive_not_before"])
+def test_pin5_free_text_in_a_stored_failure_field_is_refused(env, key):
+    """These three failure fields are stored in the write ledger and repeated in the reply: a result outside the
+    closed set, or a time that is no timestamp, is refused before any write. Mutants: that field's check left out."""
+    env.arm()
+    text = f"{PLANT}-free text from the caller"
+    before = store_rows(env.home)
+    with env.owner() as o:
+        answer = send(env, o, full(env.ids), "cell-free-text", block=_failure_with(**{key: text}))
+    assert answer["status"] == "rejected" and answer["reason"] == REASON_BLOCK, answer
+    assert text not in json.dumps(answer), answer
+    assert text not in repr(ledger_rows(env.home, TOOL))
+    _nothing_written(env, before)
+
+
 # --- the vector (C2, C7, C8) ---------------------------------------------------------------------------------
 
 
