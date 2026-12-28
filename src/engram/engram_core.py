@@ -5866,6 +5866,20 @@ def _apply_embedding_restore_state(conn: sqlite3.Connection, null_count: int) ->
     return False
 
 
+def _record_embedding_restore_state_for_hook(conn: sqlite3.Connection, null_count: int) -> None:
+    """A hook's share of the restore check (#5474): record what is missing, nothing more. A hook ends within
+    seconds, so it never loads the model, starts a thread or takes the lease: a lease left by a process that is
+    gone stops every later process for _REGENERATION_LEASE_STALENESS_SECONDS. A row that already says
+    `embedder-unavailable` or `per-node-failures` is left as it is, because a hook cannot know better."""
+    if null_count > 0:
+        _set_embedding_restore_flag(
+            conn, null_count=null_count, cause="regeneration-pending", respect_lease=True,
+            keep_exact_cause=True,
+        )
+    else:
+        _clear_embedding_restore_flag(conn, respect_lease=True)
+
+
 def _record_restore_detection_failed(conn: sqlite3.Connection, error_class: str) -> None:
     """Best-effort: the durable `detection-failed: <class>` restore flag (null_count=-1 is a SENTINEL, the real
     count is unknown, never zero), so the hooks surface "restore state unknown" instead of silence. Never raises
@@ -5883,7 +5897,8 @@ def _run_db_one_time_setup(
     outcome: "dict | None" = None,
     *,
     via_owner_conn: bool = False,
-) -> bool:
+    setup_wait: str = SETUP_WAIT_SERVER,
+) -> "bool | str":
     """Run the one-shot backfill/migration/DAG-check block for `conn`.
 
     S-2 (#2652): `outcome`, when a dict, is filled as `{"backup": "ok" | "<error text>",
@@ -5912,16 +5927,16 @@ def _run_db_one_time_setup(
     unmarked so the next _get_db() call retries the whole block
     (guard-after-success, not guard-after-attempt).
 
-    Returns: True iff the caller must start the async embedding
-    restore-completeness regeneration thread (#3075 C5 round 2) AFTER
-    releasing _db_setup_lock AND the setup lock directory -- see the
-    "Restore-completeness check" block below and _run_embedding_restore_regeneration's own docstring. False in
-    every other case (no NULL embeddings, or the embedder is unavailable --
-    that last case is handled synchronously, in-line, before this function
-    returns; #345 PR2 retired the separate "disabled by config" case, which
-    used to also return False here). The caller (_get_db()) MUST NOT
-    start that thread while still holding _db_setup_lock -- doing so is
-    exactly the round-1 defect this round fixes.
+    Returns, for the embedding restore check (#3075 C5 round 2, #5474):
+    True -- the caller must start the regeneration thread;
+    _RESTORE_WAIT_FOR_LEASE -- another process holds a fresh lease, so the
+    caller must start the thread that waits and looks again;
+    False -- nothing to start (no NULL embeddings, no embedder, or
+    `setup_wait` is the hook class, which only records the count).
+    Either thread starts only AFTER the caller has released _db_setup_lock
+    AND the setup lock directory: starting it while they are held is
+    exactly the round-1 defect of #3075. See the "Restore-completeness
+    check" block below.
     """
     # Local import (matches this file's established pattern of function-local
     # `import sys` — see e.g. lines 174/779/833). Unconditional at the top of
@@ -6495,6 +6510,8 @@ def _run_db_one_time_setup(
         # being fresh, only on the underlying writes being atomic, which
         # they now are unconditionally. See _set_embedding_restore_flag's
         # own `respect_lease` docstring for the full rationale.
+        # #5474: the same pre-check also picks what a non-hook process does
+        # next: with a fresh lease it waits and looks again.
         if via_owner_conn:
             # S-2 (#2652, design ruling of 2026-12-11): the OWNER runs the count only. It never imports
             # the embedding model (`_embedder.is_available()` imports sentence_transformers), never
@@ -6503,7 +6520,13 @@ def _run_db_one_time_setup(
             # `outcome["null_embeddings"]`). Row 10 stays direct.
             if outcome is not None:
                 outcome["null_embeddings"] = _count_missing_embeddings(conn)
-        elif not _fresh_regeneration_lease_held(conn):
+        elif setup_wait == SETUP_WAIT_HOOK:
+            # #5474: a hook only counts. A fresh lease means nothing at all is written.
+            if not _fresh_regeneration_lease_held(conn):
+                _record_embedding_restore_state_for_hook(conn, _count_missing_embeddings(conn))
+        elif _fresh_regeneration_lease_held(conn):
+            _needs_async_embedding_regen = _RESTORE_WAIT_FOR_LEASE  # #5474: look again later
+        else:
             _needs_async_embedding_regen = _apply_embedding_restore_state(
                 conn, _count_missing_embeddings(conn)
             )
@@ -8016,16 +8039,21 @@ def _decide_setup_beside_owner(setup_wait: str) -> "tuple[str, dict | None]":
     return "answered", answer
 
 
-def _restore_state_from_owner_answer(conn: sqlite3.Connection, answer: dict) -> bool:
+def _restore_state_from_owner_answer(
+    conn: sqlite3.Connection, answer: dict, outcome: "dict | None" = None,
+) -> bool:
     """The restore-completeness work for a store the OWNER set up, on THIS server's own connection, after the decision and
     with no lock held, in today's order: lease check, then `_apply_embedding_restore_state` with the owner's count
     (returns whether the regeneration thread is needed). The owner reports `null_embeddings` (an int) or, when its
     count failed, `null_embeddings_error` (a class name) and no count; a missing count is written as the same
-    `detection-failed: <class>` flag the direct handler writes. Never raises, as the direct block."""
+    `detection-failed: <class>` flag the direct handler writes. A fresh lease sets `outcome["restore_lease_wait"]`,
+    so that the caller starts the thread that looks again (#5474). Never raises, as the direct block."""
     try:
         count = answer.get("null_embeddings")
         if isinstance(count, int) and not isinstance(count, bool):
             if _fresh_regeneration_lease_held(conn):
+                if outcome is not None:
+                    outcome["restore_lease_wait"] = True
                 return False
             return _apply_embedding_restore_state(conn, count)
         name = answer.get("null_embeddings_error")
@@ -8564,6 +8592,11 @@ def _get_db(setup_wait: "str | None" = None) -> sqlite3.Connection:
     resolves to this process's default caller class
     (`_set_process_setup_wait`, set by `EngramClient(setup_wait=...)`), else
     SETUP_WAIT_SERVER; an explicit argument wins over the process default.
+
+    #5474: the class also decides the embedding restore check. A hook only
+    records the count of missing embeddings. Any other process starts the
+    repair thread, or, when another process holds a fresh lease, a thread
+    that waits for it and looks again.
     """
     # #5297 (S-3a, D2): a lent connection (`lend_connection`) is returned as is, before anything else.
     _lent_provider = _LENT_PROVIDER.get()
@@ -8689,6 +8722,7 @@ def _get_db(setup_wait: "str | None" = None) -> sqlite3.Connection:
             return False
 
     _needs_async_embedding_regen = False
+    _restore_outcome: dict = {}
     if resolved_db_path not in _db_setup_done_paths or not _schema_present():
         # S-2 (#2652): flag ON, decide ONCE, before either setup lock is taken, whether this process runs the
         # setup itself ("direct": the block below, unchanged) or the live owner does (_decide_setup_beside_owner).
@@ -8705,7 +8739,9 @@ def _get_db(setup_wait: "str | None" = None) -> sqlite3.Connection:
                 raise
         if _route == "answered":
             _db_setup_done_paths.add(resolved_db_path)
-            _needs_async_embedding_regen = _restore_state_from_owner_answer(conn, _owner_answer)
+            _needs_async_embedding_regen = _restore_state_from_owner_answer(
+                conn, _owner_answer, _restore_outcome,
+            )
         elif _route == "direct":
             with _db_setup_lock:
                 if resolved_db_path not in _db_setup_done_paths or not _schema_present():
@@ -8723,7 +8759,9 @@ def _get_db(setup_wait: "str | None" = None) -> sqlite3.Connection:
                             pass
                         raise
                     try:
-                        _needs_async_embedding_regen = _run_db_one_time_setup(conn)
+                        # The class is passed only for a hook; every other class is the default.
+                        _class_arg = {"setup_wait": setup_wait} if setup_wait == SETUP_WAIT_HOOK else {}
+                        _needs_async_embedding_regen = _run_db_one_time_setup(conn, **_class_arg)
                     finally:
                         _release_db_setup_lock(_setup_fd)
                     _db_setup_done_paths.add(resolved_db_path)
@@ -8735,7 +8773,10 @@ def _get_db(setup_wait: "str | None" = None) -> sqlite3.Connection:
     # other concurrent session's DB access for the pass's full duration on a
     # real restore. Mirrors server.py's #276 _prewarm_embeddings shape (a
     # daemon thread started at the end of startup, off the main thread).
-    if _needs_async_embedding_regen:
+    # #5474: the thread that waits for another process's lease starts here too.
+    if _restore_outcome.get("restore_lease_wait") or _needs_async_embedding_regen == _RESTORE_WAIT_FOR_LEASE:
+        _start_restore_lease_wait(resolved_db_path)
+    elif _needs_async_embedding_regen:
         threading.Thread(
             target=_run_embedding_restore_regeneration,
             args=(resolved_db_path,),
@@ -10681,7 +10722,7 @@ def _ensure_embedding_restore_state_table(conn: sqlite3.Connection) -> None:
 
 def _set_embedding_restore_flag(
     conn: sqlite3.Connection, *, null_count: int, cause: str,
-    respect_lease: bool = False, commit: bool = True,
+    respect_lease: bool = False, commit: bool = True, keep_exact_cause: bool = False,
 ) -> bool:
     """Persist the "DB not fully restored" flag (#3075 C5 round 2).
 
@@ -10738,6 +10779,10 @@ def _set_embedding_restore_flag(
     default `commit=True` preserves every PRE-EXISTING caller (the
     detection site, the lease finalize write, the manual regen script)
     exactly as before.
+
+    #5474: `keep_exact_cause=True` (with `respect_lease=True` only) also
+    leaves a row alone, in the same SQL statement, when its cause is
+    `embedder-unavailable` or `per-node-failures`; the return is then False.
     """
     _ensure_embedding_restore_state_table(conn)
     if respect_lease:
@@ -10749,9 +10794,12 @@ def _set_embedding_restore_flag(
             "ON CONFLICT(singleton_key) DO UPDATE SET "
             "not_fully_restored=1, null_count=excluded.null_count, "
             "cause=excluded.cause, updated_at=excluded.updated_at "
-            "WHERE embedding_restore_state.cause IS NOT 'regeneration-running' "
-            "   OR embedding_restore_state.updated_at < ?",
-            (null_count, cause, _now(), _cutoff),
+            "WHERE (embedding_restore_state.cause IS NOT 'regeneration-running' "
+            "       OR embedding_restore_state.updated_at < ?) "
+            "  AND (? = 0 OR embedding_restore_state.cause IS NULL "
+            "       OR (embedding_restore_state.cause IS NOT 'embedder-unavailable' "
+            "           AND embedding_restore_state.cause NOT LIKE 'per-node-failures%'))",
+            (null_count, cause, _now(), _cutoff, int(keep_exact_cause)),
         )
         if commit:
             conn.commit()
@@ -10986,7 +11034,7 @@ def _finalize_embedding_restore_flag(
 # safe (NULL-only, idempotent) but wasteful under concurrency: N concurrent
 # MCP sessions / short-lived CLIs each redundantly re-embed the same rows.
 # This section adds a lease so only one pass actually does the work at a
-# time; the rest exit immediately without touching anything.
+# time; the rest touch nothing, wait for the lease and look again (#5474).
 # ---------------------------------------------------------------------------
 
 _REGENERATION_LEASE_STALENESS_SECONDS = 600  # 10 minutes, per Borges's ruling
@@ -11072,8 +11120,8 @@ def _iso_seconds_ago(seconds: int) -> str:
 
 
 def _fresh_regeneration_lease_held(conn: sqlite3.Connection) -> bool:
-    """Read-only check: is a FRESH "regeneration-running" lease currently
-    held by some process (#3077 round 2, closing the PR#3078 round-1
+    """Check, without writing the row: is a FRESH "regeneration-running" lease
+    currently held by some process (#3077 round 2, closing the PR#3078 round-1
     reviewer-fairy's blocker)?
 
     The round-1 lease mechanism (_try_acquire_regeneration_lease) was
@@ -11089,6 +11137,9 @@ def _fresh_regeneration_lease_held(conn: sqlite3.Connection) -> bool:
     functions) before this fix: no crash, no 10-minute wait required —
     just ordinary concurrent session startup while a nontrivial backfill
     is still running on the first session.
+
+    The startup check also uses it to decide that a process must wait and
+    look again (#5474), and the waiting thread polls it.
 
     This function is the shared guard used by every writer that
     STRUCTURALLY NEVER HOLDS THE LEASE ITSELF: the detection site (below)
@@ -11118,6 +11169,79 @@ def _fresh_regeneration_lease_held(conn: sqlite3.Connection) -> bool:
     return row[1] is not None and row[1] >= _cutoff
 
 
+def _regenerate_under_lease(conn: sqlite3.Connection) -> bool:
+    """One repair pass on `conn`, under the lease. False, with nothing done, when another process holds it."""
+    if not _try_acquire_regeneration_lease(conn, null_count=-1):
+        return False  # another process's pass is already in flight (#3077)
+    _reembed_counts = _reembed_null_nodes(conn)
+    _finalize_embedding_restore_flag(conn, _reembed_counts)
+    return True
+
+
+# #5474: a process that meets a fresh lease waits and looks again, instead of skipping the repair for good (the
+# holder may be gone). Returned by _run_db_one_time_setup for "start that thread".
+_RESTORE_WAIT_FOR_LEASE = "wait-for-lease"
+_RESTORE_LEASE_WAIT_POLL_SECONDS = 30.0  # time between two looks
+_RESTORE_LEASE_WAIT_LIMIT = 3            # waits in all, then the flag stays set
+
+
+def _start_restore_lease_wait(db_path: str) -> None:
+    """Start the waiting thread, unless one is already alive for this path. The record lives on `sys`, not in this
+    module: the client imports engram_core again on each construction, and the limit is per process."""
+    lock = sys.__dict__.setdefault("_engram_restore_wait_lock", threading.Lock())
+    threads = sys.__dict__.setdefault("_engram_restore_wait_threads", {})
+    with lock:
+        current = threads.get(db_path)
+        if current is not None and current.is_alive():
+            return
+        thread = threading.Thread(
+            target=_wait_for_restore_lease, args=(db_path,), daemon=True,
+            name="engram-embedding-restore-wait",
+        )
+        thread.start()
+        threads[db_path] = thread
+
+
+def _open_for_restore_wait(db_path: str) -> sqlite3.Connection:
+    """`mode=rw`: a store that is gone is an error here, never a new empty file."""
+    conn = sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _wait_for_restore_lease(db_path: str) -> None:
+    """Daemon thread (#5474): wait until the lease is stale or gone, count again, and repair what is missing. While
+    it waits it loads no model and holds no lock, transaction or connection. Never raises."""
+    try:
+        for _ in range(_RESTORE_LEASE_WAIT_LIMIT):
+            while True:
+                conn = _open_for_restore_wait(db_path)
+                try:
+                    held = _fresh_regeneration_lease_held(conn)
+                finally:
+                    conn.close()
+                if not held:
+                    break
+                time.sleep(_RESTORE_LEASE_WAIT_POLL_SECONDS)
+            conn = _open_for_restore_wait(db_path)
+            try:
+                conn.execute("PRAGMA foreign_keys=ON")
+                _load_vec_extension(conn)
+                # Nothing missing: this clears the flag. No embedder: it says so. Both end the thread.
+                if not _apply_embedding_restore_state(conn, _count_missing_embeddings(conn)):
+                    return
+                if _regenerate_under_lease(conn):
+                    return
+            finally:
+                conn.close()
+    except Exception as exc:
+        print(
+            f"[engram] waiting to repair missing embeddings FAILED: {exc!r} — run "
+            f"tools/engram-regenerate-embeddings.py to check/repair.",
+            file=sys.stderr,
+        )
+
+
 def _run_embedding_restore_regeneration(db_path: str) -> None:
     """Background (daemon thread) NULL-only re-embed pass for the
     restore-completeness flag (#3075 C5 round 2, Borges's design ruling).
@@ -11137,12 +11261,13 @@ def _run_embedding_restore_regeneration(db_path: str) -> None:
 
     #3077: FIRST attempts to acquire the single-flight lease
     (_try_acquire_regeneration_lease) before doing any work at all. If
-    another process's lease is fresh, this returns IMMEDIATELY — no
+    another process's lease is fresh, this does no work — no
     _reembed_null_nodes call, no embed() calls, the existing lease row is
     left completely untouched. This is what actually eliminates the
-    redundant-compute cost (#3077's whole point) — a thread still gets
-    spawned per process (cheap), but only the lease-holder does the
-    expensive scan-and-embed work.
+    redundant-compute cost (#3077's whole point): only the lease-holder
+    does the expensive scan-and-embed work. #5474: it then starts the
+    thread that waits for that lease and looks again, because the holder
+    may never finish.
 
     On completion: delegates to _finalize_embedding_restore_flag, which
     (round 4) decides clear-vs-set from a FRESH, skip-aware state
@@ -11163,12 +11288,11 @@ def _run_embedding_restore_regeneration(db_path: str) -> None:
         try:
             conn.execute("PRAGMA foreign_keys=ON")
             _load_vec_extension(conn)
-            if not _try_acquire_regeneration_lease(conn, null_count=-1):
-                return  # another process's pass is already in flight (#3077)
-            _reembed_counts = _reembed_null_nodes(conn)
-            _finalize_embedding_restore_flag(conn, _reembed_counts)
+            held_elsewhere = not _regenerate_under_lease(conn)
         finally:
             conn.close()
+        if held_elsewhere:
+            _start_restore_lease_wait(db_path)
     except Exception as exc:
         print(
             f"[engram] async embedding restore-completeness regeneration "
