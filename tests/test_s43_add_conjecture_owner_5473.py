@@ -483,9 +483,10 @@ def test_c4_every_write_is_between_begin_immediate_and_the_one_commit(env, kind)
     assert len(at("SET utility_score")) == 2, sql  # two cited nodes that exist, the repeat rewarded once
 
 
-#: a fault here may be absorbed: it costs the vector, its flag or the restamp, never part of the write.
-ABSORBED_STEPS = ("SET embedding", "vec_nodes", "embedding_restore_state", "recall_summary_vector_refresh",
-                  "engram_use_restamp")
+#: a fault here may be absorbed: it costs the vector or its flag, never part of the write. The restamp is NOT one: a
+#: failure inside its savepoint fails the whole write under the owner (the three restamp cells below), and `FaultConn`
+#: does not count the statements inside that savepoint.
+ABSORBED_STEPS = ("SET embedding", "vec_nodes", "embedding_restore_state", "recall_summary_vector_refresh")
 
 
 @requires_linux_owner
@@ -533,6 +534,100 @@ def test_2_a_failed_reward_rolls_the_whole_write_back_and_the_same_id_then_succe
         _nothing_written(env, before)
         execute(env.home, "DROP TRIGGER cell_block_reward")
         assert reply_of(cj_send(env, o, cj_full(env.ids), "cell-reward"))["status"] == "created"
+
+
+# --- the restamp of the cited nodes (security read, comment 8162463247) ---------------------------------------
+
+RESTAMP_TURN = 500
+
+
+def _set_turn(env) -> None:
+    """A current turn far from the template's, so a restamp of a cited node can be seen."""
+    path = env.home / "config.json"
+    cfg = json.loads(path.read_text()) if path.exists() else {}
+    cfg.setdefault("memory", {})["current_turn"] = RESTAMP_TURN
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+
+
+def _turns(env) -> list:
+    """`recall_turn` of the two cited nodes."""
+    return [query(env.home, "SELECT recall_turn FROM nodes WHERE id = ?", (env.ids[k],))[0][0] for k in ("o0", "o1")]
+
+
+def _block_restamp(env) -> None:
+    """The restamp's own UPDATE of the SECOND cited node fails; the first one's restamp has run by then."""
+    execute(env.home, f"CREATE TRIGGER cell_block_restamp BEFORE UPDATE OF recall_turn ON nodes "
+                      f"WHEN OLD.id = '{env.ids['o1']}' BEGIN SELECT RAISE(ABORT, '{PLANT}-restamp'); END")
+
+
+def test_control_a_failed_restamp_on_the_direct_path_keeps_the_write_and_the_bump(env):
+    """CONTROL for the two cells around it, flag OFF: an unblocked call restamps both cited nodes; with the restamp
+    failing, the conjecture, its edges and the bump are there and neither node is restamped."""
+    env.arm()
+    env.set_flag(ABSENT)
+    _set_turn(env)
+    assert json.loads(env.call(CONJECTURE, env.text(cj_full)))["status"] == "created"
+    assert _turns(env) == [RESTAMP_TURN, RESTAMP_TURN], "the restamp cannot be seen"
+
+    env.arm()
+    env.set_flag(ABSENT)
+    _set_turn(env)
+    _block_restamp(env)
+    turns, cited = _turns(env), cj_utility(env)
+    assert json.loads(env.call(CONJECTURE, env.text(cj_full)))["status"] == "created"
+    [(node_id, _claim, _emb)] = conjectures(env.home)
+    assert edges_from(env.home, node_id) == cj_edges(env.ids)
+    now = cj_utility(env)
+    assert now["o0"] > cited["o0"] and now["o1"] > cited["o1"], (cited, now)
+    assert _turns(env) == turns
+
+
+@requires_linux_owner
+def test_2_a_failed_restamp_under_the_owner_writes_nothing(env):
+    """A restamp failure inside its savepoint: not created, no node, edge, bump, id or ledger row; the same request id
+    then succeeds. Wrong builds: the failure only warned under the owner; the owner-write marker not set around the
+    body; the node or the bump committed before the restamp."""
+    env.arm()
+    _set_turn(env)
+    _block_restamp(env)
+    before = store_rows(env.home)
+    with env.owner() as o:
+        answer = cj_send(env, o, cj_full(env.ids), "cell-restamp")
+        assert answer["status"] != "ok", answer
+        assert answer.get("reason") != "unknown_operation", answer
+        _nothing_written(env, before)
+        execute(env.home, "DROP TRIGGER cell_block_restamp")
+        assert reply_of(cj_send(env, o, cj_full(env.ids), "cell-restamp"))["status"] == "created"
+    assert _turns(env) == [RESTAMP_TURN, RESTAMP_TURN]
+
+
+@requires_linux_owner
+def test_2_a_restamp_config_that_cannot_be_read_still_creates_under_the_owner(env, monkeypatch):
+    """The restamp's config read fails, before its savepoint (`restamp_error` starts `config: `): created, with the
+    bump and without the restamp, as on the direct path. Wrong build: every `restamp_error` fails the owner write."""
+    env.arm()
+    _set_turn(env)
+    restamps = env.core._restamp
+    real, results = restamps.use_reward, []
+
+    def unreadable():
+        raise ValueError(f"{PLANT}-config cannot be read")
+
+    def use_reward(conn, node_ids, action, **kwargs):
+        results.append(real(conn, node_ids, action, **{**kwargs, "memory_config": unreadable}))
+        return results[-1]
+
+    monkeypatch.setattr(restamps, "use_reward", use_reward)
+    turns, cited = _turns(env), cj_utility(env)
+    with env.owner() as o:
+        answer = cj_send(env, o, cj_full(env.ids), "cell-config-read")
+    assert reply_of(answer)["status"] == "created" and answer["verdict"] == "durable", answer
+    assert [str(r.restamp_error).split(":")[0] for r in results] == ["config"], results
+    [(node_id, _claim, _emb)] = conjectures(env.home)
+    assert edges_from(env.home, node_id) == cj_edges(env.ids)
+    now = cj_utility(env)
+    assert now["o0"] > cited["o0"] and now["o1"] > cited["o1"], (cited, now)
+    assert _turns(env) == turns and len(ledger_rows(env.home, CONJECTURE)) == 1
 
 
 @requires_linux_owner
@@ -883,7 +978,10 @@ UNDONE = {
 @requires_linux_owner
 @pytest.mark.parametrize("name", sorted(UNDONE))
 def test_1_a_write_that_does_not_read_back_is_not_durable(env, monkeypatch, name):
-    """Wrong builds: no fresh-connection read, or one that looks at less than the node, its claim and its edges."""
+    """Wrong builds: no fresh-connection read, or one that looks at less than the node, its claim and its edges.
+
+    The read-back asks whether that commit is there, not whether each column is: the node, basis, recall fields,
+    reward and ledger row are in one transaction, which the fault cell pins."""
     env.arm()
     real = env.eo.EngramdOwner._ledger_fresh_connection
     undone = []

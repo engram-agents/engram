@@ -97,6 +97,48 @@ def test_control_the_flag_off_unverified_reply_is_todays(env, monkeypatch, verdi
     assert reply[CJ_ID] == conjectures(env.home)[0][0]
 
 
+# --- K1 and K4 of the design read (comment 8162477850) ----------------------------------------------------------
+
+
+def test_k1_a_keyword_ending_in_half_an_emoji_is_the_same_on_and_off(env, monkeypatch):
+    """The keywords are stored as escaped JSON, so the row takes them; the embedder refuses the text. Today: created,
+    `embedding_failure` in the reply, the restore flag set. NAMED WRONG BUILD: `prepare_write_embedding` as it is,
+    answering "skipped" for a text that cannot be encoded, so no vector is stored and the agent is not told."""
+    text = json.dumps({**cj_plain(env.ids), "recall_keywords": ["fine", "cut \ud83d"]})
+    with monkeypatch.context() as m:
+        off, off_store, off_home, off_fake = off_arm(env, m, text)
+    assert json.loads(off)["status"] == "created" and "embedding_failure" in json.loads(off), off
+    off_flag = flag_row(off_home)[0]
+    assert off_flag[2].startswith("write-embed-failed"), off_flag
+    with env.on() as o:
+        fake = env.embedder(monkeypatch)
+        on = on_call(env, o, text)
+    assert normalised(on, env.home) == normalised(off, off_home)
+    assert store_rows(env.home) == off_store
+    assert flag_row(env.home)[0][:2] == off_flag[:2]
+    assert [t for t, _ in fake.embeds] == [t for t, _ in off_fake.embeds]
+    [(node_id, _claim, stored)] = conjectures(env.home)
+    assert stored is None and not vec_rows(env, node_id)
+
+
+def test_k4_a_call_over_the_request_limit_is_refused_by_name_with_nothing_written(env, monkeypatch):
+    """NAMED DIFFERENCE: a call this long works with the flag off and cannot reach the owner (1 MiB per request).
+    One cell for the shared path. Wrong builds: the direct path as a fallback; a reply that does not name it."""
+    text = json.dumps({**cj_plain(env.ids), "basis": "\u754c" * 200_000}, ensure_ascii=False)
+    with monkeypatch.context() as m:
+        off, _store, _home, _fake = off_arm(env, m, text)
+    assert json.loads(off)["status"] == "created", off
+    with env.on() as o:
+        env.embedder(monkeypatch)
+        before, caches = store_rows(env.home), cache_bytes(env.home)
+        o.seen.clear()
+        reply = env.call(CONJECTURE, text)
+        assert "request_too_large" in reply and '"created"' not in reply, reply[:600]
+        assert served(o) == ["ping"], served(o)
+        assert store_rows(env.home) == before and cache_bytes(env.home) == caches
+        assert ledger_rows(env.home, CONJECTURE) == []
+
+
 # --- 3a: old path and new path end equal (C2, C3, the reward) -----------------------------------------------------
 
 
@@ -833,6 +875,10 @@ ODD_VALUES = {
     "confidence_true": ("initial_confidence", True),
     "confidence_nan_word": ("initial_confidence", "nan"),
     "confidence_padded_word": ("initial_confidence", " 0.2 "),
+    # K2 (design read, comment 8162477850). Wrong build: an echo that joins the cited ids without `str()`.
+    "context_mixed": ("context_ids", [5, None, "x"]),
+    # the JSON literal `NaN`; the clamp makes it 0.6
+    "confidence_nan_literal": ("initial_confidence", float("nan")),
 }
 
 
@@ -858,7 +904,12 @@ def test_d1_an_odd_value_that_works_today_is_the_same_on_and_off(env, monkeypatc
 
 #: values today's body raises on: (field, value).
 RAISING_VALUES = {"claim_number": ("claim", 5), "claim_list": ("claim", ["x"]), "basis_number": ("basis", 5),
-                  "context_number": ("context_ids", 5), "context_true": ("context_ids", True)}
+                  "context_number": ("context_ids", 5), "context_true": ("context_ids", True),
+                  # K3 (design read): half an emoji where a row column or a cited id takes it, a NUL, a huge number
+                  "claim_surrogate": ("claim", "cut \ud83d"), "basis_surrogate": ("basis", "cut \ud83d"),
+                  "summary_surrogate": ("recall_summary", "cut \ud83d"),
+                  "context_surrogate": ("context_ids", ["cut \ud83d"]), "claim_nul": ("claim", "a\x00b"),
+                  "confidence_huge": ("initial_confidence", 10 ** 400)}
 
 
 @pytest.mark.parametrize("case", sorted(RAISING_VALUES))
