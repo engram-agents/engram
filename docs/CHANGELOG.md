@@ -181,6 +181,12 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- Missing embeddings are repaired again after a hook starts first (#5474). The session-start hook took the repair
+  lease and exited, so a server started in the next ten minutes skipped the repair for its whole life. A hook now
+  only counts what is missing and takes no lease, and it no longer imports the embedding model for this. The recall
+  hook no longer marks the store `embedder-unavailable` for its own setting. A process that would repair the store
+  itself and meets a fresh lease now waits until the lease is old or gone, and then repairs what is missing. It gives
+  up after three failed tries.
 - `check_stubbed_signatures.py` no longer takes a `def` line that only moved its indentation for a changed signature,
   which could select every test file that names the module. A signature written over several lines, a move to or from
   column 0, and a `def` line that the diff removes and adds at the same indentation in one hunk still count. The same
