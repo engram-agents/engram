@@ -42,8 +42,13 @@ THREAD_PREFIX = "engram-embedding-restore"
 NODES = 3
 
 
+# Threads that were alive before the running test: another test file in the same process may have left a waiter behind.
+_older_threads: set = set()
+
+
 def _restore_threads(name: str = THREAD_PREFIX):
-    return [t for t in threading.enumerate() if t.name.startswith(name) and t.is_alive()]
+    return [t for t in threading.enumerate()
+            if t.name.startswith(name) and t.is_alive() and t not in _older_threads]
 
 
 def _join_restore_threads(timeout: float = 20.0) -> bool:
@@ -149,6 +154,8 @@ class Store:
 
 @pytest.fixture
 def store(monkeypatch):
+    _older_threads.clear()
+    _older_threads.update(threading.enumerate())
     s = Store(monkeypatch)
     try:
         yield s
@@ -448,6 +455,21 @@ def test_one_wait_thread_per_process_and_path(store):
     second._get_db().close()
     second._run_embedding_restore_regeneration(str(store.db.resolve()))
     assert len(_restore_threads(WAIT_THREAD)) == 1
+
+
+def test_a_wait_thread_that_ended_does_not_block_the_next_one(store):
+    store.short_times(stale=60)
+    store.fake_model()
+    for number in (1, 2):
+        store.add_missing()
+        store.set_row("regeneration-running")
+        store.core._get_db().close()
+        assert len(_restore_threads(WAIT_THREAD)) == 1, number
+        store.make_lease_old()
+        assert _join_restore_threads()
+        assert store.missing() == 0
+        store.sql("DELETE FROM nodes WHERE type='observation'")
+        store.core._db_setup_done_paths.clear()            # make the check run again
 
 
 def test_one_wait_thread_for_each_store(store, monkeypatch):
