@@ -773,6 +773,33 @@ def test_cell_11_stop_with_a_body_running_on_each_lane_parks_both(own_env, monke
                 release.set()
 
 
+def test_cell_11_a_displaced_stop_parks_both_lanes(own_env):
+    """With both lanes open, a stop on a displaced store closes neither connection and keeps both, and no later
+    request opens another. Wrong build: park the heavy lane and close the light one."""
+    env = own_env()
+    o = env.eo.EngramdOwner(env.home)
+    o.start(install_signal_handlers=False)
+    with _parked(env) as parked:
+        try:
+            body_of(surface(env, o, light(), QUERY_TEXT))
+            assert direct_list(env, o).get("status") == "ok"
+            conns = {"light": o._light.conn, "heavy": o._heavy.conn}
+            assert all(conn is not None for conn in conns.values()), conns
+            o._displaced = True
+            o.stop()
+            for name, conn in conns.items():
+                assert conn in parked(), f"the {name} lane's connection was not parked"
+                assert conn.execute("SELECT 1").fetchone()[0] == 1, f"a displaced stop closed the {name} lane"
+            covered = {"payload_json": json.dumps(light()), "vectors": env.vectors(QUERY_TEXT)}
+            for method, params in ((SURFACE, covered), ("engram_list_focused", {})):
+                out = o._handle_tool_read(method, params, time.monotonic() + 5.0)
+                assert refused(out, "owner_stopping"), (method, out)
+            assert o._light.conn is None and o._heavy.conn is None
+        finally:
+            with contextlib.suppress(Exception):
+                o._release_maint_lock()
+
+
 # ===================================================================================================== 12
 
 
