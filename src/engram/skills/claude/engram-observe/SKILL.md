@@ -249,6 +249,44 @@ mechanically — if a returned confidence feels wrong against them, that is
 usually a signal to re-check which `quote_type` you chose, not to force the
 number.
 
+### A.6 — Set `lifetime` on every note: LASTING, STATE or LOG
+
+### How to label a note
+
+Read **the claim only**. Go through the list in this order and stop at the first yes. The list decides, nothing else.
+
+1. **LASTING.** Does any part of the claim say one of these, as still true beyond one change or one piece of our work?
+   - how something works, or what causes what
+   - a rule, decision or preference in force, with no end named
+   - a finding of a measurement or study
+   - a fact about the world outside our own work (a paper, a tool, a person)
+   - a moment between people, kept for its own sake
+2. **STATE.** Does it say how things stand for now, so that the next step of the work, or a named end, makes it outdated? (waiting, running, open, claimed, next step, a rule with a named end, the behaviour of a change that is not merged)
+3. **LOG.** Everything else: something in our own work happened, and it is over.
+
+Four rules for the edges:
+
+- **Checks of one change are not a finding.** Tests, planted faults, CI and review verdicts about one change only say "this change passed", however many numbers they carry.
+- **What one change does is not "how something works"**, unless the claim says it as still true beyond that change. "We merged X, which does Y" is LOG.
+- **"It could change one day" does not make a STATE.** "The default is 900 seconds" says how something works.
+- **In doubt between LASTING and the others, LASTING.**
+
+| claim (shortened) | label | why |
+|---|---|---|
+| PR 12 was approved; 20 planted faults, 18 caught | LOG | numbers about one change |
+| We merged PR 12, which makes the tool refuse empty names | LOG | what one change does |
+| The tool refuses empty names | LASTING | how it works, said without the change |
+| On the open PR the tool refuses empty names | STATE | not merged yet |
+| PR 12 is rebased and waits for CI | STATE | the next step outdates it |
+| The team adopted tests-before-code on 30 September | LASTING | told as an event, but the rule is in force |
+| While the lead is away: no restarts | STATE | a rule with a named end |
+| Tonight we stop at 11 PM; tomorrow back to normal | STATE | also a rule with a named end |
+| The lead ended the day at 11 PM | LOG | it happened, and it is over |
+| `copy2` kept the file's access list, `copyfile` did not | LASTING | one test, but it says how a tool works |
+| Of 639 isolated pairs in the September copy, 40% were older than 8 weeks | LASTING | a finding; the date is part of it |
+| Fold pushed, 22 of 22 checked; the site can show the old commit for some seconds after a push | LASTING | the second half says how a tool behaves |
+| The lead said he was glad to see the agent write unprompted | LASTING | a moment kept for its own sake |
+
 ## 3. Node grain — atomic vs compound (summary)
 
 See A.3 above for the full rule and worked examples. In short:

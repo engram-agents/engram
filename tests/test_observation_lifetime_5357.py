@@ -331,7 +331,7 @@ def _state_after_filing(server, source, values):
     ]
     edges = _sql(server, "SELECT source_id, target_id, relation FROM edges ORDER BY 1, 2, 3")
     found = json.loads(server.engram_query(payload_json=json.dumps(
-        {"query": "granite survey fjord", "return_debug": True, "refresh_recall": False})))
+        {"query": "granite", "return_debug": True, "refresh_recall": False})))
     order = [(n["id"], n["composite_score"]) for n in found["results"]]
     assert {i for i, _ in order} == set(ids), found
     return rows, history, edges, order

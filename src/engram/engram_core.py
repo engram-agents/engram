@@ -6253,6 +6253,10 @@ def _run_db_one_time_setup(
         # NULL = Phase-1 proxy applies; "re-executable" | "frozen" = native.
         # No migration of existing rows — Phase-1 proxy covers all NULL cases.
         ("fs_class", "TEXT"),
+        # lifetime: how long the writer says an observation is worth showing
+        # (#5357): "LASTING" | "STATE" | "LOG". NULL = not said (every older row).
+        # Recorded only: recall, confidence and forgetting do not read it.
+        ("lifetime", "TEXT"),
     ]:
         if col not in existing_cols:
             conn.execute(f"ALTER TABLE nodes ADD COLUMN {col} {typedef}")
