@@ -276,8 +276,8 @@ def handle_client(conn, client):
             # engram_surface calls (from an agent, not this daemon) don't pay
             # for or receive the raw vector.
             args["include_query_embedding"] = True
-            # #5297: very long text is cut, with every setting. With engramd.embedding_reads_via_owner on, that
-            # lets the recall run on the owner's fast connection.
+            # #5297: very long text is cut, with every setting. With the owner's embedding reads switched on (off by
+            # default, see engram_tool_reads.py), that lets the recall run on the owner's fast connection.
             if PROJECT_DIR not in sys.path:
                 sys.path.insert(0, PROJECT_DIR)
             from engramd_client import cut_surface_args

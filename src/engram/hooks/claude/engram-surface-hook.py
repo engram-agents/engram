@@ -2648,8 +2648,8 @@ def query_fts_fallback(prompt: str, top_k: int = 10) -> "dict | DaemonRefusal | 
         # waiting minutes; the except below degrades to None (no surface this
         # prompt), the same as every other failure here.
         client = EngramClient(setup_wait="hook")
-        # #5297: never fits light; with embedding_reads_via_owner on, the cut keeps an owner request under
-        # MAX_REQUEST_BYTES.
+        # #5297: never fits light; with the owner's embedding reads switched on (off by default, see
+        # engram_tool_reads.py), the cut keeps an owner request under MAX_REQUEST_BYTES.
         args = cut_surface_args({"query": prompt, "top_k": top_k, "semantic": False})
         reply = client.call("engram_surface", args)
         result, refusal = read_daemon_reply({"status": "ok", "result": reply})  # #5463
