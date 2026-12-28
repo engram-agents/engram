@@ -20,6 +20,8 @@ from pathlib import Path
 
 import pytest
 
+from _short_socket import short_socket_path
+
 SRC = Path(__file__).resolve().parents[1] / "src" / "engram"
 HOOKS = SRC / "hooks" / "claude"
 SURFACE = HOOKS / "engram-surface-hook.py"
@@ -57,11 +59,14 @@ def seat(tmp_path):
     return tmp_path
 
 
-def fire(seat, prompt, **more):
+def fire(seat, prompt, home=None, **more):
     payload = {"session_id": "half-character", "hook_event_name": "UserPromptSubmit", "prompt": prompt, **more}
     # A fresh stamp reads as "the daemon is starting": without it the hook would start the real launcher.
     (seat / "home" / "daemon-launch-attempt").write_text(str(int(time.time())))
-    done = subprocess.run([sys.executable, str(SURFACE)], input=json.dumps(payload), env=_env(seat),
+    env = _env(seat)
+    if home:
+        env["ENGRAM_HOME"] = str(home)
+    done = subprocess.run([sys.executable, str(SURFACE)], input=json.dumps(payload), env=env,
                           cwd=seat, capture_output=True, text=True, timeout=120)
     assert "relaunch" not in done.stdout
     return done
@@ -110,12 +115,15 @@ def test_the_daemon_gets_whole_characters_only(seat):
     (seat / "home" / "config.json").write_text(json.dumps({"auto_surface": {
         "idf_gate_enabled": False, "short_prompt_threshold_chars": 500}}))
     got = []
-    server, thread = _daemon(seat / "home" / "recall-daemon.sock", got)
-    try:
-        done = fire(seat, "and now " + LOW, transcript_path=str(log))
-        thread.join(30)
-    finally:
-        server.close()
+    with short_socket_path() as spare:  # tmp_path can be too long for a socket: reach the home by a short link
+        home = spare.parent / "home"
+        home.symlink_to(seat / "home")
+        server, thread = _daemon(home / "recall-daemon.sock", got)
+        try:
+            done = fire(seat, "and now " + LOW, home=home, transcript_path=str(log))
+            thread.join(30)
+        finally:
+            server.close()
     assert done.returncode == 0, done.stderr
     texts = [v for v in got[0].values() if isinstance(v, str)]
     assert any("the ledger moved" in t for t in texts), got  # the last reply did travel
