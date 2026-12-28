@@ -4,7 +4,9 @@ Covers:
   1. test_special_types_bypass_composite_when_sim_above_floor
      person node with low utility/importance appears in results when sim > FTS_SIM_FLOOR
   2. test_special_types_filtered_out_when_below_sim_floor
-     special-type node with sim < 0.30 does not appear (FTS-merge floor drops it)
+     special-type node with sim < FTS_SIM_FLOOR does not appear
+  2a. test_special_types_kept_when_at_sim_floor
+      control: the same node at the floor does appear
   3. test_generic_types_still_composite_ranked
      observation_factual + derivation still go through composite + MMR
   4. test_generic_and_special_both_appear_in_results
@@ -160,54 +162,63 @@ def test_special_types_bypass_composite_when_sim_above_floor():
 
 
 # ---------------------------------------------------------------------------
-# Test 2: special-type node with sim below floor is filtered out
+# Test 2: the similarity floor on special-type nodes
 # ---------------------------------------------------------------------------
 
 
-def test_special_types_filtered_out_when_below_sim_floor():
-    """Special-type node is absent when semantic sim < FTS_SIM_FLOOR.
+def _search_person_near_floor(monkeypatch, offset: float):
+    """Search for one person node at similarity FTS_SIM_FLOOR + ``offset``.
 
-    Strategy: mock _semantic_search to return the person node with sim=0.25
-    (below FTS_SIM_FLOOR=0.30) and confirm it is dropped during the FTS-merge
-    floor check (the drop happens before the partition, consistent with how
-    all nodes are filtered).
+    Returns (person_id, result_ids, floor, returned), where ``returned`` holds
+    the similarity the search stub handed back on each call.
     """
     srv = fresh_server()
-
+    floor = srv.core.FTS_SIM_FLOOR
     keyword = "telescope"
     person_id = _add_person(srv, f"Telescope Astronomer unique person {keyword}")
+    returned: list[float] = []
 
-    import sys
-    server_module = sys.modules.get("server", srv)
-    original_semantic = server_module._semantic_search
-    original_is_available = server_module._embedder.is_available
-    original_get_emb_config = server_module._get_embedding_config
+    def stub_semantic_search(conn, query, top_k, **kwargs):
+        returned.append(floor + offset)
+        return [{"id": person_id, "similarity": returned[-1]}]
 
-    # Mock: return person node with sim=0.25 (below floor)
-    def low_sim_semantic(conn, query, top_k, **kwargs):
-        return [{"id": person_id, "similarity": 0.25}]
+    # _search_nodes looks both names up on engram_core, not on server.
+    monkeypatch.setattr(srv.core, "_semantic_search", stub_semantic_search)
+    monkeypatch.setattr(srv.core._embedder, "is_available", lambda: True)
 
-    server_module._semantic_search = low_sim_semantic
-    server_module._embedder.is_available = lambda: True
-    server_module._get_embedding_config = lambda: {"enabled": True}
-
+    conn = fresh_conn(srv)
     try:
-        conn = fresh_conn(srv)
-        try:
-            result = srv._search_nodes(
-                conn, keyword, use_semantic=True, top_k=10,
-            )
-        finally:
-            conn.close()
+        result = srv._search_nodes(conn, keyword, use_semantic=True, top_k=10)
     finally:
-        server_module._semantic_search = original_semantic
-        server_module._embedder.is_available = original_is_available
-        server_module._get_embedding_config = original_get_emb_config
+        conn.close()
 
+    assert returned, (
+        "the semantic search stub was never called: it is not where "
+        "_search_nodes looks the search up, so this test checks nothing"
+    )
     result_ids = [n["id"] for n in result["results"]]
+    return person_id, result_ids, floor, returned
+
+
+def test_special_types_filtered_out_when_below_sim_floor(monkeypatch):
+    """A person node whose similarity is below FTS_SIM_FLOOR is absent."""
+    person_id, result_ids, floor, returned = _search_person_near_floor(
+        monkeypatch, offset=-0.05,
+    )
     assert person_id not in result_ids, (
-        f"person node {person_id} should be absent when sim=0.25 < FTS_SIM_FLOOR=0.30; "
-        f"got ids: {result_ids}"
+        f"person node {person_id} should be absent: stub returned "
+        f"similarity={returned}, FTS_SIM_FLOOR={floor}; got ids: {result_ids}"
+    )
+
+
+def test_special_types_kept_when_at_sim_floor(monkeypatch):
+    """Control for the test above: at the floor, the same node is present."""
+    person_id, result_ids, floor, returned = _search_person_near_floor(
+        monkeypatch, offset=0.0,
+    )
+    assert person_id in result_ids, (
+        f"person node {person_id} should be present: stub returned "
+        f"similarity={returned}, FTS_SIM_FLOOR={floor}; got ids: {result_ids}"
     )
 
 
