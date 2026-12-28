@@ -5,9 +5,9 @@ engram_focus_sets, engram_list.
 NOT moved (they stay on the server, asserted absent from the owner): engram_query_pattern (two of its
 patterns embed text and the owner has no embedder; it moves with S-3b), engram_surface, engram_sign,
 engram_cascade_frontier, and three tools the design seat and the merge seat took out of S-3a on 12-18:
-engram_scan_emergence and engram_embedding_cluster (each a pure-Python pairwise cosine loop that the owner's
+engram_scan_emergence and engram_embedding_cluster (each computes pairwise cosine similarity, which the owner's
 statement deadline cannot stop, holding the single tool-read lock for its whole run; scan_emergence is issue 5323,
-embedding_cluster joins after its loop uses the one-pass similarity matrix) and engram_diagnose (not a pure store
+embedding_cluster uses the one-pass similarity matrix and has not joined yet) and engram_diagnose (not a pure store
 read: it starts a git subprocess and reads the calling process's inputs; issue 5297 ruling). One parametrised
 exclusion guard pins the three.
 
@@ -78,8 +78,8 @@ TOOLS = {
 }
 # Registered nowhere in the owner (asserted absent from its method table). engram_query_pattern leaves S-3a
 # whole (two patterns embed text); engram_sign and engram_cascade_frontier read the calling process's environment or
-# ask the owner. The EXCLUDED three stay server-side, exactly as on dev: scan_emergence and embedding_cluster are
-# pure-Python cosine loops the owner's statement deadline cannot stop, diagnose is not a pure store read (it starts a
+# ask the owner. The EXCLUDED three stay server-side, exactly as on dev: scan_emergence and embedding_cluster
+# compute pairwise similarity, which the owner's statement deadline cannot stop, diagnose is not a pure store read (it starts a
 # git subprocess and reads the calling process's inputs). All of them are untouched controls.
 EXCLUDED = ("engram_scan_emergence", "engram_embedding_cluster", "engram_diagnose")
 CONTROLS = ("engram_query_pattern", "engram_surface", "engram_sign", "engram_cascade_frontier") + EXCLUDED
@@ -480,7 +480,7 @@ def _same_reply(tool, a, b):
 @pytest.mark.parametrize("tool", EXCLUDED)
 def test_3a_exclusion_guard_an_excluded_tool_is_served_server_side_and_never_reaches_the_owner(fx, monkeypatch, tool):
     """Cell 3a (EXCLUSION GUARD, design seat rulings 12-18; merge seat's ruling on diagnose). `engram_scan_emergence`,
-    `engram_embedding_cluster` and `engram_diagnose` are NOT S-3a tools: the first two are pure-Python cosine loops
+    `engram_embedding_cluster` and `engram_diagnose` are NOT S-3a tools: the first two compute pairwise similarity, which
     the owner's statement deadline cannot stop, diagnose is not a pure store read (a git subprocess, the calling process's inputs). With
     the flag ON and an owner up, a call to any of them
       (a) runs dev's body IN THIS PROCESS (a spy on the dev body path sees exactly one call) and the reply equals the
