@@ -6,6 +6,7 @@ server that ignores the flag.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -260,11 +261,27 @@ def test_pin9_the_id_is_allocated_by_the_owner_not_by_the_server(env, monkeypatc
 
 @pytest.mark.parametrize("kind", ["good", "recovered", "still_failing"])
 def test_pin6_every_embedder_call_is_in_the_server_and_before_the_owner_is_asked(env, monkeypatch, kind):
+    """The embed, the retry and the model reload run on the server's thread, before the owner is asked, with the
+    store's write lock free. Mutants: the owner embedding; a reload inside a write transaction."""
     fake = env.embedder(monkeypatch, fail={"good": 0, "recovered": 1, "still_failing": -1}[kind])
     text, tid = env.text(gt_full), threading.get_ident()
-    asked_first = []
+    free, asked_first = [], []
     with env.on() as o:
-        fake.on_revive = lambda: asked_first.append(TENSION in served(o))
+        home = env.home
+
+        def probe():
+            conn = sqlite3.connect(str(home / "knowledge.db"), timeout=0)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.rollback()
+                free.append(True)
+            except sqlite3.OperationalError:
+                free.append(False)
+            finally:
+                conn.close()
+            asked_first.append(TENSION in served(o))
+
+        fake.on_revive = probe
         real = fake.embed
 
         def embed(*a):
@@ -276,8 +293,23 @@ def test_pin6_every_embedder_call_is_in_the_server_and_before_the_owner_is_asked
     assert reply["status"] == "created", reply
     assert {t for _, t in fake.embeds + fake.revives} == {tid}, "an embedder call off the server's thread"
     assert asked_first and not any(asked_first), asked_first
-    assert len(fake.revives) == (0 if kind == "good" else 1)
+    assert len(fake.revives) == (0 if kind == "good" else 1) and len(free) == len(fake.revives) and all(free), free
     assert ("embedding_failure" in reply) == (kind == "still_failing"), reply
+
+
+def test_c3_the_cooldown_is_todays(env, monkeypatch):
+    """Two calls with the embedder down: one reload, and the second reply says `cooldown`, on both paths."""
+    results = []
+    for flag in (False, True):
+        env.arm()
+        env.set_flag(flag)
+        fake = env.embedder(monkeypatch, fail=-1)
+        with env.owner() as o:
+            replies = [json.loads(env.call(TENSION, env.text(gt_full))) for _ in range(2)]
+            assert (TENSION in served(o)) is flag, served(o)
+        results.append((len(fake.revives), len(fake.embeds),
+                        [r["embedding_failure"]["revive_result"] for r in replies], flag_row(env.home)[0][:2]))
+    assert results[0] == results[1] and results[1][2] == ["still-failing", "cooldown"], results
 
 
 # --- the restore flag and the vector's own store step (C10, C11) ----------------------------------------------------
@@ -731,5 +763,60 @@ def test_pin5_an_owner_of_another_store_gets_no_op(env, fake_owner, monkeypatch,
     reply = json.loads(env.call(TENSION, env.text(gt_full)))
     opened = list(spy.records)
     assert reply.get("status") == "rejected" and str(env.core.DB_PATH) in json.dumps(reply), reply
+    if kind == "another_store":
+        assert elsewhere in json.dumps(reply), reply
     assert owner.methods() == ["ping"], owner.methods()
     assert opened == [] and store_rows(home) == store
+
+
+def test_pin5_the_store_identity_check_is_the_shared_helper(env, monkeypatch):
+    calls = []
+    real = env.core._owner_store_identity
+    env.embedder(monkeypatch)
+    monkeypatch.setattr(env.core, "_owner_store_identity", lambda *a, **k: calls.append(1) or real(*a, **k))
+    with env.on() as o:
+        on_call(env, o, env.text(gt_full))
+    assert calls, "the write transport did not ask the shared helper"
+
+
+# --- an `analysis` or `description` that is no string (design read, D1 and D2) ------------------------------------
+
+#: (value, what the claim ends in, the reply's `analysis`): what today's body does with each.
+NON_STRING_ANALYSIS = [(5, "Root cause analysis: 5", 5), (True, "Root cause analysis: True", True),
+                       (0, None, NOT_ANALYZED)]
+
+
+@pytest.mark.parametrize("value,ending,shown", NON_STRING_ANALYSIS, ids=["number", "true", "zero"])
+def test_d1_a_non_string_analysis_is_the_same_on_and_off(env, monkeypatch, value, ending, shown):
+    """These work today, so the flag-ON call must too, with an embedder present: equal replies, stores and vector.
+    Mutant: the analysis joined only when it is a string (the owner then refuses the server's vector, or both
+    paths stop storing it)."""
+    text = json.dumps({**gt_plain(env.ids), "analysis": value})
+    claim = gt_plain(env.ids)["description"] + (f"\n\n{ending}" if ending else "")
+    with monkeypatch.context() as m:
+        off, off_store, off_home, _fake = off_arm(env, m, text)
+        off_vec = vec_rows(env, json.loads(off)[TENSION_ID])
+    assert json.loads(off)["analysis"] == shown and tensions(off_home)[0][1] == claim, off
+    with env.on() as o:
+        env.embedder(monkeypatch)
+        on = on_call(env, o, text)
+    assert normalised(on, env.home) == normalised(off, off_home)
+    assert store_rows(env.home) == off_store
+    [(node_id, stored_claim, stored)] = tensions(env.home)
+    assert stored_claim == claim and json.loads(stored) == fake_vector(claim)
+    assert vec_rows(env, node_id) == off_vec
+
+
+@pytest.mark.parametrize("field,value", [("analysis", ["x"]), ("description", 5)],
+                         ids=["analysis_list", "description_number"])
+def test_d2_a_value_today_raises_on_writes_nothing_with_the_flag_on(env, monkeypatch, field, value):
+    """No node, no edge, no ledger row. What the call answers (a reply or an exception) is not settled and not
+    asserted. Mutant: the owner path storing the value as text."""
+    env.embedder(monkeypatch)
+    with env.on() as o:
+        before, caches = store_rows(env.home), cache_bytes(env.home)
+        with contextlib.suppress(Exception):
+            env.call(TENSION, json.dumps({**gt_plain(env.ids), field: value}))
+        assert store_rows(env.home) == before and cache_bytes(env.home) == caches
+        assert ledger_rows(env.home, TENSION) == []
+        on_call(env, o, env.text(gt_plain))  # the flag is honoured at all

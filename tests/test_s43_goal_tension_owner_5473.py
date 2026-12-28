@@ -24,7 +24,7 @@ from _owner_platform import requires_linux_owner
 from _s41_harness import (ABSENT, FIELD_CLASS_NAMES, SRC, cache_bytes, execute, integrity_ok, leaf_paths,
                           ledger_rows, path_matches, query, store_rows, tool_writes, wire)
 from _s43_harness import (BLOCK_EPOCH, BLOCK_FAILURE, BLOCK_SHA, BLOCK_SKIPPED, BLOCK_VECTOR, BOUNDARY_VECTOR,
-                          FLAG_KEY, GT_PAYLOADS, GT_REFUSALS, NO_DISTANCE_VECTORS, NOT_ANALYZED, PARAM_BLOCK, PLANT,
+                          DIMENSION, FLAG_KEY, GT_PAYLOADS, GT_REFUSALS, NO_DISTANCE_VECTORS, NOT_ANALYZED, PARAM_BLOCK, PLANT,
                           REASON_BLOCK, REASON_DIMENSION, REASON_EPOCH, REASON_NON_FINITE, REASON_NORM, REASON_TEXT,
                           REGISTRY, TENSION, TENSION_ID, block_vector_store, cached_principles, edges_from, env,
                           failure_block, fake_vector, flag_row, gt_block, gt_full, gt_other, gt_plain, gt_refused,
@@ -142,7 +142,8 @@ def test_pin7_each_reply_field_has_the_class_the_security_read_gives(env):
     declared = tool_writes().REPLY_FIELDS[TENSION]
     assert set(declared.values()) <= set(FIELD_CLASS_NAMES), declared
     for path, cls in (("status", "scalar"), (TENSION_ID, "scalar"), ("description", "echo"), ("analysis", "echo"),
-                      ("goals.goal_a.claim", "store_read"), ("goals.goal_b.claim", "store_read")):
+                      ("goals.goal_a.claim", "store_read"), ("goals.goal_b.claim", "store_read"),
+                      ("goals.goal_a.id", "scalar"), ("goals.goal_b.id", "scalar")):
         assert _class_of(declared, path) == cls, (path, _class_of(declared, path), cls)
     assert _class_of(declared, "embedding_failure.detail") not in (None, "scalar"), declared
 
@@ -180,15 +181,43 @@ def test_pin8_goal_tension_is_declared_to_have_a_post_commit_part(env, monkeypat
 # --- parameters (pin 2, pin 7, pin-now 4 and 9) -------------------------------------------------------------
 
 
+def _failure_with(**changes) -> dict:
+    return {BLOCK_FAILURE: {**failure_block()[BLOCK_FAILURE], **changes}}
+
+
+FAILURE_KEYS = ("detail", "revive_attempted_at", "revive_result", "next_revive_not_before")
+
+
+def _failure_without(key) -> dict:
+    return {BLOCK_FAILURE: {k: v for k, v in failure_block()[BLOCK_FAILURE].items() if k != key}}
+
+
 BAD_PARAMS = {
     "extra_key": lambda p: p.update(caller="someone"),
     "session_field": lambda p: p.update(session_id="cell-session"),
     "preallocated_id": lambda p: p.update(tension_id="cell-preallocated"),
     "no_request_id": lambda p: p.pop("request_id"),
+    "long_request_id": lambda p: p.update(request_id="r" * 129),
+    "payload_not_str": lambda p: p.update(payload_json={"description": "x"}),
     "no_block": lambda p: p.pop(PARAM_BLOCK),
+    "block_not_a_dict": lambda p: p.update({PARAM_BLOCK: "a vector"}),
+    "block_empty": lambda p: p.update({PARAM_BLOCK: {}}),
     "block_two_kinds": lambda p: p.update({PARAM_BLOCK: {**p[PARAM_BLOCK], BLOCK_SKIPPED: True}}),
     "block_unknown_key": lambda p: p.update({PARAM_BLOCK: {**p[PARAM_BLOCK], "session_id": "cell-session"}}),
+    "failure_not_a_dict": lambda p: p.update({PARAM_BLOCK: {BLOCK_FAILURE: f"{PLANT}-down"}}),
+    "failure_unknown_key": lambda p: p.update({PARAM_BLOCK: _failure_with(session_id="cell-session")}),
+    "failure_detail_not_str": lambda p: p.update({PARAM_BLOCK: _failure_with(detail={"text": f"{PLANT}-down"})}),
+    "failure_revive_result_not_str": lambda p: p.update({PARAM_BLOCK: _failure_with(revive_result=7)}),
+    "failure_attempted_at_not_str": lambda p: p.update({PARAM_BLOCK: _failure_with(revive_attempted_at=[PLANT])}),
+    "failure_not_before_not_str": lambda p: p.update({PARAM_BLOCK: _failure_with(next_revive_not_before={})}),
+    "block_computed_and_failure": lambda p: p.update({PARAM_BLOCK: {**p[PARAM_BLOCK], **failure_block()}}),
+    "block_failure_and_skipped": lambda p: p.update({PARAM_BLOCK: {**failure_block(), BLOCK_SKIPPED: True}}),
     "failure_empty": lambda p: p.update({PARAM_BLOCK: {BLOCK_FAILURE: {}}}),
+    "vector_not_a_list": lambda p: p[PARAM_BLOCK].update({BLOCK_VECTOR: ",".join(["0.5"] * DIMENSION)}),
+    **{f"failure_without_{key}": (lambda p, key=key: p.update({PARAM_BLOCK: _failure_without(key)}))
+       for key in FAILURE_KEYS},
+    **{f"failure_null_{key}": (lambda p, key=key: p.update({PARAM_BLOCK: _failure_with(**{key: None})}))
+       for key in FAILURE_KEYS},
 }
 
 
@@ -202,7 +231,7 @@ def test_pin2_bad_params_are_refused_and_leave_no_row(env, bad):
         BAD_PARAMS[bad](p)
         refused = wire(o, TENSION, p, "cell-bad")
         assert refused["status"] == "rejected" and refused["reason"] != "unknown_operation", refused
-        if bad == "no_block" or bad.startswith(("block_", "failure_")):
+        if bad == "no_block" or bad.startswith(("block_", "failure_", "vector_")):
             assert refused["reason"] == REASON_BLOCK, refused
         _nothing_written(env, before)
         assert gt_send(env, o, gt_full(env.ids), "cell-bad")["status"] == "ok"
@@ -247,6 +276,22 @@ def test_c11_a_refused_call_with_a_failed_embedder_writes_no_flag(env):
         assert "error" in reply, reply
         assert flag_row(env.home) == flag
         _nothing_written(env, before)
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("key", ["revive_result", "revive_attempted_at", "next_revive_not_before"])
+def test_pin5_free_text_in_a_stored_failure_field_is_refused(env, key):
+    """These three failure fields are stored in the write ledger and repeated in the reply: a result outside the
+    closed set, or a time that is no timestamp, is refused before any write. Mutants: that field's check left out."""
+    env.arm()
+    text = f"{PLANT}-free text from the caller"
+    before = store_rows(env.home)
+    with env.owner() as o:
+        answer = gt_send(env, o, gt_full(env.ids), "cell-free-text", block=_failure_with(**{key: text}))
+    assert answer["status"] == "rejected" and answer["reason"] == REASON_BLOCK, answer
+    assert text not in json.dumps(answer), answer
+    assert text not in repr(ledger_rows(env.home, TENSION))
+    _nothing_written(env, before)
 
 
 # --- the vector (C2, C7, C8) ---------------------------------------------------------------------------------
@@ -370,6 +415,23 @@ def test_c8_a_vector_of_another_epoch_is_refused_by_name(env, field, value):
                          block=gt_block(env, payload, **{BLOCK_EPOCH: {**env.epoch(), field: value}}))
     assert answer["status"] == "rejected" and answer["reason"] == REASON_EPOCH, answer
     assert answer.get("remedy") and PLANT not in json.dumps(answer), answer
+    _nothing_written(env, before)
+
+
+@requires_linux_owner
+def test_c8_the_epoch_is_checked_against_the_config_of_the_served_store(env):
+    """The store's configured model changes; a vector of the OLD model is refused. Mutant: the owner compares
+    with the default model."""
+    env.arm()
+    old = gt_block(env, gt_full(env.ids))
+    path = env.home / "config.json"
+    cfg = json.loads(path.read_text())
+    cfg["embedding"] = {"model": "cell-new-model"}
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    before = store_rows(env.home)
+    with env.owner() as o:
+        answer = gt_send(env, o, gt_full(env.ids), "cell-config", block=old)
+    assert answer["status"] == "rejected" and answer["reason"] == REASON_EPOCH, answer
     _nothing_written(env, before)
 
 
@@ -660,6 +722,36 @@ def test_c9_replay_is_decided_before_any_vector_check(env, kind):
 
 
 @requires_linux_owner
+def test_c9_a_replay_after_the_stores_model_changed_is_replayed(env):
+    """The store's configured model changes between the call and its replay. Mutant: the vector's epoch checked
+    against the config before the ledger lookup."""
+    env.arm()
+    payload = gt_full(env.ids)
+    with env.owner() as o:
+        block = gt_block(env, payload)
+        assert gt_send(env, o, payload, "cell-model-change", block=block)["status"] == "ok"
+        path = env.home / "config.json"
+        cfg = json.loads(path.read_text())
+        cfg["embedding"] = {"model": "cell-new-model"}
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        replay = gt_send(env, o, payload, "cell-model-change", block=block)
+    assert replay["status"] == "ok" and replay["result"]["duplicate"] is True, replay
+    assert len(tensions(env.home)) == 1
+
+
+@requires_linux_owner
+def test_d_the_same_id_on_goal_tension_and_another_op_both_succeed(env):
+    """The key is (op, request_id). Mutant: a lookup by the request id alone."""
+    env.arm()
+    edge = {"source_id": env.ids["o6"], "target_id": env.ids["lesson"], "relation": "exemplifies"}
+    with env.owner() as o:
+        first = gt_send(env, o, gt_full(env.ids), "cell-two")
+        second = wire(o, "engram_add_edge", {"payload_json": json.dumps(edge), "request_id": "cell-two"}, "cell-two")
+    assert first["status"] == "ok" and second["status"] == "ok", (first, second)
+    assert len(ledger_rows(env.home, TENSION)) == 1 and len(ledger_rows(env.home, "engram_add_edge")) == 1
+
+
+@requires_linux_owner
 def test_c_a_resend_with_a_good_vector_still_reports_the_failed_embedder(env):
     env.arm()
     payload = gt_full(env.ids)
@@ -746,6 +838,23 @@ def test_pin7_a_goal_claim_edited_after_the_commit_is_read_fresh_on_replay(env):
         replay = reply_of(gt_send(env, o, gt_full(env.ids), "cell-edited"))
     assert replay["goals"]["goal_a"]["claim"] == "edited afterwards", replay
     assert replay["goals"]["goal_b"] == fresh["goals"]["goal_b"]
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("gone,kept", [("goal_a", "goal_b"), ("goal_b", "goal_a")])
+def test_d3_a_goal_deleted_before_the_replay_keeps_its_id_and_has_no_claim(env, gone, kept):
+    """A `store-read` field whose node is no longer there is left out, inside the nested field too: that goal has
+    its `id` and no `claim` key, the other goal is whole, and the rest of the reply is the fresh one. Mutants: the
+    replay raises; the whole `goals` field is dropped."""
+    env.arm()
+    with env.owner() as o:
+        fresh = reply_of(gt_send(env, o, gt_full(env.ids), "cell-deleted"))
+        execute(env.home, "DELETE FROM nodes WHERE id = ?", (fresh["goals"][gone]["id"],))
+        answer = gt_send(env, o, gt_full(env.ids), "cell-deleted")
+    assert answer["status"] == "ok" and answer["result"]["duplicate"] is True, answer
+    replay = reply_of(answer)
+    assert replay == {**fresh, "goals": {**fresh["goals"], gone: {"id": fresh["goals"][gone]["id"]}}}, replay
+    assert replay["goals"][kept] == fresh["goals"][kept]
 
 
 @requires_linux_owner
@@ -1064,6 +1173,39 @@ def test_pin10_the_index_tables_are_admitted_as_for_the_other_create(env):
         assert not allows(code, table, column, "temp", trigger), (verb, table, column, trigger)
     for code in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DELETE):
         assert not allows(code, "nodes_fts_config", None, "main", None)
+
+
+def test_pin10_the_index_tables_are_admitted_exactly_as_measured(env):
+    """The authorizer asked about every write on every table of the two indexes, with each trigger and column.
+    Mutant: a table family admitted by name for this op."""
+    allows = env.eo._tool_write_allows(TENSION)
+    env.arm()
+    if env.core._VEC_BACKEND_AVAILABLE:
+        env.core._db_setup_done_paths.add(str((env.home / "knowledge.db").resolve()))
+    conn = env.core._get_db()
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'") if _indexed(r[0])}
+        columns = {t: [r[1] for r in conn.execute("SELECT * FROM pragma_table_info(?)", (t,))] for t in tables}
+    finally:
+        conn.close()
+    assert {"nodes_fts", "nodes_fts_data", "nodes_fts_config"} <= tables
+    # names a larger store or another index option could add: never admitted
+    for extra in ("nodes_fts_vocab", "nodes_fts_content", "vec_nodes_info", "vec_nodes_auxiliary",
+                  "vec_nodes_vector_chunks01", "vec_nodes_metadatachunks00"):
+        columns.setdefault(extra, ["id"])
+    admitted = set()
+    for table, cols in columns.items():
+        for trigger in (None, "nodes_fts_insert", "another_trigger"):
+            for code in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DELETE):
+                if allows(code, table, None, "main", trigger):
+                    admitted.add((VERBS[code], table, None, trigger))
+            admitted |= {("update", table, c, trigger) for c in cols
+                         if allows(sqlite3.SQLITE_UPDATE, table, c, "main", trigger)}
+    expected = {w for w in INDEX_WRITES if w[1] in columns}
+    assert admitted == expected, (sorted(admitted - expected, key=repr), sorted(expected - admitted, key=repr))
+    for write in INDEX_WRITES:  # never in another database
+        code = {v: k for k, v in VERBS.items()}[write[0]]
+        assert not allows(code, write[1], write[2], "temp", write[3]), write
 
 
 @requires_linux_owner
