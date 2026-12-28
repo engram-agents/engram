@@ -171,6 +171,51 @@ MAX_REQUEST_BYTES = 1 * 1024 * 1024  # 1 MiB
 MAX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB -- generous for a JSON control-plane response,
 # small enough to bound a misbehaving owner that never completes a line (round-5 should-fix 1).
 
+# The longest `engram_surface` call the owner's `light` lane takes: characters of `query`, and UTF-8 bytes of
+# `payload_json`. MEASURED values, those of the one row of `engramd_owner.MEASURED_LIGHT`, which reads them from here.
+# Raise them only on a new measurement (#5297).
+SURFACE_QUERY_MAX_CHARS = 64_000
+SURFACE_PAYLOAD_MAX_BYTES = 130_362
+
+
+def cut_surface_args(args: dict) -> dict:
+    """`args` of an `engram_surface` call with very long search text cut to the two limits above, for the callers
+    that build a prompt's recall (the surface daemon and the hook's keyword fallback). It does not depend on any
+    setting: with every `engramd` setting off it still applies.
+
+    The START of the text is kept. `query` becomes its longest prefix for which both limits hold; an `embed_query`
+    string (tail + blank line + query) loses the same text from its end, so it keeps that form. The byte limit counts
+    `json.dumps(args)`, the `payload_json` that `EngramClient.call` writes.
+
+    Returns `args` itself when both limits already hold, when `query` is not a string, or when not even one character
+    fits (a huge tail): the owner then uses its other lane, and the query is never emptied. Never changes `args`,
+    never logs."""
+    query = args.get("query")
+    if not isinstance(query, str):
+        return args
+    embed = args.get("embed_query")
+    extra = max(0, len(embed) - len(query)) if isinstance(embed, str) else 0
+
+    def fits(candidate: dict) -> bool:
+        return len(json.dumps(candidate).encode()) <= SURFACE_PAYLOAD_MAX_BYTES
+
+    def cut(n: int) -> dict:
+        candidate = {**args, "query": query[:n]}
+        if isinstance(embed, str):
+            candidate["embed_query"] = embed[: n + extra]
+        return candidate
+
+    if len(query) <= SURFACE_QUERY_MAX_CHARS and fits(args):
+        return args
+    low, high = 0, min(len(query), SURFACE_QUERY_MAX_CHARS)
+    while low < high:  # the payload grows with n: find the largest n that fits
+        mid = (low + high + 1) // 2
+        if fits(cut(mid)):
+            low = mid
+        else:
+            high = mid - 1
+    return cut(low) if low else args
+
 
 # ---------------------------------------------------------------------------
 # Result types -- Ok / Unavailable / Rejected, distinct at the type level

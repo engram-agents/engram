@@ -276,7 +276,20 @@ def handle_client(conn, client):
             # engram_surface calls (from an agent, not this daemon) don't pay
             # for or receive the raw vector.
             args["include_query_embedding"] = True
-            result = _client.call("engram_surface", args)
+            # #5297: very long text is cut so that the recall can run on the owner's fast connection.
+            if PROJECT_DIR not in sys.path:
+                sys.path.insert(0, PROJECT_DIR)
+            from engramd_client import cut_surface_args
+            sent = cut_surface_args(args)
+            if sent is not args:
+                try:  # lengths only, never the text
+                    lengths = ", ".join(
+                        f"{name} {len(args[name])} -> {len(sent[name])} chars"
+                        for name in ("query", "embed_query") if isinstance(args.get(name), str))
+                    print(f"[engram-daemon] recall text cut: {lengths}", file=sys.stderr)
+                except Exception:
+                    pass  # a failing stderr must not change the reply
+            result = _client.call("engram_surface", sent)
             response = {"status": "ok", "result": result}
             # #5463: a refused or failed recall is not sent as an answer.
             _, refusal = read_daemon_reply(response)

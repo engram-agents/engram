@@ -431,9 +431,9 @@ MEASURED_LIGHT = (
     _LightRow(
         tool="engram_surface",
         index="usable",
-        max_payload_bytes=130_362,
+        max_payload_bytes=ec.SURFACE_PAYLOAD_MAX_BYTES,
         fields={
-            "query": _Text(max_chars=64_000),
+            "query": _Text(max_chars=ec.SURFACE_QUERY_MAX_CHARS),
             "top_k": _IntRange(1, 10),
             "semantic": _Fixed(True),
             "embed_query": _Text(or_absent=True),
