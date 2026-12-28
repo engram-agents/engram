@@ -106,6 +106,12 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- The recall of a very long prompt searches only its beginning. The recall daemon and the prompt hook's keyword
+  fallback cut the search text to at most 64,000 characters and 130,362 bytes of arguments (non-ASCII text reaches
+  the byte limit first, Chinese at about 21,700 characters). Words after the cut do not take part in the recall. The
+  daemon logs the lengths, not the text. This applies with every setting. With `engramd.embedding_reads_via_owner` on,
+  the daemon's call for such a prompt now fits the owner's `light` connection; the keyword fallback still runs on
+  `heavy`. `engram_query` and direct `engram_surface` calls are not cut (part of #5297).
 - `engram_embedding_cluster` compares its nodes in one similarity matrix instead of one cosine call per pair, so
   large inputs are much faster. Pairs within 1e-9 of the threshold are still decided by the old per-pair
   calculation, so the clusters are unchanged (part of #5297).
