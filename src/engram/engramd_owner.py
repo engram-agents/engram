@@ -5859,7 +5859,7 @@ class EngramdOwner:
                     _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)
             self._owner_conn = None
             self._client_read_conn = None
-            self._retire_tool_read_conn(park=True)  # #5297: the third connection, parked with the other two
+            self._retire_tool_read_conn(park=True)  # #5297: the two lanes' connections, parked with the other two
         self._client_read_gate = None
         # #3882: the maintenance lock goes LAST -- after both connections are closed, so a repair tool that
         # takes it next never meets an open owner connection. NOT on a displaced substrate or after a stuck publish build: there the two
@@ -5909,7 +5909,7 @@ class EngramdOwner:
             except sqlite3.Error:
                 pass
             self._client_read_conn = None
-        # #5297: the tool-read connection is closed (or parked, when displaced / stuck) with the other two.
+        # #5297: the two tool-read connections are closed (or parked, when displaced / stuck) with the other two.
         self._retire_tool_read_conn(park=self._displaced or self._publish_stuck)
 
     def wait_forever(self) -> None:
