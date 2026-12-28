@@ -1,6 +1,6 @@
 """The bodies and registries of the fourteen in-place-update and edge tools (#5437, unit S-4.1 of #2652) and of
 the six focus tools that write (#5449, unit S-4.2; flag `engramd.focus_via_owner`), and of the node-creating tools
-(unit S-4.3 of #2652; flag `engramd.creates_via_owner`; `engram_ask` so far).
+(unit S-4.3 of #2652; flag `engramd.creates_via_owner`; `engram_ask` and `engram_goal_tension` so far).
 
 The decorated wrappers stay in `server.py` with the same name, signature and docstring. Each calls `run_body` here
 (flag `engramd.updates_via_owner` OFF, the default) or asks the engramd owner to run it (flag ON). The owner calls
@@ -39,7 +39,7 @@ FOCUS_WRITES = FOCUS_WRITE_OPS
 #: The node-creating tools. Each takes, beside its payload, the block with the vector the server computed.
 CREATE_WRITES = CREATE_WRITE_OPS
 #: The reply key that holds the id each create hands out.
-CREATED_ID_KEYS = {"engram_ask": "question_id"}
+CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_id"}
 
 _DEACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
 _ACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
@@ -62,6 +62,7 @@ _FOCUS_LOAD_FIELDS = frozenset({"name", "if_active"})
 _FOCUS_SWAP_FIELDS = frozenset({"save_as", "load", "description"})
 _FOCUS_DELETE_SET_FIELDS = frozenset({"name"})
 _ASK_FIELDS = frozenset({"question", "context_ids", "category", "lacks", "bears_on"})
+_GOAL_TENSION_FIELDS = frozenset({"goal_id_a", "goal_id_b", "description", "analysis"})
 
 
 # --- the bodies -------------------------------------------------------------------------------------------
@@ -313,13 +314,29 @@ def engram_ask(payload_json, finish):
     return finish(_derive_mod._ask_impl(**params))
 
 
+def engram_goal_tension(payload_json, finish):
+    params, err = _checked(payload_json, _GOAL_TENSION_FIELDS)
+    if err:
+        return err
+    return finish(_epistemic_mod._goal_tension_impl(**params))
+
+
+def _filled(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 def new_node_fields(tool: str, params: dict) -> "dict | None":
     """The fields of the node `tool` would create that its vector is made from, as `_embedding_text_from_fields`
     takes them; None when the body will refuse the call for want of them."""
     if tool == "engram_ask":
         question = params.get("question")
-        if isinstance(question, str) and question.strip():
+        if _filled(question):
             return {"node_type": "question", "claim": question}
+    if tool == "engram_goal_tension":
+        # `analysis` is joined as the body joins it, whatever its type: a number or a bool is stored as text.
+        if all(_filled(params.get(key)) for key in ("goal_id_a", "goal_id_b", "description")):
+            return {"node_type": "goal_tension",
+                    "claim": _epistemic_mod._goal_tension_claim(params["description"], params.get("analysis"))}
     return None
 
 
@@ -372,6 +389,8 @@ def run_body(tool: str, payload_json: str, finish=None) -> str:
         return engram_focus_delete_set(payload_json, finish)
     if tool == "engram_ask":
         return engram_ask(payload_json, finish)
+    if tool == "engram_goal_tension":
+        return engram_goal_tension(payload_json, finish)
     raise KeyError(tool)
 
 
@@ -402,6 +421,7 @@ RETRY_CLASSES = {
     "engram_focus_swap": "by_set_names",  # two different names: a repeat of a landed swap is refused
     "engram_focus_delete_set": "refused_if_landed",
     "engram_ask": "appends",  # a second run creates a second question
+    "engram_goal_tension": "appends",  # a second run creates a second tension
 }
 
 _LIST_FOCUSED, _FOCUS_SETS = "engram_list_focused", "engram_focus_sets"
@@ -446,7 +466,7 @@ def retry_remedy(tool: str, params: dict) -> str:
 #: The read tool a create names when it can give no id.
 SEARCH_TOOL = "engram_query"
 #: The text of a create that a search can be made with, per tool.
-_CREATED_TEXT_FIELDS = {"engram_ask": "question"}
+_CREATED_TEXT_FIELDS = {"engram_ask": "question", "engram_goal_tension": "description"}
 
 
 def search_step(tool: str) -> str:
@@ -603,6 +623,11 @@ REPLY_FIELDS = {
     "engram_ask": _fields("status question_id embedding_failure",
                           "question message category lacks bears_on context_nodes embedding_failure.detail "
                           "embedding_failure.message"),
+    # Both goals' claims are node text: never stored, read back for the reply.
+    "engram_goal_tension": _fields(
+        "status tension_id embedding_failure goals goals.goal_a.id goals.goal_b.id",
+        "description analysis embedding_failure.detail embedding_failure.message",
+        "goals.goal_a.claim goals.goal_b.claim"),
 }
 
 # --- the focus replies ------------------------------------------------------------------------------------
@@ -781,6 +806,23 @@ def _failure_block(form: dict, block: "dict | None") -> dict:
     return reply
 
 
+_GOALS_KEY = "goals"
+
+
+def _goals_form(tool: str, declared: dict, goals: dict) -> dict:
+    """The stored form of the nested `goals` field, by its declared sub-paths. A sub-key with no declared class
+    raises ValueError."""
+    form: dict = {}
+    for side, goal in goals.items():
+        form[side] = {}
+        for key, value in goal.items():
+            path = f"{_GOALS_KEY}.{side}.{key}"
+            if path not in declared:
+                raise ValueError(f"{tool}: the reply key {path!r} has no declared field class")
+            form[side][key] = None if declared[path] in (_E, _R) else value
+    return form
+
+
 def minimal_form(tool: str, reply: dict, indexes: "dict | None" = None) -> dict:
     """The stored form of a success reply: every `scalar` value as it is, every `echo` and `store_read` field
     present (so key order is kept) but empty, and the post-commit slot under its stored name. No free text: a key
@@ -801,6 +843,8 @@ def minimal_form(tool: str, reply: dict, indexes: "dict | None" = None) -> dict:
                          for k, v in value.items()}
         elif key == "edge" and isinstance(value, dict):
             form[key] = {k: (None if declared.get(f"edge.{k}") == _E else v) for k, v in value.items()}
+        elif key == _GOALS_KEY and isinstance(value, dict):
+            form[key] = _goals_form(tool, declared, value)
         elif key == "field_traces_delta":
             # The old value stays in the node: the row holds where to read it.
             form[key] = {field: {"index": (indexes or {}).get(field), "changed_at": entry.get("changed_at")}
@@ -833,6 +877,9 @@ def echo_values(tool: str, params: dict) -> dict:
                 "category": params.get("category"), "lacks": params.get("lacks"),
                 "bears_on": _derive_mod._ask_bears_on_ids(params.get("bears_on", "")),
                 "context_nodes": _derive_mod._ask_context_ids(params.get("context_ids", ""))}
+    if tool == "engram_goal_tension":
+        return {"description": params.get("description"),
+                "analysis": params.get("analysis") or _epistemic_mod._NOT_ANALYZED}
     if tool in ("engram_register_exemplar", "engram_lesson_register_incident"):
         return {"edge.note": params.get("note") or None}
     return {}
@@ -858,6 +905,11 @@ def store_values(conn, tool: str, form: dict) -> dict:
         node = _node(conn, form.get("target_id"))
         if node is not None:
             out["target_claim"] = node[0]
+    elif tool == "engram_goal_tension":
+        for side, goal in form.get(_GOALS_KEY, {}).items():
+            node = _node(conn, goal.get("id"))
+            if node is not None:
+                out[f"{_GOALS_KEY}.{side}.claim"] = node[0]
     elif tool == "engram_add_special_moment":
         node = _node(conn, form.get("person_id"))
         if node is not None:
@@ -924,6 +976,12 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
             reply[key] = _failure_block(value, block)
         elif key == "edge" and isinstance(value, dict):
             reply[key] = {k: echoed.get(f"edge.{k}", v) for k, v in value.items()}
+        elif key == _GOALS_KEY and isinstance(value, dict):
+            # A `store_read` sub-field whose node is no longer there is left out.
+            reply[key] = {
+                side: {k: stored.get(f"{key}.{side}.{k}", v) for k, v in goal.items()
+                       if declared[f"{key}.{side}.{k}"] != _R or f"{key}.{side}.{k}" in stored}
+                for side, goal in value.items()}
         elif key == "field_traces_delta":
             old = stored.get("field_traces_delta", {})
             reply[key] = {field: {**({"prior_value": old[field]} if field in old else {}),
@@ -953,7 +1011,7 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
 #: The tools whose body reaches a cache rebuild or the enactment reset. A cell measures this against the bodies.
 POST_COMMIT_TOOLS = frozenset({
     "engram_add_edge", "engram_remove_edge", "engram_retype_edge", "engram_update_lesson",
-    "engram_lesson_register_incident", "engram_register_exemplar",
+    "engram_lesson_register_incident", "engram_register_exemplar", "engram_goal_tension",
 })
 
 #: Run when a committed write's own list of post-commit calls cannot be recovered (its reply was too large to
