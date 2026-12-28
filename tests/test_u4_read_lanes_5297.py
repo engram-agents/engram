@@ -401,6 +401,37 @@ def test_cell_04_recall_over_its_limits_waits_at_most_half_a_second_for_the_heav
         assert len(lock.timeouts) == 1 and 0 <= lock.timeouts[0] <= 0.5, lock.timeouts
 
 
+def test_cell_04_recall_has_one_budget_over_both_lanes(fx, monkeypatch):
+    """Recall's 0.5 s is ONE budget: what the wait for `light` took is gone for `heavy`. The owner's clock is driven
+    (frozen, and moved 0.3 s by taking `light`'s lock), so no real time enters; the request deadline is computed
+    from the same clock and stays 5 s ahead. Wrong build: 0.5 s for each lane."""
+    now = [time.monotonic()]
+
+    class Clock:
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def monotonic(self):
+            return now[0]
+
+    class SlowToTake(RecLock):
+        def acquire(self, blocking=True, timeout=-1):
+            now[0] += 0.3
+            return super().acquire(blocking, timeout)
+
+    with fx.owner() as o:
+        seen = spy_bodies(fx, o, monkeypatch, stub=_no_match)
+        o._light.lock = first = SlowToTake()
+        o._heavy.lock = second = RecLock(held=True)
+        with monkeypatch.context() as driven:
+            driven.setattr(fx.eo, "time", Clock())
+            reply = surface(fx, o, light(top_k=11))
+        assert first.timeouts == [0.5] and not first.locked(), first.timeouts
+        assert len(second.timeouts) == 1 and 0 < second.timeouts[0] <= 0.25, second.timeouts
+        assert refused(reply, "read_lane_busy") and "heavy" in reply["detail"], reply
+        assert seen == [], seen
+
+
 def test_cell_04_the_remaining_time_bounds_the_wait_when_it_is_less(fx):
     with fx.owner() as o:
         o._light.lock = lock = RecLock(held=True)
