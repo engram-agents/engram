@@ -1,8 +1,10 @@
 """Cells for the cut of very long recall text (part of #5297).
 
 The surface daemon and the hook's keyword fallback cut the `engram_surface` arguments to the limits of the one
-measured row of `engramd_owner.MEASURED_LIGHT`, through `engramd_client.cut_surface_args`, so such a recall can run
-on the owner's `light` connection. The numbered cells are those of the spec, with their numbers in the test names.
+measured row of `engramd_owner.MEASURED_LIGHT`, through `engramd_client.cut_surface_args`. With
+`engramd.embedding_reads_via_owner` on, the daemon's call then fits the owner's `light` row; the fallback's call never
+does, and there the cut keeps the owner request under `MAX_REQUEST_BYTES`. With the setting off neither applies.
+The numbered cells are those of the spec, with their numbers in the test names.
 
 The limits are written here as literals: a cell that read them from the code would follow a wrong number.
 """
@@ -291,6 +293,27 @@ def test_cell_04_the_fallback_cuts_and_stays_keyword_only(home, monkeypatch, ch)
     assert args["semantic"] is False
     assert args["query"].startswith(MARK)
     _assert_maximal({"query": prompt, "top_k": 10, "semantic": False}, args)
+
+
+@requires_linux_owner
+def test_cell_04_a_very_long_chinese_fallback_stays_a_request_the_owner_takes(home, monkeypatch):
+    """With the owner reading: uncut, the request line is over the client's cap; cut, it is under it, and it is still
+    not a `light` call."""
+    import engram_tool_reads
+    import engramd_owner
+
+    def request_line(args: dict) -> bytes:
+        """The line as `engramd_client._call_mapped` writes it, with the vectors block of a keyword search."""
+        params = {"payload_json": json.dumps(args),
+                  "vectors": {"model": "m", "available": False, "texts": [], "data": []}}
+        request = {"contract_version": ec.CONTRACT_VERSION, "method": SURFACE, "params": params, "request_id": None}
+        return (json.dumps(request, allow_nan=False) + "\n").encode("utf-8")
+
+    prompt = "\u4e2d" * 150_000
+    ((_, args),) = _fallback(monkeypatch, prompt)
+    assert len(request_line({"query": prompt, "top_k": 10, "semantic": False})) > ec.MAX_REQUEST_BYTES
+    assert len(request_line(args)) <= ec.MAX_REQUEST_BYTES
+    assert engramd_owner._covered_states(engram_tool_reads, SURFACE, json.dumps(args)) == frozenset()
 
 
 # ===================================================================================================== 5

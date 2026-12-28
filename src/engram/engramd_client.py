@@ -183,6 +183,10 @@ def cut_surface_args(args: dict) -> dict:
     that build a prompt's recall (the surface daemon and the hook's keyword fallback). It does not depend on any
     setting: with every `engramd` setting off it still applies.
 
+    With `engramd.embedding_reads_via_owner` on, the daemon's call then fits the owner's `light` row. The fallback's
+    call (`semantic: false`) never does: it runs on `heavy`, where the cut keeps the request under
+    `MAX_REQUEST_BYTES`. With the setting off the search runs in the caller's process and neither applies.
+
     The START of the text is kept. `query` becomes its longest prefix for which both limits hold; an `embed_query`
     string (tail + blank line + query) loses the same text from its end, so it keeps that form. The byte limit counts
     `json.dumps(args)`, the `payload_json` that `EngramClient.call` writes.
