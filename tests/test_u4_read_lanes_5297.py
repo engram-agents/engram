@@ -256,6 +256,15 @@ def _sized(extra_chars: int, ch: str) -> str:
     return text
 
 
+def _unescaped(chars: int, over: bool) -> str:
+    """A payload written with `ensure_ascii=False` whose query is `chars` Chinese characters: under the byte limit
+    when counted in characters, and over it in UTF-8 bytes iff `over`."""
+    text = json.dumps(light(query="\u4e2d" * chars), ensure_ascii=False)
+    assert chars < ROW_QUERY_CHARS and len(text) < ROW_PAYLOAD_BYTES
+    assert (len(text.encode("utf-8")) > ROW_PAYLOAD_BYTES) is over
+    return text
+
+
 _RAW = json.dumps(light())
 ROUTES = {
     "base": (light, "light"),
@@ -268,6 +277,8 @@ ROUTES = {
     "bytes_over_limit": (lambda: _sized(1, "é"), "heavy"),
     "bytes_at_limit_beyond_bmp": (lambda: _sized(0, "\U0001F600"), "light"),
     "bytes_over_limit_beyond_bmp": (lambda: _sized(1, "\U0001F600"), "heavy"),
+    "unescaped_over_byte_limit": (lambda: _unescaped(50_000, over=True), "heavy"),
+    "unescaped_inside_byte_limit": (lambda: _unescaped(40_000, over=False), "light"),
     "top_k_11": (lambda: light(top_k=11), "heavy"),
     "top_k_0": (lambda: light(top_k=0), "heavy"),
     "top_k_negative": (lambda: light(top_k=-1), "heavy"),
@@ -298,7 +309,7 @@ ROUTES = {
 @pytest.mark.parametrize("case", sorted(ROUTES))
 def test_cell_02_a_row_covers_a_call_only_inside_its_limits(fx, monkeypatch, case):
     """Wrong builds: route by tool name only; the limit on characters only; on bytes only; `<` for `<=`; bytes
-    counted on the decoded text."""
+    counted on the decoded text; bytes counted as characters."""
     make, lane = ROUTES[case]
     with fx.owner() as o:
         seen = spy_bodies(fx, o, monkeypatch, stub=_no_match)
@@ -1096,3 +1107,31 @@ def test_c10_a_slow_light_body_is_warned_once_an_hour_and_counted_in_the_ping(fx
         clock[0] += 3600
         ask()
         assert len(lines()) == 2 and _ping(fx, o)["slow_light_holds"] == {SURFACE: 3}
+
+
+def test_c10_a_call_that_only_looked_at_the_index_on_light_is_not_a_slow_light_body(fx, monkeypatch, caplog):
+    """The count and the warning say that a measured row no longer holds, so a long hold in which no body ran on
+    light adds nothing. The same hold around a body on light is counted. Wrong build: count every light hold."""
+    clock = [1000.0]
+
+    def lines():
+        return [r.getMessage() for r in caplog.records if "light lane" in r.getMessage()]
+
+    with caplog.at_level("WARNING", logger="engramd_owner"), fx.owner() as o:
+        o._hold_clock = lambda: clock[0]
+        seen = spy_bodies(fx, o, monkeypatch, stub=_no_match)
+        real = o._index_usable
+
+        def slow_look(core, lane):
+            if lane is o._light:
+                clock[0] += 0.75  # the time passes on light, before it is known where the body runs
+            return real(core, lane)
+
+        monkeypatch.setattr(o, "_index_usable", slow_look)
+        body_of(surface(fx, o, light(top_k=11)))  # no row covers it: light looks at the index, heavy runs the body
+        assert seen == [(SURFACE, "heavy")] and clock[0] == 1000.75, (seen, clock)
+        assert lines() == [] and "slow_light_holds" not in _ping(fx, o)
+        body_of(surface(fx, o, light()))
+        assert seen[1:] == [(SURFACE, "light")] and clock[0] == 1001.5, (seen, clock)
+        assert len(lines()) == 1 and "0.75" in lines()[0], lines()
+        assert _ping(fx, o)["slow_light_holds"] == {SURFACE: 1}
