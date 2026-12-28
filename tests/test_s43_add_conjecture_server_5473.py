@@ -454,6 +454,29 @@ def test_c11_a_refused_call_changes_no_flag(env, monkeypatch, name, payload, err
         assert store_rows(home) == before and ledger_rows(home, CONJECTURE) == []
 
 
+@pytest.mark.parametrize("name,payload,error", CJ_REFUSALS, ids=REFUSAL_IDS)
+def test_a_call_the_body_refuses_is_not_embedded(env, monkeypatch, name, payload, error):
+    """Wrong builds: the server embedding without looking at the claim, the basis, the summary's length or the
+    confidence."""
+    with env.on() as o:
+        fake = env.embedder(monkeypatch)
+        reply = json.loads(on_call(env, o, env.text(payload)))
+    assert reply == {"error": error(env.ids)}, reply
+    assert fake.embeds == [], fake.embeds
+
+
+@pytest.mark.parametrize("field", ["claim", "recall_summary"])
+def test_a_call_whose_row_cannot_hold_its_text_is_not_embedded(env, monkeypatch, field):
+    """The insert refuses a row with half an emoji, so today's path never reaches the embedder. Wrong build: the
+    server's "row text" without that field."""
+    with env.on() as o:
+        fake = env.embedder(monkeypatch)
+        with contextlib.suppress(Exception):
+            env.call(CONJECTURE, json.dumps({**cj_plain(env.ids), field: "cut \ud83d"}))
+        asked_owner(o, CONJECTURE)
+    assert fake.embeds == [], fake.embeds
+
+
 BAD_VECTORS = {
     "short": (lambda t: fake_vector(t)[:-1], REASON_DIMENSION),
     "long": (lambda t: fake_vector(t) + [0.5], REASON_DIMENSION),

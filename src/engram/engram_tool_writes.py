@@ -336,6 +336,15 @@ def _filled(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _is_number(value) -> bool:
+    """True when `float(value)`, which the conjecture body applies to its confidence, succeeds."""
+    try:
+        float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return True
+
+
 def new_node_fields(tool: str, params: dict) -> "dict | None":
     """The fields of the node `tool` would create that its vector is made from, as `_embedding_text_from_fields`
     takes them; None when the body will refuse the call for want of them."""
@@ -354,7 +363,8 @@ def new_node_fields(tool: str, params: dict) -> "dict | None":
         # The summary and keywords are normalised by the body's own function: the row holds those, not the typed ones.
         summary, keywords, _, _, error = core._validate_recall_fields(
             params.get("recall_summary"), params.get("recall_keywords"))
-        if _filled(params.get("claim")) and _filled(params.get("basis")) and not error:
+        if (_filled(params.get("claim")) and _filled(params.get("basis")) and not error
+                and _is_number(params.get("initial_confidence", core.CONJECTURE_CONFIDENCE_DEFAULT))):
             return {"node_type": "conjecture", "claim": params["claim"], "recall_summary": summary or None,
                     "recall_keywords": json.dumps(keywords) if keywords else None}
     return None
