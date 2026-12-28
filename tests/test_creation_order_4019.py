@@ -3,8 +3,10 @@
 A time service may set the wall clock back between two creations. The later node then has the earlier stamp, and
 supersede and retract refused a valid pair. Within one id prefix the number comes from one counter, so it is the
 creation order. Across prefixes the stamps still decide, and there the two rules together are not one order (found
-in the design read). Supersede and retract cannot be led in a circle by that: a node that was replaced is no
-longer current, and only a current node may be a replacement. add_edge has no such guard and keeps the stamps.
+in the design read). A circle made only of replacements cannot close: a node that was replaced is no
+longer current, and only a current node may be a replacement. With a derivation in it a circle can close in the stored
+edges, but never among current nodes, because a replacement edge ends at a node that is not current. add_edge has no such
+guard and keeps the stamps.
 """
 import atexit
 import importlib
@@ -180,6 +182,28 @@ def test_no_circle_of_replacements_after_a_clock_step(store, order, first_verb):
     assert refused and "is not current" in refused[-1], results
     replaced = store.sql("SELECT COUNT(*) FROM edges WHERE relation IN ('supersedes', 'retracts')")[0][0]
     assert replaced == 3 - len(refused) < 3
+
+
+def test_a_circle_with_a_derivation_in_it_is_never_among_current_nodes(store):
+    """A known limit, found in the design read: after a clock step a retract whose replacement has another prefix may
+    name an older node (the stamps decide, as before #4019). With the supersede before it, three stored edges then form
+    a circle. Two of its nodes are no longer current, so the graph of current nodes stays free of circles."""
+    other = store.ob(1.0)
+    observation = store.ob(10.5)
+    first = store.dv(10.7, observation)
+    second = store.dv(10.0, other)  # after the step
+    assert "error" not in store.supersede(old=first, new=second)
+    assert "error" not in store.retract(second, observation)
+    circle = [(first, "derives_from", observation), (observation, "retracts", second), (second, "supersedes", first)]
+    for edge in circle:
+        assert store.sql("SELECT COUNT(*) FROM edges WHERE source_id = ? AND relation = ? AND target_id = ?",
+                         *edge)[0][0] == 1, edge
+    conn = store.core._get_db()
+    try:
+        report = importlib.import_module("engram_dag_conformance").check_dag_conformance(conn)
+    finally:
+        conn.close()
+    assert report["cycle_found"] is False
 
 
 # --- the two reports ----------------------------------------------------------------------------------------------
