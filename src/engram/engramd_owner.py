@@ -8224,12 +8224,14 @@ class EngramdOwner:
         return missing
 
     def _run_tool_read_body(self, tool_reads, lane: _ToolReadLane, name: str, args: tuple,
-                            execution_deadline: float, lending=None, held=None, covered=frozenset()):
+                            execution_deadline: float, lending=None, held=None, covered=frozenset(),
+                            must_have_index: bool = False):
         """Run ONE body on `lane`'s connection, under the request deadline; called with `lane.lock` held.
         -> ("ok", <the body's return value>), ("rejected", <a wire rejection dict>), for
         `engram_query_pattern` alone ("needs_vectors", <the texts to lend>), or, on the light lane alone,
         ("heavy", None): no row covers the call in the lane's index state (`covered` = the states a row covers
-        it in), nothing ran, run it on the heavy lane. `lending` is None, or
+        it in), nothing ran, run it on the heavy lane. `must_have_index`: refuse the call if the lane's index is not
+        usable. `lending` is None, or
         (vectors, model, available) to lend the embedder for the call. `held` is None, or a list that takes the
         body's calibration write (`hold_pattern_telemetry`), for the caller to run if it answers. If the deadline stopped ANY statement of the
         body, the reply is the deadline rejection, whatever the body returned or raised (a body may swallow the
@@ -8264,7 +8266,7 @@ class EngramdOwner:
                 usable = self._index_usable(core, lane)
             if lane is self._light:
                 state = "usable" if usable else "missing"
-                if asks_index and not usable and not any(row.index == "missing" for row in _rows_for(name)):
+                if must_have_index and not usable:
                     rejection = self._vector_index_unavailable(name)
                 elif state not in covered:
                     elsewhere = True
@@ -8371,16 +8373,20 @@ class EngramdOwner:
         held = [] if name == "engram_query_pattern" else None
         payload_json = args[0] if args else None
         covered = _covered_states(tool_reads, name, payload_json)
-        # The index state is that of `light`, so a recall that is refused without its row asks `light` first.
-        on_light = bool(covered) or (
-            name == "engram_surface" and tool_reads.surface_asks_semantic(payload_json)
-            and not any(row.index == "missing" for row in _rows_for(name)))
+        # Recall is refused without the index only if its search would reach it: semantic search asked, an embedder
+        # that is there (`available`), and no `missing` row to answer by keywords. The index state is that of
+        # `light`, so such a recall asks `light` first.
+        must_have_index = (
+            name == "engram_surface" and lending[2]
+            and not any(row.index == "missing" for row in _rows_for(name))
+            and tool_reads.surface_asks_semantic(payload_json))
+        on_light = bool(covered) or must_have_index
         wait_ends = time.monotonic() + SURFACE_LOCK_WAIT_S
 
         def run_on(lane: _ToolReadLane):
             def run(execution_deadline: float):
                 return self._run_tool_read_body(
-                    tool_reads, lane, name, args, execution_deadline, lending, held, covered)
+                    tool_reads, lane, name, args, execution_deadline, lending, held, covered, must_have_index)
 
             bounded = {}
             if name == "engram_surface":

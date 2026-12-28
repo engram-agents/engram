@@ -18,15 +18,17 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
-- The engramd owner now runs tool reads on two connections, each with its own lock, so a slow tool no longer holds
-  up the recall of a prompt (part of #5297). Only the server settings `engramd.tool_reads_via_owner` and
-  `engramd.embedding_reads_via_owner` reach this; both stay off. An `engram_surface` call inside the limits it was
-  measured at runs on the first (`light`) connection; every other tool read runs on the second (`heavy`).
-  `engram_surface` waits at most 0.5 s for a connection and then answers `read_lane_busy`. The owner no longer runs
-  the slow Python similarity loop: without a usable vector index, `engram_surface` with semantic search and the two
-  embedding patterns of `engram_query_pattern` are refused as `vector_index_unavailable`, `engram_query` searches by
-  keywords and says so, and `engram_surface` with `"semantic": false` answers as before. A `light` call that holds
-  its connection over 0.5 s is logged at most once an hour per tool and counted in the ping reply
+- The engramd owner now runs tool reads on two connections, each with its own lock, so a slow tool no longer holds up a
+  recall that is inside the limits it was measured at (part of #5297). Only the server settings
+  `engramd.tool_reads_via_owner` and `engramd.embedding_reads_via_owner` reach this; both stay off. An `engram_surface`
+  call inside the limits it was measured at runs on the first (`light`) connection; every other tool read runs on the
+  second (`heavy`). `engram_surface` waits at most 0.5 s for a connection and then answers `read_lane_busy`. The owner
+  no longer runs the slow Python similarity loop: without a usable vector index, `engram_surface` with semantic search
+  and the two embedding patterns of `engram_query_pattern` are refused as `vector_index_unavailable`, `engram_query`
+  searches by keywords and says so. `engram_surface` with `"semantic": false` needs no index; it runs on `heavy`, so
+  while a slow tool holds that connection it gets `read_lane_busy` after 0.5 s (before, it waited). Without an
+  embedding vector (embedder off or failing) recall is not refused for the index, it answers by keywords. A `light`
+  call that holds its connection over 0.5 s is logged at most once an hour per tool and counted in the ping reply
   (`slow_light_holds`).
 - `engram_surface` can now run in the engramd owner (first part of unit S-3b of #2652, part of #5438). The setting is
   `engramd.embedding_reads_via_owner` in `config.json`; it is off unless the value is the boolean `true`, and it is

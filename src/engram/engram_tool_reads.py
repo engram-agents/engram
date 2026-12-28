@@ -97,27 +97,38 @@ def pattern_texts(conn, payload_json):
     return _query_mod._pattern_texts(conn, **params)
 
 
+def _routing_params(payload_json):
+    """The params of `payload_json` for the owner's three questions below, or None: the body refuses it, or parsing
+    it raises. They are asked outside the body's error guard, so nothing may leave here; the body then meets the same
+    payload and answers for it."""
+    try:
+        params, err = _parse_payload(payload_json)
+    except Exception:  # noqa: BLE001 -- e.g. ValueError (a very long integer), RecursionError (deep nesting)
+        return None
+    return None if err else params
+
+
 def surface_asks_semantic(payload_json):
     """For the owner (#5297): True iff the `engram_surface` body would run this payload and search by embedding.
     False for a payload the body refuses, and for `"semantic": false` (exactly JSON false): neither needs the
     vector index."""
-    params, err = _parse_payload(payload_json)
-    if err or set(params) - _SURFACE_FIELDS or "query" not in params:
+    params = _routing_params(payload_json)
+    if params is None or set(params) - _SURFACE_FIELDS or "query" not in params:
         return False
     return params.get("semantic", True) is not False
 
 
 def query_asks_semantic(payload_json):
     """`surface_asks_semantic` for `engram_query`, which has no `semantic` field: every call it runs searches."""
-    params, err = _parse_payload(payload_json)
-    return not (err or set(params) - _QUERY_FIELDS or "query" not in params)
+    params = _routing_params(payload_json)
+    return not (params is None or set(params) - _QUERY_FIELDS or "query" not in params)
 
 
 def pattern_needs_index(payload_json):
     """For the owner (#5297): True iff the `engram_query_pattern` body would run this payload and its pattern
     searches by embedding. A payload the body refuses, or fails on, is False, so it gets the body's own answer."""
-    params, err = _parse_payload(payload_json)
-    if err or set(params) - _QUERY_PATTERN_FIELDS:
+    params = _routing_params(payload_json)
+    if params is None or set(params) - _QUERY_PATTERN_FIELDS:
         return False
     name, preset = params.get("pattern_name"), params.get("preset", "balanced")
     if not isinstance(name, str) or name not in _query_mod.EMBEDDING_PATTERNS:
