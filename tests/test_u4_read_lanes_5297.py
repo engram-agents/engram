@@ -1,7 +1,9 @@
 """Cells for U4 of #5297, shape A: a second read connection for slow tools in the engramd owner.
 
 The sixteen numbered cells are those of the design note (version 2), with their numbers in the test names; 16b is
-the parent's amendment A1. The `c10`, `a4` and `a6` cells cover contract lines that have no numbered cell.
+the parent's amendment A1. The `c10`, `a4` and `a6` cells cover contract lines that have no numbered cell. The `x1`
+and `x2` cells pin two properties of the lane locks: the light lock is freed by a failed call, and no lane lock
+reaches across stores.
 
 The names the cells rely on:
   * `engramd_owner._ToolReadLane` (name, conn, lent, vec_failed, lock, closed); the owner holds `_light` and `_heavy`;
@@ -18,6 +20,7 @@ import ast
 import contextlib
 import importlib.util
 import json
+import shutil
 import socket
 import sqlite3
 import sys
@@ -31,8 +34,8 @@ from _short_socket import short_socket_path
 from test_engram_surface_hook_critical_warning import _load_hook_module
 from test_in_turn_recall import _clean_stub_idf  # noqa: F401 -- autouse fixture the hook run below needs
 from test_s3b_embedding_reads_5438 import (
-    PATTERN, PATTERNS, QUERY, QUERY_TEXT, SRC, SURFACE, EmbedEnv, Tap, _ask_with_deadline, _break_vector_extension,
-    normalise, pattern_payload, standin,
+    _SLOW_SQL, PATTERN, PATTERNS, QUERY, QUERY_TEXT, SRC, SURFACE, EmbedEnv, Tap, _ask_with_deadline,
+    _break_vector_extension, normalise, pattern_payload, standin,
 )
 from test_semantic_search_failed_5453 import HOOK_LINE, NOTE, _hook_context
 
@@ -1135,3 +1138,81 @@ def test_c10_a_call_that_only_looked_at_the_index_on_light_is_not_a_slow_light_b
         assert seen[1:] == [(SURFACE, "light")] and clock[0] == 1001.5, (seen, clock)
         assert len(lines()) == 1 and "0.75" in lines()[0], lines()
         assert _ping(fx, o)["slow_light_holds"] == {SURFACE: 1}
+
+
+# ===================================================================================================== X1, X2
+
+
+@pytest.mark.parametrize("ending,reason", [("exception", "tool_read_body_failed"), ("deadline", "deadline_exceeded")])
+def test_x1_the_light_lock_is_free_after_a_light_call_that_failed(fx, monkeypatch, ending, reason):
+    """Cell 07 is for the heavy lock. Wrong builds: the light lock released only after a call that answered; not
+    released when the deadline's interrupt leaves the body."""
+    ran = []
+
+    with fx.owner() as o:
+        body_of(surface(fx, o, light(), QUERY_TEXT))  # `light` is open before the call that fails
+
+        def failing(*_args):
+            ran.append(lane_of(fx, o))
+            if ending == "exception":
+                raise ValueError("body")
+            time.sleep(1.2)
+            fx.core._get_db().execute(_SLOW_SQL).fetchall()  # the interrupt leaves the body
+            return "{}"
+
+        with monkeypatch.context() as broken:
+            broken.setattr(sys.modules["engram_tool_reads"], SURFACE, failing)
+            params = {"payload_json": json.dumps(light()), "vectors": fx.vectors(QUERY_TEXT)}
+            reply = _ask_with_deadline(fx, o, SURFACE, params, 1.0 if ending == "deadline" else 20.0)
+        assert refused(reply, reason) and ran == ["light"], (reply, ran)
+        seen = spy_bodies(fx, o, monkeypatch)
+        after = surface(fx, o, light(), QUERY_TEXT)
+        assert body_of(after)["match_count"] >= 1 and seen == [(SURFACE, "light")], (after, seen)
+        assert not o._light.lock.locked()
+
+
+def test_x2_an_owner_holding_both_lanes_does_not_delay_the_owner_of_another_store(own_env, monkeypatch):
+    """Store B is a copy of store A with one claim of its own, so a reply shows whose store was read. A's lanes are
+    held by running bodies, so a lock taken around the body counts too, not only `lane.lock`. Wrong builds: a lane
+    lock made once for the module; a lock file shared by the host."""
+    env = own_env()
+    home_b = env.base / "b"
+    shutil.copytree(env.home, home_b)
+    conn = sqlite3.connect(str(home_b / "knowledge.db"))
+    try:
+        conn.execute("UPDATE nodes SET claim = ?, recall_summary = NULL WHERE id = ?", (MARK, env.ids[-1]))
+        conn.commit()
+    finally:
+        conn.close()
+    tool_reads = sys.modules["engram_tool_reads"]
+    entered, release = threading.Semaphore(0), threading.Event()
+
+    with env.owner() as a:
+        b = env.eo.EngramdOwner(home_b)
+        b.start(install_signal_handlers=False)
+        try:
+            def held_on_a(real):
+                def body(*args):
+                    if lane_of(env, a) == "none":  # not A's connection: B's call runs as usual
+                        return real(*args)
+                    entered.release()
+                    assert release.wait(30)
+                    return "{}"
+                return body
+
+            for name in (SURFACE, "engram_list"):
+                monkeypatch.setattr(tool_reads, name, held_on_a(getattr(tool_reads, name)))
+            with running(lambda: surface(env, a, light(), QUERY_TEXT)) as on_light, \
+                    running(lambda: direct_list(env, a)) as on_heavy:
+                try:
+                    assert entered.acquire(timeout=30) and entered.acquire(timeout=30)
+                    recall = surface(env, b, light(), QUERY_TEXT)
+                    listed = direct_list(env, b, 5.0)
+                    assert body_of(recall)["match_count"] >= 1, recall
+                    assert listed.get("status") == "ok" and MARK in listed["result"], listed
+                    assert on_light == [] and on_heavy == [], "A's lanes were not held while B was asked"
+                finally:
+                    release.set()
+            assert on_light[0]["status"] == "ok" and on_heavy[0]["status"] == "ok", (on_light, on_heavy)
+        finally:
+            b.stop()
