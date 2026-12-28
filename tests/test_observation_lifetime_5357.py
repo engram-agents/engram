@@ -429,11 +429,20 @@ def test_c11_the_other_client_passes_the_field(tmp_path, monkeypatch, new_server
         assert "lifetime" in described and "LASTING" in described, tool
 
 
-@pytest.mark.parametrize("tool", ["engram_add_observation", "engram_add_observation_batch"])
-def test_c11_the_tool_text_states_the_field(new_server, tool):
+# The batch tool lists its item fields in one comma-separated sentence, each as
+# ``name (...)``, so the same words sit inside parentheses there.
+FIELD_BODY = FIELD_TEXT.split(": ", 1)[1].rstrip(".")
+
+
+@pytest.mark.parametrize("tool,expected", [
+    ("engram_add_observation", FIELD_TEXT),
+    ("engram_add_observation_batch",
+     f"lifetime (always provide when you can — {FIELD_BODY}), recall_summary ("),
+])
+def test_c11_the_tool_text_states_the_field(new_server, tool, expected):
     server = new_server()
     doc = " ".join(getattr(server, tool).__doc__.split())
-    assert FIELD_TEXT in doc
+    assert expected in doc
 
 
 @pytest.mark.parametrize("view", ["recall", "deep"])

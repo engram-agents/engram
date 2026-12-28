@@ -2670,7 +2670,7 @@ def engram_add_observation_batch(payload_json: str) -> str:
                 re-running the measurement, or "frozen" for Class 2 claims recording a
                 past event that cannot be re-executed; omit to let the Phase-1 proxy from
                 quote_type apply — hesitation is the correct signal to omit),
-                lifetime (str, optional, always provide when you can): how long the claim is worth showing. Stop at the first yes. LASTING: any part says how something works, a rule or decision in force, a finding, a fact about the world, or a moment between people, as still true beyond one change. STATE: how things stand for now, until the next step or a named end. LOG: something in our own work happened and is over. In doubt between LASTING and the others, LASTING. Never refused when missing; full list in the engram-observe skill.,
+                lifetime (always provide when you can — how long the claim is worth showing. Stop at the first yes. LASTING: any part says how something works, a rule or decision in force, a finding, a fact about the world, or a moment between people, as still true beyond one change. STATE: how things stand for now, until the next step or a named end. LOG: something in our own work happened and is over. In doubt between LASTING and the others, LASTING. Never refused when missing; full list in the engram-observe skill),
                 recall_summary (always provide when you can — ≤140-char recall-scent
                 string compressing this item's interpretation/claim; omission clean-accepts
                 but is flagged summary_missing (distinct from needs_tightening — a
