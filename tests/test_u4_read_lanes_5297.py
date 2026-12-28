@@ -326,11 +326,11 @@ def test_cell_02_a_payload_that_is_not_json_is_heavy_and_gets_the_bodys_own_erro
 
 
 @pytest.mark.usefixtures("isolate_hook_loads")
-@pytest.mark.parametrize("chars,lane", [(40_000, "light"), (200_000, "heavy")])
+@pytest.mark.parametrize("chars,lane", [(40_000, "light"), (200_000, "light")])
 def test_cell_02_the_hooks_own_payload_for_a_long_prompt(fx, monkeypatch, tmp_path, chars, lane):
     """The payload is made by the real `query_daemon`, the real daemon `handle_client` and the real client's `call`:
-    inside the limits it runs on light, over them on heavy, and it is answered. Wrong build: a limit taken from a
-    short query."""
+    it runs on light and is answered. Over the row's limits the daemon cuts the text first. Wrong builds: a limit
+    taken from a short query; no cut."""
     monkeypatch.setenv("ENGRAM_HOME", str(tmp_path))
     hook = _load_hook_module(str(tmp_path))
     path = SRC / "hooks" / "claude" / "engram-surface-daemon.py"
@@ -357,7 +357,7 @@ def test_cell_02_the_hooks_own_payload_for_a_long_prompt(fx, monkeypatch, tmp_pa
             result = hook.query_daemon(prompt, embed_query="tail of the last answer\n\n" + prompt)
         server.close()
     sent = [r["params"]["payload_json"] for m, r, _ in tap.calls if m == SURFACE]
-    assert len(sent) == 1 and json.loads(sent[0])["query"] == prompt, tap.served
+    assert len(sent) == 1 and json.loads(sent[0])["query"] == prompt[:ROW_QUERY_CHARS], tap.served
     assert seen == [(SURFACE, lane)], (seen, len(sent[0].encode()))
     assert isinstance(result, dict) and result.get("match_count", 0) >= 1, result
 

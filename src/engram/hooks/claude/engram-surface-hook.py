@@ -2642,12 +2642,16 @@ def query_fts_fallback(prompt: str, top_k: int = 10) -> "dict | DaemonRefusal | 
         if PROJECT_DIR not in sys.path:
             sys.path.insert(0, PROJECT_DIR)
         from engram_client import EngramClient
+        from engramd_client import cut_surface_args
         # #3767: hook class -- if another process is running the one-time DB
         # setup, EngramClient raises DbSetupLockBusy after ~2 s instead of
         # waiting minutes; the except below degrades to None (no surface this
         # prompt), the same as every other failure here.
         client = EngramClient(setup_wait="hook")
-        reply = client.call("engram_surface", {"query": prompt, "top_k": top_k, "semantic": False})
+        # #5297: never fits light; with the owner's embedding reads switched on (off by default, see
+        # engram_tool_reads.py), the cut keeps an owner request under MAX_REQUEST_BYTES.
+        args = cut_surface_args({"query": prompt, "top_k": top_k, "semantic": False})
+        reply = client.call("engram_surface", args)
         result, refusal = read_daemon_reply({"status": "ok", "result": reply})  # #5463
         return result if refusal is None else refusal
     except Exception:
@@ -5274,7 +5278,8 @@ def _main_impl():
     # Route ledger (#3458 A): one line per fire when the probe is live for
     # this session (opt-in by presence, fail-open -- see _hooklib). `query` is
     # the text sent to the daemon/FTS (the recall query; embed_query, when set,
-    # only widens the semantic side and is recorded separately).
+    # only widens the semantic side and is recorded separately). It is recorded
+    # whole: the daemon and the FTS fallback cut very long text (#5297).
     if not _recall_skipped:  # empty marker: no recall ran, nothing to record
         # #3821 (row 5): the ledger builds its own in-context resolver when the probe is live for
         # this session -- the same `_focused_ids` read, through the owner when the flag is ON
