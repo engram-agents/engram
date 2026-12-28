@@ -6436,9 +6436,7 @@ def engram_scan_emergence(payload_json: str = "") -> str:
     return _scan_emergence_impl(**params)
 
 
-_GOAL_TENSION_FIELDS = frozenset({
-    "goal_id_a", "goal_id_b", "description", "analysis",
-})
+_GOAL_TENSION_FIELDS = _tool_writes._GOAL_TENSION_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_goal_tension
@@ -6512,6 +6510,8 @@ def engram_goal_tension(payload_json: str) -> str:
                      f"Allowed: {sorted(_GOAL_TENSION_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_goal_tension", payload_json)
     return _attach_walguard_banner(_goal_tension_impl(**params))
 
 

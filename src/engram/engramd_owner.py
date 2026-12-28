@@ -2759,6 +2759,10 @@ _NEW_NODE = (
     ("update", "embedding_restore_state", "updated_at"), ("savepoint", USE_REWARD_SAVEPOINT, None))
 TOOL_WRITE_ALLOWS = {
     "engram_ask": _NEW_NODE,
+    # A goal tension cites nothing for reward: no utility update and no reward savepoint.
+    "engram_goal_tension": tuple(
+        shape for shape in _NEW_NODE
+        if shape not in (("update", "nodes", "utility_score"), ("savepoint", USE_REWARD_SAVEPOINT, None))),
     "engram_focus": _FOCUS + _RESTAMP,
     "engram_unfocus": _FOCUS,
     "engram_focus_save": _SAVE_SET + _SET_ACTIVE,

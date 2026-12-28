@@ -262,3 +262,134 @@ def env():
         yield e
     finally:
         e.close()
+
+
+# --- the second tool: `engram_goal_tension` -------------------------------------------------------------------
+# Additions only: nothing above this line changes meaning. The template's two goals (`goal`, `goal_paused`) are the
+# pair; the body does not look at a goal's lifecycle state.
+
+TENSION = "engram_goal_tension"  # owner method name = tool name
+TENSION_ID = "tension_id"
+NOT_ANALYZED = "Not analyzed yet"  # today's fixed reply text for a call with no analysis
+TRIGGERS_FILE = "principle_triggers.json"
+
+
+def tension_text(payload: dict) -> str:
+    """The claim today's body stores, written here by hand and not taken from the product: the description, and the
+    analysis joined on when it is non-empty. Nothing is stripped."""
+    text = payload["description"]
+    if payload.get("analysis"):
+        text += f"\n\nRoot cause analysis: {payload['analysis']}"
+    return text
+
+
+def gt_plain(i) -> dict:
+    return {"goal_id_a": i["goal"], "goal_id_b": i["goal_paused"], "description": f"{PLANT}-desc speed against care"}
+
+
+def gt_full(i) -> dict:
+    """Both texts, padded: the body strips neither."""
+    return {"goal_id_a": i["goal"], "goal_id_b": i["goal_paused"],
+            "description": f"  {PLANT}-desc speed against care  ",
+            "analysis": f"  {PLANT}-cause both claim the same hour\n  "}
+
+
+def gt_other(i) -> dict:
+    return {**gt_full(i), "description": f"{PLANT}-desc another tension"}
+
+
+#: `analysis` in each of the shapes today's body tells apart: absent, empty, null (all "not analyzed") and blank but
+#: non-empty (stored and joined as it is).
+GT_PAYLOADS = [
+    ("plain", gt_plain),
+    ("full", gt_full),
+    ("empty_analysis", lambda i: {**gt_plain(i), "analysis": ""}),
+    ("null_analysis", lambda i: {**gt_plain(i), "analysis": None}),
+    ("blank_analysis", lambda i: {**gt_plain(i), "analysis": "  "}),
+    ("reversed_goals", lambda i: {**gt_full(i), "goal_id_a": i["goal_paused"], "goal_id_b": i["goal"]}),
+]
+
+_A_REQUIRED = "goal_id_a is required and cannot be empty."
+_B_REQUIRED = "goal_id_b is required and cannot be empty."
+_D_REQUIRED = "description is required and cannot be empty."
+
+
+def _not_found(node_id: str) -> str:
+    return f"Node '{node_id}' not found."
+
+
+def _not_a_goal(node_id: str, node_type: str) -> str:
+    return (f"Protocol violation: engram_goal_tension can only link goal nodes. Node '{node_id}' is type "
+            f"'{node_type}'. For factual contradictions, use engram_contradict instead.")
+
+
+#: (name, payload, today's exact error). The rows with two faults fix the ORDER of the checks: the three required
+#: fields, then both nodes exist, then both are goals, then they differ.
+GT_REFUSALS = [
+    ("a_absent", lambda i: {k: v for k, v in gt_full(i).items() if k != "goal_id_a"}, lambda i: _A_REQUIRED),
+    ("a_empty", lambda i: {**gt_full(i), "goal_id_a": ""}, lambda i: _A_REQUIRED),
+    ("a_blank", lambda i: {**gt_full(i), "goal_id_a": "   "}, lambda i: _A_REQUIRED),
+    ("b_empty", lambda i: {**gt_full(i), "goal_id_b": ""}, lambda i: _B_REQUIRED),
+    ("b_blank", lambda i: {**gt_full(i), "goal_id_b": " \n "}, lambda i: _B_REQUIRED),
+    ("description_absent", lambda i: {k: v for k, v in gt_full(i).items() if k != "description"},
+     lambda i: _D_REQUIRED),
+    ("description_blank", lambda i: {**gt_full(i), "description": "   "}, lambda i: _D_REQUIRED),
+    ("a_missing", lambda i: {**gt_full(i), "goal_id_a": "no-such-a"}, lambda i: _not_found("no-such-a")),
+    ("b_missing", lambda i: {**gt_full(i), "goal_id_b": "no-such-b"}, lambda i: _not_found("no-such-b")),
+    ("a_padded", lambda i: {**gt_full(i), "goal_id_a": f" {i['goal']} "}, lambda i: _not_found(f" {i['goal']} ")),
+    ("a_not_goal", lambda i: {**gt_full(i), "goal_id_a": i["o0"]}, lambda i: _not_a_goal(i["o0"], "observation_factual")),
+    ("b_not_goal", lambda i: {**gt_full(i), "goal_id_b": i["person"]}, lambda i: _not_a_goal(i["person"], "person")),
+    ("itself", lambda i: {**gt_full(i), "goal_id_b": i["goal"]},
+     lambda i: "Cannot create tension between a goal and itself."),
+    ("order_a_before_b_required", lambda i: {**gt_full(i), "goal_id_a": "", "goal_id_b": ""},
+     lambda i: _A_REQUIRED),
+    ("order_b_before_description", lambda i: {**gt_full(i), "goal_id_b": "", "description": ""},
+     lambda i: _B_REQUIRED),
+    ("order_description_before_lookup", lambda i: {**gt_full(i), "goal_id_a": "no-such-a", "description": " "},
+     lambda i: _D_REQUIRED),
+    ("order_both_missing", lambda i: {**gt_full(i), "goal_id_a": "no-such-a", "goal_id_b": "no-such-b"},
+     lambda i: _not_found("no-such-a")),
+    ("order_existence_before_type", lambda i: {**gt_full(i), "goal_id_a": i["o0"], "goal_id_b": "no-such-b"},
+     lambda i: _not_found("no-such-b")),
+    ("order_type_a_before_b", lambda i: {**gt_full(i), "goal_id_a": i["o0"], "goal_id_b": i["person"]},
+     lambda i: _not_a_goal(i["o0"], "observation_factual")),
+    ("order_type_before_itself", lambda i: {**gt_full(i), "goal_id_a": i["o0"], "goal_id_b": i["o0"]},
+     lambda i: _not_a_goal(i["o0"], "observation_factual")),
+    ("order_missing_before_itself", lambda i: {**gt_full(i), "goal_id_a": "no-such-a", "goal_id_b": "no-such-a"},
+     lambda i: _not_found("no-such-a")),
+]
+
+
+def gt_refused(i) -> dict:
+    """One refusal that needs the store."""
+    return {**gt_full(i), "goal_id_b": "no-such-b"}
+
+
+def gt_block(env, payload: dict, **changes) -> dict:
+    """The params block of a good vector for `payload`, as the server computes it."""
+    text = tension_text(payload) if isinstance(payload.get("description"), str) else ""
+    return {BLOCK_VECTOR: fake_vector(text), BLOCK_SHA: sha(text), BLOCK_EPOCH: env.epoch(), **changes}
+
+
+def gt_send(env, owner, payload: dict, rid: str, block: "dict | None" = None) -> dict:
+    """One `engram_goal_tension` request on the owner's socket, as the server would send it."""
+    block = gt_block(env, payload) if block is None else block
+    return wire(owner, TENSION, params(json.dumps(payload), block, rid), rid)
+
+
+def tensions(home) -> list:
+    return query(home, "SELECT id, claim, embedding FROM nodes WHERE type = 'goal_tension' ORDER BY id")
+
+
+def tension_edges(i) -> list:
+    """What `edges_from` gives for a new tension between the two template goals."""
+    return sorted([(i["goal"], "tensions"), (i["goal_paused"], "tensions")])
+
+
+def cached_principles(home, node_id) -> list:
+    """The principle ids the tripwire cache on disk holds for `node_id` (a new tension is a trigger of both its
+    goals once the cache has been rebuilt after the commit)."""
+    path = home / TRIGGERS_FILE
+    if not path.exists():
+        return []
+    return sorted(e["principle_id"] for e in json.loads(path.read_text()).get(node_id, []))

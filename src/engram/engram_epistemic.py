@@ -874,6 +874,18 @@ def _scan_emergence_impl(
         conn.close()
 
 
+#: The `analysis` of a success reply when the call gave none; the owner path refills it.
+_NOT_ANALYZED = "Not analyzed yet"
+
+
+def _goal_tension_claim(description: str, analysis) -> str:
+    """The claim a goal tension stores, and so the text of its vector: the description, with `analysis` joined on
+    when it is truthy. Nothing is stripped."""
+    if analysis:
+        return f"{description}\n\nRoot cause analysis: {analysis}"
+    return description
+
+
 def _goal_tension_impl(
     goal_id_a: str = "",
     goal_id_b: str = "",
@@ -947,9 +959,7 @@ def _goal_tension_impl(
         if goal_id_a == goal_id_b:
             return json.dumps({"error": "Cannot create tension between a goal and itself."})
 
-        full_desc = description
-        if analysis:
-            full_desc += f"\n\nRoot cause analysis: {analysis}"
+        full_desc = _goal_tension_claim(description, analysis)
 
         node_id = core._next_id(conn, "goal_tension")
         now = core._now()
@@ -979,7 +989,9 @@ def _goal_tension_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -1023,7 +1035,7 @@ def _goal_tension_impl(
                 "goal_b": {"id": goal_id_b, "claim": goal_b["claim"]},
             },
             "description": description,
-            "analysis": analysis or "Not analyzed yet",
+            "analysis": analysis or _NOT_ANALYZED,
         }
         _emb_block = core._embedding_response_block(_emb_outcome)  # #345 PR3 B4
         if _emb_block:

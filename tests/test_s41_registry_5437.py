@@ -16,6 +16,7 @@ from _owner_platform import requires_linux_owner
 from _s41_harness import (ABSENT, BEFORE_WRITE_PATHS, EXPECTED, FIELD_CLASS_NAMES, FLAG_KEY, NOOPS,
                           RETRY_CLASS_NAMES, SCENARIOS, SRC, TESTS, Env, leaf_paths, path_matches, tool_writes)
 from _s42_harness import EXPECTED as FOCUS_WRITE_NAMES  # the six focus writes (#5449), by name
+from _s43_harness import gt_full, plain  # one creating payload per create tool
 
 SCHEMA_PINS = TESTS / "fixtures" / "s41_tool_schema_5437.json"
 
@@ -187,7 +188,9 @@ def test_every_reply_field_has_one_declared_class(env, tool):
 def test_post_commit_membership_is_generated_from_what_the_bodies_do(env, monkeypatch):
     """Which tools have a post-commit part is measured, not listed: every tool whose body reaches a cache write
     or the enactment reset (flag OFF) is in POST_COMMIT_TOOLS, and no other. Mutant: a tool with a rebuild
-    missing from the registry."""
+    missing from the registry. The creating tools are measured too, each on one payload that creates."""
+    creates = {"engram_ask": plain, "engram_goal_tension": gt_full}
+    assert set(creates) == set(tool_writes().CREATE_WRITES), "a creating tool has no payload to measure it with"
     seen, current = set(), [None]
     for name in ("_write_json_cache_atomic", "_reset_principle_enactments"):
         real = getattr(env.core, name)
@@ -203,6 +206,13 @@ def test_post_commit_membership_is_generated_from_what_the_bodies_do(env, monkey
         current[0] = tool
         env.call(tool, env.text(payload))
         current[0] = None
+    for tool, payload in sorted(creates.items()):
+        env.arm()
+        env.set_flag(ABSENT)
+        current[0] = tool
+        reply = json.loads(env.call(tool, env.text(payload)))
+        current[0] = None
+        assert "error" not in reply, (tool, reply)
     seen.discard(None)
     assert seen, "the spy saw no post-commit part: it is not measuring"
     assert set(tool_writes().POST_COMMIT_TOOLS) == seen
