@@ -210,8 +210,8 @@ with an `-alpha` suffix during the alpha phase.
   Before, it ended with a traceback and exit code 1. No harness is known to send such input (#5451).
 - A long prompt of common words repeated as separate words no longer stalls recall: the keyword search that is used
   when no distinctive keyword is found now sends each word once, and is skipped above 2,000 different words (the
-  search by meaning still runs where embeddings are available). The order of keyword hits can change for prompts
-  with repeated words (part of #5477).
+  search by meaning still runs where embeddings are available). For prompts with repeated words, keyword hits get
+  a lower score and can change order, so the memories recall returns can change (part of #5477).
 
 ## [v0.5.8] - 2026-12-12
 

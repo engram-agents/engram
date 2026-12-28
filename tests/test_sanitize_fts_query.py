@@ -327,13 +327,16 @@ _NAMED_MARKS = (
 
 _GEORGIAN = "\u10e5\u10d0\u10e0\u10d7\u10e3\u10da\u10d8"
 
-# Pairs that Python's case methods call equal and FTS5 unicode61 may not.
+# Pairs that a careless key would call equal and FTS5 unicode61 may not: through
+# Python's case methods, or, for the fullwidth pair, through compatibility folding.
 _CASE_PAIRS = [
     (_GEORGIAN, _GEORGIAN.upper()),
     ("\u13a0", "\uab70"),
     ("\u13a1", "\uab71"),
     ("\u052f", "\u052e"),
     ("stra\u00dfe", "STRASSE"),
+    ("\uff21\uff22", "AB"),
+    ("x\u052f", "x\u052e"),
 ]
 
 
