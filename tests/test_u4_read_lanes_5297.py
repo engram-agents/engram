@@ -331,7 +331,9 @@ def test_cell_02_the_hooks_own_payload_for_a_long_prompt(fx, monkeypatch, tmp_pa
     client = engram_client.EngramClient.__new__(engram_client.EngramClient)
     client._tools = {SURFACE: fx.srv.engram_surface}
     monkeypatch.setattr(daemon, "_client", client, raising=False)
-    prompt = ("amber basalt cobalt dune " * (chars // 25 + 1))[:chars]
+    # The length is what this cell is about. Few words keep the body cheap, so the request deadline is not in play.
+    head, tail = "amber basalt ", " cobalt dune"
+    prompt = head + "." * (chars - len(head) - len(tail)) + tail
     fx.set_flag(True)
     with fx.owner() as o, short_socket_path() as sock:
         seen = spy_bodies(fx, o, monkeypatch)
