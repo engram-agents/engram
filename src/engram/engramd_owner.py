@@ -2552,6 +2552,8 @@ WRITE_METHODS = frozenset({"use_reward", "advance_moment_cursor", "fill_embeddin
 # #5437: and one write per in-place-update or edge tool, named for the tool. Each takes exactly {payload_json,
 # request_id}; `_handle_tool_write` serves all of them. #5449: the six focus tools are served the same way.
 WRITE_METHODS = WRITE_METHODS | lg.TOOL_WRITE_OPS | lg.FOCUS_WRITE_OPS
+# S-4.3 (#2652): the node-creating tools, served by the same handler, with one more parameter (`embedding`).
+WRITE_METHODS = WRITE_METHODS | lg.CREATE_WRITE_OPS
 # Writes whose handler also receives the WIRE envelope's `request_id` (as a third argument): their params are a
 # closed key set that cannot carry one (`fill_embeddings`: exactly {model, items}). use_reward carries its own
 # request_id inside params and is not in this set.
@@ -2631,7 +2633,18 @@ _SAVE_SET = (("insert", "focus_sets", None), ("update", "focus_sets", "node_ids"
              ("update", "focus_sets", "description"), ("update", "focus_sets", "created_at"))
 _COUNT_LOAD = (("update", "focus_sets", "last_loaded_at"), ("update", "focus_sets", "load_count"))
 _FOCUS = _FOCUS_NODES + _AUDIT + _SET_ACTIVE + _CREDIT
+# What a creating body writes: the node and its edges, the id sequence, the audit row, the vector, the restore flag
+# and the reward. The vec mirror and the text index are not here: see CREATE_INDEX_WRITES.
+_NEW_NODE = (
+    ("insert", "nodes", None), ("insert", "edges", None), ("insert", "edit_history", None),
+    ("insert", "sequences", None), ("update", "sequences", "last_num"),
+    ("update", "nodes", "importance_base"), ("update", "nodes", "importance_score"), ("update", "nodes", "recall_turn"),
+    ("update", "nodes", "embedding"), ("update", "nodes", "utility_score"),
+    ("insert", "embedding_restore_state", None), ("update", "embedding_restore_state", "not_fully_restored"),
+    ("update", "embedding_restore_state", "null_count"), ("update", "embedding_restore_state", "cause"),
+    ("update", "embedding_restore_state", "updated_at"), ("savepoint", USE_REWARD_SAVEPOINT, None))
 TOOL_WRITE_ALLOWS = {
+    "engram_ask": _NEW_NODE,
     "engram_focus": _FOCUS + _RESTAMP,
     "engram_unfocus": _FOCUS,
     "engram_focus_save": _SAVE_SET + _SET_ACTIVE,
@@ -2656,6 +2669,37 @@ TOOL_WRITE_ALLOWS = {
 }
 
 
+#: What a create's own statements write in the text index and the vector mirror, as (verb, table, column, trigger).
+#: MEASURED on the owner path, never a table family by name (`nodes_fts_config` and `nodes_fts_vocab` are read only):
+#: a new node's rows; the `DELETE` pair on the text index is FTS5 merging its segments (from the sixteenth small one
+#: of a level); the chunk pair opens a vec0 chunk (the first vector, then every 1024th; no new table). No delete on
+#: a vector shadow table is here, so a mirror row already stored under the new id (which a new node should never
+#: have) refuses the create. The authorizer cannot tell FTS5's or vec0's own statement from the same statement
+#: written by a body, so these tables also need `_set_shadow_table_guard`. tests/test_s43_ask_owner_5473.py
+#: reddens if a SQLite or sqlite-vec build writes another set; re-measure there before widening this.
+CREATE_INDEX_WRITES = frozenset(
+    {("insert", "nodes_fts", None, "nodes_fts_insert"),
+     ("insert", "nodes_fts_data", None, None), ("insert", "nodes_fts_idx", None, None),
+     ("insert", "nodes_fts_docsize", None, None),
+     ("delete", "nodes_fts_data", None, None), ("delete", "nodes_fts_idx", None, None),
+     ("delete", "vec_nodes", None, None),
+     ("insert", "vec_nodes", None, None), ("insert", "vec_nodes_rowids", None, None),
+     ("insert", "vec_nodes_chunks", None, None), ("insert", "vec_nodes_vector_chunks00", None, None),
+     ("update", "vec_nodes_rowids", "chunk_id", None), ("update", "vec_nodes_rowids", "chunk_offset", None)})
+
+
+def _set_shadow_table_guard(conn: sqlite3.Connection, on: bool) -> "bool | None":
+    """Set SQLite's defensive mode on `conn` and give the value it had; None where this Python cannot (before
+    3.12). With it on, a statement that names a shadow table (`nodes_fts_data`, `vec_nodes_rowids`, ...) is
+    refused, while the writes FTS5 and vec0 make themselves go through. sqlite-vec does not declare
+    `vec_nodes_vector_chunks00` as a shadow table, so for that one only the authorizer applies."""
+    if not hasattr(conn, "setconfig"):
+        return None
+    before = conn.getconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE)
+    conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, on)
+    return before
+
+
 def _tool_write_allows(tool: str):
     """The op-scoped allowlist of one tool write (pure)."""
     shapes = frozenset(TOOL_WRITE_ALLOWS[tool])
@@ -2677,6 +2721,15 @@ def _tool_write_allows(tool: str):
             if (action_code == sqlite3.SQLITE_INSERT and arg1 == "nodes_fts"
                     and trigger_or_view == "nodes_retract_remove_from_fts"):
                 return True
+        if tool in lg.CREATE_WRITE_OPS:
+            # A new node fires the text-index trigger (FTS5 reads data_version, a read-only pragma) and gets a vec
+            # mirror row: both are virtual tables with shadow tables of their own, admitted write by write.
+            if action_code == sqlite3.SQLITE_PRAGMA:
+                return arg1 == "data_version" and arg2 is None
+            if _is_vec_table(arg1) or _is_fts_table(arg1):
+                verb = verbs.get(action_code)
+                column = arg2 if verb == "update" else None
+                return db_name == "main" and (verb, arg1, column, trigger_or_view) in CREATE_INDEX_WRITES
         verb = verbs.get(action_code)
         if verb is None or db_name != "main":
             return False
@@ -2705,6 +2758,54 @@ def _tool_write_param_refusal(tool: str, params) -> "dict | None":
     return _fill_request_id_refusal(params["request_id"])
 
 
+_BLOCK_VECTOR_KEYS = frozenset({"vector", "text_sha256", "epoch"})
+_BLOCK_EPOCH_KEYS = frozenset({"model", "dimension", "normalisation"})
+_BLOCK_FAILURE_KEYS = frozenset({"detail", "revive_attempted_at", "revive_result", "next_revive_not_before"})
+_BLOCK_REVIVE_RESULTS = frozenset({"still-failing", "cooldown"})
+
+
+def _is_timestamp(value: str) -> bool:
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _create_block_ok(block) -> bool:
+    """The SHAPE of a create's `embedding` block: exactly one of the three kinds, closed at both levels. A vector's
+    numbers, its text and its model are checked after the replay check (`_tool_write_execute` and the body)."""
+    if not isinstance(block, dict):
+        return False
+    if set(block) == {"skipped"}:
+        return block["skipped"] is True
+    if set(block) == {"failure"}:
+        failure = block["failure"]
+        if not isinstance(failure, dict) or set(failure) != _BLOCK_FAILURE_KEYS:
+            return False
+        if not all(isinstance(value, str) for value in failure.values()):
+            return False
+        # The result and the two times are stored in the write ledger, which holds no free text.
+        return (failure["revive_result"] in _BLOCK_REVIVE_RESULTS
+                and _is_timestamp(failure["revive_attempted_at"]) and _is_timestamp(failure["next_revive_not_before"]))
+    if set(block) != _BLOCK_VECTOR_KEYS:
+        return False
+    return (isinstance(block["vector"], list) and isinstance(block["text_sha256"], str)
+            and isinstance(block["epoch"], dict) and set(block["epoch"]) == _BLOCK_EPOCH_KEYS)
+
+
+def _create_write_param_refusal(tool: str, params) -> "dict | None":
+    """None = valid: exactly {payload_json: str, request_id, embedding}. Nothing the caller sent is echoed."""
+    if (not isinstance(params, dict) or set(params) != {"payload_json", "request_id", "embedding"}
+            or not isinstance(params["payload_json"], str) or not _create_block_ok(params["embedding"])):
+        return _df_rejection(
+            "invalid_params",
+            f"{tool} takes exactly three parameters, payload_json (a string), request_id and embedding (one of "
+            "{vector, text_sha256, epoch}, {failure} or {skipped: true})",
+            "put the MCP server and the owner on the same build")
+    return _fill_request_id_refusal(params["request_id"])
+
+
 class _UseRewardGuard:
     """Per-op state for the authorizer: the denials seen, and the two phases in which a transaction COMMIT /
     ROLLBACK is the handler's own (a COMMIT issued from inside the shared function would be a partial commit)."""
@@ -2724,6 +2825,7 @@ class _UseRewardGuard:
         self.allow_rollback = False
         self.allow_busy_pragma = False  # the handler's own busy_timeout restore, even if the permissive restore failed
         self.allow_fk_pragma = False  # a tool write's own foreign_keys switch, outside its transaction (#5437)
+        self.allow_schema_reset = False  # a create's one reparse of the schema, outside its transaction (#5473)
 
     def reset(self) -> None:
         """A fresh attempt (after a busy rollback): no denials carried over, the handler's phases closed."""
@@ -2735,6 +2837,8 @@ class _UseRewardGuard:
         if self.allow_busy_pragma and action_code == sqlite3.SQLITE_PRAGMA and arg1 == "busy_timeout":
             return sqlite3.SQLITE_OK
         if self.allow_fk_pragma and action_code == sqlite3.SQLITE_PRAGMA and arg1 == "foreign_keys":
+            return sqlite3.SQLITE_OK
+        if self.allow_schema_reset and action_code == sqlite3.SQLITE_PRAGMA and arg1 == "writable_schema":
             return sqlite3.SQLITE_OK
         if action_code == sqlite3.SQLITE_TRANSACTION and (
             (arg1 == "COMMIT" and not self.allow_commit) or (arg1 == "ROLLBACK" and not self.allow_rollback)
@@ -4239,7 +4343,7 @@ class EngramdOwner:
         # runs after their commits (rebuilds and the enactment reset, with the reply's store reads). A call with
         # nothing to run does not take it, and no call waits for it without a limit.
         self._tool_post_commit_lock = threading.Lock()
-        for _tool_name in sorted(lg.TOOL_WRITE_OPS | lg.FOCUS_WRITE_OPS):
+        for _tool_name in sorted(lg.TOOL_WRITE_OPS | lg.FOCUS_WRITE_OPS | lg.CREATE_WRITE_OPS):
             self._methods[_tool_name] = (
                 lambda params, deadline, _name=_tool_name: self._handle_tool_write(_name, params, deadline))
             self._method_kinds[_tool_name] = "write"
@@ -4253,6 +4357,7 @@ class EngramdOwner:
         # The vec mirror's capability, probed ONCE per owner connection on the first fill: None = not tried yet,
         # False = this process cannot load vec0 (so every fill acks `vec_mirrored: false`), else the serializer.
         self._fill_vec_state = None
+        self._shadow_tables_marked = False
 
     # -- lifecycle ------------------------------------------------------
 
@@ -4735,6 +4840,7 @@ class EngramdOwner:
         self._displaced = False
         self._owner_conn = sqlite3.connect(str(self.store_path), check_same_thread=False)
         self._fill_vec_state = None  # a fresh connection: the vec0 probe (#3879) starts over
+        self._shadow_tables_marked = False
         # Permissive by DESIGN, not authorizer-less -- see the module
         # docstring's "Two connections" section and
         # _owner_internal_authorizer's own docstring for why.
@@ -6490,7 +6596,10 @@ class EngramdOwner:
                 "do not retry with a new request_id (it would write again); read the current state instead"),
                 "params_digest": digest, "commit": "committed_unverified" if unverified else "committed",
                 "verdict": verdict}
-        if row[2] == lg.PENDING:
+        # A create's caller has no other way to the id it was given, so a row with no verdict still answers its
+        # stored reply, marked unverified: only the server reads it, and it renders the failure shape.
+        pending_create = row[2] == lg.PENDING and entry.method in lg.CREATE_WRITE_OPS
+        if row[2] == lg.PENDING and not pending_create:
             return {**_df_rejection(
                 "readback_mismatch",
                 f"COMMITTED but UNVERIFIED: {_NO_VERDICT_RECORDED}",
@@ -6501,6 +6610,8 @@ class EngramdOwner:
         if reply.get("status") == "ok":
             reply["result"]["duplicate"] = True
         reply["verdict"] = verdict
+        if pending_create:
+            reply["commit"] = "committed_unverified"
         return reply
 
     def _ledger_insert(self, conn: sqlite3.Connection, entry, response: "dict | None") -> None:
@@ -6774,15 +6885,20 @@ class EngramdOwner:
     def _handle_tool_write(self, tool: str, params: dict, deadline: float) -> dict:
         """One of `lg.TOOL_WRITE_OPS` or `lg.FOCUS_WRITE_OPS` (kind `write`): run the tool's own body in ONE transaction, record it in the
         write ledger, commit; then, outside the write lock's transaction, run what the body deferred and build the
-        reply. Wire: params exactly {payload_json, request_id}. The ack's `result.reply` is the tool's reply
+        reply. Wire: params exactly {payload_json, request_id}, and for a creating tool (`lg.CREATE_WRITE_OPS`) also
+        `embedding`, the vector block the server computed. The ack's `result.reply` is the tool's reply
         string; `result.banner` says whether the server attaches its degraded-store banner to it.
 
         Only a call that changed at least one row is committed and recorded: a refusal or an "already there"
         answer is rolled back, leaves no row, and is answered with the body's own reply."""
-        refusal = _tool_write_param_refusal(tool, params)
+        create = tool in lg.CREATE_WRITE_OPS
+        refusal = (_create_write_param_refusal if create else _tool_write_param_refusal)(tool, params)
         if refusal is not None:
             return refusal
         text, request_id = params["payload_json"], params["request_id"]
+        # A create's vector block is left out of the digest: it follows from the payload, and a retry that embeds
+        # again may differ in a bit.
+        block = params["embedding"] if create else None
         entry = lg.Entry(tool, request_id, lg.params_digest({"payload_json": text}))
         try:
             tw = _engram_tool_writes(self.engram_home)
@@ -6798,19 +6914,33 @@ class EngramdOwner:
                 "request_id_reused", "this request_id was already used for a different payload",
                 "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
 
+        def replay_check():
+            answered = self._ledger_lookup(entry, reused)
+            if answered is None and create:
+                self._fill_vec_ready(self._owner_conn)  # vec0 for the mirror, before the authorizer goes on
+            return answered
+
         answer = self._owner_write(
             tool, deadline,
             lambda: _UseRewardGuard(allows=_tool_write_allows(tool), records=True),
-            lambda conn, guard: self._tool_write_execute(conn, guard, tw, entry, text),
-            intercept=lambda: self._ledger_lookup(entry, reused),
+            lambda conn, guard: self._tool_write_execute(conn, guard, tw, entry, text, block),
+            intercept=replay_check,
             busy_remedy="retry with the SAME request_id (nothing was written, so the retry runs fresh)")
-        return self._tool_write_finish(tw, entry, text, answer, deadline)
+        return self._tool_write_finish(tw, entry, text, answer, deadline, block)
 
-    def _tool_write_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", tw, entry, text: str) -> dict:
-        """The transaction of one tool write; runs with the tool's allowlist installed and `_owner_lock` held."""
+    def _tool_write_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", tw, entry, text: str,
+                            block: "dict | None" = None) -> dict:
+        """The transaction of one tool write; runs with the tool's allowlist installed and `_owner_lock` held.
+        `block`: a create's vector block."""
         tool = entry.method
         core = tw.core
         finished = []
+        if block is not None and "vector" in block:
+            reason = core.prepared_vector_refusal(block["vector"])
+            if reason is not None:
+                return _df_rejection(
+                    reason, "the vector sent with the call is not one the store can hold; nothing was written",
+                    "check the embedding model in $ENGRAM_HOME/config.json, then repeat the call")
 
         def finish(reply: str) -> str:
             finished.append(True)
@@ -6820,6 +6950,8 @@ class EngramdOwner:
             _write_abort(conn, guard, tool)
             if guard.denials:
                 return _write_denied(guard, "tool body")
+            if isinstance(exc, core.PreparedVectorRefused):
+                return _df_rejection(exc.reason, exc.detail, exc.remedy)
             remedy = "retry with the SAME request_id; if it persists see the owner log"
             if isinstance(exc, sqlite3.Error):
                 return _write_sqlite_error(
@@ -6827,16 +6959,26 @@ class EngramdOwner:
             return _df_rejection(f"{tool}_write_failed",
                                  f"the write failed ({type(exc).__name__}); the op was rolled back", remedy)
 
+        shadow_guard_before = None
+        if tool in tw.CREATE_WRITES:
+            shadow_guard_before = _set_shadow_table_guard(conn, True)
+            if shadow_guard_before is None:
+                return _df_rejection(
+                    "create_guard_unavailable",
+                    "this Python cannot protect the index tables while a create runs; nothing was written",
+                    "run the owner with Python 3.12 or newer, or turn engramd.creates_via_owner off")
         try:
             try:
                 # As `_get_db` sets it on the direct path. A PRAGMA has no effect inside a transaction, so it runs
                 # first; the guard admits this one statement only while the flag is open.
                 self._tool_write_foreign_keys(conn, guard, True)
+                if tool in tw.CREATE_WRITES:
+                    self._tool_write_mark_shadow_tables(conn, guard)
                 conn.execute("BEGIN IMMEDIATE")
                 before = conn.total_changes
                 # the bodies read columns by name, as on the direct path
                 lent = core.LentConnection.for_write(conn, savepoints=(USE_REWARD_SAVEPOINT,), row_factory=sqlite3.Row)
-                with core.lend_connection(lambda: lent), core.owner_write() as post:
+                with core.lend_connection(lambda: lent), core.owner_write() as post, core.prepared_embedding(block):
                     raw = tw.run_body(tool, text, finish)
                 if guard.denials:
                     _write_abort(conn, guard, tool)
@@ -6859,7 +7001,13 @@ class EngramdOwner:
                     "trace_index": (tw.id_codes(tool, json.loads(text), reply) if focus
                                     else tw.trace_indexes(lent, reply))}}
                 ids = tw.mentioned_ids(json.loads(text), reply)
-                snapshot = tw.focus_snapshot if focus else tw.write_snapshot
+                if tool in tw.CREATE_WRITES:
+                    new_id = reply[tw.CREATED_ID_KEYS[tool]]
+
+                    def snapshot(connection, ids):
+                        return tw.create_snapshot(connection, ids, new_id)
+                else:
+                    snapshot = tw.focus_snapshot if focus else tw.write_snapshot
                 expected = snapshot(conn, ids)
                 self._ledger_insert(conn, entry, response)
                 if guard.denials:
@@ -6892,6 +7040,25 @@ class EngramdOwner:
                 self._tool_write_foreign_keys(conn, guard, False)
             except sqlite3.Error:
                 logging.getLogger("engramd_owner").error("%s foreign_keys restore failed", tool, exc_info=True)
+            if shadow_guard_before is not None:
+                try:
+                    _set_shadow_table_guard(conn, shadow_guard_before)
+                except sqlite3.Error:
+                    logging.getLogger("engramd_owner").error("%s defensive-mode restore failed", tool,
+                                                             exc_info=True)
+
+    def _tool_write_mark_shadow_tables(self, conn: sqlite3.Connection, guard: "_UseRewardGuard") -> None:
+        """SQLite marks a virtual table's shadow tables when it parses the schema, and only if the module is loaded
+        by then. This connection parses the schema before it loads vec0, so `vec_nodes_*` would be left open under
+        defensive mode: have it parse the schema again, once."""
+        if self._shadow_tables_marked or not self._fill_vec_state:
+            return
+        guard.allow_schema_reset = True
+        try:
+            conn.execute("PRAGMA writable_schema = RESET")
+        finally:
+            guard.allow_schema_reset = False
+        self._shadow_tables_marked = True
 
     def _tool_write_foreign_keys(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", on: bool) -> None:
         guard.allow_fk_pragma = True
@@ -6910,7 +7077,8 @@ class EngramdOwner:
             if held:
                 self._tool_post_commit_lock.release()
 
-    def _tool_write_finish(self, tw, entry, text: str, answer: dict, deadline: "float | None" = None) -> dict:
+    def _tool_write_finish(self, tw, entry, text: str, answer: dict, deadline: "float | None" = None,
+                           block: "dict | None" = None) -> dict:
         """After the write (fresh or replayed), outside its transaction: run the deferred post-commit calls, read
         the reply's store-read fields, and render the reply. The server's ack carries no store access of its own.
         Once the write has committed, no answer from here may lose that fact: what raises is logged, and the answer
@@ -6951,7 +7119,7 @@ class EngramdOwner:
                 post_results = (tw.run_post_commit(result["post"], lock_deadline=until) if run
                                 else [tw.skipped_step(call) for call in result["post"]])
                 stored = lg.agent_payload(tw.store_values(conn, tool, form))
-                return tw.render(tool, form, params, post_results, stored)
+                return tw.render(tool, form, params, post_results, stored, block)
 
             if result["post"]:
                 with self._tool_post_commit_turn(until) as held:
@@ -6967,8 +7135,11 @@ class EngramdOwner:
                 f"the write committed, but its reply could not be built ({type(exc).__name__})",
                 "the change is committed: read the current state back, do not repeat the call"),
                 "commit": "committed" if verdict == LEDGER_DURABLE else "committed_unverified", "verdict": verdict}
-        return {"status": "ok", "verdict": verdict,
-                "result": {"reply": rendered, "banner": True, "duplicate": duplicate, "verdict": verdict}}
+        out = {"status": "ok", "verdict": verdict,
+               "result": {"reply": rendered, "banner": True, "duplicate": duplicate, "verdict": verdict}}
+        if "commit" in answer:  # a create's replay of a row with no verdict (`_ledger_replay`)
+            out["commit"] = answer["commit"]
+        return out
 
     def _tool_write_reading(self, tw, fn):
         """`fn(conn)` with a fresh read-only connection that is also the one `_get_db` lends."""

@@ -2047,11 +2047,14 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
 
 TOOL_WRITE_FLAG_KEY = "updates_via_owner"
 FOCUS_WRITE_FLAG_KEY = "focus_via_owner"
+CREATE_WRITE_FLAG_KEY = "creates_via_owner"
 _TOOL_WRITE_NEVER_DIRECT_STEP = "Do NOT write knowledge.db directly to work around this; tell the human what is shown here."
 
 
 def _tool_write_flag_key(tool: str) -> str:
     """The `engramd` key that moves `tool` into the owner."""
+    if tool in _tool_writes.CREATE_WRITES:
+        return CREATE_WRITE_FLAG_KEY
     return FOCUS_WRITE_FLAG_KEY if tool in _tool_writes.FOCUS_WRITES else TOOL_WRITE_FLAG_KEY
 
 
@@ -2084,20 +2087,43 @@ _TOOL_WRITE_NOTHING_CLAUSES = re.compile(
     r"|(?:(?:the (?:whole )?op|it) )?was rolled back)", re.IGNORECASE)
 
 
+def _tool_write_unknown_step(tool: str) -> str:
+    """What to do when the outcome is not known. A create has no id to read back, so it names a search."""
+    return _tool_writes.search_step(tool) if tool in _tool_writes.CREATE_WRITES else _TOOL_WRITE_UNKNOWN_STEP
+
+
+def _create_embedding_block(tool: str, payload_json: str) -> tuple:
+    """(block, None) or (None, <the refusal reply>): the vector a create carries to the owner, computed here, where
+    the embedder is, from the text the node will hold. Opens no store."""
+    params, _ = _parse_payload(payload_json)
+    fields = _tool_writes.new_node_fields(tool, params or {})
+    if fields is None:
+        return {"skipped": True}, None  # the body refuses this call; nothing to embed
+    block = core.prepare_write_embedding(core._embedding_text_from_fields(**fields))
+    if "vector" in block:
+        reason = core.prepared_vector_refusal(block["vector"])
+        if reason is not None:
+            return None, _tool_write_rejected(
+                tool, reason, "this server's embedder gave a vector the store cannot hold",
+                "check the embedding model in $ENGRAM_HOME/config.json, then repeat the call")
+    return block, None
+
+
 def _tool_write_unavailable(tool: str, reason: str, detail: str, agent_steps, human_steps, socket_path: str = "",
                             resent: bool = False) -> str:
     """The `unavailable` reply: the owner could not be reached or did not answer in time. `resent`: the call went out
     twice, so the first send may have committed, and the client's own "retry" steps are not given to the agent."""
     unknown = " The outcome is unknown: the first send may have committed." if resent else ""
     if resent:
-        agent_steps = [_TOOL_WRITE_UNKNOWN_STEP]
+        agent_steps = [_tool_write_unknown_step(tool)]
+    then = (_tool_write_unknown_step(tool) if resent and tool in _tool_writes.CREATE_WRITES
+            else "Read the current state back before repeating the call.")
     return json.dumps({
         "status": "unavailable",
         "tool": tool,
         "reason": reason,
         "error": (f"[ENGRAM UNAVAILABLE: the engramd owner did not answer {tool}.{unknown} This server did not write "
-                  f"the store itself (engramd.{_tool_write_flag_key(tool)} is ON). Read the current state back before repeating "
-                  "the call.]"),
+                  f"the store itself (engramd.{_tool_write_flag_key(tool)} is ON). {then}]"),
         "detail": detail,
         "socket_path": socket_path,
         "agent_steps": list(agent_steps) + [_TOOL_WRITE_NEVER_DIRECT_STEP],
@@ -2132,7 +2158,8 @@ def _tool_write_unknown(tool: str, reason: str, what: str, detail: str, who: str
         "error": (f"[ENGRAM: {what} (reason: {reason}). The outcome is unknown: {who} may have committed. This server "
                   "did not write the store directly.]"),
         "detail": _TOOL_WRITE_NOTHING_CLAUSES.sub("", str(detail)),
-        "remedy": f"{remedy_prefix}Read the current state back before repeating the call: {who} may have committed.",
+        "remedy": remedy_prefix + (_tool_write_unknown_step(tool) if tool in _tool_writes.CREATE_WRITES else
+                                   f"Read the current state back before repeating the call: {who} may have committed."),
     })
 
 
@@ -2170,6 +2197,16 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
                     f"or set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
             request_id = str(_uuid.uuid4())
             params = {"payload_json": payload_json, "request_id": request_id}
+            if tool in _tool_writes.CREATE_WRITES:
+                try:
+                    params["embedding"], refusal = _create_embedding_block(tool, payload_json)
+                except Exception as exc:  # nothing has been sent yet
+                    return _tool_write_rejected(
+                        tool, "vector_not_prepared",
+                        f"preparing the vector failed in this server process ({type(exc).__name__})",
+                        "see the MCP server's stderr; reconnect it with /mcp, then repeat the call")
+                if refusal is not None:
+                    return refusal
             sent = True
             answer = ec.write(tool, params, request_id=request_id, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
             if isinstance(answer, ec.Unavailable) and answer.reason in ("timeout", "protocol"):
@@ -2207,6 +2244,8 @@ def _tool_write_via_owner(tool: str, payload_json: str) -> str:
         if answer.reason == "unknown_operation":
             remedy = (f"the running owner predates this tool write: restart the owner on the current build, or set "
                       f"engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
+        elif answer.commit == "committed" and tool in _tool_writes.CREATE_WRITES:
+            remedy = _tool_write_unknown_step(tool)  # committed, and no id can be given
         return _tool_write_rejected(tool, answer.reason, answer.detail, remedy, committed=answer.commit == "committed")
     detail = f"the owner client answered a {type(answer).__name__}"
     remedy = f"report this; set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json"
@@ -7389,9 +7428,7 @@ def engram_contradict(payload_json: str) -> str:
 
 
 
-_ASK_FIELDS = frozenset({
-    "question", "context_ids", "category", "lacks", "bears_on",
-})
+_ASK_FIELDS = _tool_writes._ASK_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_ask
@@ -7476,6 +7513,8 @@ def engram_ask(payload_json: str) -> str:
                      f"Allowed: {sorted(_ASK_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_ask", payload_json)
     return _attach_walguard_banner(_ask_impl(**params))
 
 
