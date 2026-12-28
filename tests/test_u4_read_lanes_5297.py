@@ -41,8 +41,8 @@ pytestmark = requires_linux_owner
 ECHO = "recent_resolution_echo"
 OQA = "open_question_answerable"
 STALE = "stale_load_bearing"
-ROW_QUERY_CHARS = 160_000
-ROW_PAYLOAD_BYTES = 326_026
+ROW_QUERY_CHARS = 64_000
+ROW_PAYLOAD_BYTES = 130_362
 MARK = "zebra5297secret"
 
 
@@ -315,7 +315,7 @@ def test_cell_02_a_payload_that_is_not_json_is_heavy_and_gets_the_bodys_own_erro
 
 
 @pytest.mark.usefixtures("isolate_hook_loads")
-@pytest.mark.parametrize("chars,lane", [(100_000, "light"), (200_000, "heavy")])
+@pytest.mark.parametrize("chars,lane", [(40_000, "light"), (200_000, "heavy")])
 def test_cell_02_the_hooks_own_payload_for_a_long_prompt(fx, monkeypatch, tmp_path, chars, lane):
     """The payload is made by the real `query_daemon`, the real daemon `handle_client` and the real client's `call`:
     inside the limits it runs on light, over them on heavy, and it is answered. Wrong build: a limit taken from a
@@ -398,9 +398,11 @@ def test_cell_03_every_row_is_complete_and_holds_at_most_half_a_second(fx):
 
 def test_cell_03_the_one_row_is_the_measured_one(fx):
     (row,) = fx.eo.MEASURED_LIGHT
-    assert (row.tool, row.index, row.max_payload_bytes, row.hold_s) == (SURFACE, "usable", ROW_PAYLOAD_BYTES, 0.342)
+    assert (row.tool, row.index, row.max_payload_bytes, row.hold_s) == (SURFACE, "usable", ROW_PAYLOAD_BYTES, 0.434)
     assert set(row.fields) == {"query", "top_k", "semantic", "embed_query", "include_query_embedding"}
+    assert row.fields["query"].max_chars == ROW_QUERY_CHARS, row
     assert "21,159" in row.store and "388,366,336" in row.store and "5297" in row.link, row
+    assert "21,186" in row.store and "389,193,728" in row.store, row
 
 
 def test_cell_03_a_row_over_the_bound_makes_nothing_light(fx, monkeypatch):

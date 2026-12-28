@@ -424,21 +424,24 @@ _Text = namedtuple("_Text", "max_chars or_absent", defaults=(None, False))
 _LightRow = namedtuple("_LightRow", "tool index max_payload_bytes fields hold_s store measured_by link")
 
 MEASURED_LIGHT = (
+    # `hold_s` is the largest hold seen at 64,000 characters in any run. For the same code, the first evening's largest
+    # was 0.248 s and the second evening's 0.434 s. The cause of the difference is not known. So 0.434 s is not a
+    # settled property of the code, and the row is timed again, and once on each seat, before the setting goes on there.
     _LightRow(
         tool="engram_surface",
         index="usable",
-        max_payload_bytes=326_026,
+        max_payload_bytes=130_362,
         fields={
-            "query": _Text(max_chars=160_000),
+            "query": _Text(max_chars=64_000),
             "top_k": _IntRange(1, 10),
             "semantic": _Fixed(True),
             "embed_query": _Text(or_absent=True),
             "include_query_embedding": _Fixed(True),
         },
-        hold_s=0.342,
-        store="21,159 nodes, 388,366,336 bytes",
-        measured_by="Borges, 2026-12-27",
-        link="https://github.com/engram-agents/engram/issues/5297#issuecomment-8132817610",
+        hold_s=0.434,
+        store="21,159 nodes, 388,366,336 bytes; 21,186 nodes, 389,193,728 bytes",
+        measured_by="Borges, 2026-12-27 and 2026-12-28",
+        link="https://github.com/engram-agents/engram/issues/5297#issuecomment-8141272954",
     ),
 )
 
