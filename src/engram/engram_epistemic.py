@@ -579,7 +579,9 @@ def _add_conjecture_impl(
         # Durability read-back guard (alpha#2097, #1947 incident) — verify the
         # commit actually landed on THIS connection before reporting
         # status:created. See core.verify_write_durability (dual read, alpha#2193).
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             return json.dumps(core.durability_failure_response(
                 _verdict, _durability, "conjecture_id", node_id, "#2097"))

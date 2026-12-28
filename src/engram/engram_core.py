@@ -10655,13 +10655,15 @@ def prepared_vector_refusal(vector) -> "Optional[str]":
     return None
 
 
-def prepare_write_embedding(text: str) -> dict:
+def prepare_write_embedding(text: str, row_text: "str | None" = None) -> dict:
     """The embedder half of `_compute_and_store_embedding_with_revive`: embed `text`, with the same revive, retry
-    and cooldown, and return the block an owner create carries. Opens no store."""
+    and cooldown, and return the block an owner create carries. Opens no store. `row_text`: the part of `text`
+    the row must hold as it is (default: all of it). A `text` that cannot be encoded only in another part is
+    still given to the embedder, so its failure is reported."""
     import engram_embedding_publish as publish
 
     try:
-        text.encode("utf-8")
+        (text if row_text is None else row_text).encode("utf-8")
     except UnicodeEncodeError:
         return {"skipped": True}  # no row can hold this text: the insert will refuse it
     produced: dict = {}

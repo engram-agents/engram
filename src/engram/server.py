@@ -2099,7 +2099,10 @@ def _create_embedding_block(tool: str, payload_json: str) -> tuple:
     fields = _tool_writes.new_node_fields(tool, params or {})
     if fields is None:
         return {"skipped": True}, None  # the body refuses this call; nothing to embed
-    block = core.prepare_write_embedding(core._embedding_text_from_fields(**fields))
+    # The keywords are stored as escaped JSON, so the row holds them even when their text cannot be encoded.
+    block = core.prepare_write_embedding(
+        core._embedding_text_from_fields(**fields),
+        row_text=core._embedding_text_from_fields(**{**fields, "recall_keywords": None}))
     if "vector" in block:
         reason = core.prepared_vector_refusal(block["vector"])
         if reason is not None:
@@ -4964,10 +4967,7 @@ def engram_add_definition(payload_json: str) -> str:
 
 
 # Set of legitimate field names for the engram_add_conjecture payload.
-_ADD_CONJECTURE_FIELDS = frozenset({
-    "claim", "basis", "initial_confidence", "context_ids",
-    "recall_summary", "recall_keywords",
-})
+_ADD_CONJECTURE_FIELDS = _tool_writes._ADD_CONJECTURE_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_conjecture
@@ -5062,6 +5062,8 @@ def engram_add_conjecture(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_CONJECTURE_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_conjecture", payload_json)
     return _attach_walguard_banner(_add_conjecture_impl(**params))
 
 
