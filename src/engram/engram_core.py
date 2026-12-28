@@ -5870,7 +5870,8 @@ def _record_embedding_restore_state_for_hook(conn: sqlite3.Connection, null_coun
     """A hook's share of the restore check (#5474): record what is missing, nothing more. A hook ends within
     seconds, so it never loads the model, starts a thread or takes the lease: a lease left by a process that is
     gone stops every later process for _REGENERATION_LEASE_STALENESS_SECONDS. A row that already says
-    `embedder-unavailable` or `per-node-failures` is left as it is, because a hook cannot know better."""
+    `embedder-unavailable`, `per-node-failures` or `write-embed-failed` is left as it is: a hook cannot know better,
+    and a running server clears the last one by its first words (`_maybe_clear_write_embed_failed_flag`)."""
     if null_count > 0:
         _set_embedding_restore_flag(
             conn, null_count=null_count, cause="regeneration-pending", respect_lease=True,
@@ -10782,7 +10783,8 @@ def _set_embedding_restore_flag(
 
     #5474: `keep_exact_cause=True` (with `respect_lease=True` only) also
     leaves a row alone, in the same SQL statement, when its cause is
-    `embedder-unavailable` or `per-node-failures`; the return is then False.
+    `embedder-unavailable`, `per-node-failures` or `write-embed-failed`;
+    the return is then False.
     """
     _ensure_embedding_restore_state_table(conn)
     if respect_lease:
@@ -10800,7 +10802,8 @@ def _set_embedding_restore_flag(
             # denies LIKE. A cause starting "per-node-failures" includes the recovered-write wording.
             + (" AND (embedding_restore_state.cause IS NULL "
                "      OR (embedding_restore_state.cause IS NOT 'embedder-unavailable' "
-               "          AND embedding_restore_state.cause NOT LIKE 'per-node-failures%'))"
+               "          AND embedding_restore_state.cause NOT LIKE 'per-node-failures%' "
+               "          AND embedding_restore_state.cause NOT LIKE 'write-embed-failed%'))"
                if keep_exact_cause else ""),
             (null_count, cause, _now(), _cutoff),
         )

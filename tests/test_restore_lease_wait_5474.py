@@ -4,7 +4,8 @@ A hook process took the repair lease and exited, so the lease stayed and every p
 it was fresh skipped the repair for its whole life. The contract:
 
   1. A hook process (setup_wait="hook", direct setup) only counts. It never loads the model, starts no thread and
-     takes no lease. It keeps a row that already says `embedder-unavailable` or `per-node-failures`.
+     takes no lease. It keeps a row that already says `embedder-unavailable`, `per-node-failures` or
+     `write-embed-failed`.
   2. Any other process that meets a fresh lease waits in one background thread and looks again, at most three times.
 
 Every store is a temporary home. The "model" is a fake: a stub package for the child process, mocks in this process.
@@ -226,6 +227,7 @@ def _hook_get_db(store: Store):
     "embedder-unavailable",
     "per-node-failures",
     "per-node-failures (write-embed-failed recovered at 2026-01-01T00:00:00+00:00)",
+    "write-embed-failed: load error: out of memory",      # a running server clears this row by its first words
 ])
 def test_hook_leaves_a_more_exact_row_alone(store, cause):
     store.add_missing()
