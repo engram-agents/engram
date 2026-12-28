@@ -10795,11 +10795,14 @@ def _set_embedding_restore_flag(
             "not_fully_restored=1, null_count=excluded.null_count, "
             "cause=excluded.cause, updated_at=excluded.updated_at "
             "WHERE (embedding_restore_state.cause IS NOT 'regeneration-running' "
-            "       OR embedding_restore_state.updated_at < ?) "
-            "  AND (? = 0 OR embedding_restore_state.cause IS NULL "
-            "       OR (embedding_restore_state.cause IS NOT 'embedder-unavailable' "
-            "           AND embedding_restore_state.cause NOT LIKE 'per-node-failures%'))",
-            (null_count, cause, _now(), _cutoff, int(keep_exact_cause)),
+            "       OR embedding_restore_state.updated_at < ?)"
+            # The hook's rule, added only for it: the engramd owner runs this statement too, and its authorizer
+            # denies LIKE. A cause starting "per-node-failures" includes the recovered-write wording.
+            + (" AND (embedding_restore_state.cause IS NULL "
+               "      OR (embedding_restore_state.cause IS NOT 'embedder-unavailable' "
+               "          AND embedding_restore_state.cause NOT LIKE 'per-node-failures%'))"
+               if keep_exact_cause else ""),
+            (null_count, cause, _now(), _cutoff),
         )
         if commit:
             conn.commit()
