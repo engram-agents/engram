@@ -165,6 +165,18 @@ def test_pin7_every_leaf_of_every_reply_is_declared(env, monkeypatch):
     assert not undeclared, undeclared
 
 
+@pytest.mark.parametrize("side", ["goal_a", "goal_b"])
+def test_pin7_an_undeclared_goals_sub_key_is_refused_before_it_can_be_stored(env, side):
+    """A new key inside `goals` would otherwise enter the ledger row as it is. Mutant: the sub-key check dropped."""
+    tw = tool_writes()
+    goal = {"id": "gl_x", "claim": "c"}
+    reply = {"status": "created", "goals": {"goal_a": dict(goal), "goal_b": dict(goal)}}
+    tw.minimal_form(TENSION, reply)
+    reply["goals"][side]["note"] = "text of a goal"
+    with pytest.raises(ValueError, match="no declared field class"):
+        tw.minimal_form(TENSION, reply)
+
+
 def test_pin8_goal_tension_is_declared_to_have_a_post_commit_part(env, monkeypatch):
     """Measured, not only listed: the flag-OFF body reaches a cache write, so the declaration must hold the tool.
     Mutant: the tool left out of POST_COMMIT_TOOLS (a committed write whose reply cannot be given then skips its

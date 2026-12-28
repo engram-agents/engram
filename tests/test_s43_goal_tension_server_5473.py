@@ -297,6 +297,15 @@ def test_pin6_every_embedder_call_is_in_the_server_and_before_the_owner_is_asked
     assert ("embedding_failure" in reply) == (kind == "still_failing"), reply
 
 
+@pytest.mark.parametrize("field", ["goal_id_a", "goal_id_b", "description"])
+def test_pin6_a_call_refused_for_a_blank_field_never_reaches_the_embedder(env, monkeypatch, field):
+    """Flag OFF refuses such a call before any embedding. Mutant: the vector computed before the field check."""
+    fake = env.embedder(monkeypatch)
+    with env.on() as o:
+        reply = json.loads(on_call(env, o, env.text(lambda i: {**gt_full(i), field: "   "})))
+    assert "error" in reply and fake.embeds == [] and fake.revives == [], (reply, fake.embeds)
+
+
 def test_c3_the_cooldown_is_todays(env, monkeypatch):
     """Two calls with the embedder down: one reload, and the second reply says `cooldown`, on both paths."""
     results = []
