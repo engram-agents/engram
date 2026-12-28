@@ -30,6 +30,7 @@ import re
 import signal
 import socket
 import sqlite3
+import string
 import subprocess
 import sys
 import textwrap
@@ -9087,7 +9088,8 @@ def _sanitize_fts_query(text: str, conn: sqlite3.Connection | None = None) -> Op
     bootstrap), falls back to the legacy whitespace-split + AND behavior so
     callers without DB access still get a valid (if weak) query.
 
-    Returns None if no valid keywords remain (caller should skip FTS).
+    Returns None if no valid keywords remain (caller should skip FTS). Through
+    the fallback, None also means "too many different words".
     """
     if conn is None:
         return _sanitize_fts_query_legacy(text)  # preserved as a fallback
@@ -9123,16 +9125,31 @@ def _sanitize_fts_query(text: str, conn: sqlite3.Connection | None = None) -> Op
     return " OR ".join(pairs)
 
 
+# The keyword fallback ANDs its words, so a hit needs one memory that contains all
+# of them. A text with more distinct words than this gets no keyword search.
+FTS_FALLBACK_MAX_TERMS = 2000
+
+
 def _sanitize_fts_query_legacy(text: str) -> Optional[str]:
     """Legacy whitespace-split + AND behavior. Kept as fallback for callers
-    without DB access (tests, bootstrap, or engram_idf errors)."""
-    tokens = text.split()
-    quoted = []
-    for t in tokens:
+    without DB access (tests, bootstrap, or engram_idf errors).
+
+    Each word is sent once, in first-seen order and spelling. Two tokens are
+    the same word when they match after dropping `"`, lowercasing and stripping
+    leading and trailing ASCII punctuation. Returns None for no words, or for
+    more than FTS_FALLBACK_MAX_TERMS distinct words."""
+    terms: dict[str, str] = {}
+    for t in text.split():
         cleaned = t.replace('"', '')
-        if cleaned:
-            quoted.append(f'"{cleaned}"')
-    return ' '.join(quoted) if quoted else None
+        if not cleaned:
+            continue
+        key = cleaned.lower().strip(string.punctuation)
+        if key in terms:
+            continue
+        terms[key] = f'"{cleaned}"'
+        if len(terms) > FTS_FALLBACK_MAX_TERMS:
+            return None
+    return ' '.join(terms.values()) if terms else None
 
 
 def _get_memory_config() -> dict:
