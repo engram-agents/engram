@@ -128,10 +128,13 @@ def test_the_refusal_does_not_blame_the_clock_when_the_ids_decide(store):
 def test_across_prefixes_the_stamps_decide_as_before(store, replacement_at, accepted):
     base = store.ob(1.0)
     old = store.ob(10.0)
-    r = store.retract(old, store.dv(replacement_at, base))
+    replacement = store.dv(replacement_at, base)
+    r = store.retract(old, replacement)
     assert ("error" not in r) is accepted, r
     if not accepted:
         assert "clock" in r["error"] and "create the replacement again" in r["error"], r
+        stamps = [store.sql("SELECT created_at FROM nodes WHERE id = ?", n)[0][0] for n in (replacement, old)]
+        assert f"(at {stamps[0]} and {stamps[1]})" in r["error"], r  # in the order the sentence names the nodes
 
 
 def test_numbers_are_compared_as_numbers(store):
@@ -204,6 +207,7 @@ def test_a_circle_with_a_derivation_in_it_is_never_among_current_nodes(store):
     finally:
         conn.close()
     assert report["cycle_found"] is False
+    assert json.loads(store.stats._diagnose_impl())["structure"]["dag_violations"] == 0
 
 
 # --- the two reports ----------------------------------------------------------------------------------------------
