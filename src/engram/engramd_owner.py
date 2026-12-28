@@ -381,9 +381,9 @@ NO_STORE_METHODS = frozenset({"ping"})
 # embedding model: the caller computes the vectors and lends them). `engram_query` has its method here but the server
 # does not route it. `engram_query_pattern` may answer `needs_vectors`, naming the texts to lend on the next call.
 # NOT here, and registered nowhere in the owner: engram_sign, engram_cascade_frontier, engram_scan_emergence, engram_embedding_cluster and
-# engram_diagnose. engram_scan_emergence and engram_embedding_cluster are pure-Python pairwise cosine loops that the
-# owner's statement deadline cannot stop (scan_emergence: issue 5323; embedding_cluster joins after its loop uses the
-# one-pass similarity matrix); diagnose is not a pure store read: it starts a `git ls-files`
+# engram_diagnose. engram_scan_emergence and engram_embedding_cluster compute pairwise cosine similarity, which the
+# owner's statement deadline cannot stop (scan_emergence: issue 5323; embedding_cluster now uses the one-pass similarity
+# matrix and has not joined yet); diagnose is not a pure store read: it starts a `git ls-files`
 # subprocess when the data home is a git repository and reads the calling process's HOME and ENGRAM_HOME, so it stays on
 # the server (ruling of 2026-12-26, issue 5297).
 # This is the owner's own copy of `engram_tool_reads.TOOL_READS` (the owner cannot import that module at start-up: it

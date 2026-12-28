@@ -86,6 +86,9 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- `engram_embedding_cluster` compares its nodes in one similarity matrix instead of one cosine call per pair, so
+  large inputs are much faster. Pairs within 1e-9 of the threshold are still decided by the old per-pair
+  calculation, so the clusters are unchanged (part of #5297).
 - Counting uncited observations is faster. `engram_diagnose` and `engram_reflect` now look up the citing
   derivation or theory with a join, which took seconds on a store of about 20,000 nodes and now takes
   milliseconds. The counts and the reflect list are identical to before (part of #5325).
@@ -144,7 +147,7 @@ with an `-alpha` suffix during the alpha phase.
   `engram_surface`, `engram_sign` and `engram_cascade_frontier` are not part of this change. Three more read tools stay
   on the server: `engram_scan_emergence` (a pure-Python loop that the owner's statement deadline cannot stop; its
   loop is bounded on dev now, and the tool joins the owner route in its own unit, tracked in #5323),
-  `engram_embedding_cluster` (the same kind of loop; it joins after its loop uses the one-pass similarity matrix) and
+  `engram_embedding_cluster` (it now uses the one-pass similarity matrix, and joins the owner route in a later unit) and
   `engram_diagnose` (it is not a pure store read: it starts a `git ls-files` subprocess when the data home is a git repository, and reads inputs of the calling process; issue 5297). Because the setting name
   ends in `_via_owner`, the SessionStart owner launcher starts an owner when it is on.
 - A person named in a prompt (by name, or by an alias of 3 or more characters, or of 2 Chinese, Japanese or Korean characters, that is not an everyday word) now gets
