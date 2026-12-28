@@ -384,7 +384,8 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
             for r in new_nodes
         ]
 
-        # Memory tier stats (two-tier: queryable vs faded; tier-1 retired)
+        # Memory tier stats. The floor is a count here and a ranking scale in
+        # search; it hides nothing (#5501).
         t2 = core._get_tier_threshold(conn, 2)
         # queryable = the SEARCHABLE population only (evidence excluded,
         # core.SEARCH_EXCLUDED_TYPES); "total" in the log line counts every current node.
@@ -407,7 +408,8 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
             f"**New nodes ({len(new_node_summary)}):**\n{new_nodes_text}\n\n"
             f"**Graph totals:** {current_count} current nodes ({node_count} total), {edge_count} edges\n"
             f"**By type:** {', '.join(f'{t}: {c}' for t, c in sorted(type_counts.items()))}\n"
-            f"**Memory tiers:** queryable={tier2_count}, total={current_count}\n"
+            f"**Memory tiers:** queryable={tier2_count}, total={current_count} "
+            "(queryable is a count at or above the importance floor; recall searches every searchable node)\n"
             f"\n---\n"
         )
 
@@ -772,9 +774,6 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
     try:
         report = {}
 
-        # Gate reflect sub-scans on tier-2 (queryable) threshold; tier-1 is retired.
-        t2 = core._get_tier_threshold(conn, 2)
-
         # 1. Unresolved contradictions (unsettled: active and partially resolved)
         # LOW-VOLUME: source-swap description → recall_summary with claim fallback.
         contradictions = conn.execute(
@@ -1002,7 +1001,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
             })
         report["recent_feeling_reports"] = recent_feeling_reports
 
-        # 5. Weakly-grounded nodes (low confidence, in queryable memory)
+        # 5. Weakly-grounded nodes (low confidence, any importance)
         # HIGH-VOLUME: tiered by importance_score DESC. Top summary_top_k get
         # summary-style (claim from recall_summary OR claim); remainder get
         # keyword-style (keywords from recall_keywords; no "claim" key).
@@ -1012,9 +1011,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
                FROM nodes
                WHERE is_current = 1 AND confidence IS NOT NULL
                AND confidence < 0.5 AND type NOT IN ('evidence', 'contradiction', 'question')
-               AND COALESCE(importance_score, 0) >= ?
-               ORDER BY imp DESC, confidence ASC LIMIT 10""",
-            (t2,),
+               ORDER BY imp DESC, confidence ASC LIMIT 10"""
         ).fetchall()
         weakly_grounded = []
         for i, w in enumerate(weak):
@@ -1034,7 +1031,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
                 weakly_grounded.append(entry)
         report["weakly_grounded"] = weakly_grounded
 
-        # 6. Single-source derivations (in queryable memory)
+        # 6. Single-source derivations
         # HIGH-VOLUME: tiered by importance_score DESC. Top summary_top_k get
         # summary-style; remainder get keyword-style.
         derivations = conn.execute(
@@ -1042,9 +1039,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
                       COALESCE(importance_score, 0) AS imp
                FROM nodes
                WHERE type = 'derivation' AND is_current = 1
-               AND COALESCE(importance_score, 0) >= ?
-               ORDER BY imp DESC, id ASC""",
-            (t2,),
+               ORDER BY imp DESC, id ASC"""
         ).fetchall()
         # Filter to thin-support (support_count <= 1), preserving importance order.
         thin_support_candidates = []
@@ -1087,14 +1082,12 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
                 thin_support.append(entry)
         report["thin_support_derivations"] = thin_support
 
-        # 7. Same-source observation tension check (in queryable memory)
+        # 7. Same-source observation tension check
         evidence_with_multiple = conn.execute(
             """SELECT evidence_id, COUNT(*) as obs_count FROM nodes
                WHERE type IN ('observation_factual', 'observation_predictive')
                AND is_current = 1 AND evidence_id IS NOT NULL
-               AND COALESCE(importance_score, 0) >= ?
-               GROUP BY evidence_id HAVING obs_count >= 2""",
-            (t2,),
+               GROUP BY evidence_id HAVING obs_count >= 2"""
         ).fetchall()
 
         same_source_tensions = []
@@ -1109,7 +1102,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
             )
         report["same_source_review"] = same_source_tensions
 
-        # 8. Uncited observations (in queryable memory, not referenced by any derivation)
+        # 8. Uncited observations (not referenced by any derivation)
         # HIGH-VOLUME: tiered by importance_score DESC. Top summary_top_k get
         # summary-style; remainder get keyword-style.
         # #2252 W6: prediction-pairing exemption unified into a shared helper
@@ -1130,12 +1123,11 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
                FROM nodes n
                WHERE n.type IN ('observation_factual', 'observation_predictive')
                AND n.is_current = 1
-               AND COALESCE(n.importance_score, 0) >= ?
                AND {_cited_sql}
                AND {_pred_pairing_sql}
                ORDER BY imp DESC, n.id ASC
                LIMIT 15""",
-            (t2, *_cited_params, *_pred_pairing_params),
+            (*_cited_params, *_pred_pairing_params),
         ).fetchall()
         uncited_observations = []
         for i, u in enumerate(uncited):
@@ -1320,16 +1312,15 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         if support_lost_changed_any:
             conn.commit()
 
-        # Summary counts (two-tier: queryable vs faded; tier-1 retired)
+        # Summary counts
         total_current = conn.execute(
             "SELECT COUNT(*) as c FROM nodes WHERE is_current = 1"
         ).fetchone()["c"]
-        # tier2_queryable = the SEARCHABLE population only (evidence excluded,
-        # core.SEARCH_EXCLUDED_TYPES); total_current above counts every current node.
+        # tier2_queryable = the SEARCHABLE population (evidence excluded,
+        # core.SEARCH_EXCLUDED_TYPES), with no importance floor (#5501);
+        # total_current above counts every current node.
         tier2_count = conn.execute(
-            f"SELECT COUNT(*) as c FROM nodes WHERE {core._searchable_where_sql()} "
-            "AND COALESCE(importance_score, 0) >= ?",
-            (t2,),
+            f"SELECT COUNT(*) as c FROM nodes WHERE {core._searchable_where_sql()}"
         ).fetchone()["c"]
 
         report["summary"] = {

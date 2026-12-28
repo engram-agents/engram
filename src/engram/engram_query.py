@@ -1074,20 +1074,15 @@ def _get_min_queryable_importance(
 
     Used as the normalization anchor for the importance amplifier in the
     composite formula. Adapts to graph state — when the graph grows past
-    tier_2_max_nodes, the tier-2 threshold rises and this helper rises
-    with it, because the auto-surface (`_search_nodes` with the default
-    apply_tier_floor=True) filters candidates by
-    `importance_score >= tier2_threshold`. The "queryable" subset is
-    bounded below by that filter; using the global graph min as the
-    normalization anchor would over-amplify cornerstones once the floor
-    moves up.
+    tier2_max_nodes, the tier-2 threshold rises and this helper rises
+    with it.
 
-    #3058: engram_query now returns below-floor nodes too, but the anchor is
-    deliberately kept at the floor, so two above-floor nodes keep the same
-    relative order (same anchor, same score) for query and surface. Pool
-    membership can still differ: below-floor FTS rows take FTS-cap slots,
-    and a below-floor node has an importance amplifier smaller than any
-    above-floor node but can outrank one on relevance.
+    The floor sets this scale and hides nothing (#3058, #5501): the
+    search returns below-floor nodes too, but the anchor stays at the
+    floor. Using the global graph min would change how much importance
+    weighs as the graph grows past the cap. A below-floor node therefore
+    has an importance amplifier no larger than any above-floor node's, but
+    can outrank one on relevance.
 
     Returns 1.0 (no-op normalization) for an empty or degenerate graph
     rather than dividing by zero. The idx_nodes_importance index makes
@@ -1845,20 +1840,18 @@ def _search_nodes(
     embed_query: str | None = None,
     *,
     return_debug: bool = False,
-    apply_tier_floor: bool = True,
+    mark_below_tier_floor: bool = False,
 ) -> dict:
     """Pure FTS5 + semantic search.  No side effects (no refresh, no neighbor expansion).
 
-    apply_tier_floor (#3058): True (default, the auto-surface) drops every
-    candidate whose importance_score is below the tier-2 floor, in both the
-    FTS loop and the semantic call. False (deliberate recall, engram_query)
-    searches every current node; results strictly below the floor then carry
-    ``below_tier_floor=True`` (no key at all when at/above the floor or when
-    the floor is 0). The importance normalisation anchor stays at the floor
-    either way, so the relative order of two above-floor nodes does not
-    depend on this flag. Pool membership does: below-floor FTS rows take
-    FTS-cap slots, and below-floor nodes can outrank above-floor ones on
-    relevance.
+    Every current searchable node is searched, whatever its importance
+    (#3058, #5501). The tier-2 floor only sets the importance normalisation
+    anchor and the marker below; it filters nothing.
+
+    mark_below_tier_floor: True (engram_query only) adds
+    ``below_tier_floor=True`` to results strictly below the floor (no key at
+    all when at/above the floor or when the floor is 0). Default False: the
+    automatic hints carry no marker. It changes no result and no score.
 
     Args:
         query: the FTS5 keyword query (also used as semantic query when
@@ -1887,7 +1880,7 @@ def _search_nodes(
 
         TIER 1 — Raw retrieval (FTS + semantic, lossy floors only)
             ── FTS5 keyword search: BM25-ranked, capped at (top_k × TIER1_MULTIPLIER)//2,
-               post-filtered for type/superseded/confidence/tier2.
+               post-filtered for type/superseded/confidence.
             ── Semantic search: cosine-similarity-ranked, min_similarity =
                FTS_SIM_FLOOR (0.30), overfetch to max(top_k × TIER1_MULTIPLIER, 100).
             ── Merge: FTS hits first, then semantic-only; FTS hits get
@@ -2009,9 +2002,6 @@ def _search_nodes(
             is_cb = core._is_claim_bearing(r["type"])
             if is_cb and r["confidence"] is not None and r["confidence"] < min_confidence:
                 continue
-            if (apply_tier_floor and tier2_threshold > 0
-                    and (r["importance_score"] or 0) < tier2_threshold):
-                continue
             fts_results.append(r)
             fts_ids.add(r["id"])
             # Cap FTS at half of pool_size so semantic results retain real estate
@@ -2053,7 +2043,7 @@ def _search_nodes(
                 top_k=max(top_k * core.TIER1_MULTIPLIER, 100),
                 min_similarity=core.FTS_SIM_FLOOR,
                 type_filter=type_filter,
-                importance_threshold=tier2_threshold if apply_tier_floor else 0.0,
+                importance_threshold=0.0,
                 include_superseded=include_superseded,
                 strict=True,
             )
@@ -2286,9 +2276,9 @@ def _search_nodes(
         if node["id"] not in generic_ids:
             output.append(node)
 
-    # #3058: deliberate recall reaches below-floor nodes; mark them so the
-    # caller can tell. Absent (not False) at/above the floor or with no floor.
-    if not apply_tier_floor and tier2_threshold > 0:
+    # #3058: engram_query marks below-floor results so the caller can tell.
+    # Absent (not False) at/above the floor or with no floor.
+    if mark_below_tier_floor and tier2_threshold > 0:
         for node in output:
             if (node.get("importance_score") or 0) < tier2_threshold:
                 node["below_tier_floor"] = True
@@ -3111,71 +3101,6 @@ def _surface_impl(
         if warned_nodes:
             summary["issues"]["warnings_by_id"] = warned_nodes
 
-        # --- Tier A/B comparison (ob_NNNN, the keyword-recognition-signal conjecture) ---
-        test_config = mem.get("test")
-        if test_config and test_config.get("enabled"):
-            test_max = test_config.get("tier2_max_nodes", core.DEFAULT_TIER2_MAX_NODES)
-            # Test threshold comes from the SAME function as the real one (with
-            # the test cap as a parameter), so the two can never disagree about
-            # which population is counted. total_current is the searchable
-            # population (evidence excluded) -- the "total_searchable" below.
-            total_current = conn.execute(
-                f"SELECT COUNT(*) as c FROM nodes WHERE {core._searchable_where_sql()}"
-            ).fetchone()["c"]
-            test_threshold = core._get_tier_threshold(conn, 2, max_nodes=test_max)
-
-            # Check which base results would be excluded by test config
-            tier2_threshold_base = core._get_tier_threshold(conn, 2)
-            surviving_ids = set()
-            excluded = []
-            for n in results:
-                imp = n.get("importance_score", 0) or 0
-                if imp < test_threshold:
-                    excluded.append(n)
-                else:
-                    surviving_ids.add(n["id"])
-
-            # For each excluded node, check 1-hop reachability from surviving nodes
-            excluded_details = []
-            for n in excluded:
-                neighbors = _get_neighbors(conn, n["id"])
-                reachable_via = [
-                    nb["neighbor_id"] for nb in neighbors
-                    if nb["neighbor_id"] in surviving_ids
-                ]
-                excluded_details.append({
-                    "id": n["id"],
-                    "type": n.get("type", ""),
-                    "claim": (n.get("claim") or "")[:100],
-                    "importance_score": round(n.get("importance_score", 0) or 0, 4),
-                    "reachable_via": reachable_via[:3],
-                })
-
-            reachable_count = sum(1 for e in excluded_details if e["reachable_via"])
-            summary["tier_ab"] = {
-                "base": {
-                    "tier2_max_nodes": mem.get("tier2_max_nodes", core.DEFAULT_TIER2_MAX_NODES),
-                    "threshold": round(tier2_threshold_base, 4),
-                    "total_searchable": total_current,
-                },
-                "test": {
-                    "tier2_max_nodes": test_max,
-                    "threshold": round(test_threshold, 4),
-                    "total_searchable": min(total_current, test_max),
-                },
-                "results_excluded_by_test": len(excluded_details),
-                "excluded_but_reachable": reachable_count,
-                "excluded_and_orphaned": len(excluded_details) - reachable_count,
-                "excluded_details": excluded_details,
-                "interpretation": (
-                    f"Of {len(results)} results, {len(excluded_details)} would be excluded "
-                    f"by test config (tier2={test_max}). "
-                    f"{reachable_count} of those are reachable via 1-hop graph links "
-                    f"from surviving results (recallable through thinking chains). "
-                    f"{len(excluded_details) - reachable_count} would be truly lost."
-                ),
-            }
-
         if _surface_elapsed_ms > 500:
             summary["_surface_latency_ms"] = _surface_elapsed_ms
             summary["_surface_warning"] = (
@@ -3339,7 +3264,7 @@ def _query_impl(
             conn, query, types=types, min_confidence=min_confidence,
             include_superseded=include_superseded, top_k=top_k,
             return_debug=return_debug,
-            apply_tier_floor=False,  # #3058: deliberate recall searches every node
+            mark_below_tier_floor=True,  # #3058
         )
 
         # Enrich results with neighbors (needed for both debug + tiered paths:

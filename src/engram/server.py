@@ -3009,8 +3009,9 @@ def engram_query(payload_json: str) -> str:
     when you just want ambient relevance hints without refreshing recall.
 
     Searches every current node (superseded, retracted and evidence nodes stay
-    excluded); a result below the auto-surface importance floor carries
-    below_tier_floor: true.
+    excluded); a result below the tier-2 importance floor carries
+    below_tier_floor: true. The floor hides nothing: the automatic hints
+    search the same nodes.
 
     Args:
         payload_json: JSON object (as a string) with these fields:

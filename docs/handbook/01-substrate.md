@@ -103,12 +103,12 @@ Embedding stored at creation via `_compute_and_store_embedding()` (called by `_s
 
 ## **5. Memory Tiers, Importance Decay & Recall Surfaces**
 
-**what** — Two-tier memory architecture based on importance scores (confidence × surprise × exponential decay). Tier 1, the old working-memory band, is retired (#1220). Tier 2 (searchable, ~1000 nodes) filters retrieval candidates; Tier 3 (total archive) holds the rest. Exponential decay driven by turn counter: `importance_score = importance_base × decay_base^turn` (default decay_base=1.014). Nodes acquire `importance_base` at creation (from confidence + surprise), then decay exponentially as turns accumulate. Recall events (surface/query/inspect) update `recall_turn` and `recall_count`, boosting the node's importance_score back up.
+**what** — Two-tier memory architecture based on importance scores (confidence × surprise × exponential decay). Tier 1, the old working-memory band, is retired (#1220). Tier 2 ("queryable", about `tier2_max_nodes` nodes, default 10000) is a count and a ranking scale, not a filter: the auto-surface and `engram_query` search every current node; Tier 3 is the total archive. Exponential decay driven by turn counter: `importance_score = importance_base × decay_base^turn` (default decay_base=1.014). Nodes acquire `importance_base` at creation (from confidence + surprise), then decay exponentially as turns accumulate. Recall events (surface/query/inspect) update `recall_turn` and `recall_count`, boosting the node's importance_score back up.
 
 **how** — Core functions:
 - `_compute_importance()` in `engram_core.py:1900`: `base × decay_base^turn`
 - `_importance_base_for_node()` in `engram_core.py:1907`: `confidence × (1 + surprise)`
-- `_get_tier_threshold()` in `engram_core.py`: dynamic percentile-based threshold, targets tier2_max_nodes (default 10000)
+- `_get_tier_threshold()` in `engram_core.py`: dynamic percentile-based threshold, targets tier2_max_nodes (default 10000); it scales the importance part of the ranking and bounds the "queryable" count, and hides nothing
 - `_refresh_recall()` in `engram_query.py:576`: re-stamps recalled nodes with current turn's importance
 - `_stamp_new_node()` in `engram_core.py:1959`: sets importance_base and importance_score on creation
 

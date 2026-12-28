@@ -14,7 +14,6 @@ revert of any single filter reddens exactly that site's test:
   SEMANTIC    test_semantic_site_*             (_semantic_search, both callers)
   HINTS       test_hints_fts_site_*            (_similar_existing_matches FTS)
   MIN-IMP     test_min_queryable_*             (_get_min_queryable_importance)
-  A/B         test_ab_block_*                  (engram_surface tier A/B block)
   KEEP        test_keep_*                      (traversal paths still see evidence)
 """
 
@@ -144,22 +143,6 @@ def test_threshold_cutoff_ranks_without_evidence():
     conn = core._get_db()
     try:
         assert core._get_tier_threshold(conn, 2) == 0.8
-    finally:
-        conn.close()
-
-
-def test_threshold_max_nodes_param_overrides_config():
-    """The optional max_nodes arg is the shared function's test-cap hook."""
-    core, _ = _fresh()
-    _threshold_fixture(core)
-    _patch_memory(core, tier2_max_nodes=1000)
-    conn = core._get_db()
-    try:
-        assert core._get_tier_threshold(conn, 2) == 0.0
-        assert core._get_tier_threshold(conn, 2, max_nodes=2) == 0.8
-        assert core._get_tier_threshold(conn, 2, max_nodes=1) == 0.9
-        assert core._get_tier_threshold(conn, 2, max_nodes=3) == 0.0
-        assert core._get_tier_threshold(conn, 3, max_nodes=1) == 0.0
     finally:
         conn.close()
 
@@ -369,40 +352,6 @@ def test_min_queryable_importance_ignores_evidence():
         assert qry._get_min_queryable_importance(conn, tier2_threshold=0.0) == 0.4
     finally:
         conn.close()
-
-
-# ---------------------------------------------------------------------------
-# A/B block — must agree with the shared threshold function
-# ---------------------------------------------------------------------------
-
-def test_ab_block_threshold_equals_shared_function():
-    """Fixture where evidence WOULD change the answer: test cap 2 -> shared
-    function gives 0.8 (searchable only); a duplicated all-types computation
-    would give 0.9."""
-    core, qry = _fresh()
-    _threshold_fixture(core)
-    conn = core._get_db()
-    try:
-        # One more matching searchable node so the surface query has results.
-        _insert(conn, "ob_ab", "observation_factual",
-                "ababmarker findable observation", 0.6)
-        conn.commit()
-    finally:
-        conn.close()
-    _patch_memory(core, tier2_max_nodes=1000,
-                  test={"enabled": True, "tier2_max_nodes": 2})
-    out = json.loads(qry._surface_impl(query="ababmarker findable",
-                                       top_k=10, semantic=False))
-    ab = out["tier_ab"]
-    conn = core._get_db()
-    try:
-        expected = core._get_tier_threshold(conn, 2, max_nodes=2)
-    finally:
-        conn.close()
-    assert expected == 0.8  # 4 searchable now: 0.9/0.8/0.7/0.6 -> 2nd = 0.8
-    assert ab["test"]["threshold"] == round(expected, 4)
-    # total_searchable reports the searchable population (evidence excluded).
-    assert ab["base"]["total_searchable"] == 4
 
 
 # ---------------------------------------------------------------------------

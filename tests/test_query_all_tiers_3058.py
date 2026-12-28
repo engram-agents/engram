@@ -5,10 +5,10 @@ Contract C1-C9 (stated by the spec, written before the implementation):
 
   C1  query, keyword path: a below-floor current node is returned and carries
       below_tier_floor=true (compact shape and return_debug shape).
-  C2  query, semantic path: _search_nodes(apply_tier_floor=False) calls
+  C2  semantic path: _search_nodes, with or without the marker (#5501), calls
       _semantic_search with importance_threshold=0.0; default passes the floor.
   C3  surface keeps the floor (result and semantic threshold).
-  C4  ordering above the floor is unchanged by apply_tier_floor; no marker.
+  C4  ordering above the floor is unchanged by mark_below_tier_floor; no marker.
       Also pins the importance normalisation anchor at the floor.
   C5  no marker when the floor is 0.
   C6  superseded / retracted / evidence nodes are still excluded.
@@ -163,20 +163,21 @@ def _spy_semantic(server):
 
 
 def test_c2_semantic_threshold_zero_when_floor_off():
-    """C2 (#3058): apply_tier_floor=False passes importance_threshold=0.0 to
-    _semantic_search; the default passes the (stubbed 0.5) floor."""
+    """C2 (#3058, #5501): every _search_nodes call passes
+    importance_threshold=0.0 to _semantic_search, whatever the (stubbed 0.5)
+    floor and whether the marker is asked for."""
     server = fresh_server()
     _seed_low_high(server)
     original = _stub_floor(server, FLOOR)
     calls, restore = _spy_semantic(server)
     try:
         conn = server._get_db()
-        server._search_nodes(conn, "zorblax", apply_tier_floor=False)
+        server._search_nodes(conn, "zorblax", mark_below_tier_floor=True)
         assert calls[-1]["importance_threshold"] == 0.0, calls
         server._search_nodes(conn, "zorblax")
-        assert calls[-1]["importance_threshold"] == FLOOR, calls
-        server._search_nodes(conn, "zorblax", apply_tier_floor=True)
-        assert calls[-1]["importance_threshold"] == FLOOR, calls
+        assert calls[-1]["importance_threshold"] == 0.0, calls
+        server._search_nodes(conn, "zorblax", mark_below_tier_floor=False)
+        assert calls[-1]["importance_threshold"] == 0.0, calls
         conn.close()
     finally:
         restore()
@@ -184,7 +185,7 @@ def test_c2_semantic_threshold_zero_when_floor_off():
 
 
 def test_c2_engram_query_end_to_end_passes_zero():
-    """C2 (#3058): the engram_query tool itself drives apply_tier_floor=False."""
+    """C2 (#3058): the engram_query tool itself searches with no floor."""
     server = fresh_server()
     _seed_low_high(server)
     original = _stub_floor(server, FLOOR)
@@ -197,9 +198,10 @@ def test_c2_engram_query_end_to_end_passes_zero():
         server.core._get_tier_threshold = original
 
 
-def test_c3_surface_keeps_floor():
-    """C3 (#3058): engram_surface on the same graph does not return node_low
-    (FTS path) and passes the floor to _semantic_search."""
+def test_c3_surface_reaches_below_floor_unmarked():
+    """C3 (#3058, reversed by #5501): engram_surface on the same graph returns
+    node_low (FTS path), with no marker, and passes no floor to
+    _semantic_search."""
     server = fresh_server()
     _seed_low_high(server)
     original = _stub_floor(server, FLOOR)
@@ -207,7 +209,8 @@ def test_c3_surface_keeps_floor():
         raw = server.engram_surface(payload_json=json.dumps(
             {"query": "zorblax quartz lantern", "semantic": False}))
         assert "node_high" in raw, raw
-        assert "node_low" not in raw, raw
+        assert "node_low" in raw, raw
+        assert "below_tier_floor" not in raw, raw
     finally:
         server.core._get_tier_threshold = original
 
@@ -216,7 +219,7 @@ def test_c3_surface_keeps_floor():
     try:
         server.engram_surface(payload_json=json.dumps(
             {"query": "zorblax quartz lantern"}))
-        assert calls and calls[-1]["importance_threshold"] == FLOOR, calls
+        assert calls and calls[-1]["importance_threshold"] == 0.0, calls
     finally:
         restore()
         server.core._get_tier_threshold = original
@@ -242,16 +245,16 @@ def _seed_all_above(server):
 
 def test_c4_ordering_unchanged_above_the_floor():
     """C4 (#3058): floor stubbed to 0.5, every candidate above it. Same ids,
-    same order with apply_tier_floor True and False; no marker anywhere."""
+    same order with mark_below_tier_floor True and False; no marker anywhere."""
     server = fresh_server()
     _seed_all_above(server)
     original = _stub_floor(server, FLOOR)
     try:
         conn = server._get_db()
         on = server._search_nodes(conn, "marimba",
-                                  use_semantic=False, apply_tier_floor=True)
+                                  use_semantic=False, mark_below_tier_floor=False)
         off = server._search_nodes(conn, "marimba",
-                                   use_semantic=False, apply_tier_floor=False)
+                                   use_semantic=False, mark_below_tier_floor=True)
         conn.close()
         ids_on = [n["id"] for n in on["results"]]
         ids_off = [n["id"] for n in off["results"]]
@@ -266,7 +269,7 @@ def test_c4_ordering_unchanged_above_the_floor():
 def test_c4_normalisation_anchor_stays_at_the_floor():
     """C4 (#3058): the importance normalisation anchor is
     _get_min_queryable_importance(tier2_threshold=floor), also when
-    apply_tier_floor=False. Here the searchable minimum >= floor is 1.0 while
+    mark_below_tier_floor=True. Here the searchable minimum >= floor is 1.0 while
     the global minimum is 0.1, so imp_norm_factor must be 1.0, not 10.0.
     Mutation M5 (anchor computed with threshold 0.0) turns this red."""
     server = fresh_server()
@@ -277,7 +280,7 @@ def test_c4_normalisation_anchor_stays_at_the_floor():
         for flag in (True, False):
             res = server._search_nodes(conn, "marimba",
                                        use_semantic=False,
-                                       apply_tier_floor=flag, return_debug=True)
+                                       mark_below_tier_floor=flag, return_debug=True)
             per = res["debug"]["per_result"]
             assert per, res
             for entry in per:

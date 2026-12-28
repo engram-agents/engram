@@ -750,8 +750,8 @@ _embedder = EmbeddingManager()
 
 DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
-# The one shipped default of memory.tier2_max_nodes (#3058): the auto-surface importance
-# floor. Defined in engram_restamp (imported above; it cannot import
+# The one shipped default of memory.tier2_max_nodes (#3058): the importance floor that
+# sets the ranking scale and the "queryable" count. Defined in engram_restamp (imported above; it cannot import
 # this module), re-exported here; every reader of the default uses this name.
 DEFAULT_TIER2_MAX_NODES = _restamp.DEFAULT_TIER2_MAX_NODES
 
@@ -9413,9 +9413,7 @@ def _importance_base_for_node(
 # efficiency. Do NOT hand-write ``type != 'evidence'`` elsewhere.
 
 
-def _get_tier_threshold(
-    conn: sqlite3.Connection, tier: int, max_nodes: Optional[int] = None
-) -> float:
+def _get_tier_threshold(conn: sqlite3.Connection, tier: int) -> float:
     """Compute the importance_score threshold for a visibility tier.
 
     Instead of a fixed threshold, we compute dynamically based on target
@@ -9425,33 +9423,26 @@ def _get_tier_threshold(
     Tier 1 (working memory): RETIRED — tier1_max_nodes config key removed.
                              Callers use tier=2 instead.
     Tier 2 (queryable): the importance floor such that about tier2_max_nodes
-                        searchable nodes sit at or above it; nodes below it
-                        count as "faded" (nothing marks, moves or decays them
-                        because of the cap). Callers: _search_nodes (the
-                        auto-surface FILTERS by it), _get_min_queryable_importance,
-                        checkpoint's tier counts, _reflect_impl's scan gate,
-                        _compute_recall_set_continuity, engram_stats (stats and
-                        diagnose) and the server.py shim. engram_query reads the
-                        floor (normalisation anchor and the below_tier_floor
-                        marker) but does NOT filter by it: since #3058 it
-                        searches every current node.
+                        searchable nodes sit at or above it. It hides nothing
+                        (#5501): the auto-surface, engram_query and reflect
+                        read every current node, and nothing marks, moves or
+                        decays a node because of the cap. The floor sets the
+                        ranking scale (_get_min_queryable_importance) and
+                        engram_query's below_tier_floor marker, and it bounds
+                        the "queryable" counts (checkpoint, stats, diagnose)
+                        and _compute_recall_set_continuity's set.
     Tier 3 (total): no threshold, everything visible
 
     Only the SEARCHABLE population (_searchable_where_sql: current and not a
     SEARCH_EXCLUDED_TYPES type, i.e. evidence today) is counted and ranked --
     excluded types neither consume tier-2 slots nor shift the cutoff.
-
-    max_nodes: optional cap override (default: config ``tier2_max_nodes``).
-    The engram_surface tier A/B comparison passes its test cap here instead
-    of re-implementing this logic.
     """
     if tier >= 3:
         return 0.0  # no filter
 
-    if max_nodes is None:
-        mem = _get_memory_config()
-        # Tier 1 is retired; fall through to tier-2 handling for any legacy callers.
-        max_nodes = mem.get("tier2_max_nodes", DEFAULT_TIER2_MAX_NODES)
+    mem = _get_memory_config()
+    # Tier 1 is retired; fall through to tier-2 handling for any legacy callers.
+    max_nodes = mem.get("tier2_max_nodes", DEFAULT_TIER2_MAX_NODES)
 
     # Count active current searchable nodes
     total = conn.execute(
@@ -9477,7 +9468,7 @@ def _compute_recall_set_continuity(conn: sqlite3.Connection, checkpoint_mode: st
     """Compute the Recall-Set Continuity metric (v1) for the current checkpoint.
 
     Recall-Set Continuity = Jaccard similarity J(A,B) = |A∩B| / |A∪B| between
-    the active-recallable (tier1+tier2 / "searchable") node-ID set at this
+    the at-or-above-the-floor (tier1+tier2 / "queryable") node-ID set at this
     checkpoint (B, the "current" set) and the set stored at the
     immediately-prior diagnostic_history row (A, the "prior" set). Tier1 is
     a verified strict subset of tier2 (see _get_tier_threshold — tier1's
