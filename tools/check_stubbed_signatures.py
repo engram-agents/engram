@@ -30,6 +30,19 @@ Two detection lanes
    narrowing to "looks like a monkeypatch call" is exactly the kind of
    judgment call this mechanical gate exists to remove.
 
+   MOVED ONLY (#5481): a name is not collected from a hunk when its removed
+   and added `def` lines differ only in surrounding whitespace, each is a
+   complete signature on its own line, all are indented on both sides, and no
+   removed line equals an added one with its indentation kept (such a line was
+   not re-indented; the function may sit in another scope now).
+   LIMIT: `def` lines are compared by name within a hunk, not function by
+   function. A name is missed when the same `def` line leaves one indented
+   scope and appears in another at a different depth: the function moved,
+   two functions of that name swapped their signatures, or one was removed
+   and an unrelated one added. A `def` line that the diff shows as context,
+   because git drew the class header as the part that moved, is not seen by
+   this lane at all.
+
    NOISE FALLBACK (#3334): "exact name" does not mean "rare name". Measured
    on PR #3321, the generic bare names `__init__` and `execute` resolved to
    ~255 of ~280 test files, running nearly the whole suite. So narrow names
@@ -127,6 +140,7 @@ Scope bound: does not touch tools/run_touched_tests.py or
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 import subprocess
 import sys
@@ -275,12 +289,41 @@ def _git_grep_files(
 # ---------------------------------------------------------------------------
 
 
+def _only_moved(removed: list[str], added: list[str]) -> bool:
+    """True when one name's `def` lines in one hunk only changed indentation:
+    the same lines on both sides (counted), all of them indented, none of them
+    unchanged in indentation, and each a complete signature by itself. A line
+    removed and added at the same indentation (trailing whitespace ignored) was
+    not re-indented, so the name stays collected. A signature that goes on over
+    further lines does not parse, so it stays collected: a later parameter line
+    may have changed. Any parse error means False (over-select, never silently
+    miss).
+    """
+    texts = sorted(line.strip() for line in removed)
+    if texts != sorted(line.strip() for line in added):
+        return False
+    if not all(line.startswith((" ", "\t")) for line in removed + added):
+        return False
+    if {line.rstrip() for line in removed} & {line.rstrip() for line in added}:
+        return False
+    for text in texts:
+        try:
+            ast.parse(text)  # a one-line body
+        except Exception:
+            try:
+                ast.parse(text + "\n    pass")
+            except Exception:
+                return False
+    return True
+
+
 def collect_narrow_names(diff_text: str) -> set[str]:
     """Every bare function/method name whose `def`/`async def` line appears
     on BOTH an added AND a removed line, WITHIN THE SAME HUNK, of the diff --
     the #3110 shape: same name, changed parameter list (a removed
     `def _fetch_threads(...)` line paired with an added
-    `def _fetch_threads(..., deadline)` line a line or two below it).
+    `def _fetch_threads(..., deadline)` line a line or two below it). A pair
+    that only moved its indentation is left out (see _only_moved).
 
     TWO deliberate departures from "on any changed line" (added-only OR
     removed-only, anywhere in the diff), both measured directly against the
@@ -349,24 +392,25 @@ def collect_narrow_hits(diff_text: str) -> dict[str, set[str]]:
     in resolve_narrow_hits (#3334)."""
     result: dict[str, set[str]] = {}
     current_file: str | None = None
-    hunk_added: set[str] = set()
-    hunk_removed: set[str] = set()
+    # name -> its def lines in this hunk, without the leading '+' or '-'
+    hunk_added: dict[str, list[str]] = {}
+    hunk_removed: dict[str, list[str]] = {}
 
     def _flush() -> None:
-        if current_file is None:
+        for name in hunk_added.keys() & hunk_removed.keys():
+            if _only_moved(hunk_removed[name], hunk_added[name]):
+                continue
             # A def pair with no diff --git header has no file to map to;
-            # keep the name (detection is unchanged) with an empty set.
-            for name in hunk_added & hunk_removed:
-                result.setdefault(name, set())
-            return
-        for name in hunk_added & hunk_removed:
-            result.setdefault(name, set()).add(current_file)
+            # keep the name with an empty set.
+            files = result.setdefault(name, set())
+            if current_file is not None:
+                files.add(current_file)
 
     for line in diff_text.splitlines():
         if line.startswith("@@") or line.startswith("diff --git "):
             _flush()
-            hunk_added = set()
-            hunk_removed = set()
+            hunk_added = {}
+            hunk_removed = {}
             if line.startswith("diff --git "):
                 header = _DIFF_GIT_HEADER_RE.match(line)
                 # A header the regex cannot read (git quotes non-ASCII paths)
@@ -378,9 +422,9 @@ def collect_narrow_hits(diff_text: str) -> dict[str, set[str]]:
             continue
         name = m.group(1)
         if line.startswith("+"):
-            hunk_added.add(name)
+            hunk_added.setdefault(name, []).append(line[1:])
         elif line.startswith("-"):
-            hunk_removed.add(name)
+            hunk_removed.setdefault(name, []).append(line[1:])
     _flush()
     return result
 
