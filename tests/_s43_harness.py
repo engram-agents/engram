@@ -32,6 +32,7 @@ BLOCK_SKIPPED = "skipped"  # the server has no embedder: {"skipped": true}
 REASON_TEXT = "recipe_changed"  # the publish primitive's own name for a text mismatch
 REASON_EPOCH = "epoch_changed"  # the publish primitive's own name for another model / dimension
 REASON_DIMENSION = "bad_dimension"  # the owner's existing parameter-refusal class
+REASON_BLOCK = "invalid_params"  # a malformed params block, refused as a parameter and not by the body
 REASON_NON_FINITE = "non_finite"  # the owner's existing parameter-refusal class
 
 #: Fixed by the design read (comment 8133666409 on #5473): the search a reply names when it can give no id, and the
@@ -184,6 +185,20 @@ def send(env, owner, payload: dict, rid: str, block: "dict | None" = None, paylo
 def reply_of(answer: dict) -> dict:
     assert answer["status"] == "ok", answer
     return json.loads(answer["result"]["reply"])
+
+
+def skip_settle_once(env, mp) -> None:
+    """The first committed write keeps its row `pending`. Every later settle runs for real, so a replay that
+    settles the row is seen."""
+    real, skipped = env.eo.EngramdOwner._ledger_settle, []
+
+    def settle(self, *a, **k):
+        if not skipped:
+            skipped.append(True)
+            return None
+        return real(self, *a, **k)
+
+    mp.setattr(env.eo.EngramdOwner, "_ledger_settle", settle)
 
 
 # --- reading the store ------------------------------------------------------------------------------------------

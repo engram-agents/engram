@@ -20,7 +20,8 @@ from _s43_harness import (BLOCK_EPOCH, BLOCK_SHA, BLOCK_SKIPPED, BLOCK_VECTOR, C
                           PARAM_BLOCK, PAYLOADS, PLANT, REACHED_EVENT, REASON_DIMENSION, REASON_EPOCH,
                           REASON_NON_FINITE, REASON_TEXT, REFUSALS, SEARCH_TOOL, TEXT_BUILDER, TOOL,
                           block_vector_store, edges_from, env, fake_vector, flag_row, full, leftover_flag, other,
-                          plain, questions, refused_missing, sha, utility, vec_rows)
+                          plain, questions, refused_missing, sha, skip_settle_once, utility,
+                          vec_rows)
 
 __all__ = ["env"]
 
@@ -455,25 +456,54 @@ def test_c1_a_lost_ack_is_resent_unchanged_and_creates_one_question(env, monkeyp
     assert len(ledger_rows(home, TOOL)) == 1
 
 
+EMIT_NAMES = ("emit_if_initialized", "write_telemetry_record")
+
+
 def _events(env, mp) -> list:
-    """Every telemetry and tool event, the wrapper-level `reached` one left out by name."""
+    """Every telemetry and tool event, the wrapper-level `reached` one left out by name. Every loaded module that
+    carries an emit function is patched, whatever its name."""
     got: list = []
 
-    def note(event_type, args):
+    def note(event_type):
         if event_type != REACHED_EVENT:
             got.append(event_type)
 
-    for name, module in list(sys.modules.items()):
-        if name == "server" or name.startswith("engram_"):
-            if hasattr(module, "emit_if_initialized"):
-                mp.setattr(module, "emit_if_initialized", lambda event_type, *a, **k: note(event_type, a))
-            if hasattr(module, "write_telemetry_record"):
-                mp.setattr(module, "write_telemetry_record",
-                           lambda manifest_id, event_type, *a, **k: note(event_type, a))
-    emitter = sys.modules.get("engram_log_emitter")
-    if emitter is not None:
-        mp.setattr(emitter.Emitter, "emit", lambda self, event_type, *a, **k: note(event_type, a))
+    def emit_stub(event_type, *a, **k):
+        note(event_type)
+
+    def record_stub(manifest_id, event_type, *a, **k):
+        note(event_type)
+
+    stubs = {"emit_if_initialized": emit_stub, "write_telemetry_record": record_stub}
+    for module in list(sys.modules.values()):
+        for name, stub in stubs.items():
+            if callable(getattr(module, "__dict__", {}).get(name)):
+                mp.setattr(module, name, stub)
+    emitter = sys.modules["engram_log_emitter"].Emitter
+    mp.setattr(emitter, "emit", lambda self, event_type, *a, **k: note(event_type))
+    _prove_capture(env, got, stubs)
     return got
+
+
+def _prove_capture(env, got: list, stubs: dict) -> None:
+    """The control of the capture: a sentinel through each patched surface is seen, and no loaded module still
+    holds an unpatched emit function. Leaves `got` empty."""
+    log = sys.modules["engram_log_emitter"]
+    env.srv.write_telemetry_record(manifest_id="control", event_type="control.record", fields={})
+    env.srv.emit_if_initialized("control.emit", 20, {})
+    log.emit_if_initialized("control.module", 20, {})
+    log.Emitter.emit(None, "control.emitter", 20, {})
+    assert got == ["control.record", "control.emit", "control.module", "control.emitter"], got
+    missed = [(getattr(m, "__name__", "?"), n) for m in list(sys.modules.values()) for n, stub in stubs.items()
+              if callable(getattr(m, "__dict__", {}).get(n)) and m.__dict__[n] is not stub]
+    assert not missed, missed
+    got.clear()
+
+
+def test_control_the_event_capture_sees_a_sentinel(env, monkeypatch):
+    """CONTROL for the event count below, whose lists are empty by construction for `ask`."""
+    env.arm()
+    assert _events(env, monkeypatch) == []
 
 
 def test_c6_and_pin8_a_replay_is_unmarked_and_emits_nothing_more(env, monkeypatch):
@@ -570,7 +600,7 @@ def test_a_a_resend_that_finds_a_pending_row_still_gives_the_created_id(env, mon
     """(i) The row's verdict never got written and the first answer is lost. The resend's reply names the one node.
     Mutant: today's text, built from the params alone, which says to inspect an id it does not give."""
     env.embedder(monkeypatch)
-    monkeypatch.setattr(env.eo.EngramdOwner, "_ledger_settle", lambda self, *a, **k: None)
+    skip_settle_once(env, monkeypatch)
     with env.on() as o:
         _answers(env, monkeypatch, _lost(env, o))
         o.seen.clear()
@@ -580,6 +610,7 @@ def test_a_a_resend_that_finds_a_pending_row_still_gives_the_created_id(env, mon
     [(node_id, _claim, _emb)] = questions(env.home)
     assert [r["verdict"] for r in ledger_rows(env.home, TOOL)] == ["pending"]
     assert reply["status"] == "durability_indeterminate" and reply.get("question_id") == node_id, reply
+    assert "message" not in reply and reply["durability"]["commit"] == "committed_unverified", reply
     assert CITE_SENTENCE in reply["error"] and "do not retry" in reply["error"].lower(), reply
 
 
@@ -621,6 +652,50 @@ def test_a_a_replay_that_cannot_be_reproduced_names_the_search(env, monkeypatch)
     assert reply["status"] == "rejected" and reply["reason"] == "replayed_unreproducible", reply
     said = json.dumps(reply)
     assert SEARCH_TOOL in said and "nothing was written" not in said, said
+    assert len(questions(env.home)) == 1
+
+
+def _pending_and_over_cap(env, mp, owner):
+    skip_settle_once(env, mp)
+    mp.setattr(env.lg, "LEDGER_REPLY_CAP_BYTES", 16)
+    _answers(env, mp, _lost(env, owner))
+    return "replayed_unreproducible"
+
+
+def _unverified_and_unbuildable(env, mp, owner):
+    def broken(*a, **k):
+        raise RuntimeError("cell: the reply cannot be built")
+
+    mp.setattr(env.eo.EngramdOwner, "_ledger_verdict", lambda self, *a, **k: "indeterminate")
+    mp.setattr(tool_writes(), "render", broken)
+    return "committed_reply_unbuildable"
+
+
+NO_ID_PATHS = {"pending_row_over_cap": _pending_and_over_cap, "unbuildable_reply": _unverified_and_unbuildable}
+
+
+@pytest.mark.parametrize("path", sorted(NO_ID_PATHS))
+def test_a_committed_unverified_with_no_id_names_the_search(env, monkeypatch, path):
+    """The owner refuses with `commit: committed_unverified` and no reply, so the server builds the failure shape
+    from the params alone: no id to inspect. Mutant: the search text added only to the unknown-outcome replies."""
+    env.embedder(monkeypatch)
+    with env.on() as o:
+        reason = NO_ID_PATHS[path](env, monkeypatch, o)
+        real, answers = env.ec.write, []
+
+        def spy(method, params, **kw):
+            answers.append(real(method, params, **kw))
+            return answers[-1]
+
+        monkeypatch.setattr(env.ec, "write", spy)
+        o.seen.clear()
+        reply = json.loads(env.call(TOOL, env.text(plain)))
+        assert TOOL in served(o), served(o)
+    last = answers[-1]  # the path under test is the one the owner took
+    assert isinstance(last, env.ec.Rejected) and (last.reason, last.commit) == (reason, "committed_unverified"), last
+    assert reply["status"] == "durability_indeterminate" and reply.get("question_id") is None, reply
+    said = json.dumps(reply)
+    assert "do not retry" in said.lower() and SEARCH_TOOL in said, said
     assert len(questions(env.home)) == 1
 
 

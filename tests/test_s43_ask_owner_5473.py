@@ -23,10 +23,10 @@ from _owner_platform import requires_linux_owner
 from _s41_harness import (ABSENT, FIELD_CLASS_NAMES, SRC, integrity_ok, leaf_paths, ledger_rows,
                           path_matches, query, store_rows, tool_writes, wire)
 from _s43_harness import (BLOCK_EPOCH, BLOCK_FAILURE, BLOCK_SHA, BLOCK_SKIPPED, BLOCK_VECTOR, FLAG_KEY,
-                          PARAM_BLOCK, PAYLOADS, PLANT, REASON_DIMENSION, REASON_EPOCH, REASON_NON_FINITE,
+                          PARAM_BLOCK, PAYLOADS, PLANT, REASON_BLOCK, REASON_DIMENSION, REASON_EPOCH, REASON_NON_FINITE,
                           REASON_TEXT, REFUSALS, REGISTRY, TOOL, block_vector_store, edges_from,
                           env, failure_block, fake_vector, flag_row, full, leftover_flag, other, params, plain,
-                          questions, refused_missing, reply_of, send, sha, utility, vec_rows)
+                          questions, refused_missing, reply_of, send, sha, skip_settle_once, utility, vec_rows)
 from test_s41_owner_5437 import _CHILD, with_fault
 
 __all__ = ["env"]  # the module fixture, from the harness
@@ -145,6 +145,13 @@ def _failure_with(**changes) -> dict:
     return {BLOCK_FAILURE: {**failure_block()[BLOCK_FAILURE], **changes}}
 
 
+FAILURE_KEYS = ("detail", "revive_attempted_at", "revive_result", "next_revive_not_before")
+
+
+def _failure_without(key) -> dict:
+    return {BLOCK_FAILURE: {k: v for k, v in failure_block()[BLOCK_FAILURE].items() if k != key}}
+
+
 BAD_PARAMS = {
     "extra_key": lambda p: p.update(caller="someone"),
     "session_field": lambda p: p.update(session_id="cell-session"),
@@ -163,6 +170,14 @@ BAD_PARAMS = {
     "failure_revive_result_not_str": lambda p: p.update({PARAM_BLOCK: _failure_with(revive_result=7)}),
     "failure_attempted_at_not_str": lambda p: p.update({PARAM_BLOCK: _failure_with(revive_attempted_at=[PLANT])}),
     "failure_not_before_not_str": lambda p: p.update({PARAM_BLOCK: _failure_with(next_revive_not_before={})}),
+    "block_computed_and_failure": lambda p: p.update({PARAM_BLOCK: {**p[PARAM_BLOCK], **failure_block()}}),
+    "block_failure_and_skipped": lambda p: p.update({PARAM_BLOCK: {**failure_block(), BLOCK_SKIPPED: True}}),
+    "failure_empty": lambda p: p.update({PARAM_BLOCK: {BLOCK_FAILURE: {}}}),
+    "vector_not_a_list": lambda p: p[PARAM_BLOCK].update({BLOCK_VECTOR: ",".join(["0.5"] * 384)}),
+    **{f"failure_without_{key}": (lambda p, key=key: p.update({PARAM_BLOCK: _failure_without(key)}))
+       for key in FAILURE_KEYS},
+    **{f"failure_null_{key}": (lambda p, key=key: p.update({PARAM_BLOCK: _failure_with(**{key: None})}))
+       for key in FAILURE_KEYS},
 }
 
 
@@ -178,6 +193,8 @@ def test_pin2_bad_params_are_refused_and_leave_no_row(env, bad):
         BAD_PARAMS[bad](p)
         refused = wire(o, TOOL, p, "cell-bad")
         assert refused["status"] == "rejected" and refused["reason"] != "unknown_operation", refused
+        if bad == "no_block" or bad.startswith(("block_", "failure_", "vector_")):
+            assert refused["reason"] == REASON_BLOCK, refused
         _nothing_written(env, before)
         assert send(env, o, full(env.ids), "cell-bad")["status"] == "ok"
 
@@ -696,9 +713,95 @@ def test_a_owner_killed_after_commit_then_retried_applies_once(env):
     with env.owner() as o:
         answer = send(env, o, payload, "cell-kill", block=block)
     assert answer.get("commit") == "committed_unverified", answer
+    assert answer["status"] == "ok" and answer.get("verdict") == "indeterminate", answer
+    assert reply_of(answer)["question_id"] == questions(env.home)[0][0], answer
+    assert [r["verdict"] for r in ledger_rows(env.home, TOOL)] == ["pending"], "the replay settled the row"
     assert store_rows(env.home) == applied and len(questions(env.home)) == 1
     assert rewarded > q0 and utility(env.home, cited) == rewarded
     assert len(ledger_rows(env.home, TOOL)) == 1
+
+
+def _edge_params(env):
+    edge = {"source_id": env.ids["o6"], "target_id": env.ids["lesson"], "relation": "exemplifies"}
+    return {"payload_json": json.dumps(edge)}
+
+
+OTHER_WRITES = {
+    "engram_add_edge": _edge_params,
+    "use_reward": lambda env: {"node_ids": [env.ids["o0"]], "action": "mention"},
+}
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("method", sorted(OTHER_WRITES))
+def test_control_a_pending_replay_of_another_write_stays_a_refusal(env, monkeypatch, method):
+    """CONTROL (green today). Only the create tools answer `ok` on a pending replay: a reader of another write's
+    `ok` need not look at `verdict`. Mutant: the pending branch dropped for every op."""
+    env.arm()
+    skip_settle_once(env, monkeypatch)
+    with env.owner() as o:
+        p = {**OTHER_WRITES[method](env), "request_id": "cell-other"}
+        first = wire(o, method, p, "cell-other")
+        assert first["status"] == "ok", first
+        replay = wire(o, method, p, "cell-other")
+    assert replay["status"] == "rejected" and replay["reason"] == "readback_mismatch", replay
+    assert replay["commit"] == "committed_unverified", replay
+    assert [r["verdict"] for r in ledger_rows(env.home, method)] == ["pending"]
+
+
+# --- the pending replay of a create (security read, comment 8134005979) ---------------------------------------
+
+
+@requires_linux_owner
+def test_w1_the_id_of_a_pending_replay_is_the_one_in_its_own_row(env, monkeypatch):
+    """Condition 1. Another question is created between the call and its resend: the replay names the FIRST one.
+    Mutant: an id looked up in the store at replay time (the newest question)."""
+    env.arm()
+    skip_settle_once(env, monkeypatch)
+    with env.owner() as o:
+        first = reply_of(send(env, o, full(env.ids), "cell-own-id"))
+        later = reply_of(send(env, o, other(env.ids), "cell-later"))
+        answer = send(env, o, full(env.ids), "cell-own-id")
+    assert answer["status"] == "ok" and answer["verdict"] == "indeterminate", answer
+    assert reply_of(answer)["question_id"] == first["question_id"] != later["question_id"], answer
+
+
+@requires_linux_owner
+def test_w1_a_pending_row_still_refuses_another_payload(env, monkeypatch):
+    """Condition 1. The digest is checked first: a pending row hands no id to a different call. Mutant: the pending
+    branch taken before the digest comparison."""
+    env.arm()
+    skip_settle_once(env, monkeypatch)
+    with env.owner() as o:
+        send(env, o, full(env.ids), "cell-pending-reuse")
+        stored, rows = store_rows(env.home), ledger_rows(env.home, TOOL)
+        assert [r["verdict"] for r in rows] == ["pending"]
+        reused = send(env, o, other(env.ids), "cell-pending-reuse")
+    assert reused["status"] == "rejected" and reused["reason"] == "request_id_reused", reused
+    assert "qu_" not in json.dumps(reused), reused
+    assert store_rows(env.home) == stored and ledger_rows(env.home, TOOL) == rows
+
+
+@requires_linux_owner
+def test_w2_a_pending_replay_commits_nothing(env, monkeypatch):
+    """Condition 2. A connection held open across the resend sees no commit at all; the store and the one row are
+    as they were and the verdict is still `pending`. Mutants: the replay settling the row; any write on replay."""
+    env.arm()
+    skip_settle_once(env, monkeypatch)
+    with env.owner() as o:
+        send(env, o, full(env.ids), "cell-read-only")
+        stored, rows = store_rows(env.home), ledger_rows(env.home, TOOL)
+        watch = sqlite3.connect(str(env.home / "knowledge.db"))
+        try:
+            version = watch.execute("PRAGMA data_version").fetchone()[0]
+            answer = send(env, o, full(env.ids), "cell-read-only")
+            after = watch.execute("PRAGMA data_version").fetchone()[0]
+        finally:
+            watch.close()
+    assert answer["status"] == "ok" and answer["result"]["duplicate"] is True, answer
+    assert after == version, "the replay committed something"
+    assert store_rows(env.home) == stored and ledger_rows(env.home, TOOL) == rows
+    assert [r["verdict"] for r in rows] == ["pending"]
 
 
 # --- read-back before ack (design cell 1) ------------------------------------------------------------------------
