@@ -351,6 +351,31 @@ def test_cell_02_the_hooks_own_payload_for_a_long_prompt(fx, monkeypatch, tmp_pa
     assert isinstance(result, dict) and result.get("match_count", 0) >= 1, result
 
 
+DEPTH = 100_000
+UNPARSEABLE = {
+    "digits": ('{"query": "amber", "pattern_name": "%s", "top_k": %s}' % (ECHO, "9" * 5_000), ValueError),
+    "deep": ('{"query": "amber", "pattern_name": "%s", "top_k": %s}' % (ECHO, "[" * DEPTH + "]" * DEPTH),
+             RecursionError),
+}
+
+
+@pytest.mark.parametrize("tool", [SURFACE, QUERY, PATTERN])
+@pytest.mark.parametrize("case", sorted(UNPARSEABLE))
+def test_cell_02_a_payload_whose_parse_raises_gets_the_bodys_own_answer(fx, case, tool):
+    """The routing questions are asked outside the body's error guard: nothing of a failed parse may leave them.
+    Wrong build: catch ValueError only."""
+    payload, error = UNPARSEABLE[case]
+    with pytest.raises(error):
+        json.loads(payload)
+    with fx.owner() as o:
+        reply = fx.ask(o, tool, payload, fx.vectors())
+        assert not o._light.lock.locked() and not o._heavy.lock.locked()
+    assert refused(reply, "tool_read_body_failed"), reply
+    assert reply["detail"].startswith(error.__name__ + ":"), reply
+    text = json.dumps(reply)
+    assert [w for w in ("99999", "[[[[", "Exceeds", "recursion") if w in text] == [], text
+
+
 # ===================================================================================================== 3
 
 
@@ -441,10 +466,15 @@ def test_cell_04_the_remaining_time_bounds_the_wait_when_it_is_less(fx):
         assert len(lock.timeouts) == 1 and 0 < lock.timeouts[0] <= 0.4, lock.timeouts
 
 
-def test_cell_04_another_tool_keeps_the_request_deadline(fx):
+@pytest.mark.parametrize("tool", sorted(t for t in TOOL_READS if t != SURFACE))
+def test_cell_04_another_tool_keeps_the_request_deadline(fx, tool):
+    """Only recall has the 0.5 s limit. Wrong build: `if name in ("engram_surface", "engram_query"):`."""
+    params = {"payload_json": PAYLOADS.get(tool, "{}")} if fx.eo.TOOL_READ_METHODS[tool] else {}
+    if tool in fx.eo.EMBEDDING_READ_METHODS:
+        params["vectors"] = fx.vectors()
     with fx.owner() as o:
         o._heavy.lock = lock = RecLock(held=True)
-        reply = direct_list(fx, o, 20.0)
+        reply = _ask_with_deadline(fx, o, tool, params, 20.0)
         assert refused(reply, "deadline_exceeded"), reply
         assert len(lock.timeouts) == 1 and lock.timeouts[0] > 10, lock.timeouts
 
@@ -899,6 +929,33 @@ def test_cell_16_with_the_row_the_keyword_reply_runs_on_the_light_lane(own_env, 
         reply = body_of(surface(env, o, light(), QUERY_TEXT))
     assert seen == [(SURFACE, "light")] and reply["vector_index"] == "unavailable", (seen, reply)
     assert reply["match_count"] >= 1, reply
+
+
+@pytest.mark.parametrize("how", ["not_loaded", "no_table", "flag_off"])
+@pytest.mark.parametrize("payload", [light(), light(top_k=11)], ids=["row", "over"])
+def test_cell_16_recall_without_a_vector_is_not_refused_for_the_index(own_env, monkeypatch, how, payload):
+    """With the embedder down (`available` false) the search never reaches the index, so it answers by keywords and
+    still says the index is unavailable. Wrong build: never refuse (the cells above and below go red)."""
+    env = own_env()
+    with env.owner() as o:
+        _lose_index(env, o, monkeypatch, how)
+        seen = spy_bodies(env, o, monkeypatch)
+        cosines = []
+        monkeypatch.setattr(env.core._embedder, "cosine_similarity", lambda a, b: cosines.append(1) or 0.0)
+        reply = body_of(env.ask(o, SURFACE, json.dumps(payload), env.vectors(available=False)))
+    assert reply["vector_index"] == "unavailable" and reply["match_count"] >= 1, reply
+    assert seen == [(SURFACE, "heavy")] and cosines == [], (seen, cosines)
+
+
+@pytest.mark.parametrize("how", ["not_loaded", "no_table", "flag_off"])
+def test_cell_16_empty_lists_from_an_embedder_that_is_up_are_still_refused(own_env, monkeypatch, how):
+    """Empty lists with `available` true do not say the embedder is down. Wrong build: treat them as no vector."""
+    env = own_env()
+    with env.owner() as o:
+        _lose_index(env, o, monkeypatch, how)
+        seen = spy_bodies(env, o, monkeypatch)
+        reply = env.ask(o, SURFACE, json.dumps(light()), env.vectors())
+    assert refused(reply, "vector_index_unavailable") and seen == [], (seen, reply)
 
 
 @pytest.mark.parametrize("how", ["not_loaded", "no_table", "flag_off"])
