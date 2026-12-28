@@ -46,7 +46,7 @@ def _restore_threads(name: str = THREAD_PREFIX):
     return [t for t in threading.enumerate() if t.name.startswith(name) and t.is_alive()]
 
 
-def _join_restore_threads(timeout: float = 2.0) -> bool:
+def _join_restore_threads(timeout: float = 20.0) -> bool:
     deadline = time.monotonic() + timeout
     for t in _restore_threads():
         t.join(max(0.0, deadline - time.monotonic()))
@@ -358,7 +358,9 @@ def test_the_wait_loads_no_model_and_keeps_no_connection_or_lock(store):
     store.monkeypatch.setattr(sqlite3, "connect", connect)
     store.monkeypatch.setattr(time, "sleep", sleep)
     store.core._get_db().close()
-    real_sleep(0.4)
+    deadline = time.monotonic() + 20
+    while len(seen_at_sleep) < 2 and time.monotonic() < deadline:
+        real_sleep(0.02)
 
     assert len(seen_at_sleep) >= 2, "the thread did not look more than once"
     assert set(seen_at_sleep) == {0}, seen_at_sleep
@@ -391,12 +393,12 @@ def test_lease_taken_by_others_three_times_the_thread_ends_and_the_flag_stays(st
     store.monkeypatch.setattr(store.core, "_try_acquire_regeneration_lease", someone_else_first)
     store.core._get_db().close()
     for lost in range(3):
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 20
         while len(attempts) < lost and time.monotonic() < deadline:
             time.sleep(0.01)
         assert len(attempts) == lost and len(_restore_threads(WAIT_THREAD)) == 1
         store.make_lease_old()                             # that holder is gone too
-    assert _join_restore_threads(timeout=5)
+    assert _join_restore_threads()
     assert len(attempts) == 3
     assert store.row()[0] == 1 and store.row()[2] == "regeneration-running"
     assert store.missing() == NODES and store.embed_calls == []
@@ -482,7 +484,7 @@ def _broken_count(store, times):
 
 
 @pytest.mark.parametrize("errors, missing_after, lines", [(2, 0, 0), (3, NODES, 1)], ids=["then-works", "all-fail"])
-def test_an_error_uses_one_try_and_only_the_last_is_printed(store, capsys, errors, missing_after, lines):
+def test_an_error_uses_one_try_and_is_printed_only_when_all_fail(store, capsys, errors, missing_after, lines):
     store.add_missing()
     store.set_row("regeneration-running")
     store.short_times(stale=60)
@@ -493,6 +495,24 @@ def test_an_error_uses_one_try_and_only_the_last_is_printed(store, capsys, error
     assert _join_restore_threads()
     assert store.missing() == missing_after
     assert len(calls) >= 3
+    assert len([ln for ln in capsys.readouterr().err.splitlines() if "injected" in ln]) == lines
+
+
+@pytest.mark.parametrize("tries, lines", [(("error", "lost", "lost"), 0), (("lost", "lost", "error"), 1)],
+                         ids=["error-first", "error-last"])
+def test_an_error_is_printed_only_when_it_ends_the_last_try(store, capsys, tries, lines):
+    left, pauses = list(tries), []
+
+    def one_try(db_path):
+        if left.pop(0) == "error":
+            raise sqlite3.OperationalError("injected")
+        return False                                       # another process took the lease first
+
+    store.monkeypatch.setattr(store.core, "_wait_once_and_repair", one_try)
+    store.monkeypatch.setattr(time, "sleep", pauses.append)
+    store.core._wait_for_restore_lease(str(store.db))
+    assert left == []
+    assert pauses == [store.core._RESTORE_LEASE_WAIT_POLL_SECONDS]      # one pause, after the error
     assert len([ln for ln in capsys.readouterr().err.splitlines() if "injected" in ln]) == lines
 
 

@@ -161,8 +161,9 @@ with an `-alpha` suffix during the alpha phase.
 - Missing embeddings are repaired again after a hook starts first (#5474). The session-start hook took the repair
   lease and exited, so a server started in the next ten minutes skipped the repair for its whole life. A hook now
   only counts what is missing and takes no lease, and it no longer imports the embedding model for this. The recall
-  hook no longer marks the store `embedder-unavailable` for its own setting. Any other process that meets a lease
-  now waits for it and looks again, at most three times.
+  hook no longer marks the store `embedder-unavailable` for its own setting. A process that would repair the store
+  itself and meets a fresh lease now waits until the lease is old or gone, and then repairs what is missing. It gives
+  up after three failed tries.
 - A recall that is refused or fails is no longer shown as "nothing matched" (#5463). With
   `engramd.embedding_reads_via_owner` on, a refusal by the engramd owner reached both hooks that read the recall
   daemon as an answer with no matches. The daemon now sends it as `refused`, and the hooks also recognise the old

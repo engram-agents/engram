@@ -11188,7 +11188,7 @@ def _regenerate_under_lease(conn: sqlite3.Connection) -> bool:
 # holder may be gone). Returned by _run_db_one_time_setup for "start that thread".
 _RESTORE_WAIT_FOR_LEASE = "wait-for-lease"
 _RESTORE_LEASE_WAIT_POLL_SECONDS = 30.0  # time between two looks
-_RESTORE_LEASE_WAIT_LIMIT = 3            # waits in all, then the flag stays set
+_RESTORE_LEASE_WAIT_LIMIT = 3            # tries in all, then the flag stays set
 
 
 def _start_restore_lease_wait(db_path: str) -> None:
@@ -11219,7 +11219,8 @@ def _open_for_restore(db_path: str) -> sqlite3.Connection:
 def _wait_for_restore_lease(db_path: str) -> None:
     """Daemon thread (#5474): wait until the lease is stale or gone, count again, and repair what is missing. While
     it waits it loads no model and holds no lock, transaction or connection. An error, such as a locked database,
-    uses up one of the tries; only the last one is printed. Never raises."""
+    uses up one of the tries, and is printed only when the last try ends in one. After an error in the repair itself
+    this process's own lease stays, so the next try waits until that lease is old. Never raises."""
     error = None
     for _ in range(_RESTORE_LEASE_WAIT_LIMIT):
         try:
