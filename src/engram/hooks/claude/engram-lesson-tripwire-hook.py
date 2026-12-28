@@ -2346,11 +2346,15 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
             lines.append(f"  - [{nid}] {kw_str}{body}")
             rendered_ids.append(nid)
 
+        # Built once, so the budget cut below measures the text that is shown. #5453: a failed
+        # semantic search is said here.
+        _failed = "; semantic search failed, only keywords were searched" if "semantic_search" in result else ""
+        _header = f"[ENGRAM in-turn recall — novel terms: {', '.join(novel)}{_failed}]\n"
+
         # #3677: the total-budget cut, BEFORE anything below records what was
         # shown. Whole id lines from the END; measured on the real rendering.
         tail_cut = 0
         if max_chars is not None and lines:
-            _header = f"[ENGRAM in-turn recall — novel terms: {', '.join(novel)}]\n"
             if len(_header + "\n".join(lines) + _RECALL_FOOTER) > max_chars:
                 _limit = max_chars - cut_reserve
                 keep = len(lines)
@@ -2364,11 +2368,7 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
         turn.update(ids=rendered_ids, cut=_cut_names, skipped=skipped_recent, tail_cut=tail_cut)
         if lines:
             turn["outcome"] = "rendered"
-            turn["text"] = (
-                f"[ENGRAM in-turn recall — novel terms: {', '.join(novel)}]\n"
-                + "\n".join(lines)
-                + _RECALL_FOOTER
-            )
+            turn["text"] = _header + "\n".join(lines) + _RECALL_FOOTER
         else:
             turn["outcome"] = "budget_cut" if tail_cut else "all_suppressed"
         return _remember(memory, now, terms, rendered_ids)
@@ -2383,7 +2383,7 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
         # #4395: main() passes the fields it read once; a legacy caller that
         # passes only hook_input gets them derived from it (same helper).
         _agent = agent_fields if agent_fields is not None else _agent_fields(hook_input)
-        return {
+        entry = {
             **_agent,
             "ts": turn["now"],
             "session_id": hook_input.get("session_id") if hook_input else None,
@@ -2398,6 +2398,9 @@ def check_in_turn_recall(match_target: str, hook_input: dict | None = None,
             "cooldown_seconds": cfg["cooldown_seconds"],
             "outcome": turn["outcome"],
         }
+        if result and "semantic_search" in result:  # #5453: absent, never false
+            entry["semantic_search_failed"] = True
+        return entry
 
     # Route ledger (#3458 A): one line per gate-passing fire when the
     # probe is live for this session (opt-in by presence, fail-open --

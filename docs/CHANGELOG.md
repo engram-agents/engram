@@ -158,6 +158,16 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- When the semantic search behind `engram_surface` or `engram_query` fails (the embedding model gives no vector for a
+  non-empty text, or the search ends in an error), the reply no longer drops the keyword hits and reads as if nothing
+  matched: it ranks them by keywords and carries `"semantic_search": "failed; only keywords were searched"`, also when
+  `engramd.embedding_reads_via_owner` is on. The recall hook then adds a warning line. A search that is switched off, or
+  that ran and found nothing, answers as before. An empty text to embed is not a failed search and gets no such field:
+  with `embed_query: ""` beside a real `query`, `engram_surface` used to drop the keyword hits, and now ranks them by
+  keywords and reports `semantic_available: false`. An empty `query` finds nothing, as before (only `engram_query` with
+  `return_debug` now reports `semantic_available: false` for it). Recall during tool use marks a failed search too, in
+  the heading of what it shows and in its fire ledger. `engram_query_pattern` and the similar-entry hints on writes are
+  not changed (part of #5453).
 - A recall that is refused or fails is no longer shown as "nothing matched" (#5463). With
   `engramd.embedding_reads_via_owner` on, a refusal by the engramd owner reached both hooks that read the recall
   daemon as an answer with no matches. The daemon now sends it as `refused`, and the hooks also recognise the old

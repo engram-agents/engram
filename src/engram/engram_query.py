@@ -1878,7 +1878,8 @@ def _search_nodes(
         results: list of node dicts (from _node_to_dict) with match_type/similarity added
         keyword_matches: count of FTS hits
         semantic_matches: count of semantic-only hits
-        semantic_available: bool
+        semantic_available: bool; False also when the search was asked for and
+            did not run (keyword-only ranking then, #5453)
         debug: (only present when return_debug=True) intermediate ranking signals
 
     Three-tier ranking pipeline (Lei 2026-05-19 architecture) with special-type
@@ -2040,19 +2041,27 @@ def _search_nodes(
     # search results. Used to apply the floor + multiplicative bump (alpha
     # #207/#208) when merging FTS hits with semantic hits.
     sim_lookup: dict[str, float] = {}
-    semantic_available = use_semantic and core._embedder.is_available()
-    if semantic_available:
+    search_ran = False
+    failed_reason: str | None = None
+    if use_semantic and core._embedder.is_available():
         # Overfetch semantic so FTS-hit similarities (if above floor) are
         # available for the bump computation. min_similarity=FTS_SIM_FLOOR
         # naturally drops "truly unrelated" candidates so we don't waste rows.
-        sem_results = core._semantic_search(
-            conn, effective_embed_query,
-            top_k=max(top_k * core.TIER1_MULTIPLIER, 100),
-            min_similarity=core.FTS_SIM_FLOOR,
-            type_filter=type_filter,
-            importance_threshold=tier2_threshold if apply_tier_floor else 0.0,
-            include_superseded=include_superseded,
-        )
+        try:
+            sem_results = core._semantic_search(
+                conn, effective_embed_query,
+                top_k=max(top_k * core.TIER1_MULTIPLIER, 100),
+                min_similarity=core.FTS_SIM_FLOOR,
+                type_filter=type_filter,
+                importance_threshold=tier2_threshold if apply_tier_floor else 0.0,
+                include_superseded=include_superseded,
+                strict=True,
+            )
+        except core.SemanticSearchNotRun as exc:
+            failed_reason = exc.reason
+            sem_results = []
+        else:
+            search_ran = True
         if return_debug:
             _dbg_semantic_candidate_count = len(sem_results)
         for s in sem_results:
@@ -2079,9 +2088,9 @@ def _search_nodes(
             continue
         seen.add(r["id"])
         bm25_rank = r["rank"]  # negative float, more-negative = better
-        node_sim = sim_lookup.get(r["id"]) if semantic_available else None
+        node_sim = sim_lookup.get(r["id"]) if search_ran else None
 
-        if semantic_available:
+        if search_ran:
             if node_sim is None or node_sim < core.FTS_SIM_FLOOR:
                 # Semantic says off-topic — drop regardless of FTS strength
                 continue
@@ -2292,8 +2301,13 @@ def _search_nodes(
         "results": output,
         "keyword_matches": kw_post_floor,
         "semantic_matches": len(semantic_only),
-        "semantic_available": core._embedder.is_available(),
+        "semantic_available": failed_reason is None and core._embedder.is_available(),
     }
+
+    # #5453: a FAILED search is said in the reply. An empty text (`nothing_to_embed`) or an embedder that is
+    # not there is no failure. The key is absent otherwise.
+    if failed_reason in ("no_query_vector", "search_failed"):
+        base_result["semantic_search_failed"] = True
 
     if return_debug:
         # Build per_result list in the same order as output (post-sort).
@@ -2772,6 +2786,12 @@ def _named_persons(conn, query: str) -> "tuple[list[dict], int]":
         return [], 0
 
 
+def _note_failed_search(reply: dict, search: dict) -> None:
+    """Add `semantic_search` to `reply` iff `_search_nodes` reported a failed semantic search (#5453)."""
+    if search.get("semantic_search_failed"):
+        reply["semantic_search"] = core.SEMANTIC_SEARCH_FAILED_NOTE
+
+
 def _surface_impl(
     query: str,
     top_k: int = 10,
@@ -2821,6 +2841,7 @@ def _surface_impl(
                     "For faster results, retry with semantic=false (FTS-only). "
                     "Issue #819: p95=4.3s tail is under investigation."
                 )
+            _note_failed_search(no_match, search)
             return json.dumps(no_match)
 
         # Query embedding for the render-layer's prompt-similarity decay
@@ -3076,6 +3097,7 @@ def _surface_impl(
             },
             "hint": "Use engram_inspect(node_id) for full detail on a specific node, or engram_get_subgraph(node_id) for full evidence chain.",
         }
+        _note_failed_search(summary, search)
         if named_persons:
             summary["named_persons"] = named_persons
         if named_overflow:
@@ -3425,6 +3447,7 @@ def _query_impl(
                     else "No matching nodes found in the knowledge graph."
                 ),
             }
+            _note_failed_search(response_body, search)
             if "debug" in search:
                 response_body["debug"] = search["debug"]
             if excluded_note:
@@ -3452,6 +3475,7 @@ def _query_impl(
             "query": query,
             "total_matches": len(output),
         }
+        _note_failed_search(tiered_body, search)
         if excluded_note:
             tiered_body["note"] = excluded_note
         if not refresh_recall:

@@ -1767,7 +1767,8 @@ def test_d_a_body_that_swallows_the_interrupt_is_answered_with_the_deadline_reje
 @requires_linux_owner
 def test_d_surface_stopped_inside_the_semantic_search_is_the_deadline_rejection(own_env, monkeypatch):
     """D(b). `engram_surface` through the real body, the deadline passing inside `_semantic_search`, which catches
-    the interrupt and answers []: the reply is the deadline rejection, not "nothing found". Mutant: as D(a)."""
+    the interrupt and raises `SemanticSearchNotRun` (the body then ranks by keywords): the reply is the deadline
+    rejection, not a keyword answer. Mutant: as D(a)."""
     env = own_env(graph=False)
     real_arm = env.eo._arm_read_deadline
     monkeypatch.setattr(env.eo, "_arm_read_deadline", lambda conn, dl, **kw: real_arm(conn, dl, **{**kw, "n": 1}))
@@ -1776,16 +1777,20 @@ def test_d_surface_stopped_inside_the_semantic_search_is_the_deadline_rejection(
 
     def late(conn, *args, **kwargs):
         time.sleep(1.2)
-        answered.append(real(conn, *args, **kwargs))
-        # No later statement may be stopped too, or its interrupt would leave the body and hide the swallowed one.
-        conn.set_progress_handler(None, 0)
-        return answered[-1]
+        try:
+            return real(conn, *args, **kwargs)
+        except env.core.SemanticSearchNotRun as exc:
+            answered.append(exc.reason)
+            raise
+        finally:
+            # No later statement may be stopped too, or its interrupt would leave the body and hide this one.
+            conn.set_progress_handler(None, 0)
 
     monkeypatch.setattr(env.core, "_semantic_search", late)
     with env.owner() as o:
         reply = _ask_with_deadline(
             env, o, SURFACE, {"payload_json": SURFACE_PAYLOADS[0], "vectors": env.vectors(QUERY_TEXT)}, 1.0)
-    assert answered == [[]], "the search must have been stopped and have swallowed it"
+    assert answered == ["search_failed"], "the search must have been stopped and have reported that it did not run"
     assert (reply.get("status"), reply.get("reason")) == ("rejected", "deadline_exceeded"), reply
 
 
@@ -2472,7 +2477,7 @@ def test_f_a_failure_while_preparing_the_vector_is_not_reported_as_a_client_bug(
 
     real = fx.srv._surface_vectors
 
-    def prepare(payload_json):
+    def prepare(payload_json, no_vector=None):
         with monkeypatch.context() as mp:  # broken only while the vectors are prepared
             target = fx.core if broken == "_get_embedding_config" else fx.core._embedder
             mp.setattr(target, broken, boom)
