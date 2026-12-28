@@ -147,7 +147,7 @@ with an `-alpha` suffix during the alpha phase.
   `engram_surface`, `engram_sign` and `engram_cascade_frontier` are not part of this change. Three more read tools stay
   on the server: `engram_scan_emergence` (a pure-Python loop that the owner's statement deadline cannot stop; its
   loop is bounded on dev now, and the tool joins the owner route in its own unit, tracked in #5323),
-  `engram_embedding_cluster` (the same kind of loop; it joins after its loop uses the one-pass similarity matrix) and
+  `engram_embedding_cluster` (it now uses the one-pass similarity matrix, and joins the owner route in a later unit) and
   `engram_diagnose` (it is not a pure store read: it starts a `git ls-files` subprocess when the data home is a git repository, and reads inputs of the calling process; issue 5297). Because the setting name
   ends in `_via_owner`, the SessionStart owner launcher starts an owner when it is on.
 - A person named in a prompt (by name, or by an alias of 3 or more characters, or of 2 Chinese, Japanese or Korean characters, that is not an everyday word) now gets
