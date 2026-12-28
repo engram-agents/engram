@@ -359,15 +359,23 @@ UNPARSEABLE = {
 }
 
 
+@pytest.mark.parametrize("index", ["usable", "not_loaded"])
 @pytest.mark.parametrize("tool", [SURFACE, QUERY, PATTERN])
 @pytest.mark.parametrize("case", sorted(UNPARSEABLE))
-def test_cell_02_a_payload_whose_parse_raises_gets_the_bodys_own_answer(fx, case, tool):
-    """The routing questions are asked outside the body's error guard: nothing of a failed parse may leave them.
-    Wrong build: catch ValueError only."""
+def test_cell_02_a_payload_whose_parse_raises_gets_the_bodys_own_answer(fx, monkeypatch, case, tool, index):
+    """The routing questions are asked outside the body's error guard: nothing of a failed parse may leave them,
+    and each answers False, so no lost index refuses the call. Wrong builds: catch ValueError only; answer True
+    when the parse raises."""
     payload, error = UNPARSEABLE[case]
     with pytest.raises(error):
         json.loads(payload)
     with fx.owner() as o:
+        if index != "usable":
+            _lose_index(fx, o, monkeypatch, index)
+            # A reply cannot show the answer for engram_query, which is never refused: ask each question directly.
+            question = {SURFACE: "surface_asks_semantic", QUERY: "query_asks_semantic",
+                        PATTERN: "pattern_needs_index"}[tool]
+            assert getattr(fx.tool_reads(), question)(payload) is False, question
         reply = fx.ask(o, tool, payload, fx.vectors())
         assert not o._light.lock.locked() and not o._heavy.lock.locked()
     assert refused(reply, "tool_read_body_failed"), reply
@@ -956,6 +964,32 @@ def test_cell_16_empty_lists_from_an_embedder_that_is_up_are_still_refused(own_e
         seen = spy_bodies(env, o, monkeypatch)
         reply = env.ask(o, SURFACE, json.dumps(light()), env.vectors())
     assert refused(reply, "vector_index_unavailable") and seen == [], (seen, reply)
+
+
+def test_cell_16_an_index_that_loads_on_light_only_still_refuses_on_heavy(own_env, monkeypatch):
+    """A recall that must have the index is refused on the lane it would run on, not only by what `light` says.
+    Wrong builds: check on `light` only; refuse on `heavy` whatever the embedder says."""
+    env = own_env()
+    with env.owner() as o:
+        seen = spy_bodies(env, o, monkeypatch)
+        assert body_of(surface(env, o, light(), QUERY_TEXT))["match_count"] >= 1  # opens `light` with the index
+        _break_vector_extension(monkeypatch, env, pytest.importorskip("sqlite_vec"))  # before `heavy` opens
+        cosines = []
+        monkeypatch.setattr(env.core._embedder, "cosine_similarity", lambda a, b: cosines.append(1) or 0.0)
+        for payload in (light(top_k=11), {"query": QUERY_TEXT}):
+            del seen[:]
+            reply = surface(env, o, payload, QUERY_TEXT)
+            assert refused(reply, "vector_index_unavailable"), (payload, reply)
+            assert seen == [] and cosines == [], (payload, seen, cosines)
+            assert not o._light.lock.locked() and not o._heavy.lock.locked()
+        assert o._heavy.vec_failed and not o._light.vec_failed
+        del seen[:]
+        inside = body_of(surface(env, o, light(), QUERY_TEXT))
+        assert seen == [(SURFACE, "light")] and "vector_index" not in inside, (seen, inside)
+        del seen[:]
+        down = body_of(env.ask(o, SURFACE, json.dumps(light(top_k=11)), env.vectors(available=False)))
+        assert seen == [(SURFACE, "heavy")] and down["vector_index"] == "unavailable", (seen, down)
+        assert down["match_count"] >= 1 and cosines == [], (down, cosines)
 
 
 @pytest.mark.parametrize("how", ["not_loaded", "no_table", "flag_off"])
