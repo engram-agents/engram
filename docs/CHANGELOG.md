@@ -158,6 +158,13 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- `engram_supersede`, and `engram_retract` with a `replacement_id`, no longer refuse a correct replacement when the
+  machine's clock was set back between the creation of the two nodes. For two nodes with the same id prefix, the number
+  in the id now decides which one is older, not the time stamp. After such a step, or with equal stamps, the node with
+  the smaller number is now refused as the replacement; before, it was accepted. For two different prefixes the stamps
+  still decide, and the refusal now says how to go on. The `dag_violations` count of `engram_diagnose` and the warning
+  at startup use the same rule. `engram_add_edge`, `engram_retype_edge` and `engram-surgical` still compare the stamps,
+  so after a clock step the two reports can name an edge that one of these accepted (part of #4019).
 - `check_stubbed_signatures.py` no longer takes a `def` line that only moved its indentation for a changed signature,
   which could select every test file that names the module. A signature written over several lines, a move to or from
   column 0, and a `def` line that the diff removes and adds at the same indentation in one hunk still count. The same

@@ -192,6 +192,13 @@ def _write_cascade_marker(conn, node_id: str, cascade_event: str,
     )
 
 
+def _order_basis(new_id: str, new_stamp: str, old_id: str, old_stamp: str) -> str:
+    """What decided that `new_id` is the older node, for the two refusals below (#4019)."""
+    if core.ids_give_the_order(new_id, old_id):
+        return "(the numbers in the ids give the order)."
+    return f"(at {new_stamp} and {old_stamp}). {core.CLOCK_STEP_HINT}"
+
+
 def _cascade_reaches(conn, ancestor_id: str, candidate_id: str) -> bool:
     """True iff `candidate_id` is DOWNSTREAM of `ancestor_id` over the cascade
     relations — i.e. candidate transitively derives from ancestor.
@@ -3386,7 +3393,8 @@ def _supersede_impl(
         superseded/retracted nodes).
       - old.type must equal new.type (cross-type "promotion" is not
         supersede — use engram_retract + create a fresh node instead).
-      - new.created_at must be >= old.created_at (DAG invariant).
+      - new must not have been created before old (DAG invariant); the
+        numbers in the ids decide, see core.created_before (#4019).
       - new.supersedes must be NULL (a node can't already be the
         successor of a different supersede chain).
       - old.type cannot be feeling_report (terminal type — file a new
@@ -3564,11 +3572,12 @@ def _supersede_impl(
         old_created = conn.execute(
             "SELECT created_at FROM nodes WHERE id = ?", (old_node_id,)
         ).fetchone()["created_at"]
-        if new["created_at"] < old_created:
+        if core.created_before(new_node_id, new["created_at"], old_node_id, old_created):
             return json.dumps({
                 "error": f"DAG invariant violation: new_node '{new_node_id}' was created "
-                         f"at {new['created_at']}, before old_node '{old_node_id}' "
-                         f"created at {old_created}. Supersede requires the replacement "
+                         f"before old_node '{old_node_id}' "
+                         f"{_order_basis(new_node_id, new['created_at'], old_node_id, old_created)} "
+                         f"Supersede requires the replacement "
                          f"to be at least as new as the node it replaces.",
             })
 
@@ -4266,14 +4275,14 @@ def _retract_impl(
                 })
             if replacement_id == node_id:
                 return json.dumps({"error": "node_id and replacement_id must differ."})
-            # core._now() is datetime.now(timezone.utc).isoformat(), uniformly
-            # offset-aware, so plain string comparison here is sound — the
+            # Where the stamps decide: core._now() is datetime.now(timezone.utc).isoformat(),
+            # uniformly offset-aware, so plain string comparison is sound — the
             # hazard is a future format change, not the comparison itself.
-            if _repl_node["created_at"] < node["created_at"]:
+            if core.created_before(replacement_id, _repl_node["created_at"], node_id, node["created_at"]):
                 return json.dumps({
-                    "error": f"replacement_id '{replacement_id}' was created at "
-                             f"{_repl_node['created_at']}, before node_id '{node_id}' "
-                             f"created at {node['created_at']}. The 'retracts' relation "
+                    "error": f"replacement_id '{replacement_id}' was created before node_id '{node_id}' "
+                             f"{_order_basis(replacement_id, _repl_node['created_at'], node_id, node['created_at'])} "
+                             f"The 'retracts' relation "
                              f"is temporal_causal — the replacement must be at least as "
                              f"new as the node it replaces.",
                 })

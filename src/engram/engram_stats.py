@@ -770,7 +770,7 @@ def _diagnose_impl() -> str:
             f"""SELECT COUNT(*) as c FROM edges e
                 JOIN nodes s ON e.source_id = s.id
                 JOIN nodes t ON e.target_id = t.id
-                WHERE s.created_at < t.created_at
+                WHERE {core.created_before_sql("s", "t")}
                   AND e.relation NOT IN ({exempt_placeholders})""",
             tuple(core.DAG_EXEMPT_RELATIONS),
         ).fetchone()["c"]

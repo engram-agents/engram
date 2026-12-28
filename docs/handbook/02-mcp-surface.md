@@ -136,7 +136,7 @@ Each entry: **contract** (payload_json fields), **guards** (named blocking check
 
 **8. engram_supersede** — Link replacement node to old node.
 - **contract**: `{old_node_id, new_node_id, [supersede_reason]}`
-- **guards**: DAG invariant (new.created_at ≥ old.created_at); same-type only; new node must not already supersede another; no-drop discipline on load-bearing claims; stale-cascade to derivation dependents; the return may carry read-only `bears_on_hints` (#3625) for current questions that `bears_on` the old node, or `bears_on_hint_error` if computing them failed after the supersede committed (the supersede still succeeded); declining a hint leaves no trace, so `engram_resolve` re-hints that replacement each time the question is resolved
+- **guards**: DAG invariant (new not created before old: the numbers in the two ids decide, or the time stamps when an id has no plain number; #4019); same-type only; new node must not already supersede another; no-drop discipline on load-bearing claims; stale-cascade to derivation dependents; the return may carry read-only `bears_on_hints` (#3625) for current questions that `bears_on` the old node, or `bears_on_hint_error` if computing them failed after the supersede committed (the supersede still succeeded); declining a hint leaves no trace, so `engram_resolve` re-hints that replacement each time the question is resolved
 - **readOnlyHint**: False
 - **status-candidate**: PROD-VERIFIED
 - **tests**: test_cascade_semantics.py, test_cascade_derived_sets.py
