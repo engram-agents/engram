@@ -9429,7 +9429,8 @@ def _get_tier_threshold(conn: sqlite3.Connection, tier: int) -> float:
                         decays a node because of the cap. The floor sets the
                         ranking scale (_get_min_queryable_importance) and
                         engram_query's below_tier_floor marker, and it bounds
-                        the "queryable" counts (checkpoint, stats, diagnose)
+                        the "queryable" counts (checkpoint, reflect, stats,
+                        diagnose)
                         and _compute_recall_set_continuity's set.
     Tier 3 (total): no threshold, everything visible
 

@@ -6,7 +6,8 @@
       found the same way keeps its composite score, and two such notes keep their order
   T4  the same prompt twice gives the same hints
   T5  no hint row carries below_tier_floor; engram_query still does
-  T6  reflect over the limit lists old notes; under the limit its report is unchanged
+  T6  reflect over the limit lists old notes and counts `queryable` as the checkpoint does;
+      under the limit its report is unchanged
   T7  an old memory.test config block is harmless and no tier_ab is returned
 
 The PINNED_* values were recorded by running these fixtures on the code before the change
@@ -328,7 +329,18 @@ def test_t6_reflect_over_the_limit_lists_old_notes():
     assert view["thin_support"] == ["n_old_dv"], view
     assert view["same_source"] == [{"evidence_id": "ev_old", "observation_count": 2}], view
     assert view["uncited"] == ["n_old_ob", "n_old_src_a", "n_old_src_b"], view
-    assert view["queryable"] == 12, view  # every searchable note: all but the evidence
+
+
+def test_t6_reflect_queryable_count_is_the_checkpoints_over_the_limit():
+    """One key, one meaning: reflect and the checkpoint count the same notes."""
+    core, _qry = _fresh(max_nodes=8)
+    _reflect_store(core)
+    lifecycle = importlib.import_module("engram_lifecycle")
+    reflected = _reflect(core)
+    checkpoint = json.loads(lifecycle._checkpoint_internal("t", advance_turn=False))
+    want = checkpoint["memory_tiers"]["tier2_queryable"]
+    assert want == 8, "premise: the floor leaves four searchable notes out of the count"
+    assert reflected["queryable"] == want, reflected
 
 
 def test_t6_reflect_under_the_limit_is_unchanged():

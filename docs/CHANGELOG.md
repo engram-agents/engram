@@ -110,8 +110,8 @@ with an `-alpha` suffix during the alpha phase.
   a graph with more searchable notes than `memory.tier2_max_nodes` (default 10,000) left its least important ones
   out of the hints and out of `engram_reflect`'s scans for weakly grounded notes, single-source derivations and
   same-source or uncited observations. The setting now hides nothing: it scales the importance part of the ranking
-  (unchanged) and bounds the "queryable" counts, and the checkpoint line says so. `engram_reflect`'s own
-  `tier2_queryable` now counts every searchable note. A graph under the limit sees the same hints. The `tier_ab`
+  (unchanged) and bounds the "queryable" counts (in the checkpoint and in `engram_reflect` alike), and the
+  checkpoint line says so. A graph under the limit sees the same hints. The `tier_ab`
   report of `engram_surface`, the `ab_test_enabled` and `ab_test_tier2` fields of `engram_diagnose` and the
   `memory.test` config block are gone; a config that still has the block loads as before and nothing reads it.
 

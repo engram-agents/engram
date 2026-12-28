@@ -1317,10 +1317,15 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
             "SELECT COUNT(*) as c FROM nodes WHERE is_current = 1"
         ).fetchone()["c"]
         # tier2_queryable = the SEARCHABLE population (evidence excluded,
-        # core.SEARCH_EXCLUDED_TYPES), with no importance floor (#5501);
+        # core.SEARCH_EXCLUDED_TYPES) at or above the tier-2 floor, the same
+        # count the checkpoint reports under this key. It is a count and hides
+        # nothing: the scans above read every current node (#5501).
         # total_current above counts every current node.
+        t2 = core._get_tier_threshold(conn, 2)
         tier2_count = conn.execute(
-            f"SELECT COUNT(*) as c FROM nodes WHERE {core._searchable_where_sql()}"
+            f"SELECT COUNT(*) as c FROM nodes WHERE {core._searchable_where_sql()} "
+            "AND COALESCE(importance_score, 0) >= ?",
+            (t2,),
         ).fetchone()["c"]
 
         report["summary"] = {
