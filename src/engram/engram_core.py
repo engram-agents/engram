@@ -10539,7 +10539,8 @@ def prepared_embedding(block: "Optional[dict]"):
 
 def prepared_vector_refusal(vector) -> "Optional[str]":
     """None for a vector the store can take, else the refusal class: `invalid_params` (not a list of numbers),
-    `bad_dimension`, or `non_finite` (NaN, infinity, or beyond the float32 range)."""
+    `bad_dimension`, `non_finite` (NaN, infinity, or beyond the float32 range), or `unusable_norm` (the publish
+    primitive's norm rule: such a row has no KNN distance, and one of them stops semantic search on the store)."""
     import engram_embedding_publish as publish
 
     if not isinstance(vector, list):
@@ -10554,6 +10555,8 @@ def prepared_vector_refusal(vector) -> "Optional[str]":
                 return "non_finite"
         except OverflowError:
             return "non_finite"
+    if not publish._usable_norm(vector):
+        return "unusable_norm"
     return None
 
 

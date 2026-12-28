@@ -34,6 +34,7 @@ REASON_EPOCH = "epoch_changed"  # the publish primitive's own name for another m
 REASON_DIMENSION = "bad_dimension"  # the owner's existing parameter-refusal class
 REASON_BLOCK = "invalid_params"  # a malformed params block, refused as a parameter and not by the body
 REASON_NON_FINITE = "non_finite"  # the owner's existing parameter-refusal class
+REASON_NORM = "unusable_norm"  # no cosine distance: the squared L2 norm is zero or beyond float32
 
 #: Fixed by the design read (comment 8133666409 on #5473): the search a reply names when it can give no id, and the
 #: sentence a committed-but-unverified create keeps.
@@ -80,6 +81,13 @@ class FakeEmbedder:
         if self.on_revive:
             self.on_revive()
         return True
+
+
+#: Vectors of finite, in-range numbers that have no KNN distance (the rule of `engram_embedding_publish`).
+NO_DISTANCE_VECTORS = {"zero": [0.0] * DIMENSION, "overflow_norm": [3.0e38] * DIMENSION,
+                       "underflow_norm": [1e-200] * DIMENSION}
+#: The largest kind that is accepted: every element equal, the squared norm just inside the float32 maximum.
+BOUNDARY_VECTOR = [(3.4028234663852886e38 / DIMENSION) ** 0.5 * 0.999] * DIMENSION
 
 
 # --- payloads -----------------------------------------------------------------------------------------------------

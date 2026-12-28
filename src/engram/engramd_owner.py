@@ -2634,7 +2634,7 @@ _SAVE_SET = (("insert", "focus_sets", None), ("update", "focus_sets", "node_ids"
 _COUNT_LOAD = (("update", "focus_sets", "last_loaded_at"), ("update", "focus_sets", "load_count"))
 _FOCUS = _FOCUS_NODES + _AUDIT + _SET_ACTIVE + _CREDIT
 # What a creating body writes: the node and its edges, the id sequence, the audit row, the vector, the restore flag
-# and the reward. The vec mirror and the text index are admitted by table family in `_tool_write_allows`.
+# and the reward. The vec mirror and the text index are not here: see CREATE_INDEX_WRITES.
 _NEW_NODE = (
     ("insert", "nodes", None), ("insert", "edges", None), ("insert", "edit_history", None),
     ("insert", "sequences", None), ("update", "sequences", "last_num"),
@@ -2669,6 +2669,37 @@ TOOL_WRITE_ALLOWS = {
 }
 
 
+#: What a create's own statements write in the text index and the vector mirror, as (verb, table, column, trigger).
+#: MEASURED on the owner path, never a table family by name (`nodes_fts_config` and `nodes_fts_vocab` are read only):
+#: a new node's rows; the `DELETE` pair on the text index is FTS5 merging its segments (from the sixteenth small one
+#: of a level); the chunk pair opens a vec0 chunk (the first vector, then every 1024th; no new table). No delete on
+#: a vector shadow table is here, so a mirror row already stored under the new id (which a new node should never
+#: have) refuses the create. The authorizer cannot tell FTS5's or vec0's own statement from the same statement
+#: written by a body, so these tables also need `_set_shadow_table_guard`. tests/test_s43_ask_owner_5473.py
+#: reddens if a SQLite or sqlite-vec build writes another set; re-measure there before widening this.
+CREATE_INDEX_WRITES = frozenset(
+    {("insert", "nodes_fts", None, "nodes_fts_insert"),
+     ("insert", "nodes_fts_data", None, None), ("insert", "nodes_fts_idx", None, None),
+     ("insert", "nodes_fts_docsize", None, None),
+     ("delete", "nodes_fts_data", None, None), ("delete", "nodes_fts_idx", None, None),
+     ("delete", "vec_nodes", None, None),
+     ("insert", "vec_nodes", None, None), ("insert", "vec_nodes_rowids", None, None),
+     ("insert", "vec_nodes_chunks", None, None), ("insert", "vec_nodes_vector_chunks00", None, None),
+     ("update", "vec_nodes_rowids", "chunk_id", None), ("update", "vec_nodes_rowids", "chunk_offset", None)})
+
+
+def _set_shadow_table_guard(conn: sqlite3.Connection, on: bool) -> "bool | None":
+    """Set SQLite's defensive mode on `conn` and give the value it had; None where this Python cannot (before
+    3.12). With it on, a statement that names a shadow table (`nodes_fts_data`, `vec_nodes_rowids`, ...) is
+    refused, while the writes FTS5 and vec0 make themselves go through. sqlite-vec does not declare
+    `vec_nodes_vector_chunks00` as a shadow table, so for that one only the authorizer applies."""
+    if not hasattr(conn, "setconfig"):
+        return None
+    before = conn.getconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE)
+    conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, on)
+    return before
+
+
 def _tool_write_allows(tool: str):
     """The op-scoped allowlist of one tool write (pure)."""
     shapes = frozenset(TOOL_WRITE_ALLOWS[tool])
@@ -2692,13 +2723,13 @@ def _tool_write_allows(tool: str):
                 return True
         if tool in lg.CREATE_WRITE_OPS:
             # A new node fires the text-index trigger (FTS5 reads data_version, a read-only pragma) and gets a vec
-            # mirror row: both are virtual tables with shadow tables of their own.
+            # mirror row: both are virtual tables with shadow tables of their own, admitted write by write.
             if action_code == sqlite3.SQLITE_PRAGMA:
                 return arg1 == "data_version" and arg2 is None
-            if arg1 == "nodes_fts":
-                return action_code == sqlite3.SQLITE_INSERT and trigger_or_view == "nodes_fts_insert"
-            if action_code in verbs and db_name == "main" and (_is_vec_table(arg1) or _is_fts_table(arg1)):
-                return True
+            if _is_vec_table(arg1) or _is_fts_table(arg1):
+                verb = verbs.get(action_code)
+                column = arg2 if verb == "update" else None
+                return db_name == "main" and (verb, arg1, column, trigger_or_view) in CREATE_INDEX_WRITES
         verb = verbs.get(action_code)
         if verb is None or db_name != "main":
             return False
@@ -2794,6 +2825,7 @@ class _UseRewardGuard:
         self.allow_rollback = False
         self.allow_busy_pragma = False  # the handler's own busy_timeout restore, even if the permissive restore failed
         self.allow_fk_pragma = False  # a tool write's own foreign_keys switch, outside its transaction (#5437)
+        self.allow_schema_reset = False  # a create's one reparse of the schema, outside its transaction (#5473)
 
     def reset(self) -> None:
         """A fresh attempt (after a busy rollback): no denials carried over, the handler's phases closed."""
@@ -2805,6 +2837,8 @@ class _UseRewardGuard:
         if self.allow_busy_pragma and action_code == sqlite3.SQLITE_PRAGMA and arg1 == "busy_timeout":
             return sqlite3.SQLITE_OK
         if self.allow_fk_pragma and action_code == sqlite3.SQLITE_PRAGMA and arg1 == "foreign_keys":
+            return sqlite3.SQLITE_OK
+        if self.allow_schema_reset and action_code == sqlite3.SQLITE_PRAGMA and arg1 == "writable_schema":
             return sqlite3.SQLITE_OK
         if action_code == sqlite3.SQLITE_TRANSACTION and (
             (arg1 == "COMMIT" and not self.allow_commit) or (arg1 == "ROLLBACK" and not self.allow_rollback)
@@ -4323,6 +4357,7 @@ class EngramdOwner:
         # The vec mirror's capability, probed ONCE per owner connection on the first fill: None = not tried yet,
         # False = this process cannot load vec0 (so every fill acks `vec_mirrored: false`), else the serializer.
         self._fill_vec_state = None
+        self._shadow_tables_marked = False
 
     # -- lifecycle ------------------------------------------------------
 
@@ -4805,6 +4840,7 @@ class EngramdOwner:
         self._displaced = False
         self._owner_conn = sqlite3.connect(str(self.store_path), check_same_thread=False)
         self._fill_vec_state = None  # a fresh connection: the vec0 probe (#3879) starts over
+        self._shadow_tables_marked = False
         # Permissive by DESIGN, not authorizer-less -- see the module
         # docstring's "Two connections" section and
         # _owner_internal_authorizer's own docstring for why.
@@ -6923,11 +6959,21 @@ class EngramdOwner:
             return _df_rejection(f"{tool}_write_failed",
                                  f"the write failed ({type(exc).__name__}); the op was rolled back", remedy)
 
+        shadow_guard_before = None
+        if tool in tw.CREATE_WRITES:
+            shadow_guard_before = _set_shadow_table_guard(conn, True)
+            if shadow_guard_before is None:
+                return _df_rejection(
+                    "create_guard_unavailable",
+                    "this Python cannot protect the index tables while a create runs; nothing was written",
+                    "run the owner with Python 3.12 or newer, or turn engramd.creates_via_owner off")
         try:
             try:
                 # As `_get_db` sets it on the direct path. A PRAGMA has no effect inside a transaction, so it runs
                 # first; the guard admits this one statement only while the flag is open.
                 self._tool_write_foreign_keys(conn, guard, True)
+                if tool in tw.CREATE_WRITES:
+                    self._tool_write_mark_shadow_tables(conn, guard)
                 conn.execute("BEGIN IMMEDIATE")
                 before = conn.total_changes
                 # the bodies read columns by name, as on the direct path
@@ -6994,6 +7040,25 @@ class EngramdOwner:
                 self._tool_write_foreign_keys(conn, guard, False)
             except sqlite3.Error:
                 logging.getLogger("engramd_owner").error("%s foreign_keys restore failed", tool, exc_info=True)
+            if shadow_guard_before is not None:
+                try:
+                    _set_shadow_table_guard(conn, shadow_guard_before)
+                except sqlite3.Error:
+                    logging.getLogger("engramd_owner").error("%s defensive-mode restore failed", tool,
+                                                             exc_info=True)
+
+    def _tool_write_mark_shadow_tables(self, conn: sqlite3.Connection, guard: "_UseRewardGuard") -> None:
+        """SQLite marks a virtual table's shadow tables when it parses the schema, and only if the module is loaded
+        by then. This connection parses the schema before it loads vec0, so `vec_nodes_*` would be left open under
+        defensive mode: have it parse the schema again, once."""
+        if self._shadow_tables_marked or not self._fill_vec_state:
+            return
+        guard.allow_schema_reset = True
+        try:
+            conn.execute("PRAGMA writable_schema = RESET")
+        finally:
+            guard.allow_schema_reset = False
+        self._shadow_tables_marked = True
 
     def _tool_write_foreign_keys(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", on: bool) -> None:
         guard.allow_fk_pragma = True

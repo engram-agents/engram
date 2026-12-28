@@ -25,6 +25,7 @@ from _s41_harness import (ABSENT, FIELD_CLASS_NAMES, SRC, integrity_ok, leaf_pat
 from _s43_harness import (BLOCK_EPOCH, BLOCK_FAILURE, BLOCK_SHA, BLOCK_SKIPPED, BLOCK_VECTOR, FLAG_KEY,
                           PARAM_BLOCK, PAYLOADS, PLANT, REASON_BLOCK, REASON_DIMENSION, REASON_EPOCH, REASON_NON_FINITE,
                           REASON_TEXT, REFUSALS, REGISTRY, TOOL, block_vector_store, edges_from,
+                          BOUNDARY_VECTOR, DIMENSION, NO_DISTANCE_VECTORS, REASON_NORM,
                           env, failure_block, fake_vector, flag_row, full, leftover_flag, other, params, plain,
                           questions, refused_missing, reply_of, send, sha, skip_settle_once, utility, vec_rows)
 from test_s41_owner_5437 import _CHILD, with_fault
@@ -284,6 +285,37 @@ def test_c2_a_bad_vector_is_refused_before_any_write(env, kind, reason):
     assert answer["status"] == "rejected", answer
     assert answer["reason"] == (reason or "invalid_params"), answer
     _nothing_written(env, before)
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("kind", sorted(NO_DISTANCE_VECTORS))
+def test_b1_a_vector_with_no_knn_distance_is_refused_before_any_write(env, kind):
+    """One such row turns off semantic recall for the whole store. No node, no edge, no ledger row. Mutant: a
+    check of the dimension and of each element only."""
+    env.arm()
+    leftover_flag(env.home)
+    before = store_rows(env.home)
+    with env.owner() as o:
+        payload = full(env.ids)
+        answer = send(env, o, payload, "cell-norm",
+                      block=env.block(payload, **{BLOCK_VECTOR: NO_DISTANCE_VECTORS[kind]}))
+    assert answer["status"] == "rejected" and answer["reason"] == REASON_NORM, answer
+    assert answer.get("remedy"), answer
+    _nothing_written(env, before)
+
+
+@requires_linux_owner
+def test_b1_a_vector_at_the_norm_boundary_is_accepted(env):
+    """CONTROL for the refusal above: a squared norm just inside the float32 maximum is a usable vector."""
+    squared = math.fsum(x * x for x in BOUNDARY_VECTOR)
+    assert 0.99 * 3.4028234663852886e38 < squared <= 3.4028234663852886e38
+    env.arm()
+    with env.owner() as o:
+        payload = full(env.ids)
+        reply = reply_of(send(env, o, payload, "cell-boundary",
+                              block=env.block(payload, **{BLOCK_VECTOR: BOUNDARY_VECTOR})))
+    assert reply["status"] == "created", reply
+    assert json.loads(questions(env.home)[0][2]) == BOUNDARY_VECTOR
 
 
 WRONG_TEXTS = {
@@ -1030,25 +1062,257 @@ def test_pin10_the_op_is_admitted_to_write_only_what_its_body_writes(env):
     "DELETE FROM edges",
     "DELETE FROM owner_write_ledger",
     "DROP TABLE sequences",
+    "DELETE FROM nodes_fts",
+    "DELETE FROM nodes_fts_data",
+    "DELETE FROM nodes_fts_idx",
+    "DELETE FROM nodes_fts_docsize",
+    "UPDATE nodes_fts_config SET v = v",
+    "INSERT INTO nodes_fts_data VALUES (999999999, x'00')",
+    "INSERT INTO nodes_fts(nodes_fts) VALUES ('delete-all')",
+    "DELETE FROM vec_nodes_rowids",
+    "DELETE FROM vec_nodes_chunks",
+    "DELETE FROM vec_nodes_vector_chunks00",
+    "UPDATE vec_nodes_rowids SET id = id",
+    # admitted by name for vec0's own insert, so only defensive mode stops these
+    "UPDATE vec_nodes_rowids SET chunk_id = 0",
+    "INSERT INTO vec_nodes_rowids (id) VALUES ('cell-planted')",
+    "INSERT INTO vec_nodes_chunks (size, validity, rowids) VALUES (1024, x'00', x'00')",
 ])
 def test_pin10_a_planted_body_is_refused_at_the_statement(env, monkeypatch, statement):
-    """The authorizer shape, driven through the op."""
-    ran = []
+    """The authorizer shape, driven through the op. The statement ITSELF must raise: a planted body is refused
+    for other reasons too (its reply names no id), so the op's answer alone would not say."""
+    ran, raised = [], []
 
     def planted(payload_json, finish):
         conn = env.core._get_db()
         ran.append(True)
-        conn.execute(statement)
+        try:
+            conn.execute(statement)
+        except sqlite3.Error as exc:
+            raised.append(str(exc))
+            raise
         conn.commit()
         return finish(json.dumps({"status": "created"}))
 
     env.arm()
-    before = store_rows(env.home)
+    if " vec_" in statement and not env.core._VEC_BACKEND_AVAILABLE:
+        pytest.skip("no vector extension on this seat")
+    before, indexes = store_rows(env.home), index_rows(env)
     monkeypatch.setattr(tool_writes(), TOOL, planted, raising=False)
     with env.owner() as o:
         answer = send(env, o, plain(env.ids), "cell-guard")
-    assert ran and answer["status"] != "ok", (ran, answer)
+    assert ran and raised and answer["status"] != "ok", (ran, raised, answer)
     _nothing_written(env, before)
+    assert index_rows(env) == indexes
+
+
+def index_rows(env) -> dict:
+    """Every row of the text index's and the vector mirror's shadow tables."""
+    if env.core._VEC_BACKEND_AVAILABLE:
+        env.core._db_setup_done_paths.add(str((env.home / "knowledge.db").resolve()))
+    conn = env.core._get_db()
+    try:
+        names = [r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND (name LIKE 'nodes\\_fts\\_%' ESCAPE '\\' "
+            "OR name LIKE 'vec\\_nodes\\_%' ESCAPE '\\') ORDER BY name")]
+        return {n: sorted((repr(tuple(r)) for r in conn.execute(f"SELECT * FROM {n}"))) for n in names}
+    finally:
+        conn.close()
+
+
+#: What the create's own statements write in the text index and the vector mirror, by hand, as
+#: (verb, table, column, trigger). The measuring cell below records the same set on the owner.
+TEXT_INDEX_WRITES = (
+    {("insert", "nodes_fts", None, "nodes_fts_insert")}
+    | {("insert", t, None, None) for t in ("nodes_fts_data", "nodes_fts_idx", "nodes_fts_docsize")}
+    # a segment merge: the sixteenth small segment of a level makes FTS5 rewrite them as one
+    | {("delete", t, None, None) for t in ("nodes_fts_data", "nodes_fts_idx")})
+VECTOR_WRITES = (
+    {("delete", "vec_nodes", None, None)}
+    | {("insert", t, None, None) for t in ("vec_nodes", "vec_nodes_rowids")}
+    # a new chunk: the first vector of a store, and every 1024th after it
+    | {("insert", t, None, None) for t in ("vec_nodes_chunks", "vec_nodes_vector_chunks00")}
+    | {("update", "vec_nodes_rowids", c, None) for c in ("chunk_id", "chunk_offset")})
+INDEX_WRITES = TEXT_INDEX_WRITES | VECTOR_WRITES
+VEC_CHUNK = 1024
+
+
+def test_pin10_the_index_tables_are_admitted_exactly_as_measured(env):
+    """The authorizer asked about every write on every table of the two indexes, with each trigger. Mutant: a
+    table family admitted by name."""
+    allows = env.eo._tool_write_allows(TOOL)
+    env.arm()
+    if env.core._VEC_BACKEND_AVAILABLE:
+        env.core._db_setup_done_paths.add(str((env.home / "knowledge.db").resolve()))
+    conn = env.core._get_db()
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'") if _indexed(r[0])}
+        columns = {t: [r[1] for r in conn.execute("SELECT * FROM pragma_table_info(?)", (t,))] for t in tables}
+    finally:
+        conn.close()
+    assert {"nodes_fts", "nodes_fts_data", "nodes_fts_config"} <= tables
+    # names a larger store or another index option could add: never admitted
+    for extra in ("nodes_fts_vocab", "nodes_fts_content", "vec_nodes_info", "vec_nodes_auxiliary",
+                  "vec_nodes_vector_chunks01", "vec_nodes_metadatachunks00"):
+        columns.setdefault(extra, ["id"])
+    admitted = set()
+    for table, cols in columns.items():
+        for trigger in (None, "nodes_fts_insert", "another_trigger"):
+            for code in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DELETE):
+                if allows(code, table, None, "main", trigger):
+                    admitted.add((VERBS[code], table, None, trigger))
+            admitted |= {("update", table, c, trigger) for c in cols
+                         if allows(sqlite3.SQLITE_UPDATE, table, c, "main", trigger)}
+    expected = {w for w in INDEX_WRITES if w[1] in columns}
+    assert admitted == expected, (sorted(admitted - expected, key=repr), sorted(expected - admitted, key=repr))
+    for write in INDEX_WRITES:  # never in another database
+        code = {v: k for k, v in VERBS.items()}[write[0]]
+        assert not allows(code, write[1], write[2], "temp", write[3]), write
+
+
+def _record_index_writes(env, monkeypatch) -> set:
+    seen: set = set()
+    real = env.eo._tool_write_allows
+
+    def recording(tool):
+        inner = real(tool)
+
+        def allows(action, arg1, arg2, db, trigger):
+            if action in VERBS and _indexed(arg1):
+                seen.add((VERBS[action], arg1, arg2 if action == sqlite3.SQLITE_UPDATE else None, trigger))
+            return inner(action, arg1, arg2, db, trigger)
+
+        return allows
+
+    monkeypatch.setattr(env.eo, "_tool_write_allows", recording)
+    return seen
+
+
+def _seed_vectors(env, count: int, ids=None) -> None:
+    import struct
+
+    env.core._db_setup_done_paths.add(str((env.home / "knowledge.db").resolve()))
+    conn = env.core._get_db()
+    try:
+        have = conn.execute("SELECT COUNT(*) FROM vec_nodes").fetchone()[0]
+        blob = struct.pack(f"{DIMENSION}f", *fake_vector("seed"))
+        for node_id in ids or [f"cell-seed-{n}" for n in range(have, count)]:
+            conn.execute("INSERT INTO vec_nodes(node_id, embedding) VALUES (?, ?)", (node_id, blob))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _chunks(env) -> int:
+    return query(env.home, "SELECT COUNT(*) FROM vec_nodes_chunks")[0][0]
+
+
+@requires_linux_owner
+def test_pin10_the_hand_list_is_what_the_owner_path_writes_in_the_indexes(env, monkeypatch):
+    """Positive control for the cell above: a good vector, the embedder down, a failed store, enough creates to
+    force a text-index merge, and a create that opens a second vector chunk. Every one succeeds with the guard on,
+    and together they write exactly the hand list."""
+    env.arm()
+    if not env.core._VEC_BACKEND_AVAILABLE:
+        pytest.skip("no vector extension on this seat")
+    seen = _record_index_writes(env, monkeypatch)
+    with env.owner() as o:
+        for n in range(20):
+            payload = {"question": f"cell question {n} with its own words w{n}a w{n}b?"}
+            assert reply_of(send(env, o, payload, f"cell-merge-{n}"))["status"] == "created"
+        down = reply_of(send(env, o, plain(env.ids), "cell-down", block=failure_block()))
+        assert down["status"] == "created" and "embedding_failure" in down, down
+    assert {("delete", "nodes_fts_data", None, None), ("delete", "nodes_fts_idx", None, None)} <= seen, seen
+
+    env.arm()
+    _seed_vectors(env, VEC_CHUNK)
+    assert _chunks(env) == 1
+    with env.owner() as o:
+        assert reply_of(send(env, o, full(env.ids), "cell-chunk"))["status"] == "created"
+    assert _chunks(env) == 2
+
+    env.arm()
+    block_vector_store(env.home)
+    with env.owner() as o:
+        failed = reply_of(send(env, o, full(env.ids), "cell-store"))
+    assert failed["status"] == "created" and "embedding_failure" in failed, failed
+    assert seen == INDEX_WRITES, (sorted(seen - INDEX_WRITES, key=repr), sorted(INDEX_WRITES - seen, key=repr))
+
+
+def _plant(env, monkeypatch, statement) -> tuple:
+    """One create whose body is `statement`, on the armed home: (what the statement raised, the op's answer)."""
+    raised = []
+
+    def planted(payload_json, finish):
+        conn = env.core._get_db()
+        try:
+            conn.execute(statement)
+        except sqlite3.Error as exc:
+            raised.append(str(exc))
+            raise
+        conn.commit()
+        return finish(json.dumps({"status": "created"}))
+
+    monkeypatch.setattr(tool_writes(), TOOL, planted, raising=False)
+    with env.owner() as o:
+        answer = send(env, o, plain(env.ids), "cell-plant")
+    return raised, answer
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("statement", ["DELETE FROM vec_nodes", "DELETE FROM vec_nodes WHERE node_id = 'cell-kept'"])
+def test_pin10_a_planted_body_cannot_delete_a_stored_vector(env, monkeypatch, statement):
+    """The op's own `DELETE FROM vec_nodes` matches nothing. One that matches a row writes the shadow tables,
+    which is not admitted."""
+    env.arm()
+    if not env.core._VEC_BACKEND_AVAILABLE:
+        pytest.skip("no vector extension on this seat")
+    _seed_vectors(env, 0, ids=["cell-kept"])
+    indexes = index_rows(env)
+    raised, answer = _plant(env, monkeypatch, statement)
+    assert raised and answer["status"] != "ok", (raised, answer)
+    assert index_rows(env) == indexes and vec_rows(env, "cell-kept")
+
+
+@requires_linux_owner
+def test_pin10_a_mirror_row_already_under_the_new_id_refuses_the_create(env):
+    """A known limit of the exact list, pinned: replacing that row would need deletes on the vector shadow
+    tables. A new node has no mirror row unless the store was edited from outside."""
+    env.arm()
+    if not env.core._VEC_BACKEND_AVAILABLE:
+        pytest.skip("no vector extension on this seat")
+    with env.owner() as o:
+        first = reply_of(send(env, o, full(env.ids), "cell-peek"))["question_id"]
+    env.arm()
+    _seed_vectors(env, 0, ids=[first])
+    before, indexes = store_rows(env.home), index_rows(env)
+    with env.owner() as o:
+        answer = send(env, o, full(env.ids), "cell-stale")
+    assert answer["status"] == "rejected" and answer["reason"] == "write_denied", answer
+    _nothing_written(env, before)
+    assert index_rows(env) == indexes
+
+
+@requires_linux_owner
+def test_pin10_without_the_shadow_table_guard_a_create_is_refused(env, monkeypatch):
+    """The text-index merge deletes are admitted by name, so a body's own delete is stopped only by SQLite's
+    defensive mode. Where the connection cannot set it, nothing is created."""
+    monkeypatch.setattr(env.eo, "_set_shadow_table_guard", lambda conn, on: None)
+    env.arm()
+    before = store_rows(env.home)
+    with env.owner() as o:
+        answer = send(env, o, full(env.ids), "cell-nodefence")
+    assert answer["status"] == "rejected" and answer["reason"] == "create_guard_unavailable", answer
+    _nothing_written(env, before)
+
+
+@requires_linux_owner
+def test_pin10_the_shadow_table_guard_is_off_again_after_a_create(env):
+    env.arm()
+    with env.owner() as o:
+        before = o._owner_conn.getconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE)
+        assert reply_of(send(env, o, full(env.ids), "cell-restore"))["status"] == "created"
+        assert o._owner_conn.getconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE) == before is False
 
 
 @requires_linux_owner

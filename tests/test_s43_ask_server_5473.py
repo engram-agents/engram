@@ -19,6 +19,7 @@ from _s41_harness import (ABSENT, FakeOwner, OpenSpy, all_keys, asked_owner, cac
 from _s43_harness import (BLOCK_EPOCH, BLOCK_SHA, BLOCK_SKIPPED, BLOCK_VECTOR, CITE_SENTENCE, DIMENSION, FLAG_KEY,
                           PARAM_BLOCK, PAYLOADS, PLANT, REACHED_EVENT, REASON_DIMENSION, REASON_EPOCH,
                           REASON_NON_FINITE, REASON_TEXT, REFUSALS, SEARCH_TOOL, TEXT_BUILDER, TOOL,
+                          BOUNDARY_VECTOR, NO_DISTANCE_VECTORS, REASON_NORM,
                           block_vector_store, edges_from, env, fake_vector, flag_row, full, leftover_flag, other,
                           plain, questions, refused_missing, sha, skip_settle_once, utility,
                           vec_rows)
@@ -384,6 +385,7 @@ BAD_VECTORS = {
     "long": (lambda t: fake_vector(t) + [0.5], REASON_DIMENSION),
     "nan": (lambda t: [math.nan] * DIMENSION, REASON_NON_FINITE),
     "inf": (lambda t: [math.inf] + fake_vector(t)[1:], REASON_NON_FINITE),
+    **{kind: (lambda t, v=v: v, REASON_NORM) for kind, v in NO_DISTANCE_VECTORS.items()},
 }
 
 
@@ -399,7 +401,16 @@ def test_c2_the_server_refuses_a_bad_vector_before_the_call(env, monkeypatch, ki
         reply = json.loads(env.call(TOOL, env.text(full)))
         assert TOOL not in served(o), served(o)
     assert reply.get("status") == "rejected" and reply["reason"] == reason, reply
+    assert reply.get("remedy"), reply
     assert store_rows(env.home) == store and ledger_rows(env.home, TOOL) == []
+
+
+def test_b1_the_server_sends_a_vector_at_the_norm_boundary(env, monkeypatch):
+    """CONTROL: the server's check does not refuse a usable vector."""
+    env.embedder(monkeypatch, vector=lambda t: BOUNDARY_VECTOR)
+    with env.on() as o:
+        reply = json.loads(on_call(env, o, env.text(full)))
+    assert reply["status"] == "created" and "embedding_failure" not in reply, reply
 
 
 @pytest.mark.parametrize("field,value,reason", [(BLOCK_SHA, sha("another text"), REASON_TEXT),
