@@ -196,11 +196,9 @@ def test_cell_01_the_character_limit(embed):
 @pytest.mark.parametrize("embed", [False, True], ids=["query_only", "embed_query"])
 @pytest.mark.parametrize("kind", sorted(CHARS))
 def test_cell_01_the_byte_limit(kind, embed):
-    """ASCII without `embed_query` cannot reach the byte limit inside the character limit: there the text is
-    padded with a character that can."""
-    ch = CHARS[kind]
-    if kind == "ascii" and not embed:
-        ch = "\n"  # an ASCII character of two bytes in JSON
+    """Printable ASCII cannot reach the byte limit inside the character limit, so the ASCII case is an ASCII
+    control character (six bytes in JSON)."""
+    ch = "\x01" if kind == "ascii" else CHARS[kind]
     at, over = _at_byte_limit(ch, embed, 0), _at_byte_limit(ch, embed, 1)
     assert len(over["query"]) <= MAX_CHARS, "the cell must test the byte limit alone"
     assert json.dumps(_cut(at)) == json.dumps(at)
