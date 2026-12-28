@@ -20,6 +20,7 @@ Import-pattern contract (#948 wave C — R1):
 from __future__ import annotations
 
 import sqlite3
+import string
 import sys
 import os
 from pathlib import Path
@@ -314,6 +315,75 @@ class TestFallbackEachWordOnce:
             mock_extract.return_value = [("formula", 4.52), ("ranking", 4.78)]
             result = _sanitize_fts_query(_distinct_words(3000), conn=conn)
         assert result == '("formula" AND "ranking")'
+
+
+# The named non-ASCII marks that are stripped from a word's ends beside
+# string.punctuation: curly and angle quotes, dashes, ellipsis, bullet, the
+# inverted ! and ?.
+_NAMED_MARKS = (
+    "\u201c\u201d\u201e\u2018\u2019\u201a\u00ab\u00bb\u2039\u203a"
+    "\u2013\u2014\u2026\u2022\u00a1\u00bf"
+)
+
+_GEORGIAN = "\u10e5\u10d0\u10e0\u10d7\u10e3\u10da\u10d8"
+
+# Pairs that Python's case methods call equal and FTS5 unicode61 may not.
+_CASE_PAIRS = [
+    (_GEORGIAN, _GEORGIAN.upper()),
+    ("\u13a0", "\uab70"),
+    ("\u13a1", "\uab71"),
+    ("\u052f", "\u052e"),
+    ("stra\u00dfe", "STRASSE"),
+]
+
+
+def _lower_everything_expression(text: str) -> str:
+    """The fallback with lower() as the key of every word."""
+    terms: dict[str, str] = {}
+    for token in text.split():
+        terms.setdefault(token.lower(), f'"{token}"')
+    return " ".join(terms.values())
+
+
+class TestFallbackWordKey:
+    @pytest.mark.parametrize("text, expected", [
+        ("\u201cword\u201d word\u2026 \u2014word Word word", '"\u201cword\u201d"'),
+        ("\u201cWord\u201d word", '"\u201cWord\u201d"'),
+        ("\u00bfWord? \u2022word", '"\u00bfWord?"'),
+        ("\u00dcber \u00fcber", '"\u00dcber" "\u00fcber"'),
+        ("word\U0001f642 word", '"word\U0001f642" "word"'),
+    ])
+    def test_key_rule_beyond_ascii(self, text, expected):
+        assert _sanitize_fts_query_legacy(text) == expected
+
+    def test_case_variants_find_the_same_rows_as_every_token_did(self):
+        docs = []
+        for first, second in _CASE_PAIRS:
+            docs += [first, second, f"{first} {second}"]
+        conn = _make_minimal_db(docs)
+
+        georgian = " ".join(_CASE_PAIRS[0])
+        every_token = _rowids(conn, _old_expression(georgian))
+        assert every_token
+        assert _rowids(conn, _lower_everything_expression(georgian)) != every_token, (
+            "this SQLite folds the Georgian pair, so the cell proves nothing")
+
+        for first, second in _CASE_PAIRS:
+            text = f"{first} {second}"
+            expected = _rowids(conn, _old_expression(text))
+            assert expected, ascii(text)
+            assert _rowids(conn, _sanitize_fts_query_legacy(text)) == expected, ascii(text)
+
+    def test_every_stripped_character_is_a_separator_for_fts5(self):
+        chars = engram_core.FTS_WORD_EDGE_CHARS
+        assert set(chars) == set(string.punctuation) | set(_NAMED_MARKS)
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE VIRTUAL TABLE t USING fts5(x)")
+        conn.executemany("INSERT INTO t(x) VALUES (?)", [(f"a{c}b",) for c in chars])
+        conn.execute("CREATE VIRTUAL TABLE v USING fts5vocab(t, 'instance')")
+        terms = [r[0] for r in conn.execute("SELECT term FROM v")]
+        assert set(terms) == {"a", "b"}
+        assert len(terms) == 2 * len(chars)
 
 
 # ---------------------------------------------------------------------------
