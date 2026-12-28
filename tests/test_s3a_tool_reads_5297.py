@@ -1167,7 +1167,7 @@ def test_a_body_closing_the_lent_connection_closes_nothing_for_real(fx, monkeypa
         for _ in range(3):
             assert normalise(tool, fx.call(tool, payload)) == normalise(tool, off)
         monkeypatch.setattr(fx.core.LentConnection, "close", real_close)
-        conn = o._tool_read_conn
+        conn = o._heavy.conn
         assert conn is not None
         assert conn.execute("SELECT count(*) FROM nodes").fetchone()[0] > 0  # still open
     assert len(closes) >= 3, f"{tool}: the cell saw {len(closes)} closes on the lent connection over three calls"
@@ -1183,15 +1183,15 @@ def test_the_tool_read_connection_is_lazy_dedicated_and_closed_at_stop(fx):
     o = fx.eo.EngramdOwner(fx.home)
     o.start(install_signal_handlers=False)
     try:
-        assert o._tool_read_conn is None
+        assert o._heavy.conn is None
         res = fx.ec.read("engram_list_focused", {}, timeout=10.0, socket_path=o.socket_path)
         assert isinstance(res, fx.ec.Ok)
-        conn = o._tool_read_conn
+        conn = o._heavy.conn
         assert conn is not None and conn is not o._owner_conn and conn is not o._client_read_conn
         assert conn.row_factory is sqlite3.Row
     finally:
         o.stop()
-    assert o._tool_read_conn is None
+    assert o._heavy.conn is None
     with pytest.raises(sqlite3.ProgrammingError):
         conn.execute("SELECT 1")
 
@@ -1205,7 +1205,7 @@ def test_the_tool_read_connection_is_parked_not_closed_on_a_displaced_substrate(
     keep_before = len(fx.eo._DISPLACED_CONNECTIONS_KEEPALIVE)
     res = fx.ec.read("engram_focus_sets", {}, timeout=10.0, socket_path=o.socket_path)
     assert isinstance(res, fx.ec.Ok)
-    conn = o._tool_read_conn
+    conn = o._heavy.conn
     o._displaced = True
     try:
         o.stop()
@@ -1229,7 +1229,7 @@ def test_a_request_after_stop_is_not_served_and_opens_nothing(fx):
     o.stop()
     out = o._handle_tool_read("engram_list_focused", {}, time.monotonic() + 5.0)
     assert out["status"] == "rejected" and out["reason"] == "owner_stopping", out
-    assert o._tool_read_conn is None
+    assert o._heavy.conn is None
 
 
 # ===================================================================================================== controls

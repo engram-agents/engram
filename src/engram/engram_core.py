@@ -35,6 +35,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import types
 import time
 import uuid as _uuid
 from datetime import date, datetime, timedelta, timezone
@@ -8140,6 +8141,27 @@ def vectors_lent() -> bool:
     return _LENT_VECTORS.get() is not None
 
 
+# #5297 (U4): in the owner a search never falls back to the pure-Python cosine loop, which no statement deadline
+# can stop. Same ContextVar rules as `lend_connection`: token reset in `finally`, nests, not inherited by another
+# thread. With nothing set, `_semantic_search` is as it was.
+_NO_PYTHON_VECTOR_LOOP: "contextvars.ContextVar[Optional[types.SimpleNamespace]]" = contextvars.ContextVar(
+    "engram_no_python_vector_loop", default=None
+)
+
+
+@contextlib.contextmanager
+def forbid_python_vector_loop():
+    """Inside this block, in this context only, a `_semantic_search` that would start the Python cosine loop raises
+    `SemanticSearchNotRun("vector_index_unavailable")`, `strict` or not. Yields the state: its `refused` is True
+    once that has happened, so a caller sees it even where the exception was caught on the way."""
+    state = types.SimpleNamespace(refused=False)
+    token = _NO_PYTHON_VECTOR_LOOP.set(state)
+    try:
+        yield state
+    finally:
+        _NO_PYTHON_VECTOR_LOOP.reset(token)
+
+
 # ---------------------------------------------------------------------------
 # The owner-write context (#5437, part of #2652)
 # ---------------------------------------------------------------------------
@@ -13443,12 +13465,19 @@ _KNN_MAX_K = 4096
 
 # #5453: the value of the `semantic_search` reply field, the one copy every reply shape uses.
 SEMANTIC_SEARCH_FAILED_NOTE = "failed; only keywords were searched"
+# #5297: the same field when the owner could not use the vector index for this call. The words are true for every
+# way there: the extension not loaded, the index not built, switched off, or its query failed.
+SEMANTIC_SEARCH_NO_INDEX_NOTE = "not run: the vector index could not be used for this call; only keywords were searched"
 
 
 class SemanticSearchNotRun(RuntimeError):
     """A strict `_semantic_search` did not run to its end. `.reason` is one of `embedder_unavailable`,
     `nothing_to_embed`, `no_query_vector`, `search_failed`; neither it nor the message holds the query text or
-    another exception's text."""
+    another exception's text.
+
+    `vector_index_unavailable` (#5297) is raised whether or not the search was strict, and only inside
+    `forbid_python_vector_loop`: the vector index could not be used for this call (not loaded, not built, switched
+    off, or its query failed) and the Python loop may not run here."""
 
     def __init__(self, reason: str):
         super().__init__(f"semantic search did not run: {reason}")
@@ -13591,6 +13620,11 @@ def _semantic_search(
                 pass  # fall through to Python cosine
 
         # ── Slow path: pure-Python O(N) cosine (legacy fallback) ──────────
+        # #5297: every way into the loop passes here. In the owner it is refused.
+        no_loop = _NO_PYTHON_VECTOR_LOOP.get()
+        if no_loop is not None:
+            no_loop.refused = True
+            raise SemanticSearchNotRun("vector_index_unavailable")
         # When include_superseded=False: require is_current=1 (excludes both
         # superseded and retracted). When include_superseded=True: allow
         # superseded but always exclude retracted (defense-in-depth).

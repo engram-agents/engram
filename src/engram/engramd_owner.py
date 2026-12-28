@@ -268,7 +268,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, namedtuple
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -401,9 +401,110 @@ TOOL_READ_METHODS = {
 EMBEDDING_READ_METHODS = frozenset({"engram_surface", "engram_query", "engram_query_pattern"})
 LENT_VECTOR_DIM = 384
 _VECTOR_BLOCK_KEYS = frozenset({"model", "available", "texts", "data"})
-# How long stop() waits for a tool body still running on the dedicated tool-read connection before it parks the
-# connection instead of closing it (a body never has its connection closed under it).
+# How long stop() waits for tool bodies still running on the tool-read connections before it parks a connection
+# instead of closing it (a body never has its connection closed under it). One budget for both lanes.
 TOOL_READ_CLOSE_WAIT_S = 2.0
+
+# -- the two tool-read lanes (#5297, U4) -----------------------------------------------------------------
+# `light` answers the calls a measured row covers; every other tool read runs on `heavy`. So a slow tool never holds
+# the lock the recall of each prompt waits for.
+LIGHT_HOLD_MAX_S = 0.5  # a row covers a call only if its measured hold is at or under this
+SURFACE_LOCK_WAIT_S = 0.5  # engram_surface waits for a lane's lock at most this long in all
+SLOW_LIGHT_LOG_WINDOW_S = 3600.0  # at most one "held the light lane" line per tool in this time
+SLOW_LIGHT_LOG_MAX_TOOLS = 16
+
+# What a row says about ONE field of the payload. `_Fixed`: this value, of this type. `_IntRange`: an integer (not a
+# bool) from lo to hi. `_Text`: a string, of at most `max_chars` characters if given. A field a row names must be
+# there, unless its `_Text` says `or_absent`.
+_Fixed = namedtuple("_Fixed", "value")
+_IntRange = namedtuple("_IntRange", "lo hi")
+_Text = namedtuple("_Text", "max_chars or_absent", defaults=(None, False))
+# `index`: the state of the lane's vector index the row was measured in, "usable" or "missing". The payload limit is
+# in bytes of the `payload_json` string the body receives.
+_LightRow = namedtuple("_LightRow", "tool index max_payload_bytes fields hold_s store measured_by link")
+
+MEASURED_LIGHT = (
+    # `hold_s` is the largest hold seen at 64,000 characters in any run (0.434 s, plain `dev`, second evening). The code
+    # first timed gave at most 0.248 s on the first evening and 0.429 s on the second, so no code change explains the
+    # difference; its cause is not known. So 0.434 s is not a settled property of the code, and the row is timed again,
+    # and once on each seat, before the setting goes on there.
+    _LightRow(
+        tool="engram_surface",
+        index="usable",
+        max_payload_bytes=130_362,
+        fields={
+            "query": _Text(max_chars=64_000),
+            "top_k": _IntRange(1, 10),
+            "semantic": _Fixed(True),
+            "embed_query": _Text(or_absent=True),
+            "include_query_embedding": _Fixed(True),
+        },
+        hold_s=0.434,
+        store="21,159 nodes, 388,366,336 bytes; 21,186 nodes, 389,193,728 bytes",
+        measured_by="Borges, 2026-12-27 and 2026-12-28",
+        link="https://github.com/engram-agents/engram/issues/5297#issuecomment-8141272954",
+    ),
+)
+
+
+def _rows_for(tool: str) -> list:
+    return [row for row in MEASURED_LIGHT if row.tool == tool and row.hold_s <= LIGHT_HOLD_MAX_S]
+
+
+def _field_covered(spec, present: bool, value) -> bool:
+    if not present:
+        return isinstance(spec, _Text) and spec.or_absent
+    if isinstance(spec, _Fixed):
+        return type(value) is type(spec.value) and value == spec.value
+    if isinstance(spec, _IntRange):
+        return type(value) is int and spec.lo <= value <= spec.hi
+    return type(value) is str and (spec.max_chars is None or len(value) <= spec.max_chars)
+
+
+def _no_key_twice(pairs: list) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("a key is given twice")
+    return obj
+
+
+def _covered_states(tool_reads, tool: str, payload_json) -> frozenset:
+    """The index states in which a row covers this call; empty = the call is not covered. The payload is read with
+    the body's own parse, and only for a tool that has a row. Anything whose meaning is not certain (not a JSON
+    object, a key given twice, a field no row names, a wrong type or value) is not covered. Never refuses and never
+    changes the payload: the body gets the raw string."""
+    rows = _rows_for(tool)
+    if not rows or payload_json is None:
+        return frozenset()
+    size = len(payload_json.encode("utf-8", "surrogatepass"))
+    rows = [row for row in rows if size <= row.max_payload_bytes]
+    if not rows:
+        return frozenset()
+    try:
+        json.loads(payload_json, object_pairs_hook=_no_key_twice)
+        params, err = tool_reads._parse_payload(payload_json)
+    except Exception:  # noqa: BLE001 -- a payload that cannot be read is not covered; the body answers it
+        return frozenset()
+    if err:
+        return frozenset()
+    return frozenset(
+        row.index for row in rows
+        if set(params) <= set(row.fields)
+        and all(_field_covered(spec, name in params, params.get(name)) for name, spec in row.fields.items()))
+
+
+class _ToolReadLane:
+    """One tool-read connection of the owner with what belongs to it: its read lender, whether the vector index
+    did not load on it, the lock that serialises its use (one body at a time), and the flag the shutdown sets under
+    that lock so no request opens a connection nothing would close. Opened lazily, at its first use."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.conn: "sqlite3.Connection | None" = None
+        self.lent = None
+        self.vec_failed = False  # #5438: the extension did not load on `conn`
+        self.lock = threading.Lock()
+        self.closed = False
 
 # #3240 item 2: connections of a displaced owner are parked here for the life
 # of the process and never closed or cleared. Merely dropping the references
@@ -1999,8 +2100,8 @@ def _decode_lent_vectors(block, model: str) -> "tuple[dict | None, dict, bool]":
     return None, vectors, available
 
 
-def _load_tool_read_vec(core, conn: sqlite3.Connection) -> bool:
-    """Load sqlite-vec on the tool-read connection; False (logged) if it cannot be loaded. NOT
+def _load_tool_read_vec(core, conn: sqlite3.Connection, lane: str) -> bool:
+    """Load sqlite-vec on a tool-read connection; False (logged) if it cannot be loaded. NOT
     `core._load_vec_extension`: that one turns off the process-wide `_VEC_BACKEND_AVAILABLE` on failure, which would
     also stop this owner mirroring embedding writes."""
     try:
@@ -2012,9 +2113,22 @@ def _load_tool_read_vec(core, conn: sqlite3.Connection) -> bool:
         return True
     except Exception as exc:  # noqa: BLE001 -- a search without the index still answers, and says so
         logging.getLogger("engramd_owner").warning(
-            "tool read: sqlite-vec could not be loaded on the read connection (%s: %s); searches there run without the "
-            "vector index", type(exc).__name__, exc)
+            "tool read: sqlite-vec could not be loaded on the %s lane's read connection (%s: %s); searches there run "
+            "without the vector index", lane, type(exc).__name__, exc)
         return False
+
+
+def _with_index_unavailable(result):
+    """Add `vector_index: unavailable` to a surface or query body's reply: the search ran without the vector index,
+    said with this one token and nothing of the failure. An error reply, or anything else, is returned unchanged."""
+    try:
+        reply = json.loads(result)
+    except (TypeError, ValueError):
+        return result
+    if not isinstance(reply, dict) or "error" in reply:
+        return result
+    reply["vector_index"] = "unavailable"
+    return json.dumps(reply)
 
 
 class _ClientReadGate:
@@ -4227,20 +4341,22 @@ class EngramdOwner:
         # `_owner_lock`: a long snapshot holds that one, and a read must not
         # queue behind it (nor may a read ever take the owner-internal path).
         self._client_read_lock = threading.Lock()
-        # #5297 (S-3a): the dedicated connection the TOOL-read methods run their bodies on, opened LAZILY on
-        # the first tool read (a seat that never turns the flag on never pays for it), as `check_same_thread=False`.
-        # It is its own object: never `_owner_conn` (the permissive owner-internal connection: a body must not hold
-        # a handle that can write) and never `_client_read_conn` (its authorizer floor denies the dynamic SQL the
-        # bodies issue; `query_only` plus the lender's checks are the guard here, per design decision D2).
-        # `_tool_read_lent` is the `LentConnection.for_read` over it: `PRAGMA query_only=ON` + a read authorizer
-        # allowlist + the verb check, so a write is refused at the statement. `_tool_read_lock` serialises its use
-        # (one body at a time; deliberately separate from `_client_read_lock` and `_owner_lock`). `_tool_read_closed`
-        # is set, under that lock, by the shutdown, so no request opens a connection nothing would close.
-        self._tool_read_conn: sqlite3.Connection | None = None
-        self._tool_read_lent = None
-        self._tool_read_vec_failed = False  # #5438: the extension did not load on `_tool_read_conn`
-        self._tool_read_lock = threading.Lock()
-        self._tool_read_closed = False
+        # #5297 (S-3a, U4): the two dedicated connections the TOOL-read methods run their bodies on, `_ToolReadLane`
+        # each, opened LAZILY on a lane's first use (a seat that never turns a flag on never pays for them), as
+        # `check_same_thread=False`. They are their own objects: never `_owner_conn` (the permissive owner-internal
+        # connection: a body must not hold a handle that can write) and never `_client_read_conn` (its authorizer
+        # floor denies the dynamic SQL the bodies issue; `query_only` plus the lender's checks are the guard here,
+        # per design decision D2). A lane's `lent` is the `LentConnection.for_read` over its `conn`:
+        # `PRAGMA query_only=ON` + a read authorizer allowlist + the verb check, so a write is refused at the
+        # statement. The lane locks are deliberately separate from `_client_read_lock` and `_owner_lock`.
+        self._light = _ToolReadLane("light")  # calls a row of MEASURED_LIGHT covers
+        self._heavy = _ToolReadLane("heavy")  # every other tool read
+        # A light body that held its lock over LIGHT_HOLD_MAX_S: the count per tool (in the ping reply) and the
+        # limiter of the warning. `_hold_clock` is an instance attribute so a test drives it.
+        self._hold_clock = time.monotonic
+        self._slow_light_holds: dict = {}
+        self._slow_light_lock = threading.Lock()
+        self._slow_light_log_limiter = _KeyedRateLimiter()
         # #4234: per-day read-lock wait counters; the file I/O happens on a background thread, never here.
         self._lockwait = _LockwaitCounters(self.socket_path.parent)
         self._lockwait_log_failed = False
@@ -5853,7 +5969,7 @@ class EngramdOwner:
                     _DISPLACED_CONNECTIONS_KEEPALIVE.append(conn)
             self._owner_conn = None
             self._client_read_conn = None
-            self._retire_tool_read_conn(park=True)  # #5297: the third connection, parked with the other two
+            self._retire_tool_read_conn(park=True)  # #5297: the two lanes' connections, parked with the other two
         self._client_read_gate = None
         # #3882: the maintenance lock goes LAST -- after both connections are closed, so a repair tool that
         # takes it next never meets an open owner connection. NOT on a displaced substrate or after a stuck publish build: there the two
@@ -5903,7 +6019,7 @@ class EngramdOwner:
             except sqlite3.Error:
                 pass
             self._client_read_conn = None
-        # #5297: the tool-read connection is closed (or parked, when displaced / stuck) with the other two.
+        # #5297: the two tool-read connections are closed (or parked, when displaced / stuck) with the other two.
         self._retire_tool_read_conn(park=self._displaced or self._publish_stuck)
 
     def wait_forever(self) -> None:
@@ -6553,6 +6669,7 @@ class EngramdOwner:
                 "contract_version": self.contract_version,
                 "store_path": str(self.store_path),
                 **self._build_identity,  # #5318: at most build_stamp and build_commit
+                **self._slow_light_report(),  # #5297: only once a light body was slow
             },
         }
 
@@ -8102,16 +8219,21 @@ class EngramdOwner:
 
     def _run_client_read(
         self, deadline: float, run, family=LOCKWAIT_OTHER_FAMILY, *, lock=None, record_lockwait: bool = True,
+        max_wait: "float | None" = None, busy: "dict | None" = None, on_held=None,
     ) -> "tuple[dict | None, object]":
         """The lock / deadline / error tail shared by seven methods:
         `read`, `df`, `chain`, `confidence_by_type`, `user_version`, `store_class` and (#5297, with `lock` and
-        `record_lockwait=False`) the tool-read methods, which wait on their own `_tool_read_lock`
+        `record_lockwait=False`) the tool-read methods, which wait on their lane's lock
         and are not counted in the client-read lock-wait rollups.
         -> (failure_reply, outcome): `failure_reply` is a rejection dict (no time
         left, deadline abort, or a SQLite error) and `outcome` is then None;
         otherwise `failure_reply` is None and `outcome` is whatever
         `run(execution_deadline)` returned, computed under
-        `self._client_read_lock` (or `lock`)."""
+        `self._client_read_lock` (or `lock`).
+
+        #5297: `max_wait` bounds the wait for the lock below the request deadline; `busy` is the rejection to give
+        when the lock was not acquired (None = the deadline rejection); `on_held(seconds)` is told, after the
+        release, how long the lock was held, by `_hold_clock`."""
         lock = self._client_read_lock if lock is None else lock
         record = self._lockwait_record if record_lockwait else (lambda *_a, **_k: None)
         execution_deadline = deadline - READ_RESPONSE_RESERVE
@@ -8122,14 +8244,15 @@ class EngramdOwner:
             return self._read_deadline_rejection(no_time_detail), None
         marks = self._current_marks()
         wait_started = time.monotonic()
-        acquired = lock.acquire(timeout=remaining)
+        acquired = lock.acquire(timeout=remaining if max_wait is None else min(remaining, max_wait))
         acquired_at = time.monotonic()
         wait_ms = (acquired_at - wait_started) * 1000.0  # #4234: the acquire itself, nothing else
         if marks is not None:  # #4271: the same two reads, not a second clock pair
             marks.lock_section(acquired, wait_started, acquired_at)
         if not acquired:
             record(family, "timed_out", wait_ms)
-            return self._read_deadline_rejection(no_time_detail), None
+            return (self._read_deadline_rejection(no_time_detail) if busy is None else busy), None
+        held_from = None if on_held is None else self._hold_clock()
         try:
             try:
                 return None, run(execution_deadline)
@@ -8147,6 +8270,8 @@ class EngramdOwner:
             if marks is not None:
                 marks.lock_released()
             lock.release()
+            if on_held is not None:
+                on_held(self._hold_clock() - held_from)
             # #4234: runs on the request thread AFTER the lock release and BEFORE the reply is sent. The
             # family resolution (a sha256 of the SQL, for `read`) and the integer increments are CPU-only,
             # no I/O: near-zero cost on the request path, not zero.
@@ -8190,20 +8315,79 @@ class EngramdOwner:
             "remedy": "this is a defect in the tool body (a read tool must not write); see the owner log",
         }
 
-    def _tool_read_connection(self, core):
-        """The lazily opened dedicated tool-read connection and its read lender. Called with `_tool_read_lock` held."""
-        if self._tool_read_conn is None:
+    def _tool_read_connection(self, core, lane: _ToolReadLane):
+        """The lazily opened connection of `lane` and its read lender. Called with `lane.lock` held."""
+        if lane.conn is None:
             conn = sqlite3.connect(str(self.store_path), check_same_thread=False)
             try:
                 conn.row_factory = sqlite3.Row  # the bodies read columns by name, as `_get_db()`'s connection does
-                vec_loaded = _load_tool_read_vec(core, conn)  # before the authorizer goes on
+                vec_loaded = _load_tool_read_vec(core, conn, lane.name)  # before the authorizer goes on
                 lent = core.LentConnection.for_read(conn)  # query_only=ON, the authorizer allowlist, the verb check
             except BaseException:
                 conn.close()
                 raise
-            self._tool_read_conn, self._tool_read_lent = conn, lent
-            self._tool_read_vec_failed = not vec_loaded
-        return self._tool_read_conn, self._tool_read_lent
+            lane.conn, lane.lent = conn, lent
+            lane.vec_failed = not vec_loaded
+        return lane.conn, lane.lent
+
+    def _index_usable(self, core, lane: _ToolReadLane) -> bool:
+        """Whether the vector index can be used on `lane` now: the process flag, the load flag, and one real KNN
+        query with k = 1 (a store without the table, or a query that fails, is only seen by asking)."""
+        if not core._VEC_BACKEND_AVAILABLE or core._sqlite_vec is None or lane.vec_failed:
+            return False
+        probe = struct.pack(f"<{LENT_VECTOR_DIM}f", 1.0, *([0.0] * (LENT_VECTOR_DIM - 1)))
+        try:
+            lane.lent.execute(
+                "SELECT node_id FROM vec_nodes WHERE embedding MATCH ? AND k = 1", (probe,)).fetchall()
+        except Exception:  # noqa: BLE001 -- for any reason: the index cannot be used here
+            return False
+        return True
+
+    def _read_lane_busy(self, name: str, lane: _ToolReadLane) -> dict:
+        return {
+            "status": "rejected",
+            "reason": "read_lane_busy",
+            "detail": f"the {lane.name} read lane is busy: {name} waits at most {SURFACE_LOCK_WAIT_S} s for it, "
+                      "and nothing was searched",
+            "remedy": "retry; the recall of a later prompt asks again",
+        }
+
+    def _read_lane_unavailable(self, lane: _ToolReadLane, exc: BaseException) -> dict:
+        logging.getLogger("engramd_owner").warning(
+            "tool read: the %s lane could not be opened (%s: %s)", lane.name, type(exc).__name__, exc)
+        return {
+            "status": "rejected",
+            "reason": "read_lane_unavailable",
+            "detail": f"the {lane.name} read lane could not be opened: {type(exc).__name__}",
+            "remedy": "see the owner log; restart the owner",
+        }
+
+    def _vector_index_unavailable(self, name: str) -> dict:
+        return {
+            "status": "rejected",
+            "reason": "vector_index_unavailable",
+            "detail": f"the vector index could not be used for this call, and {name} does not search by embedding "
+                      "without it in the owner",
+            "remedy": "see the owner log; set engramd.embedding_reads_via_owner to false in config.json to run the "
+                      "tool in the server process meanwhile",
+        }
+
+    def _note_light_hold(self, name: str, seconds: float) -> None:
+        """Count and, at most once an hour per tool, warn about a light body that held its lock too long. The line
+        holds the tool's name and the time only."""
+        if seconds <= LIGHT_HOLD_MAX_S:
+            return
+        with self._slow_light_lock:
+            self._slow_light_holds[name] = self._slow_light_holds.get(name, 0) + 1
+        if self._slow_light_log_limiter.admit(
+                name, self._hold_clock(), SLOW_LIGHT_LOG_WINDOW_S, SLOW_LIGHT_LOG_MAX_TOOLS) is not None:
+            logging.getLogger("engramd_owner").warning(
+                "tool read %s held the light lane for %.2f s (the bound is %s s); measure it again or route it to "
+                "the heavy lane", name, seconds, LIGHT_HOLD_MAX_S)
+
+    def _slow_light_report(self) -> dict:
+        with self._slow_light_lock:
+            return {"slow_light_holds": dict(self._slow_light_holds)} if self._slow_light_holds else {}
 
     def _missing_pattern_texts(self, tool_reads, lent, payload_json: str, vectors: dict, asked: str) -> list:
         """The texts an `engram_query_pattern` body needs and was not lent, in its order, once each. Raises when the
@@ -8214,48 +8398,70 @@ class EngramdOwner:
             raise RuntimeError("the pattern's text list does not hold the text its body asked to embed")
         return missing
 
-    def _run_tool_read_body(self, tool_reads, name: str, args: tuple, execution_deadline: float, lending=None,
-                            held=None):
-        """Run ONE body on the tool-read connection, under the request deadline; called with `_tool_read_lock`
-        held. -> ("ok", <the body's return value>), ("rejected", <a wire rejection dict>) or, for
-        `engram_query_pattern` alone, ("needs_vectors", <the texts to lend>). `lending` is None, or
+    def _run_tool_read_body(self, tool_reads, lane: _ToolReadLane, name: str, args: tuple,
+                            execution_deadline: float, lending=None, held=None, covered=frozenset(),
+                            must_have_index: bool = False):
+        """Run ONE body on `lane`'s connection, under the request deadline; called with `lane.lock` held.
+        -> ("ok", <the body's return value>), ("rejected", <a wire rejection dict>), for
+        `engram_query_pattern` alone ("needs_vectors", <the texts to lend>), or, on the light lane alone,
+        ("heavy", None): no row covers the call in the lane's index state (`covered` = the states a row covers
+        it in), nothing ran, run it on the heavy lane. `must_have_index`: refuse the call if this lane's index is not
+        usable, on either lane. `lending` is None, or
         (vectors, model, available) to lend the embedder for the call. `held` is None, or a list that takes the
         body's calibration write (`hold_pattern_telemetry`), for the caller to run if it answers. If the deadline stopped ANY statement of the
         body, the reply is the deadline rejection, whatever the body returned or raised (a body may swallow the
         interrupt and answer as if it had found nothing)."""
         core = sys.modules["engram_core"]
-        if self._tool_read_closed:
+        if lane.closed:
             return "rejected", {
                 "status": "rejected",
                 "reason": "owner_stopping",
                 "detail": "the owner is shutting down; its read path is closed",
                 "remedy": "retry once the owner has restarted",
             }
-        conn, lent = self._tool_read_connection(core)
+        try:
+            conn, lent = self._tool_read_connection(core, lane)
+        except Exception as exc:  # noqa: BLE001 -- refused by name; never run on the other lane instead
+            return "rejected", self._read_lane_unavailable(lane, exc)
+        # Does this call need the vector index? A payload the body refuses does not.
+        asks_index = (name == "engram_surface" and tool_reads.surface_asks_semantic(args[0])) \
+            or (name == "engram_query" and tool_reads.query_asks_semantic(args[0]))
+        needs_index = name == "engram_query_pattern" and tool_reads.pattern_needs_index(args[0])
         refused_before = len(lent.refused_writes)
         stopped: list = []
-        used_lent_vector = False
         rejection = None
         result = None
         needed = None
+        elsewhere = False
+        usable = True
+        loop = None
         _arm_read_deadline(conn, execution_deadline, stopped=stopped)
         try:
-            with core.lend_connection(lambda: lent), \
-                    (contextlib.nullcontext() if lending is None else core.lend_vectors(*lending)) as vectors, \
-                    (contextlib.nullcontext() if held is None else tool_reads.hold_pattern_telemetry(held)):
-                try:
-                    if name in EMBEDDING_READ_METHODS:
-                        result = tool_reads.run_embedding_body(name, *args)
-                    else:
-                        result = tool_reads.run_body(name, *args)
-                    used_lent_vector = vectors is not None and vectors.used
-                except core.VectorNotLent as exc:
-                    if name != "engram_query_pattern":
-                        raise
-                    # still on the lent connection and under the armed deadline
-                    needed = self._missing_pattern_texts(tool_reads, lent, args[0], lending[0], exc.text)
+            if lane is self._light or asks_index or needs_index:
+                usable = self._index_usable(core, lane)
+            if (must_have_index or needs_index) and not usable:
+                rejection = self._vector_index_unavailable(name)
+            elif lane is self._light and ("usable" if usable else "missing") not in covered:
+                elsewhere = True
+            if rejection is None and not elsewhere:
+                with core.lend_connection(lambda: lent), core.forbid_python_vector_loop() as loop, \
+                        (contextlib.nullcontext() if lending is None else core.lend_vectors(*lending)), \
+                        (contextlib.nullcontext() if held is None else tool_reads.hold_pattern_telemetry(held)):
+                    try:
+                        if name in EMBEDDING_READ_METHODS:
+                            result = tool_reads.run_embedding_body(name, *args)
+                        else:
+                            result = tool_reads.run_body(name, *args)
+                    except core.VectorNotLent as exc:
+                        if name != "engram_query_pattern":
+                            raise
+                        # still on the lent connection and under the armed deadline
+                        needed = self._missing_pattern_texts(tool_reads, lent, args[0], lending[0], exc.text)
         except core.LentConnectionError:
             rejection = self._tool_read_write_refused(name, lent.refused_writes[refused_before:])
+        except core.SemanticSearchNotRun:
+            # a search site with no catch of its own: only the refused Python loop raises here
+            rejection = self._vector_index_unavailable(name)
         except sqlite3.OperationalError as exc:
             if getattr(exc, "sqlite_errorcode", None) == getattr(sqlite3, "SQLITE_INTERRUPT", 9) \
                     or str(exc) == "interrupted":
@@ -8269,16 +8475,17 @@ class EngramdOwner:
             return "rejected", self._read_deadline_rejection("the read was aborted at the request deadline")
         if rejection is not None:
             return "rejected", rejection
+        if elsewhere:
+            return "heavy", None
         if len(lent.refused_writes) > refused_before:
             # the body swallowed the refusal and went on: the lender saw it all the same
             return "rejected", self._tool_read_write_refused(name, lent.refused_writes[refused_before:])
+        if name == "engram_query_pattern" and loop.refused:
+            return "rejected", self._vector_index_unavailable(name)  # never fewer results
         if needed is not None:
             return "needs_vectors", needed
-        if used_lent_vector and self._tool_read_vec_failed and isinstance(result, str):
-            # the search ran without the vector index: say so, with this one token and nothing of the failure
-            reply = json.loads(result)
-            reply["vector_index"] = "unavailable"
-            result = json.dumps(reply)
+        if name in ("engram_surface", "engram_query") and (loop.refused or (asks_index and not usable)):
+            result = _with_index_unavailable(result)
         return "ok", result
 
     def _handle_tool_read(self, name: str, params: dict, deadline: float) -> dict:
@@ -8296,8 +8503,11 @@ class EngramdOwner:
         embedder for the call.
 
         Order: (1) validate; (2) the read path must be open (`owner_stopping`); (3) the lazy runtime import, after
-        validation and BEFORE the lock (a cold import must not hold it); (4) the shared lock / deadline / error tail
-        (`_run_client_read`, on `_tool_read_lock`); (5) the answer must be a string within MAX_READ_RESPONSE_BYTES.
+        validation and BEFORE the lock (a cold import must not hold it); (4) the choice of lane (#5297): `light` only
+        for a call a row of MEASURED_LIGHT can cover, or a recall that must have the index; else `heavy`. `light` is
+        asked first, and the index of the lane the call runs on is checked too; (5) the shared lock / deadline / error
+        tail (`_run_client_read`, on the lane's lock; engram_surface waits at most SURFACE_LOCK_WAIT_S in all, then
+        `read_lane_busy`); (6) the answer must be a string within MAX_READ_RESPONSE_BYTES.
         A body that raises is `tool_read_body_failed` (the exception TYPE and a fixed message on the wire, the detail in
         the log); a write attempt, swallowed or not, is `tool_read_write_refused`. Not in NO_STORE_METHODS, so the
         displacement self-check in `_dispatch` guards it.
@@ -8311,7 +8521,7 @@ class EngramdOwner:
                    else _tool_read_param_refusal(name, TOOL_READ_METHODS[name], params))
         if refusal is not None:
             return refusal
-        if self._client_read_gate is None or self._tool_read_closed:
+        if self._client_read_gate is None or self._light.closed or self._heavy.closed:
             return {
                 "status": "rejected",
                 "reason": "owner_stopping",
@@ -8333,13 +8543,39 @@ class EngramdOwner:
             lending = (vectors, model, available)
 
         held = [] if name == "engram_query_pattern" else None
+        payload_json = args[0] if args else None
+        covered = _covered_states(tool_reads, name, payload_json)
+        # Recall is refused without the index only if its search would reach it: semantic search asked, an embedder
+        # that is there (`available`), and no `missing` row to answer by keywords. Such a recall asks `light` first,
+        # and the index of the lane it then runs on is checked too.
+        must_have_index = (
+            name == "engram_surface" and lending[2]
+            and not any(row.index == "missing" for row in _rows_for(name))
+            and tool_reads.surface_asks_semantic(payload_json))
+        on_light = bool(covered) or must_have_index
+        wait_ends = time.monotonic() + SURFACE_LOCK_WAIT_S
 
-        def run(execution_deadline: float):
-            return self._run_tool_read_body(tool_reads, name, args, execution_deadline, lending, held)
+        def run_on(lane: _ToolReadLane):
+            def run(execution_deadline: float):
+                return self._run_tool_read_body(
+                    tool_reads, lane, name, args, execution_deadline, lending, held, covered, must_have_index)
+
+            bounded = {}
+            if name == "engram_surface":
+                bounded = {"max_wait": max(0.0, wait_ends - time.monotonic()) if lane is self._heavy and on_light
+                           else SURFACE_LOCK_WAIT_S, "busy": self._read_lane_busy(name, lane)}
+            held_s: list = []
+            failure, outcome = self._run_client_read(
+                deadline, run, family="tool_read", lock=lane.lock, record_lockwait=False,
+                on_held=held_s.append if lane is self._light else None, **bounded)
+            if held_s and (outcome is None or outcome[0] != "heavy"):
+                self._note_light_hold(name, held_s[0])
+            return failure, outcome
 
         try:
-            failure, outcome = self._run_client_read(
-                deadline, run, family="tool_read", lock=self._tool_read_lock, record_lockwait=False)
+            failure, outcome = run_on(self._light if on_light else self._heavy)
+            if failure is None and outcome[0] == "heavy":
+                failure, outcome = run_on(self._heavy)
         except ImportError as exc:  # the runtime vanished between the import above and the body
             return self._tool_read_runtime_unavailable(exc)
         if failure is not None:
@@ -8373,19 +8609,26 @@ class EngramdOwner:
         }
 
     def _retire_tool_read_conn(self, park: bool) -> None:
-        """Shutdown of the tool-read connection (#5297): the one place it is closed or parked. Takes `_tool_read_lock`
-        (bounded by TOOL_READ_CLOSE_WAIT_S) so a body is never closed under; sets `_tool_read_closed` first, under it, so
-        no later request opens a connection nothing would close. `park`: the displaced-substrate and stuck-publish
-        cases, where a connection must NOT be closed (a clean close of a stale holder checkpoints an orphan WAL over
-        newer data): it goes into `_DISPLACED_CONNECTIONS_KEEPALIVE`, as the other two do. A body still running after
-        the wait parks it too."""
-        got = self._tool_read_lock.acquire(timeout=TOOL_READ_CLOSE_WAIT_S)
+        """Shutdown of the tool-read connections (#5297): both lanes, within ONE budget of TOOL_READ_CLOSE_WAIT_S;
+        the second lane gets what the first left, never less than 0."""
+        wait_ends = time.monotonic() + TOOL_READ_CLOSE_WAIT_S
+        for lane in (self._light, self._heavy):
+            self._retire_lane(lane, park, max(0.0, wait_ends - time.monotonic()))
+
+    def _retire_lane(self, lane: _ToolReadLane, park: bool, wait_s: float) -> None:
+        """The one place a lane's connection is closed or parked. Takes `lane.lock` (waiting at most `wait_s`) so a
+        body is never closed under; sets `lane.closed` first, under it, so no later request opens a connection
+        nothing would close. `park`: the displaced-substrate and stuck-publish cases, where a connection must NOT be
+        closed (a clean close of a stale holder checkpoints an orphan WAL over newer data): it goes into
+        `_DISPLACED_CONNECTIONS_KEEPALIVE`, as the other two do. A body still running after the wait parks it
+        too."""
+        got = lane.lock.acquire(timeout=wait_s)
         try:
-            self._tool_read_closed = True
-            conn, self._tool_read_conn, self._tool_read_lent = self._tool_read_conn, None, None
+            lane.closed = True
+            conn, lane.conn, lane.lent = lane.conn, None, None
         finally:
             if got:
-                self._tool_read_lock.release()
+                lane.lock.release()
         if conn is None:
             return
         if park or not got:
