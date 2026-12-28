@@ -609,6 +609,24 @@ def _contradict_impl(
         conn.close()
 
 
+#: The success reply's fixed text; the owner path refills it (`engram_tool_writes.echo_values`).
+_ASK_QUEUED_MESSAGE = "Question registered. Research this during your next inquiry or reflection cycle."
+
+
+def _ask_context_ids(context_ids) -> list:
+    """`context_ids` as `_ask_impl` reads it: split, stripped, empties dropped, order and repeats kept."""
+    return [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+
+
+def _ask_bears_on_ids(bears_on) -> list:
+    """`bears_on` as `_ask_impl` reads it: split, stripped, empties and repeats dropped, order kept."""
+    targets: list[str] = []
+    for tid in (s.strip() for s in core._as_csv(bears_on).split(",")):
+        if tid and tid not in targets:
+            targets.append(tid)
+    return targets
+
+
 def _ask_impl(
     question: str = "",
     context_ids: str = "",
@@ -670,10 +688,7 @@ def _ask_impl(
         # allocated or row written, so a refused call leaves no question and no
         # edges. Held to the same endpoint rule as engram_add_edge /
         # engram_retype_edge (one shared helper, in engram_core).
-        bears_targets: list[str] = []
-        for tid in (s.strip() for s in core._as_csv(bears_on).split(",")):
-            if tid and tid not in bears_targets:
-                bears_targets.append(tid)
+        bears_targets = _ask_bears_on_ids(bears_on)
         if bears_targets:
             for tid in bears_targets:
                 trow = conn.execute(
@@ -712,7 +727,7 @@ def _ask_impl(
         )
 
         # Link to context nodes if provided
-        context = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+        context = _ask_context_ids(context_ids)
         for cid in context:
             exists = conn.execute("SELECT id FROM nodes WHERE id = ?", (cid,)).fetchone()
             if exists:
@@ -739,7 +754,9 @@ def _ask_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -775,7 +792,7 @@ def _ask_impl(
             "question_id": node_id,
             "question": question,
             "context_nodes": context,
-            "message": "Question registered. Research this during your next inquiry or reflection cycle.",
+            "message": _ASK_QUEUED_MESSAGE,
         }
         if category:
             result["category"] = category

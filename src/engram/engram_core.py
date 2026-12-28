@@ -8152,6 +8152,12 @@ _OWNER_WRITE: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar(
 POST_COMMIT_SLOT = "$post"
 
 
+def in_owner_write() -> bool:
+    """True while the engramd owner runs a tool body: the body's transaction is the owner's to commit and to read
+    back."""
+    return _OWNER_WRITE.get() is not None
+
+
 @contextlib.contextmanager
 def owner_write():
     """Mark this context as an owner write. Yields the list the deferred post-commit calls are appended to, each
@@ -9846,20 +9852,29 @@ def _embedding_text_for_node(conn: sqlite3.Connection, node_id: str) -> str:
     if not row:
         return ""
 
-    if row["type"] == "evidence":
-        base = row["source_title"] or ""
-    elif row["type"] == "prediction":
-        base = row["predicted_event"] or row["claim"] or ""
-    elif row["type"] == "feeling_report":
-        base = (row["claim"] or "").removeprefix(_FEELING_REPORT_HEDGE_PREFIX)
+    return _embedding_text_from_fields(
+        row["type"], row["claim"], row["recall_summary"], row["recall_keywords"],
+        source_title=row["source_title"], predicted_event=row["predicted_event"])
+
+
+def _embedding_text_from_fields(node_type: str, claim, recall_summary=None, recall_keywords=None, *,
+                                source_title=None, predicted_event=None) -> str:
+    """The one rule for the text a node's vector is made from, over the node's fields. `_embedding_text_for_node`
+    applies it to a stored row; a caller that has no row yet (the server, before an owner create) applies it to the
+    values the row will hold. `recall_keywords` is the stored JSON string."""
+    if node_type == "evidence":
+        base = source_title or ""
+    elif node_type == "prediction":
+        base = predicted_event or claim or ""
+    elif node_type == "feeling_report":
+        base = (claim or "").removeprefix(_FEELING_REPORT_HEDGE_PREFIX)
     else:
-        base = row["claim"] or ""
+        base = claim or ""
 
-    summary = row["recall_summary"]
-    if summary:
-        base = f"{base}\n{summary}" if base else summary
+    if recall_summary:
+        base = f"{base}\n{recall_summary}" if base else recall_summary
 
-    keywords = _reflect_keywords(row)
+    keywords = _reflect_keywords({"recall_keywords": recall_keywords})
     if keywords:
         keywords_str = " ".join(str(kw) for kw in keywords if kw)
         if keywords_str:
@@ -10376,6 +10391,11 @@ def _compute_and_store_embedding_with_revive(
     above. The ONLY two functions that ever called conn.commit() on this
     path were those two helpers -- now gated by this kwarg.
     """
+    # Under an owner create the server already ran the embedder; only the store half is left.
+    prepared = _PREPARED_EMBEDDING.get()
+    if prepared is not None:
+        return _store_prepared_embedding(conn, node_id, prepared)
+
     outcome = _compute_and_store_embedding(conn, node_id)
 
     if outcome.status == "skipped":
@@ -10393,17 +10413,22 @@ def _compute_and_store_embedding_with_revive(
     # no revive is attempted, no cooldown is started, and the flag/message
     # built below must not claim the embedder is down.
     if outcome.stage != "embed":
-        _set_embedding_restore_flag(
-            conn,
-            null_count=_safe_count_missing_embeddings(conn),
-            cause=f"write-embed-failed: {outcome.stage} error: {outcome.detail}",
-            respect_lease=True,
-            commit=False,
-        )
+        _flag_write_embed_failed(conn, outcome)
         return outcome
 
     model_name = _get_embedding_config().get("model", DEFAULT_EMBEDDING_MODEL)
+    final_outcome = _revive_and_retry(model_name, outcome, lambda: _compute_and_store_embedding(conn, node_id))
+    if final_outcome.status == "embedded":
+        _maybe_clear_write_embed_failed_flag(conn)
+    else:
+        _flag_write_embed_failed(conn, final_outcome)
+    return final_outcome
 
+
+def _revive_and_retry(model_name: str, outcome: "EmbeddingOutcome", attempt) -> "EmbeddingOutcome":
+    """The cooldown, the one in-process revive and the one retry that follow an "embed"-stage failure (#345 PR3
+    B2, Rider 1). `attempt()` embeds again. No store access of its own: the direct path passes an attempt that
+    also stores, the server (before an owner create) one that only embeds."""
     # #345 PR3 round 2 (R3): production code does not branch on whether
     # `_embedder` is the real EmbeddingManager or a test double -- any
     # caller-substituted double (tests that replace the whole `_embedder`
@@ -10419,23 +10444,11 @@ def _compute_and_store_embedding_with_revive(
             + timedelta(seconds=EMBED_REVIVE_COOLDOWN_S)
         )
         if now_dt < not_before_dt:
-            final_outcome = outcome._replace(
+            return outcome._replace(
                 revive_attempted_at=cooldown_started,
                 revive_result="cooldown",
                 next_revive_not_before=not_before_dt.isoformat(),
             )
-            _set_embedding_restore_flag(
-                conn,
-                null_count=_safe_count_missing_embeddings(conn),
-                cause=(
-                    f"write-embed-failed: revive {final_outcome.revive_attempted_at} "
-                    f"-> {final_outcome.revive_result}; next revive not before "
-                    f"{final_outcome.next_revive_not_before}"
-                ),
-                respect_lease=True,
-                commit=False,
-            )
-            return final_outcome
         # Cooldown expired on wall-clock time alone -- fall through to a
         # fresh revive attempt below, same as a never-cooled-down model.
 
@@ -10443,16 +10456,14 @@ def _compute_and_store_embedding_with_revive(
     # embed for this node ONCE in the same write (B2).
     revive_attempted_at = _now()
     _embedder.revive(model_name)
-    retry_outcome = _compute_and_store_embedding(conn, node_id)
+    retry_outcome = attempt()
 
     if retry_outcome.status == "embedded":
         _embedder._revive_cooldown.pop(model_name, None)
-        final_outcome = retry_outcome._replace(
+        return retry_outcome._replace(
             revive_attempted_at=revive_attempted_at,
             revive_result="recovered",
         )
-        _maybe_clear_write_embed_failed_flag(conn)
-        return final_outcome
 
     # Still failing (retry_outcome.status in {"failed", "skipped"} -- a
     # skip here would mean the embedder became unavailable mid-revive,
@@ -10462,23 +10473,169 @@ def _compute_and_store_embedding_with_revive(
     next_revive_not_before = (
         datetime.now(timezone.utc) + timedelta(seconds=EMBED_REVIVE_COOLDOWN_S)
     ).isoformat()
-    final_outcome = retry_outcome._replace(
+    return retry_outcome._replace(
         status="failed",
         revive_attempted_at=revive_attempted_at,
         revive_result="still-failing",
         next_revive_not_before=next_revive_not_before,
     )
+
+
+def _flag_write_embed_failed(conn: sqlite3.Connection, outcome: "EmbeddingOutcome") -> None:
+    """Set the restore flag for a write that stored no vector (#345 PR3 B3), in the caller's transaction."""
+    if outcome.revive_result is None:
+        cause = f"write-embed-failed: {outcome.stage} error: {outcome.detail}"
+    else:
+        cause = (
+            f"write-embed-failed: revive {outcome.revive_attempted_at} "
+            f"-> {outcome.revive_result}; next revive not before "
+            f"{outcome.next_revive_not_before}"
+        )
     _set_embedding_restore_flag(
         conn,
         null_count=_safe_count_missing_embeddings(conn),
-        cause=(
-            f"write-embed-failed: revive {revive_attempted_at} -> "
-            f"still-failing; next revive not before {next_revive_not_before}"
-        ),
+        cause=cause,
         respect_lease=True,
         commit=False,
     )
-    return final_outcome
+
+
+# ---------------------------------------------------------------------------
+# A vector computed by another process (part of #2652, unit S-4.3)
+# ---------------------------------------------------------------------------
+# A node the engramd owner creates gets its vector from the server, which has the embedder. The server embeds
+# BEFORE the call (`prepare_write_embedding`, no store access) and sends one block:
+#   {"vector", "text_sha256", "epoch"} | {"failure": {...}} | {"skipped": True}
+# The owner lends that block to the body with `prepared_embedding`; `_stamp_new_node` then stores it instead of
+# embedding, after checking that the vector is of the text the inserted row has and of the store's current model.
+
+#: The `embedding_failure.detail` of a vector the owner could not store: a code, never an exception's text.
+EMBED_STORE_FAILED_CODE = "embedding_store_failed"
+
+_PREPARED_EMBEDDING: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar(
+    "engram_prepared_embedding", default=None
+)
+
+
+class PreparedVectorRefused(RuntimeError):
+    """The vector sent with a create does not belong to the row or to the store: the whole write is refused.
+    `reason` / `detail` / `remedy` are fixed strings and carry nothing the caller sent."""
+
+    def __init__(self, reason: str, detail: str, remedy: str) -> None:
+        super().__init__(detail)
+        self.reason, self.detail, self.remedy = reason, detail, remedy
+
+
+@contextlib.contextmanager
+def prepared_embedding(block: "Optional[dict]"):
+    """Lend `block` to `_stamp_new_node` for the duration of the `with`, in this context only. None lends
+    nothing."""
+    token = _PREPARED_EMBEDDING.set(block)
+    try:
+        yield
+    finally:
+        _PREPARED_EMBEDDING.reset(token)
+
+
+def prepared_vector_refusal(vector) -> "Optional[str]":
+    """None for a vector the store can take, else the refusal class: `invalid_params` (not a list of numbers),
+    `bad_dimension`, or `non_finite` (NaN, infinity, or beyond the float32 range)."""
+    import engram_embedding_publish as publish
+
+    if not isinstance(vector, list):
+        return "invalid_params"
+    if len(vector) != publish.EMBED_DIMENSION:
+        return "bad_dimension"
+    for item in vector:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return "invalid_params"
+        try:
+            if not math.isfinite(item) or abs(item) > publish._FLOAT32_MAX:
+                return "non_finite"
+        except OverflowError:
+            return "non_finite"
+    return None
+
+
+def prepare_write_embedding(text: str) -> dict:
+    """The embedder half of `_compute_and_store_embedding_with_revive`: embed `text`, with the same revive, retry
+    and cooldown, and return the block an owner create carries. Opens no store."""
+    import engram_embedding_publish as publish
+
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return {"skipped": True}  # no row can hold this text: the insert will refuse it
+    produced: dict = {}
+
+    def attempt() -> "EmbeddingOutcome":
+        try:
+            epoch = publish.current_epoch()
+            if not _embedder.is_available() or not text:
+                return EmbeddingOutcome(status="skipped", node_id="")
+            vector = _embedder.embed(text, epoch.model)
+            if not vector:
+                raise RuntimeError("embed() returned empty/None")
+        except Exception as exc:
+            logging.getLogger(__name__).warning("embedding computation FAILED before an owner create: %r", exc)
+            return EmbeddingOutcome(status="failed", node_id="", detail=repr(exc), stage="embed")
+        produced.update(vector=vector, epoch=epoch)
+        return EmbeddingOutcome(status="embedded", node_id="")
+
+    outcome = attempt()
+    if outcome.status == "failed":
+        model_name = _get_embedding_config().get("model", DEFAULT_EMBEDDING_MODEL)
+        outcome = _revive_and_retry(model_name, outcome, attempt)
+    if outcome.status == "skipped":
+        return {"skipped": True}
+    if outcome.status == "embedded":
+        epoch = produced["epoch"]
+        return {
+            "vector": produced["vector"],
+            "text_sha256": publish.text_sha256(text),
+            "epoch": {"model": epoch.model, "dimension": epoch.dimension, "normalisation": epoch.normalisation},
+        }
+    return {"failure": {
+        "detail": str(outcome.detail or "the embedder was unavailable after the revive"),
+        "revive_attempted_at": outcome.revive_attempted_at,
+        "revive_result": outcome.revive_result,
+        "next_revive_not_before": outcome.next_revive_not_before,
+    }}
+
+
+def _store_prepared_embedding(conn: sqlite3.Connection, node_id: str, block: dict) -> "EmbeddingOutcome":
+    """The store half for a lent block: what `_compute_and_store_embedding_with_revive` does to `conn` for the
+    same outcome. Raises `PreparedVectorRefused` for a vector of another text or model. Does not commit."""
+    import engram_embedding_publish as publish
+
+    if block.get("skipped"):
+        return EmbeddingOutcome(status="skipped", node_id=node_id)
+    failure = block.get("failure")
+    if failure is not None:
+        outcome = EmbeddingOutcome(
+            status="failed", node_id=node_id, stage="embed", detail=failure["detail"],
+            revive_attempted_at=failure["revive_attempted_at"], revive_result=failure["revive_result"],
+            next_revive_not_before=failure["next_revive_not_before"])
+        _flag_write_embed_failed(conn, outcome)
+        return outcome
+    now = publish.current_epoch()
+    if block["epoch"] != {"model": now.model, "dimension": now.dimension, "normalisation": now.normalisation}:
+        raise PreparedVectorRefused(
+            "epoch_changed", "the vector was made by another embedding model or dimension than this store's",
+            "nothing was written: reconnect the MCP server and restart the owner so both read the same embedding "
+            "config, then repeat the call")
+    if publish.text_sha256(_embedding_text_for_node(conn, node_id)) != block["text_sha256"]:
+        raise PreparedVectorRefused(
+            "recipe_changed", "the vector is not of the text of the node as written",
+            "nothing was written: put the MCP server and the owner on the same build and repeat the call, or set "
+            "engramd.creates_via_owner to false in $ENGRAM_HOME/config.json")
+    outcome = _store_embedding_vector(conn, node_id, block["vector"])
+    if outcome.status == "embedded":
+        _maybe_clear_write_embed_failed_flag(conn)
+        return outcome
+    outcome = outcome._replace(detail=EMBED_STORE_FAILED_CODE)
+    _flag_write_embed_failed(conn, outcome)
+    return outcome
 
 
 def _embedding_response_block(outcome: "EmbeddingOutcome") -> dict | None:
@@ -10675,7 +10832,12 @@ def _ensure_embedding_restore_state_table(conn: sqlite3.Connection) -> None:
     table was found to reuse (checked: focus_state is the nearest
     precedent — a dedicated singleton-row table, not a generic KV store —
     and this follows that same shape).
+
+    Under an owner write (#2652) nothing is created: the owner admits no DDL inside a tool's transaction, and its
+    store is already set up. A store without the table then fails the write, loudly, at the INSERT.
     """
+    if in_owner_write():
+        return
     conn.execute(_EMBEDDING_RESTORE_STATE_SCHEMA)
 
 

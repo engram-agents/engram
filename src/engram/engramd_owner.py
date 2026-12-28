@@ -2552,6 +2552,8 @@ WRITE_METHODS = frozenset({"use_reward", "advance_moment_cursor", "fill_embeddin
 # #5437: and one write per in-place-update or edge tool, named for the tool. Each takes exactly {payload_json,
 # request_id}; `_handle_tool_write` serves all of them. #5449: the six focus tools are served the same way.
 WRITE_METHODS = WRITE_METHODS | lg.TOOL_WRITE_OPS | lg.FOCUS_WRITE_OPS
+# S-4.3 (#2652): the node-creating tools, served by the same handler, with one more parameter (`embedding`).
+WRITE_METHODS = WRITE_METHODS | lg.CREATE_WRITE_OPS
 # Writes whose handler also receives the WIRE envelope's `request_id` (as a third argument): their params are a
 # closed key set that cannot carry one (`fill_embeddings`: exactly {model, items}). use_reward carries its own
 # request_id inside params and is not in this set.
@@ -2631,7 +2633,18 @@ _SAVE_SET = (("insert", "focus_sets", None), ("update", "focus_sets", "node_ids"
              ("update", "focus_sets", "description"), ("update", "focus_sets", "created_at"))
 _COUNT_LOAD = (("update", "focus_sets", "last_loaded_at"), ("update", "focus_sets", "load_count"))
 _FOCUS = _FOCUS_NODES + _AUDIT + _SET_ACTIVE + _CREDIT
+# What a creating body writes: the node and its edges, the id sequence, the audit row, the vector, the restore flag
+# and the reward. The vec mirror and the text index are admitted by table family in `_tool_write_allows`.
+_NEW_NODE = (
+    ("insert", "nodes", None), ("insert", "edges", None), ("insert", "edit_history", None),
+    ("insert", "sequences", None), ("update", "sequences", "last_num"),
+    ("update", "nodes", "importance_base"), ("update", "nodes", "importance_score"), ("update", "nodes", "recall_turn"),
+    ("update", "nodes", "embedding"), ("update", "nodes", "utility_score"),
+    ("insert", "embedding_restore_state", None), ("update", "embedding_restore_state", "not_fully_restored"),
+    ("update", "embedding_restore_state", "null_count"), ("update", "embedding_restore_state", "cause"),
+    ("update", "embedding_restore_state", "updated_at"), ("savepoint", USE_REWARD_SAVEPOINT, None))
 TOOL_WRITE_ALLOWS = {
+    "engram_ask": _NEW_NODE,
     "engram_focus": _FOCUS + _RESTAMP,
     "engram_unfocus": _FOCUS,
     "engram_focus_save": _SAVE_SET + _SET_ACTIVE,
@@ -2677,6 +2690,15 @@ def _tool_write_allows(tool: str):
             if (action_code == sqlite3.SQLITE_INSERT and arg1 == "nodes_fts"
                     and trigger_or_view == "nodes_retract_remove_from_fts"):
                 return True
+        if tool in lg.CREATE_WRITE_OPS:
+            # A new node fires the text-index trigger (FTS5 reads data_version, a read-only pragma) and gets a vec
+            # mirror row: both are virtual tables with shadow tables of their own.
+            if action_code == sqlite3.SQLITE_PRAGMA:
+                return arg1 == "data_version" and arg2 is None
+            if arg1 == "nodes_fts":
+                return action_code == sqlite3.SQLITE_INSERT and trigger_or_view == "nodes_fts_insert"
+            if action_code in verbs and db_name == "main" and (_is_vec_table(arg1) or _is_fts_table(arg1)):
+                return True
         verb = verbs.get(action_code)
         if verb is None or db_name != "main":
             return False
@@ -2702,6 +2724,54 @@ def _tool_write_param_refusal(tool: str, params) -> "dict | None":
         return _df_rejection(
             "invalid_params", f"{tool} takes exactly two parameters, payload_json (a string) and request_id",
             'send {"payload_json": "<the tool\'s argument string>", "request_id": "<a fresh id>"}')
+    return _fill_request_id_refusal(params["request_id"])
+
+
+_BLOCK_VECTOR_KEYS = frozenset({"vector", "text_sha256", "epoch"})
+_BLOCK_EPOCH_KEYS = frozenset({"model", "dimension", "normalisation"})
+_BLOCK_FAILURE_KEYS = frozenset({"detail", "revive_attempted_at", "revive_result", "next_revive_not_before"})
+_BLOCK_REVIVE_RESULTS = frozenset({"still-failing", "cooldown"})
+
+
+def _is_timestamp(value: str) -> bool:
+    try:
+        datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _create_block_ok(block) -> bool:
+    """The SHAPE of a create's `embedding` block: exactly one of the three kinds, closed at both levels. A vector's
+    numbers, its text and its model are checked after the replay check (`_tool_write_execute` and the body)."""
+    if not isinstance(block, dict):
+        return False
+    if set(block) == {"skipped"}:
+        return block["skipped"] is True
+    if set(block) == {"failure"}:
+        failure = block["failure"]
+        if not isinstance(failure, dict) or set(failure) != _BLOCK_FAILURE_KEYS:
+            return False
+        if not all(isinstance(value, str) for value in failure.values()):
+            return False
+        # The result and the two times are stored in the write ledger, which holds no free text.
+        return (failure["revive_result"] in _BLOCK_REVIVE_RESULTS
+                and _is_timestamp(failure["revive_attempted_at"]) and _is_timestamp(failure["next_revive_not_before"]))
+    if set(block) != _BLOCK_VECTOR_KEYS:
+        return False
+    return (isinstance(block["vector"], list) and isinstance(block["text_sha256"], str)
+            and isinstance(block["epoch"], dict) and set(block["epoch"]) == _BLOCK_EPOCH_KEYS)
+
+
+def _create_write_param_refusal(tool: str, params) -> "dict | None":
+    """None = valid: exactly {payload_json: str, request_id, embedding}. Nothing the caller sent is echoed."""
+    if (not isinstance(params, dict) or set(params) != {"payload_json", "request_id", "embedding"}
+            or not isinstance(params["payload_json"], str) or not _create_block_ok(params["embedding"])):
+        return _df_rejection(
+            "invalid_params",
+            f"{tool} takes exactly three parameters, payload_json (a string), request_id and embedding (one of "
+            "{vector, text_sha256, epoch}, {failure} or {skipped: true})",
+            "put the MCP server and the owner on the same build")
     return _fill_request_id_refusal(params["request_id"])
 
 
@@ -4239,7 +4309,7 @@ class EngramdOwner:
         # runs after their commits (rebuilds and the enactment reset, with the reply's store reads). A call with
         # nothing to run does not take it, and no call waits for it without a limit.
         self._tool_post_commit_lock = threading.Lock()
-        for _tool_name in sorted(lg.TOOL_WRITE_OPS | lg.FOCUS_WRITE_OPS):
+        for _tool_name in sorted(lg.TOOL_WRITE_OPS | lg.FOCUS_WRITE_OPS | lg.CREATE_WRITE_OPS):
             self._methods[_tool_name] = (
                 lambda params, deadline, _name=_tool_name: self._handle_tool_write(_name, params, deadline))
             self._method_kinds[_tool_name] = "write"
@@ -6490,7 +6560,10 @@ class EngramdOwner:
                 "do not retry with a new request_id (it would write again); read the current state instead"),
                 "params_digest": digest, "commit": "committed_unverified" if unverified else "committed",
                 "verdict": verdict}
-        if row[2] == lg.PENDING:
+        # A create's caller has no other way to the id it was given, so a row with no verdict still answers its
+        # stored reply, marked unverified: only the server reads it, and it renders the failure shape.
+        pending_create = row[2] == lg.PENDING and entry.method in lg.CREATE_WRITE_OPS
+        if row[2] == lg.PENDING and not pending_create:
             return {**_df_rejection(
                 "readback_mismatch",
                 f"COMMITTED but UNVERIFIED: {_NO_VERDICT_RECORDED}",
@@ -6501,6 +6574,8 @@ class EngramdOwner:
         if reply.get("status") == "ok":
             reply["result"]["duplicate"] = True
         reply["verdict"] = verdict
+        if pending_create:
+            reply["commit"] = "committed_unverified"
         return reply
 
     def _ledger_insert(self, conn: sqlite3.Connection, entry, response: "dict | None") -> None:
@@ -6774,15 +6849,20 @@ class EngramdOwner:
     def _handle_tool_write(self, tool: str, params: dict, deadline: float) -> dict:
         """One of `lg.TOOL_WRITE_OPS` or `lg.FOCUS_WRITE_OPS` (kind `write`): run the tool's own body in ONE transaction, record it in the
         write ledger, commit; then, outside the write lock's transaction, run what the body deferred and build the
-        reply. Wire: params exactly {payload_json, request_id}. The ack's `result.reply` is the tool's reply
+        reply. Wire: params exactly {payload_json, request_id}, and for a creating tool (`lg.CREATE_WRITE_OPS`) also
+        `embedding`, the vector block the server computed. The ack's `result.reply` is the tool's reply
         string; `result.banner` says whether the server attaches its degraded-store banner to it.
 
         Only a call that changed at least one row is committed and recorded: a refusal or an "already there"
         answer is rolled back, leaves no row, and is answered with the body's own reply."""
-        refusal = _tool_write_param_refusal(tool, params)
+        create = tool in lg.CREATE_WRITE_OPS
+        refusal = (_create_write_param_refusal if create else _tool_write_param_refusal)(tool, params)
         if refusal is not None:
             return refusal
         text, request_id = params["payload_json"], params["request_id"]
+        # A create's vector block is left out of the digest: it follows from the payload, and a retry that embeds
+        # again may differ in a bit.
+        block = params["embedding"] if create else None
         entry = lg.Entry(tool, request_id, lg.params_digest({"payload_json": text}))
         try:
             tw = _engram_tool_writes(self.engram_home)
@@ -6798,19 +6878,33 @@ class EngramdOwner:
                 "request_id_reused", "this request_id was already used for a different payload",
                 "generate a fresh request_id per distinct operation; reuse one only to retry the SAME call")
 
+        def replay_check():
+            answered = self._ledger_lookup(entry, reused)
+            if answered is None and create:
+                self._fill_vec_ready(self._owner_conn)  # vec0 for the mirror, before the authorizer goes on
+            return answered
+
         answer = self._owner_write(
             tool, deadline,
             lambda: _UseRewardGuard(allows=_tool_write_allows(tool), records=True),
-            lambda conn, guard: self._tool_write_execute(conn, guard, tw, entry, text),
-            intercept=lambda: self._ledger_lookup(entry, reused),
+            lambda conn, guard: self._tool_write_execute(conn, guard, tw, entry, text, block),
+            intercept=replay_check,
             busy_remedy="retry with the SAME request_id (nothing was written, so the retry runs fresh)")
-        return self._tool_write_finish(tw, entry, text, answer, deadline)
+        return self._tool_write_finish(tw, entry, text, answer, deadline, block)
 
-    def _tool_write_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", tw, entry, text: str) -> dict:
-        """The transaction of one tool write; runs with the tool's allowlist installed and `_owner_lock` held."""
+    def _tool_write_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", tw, entry, text: str,
+                            block: "dict | None" = None) -> dict:
+        """The transaction of one tool write; runs with the tool's allowlist installed and `_owner_lock` held.
+        `block`: a create's vector block."""
         tool = entry.method
         core = tw.core
         finished = []
+        if block is not None and "vector" in block:
+            reason = core.prepared_vector_refusal(block["vector"])
+            if reason is not None:
+                return _df_rejection(
+                    reason, "the vector sent with the call is not one the store can hold; nothing was written",
+                    "check the embedding model in $ENGRAM_HOME/config.json, then repeat the call")
 
         def finish(reply: str) -> str:
             finished.append(True)
@@ -6820,6 +6914,8 @@ class EngramdOwner:
             _write_abort(conn, guard, tool)
             if guard.denials:
                 return _write_denied(guard, "tool body")
+            if isinstance(exc, core.PreparedVectorRefused):
+                return _df_rejection(exc.reason, exc.detail, exc.remedy)
             remedy = "retry with the SAME request_id; if it persists see the owner log"
             if isinstance(exc, sqlite3.Error):
                 return _write_sqlite_error(
@@ -6836,7 +6932,7 @@ class EngramdOwner:
                 before = conn.total_changes
                 # the bodies read columns by name, as on the direct path
                 lent = core.LentConnection.for_write(conn, savepoints=(USE_REWARD_SAVEPOINT,), row_factory=sqlite3.Row)
-                with core.lend_connection(lambda: lent), core.owner_write() as post:
+                with core.lend_connection(lambda: lent), core.owner_write() as post, core.prepared_embedding(block):
                     raw = tw.run_body(tool, text, finish)
                 if guard.denials:
                     _write_abort(conn, guard, tool)
@@ -6859,7 +6955,13 @@ class EngramdOwner:
                     "trace_index": (tw.id_codes(tool, json.loads(text), reply) if focus
                                     else tw.trace_indexes(lent, reply))}}
                 ids = tw.mentioned_ids(json.loads(text), reply)
-                snapshot = tw.focus_snapshot if focus else tw.write_snapshot
+                if tool in tw.CREATE_WRITES:
+                    new_id = reply[tw.CREATED_ID_KEYS[tool]]
+
+                    def snapshot(connection, ids):
+                        return tw.create_snapshot(connection, ids, new_id)
+                else:
+                    snapshot = tw.focus_snapshot if focus else tw.write_snapshot
                 expected = snapshot(conn, ids)
                 self._ledger_insert(conn, entry, response)
                 if guard.denials:
@@ -6910,7 +7012,8 @@ class EngramdOwner:
             if held:
                 self._tool_post_commit_lock.release()
 
-    def _tool_write_finish(self, tw, entry, text: str, answer: dict, deadline: "float | None" = None) -> dict:
+    def _tool_write_finish(self, tw, entry, text: str, answer: dict, deadline: "float | None" = None,
+                           block: "dict | None" = None) -> dict:
         """After the write (fresh or replayed), outside its transaction: run the deferred post-commit calls, read
         the reply's store-read fields, and render the reply. The server's ack carries no store access of its own.
         Once the write has committed, no answer from here may lose that fact: what raises is logged, and the answer
@@ -6951,7 +7054,7 @@ class EngramdOwner:
                 post_results = (tw.run_post_commit(result["post"], lock_deadline=until) if run
                                 else [tw.skipped_step(call) for call in result["post"]])
                 stored = lg.agent_payload(tw.store_values(conn, tool, form))
-                return tw.render(tool, form, params, post_results, stored)
+                return tw.render(tool, form, params, post_results, stored, block)
 
             if result["post"]:
                 with self._tool_post_commit_turn(until) as held:
@@ -6967,8 +7070,11 @@ class EngramdOwner:
                 f"the write committed, but its reply could not be built ({type(exc).__name__})",
                 "the change is committed: read the current state back, do not repeat the call"),
                 "commit": "committed" if verdict == LEDGER_DURABLE else "committed_unverified", "verdict": verdict}
-        return {"status": "ok", "verdict": verdict,
-                "result": {"reply": rendered, "banner": True, "duplicate": duplicate, "verdict": verdict}}
+        out = {"status": "ok", "verdict": verdict,
+               "result": {"reply": rendered, "banner": True, "duplicate": duplicate, "verdict": verdict}}
+        if "commit" in answer:  # a create's replay of a row with no verdict (`_ledger_replay`)
+            out["commit"] = answer["commit"]
+        return out
 
     def _tool_write_reading(self, tw, fn):
         """`fn(conn)` with a fresh read-only connection that is also the one `_get_db` lends."""
