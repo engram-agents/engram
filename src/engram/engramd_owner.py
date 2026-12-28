@@ -424,9 +424,10 @@ _Text = namedtuple("_Text", "max_chars or_absent", defaults=(None, False))
 _LightRow = namedtuple("_LightRow", "tool index max_payload_bytes fields hold_s store measured_by link")
 
 MEASURED_LIGHT = (
-    # `hold_s` is the largest hold seen at 64,000 characters in any run. For the same code, the first evening's largest
-    # was 0.248 s and the second evening's 0.434 s. The cause of the difference is not known. So 0.434 s is not a
-    # settled property of the code, and the row is timed again, and once on each seat, before the setting goes on there.
+    # `hold_s` is the largest hold seen at 64,000 characters in any run (0.434 s, plain `dev`, second evening). The code
+    # first timed gave at most 0.248 s on the first evening and 0.429 s on the second, so no code change explains the
+    # difference; its cause is not known. So 0.434 s is not a settled property of the code, and the row is timed again,
+    # and once on each seat, before the setting goes on there.
     _LightRow(
         tool="engram_surface",
         index="usable",
