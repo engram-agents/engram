@@ -8230,8 +8230,8 @@ class EngramdOwner:
         -> ("ok", <the body's return value>), ("rejected", <a wire rejection dict>), for
         `engram_query_pattern` alone ("needs_vectors", <the texts to lend>), or, on the light lane alone,
         ("heavy", None): no row covers the call in the lane's index state (`covered` = the states a row covers
-        it in), nothing ran, run it on the heavy lane. `must_have_index`: refuse the call if the lane's index is not
-        usable. `lending` is None, or
+        it in), nothing ran, run it on the heavy lane. `must_have_index`: refuse the call if this lane's index is not
+        usable, on either lane. `lending` is None, or
         (vectors, model, available) to lend the embedder for the call. `held` is None, or a list that takes the
         body's calibration write (`hold_pattern_telemetry`), for the caller to run if it answers. If the deadline stopped ANY statement of the
         body, the reply is the deadline rejection, whatever the body returned or raised (a body may swallow the
@@ -8264,14 +8264,10 @@ class EngramdOwner:
         try:
             if lane is self._light or asks_index or needs_index:
                 usable = self._index_usable(core, lane)
-            if lane is self._light:
-                state = "usable" if usable else "missing"
-                if must_have_index and not usable:
-                    rejection = self._vector_index_unavailable(name)
-                elif state not in covered:
-                    elsewhere = True
-            elif needs_index and not usable:
+            if (must_have_index or needs_index) and not usable:
                 rejection = self._vector_index_unavailable(name)
+            elif lane is self._light and ("usable" if usable else "missing") not in covered:
+                elsewhere = True
             if rejection is None and not elsewhere:
                 with core.lend_connection(lambda: lent), core.forbid_python_vector_loop() as loop, \
                         (contextlib.nullcontext() if lending is None else core.lend_vectors(*lending)), \
@@ -8333,9 +8329,10 @@ class EngramdOwner:
 
         Order: (1) validate; (2) the read path must be open (`owner_stopping`); (3) the lazy runtime import, after
         validation and BEFORE the lock (a cold import must not hold it); (4) the choice of lane (#5297): `light` only
-        for a call a row of MEASURED_LIGHT can cover, or a recall that must be refused if `light`'s index is not
-        usable; else `heavy`; (5) the shared lock / deadline / error tail (`_run_client_read`, on the lane's lock;
-        engram_surface waits at most SURFACE_LOCK_WAIT_S in all, then `read_lane_busy`); (6) the answer must be a string within MAX_READ_RESPONSE_BYTES.
+        for a call a row of MEASURED_LIGHT can cover, or a recall that must have the index; else `heavy`. `light` is
+        asked first, and the index of the lane the call runs on is checked too; (5) the shared lock / deadline / error
+        tail (`_run_client_read`, on the lane's lock; engram_surface waits at most SURFACE_LOCK_WAIT_S in all, then
+        `read_lane_busy`); (6) the answer must be a string within MAX_READ_RESPONSE_BYTES.
         A body that raises is `tool_read_body_failed` (the exception TYPE and a fixed message on the wire, the detail in
         the log); a write attempt, swallowed or not, is `tool_read_write_refused`. Not in NO_STORE_METHODS, so the
         displacement self-check in `_dispatch` guards it.
@@ -8374,8 +8371,8 @@ class EngramdOwner:
         payload_json = args[0] if args else None
         covered = _covered_states(tool_reads, name, payload_json)
         # Recall is refused without the index only if its search would reach it: semantic search asked, an embedder
-        # that is there (`available`), and no `missing` row to answer by keywords. The index state is that of
-        # `light`, so such a recall asks `light` first.
+        # that is there (`available`), and no `missing` row to answer by keywords. Such a recall asks `light` first,
+        # and the index of the lane it then runs on is checked too.
         must_have_index = (
             name == "engram_surface" and lending[2]
             and not any(row.index == "missing" for row in _rows_for(name))
