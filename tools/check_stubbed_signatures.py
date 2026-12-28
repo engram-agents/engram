@@ -35,9 +35,13 @@ Two detection lanes
    complete signature on its own line, all are indented on both sides, and no
    removed line equals an added one with its indentation kept (such a line was
    not re-indented; the function may sit in another scope now).
-   LIMIT: a function that moves between any two indented scopes at different
-   depths, with the same parameters, is no longer selected by this lane (for
-   example between a class and another function, or into a nested class).
+   LIMIT: `def` lines are compared by name within a hunk, not function by
+   function. A name is missed when the same `def` line leaves one indented
+   scope and appears in another at a different depth: the function moved,
+   two functions of that name swapped their signatures, or one was removed
+   and an unrelated one added. A `def` line that the diff shows as context,
+   because git drew the class header as the part that moved, is not seen by
+   this lane at all.
 
    NOISE FALLBACK (#3334): "exact name" does not mean "rare name". Measured
    on PR #3321, the generic bare names `__init__` and `execute` resolved to
