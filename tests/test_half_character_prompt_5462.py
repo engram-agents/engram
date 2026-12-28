@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -58,8 +59,12 @@ def seat(tmp_path):
 
 def fire(seat, prompt, **more):
     payload = {"session_id": "half-character", "hook_event_name": "UserPromptSubmit", "prompt": prompt, **more}
-    return subprocess.run([sys.executable, str(SURFACE)], input=json.dumps(payload), env=_env(seat),
+    # A fresh stamp reads as "the daemon is starting": without it the hook would start the real launcher.
+    (seat / "home" / "daemon-launch-attempt").write_text(str(int(time.time())))
+    done = subprocess.run([sys.executable, str(SURFACE)], input=json.dumps(payload), env=_env(seat),
                           cwd=seat, capture_output=True, text=True, timeout=120)
+    assert "relaunch" not in done.stdout
+    return done
 
 
 @pytest.mark.parametrize("prompt", [
