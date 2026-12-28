@@ -13407,6 +13407,20 @@ _KNN_MAX_ROUNDS = 4
 _KNN_MAX_K = 4096
 
 
+# #5453: the value of the `semantic_search` reply field, the one copy every reply shape uses.
+SEMANTIC_SEARCH_FAILED_NOTE = "failed; only keywords were searched"
+
+
+class SemanticSearchNotRun(RuntimeError):
+    """A strict `_semantic_search` did not run to its end. `.reason` is one of `embedder_unavailable`,
+    `nothing_to_embed`, `no_query_vector`, `search_failed`; neither it nor the message holds the query text or
+    another exception's text."""
+
+    def __init__(self, reason: str):
+        super().__init__(f"semantic search did not run: {reason}")
+        self.reason = reason
+
+
 def _semantic_search(
     conn: sqlite3.Connection,
     query_text: str,
@@ -13415,6 +13429,8 @@ def _semantic_search(
     type_filter: set = None,
     importance_threshold: float = 0.0,
     include_superseded: bool = False,
+    *,
+    strict: bool = False,
 ) -> list[dict]:
     """Search nodes by embedding similarity.
 
@@ -13433,16 +13449,21 @@ def _semantic_search(
     they were never valid (defense-in-depth, mirrors PR #280 FTS-side filter).
 
     Returns list of {"id", "type", "claim", "similarity", ...} sorted by
-    similarity descending. Falls back to empty list on any error.
+    similarity descending. Falls back to empty list on any error, unless
+    `strict`: then a search that did not run raises SemanticSearchNotRun.
     """
     try:
         emb_config = _get_embedding_config()
         if not _embedder.is_available():
+            if strict:
+                raise SemanticSearchNotRun("embedder_unavailable")
             return []
 
         model_name = emb_config.get("model", DEFAULT_EMBEDDING_MODEL)
         query_vector = _embedder.embed(query_text, model_name)
         if not query_vector:
+            if strict:
+                raise SemanticSearchNotRun("no_query_vector" if query_text else "nothing_to_embed")
             return []
 
         # ── Fast path: sqlite-vec KNN ──────────────────────────────────────
@@ -13583,8 +13604,12 @@ def _semantic_search(
         return scored[:top_k]
     except (VectorNotLent, LentVectorError):
         raise  # #5438: a missing lent vector is not an empty search result
+    except SemanticSearchNotRun:
+        raise  # raised above with its own reason; the catch-all must not re-wrap it
     except Exception as e:
         logging.warning("_semantic_search failed: %s", e)
+        if strict:
+            raise SemanticSearchNotRun("search_failed") from None
         return []
 
 
