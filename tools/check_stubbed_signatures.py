@@ -32,9 +32,12 @@ Two detection lanes
 
    MOVED ONLY (#5481): a name is not collected from a hunk when its removed
    and added `def` lines differ only in surrounding whitespace, each is a
-   complete signature on its own line, and all are indented on both sides.
-   LIMIT: a function that moves between a class and another function (both
-   indented) with the same parameters is no longer selected by this lane.
+   complete signature on its own line, all are indented on both sides, and no
+   removed line equals an added one with its indentation kept (such a line was
+   not re-indented; the function may sit in another scope now).
+   LIMIT: a function that moves between any two indented scopes at different
+   depths, with the same parameters, is no longer selected by this lane (for
+   example between a class and another function, or into a nested class).
 
    NOISE FALLBACK (#3334): "exact name" does not mean "rare name". Measured
    on PR #3321, the generic bare names `__init__` and `execute` resolved to
@@ -284,15 +287,20 @@ def _git_grep_files(
 
 def _only_moved(removed: list[str], added: list[str]) -> bool:
     """True when one name's `def` lines in one hunk only changed indentation:
-    the same lines on both sides (counted), all of them indented, and each a
-    complete signature by itself. A signature that goes on over further lines
-    does not parse, so it stays collected: a later parameter line may have
-    changed. Any parse error means False (over-select, never silently miss).
+    the same lines on both sides (counted), all of them indented, none of them
+    unchanged in indentation, and each a complete signature by itself. A line
+    removed and added at the same indentation (trailing whitespace ignored) was
+    not re-indented, so the name stays collected. A signature that goes on over
+    further lines does not parse, so it stays collected: a later parameter line
+    may have changed. Any parse error means False (over-select, never silently
+    miss).
     """
     texts = sorted(line.strip() for line in removed)
     if texts != sorted(line.strip() for line in added):
         return False
     if not all(line.startswith((" ", "\t")) for line in removed + added):
+        return False
+    if {line.rstrip() for line in removed} & {line.rstrip() for line in added}:
         return False
     for text in texts:
         try:
