@@ -35,6 +35,8 @@ from pathlib import Path
 
 import pytest
 
+from _short_socket import short_socket_path
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_ENGRAM = str(REPO_ROOT / "src" / "engram")
 if SRC_ENGRAM not in sys.path:
@@ -108,17 +110,17 @@ def test_describe_file_kind_names_every_kind(tmp_path):
     os.symlink("nowhere", link)
     d = tmp_path / "d"
     d.mkdir()
-    sock = tmp_path / "s"
-    sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sk.bind(str(sock))
-    sk.close()
-    assert rio.describe_file_kind(os.stat(fifo).st_mode) == "FIFO"
-    assert rio.describe_file_kind(os.lstat(link).st_mode) == "symlink"
-    assert rio.describe_file_kind(os.stat(d).st_mode) == "directory"
-    assert rio.describe_file_kind(os.stat(sock).st_mode) == "socket"
-    assert rio.describe_file_kind(os.stat("/dev/null").st_mode) == "character device"
-    assert rio.describe_file_kind(stat.S_IFBLK | 0o660) == "block device"
-    assert rio.describe_file_kind(0) == "non-regular file"
+    with short_socket_path() as sock:  # `tmp_path` can be over the AF_UNIX limit (#5197)
+        sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sk.bind(str(sock))
+        sk.close()
+        assert rio.describe_file_kind(os.stat(fifo).st_mode) == "FIFO"
+        assert rio.describe_file_kind(os.lstat(link).st_mode) == "symlink"
+        assert rio.describe_file_kind(os.stat(d).st_mode) == "directory"
+        assert rio.describe_file_kind(os.stat(sock).st_mode) == "socket"
+        assert rio.describe_file_kind(os.stat("/dev/null").st_mode) == "character device"
+        assert rio.describe_file_kind(stat.S_IFBLK | 0o660) == "block device"
+        assert rio.describe_file_kind(0) == "non-regular file"
 
 
 def test_not_regular_file_is_an_oserror_with_the_documented_text_and_fields():
@@ -196,17 +198,19 @@ def test_directory_is_refused(tmp_path):
     assert r["is_nrf"] and r["kind"] == "directory"
 
 
-def test_real_socket_file_is_refused(tmp_path):
+def test_real_socket_file_is_refused():
     """Linux gives ENXIO for a socket-type file; macOS gives EOPNOTSUPP (see the
     injected row below and the darwin-only cell). Mutation: ENXIO dropped."""
-    r = _attempt(tmp_path, "sock")
+    with short_socket_path() as sock:  # the child binds in this short folder
+        r = _attempt(sock.parent, "sock")
     assert r["is_nrf"] and r["kind"] == "socket"
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="needs a Mac seat; no macOS runners in CI")
-def test_darwin_socket_file_open_gives_eopnotsupp_and_is_refused(tmp_path):
+def test_darwin_socket_file_open_gives_eopnotsupp_and_is_refused():
     """macOS only: the real kernel errno for a socket-type file."""
-    r = _attempt(tmp_path, "sock")
+    with short_socket_path() as sock:  # the child binds in this short folder
+        r = _attempt(sock.parent, "sock")
     assert r["is_nrf"] and r["kind"] == "socket"
 
 
