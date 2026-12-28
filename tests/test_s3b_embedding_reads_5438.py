@@ -490,12 +490,11 @@ def test_b1_query_without_refresh_is_equal_on_the_owner_method(fx):
 
 
 @requires_linux_owner
-def test_b1_float32_wire_vectors_rank_as_todays_values_on_the_python_fallback(fx, monkeypatch):
-    """B1 (float32). With sqlite-vec off (pure-Python cosine) and a model whose values do not fit float32, the owner
-    path (float32 wire vectors) gives the direct path's replies (float64 query vectors). Mutant: pack the wire
+def test_b1_float32_wire_vectors_rank_as_todays_values_on_the_index_path(fx, monkeypatch):
+    """B1 (float32). With a model whose values do not fit float32, the owner path (float32 wire vectors) gives the
+    direct path's replies (float64 query vectors), both searching the vector index. Mutant: pack the wire
     vector with less precision (round every value to 2 decimals before packing): the similarities and the order
     in the surface and query replies change."""
-    monkeypatch.setattr(fx.core, "_VEC_BACKEND_AVAILABLE", False)
     fx.model.full64 = True
     assert standin(QUERY_TEXT, True) != standin(QUERY_TEXT), "the stand-in must have values float32 cannot hold"
     routed = [(SURFACE, SURFACE_PAYLOADS[0]), (SURFACE, SURFACE_PAYLOADS[1])]
@@ -747,10 +746,9 @@ def test_b2_a_real_owner_process_answers_surface_without_the_model_library(fx, m
 
 
 @requires_linux_owner
-def test_b1_float32_surface_and_query_rank_as_todays_values_on_the_python_fallback(fx, monkeypatch):
+def test_b1_float32_surface_and_query_rank_as_todays_values_on_the_index_path(fx):
     """The surface and query arms of the float32 cell above, which also needs the patterns (PR 2). Mutant: as
     there."""
-    monkeypatch.setattr(fx.core, "_VEC_BACKEND_AVAILABLE", False)
     fx.model.full64 = True
     routed = [(SURFACE, SURFACE_PAYLOADS[0]), (SURFACE, SURFACE_PAYLOADS[1])]
     off = [fx.call(*c) for c in routed]
@@ -1358,10 +1356,10 @@ def _answer(reply: dict):
 @requires_linux_owner
 @pytest.mark.parametrize("call", INDEX_CALLS, ids=INDEX_IDS)
 def test_b10_an_owner_that_cannot_load_the_extension_says_so_in_the_reply(fx, monkeypatch, call):
-    """B10. With loading made to fail in the owner, the tool still answers and its reply carries the top-level field
-    `vector_index` with the value `unavailable`. THIS CELL FIXES THAT NAME AND PLACE. The reply holds nothing of the
-    failure itself: not the extension path, not the exception's words or type. Mutant: fall back to the Python loop
-    without saying so, or add the exception text to the reply."""
+    """B10, as changed by #5297 (U4). With loading made to fail in the owner, a call that searches by embedding is
+    refused by name, `vector_index_unavailable`: recall has no measured row without the index, and the patterns need
+    it. The reply holds nothing of the failure itself: not the extension path, not the exception's words or type.
+    Mutant: fall back to the Python loop, or add the exception text to the reply."""
     sqlite_vec = pytest.importorskip("sqlite_vec")
     direct = json.loads(fx.call(*call))
     assert "vector_index" not in direct, direct
@@ -1372,9 +1370,26 @@ def test_b10_an_owner_that_cannot_load_the_extension_says_so_in_the_reply(fx, mo
         text = fx.call(*call)
     on = json.loads(text)
     assert call[0] in tap.served, (tap.served, on)
-    assert on.get("vector_index") == "unavailable", on
+    assert (on.get("status"), on.get("reason")) == ("rejected", "vector_index_unavailable"), on
     assert [w for w in (missing, *_LOAD_FAILURE_WORDS) if w in text] == [], text
-    assert _answer(on) == _answer(direct), (on, direct)
+
+
+@requires_linux_owner
+def test_b10_with_a_row_for_recall_without_the_index_the_reply_says_vector_index_unavailable(fx, monkeypatch):
+    """The name and place of the field: top-level `vector_index`, value `unavailable`. A `missing` row is planted
+    in the table, so recall answers by keywords."""
+    sqlite_vec = pytest.importorskip("sqlite_vec")
+    call = (SURFACE, json.dumps({"query": QUERY_TEXT, "top_k": 10, "semantic": True,
+                                 "include_query_embedding": True}))
+    fx.set_flag(True)
+    monkeypatch.setattr(fx.eo, "MEASURED_LIGHT",
+                        fx.eo.MEASURED_LIGHT + (fx.eo.MEASURED_LIGHT[0]._replace(index="missing"),))
+    missing = _break_vector_extension(monkeypatch, fx, sqlite_vec)
+    with fx.owner():
+        text = fx.call(*call)
+    on = json.loads(text)
+    assert on.get("vector_index") == "unavailable" and on.get("match_count", 0) >= 1, on
+    assert [w for w in (missing, *_LOAD_FAILURE_WORDS) if w in text] == [], text
 
 
 # ===================================================================================== v2 3b: the server opens nothing
@@ -1454,7 +1469,7 @@ def test_v2_10_a_writing_query_is_refused_at_its_write_statement(own_env):
         digest = env.digest()
         reply = env.ask(o, QUERY, json.dumps({"query": QUERY_TEXT}), env.vectors(QUERY_TEXT))
         assert reply.get("status") == "rejected" and reply.get("reason") == "tool_read_write_refused", reply
-        refused = o._tool_read_lent.refused_writes
+        refused = o._heavy.lent.refused_writes
         assert refused and refused[0][0].lstrip().upper().startswith("UPDATE"), refused
     assert env.digest() == digest, "a row changed"
 
@@ -1767,7 +1782,8 @@ def test_d_a_body_that_swallows_the_interrupt_is_answered_with_the_deadline_reje
 @requires_linux_owner
 def test_d_surface_stopped_inside_the_semantic_search_is_the_deadline_rejection(own_env, monkeypatch):
     """D(b). `engram_surface` through the real body, the deadline passing inside `_semantic_search`, which catches
-    the interrupt and raises `SemanticSearchNotRun` (the body then ranks by keywords): the reply is the deadline
+    the interrupt and, in the owner (no Python loop, #5297), raises `SemanticSearchNotRun` (the body then ranks by
+    keywords): the reply is the deadline
     rejection, not a keyword answer. Mutant: as D(a)."""
     env = own_env(graph=False)
     real_arm = env.eo._arm_read_deadline
@@ -1790,7 +1806,7 @@ def test_d_surface_stopped_inside_the_semantic_search_is_the_deadline_rejection(
     with env.owner() as o:
         reply = _ask_with_deadline(
             env, o, SURFACE, {"payload_json": SURFACE_PAYLOADS[0], "vectors": env.vectors(QUERY_TEXT)}, 1.0)
-    assert answered == ["search_failed"], "the search must have been stopped and have reported that it did not run"
+    assert answered == ["vector_index_unavailable"], "the search must have been stopped and have reported that it did not run"
     assert (reply.get("status"), reply.get("reason")) == ("rejected", "deadline_exceeded"), reply
 
 
@@ -1811,12 +1827,12 @@ def test_d_control_a_body_inside_the_deadline_is_unaffected_and_so_is_the_next_c
     params = {"payload_json": "{}"}
     with env.owner() as o:
         before = _ask_with_deadline(env, o, "engram_list", params, 20.0)
-        conn = o._tool_read_conn
+        conn = o._heavy.conn
         monkeypatch.setattr(tool_reads, "engram_list", cut_off)
         _ask_with_deadline(env, o, "engram_list", params, 1.0)
         monkeypatch.setattr(tool_reads, "engram_list", real)
         after = _ask_with_deadline(env, o, "engram_list", params, 20.0)
-        assert o._tool_read_conn is conn
+        assert o._heavy.conn is conn
     assert before.get("status") == "ok" and after == before, (before, after)
 
 
@@ -1826,21 +1842,27 @@ def test_d_control_a_body_inside_the_deadline_is_unaffected_and_so_is_the_next_c
 @requires_linux_owner
 def test_e_a_failed_load_leaves_the_global_alone_is_logged_once_and_is_remembered(own_env, monkeypatch, caplog):
     """E (contract 5). After the owner's load of sqlite-vec failed, `_VEC_BACKEND_AVAILABLE` is what it was (embedding
-    writes keep mirroring), one log line was written for two calls, each reply says so, and an S-3a tool still
-    answers. Mutant: load with `engram_core._load_vec_extension`."""
+    writes keep mirroring), one log line was written for two recalls, each recall is refused by name (#5297: no row
+    covers recall without the index), and an S-3a tool, on the other lane, still answers. Mutant: load with
+    `engram_core._load_vec_extension`."""
     sqlite_vec = pytest.importorskip("sqlite_vec")
     env = own_env(graph=False)
     _break_vector_extension(monkeypatch, env, sqlite_vec)
     assert env.core._VEC_BACKEND_AVAILABLE is True
     params = {"payload_json": SURFACE_PAYLOADS[0], "vectors": env.vectors(QUERY_TEXT)}
+
+    def load_lines():
+        return [r for r in caplog.records if "sqlite-vec" in r.getMessage()]
+
     with caplog.at_level("WARNING", logger="engramd_owner"), env.owner() as o:
         first = env.ask(o, SURFACE, params["payload_json"], params["vectors"])
         second = env.ask(o, SURFACE, params["payload_json"], params["vectors"])
+        assert len(load_lines()) == 1, caplog.text
         other = _ask_with_deadline(env, o, "engram_list", {"payload_json": "{}"}, 20.0)
     assert env.core._VEC_BACKEND_AVAILABLE is True
-    assert [json.loads(r["result"]).get("vector_index") for r in (first, second)] == ["unavailable"] * 2
+    assert [r.get("reason") for r in (first, second)] == ["vector_index_unavailable"] * 2, (first, second)
     assert other.get("status") == "ok" and "vector_index" not in json.loads(other["result"]), other
-    assert len([r for r in caplog.records if "sqlite-vec" in r.getMessage()]) == 1, caplog.text
+    assert len(load_lines()) <= 2, caplog.text
 
 
 # ===================================================================================== F: the other contract points
@@ -2319,15 +2341,20 @@ def test_g_the_calibration_file_gains_one_line_per_answered_call_from_the_owner(
 @requires_linux_owner
 def test_g_a_call_the_deadline_refused_leaves_no_calibration_line(fx, monkeypatch):
     """G (contract 9, "one line per ANSWERED call"). The searches are stopped and swallow it, so the body runs to its
-    end and logs; the owner refuses the call. Mutant: write the line as soon as the body logs it."""
+    end and logs (the stub swallows the owner's refusal of the Python loop, #5297); the owner refuses the call. Mutant: write the line as soon as the body logs it."""
     real_arm = fx.eo._arm_read_deadline
     real = fx.core._semantic_search
     answered = []
+    not_run = []
 
     def late(conn, *args, **kwargs):
         if not answered:
             time.sleep(1.2)
-        answered.append(real(conn, *args, **kwargs))
+        try:
+            answered.append(real(conn, *args, **kwargs))
+        except fx.core.SemanticSearchNotRun as exc:
+            not_run.append(exc.reason)
+            answered.append([])
         return answered[-1]
 
     with fx.owner() as o:
@@ -2339,6 +2366,7 @@ def test_g_a_call_the_deadline_refused_leaves_no_calibration_line(fx, monkeypatc
         reply = _ask_with_deadline(
             fx, o, PATTERN, {"payload_json": pattern_payload(OQA), "vectors": fx.vectors(*texts)}, 1.0)
     assert answered and all(a == [] for a in answered), answered
+    assert not_run, "no search was stopped"
     assert _refused(reply, "deadline_exceeded"), reply
     assert len(_calibration_lines(fx)) == base
 
@@ -2417,19 +2445,19 @@ def test_g_no_shipped_step_writes_or_defaults_the_setting():
 
 @requires_linux_owner
 def test_g_an_owner_without_the_vector_index_says_so_only_where_a_lent_vector_was_used(fx, monkeypatch):
-    """G (contract 18). The `needs_vectors` reply holds its status and texts alone, the answer of an embedding pattern
-    says `vector_index: unavailable`, and a pattern that embeds nothing says nothing. Mutant: add the field to every
-    pattern reply of such an owner, or to none."""
+    """G (contract 18), as changed by #5297 (U4). The embedding pattern is refused in ONE request, with no
+    `needs_vectors` round, and a pattern that embeds nothing answers without the field. Mutant: ask for the vectors
+    first, or add the field to every pattern reply of such an owner."""
     sqlite_vec = pytest.importorskip("sqlite_vec")
     fx.set_flag(True)
     _break_vector_extension(monkeypatch, fx, sqlite_vec)
     with fx.owner() as o:
         tap = Tap(o)
         embedding = json.loads(fx.call(PATTERN, pattern_payload(ECHO)))
+        asked = [r for m, _, r in tap.calls if m == PATTERN]
         plain = json.loads(fx.call(PATTERN, pattern_payload(STALE)))
-    asked = [r for m, _, r in tap.calls if m == PATTERN][0]
-    assert set(asked) == {"status", "texts"}, asked
-    assert embedding.get("vector_index") == "unavailable", embedding
+    assert len(asked) == 1 and asked[0].get("reason") == "vector_index_unavailable", asked
+    assert embedding.get("reason") == "vector_index_unavailable", embedding
     assert "vector_index" not in plain and "results" in plain, plain
 
 
@@ -2631,7 +2659,7 @@ def test_b10_an_owner_that_cannot_load_the_extension_says_nothing_when_no_vector
     with fx.owner() as o:
         tap = Tap(o)
         on = fx.call(SURFACE, payload)
-        assert o._tool_read_vec_failed is True, "the owner never tried to load the extension"
+        assert o._heavy.vec_failed is True, "the owner never tried to load the extension"
     assert tap.served == ["ping", SURFACE], tap.served
     assert "vector_index" not in json.loads(on), on
     assert normalise(on) == normalise(direct), (on, direct)

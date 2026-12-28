@@ -106,7 +106,7 @@ def test_the_registries_cover_the_recording_ops_of_this_unit(env):
     registry, so an op added to one and not the other fails. (Today's write methods are not tool names.)"""
     named = {m for m in env.eo.WRITE_METHODS if m.startswith("engram_")}
     assert named, "no tool op is in the owner's WRITE_METHODS"
-    assert named == set(tool_writes().TOOL_WRITES) | FOCUS_WRITE_NAMES
+    assert named == set(tool_writes().TOOL_WRITES) | FOCUS_WRITE_NAMES | set(tool_writes().CREATE_WRITES)
 
 
 # --- retry classes (failure shape b, c, d) ----------------------------------------------------------------------

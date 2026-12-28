@@ -63,10 +63,14 @@ FOCUS_WRITE_OPS = frozenset({
     "engram_focus_delete_set",
 })
 
+#: The tools that CREATE a node the owner runs (unit S-4.3 of #2652), each op named for its tool, behind their own
+#: flag. A create hands out an id, so a replay of a row with no read-back verdict still answers with its reply.
+CREATE_WRITE_OPS = frozenset({"engram_ask"})
+
 #: Every op in the owner's WRITE_METHODS is in exactly one of these two.
 RECORDING_OPS = frozenset({
     "use_reward", "fill_embeddings", "publish_prepared_embeddings", "cascade_unblock_start", "cascade_unblock_end",
-}) | TOOL_WRITE_OPS | FOCUS_WRITE_OPS
+}) | TOOL_WRITE_OPS | FOCUS_WRITE_OPS | CREATE_WRITE_OPS
 OFF_LEDGER_OPS = {
     "advance_moment_cursor": "a compare-and-set: a retry reads the cursor and decides",
     "finish_embedding_regen": "idempotent: a rebuild and a flag write",
@@ -95,7 +99,7 @@ def _tool_write_form(response: dict) -> dict:
     }}
 
 
-MINIMAL_FORMS.update({op: _tool_write_form for op in TOOL_WRITE_OPS | FOCUS_WRITE_OPS})
+MINIMAL_FORMS.update({op: _tool_write_form for op in TOOL_WRITE_OPS | FOCUS_WRITE_OPS | CREATE_WRITE_OPS})
 
 # --- the statements. The ledger columns a guarded op may touch are exactly the ones these name. ------------
 

@@ -18,6 +18,18 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
+- The engramd owner now runs tool reads on two connections, each with its own lock, so a slow tool no longer holds up a
+  recall that is inside the limits it was measured at (part of #5297). Only the server settings
+  `engramd.tool_reads_via_owner` and `engramd.embedding_reads_via_owner` reach this; both stay off. An `engram_surface`
+  call inside the limits it was measured at runs on the first (`light`) connection; every other tool read runs on the
+  second (`heavy`). `engram_surface` waits at most 0.5 s for a connection and then answers `read_lane_busy`. The owner
+  no longer runs the slow Python similarity loop: without a usable vector index, `engram_surface` with semantic search
+  and the two embedding patterns of `engram_query_pattern` are refused as `vector_index_unavailable`, `engram_query`
+  searches by keywords and says so. `engram_surface` with `"semantic": false` needs no index; it runs on `heavy`, so
+  while a slow tool holds that connection it gets `read_lane_busy` after 0.5 s (before, it waited). Without an
+  embedding vector (embedder off or failing) recall is not refused for the index, it answers by keywords. A `light`
+  call that holds its connection over 0.5 s is logged at most once an hour per tool and counted in the ping reply
+  (`slow_light_holds`).
 - `engram_surface` can now run in the engramd owner (first part of unit S-3b of #2652, part of #5438). The setting is
   `engramd.embedding_reads_via_owner` in `config.json`; it is off unless the value is the boolean `true`, and it is
   independent of `engramd.tool_reads_via_owner`. With it on, the server checks that the owner serves this home's
@@ -58,6 +70,14 @@ with an `-alpha` suffix during the alpha phase.
   the saved focus sets (focus, unfocus, save, load, swap, delete set) run inside the engramd owner, in one
   transaction each, recorded in the owner's write ledger. With it off they behave as before [part of #2652]
   [addresses #5449].
+- `engramd.creates_via_owner` in `config.json` (default off): with it on, `engram_ask` creates its question inside
+  the engramd owner, in one transaction, recorded in the owner's write ledger (first tool of unit S-4.3 of #2652;
+  the other node-creating tools are not moved yet). The server computes the vector before the call and the owner
+  refuses one that is not of the node's text or not of the store's current embedding model; both refuse a vector
+  with no cosine distance (all zero, or a norm beyond float32); only an embedding model
+  with 384-value vectors works with the flag on, and the owner needs Python 3.12 or newer for it. If the write committed but the reply could not give the new id, it
+  says to search with `engram_query` before repeating the call. With the setting off the tool behaves as before
+  [part of #5473].
 - `baton repo-list`, a read-only verb that prints the effective prefix-to-repo table and every refused agent repo
   row or file with the reason (part of #5354).
 - In the Antigravity bundle, the session-start text and the recall hints for each user turn are injected by a
@@ -86,6 +106,9 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- `engram_embedding_cluster` compares its nodes in one similarity matrix instead of one cosine call per pair, so
+  large inputs are much faster. Pairs within 1e-9 of the threshold are still decided by the old per-pair
+  calculation, so the clusters are unchanged (part of #5297).
 - Counting uncited observations is faster. `engram_diagnose` and `engram_reflect` now look up the citing
   derivation or theory with a join, which took seconds on a store of about 20,000 nodes and now takes
   milliseconds. The counts and the reflect list are identical to before (part of #5325).
@@ -144,7 +167,7 @@ with an `-alpha` suffix during the alpha phase.
   `engram_surface`, `engram_sign` and `engram_cascade_frontier` are not part of this change. Three more read tools stay
   on the server: `engram_scan_emergence` (a pure-Python loop that the owner's statement deadline cannot stop; its
   loop is bounded on dev now, and the tool joins the owner route in its own unit, tracked in #5323),
-  `engram_embedding_cluster` (the same kind of loop; it joins after its loop uses the one-pass similarity matrix) and
+  `engram_embedding_cluster` (it now uses the one-pass similarity matrix, and joins the owner route in a later unit) and
   `engram_diagnose` (it is not a pure store read: it starts a `git ls-files` subprocess when the data home is a git repository, and reads inputs of the calling process; issue 5297). Because the setting name
   ends in `_via_owner`, the SessionStart owner launcher starts an owner when it is on.
 - A person named in a prompt (by name, or by an alias of 3 or more characters, or of 2 Chinese, Japanese or Korean characters, that is not an everyday word) now gets
@@ -158,6 +181,17 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- Missing embeddings are repaired again after a hook starts first (#5474). The session-start hook took the repair
+  lease and exited, so a server started in the next ten minutes skipped the repair for its whole life. A hook now
+  only counts what is missing and takes no lease, and it no longer imports the embedding model for this. The recall
+  hook no longer marks the store `embedder-unavailable` for its own setting. A process that would repair the store
+  itself and meets a fresh lease now waits until the lease is old or gone, and then repairs what is missing. It gives
+  up after three failed tries.
+- `check_stubbed_signatures.py` no longer takes a `def` line that only moved its indentation for a changed signature,
+  which could select every test file that names the module. A signature written over several lines, a move to or from
+  column 0, and a `def` line that the diff removes and adds at the same indentation in one hunk still count. The same
+  `def` line at another depth in another indented scope no longer does, even when it belongs to a different function
+  (part of #5481).
 - When the semantic search behind `engram_surface` or `engram_query` fails (the embedding model gives no vector for a
   non-empty text, or the search ends in an error), the reply no longer drops the keyword hits and reads as if nothing
   matched: it ranks them by keywords and carries `"semantic_search": "failed; only keywords were searched"`, also when
@@ -211,6 +245,10 @@ with an `-alpha` suffix during the alpha phase.
 - A prompt that holds half an emoji, as a client sends when it cuts a text inside a character, gets its recall again
   (#5462). The recall hook ended with an error and printed nothing for that turn. It now reads each half as U+FFFD, in
   the prompt and in the part of the last reply that it adds to the search.
+- A long prompt of common words repeated as separate words no longer stalls recall: the keyword search that is used
+  when no distinctive keyword is found now sends each word once, and is skipped above 2,000 different words (the
+  search by meaning still runs where embeddings are available). For prompts with repeated words, keyword hits get
+  a lower score and can change order, so the memories recall returns can change (part of #5477).
 
 ## [v0.5.8] - 2026-12-12
 

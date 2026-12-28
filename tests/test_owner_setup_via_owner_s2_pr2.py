@@ -490,7 +490,8 @@ def test_11_the_server_starts_the_unchanged_thread_iff_count_positive_and_embedd
     owner = _start_owner(home)
     try:
         core = _server_ready(home, monkeypatch)
-        assert _regen_source_hash(core) == "99464b73a88ab10f"          # (c) the thread's code is unchanged
+        # (c) the owner route does not change the thread's code. #5474 changed it (it now waits for another's lease).
+        assert _regen_source_hash(core) == "4580e77c0410d457"
         sets, clears, threads = [], [], []
         real_set, real_clear = core._set_embedding_restore_flag, core._clear_embedding_restore_flag
         monkeypatch.setattr(core, "_set_embedding_restore_flag",

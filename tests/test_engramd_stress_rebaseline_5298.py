@@ -151,7 +151,7 @@ def test_a_pending_row_replayed_as_verified_turns_the_unverdicted_cell_red(scrip
     tree = tmp_path / "tree"
     shutil.copytree(SRC_TREE, tree, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     owner = tree / "engramd_owner.py"
-    old = "        if row[2] == lg.PENDING:\n            return"
+    old = "        if row[2] == lg.PENDING and not pending_create:\n            return"
     new = "        if False:\n            return"
     assert owner.read_text().count(old) == 1
     owner.write_text(owner.read_text().replace(old, new))

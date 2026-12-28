@@ -143,6 +143,15 @@ def _deferred(node_id: str, reason: str) -> PublishResult:
                          vector_changed=None, mirror_changed=None, debt_cleared=False, warning=None)
 
 
+def _usable_norm(vector) -> bool:
+    """The norm half of the vector rule, for a list of finite in-range numbers: the squared L2 norm in float64 is
+    greater than zero and at most the largest finite float32. Zero (or an underflow to zero) has no direction; above
+    the float32 maximum the float32 arithmetic inside the KNN distance overflows. Either way the stored row would
+    have no KNN distance while both read-backs say it is fine."""
+    squared_norm = math.fsum(float(item) * float(item) for item in vector)
+    return 0.0 < squared_norm <= _FLOAT32_MAX
+
+
 def _valid_vector(vector) -> bool:
     """True iff `vector` is a usable prepared vector. "Valid" means all of: a list of exactly EMBED_DIMENSION
     elements, each an int or a float and not a bool; each finite and within the float32 range; and a non-zero norm that
@@ -165,10 +174,7 @@ def _valid_vector(vector) -> bool:
         # Underflow (e.g. 1e-320) goes to 0.0, which is finite, so it is accepted.
         if not finite or abs(item) > _FLOAT32_MAX:
             return False
-    squared_norm = math.fsum(float(item) * float(item) for item in vector)
-    # Zero (or an underflow to zero) has no direction; above the float32 maximum the float32 arithmetic inside the KNN
-    # distance overflows. Either way the stored row would be unreachable by KNN while both read-backs say it is fine.
-    return 0.0 < squared_norm <= _FLOAT32_MAX
+    return _usable_norm(vector)
 
 
 def _epoch_matches(prepared_epoch, now: Optional[EmbeddingEpoch] = None) -> bool:

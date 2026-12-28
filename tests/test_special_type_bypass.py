@@ -2,16 +2,17 @@
 
 Covers:
   1. test_special_types_bypass_composite_when_sim_above_floor
-     person node with low utility/importance appears in results when sim > FTS_SIM_FLOOR
+     a person just above FTS_SIM_FLOOR surfaces unranked among stronger observations
   2. test_special_types_filtered_out_when_below_sim_floor
-     special-type node with sim < 0.30 does not appear (FTS-merge floor drops it)
+     special-type node with sim < FTS_SIM_FLOOR does not appear
+  2a. test_special_types_kept_when_at_sim_floor
+      control: the same node at the floor does appear
   3. test_generic_types_still_composite_ranked
-     observation_factual + derivation still go through composite + MMR
+     observation_factual only: result count stays within top_k
   4. test_generic_and_special_both_appear_in_results
-     mixed corpus: both pipeline outputs merge correctly
+     mixed corpus: ranked observations and an unranked person merge
   5. test_special_pool_independent_of_tier2_cutoff
-     special-types not subject to TIER2_MULTIPLIER cap; all qualifying surface
-     (kept under SPECIAL_POOL_CAP for the all-must-surface assertion)
+     more special nodes than the TIER2_MULTIPLIER cut, all surface
   5a. test_special_pool_capped_at_special_pool_cap
       input > SPECIAL_POOL_CAP → output is exactly SPECIAL_POOL_CAP
   5b. test_special_pool_cap_preserves_top_per_type
@@ -20,14 +21,12 @@ Covers:
   5c. test_special_pool_cap_constant_value
       SPECIAL_POOL_CAP == 10
   6. test_no_double_count_when_same_id_in_both
-     defensive: a node cannot appear twice even if it appeared in both pools
-  7. test_definition_and_goal_also_bypass
-     coverage of the three NEW special types (definition, goal, person)
-  8. test_axiom_question_etc_still_in_special_set
-     coverage of the existing 5 special types
-  9. test_engram_surface_routes_person_definition_goal_to_special_nodes
+     a keyword hit that semantic search also returns appears once
+  7. test_each_special_type_bypasses_ranking
+     each of the 8 special types surfaces unranked
+  8. test_engram_surface_routes_person_definition_goal_to_special_nodes
      engram_surface integration: person/definition/goal land in special_nodes, not top_claims
- 10. test_constants_have_expected_values
+  9. test_constants_have_expected_values
      SPECIAL_TYPES_BYPASS contains exactly the 8 expected types
 """
 
@@ -52,6 +51,12 @@ EXPECTED_SPECIAL_TYPES = frozenset({
     "axiom", "contradiction", "question", "conjecture", "lesson",
     "definition", "person", "goal",
 })
+
+
+@pytest.fixture(autouse=True)
+def _restore_no_embeddings(monkeypatch):
+    """Undo fresh_server()'s ENGRAM_NO_EMBEDDINGS after each test."""
+    monkeypatch.setenv("ENGRAM_NO_EMBEDDINGS", "1")
 
 
 def fresh_server():
@@ -118,96 +123,122 @@ def _add_axiom(srv, claim: str) -> str:
     return r["axiom_id"]
 
 
-# ---------------------------------------------------------------------------
-# Test 1: person node surfaces even with low utility/importance
-# ---------------------------------------------------------------------------
-
-
-def test_special_types_bypass_composite_when_sim_above_floor():
-    """Person node with zero utility and low importance appears when FTS matches.
-
-    With ENGRAM_NO_EMBEDDINGS=1, semantic_available=False so sim=None which
-    is treated as passing FTS_SIM_FLOOR.  The node has low composite potential
-    (low/default utility and importance) but must surface because it is a
-    special type in SPECIAL_TYPES_BYPASS.
-    """
-    srv = fresh_server()
-
-    # Add many observation_factual nodes with the same query keyword so they
-    # dominate the composite ranking.  These have higher importance/utility
-    # from being added more recently.
-    keyword = "goodnight"
-    for i in range(25):
-        _add_obs(srv, f"{keyword} greetings farewell observation node {i:03d}")
-
-    # Add a person node with the same keyword but low utility (freshly added,
-    # utility=0 by default) — simulates the low-utility person-node bypass case.
-    person_id = _add_person(srv, f"Sample {keyword} person test", role="test collaborator")
-
+def _search(srv, query: str, **kwargs) -> dict:
     conn = fresh_conn(srv)
     try:
-        result = srv._search_nodes(
-            conn, keyword, use_semantic=False, top_k=10,
-        )
+        return srv._search_nodes(conn, query, **kwargs)
     finally:
         conn.close()
 
-    result_ids = [n["id"] for n in result["results"]]
-    assert person_id in result_ids, (
-        f"person node {person_id} should appear in results via special-type bypass; "
-        f"got ids: {result_ids}"
+
+def _stub_semantic_search(monkeypatch, srv, similarities: dict) -> list:
+    """Stand in for the embedding search with the given {node_id: similarity}.
+
+    Like the real search, it leaves out a row below the ``min_similarity`` it
+    is given, so a below-floor node reaches the merge with NO similarity.
+    Returns a list that gets, per call, the {node_id: similarity} handed back.
+    """
+    calls: list[dict] = []
+
+    def stub(conn, query, top_k, **kwargs):
+        rows = []
+        for node_id, similarity in similarities.items():
+            if similarity < kwargs["min_similarity"]:
+                continue
+            row = conn.execute(
+                "SELECT id, type, claim, confidence, quote_type FROM nodes WHERE id = ?",
+                (node_id,),
+            ).fetchone()
+            rows.append({**dict(row), "similarity": similarity})
+        calls.append({r["id"]: r["similarity"] for r in rows})
+        return rows
+
+    # _search_nodes looks both names up on engram_core, not on server.
+    monkeypatch.setattr(srv.core, "_semantic_search", stub)
+    monkeypatch.setattr(srv.core._embedder, "is_available", lambda: True)
+    return calls
+
+
+def _assert_stub_called(calls: list) -> None:
+    assert calls, (
+        "the semantic search stub was never called: it is not where "
+        "_search_nodes looks the search up, so this test checks nothing"
     )
 
 
 # ---------------------------------------------------------------------------
-# Test 2: special-type node with sim below floor is filtered out
+# Test 1: a person just above the floor is not out-ranked away
 # ---------------------------------------------------------------------------
 
 
-def test_special_types_filtered_out_when_below_sim_floor():
-    """Special-type node is absent when semantic sim < FTS_SIM_FLOOR.
+def test_special_types_bypass_composite_when_sim_above_floor(monkeypatch):
+    """A person just above FTS_SIM_FLOOR surfaces unranked, although 25
+    observations with the same word are far more similar."""
+    srv = fresh_server()
+    floor = srv.core.FTS_SIM_FLOOR
+    keyword = "goodnight"
+    similarities = {
+        _add_obs(srv, f"{keyword} greetings farewell observation node {i:03d}"): 0.9
+        for i in range(25)
+    }
+    person_id = _add_person(srv, f"Sample {keyword} person test", role="test collaborator")
+    similarities[person_id] = floor + 0.01
+    calls = _stub_semantic_search(monkeypatch, srv, similarities)
 
-    Strategy: mock _semantic_search to return the person node with sim=0.25
-    (below FTS_SIM_FLOOR=0.30) and confirm it is dropped during the FTS-merge
-    floor check (the drop happens before the partition, consistent with how
-    all nodes are filtered).
+    result = _search(srv, keyword, use_semantic=True, top_k=10)
+
+    _assert_stub_called(calls)
+    ranked = {n["id"]: n["ranked"] for n in result["results"]}
+    assert ranked.get(person_id) is False, (
+        f"person node {person_id} should surface unranked via the special-type "
+        f"bypass; similarity={similarities[person_id]}, FTS_SIM_FLOOR={floor}; "
+        f"got id -> ranked: {ranked}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Test 2: the similarity floor on special-type nodes
+# ---------------------------------------------------------------------------
+
+
+def _search_person_near_floor(monkeypatch, offset: float):
+    """Search for one person node at similarity FTS_SIM_FLOOR + ``offset``.
+
+    Returns (person_id, result_ids, floor, calls); ``calls`` is what
+    ``_stub_semantic_search`` recorded.
     """
     srv = fresh_server()
-
+    floor = srv.core.FTS_SIM_FLOOR
     keyword = "telescope"
     person_id = _add_person(srv, f"Telescope Astronomer unique person {keyword}")
+    calls = _stub_semantic_search(monkeypatch, srv, {person_id: floor + offset})
 
-    import sys
-    server_module = sys.modules.get("server", srv)
-    original_semantic = server_module._semantic_search
-    original_is_available = server_module._embedder.is_available
-    original_get_emb_config = server_module._get_embedding_config
+    result = _search(srv, keyword, use_semantic=True, top_k=10)
 
-    # Mock: return person node with sim=0.25 (below floor)
-    def low_sim_semantic(conn, query, top_k, **kwargs):
-        return [{"id": person_id, "similarity": 0.25}]
-
-    server_module._semantic_search = low_sim_semantic
-    server_module._embedder.is_available = lambda: True
-    server_module._get_embedding_config = lambda: {"enabled": True}
-
-    try:
-        conn = fresh_conn(srv)
-        try:
-            result = srv._search_nodes(
-                conn, keyword, use_semantic=True, top_k=10,
-            )
-        finally:
-            conn.close()
-    finally:
-        server_module._semantic_search = original_semantic
-        server_module._embedder.is_available = original_is_available
-        server_module._get_embedding_config = original_get_emb_config
-
+    _assert_stub_called(calls)
     result_ids = [n["id"] for n in result["results"]]
+    return person_id, result_ids, floor, calls
+
+
+def test_special_types_filtered_out_when_below_sim_floor(monkeypatch):
+    """A person node whose similarity is below FTS_SIM_FLOOR is absent."""
+    person_id, result_ids, floor, calls = _search_person_near_floor(
+        monkeypatch, offset=-0.05,
+    )
     assert person_id not in result_ids, (
-        f"person node {person_id} should be absent when sim=0.25 < FTS_SIM_FLOOR=0.30; "
-        f"got ids: {result_ids}"
+        f"person node {person_id} should be absent at similarity={floor - 0.05}: "
+        f"stub returned {calls}, FTS_SIM_FLOOR={floor}; got ids: {result_ids}"
+    )
+
+
+def test_special_types_kept_when_at_sim_floor(monkeypatch):
+    """Control for the test above: at the floor, the same node is present."""
+    person_id, result_ids, floor, calls = _search_person_near_floor(
+        monkeypatch, offset=0.0,
+    )
+    assert person_id in result_ids, (
+        f"person node {person_id} should be present: stub returned {calls}, "
+        f"FTS_SIM_FLOOR={floor}; got ids: {result_ids}"
     )
 
 
@@ -254,11 +285,7 @@ def test_generic_types_still_composite_ranked():
 
 
 def test_generic_and_special_both_appear_in_results():
-    """Mixed corpus: generic pipeline (observation_factual) + special bypass (person) merge.
-
-    The person node's composite potential is low but it surfaces via bypass.
-    The observation nodes surface through the normal composite + MMR path.
-    """
+    """Mixed corpus: ranked observations and the unranked person both come back."""
     srv = fresh_server()
 
     keyword = "entropy"
@@ -275,17 +302,16 @@ def test_generic_and_special_both_appear_in_results():
     finally:
         conn.close()
 
-    result_ids = [n["id"] for n in result["results"]]
-    result_types = [n.get("type") for n in result["results"]]
+    ranked = {n["id"]: n["ranked"] for n in result["results"]}
 
     # Person node appears via bypass.
-    assert person_id in result_ids, (
-        f"person {person_id} missing from mixed-corpus results; ids={result_ids}"
+    assert ranked.get(person_id) is False, (
+        f"person {person_id} should be in the results unranked; got {ranked}"
     )
-    # Observation nodes also appear.
-    assert "observation_factual" in result_types, (
-        f"observation_factual missing from mixed-corpus results; types={result_types}"
-    )
+    # Observation nodes also appear, through ranking.
+    assert any(
+        n["type"] == "observation_factual" and n["ranked"] for n in result["results"]
+    ), f"no ranked observation_factual in mixed-corpus results; got {ranked}"
 
 
 # ---------------------------------------------------------------------------
@@ -296,18 +322,13 @@ def test_generic_and_special_both_appear_in_results():
 def test_special_pool_independent_of_tier2_cutoff():
     """Special-type nodes are not subject to the TIER2_MULTIPLIER cap.
 
-    We add more special-type nodes (person + goal) than top_k × TIER2_MULTIPLIER
-    so that if they were subject to the tier-2 cut, some would disappear.
-    Pool size kept under SPECIAL_POOL_CAP so all qualifying nodes surface;
-    cap-trimming behavior has its own dedicated test.
+    More special nodes than top_k × TIER2_MULTIPLIER, and no more than
+    SPECIAL_POOL_CAP, so all of them must surface.
     """
     srv = fresh_server()
 
     keyword = "galaxy"
-    top_k = 3
-    # top_k × TIER2_MULTIPLIER = 12 — add more than 12 special nodes total
-    # to confirm none are cut by tier-2. Stay at or below SPECIAL_POOL_CAP=10
-    # for the all-must-surface assertion; cap behavior covered separately.
+    top_k = 2
     person_ids = []
     for i in range(6):
         pid = _add_person(srv, f"Galaxy Person {keyword} bypass test {i:02d}", role="astronomer")
@@ -318,6 +339,13 @@ def test_special_pool_independent_of_tier2_cutoff():
         gid = _add_goal(srv, f"Study {keyword} formation mechanisms bypass test {i:02d}")
         goal_ids.append(gid)
 
+    special_ids = set(person_ids + goal_ids)
+    tier2_cut = top_k * srv.core.TIER2_MULTIPLIER
+    assert tier2_cut < len(special_ids) <= srv.core.SPECIAL_POOL_CAP, (
+        f"precondition: tier-2 cut {tier2_cut} < {len(special_ids)} special nodes "
+        f"<= SPECIAL_POOL_CAP {srv.core.SPECIAL_POOL_CAP}"
+    )
+
     conn = fresh_conn(srv)
     try:
         result = srv._search_nodes(
@@ -327,10 +355,8 @@ def test_special_pool_independent_of_tier2_cutoff():
         conn.close()
 
     result_ids = set(n["id"] for n in result["results"])
-    special_ids = set(person_ids + goal_ids)
 
-    # All special nodes that matched (all have the keyword) must appear —
-    # 10 specials = SPECIAL_POOL_CAP, so the cap doesn't trim any of them.
+    # All special nodes matched (all have the keyword) and must appear.
     missing = special_ids - result_ids
     assert not missing, (
         f"Special-type nodes {missing} missing despite matching keyword — "
@@ -427,108 +453,93 @@ def test_special_pool_cap_constant_value():
 
 
 # ---------------------------------------------------------------------------
-# Test 6: defensive dedup — no node appears twice
+# Test 6: no node appears twice
 # ---------------------------------------------------------------------------
 
 
-def test_no_double_count_when_same_id_in_both():
-    """No node ID appears twice in the final merged results.
+def test_no_double_count_when_same_id_in_both(monkeypatch):
+    """A keyword hit that semantic search also returns appears once.
 
-    Although types partition cleanly in practice, the dedup guard must hold.
+    Two guards cover this (the ``fts_ids`` filter and the ``seen`` check on
+    semantic-only rows); either one alone keeps the test green. The ``seen``
+    check on keyword rows and the final generic/special check are NOT tested:
+    this search cannot produce the duplicate they would stop.
     """
     srv = fresh_server()
 
     keyword = "recursion"
     person_id = _add_person(srv, f"Recursion Expert {keyword} unique dedup test", role="engineer")
+    calls = _stub_semantic_search(monkeypatch, srv, {person_id: 0.9})
 
-    conn = fresh_conn(srv)
-    try:
-        result = srv._search_nodes(
-            conn, keyword, use_semantic=False, top_k=10,
-        )
-    finally:
-        conn.close()
+    result = _search(srv, keyword, use_semantic=True, top_k=10)
 
-    ids = [n["id"] for n in result["results"]]
-    assert len(ids) == len(set(ids)), (
-        f"Duplicate IDs found in results: {[x for x in ids if ids.count(x) > 1]}"
+    _assert_stub_called(calls)
+    assert person_id in calls[0], f"stub did not return {person_id}: {calls}"
+    rows = [n for n in result["results"] if n["id"] == person_id]
+    assert [n["match_type"] for n in rows] == ["keyword"], (
+        f"{person_id} should appear once, as a keyword hit; "
+        f"got {[(n['id'], n['match_type']) for n in result['results']]}"
     )
 
 
 # ---------------------------------------------------------------------------
-# Test 7: definition and goal also bypass (NEW special types)
+# Test 7: each special type bypasses ranking
 # ---------------------------------------------------------------------------
 
 
-def test_definition_and_goal_also_bypass():
-    """definition and goal nodes also bypass composite+MMR.
+def _add_special(srv, node_type: str, keyword: str, observation_ids: list) -> str:
+    """Create one node of ``node_type`` mentioning ``keyword``, via the public tool."""
+    text = f"{keyword} unique {node_type} bypass test"
+    if node_type == "axiom":
+        return _add_axiom(srv, text)
+    if node_type == "definition":
+        return _add_definition(srv, text, f"A {keyword} is a particle.")
+    if node_type == "goal":
+        return _add_goal(srv, text)
+    if node_type == "person":
+        return _add_person(srv, text)
+    tool, payload = {
+        "conjecture": (srv.engram_add_conjecture, {"claim": text, "basis": "test basis"}),
+        "contradiction": (srv.engram_contradict, {
+            "node_id_a": observation_ids[0],
+            "node_id_b": observation_ids[1],
+            "description": text,
+        }),
+        "lesson": (srv.engram_add_lesson, {
+            "claim": text,
+            "incident_ids": observation_ids[0],
+            "scaffolding_nudge": "test nudge",
+            "logical_chain": "test chain",
+        }),
+        "question": (srv.engram_ask, {"question": text}),
+    }[node_type]
+    r = json.loads(tool(payload_json=json.dumps(payload)))
+    assert "error" not in r, r
+    return r[f"{node_type}_id"]
 
-    These are two of the three NEW types added to SPECIAL_TYPES_BYPASS
-    (the third, person, is covered by tests 1 and 4).
-    """
+
+@pytest.mark.parametrize("node_type", sorted(EXPECTED_SPECIAL_TYPES))
+def test_each_special_type_bypasses_ranking(node_type):
+    """Each special type surfaces unranked from a corpus of 20 observations."""
     srv = fresh_server()
 
     keyword = "fermion"
-    # Add many observations to dominate composite ranking.
-    for i in range(20):
+    observation_ids = [
         _add_obs(srv, f"{keyword} particle physics test observation {i:03d}")
+        for i in range(20)
+    ]
+    node_id = _add_special(srv, node_type, keyword, observation_ids)
 
-    definition_id = _add_definition(srv, f"{keyword} unique definition bypass test",
-                                    f"A {keyword} is a particle with half-integer spin.")
-    goal_id = _add_goal(srv, f"Study {keyword} behavior in quantum fields bypass test")
+    result = _search(srv, keyword, use_semantic=False, top_k=5)
 
-    conn = fresh_conn(srv)
-    try:
-        result = srv._search_nodes(
-            conn, keyword, use_semantic=False, top_k=5,
-        )
-    finally:
-        conn.close()
-
-    result_ids = [n["id"] for n in result["results"]]
-    assert definition_id in result_ids, (
-        f"definition {definition_id} missing from results; ids={result_ids}"
-    )
-    assert goal_id in result_ids, (
-        f"goal {goal_id} missing from results; ids={result_ids}"
+    got = {n["id"]: (n["type"], n["ranked"]) for n in result["results"]}
+    assert got.get(node_id) == (node_type, False), (
+        f"{node_type} {node_id} should surface unranked; got id -> (type, ranked): {got}"
     )
 
 
 # ---------------------------------------------------------------------------
-# Test 8: existing 5 status-bearing types still in special set
-# ---------------------------------------------------------------------------
-
-
-def test_axiom_question_etc_still_in_special_set():
-    """The 5 existing status-bearing types still bypass composite+MMR.
-
-    Verifies axiom (the most concrete to add) surfaces in a corpus dominated
-    by observation_factual with higher composite potential.
-    """
-    srv = fresh_server()
-
-    keyword = "boson"
-    for i in range(20):
-        _add_obs(srv, f"{keyword} hadron strong force test observation {i:03d}")
-
-    axiom_id = _add_axiom(srv, f"{keyword} particle symmetry breaking axiom bypass test")
-
-    conn = fresh_conn(srv)
-    try:
-        result = srv._search_nodes(
-            conn, keyword, use_semantic=False, top_k=5,
-        )
-    finally:
-        conn.close()
-
-    result_ids = [n["id"] for n in result["results"]]
-    assert axiom_id in result_ids, (
-        f"axiom {axiom_id} (existing special type) missing from results; ids={result_ids}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Test 9: engram_surface routes person/definition/goal to special_nodes
+# Test 8: engram_surface routes person/definition/goal to special_nodes
 # ---------------------------------------------------------------------------
 
 
@@ -578,7 +589,7 @@ def test_engram_surface_routes_person_definition_goal_to_special_nodes():
 
 
 # ---------------------------------------------------------------------------
-# Test 10: SPECIAL_TYPES_BYPASS constant has exactly the 8 expected types
+# Test 9: SPECIAL_TYPES_BYPASS constant has exactly the 8 expected types
 # ---------------------------------------------------------------------------
 
 
