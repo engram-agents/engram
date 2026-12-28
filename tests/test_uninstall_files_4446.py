@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -484,6 +485,117 @@ def test_b8_symlinked_cache_dir_is_left_and_its_target_survives(rig):
     out = _ok(rig.run())
     assert rig.cache.is_symlink() and keep.exists()
     assert _block_lines(out, "Left alone:", "B8", "symlink"), out
+
+
+# ---- B8 in a dry run (#4940): the CLI remove step is only announced, so B8's answer must not read the
+# registry as it stands but say what the real run will do. The stub `claude` really empties the registry.
+
+_ROW_LINE = re.compile(r"^(?:\[[^\]]*\])?\s*(?:\(dry-run\) would remove|Removed): .* \(([A-Z]\d+)(?:;|\))")
+
+
+def _removed_rows(out: str) -> set:
+    """Row ids the Files-and-links block marks removed (real run) or would-remove (dry run)."""
+    return {m.group(1) for ln in _block(out).splitlines() if (m := _ROW_LINE.match(ln))}
+
+
+def _full_state(rig: FRig) -> None:
+    """Every removable file row present at once, with the registry still listing engram-local."""
+    rig.link(rig.eh / "tools", rig.plugin_root / "tools")
+    rig.link(rig.eh / "hooks", rig.plugin_root / "hooks")
+    rig.link(rig.viz_link, rig.plugin_root / "tools" / "operator-setup-viz.sh")
+    _cache(rig)
+    rig.known.write_text(json.dumps({"engram-local": {}}))
+    _venv(rig)
+
+
+def test_b8_dry_run_and_real_run_remove_the_same_rows(rig, tmp_path):
+    other = FRig(tmp_path / "second")
+    try:
+        for r in (rig, other):
+            _full_state(r)
+        dry = _ok(rig.run("--dry-run", "--purge-venv", skip_cli=False))
+        real = _ok(other.run("--purge-venv", skip_cli=False))
+        dry_rows, real_rows = _removed_rows(dry), _removed_rows(real)
+        assert {"B8", "C3", "C4", "B16", "C6"} <= real_rows, real  # the comparison has content
+        assert dry_rows == real_rows, (dry_rows ^ real_rows, dry, real)
+    finally:
+        other.teardown()
+
+
+def test_b8_dry_run_line_says_would_remove_and_names_the_condition(rig):
+    c = _cache(rig)
+    rig.known.write_text(json.dumps({"engram-local": {}}))
+    out = _ok(rig.run("--dry-run", skip_cli=False))
+    assert c.exists()
+    assert not _block_lines(out, "Left alone:", "B8"), out
+    assert _block_lines(out, "(dry-run) would remove:", "(B8;", "removed only if the CLI remove step clears engram-local from", str(rig.known)), out
+
+
+def test_b8_dry_run_without_claude_on_path_says_left_alone_and_the_real_run_leaves_it(rig, tmp_path):
+    other = FRig(tmp_path / "second")
+    try:
+        for r in (rig, other):
+            _cache(r)
+            r.known.write_text(json.dumps({"engram-local": {}}))
+        env = {"PATH": _path_without(rig, "claude")}
+        dry = _ok(rig.run("--dry-run", skip_cli=False, extra_env=env))
+        real = _ok(other.run(skip_cli=False, extra_env={"PATH": _path_without(other, "claude")}))
+        assert "'claude' not on PATH" in real  # the premise: the CLI step did not run
+        assert rig.cache.exists() and other.cache.exists()
+        assert _block_lines(dry, "Left alone:", "B8", "claude is not on PATH"), dry
+        assert not _block_lines(dry, "would remove", "B8"), dry
+        assert _block_lines(real, "Left alone:", "B8"), real
+        assert _removed_rows(dry) == _removed_rows(real)
+    finally:
+        other.teardown()
+
+
+def test_b8_nothing_to_uninstall_path_dry_run_and_real_run_agree_on_a_listed_registry(rig, tmp_path):
+    other = FRig(tmp_path / "second")
+    try:
+        for r in (rig, other):
+            r.nothing_to_uninstall()
+            _cache(r)
+            r.known.write_text(json.dumps({"engram-local": {}}))
+        dry = _ok(rig.run("--dry-run", skip_cli=False))
+        real = _ok(other.run(skip_cli=False))
+        assert "Nothing to uninstall" in dry and "Nothing to uninstall" in real
+        assert not rig.claude_log() and not other.claude_log(), "the CLI step does not run on this path"
+        assert rig.cache.exists() and other.cache.exists()
+        assert _block_lines(dry, "Left alone:", "B8", "does not run"), dry
+        assert not _block_lines(dry, "would remove", "B8"), dry
+        assert _block_lines(real, "Left alone:", "B8"), real
+        assert _removed_rows(dry) == _removed_rows(real)
+    finally:
+        other.teardown()
+
+
+def test_b8_dry_run_with_skip_cli_is_still_left_alone(rig):
+    c = _cache(rig)
+    rig.known.write_text(json.dumps({"engram-local": {}}))
+    out = _ok(rig.run("--dry-run"))  # --skip-cli
+    assert c.exists()
+    assert _block_lines(out, "Left alone:", "B8", "--skip-cli"), out
+    assert not _block_lines(out, "would remove", "B8"), out
+
+
+def test_b8_dry_run_wording_is_conditional_because_the_cli_remove_may_fail(rig, tmp_path):
+    # The dry run cannot know the CLI remove will fail. What keeps its line honest is that it says
+    # "only if ... clears": assert that wording, and that the real run on the same state leaves B8.
+    other = FRig(tmp_path / "second")
+    try:
+        for r in (rig, other):
+            _cache(r)
+            r.known.write_text(json.dumps({"engram-local": {}}))
+            (r.state / "claude_fails").write_text("")
+        dry = _ok(rig.run("--dry-run", skip_cli=False))
+        real = _ok(other.run(skip_cli=False))
+        assert other.cache.exists() and rig.cache.exists()
+        assert _block_lines(real, "Left alone:", "B8", "did not clear it"), real
+        (line,) = _block_lines(dry, "(B8;")
+        assert "only if" in line and "clears engram-local" in line, line
+    finally:
+        other.teardown()
 
 
 # =================================================================================== B3 cleanupPeriodDays
