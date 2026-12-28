@@ -30,8 +30,8 @@ Why a module of its own (design seat ruling B, three conditions):
      `engramd.tool_reads_via_owner` or `engramd.embedding_reads_via_owner`, OFF, the default) or asks the engramd
      owner to run it (flag ON).
   3. The connection seam is `engram_core._get_db`: a caller that LENDS a connection (`engram_core.lend_connection`)
-     makes every `_get_db()` in a body return it. In the owner that is a `LentConnection.for_read` over a dedicated
-     `query_only` connection, so the same body that opens the store directly in `server` reads on the owner's connection
+     makes every `_get_db()` in a body return it. In the owner that is a `LentConnection.for_read` over one of two dedicated
+     `query_only` connections (the lanes `light` and `heavy`), so the same body that opens the store directly in `server` reads on the owner's connection
      there. No body opens a connection of its own to `knowledge.db`.
 
 This module must import NEITHER `server` NOR `fastmcp`: the owner imports it (lazily, `engramd_owner._engram_tool_reads`)
@@ -95,6 +95,41 @@ def pattern_texts(conn, payload_json):
     has just asked for a text that was not lent, so it parsed and named a known pattern."""
     params, _ = _parse_payload(payload_json)
     return _query_mod._pattern_texts(conn, **params)
+
+
+def surface_asks_semantic(payload_json):
+    """For the owner (#5297): True iff the `engram_surface` body would run this payload and search by embedding.
+    False for a payload the body refuses, and for `"semantic": false` (exactly JSON false): neither needs the
+    vector index."""
+    params, err = _parse_payload(payload_json)
+    if err or set(params) - _SURFACE_FIELDS or "query" not in params:
+        return False
+    return params.get("semantic", True) is not False
+
+
+def query_asks_semantic(payload_json):
+    """`surface_asks_semantic` for `engram_query`, which has no `semantic` field: every call it runs searches."""
+    params, err = _parse_payload(payload_json)
+    return not (err or set(params) - _QUERY_FIELDS or "query" not in params)
+
+
+def pattern_needs_index(payload_json):
+    """For the owner (#5297): True iff the `engram_query_pattern` body would run this payload and its pattern
+    searches by embedding. A payload the body refuses, or fails on, is False, so it gets the body's own answer."""
+    params, err = _parse_payload(payload_json)
+    if err or set(params) - _QUERY_PATTERN_FIELDS:
+        return False
+    name, preset = params.get("pattern_name"), params.get("preset", "balanced")
+    if not isinstance(name, str) or name not in _query_mod.EMBEDDING_PATTERNS:
+        return False
+    if not isinstance(preset, str) or preset not in _query_mod.PATTERN_QUERY_PRESETS:
+        return False
+    try:
+        _query_mod._pattern_params(preset, **{
+            k: v for k, v in params.items() if k.endswith("_override")})
+    except TypeError:
+        return False  # an override the body cannot compare
+    return True
 
 
 def hold_pattern_telemetry(into):

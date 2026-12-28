@@ -2306,8 +2306,10 @@ def _search_nodes(
 
     # #5453: a FAILED search is said in the reply. An empty text (`nothing_to_embed`) or an embedder that is
     # not there is no failure. The key is absent otherwise.
-    if failed_reason in ("no_query_vector", "search_failed"):
+    if failed_reason in ("no_query_vector", "search_failed", "vector_index_unavailable"):
         base_result["semantic_search_failed"] = True
+    if failed_reason == "vector_index_unavailable":  # #5297: the owner's search says its own cause
+        base_result["semantic_search_note"] = core.SEMANTIC_SEARCH_NO_INDEX_NOTE
 
     if return_debug:
         # Build per_result list in the same order as output (post-sort).
@@ -2789,7 +2791,7 @@ def _named_persons(conn, query: str) -> "tuple[list[dict], int]":
 def _note_failed_search(reply: dict, search: dict) -> None:
     """Add `semantic_search` to `reply` iff `_search_nodes` reported a failed semantic search (#5453)."""
     if search.get("semantic_search_failed"):
-        reply["semantic_search"] = core.SEMANTIC_SEARCH_FAILED_NOTE
+        reply["semantic_search"] = search.get("semantic_search_note", core.SEMANTIC_SEARCH_FAILED_NOTE)
 
 
 def _surface_impl(
@@ -4076,6 +4078,11 @@ def _pattern_params(
     return params
 
 
+# #5438: the patterns that search by embedding, the ones `_pattern_texts` has a list for. #5297: in the owner these
+# need the vector index.
+EMBEDDING_PATTERNS = frozenset({"open_question_answerable", "recent_resolution_echo"})
+
+
 def _pattern_texts(
     conn,
     pattern_name: str,
@@ -4088,10 +4095,11 @@ def _pattern_texts(
     """The texts the body of `pattern_name` asks the embedder for. Takes the named arguments of
     `_query_pattern_impl`; no list depends on them but the name. KeyError for a pattern without a list."""
     # Each list is called by name: the telemetry gate follows a call by name, and cannot follow one through a table.
-    if pattern_name == "open_question_answerable":
-        return _texts_open_question_answerable(conn)
-    if pattern_name == "recent_resolution_echo":
-        return _texts_recent_resolution_echo(conn)
+    if pattern_name in EMBEDDING_PATTERNS:
+        if pattern_name == "open_question_answerable":
+            return _texts_open_question_answerable(conn)
+        if pattern_name == "recent_resolution_echo":
+            return _texts_recent_resolution_echo(conn)
     raise KeyError(pattern_name)
 
 
