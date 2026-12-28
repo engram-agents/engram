@@ -158,6 +158,10 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- `check_stubbed_signatures.py` no longer takes a `def` line that only moved its indentation for a changed signature,
+  which could select every test file that names the module. A signature written over several lines, and a move into or
+  out of module level, still count. A function that moves between a class and another function with the same parameters
+  is no longer selected (part of #5481).
 - When the semantic search behind `engram_surface` or `engram_query` fails (the embedding model gives no vector for a
   non-empty text, or the search ends in an error), the reply no longer drops the keyword hits and reads as if nothing
   matched: it ranks them by keywords and carries `"semantic_search": "failed; only keywords were searched"`, also when
