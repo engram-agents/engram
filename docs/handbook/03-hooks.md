@@ -124,7 +124,7 @@ Based on tracked file inventory (`git ls-files hooks/claude/`, 19 tracked files)
 
 ### **3.3 engram-surface-hook.py**
 
-**what** — Shallow ENGRAM recall nudge: semantic + keyword search via persistent recall-daemon (Unix socket) or FTS fallback. Connects to engram-surface-daemon.py for fast sentence-transformer embedding queries. Also injects prompt-counter tracking, nap warnings (drowsiness from context_tracker), warm-briefing pointer (post-compact), feeling-nudge marker, repair-pending marker, error-pattern alerts, and MCP-offline health warning.
+**what** — Shallow ENGRAM recall nudge: semantic + keyword search via persistent recall-daemon (Unix socket) or FTS fallback. Connects to engram-surface-daemon.py for fast sentence-transformer embedding queries. A refused recall prints one line with the reason and asks for no daemon relaunch. Also injects prompt-counter tracking, nap warnings (drowsiness from context_tracker), warm-briefing pointer (post-compact), feeling-nudge marker, repair-pending marker, error-pattern alerts, and MCP-offline health warning.
 
 **how** — Entry point: main() (700–847). Key operations:
 - Daemon socket connection: _socket_query() (550–640) sends {"query": "...", "top_k": 10} to SOCKET_PATH (recall-daemon.sock), timeout 2s, falls back to FTS on error.
@@ -426,7 +426,7 @@ it is now removed.
 
 ## **8. Daemon Process — engram-surface-daemon.py**
 
-**what** — Persistent Unix-socket daemon that loads sentence-transformers model into memory and serves engram_surface queries. Requests arrive via newline-delimited JSON ({"query": "...", "top_k": 10}), responses are {"status": "ok", "result": {...}} or {"status": "error", "message": "..."}. Auto-exits after IDLE_TIMEOUT=28800s (8 hours) without queries. Thread-per-connection model; handles multiple concurrent surface-hook queries.
+**what** — Persistent Unix-socket daemon that loads sentence-transformers model into memory and serves engram_surface queries. Requests arrive via newline-delimited JSON ({"query": "...", "top_k": 10}), responses are {"status": "ok", "result": {...}}, {"status": "refused", "kind": ..., "reason": ..., "detail": ...} (the recall was refused or failed, so it is not an answer about the graph) or {"status": "error", "message": "..."}. Both hooks that read the socket decode a reply with `_hooklib.read_daemon_reply`, which also recognises a refusal wrapped as `ok`. Auto-exits after IDLE_TIMEOUT=28800s (8 hours) without queries. Thread-per-connection model; handles multiple concurrent surface-hook queries.
 
 **how** — Entry point: main() (lines 155+). Key operations:
 - Socket setup: lines 155–180 create AF_UNIX socket at SOCKET_PATH, bind/listen.
@@ -490,6 +490,20 @@ it is not in `hooks/hooks.json`. After a tool that creates a node, it appends on
 `model-record/agy.jsonl` under the ENGRAM home, saying which model made the call. It prints `{}` and exits 0 on every
 path, and never replaces a tool's output. `engram-model-record-report.py` reads the file. Built from the vendor's
 documentation; not run inside Antigravity (#3074). Tests: test_agy_model_record.py.
+
+---
+
+## **9c. Antigravity SessionStart and PreInvocation Hook — engram-agy-context.py**
+
+Ships only in the `antigravity` bundle, wired by the root `hooks.json` the build writes (group `engram-context`); it is
+not in `hooks/hooks.json`. It runs a fixed list of shared hooks from its own folder, one after the other, and hands
+their text to the harness as one `systemMessage` of at most 4,000 characters, under a fixed frame. At SessionStart it
+runs the two start scripts, the session-start hook and the state hook. At PreInvocation it runs the time bar and the
+recall hook, only for the first model call of a user turn in a top-level conversation. It prints one JSON object and
+exits 0 on every path, names a job that did not answer, and writes no file. The Stop hooks do not run there yet, nor
+does the speaker-identity hook. A new SessionStart, UserPromptSubmit or Stop hook must be added to its job table or to
+the left-out list in the tests. Built from the vendor's documentation; no model has seen it (#3074). Tests:
+test_agy_context.py.
 
 ---
 

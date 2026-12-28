@@ -21,7 +21,8 @@ Coverage:
       the memory stays as it was, and recall comes back with the lock
   16. a call under cooldown writes nothing
   17. a rendered gate-passing fire appends one ledger line (#1749)
-  18. a gate-pass with zero daemon matches appends outcome "no_matches" (#1749)
+  18. a gate-pass with zero daemon matches appends outcome "no_matches" (#1749),
+      and one that got no answer from the daemon appends "no_answer" (#5463)
   19. a ledger write failure never breaks the recall return value (#1749)
   20. hook_input=None names no mind: no recall and nothing on disk
   21. a ledger entry-CONSTRUCTION failure never breaks the recall return
@@ -599,13 +600,27 @@ def test_ledger_appends_no_matches_outcome(tmp_path, monkeypatch):
     hook = _load_hook(str(tmp_path))
     _enable(hook, str(tmp_path))
     _stub_idf([["zeta"]])
-    monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: None)
+    monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: {"match_count": 0})
 
     assert hook.check_in_turn_recall("zeta call", PAYLOAD) == ""
 
     entries = _read_ledger(hook)
     assert len(entries) == 1
     assert entries[0]["outcome"] == "no_matches"
+    assert entries[0]["rendered_ids"] == []
+
+
+def test_ledger_appends_no_answer_outcome(tmp_path, monkeypatch):
+    hook = _load_hook(str(tmp_path))
+    _enable(hook, str(tmp_path))
+    _stub_idf([["zeta"]])
+    monkeypatch.setattr(hook, "_query_recall_daemon", lambda q, top_k=5: None)
+
+    assert hook.check_in_turn_recall("zeta call", PAYLOAD) == ""
+
+    entries = _read_ledger(hook)
+    assert len(entries) == 1
+    assert entries[0]["outcome"] == "no_answer"
     assert entries[0]["rendered_ids"] == []
 
 

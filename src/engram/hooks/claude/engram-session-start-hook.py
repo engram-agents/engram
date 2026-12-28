@@ -1577,7 +1577,8 @@ FOCUS_LIST_CAP = 15  # mirrors engram_focus.FOCUS_LIST_CAP (write-side enforced 
 # tiny -- _P_MUST now sits ahead of _P_FOCUS per #127 r3, so it is no
 # longer at risk from this mechanism the way _P_REST still is).
 #
-# FOCUS_FLOOR: the minimum focus_cap this hook will ever compute, even when
+# FOCUS_FLOOR: the minimum focus_cap, except with a handed budget
+# (antigravity), where there is no floor (see _main_impl). It applies even when
 # the OTHER blocks (_P_HEALTH/_P_MUST/_P_REST minus tool-caps) alone already
 # consume more than the budget. 1,500 chars is roughly 15-20 short
 # focus-entry lines -- enough for the reader to see WHAT is pinned even in a
@@ -2090,14 +2091,13 @@ def _focus_cut_marker(k: int) -> str:
     is gone.
 
     A fixed, one-line format (never multi-line, never carries a path -- the
-    overflow file is always named on the trailer, which is always line 1 of
-    the emitted additionalContext, so repeating the path here would be
-    redundant with a fact the reader already has by the time they reach
-    this marker).
+    overflow file is named on the trailer, which is line 1 of the emitted
+    additionalContext except inside the antigravity adapter's text, so
+    repeating the path here would be redundant).
     """
     return (
         f"  …(+{k} more focused nodes cut — full focus list is in the "
-        "overflow file named on the first line)"
+        f"overflow file {_overflow_file_place()})"
     )
 
 
@@ -2820,6 +2820,15 @@ def tool_capability_index_block() -> str:
 TOOL_SHORT_BLOCK_MAX = 1200
 
 
+def _overflow_file_place() -> str:
+    """How a line of this text says where the overflow file's path is."""
+    if _runtime_platform() == "antigravity":
+        # #3074: there the first line is the adapter's count, which names no file. This text's own count
+        # line reads "... cut — see <path>". Not longer than the other phrase: room is short there.
+        return "named after 'cut — see'"
+    return "named on the first line"
+
+
 def tool_capability_short_block() -> str:
     """Render a SHORT, names-only index of every registered ENGRAM tool.
 
@@ -2864,8 +2873,8 @@ def tool_capability_short_block() -> str:
 
         return (
             f"ENGRAM tools ({len(names)}; fetch a tool's schema before first "
-            "use; one-line purposes for each are in the overflow file named "
-            "on the first line): " + ", ".join(names)
+            "use; one-line purposes for each are in the overflow file "
+            f"{_overflow_file_place()}): " + ", ".join(names)
         )
     except Exception:
         # Hook discipline: never surface tool-capability-index errors at
@@ -3486,7 +3495,7 @@ def auto_sleep_must_line() -> str:
         "[Auto-sleep: call CronList on your FIRST prompt; if no job's prompt "
         'contains "AUTO-SLEEP NIGHTLY", register it with the full cron prompt '
         "in the full auto-sleep block below, or, if that block was cut, "
-        "in the overflow file named on the first line.]"
+        f"in the overflow file {_overflow_file_place()}.]"
     )
 
 
@@ -4056,11 +4065,15 @@ def _main_impl() -> None:
             f"transcript at {marker['transcript_path']}]"
         )))
     if source == "startup":
+        if _runtime_platform() == "antigravity":
+            # #3074: that harness reads no CLAUDE.md, so the line names the files.
+            _reading = f"read {WARM_BRIEFING_PATH}, then the newest history file"
+        else:
+            _reading = "follow your Session Start Reading list in ~/.claude/CLAUDE.md"
         _blocks.append((_P_MUST, (
             "[Session start reading — before responding to the first task "
-            "(even if a user task is already waiting), follow your Session "
-            "Start Reading list in ~/.claude/CLAUDE.md. Read first, respond "
-            "second.]"
+            f"(even if a user task is already waiting), {_reading}. Read first, "
+            "respond second.]"
         )))
     else:
         _blocks.append((_P_MUST, (
@@ -4758,6 +4771,14 @@ def _main_impl() -> None:
 
     _harness_name = detect_harness()
     _budgets = get_harness_budgets(_harness_name)
+    _handed_budget = False
+    if _runtime_platform() == "antigravity":
+        # #3074: there the adapter puts its own lines and other hooks' lines around this text and names
+        # the space that is left.  Only ever smaller; anything else is ignored.
+        _left = hook_input.get("engram_context_budget")
+        if type(_left) is int and 1 <= _left <= _budgets["budget"]:
+            _budgets = {**_budgets, "budget": _left, "head_budget": min(_budgets["head_budget"], _left)}
+            _handed_budget = True
 
     # `head` -- a short tl;dr naming the session id and every _P_HEALTH
     # warning line (the "what was cut" half of the tl;dr is the trailer's
@@ -4827,12 +4848,20 @@ def _main_impl() -> None:
     # two joins on either side of wherever focus itself lands -- are
     # covered by TRAILER_RESERVE's own margin (see that constant's
     # docstring for the exact accounting), not recomputed here.
+    # With a handed budget only the health and must-keep blocks are counted.
     _reserve = sum(len(_text) for _, _text in _blocks)
     if len(_blocks) > 1:
         _reserve += len(_blocks) - 1
 
+    _focus_floor = FOCUS_FLOOR
+    if _handed_budget:
+        # #3074: a handed budget is small. Focus goes before the other blocks, so room is kept for the
+        # health and must-keep blocks only. No floor: a focus block that does not fit is dropped
+        # whole, its "+K more" line with it.
+        _reserve = sum(len(_text) + 1 for _class, _text in _blocks if _class <= _P_MUST)
+        _focus_floor = 0
     _focus_cap = _budgets["budget"] - len(_head_text) - _reserve - TRAILER_RESERVE
-    _focus_cap = max(_focus_cap, FOCUS_FLOOR)
+    _focus_cap = max(_focus_cap, _focus_floor)
 
     # `_pending_full_focus`: the FULL, untruncated focus text, appended as
     # its own extra body item (see below) placed just BEFORE the

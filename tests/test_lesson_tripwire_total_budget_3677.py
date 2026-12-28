@@ -438,7 +438,14 @@ def test_c2_differential_byte_identical_when_everything_fits(flat, tmp_path, i):
         assert _norm(n.out["stdout"]) == _norm(d.out["stdout"])
     else:
         assert n.out["stdout"] == d.out["stdout"], "stdout must be byte-identical"
-    assert _snapshot(n) == _snapshot(d)
+    expected = _snapshot(d)
+    if sc.get("response") is None:  # engram 5463: no answer has its own outcome and ledger source
+        for fire in expected["fires"]:
+            if fire["outcome"] == "no_matches":
+                fire["outcome"] = "no_answer"
+        for route in expected["routes"]:
+            route["source"] = "no_answer"
+    assert _snapshot(n) == expected
     # The shown record: the base hook hands the current helper a session id, which names no mind, so its
     # side keeps none (engram 5368). The new record holds what the base rendered, no line for no ids.
     assert [row["ids"] for row in n.shown()] == [f["rendered_ids"] for f in d.fires() if f["rendered_ids"]]

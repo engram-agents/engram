@@ -3,7 +3,7 @@
 The bundle shape follows the vendor's plugin docs: a manifest at
 ``.antigravity-plugin/plugin.json`` with no keys outside the vendor schema, a
 root ``mcp_config.json``, a root ``hooks.json`` in the vendor's native format
-(the model record hook only), no Claude Code ``.mcp.json`` or
+(the model record hook and the context hook), no Claude Code ``.mcp.json`` or
 ``hooks/hooks.json``, no agents and no output styles. Skills that name Claude
 Code things carry a note. The F10 tests cover the build side of the model
 record.
@@ -77,13 +77,25 @@ def _expected_names(text: str) -> list[str]:
 RECORD_HOOK = "engram-agy-model-record.py"
 RECORD_REPORT = "engram-model-record-report.py"
 RECORD_COMMAND = f'"$HOME/.engram/venv/bin/python3" -B ./hooks/{RECORD_HOOK}'
+CONTEXT_HOOK = "engram-agy-context.py"
+CONTEXT_COMMAND = f'"$HOME/.engram/venv/bin/python3" -B ./hooks/{CONTEXT_HOOK}'
+
+
+def _context_hooks(prefix: str = "") -> dict:
+    return {
+        event: [{"type": "command", "command": f"{prefix}{CONTEXT_COMMAND} {event}", "timeout": timeout}]
+        for event, timeout in (("SessionStart", 55), ("PreInvocation", 20))
+    }
 
 
 def _hooks_json(command: str) -> dict:
-    return {"engram-model-record": {"PostToolUse": [{
-        "matcher": "call_mcp_tool|mcp_.*",
-        "hooks": [{"type": "command", "command": command, "timeout": 10}],
-    }]}}
+    return {
+        "engram-model-record": {"PostToolUse": [{
+            "matcher": "call_mcp_tool|mcp_.*",
+            "hooks": [{"type": "command", "command": command, "timeout": 10}],
+        }]},
+        "engram-context": _context_hooks(),
+    }
 
 
 def _build(out: str, target: str = "antigravity", tier: str = "convenience", **kw) -> str:
@@ -188,7 +200,7 @@ def test_absent_and_present(tmp_path, tier):
         assert not os.path.exists(os.path.join(agy, rel)), rel
     for rel in ("launch-engram-server.sh", "plugin.json", "platform.json"):
         assert os.path.isfile(os.path.join(agy, rel)), rel
-    assert _hook_scripts(agy) == _hook_scripts(cc) | {RECORD_HOOK}
+    assert _hook_scripts(agy) == _hook_scripts(cc) | {RECORD_HOOK, CONTEXT_HOOK}
     assert _hook_scripts(agy)
     assert _skills(agy) == _skills(cc)
 
@@ -411,6 +423,8 @@ def test_f10_engram_home_reaches_the_hook_through_sh(tmp_path):
     agy = _build(str(tmp_path / "out"), tier="essential", engram_home=str(home))
     command = _json(os.path.join(agy, "hooks.json"))["engram-model-record"]["PostToolUse"][0]["hooks"][0]["command"]
     assert command == f"ENGRAM_HOME={shlex.quote(str(home))} {RECORD_COMMAND}"
+    assert _json(os.path.join(agy, "hooks.json"))["engram-context"] == _context_hooks(
+        f"ENGRAM_HOME={shlex.quote(str(home))} ")
     server = _json(os.path.join(agy, "mcp_config.json"))["mcpServers"]["engram"]
     assert server["env"] == {"ENGRAM_HOME": str(home)}
 
@@ -450,7 +464,7 @@ def test_f10_build_fails_when_the_script_is_missing(tmp_path):
 
 @pytest.mark.parametrize("command", ["true", '"$HOME/.engram/venv/bin/python3" -B ./hook.py'])
 def test_f10_build_fails_when_no_command_names_a_hook(tmp_path, monkeypatch, command):
-    monkeypatch.setattr(engine, "antigravity_record_command", lambda _home: command)
+    monkeypatch.setattr(engine, "antigravity_hook_command", lambda *_a: command)
     with pytest.raises(RuntimeError, match="names no hook"):
         _build(str(tmp_path / "out"))
 
