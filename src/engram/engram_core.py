@@ -30,6 +30,7 @@ import re
 import signal
 import socket
 import sqlite3
+import string
 import subprocess
 import sys
 import textwrap
@@ -9087,7 +9088,8 @@ def _sanitize_fts_query(text: str, conn: sqlite3.Connection | None = None) -> Op
     bootstrap), falls back to the legacy whitespace-split + AND behavior so
     callers without DB access still get a valid (if weak) query.
 
-    Returns None if no valid keywords remain (caller should skip FTS).
+    Returns None if no valid keywords remain (caller should skip FTS). Through
+    the fallback, None also means "too many different words".
     """
     if conn is None:
         return _sanitize_fts_query_legacy(text)  # preserved as a fallback
@@ -9123,16 +9125,45 @@ def _sanitize_fts_query(text: str, conn: sqlite3.Connection | None = None) -> Op
     return " OR ".join(pairs)
 
 
+# The keyword fallback ANDs its words, so a hit needs one memory that contains all
+# of them. A text with more distinct words than this gets no keyword search.
+FTS_FALLBACK_MAX_TERMS = 2000
+
+# The characters stripped from a word's ends when the keyword fallback compares
+# words. FTS5's unicode61 must treat each one as a separator, so this is a fixed
+# list: not every Unicode punctuation or symbol character is one.
+FTS_WORD_EDGE_CHARS = string.punctuation + (
+    "\u201c\u201d\u201e\u2018\u2019\u201a"  # curly double and single quotes, low-9 forms
+    "\u00ab\u00bb\u2039\u203a"              # angle quotes, double and single
+    "\u2013\u2014\u2026\u2022"              # en dash, em dash, ellipsis, bullet
+    "\u00a1\u00bf"                          # inverted exclamation and question marks
+)
+
+
 def _sanitize_fts_query_legacy(text: str) -> Optional[str]:
     """Legacy whitespace-split + AND behavior. Kept as fallback for callers
-    without DB access (tests, bootstrap, or engram_idf errors)."""
-    tokens = text.split()
-    quoted = []
-    for t in tokens:
+    without DB access (tests, bootstrap, or engram_idf errors).
+
+    Each word is sent once, in first-seen order and spelling. Two tokens are
+    the same word when they match after dropping `"`, stripping
+    FTS_WORD_EDGE_CHARS from both ends and then lowercasing what is left, only if
+    it is ASCII: FTS5's case table is older than Python's, so lower() can merge
+    two words that FTS5 keeps apart. Returns None for no words, or for more than
+    FTS_FALLBACK_MAX_TERMS distinct words."""
+    terms: dict[str, str] = {}
+    for t in text.split():
         cleaned = t.replace('"', '')
-        if cleaned:
-            quoted.append(f'"{cleaned}"')
-    return ' '.join(quoted) if quoted else None
+        if not cleaned:
+            continue
+        key = cleaned.strip(FTS_WORD_EDGE_CHARS)
+        if key.isascii():
+            key = key.lower()
+        if key in terms:
+            continue
+        terms[key] = f'"{cleaned}"'
+        if len(terms) > FTS_FALLBACK_MAX_TERMS:
+            return None
+    return ' '.join(terms.values()) if terms else None
 
 
 def _get_memory_config() -> dict:
