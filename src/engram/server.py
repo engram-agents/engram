@@ -1685,10 +1685,10 @@ mcp.tool = _timing_mcp_tool
 # ---------------------------------------------------------------------------
 # engram_stats, engram_list_focused, engram_focus_sets and engram_list.
 # Their bodies are in engram_tool_reads.py; each wrapper below calls `_tool_read`. engram_scan_emergence,
-# engram_embedding_cluster and engram_diagnose are NOT among them: each stays here exactly as on dev. The first two are
-# pure-Python pairwise cosine loops that the owner's statement deadline cannot stop (scan_emergence: issue 5323;
-# embedding_cluster joins after its loop uses the one-pass similarity matrix); diagnose would hold the single tool-read
-# lock for its whole run (issue 5325).
+# engram_embedding_cluster and engram_diagnose are NOT among them: each stays here. The first two compute pairwise
+# cosine similarity in Python or numpy, which the owner's statement deadline cannot stop (scan_emergence: issue 5323;
+# embedding_cluster now uses the one-pass similarity matrix and has not joined yet); diagnose would hold the single
+# tool-read lock for its whole run (issue 5325).
 #
 #   * Flag `engramd.tool_reads_via_owner` OFF (the default; NOT in DEFAULT_ON): the body runs in this process, exactly
 #     as before the move.
@@ -8708,15 +8708,22 @@ def engram_embedding_cluster(payload_json: str) -> str:
         if px != py:
             parent[py] = px
 
-    pair_count = 0
     n = len(embedded_ids)
-    for i in range(n):
-        for j in range(i + 1, n):
-            a, b = embedded_ids[i], embedded_ids[j]
-            sim = core.EmbeddingManager.cosine_similarity(id_to_vec[a], id_to_vec[b])
-            pair_count += 1
-            if sim >= threshold:
-                _union(a, b)
+    pair_count = n * (n - 1) // 2
+    if pair_count:
+        vecs = [id_to_vec[nid] for nid in embedded_ids]
+        sim_matrix = _epistemic_mod._scan_similarity_matrix(vecs)
+        for i in range(n):
+            row = sim_matrix[i]
+            for j in range(i + 1, n):
+                sim = row[j]
+                # The matrix normalises before the dot product, so it can differ
+                # from cosine_similarity by a few ulps. Next to the threshold,
+                # cosine_similarity on the stored vectors decides.
+                if abs(sim - threshold) <= 1e-9:
+                    sim = core.EmbeddingManager.cosine_similarity(vecs[i], vecs[j])
+                if sim >= threshold:
+                    _union(embedded_ids[i], embedded_ids[j])
 
     # Collect groups.
     groups: dict[str, list[str]] = {}

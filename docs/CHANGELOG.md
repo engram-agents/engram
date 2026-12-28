@@ -86,6 +86,9 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- `engram_embedding_cluster` compares its nodes in one similarity matrix instead of one cosine call per pair, so
+  large inputs are much faster. Pairs within 1e-9 of the threshold are still decided by the old per-pair
+  calculation, so the clusters are unchanged (part of #5297).
 - Counting uncited observations is faster. `engram_diagnose` and `engram_reflect` now look up the citing
   derivation or theory with a join, which took seconds on a store of about 20,000 nodes and now takes
   milliseconds. The counts and the reflect list are identical to before (part of #5325).

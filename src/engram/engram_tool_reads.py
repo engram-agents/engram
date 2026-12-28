@@ -8,9 +8,9 @@ them (`engram_core.lend_vectors`). The server routes `engram_surface` and `engra
 hit). A query_pattern call cannot know its texts in advance: `pattern_texts` names them for the owner.
 NOT here (they stay on the server):
 engram_sign (its body reads the CALLING process's environment and plugin root), engram_cascade_frontier
-(it already asks the owner), engram_scan_emergence and engram_embedding_cluster (each a pure-Python pairwise cosine loop
-that the owner's statement deadline cannot stop, holding the single tool-read lock for its whole run; scan_emergence is
-tracked in issue 5323, embedding_cluster joins after its loop uses the one-pass similarity matrix) and engram_diagnose
+(it already asks the owner), engram_scan_emergence and engram_embedding_cluster (each computes pairwise cosine similarity,
+which the owner's statement deadline cannot stop, holding the single tool-read lock for its whole run; scan_emergence is
+tracked in issue 5323, embedding_cluster now uses the one-pass similarity matrix and has not joined yet) and engram_diagnose
 (it is not a pure read of the store: its call tree starts a `git ls-files` subprocess when the data home is a git
 repository, and it reads inputs of the calling process, namely its HOME and its ENGRAM_HOME environment variable; ruled
 on 2026-12-26 on issue 5297 that it stays on the server. The speed reason for moving it ended with the join of issue
