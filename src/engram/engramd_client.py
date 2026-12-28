@@ -192,8 +192,8 @@ def cut_surface_args(args: dict) -> dict:
     `json.dumps(args)`, the `payload_json` that `EngramClient.call` writes.
 
     Returns `args` itself when both limits already hold, when `query` is not a string, or when not even one character
-    fits (a huge tail): the owner then uses its other lane, and the query is never emptied. Never changes `args`,
-    never logs."""
+    fits (a huge tail): the owner, where it does the read, then uses its other lane. The query is never emptied.
+    Never changes `args`, never logs."""
     query = args.get("query")
     if not isinstance(query, str):
         return args
