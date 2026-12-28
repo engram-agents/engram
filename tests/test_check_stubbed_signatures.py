@@ -946,5 +946,68 @@ def test_moved_def_is_collected_when_the_parse_raises(monkeypatch):
         names = collect_narrow_names(_moved("def run(x):"))
     assert names == {"run"}
 
+
+# A def line at unchanged indentation was not re-indented, so it is collected
+# even when the other conditions hold: the method may now sit in another scope.
+
+
+def test_method_moved_to_another_class_is_collected():
+    diff_text = _hunk(
+        " class A:",
+        "-    def run(self):",
+        " class B:",
+        "+    def run(self):",
+    )
+    assert collect_narrow_names(diff_text) == {"run"}
+
+
+def test_method_moved_to_another_class_selects_its_test_through_main(
+    tmp_path, monkeypatch, capsys
+):
+    repo = _init_repo(tmp_path)
+    (repo / "src").mkdir()
+    mod = repo / "src" / "widget.py"
+    method = "    def run(self):\n        return 1\n"
+    class_b = "class B:\n    y = 2\n    z = 3\n"
+    mod.write_text(f"class A:\n    x = 1\n\n{method}\n\n{class_b}")
+    _write_tests_tree(repo, {"test_run.py": 'stub(A, "run")\n'})
+    base = _commit_all(repo, "base")
+    mod.write_text(f"class A:\n    x = 1\n\n\n{class_b}\n{method}")
+    head = _commit_all(repo, "move run from A to B")
+    # The def pair must sit in ONE hunk, or the cell tests nothing.
+    hunks = get_diff(repo, base, head).split("\n@@")[1:]
+    pair = {"-    def run(self):", "+    def run(self):"}
+    assert any(pair <= set(hunk.splitlines()) for hunk in hunks), hunks
+
+    rc, out, err = _run_main(monkeypatch, repo, ["--base", base, "--head", head], capsys)
+    assert rc == 0, f"stderr={err!r}"
+    assert out == "tests/test_run.py\n"
+
+
+def test_method_moved_into_a_module_level_try_is_collected():
+    diff_text = _hunk(
+        " class A:",
+        "-    def run(self):",
+        " try:",
+        "+    def run(self):",
+    )
+    assert collect_narrow_names(diff_text) == {"run"}
+
+
+def test_one_def_in_place_and_one_moved_is_collected():
+    diff_text = _hunk(
+        "-    def run(x):",
+        "-    def run(y):",
+        "+    def run(x):",
+        "+        def run(y):",
+    )
+    assert collect_narrow_names(diff_text) == {"run"}
+
+
+def test_same_indentation_trailing_whitespace_only_is_collected():
+    diff_text = _hunk("-    def run(x):", "+    def run(x):   ")
+    assert collect_narrow_names(diff_text) == {"run"}
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
