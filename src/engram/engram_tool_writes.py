@@ -334,7 +334,9 @@ def new_node_fields(tool: str, params: dict) -> "dict | None":
             return {"node_type": "question", "claim": question}
     if tool == "engram_goal_tension":
         # `analysis` is joined as the body joins it, whatever its type: a number or a bool is stored as text.
-        if all(_filled(params.get(key)) for key in ("goal_id_a", "goal_id_b", "description")):
+        # One goal given twice is refused too, compared as the body compares the two ids (nothing is stripped).
+        if (all(_filled(params.get(key)) for key in ("goal_id_a", "goal_id_b", "description"))
+                and params["goal_id_a"] != params["goal_id_b"]):
             return {"node_type": "goal_tension",
                     "claim": _epistemic_mod._goal_tension_claim(params["description"], params.get("analysis"))}
     return None
@@ -809,9 +811,11 @@ def _failure_block(form: dict, block: "dict | None") -> dict:
 _GOALS_KEY = "goals"
 
 
-def _goals_form(tool: str, declared: dict, goals: dict) -> dict:
-    """The stored form of the nested `goals` field, by its declared sub-paths. A sub-key with no declared class
-    raises ValueError."""
+def _goals_form(tool: str, declared: dict, goals) -> dict:
+    """The stored form of the nested `goals` field, by its declared sub-paths. A sub-key with no declared class,
+    or a `goals` that is no dict, raises ValueError."""
+    if not isinstance(goals, dict):
+        raise ValueError(f"{tool}: the reply key {_GOALS_KEY!r} has no declared field class for a non-dict value")
     form: dict = {}
     for side, goal in goals.items():
         form[side] = {}
@@ -843,7 +847,7 @@ def minimal_form(tool: str, reply: dict, indexes: "dict | None" = None) -> dict:
                          for k, v in value.items()}
         elif key == "edge" and isinstance(value, dict):
             form[key] = {k: (None if declared.get(f"edge.{k}") == _E else v) for k, v in value.items()}
-        elif key == _GOALS_KEY and isinstance(value, dict):
+        elif key == _GOALS_KEY:
             form[key] = _goals_form(tool, declared, value)
         elif key == "field_traces_delta":
             # The old value stays in the node: the row holds where to read it.

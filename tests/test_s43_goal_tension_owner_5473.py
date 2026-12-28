@@ -177,6 +177,13 @@ def test_pin7_an_undeclared_goals_sub_key_is_refused_before_it_can_be_stored(env
         tw.minimal_form(TENSION, reply)
 
 
+@pytest.mark.parametrize("goals", ["text of a goal", ["text of a goal"], None], ids=["text", "list", "null"])
+def test_pin7_a_goals_field_that_is_no_dict_is_refused_before_it_can_be_stored(env, goals):
+    """`goals` is read by its sub-paths, so another shape has no declared class. Mutant: it stored as a scalar."""
+    with pytest.raises(ValueError, match="no declared field class"):
+        tool_writes().minimal_form(TENSION, {"status": "created", "goals": goals})
+
+
 def test_pin8_goal_tension_is_declared_to_have_a_post_commit_part(env, monkeypatch):
     """Measured, not only listed: the flag-OFF body reaches a cache write, so the declaration must hold the tool.
     Mutant: the tool left out of POST_COMMIT_TOOLS (a committed write whose reply cannot be given then skips its

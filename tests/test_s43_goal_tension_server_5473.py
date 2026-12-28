@@ -306,6 +306,16 @@ def test_pin6_a_call_refused_for_a_blank_field_never_reaches_the_embedder(env, m
     assert "error" in reply and fake.embeds == [] and fake.revives == [], (reply, fake.embeds)
 
 
+def test_pin6_a_call_refused_for_one_goal_given_twice_never_reaches_the_embedder(env, monkeypatch):
+    """Flag OFF refuses it before any embedding, and the server can see it without the store. Mutant: the vector
+    computed for two equal ids."""
+    fake = env.embedder(monkeypatch, fail=-1)
+    with env.on() as o:
+        reply = json.loads(on_call(env, o, env.text(lambda i: {**gt_full(i), "goal_id_b": i["goal"]})))
+    assert reply == {"error": "Cannot create tension between a goal and itself."}, reply
+    assert fake.embeds == [] and fake.revives == [], (fake.embeds, fake.revives)
+
+
 def test_c3_the_cooldown_is_todays(env, monkeypatch):
     """Two calls with the embedder down: one reload, and the second reply says `cooldown`, on both paths."""
     results = []
