@@ -47,15 +47,17 @@ SESSION = "sess-5463"
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
-    h = tmp_path / "engram"
-    h.mkdir()
-    monkeypatch.setenv("ENGRAM_HOME", str(h))
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv("ENGRAM_RUNTIME_DIR", raising=False)
-    monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
-    if str(HOOKS) not in sys.path:
-        monkeypatch.syspath_prepend(str(HOOKS))
-    return h
+    # ENGRAM_HOME holds socket paths, and a long `tmp_path` puts them over the AF_UNIX limit (#5197).
+    with short_socket_path() as short:  # only its folder is used; removed after the cell
+        h = short.parent / "engram"
+        h.mkdir()
+        monkeypatch.setenv("ENGRAM_HOME", str(h))
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.delenv("ENGRAM_RUNTIME_DIR", raising=False)
+        monkeypatch.delenv("CLAUDE_PLUGIN_ROOT", raising=False)
+        if str(HOOKS) not in sys.path:
+            monkeypatch.syspath_prepend(str(HOOKS))
+        yield h
 
 
 def _load(path: Path, name: str):
