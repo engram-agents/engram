@@ -940,8 +940,11 @@ def test_moved_def_is_collected_when_the_parse_raises(monkeypatch):
     def boom(*args, **kwargs):
         raise RecursionError("parser gave up")
 
-    monkeypatch.setattr("ast.parse", boom)
-    assert collect_narrow_names(_moved("def run(x):")) == {"run"}
+    # Patched for this one call only: pytest needs ast.parse to report a failure.
+    with monkeypatch.context() as patched:
+        patched.setattr("ast.parse", boom)
+        names = collect_narrow_names(_moved("def run(x):"))
+    assert names == {"run"}
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
