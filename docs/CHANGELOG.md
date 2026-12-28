@@ -242,6 +242,9 @@ with an `-alpha` suffix during the alpha phase.
   before in a different order.
 - The deference Stop hook ends quietly when its input is JSON but not an object, or is nested too deeply to parse.
   Before, it ended with a traceback and exit code 1. No harness is known to send such input (#5451).
+- A prompt that holds half an emoji, as a client sends when it cuts a text inside a character, gets its recall again
+  (#5462). The recall hook ended with an error and printed nothing for that turn. It now reads each half as U+FFFD, in
+  the prompt and in the part of the last reply that it adds to the search.
 - A long prompt of common words repeated as separate words no longer stalls recall: the keyword search that is used
   when no distinctive keyword is found now sends each word once, and is skipped above 2,000 different words (the
   search by meaning still runs where embeddings are available). For prompts with repeated words, keyword hits get

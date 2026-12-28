@@ -42,7 +42,7 @@ os.environ.setdefault("ENGRAM_HOME", ENGRAM_HOME)
 
 if HOOK_DIR not in sys.path:
     sys.path.insert(0, HOOK_DIR)
-from _hooklib import resolve_runtime_dir, emit_context, write_route_ledger, prompt_fire_key
+from _hooklib import resolve_runtime_dir, emit_context, write_route_ledger, prompt_fire_key, whole_characters
 from _hooklib import DaemonRefusal, read_daemon_reply  # #5463
 from _hooklib import (
     append_shown_record, build_exclusion_resolver, in_context_drop_ids,
@@ -4627,7 +4627,7 @@ def _main_impl():
     except (json.JSONDecodeError, EOFError):
         sys.exit(1)
 
-    prompt = hook_input.get("prompt", "").strip()
+    prompt = whole_characters(hook_input.get("prompt", "")).strip()  # #5462: a client can cut inside an emoji
     if not prompt or prompt.startswith("/") or prompt.startswith("!"):
         print(json.dumps({}))
         sys.exit(0)
@@ -4684,7 +4684,7 @@ def _main_impl():
                 _as_cfg["prev_response_tail_chars"],
             )
             if prev_tail:
-                embed_query = f"{prev_tail}\n\n{recall_query}"
+                embed_query = f"{whole_characters(prev_tail)}\n\n{recall_query}"
     except Exception as exc:
         # Any unexpected failure in gate logic must not break the hook.
         # Degrade to no-prepend (embed_query stays None). #3821: an unimportable owner client

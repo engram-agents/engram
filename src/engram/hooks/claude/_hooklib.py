@@ -1352,9 +1352,14 @@ def route_probe_dir() -> Path:
     return engram_home() / "probe" / "mods-recall"
 
 
+def whole_characters(text: str) -> str:
+    """`text` with each lone surrogate (half a character, which UTF-8 cannot hold) replaced by U+FFFD."""
+    return "".join("\ufffd" if "\ud800" <= c <= "\udfff" else c for c in text)
+
+
 def prompt_fire_key(prompt_text: str) -> str:
     """prompt_surface fire_key: sha256(prompt_text)[:16]."""
-    return _hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()[:16]
+    return _hashlib.sha256(whole_characters(prompt_text).encode("utf-8")).hexdigest()[:16]
 
 
 def tool_fire_key(tool_name, tool_input) -> str:

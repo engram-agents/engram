@@ -45,6 +45,7 @@
   "hooks/claude/_hooklib.py:_write_overflow",
   "hooks/claude/_hooklib.py:_signal_from",
   "hooks/claude/_hooklib.py:prompt_fire_key",
+  "hooks/claude/_hooklib.py:whole_characters",
   "hooks/claude/_hooklib.py:tool_fire_key",
   "hooks/claude/_hooklib.py:route_probe_dir",
   "hooks/claude/_hooklib.py:engram_home",
