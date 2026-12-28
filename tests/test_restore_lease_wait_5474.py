@@ -133,6 +133,12 @@ class Store:
         )
         return rows[0] if rows else None
 
+    def make_lease_old(self):
+        """The holder is gone and time has passed. Set by hand after _get_db(), so that no test depends on how fast
+        the machine reaches the first look."""
+        self.sql("UPDATE embedding_restore_state SET updated_at = ? WHERE cause = 'regeneration-running'",
+                 ("2026-01-01T00:00:00+00:00",))
+
     def release(self):
         """Let any waiting thread end before the home is removed."""
         if _restore_threads():
@@ -272,12 +278,19 @@ def test_hook_with_nothing_missing_clears_the_flag(store, cause):
 def test_dead_holder_the_long_process_repairs_after_the_wait(store):
     store.add_missing()
     store.set_row("regeneration-running")                  # nobody will ever finish this
-    store.short_times(stale=0.5)
+    store.short_times(stale=60)
     store.fake_model()
     store.core._get_db().close()
+    assert len(_restore_threads(WAIT_THREAD)) == 1 and store.missing() == NODES
+    store.make_lease_old()
     assert _join_restore_threads()
     assert store.missing() == 0
     assert store.row()[0] == 0
+    conn = store.core._get_db()                            # the search index got them too, not only the nodes table
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM vec_nodes").fetchone()[0] == NODES
+    finally:
+        conn.close()
 
 
 def test_live_holder_finishes_the_waiting_process_embeds_nothing(store):
@@ -302,10 +315,11 @@ def test_live_holder_finishes_the_waiting_process_embeds_nothing(store):
 def test_a_stale_running_flag_with_nothing_missing_is_cleared(store):
     store.add_missing()
     store.set_row("regeneration-running")
-    store.short_times(stale=0.5)
+    store.short_times(stale=60)
     store.fake_model()
     store.core._get_db().close()
     store.sql("UPDATE nodes SET embedding = ? WHERE embedding IS NULL", (b"\x00" * 1536,))  # done, then killed
+    store.make_lease_old()
     assert _join_restore_threads()
     assert store.row()[:3] == (0, 0, None)
     assert store.available_calls == []
@@ -364,19 +378,25 @@ def test_the_wait_loads_no_model_and_keeps_no_connection_or_lock(store):
 def test_lease_taken_by_others_three_times_the_thread_ends_and_the_flag_stays(store):
     store.add_missing()
     store.set_row("regeneration-running")
-    store.short_times(stale=0.3)
+    store.short_times(stale=60)
     store.fake_model()
     real_acquire = store.core._try_acquire_regeneration_lease
     attempts = []
 
     def someone_else_first(conn, *, null_count):
-        attempts.append(1)
         real_acquire(conn, null_count=null_count)          # the other process's lease, fresh
+        attempts.append(1)
         return False
 
     store.monkeypatch.setattr(store.core, "_try_acquire_regeneration_lease", someone_else_first)
     store.core._get_db().close()
-    assert _join_restore_threads(timeout=4)
+    for lost in range(3):
+        deadline = time.monotonic() + 5
+        while len(attempts) < lost and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(attempts) == lost and len(_restore_threads(WAIT_THREAD)) == 1
+        store.make_lease_old()                             # that holder is gone too
+    assert _join_restore_threads(timeout=5)
     assert len(attempts) == 3
     assert store.row()[0] == 1 and store.row()[2] == "regeneration-running"
     assert store.missing() == NODES and store.embed_calls == []
@@ -385,12 +405,14 @@ def test_lease_taken_by_others_three_times_the_thread_ends_and_the_flag_stays(st
 def test_the_owner_answer_route_waits_too(store):
     store.add_missing()
     store.set_row("regeneration-running")
-    store.short_times(stale=0.5)
+    store.short_times(stale=60)
     store.fake_model()
     store.monkeypatch.setattr(store.core, "_setup_via_owner_flag_on", lambda: True)
     store.monkeypatch.setattr(store.core, "_decide_setup_beside_owner",
                               lambda setup_wait: ("answered", {"null_embeddings": NODES}))
     store.core._get_db().close()
+    assert len(_restore_threads(WAIT_THREAD)) == 1 and store.missing() == NODES
+    store.make_lease_old()
     assert _join_restore_threads()
     assert store.missing() == 0
     assert store.row()[0] == 0
@@ -399,10 +421,11 @@ def test_the_owner_answer_route_waits_too(store):
 def test_a_lost_lease_attempt_in_the_regeneration_thread_waits_then_repairs(store):
     store.add_missing()
     store.set_row("regeneration-running")
-    store.short_times(stale=0.5)
+    store.short_times(stale=60)
     store.fake_model()
     store.core._run_embedding_restore_regeneration(str(store.db.resolve()))
     assert store.missing() == NODES                        # it did not work under another's lease
+    store.make_lease_old()
     assert _join_restore_threads()
     assert store.missing() == 0
     assert store.row()[0] == 0
@@ -425,17 +448,62 @@ def test_one_wait_thread_per_process_and_path(store):
     assert len(_restore_threads(WAIT_THREAD)) == 1
 
 
-def test_a_failing_look_ends_the_thread_with_one_line(store, capsys):
+def test_one_wait_thread_for_each_store(store, monkeypatch):
+    other = Store(monkeypatch)
+    try:
+        for s in (store, other):
+            s.add_missing()
+            s.set_row("regeneration-running")
+            s.short_times(stale=60)
+            s.fake_model()
+            s.core._get_db().close()
+        assert len(_restore_threads(WAIT_THREAD)) == 2
+        for s in (store, other):
+            s.make_lease_old()
+        assert _join_restore_threads()
+        assert (store.missing(), other.missing()) == (0, 0)
+    finally:
+        other.release()
+        shutil.rmtree(other.home, ignore_errors=True)
+
+
+def _broken_count(store, times):
+    """The first `times` counts after now fail, as on a locked database."""
+    real, calls = store.core._count_missing_embeddings, []
+
+    def count(conn):
+        calls.append(1)
+        if len(calls) <= times:
+            raise sqlite3.OperationalError("injected")
+        return real(conn)
+
+    store.monkeypatch.setattr(store.core, "_count_missing_embeddings", count)
+    return calls
+
+
+@pytest.mark.parametrize("errors, missing_after, lines", [(2, 0, 0), (3, NODES, 1)], ids=["then-works", "all-fail"])
+def test_an_error_uses_one_try_and_only_the_last_is_printed(store, capsys, errors, missing_after, lines):
     store.add_missing()
     store.set_row("regeneration-running")
-    store.short_times(stale=0.3)
+    store.short_times(stale=60)
     store.fake_model()
-
-    def broken(conn):
-        raise sqlite3.OperationalError("injected")
-
     store.core._get_db().close()
-    store.monkeypatch.setattr(store.core, "_count_missing_embeddings", broken)
+    calls = _broken_count(store, errors)
+    store.make_lease_old()
     assert _join_restore_threads()
-    lines = [ln for ln in capsys.readouterr().err.splitlines() if "injected" in ln]
-    assert len(lines) == 1, lines
+    assert store.missing() == missing_after
+    assert len(calls) >= 3
+    assert len([ln for ln in capsys.readouterr().err.splitlines() if "injected" in ln]) == lines
+
+
+def test_a_store_that_is_gone_is_not_made_again(store):
+    store.add_missing()
+    store.set_row("regeneration-running")
+    store.short_times(stale=60)
+    store.fake_model()
+    store.core._get_db().close()
+    assert len(_restore_threads(WAIT_THREAD)) == 1
+    for name in ("knowledge.db", "knowledge.db-wal", "knowledge.db-shm"):
+        (store.home / name).unlink(missing_ok=True)
+    assert _join_restore_threads()
+    assert not store.db.exists()

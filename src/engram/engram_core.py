@@ -11193,7 +11193,7 @@ _RESTORE_LEASE_WAIT_LIMIT = 3            # waits in all, then the flag stays set
 
 def _start_restore_lease_wait(db_path: str) -> None:
     """Start the waiting thread, unless one is already alive for this path. The record lives on `sys`, not in this
-    module: the client imports engram_core again on each construction, and the limit is per process."""
+    module, because the client imports engram_core again on each construction."""
     lock = sys.__dict__.setdefault("_engram_restore_wait_lock", threading.Lock())
     threads = sys.__dict__.setdefault("_engram_restore_wait_threads", {})
     with lock:
@@ -11208,8 +11208,9 @@ def _start_restore_lease_wait(db_path: str) -> None:
         threads[db_path] = thread
 
 
-def _open_for_restore_wait(db_path: str) -> sqlite3.Connection:
-    """`mode=rw`: a store that is gone is an error here, never a new empty file."""
+def _open_for_restore(db_path: str) -> sqlite3.Connection:
+    """The one connection both restore threads open, never the caller's `_get_db()` connection. `mode=rw`: a store
+    that is gone is an error here, never a new empty file."""
     conn = sqlite3.connect(Path(db_path).as_uri() + "?mode=rw", uri=True, timeout=30.0)
     conn.row_factory = sqlite3.Row
     return conn
@@ -11217,35 +11218,46 @@ def _open_for_restore_wait(db_path: str) -> sqlite3.Connection:
 
 def _wait_for_restore_lease(db_path: str) -> None:
     """Daemon thread (#5474): wait until the lease is stale or gone, count again, and repair what is missing. While
-    it waits it loads no model and holds no lock, transaction or connection. Never raises."""
-    try:
-        for _ in range(_RESTORE_LEASE_WAIT_LIMIT):
-            while True:
-                conn = _open_for_restore_wait(db_path)
-                try:
-                    held = _fresh_regeneration_lease_held(conn)
-                finally:
-                    conn.close()
-                if not held:
-                    break
-                time.sleep(_RESTORE_LEASE_WAIT_POLL_SECONDS)
-            conn = _open_for_restore_wait(db_path)
-            try:
-                conn.execute("PRAGMA foreign_keys=ON")
-                _load_vec_extension(conn)
-                # Nothing missing: this clears the flag. No embedder: it says so. Both end the thread.
-                if not _apply_embedding_restore_state(conn, _count_missing_embeddings(conn)):
-                    return
-                if _regenerate_under_lease(conn):
-                    return
-            finally:
-                conn.close()
-    except Exception as exc:
+    it waits it loads no model and holds no lock, transaction or connection. An error, such as a locked database,
+    uses up one of the tries; only the last one is printed. Never raises."""
+    error = None
+    for _ in range(_RESTORE_LEASE_WAIT_LIMIT):
+        try:
+            if _wait_once_and_repair(db_path):
+                return
+            error = None
+        except Exception as exc:
+            error = exc
+            time.sleep(_RESTORE_LEASE_WAIT_POLL_SECONDS)
+    if error is not None:
         print(
-            f"[engram] waiting to repair missing embeddings FAILED: {exc!r} — run "
+            f"[engram] waiting to repair missing embeddings FAILED: {error!r} — run "
             f"tools/engram-regenerate-embeddings.py to check/repair.",
             file=sys.stderr,
         )
+
+
+def _wait_once_and_repair(db_path: str) -> bool:
+    """One wait and one try. False when another process took the lease first."""
+    while True:
+        conn = _open_for_restore(db_path)
+        try:
+            held = _fresh_regeneration_lease_held(conn)
+        finally:
+            conn.close()
+        if not held:
+            break
+        time.sleep(_RESTORE_LEASE_WAIT_POLL_SECONDS)
+    conn = _open_for_restore(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        _load_vec_extension(conn)
+        # Nothing missing: this clears the flag. No embedder: it says so. Both end the thread.
+        if not _apply_embedding_restore_state(conn, _count_missing_embeddings(conn)):
+            return True
+        return _regenerate_under_lease(conn)
+    finally:
+        conn.close()
 
 
 def _run_embedding_restore_regeneration(db_path: str) -> None:
@@ -11290,7 +11302,7 @@ def _run_embedding_restore_regeneration(db_path: str) -> None:
     """
     import sys
     try:
-        conn = sqlite3.connect(db_path, timeout=30.0)
+        conn = _open_for_restore(db_path)
         try:
             conn.execute("PRAGMA foreign_keys=ON")
             _load_vec_extension(conn)
