@@ -1087,3 +1087,154 @@ S2_HISTORY[TRUST_SIGNAL] = lambda p, i: [
                                  "kind": p["kind"], "polarity": float(p["polarity"]), "weight": float(p["weight"])})]
 S2_REPLY_CLASSES[TRUST_SIGNAL] = {"status": "scalar", "trust_signal_id": "scalar"}
 S2_MARKED[TRUST_SIGNAL] = lambda i: {**ts_plain(i), "claim": "SENTINEL-claim", "kind": "SENTINEL-kind"}
+
+
+# --- the person -----------------------------------------------------------------------------------------------
+
+PERSON = "engram_add_person"
+_PN_NAME = f"{PLANT}-name Nia"
+
+
+def pn_plain(i) -> dict:
+    return {"name": _PN_NAME}
+
+
+def pn_full(i) -> dict:
+    """Every field, padded: the body strips each text."""
+    return {"name": f"  {_PN_NAME}  ", "relation": f"  {PLANT}-colleague ", "pronouns": f" {PLANT}-they ",
+            "trust_tier": " known_external ", "aliases": [f" {PLANT}-al ", "", "  ", f"{PLANT}-bea", 7],
+            "location_contact": f" {PLANT}-somewhere ", "birthday": " 1990-06-15 ",
+            "lineage": f" {PLANT}-lineage ", "architecture": f" {PLANT}-architecture ",
+            "first_session_date": " 2026-01-01 ", "context_ids": _messy_context(i), "is_self": False}
+
+
+def person_relation(payload: dict) -> str:
+    """`relation`, or the deprecated `role` when the relation is empty, stripped."""
+    for key in ("relation", "role"):
+        if (payload.get(key) or "").strip():
+            return payload[key].strip()
+    return ""
+
+
+def person_aliases(payload: dict) -> list:
+    given = payload.get("aliases")
+    if isinstance(given, list):
+        return [str(a).strip() for a in given if str(a).strip()]
+    return [s.strip() for s in (given or "").split(",") if s.strip()]
+
+
+def person_text(payload: dict) -> str:
+    name, relation = payload["name"].strip(), person_relation(payload)
+    return f"{name} — {relation}" if relation else name
+
+
+ROLE_WARNING = "'role' is deprecated — use 'relation' instead. Value accepted and stored as 'relation'."
+
+
+def _person_reply(payload: dict, node_id: str, i: dict) -> dict:
+    reply = {"status": "created", "person_id": node_id, "name": payload["name"].strip(),
+             "relation": person_relation(payload), "aliases": person_aliases(payload),
+             "context_nodes": basic_context(payload)}
+    if payload.get("role") and not payload.get("relation"):
+        reply["deprecation_warning"] = ROLE_WARNING
+    return reply
+
+
+def _person_row(payload: dict) -> tuple:
+    meta = {"name": payload["name"].strip(), "aliases": person_aliases(payload), "special_moments": [],
+            "field_traces": {}}
+    if person_relation(payload):
+        meta["relation"] = person_relation(payload)
+    for key in ("pronouns", "trust_tier", "location_contact", "birthday", "lineage", "architecture",
+                "first_session_date"):
+        if (payload.get(key) or "").strip():
+            meta[key] = payload[key].strip()
+    if payload.get("is_self"):
+        meta["is_self"] = True
+    tier = (payload.get("trust_tier") or "").strip() or "unknown"
+    return ("person", person_text(payload), "active", None, json.dumps(meta), tier, 2.0)
+
+
+_NAME_REQUIRED = "name is required and cannot be empty."
+_TIERS = "self, primary_user, user_family, our_side, known_external, unknown, suspect"
+TIER_NOT_A_STRING = "trust_tier must be a string."
+IS_SELF_NOT_A_BOOL = "is_self must be a JSON boolean (true/false), not a string or other type."
+
+
+def tier_refusal(tier: str) -> str:
+    """Today's text for a tier at or above the threshold."""
+    remedy = ("add_person(is_self=True), then engram_set_trust_tier(tier='self')" if tier == "self"
+              else "create the person, then engram_set_trust_tier")
+    return (f"trust_tier '{tier}' is at or above the internal-circle threshold (rank 3) and cannot be granted at "
+            "creation time — it would bypass the primary-user approval gate enforced by engram_set_trust_tier. "
+            f"No node was created. Remedy: {remedy}.")
+
+
+def self_exists(i) -> dict:
+    """`i["self"]`: the template's self-anchor, put there by the cells."""
+    return {"error": f"Self-anchor person node already exists: {i['self']}. Only one self-node is permitted.",
+            "existing_self_id": i["self"]}
+
+
+STEP2_TOOLS += (PERSON,)
+S2_ID_KEYS[PERSON] = "person_id"
+S2_ID_PREFIXES[PERSON] = "pn_"
+S2_NODE_TYPES[PERSON] = "person"
+S2_SEARCH_FIELDS[PERSON] = "name"
+S2_PLAIN[PERSON] = pn_plain
+S2_FULL[PERSON] = pn_full
+S2_BODIES[PERSON] = ("engram_trust", "_add_person_impl")
+S2_PAYLOADS += [(PERSON, name, payload) for name, payload in (
+    ("plain", pn_plain), ("full", pn_full),
+    ("csv_aliases", _with(pn_plain, aliases=f" {PLANT}-al , {PLANT}-bea ,, {PLANT}-al")),
+    ("role_only", _with(pn_plain, role=f"  {PLANT}-role ")),
+    ("role_and_relation", _with(pn_plain, relation=f"{PLANT}-relation", role=f"{PLANT}-role")),
+    ("blank_relation_with_role", _with(pn_plain, relation="  ", role=f"{PLANT}-role")),
+    ("empty_tier", _with(pn_plain, trust_tier="")),
+    ("blank_tier", _with(pn_plain, trust_tier="   ")),
+    ("null_tier", _with(pn_plain, trust_tier=None)),
+    ("unknown_tier_word", _with(pn_plain, trust_tier="unknown")),
+    ("suspect", _with(pn_plain, trust_tier="suspect")),
+    ("list_context", lambda i: {**pn_plain(i), "context_ids": [i["o1"], i["o0"]]}))]
+S2_REFUSALS += [(PERSON, name, payload, error, embeds_nothing) for name, payload, error, embeds_nothing in (
+    [("name_absent", _without(pn_full, "name"), _error(_NAME_REQUIRED), True),
+     ("name_empty", _with(pn_full, name=""), _error(_NAME_REQUIRED), True),
+     ("name_blank", _with(pn_full, name=" \n "), _error(_NAME_REQUIRED), True),
+     ("name_null", _with(pn_full, name=None), _error(_NAME_REQUIRED), True),
+     ("tier_not_known", _with(pn_full, trust_tier=f" {PLANT}-tier "),
+      _error(f"Invalid trust_tier '{PLANT}-tier'. Must be one of: {_TIERS}"), True)]
+    + [(f"tier_{t}", _with(pn_full, trust_tier=t), _error(tier_refusal(t)), True)
+       for t in ("self", "primary_user", "user_family", "our_side")]
+    + [("tier_padded", _with(pn_full, trust_tier="  our_side "), _error(tier_refusal("our_side")), True)]
+    + [(f"tier_is_{kind}", _with(pn_full, trust_tier=value), _error(TIER_NOT_A_STRING), True)
+       for kind, value in (("list", ["our_side"]), ("dict", {"tier": "our_side"}), ("true", True), ("false", False),
+                           ("zero", 0), ("empty_list", []), ("empty_dict", {}))]
+    + [(f"is_self_{kind}", _with(pn_full, is_self=value), _error(IS_SELF_NOT_A_BOOL), True)
+       for kind, value in (("text_false", "false"), ("text_true", "true"), ("one", 1), ("zero", 0), ("null", None))]
+    + [("self_exists", _with(pn_full, is_self=True), self_exists, False),
+       ("order_is_self_before_name", _with(pn_full, is_self="x", name=""), _error(IS_SELF_NOT_A_BOOL), True),
+       ("order_name_before_tier", _with(pn_full, name="", trust_tier="our_side"), _error(_NAME_REQUIRED), True),
+       # the look in the store comes first, so this one is not decided from the call alone
+       ("order_self_before_tier", _with(pn_full, is_self=True, trust_tier="our_side"), self_exists, False)])]
+
+S2_TEXT[PERSON] = person_text
+S2_WRONG_TEXTS += [
+    (PERSON, "relation_left_out", lambda p: p["name"].strip()),
+    (PERSON, "name_not_stripped", lambda p: f"{p['name']} — {person_relation(p)}"),
+    (PERSON, "relation_not_stripped", lambda p: f"{p['name'].strip()} — {p['relation']}"),
+    (PERSON, "aliases_joined", lambda p: f"{person_text(p)} " + " ".join(person_aliases(p))),
+]
+S2_REPLY[PERSON] = _person_reply
+S2_ROW_SQL[PERSON] = "SELECT type, claim, status, confidence, metadata, trust_tier, importance_base FROM nodes WHERE id = ?"
+S2_ROW[PERSON] = _person_row
+S2_EDGES[PERSON] = basic_edges
+S2_REWARDED[PERSON] = lambda p, i: set(basic_context(p)) & {i["o0"], i["o1"], i["o2"]}
+S2_HISTORY[PERSON] = lambda p, i: [("created", "person", {"confidence": None})]
+S2_REPLY_CLASSES[PERSON] = {"status": "scalar", "person_id": "scalar", "name": "echo", "relation": "echo",
+                            "aliases": "echo", "context_nodes": "echo", "deprecation_warning": "echo"}
+S2_MARKED[PERSON] = lambda i: {
+    "name": "SENTINEL-name", "relation": "SENTINEL-relation", "role": "SENTINEL-role",
+    "pronouns": "SENTINEL-pronouns", "trust_tier": "known_external", "aliases": "SENTINEL-alias",
+    "location_contact": "SENTINEL-contact", "birthday": "SENTINEL-birthday", "lineage": "SENTINEL-lineage",
+    "architecture": "SENTINEL-architecture", "first_session_date": "SENTINEL-date",
+    "context_ids": f"{i['o0']},SENTINEL-context"}

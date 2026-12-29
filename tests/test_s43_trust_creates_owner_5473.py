@@ -14,18 +14,19 @@ import re
 import socket
 import sqlite3
 import threading
+import time
 
 import pytest
 
 from _owner_platform import requires_linux_owner
 from _s41_harness import (ABSENT, FIELD_CLASS_NAMES, cache_bytes, execute, integrity_ok, leaf_paths, ledger_rows,
                           path_matches, query, store_rows, tool_writes, wire)
-from _s43_harness import (BLOCK_SHA, BLOCK_VECTOR, PLANT, REASON_TEXT, REGISTRY, S2_BODIES, S2_EDGES, S2_FULL,
+from _s43_harness import (BLOCK_SHA, BLOCK_VECTOR, PLANT, REASON_TEXT, REGISTRY, ROLE_WARNING, S2_BODIES, S2_EDGES, S2_FULL,
                           S2_HISTORY, S2_ID_KEYS, S2_ID_PREFIXES, S2_MARKED, S2_PAYLOADS, S2_PLAIN, S2_REFUSALS,
                           S2_REPLY, S2_REPLY_CLASSES, S2_REWARDED, S2_ROW, S2_ROW_SQL, S2_SEARCH_FIELDS, S2_TEXT,
                           S2_WRONG_TEXTS, STEP2_TOOLS, block_reward, edges_from, env, failure_block, fake_vector,
                           history, leftover_flag, params, reply_of, s2_block, s2_nodes, s2_send, sha, utility,
-                          vec_rows)
+                          vec_rows, tier_refusal)
 from test_s41_owner_5437 import with_fault
 from test_s43_ask_owner_5473 import BODY_WRITES, INDEX_WRITES, VERBS, _indexed, index_rows
 from test_s43_goal_tension_owner_5473 import _class_of
@@ -40,6 +41,13 @@ TURN = 500  # far from the template's turn, so the importance anchor's turn can 
 _REWARD_WRITES = {("update", "nodes", "utility_score"), ("savepoint", "BEGIN", None)}
 WRITES = {tool: BODY_WRITES for tool in STEP2_TOOLS}
 WRITES["engram_add_trust_signal"] = BODY_WRITES - _REWARD_WRITES
+
+
+@pytest.fixture(autouse=True)
+def _self_id(env):
+    """The template's self-anchor, for the refusal that names it."""
+    env.ids.setdefault("self", query(env.template, "SELECT id FROM nodes WHERE type = 'person' AND "
+                                     "json_extract(metadata, '$.is_self') = 1")[0][0])
 
 
 def _set_turn(env) -> None:
@@ -669,3 +677,148 @@ def test_a_claim_the_store_cannot_hold_creates_no_node_on_either_path(env, claim
         answer = s2_send(env, o, TS, payload, "cell-odd", block={"skipped": True})
     assert answer["status"] == "rejected" and answer["reason"] != "unknown_operation", answer
     _nothing_written(env, TS, before)
+
+
+# --- the person's own cells --------------------------------------------------------------------------------------
+
+PN = "engram_add_person"
+
+
+def _clear_self(env) -> None:
+    """No self-anchor in this arm."""
+    execute(env.home, "UPDATE nodes SET metadata = json_remove(metadata, '$.is_self') WHERE type = 'person'")
+
+
+def _selves(env) -> list:
+    return query(env.home, "SELECT id FROM nodes WHERE type = 'person' AND json_extract(metadata, '$.is_self') = 1")
+
+
+def _file(env, on: bool, payload: dict, rid: str) -> str:
+    """The raw reply of one call: directly (flag OFF), or straight to an owner."""
+    if not on:
+        return env.call(PN, json.dumps(payload))
+    with env.owner() as o:
+        answer = s2_send(env, o, PN, payload, rid)
+    assert answer["status"] == "ok", answer
+    return answer["result"]["reply"]
+
+
+@requires_linux_owner
+def test_a_failed_reward_rolls_the_whole_write_back_and_the_same_id_then_succeeds(env):
+    """Wrong builds: the reward run after the commit; its error swallowed."""
+    env.arm()
+    block_reward(env.home, env.ids["o1"])
+    before = store_rows(env.home)
+    with env.owner() as o:
+        answer = s2_send(env, o, PN, S2_FULL[PN](env.ids), "cell-reward")
+        assert answer["status"] != "ok" and answer.get("reason") != "unknown_operation", answer
+        _nothing_written(env, PN, before)
+        execute(env.home, "DROP TRIGGER cell_block_reward")
+        assert reply_of(s2_send(env, o, PN, S2_FULL[PN](env.ids), "cell-reward"))["status"] == "created"
+
+
+@requires_linux_owner
+def test_p1_two_self_calls_at_once_make_one_node(env):
+    """Another process holds the write lock while both calls arrive, so a check made before the owner's transaction
+    sees no self-anchor for either. Wrong builds: the self check in the server only; the self check outside the
+    transaction."""
+    env.arm()
+    _clear_self(env)
+    payloads = [{"name": "Self one", "is_self": True}, {"name": "Self two", "is_self": True}]
+    answers = []
+    with env.owner() as o:
+        blocks = [s2_block(env, PN, p) for p in payloads]
+        holder = sqlite3.connect(str(env.home / "knowledge.db"), isolation_level=None)
+        try:
+            holder.execute("BEGIN IMMEDIATE")
+            threads = [threading.Thread(target=lambda p=p, b=b, n=n: answers.append(
+                s2_send(env, o, PN, p, f"cell-p1-{n}", block=b))) for n, (p, b) in enumerate(zip(payloads, blocks))]
+            for thread in threads:
+                thread.start()
+            deadline = time.monotonic() + 0.4
+            while sum(m == PN for m, _ in o.seen) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.2)
+            holder.execute("ROLLBACK")
+        finally:
+            holder.close()
+        for thread in threads:
+            thread.join(10)
+    assert [a["status"] for a in answers] == ["ok", "ok"], answers
+    replies = sorted((reply_of(a) for a in answers), key=lambda r: "error" in r)
+    assert replies[0]["status"] == "created", replies
+    assert replies[1].get("existing_self_id") == replies[0]["person_id"], replies
+    assert _selves(env) == [(replies[0]["person_id"],)]
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("on", [False, True], ids=["off", "on"])
+def test_p3_a_self_anchor_takes_no_tier_at_or_above_the_threshold(env, on):
+    """`is_self` with no tier is allowed (metadata `is_self`, column `unknown`); with `self`, or another tier at or
+    above the threshold, refused. Wrong builds: the tier gate skipped for a self-anchor, or left to the server."""
+    env.arm()
+    env.set_flag(ABSENT)
+    _clear_self(env)
+    before = store_rows(env.home)
+    for tier in ("self", "primary_user"):
+        reply = _file(env, on, {"name": "Me", "is_self": True, "trust_tier": tier}, f"cell-p3-{tier}")
+        assert reply == json.dumps({"error": tier_refusal(tier)})
+    assert store_rows(env.home) == before and _selves(env) == []
+    reply = json.loads(_file(env, on, {"name": "Me", "is_self": True, "trust_tier": ""}, "cell-p3-ok"))
+    assert reply["status"] == "created", reply
+    [(column, is_self)] = query(env.home, "SELECT trust_tier, json_extract(metadata, '$.is_self') FROM nodes "
+                                          "WHERE id = ?", (reply["person_id"],))
+    assert (column, is_self) == ("unknown", 1)
+
+
+@requires_linux_owner
+def test_p4_a_role_alone_is_the_relation_in_the_vector_text_and_warns_on_a_replay_too(env):
+    """Wrong builds: the vector made from the name alone when only `role` is given; the warning lost on replay."""
+    env.arm()
+    payload = {"name": "  Ola ", "role": " helper "}
+    with env.owner() as o:
+        short = s2_block(env, PN, payload, **{BLOCK_VECTOR: fake_vector("Ola"), BLOCK_SHA: sha("Ola")})
+        answer = s2_send(env, o, PN, payload, "cell-p4-short", block=short)
+        assert answer["status"] == "rejected" and answer["reason"] == REASON_TEXT, answer
+        good = s2_block(env, PN, payload, **{BLOCK_VECTOR: fake_vector("Ola — helper"),
+                                             BLOCK_SHA: sha("Ola — helper")})
+        fresh = reply_of(s2_send(env, o, PN, payload, "cell-p4", block=good))
+        replay = reply_of(s2_send(env, o, PN, payload, "cell-p4", block=good))
+    assert fresh["deprecation_warning"] == ROLE_WARNING and replay == fresh, (fresh, replay)
+    assert fresh["relation"] == "helper"
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("on", [False, True], ids=["off", "on"])
+def test_p5_a_refusal_uses_no_id(env, on):
+    """The next person created after each kind of refusal gets the next number. Wrong build: a check made after
+    `_next_id` whose refusal commits."""
+    env.arm()
+    env.set_flag(ABSENT)
+
+    def last() -> int:
+        return query(env.home, "SELECT last_num FROM sequences WHERE node_type = 'pn'")[0][0]
+
+    start = last()
+    for n, payload in enumerate(({"name": "x", "trust_tier": "our_side"}, {"name": "x", "trust_tier": "nobody"},
+                                 {"name": "x", "trust_tier": 0}, {"name": "x", "is_self": True})):
+        assert "error" in json.loads(_file(env, on, payload, f"cell-p5-{n}"))
+        assert last() == start, payload
+    reply = json.loads(_file(env, on, {"name": "x"}, "cell-p5-ok"))
+    assert reply["person_id"] == f"pn_{start + 1:04d}", reply
+
+
+@requires_linux_owner
+def test_p6_aliases_as_a_list_and_as_text_give_one_reply_fresh_and_on_replay(env):
+    """Wrong build: the replay echoing the aliases as the caller typed them."""
+    env.arm()
+    given = {"list": [" ann ", "", "bo"], "csv": " ann ,, bo "}
+    replies = {}
+    with env.owner() as o:
+        for kind, aliases in given.items():
+            payload = {"name": "Pat", "aliases": aliases}
+            fresh = reply_of(s2_send(env, o, PN, payload, f"cell-p6-{kind}"))
+            replay = reply_of(s2_send(env, o, PN, payload, f"cell-p6-{kind}"))
+            assert replay == fresh, (fresh, replay)
+            replies[kind] = fresh["aliases"]
+    assert replies == {"list": ["ann", "bo"], "csv": ["ann", "bo"]}, replies

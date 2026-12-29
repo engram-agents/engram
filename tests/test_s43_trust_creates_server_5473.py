@@ -13,8 +13,8 @@ import threading
 import pytest
 
 from _owner_platform import requires_linux_owner
-from _s41_harness import (ABSENT, OpenSpy, asked_owner, cache_bytes, ledger_rows, normalised, served, store_rows,
-                          tool_writes)
+from _s41_harness import (ABSENT, OpenSpy, asked_owner, cache_bytes, ledger_rows, normalised, query, served,
+                          store_rows, tool_writes)
 from _s43_harness import (BLOCK_EPOCH, BLOCK_SHA, BLOCK_SKIPPED, BLOCK_VECTOR, CITE_SENTENCE, FLAG_KEY, PARAM_BLOCK,
                           S2_BODIES, S2_FULL, S2_ID_KEYS, S2_PAYLOADS, S2_PLAIN, S2_REFUSALS, S2_REWARDED,
                           S2_SEARCH_FIELDS, S2_TEXT, SEARCH_TOOL, STEP2_TOOLS, block_reward, env, fake_vector,
@@ -27,6 +27,13 @@ pytestmark = requires_linux_owner
 
 PAYLOAD_IDS = [f"{t}-{n}" for t, n, _ in S2_PAYLOADS]
 REFUSAL_IDS = [f"{r[0]}-{r[1]}" for r in S2_REFUSALS]
+
+
+@pytest.fixture(autouse=True)
+def _self_id(env):
+    """The template's self-anchor, for the refusal that names it."""
+    env.ids.setdefault("self", query(env.template, "SELECT id FROM nodes WHERE type = 'person' AND "
+                                     "json_extract(metadata, '$.is_self') = 1")[0][0])
 
 
 def on_call(env, owner, tool, text) -> str:
