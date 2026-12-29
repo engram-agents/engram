@@ -170,7 +170,9 @@ def _add_goal_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({

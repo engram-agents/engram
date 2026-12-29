@@ -292,7 +292,9 @@ def _add_axiom_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -336,6 +338,11 @@ def _add_axiom_impl(
         return json.dumps(_result)
     finally:
         conn.close()
+
+
+def _definition_claim(term: str, definition: str) -> str:
+    """The claim a definition stores, and so the head of the text its vector is made from. Nothing is stripped."""
+    return f"{term}: {definition}"
 
 
 def _add_definition_impl(
@@ -384,7 +391,7 @@ def _add_definition_impl(
         node_id = core._next_id(conn, "definition")
         now = core._now()
 
-        combined_claim = f"{term}: {definition}"
+        combined_claim = _definition_claim(term, definition)
         meta = json.dumps({"term": term, "definition": definition})
 
         core._refuse_ncb_confidence("definition", None)  # #2252 Stage 1.3 write-path guard
@@ -426,7 +433,9 @@ def _add_definition_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({

@@ -721,3 +721,174 @@ def ct_edges(a: str, b: str) -> list:
 def ct_utility(env) -> dict:
     """The utility of the two sides `ct_full` names and of one node it does not."""
     return {key: utility(env.home, env.ids[key]) for key in ("o0", "o1", "o2")}
+
+
+# --- step 1: `engram_add_axiom`, `engram_add_definition`, `engram_add_goal` -----------------------------------
+# Additions only: nothing above this line changes meaning. One record per tool, with everything written by hand:
+# the payloads, today's refusals, the text each vector is made from, today's reply and today's row.
+
+AXIOM, DEFINITION, GOAL = "engram_add_axiom", "engram_add_definition", "engram_add_goal"
+BASIC_TOOLS = (AXIOM, DEFINITION, GOAL)
+
+ID_KEYS = {AXIOM: "axiom_id", DEFINITION: "definition_id", GOAL: "goal_id"}
+ID_PREFIXES = {AXIOM: "ax_", DEFINITION: "df_", GOAL: "gl_"}
+NODE_TYPES = {AXIOM: "axiom", DEFINITION: "definition", GOAL: "goal"}
+#: The payload field a create's reply tells the agent to search with.
+SEARCH_FIELDS = {AXIOM: "claim", DEFINITION: "term", GOAL: "claim"}
+#: The payload fields today's reply echoes, in its order.
+ECHOED = {AXIOM: ("claim",), DEFINITION: ("term", "definition"), GOAL: ("claim", "motivation")}
+
+
+def _messy_context(i) -> str:
+    """Stripped, kept in order with a repeat; one id names no node."""
+    return f" {i['o0']} , {PLANT}-no-such-node ,{i['o1']}, {i['o0']}"
+
+
+def ax_plain(i) -> dict:
+    return {"claim": f"{PLANT}-claim measure before claiming", "basis": f"{PLANT}-basis adopted as a floor"}
+
+
+def ax_full(i) -> dict:
+    return {"claim": f"  {PLANT}-claim measure before claiming  ", "basis": f"  {PLANT}-basis adopted\n ",
+            "context_ids": _messy_context(i)}
+
+
+def df_plain(i) -> dict:
+    return {"term": f"{PLANT}-term", "definition": f"{PLANT}-definition one execution of the harness"}
+
+
+def df_full(i) -> dict:
+    return {"term": f"  {PLANT}-term ", "definition": f" {PLANT}-definition one execution\n",
+            "context_ids": _messy_context(i), "recall_summary": f"  {PLANT}-summary a run  ",
+            "recall_keywords": [f" {PLANT}-kw1 ", f"{PLANT}-kw2", f"{PLANT}-kw1", "  ", 7, "kw-é3", "kw4", "kw5",
+                                "kw6", "kw7-past-the-cap"]}
+
+
+def gl_plain(i) -> dict:
+    return {"claim": f"{PLANT}-claim know what is not known", "motivation": f"{PLANT}-motivation calibration"}
+
+
+def gl_full(i) -> dict:
+    return {"claim": f"  {PLANT}-claim know what is not known  ", "motivation": f" {PLANT}-motivation calibration\n",
+            "context_ids": _messy_context(i)}
+
+
+def _list_context(base):
+    return lambda i: {**base(i), "context_ids": [i["o1"], i["o0"]]}
+
+
+BASIC_PLAIN = {AXIOM: ax_plain, DEFINITION: df_plain, GOAL: gl_plain}
+BASIC_FULL = {AXIOM: ax_full, DEFINITION: df_full, GOAL: gl_full}
+
+#: (tool, name, payload)
+BASIC_PAYLOADS = [(tool, name, payload) for tool in BASIC_TOOLS for name, payload in (
+    ("plain", BASIC_PLAIN[tool]), ("full", BASIC_FULL[tool]), ("list_context", _list_context(BASIC_PLAIN[tool])))
+] + [(DEFINITION, "overrun", lambda i: {**df_plain(i), "recall_summary": "s" * 200}),
+     (DEFINITION, "keywords_only", lambda i: {**df_plain(i), "recall_keywords": ["kw-a", "kw-b"]})]
+
+
+def _required(field: str) -> str:
+    return f"{field} is required and cannot be empty."
+
+
+def _refusals(tool, first: str, second: str) -> list:
+    full = BASIC_FULL[tool]
+    return [(tool, name, payload, lambda i, e=error: e) for name, payload, error in (
+        (f"{first}_absent", lambda i: {k: v for k, v in full(i).items() if k != first}, _required(first)),
+        (f"{first}_blank", lambda i: {**full(i), first: " \n "}, _required(first)),
+        (f"{first}_null", lambda i: {**full(i), first: None}, _required(first)),
+        (f"{second}_absent", lambda i: {k: v for k, v in full(i).items() if k != second}, _required(second)),
+        (f"{second}_blank", lambda i: {**full(i), second: "   "}, _required(second)),
+        (f"order_{first}_before_{second}", lambda i: {**full(i), first: "", second: ""}, _required(first)),
+    )]
+
+
+_DF_TOO_LONG = f"recall_summary is 280 chars — the limit is {RECALL_TARGET}: \"{'s' * 280}\""
+
+#: (tool, name, payload, today's exact error). None of them looks at the store.
+BASIC_REFUSALS = (_refusals(AXIOM, "claim", "basis") + _refusals(DEFINITION, "term", "definition")
+                  + _refusals(GOAL, "claim", "motivation") + [
+    (DEFINITION, "summary_too_long", lambda i: {**df_full(i), "recall_summary": "s" * 280}, lambda i: _DF_TOO_LONG),
+    (DEFINITION, "order_definition_before_summary",
+     lambda i: {**df_full(i), "definition": "", "recall_summary": "s" * 280},
+     lambda i: _required("definition"))])
+
+
+def basic_context(payload: dict) -> list:
+    """The cited ids as today's body reads them."""
+    given = payload.get("context_ids", "")
+    if isinstance(given, list):
+        given = ",".join(str(x) for x in given)
+    return [s.strip() for s in (given or "").split(",") if s.strip()]
+
+
+def basic_text(tool: str, payload: dict) -> str:
+    """The text today's row is embedded from, written here by hand: an axiom's or goal's claim as typed; a
+    definition's `term: definition`, then its stored summary and keywords."""
+    if tool != DEFINITION:
+        return payload["claim"]
+    text = f"{payload['term']}: {payload['definition']}"
+    if cj_summary(payload):
+        text += "\n" + cj_summary(payload)
+    if cj_keywords(payload):
+        text += " " + " ".join(cj_keywords(payload))
+    return text
+
+
+def basic_reply(tool: str, payload: dict, node_id: str) -> dict:
+    """Today's success reply, key for key in its order."""
+    reply = {"status": "created", ID_KEYS[tool]: node_id, **{k: payload[k] for k in ECHOED[tool]}}
+    if tool == AXIOM:
+        reply["confidence"] = 1.0
+    reply["context_nodes"] = basic_context(payload)
+    if tool == DEFINITION and len(cj_summary(payload)) > RECALL_TARGET:
+        reply[CJ_OVERRUN] = (f"recall_summary {len(cj_summary(payload))} chars > {RECALL_TARGET} target "
+                             "(soft-accepted, flagged needs_tightening)")
+    return reply
+
+
+BASIC_ROW_SQL = ("SELECT type, claim, logical_chain, status, confidence, metadata, recall_summary, recall_keywords, "
+                 "needs_tightening, summary_missing, importance_base FROM nodes WHERE id = ?")
+
+
+def basic_row(tool: str, payload: dict) -> tuple:
+    """Today's stored row, in the column order of `BASIC_ROW_SQL`. Every one is anchored at importance 2.0."""
+    if tool == AXIOM:
+        return ("axiom", payload["claim"], payload["basis"], "active", 1.0, "{}", None, None, None, None, 2.0)
+    if tool == GOAL:
+        return ("goal", payload["claim"], payload["motivation"], "open", None,
+                json.dumps({"motivation": payload["motivation"]}), None, None, None, None, 2.0)
+    summary, keywords = cj_summary(payload), cj_keywords(payload)
+    return ("definition", basic_text(tool, {"term": payload["term"], "definition": payload["definition"]}), None,
+            "active", None, json.dumps({"term": payload["term"], "definition": payload["definition"]}),
+            summary or None, json.dumps(keywords) if keywords else None, int(len(summary) > RECALL_TARGET),
+            int(not summary), 2.0)
+
+
+def basic_block(env, tool: str, payload: dict, **changes) -> dict:
+    """The params block of a good vector for `payload`, as the server computes it."""
+    try:
+        text = basic_text(tool, payload)
+    except KeyError:
+        text = ""
+    if not isinstance(text, str):
+        text = ""
+    return {BLOCK_VECTOR: fake_vector(text), BLOCK_SHA: sha(text), BLOCK_EPOCH: env.epoch(), **changes}
+
+
+def basic_send(env, owner, tool: str, payload: dict, rid: str, block: "dict | None" = None) -> dict:
+    """One request on the owner's socket, as the server would send it."""
+    block = basic_block(env, tool, payload) if block is None else block
+    return wire(owner, tool, params(json.dumps(payload), block, rid), rid)
+
+
+def nodes_of(env, tool: str) -> list:
+    """(id, claim, embedding) of the nodes of `tool`'s type the call added: the template's own are left out."""
+    rows = query(env.home, "SELECT id, claim, embedding FROM nodes WHERE type = ? ORDER BY id", (NODE_TYPES[tool],))
+    known = set(env.ids.values())
+    return [r for r in rows if r[0] not in known]
+
+
+def basic_edges(payload: dict, i: dict) -> list:
+    """What `edges_from` gives: one `about` edge per cited node that exists."""
+    return sorted((c, "about") for c in set(basic_context(payload)) if c in set(i.values()))

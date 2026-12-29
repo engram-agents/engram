@@ -4763,7 +4763,7 @@ def engram_history(payload_json: str) -> str:
 
 
 # Set of legitimate field names for the engram_add_axiom payload.
-_ADD_AXIOM_FIELDS = frozenset({"claim", "basis", "context_ids"})
+_ADD_AXIOM_FIELDS = _tool_writes._ADD_AXIOM_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_axiom
@@ -4831,13 +4831,13 @@ def engram_add_axiom(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_AXIOM_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_axiom", payload_json)
     return _attach_walguard_banner(_add_axiom_impl(**params))
 
 
 # Set of legitimate field names for the engram_add_definition payload.
-_ADD_DEFINITION_FIELDS = frozenset({
-    "term", "definition", "context_ids", "recall_summary", "recall_keywords",
-})
+_ADD_DEFINITION_FIELDS = _tool_writes._ADD_DEFINITION_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_definition
@@ -4913,6 +4913,8 @@ def engram_add_definition(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_DEFINITION_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_definition", payload_json)
     return _attach_walguard_banner(_add_definition_impl(**params))
 
 
@@ -5018,7 +5020,7 @@ def engram_add_conjecture(payload_json: str) -> str:
 
 
 # Set of legitimate field names for the engram_add_goal payload.
-_ADD_GOAL_FIELDS = frozenset({"claim", "motivation", "context_ids"})
+_ADD_GOAL_FIELDS = _tool_writes._ADD_GOAL_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_goal
@@ -5088,6 +5090,8 @@ def engram_add_goal(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_GOAL_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_goal", payload_json)
     return _attach_walguard_banner(_add_goal_impl(**params))
 
 
