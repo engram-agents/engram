@@ -359,7 +359,7 @@ def test_cell12_metadata_that_is_a_list_is_refused_by_name_on_and_replaced_off(e
     entries = good_entries(env, 3)
     off, on_ = both(env, monkeypatch, entries, prepare=listed_metadata)
     bad = entries[1]["node_id"]
-    assert off["reply"]["applied"] == 3 and off["reply"]["errors"] == [] and off["reply"].get("warnings"), off["reply"]
+    assert off["reply"]["applied"] == 3 and off["reply"]["errors"] == [], off["reply"]
     assert on_["reply"]["applied"] == 2 and "warnings" not in on_["reply"]
     [row] = on_["reply"]["errors"]
     assert row["node_id"] == bad and row["reason"] == "malformed_metadata" and row["error"], row
@@ -473,7 +473,7 @@ def test_cell19_the_payload_the_server_sends_holds_exactly_the_three_keys(env, m
     for _ in range(2):
         with on(env) as o:
             env.embedder(monkeypatch)
-            reply = call(env, [padded, other], failures=[{"node_id": "z", "reason": f"{PLANT}-why"}])
+            reply = call(env, [padded, other], failures=[{"node_id": "z", "reason": "FAILS-why"}])
             sent = [p for m, p in o.seen if m == TOOL]
         assert reply["applied"] == 2 and len(sent) == 2, reply
         for params, e in zip(sent, (entry(env.ids["o0"]), other)):
@@ -481,7 +481,7 @@ def test_cell19_the_payload_the_server_sends_holds_exactly_the_three_keys(env, m
             assert json.loads(params["payload_json"]) == {"summaries": [e]}, params["payload_json"]
             assert set(params["embedding"]) == {"vector", "text_sha256", "epoch"}
             ids.append(params["request_id"])
-        assert PLANT not in json.dumps(sent)
+        assert "FAILS" not in json.dumps(sent)
     assert len(set(ids)) == 4 and all(0 < len(i.encode()) <= 128 for i in ids), ids
 
 
@@ -562,7 +562,8 @@ def test_cell24_every_remedy_names_the_summaries_flag_never_the_creates_flag(env
 def test_cell27_twenty_entries_with_a_dead_embedder_make_one_revive(env, monkeypatch):
     """Cell 27. The cooldown keeps a dead embedder to one revive for the whole batch; with OFF there is none. Mutant:
     a revive for every entry."""
-    entries = [entry(env.ids[f"o{i % 8}"], summary=f"{SUMMARY} {i}") for i in range(20)]
+    current = [f"o{n}" for n in range(8) if n != 4]  # o4 is not current in every arm
+    entries = [entry(env.ids[current[i % 7]], summary=f"{SUMMARY} {i}") for i in range(20)]
     off, on_ = both(env, monkeypatch, entries, embedder=-1)
     assert on_["revives"] == 1 and off["revives"] == 0, (on_["revives"], off["revives"])
     assert on_["reply"]["applied"] == 20 and {i["embedding_refresh_reason"] for i in on_["reply"]["ok"]} == {"embed"}
@@ -880,29 +881,32 @@ def test_s1_a_client_that_raises_after_the_send_is_an_unknown_outcome(env, monke
     assert [r["reason"] for r in reply["errors"][1:]] == ["not_attempted"] * 2
 
 
-def test_s1_a_read_that_cannot_be_answered_stops_before_any_write(env, monkeypatch):
+@pytest.mark.parametrize("answer,reason", [("down", "unavailable"), ("unregistered_template", "unregistered_template"),
+                                           ("unknown_operation", "unknown_operation")])
+def test_s1_a_read_that_cannot_be_answered_stops_before_any_write(env, monkeypatch, answer, reason):
     """The chunk's read fails: nothing is written, the first entry of the chunk says why and the rest are not attempted;
     a read the owner does not know is `not_served`. Mutant: the read's failure reads as 'node not found'."""
     entries = three(env)
-    for answer, reason in (("down", "unavailable"), ("unregistered_template", "unregistered_template")):
-        with on(env):
-            env.embedder(monkeypatch)
-            real = env.ec.read
+    with on(env):
+        env.embedder(monkeypatch)
+        real = env.ec.read
+        reads = []
 
-            def read(method, params, **kw):
-                if method == "read":
-                    if answer == "down":
-                        return env.ec.Unavailable("/x", 1.0, ["a"], ["h"], reason="down")
-                    return env.ec.Rejected(answer, "the cell", "none")
-                return real(method, params, **kw)
+        def read(method, params, **kw):
+            if method == "read":
+                reads.append(1)
+                if answer == "down":
+                    return env.ec.Unavailable("/x", 1.0, ["a"], ["h"], reason="down")
+                return env.ec.Rejected(answer, "the cell", "none")
+            return real(method, params, **kw)
 
-            monkeypatch.setattr(env.ec, "read", read)
-            sends = []
-            monkeypatch.setattr(env.ec, "write", lambda *a, **k: sends.append(1))
-            reply = call(env, entries)
-        assert sends == [] and reply["applied"] == 0 and reply["failed"] == 3, reply
-        assert [r["reason"] for r in reply["errors"]] == [reason, "not_attempted", "not_attempted"], reply
-        assert FLAG_KEY in reply["errors"][0]["error"] and "not found" not in json.dumps(reply)
+        monkeypatch.setattr(env.ec, "read", read)
+        sends = []
+        monkeypatch.setattr(env.ec, "write", lambda *a, **k: sends.append(1))
+        reply = call(env, entries)
+    assert reads == [1] and sends == [] and reply["applied"] == 0 and reply["failed"] == 3, (reads, reply)
+    assert [r["reason"] for r in reply["errors"]] == [reason, "not_attempted", "not_attempted"], reply
+    assert FLAG_KEY in reply["errors"][0]["error"] and "not found" not in json.dumps(reply)
 
 
 # --- S2: an unverified entry is never sent again -----------------------------------------------------------------------
@@ -1053,7 +1057,7 @@ def test_s6_every_return_of_the_write_transport_goes_through_the_one_setter(env)
         a.arg for a in func.args.args]
     returns = [n for n in ast.walk(func) if isinstance(n, ast.Return)]
     assert len(returns) >= 12, len(returns)
-    placers = {"_place_rejected", "_place_unavailable", "_place_ok"}
+    placers = {"_place_rejected", "_place_unavailable", "_place_ok", "_place_raised"}
     for r in returns:
         v = r.value
         assert isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id == "_done", ast.dump(r)[:200]

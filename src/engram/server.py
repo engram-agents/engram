@@ -2354,8 +2354,7 @@ def _summaries_read_rows(ec, sock, ids: list) -> tuple:
             reader.close()
     except ec.OwnerReadError as exc:
         result = exc.result
-        if (exc.kind == "rejected" and isinstance(result, ec.Rejected)
-                and result.reason in ("unregistered_template", "unknown_operation")):
+        if exc.kind == "rejected" and getattr(result, "reason", None) in ("unregistered_template", "unknown_operation"):
             return None, result.reason
         return None, "unavailable"
     except Exception:  # noqa: BLE001 -- nothing was sent that writes
@@ -2363,6 +2362,139 @@ def _summaries_read_rows(ec, sock, ids: list) -> tuple:
     if not all(isinstance(r, tuple) and len(r) == 6 and isinstance(r[0], str) for r in rows.values()):
         return None, "unavailable"
     return rows, None
+
+
+def _summaries_owner_serves_store(ec, sock) -> "str | None":
+    """None when the owner on this home's socket serves this process's store; else the closed reason that stops the
+    batch before anything is read or written."""
+    try:
+        answer = ec.read("ping", {}, timeout=TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+        if isinstance(answer, ec.Ok):
+            verdict, _why = core._owner_store_identity(answer.result)
+            return None if verdict == "same" else "owner_store_mismatch"
+        if isinstance(answer, ec.Rejected):
+            word, reason = _place_rejected(answer, False, False)
+            return reason if word == "not_served" else "unavailable"
+    except Exception:  # noqa: BLE001 -- nothing was sent that writes
+        pass
+    return "unavailable"
+
+
+def _summaries_entry_block(row: tuple, entry: dict) -> tuple:
+    """(block, None) or (None, reason): the vector block of ONE entry, made here, where the embedder is, from the text
+    the row will hold: the node's fields as read, with the NEW summary and keywords. Opens no store. The keywords go in
+    as the stored JSON string, as the one text rule takes them; the text a row can hold is all of it but the
+    keywords, which the row keeps escaped."""
+    fields = {"node_type": row[2], "claim": row[3], "recall_summary": entry["recall_summary"],
+              "recall_keywords": json.dumps(entry["recall_keywords"]), "source_title": row[4],
+              "predicted_event": row[5]}
+    try:
+        block = core.prepare_write_embedding(
+            core._embedding_text_from_fields(**fields),
+            row_text=core._embedding_text_from_fields(**{**fields, "recall_keywords": None}))
+        if "vector" in block:
+            reason = core.prepared_vector_refusal(block["vector"])
+            if reason is not None:
+                return None, reason
+    except Exception:  # noqa: BLE001 -- nothing has been sent yet
+        return None, "vector_not_prepared"
+    return block, None
+
+
+def _summaries_item(node_id: str, acks: list) -> "dict | None":
+    """The `ok` item of a written entry, from the owner's own ack: `refreshed`, or `pending` with a reason of the
+    closed set. None when the ack holds no usable reply: the write is then committed without one."""
+    import engram_embedding_publish as publish
+    try:
+        body = json.loads(acks[-1][0]["reply"])
+        refresh = body["embedding_refresh"]
+        if body["status"] != "ok" or body["node_id"] != node_id:
+            return None
+        if refresh == "refreshed":
+            return {"node_id": node_id, "embedding_refresh": "refreshed"}
+        if refresh == "pending" and body.get("embedding_refresh_reason") in publish.REFRESH_PENDING_REASONS:
+            return {"node_id": node_id, "embedding_refresh": "pending",
+                    "embedding_refresh_reason": body["embedding_refresh_reason"]}
+    except (IndexError, KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def _summaries_apply_via_owner(entries: list) -> tuple:
+    """Flag ON: apply the valid entries through the owner, and open no store here. Returns (ok, errors, debt, warnings)
+    as `engram_recall_summaries._apply_in_process` does. In call order: the owner must serve this process's store; then,
+    per chunk of at most `SUMMARIES_READ_CHUNK` distinct ids, ONE read of the nodes; then, per entry, its vector made from
+    its own text just before ONE write with a request id of its own. A missing or superseded node is answered here, in
+    today's words, with no write. What each write came to is one of `WRITE_OUTCOMES`: `written` goes into `ok`;
+    `unverified` is an error, is never sent again, and puts its node into `needs_reembed`; `refused` is that entry's own
+    error and the batch goes on; `unavailable`, `not_served` and `unknown` stop it: that entry says why and what to do,
+    each entry after it says `not attempted`. So one row of `ok` or `errors` stands for each entry."""
+    rs = _recall_summaries_mod
+    ok, errors, debt = [], [], {}
+    ids = [entry["node_id"].strip() for entry in entries]
+
+    def stop(at: int, reason: str) -> tuple:
+        errors.append(rs.stop_row(ids[at], reason))
+        errors.extend(rs.stop_row(i, "not_attempted") for i in ids[at + 1:])
+        return ok, errors, debt, []
+
+    if not entries:
+        return ok, errors, debt, []
+    try:
+        import engramd_client as ec
+        sock = ec.socket_path_for_home(Path(core.DATA_DIR))
+    except Exception:  # noqa: BLE001 -- nothing has been sent
+        return stop(0, "unavailable")
+    unserved = _summaries_owner_serves_store(ec, sock)
+    if unserved is not None:
+        return stop(0, unserved)
+    start = 0
+    while start < len(entries):
+        chunk = {}
+        end = start
+        while end < len(entries) and (ids[end] in chunk or len(chunk) < SUMMARIES_READ_CHUNK):
+            chunk[ids[end]] = True
+            end += 1
+        rows, why = _summaries_read_rows(ec, sock, list(chunk))
+        if why is not None:
+            return stop(start, why)
+        for at in range(start, end):
+            node_id, entry, row = ids[at], entries[at], rows.get(ids[at])
+            if row is None or row[1] != 1:
+                errors.append(rs.refusal_row(node_id, "not_found" if row is None else "not_current"))
+                continue
+            block, refused = _summaries_entry_block(row, entry)
+            if refused is not None:
+                errors.append(rs.refusal_row(node_id, refused))
+                continue
+            payload = json.dumps({"summaries": [{"node_id": node_id, "recall_summary": entry["recall_summary"],
+                                                 "recall_keywords": entry["recall_keywords"]}]})
+            outcome, acks = {}, []
+            try:
+                _tool_write_via_owner(_ledger.SUMMARIES_WRITE_OP, payload, acks, outcome, block)
+            except Exception:  # noqa: BLE001 -- what was sent is not known unless the function said
+                outcome.setdefault("word", "unknown")
+            word, reason = outcome.get("word"), outcome.get("reason")
+            if word == "written":
+                item = _summaries_item(node_id, acks)
+                if item is not None:
+                    ok.append(item)
+                    debt[node_id] = item["embedding_refresh"] == "pending"
+                    continue
+                word = "unverified"  # committed, and no usable reply to say how
+            if word == "unverified":
+                errors.append(rs.stop_row(node_id, "unverified"))
+                debt[node_id] = True
+            elif word == "refused" and reason in rs.REFUSED_REASONS:
+                errors.append(rs.refusal_row(node_id, reason))
+            elif word == "not_served" and reason in rs.NOT_SERVED_REASONS:
+                return stop(at, reason)
+            elif word == "unavailable":
+                return stop(at, "unavailable")
+            else:  # `unknown`, and any word or reason this loop cannot place
+                return stop(at, "outcome_unknown")
+        start = end
+    return ok, errors, debt, []
 
 
 def _emit_contradict_event_for_owner_write(payload_json: str, result, resent: bool) -> None:
@@ -8464,7 +8596,14 @@ def engram_set_recall_summaries(payload_json: str) -> str:
             "needs_reembed": ["..."],  # unique targets whose latest applied entry is pending
             "summaries_file": "<path>"  # present only when summaries_file was used
         }
+        An error that says "not attempted" means nothing was sent for that entry:
+        repeat it after fixing the cause named by the entry before it. An error
+        that says "outcome unknown" means that entry may have been written: read
+        the node back before repeating it.
     """
+    if _tool_writes_flag_on(SUMMARIES_WRITE_FLAG_KEY):
+        return _attach_walguard_banner(
+            _recall_summaries_mod._set_recall_summaries_impl(payload_json, _summaries_apply_via_owner))
     return _attach_walguard_banner(_recall_summaries_mod._set_recall_summaries_impl(payload_json))
 
 

@@ -91,6 +91,19 @@ with an `-alpha` suffix during the alpha phase.
   the types of `aliases` and `pronouns`; `engram_add_trust_signal` treats a claim of white
   space only, or a number that is not finite, as missing; and a claim that is a decimal number of more than 15
   significant digits may be stored with another last digit than before [part of #5473].
+- `engramd.summaries_via_owner` in `config.json` (default off): with it on, `engram_set_recall_summaries` writes each
+  entry (its summary, its keywords and its vector, or the mark that the vector is still to be made) inside the
+  engramd owner, one entry in one transaction, recorded in the owner's write ledger (part of unit S-4.3 of #2652).
+  The server reads the nodes through the owner, computes each entry's vector before its write, and sends one write
+  per entry, so a refused or failed entry does not hold up the others. If the owner cannot be reached, serves
+  another store or does not know the tool, the entry that met it says so and every entry after it says `not attempted`
+  with nothing sent. An entry that was sent and not confirmed is never sent again: if it was committed but not read
+  back, it says so and its node goes into `needs_reembed`; if nothing says what was done, it says `outcome unknown:
+  it may have been written` and the later entries are not attempted. Three differences from the setting off: a node
+  whose metadata is not a JSON object is refused by name, not given new metadata; a vector of another dimension
+  refuses that entry, where with the setting off the summary is written and the vector marked pending; and a dead
+  embedder may be started again once per cooldown, so an entry can say `refreshed` where with the setting off it says
+  `pending`. With the setting off the tool behaves as before [part of #5473].
 - The first install writes its six seed nodes itself, whatever `engramd.creates_via_owner` says, and takes the
   store-maintenance lock while it backs up, links and seeds: with that lock held (an engramd owner still running on
   the store) it refuses with exit status 6 before any memory is seeded or any file replaced [part of #5473].
