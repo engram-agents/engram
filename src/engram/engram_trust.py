@@ -1183,9 +1183,10 @@ def _set_trust_tier_impl(
 # ---------------------------------------------------------------------------
 
 def _sqlite_float_text(value: float) -> str:
-    """A finite float as text, in the form SQLite gives it in a TEXT column (15 digits, always a decimal point).
-    Equal to SQLite's own for a number of up to 15 significant digits; for a longer one the last digit can differ
-    by one. The body stores this text, so the row and the vector agree either way."""
+    """A finite float as text, in the form SQLite before 3.52 gave it in a TEXT column: 15 digits, always a decimal
+    point (3.52 and later write up to 17). Equal to that text for a number of up to 15 significant digits; for a
+    longer one the last digit can differ by one. The body stores this text whatever SQLite runs, so the row and the
+    vector agree."""
     mantissa, e, exponent = f"{value:.15g}".partition("e")
     if "." not in mantissa:
         mantissa += ".0"

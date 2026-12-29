@@ -681,13 +681,27 @@ def test_a_claim_the_store_cannot_hold_creates_no_node_on_either_path(env, claim
     _nothing_written(env, TS, before)
 
 
-def test_a_float_claim_of_up_to_15_digits_is_the_text_sqlite_would_store(env):
-    """The body stores the helper's text, so for such a number it must be the text SQLite gave a float claim before
-    this step. Wrong build: `str` or `repr` of the float (1e20 is "1e+20" there and "1.0e+20" in SQLite)."""
+#: Floats whose text SQLite itself changed in 3.52 (15 digits before, 17 since), written as SQLite 3.45 gives them.
+_FLOAT_TEXT_BEFORE_3_52 = [
+    (1e15, "1.0e+15"), (1e16, "1.0e+16"), (0.1 + 0.2, "0.3"), (1 / 3, "0.333333333333333"),
+    (5e-324, "4.94065645841247e-324")]
+
+
+@pytest.mark.parametrize("value, text", _FLOAT_TEXT_BEFORE_3_52, ids=[text for _, text in _FLOAT_TEXT_BEFORE_3_52])
+def test_a_float_claim_keeps_the_15_digit_text_on_every_sqlite(env, value, text):
+    """The text is made here, not by SQLite, so it does not move with the SQLite version. Wrong build: `repr` of the
+    float, or the text of the SQLite that happens to run."""
+    env.arm()
+    assert sys.modules["engram_trust"]._trust_claim(value) == text
+
+
+def test_a_short_float_claim_is_the_text_sqlite_would_store(env):
+    """For a number whose text is the same in every SQLite version, the helper gives SQLite's own text.
+    Wrong build: `str` or `repr` of the float (1e20 is "1e+20" there and "1.0e+20" in SQLite)."""
     env.arm()
     helper = sys.modules["engram_trust"]._trust_claim
     rng = random.Random(5473)
-    values = [2.5, 100.0, -3.0, 1e20, 1e-7, 1e15, 1e16, 0.1 + 0.2, 1 / 3, -1.5e300, 5e-324]
+    values = [2.5, 100.0, -3.0, 1e20, 1e-7, -1.5e300]
     values += [round(rng.uniform(-1000, 1000), rng.randint(0, 6)) or 1.5 for _ in range(1000)]
     conn = sqlite3.connect(":memory:")
     try:
