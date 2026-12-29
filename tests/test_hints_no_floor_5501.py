@@ -8,6 +8,8 @@
   T5  no hint row carries below_tier_floor; engram_query still does
   T6  reflect over the limit lists old notes and counts `queryable` as the checkpoint does;
       under the limit its report is unchanged
+  T8  same-source review: sources with an observation at or above the floor come first, the rest
+      follow and none is dropped; under the limit the order is that of the code before the change
   T7  an old memory.test config block is harmless and no tier_ab is returned
 
 The PINNED_* values were recorded by running these fixtures on the code before the change
@@ -347,6 +349,85 @@ def test_t6_reflect_under_the_limit_is_unchanged():
     core, _qry = _fresh(max_nodes=10000)
     _reflect_store(core)
     assert _reflect(core) == PINNED_REFLECT
+
+
+# ── T8 ──────────────────────────────────────────────────────────────────────
+
+def _source(core, conn, ev, *importances):
+    """One evidence node with an observation of each given importance."""
+    _insert(core, conn, ev, f"source {ev}", 0.1, ntype="evidence", confidence=None)
+    for i, importance in enumerate(importances):
+        _insert(core, conn, f"n_{ev}_{i}", f"reading {i} of {ev}", importance, evidence_id=ev)
+
+
+def _same_source_ids(monkeypatch):
+    """(every evidence id of the review, in order; the ids the reply shows)."""
+    lifecycle = importlib.import_module("engram_lifecycle")
+    full = {}
+    slim = lifecycle._slim_reflect_briefing
+
+    def spy(report, *args, **kwargs):
+        full.update(report)
+        return slim(report, *args, **kwargs)
+
+    monkeypatch.setattr(lifecycle, "_slim_reflect_briefing", spy)
+    shown = json.loads(lifecycle._reflect_impl(5))["same_source_review"]
+    if isinstance(shown, dict):
+        shown = shown["shown"]
+    return [r["evidence_id"] for r in full["same_source_review"]], [r["evidence_id"] for r in shown]
+
+
+OLD_SOURCES = [f"ev_{i:04d}" for i in range(12)]
+RECENT_SOURCES = ["ev_0100", "ev_0101", "ev_0102", "ev_0103", "ev_0104"]  # later ids than every old one
+
+
+def _sources_over_the_limit(recent_importances):
+    core, _qry = _fresh(max_nodes=20)
+    conn = core._get_db()
+    for i in range(20):
+        _insert(core, conn, f"n_heavy_{i}", f"term {i}: a definition", 5.0, ntype="definition",
+                confidence=None)
+    for ev in OLD_SOURCES:
+        _source(core, conn, ev, 0.1, 0.2)
+    for ev in RECENT_SOURCES:
+        _source(core, conn, ev, *recent_importances)
+    conn.commit()
+    assert core._get_tier_threshold(conn, 2) == 5.0, "premise: only the definitions reach the floor"
+    conn.close()
+
+
+@pytest.mark.parametrize("recent", [(6.0, 7.0), (6.0, 0.1)], ids=["both-above", "one-above"])
+def test_t8_over_the_limit_sources_with_a_note_above_the_floor_come_first(monkeypatch, recent):
+    _sources_over_the_limit(recent)
+    every, shown = _same_source_ids(monkeypatch)
+    assert shown == RECENT_SOURCES[: len(shown)] and shown, shown
+    assert every == RECENT_SOURCES + OLD_SOURCES  # the old ones are still held, after the recent
+
+
+def test_t8_over_the_limit_old_sources_stand_alone_when_no_recent_one_qualifies(monkeypatch):
+    _sources_over_the_limit((0.15, 0.1))
+    every, shown = _same_source_ids(monkeypatch)
+    assert every == OLD_SOURCES + RECENT_SOURCES
+    assert shown == OLD_SOURCES[: len(shown)] and shown, shown
+
+
+# Recorded from the code before the change: plain string order, whatever the length of the id.
+PINNED_SOURCE_ORDER = ["Ev_3", "ev_0001", "ev_009", "ev_10", "ev_100", "ev_1000", "ev_11", "ev_2",
+                       "ev_9", "ev_99999", "ev_a"]
+
+
+def test_t8_under_the_limit_the_order_is_that_of_the_old_code(monkeypatch):
+    core, _qry = _fresh(max_nodes=10000)
+    conn = core._get_db()
+    inserted = ["ev_009", "ev_100", "ev_99999", "ev_1000", "ev_10", "ev_2", "Ev_3", "ev_9", "ev_11",
+                "ev_0001", "ev_a"]
+    for k, ev in enumerate(inserted):
+        _source(core, conn, ev, 1.0 + k, 0.5 + k)
+    conn.commit()
+    conn.close()
+    every, shown = _same_source_ids(monkeypatch)
+    assert every == PINNED_SOURCE_ORDER
+    assert shown == PINNED_SOURCE_ORDER[: len(shown)] and shown, shown
 
 
 # ── T7 ──────────────────────────────────────────────────────────────────────
