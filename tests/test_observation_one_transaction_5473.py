@@ -570,7 +570,8 @@ def test_batch_first_item_fails_second_item_creates_the_one_row(env):
     fired = {"done": False}
 
     def on_embed(text):
-        if text == first_claim and not fired["done"]:
+        # The evidence vector is made first; the model changes while the observation's is made.
+        if text == first_claim and not fired["done"] and ("embed", TITLE) in env.rec.events:
             fired["done"] = True
             env.switch_embedding_model()  # the first item's write is refused at the store step
 
@@ -672,7 +673,9 @@ def test_store_failure_reports_the_fixed_code_not_the_exception_text(env):
 
 def test_model_changed_between_vector_and_write_refuses_with_nothing_written(env):
     """(e) The embedding model changed in config.json after the vector was made."""
-    env.arm_embedder(on_embed=lambda text: env.switch_embedding_model() if text == CLAIM else None)
+    # The evidence vector is made first; the model changes while the observation's is made.
+    env.arm_embedder(on_embed=lambda text: env.switch_embedding_model()
+                     if text == CLAIM and ("embed", TITLE) in env.rec.events else None)
     before_seq, before_hist = env.sequences(), env.history_count()
     r = env.observe()
     assert r["error"].startswith("nothing was written: "), r
