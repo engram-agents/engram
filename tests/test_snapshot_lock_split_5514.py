@@ -315,6 +315,27 @@ def test_c3_control_a_write_is_busy_while_the_store_read_is_blocked(rig, monkeyp
     assert build.done() == ("published", True, True)
 
 
+@pytest.mark.parametrize("state", ["displaced", "no_connection"])
+def test_c3b_a_displaced_or_unconnected_owner_prepares_nothing(rig, monkeypatch, state):
+    """Catches: no early `no_conn` exit before the prepare stage (a displaced owner, whose builds never count as
+    run, repeating the destination checks and the event-log read at every tick)."""
+    calls = []
+    real = sx.collect
+
+    def collect(*a, **kw):
+        calls.append(1)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(sx, "collect", collect)
+    if state == "displaced":
+        rig.owner._displaced = True
+    else:
+        rig.owner._owner_conn = None
+    assert _build(rig) == ("no_conn", False, False)
+    assert calls == []
+    assert not (rig.home / "snapshots").exists()
+
+
 # --- 4: two builds never overlap --------------------------------------------------------------
 
 

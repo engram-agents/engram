@@ -5217,15 +5217,15 @@ class EngramdOwner:
         `_pub_build_failed`. A build that finds another one running returns `busy` at once: `_publish_build_mutex`
         is taken without waiting, before anything else, and never while `_owner_lock` is held.
 
-        Three stages (engram#5514), and `_owner_lock` is held for the middle one alone. PREPARE, without the lock:
-        destination checks, the own directory's ignore file, the stats read. READ, under the lock: the stop flag,
-        the connection (read from `self`, never captured earlier), displacement and an open transaction are checked
-        before anything touches the connection; then the one store read for both views; the finally, still under the
-        lock, rolls back a leaked transaction and puts `_owner_internal_authorizer` back in its OWN try (a failure
-        to restore is logged and never falls back to `set_authorizer(None)`: the build authorizer that stays is
-        fail-closed). WRITE, without the lock and without the connection: the view files. It mirrors `_owner_write`
-        in the lock's budget: the publish never waits for it unboundedly, and a wait ends as soon as the stop flag
-        is set.
+        Three stages (engram#5514), and `_owner_lock` is held for the middle one alone. A stopping owner, a displaced
+        one or one without a connection does none of them. PREPARE, without the lock: destination checks, the own
+        directory's ignore file, the stats read. READ, under the lock: the stop flag, the connection (read from
+        `self`, never captured earlier), displacement and an open transaction are checked before anything touches the
+        connection; then the one store read for both views; the finally, still under the lock, rolls back a leaked
+        transaction and puts `_owner_internal_authorizer` back in its OWN try (a failure to restore is logged and
+        never falls back to `set_authorizer(None)`: the build authorizer that stays is fail-closed). WRITE, without
+        the lock and without the connection: the view files. It mirrors `_owner_write` in the lock's budget: the
+        publish never waits for it unboundedly, and a wait ends as soon as the stop flag is set.
 
         Before EACH view's file step the stop flag (outcome `stopping`) and then displacement (outcome `displaced`)
         are looked at again: either one leaves that view and all later ones unwritten and failed, and the build
@@ -5248,6 +5248,10 @@ class EngramdOwner:
         self._pub_build_failed = set()  # reset per build: an early return can never leave the last build's set to be read
         if self._publish_stop.is_set():
             return "stopping", False, False
+        # the cheap early exit, as for the stop flag: a build that cannot read prepares nothing (a displaced owner's
+        # builds never count as run, so it would do so at every tick). The check that counts is the one under the lock.
+        if self._displaced or self._owner_conn is None:
+            return "no_conn", False, False
         import dataclasses
         import engram_snapshot_views as views
 
