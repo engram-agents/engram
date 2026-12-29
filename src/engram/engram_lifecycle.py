@@ -1083,11 +1083,18 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         report["thin_support_derivations"] = thin_support
 
         # 7. Same-source observation tension check
+        # The tier-2 floor orders this list and hides nothing (#5501): the reply
+        # shows only its first entries, so a source with an observation at or
+        # above the floor comes first, then the rest, each part by evidence_id.
+        # Under the limit the floor is 0 and the order is by evidence_id alone.
+        t2 = core._get_tier_threshold(conn, 2)
         evidence_with_multiple = conn.execute(
             """SELECT evidence_id, COUNT(*) as obs_count FROM nodes
                WHERE type IN ('observation_factual', 'observation_predictive')
                AND is_current = 1 AND evidence_id IS NOT NULL
-               GROUP BY evidence_id HAVING obs_count >= 2"""
+               GROUP BY evidence_id HAVING obs_count >= 2
+               ORDER BY MAX(COALESCE(importance_score, 0) >= ?) DESC, evidence_id""",
+            (t2,),
         ).fetchall()
 
         same_source_tensions = []
@@ -1321,7 +1328,6 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
         # count the checkpoint reports under this key. It is a count and hides
         # nothing: the scans above read every current node (#5501).
         # total_current above counts every current node.
-        t2 = core._get_tier_threshold(conn, 2)
         tier2_count = conn.execute(
             f"SELECT COUNT(*) as c FROM nodes WHERE {core._searchable_where_sql()} "
             "AND COALESCE(importance_score, 0) >= ?",
