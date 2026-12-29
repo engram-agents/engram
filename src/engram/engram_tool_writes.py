@@ -1,8 +1,8 @@
 """The bodies and registries of the fourteen in-place-update and edge tools (#5437, unit S-4.1 of #2652) and of
 the six focus tools that write (#5449, unit S-4.2; flag `engramd.focus_via_owner`), and of the node-creating tools
 (unit S-4.3 of #2652; flag `engramd.creates_via_owner`; `engram_ask`, `engram_goal_tension`,
-`engram_add_conjecture`, `engram_contradict`, `engram_add_axiom`, `engram_add_definition` and
-`engram_add_goal` so far).
+`engram_add_conjecture`, `engram_contradict`, `engram_add_axiom`, `engram_add_definition`,
+`engram_add_goal` and `engram_add_trust_signal` so far).
 
 The decorated wrappers stay in `server.py` with the same name, signature and docstring. Each calls `run_body` here
 (flag `engramd.updates_via_owner` OFF, the default) or asks the engramd owner to run it (flag ON). The owner calls
@@ -44,7 +44,8 @@ CREATE_WRITES = CREATE_WRITE_OPS
 CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_id",
                    "engram_add_conjecture": "conjecture_id", "engram_contradict": "contradiction_id",
                    "engram_add_axiom": "axiom_id",
-                   "engram_add_definition": "definition_id", "engram_add_goal": "goal_id"}
+                   "engram_add_definition": "definition_id", "engram_add_goal": "goal_id",
+                   "engram_add_trust_signal": "trust_signal_id"}
 
 _DEACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
 _ACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
@@ -74,6 +75,8 @@ _CONTRADICT_FIELDS = frozenset({"node_id_a", "node_id_b", "description", "root_c
 _ADD_AXIOM_FIELDS = frozenset({"claim", "basis", "context_ids"})
 _ADD_DEFINITION_FIELDS = frozenset({"term", "definition", "context_ids", "recall_summary", "recall_keywords"})
 _ADD_GOAL_FIELDS = frozenset({"claim", "motivation", "context_ids"})
+_ADD_TRUST_SIGNAL_FIELDS = frozenset({
+    "subject_pn", "source_obs_id", "kind", "polarity", "weight", "claim"})
 
 
 # --- the bodies -------------------------------------------------------------------------------------------
@@ -367,6 +370,13 @@ def engram_add_goal(payload_json, finish):
     return finish(_tasks_mod._add_goal_impl(**params))
 
 
+def engram_add_trust_signal(payload_json, finish):
+    params, err = _checked(payload_json, _ADD_TRUST_SIGNAL_FIELDS)
+    if err:
+        return err
+    return finish(_trust_mod._add_trust_signal_impl(**params))
+
+
 def _filled(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -423,6 +433,11 @@ def new_node_fields(tool: str, params: dict) -> "dict | None":
     if tool == "engram_add_goal":
         if _filled(params.get("claim")) and _filled(params.get("motivation")):
             return {"node_type": "goal", "claim": params["claim"]}
+    if tool == "engram_add_trust_signal":
+        # The other checks of the body are not repeated: a call it refuses may be embedded.
+        claim = _trust_mod._trust_claim(params.get("claim"))
+        if isinstance(claim, str):
+            return {"node_type": "trust_signal", "claim": claim}
     return None
 
 
@@ -487,6 +502,8 @@ def run_body(tool: str, payload_json: str, finish=None) -> str:
         return engram_add_definition(payload_json, finish)
     if tool == "engram_add_goal":
         return engram_add_goal(payload_json, finish)
+    if tool == "engram_add_trust_signal":
+        return engram_add_trust_signal(payload_json, finish)
     raise KeyError(tool)
 
 
@@ -523,6 +540,7 @@ RETRY_CLASSES = {
     "engram_add_axiom": "appends",  # a second run creates a second axiom
     "engram_add_definition": "appends",  # a second run creates a second definition
     "engram_add_goal": "appends",  # a second run creates a second goal
+    "engram_add_trust_signal": "appends",  # a second run creates a second trust signal
 }
 
 _LIST_FOCUSED, _FOCUS_SETS = "engram_list_focused", "engram_focus_sets"
@@ -570,7 +588,8 @@ SEARCH_TOOL = "engram_query"
 _CREATED_TEXT_FIELDS = {"engram_ask": "question", "engram_goal_tension": "description",
                         "engram_add_conjecture": "claim", "engram_contradict": "description",
                         "engram_add_axiom": "claim",
-                        "engram_add_definition": "term", "engram_add_goal": "claim"}
+                        "engram_add_definition": "term", "engram_add_goal": "claim",
+                        "engram_add_trust_signal": "claim"}
 
 
 def search_step(tool: str) -> str:
@@ -751,6 +770,9 @@ REPLY_FIELDS = {
     "engram_add_goal": _fields(
         "status goal_id embedding_failure",
         "claim motivation context_nodes embedding_failure.detail embedding_failure.message"),
+    "engram_add_trust_signal": _fields(
+        "status trust_signal_id embedding_failure",
+        "embedding_failure.detail embedding_failure.message"),
 }
 
 # --- the focus replies ------------------------------------------------------------------------------------

@@ -10,6 +10,7 @@ HOUSE RULES (mirror engram_core.py § HOUSE RULES):
 """
 
 import json
+import math
 import sqlite3
 
 import engram_core as core
@@ -1148,11 +1149,23 @@ def _set_trust_tier_impl(
 # ---------------------------------------------------------------------------
 
 def _trust_claim(claim):
-    """The claim `engram_add_trust_signal` stores, or None when it counts as missing: a string of white space only
-    is missing, like an empty one."""
+    """The claim `engram_add_trust_signal` stores, or None when it counts as missing: an empty value, a string of
+    white space only, a float that is not finite. A string is kept as typed; a number becomes the text SQLite
+    stores for it, so the vector can be made before there is a row. Any other value is returned as it is, for the
+    store to refuse. The body and the owner path's vector text both use this."""
     if isinstance(claim, str):
         return claim if claim.strip() else None
-    return claim if claim else None
+    if not claim or (isinstance(claim, float) and not math.isfinite(claim)):
+        return None
+    if isinstance(claim, int) and -2 ** 63 <= claim < 2 ** 63:
+        return str(int(claim))
+    if isinstance(claim, float):
+        conn = sqlite3.connect(":memory:")  # not the store: SQLite's own number-to-text rule
+        try:
+            return conn.execute("SELECT CAST(? AS TEXT)", (claim,)).fetchone()[0]
+        finally:
+            conn.close()
+    return claim
 
 def _add_trust_signal_impl(
     subject_pn: str = "",
@@ -1270,7 +1283,9 @@ def _add_trust_signal_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, ts_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, ts_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({

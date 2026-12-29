@@ -2757,6 +2757,10 @@ _NEW_NODE = (
     ("insert", "embedding_restore_state", None), ("update", "embedding_restore_state", "not_fully_restored"),
     ("update", "embedding_restore_state", "null_count"), ("update", "embedding_restore_state", "cause"),
     ("update", "embedding_restore_state", "updated_at"), ("savepoint", USE_REWARD_SAVEPOINT, None))
+# A create that cites nothing for reward: no utility update and no reward savepoint.
+_NEW_NODE_NO_REWARD = tuple(
+    shape for shape in _NEW_NODE
+    if shape not in (("update", "nodes", "utility_score"), ("savepoint", USE_REWARD_SAVEPOINT, None)))
 TOOL_WRITE_ALLOWS = {
     "engram_ask": _NEW_NODE,
     "engram_add_conjecture": _NEW_NODE,
@@ -2764,10 +2768,8 @@ TOOL_WRITE_ALLOWS = {
     "engram_add_axiom": _NEW_NODE,
     "engram_add_definition": _NEW_NODE,
     "engram_add_goal": _NEW_NODE,
-    # A goal tension cites nothing for reward: no utility update and no reward savepoint.
-    "engram_goal_tension": tuple(
-        shape for shape in _NEW_NODE
-        if shape not in (("update", "nodes", "utility_score"), ("savepoint", USE_REWARD_SAVEPOINT, None))),
+    "engram_goal_tension": _NEW_NODE_NO_REWARD,
+    "engram_add_trust_signal": _NEW_NODE_NO_REWARD,
     "engram_focus": _FOCUS + _RESTAMP,
     "engram_unfocus": _FOCUS,
     "engram_focus_save": _SAVE_SET + _SET_ACTIVE,

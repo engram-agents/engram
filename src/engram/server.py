@@ -5605,9 +5605,7 @@ def engram_set_person_lineage(payload_json: str) -> str:
     return _tool_write("engram_set_person_lineage", payload_json)
 
 
-_ADD_TRUST_SIGNAL_FIELDS = frozenset({
-    "subject_pn", "source_obs_id", "kind", "polarity", "weight", "claim",
-})
+_ADD_TRUST_SIGNAL_FIELDS = _tool_writes._ADD_TRUST_SIGNAL_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_trust_signal
@@ -5696,6 +5694,8 @@ def engram_add_trust_signal(payload_json: str) -> str:
             "error": f"Unknown fields in payload_json: {sorted(unknown)}. "
                      f"Allowed: {sorted(_ADD_TRUST_SIGNAL_FIELDS)}"
         })
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_trust_signal", payload_json)
     return _attach_walguard_banner(_trust_mod._add_trust_signal_impl(**{k: params[k] for k in params}))
 
 

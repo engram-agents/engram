@@ -525,12 +525,14 @@ def _rows(env) -> dict:
             for table, rows in store_rows(env.home).items()}
 
 
-def _both_paths(env, prepare, payload, check):
-    """`prepare` a fresh arm, then file the signal directly (flag OFF) and straight to the owner; `check` each."""
+def _both_paths(env, mp, prepare, payload, check):
+    """`prepare` a fresh arm, then file the signal directly (flag OFF) and straight to the owner; `check` each. The
+    direct path embeds with the same fake that makes the owner call's vector block."""
     stores = []
     for on in (False, True):
         env.arm()
         env.set_flag(ABSENT)
+        env.embedder(mp)
         prepare()
         if on:
             with env.owner() as o:
@@ -589,19 +591,19 @@ def test_t2_a_retracted_observation_is_refused_alike_and_uses_no_id(env):
 
 
 @requires_linux_owner
-def test_t5a_a_person_no_longer_current_is_accepted_as_today(env):
+def test_t5a_a_person_no_longer_current_is_accepted_as_today(env, monkeypatch):
     """TODAY'S BEHAVIOUR, not a wish. Wrong build: an `is_current` check added on the person."""
     def check(reply):
         assert reply["status"] == "created", reply
         node_id = reply["trust_signal_id"]
         assert (env.ids["person"], "about") in edges_from(env.home, node_id)
 
-    _both_paths(env, lambda: execute(env.home, "UPDATE nodes SET is_current = 0 WHERE id = ?", (env.ids["person"],)),
+    _both_paths(env, monkeypatch, lambda: execute(env.home, "UPDATE nodes SET is_current = 0 WHERE id = ?", (env.ids["person"],)),
                 S2_PLAIN[TS](env.ids), check)
 
 
 @requires_linux_owner
-def test_t5b_an_observation_superseded_before_the_call_is_accepted_with_no_marker(env):
+def test_t5b_an_observation_superseded_before_the_call_is_accepted_with_no_marker(env, monkeypatch):
     """TODAY'S BEHAVIOUR, not a wish: the signal cites a superseded observation and nothing marks it. The control is a
     derivation filed before the supersede, which that supersede does mark. Wrong builds: an `is_current` check added
     on the observation; a marker written at filing time."""
@@ -621,11 +623,11 @@ def test_t5b_an_observation_superseded_before_the_call_is_accepted_with_no_marke
         [(current,)] = query(env.home, "SELECT is_current FROM nodes WHERE id = ?", (env.ids["o0"],))
         assert current == 0, "the supersede did not happen"
 
-    _both_paths(env, prepare, S2_PLAIN[TS](env.ids), check)
+    _both_paths(env, monkeypatch, prepare, S2_PLAIN[TS](env.ids), check)
 
 
 @requires_linux_owner
-def test_t5c_an_observation_superseded_afterwards_writes_no_marker_on_the_signal(env):
+def test_t5c_an_observation_superseded_afterwards_writes_no_marker_on_the_signal(env, monkeypatch):
     """TODAY'S BEHAVIOUR: a trust signal is not claim-bearing, so the cascade walk skips it (issue 3929 owns the
     question of that contract). The control is a derivation on the same observation, marked by the same supersede.
     Wrong build: a marker on the signal from the owner path only."""
@@ -633,6 +635,7 @@ def test_t5c_an_observation_superseded_afterwards_writes_no_marker_on_the_signal
     for on in (False, True):
         env.arm()
         env.set_flag(ABSENT)
+        env.embedder(monkeypatch)
         control = _derivation_on(env, "o0")
         payload = S2_PLAIN[TS](env.ids)
         if on:
@@ -649,15 +652,15 @@ def test_t5c_an_observation_superseded_afterwards_writes_no_marker_on_the_signal
 
 
 @requires_linux_owner
-@pytest.mark.parametrize("claim", [["a claim"], {"a": "claim"}], ids=["list", "dict"])
-def test_a_list_or_dict_claim_creates_no_node_on_either_path(env, claim):
+@pytest.mark.parametrize("claim", [["a claim"], {"a": "claim"}, 2 ** 70], ids=["list", "dict", "int_past_64_bits"])
+def test_a_claim_the_store_cannot_hold_creates_no_node_on_either_path(env, claim):
     """Today the direct path raises when the row is bound; the owner answers with a failed write. Wrong build: the
     claim text made from any value with `str`, which would store it."""
     payload = {**S2_PLAIN[TS](env.ids), "claim": claim}
     env.arm()
     env.set_flag(ABSENT)
     before = store_rows(env.home)
-    with pytest.raises(sqlite3.Error):
+    with pytest.raises((sqlite3.Error, OverflowError)):
         env.call(TS, json.dumps(payload))
     assert store_rows(env.home) == before
     env.arm()
