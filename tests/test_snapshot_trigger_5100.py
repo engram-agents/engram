@@ -4,7 +4,7 @@ Contract (cells written before the implementation; each was seen red against dev
 
 P1  Shared parser: the server's `_last_checkpoint_timestamp` and the owner's call the same function and
     return identical results on the same log (no header, nap only, sleep only, mixed, malformed, unreadable).
-P2  Exclusivity: while a build holds `_owner_lock` (a writer blocked on an Event), a concurrent
+P2  Exclusivity: while a build holds `_owner_lock` (its store read blocked on an Event), a concurrent
     `_owner_write` op answers `busy` within its budget, not a hang.
 P3  A TEMP table `nodes` on the owner connection makes the build raise; nothing is published.
 P4  The owner-internal authorizer is back after a successful build and after a failing one (by identity);
@@ -24,7 +24,7 @@ P10 `snapshot_meta` carries `interval_minutes` and `schema_version` 3 (2 before 
 P11 Disabled, `view: full` or malformed config: no thread, no file, the owner runs.
 P12 Stop: after `_publish_stop` is set no build starts and the connection is never touched; the stop
     path's join of the publish thread cannot deadlock on `_owner_lock`; a join that times out parks the
-    connections instead of closing them.
+    connections while the lock is held and closes them when it is free (engram#5514).
 P13 The writer receives slice 1's staged path, never `latest.db`.
 P14 Each attempt logs its outcome and build duration; the tick's docstring says the 95th-percentile
     duration is read after a day.
@@ -198,14 +198,14 @@ def _probe(owner, budget=1.0):
 
 def test_p2_a_concurrent_owner_write_is_busy_within_its_budget_during_a_build(rig, monkeypatch):
     entered, release = threading.Event(), threading.Event()
-    real = nr._write_file
+    real = nr._extract
 
-    def blocked(path, data):
+    def blocked(*args):
         entered.set()
         assert release.wait(15)
-        return real(path, data)
+        return real(*args)
 
-    monkeypatch.setattr(nr, "_write_file", blocked)
+    monkeypatch.setattr(nr, "_extract", blocked)  # the store read: the part that holds the lock (#5514)
     th = threading.Thread(target=lambda: _tick(rig), daemon=True)
     th.start()
     try:
@@ -607,24 +607,25 @@ def test_p9b_a_retry_that_covers_every_planned_view_is_a_full_build_and_moves_th
 
 def test_5155_a_publish_plan_that_raises_still_fails_every_attempted_view_and_a_retry_follows(
         rig, monkeypatch):
-    """`publish_plan` is documented never to raise; if it does, the views the build attempted are
+    """The read of a publish plan (`read_publish`, the stage the owner calls under its lock) is documented never to
+    raise for a view's failure; if it does, the views the build attempted are
     still recorded as failed, so the retry is scheduled and the start publish is not counted as
     done (without the record the failed set stays empty and the seat never publishes)."""
     import engram_snapshot_views as views
     calls = []
 
-    def boom(plan, conn, **kw):
+    def boom(prep, conn, restore_authorizer=None):
         calls.append(rig.t[0])
         raise RuntimeError("publish_plan blew up")
 
     with monkeypatch.context() as m:
-        m.setattr(views, "publish_plan", boom)
+        m.setattr(views, "read_publish", boom)
         assert _tick(rig) == "build_error"  # 1000: the start publish
         assert rig.owner._pub_failed_views == {"narrow"}
         assert _tick(rig, 60) == "deferred"  # inside the gap
         assert _tick(rig, 240) == "build_error"  # 1300: the retry
         assert calls == [1000.0, 1300.0]
-    assert _tick(rig, 300) == "published"  # 1600: the real publish_plan is back, the retry heals
+    assert _tick(rig, 300) == "published"  # 1600: the real read is back, the retry heals
     assert rig.owner._pub_failed_views == set()
 
 
@@ -768,7 +769,7 @@ def test_p12_handle_signal_returns_while_another_thread_holds_the_lock_briefly(r
     assert rig.owner._owner_conn is None  # closed after the thread ended
 
 
-def test_p12_a_join_that_times_out_parks_the_connections_instead_of_closing_them(rig):
+def test_p12_a_join_that_times_out_with_the_lock_free_closes_the_connections(rig):
     stuck = threading.Event()
     th = threading.Thread(target=lambda: stuck.wait(30), daemon=True)
     th.start()
@@ -777,10 +778,12 @@ def test_p12_a_join_that_times_out_parks_the_connections_instead_of_closing_them
     before = len(eo._DISPLACED_CONNECTIONS_KEEPALIVE)
     try:
         rig.owner.stop()
+        assert rig.owner._publish_stuck is True  # the thread did not end
         assert rig.owner._owner_conn is None
-        parked = eo._DISPLACED_CONNECTIONS_KEEPALIVE[before:]
-        assert rig.conn in parked
-        assert rig.conn.execute("SELECT 1").fetchone() == (1,)  # not closed
+        # no build holds the lock, so nothing can be reading: closed, not parked (engram#5514)
+        assert eo._DISPLACED_CONNECTIONS_KEEPALIVE[before:] == []
+        with pytest.raises(sqlite3.ProgrammingError):
+            rig.conn.execute("SELECT 1")
     finally:
         stuck.set()
         th.join(5)

@@ -292,7 +292,9 @@ def _add_axiom_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -336,6 +338,11 @@ def _add_axiom_impl(
         return json.dumps(_result)
     finally:
         conn.close()
+
+
+def _definition_claim(term: str, definition: str) -> str:
+    """The claim a definition stores, and so the head of the text its vector is made from. Nothing is stripped."""
+    return f"{term}: {definition}"
 
 
 def _add_definition_impl(
@@ -384,7 +391,7 @@ def _add_definition_impl(
         node_id = core._next_id(conn, "definition")
         now = core._now()
 
-        combined_claim = f"{term}: {definition}"
+        combined_claim = _definition_claim(term, definition)
         meta = json.dumps({"term": term, "definition": definition})
 
         core._refuse_ncb_confidence("definition", None)  # #2252 Stage 1.3 write-path guard
@@ -426,7 +433,9 @@ def _add_definition_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, node_id)
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, node_id))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -1300,11 +1309,14 @@ def _add_lesson_impl(
         # importance floor and reaches every current lesson, so an old
         # near-duplicate is found.
         probe_vector = core._similarity_probe_vector(claim)
+        # Starts as "did not run", so a path that never fills it says so (#5473).
+        _similar_outcome = {"ran": "none", "reason": "search_failed"}
         similar_lessons = core._similar_existing_matches(
             conn, claim,
             probe_vector=probe_vector,
             type_filter={"lesson"},
             extra_metadata_keys=("scaffolding_nudge",),
+            outcome=_similar_outcome,
         )
 
         # Lessons are non-claim-bearing (alpha#2252) — no confidence is
@@ -1489,6 +1501,10 @@ def _add_lesson_impl(
                 "and linking all incidents to the new, consolidated version. "
                 "More incidents = more matching surface area."
             )
+        # An empty similar_existing_lessons is only "nothing similar" when the search ran in full.
+        if _similar_outcome["ran"] != "full":
+            result["similar_existing_incomplete"] = {
+                "ran": _similar_outcome["ran"], "reason": _similar_outcome["reason"]}
 
         # #345 PR3 B4: _strip_agent_facing globally removes any key LITERALLY
         # named "embedding" (it exists to drop a node's raw vector payload

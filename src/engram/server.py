@@ -587,6 +587,7 @@ import engram_tool_reads as _tool_reads
 from engram_tool_reads import _parse_payload  # noqa: F401  (every other tool in this file uses it)
 # The bodies of the fourteen in-place-update and edge tools (#5437): each wrapper below calls `_tool_write`.
 import engram_tool_writes as _tool_writes
+import engramd_ledger as _ledger  # which tool ops carry a vector block (VECTOR_WRITE_OPS)
 # ---- end #5297 tool-read imports -------------------------------------------------------------------
 
 # ---- #872 wave-9 family imports --------------------------------------
@@ -2193,7 +2194,7 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
                     f"or set engramd.{_tool_write_flag_key(tool)} to false in $ENGRAM_HOME/config.json")
             request_id = str(_uuid.uuid4())
             params = {"payload_json": payload_json, "request_id": request_id}
-            if tool in _tool_writes.CREATE_WRITES:
+            if tool in _ledger.VECTOR_WRITE_OPS:
                 try:
                     params["embedding"], refusal = _create_embedding_block(tool, payload_json)
                 except Exception as exc:  # nothing has been sent yet
@@ -4771,7 +4772,7 @@ def engram_history(payload_json: str) -> str:
 
 
 # Set of legitimate field names for the engram_add_axiom payload.
-_ADD_AXIOM_FIELDS = frozenset({"claim", "basis", "context_ids"})
+_ADD_AXIOM_FIELDS = _tool_writes._ADD_AXIOM_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_axiom
@@ -4839,13 +4840,13 @@ def engram_add_axiom(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_AXIOM_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_axiom", payload_json)
     return _attach_walguard_banner(_add_axiom_impl(**params))
 
 
 # Set of legitimate field names for the engram_add_definition payload.
-_ADD_DEFINITION_FIELDS = frozenset({
-    "term", "definition", "context_ids", "recall_summary", "recall_keywords",
-})
+_ADD_DEFINITION_FIELDS = _tool_writes._ADD_DEFINITION_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_definition
@@ -4921,6 +4922,8 @@ def engram_add_definition(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_DEFINITION_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_definition", payload_json)
     return _attach_walguard_banner(_add_definition_impl(**params))
 
 
@@ -5026,7 +5029,7 @@ def engram_add_conjecture(payload_json: str) -> str:
 
 
 # Set of legitimate field names for the engram_add_goal payload.
-_ADD_GOAL_FIELDS = frozenset({"claim", "motivation", "context_ids"})
+_ADD_GOAL_FIELDS = _tool_writes._ADD_GOAL_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_goal
@@ -5096,6 +5099,8 @@ def engram_add_goal(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_GOAL_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_goal", payload_json)
     return _attach_walguard_banner(_add_goal_impl(**params))
 
 
