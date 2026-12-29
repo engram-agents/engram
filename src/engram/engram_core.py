@@ -12282,6 +12282,11 @@ def _write_binary_backup_from_conn(
         return {"error": str(e)}
 
 
+#: The latest checkpoint snapshot step of this process (engram_lifecycle._SnapshotStep), or None. While it is
+#: unfinished no other one starts (#2652).
+_snapshot_step = None
+
+
 def _maybe_run_daily_git_gc(data_dir: "Path") -> dict:
     """Run `git gc` at most once per calendar day to compact loose objects.
 

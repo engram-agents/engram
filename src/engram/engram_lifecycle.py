@@ -348,19 +348,15 @@ class _SnapshotStep:
         return True
 
 
-#: The latest snapshot step of this process; while it is unfinished no other one starts.
-_snapshot_step: "_SnapshotStep | None" = None
-
-
 def _start_snapshot_step(message: str, mode: str, turn: int) -> "tuple[_SnapshotStep, bool]":
     """Start a step and wait for it at most the bound. Returns ``(step, True)``, or ``(earlier step, False)``
     when an earlier one is still running and nothing was started."""
-    global _snapshot_step
-    if _snapshot_step is not None and not _snapshot_step.finished:
-        return _snapshot_step, False
-    _snapshot_step = _SnapshotStep(message, mode, turn)
-    _snapshot_step.thread.join(SNAPSHOT_STEP_TIMEOUT_S)
-    return _snapshot_step, True
+    step = core._snapshot_step
+    if step is not None and not step.finished:
+        return step, False
+    step = core._snapshot_step = _SnapshotStep(message, mode, turn)
+    step.thread.join(SNAPSHOT_STEP_TIMEOUT_S)
+    return step, True
 
 
 def _run_git_gc(result_dict: dict) -> None:
