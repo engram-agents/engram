@@ -16,7 +16,8 @@ from _owner_platform import requires_linux_owner
 from _s41_harness import (ABSENT, BEFORE_WRITE_PATHS, EXPECTED, FIELD_CLASS_NAMES, FLAG_KEY, NOOPS,
                           RETRY_CLASS_NAMES, SCENARIOS, SRC, TESTS, Env, leaf_paths, path_matches, tool_writes)
 from _s42_harness import EXPECTED as FOCUS_WRITE_NAMES  # the six focus writes (#5449), by name
-from _s43_harness import ax_plain, cj_plain, ct_plain, df_plain, gl_plain, gt_full, plain  # one creating payload per create tool
+from _s43_harness import (ax_plain, cj_plain, ct_plain, df_plain, gl_plain, gt_full, plain, pn_plain,
+                          ts_plain)  # one creating payload per create tool
 
 SCHEMA_PINS = TESTS / "fixtures" / "s41_tool_schema_5437.json"
 
@@ -191,7 +192,8 @@ def test_post_commit_membership_is_generated_from_what_the_bodies_do(env, monkey
     missing from the registry. The creating tools are measured too, each on one payload that creates."""
     creates = {"engram_ask": plain, "engram_goal_tension": gt_full, "engram_add_conjecture": cj_plain,
                "engram_contradict": ct_plain,
-               "engram_add_axiom": ax_plain, "engram_add_definition": df_plain, "engram_add_goal": gl_plain}
+               "engram_add_axiom": ax_plain, "engram_add_definition": df_plain, "engram_add_goal": gl_plain,
+               "engram_add_trust_signal": ts_plain, "engram_add_person": pn_plain}
     assert set(creates) == set(tool_writes().CREATE_WRITES), "a creating tool has no payload to measure it with"
     seen, current = set(), [None]
     for name in ("_write_json_cache_atomic", "_reset_principle_enactments"):
