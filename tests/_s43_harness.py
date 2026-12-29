@@ -1484,11 +1484,11 @@ def cs_mixed_ids(i) -> str:
 
 
 def cs_full(i) -> dict:
-    """Every field, padded: the body strips no text. One parent is given twice."""
+    """Every field, padded: the body strips no text. One parent is given twice, with a blank entry between."""
     return {"tag": f"  {_CS_TAG} ", "title": f"  {_CS_TITLE}  ", "new_frame": f" {_CS_FRAME}\n ",
             "prior_frame": f" {PLANT}-prior ", "triggering_experience": f"{PLANT}-trigger ",
             "supporting_ids": cs_mixed_ids(i),
-            "generalized_by": f" {i['goal']} , {i['cornerstone']},{i['goal']} "}
+            "generalized_by": f" {i['goal']} , ,{i['cornerstone']},{i['goal']} "}
 
 
 def cs_other(i) -> dict:

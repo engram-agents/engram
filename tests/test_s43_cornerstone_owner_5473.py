@@ -619,3 +619,40 @@ def test_a_letter_outside_the_table_is_never_stored(env, monkeypatch, letters):
         answer = cs_send(env, o, cs_full(env.ids), "cell-write-letters")
     assert answer["status"] != "ok", answer
     _nothing_written(env, before)
+
+
+@requires_linux_owner
+def test_letters_that_are_not_one_for_each_id_fail_the_write(env, monkeypatch):
+    """Wrong build: the count checked only on the way back. Here the letter of the repeated id at the end is lost: the
+    lists still come out right, only the count is wrong."""
+    env.arm()
+    before = store_rows(env.home)
+    payload = {**cs_plain(env.ids), "supporting_ids": f"{env.ids['o0']},{env.ids['o0']}"}
+    monkeypatch.setattr(tool_writes(), "_DROPPED", "")
+    with env.owner() as o:
+        answer = cs_send(env, o, payload, "cell-write-count")
+    assert answer["status"] != "ok", answer
+    _nothing_written(env, before)
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("change", [
+    lambda ids: {"supporting_nodes": [ids["o1"], ids["o0"]]},
+    lambda ids: {"supporting_nodes": [ids["o0"], ids["o1"], ids["o2"]]},
+    lambda ids: {"missing_supporting_ids": [f"{PLANT}-gone"]},
+], ids=["another_order", "an_id_not_in_the_call", "one_missing_id_less"])
+def test_a_reply_whose_lists_the_letters_cannot_rebuild_fails_the_write(env, monkeypatch, change):
+    """Wrong build: the letters stored without a look at the lists that the body gave."""
+    env.arm()
+    before = store_rows(env.home)
+    tw = tool_writes()
+    body = tw.run_body
+
+    def changed(tool, *args, **kwargs):
+        return json.dumps({**json.loads(body(tool, *args, **kwargs)), **change(env.ids)})
+
+    monkeypatch.setattr(tw, "run_body", changed)
+    with env.owner() as o:
+        answer = cs_send(env, o, cs_full(env.ids), "cell-lists")
+    assert answer["status"] != "ok", answer
+    _nothing_written(env, before)

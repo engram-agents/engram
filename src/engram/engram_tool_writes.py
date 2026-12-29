@@ -1041,7 +1041,9 @@ def _supporting_codes(params: dict, reply: dict) -> str:
             placed.add(node_id)
         else:
             codes += _DROPPED
-    if any(_at(ids, codes, letter) != reply.get(key, []) for key, letter in _SUPPORT_LISTS.items()):
+    # Rebuilt as a replay rebuilds them, so a wrong letter or a wrong count fails the write too.
+    rebuilt = _rebuilt_support_lists(params, codes)
+    if any(rebuilt[key] != reply.get(key, []) for key in _SUPPORT_LISTS):
         raise ValueError("engram_add_cornerstone: the reply's id lists are not those of the call")
     return codes
 
