@@ -8,7 +8,8 @@ Contract:
      lent connection, and nothing of the write stays.
   3. `_add_lesson_impl` given one incident id twice creates one lesson with one `exemplifies` edge for
      it; refusal texts do not change, a repeated bad id included.
-  4. `_rebuild_incidents_cache` names, for an incident of two current lessons, the lesson linked LAST.
+  4. `_rebuild_incidents_cache` names, for an incident of two current lessons, the lesson of the newest
+     edge row: the last link made, unless an older edge was retyped (`engram_retype_edge` keeps its id).
 
 The refusal texts below were captured by running the code as it was before the change.
 """
@@ -96,6 +97,16 @@ def _lent():
     finally:
         conn.rollback()
         conn.close()
+
+
+def _assert_write_lock_is_free():
+    """Another connection can take the write lock. Raises 'database is locked' if a body kept it."""
+    other = sqlite3.connect(str(_core().DB_PATH), timeout=0.2)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        other.rollback()
+    finally:
+        other.close()
 
 
 def _observation(server, n):
@@ -224,6 +235,7 @@ def test_04_task_refusal_keeps_nothing_on_a_direct_connection(name):
     kwargs, expected = _refusal_case(server, name)
     before = _db_dump()
     assert server._add_task_impl(description="Do the thing.", **kwargs) == expected
+    _assert_write_lock_is_free()
     assert _db_dump() == before
 
 
@@ -351,8 +363,11 @@ def test_07a_trust_signal_exception_on_a_direct_connection(monkeypatch):
     args = _trust_args(server)
     before = _db_dump()
     _plant(monkeypatch)
-    with pytest.raises(_Planted):
+    with pytest.raises(_Planted) as info:
         server._add_trust_signal_impl(**args)
+    # `info` still holds the traceback, and with it the body's frame and its connection
+    _assert_write_lock_is_free()
+    assert info.value.args == ("planted",)
     assert _db_dump() == before
 
 
@@ -384,7 +399,8 @@ def test_08_trust_signal_positive_control():
     assert created == [("trust_signal",), ("trust_signal",)]
 
 
-# ── 9. Incidents cache: the lesson linked last wins ───────────────────────
+# ── 9. Incidents cache: the newest edge row wins ──────────────────────────
+# That is the last link made, unless an older edge was retyped.
 
 
 def _both_ways(server, incident_id, lesson_id):
