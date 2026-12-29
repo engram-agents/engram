@@ -58,6 +58,19 @@ _HOOK_PATH = (
 pytestmark = pytest.mark.usefixtures("isolate_hook_loads")
 
 
+@pytest.fixture(autouse=True)
+def _no_real_gh(tmp_path_factory, monkeypatch):
+    """No test reaches the real gh or baton: fakes come first on PATH, and
+    BATON_GH_OWNER from the caller's environment is dropped."""
+    fakebin = tmp_path_factory.mktemp("fakebin")
+    for name in ("gh", "baton"):
+        exe = fakebin / name
+        exe.write_text("#!/bin/sh\nexit 1\n")
+        exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fakebin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.delenv("BATON_GH_OWNER", raising=False)
+
+
 # ---------------------------------------------------------------------------
 # Data helpers (match test_baton_hook.py convention)
 # ---------------------------------------------------------------------------
