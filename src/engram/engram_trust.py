@@ -1147,6 +1147,13 @@ def _set_trust_tier_impl(
 # Trust signal impl
 # ---------------------------------------------------------------------------
 
+def _trust_claim(claim):
+    """The claim `engram_add_trust_signal` stores, or None when it counts as missing: a string of white space only
+    is missing, like an empty one."""
+    if isinstance(claim, str):
+        return claim if claim.strip() else None
+    return claim if claim else None
+
 def _add_trust_signal_impl(
     subject_pn: str = "",
     source_obs_id: str = "",
@@ -1168,7 +1175,8 @@ def _add_trust_signal_impl(
         missing.append("polarity")
     if weight is None:
         missing.append("weight")
-    if not claim:
+    claim = _trust_claim(claim)
+    if claim is None:
         missing.append("claim")
     if missing:
         return json.dumps({"error": f"Missing required fields: {missing}"})
