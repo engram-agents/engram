@@ -5981,10 +5981,7 @@ def engram_add_trust_signal(payload_json: str) -> str:
     return _attach_walguard_banner(_trust_mod._add_trust_signal_impl(**{k: params[k] for k in params}))
 
 
-_ADD_CORNERSTONE_FIELDS = frozenset({
-    "tag", "title", "new_frame",
-    "prior_frame", "triggering_experience", "supporting_ids", "generalized_by",
-})
+_ADD_CORNERSTONE_FIELDS = _tool_writes._ADD_CORNERSTONE_FIELDS  # defined in engram_tool_writes.py
 
 
 # DESIGN INTENT — engram_add_cornerstone
@@ -6065,6 +6062,8 @@ def engram_add_cornerstone(payload_json: str) -> str:
                      f"Allowed: {sorted(_ADD_CORNERSTONE_FIELDS)}"
         })
 
+    if _tool_writes_flag_on(CREATE_WRITE_FLAG_KEY):
+        return _tool_write_via_owner("engram_add_cornerstone", payload_json)
     return _attach_walguard_banner(_add_cornerstone_impl(**params))
 
 

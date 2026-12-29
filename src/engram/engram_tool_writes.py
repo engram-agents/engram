@@ -2,7 +2,8 @@
 the six focus tools that write (#5449, unit S-4.2; flag `engramd.focus_via_owner`), and of the node-creating tools
 (unit S-4.3 of #2652; flag `engramd.creates_via_owner`; `engram_ask`, `engram_goal_tension`,
 `engram_add_conjecture`, `engram_contradict`, `engram_add_axiom`, `engram_add_definition`,
-`engram_add_goal`, `engram_derive`, `engram_add_trust_signal` and `engram_add_person` so far).
+`engram_add_goal`, `engram_derive`, `engram_add_trust_signal`, `engram_add_person` and
+`engram_add_cornerstone` so far).
 
 The decorated wrappers stay in `server.py` with the same name, signature and docstring. Each calls `run_body` here
 (flag `engramd.updates_via_owner` OFF, the default) or asks the engramd owner to run it (flag ON). The owner calls
@@ -52,7 +53,8 @@ CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_
                    "engram_add_axiom": "axiom_id",
                    "engram_add_definition": "definition_id", "engram_add_goal": "goal_id",
                    "engram_derive": "derivation_id",
-                   "engram_add_trust_signal": "trust_signal_id", "engram_add_person": "person_id"}
+                   "engram_add_trust_signal": "trust_signal_id", "engram_add_person": "person_id",
+                   "engram_add_cornerstone": "cornerstone_id"}
 #: The key of a blocked derive's unblock targets in the body's reply; the owner moves it out of the reply.
 REFUSAL_TARGETS_KEY = _derive_mod._REFUSAL_TARGETS_KEY
 
@@ -110,6 +112,12 @@ _ADD_PERSON_FIELDS = frozenset({
 _SUMMARY_ENTRY_KEYS = frozenset({"node_id", "recall_summary", "recall_keywords"})
 _SUMMARY_FIELD_NAMES = frozenset({"entry", "node_id", "recall_summary", "recall_keywords"})
 _KEY_NAME_CAP = 64
+
+
+_ADD_CORNERSTONE_FIELDS = frozenset({
+    "tag", "title", "new_frame",
+    "prior_frame", "triggering_experience", "supporting_ids", "generalized_by",
+})
 
 
 # --- the bodies -------------------------------------------------------------------------------------------
@@ -494,6 +502,13 @@ def engram_set_recall_summaries(payload_json, finish):
     return finish(json.dumps({"status": "ok", **item}))
 
 
+def engram_add_cornerstone(payload_json, finish):
+    params, err = _checked(payload_json, _ADD_CORNERSTONE_FIELDS)
+    if err:
+        return err
+    return finish(_cornerstone_mod._add_cornerstone_impl(**params))
+
+
 def _filled(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -566,6 +581,10 @@ def new_node_fields(tool: str, params: dict) -> "dict | None":
                 and isinstance(params.get("is_self", False), bool)
                 and _trust_mod._person_tier_refusal(params.get("trust_tier")) is None):
             return {"node_type": "person", "claim": _trust_mod._person_claim(params["name"], relation, role)}
+    if tool == "engram_add_cornerstone":
+        # The body's own condition. Its other refusals are a look in the store: such a call is embedded, then refused.
+        if all(_filled(params.get(key)) for key in ("tag", "title", "new_frame")):
+            return {"node_type": "cornerstone", "claim": params["title"]}
     return None
 
 
@@ -659,6 +678,8 @@ def run_body(tool: str, payload_json: str, finish=None) -> str:
         return engram_add_person(payload_json, finish)
     if tool == "engram_set_recall_summaries":
         return engram_set_recall_summaries(payload_json, finish)
+    if tool == "engram_add_cornerstone":
+        return engram_add_cornerstone(payload_json, finish)
     raise KeyError(tool)
 
 
@@ -699,6 +720,7 @@ RETRY_CLASSES = {
     "engram_add_trust_signal": "appends",  # a second run creates a second trust signal
     "engram_add_person": "appends",  # a second run creates a second person
     SUMMARIES_WRITE_OP: "converges",  # a second run leaves the same summary, keywords and vector
+    "engram_add_cornerstone": "appends",  # a second run creates a second cornerstone
 }
 
 _LIST_FOCUSED, _FOCUS_SETS = "engram_list_focused", "engram_focus_sets"
@@ -748,7 +770,8 @@ _CREATED_TEXT_FIELDS = {"engram_ask": "question", "engram_goal_tension": "descri
                         "engram_add_axiom": "claim",
                         "engram_add_definition": "term", "engram_add_goal": "claim",
                         "engram_derive": "claim",
-                        "engram_add_trust_signal": "claim", "engram_add_person": "name"}
+                        "engram_add_trust_signal": "claim", "engram_add_person": "name",
+                        "engram_add_cornerstone": "title"}
 
 
 def search_step(tool: str) -> str:
@@ -949,6 +972,11 @@ REPLY_FIELDS = {
         "status person_id embedding_failure",
         "name relation aliases context_nodes deprecation_warning embedding_failure.detail "
         "embedding_failure.message"),
+    # The three supporting lists are rebuilt from the call's ids and one letter per id (`_supporting_codes`).
+    "engram_add_cornerstone": _fields(
+        "status cornerstone_id embedding_failure",
+        "tag title supporting_nodes missing_supporting_ids non_current_supporting_ids generalized_by "
+        "embedding_failure.detail embedding_failure.message"),
 }
 
 # --- the focus replies ------------------------------------------------------------------------------------
@@ -967,9 +995,43 @@ def _focus_ids(params: dict) -> list:
     return [s.strip() for s in core._as_csv(params.get("node_ids")).split(",") if s.strip()]
 
 
+# `engram_add_cornerstone` splits the supporting ids the call named the same way, but an id given twice is not in one
+# list twice over: a linked id given again fails its insert and is in NO list, a missing or not-current one is in its
+# list again. So the row holds one letter per POSITION, with a letter of its own for the dropped one ("d").
+_SUPPORT_LISTS = {"supporting_nodes": "l", "missing_supporting_ids": "m", "non_current_supporting_ids": "n"}
+#: The creating tools whose stored form holds position letters.
+CODED_CREATES = frozenset({"engram_add_cornerstone"})
+
+
+def _csv_ids(value) -> list:
+    """An id field, split as the bodies split one."""
+    return [s.strip() for s in core._as_csv(value).split(",") if s.strip()]
+
+
+def _supporting_codes(params: dict, reply: dict) -> str:
+    ids = _csv_ids(params.get("supporting_ids"))
+    missing, non_current = set(reply["missing_supporting_ids"]), set(reply.get("non_current_supporting_ids", ()))
+    linked, placed, codes = set(reply["supporting_nodes"]), set(), ""
+    for node_id in ids:
+        if node_id in missing:
+            codes += "m"
+        elif node_id in non_current:
+            codes += "n"
+        elif node_id in linked and node_id not in placed:
+            codes += "l"
+            placed.add(node_id)
+        else:
+            codes += "d"
+    if any(_at(ids, codes, letter) != reply.get(key, []) for key, letter in _SUPPORT_LISTS.items()):
+        raise ValueError("engram_add_cornerstone: the reply's id lists are not those of the call")
+    return codes
+
+
 def id_codes(tool: str, params: dict, reply: dict) -> str:
-    """The position letters of a `focus` / `unfocus` reply ("" for the other focus tools). Every id of the call is in
-    exactly one list; lists that the letters would not rebuild fail the write."""
+    """The position letters of a `focus` / `unfocus` reply ("" for the other focus tools) or of a cornerstone's
+    supporting ids. Every id of the call has one letter; lists that the letters would not rebuild fail the write."""
+    if tool == "engram_add_cornerstone":
+        return _supporting_codes(params, reply)
     lists = _ID_LISTS.get(tool)
     if not lists:
         return ""
@@ -1181,6 +1243,8 @@ def minimal_form(tool: str, reply: dict, indexes: "dict | None" = None) -> dict:
             form[key] = value if value in _trust_mod.TIER_RANK else None
         else:
             form[key] = value
+    if tool in CODED_CREATES:
+        form[_STORED_CODES_KEY] = indexes
     return form
 
 
@@ -1236,6 +1300,9 @@ def echo_values(tool: str, params: dict) -> dict:
                 "aliases": _trust_mod._person_aliases(params.get("aliases")),
                 "context_nodes": _derive_mod._ask_context_ids(params.get("context_ids", "")),
                 "deprecation_warning": _trust_mod._ROLE_DEPRECATION}
+    if tool == "engram_add_cornerstone":
+        return {"tag": params.get("tag"), "title": params.get("title"),
+                "generalized_by": list(dict.fromkeys(_csv_ids(params.get("generalized_by"))))}
     if tool in ("engram_register_exemplar", "engram_lesson_register_incident"):
         return {"edge.note": params.get("note") or None}
     return {}
@@ -1354,8 +1421,13 @@ def render(tool: str, form: dict, params: dict, post_results: list, stored: dict
     echoed = echo_values(tool, params)
     if "context_nodes" in echoed:  # #5524: these come from the params, so the new node's own id is taken out again
         echoed["context_nodes"] = core._without_self_id(echoed["context_nodes"], form.get(CREATED_ID_KEYS[tool]))
+    if tool in CODED_CREATES:
+        ids = _csv_ids(params.get("supporting_ids"))
+        echoed.update({key: _at(ids, form[_STORED_CODES_KEY], letter) for key, letter in _SUPPORT_LISTS.items()})
     reply: dict = {}
     for key, value in form.items():
+        if key == _STORED_CODES_KEY:
+            continue
         if key == _STORED_REBUILD_KEY:
             if value < len(post_results):
                 reply[_REBUILD_KEY] = post_results[value]
