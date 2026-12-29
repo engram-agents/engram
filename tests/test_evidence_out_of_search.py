@@ -9,11 +9,10 @@ The rule lives in ONE place: ``engram_core.SEARCH_EXCLUDED_TYPES`` (plus the
 SQL helpers built from it). These tests pin the contract at each site so a
 revert of any single filter reddens exactly that site's test:
 
-  THRESHOLD   test_threshold_*                 (_get_tier_threshold count + cutoff)
+  ANCHOR      test_anchor_*                    (_importance_anchor count + cutoff)
   FTS         test_fts_site_*                  (_search_nodes keyword query)
   SEMANTIC    test_semantic_site_*             (_semantic_search, both callers)
   HINTS       test_hints_fts_site_*            (_similar_existing_matches FTS)
-  MIN-IMP     test_min_queryable_*             (_get_min_queryable_importance)
   KEEP        test_keep_*                      (traversal paths still see evidence)
 """
 
@@ -92,10 +91,10 @@ class _MockEmbedder:
 
 
 # ---------------------------------------------------------------------------
-# THRESHOLD — tier-2 count and cutoff ranking exclude evidence
+# ANCHOR — the anchor's count, cutoff and minimum exclude evidence
 # ---------------------------------------------------------------------------
 
-def _threshold_fixture(core):
+def _anchor_fixture(core):
     """3 searchable (0.9/0.8/0.7) + 3 evidence (0.95/0.85/0.5)."""
     conn = core._get_db()
     try:
@@ -108,41 +107,28 @@ def _threshold_fixture(core):
         conn.close()
 
 
-def test_threshold_count_excludes_evidence():
-    """cap between N and N+M: threshold is 0.0 -- evidence is not counted."""
+def test_anchor_under_the_limit_ignores_evidence():
+    """cap between N and N+M: the anchor is the smallest searchable score, not
+    the lower evidence score."""
     core, _ = _fresh()
-    _threshold_fixture(core)
+    _anchor_fixture(core)
     _patch_memory(core, tier2_max_nodes=5)  # N=3 <= 5 < N+M=6
     conn = core._get_db()
     try:
-        assert core._get_tier_threshold(conn, 2) == 0.0
+        assert core._importance_anchor(conn) == 0.7
     finally:
         conn.close()
 
 
-def test_threshold_count_boundary_cap_equals_searchable():
-    """cap == N searchable: still 0.0. Counting evidence would push the total
-    over the cap and return a real cutoff (0.7) even though every searchable
-    node fits -- this is the case that isolates the COUNT from the ranking."""
+def test_anchor_cutoff_ranks_without_evidence():
+    """cap below N: the anchor is the cap-th SEARCHABLE score; a higher-scoring
+    evidence node must not shift it (ranking evidence would give 0.9)."""
     core, _ = _fresh()
-    _threshold_fixture(core)
-    _patch_memory(core, tier2_max_nodes=3)
-    conn = core._get_db()
-    try:
-        assert core._get_tier_threshold(conn, 2) == 0.0
-    finally:
-        conn.close()
-
-
-def test_threshold_cutoff_ranks_without_evidence():
-    """cap below N: cutoff is the cap-th SEARCHABLE score; a higher-scoring
-    evidence node must not shift it (old behaviour would return 0.9)."""
-    core, _ = _fresh()
-    _threshold_fixture(core)
+    _anchor_fixture(core)
     _patch_memory(core, tier2_max_nodes=2)
     conn = core._get_db()
     try:
-        assert core._get_tier_threshold(conn, 2) == 0.8
+        assert core._importance_anchor(conn) == 0.8
     finally:
         conn.close()
 
@@ -154,7 +140,7 @@ def test_searchable_rule_is_single_named_constant():
     assert "observation_factual" not in core.SEARCH_EXCLUDED_TYPES
     conn = core._get_db()
     try:
-        _threshold_fixture(core)
+        _anchor_fixture(core)
         n = conn.execute(
             f"SELECT COUNT(*) FROM nodes WHERE {core._searchable_where_sql()}"
         ).fetchone()[0]
@@ -339,34 +325,30 @@ def test_hints_fts_site_never_lists_evidence():
 
 
 # ---------------------------------------------------------------------------
-# MIN-IMP site — normalization anchor is over the searchable population
+# ANCHOR site — the minimum is over the searchable population
 # ---------------------------------------------------------------------------
 
-def test_min_queryable_importance_ignores_evidence():
-    core, qry = _fresh()
+def test_anchor_minimum_ignores_evidence():
+    core, _ = _fresh()
     conn = core._get_db()
     try:
         _insert(conn, "ob_mi", "observation_factual", "min importance obs", 0.4)
         _insert(conn, "ev_mi", "evidence", "min importance ev", 0.01)
         conn.commit()
-        assert qry._get_min_queryable_importance(conn, tier2_threshold=0.0) == 0.4
+        assert core._importance_anchor(conn) == 0.4
     finally:
         conn.close()
 
 
-# ---------------------------------------------------------------------------
-# Stats / reflect / continuity report the searchable population
+# Counts report the searchable population
 # ---------------------------------------------------------------------------
 
-def test_recall_set_continuity_set_excludes_evidence():
+def test_searchable_count_excludes_evidence():
     core, _ = _fresh()
-    _threshold_fixture(core)
-    _patch_memory(core, tier2_max_nodes=1000)
+    _anchor_fixture(core)
     conn = core._get_db()
     try:
-        res = core._compute_recall_set_continuity(conn, "nap")
-        assert res["set_size"] == 3
-        assert not any(i.startswith("ev_") for i in res["tier2_ids"])
+        assert core._count_searchable(conn) == 3
     finally:
         conn.close()
 

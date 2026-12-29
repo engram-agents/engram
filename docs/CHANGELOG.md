@@ -115,15 +115,29 @@ with an `-alpha` suffix during the alpha phase.
 - The automatic hints, `engram_surface` and the nightly review search every current note (part of #5501). Before,
   a graph with more searchable notes than `memory.tier2_max_nodes` (default 10,000) left its least important ones
   out of the hints and out of `engram_reflect`'s scans for weakly grounded notes, single-source derivations and
-  same-source or uncited observations. The setting now hides nothing: it scales the importance part of the ranking
-  (unchanged), bounds the "queryable" counts (in the checkpoint and in `engram_reflect` alike) and orders
-  `engram_reflect`'s same-source list, and the checkpoint line says so. A graph under the limit sees the same hints. The `tier_ab`
+  same-source or uncited observations. The setting now hides nothing: it only sets the anchor that normalises
+  importance in the ranking (next entry). A graph under the limit sees the same hints. The `tier_ab`
   report of `engram_surface`, the `ab_test_enabled` and `ab_test_tier2` fields of `engram_diagnose` and the
-  `memory.test` config block are gone; a config that still has the block loads as before and nothing reads it. The graph viewer labels its two tiers
-  "top by importance" and "the rest" instead of "searchable" and "archive". The review's report shows only a few entries
+  `memory.test` config block are gone; a config that still has the block loads as before and nothing reads it. The review's report shows only a few entries
   per list, so old notes appear there only when few others outrank them: weakly grounded, single-source and uncited
-  nodes are listed most important first, and same-source sources with a note at or above the floor first. The
+  nodes are listed most important first. The
   single-source and same-source totals count every one; the weakly grounded and uncited totals stop at 10 and 15.
+- `memory.tier2_max_nodes` now has one job (part of #5501): it sets the anchor that normalises importance in the
+  ranking; it limits nothing. The ranking and its scores are unchanged.
+  - Counts are of every searchable current note, under new names. Checkpoint and `engram_advance_turn`:
+    `memory_tiers.tier2_queryable` / `tier3_total` / `decay_base` are now `memory_counts.searchable` /
+    `total_current` / `decay_base`; `engram_reflect` likewise (`current_turn` stays in the block).
+    `engram_diagnose`: `memory.tiers` is now `memory.counts`, and its `tier2_threshold` is
+    `memory.importance_anchor`. `engram_stats`: `memory.tier2_threshold` is now `memory.importance_anchor`.
+    The session log line reads `**Memory:** searchable=A, total=B`. On a graph over the old limit the count
+    goes up once.
+  - `engram_reflect`'s same-source list is ordered by the source's highest importance, then by id, on every graph.
+  - `below_tier_floor` is gone from `engram_query` results.
+  - The recall-set continuity number is retired: no `diagnostic_snapshot.recall_set_continuity` in checkpoint
+    replies. New rows of the history table carry `count_basis: "all_searchable"`; older rows stay, and the stored
+    id list of the newest older row is removed at the next checkpoint, best effort.
+  - The graph viewer has one tier: the tier labels, tier counts and "Tier opacity" switch are gone, and
+    `/api/meta` no longer sends `tier2_max_nodes`.
 
 - The recall of a very long prompt searches only its beginning. The recall daemon and the prompt hook's keyword
   fallback cut the search text to at most 64,000 characters and 130,362 bytes of arguments. Text in a script such as

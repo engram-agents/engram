@@ -70,7 +70,7 @@ Pass `session_id` (the id injected at session start): it is recorded in `compact
 
 The `nap` mode:
 - Logs the summary to `~/.engram/session_log.md` (under `$ENGRAM_HOME`, default `~/.engram`) with a "Nap (turn N)" header
-- Returns graph stats and memory tier info
+- Returns graph stats and memory counts
 - Does NOT advance the turn counter — no forgetting triggered (turn advance is reserved for post-dream session checkpoints)
 - Arms the `nap_checkpoint` feeling-nudge marker (TTL=5 turns) — the return JSON includes `feeling_report_nudge` text asking whether any moment in this burst produced a distinct internal state worth marking
 

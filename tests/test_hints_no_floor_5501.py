@@ -1,15 +1,15 @@
 """Contract tests for #5501: the automatic hints and the nightly review search every current note.
 
-  T1  over the limit, a matching note below the floor is in the hints (keyword only; meaning only)
+  T1  over the limit, a matching note below the anchor is in the hints (keyword only; meaning only)
   T2  under the limit: ids, order and composite score are those of the code before the change
   T3  over the limit, with more matches than the keyword cap and the meaning overfetch: a note
       found the same way keeps its composite score, and two such notes keep their order
   T4  the same prompt twice gives the same hints
-  T5  no hint row carries below_tier_floor; engram_query still does
-  T6  reflect over the limit lists old notes and counts `queryable` as the checkpoint does;
+  T5  a note under the importance anchor is a hint like any other
+  T6  reflect over the limit lists old notes and counts `searchable` as the checkpoint does;
       under the limit its report is unchanged
-  T8  same-source review: sources with an observation at or above the floor come first, the rest
-      follow and none is dropped; under the limit the order is that of the code before the change
+  T8  same-source review: sources are ordered by the highest importance among their observations,
+      then by id, and none is dropped
   T7  an old memory.test config block is harmless and no tier_ab is returned
 
 The PINNED_* values were recorded by running these fixtures on the code before the change
@@ -182,7 +182,7 @@ def _floor_store(core, low_claim, low_theta):
         _insert(core, conn, f"n_high_{i}", f"kitchen recipe number {i}", 5.0, theta=1.5, side=2)
     _insert(core, conn, "n_low", low_claim, 0.1, theta=low_theta)
     conn.commit()
-    assert core._get_tier_threshold(conn, 2) > 0.1, "premise: the graph is over the limit"
+    assert core._importance_anchor(conn) > 0.1, "premise: the graph is over the limit"
     conn.close()
 
 
@@ -231,7 +231,7 @@ def test_t3_over_the_limit_a_note_found_the_same_way_keeps_score_and_order(width
     core, qry = _fresh(max_nodes=MAX_NODES_BIG, width=width)
     _big_store(core)
     conn = core._get_db()
-    assert core._get_tier_threshold(conn, 2) >= 2.0, "premise: the graph is over the limit"
+    assert core._importance_anchor(conn) >= 2.0, "premise: the graph is over the limit"
     found = qry._search_nodes(conn, QUERY, return_debug=True)["debug"]
     assert found["fts_candidate_count"] == 900, "premise: more keyword matches than the fetch"
     assert found["semantic_candidate_count"] == 300, "premise: more meaning matches than the overfetch"
@@ -258,21 +258,13 @@ def test_t4_the_same_prompt_twice_gives_the_same_hints(width):
 
 # ── T5 ──────────────────────────────────────────────────────────────────────
 
-def test_t5_no_hint_carries_the_marker_and_engram_query_still_does():
+def test_t5_a_note_under_the_anchor_is_a_hint():
     core, qry = _fresh(max_nodes=3)
     _floor_store(core, "lantern quartz harbor ledger", low_theta=0.2)
     reply = _hints(qry)
     assert "n_low" in reply["matched_ids"], reply
-    assert "below_tier_floor" not in json.dumps(reply)
-    conn = core._get_db()
-    plain = qry._search_nodes(conn, QUERY)
-    marked = qry._search_nodes(conn, QUERY, mark_below_tier_floor=True)
-    conn.close()
-    assert [n["id"] for n in plain["results"]] == ["n_low"]
-    assert "below_tier_floor" not in plain["results"][0]
-    assert marked["results"][0]["below_tier_floor"] is True
     asked = json.loads(qry._query_impl(query=QUERY, refresh_recall=False))
-    assert asked["results"][0]["below_tier_floor"] is True, asked
+    assert asked["results"][0]["id"] == "n_low", asked
 
 
 # ── T6 ──────────────────────────────────────────────────────────────────────
@@ -300,8 +292,8 @@ def _reflect_view(lifecycle_reply):
         "thin_support": [d["id"] for d in lifecycle_reply.get("thin_support_derivations", [])],
         "same_source": lifecycle_reply.get("same_source_review", []),
         "uncited": [u["id"] for u in lifecycle_reply.get("uncited_observations", [])],
-        "queryable": lifecycle_reply["memory_tiers"]["tier2_queryable"],
-        "total": lifecycle_reply["memory_tiers"]["tier3_total"],
+        "searchable": lifecycle_reply["memory_counts"]["searchable"],
+        "total": lifecycle_reply["memory_counts"]["total_current"],
     }
 
 
@@ -315,7 +307,7 @@ PINNED_REFLECT = {
     "thin_support": ["n_old_dv"],
     "same_source": [{"evidence_id": "ev_old", "observation_count": 2}],
     "uncited": ["n_old_ob", "n_old_src_a", "n_old_src_b"],
-    "queryable": 12,
+    "searchable": 12,
     "total": 13,
 }
 
@@ -324,7 +316,7 @@ def test_t6_reflect_over_the_limit_lists_old_notes():
     core, _qry = _fresh(max_nodes=8)
     _reflect_store(core)
     conn = core._get_db()
-    assert core._get_tier_threshold(conn, 2) > 0.2, "premise: the graph is over the limit"
+    assert core._importance_anchor(conn) > 0.2, "premise: the graph is over the limit"
     conn.close()
     view = _reflect(core)
     assert view["weakly_grounded"] == ["n_old_dv"], view
@@ -333,16 +325,16 @@ def test_t6_reflect_over_the_limit_lists_old_notes():
     assert view["uncited"] == ["n_old_ob", "n_old_src_a", "n_old_src_b"], view
 
 
-def test_t6_reflect_queryable_count_is_the_checkpoints_over_the_limit():
+def test_t6_reflect_searchable_count_is_the_checkpoints_over_the_limit():
     """One key, one meaning: reflect and the checkpoint count the same notes."""
     core, _qry = _fresh(max_nodes=8)
     _reflect_store(core)
     lifecycle = importlib.import_module("engram_lifecycle")
     reflected = _reflect(core)
     checkpoint = json.loads(lifecycle._checkpoint_internal("t", advance_turn=False))
-    want = checkpoint["memory_tiers"]["tier2_queryable"]
-    assert want == 8, "premise: the floor leaves four searchable notes out of the count"
-    assert reflected["queryable"] == want, reflected
+    want = checkpoint["memory_counts"]["searchable"]
+    assert want == 12, "premise: every searchable note counts, over the limit too"
+    assert reflected["searchable"] == want, reflected
 
 
 def test_t6_reflect_under_the_limit_is_unchanged():
@@ -392,7 +384,7 @@ def _sources_over_the_limit(recent_importances):
     for ev in RECENT_SOURCES:
         _source(core, conn, ev, *recent_importances)
     conn.commit()
-    assert core._get_tier_threshold(conn, 2) == 5.0, "premise: only the definitions reach the floor"
+    assert core._importance_anchor(conn) == 5.0, "premise: only the definitions reach the anchor"
     conn.close()
 
 
@@ -405,30 +397,26 @@ def test_t8_over_the_limit_sources_with_a_note_above_the_floor_come_first(monkey
     assert every == RECENT_SOURCES + OLD_SOURCES  # the old ones are still held, after the recent
 
 
-def test_t8_over_the_limit_old_sources_stand_alone_when_no_recent_one_qualifies(monkeypatch):
-    _sources_over_the_limit((0.15, 0.1))
+def test_t8_over_the_limit_the_less_important_sources_are_ordered_by_importance(monkeypatch):
+    _sources_over_the_limit((0.3, 0.1))  # every old source's highest note is 0.2
     every, shown = _same_source_ids(monkeypatch)
-    assert every == OLD_SOURCES + RECENT_SOURCES
-    assert shown == OLD_SOURCES[: len(shown)] and shown, shown
+    assert every == RECENT_SOURCES + OLD_SOURCES
+    assert shown == RECENT_SOURCES[: len(shown)] and shown, shown
 
 
-# Recorded from the code before the change: plain string order, whatever the length of the id.
-PINNED_SOURCE_ORDER = ["Src_3", "src_0001", "src_009", "src_10", "src_100", "src_1000", "src_11", "src_2",
-                       "src_9", "src_99999", "src_a"]
-
-
-def test_t8_under_the_limit_the_order_is_that_of_the_old_code(monkeypatch):
+def test_t8_equal_importance_is_ordered_by_id(monkeypatch):
+    """Ties follow plain string order, whatever the length of the id."""
     core, _qry = _fresh(max_nodes=10000)
     conn = core._get_db()
     inserted = ["src_009", "src_100", "src_99999", "src_1000", "src_10", "src_2", "Src_3", "src_9", "src_11",
                 "src_0001", "src_a"]
-    for k, ev in enumerate(inserted):
-        _source(core, conn, ev, 1.0 + k, 0.5 + k)
+    for ev in inserted:
+        _source(core, conn, ev, 1.0, 0.5)
     conn.commit()
     conn.close()
     every, shown = _same_source_ids(monkeypatch)
-    assert every == PINNED_SOURCE_ORDER
-    assert shown == PINNED_SOURCE_ORDER[: len(shown)] and shown, shown
+    assert every == sorted(inserted)
+    assert shown == sorted(inserted)[: len(shown)] and shown, shown
 
 
 # ── T7 ──────────────────────────────────────────────────────────────────────

@@ -264,7 +264,7 @@ TOOL_SCHEMAS = {
         },
     },
     "engram_stats": {
-        "description": "Get graph statistics: node/edge counts, open questions, open predictions, weakest nodes, confidence distribution, memory tier info. Supports mode windowing (all/1-turn/7-turn/30-turn) and sections selector.",
+        "description": "Get graph statistics: node/edge counts, open questions, open predictions, weakest nodes, confidence distribution, memory info (current turn, importance anchor). Supports mode windowing (all/1-turn/7-turn/30-turn) and sections selector.",
         "parameters": {
             "payload_json": {
                 "type": "string",

@@ -442,7 +442,7 @@ Runs AFTER the cascade sweep and AFTER the bucket walk's resolutions bucket have
 
 ## Precondition — read `health-snapshot-dream.json` first
 
-Before anything below, read the dream-side projection at its fixed path, `~/.engram/health-snapshots/health-snapshot-dream.json` (under `$ENGRAM_HOME`, default `~/.engram`; the aspect-blind per-metric projection `health.engine.write_snapshot` overwrites at every nap/post_dream checkpoint — see that module's own docstring). Compare its `turn` field against tonight's actual turn — use the `memory_tiers.current_turn` value from the `engram_reflect` call you already made in your very first step; no need to call `engram_reflect` again.
+Before anything below, read the dream-side projection at its fixed path, `~/.engram/health-snapshots/health-snapshot-dream.json` (under `$ENGRAM_HOME`, default `~/.engram`; the aspect-blind per-metric projection `health.engine.write_snapshot` overwrites at every nap/post_dream checkpoint — see that module's own docstring). Compare its `turn` field against tonight's actual turn — use the `memory_counts.current_turn` value from the `engram_reflect` call you already made in your very first step; no need to call `engram_reflect` again.
 
 **Skip the WHOLE repair pass for the night — and say so in one loud line in the dream record, naming which reason fired — if ANY of these hold:**
 

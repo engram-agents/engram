@@ -400,9 +400,6 @@ def _compute_importance(*args, **kwargs):
 def _importance_base_for_node(*args, **kwargs):
     return core._importance_base_for_node(*args, **kwargs)
 
-def _get_tier_threshold(*args, **kwargs):
-    return core._get_tier_threshold(*args, **kwargs)
-
 def _node_to_dict(*args, **kwargs):
     return core._node_to_dict(*args, **kwargs)
 
@@ -726,9 +723,6 @@ def _percentile(*args, **kwargs):
 # Impls + helpers moved to engram_query.py (family C).
 # Compat forwarders preserve bare-name call sites throughout server.py
 # (tests accessing server._search_nodes, server._build_tiered_results, etc.).
-def _get_min_queryable_importance(*args, **kwargs):
-    return _query_mod._get_min_queryable_importance(*args, **kwargs)
-
 def _refresh_recall(*args, **kwargs):
     return _query_mod._refresh_recall(*args, **kwargs)
 
@@ -1009,7 +1003,6 @@ NXDOMAIN_ERRNOS = _observation_mod.NXDOMAIN_ERRNOS
 
 
 
-# _get_min_queryable_importance moved to engram_query.py (family C, #872 wave 8)
 # _refresh_recall moved to engram_query.py (family C, #872 wave 8)
 
 
@@ -3015,9 +3008,7 @@ def engram_query(payload_json: str) -> str:
     when you just want ambient relevance hints without refreshing recall.
 
     Searches every current node (superseded, retracted and evidence nodes stay
-    excluded); a result below the tier-2 importance floor carries
-    below_tier_floor: true. The floor hides nothing: the automatic hints
-    search the same nodes.
+    excluded).
 
     Args:
         payload_json: JSON object (as a string) with these fields:
@@ -3774,20 +3765,7 @@ def engram_checkpoint(payload_json: str) -> str:
 
     Returns:
         JSON with previous_turn (unchanged from current_turn since no
-        advance), changes summary, graph stats, and memory tiers.
-        `diagnostic_snapshot.recall_set_continuity` carries the Recall-Set
-        Continuity metric (v1, #1630) — Jaccard similarity of the tier2
-        ("queryable": at or above the importance floor) node-ID set against the
-        prior checkpoint's snapshot: {jaccard, set_size, prior_snapshot_turn,
-        prior_checkpoint_mode} plus a `reason` key when jaccard is null (no
-        prior checkpoint to compare, or the prior snapshot predates this
-        metric). Computed at EVERY diagnostic_history checkpoint — both
-        engram_checkpoint (formerly engram_nap) and engram_advance_turn (sleep) — per the metric
-        designer's call: the sleep boundary is the most meaningful
-        measurement point (consolidation reshaping), so excluding it would
-        blind the metric to its own primary use case. NOT computed by
-        ad-hoc engram_diagnose() calls — see _compute_recall_set_continuity
-        docstring.
+        advance), changes summary, graph stats, and memory counts.
         `warm_briefing` (#2997, anchor fixed in #3014) surfaces when the
         engram-nap skill's Step 5b (warm-briefing "From this session" sync)
         was NOT performed since the last nap/sleep checkpoint — that step
@@ -3860,39 +3838,11 @@ def engram_checkpoint(payload_json: str) -> str:
         diag_metrics = json.loads(engram_diagnose())
         conn2 = core._get_db()
         try:
-            # Recall-Set Continuity (v1, #1630): Jaccard similarity of the
-            # tier1+tier2 ("queryable") node-ID set between consecutive
-            # diagnostic_history checkpoints (nap AND sleep — see
-            # _compute_recall_set_continuity docstring for the cadence
-            # decision). Computed HERE (nap wrapper), not inside
-            # engram_diagnose()/_diagnose_impl — engram_diagnose is its own
-            # directly-callable MCP tool (not checkpoint-only), so injecting
-            # the up-to-tier2_max_nodes ID list into _diagnose_impl's own
-            # return value would bloat every ad-hoc engram_diagnose() call.
-            # Must run BEFORE the INSERT below so it reads the prior row,
-            # not the row it's about to add.
-            recall_continuity = core._compute_recall_set_continuity(conn2, mode)
-            diag_metrics["recall_set_continuity"] = recall_continuity
-            conn2.execute(
-                """INSERT INTO diagnostic_history (timestamp, turn, checkpoint_mode, metrics)
-                   VALUES (?, ?, ?, ?)""",
-                (now_str, new_turn, mode, json.dumps(diag_metrics)),
-            )
+            core._add_history_row(conn2, now_str, new_turn, mode, diag_metrics)
             conn2.commit()
             result_dict["diagnostic_snapshot"] = {
                 "stored": True,
                 "health_score": diag_metrics.get("health_score"),
-                # Compact nap-output view: jaccard + set size + provenance,
-                # never the full tier2_ids list (that stays in the stored
-                # diagnostic_history row only — see _compute_recall_set_continuity).
-                "recall_set_continuity": {
-                    "checkpoint_mode": recall_continuity["checkpoint_mode"],
-                    "jaccard": recall_continuity["jaccard"],
-                    "set_size": recall_continuity["set_size"],
-                    "prior_snapshot_turn": recall_continuity["prior_snapshot_turn"],
-                    "prior_checkpoint_mode": recall_continuity["prior_checkpoint_mode"],
-                    **({"reason": recall_continuity["reason"]} if recall_continuity["reason"] else {}),
-                },
             }
         finally:
             conn2.close()
@@ -4257,13 +4207,7 @@ def engram_advance_turn(payload_json: str) -> str:
 
     Returns:
         JSON with new turn number, changes summary, graph stats, and memory
-        tiers.
-        `diagnostic_snapshot.recall_set_continuity` carries the Recall-Set
-        Continuity metric (v1, #1630) — same shape and semantics as
-        engram_checkpoint's (see that tool's docstring + engram_core's
-        _compute_recall_set_continuity docstring). Computed here too, not
-        just at nap: the sleep boundary's forgetting + consolidation makes
-        it the single most meaningful measurement point for this metric.
+        counts.
         On payload-parsing failure, returns {"error": "..."}.
 
     See _advance_turn_impl for full semantics — kept callable with named kwargs
@@ -4293,32 +4237,11 @@ def engram_advance_turn(payload_json: str) -> str:
         diag_metrics = json.loads(engram_diagnose())
         conn2 = core._get_db()
         try:
-            # Recall-Set Continuity (v1, #1630) — computed at the sleep
-            # checkpoint too, per the metric designer's call: the sleep
-            # boundary (forgetting + consolidation) is the most meaningful
-            # measurement point, not the least. See
-            # _compute_recall_set_continuity's docstring for the full
-            # cadence-decision rationale. Must run BEFORE the INSERT below
-            # so it reads the prior row, not the row it's about to add.
-            recall_continuity = core._compute_recall_set_continuity(conn2, mode)
-            diag_metrics["recall_set_continuity"] = recall_continuity
-            conn2.execute(
-                """INSERT INTO diagnostic_history (timestamp, turn, checkpoint_mode, metrics)
-                   VALUES (?, ?, ?, ?)""",
-                (now_str, new_turn, mode, json.dumps(diag_metrics)),
-            )
+            core._add_history_row(conn2, now_str, new_turn, mode, diag_metrics)
             conn2.commit()
             result_dict["diagnostic_snapshot"] = {
                 "stored": True,
                 "health_score": diag_metrics.get("health_score"),
-                "recall_set_continuity": {
-                    "checkpoint_mode": recall_continuity["checkpoint_mode"],
-                    "jaccard": recall_continuity["jaccard"],
-                    "set_size": recall_continuity["set_size"],
-                    "prior_snapshot_turn": recall_continuity["prior_snapshot_turn"],
-                    "prior_checkpoint_mode": recall_continuity["prior_checkpoint_mode"],
-                    **({"reason": recall_continuity["reason"]} if recall_continuity["reason"] else {}),
-                },
             }
         finally:
             conn2.close()
@@ -4497,7 +4420,7 @@ def _reflect_impl(summary_top_k: int = 5) -> str:
 @mcp.tool(
     name="engram_stats",
     capability=(
-        "Fixed graph-level sections (counts, confidence distribution, memory tiers) — NOT "
+        "Fixed graph-level sections (counts, confidence distribution, memory) — NOT "
         "arbitrary group-bys. mode= restricts to a recent creation-time window."
     ),
     annotations={
@@ -4543,7 +4466,8 @@ def engram_stats(payload_json: str = "{}") -> str:
             open_questions_count, open_questions_recent: open question summary.
             open_predictions_count, open_predictions_recent: open predictions.
             weakest_nodes: 5 lowest-confidence current non-evidence nodes.
-            memory: current_turn + tier thresholds.
+            memory: current_turn, importance_anchor (the anchor that
+                normalises importance in the ranking).
             confidence: distribution stats per type, quote_type, reasoning_type,
                 source_class.
             version: live build identity — alpha_sha, alpha_branch, alpha_dirty,
@@ -4643,7 +4567,7 @@ def engram_sign(payload_json: str = "{}") -> str:
 # health_score is null when no checkpoint has ever run (fresh install, no
 # nap/sleep yet) -- never a fabricated number.
 #
-# Config summary block surfaces the runtime tunables (memory tiers, decay
+# Config summary block surfaces the runtime tunables (memory settings, decay
 # base, utility scoring α/β, etc.) so the diagnose snapshot doubles as an
 # operational config audit — "what knobs is this install currently set to?"
 @mcp.tool(

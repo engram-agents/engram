@@ -5,7 +5,7 @@ Extracted from server.py as part of #872 wave 7.
 Family H covers the two read-only reporting tools:
   - ``engram_stats``: time-windowed graph statistics (structure, edges,
     confidence distribution, open questions/predictions, reasoning breakdown,
-    weakest nodes, memory tiers).
+    weakest nodes, memory).
   - ``engram_diagnose``: seven-dimension quantitative health audit (structure,
     epistemic, memory, provenance, experience, calibration, read-tool
     contention) plus a 0-100 health score.
@@ -448,7 +448,7 @@ def _stats_impl(mode: str = "all", sections=None) -> str:
         if _want("memory"):
             result["memory"] = {
                 "current_turn": core._get_current_turn(),
-                "tier2_threshold": core._get_tier_threshold(conn, 2),
+                "importance_anchor": core._importance_anchor(conn),
                 # #3075 C5 round 2 (Borges's design ruling): the numeric
                 # embedding_coverage percentage alone is NOT a substitute for
                 # this explicit count+cause (Lei's ruling) — read from the
@@ -986,20 +986,12 @@ def _diagnose_impl() -> str:
         current_turn = core._get_current_turn()
         memory["current_turn"] = current_turn
 
-        t2 = core._get_tier_threshold(conn, 2)
-        # tier2_queryable counts the SEARCHABLE population only (evidence is
-        # out of search and out of the tier budget -- core.SEARCH_EXCLUDED_TYPES);
-        # tier3_total below still counts every current node, evidence included.
-        tier2_count = conn.execute(
-            f"SELECT COUNT(*) as c FROM nodes WHERE {core._searchable_where_sql()} "
-            "AND COALESCE(importance_score, 0) >= ?",
-            (t2,),
-        ).fetchone()["c"]
-        memory["tiers"] = {
-            "tier2_queryable": tier2_count,
-            "tier2_threshold": round(t2, 4),
-            "tier3_total": total_current,
+        # counts.total_current counts every current node, evidence included.
+        memory["counts"] = {
+            "searchable": core._count_searchable(conn),
+            "total_current": total_current,
         }
+        memory["importance_anchor"] = round(core._importance_anchor(conn), 4)
 
         # Importance score distribution
         imp_rows = conn.execute(
