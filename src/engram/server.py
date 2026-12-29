@@ -2257,6 +2257,45 @@ def _tool_write_via_owner(tool: str, payload_json: str, acks: list | None = None
     return _tool_write_rejected(tool, "owner_answer_unusable", detail, remedy)
 
 
+#: The most distinct node ids one read of the recall-summaries tool asks for.
+SUMMARIES_READ_CHUNK = 50
+
+
+def _summaries_node_rows(reader, ids: list) -> dict:
+    """The one read of the recall-summaries tool's owner arm: `{id: row}` for each of `ids` that is a node, the row being
+    (id, is_current, type, claim, source_title, predicted_event). A registered template: the ids go in as ONE bound
+    JSON list, never formatted into the text. It reports what is there and refuses nothing; an id with no row is
+    absent from the answer. `reader` is a read-only connection over the owner (`OwnerReadConnection`)."""
+    rows = reader.execute(
+        "SELECT id, is_current, type, claim, source_title, predicted_event FROM nodes "
+        "WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)).fetchall()
+    return {row[0]: row for row in rows}
+
+
+def _summaries_read_rows(ec, sock, ids: list) -> tuple:
+    """(rows, None) for `ids`, at most `SUMMARIES_READ_CHUNK` distinct ones, read through the owner; or (None, reason)
+    with the closed reason that stops the batch: `unregistered_template` or `unknown_operation` when the running owner
+    does not know the read, `unavailable` for any other way it could not answer. Nothing is written by a read, so a
+    failure here is never an unknown outcome."""
+    try:
+        reader = ec.OwnerReadConnection(TOOL_READ_OWNER_TIMEOUT_S, TOOL_READ_OWNER_TIMEOUT_S, socket_path=sock)
+        try:
+            rows = _summaries_node_rows(reader, ids)
+        finally:
+            reader.close()
+    except ec.OwnerReadError as exc:
+        result = exc.result
+        if (exc.kind == "rejected" and isinstance(result, ec.Rejected)
+                and result.reason in ("unregistered_template", "unknown_operation")):
+            return None, result.reason
+        return None, "unavailable"
+    except Exception:  # noqa: BLE001 -- nothing was sent that writes
+        return None, "unavailable"
+    if not all(isinstance(r, tuple) and len(r) == 6 and isinstance(r[0], str) for r in rows.values()):
+        return None, "unavailable"
+    return rows, None
+
+
 def _emit_contradict_event_for_owner_write(payload_json: str, result, resent: bool) -> None:
     """The tool event of a contradiction the owner created: the owner's body emits none. Once per agent call that
     ends in `created`; not for a write that did not read back, and not when the owner answers `duplicate` to a call
