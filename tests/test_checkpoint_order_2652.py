@@ -831,3 +831,49 @@ def test_commit_phase_still_runs_once_when_the_counter_write_fails(env, path):
     assert len(seen) == 1, f"what was captured must be committed once; commit phases: {len(seen)}"
     assert env.counter() == OLD_TURN
     assert f"Turn {NEW_TURN}" not in env.headers(), "the log names a turn that did not happen"
+
+
+def test_two_checkpoints_that_enter_together_start_one_snapshot(env, gate):
+    """The tools run on a thread pool, so two calls can both look for an earlier
+    step before either has recorded its own. The first to build a step is held
+    there until a second one does the same, or for two seconds if none can."""
+    _hold_snapshot(env, gate, "async")
+    env.set_bound(1)
+    # Not part of the cell: two threads creating a fresh store or repository collide.
+    env.core._get_db().close()
+    env.core._init_git()
+    lifecycle = sys.modules["engram_lifecycle"]
+    built = []
+    second_arrived = threading.Event()
+
+    class MeetsInTheGap(lifecycle._SnapshotStep):
+        def __init__(self, *args, **kwargs):
+            built.append(1)
+            if len(built) == 1:
+                second_arrived.wait(2)
+            else:
+                second_arrived.set()
+            super().__init__(*args, **kwargs)
+
+    env.monkeypatch.setattr(lifecycle, "_SnapshotStep", MeetsInTheGap)
+    replies, errors = [], []
+
+    def call_nap(i):
+        try:
+            replies.append(env.nap(f"together {i}"))
+        except Exception as exc:  # shown by the assertion below
+            errors.append(f"{type(exc).__name__}: {exc}")
+
+    calls = [threading.Thread(target=call_nap, args=(i,), daemon=True) for i in range(2)]
+    for call in calls:
+        call.start()
+    for call in calls:
+        call.join(30)
+    assert len(built) == 1 and len(gate.calls) == 1, f"steps built: {len(built)}, captures: {len(gate.calls)}"
+    assert len(replies) == 2, f"a checkpoint did not answer: {errors}"
+    texts = [_vc_text(r) for r in replies]
+    assert sum("previous snapshot still running" in t for t in texts) == 1, texts
+    gate.release.set()
+    assert _wait_for(env.jobs), "the one step never queued its job"
+    time.sleep(0.2)
+    assert len(env.jobs()) == 1
