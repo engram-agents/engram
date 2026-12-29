@@ -174,6 +174,11 @@ def _derive_impl(
         })
     if warrant and not isinstance(warrant, str):
         return json.dumps({"error": f"warrant must be a string, got {type(warrant).__name__}"})
+    # Refused before the store is opened: unchecked, the node is written and the call then fails (#5520).
+    if not isinstance(claim, str) or not claim.strip():
+        return json.dumps({"error": "claim is required and cannot be empty."})
+    if not isinstance(logical_chain, str):
+        return json.dumps({"error": f"logical_chain must be a string, got {type(logical_chain).__name__}"})
 
     _recall_summary, _recall_keywords, _needs_tightening, _summary_missing, _recall_error = (
         core._validate_recall_fields(recall_summary, recall_keywords)
