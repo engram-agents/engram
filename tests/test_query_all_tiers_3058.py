@@ -162,7 +162,7 @@ def _spy_semantic(server):
     return calls, restore
 
 
-def test_c2_semantic_threshold_zero_when_floor_off():
+def test_c2_search_nodes_passes_no_importance_floor():
     """C2 (#3058, #5501): no _search_nodes call passes an importance floor to
     _semantic_search, whatever the (stubbed 0.5) floor and whether the marker
     is asked for."""
@@ -184,7 +184,7 @@ def test_c2_semantic_threshold_zero_when_floor_off():
         server.core._get_tier_threshold = original
 
 
-def test_c2_engram_query_end_to_end_passes_zero():
+def test_c2_engram_query_passes_no_importance_floor():
     """C2 (#3058): the engram_query tool itself searches with no floor."""
     server = fresh_server()
     _seed_low_high(server)
