@@ -5245,7 +5245,7 @@ class EngramdOwner:
 
     def _publish_build_alone(self, only, deadline: float) -> "tuple[str, bool, bool]":
         """The body of `_publish_build`, run with `_publish_build_mutex` held."""
-        self._pub_build_failed = set()  # reset per build: an early return can never leave the last build's set to be read
+        self._pub_build_failed = set()  # reset once the mutex is held; the tick reads it only if `ran`
         if self._publish_stop.is_set():
             return "stopping", False, False
         # the cheap early exit, as for the stop flag: a build that cannot read prepares nothing (a displaced owner's
@@ -5374,7 +5374,7 @@ class EngramdOwner:
         """A publish found the substrate displaced: remember it, log it, and name the outcome."""
         self._displaced = True
         self._publish_log(("displaced",), logging.WARNING,
-                          "snapshot publish skipped: substrate displaced: %s", exc)
+                          "snapshot publish stopped: substrate displaced: %s", exc)
         return "displaced"
 
     def _stop_publish_thread(self) -> bool:
@@ -8710,8 +8710,8 @@ class EngramdOwner:
     def _retire_lane(self, lane: _ToolReadLane, park: bool, wait_s: float) -> None:
         """The one place a lane's connection is closed or parked. Takes `lane.lock` (waiting at most `wait_s`) so a
         body is never closed under; sets `lane.closed` first, under it, so no later request opens a connection
-        nothing would close. `park`: the displaced-substrate case, and a stuck publish build whose read still holds
-        the owner lock, where a connection must NOT be closed (a clean close of a stale holder checkpoints an orphan
+        nothing would close. `park`: the displaced-substrate case, and a stuck publish build when `_cleanup` could not
+        get `_owner_lock` in time (whoever held it), where a connection must NOT be closed (a clean close of a stale holder checkpoints an orphan
         WAL over newer data): it goes into `_DISPLACED_CONNECTIONS_KEEPALIVE`, as the other two do. A body still
         running after the wait parks it too."""
         got = lane.lock.acquire(timeout=wait_s)
@@ -9683,11 +9683,11 @@ def _main(argv: list[str] | None = None) -> int:
     if owner._displaced or owner._publish_stuck:
         # #3240 item 2: skip interpreter finalization. The connections are
         # parked in _DISPLACED_CONNECTIONS_KEEPALIVE (displaced substrate, or
-        # a snapshot-publish build that did not end and was still reading,
-        # #5100 slice 3), but finalization would still close them (and the last
+        # a snapshot-publish build that did not end while `_owner_lock` could
+        # not be got, whoever held it, #5100 slice 3), but finalization would still close them (and the last
         # close checkpoints an orphan WAL over newer data, or closes under a
-        # read still running on the connection). A stuck build that was not
-        # reading had its connections closed (#5514); its thread is still
+        # read still running on the connection). When the lock was
+        # got, the connections were closed (#5514); the build's thread is still
         # writing files and must not run beside a next owner, so this exit is
         # the same. Socket and pidfile were already removed by _cleanup(). The
         # exit status tells the supervisor which case this is: EXIT_DISPLACED

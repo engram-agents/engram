@@ -375,6 +375,29 @@ def test_c4_a_second_build_during_the_file_step_is_busy_at_once_and_writes_nothi
     assert _build(rig) == ("published", True, True)
 
 
+def test_c4b_a_second_build_during_the_prepare_stage_is_busy_and_prepares_nothing(rig, monkeypatch):
+    """Catches: the build mutex taken after the prepare stage, so that two builds run the destination checks and
+    the event-log read at the same time."""
+    gate = _Gate(rig)
+    real = sx.collect
+    calls = []
+
+    def collect(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            gate.stop_here()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sx, "collect", collect)
+    first = _Build(rig)
+    assert gate.entered.wait(_WAIT)
+    assert _build(rig) == ("busy", False, False)
+    assert len(calls) == 1
+    gate.release.set()
+    assert first.done() == ("published", True, True)
+    _locks_free(rig.owner)
+
+
 # --- 5, 6: stop and displacement before each view's file step ----------------------------------
 
 
