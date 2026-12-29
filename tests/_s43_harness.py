@@ -896,3 +896,176 @@ def nodes_of(env, tool: str) -> list:
 def basic_edges(payload: dict, i: dict) -> list:
     """What `edges_from` gives: one `about` edge per cited node that exists."""
     return sorted((c, "about") for c in set(basic_context(payload)) if c in set(i.values()))
+
+
+# --- step 2: `engram_add_trust_signal`, then `engram_add_person` ----------------------------------------------
+# Additions only: nothing above this line changes meaning. One record per tool in the tables below, written by hand:
+# the payloads, today's refusals, the text each vector is made from, today's reply and today's row. The cells of
+# both tools are one body, parametrised over `STEP2_TOOLS`.
+
+TRUST_SIGNAL = "engram_add_trust_signal"
+STEP2_TOOLS: tuple = ()
+S2_ID_KEYS: dict = {}
+S2_ID_PREFIXES: dict = {}
+S2_NODE_TYPES: dict = {}
+S2_SEARCH_FIELDS: dict = {}  # the payload field a create's reply tells the agent to search with
+S2_PLAIN: dict = {}
+S2_FULL: dict = {}
+S2_PAYLOADS: list = []  # (tool, name, payload)
+S2_REFUSALS: list = []  # (tool, name, payload, today's exact reply as a function of the ids, embeds_nothing)
+S2_BODIES: dict = {}  # the body each tool runs, as (module, function)
+S2_TEXT: dict = {}  # payload -> the text today's row is embedded from
+S2_WRONG_TEXTS: list = []  # (tool, name, the text a server with one wrong rule would have embedded)
+S2_REPLY: dict = {}  # (payload, node id, ids) -> today's success reply, key for key in its order
+S2_ROW_SQL: dict = {}
+S2_ROW: dict = {}
+S2_EDGES: dict = {}  # (payload, ids) -> what `edges_from` gives
+S2_REWARDED: dict = {}  # (payload, ids) -> the ids among o0..o2 that the call rewards
+S2_HISTORY: dict = {}  # (payload, ids) -> the `edit_history` rows of the new node: (action, node type, details)
+S2_REPLY_CLASSES: dict = {}  # reply path -> class
+S2_MARKED: dict = {}  # ids -> a payload with a different marker in every text field the caller can type
+
+
+def _without(base, key):
+    return lambda i: {k: v for k, v in base(i).items() if k != key}
+
+
+def _with(base, **changes):
+    return lambda i: {**base(i), **changes}
+
+
+def _error(text):
+    return lambda i: {"error": text if isinstance(text, str) else text(i)}
+
+
+def s2_block(env, tool: str, payload: dict, **changes) -> dict:
+    """The params block of a good vector for `payload`, as the server computes it."""
+    try:
+        text = S2_TEXT[tool](payload)
+    except (KeyError, AttributeError, TypeError):
+        text = ""
+    if not isinstance(text, str):
+        text = ""
+    return {BLOCK_VECTOR: fake_vector(text), BLOCK_SHA: sha(text), BLOCK_EPOCH: env.epoch(), **changes}
+
+
+def s2_send(env, owner, tool: str, payload: dict, rid: str, block: "dict | None" = None) -> dict:
+    """One request on the owner's socket, as the server would send it."""
+    block = s2_block(env, tool, payload) if block is None else block
+    return wire(owner, tool, params(json.dumps(payload), block, rid), rid)
+
+
+def template_ids(env) -> set:
+    return {r[0] for r in query(env.template, "SELECT id FROM nodes")}
+
+
+def s2_nodes(env, tool: str) -> list:
+    """(id, claim, embedding) of the nodes of `tool`'s type the call added: the template's own are left out."""
+    rows = query(env.home, "SELECT id, claim, embedding FROM nodes WHERE type = ? ORDER BY id",
+                 (S2_NODE_TYPES[tool],))
+    known = template_ids(env)
+    return [r for r in rows if r[0] not in known]
+
+
+def history(home, node_id) -> list:
+    rows = query(home, "SELECT action, node_type, details FROM edit_history WHERE node_id = ? ORDER BY id", (node_id,))
+    return [(action, node_type, json.loads(details)) for action, node_type, details in rows]
+
+
+# --- the trust signal -----------------------------------------------------------------------------------------
+
+
+def ts_plain(i) -> dict:
+    return {"subject_pn": i["person"], "source_obs_id": i["o0"], "kind": f"{PLANT}-alignment", "polarity": 0.5,
+            "weight": 0.25, "claim": f"{PLANT}-claim a mild alignment signal"}
+
+
+def ts_full(i) -> dict:
+    """Padded texts (nothing is stripped), and the two numbers as text at the ends of their ranges."""
+    return {"subject_pn": i["person"], "source_obs_id": i["o1"], "kind": f"  {PLANT}-friction ", "polarity": "-1",
+            "weight": "1.0", "claim": f"  {PLANT}-claim a friction signal\n "}
+
+
+_TS_FIELDS = ("subject_pn", "source_obs_id", "kind", "polarity", "weight", "claim")
+
+
+def _ts_missing(*fields) -> str:
+    return f"Missing required fields: {list(fields)}"
+
+
+def _ts_range(name: str, value: str, low: str) -> str:
+    return f"{name} {value} is out of range. Must be in [{low}, 1.0]."
+
+
+STEP2_TOOLS += (TRUST_SIGNAL,)
+S2_ID_KEYS[TRUST_SIGNAL] = "trust_signal_id"
+S2_ID_PREFIXES[TRUST_SIGNAL] = "ts_"
+S2_NODE_TYPES[TRUST_SIGNAL] = "trust_signal"
+S2_SEARCH_FIELDS[TRUST_SIGNAL] = "claim"
+S2_PLAIN[TRUST_SIGNAL] = ts_plain
+S2_FULL[TRUST_SIGNAL] = ts_full
+S2_BODIES[TRUST_SIGNAL] = ("engram_trust", "_add_trust_signal_impl")
+S2_PAYLOADS += [(TRUST_SIGNAL, name, payload) for name, payload in (
+    ("plain", ts_plain), ("full", ts_full),
+    # A bool is accepted as 1.0 today and a number as text too: kept.
+    ("bool_polarity", _with(ts_plain, polarity=True)),
+    ("bool_weight", _with(ts_plain, weight=False)),
+    ("text_polarity", _with(ts_plain, polarity="0.5")),
+    ("text_weight", _with(ts_plain, weight=" 0.75 ")),
+    ("blank_claim", _with(ts_plain, claim="   ")),
+    ("number_claim", _with(ts_plain, claim=7)),
+    ("float_claim", _with(ts_plain, claim=2.5)))]
+S2_REFUSALS += [(TRUST_SIGNAL, name, payload, _error(error), embeds_nothing) for name, payload, error, embeds_nothing in (
+    [(f"{f}_absent", _without(ts_full, f), _ts_missing(f), f == "claim") for f in _TS_FIELDS]
+    + [("claim_empty", _with(ts_full, claim=""), _ts_missing("claim"), True),
+       ("claim_null", _with(ts_full, claim=None), _ts_missing("claim"), True),
+       ("polarity_null", _with(ts_full, polarity=None), _ts_missing("polarity"), False),
+       ("all_absent", lambda i: {}, _ts_missing(*_TS_FIELDS), True),
+       ("polarity_word", _with(ts_full, polarity=f"{PLANT}-high"), "polarity must be a number.", False),
+       ("weight_list", _with(ts_full, weight=[1]), "weight must be a number.", False),
+       ("polarity_over", _with(ts_full, polarity=1.5), _ts_range("polarity", "1.5", "-1.0"), False),
+       ("polarity_under", _with(ts_full, polarity=-2), _ts_range("polarity", "-2.0", "-1.0"), False),
+       ("polarity_nan", _with(ts_full, polarity=float("nan")), _ts_range("polarity", "nan", "-1.0"), False),
+       ("polarity_inf", _with(ts_full, polarity=float("inf")), _ts_range("polarity", "inf", "-1.0"), False),
+       ("weight_over", _with(ts_full, weight=2), _ts_range("weight", "2.0", "0.0"), False),
+       ("weight_under", _with(ts_full, weight=-0.1), _ts_range("weight", "-0.1", "0.0"), False),
+       ("weight_nan_text", _with(ts_full, weight="nan"), _ts_range("weight", "nan", "0.0"), False),
+       ("weight_minus_inf", _with(ts_full, weight=float("-inf")), _ts_range("weight", "-inf", "0.0"), False),
+       ("subject_missing", _with(ts_full, subject_pn="no-such-pn"), "subject_pn 'no-such-pn' not found.", False),
+       ("subject_not_person", lambda i: {**ts_full(i), "subject_pn": i["o0"]},
+        lambda i: f"subject_pn '{i['o0']}' is type 'observation_factual', not 'person'.", False),
+       ("source_missing", _with(ts_full, source_obs_id="no-such-ob"), "source_obs_id 'no-such-ob' not found.",
+        False),
+       ("source_not_observation", lambda i: {**ts_full(i), "source_obs_id": i["person"]},
+        lambda i: (f"source_obs_id '{i['person']}' is type 'person', not an observation type. Must be "
+                   "observation_factual or observation_predictive."), False),
+       ("order_range_before_lookup", _with(ts_full, polarity=3, subject_pn="no-such-pn"),
+        _ts_range("polarity", "3.0", "-1.0"), False),
+       ("order_subject_before_source", _with(ts_full, subject_pn="no-such-pn", source_obs_id="no-such-ob"),
+        "subject_pn 'no-such-pn' not found.", False)])]
+
+
+def _ts_text(payload: dict) -> str:
+    """The claim as typed. A number is stored, and so embedded, as SQLite writes it: 7 as "7", 2.5 as "2.5"."""
+    claim = payload["claim"]
+    return claim if isinstance(claim, str) else str(claim)
+
+
+S2_TEXT[TRUST_SIGNAL] = _ts_text
+S2_WRONG_TEXTS += [
+    (TRUST_SIGNAL, "claim_stripped", lambda p: p["claim"].strip()),
+    (TRUST_SIGNAL, "kind_joined", lambda p: p["kind"] + ": " + p["claim"]),
+]
+S2_REPLY[TRUST_SIGNAL] = lambda payload, node_id, i: {"status": "created", "trust_signal_id": node_id}
+S2_ROW_SQL[TRUST_SIGNAL] = ("SELECT type, claim, status, confidence, trust_signal_kind, trust_signal_polarity, "
+                            "trust_signal_weight, importance_base FROM nodes WHERE id = ?")
+S2_ROW[TRUST_SIGNAL] = lambda p: ("trust_signal", _ts_text(p), "active", None, p["kind"], float(p["polarity"]),
+                                  float(p["weight"]), 0.0)
+S2_EDGES[TRUST_SIGNAL] = lambda p, i: sorted([(p["subject_pn"], "about"), (p["source_obs_id"], "derives_from")])
+S2_REWARDED[TRUST_SIGNAL] = lambda p, i: set()
+S2_HISTORY[TRUST_SIGNAL] = lambda p, i: [
+    ("created", "trust_signal", {"confidence": None}),
+    ("created", "trust_signal", {"subject_pn": p["subject_pn"], "source_obs_id": p["source_obs_id"],
+                                 "kind": p["kind"], "polarity": float(p["polarity"]), "weight": float(p["weight"])})]
+S2_REPLY_CLASSES[TRUST_SIGNAL] = {"status": "scalar", "trust_signal_id": "scalar"}
+S2_MARKED[TRUST_SIGNAL] = lambda i: {**ts_plain(i), "claim": "SENTINEL-claim", "kind": "SENTINEL-kind"}
