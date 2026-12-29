@@ -242,8 +242,6 @@ def _write_observation_case(server, monkeypatch, fail_on=None):
     keyword = _observe(server, "b", KEYWORD_CLAIM)["observation_id"]
     fake.calls.clear()
     fake.fail_on = fail_on
-    # The summary makes the stored node's embedding text differ from the claim,
-    # so an embed of exactly the claim can only be the probe.
     reply = _observe(server, "c", CLAIM, recall_summary=SUMMARY)
     return fake, reply, semantic, keyword
 
@@ -259,9 +257,12 @@ def _write_lesson_case(server, monkeypatch, fail_on=None):
     return fake, reply, semantic, keyword
 
 
+# The last column is how often the claim itself is embedded in one write: an
+# observation embeds it for the search and again for the stored node's vector,
+# a lesson with a summary only for the search. The split must not change it.
 CALLERS = [
-    (_write_observation_case, "similar_existing"),
-    (_write_lesson_case, "similar_existing_lessons"),
+    (_write_observation_case, "similar_existing", 2),
+    (_write_lesson_case, "similar_existing_lessons", 1),
 ]
 
 
@@ -269,18 +270,18 @@ def _claim_embeds(fake):
     return [c for c in fake.calls if c[1] == CLAIM]
 
 
-@pytest.mark.parametrize("write, key", CALLERS)
-def test_caller_lists_keyword_and_semantic_matches(server, monkeypatch, write, key):
+@pytest.mark.parametrize("write, key, embeds", CALLERS)
+def test_caller_lists_keyword_and_semantic_matches(server, monkeypatch, write, key, embeds):
     fake, reply, semantic, keyword = write(server, monkeypatch)
     assert sorted(e["id"] for e in reply[key]) == sorted([semantic, keyword])
-    assert len(_claim_embeds(fake)) == 1
+    assert len(_claim_embeds(fake)) == embeds
 
 
-@pytest.mark.parametrize("write, key", CALLERS)
+@pytest.mark.parametrize("write, key, embeds", CALLERS)
 def test_caller_keeps_keyword_matches_when_the_probe_raises(
-    server, monkeypatch, write, key
+    server, monkeypatch, write, key, embeds
 ):
     fake, reply, _semantic, keyword = write(server, monkeypatch, fail_on=CLAIM)
     assert reply["status"] == "created"
     assert [e["id"] for e in reply[key]] == [keyword]
-    assert len(_claim_embeds(fake)) == 1
+    assert len(_claim_embeds(fake)) == embeds
