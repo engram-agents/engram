@@ -1136,3 +1136,127 @@ class _Signalling(list):
     def append(self, item):
         super().append(item)
         self.event.set()
+
+
+# ---------------------------------------------------------------------------
+# Another PROCESS advances during the snapshot: the counter never goes back
+# ---------------------------------------------------------------------------
+
+
+def _moved_reply_is_right(reply, turn):
+    assert reply.get("turn_advanced") is False, reply
+    assert reply["status"] == "already_at_target"
+    assert reply["current_turn"] == turn
+    assert "another advance" in reply["reason"]
+
+
+@pytest.mark.parametrize("path", ["async", "sync"])
+def test_overlap_processes_two_advances_during_the_snapshot_are_not_undone(env, gate, path):
+    _hold_snapshot(env, gate, path)
+    seen = _spy_commit_phase(env, path)
+    env.set_bound(120.0)
+    box = {}
+    first = threading.Thread(target=lambda: box.update(reply=env.advance("call A")), daemon=True)
+    first.start()
+    assert _wait_for(lambda: gate.calls), "call A never reached its snapshot"
+    for _ in range(2):
+        child = _child(env, "live")
+        assert child.returncode == 0, child.stderr[-800:]
+    assert env.counter() == OLD_TURN + 2, "the premise: the other process advanced twice"
+    gate.release.set()
+    first.join(30)
+    assert not first.is_alive() and "reply" in box, "call A did not answer"
+
+    assert env.counter() == OLD_TURN + 2, "call A moved the counter backwards"
+    assert env.headers() == [f"Turn {NEW_TURN}", f"Turn {NEW_TURN + 1}"], "one header per turn"
+    assert len(seen) == 1, f"commit phases for call A: {len(seen)}"
+    reply = box["reply"]
+    _moved_reply_is_right(reply, OLD_TURN + 2)
+    assert "A snapshot was taken" in reply["reason"]
+    assert "took no snapshot" not in reply["reason"]
+    assert [r for r in env.diagnostic_rows() if r[0] == NEW_TURN] == [(NEW_TURN, "session")], "no row for call A"
+
+
+def _after_the_step_starts(env, action):
+    """Run ``action`` after the checkpoint has started (or been refused) its snapshot step."""
+    lifecycle = sys.modules["engram_lifecycle"]
+    real = lifecycle._start_snapshot_step
+
+    def start(*args, **kwargs):
+        out = real(*args, **kwargs)
+        action()
+        return out
+
+    env.monkeypatch.setattr(lifecycle, "_start_snapshot_step", start)
+
+
+@pytest.mark.parametrize("path", ["async", "sync"])
+def test_overlap_processes_failed_capture_is_not_claimed_as_a_snapshot(env, path):
+    import engram_backup
+
+    def boom(*args, **kwargs):
+        raise OSError("capture failed")
+
+    if path == "async":
+        env.use_async_path()
+        env.monkeypatch.setattr(env.worker, "write_durable_snapshot", boom)
+    else:
+        env.use_sync_path()
+        env.monkeypatch.setattr(engram_backup, "dump_stripped", boom)
+    _after_the_step_starts(env, lambda: env.core._set_current_turn(OLD_TURN + 2))
+    reply = env.advance()
+    assert env.counter() == OLD_TURN + 2
+    assert env.headers() == []
+    _moved_reply_is_right(reply, OLD_TURN + 2)
+    assert "snapshot was taken" not in reply["reason"]
+    assert "capture failed" in reply["reason"]
+
+
+def test_overlap_processes_with_no_capture_started_claims_none(env, gate):
+    _hold_snapshot(env, gate, "async")
+    env.set_bound(0.5)
+    _within(0.5 + MARGIN_S, env.advance)  # leaves a stuck step; the counter is at 8
+    _after_the_step_starts(env, lambda: env.core._set_current_turn(OLD_TURN + 5))
+    reply = _within(MARGIN_S, env.advance)
+    assert env.counter() == OLD_TURN + 5
+    assert env.headers() == [f"Turn {NEW_TURN}"]
+    _moved_reply_is_right(reply, OLD_TURN + 5)
+    assert "snapshot was taken" not in reply["reason"]
+    assert "previous snapshot still running" in reply["reason"]
+
+
+def test_overlap_processes_late_capture_still_runs_one_commit_phase(env, gate):
+    _hold_snapshot(env, gate, "async")
+    seen = _spy_commit_phase(env, "async")
+    env.set_bound(0.5)
+    _after_the_step_starts(env, lambda: env.core._set_current_turn(OLD_TURN + 2))
+    reply = _within(0.5 + MARGIN_S, env.advance)
+    assert env.counter() == OLD_TURN + 2
+    assert env.headers() == []
+    _moved_reply_is_right(reply, OLD_TURN + 2)
+    assert "snapshot was taken" not in reply["reason"]
+    assert "timed out" in reply["reason"]
+    assert seen == []
+    gate.release.set()
+    assert _wait_for(env.jobs), "the late step never queued its job"
+    time.sleep(0.3)
+    assert len(seen) == 1
+
+
+def test_overlap_processes_turn_that_cannot_be_read_again_is_not_written(env):
+    env.use_async_path()
+    seen = _spy_commit_phase(env, "async")
+
+    def unreadable():
+        def fail():
+            raise OSError("turn read failed")
+        env.monkeypatch.setattr(env.core, "_get_current_turn", fail)
+
+    _after_the_step_starts(env, unreadable)
+    try:
+        env.advance()
+    except OSError:
+        pass  # how the failure is answered is not pinned here
+    assert env.counter() == OLD_TURN, "a counter computed before the snapshot was written unchecked"
+    assert env.headers() == []
+    assert len(seen) == 1, f"what was captured must be committed once; commit phases: {len(seen)}"
