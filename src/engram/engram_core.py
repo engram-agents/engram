@@ -13745,15 +13745,18 @@ def _semantic_search(
 def _similarity_probe_vector(claim: str) -> Optional[list[float]]:
     """The vector `_similar_existing_matches` searches with for `claim`.
 
-    None when the embedder is unavailable, returns nothing, or anything
-    raises: the similarity search is advisory, so it then runs on keywords
-    only. Never raises.
+    None when the embedder is unavailable, returns nothing, or raises: the
+    similarity search is advisory, so it then runs on keywords only. The one
+    exception that passes through, as in `_semantic_search`: VectorNotLent and
+    LentVectorError, because a missing lent vector is not an empty result.
     """
     try:
         if not _embedder.is_available():
             return None
         model_name = _get_embedding_config().get("model", DEFAULT_EMBEDDING_MODEL)
         return _embedder.embed(claim, model_name) or None
+    except (VectorNotLent, LentVectorError):
+        raise  # #5438: a missing lent vector is not an empty search result
     except Exception as e:
         logging.warning("_similarity_probe_vector failed: %s", e)
         return None
