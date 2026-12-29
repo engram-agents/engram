@@ -5939,6 +5939,7 @@ def _run_db_one_time_setup(
             id              TEXT PRIMARY KEY,
             type            TEXT NOT NULL,
             claim           TEXT,
+            -- Wall clock of the host, which can go back: not a reliable order. See _now and created_before (#4019).
             created_at      TEXT NOT NULL,
 
             -- Evidence-specific
@@ -9001,6 +9002,12 @@ def _metadata_dict_for_write(raw, node_id, tool) -> "tuple[dict, Optional[str]]"
     return {}, text
 
 
+# WARNING (#4019): this stamp is the host's wall clock, not an order. A time service can set the clock back or slow it
+# down, so a node created later can carry an earlier stamp. Steps of up to about a second have been measured; a clock
+# set by hand can move further. Do not use `created_at` to decide which of two nodes created close together is older.
+# Within one id prefix the number in the id gives the order: use `created_before`. Across prefixes there is no better
+# record, so the stamps are still compared, and after a clock step that answer can be wrong. `engram_add_edge`,
+# `engram_retype_edge` and `engram-surgical` still compare the stamps for every pair.
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
