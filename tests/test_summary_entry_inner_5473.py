@@ -2,7 +2,7 @@
 
 No behaviour change: the batch reply is what it was, and the rest only prepares a later owner op. The cells:
 
-A. the batch reply for a mixed batch (this one also passes on the commit before the change: it pins today's reply)
+A. the batch reply for two mixed batches (both also pass on the commit before the change: they pin today's reply)
 B. `write_summary_entry` refuses a missing or superseded node by reason, writes nothing, opens no savepoint
 C. every savepoint statement `publish_embedding` issues is one of the three long forms
 D. `write_summary_entry` works on a real write lender inside an open transaction, also when its store step fails
@@ -170,6 +170,66 @@ def test_a_mixed_batch_reply_is_this_literal_reply(monkeypatch):
     assert node_row(srv, good)["recall_summary"] == "summary for a good node"
     assert node_row(srv, old)["recall_summary"] != "summary for a superseded node"
     assert node_row(srv, bad)["recall_summary"] != ""
+
+
+def test_a_failing_entries_keep_their_place_words_and_debt(monkeypatch):
+    """The other ways through the loop: a pending vector, a pending vector with a warning, a database error, and a
+    refusal after them. The good entry at the end is still applied."""
+    srv = fresh_server()
+    core = install_fake_encoder(monkeypatch, srv)
+    pending = add_obs(srv, "first node without a vector")
+    warned = add_obs(srv, "second node without a vector")
+    raising = add_obs(srv, "node whose update fails")
+    old = add_obs(srv, "superseded node")
+    good = add_obs(srv, "good node")
+    supersede(srv, old)
+    conn = srv._get_db()
+    try:
+        conn.execute("UPDATE nodes SET metadata = '[1]' WHERE id = ?", (warned,))
+        conn.execute(
+            "CREATE TRIGGER refuse_one BEFORE UPDATE OF recall_summary ON nodes "
+            f"WHEN NEW.id = '{raising}' BEGIN SELECT RAISE(ABORT, 'this row refuses'); END")
+        conn.commit()
+    finally:
+        conn.close()
+    real_store = core._compute_and_store_embedding
+
+    def store(conn, node_id, *args, **kwargs):
+        if node_id in (pending, warned):
+            raise RuntimeError("store step failed")
+        return real_store(conn, node_id, *args, **kwargs)
+
+    monkeypatch.setattr(core, "_compute_and_store_embedding", store)
+    reply = json.loads(srv.engram_set_recall_summaries(payload_json=json.dumps({"summaries": [
+        entry(node_id, f"new summary {place}", GOOD_KEYWORDS)
+        for place, node_id in enumerate((pending, warned, raising, old, good))
+    ]})))
+    warnings = reply.pop("warnings")
+    assert reply == {
+        "ok": [
+            {"node_id": pending, "embedding_refresh": "pending", "embedding_refresh_reason": "embedding"},
+            {"node_id": warned, "embedding_refresh": "pending", "embedding_refresh_reason": "embedding"},
+            {"node_id": good, "embedding_refresh": "refreshed"},
+        ],
+        "errors": [
+            {"node_id": raising, "error": "this row refuses"},
+            {"node_id": old, "error": "node is not current (superseded)"},
+        ],
+        "applied": 3,
+        "failed": 2,
+        "pre_flight_failures": [],
+        "needs_reembed": [pending, warned],
+    }
+    assert len(warnings) == 1 and warned in warnings[0]
+    assert node_row(srv, good)["recall_summary"] == "new summary 4"
+    assert node_row(srv, raising)["recall_summary"] != "new summary 2"
+
+
+def test_a_every_refusal_reason_has_words():
+    srv = fresh_server()
+    mod = srv._recall_summaries_mod
+    words = {reason: mod._refusal_error_text(reason) for reason in mod.SummaryEntryRefused.REASONS}
+    assert words == {"not_found": "node not found", "not_current": "node is not current (superseded)"}
 
 
 # --- B: the refusals of the one-entry write -----------------------------------------------------------------------

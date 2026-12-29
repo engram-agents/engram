@@ -132,13 +132,12 @@ def write_summary_entry(conn, node_id: str, recall_summary: str, recall_keywords
     return {"node_id": node_id, **refresh}, warning
 
 
-def _refusal_error_text(reason: str) -> str | None:
-    """The batch reply's words for a refusal reason; None for a reason this batch does not know."""
-    if reason == "not_found":
-        return "node not found"
-    if reason == "not_current":
-        return "node is not current (superseded)"
-    return None
+def _refusal_error_text(reason: str) -> str:
+    """The batch reply's words for a refusal reason. Every reason in SummaryEntryRefused.REASONS has words here."""
+    return {
+        "not_found": "node not found",
+        "not_current": "node is not current (superseded)",
+    }[reason]
 
 
 def _set_recall_summaries_impl(payload_json: str) -> str:
@@ -258,16 +257,8 @@ def _set_recall_summaries_impl(payload_json: str) -> str:
                         item["embedding_refresh"] == "pending"
                     )
                 except SummaryEntryRefused as refused:
-                    refusal_text = _refusal_error_text(refused.reason)
-                    if refusal_text is None:
-                        # A reason this batch has no words for is an error, never a success.
-                        conn.execute("ROLLBACK TO recall_summary_entry")
-                        conn.execute("RELEASE recall_summary_entry")
-                        errors.append({"node_id": node_id, "error": str(refused)})
-                        continue
-                    errors.append({"node_id": node_id, "error": refusal_text})
+                    errors.append({"node_id": node_id, "error": _refusal_error_text(refused.reason)})
                     conn.execute("RELEASE recall_summary_entry")
-                    continue
                 except Exception as exc:  # noqa: BLE001
                     conn.execute("ROLLBACK TO recall_summary_entry")
                     conn.execute("RELEASE recall_summary_entry")
