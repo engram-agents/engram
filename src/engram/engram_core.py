@@ -5957,6 +5957,7 @@ def _run_db_one_time_setup(
             id              TEXT PRIMARY KEY,
             type            TEXT NOT NULL,
             claim           TEXT,
+            -- Wall clock of the host, which can go back: not a reliable order. See _now and created_before (#4019).
             created_at      TEXT NOT NULL,
 
             -- Evidence-specific
@@ -7771,8 +7772,8 @@ def _run_db_one_time_setup(
     conn.commit()
 
     # DAG invariant check: source (dependent) should be created at or after
-    # target (dependency). Log warnings for violations (may exist from legacy
-    # reroute operations).
+    # target (dependency), by the rule supersede and retract use (#4019). Log
+    # warnings for violations (may exist from legacy reroute operations).
     try:
         exempt_placeholders = ",".join("?" * len(DAG_EXEMPT_RELATIONS))
         violations = conn.execute(
@@ -7781,7 +7782,7 @@ def _run_db_one_time_setup(
                 FROM edges e
                 JOIN nodes s ON e.source_id = s.id
                 JOIN nodes t ON e.target_id = t.id
-                WHERE s.created_at < t.created_at
+                WHERE {created_before_sql("s", "t")}
                   AND e.relation NOT IN ({exempt_placeholders})
                 LIMIT 5""",
             tuple(DAG_EXEMPT_RELATIONS),
@@ -9076,6 +9077,12 @@ def _metadata_dict_for_write(raw, node_id, tool) -> "tuple[dict, Optional[str]]"
     return {}, text
 
 
+# WARNING (#4019): this stamp is the host's wall clock, not an order. A time service can set the clock back or slow it
+# down, so a node created later can carry an earlier stamp. Steps of up to about a second have been measured; a clock
+# set by hand can move further. Do not use `created_at` to decide which of two nodes created close together is older.
+# Within one id prefix the number in the id gives the order: use `created_before`. Across prefixes there is no better
+# record, so the stamps are still compared, and after a clock step that answer can be wrong. `engram_add_edge`,
+# `engram_retype_edge` and `engram-surgical` still compare the stamps for every pair.
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -11708,6 +11715,54 @@ def _next_id(conn: sqlite3.Connection, node_type: str) -> str:
     )
     num = cursor.fetchone()[0]
     return f"{prefix}_{num:04d}"
+
+
+# #4019: "older" between two nodes. The wall clock can be set back between two creations, so a stamp is not an order.
+# Within one id prefix the number is: it comes from one counter (`sequences`, `_next_id`). Across prefixes, or for an
+# id without a plain ASCII number, the stamps decide. After a clock step the two rules together are not one order (a
+# before b before c before a is possible with two prefixes), so they never replace a cycle check. That is why
+# engram_add_edge, where the stamps are the only guard for `subtask_of`, does not use this rule yet.
+def _id_order_key(node_id: str) -> "tuple[str, int] | None":
+    prefix, sep, number = node_id.partition("_")
+    if not prefix or not sep or not (number.isascii() and number.isdigit()):
+        return None
+    return prefix, int(number)
+
+
+def created_before(a_id: str, a_stamp: str, b_id: str, b_stamp: str) -> bool:
+    """True iff node a was created before node b (#4019)."""
+    a_key, b_key = _id_order_key(a_id), _id_order_key(b_id)
+    if a_key and b_key and a_key[0] == b_key[0]:
+        return a_key[1] < b_key[1]
+    return a_stamp < b_stamp
+
+
+def ids_give_the_order(a_id: str, b_id: str) -> bool:
+    """True iff `created_before` decides this pair by the numbers in the ids, not by the stamps."""
+    a_key, b_key = _id_order_key(a_id), _id_order_key(b_id)
+    return bool(a_key and b_key and a_key[0] == b_key[0])
+
+
+def created_before_sql(a: str, b: str) -> str:
+    """`created_before` as a SQL condition on two `nodes` aliases, for the reports that scan every edge."""
+    def prefix(x: str) -> str:
+        return f"substr({x}.id, 1, instr({x}.id, '_'))"
+
+    def number(x: str) -> str:
+        return f"substr({x}.id, instr({x}.id, '_') + 1)"
+
+    def plain(x: str) -> str:
+        return f"instr({x}.id, '_') > 1 AND {number(x)} <> '' AND {number(x)} NOT GLOB '*[^0-9]*'"
+
+    return (f"(CASE WHEN {prefix(a)} = {prefix(b)} AND {plain(a)} AND {plain(b)} "
+            f"THEN CAST({number(a)} AS INTEGER) < CAST({number(b)} AS INTEGER) "
+            f"ELSE {a}.created_at < {b}.created_at END)")
+
+
+# What a refusal that rests on the stamps adds: the reader's way out when the clock is the reason.
+CLOCK_STEP_HINT = ("The ids do not give the order of these two, so their time stamps decided. If the clock of this machine "
+                   "was set back between the two creations, create the replacement again once the clock has passed the "
+                   "older node's stamp: it gets a new stamp.")
 
 
 # Durability verdicts returned by verify_write_durability().
