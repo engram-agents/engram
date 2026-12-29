@@ -686,6 +686,89 @@ def _stats_deadline(deadline):
     return start + max(deadline - start, 0.0) / 3
 
 
+@dataclass
+class _Prepared:
+    """One build between its three stages: what `prepare_publish` found, what `read_publish` adds to the
+    jobs, and what `write_publish` turns into results. `outcome` holds a view's result once it has one;
+    a job with a result is not read or written again."""
+    plan: "PublishPlan"
+    now: object
+    deadline: "float | None"
+    order: list
+    jobs: list
+    outcome: dict
+    stats: object = None
+
+
+def prepare_publish(plan, now=None, deadline=None, index_path=None) -> _Prepared:
+    """The stage before the store read; it takes no store connection. Destination checks, the own
+    directory and its `.gitignore`, then the stats read (`engram_snapshot_stats`, slice 5b) from
+    `index_path` (default `<home>/logs/index.db`), a SECOND, read-only connection, with every window
+    measured from `now`. `now` (default the current time, read once, here) is the one time of the whole
+    build: stats and graph. The store is read later, so a view may say it is slightly older than its
+    rows. The stats read never raises and never stops a graph view: a failure is the file's `stats_state`
+    `error`, and the exception's class name is every result's `stats_error`."""
+    prep = _Prepared(plan, nr._normalize_now(now), deadline, [], [], {})
+    if plan.shared is not None:
+        view = plan.shared.view  # "narrow" or "full"
+        prep.order.append(view)
+        chk = sp.check_destination(plan.shared)
+        if not chk.ok:
+            prep.outcome[view] = _fail(view, chk.reason, chk.detail)
+        elif view == "narrow":
+            prep.jobs.append(_Job(view, plan.shared, sp.SHARED_DEST, nr._authorizer, "narrow"))
+        else:
+            prep.jobs.append(_Job(view, plan.shared, sp.SHARED_DEST, _authorizer_for(FULL_VIEW),
+                                  FULL_VIEW))
+    if plan.own and plan.own_cfg is not None:
+        prep.order.append(OWN_VIEW)
+        refused = _prepare_own(plan)
+        if refused is not None:
+            prep.outcome[OWN_VIEW] = refused
+        else:
+            prep.jobs.append(_Job(OWN_VIEW, plan.own_cfg, sp.OWN_DEST, _authorizer_for(OWN_VIEW),
+                                  OWN_VIEW))
+    if prep.jobs:
+        if index_path is None and plan.home:
+            index_path = os.path.join(plan.home, "logs", "index.db")
+        prep.stats = sx.collect(index_path, prep.now, deadline=_stats_deadline(deadline))
+    return prep
+
+
+def read_publish(prep, conn, restore_authorizer=None) -> None:
+    """The store read, the only stage that touches `conn`: one read snapshot for every job of `prep`, the
+    rows left on the jobs. The caller holds `conn` exclusively for this call; `restore_authorizer` and
+    the connection rules are `engram_snapshot_narrow.write_narrow`'s, and `prep.deadline` cuts the read
+    off. Nothing of `conn` is kept: the later stages work on the rows alone."""
+    if prep.jobs:
+        _read_all(prep.plan, conn, prep.jobs, prep.outcome, prep.now, prep.deadline, restore_authorizer,
+                  prep.stats)
+
+
+def write_publish(prep, before_view=None) -> list:
+    """The file steps, one per view that was read, and the list of every view's ViewResult, the shared
+    view first, then own. It needs no store connection.
+
+    `before_view(view)`, when given, is asked before EACH view's file step. It returns None to go on, or
+    (reason, detail): then this view and all later ones are not written, each with that failed result,
+    and it is not asked again. A view already published stays published. There is a window between the
+    check and the rename inside the file step; it is accepted. Nothing cuts a file step off."""
+    refusal = None
+    for job in prep.jobs:
+        if job.view in prep.outcome:
+            continue
+        if refusal is None and before_view is not None:
+            refusal = before_view(job.view)
+        if refusal is not None:
+            prep.outcome[job.view] = _fail(job.view, *refusal)
+            continue
+        prep.outcome[job.view] = _publish_job(prep.plan, job)
+    results = [prep.outcome[v] for v in prep.order]
+    if prep.stats is not None and prep.stats.error:
+        results = [dataclasses.replace(r, stats_error=prep.stats.error) for r in results]
+    return results
+
+
 def publish_plan(plan, conn, *, now=None, deadline=None, restore_authorizer=None,
                  index_path=None):
     """Build and publish every view `plan` asks for, from ONE read snapshot of `conn`. Returns a
@@ -693,49 +776,11 @@ def publish_plan(plan, conn, *, now=None, deadline=None, restore_authorizer=None
     each failure is that view's result. `deadline`, `restore_authorizer` and the connection rules
     are `engram_snapshot_narrow.write_narrow`'s (the caller holds `conn` exclusively).
 
-    The stats panels (slice 5b, `engram_snapshot_stats`) are read first, from `index_path` (default
-    `<home>/logs/index.db`) as a SECOND, read-only connection, with every window measured from
-    `now`. That read never raises and never stops a graph view: a failure is the file's
-    `stats_state` `error`, and the exception's class name is every result's `stats_error`."""
-    now = nr._normalize_now(now)
-    outcome: dict = {}
-    order: list = []
-    jobs: list = []
-
-    if plan.shared is not None:
-        view = plan.shared.view  # "narrow" or "full"
-        order.append(view)
-        chk = sp.check_destination(plan.shared)
-        if not chk.ok:
-            outcome[view] = _fail(view, chk.reason, chk.detail)
-        elif view == "narrow":
-            jobs.append(_Job(view, plan.shared, sp.SHARED_DEST, nr._authorizer, "narrow"))
-        else:
-            jobs.append(_Job(view, plan.shared, sp.SHARED_DEST, _authorizer_for(FULL_VIEW),
-                             FULL_VIEW))
-    if plan.own and plan.own_cfg is not None:
-        order.append(OWN_VIEW)
-        refused = _prepare_own(plan)
-        if refused is not None:
-            outcome[OWN_VIEW] = refused
-        else:
-            jobs.append(_Job(OWN_VIEW, plan.own_cfg, sp.OWN_DEST, _authorizer_for(OWN_VIEW),
-                             OWN_VIEW))
-
-    stats = None
-    if jobs:
-        if index_path is None and plan.home:
-            index_path = os.path.join(plan.home, "logs", "index.db")
-        stats = sx.collect(index_path, now, deadline=_stats_deadline(deadline))
-        _read_all(plan, conn, jobs, outcome, now, deadline, restore_authorizer, stats)
-    for job in jobs:
-        if job.view in outcome:
-            continue
-        outcome[job.view] = _publish_job(plan, job)
-    results = [outcome[v] for v in order]
-    if stats is not None and stats.error:
-        results = [dataclasses.replace(r, stats_error=stats.error) for r in results]
-    return results
+    It is `prepare_publish`, `read_publish` and `write_publish` in one call, for a caller that does not
+    need to hold its lock over the read alone; the owner calls the three itself (engram#5514)."""
+    prep = prepare_publish(plan, now, deadline, index_path)
+    read_publish(prep, conn, restore_authorizer)
+    return write_publish(prep)
 
 
 def _authorizer_for(view):

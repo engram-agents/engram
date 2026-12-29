@@ -116,6 +116,12 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Changed
 
+- The engramd owner now holds its write lock only while a snapshot publish reads the store, not while it reads the
+  event log or writes and syncs the view files, so a write is no longer refused as `busy` for the length of those
+  steps. A stop or a displaced store found between two files leaves the later ones unwritten. A second publish while
+  one is running is `busy` at once. The build's 120 s deadline now counts the lock wait. After a stop whose publish
+  thread does not end, the store connections are closed when the lock is free and left open (parked) only when it is
+  not. The publish log line adds `lock_held_ms` (#5514, part of #5100).
 - The automatic hints, `engram_surface` and the nightly review search every current note (part of #5501). Before,
   a graph with more searchable notes than `memory.tier2_max_nodes` (default 10,000) left its least important ones
   out of the hints and out of `engram_reflect`'s scans for weakly grounded notes, single-source derivations and
