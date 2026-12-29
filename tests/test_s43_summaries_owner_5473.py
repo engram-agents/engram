@@ -459,7 +459,7 @@ def test_cell12_flag_off_repairs_the_metadata_as_today(env, monkeypatch):
     env.embedder(monkeypatch, fail=-1)
     env.set_flag(ABSENT, FLAG_KEY)
     reply = json.loads(env.call(TOOL, json.dumps({"summaries": [entry(node)]})))
-    assert reply["failed"] == 0 and len(reply["applied"]) == 1, reply
+    assert reply["failed"] == 0 and reply["applied"] == 1, reply
     assert isinstance(json.loads(State(env.home, node).metadata), dict)
 
 
@@ -570,15 +570,15 @@ def test_a_lone_surrogate_in_a_keyword_is_stored_as_escaped_json_as_flag_off_doe
     env.embedder(monkeypatch, fail=-1)
     env.set_flag(ABSENT, FLAG_KEY)
     off = json.loads(env.call(TOOL, json.dumps({"summaries": [entry(env.ids["o0"], keywords=keywords)]})))
-    assert off["failed"] == 0 and len(off["applied"]) == 1, off
+    assert off["failed"] == 0 and off["applied"] == 1, off
     off_state = State(env.home, env.ids["o0"])
     env.arm()
     with env.owner() as o:
         answer = send(env, o, entry(env.ids["o0"], keywords=keywords), "cell-kw", block=failure_block())
     on = reply_of(answer)
     on_state = State(env.home, env.ids["o0"])
-    assert on["embedding_refresh"] == "pending" == off["applied"][0]["embedding_refresh"], (on, off)
-    assert on["embedding_refresh_reason"] == off["applied"][0]["embedding_refresh_reason"], (on, off)
+    assert on["embedding_refresh"] == "pending" == off["ok"][0]["embedding_refresh"], (on, off)
+    assert on["embedding_refresh_reason"] == off["ok"][0]["embedding_refresh_reason"], (on, off)
     assert (on_state.summary, on_state.keywords) == (off_state.summary, off_state.keywords)
     assert on_state.mark["reason"] == off_state.mark["reason"] and on_state.embedding == off_state.embedding
 
@@ -795,6 +795,7 @@ UNDONE = {
     "keywords_changed": "UPDATE nodes SET recall_keywords = '[\"x\"]' WHERE id = '{node}'",
     "tightening_back": "UPDATE nodes SET needs_tightening = 1 WHERE id = '{node}'",
     "missing_back": "UPDATE nodes SET summary_missing = 1 WHERE id = '{node}'",
+    "vector_changed": "UPDATE nodes SET embedding = '[0.5]' WHERE id = '{node}'",
     "mark_gone": "UPDATE nodes SET metadata = '{{}}' WHERE id = '{node}'",
 }
 
@@ -802,8 +803,9 @@ UNDONE = {
 @requires_linux_owner
 @pytest.mark.parametrize("name", sorted(UNDONE))
 def test_a_write_that_does_not_read_back_is_not_durable(env, monkeypatch, name):
-    """The fresh connection sees one piece of the write changed: the answer is not `durable`. Mutant: the summary
-    (or the keywords, the marks) left out of the read-back."""
+    """The fresh connection sees one piece of the write changed: the answer is not `durable`, names the node and
+    carries no text of the entry. Mutants: the summary (or the keywords, the marks, the vector) left out of the
+    read-back; the summary put into the answer's subject."""
     env.arm()
     node = env.ids["o0"]
     real, done = env.eo.EngramdOwner._ledger_fresh_connection, []
@@ -825,8 +827,24 @@ def test_a_write_that_does_not_read_back_is_not_durable(env, monkeypatch, name):
     if name == "mark_gone":
         execute(env.home, "UPDATE nodes SET metadata = ? WHERE id = ?", (json.dumps({"k": 1}), node))
     with env.owner() as o:
-        answer = send(env, o, entry(node), "cell-readback", block=SKIPPED if name == "mark_gone" else None)
+        e = entry(node, summary=f"{PLANT}-summary", keywords=[f"{PLANT}-k1", f"{PLANT}-k2", f"{PLANT}-k3"])
+        answer = send(env, o, e, "cell-readback", block=SKIPPED if name == "mark_gone" else None)
     assert done and answer["status"] == "ok" and answer["verdict"] != "durable", (done, answer)
+    assert node in json.dumps(answer) and PLANT not in json.dumps(answer), answer
+    assert PLANT not in repr(ledger_rows(env.home, TOOL))
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("where", ["payload", "entry"])
+def test_a_long_key_name_is_cut_in_the_refusal(env, where):
+    """A refusal names the unknown key, at most 64 characters of it. Mutant: the cut left out (either place)."""
+    env.arm()
+    e, long_key = entry(env.ids["o0"]), "k" * 5000
+    payload = {"summaries": [e], long_key: 1} if where == "payload" else {"summaries": [{**e, long_key: 1}]}
+    with env.owner() as o:
+        answer = send(env, o, e, "cell-long-key", payload=payload)
+    text = json.dumps(answer)
+    assert answer["status"] == "rejected" and "k" * 64 in text and "k" * 65 not in text, text[:400]
 
 
 def test_the_snapshot_holds_hashes_of_the_texts_and_never_the_texts(env):
@@ -966,9 +984,6 @@ def test_n4_site_shadow_tables_of_the_mirror_are_marked(env, monkeypatch):
 #: What the op writes, measured with a recording authorizer on the real schema, as (verb, table, column, trigger).
 #: Statements the text index and the vector mirror make themselves carry no trigger.
 NODE_COLUMNS = ("recall_summary", "recall_keywords", "needs_tightening", "summary_missing", "embedding", "metadata")
-MEASURED = (
-    {("update", "nodes", c, None) for c in NODE_COLUMNS}
-)
 
 
 def _record(env, monkeypatch) -> set:
@@ -997,7 +1012,7 @@ def _states(env, monkeypatch):
     """The three states of the mirror row, a chunk border, and an entry that stays pending: each runs the op once."""
     need_vec(env)
     node = lambda: env.ids["o0"]  # noqa: E731
-    for state in ("present", "absent", "border_add", "border_replace", "pending", "pending_with_mark"):
+    for state in ("present", "absent", "border_add", "border_replace", "pending", "pending_with_mark", "merge"):
         env.arm()
         if state == "present":
             seed_old(env, node())
@@ -1012,9 +1027,12 @@ def _states(env, monkeypatch):
             execute(env.home, "UPDATE nodes SET metadata = ? WHERE id = ?",
                     (json.dumps({MARK: {"reason": "embed", "stage": "strict_refresh", "at": "x"}}), node()))
         with env.owner() as o:
-            block = SKIPPED if state.startswith("pending") else None
-            answer = send(env, o, entry(node()), f"cell-state-{state}", block=block)
-            assert answer["status"] == "ok", (state, answer)
+            block = SKIPPED if state.startswith("pending") or state == "merge" else None
+            # a segment merge of the text index: FTS5 rewrites its segments from the sixteenth small one of a level
+            for n in range(20 if state == "merge" else 1):
+                e = entry(node(), summary=f"{SUMMARY} number {n} w{n}a w{n}b")
+                answer = send(env, o, e, f"cell-state-{state}-{n}", block=block)
+                assert answer["status"] == "ok", (state, n, answer)
         if state == "border_add":
             assert _chunks(env) == 2
         yield state
@@ -1030,8 +1048,36 @@ def test_cell26_the_op_writes_exactly_what_the_measured_list_says(env, monkeypat
     assert seen == expected, (sorted(seen - expected, key=repr), sorted(expected - seen, key=repr))
 
 
-#: Filled from the measurement above (see the comment on `MEASURED`).
-EXPECTED_WRITES: set = set()
+#: The measurement above, by hand: the recorded statements of the op (the owner's own list is compared to it below).
+EXPECTED_WRITES = (
+    {("update", "nodes", c, None) for c in NODE_COLUMNS}
+    | {("insert", "nodes_fts", None, "nodes_fts_rewrite_resync")}
+    # the text index's own shadow writes; the deletes are FTS5 merging its segments
+    | {(v, t, None, None) for v in ("insert", "delete") for t in ("nodes_fts_data", "nodes_fts_idx", "nodes_fts_docsize")}
+    # the mirror: a stored row's vector updated in place, a missing row inserted, and the chunk rows when a new chunk
+    # opens. No delete on any vector table.
+    | {("update", "vec_nodes", "embedding", None)}
+    | {("insert", t, None, None)
+       for t in ("vec_nodes", "vec_nodes_rowids", "vec_nodes_chunks", "vec_nodes_vector_chunks00")}
+    | {("update", "vec_nodes_rowids", c, None) for c in ("chunk_id", "chunk_offset")}
+    | {("pragma", "data_version", None, None), ("savepoint", "recall_summary_vector_refresh", None, None)})
+
+
+@requires_linux_owner
+def test_the_only_row_of_a_chunk_is_replaced_in_place(env):
+    """The only row of a chunk is updated where it is, so vec0 drops no chunk and needs no delete the list lacks.
+    Mutant: the mirror step deletes the row and inserts it again (the entry is then refused)."""
+    need_vec(env)
+    env.arm()
+    node = env.ids["o0"]
+    seed_old(env, node, mirror=False)
+    _seed_vectors(env, 0, ids=[node])
+    before = mirror_of(env, node)
+    with env.owner() as o:
+        answer = send(env, o, entry(node), "cell-lone")
+    assert answer["status"] == "ok" and answer["verdict"] == "durable", answer
+    after = mirror_of(env, node)
+    assert len(after) == len(before) == 1 and after != before and _chunks(env) == 1
 
 
 @requires_linux_owner
@@ -1117,7 +1163,6 @@ def test_the_lender_admits_the_three_long_spellings_of_the_refresh_savepoint_onl
     "UPDATE embedding_restore_state SET not_fully_restored = 1",
     "INSERT INTO embedding_restore_state VALUES (7, 1, 3, 'x', 'y')",
     "DELETE FROM owner_write_ledger",
-    "UPDATE owner_write_ledger SET reply = 'x'",
     "DELETE FROM focus_sets",
     "UPDATE focus_state SET active_set_name = 'x'",
     "DROP TABLE sequences",
@@ -1126,6 +1171,7 @@ def test_the_lender_admits_the_three_long_spellings_of_the_refresh_savepoint_onl
     "DELETE FROM nodes_fts_docsize",
     "UPDATE nodes_fts_config SET v = v",
     "INSERT INTO nodes_fts(nodes_fts) VALUES ('delete-all')",
+    "DELETE FROM vec_nodes",
     "DELETE FROM vec_nodes_chunks",
     "DELETE FROM vec_nodes_vector_chunks00",
     "DELETE FROM vec_nodes_rowids",
@@ -1157,33 +1203,6 @@ def test_n5_a_planted_statement_outside_the_list_is_refused_at_the_statement(env
         answer = send(env, o, entry(env.ids["o0"]), "cell-plant")
     assert ran and raised and answer["status"] != "ok", (ran, raised, answer)
     assert store_rows(env.home) == before and index_rows(env) == indexes and ledger_rows(env.home, TOOL) == []
-
-
-@requires_linux_owner
-def test_n5_a_planted_body_cannot_delete_a_stored_vector_it_does_not_replace(env, monkeypatch):
-    """The op replaces the mirror row of ITS node; a delete of any other row writes the shadow tables, which are
-    not admitted."""
-    need_vec(env)
-    env.arm()
-    _seed_vectors(env, 0, ids=["cell-kept"])
-    raised = []
-
-    def planted(payload_json, finish):
-        conn = env.core._get_db()
-        try:
-            conn.execute("DELETE FROM vec_nodes WHERE node_id = 'cell-kept'")
-        except sqlite3.Error as exc:
-            raised.append(str(exc))
-            raise
-        conn.commit()
-        return finish(json.dumps({"status": "ok"}))
-
-    indexes = index_rows(env)
-    monkeypatch.setattr(tool_writes(), TOOL, planted, raising=False)
-    with env.owner() as o:
-        answer = send(env, o, entry(env.ids["o0"]), "cell-keep")
-    assert raised and answer["status"] != "ok", (raised, answer)
-    assert index_rows(env) == indexes and vec_rows(env, "cell-kept")
 
 
 def test_the_flag_remedy_texts_name_this_tools_flag(env):

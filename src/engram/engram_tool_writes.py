@@ -19,6 +19,7 @@ Around the bodies, this module holds what the owner path needs and nothing else 
 
 This module must import NEITHER `server` NOR `fastmcp`: the owner imports it lazily.
 """
+import hashlib
 import json
 import logging
 
@@ -27,10 +28,12 @@ import engram_cornerstone as _cornerstone_mod
 import engram_derive as _derive_mod
 import engram_epistemic as _epistemic_mod
 import engram_focus as _focus_mod
+import engram_recall_summaries as _summaries_mod
 import engram_tasks as _tasks_mod
 import engram_trust as _trust_mod
 from engram_tool_reads import _parse_payload
-from engramd_ledger import CREATE_WRITE_OPS, FOCUS_WRITE_OPS, TOOL_WRITE_OPS
+from engramd_ledger import CREATE_WRITE_OPS, FOCUS_WRITE_OPS, SUMMARIES_WRITE_OP, TOOL_WRITE_OPS
+from tools.recall_summary_validator import validate_summary_entry
 
 _LOG = logging.getLogger("engramd_owner")
 
@@ -40,6 +43,9 @@ TOOL_WRITES = TOOL_WRITE_OPS
 FOCUS_WRITES = FOCUS_WRITE_OPS
 #: The node-creating tools. Each takes, beside its payload, the block with the vector the server computed.
 CREATE_WRITES = CREATE_WRITE_OPS
+#: The `engramd` key that moves the recall-summaries tool into the owner: its own, so a seat that has another flag ON
+#: is not switched over by an upgrade.
+SUMMARIES_FLAG_KEY = "summaries_via_owner"
 #: The reply key that holds the id each create hands out.
 CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_id",
                    "engram_add_conjecture": "conjecture_id", "engram_contradict": "contradiction_id",
@@ -101,6 +107,9 @@ _ADD_PERSON_FIELDS = frozenset({
     # Deprecated alias for relation (accepted, flagged in response)
     "role",
 })
+_SUMMARY_ENTRY_KEYS = frozenset({"node_id", "recall_summary", "recall_keywords"})
+_SUMMARY_FIELD_NAMES = frozenset({"entry", "node_id", "recall_summary", "recall_keywords"})
+_KEY_NAME_CAP = 64
 
 
 # --- the bodies -------------------------------------------------------------------------------------------
@@ -422,6 +431,69 @@ def engram_add_person(payload_json, finish):
     return finish(_trust_mod._add_person_impl(**params))
 
 
+def _encodable(text) -> bool:
+    """False for a string SQLite cannot encode (a lone surrogate)."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _one_summary_entry(payload_json) -> dict:
+    """The one entry of a recall-summaries write, or a named refusal (`core.PreparedVectorRefused`) that names a key or
+    a field and never a value. The owner takes exactly {"summaries": [<one entry>]}: no file path, no `failures`, no
+    other key, and an entry of exactly the three known keys."""
+    refuse = _summaries_mod.entry_refusal
+    try:
+        payload = json.loads(payload_json)
+    except (ValueError, TypeError, RecursionError):
+        raise refuse("invalid_payload") from None
+    if not isinstance(payload, dict):
+        raise refuse("invalid_payload")
+    for key in ("summaries_file", "failures"):
+        if key in payload:
+            raise refuse("invalid_payload", key)
+    for key in sorted(payload, key=str):
+        if key != "summaries":
+            raise refuse("invalid_payload", str(key)[:_KEY_NAME_CAP])
+    summaries = payload.get("summaries")
+    if not isinstance(summaries, list) or len(summaries) != 1:
+        raise refuse("invalid_payload", "summaries")
+    entry = summaries[0]
+    if isinstance(entry, dict):
+        for key in sorted(set(entry) - _SUMMARY_ENTRY_KEYS, key=str):
+            raise refuse("invalid_entry", str(key)[:_KEY_NAME_CAP])
+    invalid = validate_summary_entry(entry)
+    if invalid is not None:
+        field = invalid.get("field")
+        raise refuse("invalid_entry", field if field in _SUMMARY_FIELD_NAMES else "entry")
+    # The keywords column holds escaped JSON, so a keyword that cannot be encoded does not stop the row; the id and
+    # the summary are bound as text and do.
+    for field in ("node_id", "recall_summary"):
+        if not _encodable(entry[field]):
+            raise refuse("invalid_entry", field)
+    return entry
+
+
+def engram_set_recall_summaries(payload_json, finish):
+    """One entry, written whole or refused whole. A refusal leaves as an exception, so the owner aborts the
+    transaction and writes no ledger row. The vector is the one the server computed and lent to this context: no
+    block lent is a refusal, never a vector computed under the owner's lock."""
+    entry = _one_summary_entry(payload_json)
+    block = core.lent_prepared_embedding()
+    if block is None:
+        raise _summaries_mod.entry_refusal("no_vector_block")
+    conn = core._get_db()
+    try:
+        item, _warning = _summaries_mod.write_summary_entry(
+            conn, entry["node_id"], entry["recall_summary"], entry["recall_keywords"], block=block)
+    except _summaries_mod.SummaryEntryRefused as refused:
+        raise _summaries_mod.entry_refusal(refused.reason) from None
+    conn.commit()
+    return finish(json.dumps({"status": "ok", **item}))
+
+
 def _filled(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -585,6 +657,8 @@ def run_body(tool: str, payload_json: str, finish=None) -> str:
         return engram_add_trust_signal(payload_json, finish)
     if tool == "engram_add_person":
         return engram_add_person(payload_json, finish)
+    if tool == "engram_set_recall_summaries":
+        return engram_set_recall_summaries(payload_json, finish)
     raise KeyError(tool)
 
 
@@ -624,6 +698,7 @@ RETRY_CLASSES = {
     "engram_derive": "appends",  # a second run creates a second derivation
     "engram_add_trust_signal": "appends",  # a second run creates a second trust signal
     "engram_add_person": "appends",  # a second run creates a second person
+    SUMMARIES_WRITE_OP: "converges",  # a second run leaves the same summary, keywords and vector
 }
 
 _LIST_FOCUSED, _FOCUS_SETS = "engram_list_focused", "engram_focus_sets"
@@ -738,6 +813,10 @@ def _subject(tool: str, params: dict, reply: dict) -> dict:
         key = CREATED_ID_KEYS[tool]
         subject = {key: reply[key]} if reply.get(key) else {}
         return {**subject, "attempted": given(_CREATED_TEXT_FIELDS[tool])}
+    if tool == SUMMARIES_WRITE_OP:
+        entries = params.get("summaries")
+        entry = entries[0] if isinstance(entries, list) and len(entries) == 1 and isinstance(entries[0], dict) else {}
+        return {"node_id": _text(entry.get("node_id")) or reply.get("node_id")}  # the id only: no text of the entry
     if tool == "engram_update_task":
         return {"task_id": _text(params.get("task_id")), "attempted": given("new_status", "note")}
     if tool in ("engram_activate_goal", "engram_deactivate_goal"):
@@ -795,6 +874,8 @@ _REGISTER_FIELDS = _fields("status edge target_id exemplar_count support_lost_di
                            "target_claim")
 
 REPLY_FIELDS = {
+    # The node's id, `refreshed` or `pending`, and the closed reason code. Never the summary or the keywords.
+    SUMMARIES_WRITE_OP: _fields("status node_id embedding_refresh embedding_refresh_reason"),
     "engram_update_task": _fields("status task_id old_status new_status importance_base importance_score",
                                   store_read="description scope"),
     "engram_update_lesson": _fields("status node_id field_traces_delta prose_bypass_exercised", "updated_fields",
@@ -1404,6 +1485,23 @@ def create_snapshot(conn, ids, node_id: str) -> list:
     """The read-back of a create: `write_snapshot` over `ids` and the new node, and the new node's claim."""
     claim = [tuple(row) for row in conn.execute("SELECT type, claim FROM nodes WHERE id = ?", (node_id,)).fetchall()]
     return claim + write_snapshot(conn, sorted(set(ids) | {node_id}))
+
+
+def _digest(text) -> "str | None":
+    return None if text is None else hashlib.sha256(str(text).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def summaries_snapshot(conn, ids) -> list:
+    """The read-back of a recall-summaries write: `write_snapshot` (which holds the node's metadata, so its refresh
+    mark) and, for each of `ids` that is a node, the summary, the keywords, the two "needs work" marks and the vector.
+    The texts are held as their sha256 only: the snapshot is compared and dropped, never stored, logged or returned."""
+    extra = []
+    for node_id in ids:
+        row = conn.execute("SELECT id, recall_summary, recall_keywords, needs_tightening, summary_missing, embedding "
+                           "FROM nodes WHERE id = ?", (node_id,)).fetchone()
+        if row is not None:
+            extra.append((row[0], _digest(row[1]), _digest(row[2]), row[3], row[4], _digest(row[5])))
+    return write_snapshot(conn, ids) + extra
 
 
 def write_snapshot(conn, ids) -> list:

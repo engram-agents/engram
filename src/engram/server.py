@@ -2042,6 +2042,7 @@ def _tool_read_via_owner(tool: str, params, flag_key: str = TOOL_READ_FLAG_KEY) 
 TOOL_WRITE_FLAG_KEY = "updates_via_owner"
 FOCUS_WRITE_FLAG_KEY = "focus_via_owner"
 CREATE_WRITE_FLAG_KEY = "creates_via_owner"
+SUMMARIES_WRITE_FLAG_KEY = _tool_writes.SUMMARIES_FLAG_KEY
 _TOOL_WRITE_NEVER_DIRECT_STEP = "Do NOT write knowledge.db directly to work around this; tell the human what is shown here."
 
 
@@ -2049,6 +2050,8 @@ def _tool_write_flag_key(tool: str) -> str:
     """The `engramd` key that moves `tool` into the owner."""
     if tool in _tool_writes.CREATE_WRITES:
         return CREATE_WRITE_FLAG_KEY
+    if tool == _ledger.SUMMARIES_WRITE_OP:
+        return SUMMARIES_WRITE_FLAG_KEY
     return FOCUS_WRITE_FLAG_KEY if tool in _tool_writes.FOCUS_WRITES else TOOL_WRITE_FLAG_KEY
 
 

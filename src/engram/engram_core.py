@@ -10502,8 +10502,9 @@ _PREPARED_EMBEDDING: "contextvars.ContextVar[Optional[dict]]" = contextvars.Cont
 
 
 class PreparedVectorRefused(RuntimeError):
-    """The vector sent with a create does not belong to the row or to the store: the whole write is refused.
-    `reason` / `detail` / `remedy` are fixed strings and carry nothing the caller sent."""
+    """A named refusal of the whole write: the vector sent with the call does not belong to the row or to the store,
+    or the call itself is one the owner will not run. `reason` / `detail` / `remedy` are fixed strings and carry
+    nothing the caller sent."""
 
     def __init__(self, reason: str, detail: str, remedy: str) -> None:
         super().__init__(detail)
@@ -10519,6 +10520,11 @@ def prepared_embedding(block: "Optional[dict]"):
         yield
     finally:
         _PREPARED_EMBEDDING.reset(token)
+
+
+def lent_prepared_embedding() -> "Optional[dict]":
+    """The block lent to this context by `prepared_embedding`, or None when none is lent."""
+    return _PREPARED_EMBEDDING.get()
 
 
 def prepared_vector_refusal(vector) -> "Optional[str]":

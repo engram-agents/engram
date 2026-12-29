@@ -64,6 +64,13 @@ from tools.recall_summary_validator import validate_summary_entry
 # a loud, ambiguous-input error; neither present is the existing
 # missing-"summaries" error.
 
+def _refresh_item(result) -> dict:
+    """The reply fields of a refresh result: `refreshed`, or `pending` with the reason."""
+    if result.status == "refreshed":
+        return {"embedding_refresh": "refreshed"}
+    return {"embedding_refresh": "pending", "embedding_refresh_reason": result.reason}
+
+
 def _strict_refresh_embedding(conn, node_id: str, metadata_raw) -> tuple[dict, str | None]:
     """Refresh and verify one full recipe; restore both vector stores on failure.
 
@@ -75,11 +82,7 @@ def _strict_refresh_embedding(conn, node_id: str, metadata_raw) -> tuple[dict, s
     touch metadata, so it equals the value passed in).
     """
     result = publish.publish_embedding(conn, node_id)
-    if result.status == "refreshed":
-        return {"embedding_refresh": "refreshed"}, result.warning
-    return {
-        "embedding_refresh": "pending", "embedding_refresh_reason": result.reason,
-    }, result.warning
+    return _refresh_item(result), result.warning
 
 
 class SummaryEntryRefused(Exception):
@@ -95,11 +98,81 @@ class SummaryEntryRefused(Exception):
         self.reason = reason
 
 
-def write_summary_entry(conn, node_id: str, recall_summary: str, recall_keywords: list) -> tuple[dict, str | None]:
+#: The closed reasons of a refused entry, each with ONE fixed detail and remedy (no text of the call is in them). The
+#: owner turns each into a named refusal of the whole write. None of them is a name the owner uses for its own faults
+#: (`unavailable`, `internal_error`, `busy`). Every remedy that names a flag names this tool's.
+_FLAG_OFF = "set engramd.summaries_via_owner to false in $ENGRAM_HOME/config.json"
+_SAME_BUILD = "put the MCP server and the owner on the same build and repeat the call, or " + _FLAG_OFF
+ENTRY_REFUSALS = {
+    "not_found": ("no node has this id; nothing was written", "check the id with engram_query, then repeat the call"),
+    "not_current": ("the node is not current (superseded); nothing was written",
+                    "write the summary of its current successor instead"),
+    "malformed_metadata": ("the node's metadata is not a JSON object; nothing was written",
+                           "repair the node's metadata, then repeat the call"),
+    "recipe_changed": ("the vector is not of the text of the node as written; nothing was written", _SAME_BUILD),
+    "epoch_changed": ("the vector was made by another embedding model or dimension than this store's; nothing was "
+                      "written",
+                      "reconnect the MCP server and restart the owner so both read the same embedding config, then "
+                      "repeat the call, or " + _FLAG_OFF),
+    "invalid_vector": ("the vector sent with the call is not one the store can hold; nothing was written",
+                       "check the embedding model in $ENGRAM_HOME/config.json, then repeat the call"),
+    "empty_text": ("the node has no text to embed; nothing was written", "give the node text, then repeat the call"),
+    "check_failed": ("a check on the vector could not be run; nothing was written",
+                     "repeat the call with a fresh request_id; if it persists, " + _FLAG_OFF),
+    "no_vector_block": ("the call carried no vector block to the body; nothing was written", _SAME_BUILD),
+    "invalid_params": ("the vector block is none of the three kinds; nothing was written", _SAME_BUILD),
+    "invalid_payload": ("the payload is not exactly one entry under 'summaries'; nothing was written",
+                        'send {"summaries": [<one entry>]} and nothing else'),
+    "invalid_entry": ("the entry is not a valid summary entry; nothing was written",
+                      "correct the entry as the field named here asks, then repeat the call"),
+}
+
+
+def entry_refusal(reason: str, subject: "str | None" = None) -> "core.PreparedVectorRefused":
+    """The named refusal of the whole write for a closed reason. `subject` is a field or key NAME, never a value."""
+    detail, remedy = ENTRY_REFUSALS[reason]
+    return core.PreparedVectorRefused(reason, f"{detail} ({subject})" if subject else detail, remedy)
+
+
+def _block_kind(block) -> str:
+    """"vector", "skipped" or "failure" for one of the three closed kinds of block; any other shape is refused."""
+    if isinstance(block, dict):
+        if set(block) == {"skipped"} and block["skipped"] is True:
+            return "skipped"
+        if set(block) == {"failure"} and isinstance(block["failure"], dict):
+            return "failure"
+        if (set(block) == {"vector", "text_sha256", "epoch"} and isinstance(block["epoch"], dict)
+                and set(block["epoch"]) == {"model", "dimension", "normalisation"}):
+            return "vector"
+    raise entry_refusal("invalid_params")
+
+
+def _refresh_from_block(conn, node_id: str, block: dict, kind: str, epoch) -> tuple[dict, str | None]:
+    """The vector half of an entry whose vector was made elsewhere. A vector the primitive refuses refuses the whole
+    entry. No vector (`skipped`, `failure`) keeps the summary and sets the node's own mark; the failure's text is
+    never read."""
+    if kind == "vector":
+        prepared = publish.PreparedVector(
+            vector=block["vector"], text_sha256=block["text_sha256"], epoch=publish.EmbeddingEpoch(**block["epoch"]))
+        result = publish.publish_embedding(conn, node_id, prepared=prepared, epoch=epoch)
+        if result.status == "deferred":
+            raise entry_refusal(result.reason if result.reason in ENTRY_REFUSALS else "check_failed")
+    else:
+        result = publish.mark_refresh_pending(conn, node_id, reason="unavailable" if kind == "skipped" else "embed")
+    return _refresh_item(result), result.warning
+
+
+def write_summary_entry(conn, node_id: str, recall_summary: str, recall_keywords: list, *,
+                        block: "dict | None" = None, epoch=None) -> tuple[dict, str | None]:
     """Write ONE already-validated entry: read the row, update it, refresh the vector.
 
     Returns (item, warning). Raises SummaryEntryRefused for a missing or superseded node, before any write. It
-    opens no savepoint, commits nothing and builds no error text: the caller owns the transaction boundary."""
+    opens no savepoint, commits nothing and builds no error text: the caller owns the transaction boundary.
+
+    `block=None` computes the vector here (the in-process tool). With a `block`, one of the three closed kinds the
+    server computed, nothing is computed: a node whose metadata is no object, or a block of another shape, is refused
+    before the UPDATE; a vector the primitive refuses is refused after it, so the caller must abort the transaction.
+    The refusals are `core.PreparedVectorRefused`. `epoch` is the caller's one read of the current epoch."""
     row = conn.execute(
         "SELECT id, is_current, metadata FROM nodes WHERE id = ?",
         (node_id,),
@@ -108,6 +181,10 @@ def write_summary_entry(conn, node_id: str, recall_summary: str, recall_keywords
         raise SummaryEntryRefused("not_found")
     if row["is_current"] != 1:
         raise SummaryEntryRefused("not_current")
+    if block is not None:
+        kind = _block_kind(block)
+        if not publish.metadata_is_object_or_null(row["metadata"]):
+            raise entry_refusal("malformed_metadata")
     # Clear needs_tightening/summary_missing on successful apply
     # (#1952 PR3): both flags exist to queue a node into the
     # batch-summary fairy's reviewer-of-outliers cohort
@@ -128,7 +205,10 @@ def write_summary_entry(conn, node_id: str, recall_summary: str, recall_keywords
         "needs_tightening = 0, summary_missing = 0 WHERE id = ?",
         (recall_summary, json.dumps(recall_keywords), node_id),
     )
-    refresh, warning = _strict_refresh_embedding(conn, node_id, row["metadata"])
+    if block is None:
+        refresh, warning = _strict_refresh_embedding(conn, node_id, row["metadata"])
+    else:
+        refresh, warning = _refresh_from_block(conn, node_id, block, kind, epoch)
     return {"node_id": node_id, **refresh}, warning
 
 

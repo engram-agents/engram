@@ -228,7 +228,7 @@ def test_constants_are_named_and_pinned():
 def test_the_closed_write_set_is_exactly_the_two_ops():
     """8a. Adding a write method must edit this pin (and the constant). (The name predates the 2nd-4th writes and is
     kept so the test id stays stable for the test-id-set gate; the set pinned here is now the four ops.)"""
-    assert eo.WRITE_METHODS == frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen", "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"}) | TOOL_WRITE_NAMES | FOCUS_WRITE_NAMES | {"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict", "engram_add_axiom", "engram_add_definition", "engram_add_goal", "engram_derive", "engram_add_trust_signal", "engram_add_person"}  # S-4.3; 7th: #4651; 2nd write: #3856; 3rd and 4th: #3879; 5th and 6th: #4421
+    assert eo.WRITE_METHODS == frozenset({"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen", "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"}) | TOOL_WRITE_NAMES | FOCUS_WRITE_NAMES | {"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict", "engram_add_axiom", "engram_add_definition", "engram_add_goal", "engram_derive", "engram_add_trust_signal", "engram_add_person", "engram_set_recall_summaries"}  # S-4.3; 7th: #4651; 2nd write: #3856; 3rd and 4th: #3879; 5th and 6th: #4421
 
 
 @requires_linux_owner
@@ -236,7 +236,7 @@ def test_every_method_in_the_table_carries_a_kind_and_the_write_kinds_equal_the_
     assert set(owner._method_kinds) == set(owner._methods)
     assert all(k in eo.METHOD_KINDS for k in owner._method_kinds.values())
     declared_writes = {m for m, k in owner._method_kinds.items() if k == "write"}
-    assert declared_writes - TOOL_WRITE_NAMES - FOCUS_WRITE_NAMES - {"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict", "engram_add_axiom", "engram_add_definition", "engram_add_goal", "engram_derive", "engram_add_trust_signal", "engram_add_person"} == {"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen", "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"} == set(eo.WRITE_METHODS) - TOOL_WRITE_NAMES - FOCUS_WRITE_NAMES - {"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict", "engram_add_axiom", "engram_add_definition", "engram_add_goal", "engram_derive", "engram_add_trust_signal", "engram_add_person"}
+    assert declared_writes - TOOL_WRITE_NAMES - FOCUS_WRITE_NAMES - {"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict", "engram_add_axiom", "engram_add_definition", "engram_add_goal", "engram_derive", "engram_add_trust_signal", "engram_add_person", "engram_set_recall_summaries"} == {"use_reward", "advance_moment_cursor", "fill_embeddings", "finish_embedding_regen", "cascade_unblock_start", "cascade_unblock_end", "publish_prepared_embeddings", "ensure_setup"} == set(eo.WRITE_METHODS) - TOOL_WRITE_NAMES - FOCUS_WRITE_NAMES - {"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict", "engram_add_axiom", "engram_add_definition", "engram_add_goal", "engram_derive", "engram_add_trust_signal", "engram_add_person", "engram_set_recall_summaries"}
     assert TOOL_WRITE_NAMES | FOCUS_WRITE_NAMES <= declared_writes
 
 

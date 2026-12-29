@@ -2761,7 +2761,11 @@ _NEW_NODE = (
 _NEW_NODE_NO_REWARD = tuple(
     shape for shape in _NEW_NODE
     if shape not in (("update", "nodes", "utility_score"), ("savepoint", USE_REWARD_SAVEPOINT, None)))
+#: The savepoint the vector refresh of the recall-summaries op opens, in the one primitive.
+SUMMARIES_SAVEPOINT = "recall_summary_vector_refresh"
 TOOL_WRITE_ALLOWS = {
+    # Its writes are in SUMMARIES_WRITES, which names the trigger of each; only the savepoint is a shape here.
+    lg.SUMMARIES_WRITE_OP: (("savepoint", SUMMARIES_SAVEPOINT, None),),
     "engram_ask": _NEW_NODE,
     "engram_add_conjecture": _NEW_NODE,
     "engram_contradict": _NEW_NODE,
@@ -2829,6 +2833,29 @@ def _set_shadow_table_guard(conn: sqlite3.Connection, on: bool) -> "bool | None"
     return before
 
 
+#: What the recall-summaries op writes, as (verb, table, column, trigger), MEASURED on the owner path with a recording
+#: authorizer on the real schema, never a table family by name and never copied from a create: the node's own columns
+#: (the summary, the keywords, the two "needs work" marks, the vector and the metadata with the node's refresh mark);
+#: the text index, which the summary UPDATE rewrites through the `nodes_fts_rewrite_resync` trigger (the shadow-table
+#: writes carry no trigger, and the DELETE rows are FTS5 merging its segments); and the vector mirror, where a stored
+#: row's vector is updated in place and a missing row is inserted (the chunk rows when a new chunk opens). No delete on
+#: any vector table. The authorizer cannot tell FTS5's or vec0's own statement from the same statement written by a
+#: body, so these tables also need `_set_shadow_table_guard`. tests/test_s43_summaries_owner_5473.py re-measures this
+#: over a mirror row present, absent, at a chunk border and for an entry left pending, and reddens if a SQLite or
+#: sqlite-vec build writes another set; re-measure there before widening it.
+SUMMARIES_WRITES = frozenset(
+    {("update", "nodes", column, None)
+     for column in ("recall_summary", "recall_keywords", "needs_tightening", "summary_missing", "embedding",
+                    "metadata")}
+    | {("insert", "nodes_fts", None, "nodes_fts_rewrite_resync")}
+    | {(verb, table, None, None) for verb in ("insert", "delete")
+       for table in ("nodes_fts_data", "nodes_fts_idx", "nodes_fts_docsize")}
+    | {("update", "vec_nodes", "embedding", None)}
+    | {("insert", table, None, None)
+       for table in ("vec_nodes", "vec_nodes_rowids", "vec_nodes_chunks", "vec_nodes_vector_chunks00")}
+    | {("update", "vec_nodes_rowids", column, None) for column in ("chunk_id", "chunk_offset")})
+
+
 def _tool_write_allows(tool: str):
     """The op-scoped allowlist of one tool write (pure)."""
     shapes = frozenset(TOOL_WRITE_ALLOWS[tool])
@@ -2842,6 +2869,13 @@ def _tool_write_allows(tool: str):
             return arg1 in ("BEGIN", "COMMIT", "ROLLBACK")
         if action_code == sqlite3.SQLITE_SAVEPOINT:
             return arg1 in ("BEGIN", "RELEASE", "ROLLBACK") and ("savepoint", arg2, None) in shapes
+        if tool == lg.SUMMARIES_WRITE_OP:
+            if action_code == sqlite3.SQLITE_PRAGMA:  # FTS5 reads data_version, a read-only pragma
+                return arg1 == "data_version" and arg2 is None
+            verb = verbs.get(action_code)
+            if verb is None or db_name != "main":
+                return False
+            return (verb, arg1, arg2 if verb == "update" else None, trigger_or_view) in SUMMARIES_WRITES
         if tool == "engram_update_task":
             # A status change compiles the retract trigger on `nodes`, which writes the text index; the index
             # reads data_version (a read-only pragma). Admitted from that one named trigger only.
@@ -7179,7 +7213,7 @@ class EngramdOwner:
             _write_abort(conn, guard, tool)
             if guard.denials:
                 return _write_denied(guard, "tool body")
-            if isinstance(exc, core.PreparedVectorRefused):
+            if isinstance(exc, core.PreparedVectorRefused):  # a named refusal of the whole write
                 return _df_rejection(exc.reason, exc.detail, exc.remedy)
             remedy = "retry with the SAME request_id; if it persists see the owner log"
             if isinstance(exc, sqlite3.Error):
@@ -7192,10 +7226,13 @@ class EngramdOwner:
         if tool in lg.VECTOR_WRITE_OPS:
             shadow_guard_before = _set_shadow_table_guard(conn, True)
             if shadow_guard_before is None:
+                summaries = tool == lg.SUMMARIES_WRITE_OP
                 return _df_rejection(
                     "create_guard_unavailable",
-                    "this Python cannot protect the index tables while a create runs; nothing was written",
-                    "run the owner with Python 3.12 or newer, or turn engramd.creates_via_owner off")
+                    f"this Python cannot protect the index tables while a {'vector write' if summaries else 'create'} "
+                    "runs; nothing was written",
+                    "run the owner with Python 3.12 or newer, or turn engramd."
+                    f"{tw.SUMMARIES_FLAG_KEY if summaries else 'creates_via_owner'} off")
         try:
             try:
                 # As `_get_db` sets it on the direct path. A PRAGMA has no effect inside a transaction, so it runs
@@ -7206,7 +7243,8 @@ class EngramdOwner:
                 conn.execute("BEGIN IMMEDIATE")
                 before = conn.total_changes
                 # the bodies read columns by name, as on the direct path
-                lent = core.LentConnection.for_write(conn, savepoints=(USE_REWARD_SAVEPOINT,), row_factory=sqlite3.Row)
+                savepoints = (SUMMARIES_SAVEPOINT,) if tool == lg.SUMMARIES_WRITE_OP else (USE_REWARD_SAVEPOINT,)
+                lent = core.LentConnection.for_write(conn, savepoints=savepoints, row_factory=sqlite3.Row)
                 with core.lend_connection(lambda: lent), core.owner_write() as post, core.prepared_embedding(block):
                     raw = tw.run_body(tool, text, finish)
                 if guard.denials:
@@ -7240,6 +7278,8 @@ class EngramdOwner:
 
                     def snapshot(connection, ids):
                         return tw.create_snapshot(connection, ids, new_id)
+                elif tool == lg.SUMMARIES_WRITE_OP:
+                    snapshot = tw.summaries_snapshot
                 else:
                     snapshot = tw.focus_snapshot if focus else tw.write_snapshot
                 expected = snapshot(conn, ids)
