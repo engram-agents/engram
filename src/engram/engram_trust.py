@@ -1298,8 +1298,6 @@ def _add_trust_signal_impl(
         if _emb_block:
             _result["embedding_failure"] = _emb_block  # R1: renamed key
         return json.dumps(_result)
-    except Exception:
-        conn.rollback()
-        raise
     finally:
+        # No rollback: closing without a commit discards the transaction, and a lent connection refuses one.
         conn.close()
