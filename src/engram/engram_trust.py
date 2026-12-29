@@ -108,6 +108,7 @@ def _person_tier_refusal(trust_tier) -> "str | None":
         })
     return None
 
+
 def _add_person_impl(
     name: str = "",
     # Typed relational fields (shared human + agent)
@@ -1205,6 +1206,7 @@ def _trust_claim(claim):
     if isinstance(claim, float):
         return _sqlite_float_text(claim)
     return claim
+
 
 def _add_trust_signal_impl(
     subject_pn: str = "",
