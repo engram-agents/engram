@@ -277,12 +277,8 @@ def _backfill_embeddings_core(conn, server, model_name: str, vec_available: bool
             if vec_available and len(vector) == 384:
                 try:
                     import sqlite_vec as _sv2
-                    conn.execute(
-                        "DELETE FROM vec_nodes WHERE node_id = ?", (node_id,)
-                    )
-                    conn.execute(
-                        "INSERT INTO vec_nodes(node_id, embedding) VALUES (?, ?)",
-                        (node_id, _sv2.serialize_float32(vector)),
+                    server.core._put_vec_row(
+                        conn, node_id, _sv2.serialize_float32(vector)
                     )
                 except Exception:
                     pass  # vec_nodes missing or locked — JSON column is canonical

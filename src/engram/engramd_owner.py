@@ -2795,9 +2795,11 @@ TOOL_WRITE_ALLOWS = {
 #: What a create's own statements write in the text index and the vector mirror, as (verb, table, column, trigger).
 #: MEASURED on the owner path, never a table family by name (`nodes_fts_config` and `nodes_fts_vocab` are read only):
 #: a new node's rows; the `DELETE` pair on the text index is FTS5 merging its segments (from the sixteenth small one
-#: of a level); the chunk pair opens a vec0 chunk (the first vector, then every 1024th; no new table). No delete on
-#: a vector shadow table is here, so a mirror row already stored under the new id (which a new node should never
-#: have) refuses the create. The authorizer cannot tell FTS5's or vec0's own statement from the same statement
+#: of a level); the chunk pair opens a vec0 chunk (the first vector, then every 1024th; no new table). A create only
+#: ever inserts into the mirror: a new id has no row there, so it never prepares an UPDATE, and neither an UPDATE nor
+#: a delete on a vector table is here. A mirror row already stored under the new id (a new node should never have
+#: one; a store edited from outside can) makes the mirror step prepare the UPDATE, which is denied, and the create is
+#: refused. Admitting the UPDATE would let a create overwrite any node's vector. The authorizer cannot tell FTS5's or vec0's own statement from the same statement
 #: written by a body, so these tables also need `_set_shadow_table_guard`. tests/test_s43_ask_owner_5473.py
 #: reddens if a SQLite or sqlite-vec build writes another set; re-measure there before widening this.
 CREATE_INDEX_WRITES = frozenset(
@@ -2805,7 +2807,6 @@ CREATE_INDEX_WRITES = frozenset(
      ("insert", "nodes_fts_data", None, None), ("insert", "nodes_fts_idx", None, None),
      ("insert", "nodes_fts_docsize", None, None),
      ("delete", "nodes_fts_data", None, None), ("delete", "nodes_fts_idx", None, None),
-     ("delete", "vec_nodes", None, None),
      ("insert", "vec_nodes", None, None), ("insert", "vec_nodes_rowids", None, None),
      ("insert", "vec_nodes_chunks", None, None), ("insert", "vec_nodes_vector_chunks00", None, None),
      ("update", "vec_nodes_rowids", "chunk_id", None), ("update", "vec_nodes_rowids", "chunk_offset", None)})
@@ -3436,9 +3437,10 @@ PUBLISH_PREPARED_MAX_ITEMS = 50
 #   updates: `nodes.embedding` and `nodes.metadata` only;
 #   `sqlite_master`: the vec-store existence check, columns type and name only;
 #   the vec0 family EXACTLY as measured, not by name (see the PUBLISH_PREPARED_VEC_* tables below: the recorded
-#   reads, the two recorded updates and the recorded inserts and deletes; the other shadow tables, `vec_nodes_info`,
-#   `_auxiliary`, `_vector_chunks00`, `_metadatachunks00` and `_metadatatext00`, are denied), vec0's own constructor read
-#   of `x.node_id` (no other column of `x`), and the SQL function `max`;
+#   reads, the update of `vec_nodes.embedding` (a replaced vector stays in its chunk), the two recorded updates of
+#   `vec_nodes_rowids` and the recorded inserts, among them the two chunk tables a new row can open; no delete and no
+#   update on a chunk table; `vec_nodes_info`, `_auxiliary`, `_metadatachunks00` and `_metadatatext00` are denied),
+#   vec0's own constructor read of `x.node_id` (no other column of `x`), and the SQL function `max`;
 #   savepoint: the primitive's own name, BEGIN / RELEASE / ROLLBACK.
 # EXACTLY ONE trigger fires on `UPDATE OF metadata ON nodes`: `nodes_metadata_json_guard_update` (BEFORE UPDATE OF
 # metadata, `WHEN NEW.metadata IS NOT NULL AND NOT json_valid(NEW.metadata)`, body `SELECT RAISE(ABORT, ...)`). Its
@@ -3455,15 +3457,23 @@ PUBLISH_PREPARED_SQLITE_MASTER_READ_COLUMNS = frozenset({"type", "name"})
 PUBLISH_PREPARED_FUNCTIONS = frozenset({"max"})
 # The vec0 family, EXACTLY the recorded tuples (db `main`, outside any trigger). `_is_vec_table` is NOT used here: it
 # admits the whole shadow family by name, and this op never touches most of it. The empty-string column is the
-# `count(*)`-style read of a table. A SQLite or sqlite-vec build whose measured set differs reddens
-# tests/test_4651_a2_owner_op.py (`test_a2`) by design; re-record there before widening any of this.
+# `count(*)`-style read of a table. A replaced vector is an UPDATE of `vec_nodes.embedding`, so its row stays in its
+# chunk; only a row with no mirror row yet is inserted, and that can open a chunk, hence the two chunk inserts. No
+# delete is admitted on any of these tables. A SQLite or sqlite-vec build whose measured set differs reddens
+# tests/test_4651_a2_owner_op.py (`test_a2`) and tests/test_vector_in_place_5530.py by design; re-record there before
+# widening any of this.
 PUBLISH_PREPARED_VEC_READ_COLUMNS = {
     "vec_nodes": frozenset({"embedding", "node_id"}),
     "vec_nodes_chunks": frozenset({"", "chunk_id"}),
     "vec_nodes_rowids": frozenset({"chunk_id", "chunk_offset", "id", "rowid"}),
 }
-PUBLISH_PREPARED_VEC_UPDATE_COLUMNS = {"vec_nodes_rowids": frozenset({"chunk_id", "chunk_offset"})}
-PUBLISH_PREPARED_VEC_WRITE_TABLES = frozenset({"vec_nodes", "vec_nodes_rowids"})  # INSERT and DELETE, column None
+PUBLISH_PREPARED_VEC_UPDATE_COLUMNS = {
+    "vec_nodes": frozenset({"embedding"}),
+    "vec_nodes_rowids": frozenset({"chunk_id", "chunk_offset"}),
+}
+PUBLISH_PREPARED_VEC_INSERT_TABLES = frozenset({
+    "vec_nodes", "vec_nodes_rowids", "vec_nodes_chunks", "vec_nodes_vector_chunks00",
+})  # INSERT, column None; there is no DELETE list
 PUBLISH_PREPARED_SAVEPOINT = "recall_summary_vector_refresh"  # the primitive's own SAVEPOINT name
 
 
@@ -3474,8 +3484,8 @@ def _publish_prepared_vec_allows(action_code, arg1, arg2) -> bool:
         return arg2 in PUBLISH_PREPARED_VEC_READ_COLUMNS.get(arg1, ())
     if action_code == sqlite3.SQLITE_UPDATE:
         return arg2 in PUBLISH_PREPARED_VEC_UPDATE_COLUMNS.get(arg1, ())
-    if action_code in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DELETE):
-        return arg2 is None and arg1 in PUBLISH_PREPARED_VEC_WRITE_TABLES
+    if action_code == sqlite3.SQLITE_INSERT:
+        return arg2 is None and arg1 in PUBLISH_PREPARED_VEC_INSERT_TABLES
     return False
 
 
@@ -7690,7 +7700,7 @@ class EngramdOwner:
         return out
 
     def _fill_vec_mirror(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", changed, serialize) -> bool:
-        """Mirror the CHANGED rows into `vec_nodes` (DELETE + INSERT per row, as the direct path does) inside the op's
+        """Mirror the CHANGED rows into `vec_nodes` (each row replaced in place, as the direct path does) inside the op's
         own SAVEPOINT. True iff every row was mirrored. ANY failure (the vec0 module or table missing, a locked
         table, a serializer error, or an authorizer denial of a vec statement) rolls back to the savepoint, drops the
         denials recorded since it opened (a vec denial degrades the mirror, it does not fail the fill) and returns
@@ -7700,9 +7710,10 @@ class EngramdOwner:
         conn.execute(f"SAVEPOINT {sp}")
         guard.vec_phase = True  # opens AFTER the savepoint statement and closes in the finally: only the mirror's own statements
         try:
+            from engram_core import _put_vec_row  # the owner has imported the core by now (`_engram_core`)
+
             for nid, _text, vector in changed:
-                conn.execute("DELETE FROM vec_nodes WHERE node_id = ?", (nid,))
-                conn.execute("INSERT INTO vec_nodes(node_id, embedding) VALUES (?, ?)", (nid, serialize(vector)))
+                _put_vec_row(conn, nid, serialize(vector))
             conn.execute(f"RELEASE {sp}")
             return True
         except Exception as exc:

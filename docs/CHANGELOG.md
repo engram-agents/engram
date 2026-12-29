@@ -226,6 +226,13 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Fixed
 
+- A replaced vector in the vector index now stays where it is, so `publish_prepared_embeddings` no longer refuses a
+  whole batch when a replacement would open or drop a sqlite-vec chunk (part of #5530). The step looks for the row
+  first: a node with no row gets an insert, a node with a row gets an `UPDATE` of its vector. A row that is not found
+  again, or an update that does not report exactly one row, is an error, never a second row. The direct path, the
+  fill op and the regenerate script use the same step. The prepared-publish list now admits that `UPDATE` and the two
+  chunk inserts and no deletes on the vector tables. The create ops admit no `UPDATE` there: a stray index row under a
+  new id still refuses the create, and the list loses its delete on `vec_nodes`.
 - `engram_supersede`, and `engram_retract` with a `replacement_id`, no longer refuse a correct replacement when the
   machine's clock was set back between the creation of the two nodes. For two nodes with the same id prefix, the number
   in the id now decides which one is older, not the time stamp. After such a step, or with equal stamps, the node with

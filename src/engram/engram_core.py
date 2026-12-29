@@ -10021,6 +10021,26 @@ class EmbeddingOutcome(NamedTuple):
 EMBED_REVIVE_COOLDOWN_S = 300
 
 
+def _put_vec_row(conn: sqlite3.Connection, node_id: str, serialized: bytes) -> None:
+    """Put one vector into the `vec_nodes` mirror: add the row if the node has none, else replace it where it is.
+
+    It looks first. A replaced row is an UPDATE, so it stays in its sqlite-vec chunk; a delete and an insert would
+    move it to the newest chunk and so now and then open a chunk or drop one. A new row is an INSERT and nothing
+    else, so a create never prepares an UPDATE. The UPDATE's own count must be exactly 1 (`node_id` is the primary
+    key); any other count raises and nothing is inserted. Every error goes through: no savepoint, no commit, nothing
+    logged. The caller owns all of that. The caller has already written in this transaction, so the write lock is
+    held between the look and the write and nothing can come between them. A count other than 1 is a RuntimeError,
+    never an `sqlite3.OperationalError`: `_store_embedding_vector` swallows that type without a warning."""
+    if conn.execute("SELECT 1 FROM vec_nodes WHERE node_id = ?", (node_id,)).fetchone() is None:
+        conn.execute("INSERT INTO vec_nodes(node_id, embedding) VALUES (?, ?)", (node_id, serialized))
+        return
+    count = conn.execute(
+        "UPDATE vec_nodes SET embedding = ? WHERE node_id = ?", (serialized, node_id),
+    ).rowcount
+    if type(count) is not int or count != 1:
+        raise RuntimeError(f"vec_nodes UPDATE matched {count!r} rows for one node_id; expected exactly 1")
+
+
 def _store_embedding_vector(
     conn: sqlite3.Connection, node_id: str, vector: list,
 ) -> "EmbeddingOutcome":
@@ -10052,15 +10072,12 @@ def _store_embedding_vector(
             status="failed", node_id=node_id, detail=repr(exc), stage="store",
         )
     vec_mirror_ok = True
-    # Mirror into the vec KNN index. vec0 doesn't support UPSERT on
-    # virtual tables, so delete-then-insert handles the rare re-embed.
+    # Mirror into the vec KNN index. A re-embedded row is replaced in place
+    # (see _put_vec_row): it stays in its chunk, so no chunk is opened or
+    # dropped.
     if _VEC_BACKEND_AVAILABLE and _sqlite_vec is not None and len(vector) == 384:
         try:
-            conn.execute("DELETE FROM vec_nodes WHERE node_id = ?", (node_id,))
-            conn.execute(
-                "INSERT INTO vec_nodes(node_id, embedding) VALUES (?, ?)",
-                (node_id, _sqlite_vec.serialize_float32(vector)),
-            )
+            _put_vec_row(conn, node_id, _sqlite_vec.serialize_float32(vector))
         except sqlite3.OperationalError:
             # vec_nodes missing/locked -- the LONG-TOLERATED #3075
             # contract (#3075 C2 explicitly keeps this non-fatal):

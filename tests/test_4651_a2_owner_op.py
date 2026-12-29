@@ -839,17 +839,18 @@ def test_r3_a_failed_commit_rolls_the_whole_batch_back_and_a_same_id_retry_runs(
 # =====================================================================================================  A / T / D
 # The recording authorizer: every (action, arg1, arg2, db_name, trigger_or_view) the primitive produces, in PREPARED
 # mode, on the REAL schema, on a FRESH vec0-loaded connection per scenario (so the vec0 constructor's own events are
-# part of the record), over five scenarios: refreshed without a marker, refreshed with a marker (the metadata UPDATE and
-# its trigger), a mirror failure (ROLLBACK TO + the marker SET), a malformed-metadata deferral and a recipe deferral.
+# part of the record), over six scenarios: refreshed without a marker, refreshed with a marker (the metadata UPDATE and
+# its trigger), a mirror failure (ROLLBACK TO + the marker SET), a malformed-metadata deferral, a recipe deferral and a
+# node with no mirror row on a store whose newest chunk is full (the INSERT that opens a chunk).
 # Recorded from the primitive at A1 (SQLite 3.45.1, sqlite_vec 0.1.9, venv python); a change here is a change to the
 # surface the owner's allowlist must admit. A different SQLite or sqlite-vec build reddens `test_a2` by design:
 # re-record from the new build and review the diff before changing the owner's allowlist.
 S = sqlite3
 EXPECTED_EVENTS = frozenset({
-    (S.SQLITE_DELETE, "vec_nodes", None, "main", None),
-    (S.SQLITE_DELETE, "vec_nodes_rowids", None, "main", None),
     (S.SQLITE_INSERT, "vec_nodes", None, "main", None),
     (S.SQLITE_INSERT, "vec_nodes_rowids", None, "main", None),
+    (S.SQLITE_INSERT, "vec_nodes_chunks", None, "main", None),  # a row with no mirror row on a full newest chunk
+    (S.SQLITE_INSERT, "vec_nodes_vector_chunks00", None, "main", None),
     (S.SQLITE_READ, "nodes", "claim", "main", None),
     (S.SQLITE_READ, "nodes", "embedding", "main", None),
     (S.SQLITE_READ, "nodes", "id", "main", None),
@@ -878,6 +879,7 @@ EXPECTED_EVENTS = frozenset({
     (S.SQLITE_TRANSACTION, "COMMIT", None, None, None),
     (S.SQLITE_UPDATE, "nodes", "embedding", "main", None),
     (S.SQLITE_UPDATE, "nodes", "metadata", "main", None),
+    (S.SQLITE_UPDATE, "vec_nodes", "embedding", "main", None),
     (S.SQLITE_UPDATE, "vec_nodes_rowids", "chunk_id", "main", None),
     (S.SQLITE_UPDATE, "vec_nodes_rowids", "chunk_offset", "main", None),
     (S.SQLITE_FUNCTION, None, "json_valid", None, "nodes_metadata_json_guard_update"),
@@ -904,7 +906,7 @@ def measure_prepared_events(root: Path) -> frozenset:
         log.append((action, a1, a2, db, trig))
         return sqlite3.SQLITE_OK
 
-    def scenario(nid, *, sha=None, fail=False):
+    def scenario(nid, *, sha=None, fail=False, home=home):
         prep_conn = sqlite3.connect(str(home / "knowledge.db"))
         digest = sha or pub.current_recipe(prep_conn, nid)[1]
         prep_conn.close()
@@ -934,6 +936,18 @@ def measure_prepared_events(root: Path) -> frozenset:
     events |= scenario("m3", fail=True)
     events |= scenario("m4")
     events |= scenario("m1", sha="0" * 64)
+    # a node with NO mirror row on a store whose newest chunk is full (1024 rows): the INSERT opens a chunk
+    full = root / "meas_full"
+    make_store(full, ids=("m5",))
+    conn = sqlite3.connect(str(full / "knowledge.db"))
+    _load_vec(conn)
+    conn.execute("DELETE FROM vec_nodes WHERE node_id = 'm5'")
+    conn.executemany("INSERT INTO vec_nodes(node_id, embedding) VALUES (?, ?)",
+                     [(f"fill{i:04d}", sqlite_vec.serialize_float32(OLD)) for i in range(1024)])
+    conn.commit()
+    conn.close()
+    core._configure_paths(full)
+    events |= scenario("m5", home=full)
     return frozenset(events)
 
 
@@ -1170,7 +1184,7 @@ def test_a5_a_denied_statement_rolls_the_whole_op_back(owner, home, monkeypatch)
     ids = ["p0", "p1"]
     before = all_state(home, ids)
     monkeypatch.setattr(eo, "_publish_prepared_embeddings_allows",
-                        lambda action, a1, a2, db, trig: not (action == sqlite3.SQLITE_INSERT and str(a1).startswith("vec_nodes")))
+                        lambda action, a1, a2, db, trig: not (action == sqlite3.SQLITE_UPDATE and a1 == "vec_nodes"))
     refused(call(owner, make_params(home, ids)), "write_denied")
     assert all_state(home, ids) == before
 

@@ -430,19 +430,36 @@ def test_c11_verifier_catches_a_lying_store(ctx, mode, reason):
     assert meta["keep"] == "k" and meta[MARKER]["reason"] == reason
 
 
-def test_c11_real_insert_after_delete_failure_restores_both_stores(ctx):
+@pytest.mark.parametrize("how", ["update_denied", "fails_after_the_write"])
+def test_c11_a_real_mirror_failure_restores_both_stores(ctx, how):
+    """The real helper fails in two ways. `update_denied`: the authorizer refuses the UPDATE of `vec_nodes`, so the
+    mirror never changed. `fails_after_the_write`: the helper RUNS and then raises, so the mirror has really changed
+    before the failure and the savepoint must bring the old bytes back (the strong one)."""
     nid = ctx.node("c11 real", seed=OLD, metadata=json.dumps({"keep": "k"}))
     prepared = ctx.prep(nid)
     before = ctx.snap(nid)
+    wrote = []
+    if how == "fails_after_the_write":
+        real = ctx.core._put_vec_row
+
+        def put_then_fail(conn, node_id, serialized):
+            real(conn, node_id, serialized)
+            wrote.append(conn.execute("SELECT embedding FROM vec_nodes WHERE node_id = ?", (node_id,)).fetchone()[0])
+            raise sqlite3.OperationalError("disk I/O error after the write")
+
+        ctx.mp.setattr(ctx.core, "_put_vec_row", put_then_fail)
     conn = ctx.db()
-    conn.set_authorizer(lambda action, arg1, _a2, _db, _src: (
-        sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_INSERT and arg1 == "vec_nodes"
-        else sqlite3.SQLITE_OK))
+    if how == "update_denied":
+        conn.set_authorizer(lambda action, arg1, _a2, _db, _src: (
+            sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_UPDATE and arg1 == "vec_nodes"
+            else sqlite3.SQLITE_OK))
     try:
         result = ctx.pub.publish_embedding(conn, nid, prepared=prepared)
         conn.commit()
     finally:
         conn.close()
+    if how == "fails_after_the_write":
+        assert wrote and bytes(wrote[0]) != ctx.fvec(OLD), "the mirror must have changed before the failure"
     assert result.status == "pending" and result.reason == "mirror", result
     after = ctx.snap(nid)
     assert after[0][0] == before[0][0]

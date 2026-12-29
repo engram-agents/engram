@@ -544,25 +544,33 @@ def test_h1_it_opens_no_savepoint_commits_nothing_and_logs_nothing(home, caplog)
 
 
 class _Cursor:
-    def __init__(self, rowcount):
+    def __init__(self, rowcount=None, row=None):
         self.rowcount = rowcount
+        self._row = row
+
+    def fetchone(self):
+        return self._row
 
 
 class _FakeConn:
-    """Answers each `execute` with a cursor whose `rowcount` is the next scripted value, or raises it if it is an
-    exception; records every statement and every other call (`commit`, ...)."""
+    """Answers the helper's statements from a script: the look (`SELECT`) answers `row` (None = no row), the UPDATE
+    answers a cursor whose `rowcount` is `count`; a scripted exception is raised at the statement kind it names.
+    Records every statement and every other call (`commit`, ...)."""
 
-    def __init__(self, *answers):
-        self.answers = list(answers)
+    def __init__(self, row=None, count=1, *, raises=None):
+        self.row, self.count, self.raises = row, count, raises or {}
         self.statements: list = []
         self.other: list = []
 
     def execute(self, sql, params=()):
-        self.statements.append(" ".join(sql.split()))
-        answer = self.answers.pop(0) if self.answers else 1
-        if isinstance(answer, BaseException):
-            raise answer
-        return _Cursor(answer)
+        flat = " ".join(sql.split())
+        self.statements.append(flat)
+        kind = flat.split()[0].upper()
+        if kind in self.raises:
+            raise self.raises[kind]
+        if kind == "SELECT":
+            return _Cursor(row=self.row)
+        return _Cursor(rowcount=self.count)
 
     def __getattr__(self, name):
         if name in ("commit", "rollback", "executescript", "executemany", "cursor"):
@@ -572,34 +580,122 @@ class _FakeConn:
         raise AttributeError(name)  # e.g. total_changes: the helper must read the UPDATE's own cursor
 
 
-@pytest.mark.parametrize("odd", [-1, 2, 3, None])
-def test_h1_an_odd_rowcount_raises_and_inserts_nothing(odd):
-    conn = _FakeConn(odd)
-    with pytest.raises(Exception):
+def _kinds(conn):
+    return [s.split()[0].upper() for s in conn.statements]
+
+
+def test_h1_it_looks_first_an_absent_row_is_inserted_and_never_updated():
+    conn = _FakeConn(row=None)
+    helper()(conn, "p1", b"\x00")
+    assert _kinds(conn) == ["SELECT", "INSERT"], conn.statements
+    assert "VEC_NODES" in conn.statements[0].upper() and "VEC_NODES" in conn.statements[1].upper()
+    assert conn.other == []
+
+
+def test_h1_a_present_row_is_updated_and_nothing_is_inserted():
+    conn = _FakeConn(row=(1,), count=1)
+    helper()(conn, "p1", b"\x00")
+    assert _kinds(conn) == ["SELECT", "UPDATE"], conn.statements
+    assert conn.other == []
+
+
+@pytest.mark.parametrize("odd", [-1, 0, 2, 3, None])
+def test_h1_an_odd_rowcount_raises_a_runtime_error_and_inserts_nothing(odd):
+    """Not 1: raise. A RuntimeError, never an sqlite3 error: `_store_embedding_vector` swallows OperationalError
+    without a warning."""
+    conn = _FakeConn(row=(1,), count=odd)
+    with pytest.raises(RuntimeError) as caught:
         helper()(conn, "p1", b"\x00")
-    assert len(conn.statements) == 1 and conn.statements[0].upper().startswith("UPDATE VEC_NODES"), conn.statements
-    assert not [s for s in conn.statements if s.upper().startswith("INSERT")]
+    assert not isinstance(caught.value, sqlite3.Error)
+    assert _kinds(conn) == ["SELECT", "UPDATE"], conn.statements
 
 
-def test_h1_rowcount_zero_inserts_and_one_does_not():
-    absent = _FakeConn(0, 1)
-    helper()(absent, "p1", b"\x00")
-    assert [s.split()[0].upper() for s in absent.statements] == ["UPDATE", "INSERT"], absent.statements
-    assert "VEC_NODES" in absent.statements[1].upper()
-    present = _FakeConn(1, 1)
-    helper()(present, "p1", b"\x00")
-    assert [s.split()[0].upper() for s in present.statements] == ["UPDATE"], present.statements
-    assert absent.other == [] and present.other == []
+@pytest.mark.parametrize("where", ["SELECT", "UPDATE", "INSERT"])
+def test_h1_every_error_goes_through_the_one_that_was_raised(where):
+    err = sqlite3.OperationalError(f"{where} failed")
+    conn = _FakeConn(row=None if where == "INSERT" else (1,), raises={where: err})
+    with pytest.raises(sqlite3.OperationalError) as caught:
+        helper()(conn, "p1", b"\x00")
+    assert caught.value is err
+    assert _kinds(conn)[-1] == where and conn.other == [], conn.statements
 
 
-def test_h1_every_error_goes_through_the_one_that_was_raised():
-    for where, answers in (("update", [sqlite3.OperationalError("locked")]), ("insert", [0, sqlite3.OperationalError("full")])):
-        conn = _FakeConn(*answers)
-        err = answers[-1]
-        with pytest.raises(sqlite3.OperationalError) as caught:
-            helper()(conn, "p1", b"\x00")
-        assert caught.value is err, where
-        assert conn.other == [] and len(conn.statements) == len(answers), (where, conn.statements)
+class _Seam:
+    """A seam around a real connection: after the helper's look has answered, `between` runs once (another writer's
+    step), before the helper's next statement."""
+
+    def __init__(self, real, between):
+        self._real, self._between, self.statements = real, between, []
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def execute(self, sql, params=()):
+        flat = " ".join(sql.split())
+        if self.statements and self.statements[-1].upper().startswith("SELECT") and self._between:
+            hook, self._between = self._between, None
+            hook()
+        self.statements.append(flat)
+        return self._real.execute(sql, params)
+
+
+def test_h1_a_row_that_vanishes_between_the_look_and_the_update_raises_and_inserts_nothing(home):
+    conn = _small_store(home)
+    try:
+        before = {n: _row(conn, n) for n in ("p0", "p2")}
+        seam = _Seam(conn, lambda: conn.execute("DELETE FROM vec_nodes WHERE node_id = 'p1'"))
+        with pytest.raises(RuntimeError):
+            helper()(seam, "p1", fvec(NEW))
+        assert [s.split()[0].upper() for s in seam.statements] == ["SELECT", "UPDATE"], seam.statements
+        assert _row(conn, "p1") is None  # nothing was inserted
+        assert conn.execute("SELECT count(*) FROM vec_nodes").fetchone()[0] == 2
+        assert {n: _row(conn, n) for n in ("p0", "p2")} == before
+    finally:
+        conn.close()
+
+
+def test_h1_on_real_vec0_a_matching_update_reports_one_row_and_a_missing_one_zero(home):
+    make_store(home, total=CHUNK + 6, target=3)
+    conn = connect(home)
+    try:
+        cur = conn.execute("UPDATE vec_nodes SET embedding = ? WHERE node_id = ?", (fvec(NEW), "t0"))
+        assert type(cur.rowcount) is int and cur.rowcount == 1
+        cur = conn.execute("UPDATE vec_nodes SET embedding = ? WHERE node_id = ?", (fvec(NEW), f"v{CHUNK + 5:04d}"))
+        assert cur.rowcount == 1  # a row of the newest chunk
+        cur = conn.execute("UPDATE vec_nodes SET embedding = ? WHERE node_id = ?", (fvec(NEW), "nobody"))
+        assert cur.rowcount == 0
+    finally:
+        conn.close()
+
+
+class _OddCount:
+    """A real connection whose UPDATE of `vec_nodes` answers a cursor reporting two rows."""
+
+    def __init__(self, real):
+        self._real = real
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def execute(self, sql, params=()):
+        cur = self._real.execute(sql, params)
+        if sql.lstrip().upper().startswith("UPDATE VEC_NODES"):
+            return _Cursor(rowcount=2)
+        return cur
+
+
+def test_h1_through_store_embedding_vector_the_odd_count_is_logged_not_silent(home, caplog):
+    make_store(home, total=3, target=0)
+    conn = connect(home)
+    try:
+        with caplog.at_level(logging.WARNING):
+            outcome = core._store_embedding_vector(_OddCount(conn), "t0", NEW)
+        assert outcome.status == "embedded" and outcome.vec_mirror_ok is False, outcome
+        warned = [r for r in caplog.records if r.levelno >= logging.WARNING and "t0" in r.getMessage()]
+        assert warned and "RuntimeError" in warned[0].getMessage(), [r.getMessage() for r in caplog.records]
+        assert conn.execute("SELECT count(*) FROM vec_nodes").fetchone()[0] == 3  # nothing inserted
+    finally:
+        conn.close()
 
 
 # ---- H2: no DELETE on vec_nodes is left in the three callers (recorded while each runs) --------------------------
@@ -677,6 +773,46 @@ def test_h2_no_delete_on_vec_nodes_is_left_in_the_callers(home, caller, present)
     assert deletes == []
     assert any(e[0] == (S.SQLITE_UPDATE if present else S.SQLITE_INSERT) and e[1] == "vec_nodes" for e in log), \
         "the cell must have seen the write it stands for"
+    if not present:  # a new row is only inserted: a create never prepares an UPDATE
+        assert [e for e in log if e[0] == S.SQLITE_UPDATE and e[1] == "vec_nodes"] == []
+
+
+# ---- the write lock: each caller is inside a transaction when the helper runs --------------------------------------
+
+def _watching(monkeypatch) -> list:
+    seen: list = []
+    real = core._put_vec_row
+
+    def watch(conn, node_id, serialized):
+        seen.append(conn.in_transaction)
+        return real(conn, node_id, serialized)
+
+    monkeypatch.setattr(core, "_put_vec_row", watch)
+    return seen
+
+
+@pytest.mark.parametrize("caller", [_run_store_embedding_vector, _run_regenerate_loop],
+                         ids=["store_embedding_vector", "regenerate_loop"])
+def test_h5_the_in_process_callers_are_not_in_autocommit_mode_when_the_helper_runs(home, monkeypatch, caller):
+    seen = _watching(monkeypatch)
+    caller(home, True)
+    assert seen and all(seen), seen
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("which", ["publish", "fill"])
+def test_h5_the_owner_ops_hold_a_transaction_when_the_helper_runs(home, monkeypatch, which):
+    seen = _watching(monkeypatch)
+    make_store(home, total=3, target=0 if which == "publish" else None)
+    o = start(home)
+    try:
+        if which == "publish":
+            ok(publish(o, publish_params(home, "t0", NEW)))
+        else:
+            ok(_fill(o, "t0", NEW))
+    finally:
+        o.stop()
+    assert seen and all(seen), seen
 
 
 # =====================================================================================================  L
