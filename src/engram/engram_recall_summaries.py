@@ -161,7 +161,7 @@ _RESTART = "restart the owner on the current build"
 #: What the entry that stopped the batch says, by its closed reason, and what the entries after it say. The last four
 #: of the first group are not stops: they are the words of an entry that was sent and not confirmed or not known.
 STOP_WORDS = {
-    "unavailable": ("the engramd owner could not be reached (it is not running, or too busy to answer), so this entry "
+    "unavailable": ("the engramd owner could not be reached (for example not running, or too busy), so this entry "
                     "was not written and nothing after it was attempted; start the owner if it is not running, and "
                     "repeat the call for this entry and the ones after it, or " + _FLAG_OFF),
     "owner_store_mismatch": ("the owner on this home's socket serves another store, so nothing was sent; start the owner "

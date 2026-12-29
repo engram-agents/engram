@@ -1393,7 +1393,7 @@ def test_s1_a_request_the_client_itself_refuses_as_too_large_is_that_entrys_erro
     assert "nothing was sent" in row["error"] and UNKNOWN_SAID not in row["error"], row
 
 
-def test_s1_an_owner_too_busy_to_connect_to_is_not_said_to_be_down(env, monkeypatch):
+def test_s1_the_unavailable_words_also_fit_an_owner_that_is_up_but_busy(env, monkeypatch):
     """A busy owner is up: the words must not only say "start the owner"."""
     entries = three(env)
     with on(env):
