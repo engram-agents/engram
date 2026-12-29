@@ -120,7 +120,8 @@ with an `-alpha` suffix during the alpha phase.
   only when this checkpoint left a complete capture of the database (the per-turn snapshot or the full SQL dump)
   and the daily copy did not fail. A checkpoint with git unavailable, or with a failed SQL dump, used to read as
   backed up and now reads as not. With git absent, or with `ENGRAM_DISABLE_GIT` set, `backup_ok` is now false,
-  so `compact-request.py` refuses to self-compact.
+  so `compact-request.py` refuses to self-compact. Two turn advances that overlap now advance once: the second
+  replies `turn_advanced: false` and writes nothing.
 
 - The automatic hints, `engram_surface` and the nightly review search every current note (part of #5501). Before,
   a graph with more searchable notes than `memory.tier2_max_nodes` (default 10,000) left its least important ones

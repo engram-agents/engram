@@ -12288,6 +12288,11 @@ def _write_binary_backup_from_conn(
 _snapshot_step = None
 _snapshot_step_lock = threading.Lock()
 
+#: One advance at a time (engram_lifecycle._AdvanceHold): held from before the capture until the counter and
+#: the log line are written. ``_advances_completed`` counts the holds that moved the counter.
+_advance_lock = threading.Lock()
+_advances_completed = 0
+
 
 def _maybe_run_daily_git_gc(data_dir: "Path") -> dict:
     """Run `git gc` at most once per calendar day to compact loose objects.

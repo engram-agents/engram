@@ -360,6 +360,44 @@ def _start_snapshot_step(message: str, mode: str, turn: int) -> "tuple[_Snapshot
     return step, True
 
 
+class _AdvanceHold:
+    """One advance call's claim on the turn (#2652): two calls that overlap give one advance.
+
+    Built before the call reads the turn; ``lock`` then waits for any advance in progress and says whether
+    this call may still advance. It may not when another one moved the counter meanwhile: the count of
+    completed holds covers a call that read the turn after the counter was written but before the other call
+    was done. An advance that failed counts for nothing."""
+
+    def __init__(self) -> None:
+        self.advanced = False
+        self._held = False
+        self._seen = core._advances_completed
+
+    def lock(self, turn_read: int) -> bool:
+        core._advance_lock.acquire()
+        self._held = True
+        return core._advances_completed == self._seen and core._get_current_turn() == turn_read
+
+    def release(self) -> None:
+        if self._held:
+            if self.advanced:
+                core._advances_completed += 1
+            self._held = False
+            core._advance_lock.release()
+
+
+def _already_advanced_reply() -> dict:
+    """What the second of two overlapping advance calls answers. Not an error: the turn is where it asked."""
+    turn = core._get_current_turn()
+    return {
+        "turn_advanced": False,
+        "status": "already_at_target",
+        "current_turn": turn,
+        "reason": f"another advance, made while this call was waiting, already moved the turn to {turn}. "
+                  "This call advanced nothing, wrote nothing and took no snapshot.",
+    }
+
+
 def _run_git_gc(result_dict: dict) -> None:
     """The daily ``git gc``, once per checkpoint and after everything else, so it delays nothing (#2652)."""
     version_control = result_dict.get("version_control")
@@ -427,9 +465,13 @@ def _write_last_checkpoint_record(checkpoint_at: str, session_id, version_contro
               file=sys.stderr)
 
 
-def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> str:
+def _checkpoint_internal(message: str, advance_turn: bool, session_id=None,
+                         advance: "_AdvanceHold | None" = None) -> str:
     """Internal checkpoint logic shared by engram_checkpoint (formerly
     engram_nap) and engram_advance_turn.
+
+    ``advance`` (from ``_advance_turn_impl``) makes overlapping advance calls give one advance: the second
+    waits, then returns ``turn_advanced: false`` having written nothing.
 
     Order (#2652): graph stats; snapshot capture (bounded, own thread); turn counter; session-log line;
     the snapshot's commit phase; health snapshot; planner statistics. The server.py wrappers then add the
@@ -457,9 +499,13 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
     old_turn = mem.get("current_turn", 0)
 
     new_turn = old_turn + 1 if advance_turn else old_turn
+    # Held until the counter and the log line are written; _advance_turn_impl releases it on any other exit.
+    may_advance = advance is None or advance.lock(old_turn)
     if advance_turn and not core.CONFIG_PATH.exists():
         # #1989: loud, named, process alive; refused before the snapshot, so nothing is captured.
         return json.dumps({"error": str(engram_config_io.ConfigMissingError(core.CONFIG_PATH))})
+    if not may_advance:
+        return json.dumps(_already_advanced_reply())
 
     conn = core._get_db()
     try:
@@ -515,6 +561,8 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
             if advance_turn:
                 try:
                     core._set_current_turn(new_turn)
+                    if advance is not None:
+                        advance.advanced = True
                 except engram_config_io.ConfigMissingError as exc:
                     return json.dumps({"error": str(exc)})
 
@@ -525,6 +573,8 @@ def _checkpoint_internal(message: str, advance_turn: bool, session_id=None) -> s
             with open(core.LOG_PATH, "a", encoding="utf-8") as f:
                 f.write(log_entry)
         finally:
+            if advance is not None:
+                advance.release()  # before the commit phase
             # The commit phase: git records the new counter and the log line. It also runs when the
             # counter or the log could not be written: what was captured is committed.
             if started:
@@ -806,7 +856,11 @@ def _nap_impl(message: str, session_id=None) -> str:
 
 def _advance_turn_impl(message: str) -> str:
     """Impl for engram_advance_turn — callable with named kwargs for in-server callers."""
-    return _checkpoint_internal(message, advance_turn=True)
+    advance = _AdvanceHold()  # before the turn is read
+    try:
+        return _checkpoint_internal(message, advance_turn=True, advance=advance)
+    finally:
+        advance.release()
 
 
 # ---------------------------------------------------------------------------
