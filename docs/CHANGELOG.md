@@ -75,10 +75,10 @@ with an `-alpha` suffix during the alpha phase.
   the saved focus sets (focus, unfocus, save, load, swap, delete set) run inside the engramd owner, in one
   transaction each, recorded in the owner's write ledger. With it off they behave as before [part of #2652]
   [addresses #5449].
-- `engramd.creates_via_owner` in `config.json` (default off): with it on, `engram_ask` creates its question and
-  `engram_goal_tension` its tension and `engram_add_conjecture` its conjecture inside the engramd owner, each in one
-  transaction, recorded in the owner's write ledger (first three tools of unit S-4.3 of #2652; the other
-  node-creating tools are not moved yet). The server computes the vector before the call and the owner
+- `engramd.creates_via_owner` in `config.json` (default off): with it on, `engram_ask` creates its question,
+  `engram_goal_tension` its tension, `engram_add_conjecture` its conjecture and `engram_contradict` its contradiction
+  inside the engramd owner, each in one transaction, recorded in the owner's write ledger (first four tools of unit
+  S-4.3 of #2652; the other node-creating tools are not moved yet). The server computes the vector before the call and the owner
   refuses one that is not of the node's text or not of the store's current embedding model; both refuse a vector
   with no cosine distance (all zero, or a norm beyond float32); only an embedding model
   with 384-value vectors works with the flag on, and the owner needs Python 3.12 or newer for it. If the write committed but the reply could not give the new id, it

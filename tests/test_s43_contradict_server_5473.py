@@ -852,11 +852,15 @@ def test_c_a_replay_after_the_vector_was_filled_in_answers_as_the_first(env, mon
 # --- the server never opens the store (pin 4) -------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("kind", ["fresh_and_replay", "embedder_down", "leftover_flag", "refused"])
+@pytest.mark.parametrize("kind", ["fresh_and_replay", "embedder_down", "leftover_flag", "refused",
+                                  "same_node_twice"])
 def test_pin4_the_server_opens_the_store_zero_times(env, monkeypatch, kind):
     """The text build, the two sides' checks and claims, the vector, the failure, the flag and the reward included.
     Wrong build: any read or reward left in the server."""
-    text = env.text(ct_refused if kind == "refused" else ct_full)
+    if kind == "same_node_twice":
+        text = env.text({**ct_full(env.ids), "node_id_b": env.ids["o0"]})
+    else:
+        text = env.text(ct_refused if kind == "refused" else ct_full)
     env.arm()
     env.set_flag(ABSENT)
     env.embedder(monkeypatch)
@@ -869,7 +873,7 @@ def test_pin4_the_server_opens_the_store_zero_times(env, monkeypatch, kind):
             leftover_flag(env.home)
         env.embedder(monkeypatch, fail=-1 if kind == "embedder_down" else 0)
         spy.records.clear()
-        on_call(env, o, text)
+        refused_call(env, o, kind, text)  # for every other kind, `on_call`
         if kind == "fresh_and_replay":
             on_call(env, o, text)
     assert spy.records == [], spy.records
