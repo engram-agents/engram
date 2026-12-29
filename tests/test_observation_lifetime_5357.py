@@ -22,11 +22,17 @@ Contract (written before the implementation):
   10 the labelling text in the engram-observe skill is the tested text.
   11 every path that takes observation fields accepts it (single, batch, other
      client; observations have no owner-process route).
+  12 both tool texts give the same labelling rule; the texts say "observation"
+     where only observations take the field.
+  13 the value survives requote, retract, backup and restore, and a package
+     export built back into a database.
 """
 
 import hashlib
 import json
 import os
+import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -40,19 +46,36 @@ SKILL = SRC / "skills" / "claude" / "engram-observe" / "SKILL.md"
 READER_TEXT_SHA256 = "4becd0d12816eeb4197d3d91b4af9f6cdcc43537427daf0a7c8f1c13616ede00"
 
 SECOND_SENTENCE = (
-    'Say LASTING, STATE or LOG on the next note '
+    'Say LASTING, STATE or LOG on the next observation '
     '(engram-observe skill, "How to label a note").'
 )
 SINGLE_LINE = "lifetime not given. " + SECOND_SENTENCE
 
+# The rule both tool texts must give, word for word.
+RULE = (
+    "Read the claim only and stop at the first yes. LASTING: any part says, as "
+    "still true beyond one change or one piece of our work, how something works, "
+    "a rule, decision or preference in force with no end named, a finding of a "
+    "measurement or study, a fact about the world outside our work, or a moment "
+    "between people. STATE: how things stand until the next step or a named end "
+    "outdates it; also a rule with a named end, and what a change that is not "
+    "merged does. LOG: everything else, something in our own work that happened "
+    "and is over; also what one merged change does, and its tests and reviews, "
+    "however many numbers they carry. In doubt between LASTING and the others, "
+    "LASTING."
+)
+_LEAD = "how long the claim is worth showing. " + RULE + " Never refused when missing; "
+_TAIL = " Full list in the engram-observe skill"
+
 FIELD_TEXT = (
-    "lifetime (str, optional, always provide when you can): how long the claim is "
-    "worth showing. Stop at the first yes. LASTING: any part says how something "
-    "works, a rule or decision in force, a finding, a fact about the world, or a "
-    "moment between people, as still true beyond one change. STATE: how things "
-    "stand for now, until the next step or a named end. LOG: something in our own "
-    "work happened and is over. In doubt between LASTING and the others, LASTING. "
-    "Never refused when missing; full list in the engram-observe skill."
+    "lifetime (str, optional, always provide when you can): " + _LEAD
+    + "another value refuses this observation." + _TAIL + "."
+)
+# The batch tool lists its item fields in one comma-separated sentence, each as
+# ``name (...)``, so the same words sit inside parentheses there.
+BATCH_FIELD_TEXT = (
+    "lifetime (always provide when you can — " + _LEAD
+    + "another value refuses that item only." + _TAIL + "), recall_summary ("
 )
 
 # One claim per index, different enough that recall ordering has something to do.
@@ -429,20 +452,143 @@ def test_c11_the_other_client_passes_the_field(tmp_path, monkeypatch, new_server
         assert "lifetime" in described and "LASTING" in described, tool
 
 
-# The batch tool lists its item fields in one comma-separated sentence, each as
-# ``name (...)``, so the same words sit inside parentheses there.
-FIELD_BODY = FIELD_TEXT.split(": ", 1)[1].rstrip(".")
+TOOLS = ("engram_add_observation", "engram_add_observation_batch")
 
 
-@pytest.mark.parametrize("tool,expected", [
-    ("engram_add_observation", FIELD_TEXT),
-    ("engram_add_observation_batch",
-     f"lifetime (always provide when you can — {FIELD_BODY}), recall_summary ("),
-])
+def _flat_doc(server, tool):
+    return " ".join(getattr(server, tool).__doc__.split())
+
+
+@pytest.mark.parametrize("tool,expected", list(zip(TOOLS, (FIELD_TEXT, BATCH_FIELD_TEXT))))
 def test_c11_the_tool_text_states_the_field(new_server, tool, expected):
+    assert expected in _flat_doc(new_server(), tool)
+
+
+def test_c12_both_tool_texts_give_the_same_rule(new_server):
     server = new_server()
-    doc = " ".join(getattr(server, tool).__doc__.split())
-    assert expected in doc
+    spans = []
+    for tool in TOOLS:
+        doc = _flat_doc(server, tool)
+        first, last = "Read the claim only", "the others, LASTING."
+        assert doc.count(first) == 1 and doc.count(last) == 1, tool
+        spans.append(doc[doc.index(first):doc.index(last) + len(last)])
+    assert spans[0] == spans[1] == RULE
+
+
+@pytest.mark.parametrize("tool", TOOLS)
+def test_c12_the_other_client_says_what_the_doubt_is_between(tool):
+    from engram_client import TOOL_SCHEMAS
+    described = TOOL_SCHEMAS[tool]["parameters"]["payload_json"]["description"]
+    assert "in doubt between LASTING and the others, LASTING" in described
+
+
+def _skill_part(start, end):
+    text = SKILL.read_text()
+    a = text.index(start)
+    return text[a:text.index(end, a)]
+
+
+def test_c12_the_skill_heading_says_observation():
+    assert "### A.6 — Set `lifetime` on every observation: LASTING, STATE or LOG\n" in SKILL.read_text()
+
+
+def test_c12_the_skill_section_says_how_the_field_is_passed():
+    part = _skill_part("### A.6 ", "### How to label a note\n")
+    body = " ".join(part.split("\n", 1)[1].split())
+    for words in ("optional", "payload", "Only observations", "`engram_derive`",
+                  "whole write", "letter case", "refused", "cannot be changed"):
+        assert words in body, words
+    assert len(body) < 400, len(body)
+
+
+def test_c12_the_skill_reply_key_entry_says_observation():
+    entry = _skill_part("- **`lifetime_missing`**", '("How to label a note", above).')
+    assert "note" not in entry and "observation" in entry, entry
+
+
+def test_c12_derive_refuses_the_whole_write_if_given_the_field(new_server, source):
+    server = new_server()
+    first = _add(server, source, 0, lifetime="LOG")["observation_id"]
+    before = _sql(server, "SELECT COUNT(*) AS c FROM nodes")[0]["c"]
+    r = json.loads(server.engram_derive(payload_json=json.dumps({
+        "claim": "A derived claim about the quarry.", "supporting_ids": first,
+        "logic_chain": "It follows.", "reasoning_type": "deductive_modus_ponens",
+        "lifetime": "LOG"})))
+    assert "lifetime" in r.get("error", ""), r
+    assert _sql(server, "SELECT COUNT(*) AS c FROM nodes")[0]["c"] == before
+
+
+# -- 13: the value survives -------------------------------------------------
+
+def _labelled(server, source):
+    r = _add(server, source, 0, lifetime="STATE")
+    assert r.get("status") == "created", r
+    return r["observation_id"]
+
+
+def _lifetime_in(db_path, node_id):
+    conn = sqlite3.connect(db_path)
+    try:
+        return conn.execute("SELECT lifetime FROM nodes WHERE id = ?", (node_id,)).fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_c13_requote_keeps_the_value(new_server, source, monkeypatch):
+    server = new_server()
+    node = _labelled(server, source)
+    monkeypatch.setattr(server._observation_mod, "_quote_claim_similarity",
+                        lambda quote, claim: (0.9, None))
+    r = json.loads(server.engram_requote(payload_json=json.dumps(
+        {"node_id": node, "new_quoted_text": _quote(1), "reason": "the other line"})))
+    assert "error" not in r, r
+    assert _sql(server, "SELECT quoted_text FROM nodes WHERE id = ?", (node,))[0]["quoted_text"] == _quote(1)
+    assert _stored(server, node) == "STATE"
+
+
+def test_c13_the_retracted_row_keeps_the_value(new_server, source):
+    server = new_server()
+    node = _labelled(server, source)
+    r = json.loads(server.engram_retract(payload_json=json.dumps({
+        "node_id": node, "reason": "it was never valid", "error_type": "other",
+        "replacement_absent_because": "NONE_BECAUSE_NO_SUCCESSOR"})))
+    assert "error" not in r, r
+    row = _sql(server, "SELECT is_current, lifetime FROM nodes WHERE id = ?", (node,))[0]
+    assert (row["is_current"], row["lifetime"]) == (0, "STATE")
+
+
+def test_c13_backup_and_restore_keep_the_value(new_server, source, tmp_path):
+    server = new_server()
+    node = _labelled(server, source)
+    import engram_backup
+    dump, restored = tmp_path / "dump.sql", tmp_path / "restored.db"
+    engram_backup.dump_stripped(str(tmp_path / "store" / "knowledge.db"), str(dump))
+    conn = sqlite3.connect(restored)
+    try:
+        conn.executescript(dump.read_text())
+    finally:
+        conn.close()
+    assert _lifetime_in(restored, node) == "STATE"
+
+
+def test_c13_package_export_and_build_keep_the_value(new_server, source, tmp_path):
+    server = new_server()
+    node = _labelled(server, source)
+    out = tmp_path / "package"
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PLUGIN_ROOT"}
+    env["ENGRAM_HOME"] = str(tmp_path / "store")
+    done = subprocess.run(
+        [sys.executable, str(SRC / "tools" / "engram-pkg" / "engram-pkg"),
+         "scope-export", "--nodes", node, "--out", str(out)],
+        env=env, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _lifetime_in(out / "knowledge.db", node) == "STATE"
+    # The other side gets only the .sql and builds its database from it.
+    (out / "knowledge.db").unlink()
+    built = subprocess.run(["bash", str(out / "scripts" / "build.sh")],
+                           env=env, capture_output=True, text=True, timeout=300)
+    assert built.returncode == 0, built.stdout + built.stderr
+    assert _lifetime_in(out / "knowledge.db", node) == "STATE"
 
 
 @pytest.mark.parametrize("view", ["recall", "deep"])
