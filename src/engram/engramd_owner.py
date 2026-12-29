@@ -2761,6 +2761,7 @@ TOOL_WRITE_ALLOWS = {
     "engram_ask": _NEW_NODE,
     "engram_add_conjecture": _NEW_NODE,
     "engram_contradict": _NEW_NODE,
+    "engram_derive": _NEW_NODE,
     # A goal tension cites nothing for reward: no utility update and no reward savepoint.
     "engram_goal_tension": tuple(
         shape for shape in _NEW_NODE
@@ -3162,9 +3163,10 @@ def _unblock_params_refusal(method: str, params, keys: frozenset) -> "dict | Non
         return _df_rejection(
             "unblock_params_shape", f"{method} params must be a dict with exactly the keys {sorted(keys)}",
             "send exactly those keys; the session key comes from the MCP server's environment, never from the agent")
-    refusal = _unblock_str_refusal(params["session_key"], "session_key")
-    if refusal is not None:
-        return refusal
+    if "session_key" in keys:
+        refusal = _unblock_str_refusal(params["session_key"], "session_key")
+        if refusal is not None:
+            return refusal
     if "touch" in keys and not isinstance(params["touch"], bool):
         return _df_rejection("unblock_params_shape", "'touch' must be a JSON boolean", "send true or false")
     if "targets" in keys:
@@ -3177,7 +3179,7 @@ def _unblock_params_refusal(method: str, params, keys: frozenset) -> "dict | Non
             refusal = _unblock_str_refusal(t, f"targets[{i}]")
             if refusal is not None:
                 return refusal
-        if params["started_by"] not in UNBLOCK_RUN_STARTED_BY:
+        if "started_by" in keys and params["started_by"] not in UNBLOCK_RUN_STARTED_BY:
             return _df_rejection(
                 "unblock_params_shape", f"'started_by' must be one of {sorted(UNBLOCK_RUN_STARTED_BY)}",
                 "send 'explicit' or 'derive_refusal'")
@@ -4442,6 +4444,8 @@ class EngramdOwner:
             "cascade_unblock_start": lambda params, deadline, request_id=None: self._handle_cascade_unblock_start(params, deadline, request_id),
             "cascade_unblock_end": lambda params, deadline, request_id=None: self._handle_cascade_unblock_end(params, deadline, request_id),
             "cascade_unblock_get": lambda params, deadline: self._handle_cascade_unblock_get(params, deadline),
+            # #5473: the pending count of an active run, for a refused derive the server ran under its own session.
+            "cascade_unblock_pending_count": lambda params, deadline: self._handle_cascade_unblock_pending_count(params, deadline),
             # S-2 PR2 (#2652): the server's ask when `engramd.setup_via_owner` is ON. Guarded like every method not in NO_STORE_METHODS.
             "ensure_setup": lambda params, deadline: _ensure_setup_wire(self._handle_ensure_setup(params, deadline)),
         }
@@ -4453,6 +4457,7 @@ class EngramdOwner:
             "confidence_by_type": "read", "user_version": "read", "store_class": "read", "use_reward": "write", "advance_moment_cursor": "write",
             "fill_embeddings": "write", "finish_embedding_regen": "write", PUBLISH_PREPARED_EMBEDDINGS: "write",
             "cascade_unblock_start": "write", "cascade_unblock_end": "write", "cascade_unblock_get": "read",
+            "cascade_unblock_pending_count": "read",
             "ensure_setup": "write",
         }
         # #5297 (S-3a), #5438 (S-3b): the tool-read methods. Each is a `read`, and none is in NO_STORE_METHODS, so the
@@ -7116,7 +7121,12 @@ class EngramdOwner:
                         # The body caught a failure and asked for a rollback: a failed write, not an answer. Its
                         # own error text travels as the detail, and the server gives it to the agent unchanged.
                         return _df_rejection(TOOL_BODY_ROLLED_BACK, raw, "read the current state back before repeating")
-                    return {"status": "ok", "result": {"raw": raw, "finished": bool(finished)}}
+                    refused = {"raw": raw, "finished": bool(finished)}
+                    if tool in tw.CREATE_WRITES and isinstance(reply, dict) and tw.REFUSAL_TARGETS_KEY in reply:
+                        # A blocked derive: the targets travel beside the refusal, never inside the agent's reply.
+                        refused["unblock_targets"] = reply.pop(tw.REFUSAL_TARGETS_KEY)
+                        refused["raw"] = json.dumps(reply)
+                    return {"status": "ok", "result": refused}
                 focus = tool in tw.FOCUS_WRITES
                 response = {"status": "ok", "result": {
                     "tool": tool, "reply": reply, "post": post,
@@ -7231,8 +7241,10 @@ class EngramdOwner:
         result, verdict = answer["result"], answer.get("verdict")
         duplicate = bool(result.get("duplicate"))
         if "raw" in result:
-            return {"status": "ok", "result": {"reply": result["raw"], "banner": result["finished"],
-                                               "duplicate": False, "verdict": None}}
+            out = {"reply": result["raw"], "banner": result["finished"], "duplicate": False, "verdict": None}
+            if "unblock_targets" in result:
+                out["unblock_targets"] = result["unblock_targets"]
+            return {"status": "ok", "result": out}
         try:
             params = json.loads(text)
             form = (result["form"] if "form" in result
@@ -7241,7 +7253,7 @@ class EngramdOwner:
             def build(conn, run: bool):
                 post_results = (tw.run_post_commit(result["post"], lock_deadline=until) if run
                                 else [tw.skipped_step(call) for call in result["post"]])
-                stored = lg.agent_payload(tw.store_values(conn, tool, form))
+                stored = lg.agent_payload(tw.store_values(conn, tool, form, params))
                 return tw.render(tool, form, params, post_results, stored, block)
 
             if result["post"]:
@@ -7599,6 +7611,58 @@ class EngramdOwner:
                                      f"the unblock-run file could not be written ({type(exc).__name__})",
                                      "retry; if it persists check the disk and permissions of ENGRAM_HOME")
         return {"status": "ok", "result": result}
+
+    def _handle_cascade_unblock_pending_count(self, params: dict, deadline: float) -> dict:
+        """`cascade_unblock_pending_count` (kind `read`): params exactly {targets}; result {remaining_pending}, the
+        count `engram_revision._cascade_pending_union` gives for them, and nothing else. It walks the store on the
+        heavy tool-read lane's read-only connection; nothing is recorded."""
+        refusal = _unblock_params_refusal("cascade_unblock_pending_count", params, frozenset({"targets"}))
+        if refusal is not None:
+            return refusal
+        lane = self._heavy
+        if self._client_read_gate is None or lane.closed:
+            return _df_rejection("owner_stopping", "the owner is shutting down; its read path is closed",
+                                 "retry once the owner has restarted")
+        try:
+            core = _engram_core(self.engram_home)
+            import engram_revision
+        except ImportError as exc:
+            return _df_rejection(
+                "cascade_runtime_unavailable", f"the owner could not import the cascade walk: {type(exc).__name__}",
+                "the owner's runtime is incomplete (engram_revision.py and engram_core.py must sit beside "
+                "engramd_owner.py); reinstall the plugin and restart the owner")
+        targets = list(params["targets"])
+
+        def run(execution_deadline: float):
+            try:
+                conn, lent = self._tool_read_connection(core, lane)
+            except Exception as exc:  # noqa: BLE001 -- refused by name
+                return self._read_lane_unavailable(lane, exc)
+            refused_before = len(lent.refused_writes)
+            stopped: list = []
+            count = None
+            _arm_read_deadline(conn, execution_deadline, stopped=stopped)
+            try:
+                with core.lend_connection(lambda: lent):
+                    count = len(engram_revision._cascade_pending_union(
+                        lent, targets, engram_revision._cascade_pending_ids(lent)))
+            except sqlite3.OperationalError:
+                raise  # `_run_client_read` maps an interrupt to the deadline rejection
+            except Exception as exc:  # noqa: BLE001 -- a typed rejection, never a dropped connection
+                logging.getLogger("engramd_owner").warning(
+                    "cascade_unblock_pending_count: the walk raised %s", type(exc).__name__, exc_info=True)
+            finally:
+                conn.set_progress_handler(None, 0)
+            if stopped:
+                return self._read_deadline_rejection("the read was aborted at the request deadline")
+            if count is None or len(lent.refused_writes) > refused_before:
+                return _df_rejection("cascade_unblock_pending_count_failed", "the pending count could not be read",
+                                     "see the owner log")
+            return {"status": "ok", "result": {"remaining_pending": count}}
+
+        failure, outcome = self._run_client_read(
+            deadline, run, family="tool_read", lock=lane.lock, record_lockwait=False)
+        return failure if failure is not None else outcome
 
     # -- the owner's third and fourth writes (#3879) ---------------------------------------------
 

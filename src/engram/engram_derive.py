@@ -52,6 +52,129 @@ except Exception:  # pragma: no cover -- import-failure fallback
 # B impls
 # ---------------------------------------------------------------------------
 
+#: Beside a refusal that the owner's body returns: the premises an unblock run would take. The owner moves it out of
+#: the reply, and the server runs the unblock step with it.
+_REFUSAL_TARGETS_KEY = "$unblock_targets"
+
+
+def _derive_ids(supporting_ids) -> list:
+    """`supporting_ids` as `_derive_impl` reads it: split, stripped, empties dropped, order and repeats kept."""
+    return [s.strip() for s in core._as_csv(supporting_ids).split(",") if s.strip()]
+
+
+def _derive_reasoning_type(reasoning_type, derivation_mode):
+    """The reasoning type of a call: the one given, else the one the legacy `derivation_mode` stands for."""
+    if reasoning_type:
+        return reasoning_type
+    if derivation_mode == "corroboration":
+        return "inductive_generalization"
+    return "deductive_hypothetical_syllogism"
+
+
+def _with_unblock_guidance(block: dict, step) -> dict:
+    """`step(block)`, the unblock part of a refusal. The refusal is already decided: a failure there only adds a line
+    that says so."""
+    try:
+        return step(block)
+    except Exception as exc:  # pragma: no cover -- defensive
+        block["unblock_run_error"] = f"{type(exc).__name__}: {exc}"
+        return block
+
+
+def _emit_derive_blocked(supporting_ids_count: int, reasoning_type: str, result_status: str) -> None:
+    """The `engram.tool.engram_call` event of one refused (blocked) derivation. Never raises."""
+    # alpha #2574 WS5: site attestation + outcome recording + protection
+    # (docs/internal/2574-telemetry-design.md §1/§4/§5). emit_if_initialized() and write_telemetry_record()
+    # never raise by their own contracts, so this is defense-in-depth.
+    _site = "server.engram_derive.blocked"
+    try:
+        _had_emitter = Emitter.get() is not None
+        _uid = emit_if_initialized(
+            event_type="engram.tool.engram_call",
+            level=1,
+            data={
+                "tool_name": "engram_derive",
+                "supporting_ids_count": supporting_ids_count,
+                "reasoning_type": reasoning_type,
+                "premise_validation_warnings": [],
+                "result_status": result_status,
+                "result_node_id": None,
+            },
+            site="server.engram_derive.blocked",
+        )
+        write_telemetry_record(
+            manifest_id=_site,
+            event_type="engram.tool.engram_call",
+            fields={
+                "outcome": (
+                    "delivered" if _uid is not None
+                    else "dropped" if _had_emitter
+                    else "no_emitter"
+                )
+            },
+        )
+    except Exception:
+        try:
+            write_telemetry_record(
+                manifest_id=_site,
+                event_type="engram.tool.engram_call",
+                fields={"outcome": "init_failed"},
+            )
+        except Exception:
+            pass
+
+
+def _emit_derive_created(supporting_ids_count: int, reasoning_type: str, warnings: list, node_id: str) -> None:
+    """The `engram.tool.engram_call` event of one created derivation. Never raises."""
+    # alpha #2574 WS5: see `_emit_derive_blocked` (identical shape).
+    _site = "server.engram_derive.created"
+    try:
+        _had_emitter = Emitter.get() is not None
+        _uid = emit_if_initialized(
+            event_type="engram.tool.engram_call",
+            level=1,
+            data={
+                "tool_name": "engram_derive",
+                "supporting_ids_count": supporting_ids_count,
+                "reasoning_type": reasoning_type,
+                "premise_validation_warnings": warnings,
+                "result_status": "created",
+                "result_node_id": node_id,
+            },
+            site="server.engram_derive.created",
+        )
+        write_telemetry_record(
+            manifest_id=_site,
+            event_type="engram.tool.engram_call",
+            fields={
+                "outcome": (
+                    "delivered" if _uid is not None
+                    else "dropped" if _had_emitter
+                    else "no_emitter"
+                )
+            },
+        )
+    except Exception:
+        try:
+            write_telemetry_record(
+                manifest_id=_site,
+                event_type="engram.tool.engram_call",
+                fields={"outcome": "init_failed"},
+            )
+        except Exception:
+            pass
+
+
+def _emit_derive_events(events: list) -> None:
+    """Emit what `_derive_impl` reported in `events`. Only the server calls this, once for the agent's call, with
+    `engramd.creates_via_owner` OFF or ON; the body never does."""
+    for kind, fields in events:
+        if kind == "blocked":
+            _emit_derive_blocked(**fields)
+        else:
+            _emit_derive_created(**fields)
+
+
 def _derive_impl(
     claim: str = "",
     supporting_ids: str = "",
@@ -64,6 +187,7 @@ def _derive_impl(
     warrant: str = "",
     recall_summary: str = "",
     recall_keywords: list = None,
+    events: list | None = None,
 ) -> str:
     """Internal implementation — see engram_derive MCP tool for the public
     payload schema. Kept callable with named kwargs for in-server callers.
@@ -140,6 +264,9 @@ def _derive_impl(
             (flagged needs_tightening); rejected at 280+ chars.
         recall_keywords: Always provide when you can — 3-6 short content keywords.
             Never rejected regardless of count.
+        events: If given, what the call's tool event would say is appended
+            (at most one entry, for `_emit_derive_events`). This function
+            emits no tool event; the caller does.
 
     Returns:
         JSON with the new derivation node ID, computed confidence, reasoning type, and supporting nodes.
@@ -191,20 +318,17 @@ def _derive_impl(
             "error": f"Invalid reasoning_type '{reasoning_type}'.",
             "valid_types": sorted(REASONING_TYPES),
         })
-    if not reasoning_type:
-        if derivation_mode == "corroboration":
-            reasoning_type = "inductive_generalization"
-        else:
-            reasoning_type = "deductive_hypothetical_syllogism"
+    reasoning_type = _derive_reasoning_type(reasoning_type, derivation_mode)
 
-    ids = [s.strip() for s in core._as_csv(supporting_ids).split(",") if s.strip()]
+    ids = _derive_ids(supporting_ids)
     if not ids:
         return json.dumps({"error": "At least one supporting node ID is required."})
     repeated = list(dict.fromkeys(s for s in ids if ids.count(s) > 1))
     if repeated:  # one edge per premise: a second one breaks the edges UNIQUE constraint and raises
         return json.dumps({"error": f"supporting_ids names the same node more than once: {', '.join(repeated)}. "
                                     "Give each supporting node once."})
-    ctx = [s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()]
+    # Each context id once: a second edge would only raise, and be swallowed.
+    ctx = list(dict.fromkeys(s.strip() for s in core._as_csv(context_ids).split(",") if s.strip()))
 
     conn = core._get_db()
     try:
@@ -242,63 +366,24 @@ def _derive_impl(
         )
         if block is not None:
             # #4421: a refusal on marked premises starts (or, with a run already active, names the choice about) the
-            # session's unblock run. The refusal itself is already decided; this only adds guidance lines, so a failure
-            # here must never turn the refusal into something else.
-            try:
+            # session's unblock run. Under an owner write the body only names the premises: the run is the server's,
+            # which has the session, and the owner holds the write lock the run's start would wait for.
+            def unblock_step(refusal):
                 import engram_revision
-                block = engram_revision._cascade_unblock_on_derive_refusal(conn, block, ids)
-            except Exception as _unblock_exc:  # pragma: no cover -- defensive
-                block["unblock_run_error"] = f"{type(_unblock_exc).__name__}: {_unblock_exc}"
-            # --- engram.tool.engram_call event — blocked path (DESIGN.md §4.2) ---
-            # alpha #2574 WS5: site attestation + outcome recording +
-            # protection (docs/internal/2574-telemetry-design.md §1/§4/§5). A new,
-            # narrowly-scoped try/except around this new code only --
-            # emit_if_initialized() never raises (its own contract) and
-            # write_telemetry_record() never raises (WS1's contract), so
-            # this is defense-in-depth against a future change to either
-            # contract, not a live risk today -- rather than adding an
-            # except clause to the wider pre-existing try/finally around
-            # this whole function (which would swallow unrelated business
-            # errors it was never meant to catch). §11.1: catch-and-drop is
-            # mandatory here since this function's own try/finally has no
-            # handler, so an uncaught raise would propagate straight out of
-            # this MCP tool call.
-            _site = "server.engram_derive.blocked"
-            try:
-                _had_emitter = Emitter.get() is not None
-                _uid = emit_if_initialized(
-                    event_type="engram.tool.engram_call",
-                    level=1,
-                    data={
-                        "tool_name": "engram_derive",
-                        "supporting_ids_count": len(ids),
-                        "reasoning_type": reasoning_type,
-                        "premise_validation_warnings": [],
-                        "result_status": block.get("status", "blocked"),
-                        "result_node_id": None,
-                    },
-                    site="server.engram_derive.blocked",
-                )
-                write_telemetry_record(
-                    manifest_id=_site,
-                    event_type="engram.tool.engram_call",
-                    fields={
-                        "outcome": (
-                            "delivered" if _uid is not None
-                            else "dropped" if _had_emitter
-                            else "no_emitter"
-                        )
-                    },
-                )
-            except Exception:
-                try:
-                    write_telemetry_record(
-                        manifest_id=_site,
-                        event_type="engram.tool.engram_call",
-                        fields={"outcome": "init_failed"},
-                    )
-                except Exception:
-                    pass
+                if not core.in_owner_write():
+                    return engram_revision._cascade_unblock_on_derive_refusal(conn, refusal, ids)
+                targets = engram_revision._derive_refusal_targets(conn, refusal, ids)
+                if targets:
+                    refusal[_REFUSAL_TARGETS_KEY] = targets
+                return refusal
+
+            block = _with_unblock_guidance(block, unblock_step)
+            if events is not None:
+                events.append(("blocked", {
+                    "supporting_ids_count": len(ids),
+                    "reasoning_type": reasoning_type,
+                    "result_status": block.get("status", "blocked"),
+                }))
             return json.dumps(block)
 
         conn.commit()
@@ -308,7 +393,9 @@ def _derive_impl(
         # writer-side displacement; fresh-conn alone FALSE-ALARMS on
         # reader-side corruption. Disagreement is reported, not guessed.
         # See core.verify_write_durability.
-        _verdict, _durability = core.verify_write_durability(conn, success["node_id"])
+        # Under an owner write (#2652) the commit above is the owner's, which reads back after it.
+        _verdict, _durability = ((core.DURABILITY_DURABLE, {}) if core.in_owner_write()
+                                 else core.verify_write_durability(conn, success["node_id"]))
         if _verdict != core.DURABILITY_DURABLE:
             _indeterminate = _verdict == core.DURABILITY_INDETERMINATE
             return json.dumps({
@@ -369,45 +456,14 @@ def _derive_impl(
         if _overrun:  # #3537
             result["recall_summary_overrun"] = _overrun
 
-        # --- engram.tool.engram_call event — success path (DESIGN.md §4.2) ---
-        # alpha #2574 WS5: see the blocked-path site above for the full
-        # protection/outcome-recording rationale (identical shape here).
-        _site = "server.engram_derive.created"
-        try:
-            _had_emitter = Emitter.get() is not None
-            _uid = emit_if_initialized(
-                event_type="engram.tool.engram_call",
-                level=1,
-                data={
-                    "tool_name": "engram_derive",
-                    "supporting_ids_count": len(ids),
-                    "reasoning_type": success["reasoning_type"],
-                    "premise_validation_warnings": success.get("structure_warnings") or [],
-                    "result_status": "created",
-                    "result_node_id": success["node_id"],
-                },
-                site="server.engram_derive.created",
-            )
-            write_telemetry_record(
-                manifest_id=_site,
-                event_type="engram.tool.engram_call",
-                fields={
-                    "outcome": (
-                        "delivered" if _uid is not None
-                        else "dropped" if _had_emitter
-                        else "no_emitter"
-                    )
-                },
-            )
-        except Exception:
-            try:
-                write_telemetry_record(
-                    manifest_id=_site,
-                    event_type="engram.tool.engram_call",
-                    fields={"outcome": "init_failed"},
-                )
-            except Exception:
-                pass
+        # The event is the caller's: the owner runs this body too, and it is not the process that was called.
+        if events is not None:
+            events.append(("created", {
+                "supporting_ids_count": len(ids),
+                "reasoning_type": success["reasoning_type"],
+                "warnings": success.get("structure_warnings") or [],
+                "node_id": success["node_id"],
+            }))
 
         return json.dumps(result)
     finally:
@@ -434,7 +490,7 @@ def _emit_contradict_event(node_id_a: str, node_id_b: str, node_id: str) -> None
     # target_id captures both conflicting nodes; the new contradiction node
     # id is emitted as result_node_id. Includes both node IDs since
     # contradictions link two targets (not a single "target").
-    # alpha #2574 WS5: see _derive_impl's blocked-path site (above, this
+    # alpha #2574 WS5: see `_emit_derive_blocked` (above, this
     # file) for the full protection/outcome-recording rationale.
     _site = "server.engram_contradict"
     try:

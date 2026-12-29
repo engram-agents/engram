@@ -65,7 +65,8 @@ FOCUS_WRITE_OPS = frozenset({
 
 #: The tools that CREATE a node the owner runs (unit S-4.3 of #2652), each op named for its tool, behind their own
 #: flag. A create hands out an id, so a replay of a row with no read-back verdict still answers with its reply.
-CREATE_WRITE_OPS = frozenset({"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict"})
+CREATE_WRITE_OPS = frozenset({"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict",
+                              "engram_derive"})
 
 #: Every op in the owner's WRITE_METHODS is in exactly one of these two.
 RECORDING_OPS = frozenset({

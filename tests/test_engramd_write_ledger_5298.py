@@ -654,7 +654,7 @@ def test_h_every_write_method_is_classified_exactly_once():
     assert not lg.RECORDING_OPS & set(lg.OFF_LEDGER_OPS)
     assert all(isinstance(reason, str) and reason for reason in lg.OFF_LEDGER_OPS.values())
     # the fourteen tool writes have their ledger cases in the test_s41_*_5437.py files
-    assert lg.RECORDING_OPS == set(RECORDING) | TOOL_WRITE_NAMES | FOCUS_WRITE_NAMES | {"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict"}, "a new recording op needs a case in this file"
+    assert lg.RECORDING_OPS == set(RECORDING) | TOOL_WRITE_NAMES | FOCUS_WRITE_NAMES | {"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict", "engram_derive"}, "a new recording op needs a case in this file"
 
 
 def test_h_every_recording_ops_guard_admits_the_ledger_and_writes_one_row(case):

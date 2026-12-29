@@ -1,7 +1,7 @@
 """The bodies and registries of the fourteen in-place-update and edge tools (#5437, unit S-4.1 of #2652) and of
 the six focus tools that write (#5449, unit S-4.2; flag `engramd.focus_via_owner`), and of the node-creating tools
 (unit S-4.3 of #2652; flag `engramd.creates_via_owner`; `engram_ask`, `engram_goal_tension`,
-`engram_add_conjecture` and `engram_contradict` so far).
+`engram_add_conjecture`, `engram_contradict` and `engram_derive` so far).
 
 The decorated wrappers stay in `server.py` with the same name, signature and docstring. Each calls `run_body` here
 (flag `engramd.updates_via_owner` OFF, the default) or asks the engramd owner to run it (flag ON). The owner calls
@@ -41,7 +41,10 @@ FOCUS_WRITES = FOCUS_WRITE_OPS
 CREATE_WRITES = CREATE_WRITE_OPS
 #: The reply key that holds the id each create hands out.
 CREATED_ID_KEYS = {"engram_ask": "question_id", "engram_goal_tension": "tension_id",
-                   "engram_add_conjecture": "conjecture_id", "engram_contradict": "contradiction_id"}
+                   "engram_add_conjecture": "conjecture_id", "engram_contradict": "contradiction_id",
+                   "engram_derive": "derivation_id"}
+#: The key of a blocked derive's unblock targets in the body's reply; the owner moves it out of the reply.
+REFUSAL_TARGETS_KEY = _derive_mod._REFUSAL_TARGETS_KEY
 
 _DEACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
 _ACTIVATE_GOAL_FIELDS = frozenset({"goal_id", "reason"})
@@ -68,6 +71,9 @@ _GOAL_TENSION_FIELDS = frozenset({"goal_id_a", "goal_id_b", "description", "anal
 _ADD_CONJECTURE_FIELDS = frozenset({
     "claim", "basis", "initial_confidence", "context_ids", "recall_summary", "recall_keywords"})
 _CONTRADICT_FIELDS = frozenset({"node_id_a", "node_id_b", "description", "root_cause"})
+_DERIVE_FIELDS = frozenset({
+    "claim", "supporting_ids", "logical_chain", "reasoning_type", "derivation_mode", "context_ids", "use_stale",
+    "use_contested", "warrant", "recall_summary", "recall_keywords"})
 
 
 # --- the bodies -------------------------------------------------------------------------------------------
@@ -340,6 +346,13 @@ def engram_contradict(payload_json, finish):
     return finish(_derive_mod._contradict_impl(**params))
 
 
+def engram_derive(payload_json, finish):
+    params, err = _checked(payload_json, _DERIVE_FIELDS)
+    if err:
+        return err
+    return finish(_derive_mod._derive_impl(**params))
+
+
 def _filled(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -382,7 +395,30 @@ def new_node_fields(tool: str, params: dict) -> "dict | None":
                 and params["node_id_a"] != params["node_id_b"]):
             return {"node_type": "contradiction",
                     "claim": _derive_mod._contradiction_claim(params["description"], params.get("root_cause"))}
+    if tool == "engram_derive":
+        return _derivation_fields(params)
     return None
+
+
+def _derivation_fields(params: dict) -> "dict | None":
+    """`new_node_fields` for `engram_derive`: None for each refusal `_derive_impl` makes from the params alone (and for
+    a value it raises on there)."""
+    warrant, chain = params.get("warrant", ""), params.get("logical_chain", "")
+    reasoning_type = params.get("reasoning_type", "")
+    supporting = params.get("supporting_ids", "")
+    if not (all(isinstance(params.get(key, False), bool) for key in ("use_stale", "use_contested"))
+            and (not warrant or isinstance(warrant, str))
+            and _filled(params.get("claim")) and isinstance(chain, str)
+            and (not reasoning_type or (isinstance(reasoning_type, str) and reasoning_type in core.REASONING_TYPES))
+            and (not supporting or isinstance(supporting, (str, list)))):
+        return None
+    summary, keywords, _, _, error = core._validate_recall_fields(
+        params.get("recall_summary"), params.get("recall_keywords"))
+    ids = _derive_mod._derive_ids(supporting)
+    if error or not ids or len(set(ids)) != len(ids):
+        return None
+    return {"node_type": "derivation", "claim": params["claim"], "recall_summary": summary or None,
+            "recall_keywords": json.dumps(keywords) if keywords else None}
 
 
 def run_body(tool: str, payload_json: str, finish=None) -> str:
@@ -440,6 +476,8 @@ def run_body(tool: str, payload_json: str, finish=None) -> str:
         return engram_add_conjecture(payload_json, finish)
     if tool == "engram_contradict":
         return engram_contradict(payload_json, finish)
+    if tool == "engram_derive":
+        return engram_derive(payload_json, finish)
     raise KeyError(tool)
 
 
@@ -473,6 +511,7 @@ RETRY_CLASSES = {
     "engram_goal_tension": "appends",  # a second run creates a second tension
     "engram_add_conjecture": "appends",  # a second run creates a second conjecture
     "engram_contradict": "appends",  # a second run creates a second contradiction
+    "engram_derive": "appends",  # a second run creates a second derivation
 }
 
 _LIST_FOCUSED, _FOCUS_SETS = "engram_list_focused", "engram_focus_sets"
@@ -518,7 +557,8 @@ def retry_remedy(tool: str, params: dict) -> str:
 SEARCH_TOOL = "engram_query"
 #: The text of a create that a search can be made with, per tool.
 _CREATED_TEXT_FIELDS = {"engram_ask": "question", "engram_goal_tension": "description",
-                        "engram_add_conjecture": "claim", "engram_contradict": "description"}
+                        "engram_add_conjecture": "claim", "engram_contradict": "description",
+                        "engram_derive": "claim"}
 
 
 def search_step(tool: str) -> str:
@@ -689,6 +729,13 @@ REPLY_FIELDS = {
         "status contradiction_id embedding_failure conflicts conflicts.node_a.id conflicts.node_b.id",
         "description root_cause embedding_failure.detail embedding_failure.message",
         "conflicts.node_a.claim conflicts.node_b.claim"),
+    # The three read-back fields hold stored text or ids: `structure_warnings` can carry a premise's stored column,
+    # `context_nodes` is the passed ids that got an edge, `built_on_contested` is what the node recorded.
+    "engram_derive": _fields(
+        "status derivation_id confidence reasoning_type reasoning_class utility_bumped_count embedding_failure",
+        "claim logical_chain_preview supporting_nodes use_stale_retired recall_summary_overrun "
+        "embedding_failure.detail embedding_failure.message",
+        "context_nodes structure_warnings built_on_contested"),
 }
 
 # --- the focus replies ------------------------------------------------------------------------------------
@@ -952,6 +999,13 @@ def echo_values(tool: str, params: dict) -> dict:
     if tool == "engram_contradict":
         return {"description": params.get("description"),
                 "root_cause": params.get("root_cause") or _derive_mod._ROOT_CAUSE_NOT_ANALYZED}
+    if tool == "engram_derive":
+        summary = core._validate_recall_fields(params.get("recall_summary"), None)[0]
+        return {"claim": params.get("claim"),
+                "logical_chain_preview": params.get("logical_chain", "")[:200],
+                "supporting_nodes": _derive_mod._derive_ids(params.get("supporting_ids", "")),
+                "use_stale_retired": core.USE_STALE_RETIRED_NOTICE,
+                "recall_summary_overrun": core._recall_summary_overrun_note(len(summary or ""))}
     if tool in ("engram_register_exemplar", "engram_lesson_register_incident"):
         return {"edge.note": params.get("note") or None}
     return {}
@@ -962,11 +1016,39 @@ def _node(conn, node_id) -> "tuple | None":
     return None if row is None else (row[0], row[1], row[2], row[3])
 
 
-def store_values(conn, tool: str, form: dict) -> dict:
+def _derive_store_values(conn, form: dict, params: dict) -> dict:
+    """The `store_read` fields of a derive reply. `context_nodes`: the passed ids, in the passed order, each once, that
+    have a context edge from the new node. `structure_warnings`: computed again from the current store."""
+    node_id = form.get("derivation_id")
+    node = _node(conn, node_id)
+    if node is None:
+        return {}
+    out: dict = {
+        "context_nodes": [
+            cid for cid in dict.fromkeys(_derive_mod._ask_context_ids(params.get("context_ids", "")))
+            if _bindable(cid) and conn.execute(
+                "SELECT 1 FROM edges WHERE source_id = ? AND target_id = ? AND relation IN ('about', 'cites')",
+                (node_id, cid)).fetchone()],
+    }
+    if "structure_warnings" in form:
+        warnings = core._validate_reasoning_structure(
+            conn, form["reasoning_type"], _derive_mod._derive_ids(params.get("supporting_ids", "")))
+        if warnings:
+            out["structure_warnings"] = warnings
+    if "built_on_contested" in form:
+        contested = core._metadata_dict(node[1]).get("built_on_contested")
+        if contested:
+            out["built_on_contested"] = contested
+    return out
+
+
+def store_values(conn, tool: str, form: dict, params: "dict | None" = None) -> dict:
     """The `store_read` fields of the reply `form` describes, read from the committed store. A field whose node
-    is no longer there is left out."""
+    is no longer there is left out. `params`: the call's own params (`engram_derive` needs them)."""
     if tool in FOCUS_WRITES:
         return _focus_store_values(conn, form)
+    if tool == "engram_derive":
+        return _derive_store_values(conn, form, params or {})
     out: dict = {}
     if tool == "engram_update_task":
         node = _node(conn, form.get("task_id"))
