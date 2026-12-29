@@ -26,7 +26,7 @@ from _s43_harness import (BLOCK_EPOCH, BLOCK_FAILURE, BLOCK_SHA, BLOCK_VECTOR, B
                           CT_ID, CT_PAYLOADS, CT_REFUSALS, FLAG_KEY, NO_DISTANCE_VECTORS, NOT_ANALYZED,
                           PLANT, REASON_BLOCK, REASON_DIMENSION, REASON_EPOCH, REASON_NON_FINITE, REASON_NORM,
                           REASON_TEXT, REGISTRY, block_reward, block_vector_store, claim_of, contradictions, ct_block,
-                          ct_edges, ct_full, ct_other, ct_plain, ct_refused, ct_send, ct_text, ct_twice, ct_utility,
+                          ct_edges, ct_full, ct_is_refusal, ct_other, ct_plain, ct_refused, ct_send, ct_text, ct_utility,
                           edges_from, env, failure_block, fake_vector, flag_row, leftover_flag, params, reply_of, sha,
                           skip_settle_once, utility, vec_rows)
 from test_s41_owner_5437 import _CHILD, with_fault
@@ -95,25 +95,15 @@ def test_control_every_payload_creates_one_contradiction_as_today(env, name, pay
 
 @pytest.mark.parametrize("name,payload,error,prepare", CT_REFUSALS, ids=REFUSAL_IDS)
 def test_control_every_refusal_is_todays_and_writes_nothing(env, name, payload, error, prepare):
+    """CONTROL, except the three rows that name one node twice: their refusal comes with the fix of issue 5513, so
+    they are red until it is merged."""
     env.arm()
     env.set_flag(ABSENT)
     prepare(env.home, env.ids)
     before, caches = store_rows(env.home), cache_bytes(env.home)
-    assert env.call(CONTRADICT, env.text(payload)) == json.dumps({"error": error(env.ids)})
+    said = env.call(CONTRADICT, env.text(payload))
+    assert ct_is_refusal(said, error(env.ids)), said
     assert store_rows(env.home) == before and cache_bytes(env.home) == caches
-
-
-def test_control_one_node_named_twice_raises_today_and_writes_nothing(env):
-    """CONTROL. No check of the body answers this: the second edge breaks the edges' uniqueness."""
-    env.arm()
-    env.set_flag(ABSENT)
-    before = store_rows(env.home)
-    try:
-        said = env.call(CONTRADICT, env.text(ct_twice))
-    except sqlite3.IntegrityError as exc:  # the wrapper may let it out
-        said = str(exc)
-    assert '"created"' not in said and "UNIQUE" in said, said
-    assert store_rows(env.home) == before
 
 
 def test_control_the_template_has_no_contradiction_and_no_ledger_row(env):
@@ -258,30 +248,10 @@ def test_pin6_a_refusal_on_the_wire_is_todays_and_leaves_nothing(env, name, payl
     good = {**ct_full(env.ids), "node_id_a": env.ids["o5"], "node_id_b": env.ids["o6"]}
     with env.owner() as o:
         answer = ct_send(env, o, payload(env.ids), "cell-refused")
-        assert reply_of(answer) == {"error": error(env.ids)}, answer
+        assert answer["status"] == "ok" and ct_is_refusal(answer["result"]["reply"], error(env.ids)), answer
         _nothing_written(env, before)
         assert cache_bytes(env.home) == caches
         assert reply_of(ct_send(env, o, good, "cell-refused"))["status"] == "created"
-
-
-@requires_linux_owner
-@pytest.mark.parametrize("block", ["good", "embedder_down", "skipped"])
-def test_pin6_one_node_named_twice_writes_nothing_on_the_wire(env, block):
-    """The server cannot be trusted to filter it: a direct call is refused (`rejected`, never `ok`, no `commit`) and
-    leaves no node, edge, reward, flag, id or ledger row, and the same id then succeeds. Wrong builds: the answer
-    `internal_error`, which the server must read as outcome-unknown; `INSERT OR IGNORE` for the second edge (a
-    contradiction with one side); the node committed before the edges. What the agent is told is the server cell's."""
-    env.arm()
-    leftover_flag(env.home)
-    before = store_rows(env.home)
-    payload = ct_twice(env.ids)
-    sent = {"good": None, "embedder_down": failure_block(), "skipped": {"skipped": True}}[block]
-    with env.owner() as o:
-        answer = ct_send(env, o, payload, "cell-twice", block=sent)
-        assert answer["status"] == "rejected" and not answer.get("commit"), answer
-        assert answer["reason"] not in ("unknown_operation", "internal_error"), answer
-        _nothing_written(env, before)
-        assert reply_of(ct_send(env, o, ct_full(env.ids), "cell-twice"))["status"] == "created"
 
 
 @requires_linux_owner

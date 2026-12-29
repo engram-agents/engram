@@ -601,6 +601,19 @@ def _ct_successor(node_id: str) -> str:
     return f"Its current successor is '{node_id}' — contradict that node instead."
 
 
+#: the refusal of one node named twice (issue 5513, fixed in the shared body by its own change): the wording is that
+#: change's, so only this phrase is asserted.
+TWO_NODES = "two different nodes"
+
+
+def ct_is_refusal(reply: str, error: str) -> bool:
+    """`reply` (the tool's reply string) is exactly a refusal saying `error`. For `TWO_NODES` the phrase is enough."""
+    said = json.loads(reply)
+    if error != TWO_NODES:
+        return reply == json.dumps({"error": error})
+    return set(said) == {"error"} and TWO_NODES in said["error"].lower()
+
+
 def mark_superseded(home, old: str, new: str) -> None:
     execute(home, "UPDATE nodes SET is_current = 0, superseded_by = ? WHERE id = ?", (new, old))
 
@@ -609,9 +622,10 @@ def _no_prepare(home, i) -> None:
     return None
 
 
-#: (name, payload, today's exact error, prepare(home, ids)). `o4` is not current in every arm. The `order_` rows
-#: carry two faults and fix the ORDER of the checks: the three required fields, both nodes exist (a then b), both are
-#: claim-bearing (a then b), both are current (a then b).
+#: (name, payload, the error, prepare(home, ids)). The error is today's exact text, except `TWO_NODES`. `o4` is not
+#: current in every arm. The `order_` rows carry two faults and fix the ORDER of the checks: the three required
+#: fields, the two ids differ, both nodes exist (a then b), both are claim-bearing (a then b), both are current (a
+#: then b).
 CT_REFUSALS = [
     ("a_absent", lambda i: {k: v for k, v in ct_full(i).items() if k != "node_id_a"}, lambda i: _CT_A_REQUIRED),
     ("a_empty", lambda i: {**ct_full(i), "node_id_a": ""}, lambda i: _CT_A_REQUIRED),
@@ -637,10 +651,11 @@ CT_REFUSALS = [
      lambda i: _ct_not_current(i["o2"], _ct_successor(i["o3"])), lambda home, i: mark_superseded(home, i["o2"], i["o3"])),
     ("chain_ends_not_current", lambda i: {**ct_full(i), "node_id_a": i["o2"]}, lambda i: _ct_not_current(i["o2"]),
      lambda home, i: mark_superseded(home, i["o2"], i["o4"])),
+    ("same_node_twice", lambda i: {**ct_full(i), "node_id_b": i["o0"]}, lambda i: TWO_NODES),
     ("same_retracted_node_twice", lambda i: {**ct_full(i), "node_id_a": i["o4"], "node_id_b": i["o4"]},
-     lambda i: _ct_not_current(i["o4"])),
+     lambda i: TWO_NODES),
     ("same_wrong_type_node_twice", lambda i: {**ct_full(i), "node_id_a": i["person"], "node_id_b": i["person"]},
-     lambda i: _ct_wrong_type(i["person"], "person")),
+     lambda i: TWO_NODES),
     ("order_a_before_b_required", lambda i: {**ct_full(i), "node_id_a": "", "node_id_b": ""},
      lambda i: _CT_A_REQUIRED),
     ("order_b_before_description", lambda i: {**ct_full(i), "node_id_b": "", "description": ""},
@@ -662,18 +677,14 @@ CT_REFUSALS = [row if len(row) == 4 else (*row, _no_prepare) for row in CT_REFUS
 
 #: the refusals decided from the params alone: the server can know them without opening the store.
 CT_PARAM_ONLY_REFUSALS = ("a_absent", "a_empty", "a_blank", "a_null", "a_zero", "b_empty", "b_blank",
-                          "description_absent", "description_blank")
+                          "description_absent", "description_blank", "same_node_twice")
+#: the rows refused for naming one node twice. The server may refuse them itself or let the owner run the body.
+CT_SAME_NODE = ("same_node_twice", "same_retracted_node_twice", "same_wrong_type_node_twice")
 
 
 def ct_refused(i) -> dict:
     """One refusal that needs the store."""
     return {**ct_full(i), "node_id_b": "no-such-b"}
-
-
-def ct_twice(i) -> dict:
-    """One node named twice. Today no check answers this: the second edge breaks the edges' uniqueness and the call
-    raises with nothing committed."""
-    return {**ct_full(i), "node_id_b": i["o0"]}
 
 
 def ct_block(env, payload: dict, **changes) -> dict:

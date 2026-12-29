@@ -18,11 +18,12 @@ from _owner_platform import requires_linux_owner
 from _s41_harness import (ABSENT, FakeOwner, OpenSpy, all_keys, asked_owner, cache_bytes, execute, ledger_rows,
                           normalised, served, store_rows, tool_writes)
 from _s43_harness import (BLOCK_EPOCH, BLOCK_SHA, BLOCK_SKIPPED, BLOCK_VECTOR, BOUNDARY_VECTOR, CITE_SENTENCE,
-                          CONTRADICT, CT_ID, CT_PARAM_ONLY_REFUSALS, CT_PAYLOADS, CT_REFUSALS, DIMENSION, FLAG_KEY,
+                          CONTRADICT, CT_ID, CT_PARAM_ONLY_REFUSALS, CT_PAYLOADS, CT_REFUSALS, CT_SAME_NODE, DIMENSION, FLAG_KEY,
                           NO_DISTANCE_VECTORS, NOT_ANALYZED, PARAM_BLOCK, PLANT, REACHED_EVENT, REASON_DIMENSION,
                           REASON_EPOCH, REASON_NON_FINITE, REASON_NORM, REASON_TEXT, SEARCH_TOOL, TEXT_BUILDER,
-                          block_reward, block_vector_store, contradictions, ct_edges, ct_full, ct_other, ct_plain,
-                          ct_refused, ct_text, ct_twice, ct_utility, edges_from, env, fake_vector, flag_row,
+                          block_reward, block_vector_store, contradictions, ct_edges, ct_full, ct_is_refusal, ct_other,
+                          ct_plain,
+                          ct_refused, ct_text, ct_utility, edges_from, env, fake_vector, flag_row,
                           leftover_flag, sha, skip_settle_once, vec_rows)
 from test_s43_ask_server_5473 import _answers, _lost
 
@@ -43,6 +44,14 @@ def on_call(env, owner, text) -> str:
     reply = env.call(CONTRADICT, text)
     asked_owner(owner, CONTRADICT)
     return reply
+
+
+def refused_call(env, owner, name, text) -> str:
+    """A flag-ON call that will be refused. One node named twice can be refused from the params, so the owner need not
+    be asked; a cell that uses this proves the flag is honoured with a later `on_call`."""
+    if name in CT_SAME_NODE:
+        return env.call(CONTRADICT, text)
+    return on_call(env, owner, text)
 
 
 def off_arm(env, mp, payload_json, prepare=None, with_embedder=True, **embedder):
@@ -201,52 +210,13 @@ def test_pin6_a_refusal_is_the_same_on_and_off_and_leaves_no_row(env, monkeypatc
         env.embedder(monkeypatch)
         events = _recorded(env, monkeypatch)
         store, caches = store_rows(home), cache_bytes(home)
-        on = on_call(env, o, text)  # the owner answers a refusal, the required-field ones included
-        assert on == off == json.dumps({"error": error(env.ids)})
+        on = refused_call(env, o, name, text)  # the owner answers the others, the required-field ones included
+        assert on == off and ct_is_refusal(on, error(env.ids)), (on, off)
         assert store_rows(home) == store and cache_bytes(home) == caches
         assert ledger_rows(home, CONTRADICT) == [] and events == [], events
         retry = json.loads(on_call(env, o, good))
     assert retry["status"] == "created", retry
     assert len(ledger_rows(home, CONTRADICT)) == 1
-
-
-#: what a definite failure must not say: that the outcome is open, or that the agent should read back or send again.
-NOT_DEFINITE = ("pending", "unverified", "indeterminate", "unknown", "durability", "may have", "may or may not",
-                "cannot be confirmed", "re-verif", "read it back", "read the current state", "search for it",
-                "engram_inspect", "engram_query", "retry", "resend", "try again", "call again", "send it again",
-                "repeat the call", "then repeat")
-
-
-@pytest.mark.parametrize("fail", [0, -1], ids=["good_vector", "embedder_down"])
-def test_pin6_one_node_named_twice_is_a_definite_failure_with_the_flag_on(env, monkeypatch, fail):
-    """The design seat's ruling: today's missing refusal stays as it is with the flag OFF (its own issue), and with the
-    flag ON the agent gets a DEFINITE failure: nothing was written, with no word that the outcome is open and no
-    invitation to read back or send again ("do not retry" is allowed). No node, edge, reward, flag, ledger row or
-    tool event.
-
-    Named wrong builds: the owner's catch-all answer reaching the agent as "the outcome is unknown ... may have
-    committed"; and today's `<op>_write_failed` answer passed through with its remedy "retry with the SAME
-    request_id", which the agent cannot do and which would fail again. Also: one side of the contradiction kept.
-
-    Where the refusal is made (the owner, or the server comparing the two ids) is left open, and so is whether the
-    server embeds first: with the flag ON it embeds before the owner can refuse anything."""
-    with env.on() as o:
-        home = env.home
-        leftover_flag(home)
-        env.embedder(monkeypatch, fail=fail)
-        events = _recorded(env, monkeypatch)
-        before = store_rows(home)
-        reply = json.loads(env.call(CONTRADICT, env.text(ct_twice)))  # a reply, not an exception
-        assert reply.get("status") in (None, "rejected"), reply
-        assert not set(reply) & {CT_ID, "commit", "durability", "attempted", "conflicts"}, reply
-        said = json.dumps(reply).lower()
-        assert "nothing was written" in said, reply
-        for allowed in ("do not retry", "do not resend"):
-            said = said.replace(allowed, "")
-        assert not [w for w in NOT_DEFINITE if w in said], ([w for w in NOT_DEFINITE if w in said], reply)
-        assert store_rows(home) == before and ledger_rows(home, CONTRADICT) == []
-        assert events == [], events
-        on_call(env, o, env.text(ct_plain))  # the flag is honoured at all
 
 
 @pytest.mark.parametrize("key", ["node_id", "id", CT_ID, "confidence", "session_id", "session_key", "home",
@@ -509,9 +479,10 @@ def test_c11_a_refused_call_changes_no_flag(env, monkeypatch, name, payload, err
         prepare(home, env.ids)
         env.embedder(monkeypatch, fail=fail)
         before = store_rows(home)
-        reply = json.loads(on_call(env, o, env.text(payload)))
-        assert reply == {"error": error(env.ids)}, reply
+        reply = refused_call(env, o, name, env.text(payload))
+        assert ct_is_refusal(reply, error(env.ids)), reply
         assert store_rows(home) == before and ledger_rows(home, CONTRADICT) == []
+        on_call(env, o, env.text({**ct_plain(env.ids), "node_id_a": env.ids["o5"], "node_id_b": env.ids["o6"]}))
 
 
 @pytest.mark.parametrize("name,payload,error,prepare",
@@ -519,12 +490,14 @@ def test_c11_a_refused_call_changes_no_flag(env, monkeypatch, name, payload, err
                          ids=[r[0] for r in CT_REFUSALS if r[0] in CT_PARAM_ONLY_REFUSALS])
 def test_a_call_refused_from_its_params_is_not_embedded(env, monkeypatch, name, payload, error, prepare):
     """The refusals the server can see without the store. (One that needs the store is embedded first: the server
-    opens none.) Wrong build: the server embedding without looking at the three required fields."""
+    opens none.) Wrong build: the server embedding without looking at the three required fields or whether the two
+    ids differ."""
     with env.on() as o:
         fake = env.embedder(monkeypatch)
-        reply = json.loads(on_call(env, o, env.text(payload)))
-    assert reply == {"error": error(env.ids)}, reply
-    assert fake.embeds == [], fake.embeds
+        reply = refused_call(env, o, name, env.text(payload))
+        assert ct_is_refusal(reply, error(env.ids)), reply
+        assert fake.embeds == [], fake.embeds
+        on_call(env, o, env.text(ct_plain))  # the flag is honoured at all
 
 
 @pytest.mark.parametrize("field", ["description", "root_cause"])
