@@ -31,6 +31,7 @@ import inspect
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -719,9 +720,13 @@ def test_failed_capture_is_recorded_as_no_backup(env, failure):
     assert record["backup_ok"] is False
 
 
-def test_returned_capture_error_is_reported_and_recorded_as_no_backup(env):
-    """The copy's real failure shape: it RETURNS ``{"error": ...}``, it does not
-    raise. Whether another capture runs afterwards is not pinned here."""
+def _record(env):
+    return json.loads((env.home / "compact" / "last-checkpoint.json").read_text(encoding="utf-8"))
+
+
+def _copy_returns_an_error(env, seam):
+    """Make the per-turn capture RETURN ``{"error": ...}``, its real failure shape.
+    For the owner's copy: flag on, and an owner that answers with a real copy."""
     env.use_async_path()
     calls = []
 
@@ -729,12 +734,82 @@ def test_returned_capture_error_is_reported_and_recorded_as_no_backup(env):
         calls.append(1)
         return {"error": "capture failed"}
 
-    env.monkeypatch.setattr(env.worker, "write_durable_snapshot", failed)
+    env.monkeypatch.setattr(env.worker, seam, failed)
+    if seam == "adopt_owner_snapshot":
+        def owner(dest):
+            source = sqlite3.connect(str(env.core.DB_PATH))
+            copy = sqlite3.connect(str(dest))
+            try:
+                source.backup(copy)
+            finally:
+                copy.close()
+                source.close()
+            return "owner", None
+
+        env.monkeypatch.setattr(env.core, "_commit_snapshot_flag_on", lambda: True)
+        env.monkeypatch.setattr(env.core, "_ask_owner_for_snapshot", owner)
+    return calls
+
+
+def _key_naming_the_first_path(version_control, text):
+    others = {"reason", "sql_dump_error", "db_backup", "binary_backup"}
+    return [k for k, v in version_control.items() if k not in others and isinstance(v, str) and text in v]
+
+
+@pytest.mark.parametrize("seam", ["write_durable_snapshot", "adopt_owner_snapshot"])
+@pytest.mark.parametrize("daily_copy", ["written", "already-there"])
+def test_verdict_returned_error_with_a_good_fallback_is_a_backup_and_names_the_error(env, seam, daily_copy):
+    if daily_copy == "already-there":
+        env.use_async_path()
+        env.nap("first of the day")
+        assert _record(env)["backup_ok"] is True
+    calls = _copy_returns_an_error(env, seam)
+    version_control = env.nap()["version_control"]
+    assert calls, "the seam was not reached"
+    assert "sql_dump" in version_control and "sql_dump_error" not in version_control, version_control
+    assert ("skipped" in version_control["db_backup"]) is (daily_copy == "already-there")
+    assert _key_naming_the_first_path(version_control, "capture failed"), f"first error not named: {version_control}"
+    assert _record(env)["backup_ok"] is True
+
+
+@pytest.mark.parametrize("seam", ["write_durable_snapshot", "adopt_owner_snapshot"])
+def test_verdict_returned_error_with_a_failed_dump_is_no_backup_and_names_both(env, seam):
+    calls = _copy_returns_an_error(env, seam)
+    import engram_backup
+
+    def boom(*args, **kwargs):
+        raise OSError("dump failed too")
+
+    env.monkeypatch.setattr(engram_backup, "dump_stripped", boom)
     reply = env.nap()
     assert calls
-    assert "capture failed" in _vc_text(reply), "the reply does not carry the failure"
-    record = json.loads((env.home / "compact" / "last-checkpoint.json").read_text(encoding="utf-8"))
-    assert record["backup_ok"] is False
+    assert "capture failed" in _vc_text(reply) and "dump failed too" in _vc_text(reply)
+    assert _record(env)["backup_ok"] is False
+
+
+def test_verdict_git_unavailable_captures_nothing_and_is_no_backup(env):
+    env.monkeypatch.setattr(env.core, "_git_available", False)
+    env.monkeypatch.setattr(env.core, "_init_git", lambda: None)
+    reply = env.nap()
+    assert "git unavailable" in _vc_text(reply)
+    assert list(env.home.glob("db-backup/**/*.db")) == [], "the premise: nothing was captured"
+    assert _record(env)["backup_ok"] is False
+
+
+@pytest.mark.parametrize("version_control,healthy", [
+    (None, False),
+    ({}, False),
+    ({"git_committed": False, "reason": "anything"}, False),
+    ({"db_backup": {"path": "daily.db"}}, False),
+    ({"sql_dump": {}}, False),
+    ({"sql_dump": {}, "db_backup": {"error": "disk full"}}, False),
+    ({"binary_backup": {"error": "x"}, "db_backup": {"path": "daily.db"}}, False),
+    ({"sql_dump": {}, "db_backup": {"path": "daily.db"}}, True),
+    ({"sql_dump": {}, "db_backup": {"skipped": "same-day copy exists"}}, True),
+    ({"binary_backup": {"path": "turn.db"}, "db_backup": {"skipped": "same-day copy exists"}}, True),
+])
+def test_verdict_needs_evidence_of_a_capture_and_of_the_daily_copy(env, version_control, healthy):
+    assert sys.modules["engram_lifecycle"]._backup_ok(version_control) is healthy
 
 
 @pytest.mark.parametrize("path", ["async", "sync"])
