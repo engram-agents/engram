@@ -1692,6 +1692,49 @@ def _preflight_file_evidence(url: str, quoted_text: str, *, content_hash: str = 
         source_repo=source_repo, repo_path=repo_path)
 
 
+# lifetime (#5357): how long the writer says an observation is worth showing.
+# Recorded and asked for only; recall, confidence and forgetting do not read it.
+_LIFETIME_VALUES = ("LASTING", "STATE", "LOG")
+# Shared by the single reply and the batch reply.
+_LIFETIME_ASK = (
+    "Say LASTING, STATE or LOG on the next observation "
+    '(engram-observe skill, "How to label a note").'
+)
+_LIFETIME_MISSING_LINE = "lifetime not given. " + _LIFETIME_ASK
+_LIFETIME_BATCH_NAMED_MAX = 10
+
+
+def _parse_lifetime(value) -> "tuple[Optional[str], Optional[str]]":
+    """``(stored value, error)`` for a payload's ``lifetime``.
+
+    Missing (None, or a string that is empty after trimming) is ``(None, None)``.
+    A value in any letter case is returned in capitals. Anything else is an
+    error naming the three values. ``isascii`` keeps out letters that only
+    upper-case into the words (the long s).
+    """
+    if value is None:
+        return None, None
+    if isinstance(value, str):
+        word = value.strip()
+        if not word:
+            return None, None
+        if word.isascii() and word.upper() in _LIFETIME_VALUES:
+            return word.upper(), None
+    return None, (
+        f"Invalid lifetime {value!r}. Accepted values: LASTING, STATE or LOG, "
+        "or omit / pass null."
+    )
+
+
+def _lifetime_batch_line(indexes: list) -> str:
+    """The batch reply's one line: the created items that gave no lifetime."""
+    named = ", ".join(str(i) for i in indexes[:_LIFETIME_BATCH_NAMED_MAX])
+    rest = len(indexes) - _LIFETIME_BATCH_NAMED_MAX
+    if rest > 0:
+        named += f" and {rest} more"
+    return f"lifetime not given for items {named}. {_LIFETIME_ASK}"
+
+
 def _add_observation_impl(
     quoted_text: str = "",
     interpretation: str = "",
@@ -1714,6 +1757,7 @@ def _add_observation_impl(
     standpoint_lineage: str = "",
     standpoint_architecture: str = "",
     fs_class=None,
+    lifetime=None,
     source_repo: str = "",
     repo_path: str = "",
     session_id: str = "",
@@ -1941,6 +1985,12 @@ def _add_observation_impl(
             )
         })
 
+    # lifetime (#5357): decided here, before the evidence write, so a refusal
+    # leaves no row.
+    _lifetime, _lifetime_error = _parse_lifetime(lifetime)
+    if _lifetime_error:
+        return json.dumps({"error": _lifetime_error})
+
     # evidence_type validation (#2606 facet 1 unit 2): closed vocabulary,
     # matching engram-snapshot's EVIDENCE_TYPE_BY_SOURCE. Not inferred from
     # content or fs_class -- the capturer (engram-snapshot, or a caller citing
@@ -2140,8 +2190,8 @@ def _add_observation_impl(
                interpretation, quote_type, confidence, confidence_history, metadata,
                standpoint_author_id, standpoint_collection_id, standpoint_override_tag,
                standpoint_lineage, standpoint_architecture, fs_class, recall_summary,
-               recall_keywords, needs_tightening, summary_missing)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               recall_keywords, needs_tightening, summary_missing, lifetime)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 node_id,
                 node_type,
@@ -2164,6 +2214,7 @@ def _add_observation_impl(
                 json.dumps(_recall_keywords) if _recall_keywords else None,
                 1 if _needs_tightening else 0,
                 1 if _summary_missing else 0,
+                _lifetime,
             ),
         )
 
@@ -2218,6 +2269,9 @@ def _add_observation_impl(
         _overrun = core._recall_summary_overrun_note(len(_recall_summary or ""))
         if _overrun:
             result["recall_summary_overrun"] = _overrun
+
+        if _lifetime is None:
+            result["lifetime_missing"] = _LIFETIME_MISSING_LINE
 
         # Handle prediction decomposition
         prediction_id = None
@@ -2664,6 +2718,7 @@ def _add_observation_batch_impl(
             - standpoint_architecture (optional): Cognitive architecture of the source's producer. Enum: transformer | vision-spatial | embodied-sensorimotor | graph-neural | human | other. Tracks architectural (not just training) diversity — Class A calibration exposure.
             - recall_summary (optional but always provide when you can): ≤140-char agent-facing recall scent — compress interpretation/claim, don't start from a blank line. Not content preservation (the full claim renders on inspect); for a multi-fact observation, name the load-bearing fact or file separate observations instead. Soft-accepted up to 279 chars (flagged needs_tightening for later cleanup); rejected at 280+ chars for that one item (other items in the batch are unaffected).
             - recall_keywords (optional but always provide when you can): JSON array of 3-6 short content keywords (never rejected regardless of count).
+            - lifetime (optional but always provide when you can): LASTING, STATE or LOG, how long the claim is worth showing. Another value rejects that one item.
         url: URL of the source document. The evidence node is auto-created or reused.
         title: Title of the source document (required if url is provided).
         domain: Source domain (auto-extracted from URL if omitted).
@@ -2728,6 +2783,7 @@ def _add_observation_batch_impl(
         return json.dumps({"error": "Provide either 'url' (+ 'title') or 'evidence_id'."})
 
     results = []
+    lifetime_missing_at = []
     for i, obs in enumerate(observations):
         if not isinstance(obs, dict):
             results.append({"index": i, "error": "Each observation must be a JSON object."})
@@ -2761,12 +2817,16 @@ def _add_observation_batch_impl(
             standpoint_lineage=obs.get("standpoint_lineage", ""),
             standpoint_architecture=obs.get("standpoint_architecture", ""),
             fs_class=obs.get("fs_class"),
+            lifetime=obs.get("lifetime"),
             source_repo=source_repo,
             repo_path=repo_path,
             recall_summary=obs.get("recall_summary", ""),
             recall_keywords=obs.get("recall_keywords"),
         ))
         r["index"] = i
+        # The batch asks once, at batch level (#5357).
+        if r.pop("lifetime_missing", None):
+            lifetime_missing_at.append(i)
         if _use_url and r.get("status") == "created":
             # Every created item cites the same url-keyed row: the first one
             # wrote it (or reused a pre-existing one), the rest reuse it.
@@ -2795,6 +2855,8 @@ def _add_observation_batch_impl(
     }
     if _batch_yellow:
         batch_result["yellow_card_warning"] = _batch_yellow
+    if lifetime_missing_at:
+        batch_result["lifetime_missing"] = _lifetime_batch_line(lifetime_missing_at)
 
     # --- engram.tool.engram_call event (DESIGN.md §4.2) ---
     # Batch-level summary event — one event for the entire batch MCP call.

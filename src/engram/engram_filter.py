@@ -106,6 +106,9 @@ ALLOWED_NODE_COLUMNS: frozenset[str] = frozenset(
         "standpoint_architecture",
         # Falsification-sensitivity class (re-executable | frozen).
         "fs_class",
+        # How long the writer said an observation is worth showing
+        # (LASTING | STATE | LOG, #5357). NULL = not said.
+        "lifetime",
         # Soft-accept quality flag for a write-time recall_summary that was
         # over the 140-char target but under the 280-char hard cap (#1952
         # PR1). Filterable on purpose — the summary-fairy sweep needs

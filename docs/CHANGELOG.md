@@ -18,6 +18,11 @@ with an `-alpha` suffix during the alpha phase.
 
 ### Added
 
+- A new observation can say how long it is worth showing: the optional field `lifetime`, one of `LASTING`,
+  `STATE` or `LOG`, on `engram_add_observation` and on each item of `engram_add_observation_batch`. It is stored
+  and can be filtered with `engram_list`; recall, confidence and forgetting do not read it. A write without it is
+  accepted, and its reply asks for it in one line (`lifetime_missing`). Older rows stay empty. The labelling rules
+  are in the engram-observe skill (part of #5357).
 - The engramd owner now runs tool reads on two connections, each with its own lock, so a slow tool no longer holds up a
   recall that is inside the limits it was measured at (part of #5297). Only the server settings
   `engramd.tool_reads_via_owner` and `engramd.embedding_reads_via_owner` reach this; both stay off. An `engram_surface`
