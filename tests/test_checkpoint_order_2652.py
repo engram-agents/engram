@@ -1,11 +1,15 @@
 """Cells for the checkpoint order change (part of #2652, unit S-4.5 (o)).
 
-The order under test: snapshot, turn counter, session-log line, health snapshot,
-diagnosis and diagnostic row, then ``git gc`` once.
+The order under test: snapshot (capture only), turn counter, session-log line,
+commit phase, health snapshot, diagnosis, diagnostic row, then ``git gc`` once.
+The commit phase is ``enqueue_job`` on the async path, and stage, commit, push on
+the sync path.
 
 Cells: T5 (the process dies, or the snapshot fails), T7 (the turn number is an
 argument and every record carries it), T10 (the snapshot step has a time bound,
-and ``git gc`` is outside it), T11 (a snapshot step that finishes late).
+and ``git gc`` is outside it), T11 (a snapshot step that finishes late). The
+last block holds the cells for the commit phase, the stuck-step report, the
+step's own connection, and captures that fail.
 Tests with ``pin`` in the name hold on the code before the change as well.
 
 Seams. Nothing here names a new product function; the patches sit on the
@@ -17,6 +21,8 @@ new order both reach:
   stay on disk to be read.
 - sync path: ``engram_backup.dump_stripped``; ``start_worker`` raises, which is
   the product's own route to the sync path.
+- commit phase: ``engram_snapshot_worker.enqueue_job`` (async) and
+  ``engram_core._git`` (sync).
 - the time bound: ``engram_lifecycle.SNAPSHOT_STEP_TIMEOUT_S``. This name is
   CHOSEN HERE; the product has to provide it (seconds, at least 60).
 """
@@ -233,15 +239,17 @@ def test_T5_death_during_snapshot_leaves_counter_and_log_then_retry_advances_onc
 
 
 def test_T5_pin_snapshot_that_returns_an_error_still_advances(env):
+    env.use_sync_path()
     calls = []
 
     def failed(*args, **kwargs):
         calls.append(1)
-        return {"git_committed": False, "reason": "PIN-SNAPSHOT-ERROR"}
+        raise OSError("PIN-SNAPSHOT-ERROR")
 
-    env.monkeypatch.setattr(env.core, "_commit_snapshot", failed)
+    # Its failure makes the sync path RETURN git_committed False with the reason.
+    env.monkeypatch.setattr(env.core, "_generate_snapshot", failed)
     reply = env.advance()
-    assert calls, "the failing snapshot was never called: the pin would be vacuous"
+    assert calls, "the failing step was never called: the pin would be vacuous"
     assert env.counter() == NEW_TURN, "a failed snapshot must not stop the advance"
     assert "PIN-SNAPSHOT-ERROR" in _vc_text(reply)
 
@@ -412,7 +420,8 @@ def test_T10_emergency_and_recovery_dumps_run_no_gc(env, mode):
         result = env.core._commit_snapshot(conn, "dump", mode, skip_checkpoint=True, **turn_kwargs)
     finally:
         conn.close()
-    assert "sql_dump" in json.dumps(result) or "git_committed" in result, f"no dump was attempted: {result}"
+    assert result.get("git_committed") is True, f"an emergency or recovery dump commits inline: {result}"
+    assert _git_out(env, "log", "-1", "--format=%s") == f"[{mode}] dump"
     assert seen == [], "an emergency or recovery dump must not run git gc"
 
 
@@ -473,3 +482,238 @@ def test_T10_timed_out_and_still_running_snapshots_are_recorded_as_no_backup(env
     assert "previous snapshot still running" in _vc_text(second)
     assert len(gate.calls) == 1
     assert json.loads(record.read_text(encoding="utf-8"))["backup_ok"] is False, "while still running"
+
+
+# ---------------------------------------------------------------------------
+# The commit phase comes after the counter and the log line
+# ---------------------------------------------------------------------------
+
+
+def _git_out(env, *args):
+    result = env.core._git(*args)
+    assert result.returncode == 0, f"git {args}: {result.stderr}"
+    return result.stdout.strip()
+
+
+def _state(env):
+    return {"counter": env.counter(), "headers": env.headers()}
+
+
+def _spy_commit_phase(env, path, hold=None):
+    """Record the state on disk each time a commit phase begins; ``hold`` blocks it there."""
+    seen = []
+    if path == "async":
+        real = env.worker.enqueue_job
+
+        def spy(*args, **kwargs):
+            seen.append(dict(_state(env), health=len(env.health_files())))
+            if hold is not None:
+                hold.release.wait(60)
+            return real(*args, **kwargs)
+
+        env.monkeypatch.setattr(env.worker, "enqueue_job", spy)
+    else:
+        real_git = env.core._git
+
+        def spy_git(*args, **kwargs):
+            # one ``git add`` of the file set per commit phase
+            if args[:1] == ("add",) and "config.json" in args:
+                seen.append(dict(_state(env), health=len(env.health_files())))
+                if hold is not None:
+                    hold.release.wait(60)
+            return real_git(*args, **kwargs)
+
+        env.monkeypatch.setattr(env.core, "_git", spy_git)
+    return seen
+
+
+def _wait_for(condition, seconds=10.0):
+    deadline = time.monotonic() + seconds
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return condition()
+
+
+def test_commit_pin_async_queues_after_the_counter_and_the_log_line(env):
+    env.use_async_path()
+    seen = _spy_commit_phase(env, "async")
+    reply = env.advance()
+    assert len(seen) == 1
+    assert seen[0]["counter"] == NEW_TURN, "queued before the counter moved"
+    assert f"Turn {NEW_TURN}" in seen[0]["headers"], "queued before the log line"
+    assert seen[0]["health"] == 0, "the commit phase comes before the health snapshot"
+    version_control = reply["version_control"]
+    assert version_control["enqueued_turn"] == NEW_TURN
+    assert version_control["enqueued_seq"] == env.jobs()[0]["seq"]
+    assert "snapshot_lag" in version_control
+
+
+def test_commit_pin_sync_commit_holds_the_new_turn_and_follows_the_header(env):
+    """``session_log.md`` is in ENGRAM_GITIGNORE_PATTERNS, so no commit carries it:
+    the header is checked on disk, at the moment the commit phase begins."""
+    env.use_sync_path()
+    seen = _spy_commit_phase(env, "sync")
+    env.advance()
+    assert len(seen) == 1 and seen[0]["health"] == 0
+    assert f"Turn {NEW_TURN}" in seen[0]["headers"], "committed before the log line"
+    assert _git_out(env, "log", "-1", "--format=%s") == "[session] cell advance"
+    committed = json.loads(_git_out(env, "show", "HEAD:config.json"))
+    assert committed["memory"]["current_turn"] == NEW_TURN, "config.json in the commit"
+
+
+@pytest.mark.parametrize("path", ["async", "sync"])
+def test_commit_late_step_runs_one_commit_phase_and_holds_the_guard_until_it_ends(env, gate, path):
+    _hold_snapshot(env, gate, path)
+    commit_gate = Gate()
+    seen = _spy_commit_phase(env, path, hold=commit_gate)
+    env.set_bound(0.5)
+    try:
+        first = _within(0.5 + MARGIN_S, env.advance)
+        assert "timed out" in _vc_text(first)
+        assert seen == [], "a commit phase ran while the capture was not finished"
+
+        gate.release.set()
+        assert _wait_for(lambda: len(seen) >= 1), "the late step never ran its commit phase"
+
+        # The capture is over and the commit phase is not: the guard is still held.
+        env.set_bound(30.0)
+        second = _within(MARGIN_S, env.nap)
+        assert "previous snapshot still running" in _vc_text(second)
+        assert len(gate.calls) == 1, "a second snapshot started before the commit phase ended"
+    finally:
+        commit_gate.release.set()
+
+    if path == "async":
+        assert _wait_for(lambda: env.jobs())
+        assert [j["turn"] for j in env.jobs()] == [NEW_TURN]
+    else:
+        assert _wait_for(lambda: "cell advance" in _git_out(env, "log", "--all", "--format=%s"))
+        assert _git_out(env, "log", "--all", "--format=%s").count("[session] cell advance") == 1
+        committed = json.loads(_git_out(env, "show", "HEAD:config.json"))
+        assert committed["memory"]["current_turn"] == NEW_TURN
+    time.sleep(0.3)  # room for a wrong second commit phase to show
+    assert len(seen) == 1, f"{len(seen)} commit phases for one capture"
+    assert seen[0]["counter"] == NEW_TURN and f"Turn {NEW_TURN}" in seen[0]["headers"], "before the log line"
+
+
+@pytest.mark.parametrize("path", ["async", "sync"])
+def test_commit_pin_missing_config_is_refused_before_any_capture(env, path):
+    env.use_async_path() if path == "async" else env.use_sync_path()
+    env.core._get_db().close()  # an existing store: without one this is a fresh install
+    assert (env.home / "knowledge.db").exists()
+    (env.home / "config.json").unlink()
+    # The suite's guard bypass would let a later connection seed a default config.
+    env.monkeypatch.delenv("ENGRAM_NO_DB_GUARDS", raising=False)
+    reply = env.advance()
+    assert "error" in reply
+    assert list(env.home.glob("db-backup/**/*.db")) == [], "a snapshot file was written"
+    assert env.jobs() == []
+    assert not (env.home / "knowledge.sql").exists()
+    assert env.headers() == []
+    assert not (env.home / "config.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# A stuck step is reported by every later checkpoint
+# ---------------------------------------------------------------------------
+
+
+def test_stuck_step_is_named_by_turn_age_and_remedy_on_every_checkpoint(env, gate):
+    _hold_snapshot(env, gate, "async")
+    env.set_bound(0.5)
+    _within(0.5 + MARGIN_S, env.advance)  # the stuck step belongs to turn 8
+    time.sleep(1.1)
+    env.set_bound(30.0)  # so a reply that quotes the bound as the age is wrong
+    backup_ok = sys.modules["engram_lifecycle"]._backup_ok
+    for tool in (env.advance, env.nap):  # the counter is at 9 from here on
+        text = _vc_text(_within(MARGIN_S, tool))
+        assert "previous snapshot still running" in text
+        assert re.search(rf"turn\D{{0,3}}{NEW_TURN}\b", text, re.I), f"the stuck step's turn: {text}"
+        ages = [float(n) for n in re.findall(r"(\d+(?:\.\d+)?)\s*(?:s\b|sec)", text)]
+        assert any(1 <= age < 20 for age in ages), f"how long it has been running: {text}"
+        assert "restart" in text.lower(), f"what clears it: {text}"
+        assert backup_ok(json.loads(text)) is False
+    record = json.loads((env.home / "compact" / "last-checkpoint.json").read_text(encoding="utf-8"))
+    assert record["backup_ok"] is False
+
+
+# ---------------------------------------------------------------------------
+# The snapshot step uses its own connection, on its own thread
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["async", "sync"])
+def test_step_runs_on_its_own_thread_with_a_connection_made_there(env, path):
+    env.use_async_path() if path == "async" else env.use_sync_path()
+    caller = threading.current_thread()
+    made = {}  # id(connection) -> (connection, creating thread); the reference keeps ids unique
+    real_get_db = env.core._get_db
+
+    def get_db(*args, **kwargs):
+        conn = real_get_db(*args, **kwargs)
+        made[id(conn)] = (conn, threading.current_thread())
+        return conn
+
+    env.monkeypatch.setattr(env.core, "_get_db", get_db)
+    seen = []
+
+    def check(conn):
+        current = threading.current_thread()
+        creator = made.get(id(conn), (None, None))[1]
+        try:
+            conn.execute("SELECT 1")
+            usable = True
+        except Exception:
+            usable = False
+        seen.append({"own_thread": current is not caller, "creator_ok": creator in (None, current),
+                     "usable": usable})
+
+    if path == "async":
+        real = env.worker.write_durable_snapshot
+
+        def spy(conn, turn, seq):
+            check(conn)
+            return real(conn, turn, seq)
+
+        env.monkeypatch.setattr(env.worker, "write_durable_snapshot", spy)
+    else:
+        real = env.core._generate_snapshot
+
+        def spy(conn, *args, **kwargs):
+            check(conn)
+            return real(conn, *args, **kwargs)
+
+        env.monkeypatch.setattr(env.core, "_generate_snapshot", spy)
+    env.advance()
+    assert seen, "the step was never reached"
+    assert seen[0]["usable"], "the step was given a connection made on another thread"
+    assert seen[0]["creator_ok"], "the step was given a connection made on another thread"
+    assert seen[0]["own_thread"], "the snapshot step must run on its own thread"
+
+
+# ---------------------------------------------------------------------------
+# A capture that fails is not recorded as a good backup
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("failure", ["sql-dump", "dump-split", "graph-snapshot", "database-copy-raises"])
+def test_failed_capture_is_recorded_as_no_backup(env, failure):
+    env.use_async_path() if failure == "database-copy-raises" else env.use_sync_path()
+    calls = []
+
+    def boom(*args, **kwargs):
+        calls.append(1)
+        raise OSError("capture failed")
+
+    import engram_backup
+    target, name = {
+        "sql-dump": (engram_backup, "dump_stripped"),
+        "dump-split": (env.worker, "split_knowledge_dump"),
+        "graph-snapshot": (env.core, "_generate_snapshot"),
+        "database-copy-raises": (env.worker, "write_durable_snapshot"),
+    }[failure]
+    env.monkeypatch.setattr(target, name, boom)
+    env.nap()
+    assert calls
+    record = json.loads((env.home / "compact" / "last-checkpoint.json").read_text(encoding="utf-8"))
+    assert record["backup_ok"] is False
