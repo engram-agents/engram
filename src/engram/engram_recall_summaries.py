@@ -82,6 +82,64 @@ def _strict_refresh_embedding(conn, node_id: str, metadata_raw) -> tuple[dict, s
     }, result.warning
 
 
+class SummaryEntryRefused(Exception):
+    """One entry was not written, for a named reason: `not_found` (no such node) or `not_current` (superseded).
+    The text is the reason and nothing else, so a caller builds its own wording."""
+
+    REASONS = frozenset({"not_found", "not_current"})
+
+    def __init__(self, reason: str):
+        if reason not in self.REASONS:
+            raise ValueError("unknown summary entry refusal reason")
+        super().__init__(reason)
+        self.reason = reason
+
+
+def write_summary_entry(conn, node_id: str, recall_summary: str, recall_keywords: list) -> tuple[dict, str | None]:
+    """Write ONE already-validated entry: read the row, update it, refresh the vector.
+
+    Returns (item, warning). Raises SummaryEntryRefused for a missing or superseded node, before any write. It
+    opens no savepoint, commits nothing and builds no error text: the caller owns the transaction boundary."""
+    row = conn.execute(
+        "SELECT id, is_current, metadata FROM nodes WHERE id = ?",
+        (node_id,),
+    ).fetchone()
+    if row is None:
+        raise SummaryEntryRefused("not_found")
+    if row["is_current"] != 1:
+        raise SummaryEntryRefused("not_current")
+    # Clear needs_tightening/summary_missing on successful apply
+    # (#1952 PR3): both flags exist to queue a node into the
+    # batch-summary fairy's reviewer-of-outliers cohort
+    # (engram-sleep SKILL.md Step 5). Before PR3 the cohort
+    # query never consulted needs_tightening, so a stuck flag
+    # was inert; now that it does, an un-cleared flag would
+    # re-select an already-fixed node forever, defeating the
+    # "near-zero most nights" design goal. Treat a
+    # successfully-applied summary as fully reviewed
+    # regardless of its exact length (this tool's own
+    # 200-char hard cap already bounds it) — the 140-char
+    # write-time target/280 hard-reject gate is a distinct,
+    # deliberately-not-unified regime (see engram_core.py's
+    # RECALL_SUMMARY_TARGET comment) that this path does not
+    # re-derive.
+    conn.execute(
+        "UPDATE nodes SET recall_summary = ?, recall_keywords = ?, "
+        "needs_tightening = 0, summary_missing = 0 WHERE id = ?",
+        (recall_summary, json.dumps(recall_keywords), node_id),
+    )
+    refresh, warning = _strict_refresh_embedding(conn, node_id, row["metadata"])
+    return {"node_id": node_id, **refresh}, warning
+
+
+def _refusal_error_text(reason: str) -> str:
+    """The batch reply's words for a refusal reason. Every reason in SummaryEntryRefused.REASONS has words here."""
+    return {
+        "not_found": "node not found",
+        "not_current": "node is not current (superseded)",
+    }[reason]
+
+
 def _set_recall_summaries_impl(payload_json: str) -> str:
     """Impl for engram_set_recall_summaries — takes raw payload_json string."""
     # -- Parse payload --
@@ -190,53 +248,17 @@ def _set_recall_summaries_impl(payload_json: str) -> str:
                 recall_keywords = entry["recall_keywords"]
                 conn.execute("SAVEPOINT recall_summary_entry")
                 try:
-                    row = conn.execute(
-                        "SELECT id, is_current, metadata FROM nodes WHERE id = ?",
-                        (node_id,),
-                    ).fetchone()
-                    if row is None:
-                        errors.append({
-                            "node_id": node_id,
-                            "error": "node not found",
-                        })
-                        conn.execute("RELEASE recall_summary_entry")
-                        continue
-                    if row["is_current"] != 1:
-                        errors.append({
-                            "node_id": node_id,
-                            "error": "node is not current (superseded)",
-                        })
-                        conn.execute("RELEASE recall_summary_entry")
-                        continue
-                    # Clear needs_tightening/summary_missing on successful apply
-                    # (#1952 PR3): both flags exist to queue a node into the
-                    # batch-summary fairy's reviewer-of-outliers cohort
-                    # (engram-sleep SKILL.md Step 5). Before PR3 the cohort
-                    # query never consulted needs_tightening, so a stuck flag
-                    # was inert; now that it does, an un-cleared flag would
-                    # re-select an already-fixed node forever, defeating the
-                    # "near-zero most nights" design goal. Treat a
-                    # successfully-applied summary as fully reviewed
-                    # regardless of its exact length (this tool's own
-                    # 200-char hard cap already bounds it) — the 140-char
-                    # write-time target/280 hard-reject gate is a distinct,
-                    # deliberately-not-unified regime (see engram_core.py's
-                    # RECALL_SUMMARY_TARGET comment) that this path does not
-                    # re-derive.
-                    conn.execute(
-                        "UPDATE nodes SET recall_summary = ?, recall_keywords = ?, "
-                        "needs_tightening = 0, summary_missing = 0 WHERE id = ?",
-                        (recall_summary, json.dumps(recall_keywords), node_id),
-                    )
-                    refresh, warning = _strict_refresh_embedding(conn, node_id, row["metadata"])
+                    item, warning = write_summary_entry(conn, node_id, recall_summary, recall_keywords)
                     if warning is not None:
                         warnings.append(warning)
                     conn.execute("RELEASE recall_summary_entry")
-                    item = {"node_id": node_id, **refresh}
                     ok.append(item)
                     response_debt_by_node[node_id] = (
-                        refresh["embedding_refresh"] == "pending"
+                        item["embedding_refresh"] == "pending"
                     )
+                except SummaryEntryRefused as refused:
+                    errors.append({"node_id": node_id, "error": _refusal_error_text(refused.reason)})
+                    conn.execute("RELEASE recall_summary_entry")
                 except Exception as exc:  # noqa: BLE001
                     conn.execute("ROLLBACK TO recall_summary_entry")
                     conn.execute("RELEASE recall_summary_entry")

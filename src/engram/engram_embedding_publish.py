@@ -48,6 +48,11 @@ _EMBEDDING_REFRESH_PENDING = "embedding_refresh_pending"
 _SAVEPOINT = "recall_summary_vector_refresh"
 _MARKER_OPERATION = "engram_set_recall_summaries"
 
+# Every reason a pending result can carry: `_pending_reason`, `_failure_reason` and the two in `publish_embedding`.
+REFRESH_PENDING_REASONS = frozenset({
+    "unavailable", "text", "embed", "store", "embedding", "mirror", "canonical",
+})
+
 
 @dataclass(frozen=True)
 class EmbeddingEpoch:
@@ -261,6 +266,18 @@ def _row_metadata(conn, node_id: str):
     return row[0] if row else None
 
 
+def mark_refresh_pending(conn, node_id: str, *, reason: str) -> PublishResult:
+    """Set this node's own refresh debt mark and return the `pending` result for it.
+
+    Writes the node's metadata only; it opens no savepoint and rolls nothing back. A reason outside
+    REFRESH_PENDING_REASONS raises ValueError before anything is written."""
+    if not isinstance(reason, str) or reason not in REFRESH_PENDING_REASONS:
+        raise ValueError("unknown refresh pending reason")
+    warning = _set_embedding_refresh_marker(conn, node_id, _row_metadata(conn, node_id), reason=reason)
+    return PublishResult(node_id=node_id, status="pending", reason=reason,
+                         vector_changed=None, mirror_changed=None, debt_cleared=False, warning=warning)
+
+
 def publish_embedding(conn, node_id: str, *,
                       prepared: Optional[PreparedVector] = None,
                       epoch: Optional[EmbeddingEpoch] = None) -> PublishResult:
@@ -327,14 +344,12 @@ def publish_embedding(conn, node_id: str, *,
             reason = "embedding"
 
     if reason is not None:
-        conn.execute(f"ROLLBACK TO {_SAVEPOINT}")
-        conn.execute(f"RELEASE {_SAVEPOINT}")
-        warning = _set_embedding_refresh_marker(
-            conn, node_id, _row_metadata(conn, node_id), reason=reason)
-        return PublishResult(node_id=node_id, status="pending", reason=reason,
-                             vector_changed=None, mirror_changed=None, debt_cleared=False, warning=warning)
+        # The long spellings: a lent connection admits those exact statements and no others.
+        conn.execute(f"ROLLBACK TO SAVEPOINT {_SAVEPOINT}")
+        conn.execute(f"RELEASE SAVEPOINT {_SAVEPOINT}")
+        return mark_refresh_pending(conn, node_id, reason=reason)
 
-    conn.execute(f"RELEASE {_SAVEPOINT}")
+    conn.execute(f"RELEASE SAVEPOINT {_SAVEPOINT}")
     metadata_raw = _row_metadata(conn, node_id)
     had_marker = _EMBEDDING_REFRESH_PENDING in core._metadata_dict(metadata_raw)
     warning = _clear_embedding_refresh_marker(conn, node_id, metadata_raw)

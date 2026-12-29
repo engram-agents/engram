@@ -7011,20 +7011,20 @@ class EngramdOwner:
     def _handle_tool_write(self, tool: str, params: dict, deadline: float) -> dict:
         """One of `lg.TOOL_WRITE_OPS` or `lg.FOCUS_WRITE_OPS` (kind `write`): run the tool's own body in ONE transaction, record it in the
         write ledger, commit; then, outside the write lock's transaction, run what the body deferred and build the
-        reply. Wire: params exactly {payload_json, request_id}, and for a creating tool (`lg.CREATE_WRITE_OPS`) also
-        `embedding`, the vector block the server computed. The ack's `result.reply` is the tool's reply
+        reply. Wire: params exactly {payload_json, request_id}, and for a tool with a vector block
+        (`lg.VECTOR_WRITE_OPS`) also `embedding`, the vector block the server computed. The ack's `result.reply` is the tool's reply
         string; `result.banner` says whether the server attaches its degraded-store banner to it.
 
         Only a call that changed at least one row is committed and recorded: a refusal or an "already there"
         answer is rolled back, leaves no row, and is answered with the body's own reply."""
-        create = tool in lg.CREATE_WRITE_OPS
-        refusal = (_create_write_param_refusal if create else _tool_write_param_refusal)(tool, params)
+        has_vector = tool in lg.VECTOR_WRITE_OPS
+        refusal = (_create_write_param_refusal if has_vector else _tool_write_param_refusal)(tool, params)
         if refusal is not None:
             return refusal
         text, request_id = params["payload_json"], params["request_id"]
-        # A create's vector block is left out of the digest: it follows from the payload, and a retry that embeds
+        # The vector block is left out of the digest: it follows from the payload, and a retry that embeds
         # again may differ in a bit.
-        block = params["embedding"] if create else None
+        block = params["embedding"] if has_vector else None
         entry = lg.Entry(tool, request_id, lg.params_digest({"payload_json": text}))
         try:
             tw = _engram_tool_writes(self.engram_home)
@@ -7042,7 +7042,7 @@ class EngramdOwner:
 
         def replay_check():
             answered = self._ledger_lookup(entry, reused)
-            if answered is None and create:
+            if answered is None and has_vector:
                 self._fill_vec_ready(self._owner_conn)  # vec0 for the mirror, before the authorizer goes on
             return answered
 
@@ -7057,7 +7057,7 @@ class EngramdOwner:
     def _tool_write_execute(self, conn: sqlite3.Connection, guard: "_UseRewardGuard", tw, entry, text: str,
                             block: "dict | None" = None) -> dict:
         """The transaction of one tool write; runs with the tool's allowlist installed and `_owner_lock` held.
-        `block`: a create's vector block."""
+        `block`: the vector block of a tool in `lg.VECTOR_WRITE_OPS`."""
         tool = entry.method
         core = tw.core
         finished = []
@@ -7086,7 +7086,7 @@ class EngramdOwner:
                                  f"the write failed ({type(exc).__name__}); the op was rolled back", remedy)
 
         shadow_guard_before = None
-        if tool in tw.CREATE_WRITES:
+        if tool in lg.VECTOR_WRITE_OPS:
             shadow_guard_before = _set_shadow_table_guard(conn, True)
             if shadow_guard_before is None:
                 return _df_rejection(
@@ -7098,7 +7098,7 @@ class EngramdOwner:
                 # As `_get_db` sets it on the direct path. A PRAGMA has no effect inside a transaction, so it runs
                 # first; the guard admits this one statement only while the flag is open.
                 self._tool_write_foreign_keys(conn, guard, True)
-                if tool in tw.CREATE_WRITES:
+                if tool in lg.VECTOR_WRITE_OPS:
                     self._tool_write_mark_shadow_tables(conn, guard)
                 conn.execute("BEGIN IMMEDIATE")
                 before = conn.total_changes

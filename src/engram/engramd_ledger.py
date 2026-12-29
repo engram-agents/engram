@@ -68,6 +68,10 @@ FOCUS_WRITE_OPS = frozenset({
 CREATE_WRITE_OPS = frozenset({"engram_ask", "engram_goal_tension", "engram_add_conjecture", "engram_contradict",
                               "engram_add_axiom", "engram_add_definition", "engram_add_goal"})
 
+#: The tool ops whose call carries a vector block (`embedding`) and runs under the index-table guard. Every create op
+#: does; an op that is not a create may be added here.
+VECTOR_WRITE_OPS = frozenset(CREATE_WRITE_OPS)
+
 #: Every op in the owner's WRITE_METHODS is in exactly one of these two.
 RECORDING_OPS = frozenset({
     "use_reward", "fill_embeddings", "publish_prepared_embeddings", "cascade_unblock_start", "cascade_unblock_end",
