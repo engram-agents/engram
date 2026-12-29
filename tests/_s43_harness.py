@@ -1012,13 +1012,25 @@ S2_PAYLOADS += [(TRUST_SIGNAL, name, payload) for name, payload in (
     ("bool_weight", _with(ts_plain, weight=False)),
     ("text_polarity", _with(ts_plain, polarity="0.5")),
     ("text_weight", _with(ts_plain, weight=" 0.75 ")),
-    ("blank_claim", _with(ts_plain, claim="   ")),
+    ("blank_kind", _with(ts_plain, kind="  ")),
     ("number_claim", _with(ts_plain, claim=7)),
-    ("float_claim", _with(ts_plain, claim=2.5)))]
+    ("bool_claim", _with(ts_plain, claim=True)),
+    ("float_claim", _with(ts_plain, claim=2.5)),
+    ("large_float_claim", _with(ts_plain, claim=1e20)))]
 S2_REFUSALS += [(TRUST_SIGNAL, name, payload, _error(error), embeds_nothing) for name, payload, error, embeds_nothing in (
     [(f"{f}_absent", _without(ts_full, f), _ts_missing(f), f == "claim") for f in _TS_FIELDS]
     + [("claim_empty", _with(ts_full, claim=""), _ts_missing("claim"), True),
        ("claim_null", _with(ts_full, claim=None), _ts_missing("claim"), True),
+       # Refused since this step: a string of white space only, and a float that is not finite, count as missing.
+       ("claim_blank", _with(ts_full, claim="   "), _ts_missing("claim"), True),
+       ("claim_newlines", _with(ts_full, claim=" \n\t "), _ts_missing("claim"), True),
+       ("claim_nan", _with(ts_full, claim=float("nan")), _ts_missing("claim"), True),
+       ("claim_inf", _with(ts_full, claim=float("inf")), _ts_missing("claim"), True),
+       ("claim_minus_inf", _with(ts_full, claim=float("-inf")), _ts_missing("claim"), True),
+       # Missing today too.
+       ("claim_zero", _with(ts_full, claim=0), _ts_missing("claim"), True),
+       ("claim_false", _with(ts_full, claim=False), _ts_missing("claim"), True),
+       ("claim_empty_list", _with(ts_full, claim=[]), _ts_missing("claim"), True),
        ("polarity_null", _with(ts_full, polarity=None), _ts_missing("polarity"), False),
        ("all_absent", lambda i: {}, _ts_missing(*_TS_FIELDS), True),
        ("polarity_word", _with(ts_full, polarity=f"{PLANT}-high"), "polarity must be a number.", False),
@@ -1045,10 +1057,16 @@ S2_REFUSALS += [(TRUST_SIGNAL, name, payload, _error(error), embeds_nothing) for
         "subject_pn 'no-such-pn' not found.", False)])]
 
 
+#: How SQLite writes each float the payloads use.
+_TS_FLOAT_TEXT = {2.5: "2.5", 1e20: "1.0e+20"}
+
+
 def _ts_text(payload: dict) -> str:
-    """The claim as typed. A number is stored, and so embedded, as SQLite writes it: 7 as "7", 2.5 as "2.5"."""
+    """The claim as typed. A number is stored, and so embedded, as SQLite writes it: 7 as "7", True as "1"."""
     claim = payload["claim"]
-    return claim if isinstance(claim, str) else str(claim)
+    if isinstance(claim, str):
+        return claim
+    return _TS_FLOAT_TEXT[claim] if isinstance(claim, float) else str(int(claim))
 
 
 S2_TEXT[TRUST_SIGNAL] = _ts_text

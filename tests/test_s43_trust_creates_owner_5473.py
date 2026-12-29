@@ -10,6 +10,7 @@ import builtins
 import io
 import json
 import os
+import re
 import socket
 import sqlite3
 import threading
@@ -518,6 +519,12 @@ def test_the_body_calls_nothing_outside_the_lent_connection(env, monkeypatch, to
 TS = "engram_add_trust_signal"
 
 
+def _rows(env) -> dict:
+    """`store_rows` with the random id of a cascade event blanked."""
+    return {table: sorted(re.sub(r"cev_[0-9a-f]+", "<CEV>", row) for row in rows)
+            for table, rows in store_rows(env.home).items()}
+
+
 def _both_paths(env, prepare, payload, check):
     """`prepare` a fresh arm, then file the signal directly (flag OFF) and straight to the owner; `check` each."""
     stores = []
@@ -531,7 +538,7 @@ def _both_paths(env, prepare, payload, check):
         else:
             reply = json.loads(env.call(TS, json.dumps(payload)))
         check(reply)
-        stores.append(store_rows(env.home))
+        stores.append(_rows(env))
     assert stores[0] == stores[1]
 
 
@@ -548,6 +555,15 @@ def _supersede(env, old, new) -> None:
     reply = json.loads(env.call("engram_supersede", json.dumps(
         {"old_node_id": env.ids[old], "new_node_id": env.ids[new], "supersede_reason": "a cell"})))
     assert "error" not in reply, reply
+
+
+def _derivation_on(env, key) -> str:
+    """A derivation that cites the observation: the working control, since a supersede DOES mark it."""
+    reply = json.loads(env.call("engram_derive", json.dumps(
+        {"claim": "A control derivation.", "supporting_ids": [env.ids[key], env.ids["o1"]],
+         "logical_chain": "Both fixture claims hold.", "reasoning_type": "deductive_modus_ponens"})))
+    assert "derivation_id" in reply, reply
+    return reply["derivation_id"]
 
 
 @requires_linux_owner
@@ -585,17 +601,22 @@ def test_t5a_a_person_no_longer_current_is_accepted_as_today(env):
 
 
 @requires_linux_owner
-def test_t5b_an_observation_superseded_before_the_call_is_accepted_with_no_stale_marker(env):
-    """TODAY'S BEHAVIOUR, not a wish: the signal cites a superseded observation and nothing marks it stale. Wrong
-    builds: an `is_current` check added on the observation; a marker written at filing time."""
+def test_t5b_an_observation_superseded_before_the_call_is_accepted_with_no_marker(env):
+    """TODAY'S BEHAVIOUR, not a wish: the signal cites a superseded observation and nothing marks it. The control is a
+    derivation filed before the supersede, which that supersede does mark. Wrong builds: an `is_current` check added
+    on the observation; a marker written at filing time."""
+    control = []
+
     def check(reply):
         assert reply["status"] == "created", reply
         node_id = reply["trust_signal_id"]
         assert (env.ids["o0"], "derives_from") in edges_from(env.home, node_id)
+        assert _markers(env, control[-1]) == [(env.ids["o0"], "supersede")]
         assert _markers(env, node_id) == [] and _state(env, node_id) == ("active", 1)
         assert history(env.home, node_id) == S2_HISTORY[TS](S2_PLAIN[TS](env.ids), env.ids)
 
     def prepare():
+        control.append(_derivation_on(env, "o0"))
         _supersede(env, "o0", "o2")
         [(current,)] = query(env.home, "SELECT is_current FROM nodes WHERE id = ?", (env.ids["o0"],))
         assert current == 0, "the supersede did not happen"
@@ -604,13 +625,15 @@ def test_t5b_an_observation_superseded_before_the_call_is_accepted_with_no_stale
 
 
 @requires_linux_owner
-def test_t5c_control_an_observation_superseded_afterwards_marks_the_signal_stale(env):
-    """CONTROL for T5(b): the cascade reaches a signal filed through either path. Wrong build: the `derives_from`
-    edge lost, or written under another relation."""
+def test_t5c_an_observation_superseded_afterwards_writes_no_marker_on_the_signal(env):
+    """TODAY'S BEHAVIOUR: a trust signal is not claim-bearing, so the cascade walk skips it (issue 3929 owns the
+    question of that contract). The control is a derivation on the same observation, marked by the same supersede.
+    Wrong build: a marker on the signal from the owner path only."""
     stores = []
     for on in (False, True):
         env.arm()
         env.set_flag(ABSENT)
+        control = _derivation_on(env, "o0")
         payload = S2_PLAIN[TS](env.ids)
         if on:
             with env.owner() as o:
@@ -618,8 +641,28 @@ def test_t5c_control_an_observation_superseded_afterwards_marks_the_signal_stale
         else:
             reply = json.loads(env.call(TS, json.dumps(payload)))
         node_id = reply["trust_signal_id"]
-        assert _markers(env, node_id) == []
         _supersede(env, "o0", "o2")
-        assert _markers(env, node_id) == [(env.ids["o0"], "supersede")]
-        stores.append(_state(env, node_id))
+        assert _markers(env, control) == [(env.ids["o0"], "supersede")]
+        assert _markers(env, node_id) == [] and _state(env, node_id) == ("active", 1)
+        stores.append(_rows(env))
     assert stores[0] == stores[1]
+
+
+@requires_linux_owner
+@pytest.mark.parametrize("claim", [["a claim"], {"a": "claim"}], ids=["list", "dict"])
+def test_a_list_or_dict_claim_creates_no_node_on_either_path(env, claim):
+    """Today the direct path raises when the row is bound; the owner answers with a failed write. Wrong build: the
+    claim text made from any value with `str`, which would store it."""
+    payload = {**S2_PLAIN[TS](env.ids), "claim": claim}
+    env.arm()
+    env.set_flag(ABSENT)
+    before = store_rows(env.home)
+    with pytest.raises(sqlite3.Error):
+        env.call(TS, json.dumps(payload))
+    assert store_rows(env.home) == before
+    env.arm()
+    before = store_rows(env.home)
+    with env.owner() as o:
+        answer = s2_send(env, o, TS, payload, "cell-odd", block={"skipped": True})
+    assert answer["status"] == "rejected" and answer["reason"] != "unknown_operation", answer
+    _nothing_written(env, TS, before)
