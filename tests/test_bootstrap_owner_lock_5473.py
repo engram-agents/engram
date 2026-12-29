@@ -6,6 +6,7 @@ Contract (written before the implementation):
     refused with that lock's exit status, before any backup, link or seed, and frees nothing it does not hold.
   * Creating a missing home directory is the only act before the lock.
   * The lock is free again when seeding is over, also when seeding failed.
+  * The check for an existing agent is made again under the lock.
   * While it seeds, an owner of the store does not start.
 
 Every run uses a temporary HOME and ENGRAM_HOME. The plugin directory the cells run from is a copy of bootstrap.py
@@ -214,7 +215,7 @@ _DRIVER = r"""
 import json, subprocess, sys
 sys.path.insert(0, sys.argv[1])
 plugin_dir, mode = sys.argv[1], sys.argv[2]
-sys.argv = ["bootstrap.py"]
+sys.argv = ["bootstrap.py"] + (["--force"] if mode == "seeded_meanwhile" else [])
 import bootstrap
 import engram_core as core
 
@@ -262,6 +263,19 @@ def watched(*a, **k):
 
 
 core._stamp_new_node = watched
+if mode == "seeded_meanwhile":
+    hold = bootstrap._hold_store
+
+    def seeded_first(db_path):
+        import os
+        os.environ["ENGRAM_BOOTSTRAP"] = "1"
+        try:
+            bootstrap.create_seed_graph()  # another run seeds between the first check and the lock
+        finally:
+            os.environ.pop("ENGRAM_BOOTSTRAP", None)
+        return hold(db_path)
+
+    bootstrap._hold_store = seeded_first
 if mode == "fail_backup":
     def broken(*a, **k):
         raise SystemExit("cell: a backup cannot be written")
@@ -292,6 +306,29 @@ def test_the_lock_is_free_after_seeding_also_when_it_failed(plugin, tmp_path, mo
     assert out["free_after"] is True, out
     assert out["seeds"] == {"good": 6, "fail_seeding": 3, "fail_backup": 0}[mode], out
     assert (out["raised"] is None) == (mode == "good"), out
+
+
+def test_a_store_seeded_between_the_check_and_the_lock_is_refused(plugin, tmp_path):
+    """Wrong build: the existing-agent check made only before the lock."""
+    md = _user_claude_md(tmp_path)
+    out = _drive(plugin, tmp_path, "seeded_meanwhile")
+    home = tmp_path / ".engram"
+    assert "already exists" in (out["raised"] or "") and "(6 nodes)" in out["raised"], out
+    assert out["seeds"] == 6 and len(_graph(home)[0]) == 6, out
+    assert md.read_bytes() == USER_MD and [p.name for p in md.parent.iterdir()] == ["CLAUDE.md"], "a backup"
+    assert not (home / "tools").is_symlink() and not (home / "hooks").is_symlink(), "a plugin link"
+    assert out["free_after"] is True, out
+
+
+def test_a_forced_run_on_an_empty_store_says_so_once(plugin, tmp_path):
+    """Wrong build: the notice printed by both checks."""
+    home = tmp_path / ".engram"
+    home.mkdir()
+    sqlite3.connect(str(home / "knowledge.db")).close()
+    run = _run(plugin, tmp_path, home, FORCE="1")
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.count("FORCE=1 on empty DB") == 1, run.stdout
+    assert len(_graph(home)[0]) == 6
 
 
 def test_the_lock_is_held_for_every_seed(plugin, tmp_path):

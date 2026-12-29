@@ -1008,7 +1008,7 @@ def _tighten_home_step() -> None:
         )
 
 
-def _check_existing_agent(db_path: Path) -> None:
+def _check_existing_agent(db_path: Path, announce: bool = True) -> None:
     """Refuse (SystemExit) before ANY write when the home already holds an agent (C5).
 
     * knowledge.db with nodes: never seeded over, whatever FORCE / FORCE_RESEED_EMPTY say.
@@ -1019,6 +1019,7 @@ def _check_existing_agent(db_path: Path) -> None:
       FORCE_RESEED_EMPTY=1 names it (an aborted prior bootstrap).
 
     No path is deleted. A deliberate fresh start sets the whole home aside.
+    `announce=False` leaves out the notice of a forced seeding (main() checks twice and says it once).
     """
     found = _memory_found()
     if not db_path.exists():
@@ -1063,10 +1064,11 @@ def _check_existing_agent(db_path: Path) -> None:
             f"    mv {db_path} {db_path}.moved-aside-$(date -u +%Y%m%dT%H%M%SZ)"
         )
     escape_var = "FORCE" if force else "FORCE_RESEED_EMPTY"
-    print(
-        f"[bootstrap] {escape_var}=1 on empty DB — proceeding with seeding.",
-        flush=True,
-    )
+    if announce:
+        print(
+            f"[bootstrap] {escape_var}=1 on empty DB — proceeding with seeding.",
+            flush=True,
+        )
 
 
 def _link_plugin_dirs() -> None:
@@ -1302,6 +1304,9 @@ def main() -> None:
     ENGRAM_HOME.mkdir(parents=True, exist_ok=True)
     lock_fd = _hold_store(db_path)
     try:
+        # Asked again now that no other writer can be at work: another run may have seeded the store between
+        # the check above and the lock.
+        _check_existing_agent(db_path, announce=False)
         # Back up every consented, differing file NOW: a backup that cannot be written refuses
         # the run while nothing else has changed (no graph seeded, no file replaced).
         backups = fg.save_backups(pre_plan, consent)
